@@ -1,7 +1,5 @@
 """Atomic A2A task and message reservation operations."""
 
-from __future__ import annotations
-
 import itertools
 import logging
 import secrets
@@ -402,7 +400,7 @@ class A2ATaskStore:
             self._evictable[task_id] = None
             self._evictable.move_to_end(task_id)
 
-    def _unindex(self, record: _TaskRecord) -> None:
+    def _unindex(self, record: "_TaskRecord") -> None:
         owner_id = record.owner_id
         owned = self._by_owner[owner_id]
         del owned[record.order[1]]

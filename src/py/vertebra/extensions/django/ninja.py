@@ -1,7 +1,5 @@
 """Optional msgspec JSON renderer and parser for django-ninja."""
 
-from __future__ import annotations
-
 import contextlib
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any

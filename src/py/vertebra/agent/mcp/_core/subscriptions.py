@@ -1,7 +1,5 @@
 """Stateless subscriptions/listen, authorization, and list-changed emitter mixin for ``MCPCore``."""
 
-from __future__ import annotations
-
 import secrets
 from collections.abc import Mapping
 from typing import Any

@@ -1,7 +1,5 @@
 """Zero-copy C-API ORM-to-Struct projection bridge for Django Models and QuerySets."""
 
-from __future__ import annotations
-
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, cast
 

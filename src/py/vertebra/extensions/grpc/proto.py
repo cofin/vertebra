@@ -1,7 +1,5 @@
 """Protobuf v3 schema generator for msgspec.Struct types and GrpcServiceRegistry definitions."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -26,7 +24,7 @@ class ProtobufSchemaGenerator:
         self._package = package
         self._sort_fields = sort_fields
 
-    def generate_from_registry(self, registry: GrpcServiceRegistry) -> str:
+    def generate_from_registry(self, registry: "GrpcServiceRegistry") -> str:
         """Render a complete .proto v3 file from all methods registered in GrpcServiceRegistry."""
         lines: list[str] = ['syntax = "proto3";', "", f"package {self._package};", ""]
         seen_structs: dict[str, str] = {}

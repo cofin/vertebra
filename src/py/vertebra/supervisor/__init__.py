@@ -1,7 +1,5 @@
 """Vertebra process supervisor — manages Rust server lifecycle and Python workers."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.utils.module_loader import lazy_exports

@@ -1,7 +1,5 @@
 """SQL Server (MSSQL) ADK artifact metadata stores."""
 
-from __future__ import annotations
-
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -314,7 +312,7 @@ class MSSQLSyncADKArtifactStore(_MSSQLADKArtifactSQLMixin, AdapterSyncADKArtifac
 
     __slots__ = ("_json_column_type", "_native_json")
 
-    def __init__(self, config: MSSQLSyncConfig, *, read_config: MSSQLSyncConfig | None = None) -> None:
+    def __init__(self, config: "MSSQLSyncConfig", *, read_config: "MSSQLSyncConfig | None" = None) -> None:
         """Initialize the synchronous SQL Server ADK artifact store."""
         super().__init__(config, read_config=read_config)
 
@@ -336,7 +334,7 @@ class MSSQLAsyncADKArtifactStore(_MSSQLADKArtifactSQLMixin, AdapterAsyncADKArtif
 
     __slots__ = ("_json_column_type", "_native_json")
 
-    def __init__(self, config: MSSQLAsyncConfig, *, read_config: MSSQLAsyncConfig | None = None) -> None:
+    def __init__(self, config: "MSSQLAsyncConfig", *, read_config: "MSSQLAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous SQL Server ADK artifact store."""
         super().__init__(config, read_config=read_config)
 

@@ -1,7 +1,5 @@
 """Alembic DefaultImpl subclasses registered via __dialect__ for custom Vertebra dialects."""
 
-from __future__ import annotations
-
 import inspect
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
@@ -98,11 +96,11 @@ class SpannerAlembicImpl(DefaultImpl):
 
     def _exec(
         self,
-        construct: Executable | str,
+        construct: "Executable | str",
         execution_options: Mapping[str, Any] | None = None,
         multiparams: Sequence[Mapping[str, Any]] | None = None,
         params: Mapping[str, Any] = util.immutabledict(),
-    ) -> CursorResult[Any] | None:
+    ) -> "CursorResult[Any] | None":
         """Batch DDLElement statements in online mode and flush before DML or commit."""
         if self.as_sql:
             return super()._exec(

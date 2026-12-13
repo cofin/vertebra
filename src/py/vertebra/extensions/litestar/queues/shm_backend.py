@@ -1,7 +1,5 @@
 """Vertebra shared-memory queue and execution backends for litestar-queues."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import time
@@ -99,7 +97,7 @@ class SharedQueueBackendConfig(msgspec.Struct, frozen=True):
     slot_bytes: int = 8192
     """Maximum encoded payload size in bytes per ring/record slot."""
 
-    def create_backend(self, config: QueueConfig | None = None) -> SharedQueueBackend:
+    def create_backend(self, config: "QueueConfig | None" = None) -> "SharedQueueBackend":
         """Create a configured SharedQueueBackend instance."""
         backend_cls = cast("type[SharedQueueBackend]", __getattr__("SharedQueueBackend"))
         resolved_name = self.ring_name if self.ring_name is not None else self.segment_name
@@ -122,7 +120,7 @@ class _SharedQueueBackendImpl:
 
     def __init__(
         self,
-        config: QueueConfig | None = None,
+        config: "QueueConfig | None" = None,
         *,
         backend_config: SharedQueueBackendConfig | None = None,
         min_wakeup_timeout: float = 0.005,
@@ -201,7 +199,7 @@ class _SharedQueueBackendImpl:
         return self._ring
 
     @property
-    def capabilities(self) -> QueueBackendCapabilities:
+    def capabilities(self) -> "QueueBackendCapabilities":
         """Shared-memory backend capabilities."""
         models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
         return cast(
@@ -242,7 +240,7 @@ class _SharedQueueBackendImpl:
         execution_profile: str | None = None,
         metadata: dict[str, Any] | None = None,
         id: UUID | None = None,
-    ) -> QueuedTaskRecord:
+    ) -> "QueuedTaskRecord":
         """Persist a queued task in SHM and wake waiting workers when due."""
         models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
         ring = self.ring
@@ -284,7 +282,7 @@ class _SharedQueueBackendImpl:
         await self.notify_new_task(record)
         return record
 
-    async def enqueue_many(self, requests: Sequence[TaskRequest]) -> list[QueuedTaskRecord]:
+    async def enqueue_many(self, requests: "Sequence[TaskRequest]") -> "list[QueuedTaskRecord]":
         """Persist multiple queued tasks in SHM and emit a coalesced wakeup."""
         if not requests:
             return []
@@ -333,14 +331,14 @@ class _SharedQueueBackendImpl:
         cast("Any", self)._record_enqueue_batch(len(requests))
         return records
 
-    async def get_task(self, task_id: UUID) -> QueuedTaskRecord | None:
+    async def get_task(self, task_id: UUID) -> "QueuedTaskRecord | None":
         """Return a queued task record by UUID from SHM."""
         raw = self.ring.get_record(f"task:{task_id}")
         if raw is None:
             return None
         return _bytes_to_record(raw)
 
-    async def get_task_by_key(self, key: str) -> QueuedTaskRecord | None:
+    async def get_task_by_key(self, key: str) -> "QueuedTaskRecord | None":
         """Return a queued task record by deduplication key from SHM."""
         key_ref = self.ring.get_record(f"key:{key}")
         if key_ref is None:
@@ -350,7 +348,7 @@ class _SharedQueueBackendImpl:
             return None
         return _bytes_to_record(raw)
 
-    async def get_tasks(self, task_ids: Sequence[UUID]) -> list[QueuedTaskRecord]:
+    async def get_tasks(self, task_ids: "Sequence[UUID]") -> "list[QueuedTaskRecord]":
         """Return existing queued task records matching task_ids."""
         records: list[QueuedTaskRecord] = []
         for task_id in task_ids:
@@ -362,13 +360,13 @@ class _SharedQueueBackendImpl:
     async def list_tasks(
         self,
         *,
-        status: TaskStatus | Sequence[TaskStatus] | None = None,
+        status: "TaskStatus | Sequence[TaskStatus] | None" = None,
         queue: str | None = None,
         task_name: str | None = None,
         key: str | None = None,
         limit: int = 50,
         offset: int = 0,
-    ) -> TaskListPage:
+    ) -> "TaskListPage":
         """Return a paginated slice of SHM task records ordered newest first."""
         base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
         models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
@@ -461,10 +459,10 @@ class _SharedQueueBackendImpl:
         *,
         worker_id: str,
         expected_retry_count: int,
-    ) -> QueuedTaskRecord | None:
+    ) -> "QueuedTaskRecord | None":
         """Persist the active worker owner on a fenced running task attempt."""
 
-        def _mutate(record: QueuedTaskRecord) -> bool:
+        def _mutate(record: "QueuedTaskRecord") -> bool:
             if record.status != "running" or record.retry_count != expected_retry_count:
                 return False
             record.worker_id = worker_id
@@ -478,7 +476,7 @@ class _SharedQueueBackendImpl:
         limit: int = 1,
         queue: str | None = None,
         execution_backend: str | None = None,
-    ) -> list[QueuedTaskRecord]:
+    ) -> "list[QueuedTaskRecord]":
         """Return due pending or scheduled tasks ordered for execution."""
         base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
         due_records = [
@@ -500,7 +498,7 @@ class _SharedQueueBackendImpl:
         *,
         expected_retry_count: int | None = None,
         expected_execution_ref: str | None = None,
-    ) -> QueuedTaskRecord | None:
+    ) -> "QueuedTaskRecord | None":
         """Atomically claim a pending or scheduled task in SHM."""
         claimed, _ = await self.claim_task_with_expired(
             task_id,
@@ -515,7 +513,7 @@ class _SharedQueueBackendImpl:
         *,
         expected_retry_count: int | None = None,
         expected_execution_ref: str | None = None,
-    ) -> tuple[QueuedTaskRecord | None, QueuedTaskRecord | None]:
+    ) -> "tuple[QueuedTaskRecord | None, QueuedTaskRecord | None]":
         """Claim one task or transition it to expired under atomic CAS."""
         base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
         ring = self.ring
@@ -551,7 +549,7 @@ class _SharedQueueBackendImpl:
         *,
         queues: tuple[str, ...] = (),
         execution_backend: str | None = None,
-    ) -> QueuedTaskRecord | None:
+    ) -> "QueuedTaskRecord | None":
         """Claim the next due task across requested queues."""
         claimed = await self.claim_many(limit=1, queues=queues, execution_backend=execution_backend)
         return claimed[0] if claimed else None
@@ -562,8 +560,8 @@ class _SharedQueueBackendImpl:
         limit: int,
         queues: tuple[str, ...] = (),
         execution_backend: str | None = None,
-        queue_limits: Mapping[str, int] | None = None,
-    ) -> list[QueuedTaskRecord]:
+        queue_limits: "Mapping[str, int] | None" = None,
+    ) -> "list[QueuedTaskRecord]":
         """Claim up to limit due tasks atomically across worker processes."""
         claimed, _ = await self.claim_many_with_expired(
             limit=limit,
@@ -579,8 +577,8 @@ class _SharedQueueBackendImpl:
         limit: int,
         queues: tuple[str, ...] = (),
         execution_backend: str | None = None,
-        queue_limits: Mapping[str, int] | None = None,
-    ) -> tuple[list[QueuedTaskRecord], list[QueuedTaskRecord]]:
+        queue_limits: "Mapping[str, int] | None" = None,
+    ) -> "tuple[list[QueuedTaskRecord], list[QueuedTaskRecord]]":
         """Claim records and expire overdue tasks using per-record SHM CAS."""
         if limit <= 0:
             return [], []
@@ -640,7 +638,7 @@ class _SharedQueueBackendImpl:
         *,
         result: Any = None,
         expected_retry_count: int | None = None,
-    ) -> QueuedTaskRecord | None:
+    ) -> "QueuedTaskRecord | None":
         """Transition a running task attempt to completed via SHM CAS."""
         ring = self.ring
         rec_key = f"task:{task_id}"
@@ -673,7 +671,7 @@ class _SharedQueueBackendImpl:
         expected_retry_count: int | None = None,
         retry_at: datetime | None = None,
         queued_at: datetime | None = None,
-    ) -> QueuedTaskRecord | None:
+    ) -> "QueuedTaskRecord | None":
         """Record a task failure in SHM and either schedule retry or mark failed."""
         base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
         ring = self.ring
@@ -746,11 +744,11 @@ class _SharedQueueBackendImpl:
         expected_retry_count: int,
         worker_id: str,
         queued_at: datetime,
-    ) -> QueuedTaskRecord | None:
+    ) -> "QueuedTaskRecord | None":
         """Return an owned running task interrupted during worker shutdown to pending."""
         base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
 
-        def _mutate(record: QueuedTaskRecord) -> bool:
+        def _mutate(record: "QueuedTaskRecord") -> bool:
             if (
                 record.status != "running"
                 or record.retry_count != expected_retry_count
@@ -776,8 +774,8 @@ class _SharedQueueBackendImpl:
         *,
         task_name: str | None = None,
         queue: str | None = None,
-        kwargs: Mapping[str, Any] | None = None,
-        metadata: Mapping[str, Any] | None = None,
+        kwargs: "Mapping[str, Any] | None" = None,
+        metadata: "Mapping[str, Any] | None" = None,
         include_running: bool = False,
     ) -> int:
         """Cancel all tasks matching the provided filter predicates."""
@@ -806,7 +804,7 @@ class _SharedQueueBackendImpl:
             ring.wake(True)
         return cancelled
 
-    async def touch_heartbeats(self, touches: Sequence[HeartbeatTouch]) -> HeartbeatTouchResult:
+    async def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
         """Refresh heartbeat_at for active fenced running task attempts."""
         models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
         result = cast("HeartbeatTouchResult", models_mod.HeartbeatTouchResult())
@@ -857,7 +855,7 @@ class _SharedQueueBackendImpl:
         *,
         stale_after: timedelta,
         limit: int | None = None,
-    ) -> StaleTaskRecoveryResult:
+    ) -> "StaleTaskRecoveryResult":
         """Recover running tasks whose heartbeats are older than stale_after."""
         base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
         models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
@@ -905,7 +903,7 @@ class _SharedQueueBackendImpl:
             ring.wake(True)
         return result
 
-    async def expire_overdue(self, *, limit: int | None = None) -> list[QueuedTaskRecord]:
+    async def expire_overdue(self, *, limit: int | None = None) -> "list[QueuedTaskRecord]":
         """Transition overdue pending or scheduled records to expired."""
         ring = self.ring
         now = _utc_now()
@@ -961,7 +959,7 @@ class _SharedQueueBackendImpl:
         execution_backend: str,
         *,
         limit: int,
-    ) -> DispatchRepairCandidates:
+    ) -> "DispatchRepairCandidates":
         """Select and mark a bounded, fair page of pending external deliveries."""
         base_mod = ensure_module("litestar_queues.backends.base", package="litestar-queues")
         exc_mod = ensure_module("litestar_queues.exceptions", package="litestar-queues")
@@ -999,10 +997,10 @@ class _SharedQueueBackendImpl:
         *,
         expected_retry_count: int,
         expected_execution_ref: str | None,
-    ) -> QueuedTaskRecord | None:
+    ) -> "QueuedTaskRecord | None":
         """Atomically reserve an unexpired pending/scheduled attempt for external dispatch."""
 
-        def _mutate(record: QueuedTaskRecord) -> bool:
+        def _mutate(record: "QueuedTaskRecord") -> bool:
             now = _utc_now()
             if (
                 record.execution_backend != execution_backend
@@ -1025,7 +1023,7 @@ class _SharedQueueBackendImpl:
         *,
         execution_profile: str | None = None,
         expected_retry_count: int | None = None,
-    ) -> QueuedTaskRecord | None:
+    ) -> "QueuedTaskRecord | None":
         """Reserve a due pending or scheduled task for external execution dispatch."""
         ring = self.ring
         rec_key = f"task:{task_id}"
@@ -1057,7 +1055,7 @@ class _SharedQueueBackendImpl:
         task_id: UUID,
         expected_retry_count: int,
         expected_execution_ref: str,
-    ) -> QueuedTaskRecord | None:
+    ) -> "QueuedTaskRecord | None":
         """Clear a fenced execution_ref on a pending or scheduled task and wake dispatchers."""
         return await self._cas_task_record(
             task_id,
@@ -1071,7 +1069,7 @@ class _SharedQueueBackendImpl:
         expected_retry_count: int,
         expected_execution_ref: str,
         execution_ref: str,
-    ) -> QueuedTaskRecord | None:
+    ) -> "QueuedTaskRecord | None":
         """Atomically rotate a fenced execution_ref on a pending or scheduled task."""
         return await self._cas_task_record(
             task_id,
@@ -1087,7 +1085,7 @@ class _SharedQueueBackendImpl:
         execution_backend: str,
         *,
         execution_profile: str | None = None,
-    ) -> QueuedTaskRecord | None:
+    ) -> "QueuedTaskRecord | None":
         """Release a provisional external-dispatch reservation back to the queue."""
         return await self._cas_task_record(
             task_id,
@@ -1106,7 +1104,7 @@ class _SharedQueueBackendImpl:
         execution_ref: str,
         *,
         execution_profile: str | None = None,
-    ) -> QueuedTaskRecord | None:
+    ) -> "QueuedTaskRecord | None":
         """Commit the concrete provider execution_ref for a dispatch reservation."""
         return await self._cas_task_record(
             task_id,
@@ -1124,7 +1122,7 @@ class _SharedQueueBackendImpl:
         execution_ref: str,
         *,
         execution_profile: str | None = None,
-    ) -> QueuedTaskRecord | None:
+    ) -> "QueuedTaskRecord | None":
         """Persist an external execution reference on a queued task."""
         return await self._cas_task_record(
             task_id,
@@ -1138,7 +1136,7 @@ class _SharedQueueBackendImpl:
         execution_backend: str,
         *,
         execution_profile: str | None = None,
-    ) -> QueuedTaskRecord | None:
+    ) -> "QueuedTaskRecord | None":
         """Update a task's execution backend and clear its execution_ref."""
         return await self._cas_task_record(
             task_id,
@@ -1147,7 +1145,7 @@ class _SharedQueueBackendImpl:
             notify=True,
         )
 
-    async def list_running_external(self, *, limit: int | None = None) -> list[QueuedTaskRecord]:
+    async def list_running_external(self, *, limit: int | None = None) -> "list[QueuedTaskRecord]":
         """Return non-terminal tasks carrying an external execution_ref."""
         records = [
             record
@@ -1157,7 +1155,7 @@ class _SharedQueueBackendImpl:
         records.sort(key=lambda record: (record.started_at or record.created_at, str(record.id)))
         return records[:limit] if limit is not None else records
 
-    async def get_statistics(self, *, queue: str | None = None) -> QueueStatistics:
+    async def get_statistics(self, *, queue: str | None = None) -> "QueueStatistics":
         """Return aggregate task counts grouped by lifecycle status."""
         models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
         statistics = cast("QueueStatistics", models_mod.QueueStatistics())
@@ -1173,7 +1171,7 @@ class _SharedQueueBackendImpl:
         *,
         since: datetime | None = None,
         limit: int = 10,
-    ) -> list[QueuedTaskRecord]:
+    ) -> "list[QueuedTaskRecord]":
         """Return recent completed records for task_name ordered newest first."""
         records = [
             record
@@ -1213,7 +1211,7 @@ class _SharedQueueBackendImpl:
         *,
         task_id: UUID,
         task_name: str,
-    ) -> TaskReservation | None:
+    ) -> "TaskReservation | None":
         """Atomically reserve a forever identity in SHM."""
         models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
         ring = self.ring
@@ -1234,7 +1232,7 @@ class _SharedQueueBackendImpl:
             return None
         return _bytes_to_reservation(existing_raw)
 
-    async def has_identity(self, key: str) -> TaskReservation | None:
+    async def has_identity(self, key: str) -> "TaskReservation | None":
         """Return the reservation owning a reserved forever identity, if any."""
         raw = self.ring.get_record(f"res:{key}")
         if raw is None:
@@ -1251,14 +1249,14 @@ class _SharedQueueBackendImpl:
             else lambda raw: _bytes_to_reservation(raw).task_id == expected_task_id,
         )
 
-    async def notify_new_task(self, record: QueuedTaskRecord) -> None:
+    async def notify_new_task(self, record: "QueuedTaskRecord") -> None:
         """Signal local and cross-process worker waiters when record is due."""
         if record.status in {"pending", "scheduled"} and record.is_due:
             self._notification_event.set()
             self._emit_wakeup()
             cast("Any", self)._record_wakeup_emitted()
 
-    async def notify_new_tasks(self, records: Sequence[QueuedTaskRecord]) -> None:
+    async def notify_new_tasks(self, records: "Sequence[QueuedTaskRecord]") -> None:
         """Emit one worker-wakeup hint for a batch of newly available tasks."""
         due = tuple(record for record in records if record.status in {"pending", "scheduled"} and record.is_due)
         if due:
@@ -1365,7 +1363,7 @@ class _SharedQueueBackendImpl:
     def _drain_wakeups(self) -> None:
         drain_ring_wakeups(self.ring)
 
-    def _all_records_with_raw(self) -> list[tuple[str, bytes, QueuedTaskRecord]]:
+    def _all_records_with_raw(self) -> "list[tuple[str, bytes, QueuedTaskRecord]]":
         items: list[tuple[str, bytes, QueuedTaskRecord]] = []
         for rec_key, raw in self.ring.list_records("task:"):
             items.append((rec_key, raw, _bytes_to_record(raw)))
@@ -1374,11 +1372,11 @@ class _SharedQueueBackendImpl:
     async def _cas_task_record(
         self,
         task_id: UUID,
-        mutator: Callable[[QueuedTaskRecord], bool],
+        mutator: "Callable[[QueuedTaskRecord], bool]",
         *,
         max_attempts: int = 1,
         notify: bool = False,
-    ) -> QueuedTaskRecord | None:
+    ) -> "QueuedTaskRecord | None":
         record = cas_record_update(
             self.ring,
             f"task:{task_id}",
@@ -1403,11 +1401,11 @@ class _SharedExecutionBackendImpl:
 
     async def execute(
         self,
-        service: QueueService,
-        record: QueuedTaskRecord,
+        service: "QueueService",
+        record: "QueuedTaskRecord",
         *,
         worker_id: str | None = None,
-    ) -> QueuedTaskRecord:
+    ) -> "QueuedTaskRecord":
         """Execute the task record directly within the current process."""
         return await service.execute_record(record, worker_id=worker_id)
 
@@ -1422,7 +1420,7 @@ def _fmt_dt(value: datetime | None) -> str | None:
     return _ensure_utc(value).astimezone(UTC).isoformat()
 
 
-def _record_to_bytes(record: QueuedTaskRecord) -> bytes:
+def _record_to_bytes(record: "QueuedTaskRecord") -> bytes:
     payload = {
         "id": str(record.id),
         "task_name": record.task_name,
@@ -1453,7 +1451,7 @@ def _record_to_bytes(record: QueuedTaskRecord) -> bytes:
     return encode_json_bytes(payload)
 
 
-def _bytes_to_record(raw: bytes) -> QueuedTaskRecord:
+def _bytes_to_record(raw: bytes) -> "QueuedTaskRecord":
     models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
     data = decode_json(raw)
     if not isinstance(data, dict):
@@ -1493,7 +1491,7 @@ def _bytes_to_record(raw: bytes) -> QueuedTaskRecord:
     )
 
 
-def _reservation_to_bytes(res: TaskReservation) -> bytes:
+def _reservation_to_bytes(res: "TaskReservation") -> bytes:
     return encode_json_bytes(
         {
             "key": res.key,
@@ -1504,7 +1502,7 @@ def _reservation_to_bytes(res: TaskReservation) -> bytes:
     )
 
 
-def _bytes_to_reservation(raw: bytes) -> TaskReservation:
+def _bytes_to_reservation(raw: bytes) -> "TaskReservation":
     models_mod = ensure_module("litestar_queues.models", package="litestar-queues")
     data = decode_json(raw)
     return cast(
@@ -1518,14 +1516,14 @@ def _bytes_to_reservation(raw: bytes) -> TaskReservation:
     )
 
 
-def _expire_record(record: QueuedTaskRecord, completed_at: datetime) -> None:
+def _expire_record(record: "QueuedTaskRecord", completed_at: datetime) -> None:
     record.status = "expired"
     record.completed_at = completed_at
     record.heartbeat_at = None
 
 
 def _set_execution_fields(
-    record: QueuedTaskRecord,
+    record: "QueuedTaskRecord",
     execution_backend: str,
     execution_profile: str | None,
     execution_ref: str | None,
@@ -1537,7 +1535,7 @@ def _set_execution_fields(
 
 
 def _mutate_fenced_execution_ref(
-    record: QueuedTaskRecord,
+    record: "QueuedTaskRecord",
     expected_retry_count: int,
     expected_execution_ref: str,
     execution_ref: str | None,
@@ -1552,7 +1550,7 @@ def _mutate_fenced_execution_ref(
     return True
 
 
-def _stale_sort_key(record: QueuedTaskRecord) -> tuple[datetime, str]:
+def _stale_sort_key(record: "QueuedTaskRecord") -> tuple[datetime, str]:
     return (record.heartbeat_at or _MIN_DATETIME, str(record.id))
 
 

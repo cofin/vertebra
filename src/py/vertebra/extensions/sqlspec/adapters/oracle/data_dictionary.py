@@ -1,7 +1,5 @@
 """Oracle synchronous and asynchronous SQLSpec data dictionaries."""
 
-from __future__ import annotations
-
 import contextlib
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -40,46 +38,48 @@ class OracleSyncDataDictionary(_UpstreamOracleSyncDataDictionary):
 
     dialect: ClassVar[str] = "oracle"
 
-    def get_optimal_type(self, driver: SyncDriverAdapterBase, type_category: str) -> str:
+    def get_optimal_type(self, driver: "SyncDriverAdapterBase", type_category: str) -> str:
         """Return optimal Oracle column type for `type_category`."""
         normalized_category = "json" if type_category == "jsonb" else type_category
         return super().get_optimal_type(driver, normalized_category)
 
-    def get_tables(self, driver: SyncDriverAdapterBase, schema: str | None = None) -> list[TableMetadata]:
+    def get_tables(self, driver: "SyncDriverAdapterBase", schema: str | None = None) -> "list[TableMetadata]":
         """Return Oracle tables in `schema` with normalized lowercase column keys."""
         return cast("list[TableMetadata]", _lowercase_rows(super().get_tables(driver, schema=schema)))
 
     def get_columns(
         self,
-        driver: SyncDriverAdapterBase,
+        driver: "SyncDriverAdapterBase",
         table: str | None = None,
         schema: str | None = None,
-    ) -> list[ColumnMetadata]:
+    ) -> "list[ColumnMetadata]":
         """Return Oracle column metadata with normalized lowercase column keys."""
         return cast("list[ColumnMetadata]", _lowercase_rows(super().get_columns(driver, table=table, schema=schema)))
 
     def get_indexes(
         self,
-        driver: SyncDriverAdapterBase,
+        driver: "SyncDriverAdapterBase",
         table: str | None = None,
         schema: str | None = None,
-    ) -> list[IndexMetadata]:
+    ) -> "list[IndexMetadata]":
         """Return Oracle index definitions with normalized lowercase keys and decoded column lists."""
         return cast("list[IndexMetadata]", _decode_index_rows(super().get_indexes(driver, table=table, schema=schema)))
 
     def get_foreign_keys(
         self,
-        driver: SyncDriverAdapterBase,
+        driver: "SyncDriverAdapterBase",
         table: str | None = None,
         schema: str | None = None,
-    ) -> list[ForeignKeyMetadata]:
+    ) -> "list[ForeignKeyMetadata]":
         """Return Oracle foreign key constraints with normalized lowercase column keys."""
         return cast(
             "list[ForeignKeyMetadata]",
             _lowercase_rows(super().get_foreign_keys(driver, table=table, schema=schema)),
         )
 
-    def get_json_duality_views(self, driver: SyncDriverAdapterBase, schema: str | None = None) -> list[dict[str, Any]]:
+    def get_json_duality_views(
+        self, driver: "SyncDriverAdapterBase", schema: str | None = None
+    ) -> list[dict[str, Any]]:
         """Return Oracle 26ai JSON Relational Duality View catalog rows."""
         return _lowercase_rows(super().get_json_duality_views(driver, schema=schema))
 
@@ -91,21 +91,21 @@ class OracleAsyncDataDictionary(_UpstreamOracleAsyncDataDictionary):
 
     dialect: ClassVar[str] = "oracle"
 
-    async def get_optimal_type(self, driver: AsyncDriverAdapterBase, type_category: str) -> str:
+    async def get_optimal_type(self, driver: "AsyncDriverAdapterBase", type_category: str) -> str:
         """Asynchronously return optimal Oracle column type for `type_category`."""
         normalized_category = "json" if type_category == "jsonb" else type_category
         return await super().get_optimal_type(driver, normalized_category)
 
-    async def get_tables(self, driver: AsyncDriverAdapterBase, schema: str | None = None) -> list[TableMetadata]:
+    async def get_tables(self, driver: "AsyncDriverAdapterBase", schema: str | None = None) -> "list[TableMetadata]":
         """Asynchronously return Oracle tables in `schema` with normalized lowercase column keys."""
         return cast("list[TableMetadata]", _lowercase_rows(await super().get_tables(driver, schema=schema)))
 
     async def get_columns(
         self,
-        driver: AsyncDriverAdapterBase,
+        driver: "AsyncDriverAdapterBase",
         table: str | None = None,
         schema: str | None = None,
-    ) -> list[ColumnMetadata]:
+    ) -> "list[ColumnMetadata]":
         """Asynchronously return Oracle column metadata with normalized lowercase column keys."""
         return cast(
             "list[ColumnMetadata]",
@@ -114,10 +114,10 @@ class OracleAsyncDataDictionary(_UpstreamOracleAsyncDataDictionary):
 
     async def get_indexes(
         self,
-        driver: AsyncDriverAdapterBase,
+        driver: "AsyncDriverAdapterBase",
         table: str | None = None,
         schema: str | None = None,
-    ) -> list[IndexMetadata]:
+    ) -> "list[IndexMetadata]":
         """Asynchronously return Oracle index definitions with normalized lowercase keys and decoded column lists."""
         return cast(
             "list[IndexMetadata]",
@@ -126,10 +126,10 @@ class OracleAsyncDataDictionary(_UpstreamOracleAsyncDataDictionary):
 
     async def get_foreign_keys(
         self,
-        driver: AsyncDriverAdapterBase,
+        driver: "AsyncDriverAdapterBase",
         table: str | None = None,
         schema: str | None = None,
-    ) -> list[ForeignKeyMetadata]:
+    ) -> "list[ForeignKeyMetadata]":
         """Asynchronously return Oracle foreign key constraints with normalized lowercase column keys."""
         return cast(
             "list[ForeignKeyMetadata]",
@@ -137,7 +137,7 @@ class OracleAsyncDataDictionary(_UpstreamOracleAsyncDataDictionary):
         )
 
     async def get_json_duality_views(
-        self, driver: AsyncDriverAdapterBase, schema: str | None = None
+        self, driver: "AsyncDriverAdapterBase", schema: str | None = None
     ) -> list[dict[str, Any]]:
         """Asynchronously return Oracle 26ai JSON Relational Duality View catalog rows."""
         return _lowercase_rows(await super().get_json_duality_views(driver, schema=schema))

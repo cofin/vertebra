@@ -1,7 +1,5 @@
 """WebSocket transport security, single-use connect tokens, and origin validation."""
 
-from __future__ import annotations
-
 import base64
 import binascii
 import hashlib

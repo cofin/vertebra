@@ -1,7 +1,5 @@
 """Opaque API-key codec, digest-only store, coalesced usage buffering, lifecycle service, and mechanism."""
 
-from __future__ import annotations
-
 import base64
 import binascii
 import hashlib

@@ -1,7 +1,5 @@
 """Shared no-I/O base class for synchronous and asynchronous SQLite WAL drivers."""
 
-from __future__ import annotations
-
 from typing import Any, ClassVar, NoReturn, Protocol
 
 from vertebra.db.adapters.sqlite.config import SQLiteConfig

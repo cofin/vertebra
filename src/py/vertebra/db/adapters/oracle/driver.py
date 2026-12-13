@@ -1,7 +1,5 @@
 """Synchronous and asynchronous Oracle 26ai Thin drivers and connection pools."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.db.adapters.oracle._async import AsyncOracleDriver, AsyncOraclePool

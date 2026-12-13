@@ -1,7 +1,5 @@
 """JSON-RPC frame classification accelerated by Rust runtime."""
 
-from __future__ import annotations
-
 from vertebra._vertebra import classify_jsonrpc_frame
 from vertebra.utils.module_loader import ensure_module
 

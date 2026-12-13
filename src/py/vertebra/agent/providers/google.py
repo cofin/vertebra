@@ -1,7 +1,5 @@
 """Gemini Developer and Vertex AI streaming provider on the native HTTP stream."""
 
-from __future__ import annotations
-
 import os
 import secrets
 from collections.abc import AsyncGenerator, Sequence

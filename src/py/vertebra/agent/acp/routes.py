@@ -1,7 +1,5 @@
 """ASGI 3.0 WebSocket and optional Streamable HTTP mount serving Agent Client Protocol (ACP)."""
 
-from __future__ import annotations
-
 import contextlib
 import logging
 import secrets
@@ -569,7 +567,7 @@ class ACPMount:
                 await send({"type": "lifespan.shutdown.complete"})
                 return
 
-    def _create_http_session(self, context: AgentContext, owner_key: str | None) -> _HttpACPSession:
+    def _create_http_session(self, context: AgentContext, owner_key: str | None) -> "_HttpACPSession":
         session_token = f"acp-http-{secrets.token_urlsafe(24)}"
         transport = _HttpACPTransport(session_token, self._sse_broker, self._sse_event_ids)
         connection = self.service.build_connection(transport, context=context)
@@ -581,14 +579,14 @@ class ACPMount:
             transport=transport,
         )
 
-    def _get_http_session(self, session_token: str, owner_key: str | None) -> _HttpACPSession | None:
+    def _get_http_session(self, session_token: str, owner_key: str | None) -> "_HttpACPSession | None":
         with self._http_sessions_lock:
             session = self._http_sessions.get(session_token)
         if session is None or session.owner_key != owner_key:
             return None
         return session
 
-    async def _close_http_session(self, session: _HttpACPSession) -> None:
+    async def _close_http_session(self, session: "_HttpACPSession") -> None:
         with contextlib.suppress(Exception):
             await self.service._cancel_connection_turns(session.connection)
         with contextlib.suppress(Exception):
@@ -723,7 +721,7 @@ class _EmptyFrameIterator:
 
     __slots__ = ()
 
-    def __aiter__(self) -> _EmptyFrameIterator:
+    def __aiter__(self) -> "_EmptyFrameIterator":
         return self
 
     async def __anext__(self) -> bytes:

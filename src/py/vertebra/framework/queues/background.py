@@ -1,7 +1,5 @@
 """Deferred background task wrappers and response envelopes for HTTP handlers."""
 
-from __future__ import annotations
-
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
@@ -28,7 +26,7 @@ class QueuedBackgroundTask:
         self,
         task: Any,
         *args: Any,
-        service: QueueService | None = None,
+        service: "QueueService | None" = None,
         enqueue_options: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
@@ -71,7 +69,7 @@ class QueuedBackgroundTask:
         return dict(self._kwargs)
 
     @property
-    def service(self) -> QueueService | None:
+    def service(self) -> "QueueService | None":
         """Explicitly bound ``QueueService``, if any."""
         return self._service
 
@@ -102,7 +100,7 @@ class QueuedBackgroundTask:
             **self._kwargs,
         )
 
-    def _resolve_service(self) -> QueueService:
+    def _resolve_service(self) -> "QueueService":
         if self._service is not None:
             return self._service
         bound = getattr(self._task, "bound_service", None)
@@ -118,7 +116,7 @@ class QueuedBackgroundTask:
         )
         raise RuntimeError(msg)
 
-    def _ensure_registered(self, service: QueueService) -> None:
+    def _ensure_registered(self, service: "QueueService") -> None:
         name = self.task_name
         if name in service.registered_tasks:
             return

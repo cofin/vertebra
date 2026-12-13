@@ -1,7 +1,5 @@
 """Engine-neutral change-feed envelopes, bounded spill hydration, and replay."""
 
-from __future__ import annotations
-
 import collections
 import threading
 from typing import TYPE_CHECKING, Any
@@ -72,7 +70,7 @@ class ChangeFeed:
         self,
         config: CDCConfig | None = None,
         *,
-        store: SyncObjectStore | None = None,
+        store: "SyncObjectStore | None" = None,
     ) -> None:
         self._config = config or CDCConfig()
         self._store = store
@@ -88,7 +86,7 @@ class ChangeFeed:
         return self._config
 
     @property
-    def store(self) -> SyncObjectStore | None:
+    def store(self) -> "SyncObjectStore | None":
         """Return the attached SyncObjectStore when configured."""
         return self._store
 
@@ -180,7 +178,7 @@ class ChangeFeed:
             history = tuple(self._history)
         return [evt for evt in history if evt.event_id > last_event_id]
 
-    def flush_to_parquet(self, path: str) -> PutResult:
+    def flush_to_parquet(self, path: str) -> "PutResult":
         """Flush in-memory history events to a PyArrow Parquet object in the attached ObjectStore."""
         if self._store is None:
             msg = "An ObjectStore must be configured on ChangeFeed to flush to Parquet"

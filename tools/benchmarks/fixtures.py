@@ -1,7 +1,5 @@
 """Docker container fixture specifications and storage backend config builders for benchmarks."""
 
-from __future__ import annotations
-
 import contextlib
 import http.client
 import shutil
@@ -501,7 +499,7 @@ class FixtureLauncher:
             raise RuntimeError("FixtureLauncher has not been started and has no assigned host_port")
         return f"http://127.0.0.1:{self.host_port}"
 
-    def start(self) -> FixtureLauncher:
+    def start(self) -> "FixtureLauncher":
         """Start the Docker container and wait until its mapped TCP port is ready."""
         if shutil.which("docker") is None:
             raise RuntimeError("docker executable not found on PATH")
@@ -550,13 +548,13 @@ class FixtureLauncher:
             )
         self._started = False
 
-    def __enter__(self) -> FixtureLauncher:
+    def __enter__(self) -> "FixtureLauncher":
         return self.start()
 
     def __exit__(
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> None:
         self.stop()

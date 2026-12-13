@@ -1,7 +1,5 @@
 """Typed registry of agent protocol services attached to a Vertebra or host application."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any, Final
 
@@ -29,21 +27,21 @@ class AgentServices(msgspec.Struct, frozen=True):
     mounted MCP, A2A, ACP, and runtime instances without attribute probing.
     """
 
-    mcp: MCPCore | None = None
-    a2a: A2AService | None = None
-    acp: ACPService | None = None
-    runtime: AgentRuntime | None = None
+    mcp: "MCPCore | None" = None
+    a2a: "A2AService | None" = None
+    acp: "ACPService | None" = None
+    runtime: "AgentRuntime | None" = None
 
     @classmethod
     def register(
         cls,
         target: Any,
         *,
-        mcp: MCPCore | None = None,
-        a2a: A2AService | None = None,
-        acp: ACPService | None = None,
-        runtime: AgentRuntime | None = None,
-    ) -> AgentServices:
+        mcp: "MCPCore | None" = None,
+        a2a: "A2AService | None" = None,
+        acp: "ACPService | None" = None,
+        runtime: "AgentRuntime | None" = None,
+    ) -> "AgentServices":
         """Attach or merge agent services onto ``target`` under ``AGENT_SERVICES_STATE_KEY``."""
         existing = cls.from_app(target)
         merged = cls(
@@ -56,7 +54,7 @@ class AgentServices(msgspec.Struct, frozen=True):
         return merged
 
     @classmethod
-    def from_app(cls, app: Any) -> AgentServices | None:
+    def from_app(cls, app: Any) -> "AgentServices | None":
         """Return the ``AgentServices`` registered on ``app``, or ``None`` when absent."""
         if app is None:
             return None

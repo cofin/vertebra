@@ -1,7 +1,5 @@
 """Shared adapter lifecycle mixin, lazy store descriptors, and sync/async adapter configs."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import inspect
@@ -74,7 +72,7 @@ class _StatementTemplate(NamedTuple):
 
 @lru_cache(maxsize=128)
 def _profile_template(
-    dialect: str, profile: DriverParameterProfile | Callable[[], DriverParameterProfile], caching: bool
+    dialect: str, profile: "DriverParameterProfile | Callable[[], DriverParameterProfile]", caching: bool
 ) -> _StatementTemplate:
     resolved = profile() if callable(profile) else profile
     config = build_statement_config_from_profile(
@@ -92,7 +90,7 @@ def _profile_template(
 
 def build_cached_statement_config(
     dialect: str,
-    profile: DriverParameterProfile | Callable[[], DriverParameterProfile],
+    profile: "DriverParameterProfile | Callable[[], DriverParameterProfile]",
     *,
     json_serializer: Callable[[Any], str] | None = None,
     json_deserializer: Callable[[str], Any] | None = None,
@@ -901,7 +899,7 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
         self,
         *args: Any,
         statement_config: StatementConfig | None = None,
-        tenant: str | UUID | Any | None = None,
+        tenant: "str | UUID | Any | None" = None,
         bypass_tenant: bool = False,
         **kwargs: Any,
     ) -> AbstractContextManager[DriverT]:
@@ -928,7 +926,7 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
         *args: Any,
         replica_group: str | None = None,
         statement_config: StatementConfig | None = None,
-        tenant: str | UUID | Any | None = None,
+        tenant: "str | UUID | Any | None" = None,
         bypass_tenant: bool = False,
         **kwargs: Any,
     ) -> AbstractContextManager[DriverT]:
@@ -947,10 +945,10 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
         *args: Any,
         replica_group: str | None = None,
         statement_config: StatementConfig | None = None,
-        tenant: str | UUID | Any | None = None,
+        tenant: "str | UUID | Any | None" = None,
         bypass_tenant: bool = False,
         **kwargs: Any,
-    ) -> SyncRoutingSession[DriverT]:
+    ) -> "SyncRoutingSession[DriverT]":
         """Construct a lazy synchronous session routing reads to replicas and writes to primary."""
         return super().provide_routing_session(
             *args,
@@ -1148,7 +1146,7 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
         self,
         *args: Any,
         statement_config: StatementConfig | None = None,
-        tenant: str | UUID | Any | None = None,
+        tenant: "str | UUID | Any | None" = None,
         bypass_tenant: bool = False,
         **kwargs: Any,
     ) -> AbstractAsyncContextManager[DriverT]:
@@ -1175,7 +1173,7 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
         *args: Any,
         replica_group: str | None = None,
         statement_config: StatementConfig | None = None,
-        tenant: str | UUID | Any | None = None,
+        tenant: "str | UUID | Any | None" = None,
         bypass_tenant: bool = False,
         **kwargs: Any,
     ) -> AbstractAsyncContextManager[DriverT]:
@@ -1194,10 +1192,10 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
         *args: Any,
         replica_group: str | None = None,
         statement_config: StatementConfig | None = None,
-        tenant: str | UUID | Any | None = None,
+        tenant: "str | UUID | Any | None" = None,
         bypass_tenant: bool = False,
         **kwargs: Any,
-    ) -> AsyncRoutingSession[DriverT]:
+    ) -> "AsyncRoutingSession[DriverT]":
         """Construct a lazy asynchronous session routing reads to replicas and writes to primary."""
         return super().provide_routing_session(
             *args,

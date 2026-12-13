@@ -1,7 +1,5 @@
 """Standalone SQLSpec adapter benchmark capture."""
 
-from __future__ import annotations
-
 from typing import Any
 
 from tools.benchmarks.adapters.base import (

@@ -1,7 +1,5 @@
 """BigQuery ADK artifact metadata stores with ``ObjectRef`` to ``ArtifactReference`` bridging."""
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -293,10 +291,10 @@ class BigQuerySyncADKArtifactStore(_BigQueryADKArtifactMixin, CloudSyncADKArtifa
 
     def __init__(
         self,
-        config: BigQuerySyncConfig,
+        config: "BigQuerySyncConfig",
         *,
         storage_backend: ObjectStoreBackend | str | None = None,
-        read_config: BigQuerySyncConfig | None = None,
+        read_config: "BigQuerySyncConfig | None" = None,
     ) -> None:
         """Initialize the synchronous BigQuery ADK artifact store."""
         super().__init__(config, storage_backend=storage_backend, read_config=read_config)
@@ -337,10 +335,10 @@ class BigQueryAsyncADKArtifactStore(_BigQueryADKArtifactMixin, CloudAsyncADKArti
 
     def __init__(
         self,
-        config: BigQueryAsyncConfig,
+        config: "BigQueryAsyncConfig",
         *,
         storage_backend: ObjectStoreBackend | str | None = None,
-        read_config: BigQueryAsyncConfig | None = None,
+        read_config: "BigQueryAsyncConfig | None" = None,
     ) -> None:
         """Initialize the asynchronous BigQuery ADK artifact store."""
         super().__init__(config, storage_backend=storage_backend, read_config=read_config)

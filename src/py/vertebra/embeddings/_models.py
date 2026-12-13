@@ -1,7 +1,5 @@
 """Built-in embedding model catalog and ModelSpec metadata."""
 
-from __future__ import annotations
-
 from typing import Literal
 
 import msgspec

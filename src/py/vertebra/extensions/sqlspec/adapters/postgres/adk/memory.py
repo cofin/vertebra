@@ -1,7 +1,5 @@
 """PostgreSQL ADK vector, BM25, and full-text memory stores."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
@@ -318,7 +316,7 @@ class PostgresSyncADKMemoryStore(_PostgresADKMemorySQLMixin, AdapterSyncADKMemor
 
     __slots__ = ()
 
-    def __init__(self, config: PostgresSyncConfig, *, read_config: PostgresSyncConfig | None = None) -> None:
+    def __init__(self, config: "PostgresSyncConfig", *, read_config: "PostgresSyncConfig | None" = None) -> None:
         """Initialize synchronous PostgreSQL memory store settings."""
         super().__init__(config, read_config=read_config)
 
@@ -328,7 +326,7 @@ class PostgresAsyncADKMemoryStore(_PostgresADKMemorySQLMixin, AdapterAsyncADKMem
 
     __slots__ = ()
 
-    def __init__(self, config: PostgresAsyncConfig, *, read_config: PostgresAsyncConfig | None = None) -> None:
+    def __init__(self, config: "PostgresAsyncConfig", *, read_config: "PostgresAsyncConfig | None" = None) -> None:
         """Initialize asynchronous PostgreSQL memory store settings."""
         super().__init__(config, read_config=read_config)
 

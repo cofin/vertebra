@@ -1,7 +1,5 @@
 """DuckDB SQLSpec core statement configuration, parameter, COPY, and error mapping helpers."""
 
-from __future__ import annotations
-
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence

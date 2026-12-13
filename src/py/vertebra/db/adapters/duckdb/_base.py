@@ -1,7 +1,5 @@
 """Shared no-I/O base class and helpers for DuckDB drivers."""
 
-from __future__ import annotations
-
 import itertools
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
@@ -58,7 +56,7 @@ class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
 
     def _bind_calls(
         self,
-        client: SyncDuckDBClient | AsyncDuckDBClient | None,
+        client: "SyncDuckDBClient | AsyncDuckDBClient | None",
         wrap: Callable[[Callable[..., Any]], Callable[..., Any]],
     ) -> None:
         """Bind direct calls at connection time and wrap them only for dynamic secrets."""

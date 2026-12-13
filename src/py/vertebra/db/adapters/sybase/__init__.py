@@ -1,7 +1,5 @@
 """Pure-Rust-backed SAP ASE / Sybase (TDS 5.0) driver, placeholder rewriter, and Arrow cursor support."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.utils.module_loader import lazy_exports

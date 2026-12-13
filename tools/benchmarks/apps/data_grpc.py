@@ -9,8 +9,6 @@ Exposes both gRPC benchmark surfaces backed by the shared ``DataBackend``:
   benchmarking.
 """
 
-from __future__ import annotations
-
 from typing import Final
 
 import msgspec

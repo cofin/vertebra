@@ -1,7 +1,5 @@
 """Real-time multimodal live bridges for Vertebra agent endpoints."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.agent._lazy import agent_lazy_exports

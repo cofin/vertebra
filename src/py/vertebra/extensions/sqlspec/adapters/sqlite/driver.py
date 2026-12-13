@@ -1,7 +1,5 @@
 """SQLite synchronous and asynchronous SQLSpec driver adapters."""
 
-from __future__ import annotations
-
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -35,7 +33,7 @@ class SQLiteSyncDriver(BaseSyncDriver):
         self,
         connection: Any,
         statement_config: StatementConfig | None = None,
-        driver_features: SQLiteDriverFeatures | dict[str, Any] | None = None,
+        driver_features: "SQLiteDriverFeatures | dict[str, Any] | None" = None,
         observability: Any = None,
         *,
         shared_pool: bool = False,
@@ -82,7 +80,7 @@ class SQLiteAsyncDriver(BaseAsyncDriver):
         self,
         connection: Any,
         statement_config: StatementConfig | None = None,
-        driver_features: SQLiteDriverFeatures | dict[str, Any] | None = None,
+        driver_features: "SQLiteDriverFeatures | dict[str, Any] | None" = None,
         observability: Any = None,
         *,
         shared_pool: bool = False,

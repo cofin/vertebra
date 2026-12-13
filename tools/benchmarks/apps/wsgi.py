@@ -4,8 +4,6 @@ Pure WSGI application with pre-computed responses, matching the same
 endpoints as the ASGI benchmark app.
 """
 
-from __future__ import annotations
-
 import time
 from typing import Any
 

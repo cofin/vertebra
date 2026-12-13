@@ -1,7 +1,5 @@
 """In-process zero-socket MCP client transport driving ``MCPServer``, ``MCPCore``, or ``MCPHttpHandler``."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import itertools
@@ -68,7 +66,7 @@ class InMemoryMCPTransport:
 
     def __init__(
         self,
-        target: MCPServer | MCPCore | MCPHttpHandler,
+        target: "MCPServer | MCPCore | MCPHttpHandler",
         *,
         sampling_handler: _InputHandler | None = None,
         elicitation_handler: _InputHandler | None = None,

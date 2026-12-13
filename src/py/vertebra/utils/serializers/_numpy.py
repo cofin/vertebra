@@ -3,8 +3,6 @@
 Aligned with vtb.
 """
 
-from __future__ import annotations
-
 import threading
 from typing import Any, ClassVar, Final, cast
 

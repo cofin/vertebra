@@ -1,7 +1,5 @@
 """Native extension loader, OIDC callback adapter, client kwargs builder, and BSON helpers for MongoDB."""
 
-from __future__ import annotations
-
 import inspect
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
@@ -64,7 +62,7 @@ def load_native_mongodb() -> Any:
     )
 
 
-def adapt_oidc_callback(config: MongoDBConfig) -> Callable[[dict[str, Any]], Any] | None:
+def adapt_oidc_callback(config: "MongoDBConfig") -> Callable[[dict[str, Any]], Any] | None:
     """Adapt ``config.token_provider`` or ``config.oidc_callback`` into a one-argument OIDC callback.
 
     Args:
@@ -97,7 +95,7 @@ def adapt_oidc_callback(config: MongoDBConfig) -> Callable[[dict[str, Any]], Any
     return cast("Callable[[dict[str, Any]], Any]", callback)
 
 
-def build_mongodb_client_kwargs(config: MongoDBConfig) -> dict[str, Any]:
+def build_mongodb_client_kwargs(config: "MongoDBConfig") -> dict[str, Any]:
     """Build native ``SyncMongoDBClient`` / ``AsyncMongoDBClient`` constructor keyword arguments.
 
     When ``config.token_provider`` or ``config.oidc_callback`` is set and ``auth_mechanism`` is

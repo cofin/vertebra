@@ -1,7 +1,5 @@
 """ArrowManager and ArrowModel base classes for Django ORM models."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions.django.db.queryset import ArrowQuerySet
@@ -20,7 +18,7 @@ class ArrowManager:
 
     def __init__(
         self,
-        records: Iterable[dict[str, Any]] | None = None,
+        records: "Iterable[dict[str, Any]] | None" = None,
         *,
         model: Any = None,
     ) -> None:
@@ -39,15 +37,15 @@ class ArrowManager:
             return ArrowQuerySet(self.model, using=self._db)
         return ArrowQuerySet.from_records(self._records, model=self.model)
 
-    def to_arrow(self, *, fields: Sequence[str] | None = None) -> Any:
+    def to_arrow(self, *, fields: "Sequence[str] | None" = None) -> Any:
         """Project all managed records into a ``pyarrow.Table``."""
         return self.get_queryset().to_arrow(fields=fields)
 
-    def to_polars(self, *, fields: Sequence[str] | None = None) -> Any:
+    def to_polars(self, *, fields: "Sequence[str] | None" = None) -> Any:
         """Project all managed records into a ``polars.DataFrame``."""
         return self.get_queryset().to_polars(fields=fields)
 
-    def to_schema[T](self, schema_type: type[T], *, fields: Sequence[str] | None = None) -> list[T]:
+    def to_schema[T](self, schema_type: type[T], *, fields: "Sequence[str] | None" = None) -> list[T]:
         """Project all managed records directly into ``list[schema_type]``."""
         return self.get_queryset().to_schema(schema_type, fields=fields)
 

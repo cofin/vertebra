@@ -1,7 +1,5 @@
 """Asynchronous native Oracle 26ai Thin driver and connection pool."""
 
-from __future__ import annotations
-
 import inspect
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
@@ -60,7 +58,7 @@ __all__ = (
 class AsyncOraclePool(_OraclePoolBase["NativeAsyncOraclePool"]):
     """Asynchronous physical Oracle connection pool backed by `vertebra._oracle.AsyncOraclePool`."""
 
-    _pool: NativeAsyncOraclePool
+    _pool: "NativeAsyncOraclePool"
 
     def __init__(
         self,
@@ -112,7 +110,7 @@ class AsyncOraclePool(_OraclePoolBase["NativeAsyncOraclePool"]):
         module: str | None = None,
         action: str | None = None,
         ecid: str | None = None,
-    ) -> NativeAsyncOracleClient:
+    ) -> "NativeAsyncOracleClient":
         """Acquire an `AsyncOracleClient` lease from the pool asynchronously."""
         client = await self._pool.acquire(
             timeout=timeout,
@@ -126,7 +124,7 @@ class AsyncOraclePool(_OraclePoolBase["NativeAsyncOraclePool"]):
         await self._run_checkout_session_callback(client, connection_tag)
         return client
 
-    async def acquire_from_pool(self, **kwargs: Any) -> NativeAsyncOracleClient:
+    async def acquire_from_pool(self, **kwargs: Any) -> "NativeAsyncOracleClient":
         """Acquire an `AsyncOracleClient` lease from the pool with DRCP tag and TTC piggyback options."""
         if hasattr(self._pool, "acquire_from_pool"):
             client = await self._pool.acquire_from_pool(**kwargs)
@@ -137,7 +135,7 @@ class AsyncOraclePool(_OraclePoolBase["NativeAsyncOraclePool"]):
 
     async def release(
         self,
-        client: NativeAsyncOracleClient,
+        client: "NativeAsyncOracleClient",
         *,
         connection_tag: str | None = None,
         discard: bool = False,
@@ -145,14 +143,14 @@ class AsyncOraclePool(_OraclePoolBase["NativeAsyncOraclePool"]):
         """Release a borrowed `AsyncOracleClient` lease back to the pool asynchronously."""
         await self._pool.release(client, connection_tag=connection_tag, discard=discard)
 
-    async def release_to_pool(self, client: NativeAsyncOracleClient, **kwargs: Any) -> None:
+    async def release_to_pool(self, client: "NativeAsyncOracleClient", **kwargs: Any) -> None:
         """Release a borrowed `AsyncOracleClient` lease back to the pool with tag or discard flags."""
         if hasattr(self._pool, "release_to_pool"):
             await self._pool.release_to_pool(client, **kwargs)
         else:
             await self._pool.release(client, **kwargs)
 
-    async def evict(self, client: NativeAsyncOracleClient) -> None:
+    async def evict(self, client: "NativeAsyncOracleClient") -> None:
         """Permanently evict and close a broken or poisoned `AsyncOracleClient`."""
         await self._pool.evict(client)
 
@@ -167,7 +165,7 @@ class AsyncOraclePool(_OraclePoolBase["NativeAsyncOraclePool"]):
         module: str | None = None,
         action: str | None = None,
         ecid: str | None = None,
-    ) -> AsyncGenerator[AsyncOracleDriver]:
+    ) -> "AsyncGenerator[AsyncOracleDriver]":
         """Check out a pooled connection wrapped in an `AsyncOracleDriver` and release on exit."""
         client = await self.acquire_from_pool(
             timeout=timeout,
@@ -208,7 +206,9 @@ class AsyncOraclePool(_OraclePoolBase["NativeAsyncOraclePool"]):
         """Close the asynchronous pool on context exit."""
         await self.close()
 
-    async def _run_checkout_session_callback(self, client: NativeAsyncOracleClient, connection_tag: str | None) -> None:
+    async def _run_checkout_session_callback(
+        self, client: "NativeAsyncOracleClient", connection_tag: str | None
+    ) -> None:
         callback = self._config.session_callback
         if callback is None:
             return
@@ -253,7 +253,7 @@ class AsyncOracleDriver(
             resolved_client = mod.AsyncOracleClient(**resolved.to_client_kwargs())
         super().__init__(resolved, broker=broker, client=resolved_client, pool=pool)
 
-    def cursor(self, *, lazy_begin: bool = False) -> AsyncOracleCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> "AsyncOracleCursor":
         """Return a native `AsyncOracleCursor` on the pinned transaction client or single client."""
         active = self._get_pinned_lease()
         if active is None:
@@ -266,7 +266,7 @@ class AsyncOracleDriver(
         return cur
 
     @asynccontextmanager
-    async def checkout_cursor(self, *, lazy_begin: bool = False) -> AsyncGenerator[AsyncOracleCursor]:
+    async def checkout_cursor(self, *, lazy_begin: bool = False) -> "AsyncGenerator[AsyncOracleCursor]":
         """Check out a client, yield a native `AsyncOracleCursor`, and close the cursor on exit."""
         async with self._checkout_client() as active_client:
             cur: AsyncOracleCursor = active_client.cursor(**self._cursor_options(), lazy_begin=lazy_begin)
@@ -694,7 +694,7 @@ class AsyncOracleDriver(
         self,
         config: OracleNotifyConfig | None = None,
         *,
-        change_feed: ChangeFeed | None = None,
+        change_feed: "ChangeFeed | None" = None,
     ) -> AsyncOracleNotificationSource:
         """Construct an `AsyncOracleNotificationSource` bound to this asynchronous driver."""
         return AsyncOracleNotificationSource(self, config, change_feed=change_feed)
@@ -778,7 +778,7 @@ class AsyncOracleDriver(
         finally:
             await self._release_pool_client(lease, discard=discard)
 
-    async def _acquire_pool_client(self) -> NativeAsyncOracleClient:
+    async def _acquire_pool_client(self) -> "NativeAsyncOracleClient":
         if self._pool is None:
             raise InterfaceError("Oracle connection pool is not configured")
         attrs = self._pending_session_attrs
@@ -796,7 +796,7 @@ class AsyncOracleDriver(
                 raise
         return client
 
-    async def _release_pool_client(self, lease: NativeAsyncOracleClient, *, discard: bool = False) -> None:
+    async def _release_pool_client(self, lease: "NativeAsyncOracleClient", *, discard: bool = False) -> None:
         if self._pool is None:
             return
         with CancelScope(shield=True):
@@ -811,7 +811,7 @@ class AsyncOracleDriver(
                 await self._pool.release(lease, connection_tag=effective_tag, discard=discard)
 
     @asynccontextmanager
-    async def _checkout_client(self) -> AsyncGenerator[NativeAsyncOracleClient]:
+    async def _checkout_client(self) -> "AsyncGenerator[NativeAsyncOracleClient]":
         pinned = self._get_pinned_lease()
         if pinned is not None:
             self._apply_pending_session_attrs(pinned)

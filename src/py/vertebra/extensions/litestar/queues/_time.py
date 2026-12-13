@@ -1,7 +1,5 @@
 """UTC datetime normalization and ISO parsing helpers for Litestar queue backends."""
 
-from __future__ import annotations
-
 from datetime import UTC, datetime
 
 __all__ = (

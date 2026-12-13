@@ -1,7 +1,5 @@
 """Embedding facade for engine-owned SQL pushdown capabilities."""
 
-from __future__ import annotations
-
 from typing import Any
 
 from vertebra.db.driver import DataError, EmbeddingPushdown
@@ -13,7 +11,7 @@ __all__ = ("DatabaseEmbedder",)
 class DatabaseEmbedder(Embedder):
     """Adapt database embedding inference to the shared Embedder interface."""
 
-    def __new__(cls, *args: Any, **kwargs: Any) -> DatabaseEmbedder:
+    def __new__(cls, *args: Any, **kwargs: Any) -> "DatabaseEmbedder":
         """Allocate without invoking the default Vertex provider factory."""
         return object.__new__(cls)
 

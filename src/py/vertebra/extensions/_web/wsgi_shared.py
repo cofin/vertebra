@@ -1,7 +1,5 @@
 """Shared framework-neutral OpenAPI schema and parameter helpers for Flask and Django."""
 
-from __future__ import annotations
-
 import inspect
 from collections.abc import Mapping, Sequence
 from typing import Any, get_type_hints

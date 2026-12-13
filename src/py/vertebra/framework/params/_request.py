@@ -1,7 +1,5 @@
 """Startup-compiled request parameter extraction, validation, and native Request readers."""
 
-from __future__ import annotations
-
 import operator
 import re
 import types
@@ -36,7 +34,7 @@ __all__ = (
     "compile_request_params",
 )
 
-_EMPTY_MAPPING: Final[Mapping[str, Any]] = MappingProxyType({})
+_EMPTY_MAPPING: "Final[Mapping[str, Any]]" = MappingProxyType({})
 _DIRECT_HEADER_LOOKUP_LIMIT: Final[int] = 4
 
 
@@ -63,25 +61,25 @@ class RequestParams:
         "validation_struct",
     )
 
-    declarations: tuple[ParamDeclaration, ...]
-    canonical_declarations: tuple[ParamDeclaration, ...]
-    field_names_by_key: MappingProxyType[ParamKey, str]
+    declarations: "tuple[ParamDeclaration, ...]"
+    canonical_declarations: "tuple[ParamDeclaration, ...]"
+    field_names_by_key: "MappingProxyType[ParamKey, str]"
     validation_struct: type[msgspec.Struct] | None
     needs_path: bool
     needs_query: bool
     needs_headers: bool
     needs_cookies: bool
-    body_declaration: ParamDeclaration | None
+    body_declaration: "ParamDeclaration | None"
 
     def __init__(
         self,
         *,
-        declarations: tuple[ParamDeclaration, ...],
-        canonical_declarations: tuple[ParamDeclaration, ...],
-        field_names_by_key: Mapping[ParamKey, str],
+        declarations: "tuple[ParamDeclaration, ...]",
+        canonical_declarations: "tuple[ParamDeclaration, ...]",
+        field_names_by_key: "Mapping[ParamKey, str]",
         validation_struct: type[msgspec.Struct] | None,
-        body_declaration: ParamDeclaration | None,
-        body_plan: TypeCodecPlan | None,
+        body_declaration: "ParamDeclaration | None",
+        body_plan: "TypeCodecPlan | None",
     ) -> None:
         """Initialize the precompiled parameter extraction and validation plan."""
         self.declarations = declarations
@@ -136,9 +134,9 @@ class RequestParams:
 
     def extract_and_validate(
         self,
-        request: Request,
-        path_map: Mapping[str, Any] = _EMPTY_MAPPING,
-    ) -> dict[ParamKey, Any]:
+        request: "Request",
+        path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
+    ) -> "dict[ParamKey, Any]":
         """Extract all declared request inputs and validate non-body fields in one msgspec.convert call."""
         result: dict[ParamKey, Any] = {}
         if not self.canonical_declarations:
@@ -207,8 +205,8 @@ class RequestParams:
 
     def compile_positional_extractor(
         self,
-        param_keys: tuple[ParamKey, ...],
-    ) -> Callable[[Request, Mapping[str, Any]], tuple[Any, ...]] | None:
+        param_keys: "tuple[ParamKey, ...]",
+    ) -> "Callable[[Request, Mapping[str, Any]], tuple[Any, ...]] | None":
         """Compile a positional tuple extractor when all route parameters are validated via ``validation_struct``."""
         validation_struct = self.validation_struct
         if (
@@ -254,8 +252,8 @@ class RequestParams:
         validation_error = msgspec.ValidationError
 
         def _extract_positional(
-            request: Request,
-            path_map: Mapping[str, Any] = _EMPTY_MAPPING,
+            request: "Request",
+            path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
         ) -> tuple[Any, ...]:
             raw: dict[str, Any] = {}
 
@@ -318,8 +316,8 @@ class RequestParams:
 
     def bind_consumer_kwargs(
         self,
-        validated: Mapping[ParamKey, Any],
-        consumer_declarations: Sequence[ParamDeclaration],
+        validated: "Mapping[ParamKey, Any]",
+        consumer_declarations: "Sequence[ParamDeclaration]",
     ) -> dict[str, Any]:
         """Map validated ``ParamKey`` values onto a consumer's local parameter names."""
         kwargs: dict[str, Any] = {}
@@ -331,7 +329,7 @@ class RequestParams:
                 kwargs[decl.param_name] = decl.default if decl.default_factory is None else decl.default_factory()
         return kwargs
 
-    def _decode_body(self, request: Request) -> Any:
+    def _decode_body(self, request: "Request") -> Any:
         """Decode and validate the request body using the precompiled TypeCodecRegistry plan."""
         decl = self.body_declaration
         plan = self._body_plan
@@ -385,7 +383,7 @@ class RequestParams:
 
 
 def compile_request_params(
-    declarations: Sequence[ParamDeclaration],
+    declarations: "Sequence[ParamDeclaration]",
 ) -> RequestParams:
     """Merge declarations across handlers, providers, and layers into one startup validation plan."""
     all_decls = tuple(declarations)
@@ -460,9 +458,9 @@ _SYNTHETIC_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"^([A-Za-z0-9_]+)(.*)$
 
 
 def _merge_compatible_declarations(
-    existing: ParamDeclaration,
-    incoming: ParamDeclaration,
-) -> ParamDeclaration:
+    existing: "ParamDeclaration",
+    incoming: "ParamDeclaration",
+) -> "ParamDeclaration":
     """Verify two declarations sharing a ParamKey are compatible and return the canonical entry."""
     key = existing.param_key
     if existing.annotation != incoming.annotation:
@@ -507,7 +505,7 @@ def _merge_compatible_declarations(
     return existing
 
 
-def _build_constrained_field_type(annotation: Any, marker: ParameterKwarg | None) -> Any:
+def _build_constrained_field_type(annotation: Any, marker: "ParameterKwarg | None") -> Any:
     """Attach cached ``msgspec.Meta`` validation constraints onto annotation when present."""
     if marker is None:
         return annotation
@@ -525,7 +523,7 @@ def _build_constrained_field_type(annotation: Any, marker: ParameterKwarg | None
     return Annotated[annotation, meta]
 
 
-def _copy_default_factory(snapshot: Any) -> Callable[[], Any]:
+def _copy_default_factory(snapshot: Any) -> "Callable[[], Any]":
     """Return a zero-argument factory producing a shallow copy of a mutable default."""
 
     def _factory() -> Any:
@@ -538,7 +536,7 @@ def _make_struct_field(
     field_name: str,
     field_type: Any,
     default: Any,
-    default_factory: Callable[[], Any] | None = None,
+    default_factory: "Callable[[], Any] | None" = None,
 ) -> tuple[Any, ...]:
     """Build a msgspec.defstruct field tuple, wrapping mutable defaults in a default_factory."""
     if default_factory is not None:
@@ -550,9 +548,9 @@ def _make_struct_field(
 
 def _assign_map(
     decls: tuple[_CompiledParamDecl, ...],
-    mapping: Mapping[str, Any],
+    mapping: "Mapping[str, Any]",
     raw: dict[str, Any] | None,
-    result: dict[ParamKey, Any],
+    result: "dict[ParamKey, Any]",
 ) -> None:
     """Assign extracted values from one request mapping into ``raw`` or ``result``."""
     if raw is None:
@@ -576,7 +574,7 @@ def _assign_map(
             result[key] = _resolve_missing_skip_validation(decl)
 
 
-def _resolve_missing_skip_validation(decl: ParamDeclaration) -> Any:
+def _resolve_missing_skip_validation(decl: "ParamDeclaration") -> Any:
     """Return default/None for an absent SkipValidation parameter or raise ParamValidationError."""
     if decl.has_default:
         return decl.default if decl.default_factory is None else decl.default_factory()
@@ -592,7 +590,7 @@ def _resolve_missing_skip_validation(decl: ParamDeclaration) -> Any:
 
 def _build_param_validation_error(
     exc: msgspec.ValidationError,
-    field_keys_by_name: Mapping[str, ParamKey],
+    field_keys_by_name: "Mapping[str, ParamKey]",
 ) -> ParamValidationError:
     """Convert a msgspec.ValidationError from the compiled struct into a structured ParamValidationError."""
     raw_message = str(exc)
@@ -655,7 +653,7 @@ def _parse_query_multi_dict(raw_query: str | None) -> dict[str, list[str]]:
     return out
 
 
-def _lookup_request_content_type(request: Request | None) -> str:
+def _lookup_request_content_type(request: "Request | None") -> str:
     """Return the request Content-Type header or the default ``application/json`` media type."""
     if request is None:
         return _DEFAULT_BODY_MEDIA_TYPE

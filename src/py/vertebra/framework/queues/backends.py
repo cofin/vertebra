@@ -1,7 +1,5 @@
 """Aggregated queue backend exports and first-party shared-memory queue implementation."""
 
-from __future__ import annotations
-
 import asyncio
 import time
 import urllib.parse
@@ -128,7 +126,7 @@ class SharedQueueBackend:
 
     async def dequeue(
         self,
-        lanes: Sequence[TaskLane],
+        lanes: "Sequence[TaskLane]",
         *,
         batch_size: int = 1,
         timeout_seconds: float = 0.0,

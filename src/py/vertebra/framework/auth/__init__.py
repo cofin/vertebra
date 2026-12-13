@@ -1,7 +1,5 @@
 """Optional browser and native application authentication helpers, account flows, MFA, API keys, and plugins."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.utils.module_loader import lazy_exports

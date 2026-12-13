@@ -1,7 +1,5 @@
 """Server targets and runtime topologies for Vertebra HTTP benchmarks."""
 
-from __future__ import annotations
-
 import asyncio
 import glob
 import os

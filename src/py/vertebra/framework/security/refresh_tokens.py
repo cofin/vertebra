@@ -1,7 +1,5 @@
 """Rotating refresh-token service, dual-delivery token-pair coordinator, and cookie helpers."""
 
-from __future__ import annotations
-
 import base64
 import logging
 import secrets
@@ -169,7 +167,7 @@ class RefreshTokenService:
         store: RefreshTokenStore,
         config: RefreshTokenConfig | None = None,
         *,
-        epoch_store: SecurityEpochStore | None = None,
+        epoch_store: "SecurityEpochStore | None" = None,
         rate_limits: OperationRateLimitGuard | None = None,
         events: SecurityEventSink | None = None,
         clock: Callable[[], datetime] | None = None,
@@ -205,7 +203,7 @@ class RefreshTokenService:
         return self._store
 
     @property
-    def epoch_store(self) -> SecurityEpochStore | None:
+    def epoch_store(self) -> "SecurityEpochStore | None":
         """Configured ``SecurityEpochStore``, or ``None`` when epoch checks are disabled."""
         return self._epoch_store
 
@@ -478,11 +476,11 @@ class TokenPairService:
 
     def __init__(
         self,
-        access_issuer: LocalAccessTokenIssuer,
+        access_issuer: "LocalAccessTokenIssuer",
         refresh_service: RefreshTokenService,
         *,
         cookie_config: TokenCookieConfig | None = None,
-        revocation_store: AccessTokenRevocationStore | _AccessTokenRevoker | None = None,
+        revocation_store: "AccessTokenRevocationStore | _AccessTokenRevoker | None" = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         """Initialize the access and refresh token-pair service.
@@ -518,13 +516,13 @@ class TokenPairService:
 
     async def issue_pair(
         self,
-        principal_or_account: LocalAccountState[Any] | Principal[Any],
+        principal_or_account: "LocalAccountState[Any] | Principal[Any]",
         *,
         scopes: AbstractSet[str] = frozenset(),
         evidence: AuthenticationEvidence | None = None,
         security_epoch: int | None = None,
-        request: Request | None = None,
-        response: Response | None = None,
+        request: "Request | None" = None,
+        response: "Response | None" = None,
         set_cookies: bool = False,
         now: datetime | None = None,
     ) -> TokenPair | InvalidCredentials | VerificationUnavailable:
@@ -615,8 +613,8 @@ class TokenPairService:
         raw_refresh_token: str,
         *,
         client_key: str | None = None,
-        request: Request | None = None,
-        response: Response | None = None,
+        request: "Request | None" = None,
+        response: "Response | None" = None,
         set_cookies: bool = False,
         now: datetime | None = None,
     ) -> TokenPair | RefreshRotationResult | InvalidCredentials | VerificationUnavailable:
@@ -697,8 +695,8 @@ class TokenPairService:
         self,
         pair: TokenPair,
         *,
-        request: Request | None = None,
-        response: Response | None = None,
+        request: "Request | None" = None,
+        response: "Response | None" = None,
     ) -> tuple[str, str]:
         """Build and emit active HttpOnly access and refresh ``Set-Cookie`` headers for ``pair``."""
         if self._cookie_config is None:
@@ -721,8 +719,8 @@ class TokenPairService:
         pair: TokenPair,
         delivery: TokenDelivery,
         *,
-        request: Request | None = None,
-        response: Response | None = None,
+        request: "Request | None" = None,
+        response: "Response | None" = None,
     ) -> TokenPair | CookieTokenResponse:
         """Return the client body for ``pair`` and attach cookies for cookie delivery.
 
@@ -751,8 +749,8 @@ class TokenPairService:
     def clear_cookies(
         self,
         *,
-        request: Request | None = None,
-        response: Response | None = None,
+        request: "Request | None" = None,
+        response: "Response | None" = None,
     ) -> tuple[str, str]:
         """Build and emit expired ``Set-Cookie`` headers clearing access and refresh cookies."""
         if self._cookie_config is None:
@@ -766,7 +764,7 @@ class TokenPairService:
 
     def extract_refresh_token(
         self,
-        request: Request,
+        request: "Request",
         *,
         body_token: str | None = None,
     ) -> str | None:
@@ -790,8 +788,8 @@ class TokenPairService:
         subject: str | None = None,
         access_jti: str | None = None,
         access_expires_at: datetime | None = None,
-        request: Request | None = None,
-        response: Response | None = None,
+        request: "Request | None" = None,
+        response: "Response | None" = None,
         clear_cookies: bool = False,
         now: datetime | None = None,
     ) -> int:
@@ -827,8 +825,8 @@ class TokenPairService:
         *,
         refresh_token: str | None = None,
         principal: Principal[Any] | None = None,
-        request: Request | None = None,
-        response: Response | None = None,
+        request: "Request | None" = None,
+        response: "Response | None" = None,
         clear_cookies: bool = False,
         now: datetime | None = None,
     ) -> int:
@@ -953,8 +951,8 @@ def _parse_assurance_traits(raw: Sequence[str]) -> frozenset[AssuranceTrait]:
 
 def _emit_token_cookie(
     *,
-    request: Request | None,
-    response: Response | None,
+    request: "Request | None",
+    response: "Response | None",
     header_value: str,
 ) -> None:
     if response is not None:

@@ -1,7 +1,5 @@
 """MySQL and MariaDB ADK artifact metadata stores."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -292,7 +290,7 @@ class MySQLSyncADKArtifactStore(_MySQLADKArtifactSQLMixin, AdapterSyncADKArtifac
 
     __slots__ = ()
 
-    def __init__(self, config: MySQLSyncConfig, *, read_config: MySQLSyncConfig | None = None) -> None:
+    def __init__(self, config: "MySQLSyncConfig", *, read_config: "MySQLSyncConfig | None" = None) -> None:
         """Initialize the synchronous MySQL ADK artifact store."""
         super().__init__(config, read_config=read_config)
 
@@ -302,6 +300,6 @@ class MySQLAsyncADKArtifactStore(_MySQLADKArtifactSQLMixin, AdapterAsyncADKArtif
 
     __slots__ = ()
 
-    def __init__(self, config: MySQLAsyncConfig, *, read_config: MySQLAsyncConfig | None = None) -> None:
+    def __init__(self, config: "MySQLAsyncConfig", *, read_config: "MySQLAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous MySQL ADK artifact store."""
         super().__init__(config, read_config=read_config)

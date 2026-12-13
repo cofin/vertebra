@@ -1,7 +1,5 @@
 """Shared constants and identifier helpers for DuckDB ADK stores."""
 
-from __future__ import annotations
-
 from typing import Final
 
 from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect

@@ -1,7 +1,5 @@
 """DuckDB event queue store over Vertebra `DuckDBSyncConfig` / `DuckDBAsyncConfig`."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from sqlspec.extensions.events import BaseEventQueueStore
@@ -35,7 +33,7 @@ class DuckDBEventQueueStore(BaseEventQueueStore[Any]):
         """Create the DuckDB companion queue index asynchronously when absent."""
         await super().reconcile_companion_objects_async(driver)
 
-    def downgrade_drops(self) -> list[DropStatement]:
+    def downgrade_drops(self) -> "list[DropStatement]":
         """Return DuckDB downgrade drop statements for the event queue table."""
         return super().downgrade_drops()
 

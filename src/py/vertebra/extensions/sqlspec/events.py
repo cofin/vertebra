@@ -1,7 +1,5 @@
 """Change data capture (CDC) event backends for SQLSpec integration."""
 
-from __future__ import annotations
-
 import asyncio
 import collections
 import contextlib
@@ -89,7 +87,7 @@ class ChangeFeedSyncEventsBackend:
         config: CDCConfig | None = None,
         store: SyncObjectStore | None = None,
         queue_store: BaseEventQueueStore[Any] | None = None,
-        notify_source: SyncNotificationSource | None = None,
+        notify_source: "SyncNotificationSource | None" = None,
         checkpoint_key: str = "default",
         notify_ceiling_bytes: int = MAX_NOTIFY_BYTES,
     ) -> None:
@@ -228,7 +226,7 @@ class ChangeFeedSyncEventsBackend:
 
     def publish_many(
         self,
-        events: Sequence[tuple[str, dict[str, Any], dict[str, Any] | None]],
+        events: "Sequence[tuple[str, dict[str, Any], dict[str, Any] | None]]",
     ) -> list[str]:
         """Publish multiple events in order, batching table-queue inserts and spills."""
         if not events:
@@ -441,7 +439,7 @@ class ChangeFeedSyncEventsBackend:
             driver.commit()
         self._schema_ready = True
 
-    def _pump_notify_sync(self, source: SyncNotificationSource) -> None:
+    def _pump_notify_sync(self, source: "SyncNotificationSource") -> None:
         try:
             for frame in source.listen():
                 if self._notify_stop:
@@ -501,7 +499,7 @@ class ChangeFeedAsyncEventsBackend:
         config: CDCConfig | None = None,
         store: AsyncObjectStore | SyncObjectStore | None = None,
         queue_store: BaseEventQueueStore[Any] | None = None,
-        notify_source: AsyncNotificationSource | None = None,
+        notify_source: "AsyncNotificationSource | None" = None,
         checkpoint_key: str = "default",
         notify_ceiling_bytes: int = MAX_NOTIFY_BYTES,
     ) -> None:
@@ -643,7 +641,7 @@ class ChangeFeedAsyncEventsBackend:
 
     async def publish_many(
         self,
-        events: Sequence[tuple[str, dict[str, Any], dict[str, Any] | None]],
+        events: "Sequence[tuple[str, dict[str, Any], dict[str, Any] | None]]",
     ) -> list[str]:
         """Publish multiple events asynchronously in order, batching queue inserts and spills."""
         if not events:
@@ -853,7 +851,7 @@ class ChangeFeedAsyncEventsBackend:
             await driver.commit()
         self._schema_ready = True
 
-    async def _pump_notify_async(self, source: AsyncNotificationSource) -> None:
+    async def _pump_notify_async(self, source: "AsyncNotificationSource") -> None:
         try:
             async for frame in source.listen():
                 if self._notify_stop:
@@ -980,7 +978,7 @@ def _checkpoint_row_params(checkpoint_key: str, channel: str, token: str) -> tup
     }
 
 
-def _decode_checkpoint_rows(rows: Sequence[Any]) -> str | None:
+def _decode_checkpoint_rows(rows: "Sequence[Any]") -> str | None:
     """Extract a persisted resume token from EventQueueStore query rows."""
     if not rows:
         return None
@@ -994,7 +992,7 @@ def _decode_checkpoint_rows(rows: Sequence[Any]) -> str | None:
 
 
 def _plan_notify_batch(
-    events: Sequence[tuple[str, dict[str, Any], dict[str, Any] | None]],
+    events: "Sequence[tuple[str, dict[str, Any], dict[str, Any] | None]]",
     ceiling_bytes: int,
     *,
     has_table_queue: bool,

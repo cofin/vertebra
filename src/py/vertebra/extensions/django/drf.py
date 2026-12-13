@@ -1,7 +1,5 @@
 """Optional msgspec JSON renderer and parser for Django REST Framework."""
 
-from __future__ import annotations
-
 import contextlib
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any

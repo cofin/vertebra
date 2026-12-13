@@ -1,7 +1,5 @@
 """Startup dependency DAG flattening and zero-AsyncExitStack execution for FastAPI."""
 
-from __future__ import annotations
-
 import collections.abc
 import contextlib
 import inspect

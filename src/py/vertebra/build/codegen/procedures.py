@@ -1,7 +1,5 @@
 """Litestar v2/v3 parameter markers, @procedure RPC registry, and TypeScript client generator."""
 
-from __future__ import annotations
-
 import functools
 import hashlib
 import inspect
@@ -113,7 +111,7 @@ class ProcedureInfo(msgspec.Struct, frozen=True):
 class ProcedureRegistry:
     """Thread-safe registry of @procedure RPC functions."""
 
-    _instance: ClassVar[ProcedureRegistry | None] = None
+    _instance: "ClassVar[ProcedureRegistry | None]" = None
     _lock: ClassVar[threading.Lock] = threading.Lock()
     _procedures: dict[str, ProcedureInfo]
     _version: int

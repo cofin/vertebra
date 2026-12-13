@@ -1,7 +1,5 @@
 """Application initialization plugin for Vertebra OpenTelemetry spans, metrics, and logging."""
 
-from __future__ import annotations
-
 import functools
 import logging
 import threading
@@ -168,7 +166,7 @@ class TelemetryPlugin(InitPlugin):
         """Return the root-logger handler while an application using this plugin is started."""
         return self._log_handler
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register telemetry exporters, recorders, request TraceContext DI, and span hooks."""
         app_config.state["telemetry_plugin"] = self
         app_config.state["telemetry_config"] = self._config
@@ -257,7 +255,7 @@ class TelemetryPlugin(InitPlugin):
             logging.getLogger().removeHandler(handler)
             handler.close()
 
-    def _evict_entries(self, entries: list[tuple[int, _OpenSpanEntry]], now_ns: int) -> None:
+    def _evict_entries(self, entries: "list[tuple[int, _OpenSpanEntry]]", now_ns: int) -> None:
         """Finalize evicted OpenTelemetry spans/metrics and invoke the eviction hook outside the lock."""
         otel = self._otel
         for evicted_key, entry in entries:

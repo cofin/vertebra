@@ -1,7 +1,5 @@
 """Libpq-compatible PostgreSQL DSN/PG* option resolution into native client kwargs."""
 
-from __future__ import annotations
-
 import getpass
 import os
 import re
@@ -101,7 +99,7 @@ class PostgresClientOptions(msgspec.Struct, frozen=True):
     close_timeout: float
     targets: tuple[PostgresTarget, ...] = ()
 
-    def for_target(self, index: int = 0) -> PostgresClientOptions:
+    def for_target(self, index: int = 0) -> "PostgresClientOptions":
         """Return a copy bound to multi-host endpoint candidate ``index``."""
         if not self.targets:
             return self
@@ -244,7 +242,7 @@ def normalize_pem_bytes(value: Any, *, field_name: str = "ca_pem") -> bytes:
 
 
 def build_native_client_options(
-    config: PostgreSQLConfig,
+    config: "PostgreSQLConfig",
     *,
     dsn: str | None = None,
     env: Mapping[str, str] | None = None,
@@ -626,7 +624,7 @@ def _resolve_targets(
 
 
 def _resolve_target_options(
-    config: PostgreSQLConfig,
+    config: "PostgreSQLConfig",
     parsed: ParsedPostgresDSN,
     explicit: Mapping[str, Any],
     active_env: Mapping[str, str],
@@ -726,7 +724,7 @@ def _resolve_target_options(
 
 
 def _resolve_auth_options(
-    config: PostgreSQLConfig,
+    config: "PostgreSQLConfig",
     parsed: ParsedPostgresDSN,
     explicit: Mapping[str, Any],
     active_env: Mapping[str, str],
@@ -807,7 +805,7 @@ def _resolve_auth_options(
 
 
 def _resolve_tls_options(
-    config: PostgreSQLConfig,
+    config: "PostgreSQLConfig",
     parsed: ParsedPostgresDSN,
     explicit: Mapping[str, Any],
     active_env: Mapping[str, str],
@@ -902,7 +900,7 @@ def _resolve_tls_options(
 
 
 def _resolve_pooler_settings(
-    config: PostgreSQLConfig,
+    config: "PostgreSQLConfig",
     parsed: ParsedPostgresDSN,
     explicit: Mapping[str, Any],
     active_env: Mapping[str, str],
@@ -962,7 +960,7 @@ def _resolve_pooler_settings(
 
 
 def _resolve_session_gucs(
-    config: PostgreSQLConfig,
+    config: "PostgreSQLConfig",
     parsed: ParsedPostgresDSN,
     explicit: Mapping[str, Any],
     active_env: Mapping[str, str],
@@ -1035,7 +1033,7 @@ def _resolve_session_gucs(
 
 
 def _resolve_pool_options(
-    config: PostgreSQLConfig,
+    config: "PostgreSQLConfig",
     parsed: ParsedPostgresDSN,
     explicit: Mapping[str, Any],
     active_env: Mapping[str, str],

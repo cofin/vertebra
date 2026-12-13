@@ -1,7 +1,5 @@
 """Common base configuration and driver mixin for Vertebra database drivers."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import functools
@@ -457,11 +455,11 @@ class _SyncTransportShape(Protocol):
 class _AsyncTransportShape(Protocol):
     """Structural shape of ``AsyncBrokerTransport``."""
 
-    def acquire(self, worker_id: int = 0, timeout_ms: int = 30_000, /) -> Awaitable[Any]:
+    def acquire(self, worker_id: int = 0, timeout_ms: int = 30_000, /) -> "Awaitable[Any]":
         """Acquire a lease asynchronously."""
         ...
 
-    def quarantine(self, target: Any, /) -> Awaitable[Any]:
+    def quarantine(self, target: Any, /) -> "Awaitable[Any]":
         """Quarantine a broken lease."""
         ...
 
@@ -495,6 +493,6 @@ def _release_lease(broker: DriverBroker | None, lease: Any) -> None:
             release()
 
 
-def _lease_releaser(broker: DriverBroker | None, lease: Any) -> Callable[[], None]:
+def _lease_releaser(broker: DriverBroker | None, lease: Any) -> "Callable[[], None]":
     """Return a zero-argument callable that releases the lease and holds no driver reference."""
     return functools.partial(_release_lease, broker, lease)

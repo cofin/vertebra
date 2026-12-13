@@ -1,7 +1,5 @@
 """SQLAlchemy 2.1 view and vector index MigrateOperation subclasses for Alembic migrations."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -110,7 +108,7 @@ class CreateVectorIndexOp(MigrateOperation):
         }.get(self.metric.lower(), "vector_cosine_ops")
         return f"CREATE INDEX {self.index_name} ON {self.table_name} USING hnsw ({self.column_name} {ops_name})"
 
-    def reverse(self) -> DropVectorIndexOp:
+    def reverse(self) -> "DropVectorIndexOp":
         """Return the inverse DropVectorIndexOp."""
         return DropVectorIndexOp(
             index_name=self.index_name,
@@ -212,7 +210,7 @@ class CreateViewOp(MigrateOperation):
         replace_clause = "OR REPLACE " if self.or_replace and base != "sqlite" else ""
         return f"CREATE {replace_clause}VIEW {self.view_name} AS {self.select_sql}"
 
-    def reverse(self) -> DropViewOp:
+    def reverse(self) -> "DropViewOp":
         """Return the inverse DropViewOp for Alembic downgrade migrations."""
         return DropViewOp(view_name=self.view_name, materialized=self.materialized)
 
@@ -297,7 +295,7 @@ def _implement_drop_view(operations: Operations, operation: DropViewOp) -> None:
 
 
 @renderers.dispatch_for(CreateVectorIndexOp)
-def _render_create_vector_index(autogen_context: AutogenContext, op: CreateVectorIndexOp) -> str:
+def _render_create_vector_index(autogen_context: "AutogenContext", op: CreateVectorIndexOp) -> str:
     prefix = autogen_context.opts.get("alembic_module_prefix", "op.")
     parts = [
         f"{op.index_name!r}",
@@ -313,7 +311,7 @@ def _render_create_vector_index(autogen_context: AutogenContext, op: CreateVecto
 
 
 @renderers.dispatch_for(DropVectorIndexOp)
-def _render_drop_vector_index(autogen_context: AutogenContext, op: DropVectorIndexOp) -> str:
+def _render_drop_vector_index(autogen_context: "AutogenContext", op: DropVectorIndexOp) -> str:
     prefix = autogen_context.opts.get("alembic_module_prefix", "op.")
     parts = [f"{op.index_name!r}"]
     if op.table_name:
@@ -324,7 +322,7 @@ def _render_drop_vector_index(autogen_context: AutogenContext, op: DropVectorInd
 
 
 @renderers.dispatch_for(CreateViewOp)
-def _render_create_view(autogen_context: AutogenContext, op: CreateViewOp) -> str:
+def _render_create_view(autogen_context: "AutogenContext", op: CreateViewOp) -> str:
     prefix = autogen_context.opts.get("alembic_module_prefix", "op.")
     parts = [f"{op.view_name!r}", f"{op.select_sql!r}"]
     if op.or_replace:
@@ -335,7 +333,7 @@ def _render_create_view(autogen_context: AutogenContext, op: CreateViewOp) -> st
 
 
 @renderers.dispatch_for(DropViewOp)
-def _render_drop_view(autogen_context: AutogenContext, op: DropViewOp) -> str:
+def _render_drop_view(autogen_context: "AutogenContext", op: DropViewOp) -> str:
     prefix = autogen_context.opts.get("alembic_module_prefix", "op.")
     parts = [f"{op.view_name!r}"]
     if not op.if_exists:

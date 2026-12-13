@@ -1,7 +1,5 @@
 """Shared synchronous and asynchronous RESP notification source bases for Redis and Valkey."""
 
-from __future__ import annotations
-
 import base64
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, Self, cast
 
@@ -93,7 +91,7 @@ class _SyncRESPNotifyClientProtocol[ListenerT](Protocol):
 class _AsyncRESPNotifyClientProtocol[ListenerT](Protocol):
     """Minimal asynchronous RESP client contract used by notification sources."""
 
-    def publish(self, channel: str, message: bytes | str) -> Awaitable[int]:
+    def publish(self, channel: str, message: bytes | str) -> "Awaitable[int]":
         """Publish ``message`` to ``channel`` asynchronously."""
         ...
 
@@ -141,7 +139,7 @@ class _RESPNotificationSourceBase[
     _config_cls: ClassVar[type[Any]]
     _driver_label: ClassVar[str]
 
-    _change_feed: ChangeFeed | None
+    _change_feed: "ChangeFeed | None"
     _client: ClientT
     _closed: bool
     _config: ConfigT
@@ -157,7 +155,7 @@ class _RESPNotificationSourceBase[
         config: ConfigT | None = None,
         *,
         client: ClientT | None = None,
-        change_feed: ChangeFeed | None = None,
+        change_feed: "ChangeFeed | None" = None,
     ) -> None:
         """Initialize shared RESP notification source state.
 
@@ -195,7 +193,7 @@ class _RESPNotificationSourceBase[
         self._subscribed_shard_channels = set(self._config.shard_channels)
 
     @property
-    def change_feed(self) -> ChangeFeed | None:
+    def change_feed(self) -> "ChangeFeed | None":
         """Return the optional ChangeFeed attached to this source."""
         return self._change_feed
 
@@ -271,7 +269,7 @@ class _SyncRESPNotificationSource[
         self._ensure_open("publish")
         self._client.publish(channel, payload)
 
-    def subscribe(self, channels: Sequence[str]) -> None:
+    def subscribe(self, channels: "Sequence[str]") -> None:
         """Subscribe to one or more notification channels."""
         _require_channel_list(channels, "channels")
         new_channels = [c for c in channels if c not in self._subscribed_channels]
@@ -279,7 +277,7 @@ class _SyncRESPNotificationSource[
         if self._listener is not None and new_channels:
             self._listener.subscribe(new_channels)
 
-    def psubscribe(self, patterns: Sequence[str]) -> None:
+    def psubscribe(self, patterns: "Sequence[str]") -> None:
         """Subscribe to one or more channel patterns."""
         _require_channel_list(patterns, "patterns")
         new_patterns = [p for p in patterns if p not in self._subscribed_patterns]
@@ -287,7 +285,7 @@ class _SyncRESPNotificationSource[
         if self._listener is not None and new_patterns:
             self._listener.psubscribe(new_patterns)
 
-    def ssubscribe(self, shard_channels: Sequence[str]) -> None:
+    def ssubscribe(self, shard_channels: "Sequence[str]") -> None:
         """Subscribe to one or more cluster shard channels."""
         _require_channel_list(shard_channels, "shard_channels")
         new_shards = [s for s in shard_channels if s not in self._subscribed_shard_channels]
@@ -295,7 +293,7 @@ class _SyncRESPNotificationSource[
         if self._listener is not None and new_shards:
             self._listener.ssubscribe(new_shards)
 
-    def unsubscribe(self, channels: Sequence[str] = ()) -> None:
+    def unsubscribe(self, channels: "Sequence[str]" = ()) -> None:
         """Unsubscribe from one or more notification channels."""
         _require_channel_list(channels, "channels")
         target_channels = list(channels) if channels else list(self._subscribed_channels)
@@ -304,7 +302,7 @@ class _SyncRESPNotificationSource[
         if self._listener is not None:
             self._listener.unsubscribe(target_channels)
 
-    def punsubscribe(self, patterns: Sequence[str] = ()) -> None:
+    def punsubscribe(self, patterns: "Sequence[str]" = ()) -> None:
         """Unsubscribe from one or more channel patterns."""
         _require_channel_list(patterns, "patterns")
         target_patterns = list(patterns) if patterns else list(self._subscribed_patterns)
@@ -313,7 +311,7 @@ class _SyncRESPNotificationSource[
         if self._listener is not None:
             self._listener.punsubscribe(target_patterns)
 
-    def sunsubscribe(self, shard_channels: Sequence[str] = ()) -> None:
+    def sunsubscribe(self, shard_channels: "Sequence[str]" = ()) -> None:
         """Unsubscribe from one or more cluster shard channels."""
         _require_channel_list(shard_channels, "shard_channels")
         target_shards = list(shard_channels) if shard_channels else list(self._subscribed_shard_channels)
@@ -322,7 +320,7 @@ class _SyncRESPNotificationSource[
         if self._listener is not None:
             self._listener.sunsubscribe(target_shards)
 
-    def listen(self) -> Iterator[NotificationEvent]:
+    def listen(self) -> "Iterator[NotificationEvent]":
         """Yield incoming NotificationEvent frames across subscribed channels."""
         self._ensure_open("listen")
 
@@ -363,7 +361,7 @@ class _SyncRESPNotificationSource[
         self,
         exc_type: type[BaseException] | None,
         exc: BaseException | None,
-        tb: TracebackType | None,
+        tb: "TracebackType | None",
     ) -> None:
         """Exit context manager, closing active subscriptions."""
         self.close()
@@ -392,7 +390,7 @@ class _AsyncRESPNotificationSource[
         self._ensure_open("publish")
         await self._client.publish(channel, payload)
 
-    async def subscribe(self, channels: Sequence[str]) -> None:
+    async def subscribe(self, channels: "Sequence[str]") -> None:
         """Subscribe to one or more notification channels."""
         _require_channel_list(channels, "channels")
         new_channels = [c for c in channels if c not in self._subscribed_channels]
@@ -400,7 +398,7 @@ class _AsyncRESPNotificationSource[
         if self._listener is not None and new_channels:
             await self._dispatch_listener_op(self._listener, "subscribe", new_channels)
 
-    async def psubscribe(self, patterns: Sequence[str]) -> None:
+    async def psubscribe(self, patterns: "Sequence[str]") -> None:
         """Subscribe to one or more channel patterns."""
         _require_channel_list(patterns, "patterns")
         new_patterns = [p for p in patterns if p not in self._subscribed_patterns]
@@ -408,7 +406,7 @@ class _AsyncRESPNotificationSource[
         if self._listener is not None and new_patterns:
             await self._dispatch_listener_op(self._listener, "psubscribe", new_patterns)
 
-    async def ssubscribe(self, shard_channels: Sequence[str]) -> None:
+    async def ssubscribe(self, shard_channels: "Sequence[str]") -> None:
         """Subscribe to one or more cluster shard channels."""
         _require_channel_list(shard_channels, "shard_channels")
         new_shards = [s for s in shard_channels if s not in self._subscribed_shard_channels]
@@ -416,7 +414,7 @@ class _AsyncRESPNotificationSource[
         if self._listener is not None and new_shards:
             await self._dispatch_listener_op(self._listener, "ssubscribe", new_shards)
 
-    async def unsubscribe(self, channels: Sequence[str] = ()) -> None:
+    async def unsubscribe(self, channels: "Sequence[str]" = ()) -> None:
         """Unsubscribe from one or more notification channels."""
         _require_channel_list(channels, "channels")
         target_channels = list(channels) if channels else list(self._subscribed_channels)
@@ -425,7 +423,7 @@ class _AsyncRESPNotificationSource[
         if self._listener is not None:
             await self._dispatch_listener_op(self._listener, "unsubscribe", target_channels)
 
-    async def punsubscribe(self, patterns: Sequence[str] = ()) -> None:
+    async def punsubscribe(self, patterns: "Sequence[str]" = ()) -> None:
         """Unsubscribe from one or more channel patterns."""
         _require_channel_list(patterns, "patterns")
         target_patterns = list(patterns) if patterns else list(self._subscribed_patterns)
@@ -434,7 +432,7 @@ class _AsyncRESPNotificationSource[
         if self._listener is not None:
             await self._dispatch_listener_op(self._listener, "punsubscribe", target_patterns)
 
-    async def sunsubscribe(self, shard_channels: Sequence[str] = ()) -> None:
+    async def sunsubscribe(self, shard_channels: "Sequence[str]" = ()) -> None:
         """Unsubscribe from one or more cluster shard channels."""
         _require_channel_list(shard_channels, "shard_channels")
         target_shards = list(shard_channels) if shard_channels else list(self._subscribed_shard_channels)
@@ -443,7 +441,7 @@ class _AsyncRESPNotificationSource[
         if self._listener is not None:
             await self._dispatch_listener_op(self._listener, "sunsubscribe", target_shards)
 
-    def listen(self) -> AsyncIterator[NotificationEvent]:
+    def listen(self) -> "AsyncIterator[NotificationEvent]":
         """Yield incoming NotificationEvent frames asynchronously across subscribed channels."""
         msg = f"{type(self).__name__} must implement listen()"
         raise NotImplementedError(msg)
@@ -461,7 +459,7 @@ class _AsyncRESPNotificationSource[
         self,
         exc_type: type[BaseException] | None,
         exc: BaseException | None,
-        tb: TracebackType | None,
+        tb: "TracebackType | None",
     ) -> None:
         """Exit asynchronous context manager, closing active subscriptions."""
         await self.aclose()
@@ -486,14 +484,14 @@ class _AsyncRESPNotificationSource[
         raise NotImplementedError(msg)
 
 
-def _require_channel_list(channels: Sequence[str], name: str = "channels") -> None:
+def _require_channel_list(channels: "Sequence[str]", name: str = "channels") -> None:
     """Reject a bare ``str`` or ``bytes`` passed where a channel sequence is required."""
     if isinstance(channels, (str, bytes)):
         msg = f"{name} must be a sequence of strings, not a single string"
         raise TypeError(msg)
 
 
-def _hydrate_payload(raw_payload: bytes, change_feed: ChangeFeed | None = None) -> bytes:
+def _hydrate_payload(raw_payload: bytes, change_feed: "ChangeFeed | None" = None) -> bytes:
     """Decode UTF-8 notification text and hydrate ChangeFeed or b64-prefixed binary payloads."""
     if change_feed is not None:
         text = raw_payload.decode("utf-8")

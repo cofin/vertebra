@@ -1,7 +1,5 @@
 """SQLite ADK session and event stores."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -346,10 +344,10 @@ class _SQLiteADKSessionSQLMixin(_SQLiteADKCommonMixin, _ADKSessionStoreCore):
     def _decode_event_row(self, row: Any) -> StoredEvent:
         return self._row_to_stored_event(row)
 
-    def _begin_session_write_sync(self, driver: Any) -> AbstractContextManager[None]:
+    def _begin_session_write_sync(self, driver: Any) -> "AbstractContextManager[None]":
         return explicit_write_tx_sync(driver, self._commit_sync)
 
-    def _begin_session_write_async(self, driver: Any) -> AbstractAsyncContextManager[None]:
+    def _begin_session_write_async(self, driver: Any) -> "AbstractAsyncContextManager[None]":
         return explicit_write_tx_async(driver, self._commit_async)
 
     def _encode_session_timestamp(self, dt: datetime) -> float:
@@ -405,7 +403,7 @@ class SQLiteSyncADKStore(_SQLiteADKSessionSQLMixin, AdapterSyncADKStore):
 
     __slots__ = ("_configured_driver_ids", "_pragma_statements")
 
-    def __init__(self, config: SQLiteSyncConfig, *, read_config: SQLiteSyncConfig | None = None) -> None:
+    def __init__(self, config: "SQLiteSyncConfig", *, read_config: "SQLiteSyncConfig | None" = None) -> None:
         """Initialize the synchronous SQLite ADK session store."""
         super().__init__(config, read_config=read_config)
 
@@ -420,7 +418,7 @@ class SQLiteAsyncADKStore(_SQLiteADKSessionSQLMixin, AdapterAsyncADKStore):
 
     __slots__ = ("_configured_driver_ids", "_pragma_statements")
 
-    def __init__(self, config: SQLiteAsyncConfig, *, read_config: SQLiteAsyncConfig | None = None) -> None:
+    def __init__(self, config: "SQLiteAsyncConfig", *, read_config: "SQLiteAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous SQLite ADK session store."""
         super().__init__(config, read_config=read_config)
 

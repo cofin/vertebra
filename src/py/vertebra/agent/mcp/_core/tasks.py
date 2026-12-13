@@ -1,7 +1,5 @@
 """MCP Tasks RPC handlers and queued tool task execution mixin for ``MCPCore``."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import logging
@@ -49,7 +47,7 @@ class TaskHandlers(CoreBase):
     async def _run_task_tool(
         self,
         task_id: str,
-        tool: Tool,
+        tool: "Tool",
         arguments: dict[str, Any],
         context: AgentContext,
     ) -> None:

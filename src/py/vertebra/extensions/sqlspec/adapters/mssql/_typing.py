@@ -1,7 +1,5 @@
 """SQL Server (MSSQL) SQLSpec adapter typed schemas and per-session/connection lifecycle contexts."""
 
-from __future__ import annotations
-
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 

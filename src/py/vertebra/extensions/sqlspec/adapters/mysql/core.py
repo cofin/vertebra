@@ -1,7 +1,5 @@
 """MySQL and MariaDB SQLSpec core statement compilation, coercion, and error helpers."""
 
-from __future__ import annotations
-
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence

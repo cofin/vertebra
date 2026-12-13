@@ -1,7 +1,5 @@
 """Synchronous pure-Rust SQL Server (TDS 7.4) driver."""
 
-from __future__ import annotations
-
 import contextlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self
@@ -36,18 +34,18 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
         "_in_transaction",
     )
 
-    _client: SyncMSSQLClient | None
+    _client: "SyncMSSQLClient | None"
     _client_token: str | None
-    _dialer: SyncCloudSQLDialer | None
+    _dialer: "SyncCloudSQLDialer | None"
     _in_transaction: bool
 
     def __init__(
         self,
         config: MSSQLConfig | str | None = None,
         *,
-        dialer: SyncCloudSQLDialer | None = None,
+        dialer: "SyncCloudSQLDialer | None" = None,
         broker: Any = None,
-        client: SyncMSSQLClient | None = None,
+        client: "SyncMSSQLClient | None" = None,
         **overrides: Any,
     ) -> None:
         resolved = MSSQLConfig._resolve_driver_config(config, overrides, dialer)
@@ -62,7 +60,7 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
             self._client_token = token
         self._in_transaction = False
 
-    def cursor(self, *, lazy_begin: bool = False) -> SyncMSSQLCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> "SyncMSSQLCursor":
         """Return a native `SyncMSSQLCursor` bound to this driver's client."""
         client = self._ensure_open()
         if self.config.token_provider is not None and not self.in_transaction:
@@ -107,7 +105,7 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
     def begin(self, isolation_level: str | None = None) -> None:
         """Begin an explicit SQL Server transaction."""
 
-        def _op(client: SyncMSSQLClient) -> None:
+        def _op(client: "SyncMSSQLClient") -> None:
             if isolation_level is not None:
                 client.begin(isolation_level)
             else:
@@ -354,7 +352,7 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> SyncMSSQLCursor:
+    ) -> "SyncMSSQLCursor":
         self._ensure_open()
         bound = parameters or ()
         return self._run_with_client(lambda client: client.cursor().execute(sql, bound))
@@ -367,7 +365,7 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
             self._client.set_aad_token(token)
             self._client_token = token
 
-    def _run_with_client[T](self, op: Callable[[SyncMSSQLClient], T]) -> T:
+    def _run_with_client[T](self, op: "Callable[[SyncMSSQLClient], T]") -> T:
         client = self._client
         if client is None:
             msg = f"{type(self).__name__} is closed"

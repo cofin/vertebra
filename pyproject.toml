@@ -126,6 +126,9 @@ uuid-utils = [
 wasmtime = [
     "wasmtime>=25.0",
 ]
+brotli = [
+    "brotli>=1.1",
+]
 zstandard = [
     "zstandard>=0.23",
 ]

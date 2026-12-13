@@ -1,7 +1,5 @@
 """Idempotent TechEmpower ``world`` table seeding helpers for SQLite and PostgreSQL."""
 
-from __future__ import annotations
-
 import contextlib
 import sqlite3
 from typing import Final

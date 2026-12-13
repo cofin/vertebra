@@ -1,7 +1,5 @@
 """Relocatable vertebra-server binary builder and wheel repair helper."""
 
-from __future__ import annotations
-
 import argparse
 import json
 import os
@@ -181,7 +179,7 @@ class ServerBinaryTarget:
         free_threaded: bool | None = None,
         target_platform: str | None = None,
         archflags: str | None = None,
-    ) -> ServerBinaryTarget:
+    ) -> "ServerBinaryTarget":
         """Build a target descriptor from the active host interpreter and environment."""
         if python_version is None:
             resolved_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
@@ -489,7 +487,7 @@ class ServerBinaryBuilder:
                 )
                 self.verify_macos_otool_dependencies(member, libs_proc.stdout, id_output=id_proc.stdout)
 
-    def _resolve_cargo_target_dir(self, env: Mapping[str, str]) -> Path:
+    def _resolve_cargo_target_dir(self, env: "Mapping[str, str]") -> Path:
         """Resolve the Cargo target directory honoring ``CARGO_TARGET_DIR``."""
         if raw := env.get("CARGO_TARGET_DIR"):
             return Path(raw).resolve()
@@ -501,7 +499,7 @@ class ServerBinaryBuilder:
         build_python: Path | None = None,
         cargo_bin: str = "cargo",
         target_triple: str | None = None,
-        extra_env: Mapping[str, str] | None = None,
+        extra_env: "Mapping[str, str] | None" = None,
         profile: str = "release",
     ) -> Path:
         """Compile ``vertebra-server`` against a shared CPython build and stage it under ``src/py/vertebra/bin/``."""
@@ -540,7 +538,7 @@ class ServerBinaryBuilder:
         return dest
 
 
-def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+def _parse_args(argv: "Sequence[str] | None" = None) -> argparse.Namespace:
     """Parse CLI arguments for building and repairing relocatable ``vertebra-server`` binaries."""
     parser = argparse.ArgumentParser(description="Build and package relocatable vertebra-server binaries.")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -571,7 +569,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: "Sequence[str] | None" = None) -> int:
     """CLI entrypoint for building and repairing ``vertebra-server`` artifacts."""
     args = _parse_args(argv)
     target = ServerBinaryTarget.from_host(

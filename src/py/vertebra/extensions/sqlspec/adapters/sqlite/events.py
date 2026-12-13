@@ -1,7 +1,5 @@
 """SQLite event queue store implementing DDL generation over Vertebra native drivers."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, ClassVar, NotRequired
 
 from sqlspec.config import EventsConfig
@@ -56,7 +54,7 @@ class SQLiteEventQueueStore(BaseEventQueueStore[Any]):
         """Apply configured SQLite PRAGMAs asynchronously before queue DDL execution."""
         await apply_pragmas_async(driver, self._pragma_statements)
 
-    def get_schema_targets(self) -> list[SchemaTarget]:
+    def get_schema_targets(self) -> "list[SchemaTarget]":
         """Return ordered `SchemaTarget` definitions for the SQLite event queue table."""
         return super().get_schema_targets()
 
@@ -72,17 +70,17 @@ class SQLiteEventQueueStore(BaseEventQueueStore[Any]):
             await apply_pragmas_async(driver, self._pragma_statements)
         await super().reconcile_companion_objects_async(driver)
 
-    def reconcile_schema_sync(self, driver: Any) -> SchemaEnsureResult:
+    def reconcile_schema_sync(self, driver: Any) -> "SchemaEnsureResult":
         """Apply configured PRAGMAs and reconcile SQLite queue schema synchronously."""
         self.prepare_schema_sync(driver)
         return super().reconcile_schema_sync(driver)
 
-    async def reconcile_schema_async(self, driver: Any) -> SchemaEnsureResult:
+    async def reconcile_schema_async(self, driver: Any) -> "SchemaEnsureResult":
         """Apply configured PRAGMAs and reconcile SQLite queue schema asynchronously."""
         await self.prepare_schema_async(driver)
         return await super().reconcile_schema_async(driver)
 
-    def downgrade_drops(self) -> list[DropStatement]:
+    def downgrade_drops(self) -> "list[DropStatement]":
         """Return SQLite downgrade drop statements for the event queue table."""
         return super().downgrade_drops()
 

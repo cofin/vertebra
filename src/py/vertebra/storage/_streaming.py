@@ -1,7 +1,5 @@
 """Zero-copy chunked HTTP response descriptor backed by ObjectStore."""
 
-from __future__ import annotations
-
 import re
 from typing import TYPE_CHECKING, Final
 
@@ -144,9 +142,9 @@ class StreamingStorageResponse(msgspec.Struct, frozen=True):
         *,
         range_header: str | None = None,
         content_type: str | None = None,
-        headers: Mapping[str, str] | None = None,
+        headers: "Mapping[str, str] | None" = None,
         chunk_size: int = 65536,
-    ) -> StreamingStorageResponse:
+    ) -> "StreamingStorageResponse":
         """Resolve response metadata with one asynchronous object HEAD."""
         if chunk_size < 1:
             raise ValueError("chunk_size must be >= 1")
@@ -161,15 +159,15 @@ class StreamingStorageResponse(msgspec.Struct, frozen=True):
         *,
         range_header: str | None = None,
         content_type: str | None = None,
-        headers: Mapping[str, str] | None = None,
+        headers: "Mapping[str, str] | None" = None,
         chunk_size: int = 65536,
-    ) -> StreamingStorageResponse:
+    ) -> "StreamingStorageResponse":
         """Resolve response metadata with one synchronous object HEAD."""
         if chunk_size < 1:
             raise ValueError("chunk_size must be >= 1")
         return cls._from_meta(store, key, store.head(key), range_header, content_type, headers, chunk_size)
 
-    def iter_chunks(self, chunk_size: int | None = None) -> Iterator[memoryview]:
+    def iter_chunks(self, chunk_size: int | None = None) -> "Iterator[memoryview]":
         """Yield memoryview chunks of at most `chunk_size` bytes.
 
         Full responses stream through `SyncObjectStore.get_stream`; byte-range responses read
@@ -213,7 +211,7 @@ class StreamingStorageResponse(msgspec.Struct, frozen=True):
         for buffer in self.store.get_stream(self.key, chunk_size=step):
             yield from self._slice_view(memoryview(buffer), step)
 
-    async def aiter_chunks(self) -> AsyncIterator[StorageBuffer | bytes | memoryview]:
+    async def aiter_chunks(self) -> "AsyncIterator[StorageBuffer | bytes | memoryview]":
         """Yield native async chunks or bounded async range reads.
 
         Byte-range responses await `AsyncObjectStore.get_range` windows of
@@ -341,9 +339,9 @@ class StreamingStorageResponse(msgspec.Struct, frozen=True):
         meta: ObjectMeta,
         range_header: str | None,
         content_type: str | None,
-        headers: Mapping[str, str] | None,
+        headers: "Mapping[str, str] | None",
         chunk_size: int,
-    ) -> StreamingStorageResponse:
+    ) -> "StreamingStorageResponse":
         """Build authoritative range headers from object metadata."""
         status = 200
         selected = None
@@ -391,7 +389,7 @@ class StreamingStorageResponse(msgspec.Struct, frozen=True):
         return value if quoted else f'"{value}"'
 
     @staticmethod
-    def _slice_view(view: memoryview, step: int) -> Iterator[memoryview]:
+    def _slice_view(view: memoryview, step: int) -> "Iterator[memoryview]":
         """Yield zero-copy slices of at most `step` bytes over `view`."""
         for offset in range(0, len(view), step):
             yield view[offset : offset + step]

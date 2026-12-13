@@ -1,7 +1,5 @@
 """Immutable HTTP test response wrapper with case-insensitive headers, cookies, and streaming helpers."""
 
-from __future__ import annotations
-
 import datetime
 import email.utils
 from collections.abc import Iterator, Mapping, Sequence
@@ -145,7 +143,7 @@ class TestResponse:
         """Return all values for a potentially repeated response header such as ``Set-Cookie``."""
         return self._headers.get_all(name)
 
-    def raise_for_status(self) -> TestResponse:
+    def raise_for_status(self) -> "TestResponse":
         """Raise ``HttpStatusError`` for 4xx/5xx responses, otherwise return ``self``."""
         if self._status_code >= 400:
             msg = f"HTTP error response: status {self._status_code}"

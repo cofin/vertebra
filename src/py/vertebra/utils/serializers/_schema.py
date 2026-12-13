@@ -1,7 +1,5 @@
 """Msgspec base structs and struct field dumping helpers for serializers."""
 
-from __future__ import annotations
-
 import enum
 import os
 import threading

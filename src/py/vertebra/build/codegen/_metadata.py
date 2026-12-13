@@ -1,7 +1,5 @@
 """Route metadata collection for frontend codegen across HTTP and WebSocket routes."""
 
-from __future__ import annotations
-
 import fnmatch
 import inspect
 import re

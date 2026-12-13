@@ -5,8 +5,6 @@ Import from here to avoid defining the same alias in multiple places.
 Includes lazy compatibility shims for optional dependencies.
 """
 
-from __future__ import annotations
-
 import contextlib
 import enum
 import sys

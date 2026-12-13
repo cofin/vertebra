@@ -1,7 +1,5 @@
 """FastAPI APIRoute extraction and typed path parameter conversion for Rust matchit 0.9."""
 
-from __future__ import annotations
-
 import re
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal

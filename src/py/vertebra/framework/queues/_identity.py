@@ -1,7 +1,5 @@
 """Deterministic SHA-256 task and argument uniqueness identity helpers."""
 
-from __future__ import annotations
-
 import dataclasses
 import hashlib
 import math
@@ -83,7 +81,7 @@ def task_identity(task_name: str) -> str:
 
 def arguments_identity(
     task_name: str,
-    payload_signature: inspect.Signature,
+    payload_signature: "inspect.Signature",
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
     *,

@@ -1,7 +1,5 @@
 """First-party browser and native authorization for LiveState WebSocket sessions."""
 
-from __future__ import annotations
-
 import hashlib
 import inspect
 import logging
@@ -271,9 +269,9 @@ class LiveStateTicketMount:
         *,
         audience: str,
         origins: WebViewOriginPolicy,
-        authenticate: _Authenticate,
-        resolve_room: _ResolveRoom,
-        socket_authenticate: _Authenticate | None = None,
+        authenticate: "_Authenticate",
+        resolve_room: "_ResolveRoom",
+        socket_authenticate: "_Authenticate | None" = None,
         subscribe: Callable[[LiveStateRoom], AsyncIterator[bytes]]
         | Callable[[LiveStateRoom, str], AsyncIterator[bytes]]
         | None = None,
@@ -284,7 +282,7 @@ class LiveStateTicketMount:
         clock: Callable[[], float] = time.time,
         store: RealtimeTicketStore | None = None,
         max_pending: int = 4096,
-        current_security_epoch: _SecurityEpochLookup | None = None,
+        current_security_epoch: "_SecurityEpochLookup | None" = None,
         close_codes: WebSocketCloseCodes | None = None,
         ws_security_config: WebSocketSecurityConfig | None = None,
     ) -> None:
@@ -353,7 +351,7 @@ class LiveStateTicketMount:
             else (ws_security_config.close_codes if ws_security_config is not None else None)
         )
 
-    async def __call__(self, scope: _Message, receive: _Receive, send: _Send) -> None:
+    async def __call__(self, scope: "_Message", receive: "_Receive", send: "_Send") -> None:
         """Serve ASGI lifespan, ticket POST/preflight, and pre-upgrade WebSocket authorization."""
         root = str(scope.get("root_path", "")).rstrip("/")
         path = str(scope.get("path", ""))
@@ -546,7 +544,7 @@ class LiveStateTicketMount:
         )
         return self._room_topic(channel)
 
-    async def _http(self, scope: _Message, root: str, path: str, receive: _Receive, send: _Send) -> None:
+    async def _http(self, scope: "_Message", root: str, path: str, receive: "_Receive", send: "_Send") -> None:
         upgrade = _upgrade_headers(scope)
         headers = upgrade.fields
         method = scope["method"]
@@ -650,7 +648,7 @@ class LiveStateTicketMount:
             raise RuntimeError("LiveState mount is not attached to a Vertebra ingress")
         return f"{_PRIVATE_TOPIC_PREFIX}{self._ingress_prefix}:{channel}"
 
-    async def _websocket(self, scope: _Message, root: str, path: str, receive: _Receive, send: _Send) -> None:
+    async def _websocket(self, scope: "_Message", root: str, path: str, receive: "_Receive", send: "_Send") -> None:
         if (await receive())["type"] != "websocket.connect":
             return
         topic = path.removeprefix("/")
@@ -754,8 +752,8 @@ class LiveStateTicketMount:
         self,
         room: LiveStateRoom,
         principal: Principal,
-        receive: _Receive,
-        send: _Send,
+        receive: "_Receive",
+        send: "_Send",
     ) -> None:
         while True:
             event = await receive()
@@ -781,7 +779,7 @@ class LiveStateTicketMount:
     async def _forward_publications(
         self,
         room: LiveStateRoom,
-        send: _Send,
+        send: "_Send",
         viewer_channel: str | None = None,
         principal: Principal | None = None,
     ) -> None:
@@ -822,7 +820,7 @@ class LiveStateTicketMount:
         except PermissionDeniedError:
             return None
 
-    def _secure(self, scope: _Message) -> bool:
+    def _secure(self, scope: "_Message") -> bool:
         scheme = scope.get("scheme")
         if scheme in {"https", "wss"}:
             return True
@@ -868,7 +866,7 @@ class LiveStatePlugin(InitPlugin):
         """Shallow copy of registered LiveStateRoom instances keyed by channel."""
         return dict(self._rooms)
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register the LiveState mount and rooms in state/DI and schedule sub-app mounting."""
         app_config.state[self._state_key] = self._mount
         app_config.state["live_state_plugin"] = self
@@ -885,7 +883,7 @@ class LiveStatePlugin(InitPlugin):
         app_config.on_app_ready.append(self._mount_on_app)
         return app_config
 
-    def _mount_on_app(self, app: Vertebra) -> None:
+    def _mount_on_app(self, app: "Vertebra") -> None:
         """Mount the LiveStateTicketMount ASGI/ingress handler at the configured prefix."""
         app.mount(self._prefix, self._mount)
 

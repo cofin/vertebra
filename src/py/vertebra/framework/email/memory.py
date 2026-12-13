@@ -1,7 +1,5 @@
 """In-memory email transport for testing and local development."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.framework.email.base import EmailReceipt
@@ -25,7 +23,7 @@ class MemoryEmailTransport:
         "_seq",
     )
 
-    def __init__(self, config: EmailConfig | None = None) -> None:
+    def __init__(self, config: "EmailConfig | None" = None) -> None:
         """Initialize in-memory transport."""
         self._config = config
         self._messages: list[EmailMessage] = []
@@ -34,7 +32,7 @@ class MemoryEmailTransport:
         self._seq = 0
 
     @property
-    def outbox(self) -> tuple[EmailMessage, ...]:
+    def outbox(self) -> "tuple[EmailMessage, ...]":
         """Captured outbound messages in send order."""
         return tuple(self._messages)
 
@@ -43,7 +41,7 @@ class MemoryEmailTransport:
         """Captured delivery receipts in generation order."""
         return tuple(self._receipts)
 
-    def find_by_recipient(self, email: str) -> list[EmailMessage]:
+    def find_by_recipient(self, email: str) -> "list[EmailMessage]":
         """Filter captured messages where the recipient appears in to, cc, or bcc."""
         target = email.strip().lower()
         matched: list[EmailMessage] = []
@@ -60,7 +58,7 @@ class MemoryEmailTransport:
         self._by_idempotency_key.clear()
         self._seq = 0
 
-    async def send(self, message: EmailMessage) -> EmailReceipt:
+    async def send(self, message: "EmailMessage") -> EmailReceipt:
         """Send message by appending to memory outbox or returning cached receipt."""
         if message.idempotency_key and message.idempotency_key in self._by_idempotency_key:
             return self._by_idempotency_key[message.idempotency_key]
@@ -79,7 +77,7 @@ class MemoryEmailTransport:
             self._by_idempotency_key[message.idempotency_key] = receipt
         return receipt
 
-    async def send_batch(self, messages: Sequence[EmailMessage]) -> list[EmailReceipt]:
+    async def send_batch(self, messages: "Sequence[EmailMessage]") -> list[EmailReceipt]:
         """Send a sequence of messages sequentially."""
         results: list[EmailReceipt] = []
         for msg in messages:

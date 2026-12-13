@@ -1,7 +1,5 @@
 """Application init plugin wiring ``DatabaseRegistry`` state, DI providers, and shutdown hooks."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
@@ -26,11 +24,7 @@ class DatabasePlugin(InitPlugin):
 
     def __init__(
         self,
-        databases: Mapping[str, AnyDatabaseConfig | BaseDatabaseConfig | str]
-        | AnyDatabaseConfig
-        | BaseDatabaseConfig
-        | str
-        | None = None,
+        databases: "Mapping[str, AnyDatabaseConfig | BaseDatabaseConfig | str] | AnyDatabaseConfig | BaseDatabaseConfig | str | None" = None,
         *,
         registry: DatabaseRegistry | None = None,
         alias: str = "default",
@@ -64,7 +58,7 @@ class DatabasePlugin(InitPlugin):
         """Registered database alias names in registration order."""
         return self._registry.names
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Attach registry state, per-alias DI v3 providers, and lazy shutdown cleanup to ``app_config``."""
         app_config.state[self._state_key] = self._registry
         app_config.state["database_plugin"] = self
@@ -95,19 +89,19 @@ class DatabasePlugin(InitPlugin):
         await self._registry.aclose()
 
     @staticmethod
-    def _make_async_driver_provider(registry: DatabaseRegistry, alias: str) -> Callable[[], AnyDatabaseDriver]:
+    def _make_async_driver_provider(registry: DatabaseRegistry, alias: str) -> "Callable[[], AnyDatabaseDriver]":
         """Return a zero-argument callable resolving the async driver for ``alias``."""
 
-        def _provide_driver() -> AnyDatabaseDriver:
+        def _provide_driver() -> "AnyDatabaseDriver":
             return registry.get_driver(alias)
 
         return _provide_driver
 
     @staticmethod
-    def _make_sync_driver_provider(registry: DatabaseRegistry, alias: str) -> Callable[[], AnySyncDatabaseDriver]:
+    def _make_sync_driver_provider(registry: DatabaseRegistry, alias: str) -> "Callable[[], AnySyncDatabaseDriver]":
         """Return a zero-argument callable resolving the sync driver for ``alias``."""
 
-        def _provide_sync_driver() -> AnySyncDatabaseDriver:
+        def _provide_sync_driver() -> "AnySyncDatabaseDriver":
             return registry.get_sync_driver(alias)
 
         return _provide_sync_driver

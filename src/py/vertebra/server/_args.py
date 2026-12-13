@@ -1,7 +1,5 @@
 """Compile-time parameter planning, seed resolution, and handler argument assemblers."""
 
-from __future__ import annotations
-
 import types
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
@@ -705,7 +703,7 @@ def _compile_handler_param_plans(
     )
 
 
-def _build_sync_arg_resolver(plan: _CompiledHandlerPlan) -> Callable[[Any], tuple[Any, ...]] | None:
+def _build_sync_arg_resolver(plan: "_CompiledHandlerPlan") -> Callable[[Any], tuple[Any, ...]] | None:
     """Build a pre-compiled positional argument resolver for synchronous DI/parameter routes."""
     if plan.has_async_di or plan.has_gen_di:
         return None
@@ -761,7 +759,7 @@ def _build_sync_arg_resolver(plan: _CompiledHandlerPlan) -> Callable[[Any], tupl
 
 
 def _build_scoped_sync_arg_resolver(
-    plan: _CompiledHandlerPlan,
+    plan: "_CompiledHandlerPlan",
     extract: _ParamExtractor,
     registry: DIRegistry,
 ) -> Callable[[Any], tuple[Any, ...]]:
@@ -870,7 +868,7 @@ def _build_scoped_sync_arg_resolver(
     return _name_invoker(_resolve_unscoped, "_resolve_sync_args")
 
 
-def _build_no_di_flat_invoker(plan: _CompiledHandlerPlan, invoker_name: str) -> Callable[[Any], Any]:
+def _build_no_di_flat_invoker(plan: "_CompiledHandlerPlan", invoker_name: str) -> Callable[[Any], Any]:
     """Build a zero-branch invoker for unguarded handlers with no DI dependencies."""
     handler = plan.handler
     compiled_plans = plan.compiled_plans

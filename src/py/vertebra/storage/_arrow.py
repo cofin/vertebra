@@ -1,7 +1,5 @@
 """Demand-driven Arrow codecs over native storage streams and ranges."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import io
@@ -64,7 +62,7 @@ def normalize_arrow_format(raw_format: Any, path: str | Path) -> str:
 
 
 def iter_batches_sync(
-    store: SyncObjectStore,
+    store: "SyncObjectStore",
     key: str,
     *,
     file_format: str,
@@ -99,7 +97,7 @@ def iter_batches_sync(
 
 
 async def iter_batches_async(
-    store: AsyncObjectStore,
+    store: "AsyncObjectStore",
     key: str,
     *,
     file_format: str,
@@ -139,7 +137,7 @@ async def iter_batches_async(
 
 
 def read_table_sync(
-    store: SyncObjectStore,
+    store: "SyncObjectStore",
     key: str,
     *,
     file_format: str,
@@ -157,7 +155,7 @@ def read_table_sync(
 
 
 async def read_table_async(
-    store: AsyncObjectStore,
+    store: "AsyncObjectStore",
     key: str,
     *,
     file_format: str,
@@ -182,7 +180,7 @@ async def read_table_async(
 
 
 def write_batches_sync(
-    store: SyncObjectStore,
+    store: "SyncObjectStore",
     key: str,
     data: Any,
     *,
@@ -195,7 +193,7 @@ def write_batches_sync(
     expected_sha256: str | None = None,
     expected_crc32c: str | None = None,
     expected_md5: str | None = None,
-) -> PutResult:
+) -> "PutResult":
     """Upload incremental codec output through the native synchronous multipart path.
 
     ``data`` may be a Table, RecordBatch, batch iterable, or a serialized Arrow IPC
@@ -239,7 +237,7 @@ def write_batches_sync(
 
 
 async def write_batches_async(
-    store: AsyncObjectStore,
+    store: "AsyncObjectStore",
     key: str,
     data: Any,
     *,
@@ -252,7 +250,7 @@ async def write_batches_async(
     expected_sha256: str | None = None,
     expected_crc32c: str | None = None,
     expected_md5: str | None = None,
-) -> PutResult:
+) -> "PutResult":
     """Encode batch-sized steps off-loop and await each native multipart write.
 
     ``data`` may be a Table, RecordBatch, batch iterable, or a serialized Arrow IPC
@@ -376,7 +374,7 @@ class _RangeFile(io.RawIOBase):
 
     __slots__ = ("_bridge", "_reader")
 
-    def __init__(self, reader: AsyncReadableFile, bridge: _CodecBridge) -> None:
+    def __init__(self, reader: "AsyncReadableFile", bridge: _CodecBridge) -> None:
         self._reader = reader
         self._bridge = bridge
 
@@ -486,7 +484,7 @@ class _BatchReader:
 
     def open(
         self,
-        source: SyncReadableFile | _RangeFile | _StreamFile,
+        source: "SyncReadableFile | _RangeFile | _StreamFile",
         file_format: str,
         batch_size: int,
         columns: Sequence[str] | None,
@@ -793,7 +791,7 @@ def _ipc_options(kwargs: dict[str, Any], options_type: Any) -> dict[str, Any]:
     return {**passthrough, "options": options_type(**kwargs)}
 
 
-def _read_table(source: SyncReadableFile | _RangeFile, file_format: str, options: Mapping[str, Any] | None) -> Any:
+def _read_table(source: "SyncReadableFile | _RangeFile", file_format: str, options: Mapping[str, Any] | None) -> Any:
     kwargs = dict(options or {})
     if file_format == "parquet":
         pq = ensure_module("pyarrow.parquet", package="pyarrow", extra="arrow")

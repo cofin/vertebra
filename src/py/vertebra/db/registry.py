@@ -1,7 +1,5 @@
 """Multi-database driver registry and URL scheme resolver."""
 
-from __future__ import annotations
-
 import asyncio
 import atexit
 import contextlib
@@ -176,7 +174,7 @@ class DatabaseRegistry:
         "_sync_drivers",
     )
 
-    _DEFAULT_REGISTRY: ClassVar[DatabaseRegistry | None] = None
+    _DEFAULT_REGISTRY: "ClassVar[DatabaseRegistry | None]" = None
     _DEFAULT_BROKER: ClassVar[Any] = None
     _CLASS_LOCK: ClassVar[threading.RLock] = threading.RLock()
 
@@ -217,7 +215,7 @@ class DatabaseRegistry:
         return broker
 
     @classmethod
-    def default(cls) -> DatabaseRegistry:
+    def default(cls) -> "DatabaseRegistry":
         """Return the process-wide default DatabaseRegistry sharing pools across frameworks."""
         reg = cls._DEFAULT_REGISTRY
         if reg is None:
@@ -416,9 +414,9 @@ class DatabaseRegistry:
         cache: dict[tuple[Any, ...], T],
         key: tuple[Any, ...],
         lock_key: tuple[Any, ...],
-        builder: Callable[[], T],
+        builder: "Callable[[], T]",
         *,
-        is_alive: Callable[[T], bool] | None = None,
+        is_alive: "Callable[[T], bool] | None" = None,
     ) -> T:
         """Lookup or construct a shared registry entry under a per-key lock without blocking warm reads."""
         with self._lock:

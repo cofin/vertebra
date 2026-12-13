@@ -1,7 +1,5 @@
 """Django system checks for Vertebra configuration."""
 
-from __future__ import annotations
-
 import threading
 from collections.abc import Mapping
 from typing import Any

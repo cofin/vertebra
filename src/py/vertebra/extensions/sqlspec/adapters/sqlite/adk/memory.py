@@ -1,7 +1,5 @@
 """SQLite ADK memory stores with FTS5 and cosine embedding ranking."""
 
-from __future__ import annotations
-
 import logging
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -364,7 +362,7 @@ class SQLiteSyncADKMemoryStore(_SQLiteADKMemorySQLMixin, AdapterSyncADKMemorySto
 
     __slots__ = ("_configured_driver_ids", "_fts_options", "_pragma_statements")
 
-    def __init__(self, config: SQLiteSyncConfig, *, read_config: SQLiteSyncConfig | None = None) -> None:
+    def __init__(self, config: "SQLiteSyncConfig", *, read_config: "SQLiteSyncConfig | None" = None) -> None:
         """Initialize the synchronous SQLite ADK memory store."""
         super().__init__(config, read_config=read_config)
 
@@ -466,7 +464,7 @@ class SQLiteAsyncADKMemoryStore(_SQLiteADKMemorySQLMixin, AdapterAsyncADKMemoryS
 
     __slots__ = ("_configured_driver_ids", "_fts_options", "_pragma_statements")
 
-    def __init__(self, config: SQLiteAsyncConfig, *, read_config: SQLiteAsyncConfig | None = None) -> None:
+    def __init__(self, config: "SQLiteAsyncConfig", *, read_config: "SQLiteAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous SQLite ADK memory store."""
         super().__init__(config, read_config=read_config)
 

@@ -1,7 +1,5 @@
 """Comparator pairings, allow-list rules, and report checking for SQL adapter benchmarks."""
 
-from __future__ import annotations
-
 import math
 from typing import Final, Literal
 

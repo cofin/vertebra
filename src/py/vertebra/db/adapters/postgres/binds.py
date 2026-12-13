@@ -1,7 +1,5 @@
 """PostgreSQL bind compiler bridge and immutable parameter normalizer."""
 
-from __future__ import annotations
-
 import copy
 import functools
 from collections.abc import Buffer, Callable, Mapping, Sequence

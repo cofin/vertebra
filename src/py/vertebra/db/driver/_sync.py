@@ -1,7 +1,5 @@
 """Synchronous base driver contract for Vertebra database drivers."""
 
-from __future__ import annotations
-
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Self

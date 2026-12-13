@@ -1,7 +1,5 @@
 """Server-side HTTP sessions with HMAC-signed cookies, key-value store persistence, and DI."""
 
-from __future__ import annotations
-
 import hmac
 import secrets
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
@@ -247,7 +245,7 @@ class ServerSideSessionConfig(msgspec.Struct, frozen=True, kw_only=True):
     def middleware(
         self,
         store_resolver: Callable[[], KeyValueStoreProtocol] | None = None,
-    ) -> ServerSideSessionMiddleware:
+    ) -> "ServerSideSessionMiddleware":
         """Build a ``ServerSideSessionMiddleware`` bound to this configuration and optional store resolver."""
         return ServerSideSessionMiddleware(self, store_resolver=store_resolver)
 
@@ -482,7 +480,7 @@ class SessionPlugin(InitPlugin):
         """Immutable ``ServerSideSessionConfig`` owned by this plugin."""
         return self._config
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register session middleware, deferred store binding, and request-scoped Session DI providers."""
         resolved_store: list[KeyValueStoreProtocol] = []
         if not isinstance(self._config.store, str):
@@ -514,7 +512,7 @@ class SessionPlugin(InitPlugin):
         if isinstance(self._config.store, str):
             store_alias = self._config.store
 
-            def _bind_store(app: Vertebra) -> None:
+            def _bind_store(app: "Vertebra") -> None:
                 stores = app.stores
                 if store_alias not in stores:
                     available = ", ".join(sorted(stores)) or "none"

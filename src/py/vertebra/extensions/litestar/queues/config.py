@@ -1,7 +1,5 @@
 """Configuration helpers for Vertebra queue backends."""
 
-from __future__ import annotations
-
 import contextlib
 from typing import TYPE_CHECKING, Any
 
@@ -47,8 +45,8 @@ def create_sqlspec_queue_config(
     terminal_ttl: float | None = None,
     heartbeat_pool_config: Any = None,
     event_history_extra_columns: tuple[Any, ...] = (),
-    column_map: Mapping[str, str] | None = None,
-    native_json_columns: Iterable[str] | None = None,
+    column_map: "Mapping[str, str] | None" = None,
+    native_json_columns: "Iterable[str] | None" = None,
     queue_store_class: Any = None,
     events_store_class: Any = None,
     worker: WorkerConfig | None = None,
@@ -56,7 +54,7 @@ def create_sqlspec_queue_config(
     stream: EventStreamConfig | None = None,
     history: EventHistoryConfig | None = None,
     execution_backend: Any = "local",
-    execution_backends: Sequence[Any] | Mapping[str, Any] | None = None,
+    execution_backends: "Sequence[Any] | Mapping[str, Any] | None" = None,
     **kwargs: Any,
 ) -> QueueConfig:
     """Create a QueueConfig backed by SQLSpec persistence and ChannelsBackend events."""
@@ -168,10 +166,10 @@ def create_shm_queue_config(
 
 
 def create_store_queue_config(
-    store: AsyncQueueStore,
+    store: "AsyncQueueStore",
     *,
-    notification_source: AsyncNotificationSource | None = None,
-    terminal_ttl: timedelta | None = None,
+    notification_source: "AsyncNotificationSource | None" = None,
+    terminal_ttl: "timedelta | None" = None,
     worker: WorkerConfig | None = None,
     events: QueueEventsConfig | None = None,
     task_dependency_provider: Any = None,

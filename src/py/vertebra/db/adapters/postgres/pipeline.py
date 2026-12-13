@@ -1,7 +1,5 @@
 """Transactional single-Sync PostgreSQL pipeline context managers."""
 
-from __future__ import annotations
-
 import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence

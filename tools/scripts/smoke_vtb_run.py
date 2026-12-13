@@ -1,7 +1,5 @@
 """Isolated wheel smoke harness for packaged ``vtb run`` execution outside the repository."""
 
-from __future__ import annotations
-
 import argparse
 import http.client
 import os
@@ -293,7 +291,7 @@ class VtbRunSmoke:
         self,
         *,
         wheel_path: Path | None = None,
-        wheel_paths: Sequence[Path] = (),
+        wheel_paths: "Sequence[Path]" = (),
         verify_wheel_only: bool = False,
     ) -> None:
         """Run optional wheel inspection followed by every platform-applicable smoke scenario."""
@@ -324,7 +322,7 @@ def _resolve_wheel_paths(wheel: Path | None, wheel_dir: Path | None) -> tuple[Pa
     return tuple(dict.fromkeys(resolved))
 
 
-def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+def _parse_args(argv: "Sequence[str] | None" = None) -> argparse.Namespace:
     """Parse CLI options for isolated ``vtb run`` wheel smoke verification."""
     parser = argparse.ArgumentParser(description="Smoke test a wheel-installed vtb run executable.")
     parser.add_argument("--vtb", type=Path, required=True, help="Path to installed vtb CLI executable")
@@ -337,7 +335,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: "Sequence[str] | None" = None) -> int:
     """Run wheel verification and isolated ``vtb run`` smoke scenarios."""
     args = _parse_args(argv)
     wheel_paths = _resolve_wheel_paths(args.wheel, args.wheel_dir)

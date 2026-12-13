@@ -1,7 +1,5 @@
 """SHA-256 refresh-token models, store protocol, and Memory, KV, and SQLSpec backends."""
 
-from __future__ import annotations
-
 import hashlib
 import math
 import threading
@@ -864,7 +862,7 @@ class SQLSpecRefreshTokenStore(KVRefreshTokenStore):
     """``RefreshTokenStore`` backed by a SQLSpec database table via lazy ``SQLSpecStore`` resolution."""
 
     __slots__ = ()
-    _store: SQLSpecStore
+    _store: "SQLSpecStore"
 
     def __init__(
         self,

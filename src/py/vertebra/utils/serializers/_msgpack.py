@@ -3,8 +3,6 @@
 Aligned with vtb.
 """
 
-from __future__ import annotations
-
 import datetime
 import pathlib
 import threading
@@ -50,7 +48,7 @@ class MsgPackSerializer:
         "_uuid_format",
     )
 
-    _default: ClassVar[MsgPackSerializer | None] = None
+    _default: "ClassVar[MsgPackSerializer | None]" = None
 
     def __init__(
         self,
@@ -66,7 +64,7 @@ class MsgPackSerializer:
         self._ext_decoders: dict[tuple[Any, Any], Decoder[Any]] = {}
 
     @classmethod
-    def default(cls) -> MsgPackSerializer:
+    def default(cls) -> "MsgPackSerializer":
         """Return the process-global default MsgPackSerializer instance."""
         if cls._default is None:
             with _DEFAULT_LOCK:
@@ -99,27 +97,27 @@ class MsgPackSerializer:
     @overload
     def decode[T](
         self,
-        raw: Buffer,
+        raw: "Buffer",
         *,
-        type: TypeForm[T],
-        ext_hook: Callable[[int, memoryview], Any] | None = ...,
+        type: "TypeForm[T]",
+        ext_hook: "Callable[[int, memoryview], Any] | None" = ...,
     ) -> T: ...
 
     @overload
     def decode(
         self,
-        raw: Buffer,
+        raw: "Buffer",
         *,
         type: Any = ...,
-        ext_hook: Callable[[int, memoryview], Any] | None = ...,
+        ext_hook: "Callable[[int, memoryview], Any] | None" = ...,
     ) -> Any: ...
 
     def decode(
         self,
-        raw: Buffer,
+        raw: "Buffer",
         *,
         type: Any = Any,
-        ext_hook: Callable[[int, memoryview], Any] | None = None,
+        ext_hook: "Callable[[int, memoryview], Any] | None" = None,
     ) -> Any:
         """Decode MessagePack bytes into Python data, optionally into a typed schema."""
         if ext_hook is not None:
@@ -176,7 +174,7 @@ class _MsgPackTypeEncodersHook:
 
     __slots__ = ("_key", "_map")
 
-    def __init__(self, type_encoders: Mapping[Any, Callable[[Any], Any]]) -> None:
+    def __init__(self, type_encoders: "Mapping[Any, Callable[[Any], Any]]") -> None:
         key = tuple(type_encoders.items())
         self._key: Final[tuple[tuple[Any, Callable[[Any], Any]], ...]] = key
         self._map: Final[dict[Any, Callable[[Any], Any]]] = dict(key)
@@ -213,7 +211,7 @@ def encode_msgpack_bytes(value: Any) -> bytes:
 
 def encode_msgpack_bytes_with_encoders(
     data: Any,
-    type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
+    type_encoders: "Mapping[Any, Callable[[Any], Any]] | None" = None,
 ) -> bytes:
     """Encode Python data into MessagePack bytes using custom type encoders with default fallback."""
     if not type_encoders:
@@ -229,27 +227,27 @@ def encode_msgpack_into(value: Any, buffer: bytearray, offset: int = 0) -> None:
 
 @overload
 def decode_msgpack[T](
-    raw: Buffer,
+    raw: "Buffer",
     *,
-    type: TypeForm[T],
-    ext_hook: Callable[[int, memoryview], Any] | None = ...,
+    type: "TypeForm[T]",
+    ext_hook: "Callable[[int, memoryview], Any] | None" = ...,
 ) -> T: ...
 
 
 @overload
 def decode_msgpack(
-    raw: Buffer,
+    raw: "Buffer",
     *,
     type: Any = ...,
-    ext_hook: Callable[[int, memoryview], Any] | None = ...,
+    ext_hook: "Callable[[int, memoryview], Any] | None" = ...,
 ) -> Any: ...
 
 
 def decode_msgpack(
-    raw: Buffer,
+    raw: "Buffer",
     *,
     type: Any = Any,
-    ext_hook: Callable[[int, memoryview], Any] | None = None,
+    ext_hook: "Callable[[int, memoryview], Any] | None" = None,
 ) -> Any:
     """Decode MessagePack bytes into Python data, optionally into a typed schema."""
     return get_default_msgpack_serializer().decode(raw, type=type, ext_hook=ext_hook)

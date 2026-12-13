@@ -1,7 +1,5 @@
 """Unified closed-loop and open-loop load-generator drivers for benchmarks."""
 
-from __future__ import annotations
-
 import contextlib
 import os
 import re
@@ -99,7 +97,7 @@ def resolve_driver_binary(driver_name: str, binary: str, install_hint: str) -> s
 
 def build_docker_driver_command(
     driver_name: str,
-    driver_args: Sequence[str],
+    driver_args: "Sequence[str]",
     *,
     network: str = "host",
 ) -> list[str]:

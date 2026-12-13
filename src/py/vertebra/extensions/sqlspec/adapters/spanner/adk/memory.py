@@ -1,7 +1,5 @@
 """Cloud Spanner synchronous and asynchronous ADK memory stores with ScaNN, FTS, RRF, and Graph."""
 
-from __future__ import annotations
-
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
@@ -670,7 +668,7 @@ class SpannerSyncADKMemoryStore(_SpannerADKMemoryMixin, AdapterSyncADKMemoryStor
         "_vector_index_enabled",
     )
 
-    def __init__(self, config: SpannerSyncConfig, *, read_config: SpannerSyncConfig | None = None) -> None:
+    def __init__(self, config: "SpannerSyncConfig", *, read_config: "SpannerSyncConfig | None" = None) -> None:
         """Initialize the synchronous Cloud Spanner ADK memory store."""
         super().__init__(config, read_config=read_config)
 
@@ -739,7 +737,7 @@ class SpannerAsyncADKMemoryStore(_SpannerADKMemoryMixin, AdapterAsyncADKMemorySt
         "_vector_index_enabled",
     )
 
-    def __init__(self, config: SpannerAsyncConfig, *, read_config: SpannerAsyncConfig | None = None) -> None:
+    def __init__(self, config: "SpannerAsyncConfig", *, read_config: "SpannerAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous Cloud Spanner ADK memory store."""
         super().__init__(config, read_config=read_config)
 

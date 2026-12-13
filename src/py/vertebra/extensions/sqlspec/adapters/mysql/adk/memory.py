@@ -1,7 +1,5 @@
 """MySQL and MariaDB ADK memory stores with FULLTEXT and native VECTOR search."""
 
-from __future__ import annotations
-
 import logging
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
@@ -374,7 +372,7 @@ class MySQLSyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
         "_vector_resolved",
     )
 
-    def __init__(self, config: MySQLSyncConfig, *, read_config: MySQLSyncConfig | None = None) -> None:
+    def __init__(self, config: "MySQLSyncConfig", *, read_config: "MySQLSyncConfig | None" = None) -> None:
         """Initialize the synchronous MySQL ADK memory store."""
         super().__init__(config, read_config=read_config)
 
@@ -448,7 +446,7 @@ class MySQLAsyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
         "_vector_resolved",
     )
 
-    def __init__(self, config: MySQLAsyncConfig, *, read_config: MySQLAsyncConfig | None = None) -> None:
+    def __init__(self, config: "MySQLAsyncConfig", *, read_config: "MySQLAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous MySQL ADK memory store."""
         super().__init__(config, read_config=read_config)
 

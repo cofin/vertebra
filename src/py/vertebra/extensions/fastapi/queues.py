@@ -1,7 +1,5 @@
 """Background task queue extension and lifespan management for FastAPI applications."""
 
-from __future__ import annotations
-
 from vertebra.framework.queues import (
     QueueBackendSettings,
     QueueConfig,

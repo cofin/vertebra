@@ -1,7 +1,5 @@
 """Unified Litestar v3 parameter, layer parameter, and body markers with startup msgspec.Struct validation."""
 
-from __future__ import annotations
-
 from vertebra.framework.params._declaration import ParamDeclaration, extract_param_declaration
 from vertebra.framework.params._layers import (
     LayerParameters,

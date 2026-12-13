@@ -1,7 +1,5 @@
 """Native ``vtb sqlspec`` Click command group wrapping SQLSpec migrations and ADK commands."""
 
-from __future__ import annotations
-
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -78,7 +76,7 @@ class _SQLSpecCLIGroup(VertebraGroup):
         return super().get_command(ctx, canonical)
 
 
-def get_sqlspec_plugin(app: Any) -> SQLSpecPlugin | None:
+def get_sqlspec_plugin(app: Any) -> "SQLSpecPlugin | None":
     """Return the registered ``SQLSpecPlugin`` attached to ``app``, or ``None`` if absent."""
     if app is None:
         return None

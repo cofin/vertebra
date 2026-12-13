@@ -1,7 +1,5 @@
 """Shared SQL execution plans, helper functions, transaction contexts, and hook mixin for ADK stores."""
 
-from __future__ import annotations
-
 import contextlib
 import functools
 import logging
@@ -157,7 +155,7 @@ type ADKRowWritePlan = ReturningStatement | WriteThenSelectStatements
 type ADKCreateSessionPlan = ReturningStatement | WriteThenSelectStatements | WriteStatement
 
 
-def adk_settings(config: DatabaseConfigProtocol[Any, Any, Any]) -> dict[str, Any]:
+def adk_settings(config: "DatabaseConfigProtocol[Any, Any, Any]") -> dict[str, Any]:
     """Extract ``extension_config['adk']`` as a mutable dictionary.
 
     Raises:
@@ -174,7 +172,7 @@ def adk_settings(config: DatabaseConfigProtocol[Any, Any, Any]) -> dict[str, Any
 
 
 def resolve_json_codecs(
-    config: DatabaseConfigProtocol[Any, Any, Any],
+    config: "DatabaseConfigProtocol[Any, Any, Any]",
     *,
     default_serializer: Any = None,
     default_deserializer: Any = None,
@@ -258,7 +256,7 @@ def is_renewal_requested(renew_for: int | timedelta | None) -> bool:
     return renew_for > 0
 
 
-def validate_event_scope(event_record: StoredEvent, app_name: str, user_id: str, session_id: str) -> None:
+def validate_event_scope(event_record: "StoredEvent", app_name: str, user_id: str, session_id: str) -> None:
     """Validate that an ADK event record matches the target session identifiers."""
     if (event_record["app_name"], event_record["user_id"], event_record["session_id"]) != (
         app_name,
@@ -320,7 +318,7 @@ async def explicit_write_tx_async(driver: Any, commit: Callable[[Any], Awaitable
         raise
 
 
-def returns_when_table_missing(default: Any) -> _SyncMissingTableDecorator:
+def returns_when_table_missing(default: Any) -> "_SyncMissingTableDecorator":
     """Decorate a sync ADK store method to return ``default`` when its table is missing.
 
     If ``default`` is callable, it is invoked per missing-table error so mutable
@@ -343,7 +341,7 @@ def returns_when_table_missing(default: Any) -> _SyncMissingTableDecorator:
     return decorator
 
 
-def returns_when_table_missing_async(default: Any) -> _AsyncMissingTableDecorator:
+def returns_when_table_missing_async(default: Any) -> "_AsyncMissingTableDecorator":
     """Decorate an async ADK store method to return ``default`` when its table is missing.
 
     If ``default`` is callable, it is invoked per missing-table error so mutable

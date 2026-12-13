@@ -1,7 +1,5 @@
 """Shared template-method ADK memory store bases for SQLSpec adapters."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal

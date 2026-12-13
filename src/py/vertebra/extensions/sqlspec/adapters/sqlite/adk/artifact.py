@@ -1,7 +1,5 @@
 """SQLite ADK artifact metadata stores."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -264,7 +262,7 @@ class SQLiteSyncADKArtifactStore(_SQLiteADKArtifactSQLMixin, AdapterSyncADKArtif
 
     __slots__ = ("_configured_driver_ids", "_pragma_statements")
 
-    def __init__(self, config: SQLiteSyncConfig, *, read_config: SQLiteSyncConfig | None = None) -> None:
+    def __init__(self, config: "SQLiteSyncConfig", *, read_config: "SQLiteSyncConfig | None" = None) -> None:
         """Initialize the synchronous SQLite ADK artifact store."""
         super().__init__(config, read_config=read_config)
 
@@ -274,6 +272,6 @@ class SQLiteAsyncADKArtifactStore(_SQLiteADKArtifactSQLMixin, AdapterAsyncADKArt
 
     __slots__ = ("_configured_driver_ids", "_pragma_statements")
 
-    def __init__(self, config: SQLiteAsyncConfig, *, read_config: SQLiteAsyncConfig | None = None) -> None:
+    def __init__(self, config: "SQLiteAsyncConfig", *, read_config: "SQLiteAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous SQLite ADK artifact store."""
         super().__init__(config, read_config=read_config)

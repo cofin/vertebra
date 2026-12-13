@@ -1,7 +1,5 @@
 """Pure-Rust Google Cloud BigQuery sync and async drivers, zero-copy Arrow Storage APIs, and Object Tables."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.utils.module_loader import lazy_exports

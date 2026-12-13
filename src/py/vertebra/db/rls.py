@@ -1,7 +1,5 @@
 """Dialect-agnostic tenant predicates and session-setting configuration."""
 
-from __future__ import annotations
-
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -78,11 +76,11 @@ class _SyncTenantDriver(Protocol):
 
 
 class _AsyncTenantDriver(Protocol):
-    def enter_tenant_scope(self, tenant_value: str, config: TenantScopeConfig) -> Awaitable[object]: ...
+    def enter_tenant_scope(self, tenant_value: str, config: TenantScopeConfig) -> "Awaitable[object]": ...
 
-    def exit_tenant_scope(self, config: TenantScopeConfig) -> Awaitable[object]: ...
+    def exit_tenant_scope(self, config: TenantScopeConfig) -> "Awaitable[object]": ...
 
-    def evict_connection(self) -> Awaitable[object]: ...
+    def evict_connection(self) -> "Awaitable[object]": ...
 
 
 class SyncTenantConnectionScope[DriverT: _SyncTenantDriver]:
@@ -108,7 +106,7 @@ class SyncTenantConnectionScope[DriverT: _SyncTenantDriver]:
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> None:
         _ = (exc_type, exc_tb)
         try:
@@ -144,7 +142,7 @@ class AsyncTenantConnectionScope[DriverT: _AsyncTenantDriver]:
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> None:
         _ = (exc_type, exc_tb)
         try:

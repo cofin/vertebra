@@ -1,7 +1,5 @@
 """Multicloud ObjectStore standalone benchmark comparators across RustFS, Floci, Azurite, R2, Local, and Memory."""
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 import sys

@@ -1,7 +1,5 @@
 """Shared HTTP validation, redirect refusal, timing, and file helpers for cloud database auth."""
 
-from __future__ import annotations
-
 import configparser
 import ipaddress
 import math
@@ -73,10 +71,10 @@ class _RefuseRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(
         self,
         req: urllib.request.Request,
-        fp: IO[bytes],
+        fp: "IO[bytes]",
         code: int,
         msg: str,
-        headers: HTTPMessage,
+        headers: "HTTPMessage",
         newurl: str,
     ) -> urllib.request.Request | None:
         """Refuse every redirect without contacting or naming the redirect target."""

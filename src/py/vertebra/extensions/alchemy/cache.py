@@ -1,7 +1,5 @@
 """Advanced Alchemy cache regions over ``vertebra.cache``, serializers, and config wiring."""
 
-from __future__ import annotations
-
 import datetime as dt
 import decimal
 import uuid
@@ -255,197 +253,179 @@ class SchemaServiceMixin:
     @overload
     def to_schema(
         self,
-        data: ModelOrRowMappingT,
+        data: "ModelOrRowMappingT",
         *,
         schema_type: None = None,
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> ModelOrRowMappingT: ...
+    ) -> "ModelOrRowMappingT": ...
 
     @overload
     def to_schema(
         self,
-        data: ModelProtocol | RowMapping | Row[Any] | Mapping[str, object],
+        data: "ModelProtocol | RowMapping | Row[Any] | Mapping[str, object]",
         *,
-        schema_type: type[ModelDTOT],
+        schema_type: "type[ModelDTOT]",
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> ModelDTOT: ...
+    ) -> "ModelDTOT": ...
 
     @overload
     def to_schema(
         self,
-        data: ModelOrRowMappingT,
+        data: "ModelOrRowMappingT",
         total: int | None = None,
         *,
         schema_type: None = None,
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> ModelOrRowMappingT: ...
+    ) -> "ModelOrRowMappingT": ...
 
     @overload
     def to_schema(
         self,
-        data: ModelProtocol | RowMapping | Row[Any] | Mapping[str, object],
+        data: "ModelProtocol | RowMapping | Row[Any] | Mapping[str, object]",
         total: int | None = None,
         *,
-        schema_type: type[ModelDTOT],
+        schema_type: "type[ModelDTOT]",
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> ModelDTOT: ...
+    ) -> "ModelDTOT": ...
 
     @overload
     def to_schema(
         self,
-        data: ModelOrRowMappingT,
+        data: "ModelOrRowMappingT",
         total: int | None = None,
-        filters: Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None = None,
+        filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
         schema_type: None = None,
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> ModelOrRowMappingT: ...
+    ) -> "ModelOrRowMappingT": ...
 
     @overload
     def to_schema(
         self,
-        data: ModelProtocol | RowMapping | Row[Any] | Mapping[str, object],
+        data: "ModelProtocol | RowMapping | Row[Any] | Mapping[str, object]",
         total: int | None = None,
-        filters: Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None = None,
+        filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
-        schema_type: type[ModelDTOT],
+        schema_type: "type[ModelDTOT]",
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> ModelDTOT: ...
+    ) -> "ModelDTOT": ...
 
     @overload
     def to_schema(
         self,
-        data: Sequence[Row[Any]],
+        data: "Sequence[Row[Any]]",
         total: int,
         *,
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> OffsetPagination[Row[Any]]: ...
+    ) -> "OffsetPagination[Row[Any]]": ...
 
     @overload
     def to_schema(
         self,
-        data: Sequence[ModelOrRowMappingT],
+        data: "Sequence[ModelOrRowMappingT]",
         *,
         schema_type: None = None,
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> OffsetPagination[ModelOrRowMappingT]: ...
+    ) -> "OffsetPagination[ModelOrRowMappingT]": ...
 
     @overload
     def to_schema(
         self,
-        data: Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[Any]] | Sequence[Mapping[str, object]],
+        data: "Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[Any]] | Sequence[Mapping[str, object]]",
         *,
-        schema_type: type[ModelDTOT],
+        schema_type: "type[ModelDTOT]",
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> OffsetPagination[ModelDTOT]: ...
+    ) -> "OffsetPagination[ModelDTOT]": ...
 
     @overload
     def to_schema(
         self,
-        data: Sequence[ModelOrRowMappingT],
+        data: "Sequence[ModelOrRowMappingT]",
         total: int | None = None,
-        filters: Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None = None,
+        filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
         schema_type: None = None,
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> OffsetPagination[ModelOrRowMappingT]: ...
+    ) -> "OffsetPagination[ModelOrRowMappingT]": ...
 
     @overload
     def to_schema(
         self,
-        data: Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[Any]] | Sequence[Mapping[str, object]],
+        data: "Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[Any]] | Sequence[Mapping[str, object]]",
         total: int | None = None,
-        filters: Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None = None,
+        filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
-        schema_type: type[ModelDTOT],
+        schema_type: "type[ModelDTOT]",
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> OffsetPagination[ModelDTOT]: ...
+    ) -> "OffsetPagination[ModelDTOT]": ...
 
     @overload
     def to_schema(
         self,
-        data: Sequence[ModelOrRowMappingT],
+        data: "Sequence[ModelOrRowMappingT]",
         total: int | None = None,
-        filters: Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None = None,
+        filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
         schema_type: None = None,
         pagination_type: Literal["cursor"],
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> CursorPagination[ModelOrRowMappingT]: ...
+    ) -> "CursorPagination[ModelOrRowMappingT]": ...
 
     @overload
     def to_schema(
         self,
-        data: Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[Any]] | Sequence[Mapping[str, object]],
+        data: "Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[Any]] | Sequence[Mapping[str, object]]",
         total: int | None = None,
-        filters: Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None = None,
+        filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
-        schema_type: type[ModelDTOT],
+        schema_type: "type[ModelDTOT]",
         pagination_type: Literal["cursor"],
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> CursorPagination[ModelDTOT]: ...
+    ) -> "CursorPagination[ModelDTOT]": ...
 
     @overload
     def to_schema(
         self,
-        data: Sequence[ModelOrRowMappingT],
+        data: "Sequence[ModelOrRowMappingT]",
         total: int | None = None,
-        filters: Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None = None,
+        filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
         schema_type: None = None,
         pagination_type: Literal["limit_offset"],
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> OffsetPagination[ModelOrRowMappingT]: ...
+    ) -> "OffsetPagination[ModelOrRowMappingT]": ...
 
     @overload
     def to_schema(
         self,
-        data: Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[Any]] | Sequence[Mapping[str, object]],
+        data: "Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[Any]] | Sequence[Mapping[str, object]]",
         total: int | None = None,
-        filters: Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None = None,
+        filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
-        schema_type: type[ModelDTOT],
+        schema_type: "type[ModelDTOT]",
         pagination_type: Literal["limit_offset"],
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> OffsetPagination[ModelDTOT]: ...
+    ) -> "OffsetPagination[ModelDTOT]": ...
 
     @overload
     def to_schema(
         self,
         data: CursorPagination[Any],
         *,
-        schema_type: type[ModelDTOT],
+        schema_type: "type[ModelDTOT]",
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> CursorPagination[ModelDTOT]: ...
+    ) -> "CursorPagination[ModelDTOT]": ...
 
     def to_schema(
         self,
-        data: ModelOrRowMappingT
-        | Sequence[ModelOrRowMappingT]
-        | ModelProtocol
-        | Sequence[ModelProtocol]
-        | RowMapping
-        | Sequence[RowMapping]
-        | Row[Any]
-        | Sequence[Row[Any]]
-        | Mapping[str, object]
-        | Sequence[Mapping[str, object]]
-        | CursorPagination[Any],
+        data: "ModelOrRowMappingT | Sequence[ModelOrRowMappingT] | ModelProtocol | Sequence[ModelProtocol] | RowMapping | Sequence[RowMapping] | Row[Any] | Sequence[Row[Any]] | Mapping[str, object] | Sequence[Mapping[str, object]] | CursorPagination[Any]",
         total: int | None = None,
-        filters: Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None = None,
+        filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
-        schema_type: type[ModelDTOT] | None = None,
+        schema_type: "type[ModelDTOT] | None" = None,
         pagination_type: Literal["limit_offset", "cursor"] | None = None,
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> (
-        ModelOrRowMappingT
-        | OffsetPagination[ModelOrRowMappingT]
-        | ModelDTOT
-        | OffsetPagination[ModelDTOT]
-        | CursorPagination[ModelOrRowMappingT]
-        | CursorPagination[ModelDTOT]
-        | OffsetPagination[Row[Any]]
-    ):
+    ) -> "ModelOrRowMappingT | OffsetPagination[ModelOrRowMappingT] | ModelDTOT | OffsetPagination[ModelDTOT] | CursorPagination[ModelOrRowMappingT] | CursorPagination[ModelDTOT] | OffsetPagination[Row[Any]]":
         """Convert ORM model instance(s) into ``schema_type``, ``OffsetPagination``, or ``CursorPagination``."""
         _ = format
         if isinstance(data, CursorPagination):
@@ -646,7 +626,7 @@ def _decode_column_value(value: object) -> object:
 
 def _build_pagination[T](
     items: list[T],
-    filters: Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None,
+    filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None",
     total: int | None,
 ) -> OffsetPagination[T]:
     """Build an ``OffsetPagination`` using ``LimitOffsetFilter`` from ``filters`` and explicit ``total``."""

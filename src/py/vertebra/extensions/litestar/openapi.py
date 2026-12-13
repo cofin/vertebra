@@ -1,7 +1,5 @@
 """Configurable OpenAPI, Scalar, Swagger UI, Redoc, Elements, and AsyncAPI portal for Litestar."""
 
-from __future__ import annotations
-
 from typing import Any
 
 from vertebra.framework.openapi import (

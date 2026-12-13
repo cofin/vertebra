@@ -1,7 +1,5 @@
 """PostgreSQL notification transport, active subscription streaming, and message builders."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import contextlib
@@ -90,7 +88,7 @@ class _PostgresNotificationSourceBase[
         driver: DriverT,
         config: PostgresNotifyConfig | None = None,
         *,
-        change_feed: ChangeFeed | None = None,
+        change_feed: "ChangeFeed | None" = None,
         queue_capacity: int = 1024,
         reconnect: bool = False,
     ) -> None:
@@ -116,7 +114,7 @@ class _PostgresNotificationSourceBase[
         self._listening = False
 
     @property
-    def change_feed(self) -> ChangeFeed | None:
+    def change_feed(self) -> "ChangeFeed | None":
         """Return the optional feed used to wrap and hydrate notification payloads."""
         return self._change_feed
 
@@ -206,10 +204,10 @@ class AsyncPostgresNotificationSource(
 
     def __init__(
         self,
-        driver: AsyncPostgresNotificationDriver,
+        driver: "AsyncPostgresNotificationDriver",
         config: PostgresNotifyConfig | None = None,
         *,
-        change_feed: ChangeFeed | None = None,
+        change_feed: "ChangeFeed | None" = None,
         queue_capacity: int = 1024,
         reconnect: bool = False,
     ) -> None:
@@ -308,7 +306,7 @@ class AsyncPostgresNotificationSource(
 
     def _resolve_open_listener(
         self,
-    ) -> Callable[..., Awaitable[AsyncPostgresListener]]:
+    ) -> "Callable[..., Awaitable[AsyncPostgresListener]]":
         """Return the driver's async listener opener or raise NotSupportedError."""
         open_listener: Callable[..., Awaitable[AsyncPostgresListener]] | None = getattr(
             self._driver, "_open_notification_listener", None
@@ -320,7 +318,7 @@ class AsyncPostgresNotificationSource(
 
     async def _reconcile_initial_channels(
         self,
-        listener: AsyncPostgresListener,
+        listener: "AsyncPostgresListener",
         initial_channels: tuple[str, ...],
         generation: int,
     ) -> None:
@@ -346,7 +344,7 @@ class AsyncPostgresNotificationSource(
                     return
                 raise
 
-    def _schedule_detached_close(self, listener: AsyncPostgresListener) -> None:
+    def _schedule_detached_close(self, listener: "AsyncPostgresListener") -> None:
         """Schedule asynchronous listener teardown when an async-for loop exits via break or raise."""
         try:
             loop = asyncio.get_running_loop()
@@ -358,7 +356,7 @@ class AsyncPostgresNotificationSource(
         task.add_done_callback(self._pending_closes.discard)
 
     @staticmethod
-    async def _aclose_listener(listener: AsyncPostgresListener) -> None:
+    async def _aclose_listener(listener: "AsyncPostgresListener") -> None:
         """Close a detached AsyncPostgresListener suppressing teardown transport errors."""
         with contextlib.suppress(Exception):
             await listener.aclose()
@@ -386,10 +384,10 @@ class SyncPostgresNotificationSource(
 
     def __init__(
         self,
-        driver: SyncPostgresNotificationDriver,
+        driver: "SyncPostgresNotificationDriver",
         config: PostgresNotifyConfig | None = None,
         *,
-        change_feed: ChangeFeed | None = None,
+        change_feed: "ChangeFeed | None" = None,
         queue_capacity: int = 1024,
         reconnect: bool = False,
     ) -> None:
@@ -493,7 +491,7 @@ class SyncPostgresNotificationSource(
 
     def _resolve_open_listener(
         self,
-    ) -> Callable[..., SyncPostgresListener]:
+    ) -> "Callable[..., SyncPostgresListener]":
         """Return the driver's sync listener opener or raise NotSupportedError."""
         open_listener: Callable[..., SyncPostgresListener] | None = getattr(
             self._driver, "_open_sync_notification_listener", None
@@ -505,7 +503,7 @@ class SyncPostgresNotificationSource(
 
     def _reconcile_initial_channels(
         self,
-        listener: SyncPostgresListener,
+        listener: "SyncPostgresListener",
         initial_channels: tuple[str, ...],
         generation: int,
     ) -> None:
@@ -650,7 +648,7 @@ class _PostgresNotificationStream(AsyncIterator[NotificationEvent]):
         if listener is not None:
             self._source._schedule_detached_close(listener)
 
-    def _detach_listener(self) -> AsyncPostgresListener | None:
+    def _detach_listener(self) -> "AsyncPostgresListener | None":
         """Mark the stream closed, release active generation state, and return the listener."""
         if self._closed:
             return None

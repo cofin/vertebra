@@ -1,7 +1,5 @@
 """Opt-in MCP HTTP authorization with application-owned issuers and credential providers."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import hashlib
@@ -88,7 +86,7 @@ class OAuthServerMetadata(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             raise MCPAuthError("OAuth private_key_jwt metadata must declare an asymmetric signing algorithm")
 
     @classmethod
-    def from_document(cls, document: Mapping[str, Any], *, issuer: str, token_endpoint: str) -> OAuthServerMetadata:
+    def from_document(cls, document: Mapping[str, Any], *, issuer: str, token_endpoint: str) -> "OAuthServerMetadata":
         """Accept metadata only when its issuer and endpoint match application registration."""
         if document.get("issuer") != issuer or document.get("token_endpoint") != token_endpoint:
             raise MCPAuthError("OAuth metadata does not match the registered issuer and token endpoint")
@@ -186,7 +184,7 @@ class MCPAuthPolicy:
         *,
         resource: str,
         metadata: OAuthServerMetadata,
-        verify_access: _VerifyToken,
+        verify_access: "_VerifyToken",
         scopes: tuple[str, ...] = (),
         tool_scopes: Mapping[str, Sequence[str]] | None = None,
         allowed_origins: Sequence[str] | None = None,
@@ -274,7 +272,7 @@ class MCPAuthPolicy:
 
     def authorize_tool_call(
         self,
-        identity: CallerIdentity,
+        identity: "CallerIdentity",
         tool_name: str,
         *,
         required_scopes: Sequence[str] = (),
@@ -327,7 +325,7 @@ class MCPAuthPolicy:
         headers: Mapping[str, str],
         *,
         validated_origin: str | None = None,
-    ) -> CallerIdentity | MCPHttpResponse:
+    ) -> "CallerIdentity | MCPHttpResponse":
         """Return a verified connection identity or a redacted bearer challenge."""
         raw_token = extract_bearer_token(headers)
         duplicates = getattr(headers, "duplicates", ())
@@ -370,7 +368,7 @@ class MCPAuthPolicy:
             else:
                 self._verifications.pop(hashlib.sha256(token.encode()).digest(), None)
 
-    def _remember(self, digest: bytes, deadline: float, now: float, identity: CallerIdentity) -> None:
+    def _remember(self, digest: bytes, deadline: float, now: float, identity: "CallerIdentity") -> None:
         verifications = self._verifications
         with self._verifications_lock:
             verifications.pop(digest, None)
@@ -413,9 +411,9 @@ class OAuthClientRegistration(msgspec.Struct, frozen=True, kw_only=True):
 
     metadata: OAuthServerMetadata
     client_id: str
-    auth_method: _AuthMethod
-    secret_provider: _Credential | None = None
-    sign_assertion: _SignAssertion | None = None
+    auth_method: "_AuthMethod"
+    secret_provider: "_Credential | None" = None
+    sign_assertion: "_SignAssertion | None" = None
     signing_algorithm: str | None = None
 
     def __post_init__(self) -> None:
@@ -486,9 +484,9 @@ class EnterpriseIdentity(msgspec.Struct, frozen=True, kw_only=True):
     """Enterprise SSO identity and issuer-specific verification for the ID-JAG exchange."""
 
     registration: OAuthClientRegistration
-    identity_assertion: _Credential
-    verify_identity: _VerifyToken
-    verify_grant: _VerifyToken
+    identity_assertion: "_Credential"
+    verify_identity: "_VerifyToken"
+    verify_grant: "_VerifyToken"
 
 
 class MCPAuthPreview(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -505,7 +503,7 @@ async def discover_mcp_oauth_metadata(
     *,
     issuer: str,
     token_endpoint: str,
-    client: AsyncHttpRequester | None = None,
+    client: "AsyncHttpRequester | None" = None,
     resource_metadata_url: str | None = None,
 ) -> OAuthServerMetadata:
     """Discover authorization metadata without changing the preregistered credential destination.
@@ -555,8 +553,8 @@ class MCPTokenProvider:
         *,
         resource: str,
         registration: OAuthClientRegistration,
-        verify_access: _VerifyToken,
-        client: AsyncHttpRequester | None = None,
+        verify_access: "_VerifyToken",
+        client: "AsyncHttpRequester | None" = None,
         scopes: tuple[str, ...] = (),
         enterprise: EnterpriseIdentity | None = None,
         max_cache_seconds: float = 60,
@@ -960,7 +958,7 @@ async def _verified(
     return principal
 
 
-def _requester(client: AsyncHttpRequester | None) -> AsyncHttpRequester:
+def _requester(client: "AsyncHttpRequester | None") -> "AsyncHttpRequester":
     """Return ``client`` or a new native client, refusing one that follows redirects."""
     if client is None:
         return AsyncHttpClient(follow_redirects=False)
@@ -969,7 +967,7 @@ def _requester(client: AsyncHttpRequester | None) -> AsyncHttpRequester:
     return client
 
 
-async def _get_metadata(client: AsyncHttpRequester, *urls: str) -> Mapping[str, Any]:
+async def _get_metadata(client: "AsyncHttpRequester", *urls: str) -> Mapping[str, Any]:
     for url in dict.fromkeys(urls):
         try:
             response = await client.request("GET", url, headers={"Accept": "application/json"})

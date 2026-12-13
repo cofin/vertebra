@@ -1,7 +1,5 @@
 """Shared ASGI response header helpers for Starlette and FastAPI offload middleware."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -18,7 +16,7 @@ __all__ = (
 )
 
 
-def encode_str_headers(headers: Sequence[tuple[str, str]]) -> list[tuple[bytes, bytes]]:
+def encode_str_headers(headers: "Sequence[tuple[str, str]]") -> list[tuple[bytes, bytes]]:
     """Encode string header pairs into lowercase latin-1 ASGI byte tuples."""
     return [(key.lower().encode("latin-1"), value.encode("latin-1")) for key, value in headers]
 
@@ -49,7 +47,7 @@ def merge_vary_header(target: list[tuple[bytes, bytes]], value: bytes) -> None:
 
 def append_missing_headers(
     target: list[tuple[bytes, bytes]],
-    additions: Sequence[tuple[bytes, bytes]],
+    additions: "Sequence[tuple[bytes, bytes]]",
 ) -> None:
     """Append missing byte header pairs to ``target`` in place, merging ``Vary`` tokens."""
     existing = {key.lower() for key, _ in target}
@@ -64,8 +62,8 @@ def append_missing_headers(
 
 
 def append_missing_str_headers(
-    base_headers: Sequence[tuple[str, str]],
-    extra_headers: Sequence[tuple[str, str]],
+    base_headers: "Sequence[tuple[str, str]]",
+    extra_headers: "Sequence[tuple[str, str]]",
 ) -> list[tuple[str, str]]:
     """Return a copy of ``base_headers`` with missing string headers from ``extra_headers`` appended."""
     existing = {key.lower() for key, _ in base_headers}
@@ -79,8 +77,8 @@ def append_missing_str_headers(
 
 
 def append_missing_byte_headers(
-    base_headers: Sequence[tuple[bytes, bytes]],
-    extra_headers: Sequence[tuple[str, str]],
+    base_headers: "Sequence[tuple[bytes, bytes]]",
+    extra_headers: "Sequence[tuple[str, str]]",
 ) -> list[tuple[bytes, bytes]]:
     """Return a copy of ``base_headers`` with missing latin-1 encoded ``extra_headers`` appended."""
     existing = {key.lower() for key, _ in base_headers}
@@ -93,7 +91,7 @@ def append_missing_byte_headers(
     return merged
 
 
-def get_header_value(headers: Sequence[tuple[bytes, bytes]], name: bytes) -> bytes | None:
+def get_header_value(headers: "Sequence[tuple[bytes, bytes]]", name: bytes) -> bytes | None:
     """Return the first byte header value matching ``name`` case-insensitively, or ``None``."""
     target = name.lower()
     for key, val in headers:

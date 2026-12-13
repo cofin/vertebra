@@ -1,7 +1,5 @@
 """Framework-neutral Vite asset manifest resolution, HMR tags, and client path helpers."""
 
-from __future__ import annotations
-
 import html
 import threading
 from collections.abc import Mapping
@@ -258,7 +256,7 @@ class VitePlugin(InitPlugin):
         """Managed ``FragmentEngine`` associated with this plugin's ``ViteBridge``."""
         return self._bridge.fragment_engine
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register the Vite bridge and fragment engine in the module registry, app state, and DI."""
         register_vite_bridge(self._bridge, self._name)
         app_config.state[self._state_key] = self._bridge

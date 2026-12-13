@@ -1,7 +1,5 @@
 """CLI entrypoint for standalone SQL and ORM adapter benchmarks."""
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 import sys

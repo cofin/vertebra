@@ -1,7 +1,5 @@
 """Core protocol encoding, mutation batching, and Arrow/ObjectStore utilities for Cloud Spanner."""
 
-from __future__ import annotations
-
 import base64
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
@@ -33,7 +31,7 @@ class SpannerCore:
     """Stateless protocol encoding, mutation chunking, and Arrow/ObjectStore helpers for Cloud Spanner."""
 
     @staticmethod
-    def create_sync_rust_client(config: SpannerConfig) -> _RustSyncSpannerClient:
+    def create_sync_rust_client(config: SpannerConfig) -> "_RustSyncSpannerClient":
         """Instantiate the native Rust `SyncSpannerClient` from `config`."""
         spanner_mod = ensure_module("vertebra._spanner", package="vertebra-core[spanner]", extra="spanner")
         client: _RustSyncSpannerClient = spanner_mod.SyncSpannerClient(
@@ -52,7 +50,7 @@ class SpannerCore:
         return client
 
     @staticmethod
-    def create_async_rust_client(config: SpannerConfig) -> _RustAsyncSpannerClient:
+    def create_async_rust_client(config: SpannerConfig) -> "_RustAsyncSpannerClient":
         """Instantiate the native Rust `AsyncSpannerClient` from `config`."""
         spanner_mod = ensure_module("vertebra._spanner", package="vertebra-core[spanner]", extra="spanner")
         client: _RustAsyncSpannerClient = spanner_mod.AsyncSpannerClient(

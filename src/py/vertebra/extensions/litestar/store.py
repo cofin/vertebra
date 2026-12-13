@@ -1,7 +1,5 @@
 """Vertebra Store adapter for Litestar response caching and AsyncCacheStore-backed KV stores."""
 
-from __future__ import annotations
-
 import math
 import os
 import time
@@ -100,8 +98,8 @@ class ObjectStoreFileSystemAdapter:
 
 def swap_response_cache_store(
     app: Any,
-    store: MemoryStore | None = None,
-) -> MemoryStore | None:
+    store: "MemoryStore | None" = None,
+) -> "MemoryStore | None":
     """Replace Litestar's default response_cache MemoryStore with Vertebra's MemoryStore."""
     stores = getattr(app, "stores", None)
     if stores is None:
@@ -246,7 +244,7 @@ class _AsyncCacheStoreAdapter:
 
     async def set_many(
         self,
-        mapping: Mapping[str, str | bytes],
+        mapping: "Mapping[str, str | bytes]",
         expires_in: int | timedelta | None = None,
     ) -> None:
         """Store multiple key-value pairs with an optional shared expiration duration."""
@@ -257,7 +255,7 @@ class _AsyncCacheStoreAdapter:
         }
         await self._cache.set_many(encoded, ttl=ttl_seconds(expires_in))
 
-    async def get_many(self, keys: Sequence[str]) -> dict[str, bytes | None]:
+    async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes | None]:
         """Retrieve multiple keys in a single batch dictionary."""
         if not keys:
             return {}
@@ -411,7 +409,7 @@ class _ObjectKVStoreImpl:
         if namespace is not None:
             self._prefix += validate_identifier(namespace, "namespace", allow_dots=False, allow_hyphens=True) + "/"
 
-    def with_namespace(self, namespace: str) -> ObjectKVStore:
+    def with_namespace(self, namespace: str) -> "ObjectKVStore":
         """Return an isolated child sharing this store's backend."""
         child = type(self)(self._store, namespace=namespace)
         child._prefix = self._prefix + child._prefix.removeprefix("vertebra-store/")

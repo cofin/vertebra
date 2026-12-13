@@ -1,7 +1,5 @@
 """Litestar ASGI response serialization, pathsend checks, SSE offload, and upload cleanup."""
 
-from __future__ import annotations
-
 import contextlib
 import enum
 import inspect

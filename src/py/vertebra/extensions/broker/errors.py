@@ -1,7 +1,5 @@
 """Typed exception hierarchy for shared-memory broker attachment and lease errors."""
 
-from __future__ import annotations
-
 from vertebra.typing import VertebraError
 
 __all__ = (

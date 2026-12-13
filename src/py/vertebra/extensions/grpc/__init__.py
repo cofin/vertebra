@@ -1,7 +1,5 @@
 """Native gRPC extension for Vertebra supporting msgspec.Struct RPCs and Protobuf v3 schema generation."""
 
-from __future__ import annotations
-
 from vertebra.extensions.grpc.framing import (
     decode_lpm_frames,
     encode_lpm_frame,

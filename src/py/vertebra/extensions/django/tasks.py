@@ -1,7 +1,5 @@
 """Django 6.0+ django.tasks compatible TaskBackend."""
 
-from __future__ import annotations
-
 import asyncio
 import concurrent.futures
 import inspect
@@ -75,12 +73,12 @@ class TaskBackend(_BaseTaskBackend):
         return self._queue_service
 
     @property
-    def di_registry(self) -> DIRegistry | None:
+    def di_registry(self) -> "DIRegistry | None":
         """Bound DI registry when configured."""
         return self._di_registry
 
     @property
-    def app_di_context(self) -> DIContext | None:
+    def app_di_context(self) -> "DIContext | None":
         """Bound application DI context when configured."""
         return self._app_di_context
 
@@ -89,10 +87,10 @@ class TaskBackend(_BaseTaskBackend):
         """Maximum number of in-memory task result records retained per alias."""
         return self._max_results
 
-    def task(self, name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def task(self, name: str) -> "Callable[[Callable[..., Any]], Callable[..., Any]]":
         """Decorator to register a callable for testing or manual dispatch."""
 
-        def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        def decorator(fn: "Callable[..., Any]") -> "Callable[..., Any]":
             self._registered_callables[name] = fn
             self._queue_service.register(TaskDef(name=name, fn=fn, lane="io"))
             return fn
@@ -104,7 +102,7 @@ class TaskBackend(_BaseTaskBackend):
         task: Any,
         *args: Any,
         **kwargs: Any,
-    ) -> TaskResult[Any, Any]:
+    ) -> "TaskResult[Any, Any]":
         """Queue up a task to be executed synchronously."""
         prepared = self._prepare_enqueue(task, args, kwargs)
         envelope = self._queue_service.enqueue_sync(
@@ -121,7 +119,7 @@ class TaskBackend(_BaseTaskBackend):
         task: Any,
         *args: Any,
         **kwargs: Any,
-    ) -> TaskResult[Any, Any]:
+    ) -> "TaskResult[Any, Any]":
         """Queue up a task to be executed asynchronously."""
         prepared = self._prepare_enqueue(task, args, kwargs)
         envelope = await self._queue_service.enqueue(
@@ -133,7 +131,7 @@ class TaskBackend(_BaseTaskBackend):
         )
         return self._finalize_enqueue(prepared, envelope.task_id)
 
-    def get_result(self, result_id: str) -> TaskResult[Any, Any]:
+    def get_result(self, result_id: str) -> "TaskResult[Any, Any]":
         """Retrieve a task result by id."""
         _, _, tasks_exc_mod = _ensure_django_tasks()
         record = self._lookup_record(result_id, touch=True)
@@ -152,7 +150,7 @@ class TaskBackend(_BaseTaskBackend):
         record = self._lookup_record(task_id)
         return record.priority if record is not None else None
 
-    async def aget_result(self, result_id: str) -> TaskResult[Any, Any]:
+    async def aget_result(self, result_id: str) -> "TaskResult[Any, Any]":
         """Retrieve a task result by id asynchronously."""
         return self.get_result(result_id)
 
@@ -224,8 +222,8 @@ class TaskBackend(_BaseTaskBackend):
         self,
         *,
         worker_id: str = "worker",
-        di_registry: DIRegistry | None = None,
-        app_di_context: DIContext | None = None,
+        di_registry: "DIRegistry | None" = None,
+        app_di_context: "DIContext | None" = None,
     ) -> Any:
         """Synchronously execute the next queued task and record its result."""
         try:
@@ -253,8 +251,8 @@ class TaskBackend(_BaseTaskBackend):
         self,
         *,
         worker_id: str = "worker",
-        di_registry: DIRegistry | None = None,
-        app_di_context: DIContext | None = None,
+        di_registry: "DIRegistry | None" = None,
+        app_di_context: "DIContext | None" = None,
     ) -> Any:
         """Asynchronously execute the next queued task and record its result."""
         envelopes = await self._queue_service.backend.dequeue(["cpu", "io", "agent"], batch_size=1)
@@ -282,7 +280,7 @@ class TaskBackend(_BaseTaskBackend):
         else:
             return res
 
-    def _store_record(self, record: _TaskRecord) -> None:
+    def _store_record(self, record: "_TaskRecord") -> None:
         """Insert or update ``record`` in the bounded LRU result map and persist externally if configured."""
         with _RESULTS_LOCK:
             self._results[record.id] = record
@@ -291,7 +289,7 @@ class TaskBackend(_BaseTaskBackend):
                 self._results.popitem(last=False)
         self._persist_record(record)
 
-    def _persist_record(self, record: _TaskRecord) -> None:
+    def _persist_record(self, record: "_TaskRecord") -> None:
         """Persist ``record`` to an attached ``result_store`` or queue backend hook when supported."""
         targets = (self._result_store, self._queue_service.backend)
         for target in targets:
@@ -303,7 +301,7 @@ class TaskBackend(_BaseTaskBackend):
                     hook(record.id, record)
                     return
 
-    def _load_persisted_record(self, result_id: str) -> _TaskRecord | None:
+    def _load_persisted_record(self, result_id: str) -> "_TaskRecord | None":
         """Fetch a persisted task record from an attached ``result_store`` or queue backend hook."""
         targets = (self._result_store, self._queue_service.backend)
         for target in targets:
@@ -317,7 +315,7 @@ class TaskBackend(_BaseTaskBackend):
         return None
 
     @staticmethod
-    def _resolve_lane(queue_name: str) -> TaskLane:
+    def _resolve_lane(queue_name: str) -> "TaskLane":
         """Map a Django queue name onto a Vertebra execution lane."""
         if queue_name == "cpu":
             return "cpu"
@@ -330,7 +328,7 @@ class TaskBackend(_BaseTaskBackend):
         task: Any,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
-    ) -> _PreparedEnqueue:
+    ) -> "_PreparedEnqueue":
         """Validate ``task``, register it if needed, and resolve enqueue parameters."""
         _, tasks_base_mod, _ = _ensure_django_tasks()
         if hasattr(task, "validate_task") or hasattr(task, "func"):
@@ -370,7 +368,7 @@ class TaskBackend(_BaseTaskBackend):
             enqueued_at=now,
         )
 
-    def _finalize_enqueue(self, prepared: _PreparedEnqueue, task_id: str) -> TaskResult[Any, Any]:
+    def _finalize_enqueue(self, prepared: "_PreparedEnqueue", task_id: str) -> "TaskResult[Any, Any]":
         """Store a newly enqueued task record and return its Django ``TaskResult``."""
         tasks_mod, _, _ = _ensure_django_tasks()
         record = _TaskRecord(
@@ -387,7 +385,7 @@ class TaskBackend(_BaseTaskBackend):
         self._store_record(record)
         return self._build_result(record)
 
-    def _lookup_record(self, task_id: str, *, touch: bool = False) -> _TaskRecord | None:
+    def _lookup_record(self, task_id: str, *, touch: bool = False) -> "_TaskRecord | None":
         """Return the tracked or persisted ``_TaskRecord`` for ``task_id``, if present."""
         with _RESULTS_LOCK:
             record = self._results.get(task_id)
@@ -400,7 +398,7 @@ class TaskBackend(_BaseTaskBackend):
     def _resolve_task_metadata(
         self,
         task: Any,
-    ) -> tuple[str, Callable[..., Any] | None, str, int, datetime | None]:
+    ) -> "tuple[str, Callable[..., Any] | None, str, int, datetime | None]":
         if hasattr(task, "module_path"):
             return (
                 task.module_path,
@@ -419,7 +417,7 @@ class TaskBackend(_BaseTaskBackend):
         func = self._registered_callables.get(task_name)
         return (task_name, func, "default", 0, None)
 
-    def _build_result(self, record: _TaskRecord) -> TaskResult[Any, Any]:
+    def _build_result(self, record: "_TaskRecord") -> "TaskResult[Any, Any]":
         tasks_mod, _, _ = _ensure_django_tasks()
         result: TaskResult[Any, Any] = tasks_mod.TaskResult(
             task=record.task,
@@ -440,14 +438,14 @@ class TaskBackend(_BaseTaskBackend):
         return result
 
 
-_SHARED_RESULTS: dict[str, OrderedDict[str, _TaskRecord]] = {}
+_SHARED_RESULTS: "dict[str, OrderedDict[str, _TaskRecord]]" = {}
 _RESULTS_LOCK = threading.Lock()
 
 
 class _TaskRecord(msgspec.Struct, kw_only=True):
     task: Any
     id: str
-    status: TaskResultStatus
+    status: "TaskResultStatus"
     enqueued_at: datetime
     started_at: datetime | None = None
     finished_at: datetime | None = None
@@ -457,7 +455,7 @@ class _TaskRecord(msgspec.Struct, kw_only=True):
     queue_name: str = "default"
     priority: int = 0
     backend: str = "default"
-    errors: list[TaskError] = msgspec.field(default_factory=list)
+    errors: "list[TaskError]" = msgspec.field(default_factory=list)
     worker_ids: list[str] = msgspec.field(default_factory=list)
     return_value: Any = None
 
@@ -469,7 +467,7 @@ class _PreparedEnqueue(msgspec.Struct, frozen=True):
     kwargs: dict[str, Any]
     queue_name: str
     priority: int
-    lane: TaskLane
+    lane: "TaskLane"
     scheduled_at: float | None
     enqueued_at: datetime
 

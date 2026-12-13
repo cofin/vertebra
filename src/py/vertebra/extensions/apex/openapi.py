@@ -1,7 +1,5 @@
 """ORDS REST catalog and Oracle 26ai JSON Relational Duality View OpenAPI/MCP generator."""
 
-from __future__ import annotations
-
 import re
 import urllib.parse
 from collections.abc import Callable
@@ -122,7 +120,7 @@ class ORDSMCPSynthesizer:
 
     def __init__(
         self,
-        generator: ApexOpenAPIGenerator,
+        generator: "ApexOpenAPIGenerator",
         transport: ORDSTransportProtocol | None = None,
     ) -> None:
         self.generator = generator

@@ -1,7 +1,5 @@
 """Framework-neutral offload specs, CORS/OpenAPI evaluators, and worker offload detection."""
 
-from __future__ import annotations
-
 import os
 import re
 from collections.abc import Mapping, Sequence

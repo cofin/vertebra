@@ -1,7 +1,5 @@
 """Redis RESP3 driver, topology routing, client-side caching, and pub/sub multiplexing."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.utils.module_loader import lazy_exports

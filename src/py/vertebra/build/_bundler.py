@@ -1,7 +1,5 @@
 """Public Python facade over the optional ``vertebra._bundler`` Rust extension."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.utils.module_loader import ensure_module

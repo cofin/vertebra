@@ -1,7 +1,5 @@
 """SQLite 3.45+ WAL configuration with memory-mapped I/O and SHM broker leasing."""
 
-from __future__ import annotations
-
 import os
 from pathlib import Path
 from typing import Any, ClassVar, Self

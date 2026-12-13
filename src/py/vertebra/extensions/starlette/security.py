@@ -1,7 +1,5 @@
 """Security guards, JWT/JWKS authentication, CSRF, and rate limiting for Starlette and FastAPI apps."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
@@ -88,7 +86,7 @@ class _JWTAuthBackendImpl:
         )
         self._header_name = header_name.lower()
 
-    async def authenticate(self, conn: Any) -> tuple[AuthCredentials, Any] | None:
+    async def authenticate(self, conn: Any) -> "tuple[AuthCredentials, Any] | None":
         """Validate Bearer JWT token on ``conn``, raising ``AuthenticationError`` on invalid credentials."""
         headers = getattr(conn, "headers", None) or {}
         auth_val = headers.get(self._header_name)

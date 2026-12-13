@@ -1,7 +1,5 @@
 """HTTP transport, header validation, CORS, and ETag handler mixin for ``MCPCore``."""
 
-from __future__ import annotations
-
 import contextlib
 import functools
 import secrets
@@ -145,7 +143,7 @@ class HttpHandlers(CoreBase):
         self,
         *,
         lower_headers: LoweredHeaders,
-        negotiated: NegotiatedProtocol,
+        negotiated: "NegotiatedProtocol",
         frame_method: str | None,
         frame_id: Any,
         params: dict[str, Any],
@@ -241,11 +239,11 @@ class HttpHandlers(CoreBase):
         self,
         *,
         context: AgentContext,
-        negotiated: NegotiatedProtocol,
+        negotiated: "NegotiatedProtocol",
         header_version: str | None,
         meta_version: str | None,
         request_meta: dict[str, Any] | None,
-        session: MCPSession | None,
+        session: "MCPSession | None",
     ) -> None:
         context.metadata["mcp_protocol_version"] = negotiated.version
         context.metadata["mcp_stateless_mode"] = negotiated.stateless
@@ -267,13 +265,13 @@ class HttpHandlers(CoreBase):
         self,
         *,
         cacheable_frame: bool,
-        negotiated: NegotiatedProtocol,
+        negotiated: "NegotiatedProtocol",
         frame_kind: int,
         frame_method: str | None,
         params: dict[str, Any],
         context: AgentContext,
         if_none_match: str | None,
-        session: MCPSession | None,
+        session: "MCPSession | None",
     ) -> tuple[str | None, MCPHttpResponse | None]:
         if cacheable_frame and negotiated.stateless and frame_kind == FRAME_KIND_SINGLE_REQUEST and if_none_match:
             cached = self._cached_page(cast("str", frame_method), params, context)
@@ -304,11 +302,11 @@ class HttpHandlers(CoreBase):
         *,
         resp_bytes: bytes | None,
         context: AgentContext,
-        negotiated: NegotiatedProtocol,
+        negotiated: "NegotiatedProtocol",
         cacheable_frame: bool,
         current_etag: str | None,
         if_none_match: str | None,
-        session: MCPSession | None,
+        session: "MCPSession | None",
     ) -> MCPHttpResponse:
         final_version = str(context.metadata.get("mcp_negotiated_protocol_version", negotiated.version))
         resp_headers: dict[str, str] = {
@@ -556,7 +554,7 @@ class HttpHandlers(CoreBase):
     def _stateless_method_not_allowed() -> MCPHttpResponse:
         return MCPHttpResponse(status=405, headers={"Allow": "POST, OPTIONS"}, body=b"Method Not Allowed")
 
-    def _tool_parameter_headers(self, spec: ToolSpec) -> MCPParameterHeaders:
+    def _tool_parameter_headers(self, spec: "ToolSpec") -> MCPParameterHeaders:
         cached = self._parameter_headers.get(spec.name)
         if cached is not None and cached[0] is spec:
             return cached[1]

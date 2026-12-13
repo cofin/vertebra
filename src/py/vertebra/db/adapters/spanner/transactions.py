@@ -1,7 +1,5 @@
 """Synchronous and asynchronous snapshot and transaction contexts for Cloud Spanner."""
 
-from __future__ import annotations
-
 import random
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, Self
@@ -325,7 +323,7 @@ class _SpannerTransactionBase[
         return tuple(self._mutations)
 
     def cursor(
-        self: _SpannerTxCursorOwner[CursorT],
+        self: "_SpannerTxCursorOwner[CursorT]",
         *,
         request_tag: str | None = None,
     ) -> CursorT:
@@ -721,7 +719,7 @@ class _SpannerTxCursorOwner[CursorT](Protocol):
     """Read-only structural view of `_SpannerTransactionBase` for cursor typing."""
 
     @property
-    def _driver(self) -> SyncSpannerDriver | AsyncSpannerDriver: ...
+    def _driver(self) -> "SyncSpannerDriver | AsyncSpannerDriver": ...
 
     @property
     def _handle(self) -> _SpannerTxHandleShape[CursorT]: ...

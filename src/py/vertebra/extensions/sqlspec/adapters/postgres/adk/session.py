@@ -1,7 +1,5 @@
 """PostgreSQL ADK session and event stores."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -63,7 +61,7 @@ class _PostgresADKSessionSQLMixin(_ADKSessionStoreCore):
     def _quote_table(self, name: str) -> str:
         return pg_table_ref(name)
 
-    def _encode_session_timestamp(self, dt: datetime) -> datetime:
+    def _encode_session_timestamp(self, dt: "datetime") -> "datetime":
         return pg_ensure_utc(dt)
 
     def _build_sessions_ddl(self) -> str:
@@ -191,7 +189,7 @@ class _PostgresADKSessionSQLMixin(_ADKSessionStoreCore):
         app_name: str,
         user_id: str,
         session_id: str,
-        after_timestamp: datetime | None,
+        after_timestamp: "datetime | None",
         limit: int | None,
     ) -> tuple[str, list[Any]]:
         events_ref = pg_table_ref(self._events_table)
@@ -461,7 +459,7 @@ class PostgresSyncADKStore(_PostgresADKSessionSQLMixin, AdapterSyncADKStore):
 
     __slots__ = ()
 
-    def __init__(self, config: PostgresSyncConfig, *, read_config: PostgresSyncConfig | None = None) -> None:
+    def __init__(self, config: "PostgresSyncConfig", *, read_config: "PostgresSyncConfig | None" = None) -> None:
         """Initialize the synchronous PostgreSQL ADK session store."""
         super().__init__(config, read_config=read_config)
 
@@ -498,7 +496,7 @@ class PostgresAsyncADKStore(_PostgresADKSessionSQLMixin, AdapterAsyncADKStore):
 
     __slots__ = ()
 
-    def __init__(self, config: PostgresAsyncConfig, *, read_config: PostgresAsyncConfig | None = None) -> None:
+    def __init__(self, config: "PostgresAsyncConfig", *, read_config: "PostgresAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous PostgreSQL ADK session store."""
         super().__init__(config, read_config=read_config)
 

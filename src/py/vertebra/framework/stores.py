@@ -1,7 +1,5 @@
 """Framework key-value stores with monotonic TTL, Valkey RESP3 caching, and Redis backing."""
 
-from __future__ import annotations
-
 import inspect
 import sys
 from collections.abc import Mapping, Sequence
@@ -102,7 +100,7 @@ class BaseKeyValueStore:
     def __init__(
         self,
         *,
-        driver: AsyncValkeyDriver | AsyncRedisDriver | None = None,
+        driver: "AsyncValkeyDriver | AsyncRedisDriver | None" = None,
         key_prefix: str = "vertebra",
         client_tracking: bool = True,
         max_l1_entries: int = 4096,
@@ -123,7 +121,7 @@ class BaseKeyValueStore:
         )
 
     @property
-    def driver(self) -> AsyncValkeyDriver | AsyncRedisDriver | None:
+    def driver(self) -> "AsyncValkeyDriver | AsyncRedisDriver | None":
         """Underlying Valkey or Redis driver, or None for in-memory stores."""
         return self._cache.driver
 
@@ -140,7 +138,7 @@ class BaseKeyValueStore:
     @classmethod
     def from_valkey(
         cls,
-        config_or_url: ValkeyConfig | str,
+        config_or_url: "ValkeyConfig | str",
         *,
         key_prefix: str = "vertebra",
         client_tracking: bool = True,
@@ -159,7 +157,7 @@ class BaseKeyValueStore:
     @classmethod
     def from_redis(
         cls,
-        config_or_url: RedisConfig | str,
+        config_or_url: "RedisConfig | str",
         *,
         key_prefix: str = "vertebra",
         client_tracking: bool = True,
@@ -257,7 +255,7 @@ class BaseKeyValueStore:
         found = await self._cache.get_many(keys)
         return {key: found.get(key) for key in keys}
 
-    def namespace(self, prefix: str) -> NamespacedStore:
+    def namespace(self, prefix: str) -> "NamespacedStore":
         """Return a prefix-isolated NamespacedStore view over this store."""
         return NamespacedStore(self, prefix)
 
@@ -283,8 +281,8 @@ class ValkeyStore(BaseKeyValueStore):
 
     def __init__(
         self,
-        driver: AsyncValkeyDriver | None = None,
-        config_or_url: ValkeyConfig | str | None = None,
+        driver: "AsyncValkeyDriver | None" = None,
+        config_or_url: "ValkeyConfig | str | None" = None,
         *,
         key_prefix: str = "vertebra",
         client_tracking: bool = True,
@@ -331,8 +329,8 @@ class RedisStore(BaseKeyValueStore):
 
     def __init__(
         self,
-        driver: AsyncRedisDriver | None = None,
-        config_or_url: RedisConfig | str | None = None,
+        driver: "AsyncRedisDriver | None" = None,
+        config_or_url: "RedisConfig | str | None" = None,
         *,
         key_prefix: str = "vertebra",
         client_tracking: bool = True,
@@ -380,7 +378,7 @@ class MemoryStore(BaseKeyValueStore):
     def __init__(
         self,
         *,
-        driver: AsyncValkeyDriver | AsyncRedisDriver | None = None,
+        driver: "AsyncValkeyDriver | AsyncRedisDriver | None" = None,
         key_prefix: str = "vertebra",
         client_tracking: bool = False,
         max_l1_entries: int = 4096,
@@ -401,7 +399,7 @@ class KeyValueStore(BaseKeyValueStore):
     def __init__(
         self,
         *,
-        driver: AsyncValkeyDriver | AsyncRedisDriver | None = None,
+        driver: "AsyncValkeyDriver | AsyncRedisDriver | None" = None,
         key_prefix: str = "vertebra",
         client_tracking: bool = True,
         max_l1_entries: int = 4096,
@@ -553,7 +551,7 @@ class StoresPlugin(InitPlugin):
         msg = f"Unknown store alias {target!r}"
         raise KeyError(msg)
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Populate app_config.stores for automatic shutdown and register DI providers."""
         app_config.state["stores_plugin"] = self
         for name, store in self._stores.items():

@@ -1,7 +1,5 @@
 """Native synchronous PostgreSQL driver backed by ``vertebra._postgres``."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import logging
@@ -73,7 +71,7 @@ class SyncPostgreSQLDriver(
         "_tx_owns_conn",
     )
 
-    def connect(self) -> SyncPostgreSQLDriver:
+    def connect(self) -> "SyncPostgreSQLDriver":
         """Initialize or reopen the synchronous connection pool."""
         self._closed = False
         self._ensure_pool()
@@ -278,7 +276,7 @@ class SyncPostgreSQLDriver(
         if first_error is not None:
             raise first_error
 
-    def cursor(self, *, lazy_begin: bool = False) -> SyncPostgresCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> "SyncPostgresCursor":
         """Return a native synchronous cursor on the pinned session or pool without acquiring a lease."""
         self._ensure_open()
         if self._tx_conn is not None:
@@ -607,7 +605,7 @@ class SyncPostgreSQLDriver(
             return inserted
 
     @contextmanager
-    def copy_to(self, sql: str) -> Generator[SyncPostgresCopyOut]:
+    def copy_to(self, sql: str) -> "Generator[SyncPostgresCopyOut]":
         """Open a synchronous binary ``COPY ... TO STDOUT`` row stream over a pinned lease."""
         self._ensure_open()
         client, owns_client = self._acquire_session_client()
@@ -630,7 +628,7 @@ class SyncPostgreSQLDriver(
     def copy_from(
         self,
         sql: str,
-        rows: Iterable[Sequence[PostgresValue]],
+        rows: "Iterable[Sequence[PostgresValue]]",
         column_oids: Sequence[int] = (),
         *,
         batch_size: int = 1024,
@@ -659,7 +657,7 @@ class SyncPostgreSQLDriver(
         self,
         config: PostgresNotifyConfig | None = None,
         *,
-        change_feed: ChangeFeed | None = None,
+        change_feed: "ChangeFeed | None" = None,
         queue_capacity: int = 1024,
         reconnect: bool = False,
     ) -> SyncPostgresNotificationSource:
@@ -678,7 +676,7 @@ class SyncPostgreSQLDriver(
         self,
         config: PostgresNotifyConfig | None = None,
         *,
-        change_feed: ChangeFeed | None = None,
+        change_feed: "ChangeFeed | None" = None,
         queue_capacity: int = 1024,
         reconnect: bool = False,
     ) -> SyncPostgresNotificationSource:
@@ -690,7 +688,7 @@ class SyncPostgreSQLDriver(
             reconnect=reconnect,
         )
 
-    def _ensure_pool(self, *, force_refresh: bool = False) -> SyncPostgresPool:
+    def _ensure_pool(self, *, force_refresh: bool = False) -> "SyncPostgresPool":
         """Lazily construct and cache the native ``SyncPostgresPool``, rotating IAM tokens on expiry."""
         if self._pool is not None:
             if not callable(getattr(self._pool, "acquire", None)):
@@ -726,7 +724,7 @@ class SyncPostgreSQLDriver(
         self._publish_fast_pool()
         return pool
 
-    def _acquire_pool_client(self) -> SyncPostgresClient:
+    def _acquire_pool_client(self) -> "SyncPostgresClient":
         """Acquire a pooled client, refreshing IAM tokens once on authentication rejection."""
         pool = self._ensure_pool()
         try:
@@ -752,7 +750,7 @@ class SyncPostgreSQLDriver(
                 raise
         return client
 
-    def _acquire_session_client(self) -> tuple[SyncPostgresClient, bool]:
+    def _acquire_session_client(self) -> "tuple[SyncPostgresClient, bool]":
         """Return ``(client, owns_lease)`` pinning active transaction or tenant sessions."""
         self._ensure_open()
         if self._tx_conn is not None:
@@ -761,7 +759,7 @@ class SyncPostgreSQLDriver(
             return self._tenant_conn, False
         return self._acquire_pool_client(), True
 
-    def _release_pooled_client(self, client: SyncPostgresClient, *, evict: bool = False) -> None:
+    def _release_pooled_client(self, client: "SyncPostgresClient", *, evict: bool = False) -> None:
         """Return ``client`` to the pool or evict it when state cannot be trusted."""
         with contextlib.suppress(Exception):
             client.release_lease()
@@ -879,7 +877,7 @@ class SyncPostgreSQLDriver(
             if lease is not None:
                 self._release_pid_lease(lease)
 
-    def _open_direct_sync_client(self, feature: str = "operation") -> SyncPostgresClient:
+    def _open_direct_sync_client(self, feature: str = "operation") -> "SyncPostgresClient":
         """Open a dedicated non-pooled direct sync client."""
         self._ensure_open()
         direct_cfg = PostgreSQLCore.validate_direct_session_config(self.config, feature=feature)
@@ -915,7 +913,7 @@ class SyncPostgreSQLDriver(
         *,
         queue_capacity: int = 1024,
         reconnect: bool = False,
-    ) -> SyncPostgresListener:
+    ) -> "SyncPostgresListener":
         """Open a dedicated non-pooled listener synchronously and register it for cleanup."""
         client = self._open_direct_sync_client(feature="LISTEN/NOTIFY")
         try:
@@ -957,8 +955,8 @@ class _SyncPipelineLease:
 
     def __init__(
         self,
-        acquire: Callable[[], SyncPostgresClient],
-        release: Callable[[SyncPostgresClient, bool], None],
+        acquire: "Callable[[], SyncPostgresClient]",
+        release: "Callable[[SyncPostgresClient, bool], None]",
     ) -> None:
         self._acquire = acquire
         self._release = release
@@ -977,8 +975,8 @@ class _SyncPipelineLease:
     def pipeline_results(
         self,
         scope_id: int,
-        operations: Sequence[PostgresPipelineOperation],
-    ) -> tuple[PostgresPipelineOutcome, ...]:
+        operations: "Sequence[PostgresPipelineOperation]",
+    ) -> "tuple[PostgresPipelineOutcome, ...]":
         """Submit batched pipeline operations on the leased client."""
         client = self._client
         if client is None:

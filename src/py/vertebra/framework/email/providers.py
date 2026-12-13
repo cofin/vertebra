@@ -1,7 +1,5 @@
 """REST API transports and webhook verification for transactional email providers."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import binascii

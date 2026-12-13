@@ -1,7 +1,5 @@
 """Shared RESP3 Lua scripts for durable queue stores."""
 
-from __future__ import annotations
-
 from typing import Final
 
 __all__: tuple[str, ...] = ()

@@ -1,7 +1,5 @@
 """Litestar CLI ``run`` command launching the supervised Vertebra Rust runtime."""
 
-from __future__ import annotations
-
 import contextlib
 import os
 import sys
@@ -31,8 +29,8 @@ __all__: tuple[str, ...] = ()
 
 
 def build_litestar_run_command(
-    plugin: VertebraPlugin,
-    enter_lifespan: Callable[..., contextlib.AbstractContextManager[None]],
+    plugin: "VertebraPlugin",
+    enter_lifespan: "Callable[..., contextlib.AbstractContextManager[None]]",
 ) -> click.Command:
     """Build the Click ``run`` command that launches a Litestar app on the Vertebra supervisor."""
 

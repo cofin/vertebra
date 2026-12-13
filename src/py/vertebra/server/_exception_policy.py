@@ -1,7 +1,5 @@
 """Centralized exception resolution, traceback logging policy, and hook execution engine."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import inspect
@@ -86,7 +84,7 @@ class ExceptionDispatchContext(msgspec.Struct, frozen=True):
         msgspec.structs.force_setattr(self, "has_async_exception_hooks", async_exc)
         msgspec.structs.force_setattr(self, "has_custom_pipeline", custom)
 
-    def merge_route(self, route_ctx: ExceptionDispatchContext | None) -> ExceptionDispatchContext:
+    def merge_route(self, route_ctx: "ExceptionDispatchContext | None") -> "ExceptionDispatchContext":
         """Merge a route-scoped context over this context while preserving error_handler."""
         if route_ctx is None or (
             not route_ctx.exception_handlers
@@ -146,7 +144,7 @@ def classify_exception_logging(
 
 def log_exception_event(
     exc: Exception,
-    request: Request | _AsyncErrorStub,
+    request: "Request | _AsyncErrorStub",
     *,
     status_code: int,
     mode: ExceptionLogMode,
@@ -181,7 +179,7 @@ def log_exception_event(
 
 def apply_before_send_sync(
     response: Any,
-    request: Request | _AsyncErrorStub,
+    request: "Request | _AsyncErrorStub",
     hooks: Sequence[BeforeSendHookHandler],
 ) -> Any:
     """Run before_send hooks sequentially in synchronous dispatch, preserving request_id."""
@@ -200,7 +198,7 @@ def apply_before_send_sync(
 
 async def apply_before_send_async(
     response: Any,
-    request: Request | _AsyncErrorStub,
+    request: "Request | _AsyncErrorStub",
     hooks: Sequence[BeforeSendHookHandler],
 ) -> Any:
     """Run before_send hooks sequentially in asynchronous dispatch, preserving request_id."""
@@ -219,7 +217,7 @@ async def apply_before_send_async(
 
 def handle_exception_sync(
     exc: Exception,
-    request: Request | _AsyncErrorStub,
+    request: "Request | _AsyncErrorStub",
     ctx: ExceptionDispatchContext | None = None,
     *,
     coerce_response: Callable[..., Any] | None = None,
@@ -286,7 +284,7 @@ def handle_exception_sync(
 
 async def handle_exception_async(
     exc: Exception,
-    request: Request | _AsyncErrorStub,
+    request: "Request | _AsyncErrorStub",
     ctx: ExceptionDispatchContext | None = None,
     *,
     coerce_response: Callable[..., Any] | None = None,
@@ -412,7 +410,7 @@ def _finalize_before_send_step(current: Any, updated: Any, req_id: int, status_c
 
 def _prepare_exception_dispatch(
     exc: Exception,
-    request: Request | _AsyncErrorStub,
+    request: "Request | _AsyncErrorStub",
     ctx: ExceptionDispatchContext | None,
 ) -> _PreparedExceptionDispatch:
     """Collapse, normalize, and match an exception handler without performing any I/O."""
@@ -447,7 +445,7 @@ def _prepare_exception_dispatch(
 def _finalize_exception_response(
     raw_response: Any,
     prepared: _PreparedExceptionDispatch,
-    request: Request | _AsyncErrorStub,
+    request: "Request | _AsyncErrorStub",
     *,
     effective_matched: ExceptionHandler | None,
     already_logged: bool,
@@ -486,7 +484,7 @@ def _normalize_validation_error(
     exc: Exception,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler],
     *,
-    request: Request | _AsyncErrorStub | None = None,
+    request: "Request | _AsyncErrorStub | None" = None,
 ) -> Exception:
     """Wrap unmapped ParamValidationError and msgspec.ValidationError into ValidationException."""
     if not isinstance(exc, msgspec.ValidationError):
@@ -543,7 +541,7 @@ def _resolve_sync_awaitable(awaitable: Any, label: str) -> Any:
 
 
 def _build_fallback_500(
-    request: Request | _AsyncErrorStub,
+    request: "Request | _AsyncErrorStub",
     exc: Exception,
     *,
     debug: bool,
@@ -623,7 +621,7 @@ def _default_coerce_response(
     )
 
 
-def _extract_request_context(request: Request | _AsyncErrorStub) -> tuple[str, str, int, str]:
+def _extract_request_context(request: "Request | _AsyncErrorStub") -> tuple[str, str, int, str]:
     """Extract (method, path, request_id, trace_suffix) for structured exception logging."""
     method = request.method or "-"
     path = request.path or "-"
@@ -633,7 +631,7 @@ def _extract_request_context(request: Request | _AsyncErrorStub) -> tuple[str, s
     return method, path, request_id, trace_suffix
 
 
-def _extract_trace_id(request: Request | _AsyncErrorStub) -> str | None:
+def _extract_trace_id(request: "Request | _AsyncErrorStub") -> str | None:
     """Extract an active trace identifier from Vertebra TraceContext, OpenTelemetry, or request headers."""
     active_ctx = TraceContext.current()
     if active_ctx is not None and active_ctx.trace_id:

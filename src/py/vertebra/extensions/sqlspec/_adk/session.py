@@ -1,7 +1,5 @@
 """Shared template-method ADK session and event store bases for SQLSpec adapters."""
 
-from __future__ import annotations
-
 import logging
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -253,7 +251,7 @@ class _ADKSessionStoreCore(_ADKSQLMixin):
         app_name: str,
         user_id: str | None = None,
         *,
-        order_by: SessionOrderBy = "update_time",
+        order_by: "SessionOrderBy" = "update_time",
         descending: bool = True,
         limit: int | None = None,
         offset: int | None = None,
@@ -492,7 +490,7 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
         app_name: str,
         user_id: str | None = None,
         *,
-        order_by: SessionOrderBy = "update_time",
+        order_by: "SessionOrderBy" = "update_time",
         descending: bool = True,
         limit: int | None = None,
         offset: int | None = None,
@@ -692,10 +690,10 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
             self._commit_sync(driver)
             return rows_affected(res)
 
-    def _begin_session_write_sync(self, driver: Any) -> AbstractContextManager[None]:
+    def _begin_session_write_sync(self, driver: Any) -> "AbstractContextManager[None]":
         return implicit_write_tx_sync(driver, self._commit_sync)
 
-    def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
+    def _provide_state_read_session_sync(self) -> "AbstractContextManager[Any]":
         return cast("AbstractContextManager[Any]", self._config.provide_session(**self._read_session_kwargs_map))
 
     @returns_when_table_missing(None)
@@ -868,7 +866,7 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
         app_name: str,
         user_id: str | None = None,
         *,
-        order_by: SessionOrderBy = "update_time",
+        order_by: "SessionOrderBy" = "update_time",
         descending: bool = True,
         limit: int | None = None,
         offset: int | None = None,
@@ -1072,10 +1070,10 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
             await self._commit_async(driver)
             return rows_affected(res)
 
-    def _begin_session_write_async(self, driver: Any) -> AbstractAsyncContextManager[None]:
+    def _begin_session_write_async(self, driver: Any) -> "AbstractAsyncContextManager[None]":
         return implicit_write_tx_async(driver, self._commit_async)
 
-    def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
+    def _provide_state_read_session_async(self) -> "AbstractAsyncContextManager[Any]":
         return cast("AbstractAsyncContextManager[Any]", self._config.provide_session(**self._read_session_kwargs_map))
 
     @returns_when_table_missing_async(None)

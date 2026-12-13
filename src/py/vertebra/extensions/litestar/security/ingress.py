@@ -1,7 +1,5 @@
 """Trusted mTLS and XFCC ingress identity authentication mechanism."""
 
-from __future__ import annotations
-
 import ipaddress
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
@@ -36,12 +34,12 @@ class IngressIdentitySlot:
         self,
         name: str = "ingress_identity",
         *,
-        header_names: Sequence[str] = (
+        header_names: "Sequence[str]" = (
             "x-forwarded-client-cert",
             "ssl-client-subject-dn",
             "x-client-ssl-san-uri",
         ),
-        trusted_proxies: Sequence[str] = (),
+        trusted_proxies: "Sequence[str]" = (),
     ) -> None:
         """Initialize the ingress identity slot with target header names and optional CIDR allowlist."""
         self._sec_mod = ensure_module("litestar_security", package="litestar-security")
@@ -49,7 +47,7 @@ class IngressIdentitySlot:
         self._header_names = tuple(h.lower() for h in header_names)
         self._trusted_proxies = _parse_trusted_proxies(trusted_proxies)
 
-    def extract(self, connection: ASGIConnection[Any, Any, Any, Any]) -> Any:
+    def extract(self, connection: "ASGIConnection[Any, Any, Any, Any]") -> Any:
         """Extract ingress identity header from connection headers when peer is trusted."""
         sec_mod = self._sec_mod
         if not _is_trusted_peer(connection, self._trusted_proxies):
@@ -69,8 +67,8 @@ class IngressIdentityAuthenticator:
     def __init__(
         self,
         *,
-        trusted_san_prefixes: Sequence[str] = (),
-        trusted_proxies: Sequence[str] = (),
+        trusted_san_prefixes: "Sequence[str]" = (),
+        trusted_proxies: "Sequence[str]" = (),
         name: str = "ingress",
         slot: str = "ingress_identity",
         participates_by_default: bool = True,
@@ -86,7 +84,7 @@ class IngressIdentityAuthenticator:
     async def authenticate(
         self,
         credential: Any,
-        connection: ASGIConnection[Any, Any, Any, Any],
+        connection: "ASGIConnection[Any, Any, Any, Any]",
     ) -> Any:
         """Verify the presented ingress certificate or XFCC headers."""
         sec_mod = self._sec_mod
@@ -147,7 +145,7 @@ class IngressIdentityResolver:
 
     def __init__(
         self,
-        principal_factory: Callable[[dict[str, Any]], Any] | None = None,
+        principal_factory: "Callable[[dict[str, Any]], Any] | None" = None,
     ) -> None:
         """Initialize the identity resolver with an optional principal factory."""
         self._sec_mod = ensure_module("litestar_security", package="litestar-security")
@@ -171,15 +169,15 @@ class IngressIdentityResolver:
 
 def create_ingress_identity_mechanism(
     *,
-    trusted_san_prefixes: Sequence[str] = (),
-    trusted_proxies: Sequence[str] = (),
+    trusted_san_prefixes: "Sequence[str]" = (),
+    trusted_proxies: "Sequence[str]" = (),
     scheme_name: str = "IngressIdentity",
-    security_scheme: SecurityScheme | None = None,
-    principal_factory: Callable[[dict[str, Any]], Any] | None = None,
+    security_scheme: "SecurityScheme | None" = None,
+    principal_factory: "Callable[[dict[str, Any]], Any] | None" = None,
     slot: str = "ingress_identity",
     session_capable: bool = False,
     header_credential: bool | None = None,
-) -> AuthenticationMechanism[Any, Any, Any]:
+) -> "AuthenticationMechanism[Any, Any, Any]":
     """Create an IngressIdentityMechanism for trusted mTLS/XFCC proxy ingress.
 
     ``header_credential`` defaults to ``False`` because proxy-injected mTLS/XFCC
@@ -205,11 +203,11 @@ class _IngressIdentityMechanismImpl:
     def __init__(
         self,
         *,
-        trusted_san_prefixes: Sequence[str] = (),
-        trusted_proxies: Sequence[str] = (),
+        trusted_san_prefixes: "Sequence[str]" = (),
+        trusted_proxies: "Sequence[str]" = (),
         scheme_name: str = "IngressIdentity",
-        security_scheme: SecurityScheme | None = None,
-        principal_factory: Callable[[dict[str, Any]], Any] | None = None,
+        security_scheme: "SecurityScheme | None" = None,
+        principal_factory: "Callable[[dict[str, Any]], Any] | None" = None,
         slot: str = "ingress_identity",
         session_capable: bool = False,
         header_credential: bool | None = None,
@@ -245,7 +243,7 @@ class _IngressIdentityMechanismImpl:
         )
 
 
-def _parse_trusted_proxies(trusted_proxies: Sequence[str]) -> tuple[_IPNetwork, ...]:
+def _parse_trusted_proxies(trusted_proxies: "Sequence[str]") -> tuple[_IPNetwork, ...]:
     return tuple(ipaddress.ip_network(entry.strip(), strict=False) for entry in trusted_proxies if entry.strip())
 
 

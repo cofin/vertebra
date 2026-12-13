@@ -1,7 +1,5 @@
 """Secret-free security audit event records, sink protocols, and fail-safe emission helpers."""
 
-from __future__ import annotations
-
 import logging
 import threading
 from collections import deque

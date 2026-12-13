@@ -5,8 +5,6 @@ serialization, DI, and OpenAPI schema), the immutable ``PluginRegistry`` buckete
 container, ``FieldDefinition``, and ``MsgspecDIPlugin``.
 """
 
-from __future__ import annotations
-
 import contextlib
 import inspect
 from collections.abc import Generator, Iterator, Sequence
@@ -71,7 +69,7 @@ class FieldDefinition(msgspec.Struct, frozen=True, kw_only=True):
         *,
         name: str = "",
         default: Any = Empty,
-    ) -> FieldDefinition:
+    ) -> "FieldDefinition":
         """Build a ``FieldDefinition`` after unwrapping ``typing.Annotated`` layers."""
         unwrapped = annotation
         collected_metadata: list[Any] = []
@@ -95,7 +93,7 @@ class FieldDefinition(msgspec.Struct, frozen=True, kw_only=True):
 class InitPluginProtocol(Protocol):
     """Protocol for plugins that customize ``AppConfig`` prior to application freeze."""
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Mutate or replace ``app_config`` during application initialization."""
         ...
 
@@ -105,7 +103,7 @@ class InitPlugin(InitPluginProtocol):
 
     __slots__ = ()
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Return ``app_config`` unchanged by default."""
         return app_config
 
@@ -114,7 +112,7 @@ class InitPlugin(InitPluginProtocol):
 class CLIPluginProtocol(Protocol):
     """Protocol implemented by plugins that contribute subcommands or overrides to the CLI."""
 
-    def on_cli_init(self, cli: click.Group) -> None:
+    def on_cli_init(self, cli: "click.Group") -> None:
         """Register plugin subcommands or options on the root Click group."""
         ...
 
@@ -124,7 +122,7 @@ class CLIPlugin(CLIPluginProtocol):
 
     __slots__ = ()
 
-    def on_cli_init(self, cli: click.Group) -> None:
+    def on_cli_init(self, cli: "click.Group") -> None:
         """Register or override commands on the root Click group."""
         _ = cli
 
@@ -139,7 +137,7 @@ class CLIPlugin(CLIPluginProtocol):
 class ReceiveRoutePlugin(Protocol):
     """Protocol for plugins notified as each route is registered on an application."""
 
-    def receive_route(self, route: Route) -> None:
+    def receive_route(self, route: "Route") -> None:
         """Observe or record a route attached to the application."""
         ...
 
@@ -350,13 +348,13 @@ class RouteLabels:
         self._unindexed: set[int] = set()
         self._handler_count = 0
 
-    def bind(self, app: Vertebra) -> None:
+    def bind(self, app: "Vertebra") -> None:
         """Index the routes registered on ``app``; suitable as an ``on_app_ready`` callback."""
         if not any(bound is app for bound in self._apps):
             self._apps.append(app)
         self._load([bound.handler_index for bound in self._apps])
 
-    def label_for(self, request: Request) -> str | None:
+    def label_for(self, request: "Request") -> str | None:
         """Return the label of the route ``request`` matched, or ``None`` when it matched no indexed route.
 
         A route registered after ``bind`` is picked up on its first request. A handler id that is
@@ -376,7 +374,7 @@ class RouteLabels:
             self._unindexed.add(handler_id)
         return label
 
-    def _load(self, indexes: list[dict[int, HandlerInfo]]) -> None:
+    def _load(self, indexes: "list[dict[int, HandlerInfo]]") -> None:
         labels: dict[int, str] = {}
         for index in indexes:
             for handler_id, info in index.items():

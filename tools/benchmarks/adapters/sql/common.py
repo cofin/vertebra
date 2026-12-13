@@ -1,7 +1,5 @@
 """Shared types, engine registries, and sampling helpers for SQL adapter benchmarks."""
 
-from __future__ import annotations
-
 from datetime import UTC, datetime
 from typing import Final, Literal
 

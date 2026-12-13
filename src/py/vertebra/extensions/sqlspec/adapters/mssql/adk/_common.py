@@ -1,7 +1,5 @@
 """Shared JSON type detection, index reconciliation, and DDL helpers for MSSQL ADK stores."""
 
-from __future__ import annotations
-
 import logging
 from typing import TYPE_CHECKING, Any, Final
 
@@ -79,7 +77,7 @@ def resolve_mssql_json_codecs(config: Any) -> tuple[Any, Any]:
     )
 
 
-def missing_index_ddls(index_specs: Sequence[tuple[str, str, str]], existing: set[str]) -> list[str]:
+def missing_index_ddls(index_specs: "Sequence[tuple[str, str, str]]", existing: set[str]) -> list[str]:
     """Return ``CREATE INDEX`` statements for index specs not present in ``existing``."""
     return [
         _create_index_sql(idx_table, idx_name, cols)
@@ -174,11 +172,11 @@ def _bare_index_name(name: str) -> str:
     return name.rsplit(".", 1)[-1].casefold()
 
 
-def _index_schemas(index_specs: Sequence[tuple[str, str, str]]) -> set[str]:
+def _index_schemas(index_specs: "Sequence[tuple[str, str, str]]") -> set[str]:
     return {split_schema_and_table(tbl)[0] for _, tbl, _ in index_specs} or {_MSSQL_DEFAULT_SCHEMA}
 
 
-def _collect_index_names(rows: Sequence[Any], existing: set[str]) -> None:
+def _collect_index_names(rows: "Sequence[Any]", existing: set[str]) -> None:
     for row in rows:
         idx_name = mssql_row_value(row, "index_name")
         if idx_name:

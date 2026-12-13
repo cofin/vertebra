@@ -1,7 +1,5 @@
 """Composable bidirectional MCP middleware pipeline and built-in limiting and caching middleware."""
 
-from __future__ import annotations
-
 import copy
 import threading
 import time
@@ -43,7 +41,7 @@ class MCPMiddleware:
 
     async def __call__(
         self,
-        context: MCPContext,
+        context: "MCPContext",
         params: dict[str, Any],
         call_next: MCPCallNext,
     ) -> Any:
@@ -52,7 +50,7 @@ class MCPMiddleware:
         if hook_name is not None:
             hook = getattr(self, hook_name)
 
-            async def _invoke_specific(ctx: MCPContext, next_params: dict[str, Any]) -> Any:
+            async def _invoke_specific(ctx: "MCPContext", next_params: dict[str, Any]) -> Any:
                 return await hook(ctx, next_params, call_next)
 
             return await self.on_message(context, params, _invoke_specific)
@@ -60,7 +58,7 @@ class MCPMiddleware:
 
     async def on_message(
         self,
-        context: MCPContext,
+        context: "MCPContext",
         params: dict[str, Any],
         call_next: MCPCallNext,
     ) -> Any:
@@ -69,7 +67,7 @@ class MCPMiddleware:
 
     async def on_call_tool(
         self,
-        context: MCPContext,
+        context: "MCPContext",
         params: dict[str, Any],
         call_next: MCPCallNext,
     ) -> Any:
@@ -78,7 +76,7 @@ class MCPMiddleware:
 
     async def on_list_tools(
         self,
-        context: MCPContext,
+        context: "MCPContext",
         params: dict[str, Any],
         call_next: MCPCallNext,
     ) -> Any:
@@ -87,7 +85,7 @@ class MCPMiddleware:
 
     async def on_read_resource(
         self,
-        context: MCPContext,
+        context: "MCPContext",
         params: dict[str, Any],
         call_next: MCPCallNext,
     ) -> Any:
@@ -96,7 +94,7 @@ class MCPMiddleware:
 
     async def on_get_prompt(
         self,
-        context: MCPContext,
+        context: "MCPContext",
         params: dict[str, Any],
         call_next: MCPCallNext,
     ) -> Any:
@@ -118,7 +116,7 @@ class ResponseLimitingMiddleware(MCPMiddleware):
 
     async def on_call_tool(
         self,
-        context: MCPContext,
+        context: "MCPContext",
         params: dict[str, Any],
         call_next: MCPCallNext,
     ) -> Any:
@@ -132,7 +130,7 @@ class ResponseLimitingMiddleware(MCPMiddleware):
 
     async def on_read_resource(
         self,
-        context: MCPContext,
+        context: "MCPContext",
         params: dict[str, Any],
         call_next: MCPCallNext,
     ) -> Any:
@@ -230,7 +228,7 @@ class ResponseCachingMiddleware(MCPMiddleware):
 
     async def on_call_tool(
         self,
-        context: MCPContext,
+        context: "MCPContext",
         params: dict[str, Any],
         call_next: MCPCallNext,
     ) -> Any:
@@ -241,7 +239,7 @@ class ResponseCachingMiddleware(MCPMiddleware):
 
     async def on_list_tools(
         self,
-        context: MCPContext,
+        context: "MCPContext",
         params: dict[str, Any],
         call_next: MCPCallNext,
     ) -> Any:
@@ -252,7 +250,7 @@ class ResponseCachingMiddleware(MCPMiddleware):
 
     async def on_read_resource(
         self,
-        context: MCPContext,
+        context: "MCPContext",
         params: dict[str, Any],
         call_next: MCPCallNext,
     ) -> Any:
@@ -263,7 +261,7 @@ class ResponseCachingMiddleware(MCPMiddleware):
 
     async def on_get_prompt(
         self,
-        context: MCPContext,
+        context: "MCPContext",
         params: dict[str, Any],
         call_next: MCPCallNext,
     ) -> Any:
@@ -275,7 +273,7 @@ class ResponseCachingMiddleware(MCPMiddleware):
     async def _cached_dispatch(
         self,
         method: str,
-        context: MCPContext,
+        context: "MCPContext",
         params: dict[str, Any],
         call_next: MCPCallNext,
     ) -> Any:
@@ -304,7 +302,7 @@ class ResponseCachingMiddleware(MCPMiddleware):
         return result
 
     @staticmethod
-    def _build_cache_key(method: str, context: MCPContext, params: Mapping[str, Any]) -> bytes:
+    def _build_cache_key(method: str, context: "MCPContext", params: Mapping[str, Any]) -> bytes:
         identity = context.identity
         owner_scope: tuple[Any, ...] = (
             identity.is_authenticated,

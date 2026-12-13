@@ -1,7 +1,5 @@
 """Spanner SQL embedding generation and vector similarity pushdown."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -29,7 +27,7 @@ class SpannerEmbeddingPushdown:
 
     def __init__(
         self,
-        driver: AsyncSpannerDriver | SyncSpannerDriver | SpannerSelectPort,
+        driver: "AsyncSpannerDriver | SyncSpannerDriver | SpannerSelectPort",
         model: str = "gemini-embedding-001",
         *,
         model_endpoint: str | None = None,
@@ -50,7 +48,7 @@ class SpannerEmbeddingPushdown:
         self._num_leaves_to_search = num_leaves_to_search
 
     @property
-    def driver(self) -> AsyncSpannerDriver | SyncSpannerDriver | SpannerSelectPort:
+    def driver(self) -> "AsyncSpannerDriver | SyncSpannerDriver | SpannerSelectPort":
         """Return the database driver."""
         return self._driver
 

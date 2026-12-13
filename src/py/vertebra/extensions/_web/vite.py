@@ -1,7 +1,5 @@
 """Shared Vite and Inertia extension base for Starlette and FastAPI."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions._web.state import set_app_state_attr
@@ -24,10 +22,10 @@ class BaseViteExtension:
     def __init__(
         self,
         *,
-        manifest_path: str | Path | None = None,
-        manifest: AssetManifest | None = None,
-        early_hints: EarlyHintsSpec | None = None,
-        inertia_config: InertiaConfig | None = None,
+        manifest_path: "str | Path | None" = None,
+        manifest: "AssetManifest | None" = None,
+        early_hints: "EarlyHintsSpec | None" = None,
+        inertia_config: "InertiaConfig | None" = None,
         config: ViteConfig | None = None,
     ) -> None:
         resolved_config = config or ViteConfig(manifest_path=manifest_path)
@@ -42,12 +40,12 @@ class BaseViteExtension:
         return self._bridge
 
     @property
-    def manifest(self) -> AssetManifest | None:
+    def manifest(self) -> "AssetManifest | None":
         """Loaded ``AssetManifest`` when available."""
         return self._bridge.manifest
 
     @property
-    def early_hints(self) -> EarlyHintsSpec:
+    def early_hints(self) -> "EarlyHintsSpec":
         """Active ``EarlyHintsSpec``."""
         return self._bridge.early_hints
 

@@ -8,8 +8,6 @@ defaulting arguments, mutating/filtering tags, and transforming results;
 callable MCP tools for tool-only clients.
 """
 
-from __future__ import annotations
-
 import base64
 import functools
 import inspect

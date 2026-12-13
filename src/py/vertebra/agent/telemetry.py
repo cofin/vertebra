@@ -4,8 +4,6 @@ The optional OpenTelemetry bridge follows the GenAI semantic conventions at
 https://github.com/open-telemetry/semantic-conventions-genai/tree/81b5d438519f868a186bff088d9de24aefdb2f6b.
 """
 
-from __future__ import annotations
-
 import threading
 import time
 from collections import deque
@@ -101,8 +99,8 @@ class AgentTelemetryRecorder:
         cost_table: CostTable | None = None,
         *,
         emit_otel: bool = False,
-        tracer_provider: TracerProvider | None = None,
-        meter_provider: MeterProvider | None = None,
+        tracer_provider: "TracerProvider | None" = None,
+        meter_provider: "MeterProvider | None" = None,
     ) -> None:
         self.span_exporter = span_exporter if span_exporter is not None else SpanExporter()
         self._log_sink = log_sink
@@ -391,7 +389,7 @@ class AgentTelemetryRecorder:
         kind: Literal["SERVER", "CLIENT", "INTERNAL"] = "INTERNAL",
         export_name: str | None = None,
         finish: Callable[[int, BaseException | None], _Outcome | None] | None = None,
-    ) -> _Span:
+    ) -> "_Span":
         return _Span(self, name, attributes, remote_parent, kind, export_name, finish)
 
     @staticmethod
@@ -417,7 +415,7 @@ def _remote_parent(headers: Mapping[str, str] | None, params: Mapping[str, Any] 
 class _OpenTelemetry:
     """Translate native trace contexts and inference samples to the optional OTel API."""
 
-    def __init__(self, tracer_provider: TracerProvider | None, meter_provider: MeterProvider | None) -> None:
+    def __init__(self, tracer_provider: "TracerProvider | None", meter_provider: "MeterProvider | None") -> None:
         self._trace = ensure_module("opentelemetry.trace", package="opentelemetry-api", extra="opentelemetry")
         metrics = ensure_module("opentelemetry.metrics", package="opentelemetry-api", extra="opentelemetry")
         self._tracer: Tracer = self._trace.get_tracer("vertebra.agent", tracer_provider=tracer_provider)
@@ -448,7 +446,7 @@ class _OpenTelemetry:
         self._outcomes = meter.create_counter("vertebra.gen_ai.client.outcomes", unit="{operation}")
 
     @staticmethod
-    def to_native_context(context: SpanContext) -> TraceContext | None:
+    def to_native_context(context: "SpanContext") -> TraceContext | None:
         if not context.is_valid:
             return None
         return TraceContext(
@@ -485,7 +483,7 @@ class _OpenTelemetry:
     def current(self) -> TraceContext | None:
         return self.to_native_context(self._get_current_span().get_span_context())
 
-    def start_span(self, name: str, kind: str, parent: TraceContext | None, is_remote: bool, start_ns: int) -> Span:
+    def start_span(self, name: str, kind: str, parent: TraceContext | None, is_remote: bool, start_ns: int) -> "Span":
         context = None
         if parent is not None:
             active = self._trace.get_current_span().get_span_context()
@@ -501,7 +499,7 @@ class _OpenTelemetry:
             name, context=context, kind=getattr(self._trace.SpanKind, kind), start_time=start_ns
         )
 
-    def finish_span(self, span: Span, attributes: dict[str, Any], outcome: _Outcome, end_ns: int) -> None:
+    def finish_span(self, span: "Span", attributes: dict[str, Any], outcome: _Outcome, end_ns: int) -> None:
         try:
             span.set_attributes(attributes)
             if outcome == "error":
@@ -509,7 +507,7 @@ class _OpenTelemetry:
         finally:
             span.end(end_time=end_ns)
 
-    def activate_span(self, span: Span) -> AbstractContextManager[Span]:
+    def activate_span(self, span: "Span") -> "AbstractContextManager[Span]":
         scope: AbstractContextManager[Span] = self._trace.use_span(
             span, end_on_exit=False, record_exception=False, set_status_on_exception=False
         )

@@ -5,8 +5,6 @@ and A2A v1.0 extension (``https://a2ui.org/a2a-extension/a2ui/v1.0``), coexistin
 cleanly with SEP-1865 ``ui://`` MCP Apps without clobbering existing metadata keys.
 """
 
-from __future__ import annotations
-
 import secrets
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
@@ -250,7 +248,7 @@ def extract_renderer_data_model(params: Mapping[str, Any] | None) -> tuple[dict[
     return None, False
 
 
-def get_renderer_data_model(context: AgentContext | None) -> dict[str, Any] | None:
+def get_renderer_data_model(context: "AgentContext | None") -> dict[str, Any] | None:
     """Return the extracted A2UI ``rendererDataModel`` from an ``AgentContext`` or ``MCPContext``."""
     if context is None:
         return None
@@ -258,7 +256,7 @@ def get_renderer_data_model(context: AgentContext | None) -> dict[str, Any] | No
     return dict(raw) if isinstance(raw, Mapping) else None
 
 
-def get_renderer_capabilities(context: AgentContext | None) -> dict[str, Any] | None:
+def get_renderer_capabilities(context: "AgentContext | None") -> dict[str, Any] | None:
     """Return the extracted A2UI renderer capabilities from an ``AgentContext`` or ``MCPContext``."""
     if context is None:
         return None

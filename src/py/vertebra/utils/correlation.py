@@ -1,7 +1,5 @@
 """Request and task correlation ID propagation across ASGI, gRPC, queues, and structured logs."""
 
-from __future__ import annotations
-
 import contextvars
 import logging
 from collections.abc import Generator, Mapping, Sequence

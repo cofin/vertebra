@@ -1,7 +1,5 @@
 """Resources, prompts, subscriptions, and argument completion handler mixin for ``MCPCore``."""
 
-from __future__ import annotations
-
 import base64
 import inspect
 import mimetypes
@@ -376,7 +374,7 @@ class ResourceHandlers(CoreBase):
             return {"blob": base64.b64encode(content).decode("ascii")}
         return {"text": value if isinstance(value, str) else str(value)}
 
-    async def _require_initialized_session(self, context: AgentContext) -> tuple[MCPSession, str | None]:
+    async def _require_initialized_session(self, context: AgentContext) -> "tuple[MCPSession, str | None]":
         owner_id = self.caller_owner(context)
         raw_sid = context.metadata.get("mcp_session_id") or context.session_id
         session_id = raw_sid if isinstance(raw_sid, str) and raw_sid else None

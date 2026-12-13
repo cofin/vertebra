@@ -1,7 +1,5 @@
 """Cloud Spanner SQLSpec adapter typed schemas and per-session/connection lifecycle contexts."""
 
-from __future__ import annotations
-
 import inspect
 import logging
 from collections.abc import Callable, Mapping, Sequence
@@ -60,7 +58,7 @@ class SpannerConnectionParams(TypedDict):
     """Host and port of local Cloud Spanner emulator."""
     dialect: NotRequired[str]
     """Cloud Spanner SQL dialect (``GOOGLE_STANDARD_SQL`` or ``POSTGRESQL``)."""
-    staleness: NotRequired[StalenessBound | Mapping[str, Any] | None]
+    staleness: "NotRequired[StalenessBound | Mapping[str, Any] | None]"
     """Read timestamp or staleness bound for snapshot reads."""
     dsn: NotRequired[str]
     """Spanner connection DSN string."""
@@ -140,7 +138,7 @@ class SpannerDriverFeatures(TypedDict):
     """Hook invoked with each newly established connection."""
     connection_instance: NotRequired[Any]
     """Pre-constructed driver or pool instance override."""
-    default_staleness: NotRequired[StalenessBound | Mapping[str, Any] | None]
+    default_staleness: "NotRequired[StalenessBound | Mapping[str, Any] | None]"
     """Default staleness bound applied to read-only transactions."""
     enable_uuid_conversion: NotRequired[bool]
     """Convert UUID strings/bytes into Python ``uuid.UUID`` objects."""
@@ -266,11 +264,11 @@ class SpannerSyncSessionContext:
 
     def __init__(
         self,
-        config: SpannerSyncConfig,
+        config: "SpannerSyncConfig",
         *args: Any,
-        statement_config: StatementConfig | None = None,
+        statement_config: "StatementConfig | None" = None,
         transaction: bool = False,
-        staleness: StalenessBound | None = None,
+        staleness: "StalenessBound | None" = None,
         read_only: bool | None = None,
         **kwargs: Any,
     ) -> None:
@@ -286,7 +284,7 @@ class SpannerSyncSessionContext:
         self._snapshot_ctx: Any = None
         self._driver: SpannerSyncDriver | None = None
 
-    def __enter__(self) -> SpannerSyncDriver:
+    def __enter__(self) -> "SpannerSyncDriver":
         """Enter snapshot, write transaction, or autocommit mode and construct a fresh ``SpannerSyncDriver``."""
         self._conn_ctx = SpannerSyncConnectionContext(self._config, *self._args, **self._kwargs)
         self._connection = self._conn_ctx.__enter__()
@@ -462,11 +460,11 @@ class SpannerAsyncSessionContext:
 
     def __init__(
         self,
-        config: SpannerAsyncConfig,
+        config: "SpannerAsyncConfig",
         *args: Any,
-        statement_config: StatementConfig | None = None,
+        statement_config: "StatementConfig | None" = None,
         transaction: bool = False,
-        staleness: StalenessBound | None = None,
+        staleness: "StalenessBound | None" = None,
         read_only: bool | None = None,
         **kwargs: Any,
     ) -> None:
@@ -483,7 +481,7 @@ class SpannerAsyncSessionContext:
         self._snapshot_is_async: bool = False
         self._driver: SpannerAsyncDriver | None = None
 
-    async def __aenter__(self) -> SpannerAsyncDriver:
+    async def __aenter__(self) -> "SpannerAsyncDriver":
         """Enter snapshot, write transaction, or autocommit mode and construct a fresh ``SpannerAsyncDriver``."""
         self._conn_ctx = SpannerAsyncConnectionContext(self._config, *self._args, **self._kwargs)
         self._connection = await self._conn_ctx.__aenter__()

@@ -1,7 +1,5 @@
 """Shared constants, dialect helpers, TTL policies, and JSON helpers for Cloud Spanner ADK stores."""
 
-from __future__ import annotations
-
 from collections.abc import Callable, Mapping
 from typing import Any, Final, Literal
 

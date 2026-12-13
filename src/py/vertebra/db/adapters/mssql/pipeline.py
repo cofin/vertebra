@@ -1,7 +1,5 @@
 """Transactional query pipelining (`SyncMSSQLPipeline` and `AsyncMSSQLPipeline`) for SQL Server."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self
 
@@ -63,7 +61,7 @@ class SyncMSSQLPipeline(_MSSQLPipelineBase["SyncMSSQLDriver"]):
 
     __slots__ = ()
 
-    _driver: SyncMSSQLDriver
+    _driver: "SyncMSSQLDriver"
 
     def __enter__(self) -> Self:
         """Enter the synchronous pipeline context."""
@@ -151,7 +149,7 @@ class AsyncMSSQLPipeline(_MSSQLPipelineBase["AsyncMSSQLDriver"]):
 
     __slots__ = ()
 
-    _driver: AsyncMSSQLDriver
+    _driver: "AsyncMSSQLDriver"
 
     async def __aenter__(self) -> Self:
         """Enter the asynchronous pipeline context."""

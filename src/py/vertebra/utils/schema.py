@@ -1,7 +1,5 @@
 """Schema hydration, recursive dictionary key transformation, and scalar value coercion."""
 
-from __future__ import annotations
-
 import threading
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from datetime import date, datetime, time
@@ -66,11 +64,11 @@ def to_schema(data: Any, *, schema_type: None = None, normalize_nested: bool = F
 
 
 @overload
-def to_schema[T](data: Sequence[Any], *, schema_type: TypeForm[T], normalize_nested: bool = False) -> list[T]: ...
+def to_schema[T](data: Sequence[Any], *, schema_type: "TypeForm[T]", normalize_nested: bool = False) -> list[T]: ...
 
 
 @overload
-def to_schema[T](data: Any, *, schema_type: TypeForm[T], normalize_nested: bool = False) -> T: ...
+def to_schema[T](data: Any, *, schema_type: "TypeForm[T]", normalize_nested: bool = False) -> T: ...
 
 
 @overload
@@ -120,7 +118,7 @@ def can_vectorcall_hydrate_schema(schema_type: Any) -> bool:
 
 
 @overload
-def to_value_type[T](value: Any, value_type: TypeForm[T]) -> T: ...
+def to_value_type[T](value: Any, value_type: "TypeForm[T]") -> T: ...
 
 
 @overload

@@ -1,7 +1,5 @@
 """Background task queues, cron schedules, DI-in-tasks, events, introspection, and multi-lane dispatch."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.framework.queues.task import task

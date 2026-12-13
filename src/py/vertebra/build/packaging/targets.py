@@ -1,7 +1,5 @@
 """Platform target triples and python-build-standalone release resolution."""
 
-from __future__ import annotations
-
 import platform
 import sys
 
@@ -108,7 +106,7 @@ class BuildTarget(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
             raise ValueError(f"Tauri sidecar runtime staging for {self.rust_triple} requires a native target host")
 
     @classmethod
-    def detect_host(cls, *, python_version: str = "3.12") -> BuildTarget:
+    def detect_host(cls, *, python_version: str = "3.12") -> "BuildTarget":
         """Detect the running host OS and CPU architecture."""
         cls._validate_python_version(python_version)
         machine = platform.machine().lower()
@@ -150,7 +148,7 @@ class BuildTarget(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
         target: str | None = None,
         *,
         python_version: str = "3.12",
-    ) -> BuildTarget:
+    ) -> "BuildTarget":
         """Resolve a target alias or Rust triple into a BuildTarget."""
         cls._validate_python_version(python_version)
         if not target or target in {"host", "native"}:

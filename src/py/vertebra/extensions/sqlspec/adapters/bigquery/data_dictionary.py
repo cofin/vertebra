@@ -1,7 +1,5 @@
 """BigQuery synchronous and asynchronous SQLSpec data dictionaries over catalog SQL."""
 
-from __future__ import annotations
-
 import re
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
@@ -78,30 +76,30 @@ class BigQuerySyncDataDictionary(_UpstreamBigQuerySyncDataDictionary):
 
     dialect: ClassVar[str] = "bigquery"
 
-    def get_tables(self, driver: SyncDriverAdapterBase, schema: str | None = None) -> list[TableMetadata]:
+    def get_tables(self, driver: "SyncDriverAdapterBase", schema: str | None = None) -> list[TableMetadata]:
         """List base tables sorted topologically by FK dependency depth."""
         return super().get_tables(driver, schema=_resolve_effective_schema(driver, schema))
 
     def get_columns(
-        self, driver: SyncDriverAdapterBase, table: str | None = None, schema: str | None = None
+        self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[ColumnMetadata]:
         """Retrieve column metadata for a specific table or dataset schema."""
         return super().get_columns(driver, table=table, schema=_resolve_effective_schema(driver, schema))
 
     def get_indexes(
-        self, driver: SyncDriverAdapterBase, table: str | None = None, schema: str | None = None
+        self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[IndexMetadata]:
         """List BigQuery search and vector indexes for a table or dataset."""
         return super().get_indexes(driver, table=table, schema=_resolve_effective_schema(driver, schema))
 
     def get_foreign_keys(
-        self, driver: SyncDriverAdapterBase, table: str | None = None, schema: str | None = None
+        self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[ForeignKeyMetadata]:
         """Retrieve un-enforced BigQuery ``KEY_COLUMN_USAGE`` foreign key constraints."""
         return super().get_foreign_keys(driver, table=table, schema=_resolve_effective_schema(driver, schema))
 
     def get_partitions(
-        self, driver: SyncDriverAdapterBase, table: str | None = None, schema: str | None = None
+        self, driver: "SyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[PartitionMetadata]:
         """Retrieve BigQuery table partition storage statistics."""
         scope = BigQueryMetadataScope.from_schema(_resolve_effective_schema(driver, schema))
@@ -113,7 +111,7 @@ class BigQuerySyncDataDictionary(_UpstreamBigQuerySyncDataDictionary):
 
     def _get_native_object_ddl(
         self,
-        driver: SyncDriverAdapterBase,
+        driver: "SyncDriverAdapterBase",
         object_name: str,
         *,
         schema: str | None,
@@ -132,7 +130,7 @@ class BigQuerySyncDataDictionary(_UpstreamBigQuerySyncDataDictionary):
 
     def _get_native_schema_ddl(
         self,
-        driver: SyncDriverAdapterBase,
+        driver: "SyncDriverAdapterBase",
         schema: str | None,
         *,
         include_dependencies: bool,
@@ -153,30 +151,30 @@ class BigQueryAsyncDataDictionary(_UpstreamBigQueryAsyncDataDictionary):
 
     dialect: ClassVar[str] = "bigquery"
 
-    async def get_tables(self, driver: AsyncDriverAdapterBase, schema: str | None = None) -> list[TableMetadata]:
+    async def get_tables(self, driver: "AsyncDriverAdapterBase", schema: str | None = None) -> list[TableMetadata]:
         """List base tables sorted topologically by FK dependency depth."""
         return await super().get_tables(driver, schema=_resolve_effective_schema(driver, schema))
 
     async def get_columns(
-        self, driver: AsyncDriverAdapterBase, table: str | None = None, schema: str | None = None
+        self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[ColumnMetadata]:
         """Retrieve column metadata for a specific table or dataset schema."""
         return await super().get_columns(driver, table=table, schema=_resolve_effective_schema(driver, schema))
 
     async def get_indexes(
-        self, driver: AsyncDriverAdapterBase, table: str | None = None, schema: str | None = None
+        self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[IndexMetadata]:
         """List BigQuery search and vector indexes for a table or dataset."""
         return await super().get_indexes(driver, table=table, schema=_resolve_effective_schema(driver, schema))
 
     async def get_foreign_keys(
-        self, driver: AsyncDriverAdapterBase, table: str | None = None, schema: str | None = None
+        self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[ForeignKeyMetadata]:
         """Retrieve un-enforced BigQuery ``KEY_COLUMN_USAGE`` foreign key constraints."""
         return await super().get_foreign_keys(driver, table=table, schema=_resolve_effective_schema(driver, schema))
 
     async def get_partitions(
-        self, driver: AsyncDriverAdapterBase, table: str | None = None, schema: str | None = None
+        self, driver: "AsyncDriverAdapterBase", table: str | None = None, schema: str | None = None
     ) -> list[PartitionMetadata]:
         """Retrieve BigQuery table partition storage statistics."""
         scope = BigQueryMetadataScope.from_schema(_resolve_effective_schema(driver, schema))
@@ -188,7 +186,7 @@ class BigQueryAsyncDataDictionary(_UpstreamBigQueryAsyncDataDictionary):
 
     async def _get_native_object_ddl(
         self,
-        driver: AsyncDriverAdapterBase,
+        driver: "AsyncDriverAdapterBase",
         object_name: str,
         *,
         schema: str | None,
@@ -207,7 +205,7 @@ class BigQueryAsyncDataDictionary(_UpstreamBigQueryAsyncDataDictionary):
 
     async def _get_native_schema_ddl(
         self,
-        driver: AsyncDriverAdapterBase,
+        driver: "AsyncDriverAdapterBase",
         schema: str | None,
         *,
         include_dependencies: bool,

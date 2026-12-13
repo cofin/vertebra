@@ -1,7 +1,5 @@
 """Django URLPattern / URLResolver to Vertebra CompiledRouter compiler."""
 
-from __future__ import annotations
-
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -58,7 +56,7 @@ class RouteEntry(msgspec.Struct, frozen=True):
     handler_id: int
     """Deterministic handler identifier within the compiled router."""
 
-    callback: Callable[..., Any]
+    callback: "Callable[..., Any]"
     """Target Django view callable."""
 
     regex_pattern: re.Pattern[str]
@@ -115,7 +113,7 @@ class RouteCompiler:
     def __init__(
         self,
         *,
-        urlpatterns: Iterable[Any] | None = None,
+        urlpatterns: "Iterable[Any] | None" = None,
         urlconf: str | Any = None,
     ) -> None:
         self._entries: dict[int, RouteEntry] = {}
@@ -148,7 +146,7 @@ class RouteCompiler:
         patterns = getattr(mod, "urlpatterns", ()) if mod is not None else ()
         return self.compile_urlpatterns(patterns)
 
-    def compile_urlpatterns(self, urlpatterns: Iterable[Any], *, prefix: str = "") -> CompiledRouter:
+    def compile_urlpatterns(self, urlpatterns: "Iterable[Any]", *, prefix: str = "") -> CompiledRouter:
         """Walk an iterable of Django ``URLPattern`` and ``URLResolver`` objects."""
         for item in urlpatterns:
             raw_pat = getattr(item, "pattern", getattr(item, "route", ""))
@@ -180,7 +178,7 @@ class RouteCompiler:
         pattern_str: str,
         name: str,
         methods: tuple[str, ...],
-        callback: Callable[..., Any],
+        callback: "Callable[..., Any]",
         *,
         is_regex: bool = False,
     ) -> None:
@@ -282,7 +280,7 @@ def _convert_django_pattern_with_regex(
 def _compile_django_regex(
     matchit_path: str,
     param_converters: tuple[tuple[str, str], ...] = (),
-    regex_overrides: Mapping[str, str] | None = None,
+    regex_overrides: "Mapping[str, str] | None" = None,
 ) -> re.Pattern[str]:
     """Compile a normalized matchit path into a typed named-group regex, supporting inline parameters."""
     converter_map = dict(param_converters)

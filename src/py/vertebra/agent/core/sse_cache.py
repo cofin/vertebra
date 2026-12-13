@@ -5,8 +5,6 @@ that mirrors each session's replay log into a ``SyncCacheStore`` so other
 workers can resume streams after ``Last-Event-ID``.
 """
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import os
@@ -280,7 +278,7 @@ class CacheSseStreamBroker(SseStreamBroker):
         return [RESYNC_FRAME, *self._merge(kept, pending, "")]
 
     def _merge(
-        self, records: Sequence[_StoredFrame], pending: Sequence[tuple[int, SseFrame]], last_event_id: str
+        self, records: "Sequence[_StoredFrame]", pending: Sequence[tuple[int, SseFrame]], last_event_id: str
     ) -> list[SseFrame]:
         """Append this broker's unstored frames to shared records, skipping those already stored."""
         frames = [record.to_frame() for record in records]
@@ -292,7 +290,7 @@ class CacheSseStreamBroker(SseStreamBroker):
         frames.extend(frame for seq, frame in candidates if seq not in stored)
         return frames
 
-    def _enqueue_locked(self, op: _WriteOp) -> threading.Thread | None:
+    def _enqueue_locked(self, op: "_WriteOp") -> threading.Thread | None:
         """Queue a writer operation. The caller holds the lock and starts the returned thread, if any."""
         pid = os.getpid()
         created: threading.Thread | None = None
@@ -308,7 +306,7 @@ class CacheSseStreamBroker(SseStreamBroker):
         self._queue.put(op)
         return created
 
-    def _run_writer(self, work: queue.SimpleQueue[_WriteOp | None]) -> None:
+    def _run_writer(self, work: "queue.SimpleQueue[_WriteOp | None]") -> None:
         """Store queued operations in order until the stop sentinel arrives."""
         while (op := work.get()) is not None:
             session_id, frame = op.session_id, op.frame
@@ -539,7 +537,7 @@ class CacheSseStreamBroker(SseStreamBroker):
                 return seq
         return None
 
-    def _read_shared(self, session_id: str, last_event_id: str) -> tuple[bool, list[_StoredFrame] | None]:
+    def _read_shared(self, session_id: str, last_event_id: str) -> "tuple[bool, list[_StoredFrame] | None]":
         """Read the shared records after a cursor.
 
         Returns:
@@ -571,7 +569,7 @@ class CacheSseStreamBroker(SseStreamBroker):
         self._remember(session_id, epoch, start - 1, records)
         return True, records
 
-    def _remember(self, session_id: str, epoch: str, start_seq: int, records: Sequence[_StoredFrame]) -> None:
+    def _remember(self, session_id: str, epoch: str, start_seq: int, records: "Sequence[_StoredFrame]") -> None:
         """Store the cursor hint for the newest returned record that has an id."""
         for offset in range(len(records) - 1, -1, -1):
             if records[offset].id:
@@ -581,7 +579,7 @@ class CacheSseStreamBroker(SseStreamBroker):
                     self._hints[session_id] = (records[offset].id, epoch, start_seq + offset + 1)
                 return
 
-    def _read_window(self, session_id: str) -> list[_StoredFrame] | None:
+    def _read_window(self, session_id: str) -> "list[_StoredFrame] | None":
         """Return every readable record in the retained window, or ``None`` when the session has no head."""
         head = self._read_head(session_id)
         if head is None:

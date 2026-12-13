@@ -1,7 +1,5 @@
 """Oracle APEX, ORDS, and 26ai JSON Relational Duality View integration."""
 
-from __future__ import annotations
-
 from vertebra.extensions.apex.bridge import (
     ApexFederatedQuery,
     ApexFederatedSource,

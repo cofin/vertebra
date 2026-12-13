@@ -1,7 +1,5 @@
 """Owner-scoped ACP session metadata index backends paired with AgentSessionStore."""
 
-from __future__ import annotations
-
 import base64
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -261,7 +259,7 @@ class KVACPSessionIndex:
 class SQLSpecACPSessionIndex:
     """SQLSpec-backed ``ACPSessionIndex`` storing metadata rows in a validated table."""
 
-    def __init__(self, driver: AsyncDriverAdapterBase, *, table_name: str = "vertebra_acp_sessions") -> None:
+    def __init__(self, driver: "AsyncDriverAdapterBase", *, table_name: str = "vertebra_acp_sessions") -> None:
         self._driver = driver
         self._table = validate_identifier(table_name)
         self._initialized = False

@@ -1,7 +1,5 @@
 """Principal identities, authorization snapshots, RBAC/ABAC predicates, security contexts, and security error types."""
 
-from __future__ import annotations
-
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -70,7 +68,7 @@ class NoCredentials(Exception):
 class PermissionDeniedError(PermissionDeniedException, PermissionError):
     """Raised when a security guard rejects a principal or request."""
 
-    def __new__(cls, *args: Any, **kwargs: Any) -> PermissionDeniedError:
+    def __new__(cls, *args: Any, **kwargs: Any) -> "PermissionDeniedError":
         """Construct the dual-inherited PermissionError while tolerating HTTPException keyword arguments."""
         first_msg = args[0] if args else kwargs.get("detail", "Forbidden")
         return PermissionError.__new__(cls, first_msg)
@@ -265,7 +263,7 @@ class AuthorizationPredicate:
 
     def decide(
         self,
-        ctx: SecurityContext,
+        ctx: "SecurityContext",
         request: Any = None,
         route: Any = None,
     ) -> AuthorizationDecision:
@@ -275,7 +273,7 @@ class AuthorizationPredicate:
 
     def __call__(
         self,
-        ctx: SecurityContext,
+        ctx: "SecurityContext",
         request: Any = None,
         route: Any = None,
     ) -> bool:
@@ -323,14 +321,14 @@ if TYPE_CHECKING:
     class Principal(_PrincipalBase, Generic[UserT], frozen=True, kw_only=True):
         """Authenticated subject identity with optional typed user model, roles, scopes, capabilities, and tenant."""
 
-        user: UserT | None = None
+        user: "UserT | None" = None
 
         @property
         def has_user(self) -> bool:
             """Return True when a domain user object is attached to this principal."""
             return self.user is not None
 
-        def require_user(self) -> UserT:
+        def require_user(self) -> "UserT":
             """Return the attached domain user or raise NotAuthorizedException when absent."""
             if self.user is None:
                 msg = "Authentication required"
@@ -338,19 +336,19 @@ if TYPE_CHECKING:
             return self.user
 
         @classmethod
-        def anonymous(cls) -> Principal[Any]:
+        def anonymous(cls) -> "Principal[Any]":
             """Construct an unauthenticated anonymous Principal."""
             return cls(subject="")
 
         @classmethod
         def from_jwt(
             cls,
-            authenticated: AuthenticatedPrincipal,
+            authenticated: "AuthenticatedPrincipal",
             *,
             tenant_claim: str = "tenant_id",
             roles_claim: str = "roles",
             capabilities_claim: str = "capabilities",
-        ) -> Principal[Any]:
+        ) -> "Principal[Any]":
             """Construct a Principal from a verified JWT AuthenticatedPrincipal and its claims."""
             ...
 else:
@@ -373,19 +371,19 @@ else:
             return self.user
 
         @classmethod
-        def anonymous(cls) -> Principal[Any]:
+        def anonymous(cls) -> "Principal[Any]":
             """Construct an unauthenticated anonymous Principal."""
             return cls(subject="")
 
         @classmethod
         def from_jwt(
             cls,
-            authenticated: AuthenticatedPrincipal,
+            authenticated: "AuthenticatedPrincipal",
             *,
             tenant_claim: str = "tenant_id",
             roles_claim: str = "roles",
             capabilities_claim: str = "capabilities",
-        ) -> Principal[Any]:
+        ) -> "Principal[Any]":
             """Construct a Principal from a verified JWT AuthenticatedPrincipal and its claims."""
             claims = authenticated.claims
             raw_email = claims.get("email")
@@ -448,7 +446,7 @@ class Guard(AuthorizationPredicate):
 
     def decide(
         self,
-        ctx: SecurityContext,
+        ctx: "SecurityContext",
         request: Any = None,
         route: Any = None,
     ) -> AuthorizationDecision:
@@ -486,7 +484,7 @@ class Guard(AuthorizationPredicate):
         capabilities: Iterable[str] = (),
         tenants: Iterable[str] = (),
         any_role: bool = False,
-    ) -> Guard:
+    ) -> "Guard":
         """Construct a compiled guard with required roles, scopes, capabilities, or tenants."""
         return cls(
             roles=roles,
@@ -531,7 +529,7 @@ class SecurityContext(msgspec.Struct, frozen=True, kw_only=True):
             return base
         return resolve_authorization(base, self.restrictions)
 
-    def enforce(self, *guards: Callable[[SecurityContext], bool] | Guard | AuthorizationPredicate) -> Principal[Any]:
+    def enforce(self, *guards: "Callable[[SecurityContext], bool] | Guard | AuthorizationPredicate") -> Principal[Any]:
         """Evaluate all guards and return the authenticated Principal or raise PermissionDeniedError."""
         if self.principal is None or not self.principal.is_authenticated:
             msg = "Authentication required"

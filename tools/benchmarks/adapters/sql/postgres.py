@@ -1,7 +1,5 @@
 """Standalone PostgreSQL adapter benchmark capture."""
 
-from __future__ import annotations
-
 from tools.benchmarks.adapters.base import (
     AdapterBenchmarkReport,
     assert_free_threaded_gil_disabled,

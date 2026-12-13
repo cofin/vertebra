@@ -1,7 +1,5 @@
 """Python Agent Client Protocol (ACP) client over subprocess stdio, WebSocket, or custom transport."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import logging
@@ -424,7 +422,7 @@ class ACPClient:
         timeout_s: float = 300.0,
         max_message_bytes: int = 4_194_304,
         capture_stderr: bool = False,
-    ) -> ACPClient:
+    ) -> "ACPClient":
         """Create an ``ACPClient`` connected to a local ACP agent subprocess over stdio."""
         transport = SubprocessACPTransport(
             command,
@@ -456,7 +454,7 @@ class ACPClient:
         client_info: ACPImplementationInfo | None = None,
         timeout_s: float = 300.0,
         max_message_bytes: int = 4_194_304,
-    ) -> ACPClient:
+    ) -> "ACPClient":
         """Create an ``ACPClient`` connected to a remote ACP WebSocket endpoint."""
         transport = WebSocketACPTransport(
             url,

@@ -1,7 +1,5 @@
 """Project an on-server SkillCatalog onto the pinned MCP Skills beta protocol."""
 
-from __future__ import annotations
-
 import base64
 import re
 from collections.abc import Mapping, Sequence
@@ -219,7 +217,7 @@ class SkillsBinding:
             children.append(entry)
         return _page_result("resources", children, params)
 
-    async def _allowed(self, context: AgentContext, path: _Path) -> bool:
+    async def _allowed(self, context: AgentContext, path: "_Path") -> bool:
         if self.authorize is None:
             return True
         return await maybe_await(self.authorize(context, _uri(path)))
@@ -227,7 +225,7 @@ class SkillsBinding:
     def _clear_index(self) -> None:
         self._package_index = None
 
-    def _index(self) -> _PackageIndex:
+    def _index(self) -> "_PackageIndex":
         """Return the package index for the current catalog generation, building it when stale."""
         index = self._package_index
         generation = self.catalog.generation
@@ -236,7 +234,7 @@ class SkillsBinding:
             self._package_index = index
         return index
 
-    async def _aindex(self, context: AgentContext) -> _PackageIndex:
+    async def _aindex(self, context: AgentContext) -> "_PackageIndex":
         """Return a per-request index when dynamic async sources are present, else the cached index."""
         if not self.catalog.has_dynamic_sources:
             return self._index()
@@ -245,7 +243,7 @@ class SkillsBinding:
             await self.catalog._acollect_wire_skills_with_sources(context),
         )
 
-    async def _visible(self, index: _PackageIndex, context: AgentContext) -> _Visible:
+    async def _visible(self, index: "_PackageIndex", context: AgentContext) -> "_Visible":
         """Filter indexed packages through the authorizer without rebuilding any package."""
         if self.authorize is None:
             return _Visible(index.packages, index.files)
@@ -263,7 +261,7 @@ class SkillsBinding:
         cls,
         generation: int,
         skills: Sequence[tuple[Skill, AsyncSkillSource | None]],
-    ) -> _PackageIndex:
+    ) -> "_PackageIndex":
         """Build packages, merge nested files, and derive every map for one catalog generation."""
         packages = sorted(
             (package for skill, source in skills if (package := cls._package(skill, source=source)) is not None),
@@ -287,7 +285,7 @@ class SkillsBinding:
         )
 
     @staticmethod
-    def _package(skill: Skill, *, source: AsyncSkillSource | None = None) -> _Package | None:
+    def _package(skill: Skill, *, source: AsyncSkillSource | None = None) -> "_Package | None":
         if not skill.manifest_complete or not (root := _segments(skill.resource_path or skill.name)):
             return None
         if len(skill.name) > 64 or not _SKILL_NAME.fullmatch(skill.name) or root[-1] != skill.name:
@@ -332,7 +330,7 @@ class SkillsBinding:
         return _Package(skill, root, frontmatter, files, dirs, source)
 
     @staticmethod
-    def _include_nested_files(packages: list[_Package]) -> set[_Path]:
+    def _include_nested_files(packages: "list[_Package]") -> "set[_Path]":
         by_root = {package.root: package for package in packages}
         conflicts: set[_Path] = set()
         for package in reversed(packages):
@@ -348,7 +346,7 @@ class SkillsBinding:
         return conflicts
 
     @staticmethod
-    def _valid_manifest(package: _Package) -> bool:
+    def _valid_manifest(package: "_Package") -> bool:
         return package.directories.isdisjoint(package.files) and (
             package.skill.dynamic_resources
             or (
@@ -358,7 +356,7 @@ class SkillsBinding:
         )
 
     @staticmethod
-    def _entry(package: _Package) -> dict[str, Any]:
+    def _entry(package: "_Package") -> dict[str, Any]:
         result: dict[str, Any] = {
             "uri": _uri((*package.root, SKILL_FILE_NAME)),
             "frontmatter": package.frontmatter,

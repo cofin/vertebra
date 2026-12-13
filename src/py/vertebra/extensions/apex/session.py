@@ -1,7 +1,5 @@
 """Oracle APEX scoped session context manager, VPD context propagation, and auth handoff."""
 
-from __future__ import annotations
-
 import base64
 import binascii
 import hashlib

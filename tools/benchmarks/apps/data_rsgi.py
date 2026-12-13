@@ -4,8 +4,6 @@ Exports both a raw RSGI v1.6 callable for Granian baselines and a ``Vertebra``
 application mounting the RSGI callable at ``/``.
 """
 
-from __future__ import annotations
-
 from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import parse_qs

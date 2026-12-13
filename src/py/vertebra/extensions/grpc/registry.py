@@ -1,7 +1,5 @@
 """gRPC method decorator, service registry, and ASGI dispatcher."""
 
-from __future__ import annotations
-
 import collections.abc
 import inspect
 import logging
@@ -47,7 +45,7 @@ def grpc_method(
     service: str,
     package: str = "vertebra",
     name: str | None = None,
-) -> Callable[[Callable[..., Any]], GrpcDecoratedCallable]:
+) -> "Callable[[Callable[..., Any]], GrpcDecoratedCallable]":
     """Decorate an async function as a typed gRPC method over msgspec.Struct request and response types.
 
     Supports all four gRPC streaming cardinalities and an optional second ``GrpcContext`` parameter:
@@ -57,7 +55,7 @@ def grpc_method(
     - Bidirectional-streaming: ``async def fn(stream: AsyncIterator[Req][, ctx: GrpcContext]) -> AsyncIterator[Resp]``
     """
 
-    def decorator(fn: Callable[..., Any]) -> GrpcDecoratedCallable:
+    def decorator(fn: "Callable[..., Any]") -> "GrpcDecoratedCallable":
         hints = get_type_hints(fn)
         params = [p for p in inspect.signature(fn).parameters.values() if p.name != "self"]
         if len(params) not in (1, 2):
@@ -113,7 +111,7 @@ class GrpcServiceRegistry:
         self,
         *,
         max_message_bytes: int = _DEFAULT_MAX_MESSAGE_BYTES,
-        jwks_verifier: JWKSVerifier | None = None,
+        jwks_verifier: "JWKSVerifier | None" = None,
         auth_required: bool = False,
     ) -> None:
         if max_message_bytes < 1:
@@ -133,13 +131,13 @@ class GrpcServiceRegistry:
     def register_proto_codec(
         self,
         message_type: type[Any],
-        encoder: Callable[[Any], bytes],
-        decoder: Callable[[bytes], Any],
+        encoder: "Callable[[Any], bytes]",
+        decoder: "Callable[[bytes], Any]",
     ) -> None:
         """Register explicit Protobuf wire encoder/decoder callables for a message class."""
         self._proto_codecs[message_type] = (encoder, decoder)
 
-    def register(self, handler: Callable[..., Any]) -> GrpcMethodSpec:
+    def register(self, handler: "Callable[..., Any]") -> GrpcMethodSpec:
         """Register a @grpc_method-decorated callable and return its GrpcMethodSpec."""
         spec: GrpcMethodSpec | None = getattr(handler, "__grpc_method__", None)
         if spec is None:
@@ -150,8 +148,8 @@ class GrpcServiceRegistry:
     async def handle_asgi(
         self,
         scope: dict[str, Any],
-        receive: Callable[[], Awaitable[dict[str, Any]]],
-        send: Callable[[dict[str, Any]], Awaitable[None]],
+        receive: "Callable[[], Awaitable[dict[str, Any]]]",
+        send: "Callable[[dict[str, Any]], Awaitable[None]]",
     ) -> None:
         """Dispatch an inbound ASGI HTTP/2 gRPC request and emit LPM frames plus trailers."""
         path: str = scope.get("path", "")
@@ -207,7 +205,7 @@ class GrpcServiceRegistry:
     async def _authenticate_request(
         self,
         raw_headers: list[tuple[bytes, bytes]],
-    ) -> tuple[AgentContext, AuthenticatedPrincipal | None]:
+    ) -> "tuple[AgentContext, AuthenticatedPrincipal | None]":
         token = extract_bearer_token(raw_headers)
         if not token:
             raise GrpcError(GrpcStatus.UNAUTHENTICATED, "missing or invalid Bearer token")
@@ -227,10 +225,10 @@ class GrpcServiceRegistry:
     async def _dispatch_spec(
         self,
         spec: GrpcMethodSpec,
-        receive: Callable[[], Awaitable[dict[str, Any]]],
+        receive: "Callable[[], Awaitable[dict[str, Any]]]",
         codec: str,
         ctx: GrpcContext,
-        send: Callable[[dict[str, Any]], Awaitable[None]],
+        send: "Callable[[dict[str, Any]], Awaitable[None]]",
     ) -> None:
         """Execute a GrpcMethodSpec across unary, server-streaming, client-streaming, or bidi-streaming modes."""
         buf = bytearray()
@@ -274,7 +272,7 @@ class GrpcServiceRegistry:
 
     async def _collect_single_request_frames(
         self,
-        receive: Callable[[], Awaitable[dict[str, Any]]],
+        receive: "Callable[[], Awaitable[dict[str, Any]]]",
         buf: bytearray,
         eof_state: list[bool],
         rpc_label: str,
@@ -290,7 +288,7 @@ class GrpcServiceRegistry:
 
     async def _prime_frame_header(
         self,
-        receive: Callable[[], Awaitable[dict[str, Any]]],
+        receive: "Callable[[], Awaitable[dict[str, Any]]]",
         buf: bytearray,
         eof_state: list[bool],
     ) -> None:
@@ -317,10 +315,10 @@ class GrpcServiceRegistry:
 
     async def _iter_lpm_frames(
         self,
-        receive: Callable[[], Awaitable[dict[str, Any]]],
+        receive: "Callable[[], Awaitable[dict[str, Any]]]",
         buf: bytearray,
         eof_state: list[bool],
-    ) -> AsyncIterator[bytes]:
+    ) -> "AsyncIterator[bytes]":
         while True:
             await self._prime_frame_header(receive, buf, eof_state)
             if not buf:
@@ -354,7 +352,7 @@ class GrpcServiceRegistry:
             del buf[: 5 + length]
             yield frame
 
-    async def _resolve_async_iterable(self, result: Any) -> AsyncIterable[Any]:
+    async def _resolve_async_iterable(self, result: Any) -> "AsyncIterable[Any]":
         """Await coroutine wrappers when a streaming handler returns an awaitable async iterable."""
         if inspect.isawaitable(result):
             resolved: AsyncIterable[Any] = await result
@@ -364,10 +362,10 @@ class GrpcServiceRegistry:
 
     async def _iter_decoded_requests(
         self,
-        raw_frames: AsyncIterator[bytes],
+        raw_frames: "AsyncIterator[bytes]",
         input_type: type[Any],
         codec: str,
-    ) -> AsyncIterator[Any]:
+    ) -> "AsyncIterator[Any]":
         """Yield decoded request instances from an async stream of LPM frame payloads."""
         async for frame in raw_frames:
             yield self._decode_message(frame, input_type, codec)
@@ -456,7 +454,7 @@ class GrpcServiceRegistry:
 
     async def _send_trailers(
         self,
-        send: Callable[[dict[str, Any]], Awaitable[None]],
+        send: "Callable[[dict[str, Any]], Awaitable[None]]",
         status: GrpcStatus,
         details: str,
     ) -> None:
@@ -483,7 +481,7 @@ class GrpcServiceRegistry:
         raw_headers: list[tuple[bytes, bytes]],
         *,
         agent_context: AgentContext | None = None,
-        principal: AuthenticatedPrincipal | None = None,
+        principal: "AuthenticatedPrincipal | None" = None,
     ) -> GrpcContext:
         """Build a GrpcContext from ASGI scope client info, request metadata headers, and grpc-timeout."""
         client = scope.get("client")

@@ -1,7 +1,5 @@
 """Shared ``WorldDriver`` protocol, DSN/row helpers, broker transport resolution, and factory."""
 
-from __future__ import annotations
-
 import asyncio
 import os
 import threading

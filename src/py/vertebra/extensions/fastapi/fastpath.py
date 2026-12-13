@@ -1,7 +1,5 @@
 """Fused direct FastAPI APIRoute execution, CompiledDependantPlan solver, and zero-copy DTO bridge."""
 
-from __future__ import annotations
-
 import contextlib
 import inspect
 from collections.abc import Awaitable, Callable

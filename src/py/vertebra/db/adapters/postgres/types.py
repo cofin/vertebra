@@ -1,7 +1,5 @@
 """Owned PostgreSQL value records, query results, pipeline outcomes, and replication models."""
 
-from __future__ import annotations
-
 import math
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -70,7 +68,7 @@ class PostgresQueryResult(msgspec.Struct, frozen=True):
     """Owned PostgreSQL single-statement or simple-query result payload."""
 
     columns: tuple[PostgresColumn, ...]
-    rows: tuple[tuple[PostgresValue, ...], ...]
+    rows: "tuple[tuple[PostgresValue, ...], ...]"
     affected_rows: int
     command_tag: str
     transaction_status: Literal["I", "T", "E"]
@@ -149,7 +147,7 @@ class PgInterval(msgspec.Struct, frozen=True, gc=False):
 class PgArray(msgspec.Struct, frozen=True):
     """Lossless PostgreSQL multidimensional array with explicit lower bounds and element OID."""
 
-    values: tuple[PostgresValue, ...]
+    values: "tuple[PostgresValue, ...]"
     dimensions: tuple[int, ...]
     lower_bounds: tuple[int, ...]
     element_oid: int
@@ -196,7 +194,7 @@ class PgComposite(msgspec.Struct, frozen=True):
     type_oid: int
     field_names: tuple[str, ...]
     field_oids: tuple[int, ...]
-    values: tuple[PostgresValue, ...]
+    values: "tuple[PostgresValue, ...]"
 
     def __post_init__(self) -> None:
         """Validate composite OID, field names, field OIDs, and value parity."""
@@ -422,7 +420,7 @@ class PgVector(msgspec.Struct, frozen=True, gc=False):
 class PgParameter(msgspec.Struct, frozen=True):
     """Explicit outer query parameter binding value with target PostgreSQL type OID."""
 
-    value: PostgresValue
+    value: "PostgresValue"
     type_oid: int
 
     def __post_init__(self) -> None:
@@ -456,7 +454,7 @@ class PostgresPipelineOperation(msgspec.Struct, frozen=True):
     """Single extended-query operation inside a single-Sync PostgreSQL pipeline batch."""
 
     sql: str
-    parameters: tuple[PostgresValue | PgParameter, ...] = ()
+    parameters: "tuple[PostgresValue | PgParameter, ...]" = ()
     parameter_oids: tuple[int, ...] | None = None
     kind: Literal["execute", "select"] = "execute"
 

@@ -1,7 +1,5 @@
 """Shared constants, partition settings, and JSON helpers for BigQuery ADK stores."""
 
-from __future__ import annotations
-
 import math
 from collections.abc import Mapping
 from typing import Any, Final

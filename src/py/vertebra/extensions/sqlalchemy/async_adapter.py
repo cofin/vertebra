@@ -1,7 +1,5 @@
 """SQLAlchemy asyncio DBAPI adapter wrapping standalone ``vertebra.db.dbapi`` connections."""
 
-from __future__ import annotations
-
 import collections
 import inspect
 import logging

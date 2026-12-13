@@ -1,7 +1,5 @@
 """Single-instance EmbeddingBroker with token-budgeted length-sorted batching and 3.14t/3.15t subprocess quarantine."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import logging
@@ -315,7 +313,7 @@ class EmbeddingBroker:
                 proc.kill()
 
     @staticmethod
-    def _terminate_state_ref(state_ref: weakref.ref[_BrokerLoopState]) -> None:
+    def _terminate_state_ref(state_ref: "weakref.ref[_BrokerLoopState]") -> None:
         """Best-effort finalizer terminating any sidecar held by a garbage-collected loop state."""
         state = state_ref()
         if state is not None:
@@ -346,7 +344,7 @@ class EmbeddingBroker:
         task.add_done_callback(self._reap_tasks.discard)
         return True
 
-    def _state_for_loop(self, loop: asyncio.AbstractEventLoop | None = None) -> _BrokerLoopState:
+    def _state_for_loop(self, loop: asyncio.AbstractEventLoop | None = None) -> "_BrokerLoopState":
         """Return or create the per-event-loop state bucket while pruning closed loops."""
         target_loop = loop or asyncio.get_running_loop()
         with self._loop_states_lock:
@@ -370,7 +368,7 @@ class EmbeddingBroker:
                 weakref.finalize(target_loop, self._terminate_state_ref, weakref.ref(state))
             return state
 
-    async def _reset_subprocess(self, state: _BrokerLoopState) -> None:
+    async def _reset_subprocess(self, state: "_BrokerLoopState") -> None:
         """Terminate and clear a broken or exited sidecar subprocess for the active loop."""
         proc = state.subprocess
         state.subprocess = None
@@ -385,7 +383,7 @@ class EmbeddingBroker:
             with contextlib.suppress(Exception):
                 await proc.wait()
 
-    async def _flush_loop(self, loop: asyncio.AbstractEventLoop, state: _BrokerLoopState) -> None:
+    async def _flush_loop(self, loop: asyncio.AbstractEventLoop, state: "_BrokerLoopState") -> None:
         """Wait for the coalesce window and drain pending singular requests on the owning loop."""
         try:
             wakeup = state.wakeup_event
@@ -421,7 +419,7 @@ class EmbeddingBroker:
                 state.flush_task = None
                 state.wakeup_event = None
 
-    async def _drain_pending_once(self, state: _BrokerLoopState) -> None:
+    async def _drain_pending_once(self, state: "_BrokerLoopState") -> None:
         """Drain one token-budgeted batch of singular requests and resolve their futures."""
         if not state.pending:
             return
@@ -497,7 +495,7 @@ class EmbeddingBroker:
         for out_pos, orig_idx in enumerate(sub_indices):
             scattered_rows[orig_idx] = sub_outputs[out_pos]
 
-    async def _ensure_subprocess(self, state: _BrokerLoopState) -> asyncio.subprocess.Process:
+    async def _ensure_subprocess(self, state: "_BrokerLoopState") -> asyncio.subprocess.Process:
         """Spawn the sidecar subprocess worker for ``state`` if not already running."""
         if state.subprocess is not None and state.subprocess.returncode is None:
             return state.subprocess

@@ -1,7 +1,5 @@
 """Versioned binary DBRPC header codec and immutable msgspec request/response frames."""
 
-from __future__ import annotations
-
 import struct
 from enum import IntEnum
 from typing import Any, Final
@@ -66,7 +64,7 @@ class DBRPCHeader(msgspec.Struct, frozen=True, gc=False, array_like=True):
         )
 
     @classmethod
-    def decode(cls, data: bytes | bytearray | memoryview) -> DBRPCHeader:
+    def decode(cls, data: bytes | bytearray | memoryview) -> "DBRPCHeader":
         """Decode and validate a 23-byte little-endian header prefix."""
         view = memoryview(data)
         if len(view) < DBRPC_HEADER_SIZE:

@@ -1,7 +1,5 @@
 """SQLite ``WorldDriver`` implementations (Vertebra native and stdlib ``sqlite3``/``aiosqlite``)."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import inspect

@@ -1,7 +1,5 @@
 """Starlette route extraction and typed path parameter conversion for Rust matchit 0.9."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions._web.offload import mount_has_wrapped_middleware

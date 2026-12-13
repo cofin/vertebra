@@ -1,7 +1,5 @@
 """Oracle synchronous and asynchronous SQLSpec adapter configuration classes."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -102,7 +100,7 @@ class _OracleConfigMixin(_AdapterLifecycleMixin):
         broker: Any = None,
         share_pool: bool = True,
         arrow_threshold_rows: int = ARROW_SHM_THRESHOLD_ROWS,
-        statement_config: StatementConfig | None = None,
+        statement_config: "StatementConfig | None" = None,
         connection_config: OraclePoolParams | OracleConnectionParams | dict[str, Any] | None = None,
         pool_config: OraclePoolParams | dict[str, Any] | None = None,
         connection_instance: Any = None,

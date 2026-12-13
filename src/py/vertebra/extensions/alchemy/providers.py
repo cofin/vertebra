@@ -1,7 +1,5 @@
 """Native Vertebra DI v3 service and filter dependency providers for Advanced Alchemy."""
 
-from __future__ import annotations
-
 import datetime as dt
 import inspect
 import re
@@ -171,7 +169,7 @@ def create_service_provider(
         | ServiceGroup
     ],
     *,
-    statement: Select[Any] | None = None,
+    statement: "Select[Any] | None" = None,
     error_messages: ErrorMessages | EmptyType | None = Empty,
     load: LoadSpec | None = None,
     execution_options: dict[str, Any] | None = None,
@@ -360,7 +358,7 @@ def create_service_dependencies(
     /,
     key: DependencyKey | None = None,
     *,
-    statement: Select[Any] | None = None,
+    statement: "Select[Any] | None" = None,
     config: BaseAsyncConfig | BaseSyncConfig | None = None,
     error_messages: ErrorMessages | EmptyType | None = Empty,
     load: LoadSpec | None = None,

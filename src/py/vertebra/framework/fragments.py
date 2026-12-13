@@ -1,7 +1,5 @@
 """Component fragment rendering engine, island hydration wrappers, and HTML fragment responses."""
 
-from __future__ import annotations
-
 import html
 import inspect
 import logging

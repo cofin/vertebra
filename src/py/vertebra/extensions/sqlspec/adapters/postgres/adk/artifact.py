@@ -1,7 +1,5 @@
 """PostgreSQL ADK artifact metadata stores."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra.extensions.sqlspec._adk import (
@@ -203,7 +201,7 @@ class _PostgresADKArtifactSQLMixin:
 
     def _delete_older_than_sqls_and_params(
         self,
-        before: datetime,
+        before: "datetime",
         app_name: str | None,
     ) -> tuple[str, str, tuple[Any, ...]]:
         table_ref = pg_table_ref(self._artifact_table)
@@ -293,7 +291,7 @@ class PostgresSyncADKArtifactStore(_PostgresADKArtifactSQLMixin, AdapterSyncADKA
 
     __slots__ = ()
 
-    def __init__(self, config: PostgresSyncConfig, *, read_config: PostgresSyncConfig | None = None) -> None:
+    def __init__(self, config: "PostgresSyncConfig", *, read_config: "PostgresSyncConfig | None" = None) -> None:
         """Initialize the synchronous PostgreSQL ADK artifact store."""
         super().__init__(config, read_config=read_config)
 
@@ -303,6 +301,6 @@ class PostgresAsyncADKArtifactStore(_PostgresADKArtifactSQLMixin, AdapterAsyncAD
 
     __slots__ = ()
 
-    def __init__(self, config: PostgresAsyncConfig, *, read_config: PostgresAsyncConfig | None = None) -> None:
+    def __init__(self, config: "PostgresAsyncConfig", *, read_config: "PostgresAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous PostgreSQL ADK artifact store."""
         super().__init__(config, read_config=read_config)

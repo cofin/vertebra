@@ -1,7 +1,5 @@
 """CLI commands for listing, pulling, staging, and warming embedding models (vtb ai models)."""
 
-from __future__ import annotations
-
 import hashlib
 import mmap
 import os

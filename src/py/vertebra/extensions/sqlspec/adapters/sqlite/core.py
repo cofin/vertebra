@@ -1,7 +1,5 @@
 """SQLite adapter core helpers for statement config, bind formatting, PRAGMAs, and metadata shaping."""
 
-from __future__ import annotations
-
 import array
 import math
 import re

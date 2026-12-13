@@ -1,7 +1,5 @@
 """Shared batch-flattening stream mixin for model providers."""
 
-from __future__ import annotations
-
 from contextlib import aclosing
 from typing import TYPE_CHECKING
 
@@ -25,21 +23,21 @@ class BatchStreamMixin:
 
         def stream_chat_batches(
             self,
-            messages: Sequence[AgentMessage],
-            tools: Sequence[Tool],
+            messages: "Sequence[AgentMessage]",
+            tools: "Sequence[Tool]",
             system_instruction: str,
             *,
-            context: AgentContext | None = None,
-        ) -> AsyncGenerator[Sequence[ModelDelta]]: ...
+            context: "AgentContext | None" = None,
+        ) -> "AsyncGenerator[Sequence[ModelDelta]]": ...
 
     async def stream_chat(
         self,
-        messages: Sequence[AgentMessage],
-        tools: Sequence[Tool],
+        messages: "Sequence[AgentMessage]",
+        tools: "Sequence[Tool]",
         system_instruction: str,
         *,
-        context: AgentContext | None = None,
-    ) -> AsyncIterator[ModelDelta]:
+        context: "AgentContext | None" = None,
+    ) -> "AsyncIterator[ModelDelta]":
         """Stream individual deltas by flattening ``stream_chat_batches``."""
         batches = self.stream_chat_batches(messages, tools, system_instruction, context=context)
         async with aclosing(batches):

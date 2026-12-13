@@ -1,7 +1,5 @@
 """Runtime-checkable database engine capability protocols and wire value records."""
 
-from __future__ import annotations
-
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
 
@@ -227,7 +225,7 @@ class AsyncNotificationSource(Protocol):
 class SyncChangeSource(Protocol):
     """Capability protocol for synchronous Change Data Capture (CDC) stream readers."""
 
-    def stream(self) -> Iterator[ChangeEvent]:
+    def stream(self) -> "Iterator[ChangeEvent]":
         """Yield ``ChangeEvent`` items synchronously as database changes arrive."""
         ...
 
@@ -236,7 +234,7 @@ class SyncChangeSource(Protocol):
 class AsyncChangeSource(Protocol):
     """Capability protocol for asynchronous Change Data Capture (CDC) stream readers."""
 
-    def stream(self) -> AsyncIterator[ChangeEvent]:
+    def stream(self) -> "AsyncIterator[ChangeEvent]":
         """Yield ``ChangeEvent`` items asynchronously as database changes arrive."""
         ...
 
@@ -614,7 +612,7 @@ class EmbeddingPushdown(Protocol):
         task: str = "document",
         dimensions: int | None = None,
         normalize: bool = True,
-    ) -> VectorBatchView:
+    ) -> "VectorBatchView":
         """Generate document embeddings inside the database engine and return a ``VectorBatchView``."""
         ...
 
@@ -624,13 +622,13 @@ class EmbeddingPushdown(Protocol):
         *,
         dimensions: int | None = None,
         normalize: bool = True,
-    ) -> VectorView:
+    ) -> "VectorView":
         """Generate a single query embedding inside the database engine and return a ``VectorView``."""
         ...
 
     async def similarity_search(
         self,
-        query_vector: VectorView | Sequence[float],
+        query_vector: "VectorView | Sequence[float]",
         *,
         table: str,
         embedding_column: str = "embedding",

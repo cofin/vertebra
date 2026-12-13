@@ -1,7 +1,5 @@
 """Low-level route path parameter converters, segment trie routing, and FNV-1a handler ID hashing."""
 
-from __future__ import annotations
-
 import math
 import re
 from collections.abc import Callable, Iterable, Sequence

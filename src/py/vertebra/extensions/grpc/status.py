@@ -1,7 +1,5 @@
 """gRPC status codes, exceptions, invocation context, and method metadata."""
 
-from __future__ import annotations
-
 import enum
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -68,8 +66,8 @@ class GrpcContext(msgspec.Struct, frozen=True):
     peer: str = ""
     metadata: dict[str, str] = msgspec.field(default_factory=dict)
     timeout_seconds: float | None = None
-    agent_context: AgentContext | None = None
-    principal: AuthenticatedPrincipal | None = None
+    agent_context: "AgentContext | None" = None
+    principal: "AuthenticatedPrincipal | None" = None
 
 
 class GrpcMethodKind(enum.Enum):
@@ -91,7 +89,7 @@ class GrpcMethodSpec(msgspec.Struct, frozen=True, kw_only=True):
     kind: GrpcMethodKind
     input_type: type[Any]
     output_type: type[Any]
-    handler: Callable[..., Any]
+    handler: "Callable[..., Any]"
     accepts_context: bool = False
 
 

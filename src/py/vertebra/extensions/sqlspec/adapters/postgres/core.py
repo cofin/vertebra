@@ -1,7 +1,5 @@
 """PostgreSQL SQLSpec core helpers, exception mapping, compilation, and DDL tuning utilities."""
 
-from __future__ import annotations
-
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime

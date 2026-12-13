@@ -1,7 +1,5 @@
 """Template-method SQLSpec sync and async driver dispatch bases over Vertebra drivers."""
 
-from __future__ import annotations
-
 import contextlib
 import functools
 import inspect
@@ -116,7 +114,7 @@ type ExceptionMapper = Callable[[BaseException], Exception | None]
 
 
 def _json_column_config(
-    driver: BaseSyncDriver | BaseAsyncDriver, config: StatementConfig | None, *, raw: bool
+    driver: "BaseSyncDriver | BaseAsyncDriver", config: StatementConfig | None, *, raw: bool
 ) -> StatementConfig | None:
     """Request typed JSON cells while preserving SQLSpec observers and transaction hooks."""
     if not callable(getattr(driver.connection, "fetch_raw_json_value", None)):
@@ -125,7 +123,7 @@ def _json_column_config(
 
 
 def _project_json_rows(
-    driver: BaseSyncDriver | BaseAsyncDriver, cursor: Any, rows: list[Any], names: tuple[str, ...], mode: str
+    driver: "BaseSyncDriver | BaseAsyncDriver", cursor: Any, rows: list[Any], names: tuple[str, ...], mode: str
 ) -> ExecutionResult:
     """Decode only cells the engine identified as JSON, leaving TEXT intact."""
     if mode == "decode":
@@ -144,7 +142,7 @@ def _project_json_rows(
 
 
 def _projection_query(
-    driver: BaseSyncDriver | BaseAsyncDriver,
+    driver: "BaseSyncDriver | BaseAsyncDriver",
     statement: Any,
     parameters: tuple[Any, ...],
     config: StatementConfig | None,
@@ -157,7 +155,7 @@ def _projection_query(
     return prepared, sql, binds
 
 
-def _uses_standard_dispatch(driver: BaseSyncDriver | BaseAsyncDriver) -> bool:
+def _uses_standard_dispatch(driver: "BaseSyncDriver | BaseAsyncDriver") -> bool:
     """SQLSpec's cache hook guard omits custom dispatch and result builders."""
     owner = driver._cache_hit_owner()
     cls = type(driver)
@@ -170,7 +168,7 @@ def _uses_standard_dispatch(driver: BaseSyncDriver | BaseAsyncDriver) -> bool:
     )
 
 
-def _native_projection(driver: BaseSyncDriver | BaseAsyncDriver, name: str) -> Callable[..., Any] | None:
+def _native_projection(driver: "BaseSyncDriver | BaseAsyncDriver", name: str) -> Callable[..., Any] | None:
     method = getattr(driver.connection, name, None)
     if (
         method is None
@@ -233,7 +231,7 @@ class BaseSyncDriver(SyncProjection):
         """Return adapter metadata dictionary or `None` when generic."""
         return None
 
-    def handle_database_exceptions(self) -> _DeferredSyncExceptionHandler:
+    def handle_database_exceptions(self) -> "_DeferredSyncExceptionHandler":
         """Return synchronous deferred exception handler compatible with SQLSpec's dispatcher."""
         self._exception_handler.pending_exception = None
         return self._exception_handler
@@ -289,7 +287,7 @@ class BaseSyncDriver(SyncProjection):
 
     def _execute_projection(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         parameters: tuple[Any, ...],
         statement_config: StatementConfig | None,
         kwargs: dict[str, Any],
@@ -332,9 +330,9 @@ class BaseSyncDriver(SyncProjection):
 
     def select_raw_json_value(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
+        *parameters: "StatementParameters | StatementFilter",
         statement_config: StatementConfig | None = None,
         response_status: int = 200,
         **kwargs: Any,
@@ -354,7 +352,7 @@ class BaseSyncDriver(SyncProjection):
 
     def _select_structs(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         parameters: tuple[Any, ...],
         config: StatementConfig | None,
         kwargs: dict[str, Any],
@@ -474,15 +472,15 @@ class BaseSyncDriver(SyncProjection):
     def select_to_storage(
         self,
         statement: SQL | str,
-        destination: StorageDestination,
+        destination: "StorageDestination",
         /,
-        *parameters: StatementParameters | StatementFilter,
+        *parameters: "StatementParameters | StatementFilter",
         statement_config: StatementConfig | None = None,
         partitioner: dict[str, object] | None = None,
-        format_hint: StorageFormat | None = None,
-        telemetry: StorageTelemetry | None = None,
+        format_hint: "StorageFormat | None" = None,
+        telemetry: "StorageTelemetry | None" = None,
         **kwargs: Any,
-    ) -> StorageBridgeJob:
+    ) -> "StorageBridgeJob":
         """Stream a SELECT query directly into object storage via `_select_for_storage` and `_write_storage_result`."""
         arrow_result = self._select_for_storage(statement, *parameters, statement_config=statement_config, **kwargs)
         sync_pipeline = self._storage_pipeline()
@@ -935,9 +933,9 @@ class BaseSyncDriver(SyncProjection):
         connection: Any,
         sql: str,
         params: Any,
-        cached: CachedQuery,
+        cached: "CachedQuery",
         statement_config: StatementConfig,
-        state: _CacheHitState,
+        state: "_CacheHitState",
     ) -> SQLResult:
         """Run a cached statement with one driver call and build its result.
 
@@ -991,7 +989,7 @@ class BaseSyncDriver(SyncProjection):
         """Report whether the wrapped native driver currently has an active transaction."""
         return bool(getattr(self.connection, "in_transaction", False))
 
-    def _storage_pipeline(self) -> SyncStoragePipeline:
+    def _storage_pipeline(self) -> "SyncStoragePipeline":
         """Build a synchronous storage pipeline backed by `ObjectStoreRegistry`."""
         factory = self.storage_pipeline_factory
         if factory is not None:
@@ -1073,7 +1071,7 @@ class BaseAsyncDriver(AsyncProjection):
         """Return async adapter metadata dictionary or `None` when generic."""
         return None
 
-    def handle_database_exceptions(self) -> _DeferredAsyncExceptionHandler:
+    def handle_database_exceptions(self) -> "_DeferredAsyncExceptionHandler":
         """Return asynchronous deferred exception handler compatible with SQLSpec's dispatcher."""
         self._exception_handler.pending_exception = None
         return self._exception_handler
@@ -1129,7 +1127,7 @@ class BaseAsyncDriver(AsyncProjection):
 
     async def _execute_projection(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         parameters: tuple[Any, ...],
         statement_config: StatementConfig | None,
         kwargs: dict[str, Any],
@@ -1172,9 +1170,9 @@ class BaseAsyncDriver(AsyncProjection):
 
     async def select_raw_json_value(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
+        *parameters: "StatementParameters | StatementFilter",
         statement_config: StatementConfig | None = None,
         response_status: int = 200,
         **kwargs: Any,
@@ -1194,7 +1192,7 @@ class BaseAsyncDriver(AsyncProjection):
 
     async def _select_structs(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         parameters: tuple[Any, ...],
         config: StatementConfig | None,
         kwargs: dict[str, Any],
@@ -1319,15 +1317,15 @@ class BaseAsyncDriver(AsyncProjection):
     async def select_to_storage(
         self,
         statement: SQL | str,
-        destination: StorageDestination,
+        destination: "StorageDestination",
         /,
-        *parameters: StatementParameters | StatementFilter,
+        *parameters: "StatementParameters | StatementFilter",
         statement_config: StatementConfig | None = None,
         partitioner: dict[str, object] | None = None,
-        format_hint: StorageFormat | None = None,
-        telemetry: StorageTelemetry | None = None,
+        format_hint: "StorageFormat | None" = None,
+        telemetry: "StorageTelemetry | None" = None,
         **kwargs: Any,
-    ) -> StorageBridgeJob:
+    ) -> "StorageBridgeJob":
         """Stream a SELECT query asynchronously into object storage via `_select_for_storage` and `_write_storage_result`."""
         arrow_result = await self._select_for_storage(
             statement, *parameters, statement_config=statement_config, **kwargs
@@ -1524,9 +1522,9 @@ class BaseAsyncDriver(AsyncProjection):
         connection: Any,
         sql: str,
         params: Any,
-        cached: CachedQuery,
+        cached: "CachedQuery",
         statement_config: StatementConfig,
-        state: _CacheHitState,
+        state: "_CacheHitState",
     ) -> SQLResult:
         """Run a cached statement by awaiting one driver call and build its result.
 
@@ -1580,7 +1578,7 @@ class BaseAsyncDriver(AsyncProjection):
         """Report whether the wrapped async native driver currently has an active transaction."""
         return bool(getattr(self.connection, "in_transaction", False))
 
-    def _storage_pipeline(self) -> AsyncStoragePipeline:
+    def _storage_pipeline(self) -> "AsyncStoragePipeline":
         """Build an asynchronous storage pipeline backed by `ObjectStoreRegistry`."""
         factory = self.storage_pipeline_factory
         if factory is not None:

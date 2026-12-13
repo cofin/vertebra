@@ -1,7 +1,5 @@
 """Django template tags (`{% load vertebra_vite %}`) for Vite HMR and asset tags."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from typing import Any
 

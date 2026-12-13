@@ -1,7 +1,5 @@
 """Synchronous native Redis driver powered by vertebra._redis."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from vertebra.db.adapters.redis.config import RedisConfig
@@ -42,8 +40,8 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
     _plain_scheme: ClassVar[str] = "redis"
     _tls_scheme: ClassVar[str] = "rediss"
 
-    _active_listener: SyncRedisListener | None
-    _client: SyncRedisClient
+    _active_listener: "SyncRedisListener | None"
+    _client: "SyncRedisClient"
 
     @property
     def cached_keys(self) -> tuple[str, ...]:
@@ -61,7 +59,7 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
         """Compute the CRC16-XMODEM hash slot (0..16383) for a key."""
         return hash_slot(key)
 
-    def handle_invalidation_push(self, keys: Sequence[str | bytes] | None) -> int:
+    def handle_invalidation_push(self, keys: "Sequence[str | bytes] | None") -> int:
         """Process an invalidation push frame."""
         invalidations = list(self._client.drain_invalidations())
         if keys is not None:
@@ -74,7 +72,7 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
                 listener(invalidations)
         return len(invalidations)
 
-    def delete(self, key: str | Sequence[str]) -> bool:
+    def delete(self, key: "str | Sequence[str]") -> bool:
         """Delete key from Redis, returning True if key was removed."""
         keys_arg = [key] if isinstance(key, str) else list(key)
         return bool(self._run_with_client(lambda client: client.delete(keys_arg)))
@@ -87,8 +85,8 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
     def eval_script(
         self,
         script: str,
-        keys: Sequence[str] = (),
-        args: Sequence[bytes | str | int | float] = (),
+        keys: "Sequence[str]" = (),
+        args: "Sequence[bytes | str | int | float]" = (),
     ) -> Any:
         """Execute a Lua script via EVALSHA with automatic EVAL fallback."""
         keys_list = list(keys)
@@ -100,15 +98,15 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
         parts_list = list(parts)
         return self._run_with_client(lambda client: client.execute_command(parts_list))
 
-    def pipeline(self, atomic: bool = False) -> SyncRedisPipeline:
+    def pipeline(self, atomic: bool = False) -> "SyncRedisPipeline":
         """Create a new command pipeline."""
         self._ensure_token()
         return self._client.pipeline(atomic=atomic)
 
-    def execute_pipeline(self, commands: Sequence[Sequence[bytes | str | int]]) -> list[Any]:
+    def execute_pipeline(self, commands: "Sequence[Sequence[bytes | str | int]]") -> list[Any]:
         """Execute a batch of commands in a single pipeline."""
 
-        def _op(client: SyncRedisClient) -> list[Any]:
+        def _op(client: "SyncRedisClient") -> list[Any]:
             pipe = client.pipeline(atomic=False)
             for cmd in commands:
                 pipe.execute_command(list(cmd))
@@ -179,7 +177,7 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
         config: RedisConfig,
         *,
         resolved_password: str | None = None,
-    ) -> SyncRedisClient:
+    ) -> "SyncRedisClient":
         """Create a native SyncRedisClient from RedisConfig."""
         mod = ensure_module("vertebra._redis", package="vertebra-core[redis]", extra="redis")
         password = resolved_password
@@ -189,6 +187,6 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
         return cast("SyncRedisClient", mod.SyncRedisClient(**kwargs))
 
     @classmethod
-    def _query_sentinel_master(cls, client: SyncRedisClient, name: str) -> Any:
+    def _query_sentinel_master(cls, client: "SyncRedisClient", name: str) -> Any:
         """Query a Sentinel probe client for the primary address of `name`."""
         return client.execute_command(["SENTINEL", "get-master-addr-by-name", name])

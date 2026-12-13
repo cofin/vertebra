@@ -1,7 +1,5 @@
 """Human-in-the-loop confirmation gate and authorization tickets."""
 
-from __future__ import annotations
-
 import dataclasses
 import secrets
 import threading

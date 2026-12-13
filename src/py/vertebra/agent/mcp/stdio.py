@@ -5,8 +5,6 @@ incrementally and concurrently over standard I/O pipes with request cancellation
 session notification relay.
 """
 
-from __future__ import annotations
-
 import contextlib
 import sys
 import uuid
@@ -31,7 +29,7 @@ __all__ = [
 
 
 async def run_stdio_server(
-    service: MCPCore,
+    service: "MCPCore",
     *,
     stdin: AsyncIterable[bytes] | None = None,
     stdout: Callable[[bytes], Awaitable[None]] | None = None,

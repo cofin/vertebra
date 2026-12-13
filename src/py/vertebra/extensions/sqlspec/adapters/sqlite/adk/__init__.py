@@ -1,7 +1,5 @@
 """SQLite ADK session, event, memory (FTS5), and artifact metadata stores."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Literal, NotRequired
 

@@ -1,7 +1,5 @@
 """Shared internal helpers for SQL-backed key-value store implementations."""
 
-from __future__ import annotations
-
 import math
 import sys
 from datetime import UTC, datetime, timedelta

@@ -1,7 +1,5 @@
 """Engine-neutral channel fan-out, bounded replay, and capability stream bridges."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import contextlib
@@ -86,7 +84,7 @@ class ChannelBus:
 
     def __init__(
         self,
-        backend: ChannelBus | str | None = None,
+        backend: "ChannelBus | str | None" = None,
         *,
         history: int = 0,
         notification_source: AsyncNotificationSource | None = None,

@@ -1,7 +1,5 @@
 """Valkey 8.0+ / 9.0+ RESP3 configuration supporting Cluster, Sentinel, and GCP Memorystore IAM."""
 
-from __future__ import annotations
-
 from typing import ClassVar, Self
 
 import msgspec

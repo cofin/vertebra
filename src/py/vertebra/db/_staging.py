@@ -1,7 +1,5 @@
 """Shared multicloud `ObjectStore` staging resolution and Arrow serialization for database drivers."""
 
-from __future__ import annotations
-
 import csv
 import inspect
 import io

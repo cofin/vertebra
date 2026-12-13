@@ -1,7 +1,5 @@
 """Vite, AssetManifest, EarlyHintsSpec, and Inertia v3 SSR integration for Starlette and FastAPI."""
 
-from __future__ import annotations
-
 from typing import Any
 
 from vertebra.extensions._web.vite import BaseViteExtension

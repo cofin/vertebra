@@ -1,7 +1,5 @@
 """Oracle SQLSpec core helpers, exception mapping, compilation, version caching, and PL/SQL utilities."""
 
-from __future__ import annotations
-
 import contextlib
 import re
 import threading

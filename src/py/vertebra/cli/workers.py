@@ -1,7 +1,5 @@
 """Multi-lane background worker execution helper invoked by ``vtb run --worker-only`` and ``--oneshot-job``."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import logging

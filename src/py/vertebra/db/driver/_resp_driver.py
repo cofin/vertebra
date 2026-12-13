@@ -1,7 +1,5 @@
 """Shared synchronous and asynchronous RESP driver bases for Redis and Valkey."""
 
-from __future__ import annotations
-
 import collections
 import contextlib
 import logging
@@ -104,7 +102,7 @@ class _SyncRESPClientShape(_RESPClientShape, Protocol):
         *,
         match_pattern: str | None = None,
         count: int | None = None,
-    ) -> tuple[int, Sequence[bytes | str]]:
+    ) -> "tuple[int, Sequence[bytes | str]]":
         """Incrementally iterate matching keys."""
         ...
 
@@ -124,7 +122,7 @@ class _SyncRESPClientShape(_RESPClientShape, Protocol):
 class _AsyncRESPClientShape(_RESPClientShape, Protocol):
     """Minimal asynchronous RESP client contract shared by Redis and Valkey."""
 
-    def get(self, key: str) -> Awaitable[bytes | None]:
+    def get(self, key: str) -> "Awaitable[bytes | None]":
         """Fetch raw value bytes for `key` asynchronously."""
         ...
 
@@ -137,15 +135,15 @@ class _AsyncRESPClientShape(_RESPClientShape, Protocol):
         px: int | None = None,
         nx: bool = False,
         xx: bool = False,
-    ) -> Awaitable[bool]:
+    ) -> "Awaitable[bool]":
         """Store `key` and `value` asynchronously with optional expiration or conditional flags."""
         ...
 
-    def pttl(self, key: str) -> Awaitable[int]:
+    def pttl(self, key: str) -> "Awaitable[int]":
         """Return remaining time to live in milliseconds asynchronously."""
         ...
 
-    def flushdb(self) -> Awaitable[Any]:
+    def flushdb(self) -> "Awaitable[Any]":
         """Remove all keys from the current database asynchronously."""
         ...
 
@@ -155,15 +153,15 @@ class _AsyncRESPClientShape(_RESPClientShape, Protocol):
         *,
         match_pattern: str | None = None,
         count: int | None = None,
-    ) -> Awaitable[tuple[int, Sequence[bytes | str]]]:
+    ) -> "Awaitable[tuple[int, Sequence[bytes | str]]]":
         """Incrementally iterate matching keys asynchronously."""
         ...
 
-    def publish(self, channel: str, message: bytes | str) -> Awaitable[int]:
+    def publish(self, channel: str, message: bytes | str) -> "Awaitable[int]":
         """Publish `message` to `channel` asynchronously."""
         ...
 
-    def close(self) -> Awaitable[None] | None:
+    def close(self) -> "Awaitable[None] | None":
         """Close the underlying client connections."""
         ...
 
@@ -189,7 +187,7 @@ class _RESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _RESPClientShape](Common
     _broker: Any
     _client: ClientT
     _client_token: str | None
-    _invalidation_listeners: list[Callable[[Sequence[str]], None]]
+    _invalidation_listeners: "list[Callable[[Sequence[str]], None]]"
     _master_address: tuple[str, int] | None
     _pubsub_queue: collections.deque[PubSubMessage]
 
@@ -217,7 +215,7 @@ class _RESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _RESPClientShape](Common
         """Attach a broker for push event forwarding."""
         self._broker = broker
 
-    def add_invalidation_listener(self, listener: Callable[[Sequence[str]], None]) -> None:
+    def add_invalidation_listener(self, listener: "Callable[[Sequence[str]], None]") -> None:
         """Register an invalidation callback for client-side caching invalidation notifications."""
         self._invalidation_listeners.append(listener)
 
@@ -487,7 +485,7 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
             return
         self._apply_token(token)
 
-    def _run_with_client[T](self, op: Callable[[ClientT], T]) -> T:
+    def _run_with_client[T](self, op: "Callable[[ClientT], T]") -> T:
         """Execute a synchronous client operation with single-retry token refresh on auth rejection."""
         provider = self.config.effective_database_token_provider
         if provider is None:
@@ -640,7 +638,7 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
             return
         await self._apply_token(token)
 
-    async def _run_with_client[T](self, op: Callable[[ClientT], Awaitable[T]]) -> T:
+    async def _run_with_client[T](self, op: "Callable[[ClientT], Awaitable[T]]") -> T:
         """Execute an asynchronous client operation with single-retry token refresh on auth rejection."""
         provider = self.config.effective_database_token_provider
         if provider is None:

@@ -4,8 +4,6 @@ Exposes standardized TechEmpower and object-storage endpoints over Vertebra's
 native ``Vertebra`` router backed by the shared ``DataBackend``.
 """
 
-from __future__ import annotations
-
 from tools.benchmarks.apps._data_backend import (
     JSON_HELLO_PAYLOAD,
     DataBackend,

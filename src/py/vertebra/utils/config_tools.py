@@ -1,7 +1,5 @@
 """Configuration, pyproject.toml discovery, environment variable coercion, and connection string utilities."""
 
-from __future__ import annotations
-
 import os
 import threading
 import tomllib
@@ -32,7 +30,7 @@ FALSE_VALUES: Final[frozenset[str]] = frozenset({"0", "false", "no", "off", "f",
 class SingletonMeta(type):
     """Thread-safe metaclass that caches and returns a single instance per subclass."""
 
-    _instances: ClassVar[dict[SingletonMeta, Any]] = {}
+    _instances: "ClassVar[dict[SingletonMeta, Any]]" = {}
     _lock: ClassVar[threading.Lock] = threading.Lock()
 
     def __call__(cls, *args: Any, **kwargs: Any) -> Any:

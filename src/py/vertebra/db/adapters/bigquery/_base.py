@@ -1,7 +1,5 @@
 """Shared no-I/O base class for synchronous and asynchronous Google Cloud BigQuery drivers."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar
 

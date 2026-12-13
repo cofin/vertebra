@@ -1,7 +1,5 @@
 """BigQuery SQL embedding generation and vector similarity pushdown."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -30,7 +28,7 @@ class BigQueryEmbeddingPushdown:
 
     def __init__(
         self,
-        driver: AsyncBigQueryDriver | SyncBigQueryDriver | BigQuerySelectPort,
+        driver: "AsyncBigQueryDriver | SyncBigQueryDriver | BigQuerySelectPort",
         model: str = "gemini-embedding-001",
         *,
         model_endpoint: str | None = None,
@@ -47,7 +45,7 @@ class BigQueryEmbeddingPushdown:
         self._normalize = normalize
 
     @property
-    def driver(self) -> AsyncBigQueryDriver | SyncBigQueryDriver | BigQuerySelectPort:
+    def driver(self) -> "AsyncBigQueryDriver | SyncBigQueryDriver | BigQuerySelectPort":
         """Return the database driver."""
         return self._driver
 

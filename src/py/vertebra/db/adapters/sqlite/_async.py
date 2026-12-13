@@ -1,7 +1,5 @@
 """Asynchronous SQLite WAL driver backed by `vertebra._sqlite`."""
 
-from __future__ import annotations
-
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
@@ -32,7 +30,7 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
 
     __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_value", "_run_dml")
 
-    _client: AsyncSQLiteClient | None
+    _client: "AsyncSQLiteClient | None"
     _fetch_dicts: Callable[..., Awaitable[list[dict[str, Any]]]]
     _fetch_rows: Callable[..., Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]]
     _fetch_value: Callable[..., Awaitable[Any]]
@@ -45,7 +43,7 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
             self._closed = False
         return self
 
-    def cursor(self, *, lazy_begin: bool = False) -> AsyncSQLiteCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> "AsyncSQLiteCursor":
         """Return a new native async cursor on this driver's client."""
         return self._require_client().cursor(lazy_begin=lazy_begin)
 
@@ -363,7 +361,7 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         """Return a synchronous driver sharing the underlying worker pool."""
         return SyncSQLiteDriver(self.config, _client=self._require_client().to_sync())
 
-    def _bind_client(self, client: AsyncSQLiteClient | None) -> None:
+    def _bind_client(self, client: "AsyncSQLiteClient | None") -> None:
         """Set the client and bind its single-call methods, or the closed-driver error when there is none."""
         self._client = client
         if client is None:
@@ -374,7 +372,7 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         self._fetch_value = client.fetch_value
         self._run_dml = client.execute_dml
 
-    def _create_client(self) -> AsyncSQLiteClient:
+    def _create_client(self) -> "AsyncSQLiteClient":
         """Create a new native AsyncSQLiteClient handle."""
         native_mod = self._load_native_module()
         return cast("AsyncSQLiteClient", native_mod.AsyncSQLiteClient(**self._client_kwargs()))

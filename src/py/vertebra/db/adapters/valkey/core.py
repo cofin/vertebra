@@ -1,7 +1,5 @@
 """Valkey RESP3 wire codecs, CRC16-XMODEM hash slot calculator, and cluster redirect parser."""
 
-from __future__ import annotations
-
 from typing import Any
 from urllib.parse import urlparse
 

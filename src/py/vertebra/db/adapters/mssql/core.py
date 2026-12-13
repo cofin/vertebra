@@ -1,7 +1,5 @@
 """SQL Server (TDS 7.4) `@P1` placeholder rewriter, client factory, and Arrow helpers."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -43,11 +41,11 @@ class MSSQLCore:
     @classmethod
     def create_sync_rust_client(
         cls,
-        config: MSSQLConfig,
+        config: "MSSQLConfig",
         *,
         dialer: Any = None,
         aad_token: str | None = None,
-    ) -> SyncMSSQLClient:
+    ) -> "SyncMSSQLClient":
         """Instantiate the native Rust `SyncMSSQLClient` from `config` and optional `dialer`."""
         mssql_mod = cls.require_native_module()
         resolved_token = aad_token if aad_token is not None else config.resolve_aad_token_sync()
@@ -58,12 +56,12 @@ class MSSQLCore:
     @classmethod
     def create_async_rust_client(
         cls,
-        config: MSSQLConfig,
+        config: "MSSQLConfig",
         *,
         dialer: Any = None,
         aad_token: str | None = None,
         resolve_token: bool = True,
-    ) -> AsyncMSSQLClient:
+    ) -> "AsyncMSSQLClient":
         """Instantiate the native Rust `AsyncMSSQLClient` from `config` and optional `dialer`."""
         mssql_mod = cls.require_native_module()
         if aad_token is not None:
@@ -152,7 +150,7 @@ class MSSQLCore:
     @classmethod
     def _build_rust_client_kwargs(
         cls,
-        config: MSSQLConfig,
+        config: "MSSQLConfig",
         *,
         dialer: Any = None,
         aad_token: str | None = None,
@@ -195,7 +193,7 @@ class MSSQLCore:
 
     @staticmethod
     def _resolve_dialer_fields(
-        config: MSSQLConfig,
+        config: "MSSQLConfig",
         dialer: Any = None,
     ) -> tuple[str | None, str, str, bytes | None, bytes | None, bytes | None]:
         """Extract Cloud SQL instance, IP type, auth mode, and optional mTLS PEMs from `config` and `dialer`."""

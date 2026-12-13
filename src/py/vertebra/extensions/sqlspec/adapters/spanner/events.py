@@ -1,7 +1,5 @@
 """Cloud Spanner hash-sharded event queue store with ``BYTES`` payloads and TTL deletion policy."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar, Literal, NotRequired

@@ -1,7 +1,5 @@
 """Zero-copy C-API fastpath, @vertebra_view decorator, and StructuredView for Django."""
 
-from __future__ import annotations
-
 import inspect
 from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar, Protocol, Self, cast, get_type_hints, overload
@@ -166,7 +164,7 @@ def vertebra_view(
     *,
     methods: tuple[str, ...] | list[str] = ...,
     status_code: int = ...,
-) -> _ViewDecorator: ...
+) -> "_ViewDecorator": ...
 
 
 def vertebra_view[F: Callable[..., Any]](
@@ -174,7 +172,7 @@ def vertebra_view[F: Callable[..., Any]](
     *,
     methods: tuple[str, ...] | list[str] = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"),
     status_code: int = 200,
-) -> F | _ViewDecorator:
+) -> "F | _ViewDecorator":
     """Mark a Django view function as eligible for the zero-copy Vertebra fastpath."""
 
     def _decorate[G: Callable[..., Any]](target: G) -> G:

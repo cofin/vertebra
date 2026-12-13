@@ -1,7 +1,5 @@
 """O(1) MRO-cached type dispatch dictionary for serializers, parameter binders, and type converters."""
 
-from __future__ import annotations
-
 import threading
 from collections.abc import Iterable
 from typing import Any, Final, cast, final

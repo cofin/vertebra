@@ -1,7 +1,5 @@
 """MySQL synchronous and asynchronous SQLSpec driver adapters over Vertebra `vertebra._mysql`."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, cast
 
 from sqlspec.core import ParameterStyle, StatementConfig
@@ -34,7 +32,7 @@ class MySQLSyncDriver(BaseSyncDriver):
         self,
         connection: Any,
         statement_config: StatementConfig | None = None,
-        driver_features: MySQLDriverFeatures | dict[str, Any] | None = None,
+        driver_features: "MySQLDriverFeatures | dict[str, Any] | None" = None,
         observability: Any = None,
         *,
         shared_pool: bool = False,
@@ -77,7 +75,7 @@ class MySQLAsyncDriver(BaseAsyncDriver):
         self,
         connection: Any,
         statement_config: StatementConfig | None = None,
-        driver_features: MySQLDriverFeatures | dict[str, Any] | None = None,
+        driver_features: "MySQLDriverFeatures | dict[str, Any] | None" = None,
         observability: Any = None,
         *,
         shared_pool: bool = False,

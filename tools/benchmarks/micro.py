@@ -1,7 +1,5 @@
 """Micro-benchmarks for Vertebra hot-path primitives and imports."""
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 import math

@@ -1,7 +1,5 @@
 """Rust-backed rate limiting, JWT/JWKS verification, and RBAC guards for Flask applications."""
 
-from __future__ import annotations
-
 from vertebra.framework.security import (
     AuthenticatedPrincipal,
     Guard,

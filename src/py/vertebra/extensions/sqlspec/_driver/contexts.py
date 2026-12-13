@@ -1,7 +1,5 @@
 """Connection, session, and cursor context managers for SQLSpec adapters."""
 
-from __future__ import annotations
-
 import inspect
 import logging
 import threading
@@ -159,7 +157,7 @@ class _AdapterSyncConnectionContext[ConnectionT]:
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> bool | None:
         """Roll back open transactions, optionally reset session state, and release the lease."""
         conn = self._connection
@@ -303,7 +301,7 @@ class _AdapterSyncSessionContext[DriverT]:
         self,
         config: Any,
         *args: Any,
-        statement_config: StatementConfig | None = None,
+        statement_config: "StatementConfig | None" = None,
         **kwargs: Any,
     ) -> None:
         """Store configuration, optional statement override, and forwarded session arguments."""
@@ -344,7 +342,7 @@ class _AdapterSyncSessionContext[DriverT]:
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> bool | None:
         """Close open streams, roll back uncommitted work, release lease, and mark driver closed."""
         driver = self._driver
@@ -497,7 +495,7 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> bool | None:
         """Roll back open transactions, optionally reset session state, and release the lease."""
         conn = self._connection
@@ -657,7 +655,7 @@ class _AdapterAsyncSessionContext[DriverT]:
         self,
         config: Any,
         *args: Any,
-        statement_config: StatementConfig | None = None,
+        statement_config: "StatementConfig | None" = None,
         **kwargs: Any,
     ) -> None:
         """Store configuration, optional statement override, and forwarded session arguments."""
@@ -698,7 +696,7 @@ class _AdapterAsyncSessionContext[DriverT]:
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> bool | None:
         """Close open streams, roll back uncommitted work, release lease, and mark driver closed."""
         driver = self._driver
@@ -801,7 +799,7 @@ class _DriverSyncCursorContext(AbstractContextManager[Any]):
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> None:
         cursor = self._cursor
         if cursor is not None:
@@ -826,7 +824,7 @@ class _DriverAsyncCursorContext:
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> None:
         cursor = self._cursor
         if cursor is not None:

@@ -1,7 +1,5 @@
 """BigQuery ADK session and event stores."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -450,7 +448,7 @@ class BigQuerySyncADKStore(_BigQueryADKSessionMixin, AdapterSyncADKStore):
 
     __slots__ = ()
 
-    def __init__(self, config: BigQuerySyncConfig, *, read_config: BigQuerySyncConfig | None = None) -> None:
+    def __init__(self, config: "BigQuerySyncConfig", *, read_config: "BigQuerySyncConfig | None" = None) -> None:
         """Initialize the synchronous BigQuery ADK store."""
         super().__init__(config, read_config=read_config)
 
@@ -478,7 +476,7 @@ class BigQuerySyncADKStore(_BigQueryADKSessionMixin, AdapterSyncADKStore):
             rows = driver.select(sql, params)
         return [self._decode_event_row(row) for row in rows]
 
-    def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
+    def _provide_state_read_session_sync(self) -> "AbstractContextManager[Any]":
         return self._provide_replica_session(primary=False)
 
 
@@ -487,7 +485,7 @@ class BigQueryAsyncADKStore(_BigQueryADKSessionMixin, AdapterAsyncADKStore):
 
     __slots__ = ()
 
-    def __init__(self, config: BigQueryAsyncConfig, *, read_config: BigQueryAsyncConfig | None = None) -> None:
+    def __init__(self, config: "BigQueryAsyncConfig", *, read_config: "BigQueryAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous BigQuery ADK store."""
         super().__init__(config, read_config=read_config)
 
@@ -515,5 +513,5 @@ class BigQueryAsyncADKStore(_BigQueryADKSessionMixin, AdapterAsyncADKStore):
             rows = await driver.select(sql, params)
         return [self._decode_event_row(row) for row in rows]
 
-    def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
+    def _provide_state_read_session_async(self) -> "AbstractAsyncContextManager[Any]":
         return self._provide_replica_session(primary=False)

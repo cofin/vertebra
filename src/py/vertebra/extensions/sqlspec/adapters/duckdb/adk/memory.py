@@ -1,7 +1,5 @@
 """DuckDB ADK memory stores with `fts` BM25 and `list_cosine_similarity` ranking."""
 
-from __future__ import annotations
-
 import contextlib
 import logging
 from collections.abc import Callable, Mapping, Sequence
@@ -366,7 +364,7 @@ class DuckDBSyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterSyncADKMemorySto
 
     __slots__ = ("_enable_vector",)
 
-    def __init__(self, config: DuckDBSyncConfig, *, read_config: DuckDBSyncConfig | None = None) -> None:
+    def __init__(self, config: "DuckDBSyncConfig", *, read_config: "DuckDBSyncConfig | None" = None) -> None:
         """Initialize the synchronous DuckDB ADK memory store."""
         super().__init__(config, read_config=read_config)
 
@@ -487,7 +485,7 @@ class DuckDBAsyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterAsyncADKMemoryS
 
     __slots__ = ("_enable_vector",)
 
-    def __init__(self, config: DuckDBAsyncConfig, *, read_config: DuckDBAsyncConfig | None = None) -> None:
+    def __init__(self, config: "DuckDBAsyncConfig", *, read_config: "DuckDBAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous DuckDB ADK memory store."""
         super().__init__(config, read_config=read_config)
 

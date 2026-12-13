@@ -1,7 +1,5 @@
 """SQL Server (MSSQL) synchronous and asynchronous SQLSpec adapter configurations."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 

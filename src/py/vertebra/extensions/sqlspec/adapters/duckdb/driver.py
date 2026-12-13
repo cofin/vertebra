@@ -1,7 +1,5 @@
 """DuckDB synchronous and asynchronous SQLSpec driver adapters over `vertebra._duckdb`."""
 
-from __future__ import annotations
-
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
@@ -105,7 +103,7 @@ class DuckDBSyncDriver(_DuckDBDriverMixin, BaseSyncDriver):
         self,
         connection: Any,
         statement_config: StatementConfig | None = None,
-        driver_features: DuckDBDriverFeatures | dict[str, Any] | None = None,
+        driver_features: "DuckDBDriverFeatures | dict[str, Any] | None" = None,
         observability: Any = None,
         *,
         shared_pool: bool = False,
@@ -149,7 +147,7 @@ class DuckDBAsyncDriver(_DuckDBDriverMixin, BaseAsyncDriver):
         self,
         connection: Any,
         statement_config: StatementConfig | None = None,
-        driver_features: DuckDBDriverFeatures | dict[str, Any] | None = None,
+        driver_features: "DuckDBDriverFeatures | dict[str, Any] | None" = None,
         observability: Any = None,
         *,
         shared_pool: bool = False,

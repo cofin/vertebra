@@ -1,7 +1,5 @@
 """Redis Pub/Sub notification transport, active subscription streaming, and message builders."""
 
-from __future__ import annotations
-
 import asyncio
 import collections
 import contextlib
@@ -51,9 +49,9 @@ class SyncRedisNotificationSource(
     _config_cls: ClassVar[type[RedisNotifyConfig]] = RedisNotifyConfig
     _driver_label: ClassVar[str] = "SyncRedisDriver"
 
-    _client: SyncRedisClient
-    _driver: SyncRedisDriver | None
-    _listener: SyncRedisListener | None
+    _client: "SyncRedisClient"
+    _driver: "SyncRedisDriver | None"
+    _listener: "SyncRedisListener | None"
 
     def spublish(self, shard_channel: str, payload: bytes | str) -> None:
         """Publish a payload to the target cluster shard channel."""
@@ -93,17 +91,17 @@ class AsyncRedisNotificationSource(
     _config_cls: ClassVar[type[RedisNotifyConfig]] = RedisNotifyConfig
     _driver_label: ClassVar[str] = "AsyncRedisDriver"
 
-    _client: AsyncRedisClient
-    _driver: AsyncRedisDriver | None
-    _listener: AsyncRedisListener | None
+    _client: "AsyncRedisClient"
+    _driver: "AsyncRedisDriver | None"
+    _listener: "AsyncRedisListener | None"
 
     def __init__(
         self,
-        driver: AsyncRedisDriver | None = None,
+        driver: "AsyncRedisDriver | None" = None,
         config: RedisNotifyConfig | None = None,
         *,
-        client: AsyncRedisClient | None = None,
-        change_feed: ChangeFeed | None = None,
+        client: "AsyncRedisClient | None" = None,
+        change_feed: "ChangeFeed | None" = None,
     ) -> None:
         """Initialize an asynchronous Redis notification source.
 
@@ -130,7 +128,7 @@ class AsyncRedisNotificationSource(
         self._ensure_open("spublish")
         await self._client.spublish(shard_channel, payload)
 
-    async def listen(self) -> AsyncIterator[NotificationEvent]:
+    async def listen(self) -> "AsyncIterator[NotificationEvent]":
         """Yield incoming NotificationEvent frames asynchronously across subscribed channels."""
         self._ensure_open("listen")
 
@@ -186,18 +184,18 @@ class AsyncRedisNotificationSource(
 
     async def _dispatch_listener_op(
         self,
-        listener: AsyncRedisListener,
+        listener: "AsyncRedisListener",
         op_name: _SubOpName,
         items: list[str],
     ) -> None:
         """Submit a Redis pub/sub mutation through notifier_fd completions or thread fallback."""
         await self._run_listener_op(listener, f"submit_{op_name}", op_name, items)
 
-    def _is_stopped(self, listener: AsyncRedisListener) -> bool:
+    def _is_stopped(self, listener: "AsyncRedisListener") -> bool:
         """Return whether the notification source or underlying listener has closed."""
         return self._closed or listener.closed
 
-    def _attach_reader(self, listener: AsyncRedisListener) -> bool:
+    def _attach_reader(self, listener: "AsyncRedisListener") -> bool:
         """Register event-loop fd wakeup reader when listener exposes notifier_fd."""
         notifier_fn: Callable[[], object] | None = getattr(listener, "notifier_fd", None)
         drain_comp_fn: Callable[[], Any] | None = getattr(listener, "drain_completions", None)
@@ -263,7 +261,7 @@ class AsyncRedisNotificationSource(
 
     async def _run_listener_op(
         self,
-        listener: AsyncRedisListener,
+        listener: "AsyncRedisListener",
         submit_name: str,
         sync_name: str,
         items: list[str],

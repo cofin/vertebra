@@ -1,7 +1,5 @@
 """Synchronous pure-Rust SAP ASE / Sybase (TDS 5.0) driver."""
 
-from __future__ import annotations
-
 import contextlib
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -27,15 +25,15 @@ class SyncSybaseDriver(_SybaseDriverBase["SyncSybaseClient"], SyncDatabaseDriver
 
     __slots__ = ("_client", "_in_transaction")
 
-    _client: SyncSybaseClient | None
+    _client: "SyncSybaseClient | None"
     _in_transaction: bool
 
     def __init__(
         self,
         config: SybaseConfig | str | None = None,
         *,
-        broker: DriverBroker | None = None,
-        client: SyncSybaseClient | None = None,
+        broker: "DriverBroker | None" = None,
+        client: "SyncSybaseClient | None" = None,
         **overrides: Any,
     ) -> None:
         """Initialize a synchronous Sybase driver without performing network I/O."""
@@ -44,7 +42,7 @@ class SyncSybaseDriver(_SybaseDriverBase["SyncSybaseClient"], SyncDatabaseDriver
         self._client = client
         self._in_transaction = False
 
-    def cursor(self, *, lazy_begin: bool = False) -> SyncSybaseCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> "SyncSybaseCursor":
         """Return a native ``SyncSybaseCursor`` bound to this driver's client."""
         return self._ensure_open().cursor(lazy_begin=lazy_begin)
 
@@ -151,7 +149,7 @@ class SyncSybaseDriver(_SybaseDriverBase["SyncSybaseClient"], SyncDatabaseDriver
         self._ensure_open().use_database(database)
         self.config = next_config
 
-    def connect_database(self, database: str, *, connect: bool = True) -> SyncSybaseDriver:
+    def connect_database(self, database: str, *, connect: bool = True) -> "SyncSybaseDriver":
         """Build a new ``SyncSybaseDriver`` targeting ``database`` and sharing this driver's broker."""
         next_config = self._config_for_database(database)
         driver = SyncSybaseDriver(next_config, broker=self._broker)

@@ -1,7 +1,5 @@
 """Oracle synchronous and asynchronous SQLSpec drivers over Vertebra native Oracle."""
 
-from __future__ import annotations
-
 import functools
 import inspect
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
@@ -234,9 +232,9 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
     @overload
     def execute(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
+        *parameters: "StatementParameters | StatementFilter",
         statement_config: StatementConfig | None = None,
         suspend_on_success: bool = False,
         return_format: None = None,
@@ -246,9 +244,9 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
     @overload
     def execute(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
+        *parameters: "StatementParameters | StatementFilter",
         statement_config: StatementConfig | None = None,
         suspend_on_success: bool = False,
         return_format: Literal["json_bytes"],
@@ -259,9 +257,9 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
     @overload
     def execute(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
+        *parameters: "StatementParameters | StatementFilter",
         statement_config: StatementConfig | None = None,
         suspend_on_success: bool = False,
         return_format: Literal["msgpack_bytes"],
@@ -318,7 +316,7 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
         with connection.checkout_cursor() as cursor:
             yield cursor
 
-    def dispatch_execute(self, cursor: Any, statement: SQL) -> ExecutionResult:
+    def dispatch_execute(self, cursor: Any, statement: SQL) -> "ExecutionResult":
         """Execute a single compiled Oracle statement on the native cursor or sessionless connection."""
         effective_config = getattr(statement, "statement_config", None) or self.statement_config
         exec_args = getattr(effective_config, "execution_args", None) or {}
@@ -628,9 +626,9 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
     @overload
     async def execute(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
+        *parameters: "StatementParameters | StatementFilter",
         statement_config: StatementConfig | None = None,
         suspend_on_success: bool = False,
         return_format: None = None,
@@ -640,9 +638,9 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
     @overload
     async def execute(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
+        *parameters: "StatementParameters | StatementFilter",
         statement_config: StatementConfig | None = None,
         suspend_on_success: bool = False,
         return_format: Literal["json_bytes"],
@@ -653,9 +651,9 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
     @overload
     async def execute(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
+        *parameters: "StatementParameters | StatementFilter",
         statement_config: StatementConfig | None = None,
         suspend_on_success: bool = False,
         return_format: Literal["msgpack_bytes"],
@@ -712,7 +710,7 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
         async with connection.checkout_cursor() as cursor:
             yield cursor
 
-    async def dispatch_execute(self, cursor: Any, statement: SQL) -> ExecutionResult:
+    async def dispatch_execute(self, cursor: Any, statement: SQL) -> "ExecutionResult":
         """Asynchronously execute a compiled Oracle statement on the native cursor or sessionless connection."""
         effective_config = getattr(statement, "statement_config", None) or self.statement_config
         exec_args = getattr(effective_config, "execution_args", None) or {}

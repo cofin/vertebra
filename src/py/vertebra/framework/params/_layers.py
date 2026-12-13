@@ -1,7 +1,5 @@
 """Layered parameter containers, merging, and consumer overlay helpers."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
@@ -72,7 +70,7 @@ class LayerParameters:
         self._items: tuple[ParameterKwarg, ...] = tuple(items)
         self._by_key: MappingProxyType[ParamKey, ParameterKwarg] = MappingProxyType(by_key)
 
-    def over(self, outer: LayerParameters | Sequence[ParameterKwarg] | None) -> LayerParameters:
+    def over(self, outer: "LayerParameters | Sequence[ParameterKwarg] | None") -> "LayerParameters":
         """Return a new ``LayerParameters`` layering ``self`` (inner) on top of ``outer``."""
         if outer is None:
             return self
@@ -94,7 +92,7 @@ class LayerParameters:
                 merged_map[key] = merge_parameter_kwargs(existing, item)
         return LayerParameters._from_validated(tuple(merged_map.values()), merged_map)
 
-    def get(self, location: ParameterLocation, wire_name: str) -> ParameterKwarg | None:
+    def get(self, location: "ParameterLocation", wire_name: str) -> ParameterKwarg | None:
         """Look up a layer parameter by ``(location, wire_name)`` using ASCII case-folding for headers."""
         key = (location, _ascii_lower(wire_name) if location == "header" else wire_name)
         return self._by_key.get(key)
@@ -103,7 +101,7 @@ class LayerParameters:
         """Return all layer parameters as an ordered tuple."""
         return self._items
 
-    def __iter__(self) -> Iterator[ParameterKwarg]:
+    def __iter__(self) -> "Iterator[ParameterKwarg]":
         """Iterate over contained ``ParameterKwarg`` definitions in declaration order."""
         return iter(self._items)
 
@@ -136,8 +134,8 @@ class LayerParameters:
     def _from_validated(
         cls,
         items: tuple[ParameterKwarg, ...],
-        by_key: dict[ParamKey, ParameterKwarg],
-    ) -> LayerParameters:
+        by_key: "dict[ParamKey, ParameterKwarg]",
+    ) -> "LayerParameters":
         """Construct a ``LayerParameters`` from already validated entries."""
         instance = cls.__new__(cls)
         instance._items = items

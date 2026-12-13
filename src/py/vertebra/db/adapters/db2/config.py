@@ -1,7 +1,5 @@
 """Configuration struct, URL parser, and validation for IBM Db2 LUW (DRDA)."""
 
-from __future__ import annotations
-
 import hashlib
 import math
 from collections.abc import Callable, Mapping
@@ -88,7 +86,7 @@ class DB2Config(BaseDatabaseConfig, frozen=True):
     """Default row batch size for streaming Arrow results."""
     lob_chunk_size: int = 65_536
     """Chunk size in bytes for progressive LOB streaming."""
-    broker: DriverBroker | None = None
+    broker: "DriverBroker | None" = None
     """Optional shared-memory ``LeaseBroker``, transport, or typed broker lease source."""
 
     def __post_init__(self) -> None:

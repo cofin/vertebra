@@ -1,7 +1,5 @@
 """Template-method SQLSpec dispatch bases and shared configuration wrappers over Vertebra drivers."""
 
-from __future__ import annotations
-
 from vertebra.extensions.sqlspec._driver.base import (
     BaseAsyncDriver,
     BaseSyncDriver,

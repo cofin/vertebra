@@ -1,7 +1,5 @@
 """BigQuery SQLSpec adapter typed schemas and per-session/connection lifecycle contexts."""
 
-from __future__ import annotations
-
 import inspect
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, NotRequired, TypedDict

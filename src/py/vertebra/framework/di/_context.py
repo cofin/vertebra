@@ -1,7 +1,5 @@
 """Runtime DI v3 context with fast sync resolution, lazy atomic seeding, free-threaded safety, and LIFO teardown."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import contextvars
@@ -48,7 +46,7 @@ class PreparedDIContext:
         self,
         registry: DIRegistry,
         scope: str | None = None,
-        parent: DIContext | None = None,
+        parent: "DIContext | None" = None,
     ) -> None:
         """Freeze ``registry`` if needed and precompute the validated scope index."""
         if not registry.is_frozen:
@@ -80,12 +78,12 @@ class PreparedDIContext:
 
     def create(
         self,
-        parent: DIContext | None = None,
+        parent: "DIContext | None" = None,
         seeds: Mapping[DependencyKey, Any] | None = None,
         *,
-        request_params: Mapping[ParamKey, Any] | None = None,
+        request_params: "Mapping[ParamKey, Any] | None" = None,
         allow_lazy_seeds: bool = False,
-    ) -> DIContext:
+    ) -> "DIContext":
         """Instantiate a fresh ``DIContext`` bound to this factory's registry and scope."""
         effective_parent = parent if parent is not None else self._default_parent
         use_prevalidated = effective_parent is self._default_parent and not seeds
@@ -133,10 +131,10 @@ class DIContext:
         self,
         registry: DIRegistry,
         scope: str | None = None,
-        parent: DIContext | None = None,
+        parent: "DIContext | None" = None,
         seeds: Mapping[DependencyKey, Any] | None = None,
         *,
-        request_params: Mapping[ParamKey, Any] | None = None,
+        request_params: "Mapping[ParamKey, Any] | None" = None,
         scope_index: int | None = None,
         allow_lazy_seeds: bool = False,
     ) -> None:
@@ -170,10 +168,10 @@ class DIContext:
         scope: str,
         scope_index: int,
         *,
-        parent: DIContext | None = None,
+        parent: "DIContext | None" = None,
         seeds: dict[DependencyKey, Any] | None = None,
-        request_params: Mapping[ParamKey, Any] | None = None,
-    ) -> DIContext:
+        request_params: "Mapping[ParamKey, Any] | None" = None,
+    ) -> "DIContext":
         """Open a compiled scope, taking ownership of fresh request seeds."""
         ctx = cls.__new__(cls)
         ctx._initialize(registry, scope, scope_index, parent, seeds or _EMPTY_SEEDS_MAP, request_params, True)
@@ -184,9 +182,9 @@ class DIContext:
         registry: DIRegistry,
         resolved_scope: str,
         resolved_index: int,
-        parent: DIContext | None,
+        parent: "DIContext | None",
         seed_dict: dict[DependencyKey, Any],
-        request_params: Mapping[ParamKey, Any] | None,
+        request_params: "Mapping[ParamKey, Any] | None",
         allow_lazy_seeds: bool,
     ) -> None:
         """Set up scope state shared by public and compiled construction."""
@@ -246,7 +244,7 @@ class DIContext:
         return self._registry
 
     @property
-    def parent(self) -> DIContext | None:
+    def parent(self) -> "DIContext | None":
         """Enclosing parent context, or ``None`` for root scopes."""
         return self._parent
 
@@ -338,7 +336,7 @@ class DIContext:
                 if not self._missing_seeds:
                     self._missing_seeds = None
 
-    def update_request_params(self, params: Mapping[ParamKey, Any]) -> None:
+    def update_request_params(self, params: "Mapping[ParamKey, Any]") -> None:
         """Merge additional validated request parameters into this context after deferred extraction."""
         if not params:
             return
@@ -361,9 +359,9 @@ class DIContext:
         scope: str | None = None,
         seeds: Mapping[DependencyKey, Any] | None = None,
         *,
-        request_params: Mapping[ParamKey, Any] | None = None,
+        request_params: "Mapping[ParamKey, Any] | None" = None,
         allow_lazy_seeds: bool = False,
-    ) -> DIContext:
+    ) -> "DIContext":
         """Create a child ``DIContext`` nested under this context."""
         if self._closed:
             msg = f"Cannot enter nested scope from closed DIContext for scope {self._scope!r}"
@@ -386,9 +384,9 @@ class DIContext:
         scope_index: int,
         key: DependencyKey,
         *,
-        parent: DIContext | None = None,
+        parent: "DIContext | None" = None,
         seeds: Mapping[DependencyKey, Any] | None = None,
-        request_params: Mapping[ParamKey, Any] | None = None,
+        request_params: "Mapping[ParamKey, Any] | None" = None,
         local_cache: dict[DependencyKey, Any] | None = None,
     ) -> Any:
         """Resolve a pure-sync, generator-free dependency subgraph without allocating a ``DIContext``."""
@@ -741,7 +739,7 @@ class DIContext:
         """Run callbacks and then close generators in LIFO order, awaiting async cleanup."""
         await self._close_async(exc)
 
-    def __enter__(self) -> DIContext:
+    def __enter__(self) -> "DIContext":
         """Enter this context as a synchronous context manager."""
         return self
 
@@ -749,7 +747,7 @@ class DIContext:
         """Close the scope with the exception raised in the body, if any."""
         self._close_sync(exc)
 
-    async def __aenter__(self) -> DIContext:
+    async def __aenter__(self) -> "DIContext":
         """Enter this context as an asynchronous context manager."""
         return self
 
@@ -757,7 +755,7 @@ class DIContext:
         """Await scope cleanup with the exception raised in the body, if any."""
         await self._close_async(exc)
 
-    def _find_scope_owner(self, target_scope_index: int, key: DependencyKey) -> DIContext:
+    def _find_scope_owner(self, target_scope_index: int, key: DependencyKey) -> "DIContext":
         """Locate the active context owning ``target_scope_index`` or raise a resolution error."""
         ctx: DIContext | None = self
         while ctx is not None:
@@ -776,7 +774,7 @@ class DIContext:
         )
         raise ScopeMismatchError(msg)
 
-    def _lookup_request_param(self, param_key: ParamKey) -> Any:
+    def _lookup_request_param(self, param_key: "ParamKey") -> Any:
         """Search this context and its ancestors for a validated request parameter value."""
         ctx: DIContext | None = self
         while ctx is not None:
@@ -785,7 +783,7 @@ class DIContext:
             ctx = ctx._parent
         return _MISSING
 
-    def _get_or_create_cell(self, key: DependencyKey) -> _ProviderCell:
+    def _get_or_create_cell(self, key: DependencyKey) -> "_ProviderCell":
         """Return or atomically allocate the synchronization cell for ``key`` on this context."""
         with self._ensure_lock():
             if self._closed:
@@ -804,7 +802,7 @@ class DIContext:
                 cells[key] = cell
             return cell
 
-    def _append_teardown(self, entry: _TeardownEntry) -> None:
+    def _append_teardown(self, entry: "_TeardownEntry") -> None:
         """Append an entered generator teardown entry to this context under its lock."""
         with self._ensure_lock():
             if self._closed:
@@ -999,7 +997,7 @@ class DIContext:
 
         return dep(**kwargs) if kwargs else dep()
 
-    def _begin_teardown(self) -> tuple[Sequence[tuple[_TeardownCallback, bool]], Sequence[_TeardownEntry]] | None:
+    def _begin_teardown(self) -> "tuple[Sequence[tuple[_TeardownCallback, bool]], Sequence[_TeardownEntry]] | None":
         """Claim both teardown stacks once and release user objects outside the scope locks."""
         lock = self._lock
         if lock is None:
@@ -1108,7 +1106,7 @@ _CELL_RESOLVING: Final[int] = 1
 _CELL_READY: Final[int] = 2
 _EMPTY_SEEDS_MAP: Final[dict[DependencyKey, Any]] = {}
 _EMPTY_SEEDS_VIEW: Final[MappingProxyType[DependencyKey, Any]] = MappingProxyType(_EMPTY_SEEDS_MAP)
-_EMPTY_PARAMS: Final[Mapping[ParamKey, Any]] = MappingProxyType({})
+_EMPTY_PARAMS: "Final[Mapping[ParamKey, Any]]" = MappingProxyType({})
 
 
 class _TeardownEntry(msgspec.Struct, frozen=True):

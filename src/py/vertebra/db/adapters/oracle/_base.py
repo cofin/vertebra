@@ -1,7 +1,5 @@
 """Shared no-I/O base classes for synchronous and asynchronous Oracle pools and drivers."""
 
-from __future__ import annotations
-
 import inspect
 from collections.abc import Callable
 from contextvars import ContextVar

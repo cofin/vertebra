@@ -1,7 +1,5 @@
 """MySQL and MariaDB synchronous and asynchronous SQLSpec adapter configurations."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 from urllib.parse import parse_qs, urlsplit
@@ -90,7 +88,7 @@ class _MySQLConfigMixin(_AdapterLifecycleMixin):
         replicas: Any | None = None,
         is_replica: bool = False,
         reset_session_on_release: bool | None = None,
-        token_provider: DatabaseTokenProvider | None = _UNSET,
+        token_provider: "DatabaseTokenProvider | None" = _UNSET,
         ssl_ca: str | None = _UNSET,
         **kwargs: Any,
     ) -> None:

@@ -1,7 +1,5 @@
 """Synchronous and asynchronous cache storage backends for ``SyncCacheStore`` and ``AsyncCacheStore``."""
 
-from __future__ import annotations
-
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -88,11 +86,11 @@ class _SyncCacheBackend(Protocol):
         """Increment integer bytes at ``key`` and return ``(new_value, remaining_ttl)``."""
         ...
 
-    def get_many(self, keys: Sequence[str]) -> dict[str, bytes]:
+    def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         """Retrieve all live entries among ``keys``."""
         ...
 
-    def delete_many(self, unique_keys: Sequence[str]) -> int:
+    def delete_many(self, unique_keys: "Sequence[str]") -> int:
         """Delete all deduplicated ``unique_keys`` and return the count removed."""
         ...
 
@@ -176,11 +174,11 @@ class _AsyncCacheBackend(Protocol):
         """Increment integer bytes at ``key`` and return ``(new_value, remaining_ttl)``."""
         ...
 
-    async def get_many(self, keys: Sequence[str]) -> dict[str, bytes]:
+    async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         """Retrieve all live entries among ``keys``."""
         ...
 
-    async def delete_many(self, unique_keys: Sequence[str]) -> int:
+    async def delete_many(self, unique_keys: "Sequence[str]") -> int:
         """Delete all deduplicated ``unique_keys`` and return the count removed."""
         ...
 
@@ -212,7 +210,7 @@ class _AsyncCacheBackend(Protocol):
         """Delete the bounded log at ``key`` and return whether it existed."""
         ...
 
-    def relay_listener(self, pattern: str) -> AsyncGenerator[tuple[str, bytes]]:
+    def relay_listener(self, pattern: str) -> "AsyncGenerator[tuple[str, bytes]]":
         """Yield ``(channel, payload)`` messages matching ``pattern`` on RESP backends."""
         ...
 
@@ -236,10 +234,10 @@ class _BaseMemoryBackend:
 
     def __init__(
         self,
-        state: _MemoryState,
+        state: "_MemoryState",
         *,
         default_ttl: float | None,
-        clock: Callable[[], float],
+        clock: "Callable[[], float]",
     ) -> None:
         self._state = state
         self._default_ttl = default_ttl
@@ -285,7 +283,7 @@ class _BaseMemoryBackend:
         new_val, expires_at = self._state.incr(key, delta, self._default_ttl)
         return new_val, self._remaining_ttl(expires_at)
 
-    def _get_many_sync(self, keys: Sequence[str]) -> dict[str, bytes]:
+    def _get_many_sync(self, keys: "Sequence[str]") -> dict[str, bytes]:
         result: dict[str, bytes] = {}
         for key in keys:
             val = self._get_sync(key)
@@ -293,7 +291,7 @@ class _BaseMemoryBackend:
                 result[key] = val
         return result
 
-    def _delete_many_sync(self, unique_keys: Sequence[str]) -> int:
+    def _delete_many_sync(self, unique_keys: "Sequence[str]") -> int:
         removed = 0
         for key in unique_keys:
             if self._state.delete(key):
@@ -419,11 +417,11 @@ class _AsyncMemoryBackend(_BaseMemoryBackend):
         """Increment integer bytes at ``key`` and return ``(new_value, remaining_ttl)``."""
         return self._incr_sync(key, delta)
 
-    async def get_many(self, keys: Sequence[str]) -> dict[str, bytes]:
+    async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         """Retrieve all live entries among ``keys``."""
         return self._get_many_sync(keys)
 
-    async def delete_many(self, unique_keys: Sequence[str]) -> int:
+    async def delete_many(self, unique_keys: "Sequence[str]") -> int:
         """Delete all deduplicated ``unique_keys`` and return the count removed."""
         return self._delete_many_sync(unique_keys)
 
@@ -456,7 +454,7 @@ class _AsyncMemoryBackend(_BaseMemoryBackend):
         """Delete the bounded in-memory log at ``key``."""
         return self._state.delete_capped(key)
 
-    def relay_listener(self, pattern: str) -> AsyncGenerator[tuple[str, bytes]]:
+    def relay_listener(self, pattern: str) -> "AsyncGenerator[tuple[str, bytes]]":
         """Reject relay subscriptions on ``memory://`` stores."""
         del pattern
         raise ValueError("relay_listener requires a redis or valkey cache URL")
@@ -472,7 +470,7 @@ class _BaseSharedBackend:
 
     def __init__(
         self,
-        shm: SharedCache,
+        shm: "SharedCache",
         *,
         key_prefix: str,
         ns_prefix: bytes,
@@ -539,7 +537,7 @@ class _BaseSharedBackend:
     def _incr_sync(self, key: str, delta: int) -> tuple[int, float | None]:
         return _incr_shm_handle(self._shm, self._key_prefix, self._default_ttl, key, delta), self._default_ttl
 
-    def _get_many_sync(self, keys: Sequence[str]) -> dict[str, bytes]:
+    def _get_many_sync(self, keys: "Sequence[str]") -> dict[str, bytes]:
         result: dict[str, bytes] = {}
         for key in keys:
             val = self._get_sync(key)
@@ -547,7 +545,7 @@ class _BaseSharedBackend:
                 result[key] = val
         return result
 
-    def _delete_many_sync(self, unique_keys: Sequence[str]) -> int:
+    def _delete_many_sync(self, unique_keys: "Sequence[str]") -> int:
         removed = 0
         for key in unique_keys:
             if self._delete_sync(key):
@@ -651,11 +649,11 @@ class _AsyncSharedBackend(_BaseSharedBackend):
         """Increment an integer entry in shared memory."""
         return self._incr_sync(key, delta)
 
-    async def get_many(self, keys: Sequence[str]) -> dict[str, bytes]:
+    async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         """Retrieve all live shared-memory entries among ``keys``."""
         return self._get_many_sync(keys)
 
-    async def delete_many(self, unique_keys: Sequence[str]) -> int:
+    async def delete_many(self, unique_keys: "Sequence[str]") -> int:
         """Delete all deduplicated ``unique_keys`` from shared memory."""
         return self._delete_many_sync(unique_keys)
 
@@ -690,7 +688,7 @@ class _AsyncSharedBackend(_BaseSharedBackend):
         del key
         raise ValueError(_keys._CAPPED_SCHEME_ERROR)
 
-    def relay_listener(self, pattern: str) -> AsyncGenerator[tuple[str, bytes]]:
+    def relay_listener(self, pattern: str) -> "AsyncGenerator[tuple[str, bytes]]":
         """Reject relay subscriptions on ``shm://`` stores."""
         del pattern
         raise ValueError("relay_listener requires a redis or valkey cache URL")
@@ -746,7 +744,7 @@ class _BaseRespBackend:
     def _remaining_pttl(self, pttl_ms: int) -> float | None:
         return pttl_ms / 1000.0 if pttl_ms > 0 else None
 
-    def _decode_pipeline_gets(self, unique_keys: Sequence[str], replies: Sequence[Any]) -> dict[str, bytes]:
+    def _decode_pipeline_gets(self, unique_keys: "Sequence[str]", replies: "Sequence[Any]") -> dict[str, bytes]:
         result: dict[str, bytes] = {}
         for key, reply in zip(unique_keys, replies, strict=True):
             if isinstance(reply, Exception):
@@ -790,7 +788,7 @@ class _SyncRespBackend(_BaseRespBackend):
 
     def __init__(
         self,
-        driver: SyncValkeyDriver | SyncRedisDriver,
+        driver: "SyncValkeyDriver | SyncRedisDriver",
         *,
         key_prefix: str,
         default_ttl: float | None,
@@ -800,7 +798,7 @@ class _SyncRespBackend(_BaseRespBackend):
         self._driver = driver
 
     @property
-    def driver(self) -> SyncValkeyDriver | SyncRedisDriver:
+    def driver(self) -> "SyncValkeyDriver | SyncRedisDriver":
         """Return the underlying synchronous Redis or Valkey driver."""
         return self._driver
 
@@ -875,7 +873,7 @@ class _SyncRespBackend(_BaseRespBackend):
             self._raise_if_int_error(key, exc)
             raise
 
-    def get_many(self, keys: Sequence[str]) -> dict[str, bytes]:
+    def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         """Fetch all unique ``keys`` in one pipelined round trip."""
         unique_keys = list(dict.fromkeys(keys))
         if not unique_keys:
@@ -883,7 +881,7 @@ class _SyncRespBackend(_BaseRespBackend):
         replies = self._driver.execute_pipeline([("GET", self._driver_key(key)) for key in unique_keys])
         return self._decode_pipeline_gets(unique_keys, replies)
 
-    def delete_many(self, unique_keys: Sequence[str]) -> int:
+    def delete_many(self, unique_keys: "Sequence[str]") -> int:
         """Unlink all deduplicated ``unique_keys`` in one command."""
         dkeys = [self._driver_key(key) for key in unique_keys]
         return int(self._driver.unlink(*dkeys))
@@ -945,7 +943,7 @@ class _AsyncRespBackend(_BaseRespBackend):
 
     def __init__(
         self,
-        driver: AsyncValkeyDriver | AsyncRedisDriver,
+        driver: "AsyncValkeyDriver | AsyncRedisDriver",
         *,
         key_prefix: str,
         default_ttl: float | None,
@@ -957,7 +955,7 @@ class _AsyncRespBackend(_BaseRespBackend):
         self._is_valkey = is_valkey
 
     @property
-    def driver(self) -> AsyncValkeyDriver | AsyncRedisDriver:
+    def driver(self) -> "AsyncValkeyDriver | AsyncRedisDriver":
         """Return the underlying asynchronous Redis or Valkey driver."""
         return self._driver
 
@@ -1051,7 +1049,7 @@ class _AsyncRespBackend(_BaseRespBackend):
             self._raise_if_int_error(key, exc)
             raise
 
-    async def get_many(self, keys: Sequence[str]) -> dict[str, bytes]:
+    async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         """Retrieve all live entries among ``keys`` from the RESP server."""
         result: dict[str, bytes] = {}
         for key in keys:
@@ -1060,7 +1058,7 @@ class _AsyncRespBackend(_BaseRespBackend):
                 result[key] = val
         return result
 
-    async def delete_many(self, unique_keys: Sequence[str]) -> int:
+    async def delete_many(self, unique_keys: "Sequence[str]") -> int:
         """Unlink all deduplicated ``unique_keys`` in one command."""
         dkeys = [self._driver_key(key) for key in unique_keys]
         return int(await self._driver.unlink(*dkeys))
@@ -1110,7 +1108,7 @@ class _AsyncRespBackend(_BaseRespBackend):
         log_key, seq_key = self._capped_keys(key)
         return bool(await self._driver.execute_command("DEL", log_key, seq_key))
 
-    async def relay_listener(self, pattern: str) -> AsyncGenerator[tuple[str, bytes]]:
+    async def relay_listener(self, pattern: str) -> "AsyncGenerator[tuple[str, bytes]]":
         """Yield ``(channel, payload)`` for every message on channels matching ``pattern``."""
         if self._is_valkey:
             notify = ensure_module(
@@ -1146,7 +1144,7 @@ class _BaseObjectBackend:
         ns_dir: str,
         default_ttl: float | None,
         capacity: int,
-        clock: Callable[[], float],
+        clock: "Callable[[], float]",
     ) -> None:
         self._ns_dir = ns_dir
         self._default_ttl = default_ttl
@@ -1211,7 +1209,7 @@ class _BaseObjectBackend:
         deadline, _ = _keys._decode_envelope(raw)
         return etag is not None and deadline is not None and self._clock() >= deadline
 
-    def _matching_prefix_paths(self, items: Sequence[Any], prefix_hex: str) -> list[str]:
+    def _matching_prefix_paths(self, items: "Sequence[Any]", prefix_hex: str) -> list[str]:
         paths: list[str] = []
         for item in items:
             item_hex = _keys._object_store_item_hex(self._ns_dir, item.path)
@@ -1230,22 +1228,22 @@ class _SyncObjectBackend(_BaseObjectBackend):
 
     def __init__(
         self,
-        store: SyncObjectStore,
+        store: "SyncObjectStore",
         *,
         ns_dir: str,
         default_ttl: float | None,
         capacity: int,
-        clock: Callable[[], float],
+        clock: "Callable[[], float]",
     ) -> None:
         super().__init__(ns_dir=ns_dir, default_ttl=default_ttl, capacity=capacity, clock=clock)
         self._store = store
 
     @property
-    def store(self) -> SyncObjectStore:
+    def store(self) -> "SyncObjectStore":
         """Return the underlying synchronous object store handle."""
         return self._store
 
-    def replace_store(self, store: SyncObjectStore) -> None:
+    def replace_store(self, store: "SyncObjectStore") -> None:
         """Replace the underlying object store handle in place."""
         self._store = store
 
@@ -1303,7 +1301,7 @@ class _SyncObjectBackend(_BaseObjectBackend):
         self._put_deadline(key, str(new_val).encode("utf-8"), deadline)
         return new_val, self._remaining_ttl(deadline)
 
-    def get_many(self, keys: Sequence[str]) -> dict[str, bytes]:
+    def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         """Retrieve all live entries among ``keys``."""
         result: dict[str, bytes] = {}
         for key in keys:
@@ -1312,7 +1310,7 @@ class _SyncObjectBackend(_BaseObjectBackend):
                 result[key] = val
         return result
 
-    def delete_many(self, unique_keys: Sequence[str]) -> int:
+    def delete_many(self, unique_keys: "Sequence[str]") -> int:
         """Delete all deduplicated ``unique_keys`` from object storage."""
         removed = 0
         for key in unique_keys:
@@ -1461,22 +1459,22 @@ class _AsyncObjectBackend(_BaseObjectBackend):
 
     def __init__(
         self,
-        store: AsyncObjectStore,
+        store: "AsyncObjectStore",
         *,
         ns_dir: str,
         default_ttl: float | None,
         capacity: int,
-        clock: Callable[[], float],
+        clock: "Callable[[], float]",
     ) -> None:
         super().__init__(ns_dir=ns_dir, default_ttl=default_ttl, capacity=capacity, clock=clock)
         self._store = store
 
     @property
-    def store(self) -> AsyncObjectStore:
+    def store(self) -> "AsyncObjectStore":
         """Return the underlying asynchronous object store handle."""
         return self._store
 
-    def replace_store(self, store: AsyncObjectStore) -> None:
+    def replace_store(self, store: "AsyncObjectStore") -> None:
         """Replace the underlying object store handle in place."""
         self._store = store
 
@@ -1538,7 +1536,7 @@ class _AsyncObjectBackend(_BaseObjectBackend):
         await self._put_deadline(key, str(new_val).encode("utf-8"), deadline)
         return new_val, self._remaining_ttl(deadline)
 
-    async def get_many(self, keys: Sequence[str]) -> dict[str, bytes]:
+    async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         """Retrieve all live entries among ``keys``."""
         result: dict[str, bytes] = {}
         for key in keys:
@@ -1547,7 +1545,7 @@ class _AsyncObjectBackend(_BaseObjectBackend):
                 result[key] = val
         return result
 
-    async def delete_many(self, unique_keys: Sequence[str]) -> int:
+    async def delete_many(self, unique_keys: "Sequence[str]") -> int:
         """Delete all deduplicated ``unique_keys`` from object storage."""
         removed = 0
         for key in unique_keys:
@@ -1627,7 +1625,7 @@ class _AsyncObjectBackend(_BaseObjectBackend):
         await self._delete_raw(_keys._capped_head_key(key))
         return True
 
-    def relay_listener(self, pattern: str) -> AsyncGenerator[tuple[str, bytes]]:
+    def relay_listener(self, pattern: str) -> "AsyncGenerator[tuple[str, bytes]]":
         """Reject relay subscriptions on object-storage stores."""
         del pattern
         raise ValueError("relay_listener requires a redis or valkey cache URL")
@@ -1695,7 +1693,7 @@ class _AsyncObjectBackend(_BaseObjectBackend):
 
 
 def _incr_shm_handle(
-    shm: SharedCache,
+    shm: "SharedCache",
     key_prefix: str,
     default_ttl: float | None,
     key: str,

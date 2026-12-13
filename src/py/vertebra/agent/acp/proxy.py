@@ -1,7 +1,5 @@
 """Enterprise-governed ASGI WebSocket proxy mount for external ACP agents."""
 
-from __future__ import annotations
-
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
@@ -43,7 +41,7 @@ class ACPProxyConfig(msgspec.Struct, frozen=True, kw_only=True):
     allowed_hosts: tuple[str, ...] = ()
     allowed_origins: tuple[str, ...] = ()
     ws_security: WebSocketSecurityConfig | None = None
-    identity_source: IdentitySource | None = None
+    identity_source: "IdentitySource | None" = None
     require_authentication: bool = False
     injected_mcp_servers: tuple[ACPMCPServerConfig, ...] = ()
     mcp_server_injector: MCPInjector | None = None

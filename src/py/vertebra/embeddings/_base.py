@@ -1,7 +1,5 @@
 """Base Embedder interface, default Google Vertex factory, VectorCache integration, and GenAI telemetry."""
 
-from __future__ import annotations
-
 import asyncio
 import threading
 from collections.abc import Awaitable, Mapping, Sequence
@@ -80,7 +78,7 @@ class Embedder:
         *,
         dimensions: int = 768,
         **kwargs: Any,
-    ) -> Embedder:
+    ) -> "Embedder":
         """Return a default `VertexEmbedder` when `Embedder(...)` is called directly."""
         _ = (model, dimensions, kwargs)
         if cls is Embedder:

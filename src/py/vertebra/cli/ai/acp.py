@@ -1,7 +1,5 @@
 """CLI commands for connecting to local or remote ACP agents (vtb ai acp)."""
 
-from __future__ import annotations
-
 import shlex
 from pathlib import Path
 from typing import Any

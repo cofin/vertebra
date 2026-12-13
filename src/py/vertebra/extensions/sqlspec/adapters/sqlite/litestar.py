@@ -1,7 +1,5 @@
 """SQLite Litestar session store backed by Vertebra native drivers."""
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any, ClassVar, NotRequired
 

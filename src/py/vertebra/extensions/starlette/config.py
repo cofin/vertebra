@@ -1,7 +1,5 @@
 """Configuration for VertebraPlugin integration in Starlette."""
 
-from __future__ import annotations
-
 from typing import Any
 
 import msgspec

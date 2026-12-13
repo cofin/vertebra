@@ -1,7 +1,5 @@
 """Fused direct Starlette endpoint execution, 24-slot AsgiScope population, and Request._body pre-seeding."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
 import anyio.to_thread

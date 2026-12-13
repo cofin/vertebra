@@ -1,7 +1,5 @@
 """Configuration and secret structs for the embedded DuckDB analytical engine."""
 
-from __future__ import annotations
-
 import math
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -79,7 +77,7 @@ class DuckDBSecretConfig(FrozenBaseStruct, frozen=True, gc=True):
         )
 
     @classmethod
-    def from_mapping(cls, raw: DuckDBSecretConfig | Mapping[str, Any]) -> Self:
+    def from_mapping(cls, raw: "DuckDBSecretConfig | Mapping[str, Any]") -> Self:
         """Normalize a `DuckDBSecretConfig` or `sqlspec`-compatible mapping into `DuckDBSecretConfig`."""
         if isinstance(raw, cls):
             return raw

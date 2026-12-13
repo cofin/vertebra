@@ -1,7 +1,5 @@
 """Presigned URL configuration, multi-cloud signing, and verification for object storage."""
 
-from __future__ import annotations
-
 import contextlib
 import re
 import time
@@ -210,7 +208,7 @@ class _ObjectStoreSigner:
 
     __slots__ = ("_config", "_store")
 
-    def __init__(self, store: _BaseObjectStore[Any], config: SigningConfig) -> None:
+    def __init__(self, store: "_BaseObjectStore[Any]", config: SigningConfig) -> None:
         self._store = store
         self._config = config
 

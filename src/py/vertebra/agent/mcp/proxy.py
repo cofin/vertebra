@@ -6,8 +6,6 @@ requests to an upstream ``MCPServer``, ``MCPCore``, ``MCPStreamableHttpClient``,
 HTTP URL string, or any duck-typed client implementing ``list_tools`` / ``call_tool``.
 """
 
-from __future__ import annotations
-
 import base64
 import inspect
 import secrets
@@ -840,13 +838,13 @@ class MCPProxyServer(MCPServer):
         namespace: str | None = None,
         separator: str = "_",
         config: MCPConfig | None = None,
-        bindings: MCPBindingsConfig | None = None,
-        middleware: Sequence[MCPMiddleware] = (),
+        bindings: "MCPBindingsConfig | None" = None,
+        middleware: "Sequence[MCPMiddleware]" = (),
         bearer_token: str | None = None,
         headers: Mapping[str, str] | None = None,
         timeout_s: float = 30.0,
         transport: Callable[..., Any] | None = None,
-        http_client: AsyncHttpClient | None = None,
+        http_client: "AsyncHttpClient | None" = None,
         protocol_version: str = MCP_PROTOCOL_VERSION,
         mode: MCPMode | None = None,
         include_tags: Collection[str] | None = None,
@@ -910,13 +908,13 @@ def create_proxy_server(
     namespace: str | None = None,
     separator: str = "_",
     config: MCPConfig | None = None,
-    bindings: MCPBindingsConfig | None = None,
-    middleware: Sequence[MCPMiddleware] = (),
+    bindings: "MCPBindingsConfig | None" = None,
+    middleware: "Sequence[MCPMiddleware]" = (),
     bearer_token: str | None = None,
     headers: Mapping[str, str] | None = None,
     timeout_s: float = 30.0,
     transport: Callable[..., Any] | None = None,
-    http_client: AsyncHttpClient | None = None,
+    http_client: "AsyncHttpClient | None" = None,
     protocol_version: str = MCP_PROTOCOL_VERSION,
     mode: MCPMode | None = None,
     include_tags: Collection[str] | None = None,
@@ -983,7 +981,7 @@ def _resolve_proxy_target(
     headers: Mapping[str, str] | None = None,
     timeout_s: float = 30.0,
     transport: Callable[..., Any] | None = None,
-    http_client: AsyncHttpClient | None = None,
+    http_client: "AsyncHttpClient | None" = None,
     protocol_version: str = MCP_PROTOCOL_VERSION,
     mode: MCPMode | None = None,
 ) -> tuple[_ProxyBackend, str, MCPServer | None]:

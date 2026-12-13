@@ -1,7 +1,5 @@
 """Thread-safe bounded in-memory LRU state and capped logs for ``vertebra.cache``."""
 
-from __future__ import annotations
-
 import collections
 import threading
 from typing import TYPE_CHECKING
@@ -55,7 +53,7 @@ class _MemoryState:
         "misses",
     )
 
-    def __init__(self, capacity: int, clock: Callable[[], float]) -> None:
+    def __init__(self, capacity: int, clock: "Callable[[], float]") -> None:
         self.capacity = capacity
         self.clock = clock
         self.entries: collections.OrderedDict[str, _MemoryEntry] = collections.OrderedDict()

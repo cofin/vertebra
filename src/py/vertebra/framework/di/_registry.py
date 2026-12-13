@@ -1,7 +1,5 @@
 """Frozen DI v3 dependency registry, graph compilation, divergence checking, and startup validation."""
 
-from __future__ import annotations
-
 import graphlib
 import inspect
 import warnings
@@ -84,7 +82,7 @@ class ProviderPlan(msgspec.Struct, frozen=True):
     """Non-seed dependency parameters as ``(param_name, dependency_key)`` pairs."""
     seed_params: tuple[tuple[str, DependencyKey], ...]
     """Seed parameters as ``(param_name, seed_key)`` pairs."""
-    request_params: tuple[ParamDeclaration, ...]
+    request_params: "tuple[ParamDeclaration, ...]"
     """Explicit request parameters extracted from the provider signature."""
     default_params: tuple[tuple[str, Any], ...]
     """Static default parameter values as ``(param_name, default_value)`` pairs."""
@@ -127,7 +125,7 @@ class DIRegistry:
         *,
         scopes: Sequence[str] = DEFAULT_SCOPES,
         di_plugins: Sequence[Any] = (),
-        parent: DIRegistry | None = None,
+        parent: "DIRegistry | None" = None,
         name: str | None = None,
     ) -> None:
         """Initialize a mutable dependency registry, optionally inheriting from a parent registry."""
@@ -264,7 +262,7 @@ class DIRegistry:
         *,
         di_plugins: Sequence[Any] = (),
         name: str | None = None,
-    ) -> DIRegistry:
+    ) -> "DIRegistry":
         """Create a new mutable child registry inheriting this registry's providers and plugins."""
         return DIRegistry(
             overrides,
@@ -274,7 +272,7 @@ class DIRegistry:
             name=name,
         )
 
-    def freeze(self) -> DIRegistry:
+    def freeze(self) -> "DIRegistry":
         """Inspect, validate, topologically sort, and freeze the dependency graph."""
         if self._frozen:
             return self
@@ -495,7 +493,7 @@ class DIRegistry:
     def collect_request_param_declarations(
         self,
         keys: Iterable[DependencyKey],
-    ) -> tuple[ParamDeclaration, ...]:
+    ) -> "tuple[ParamDeclaration, ...]":
         """Collect request-parameter declarations across the transitive dependency subgraph of ``keys``."""
         self._require_frozen()
         visited: set[DependencyKey] = set()
@@ -517,7 +515,7 @@ class DIRegistry:
 
     def check_divergence(
         self,
-        other: DIRegistry,
+        other: "DIRegistry",
         *,
         shared_scopes: Sequence[str] | None = None,
         ignore: Collection[DependencyKey] = (),
@@ -557,16 +555,7 @@ class DIRegistry:
         provider: Provider,
         scope_index: int,
         request_scope_index: int | None,
-    ) -> tuple[
-        tuple[DependencyBinding, ...],
-        tuple[tuple[str, DependencyKey], ...],
-        tuple[tuple[str, DependencyKey], ...],
-        tuple[tuple[str, DependencyKey, int, Any], ...],
-        tuple[ParamDeclaration, ...],
-        tuple[tuple[str, Any], ...],
-        list[DependencyKey],
-        str | None,
-    ]:
+    ) -> "tuple[tuple[DependencyBinding, ...], tuple[tuple[str, DependencyKey], ...], tuple[tuple[str, DependencyKey], ...], tuple[tuple[str, DependencyKey, int, Any], ...], tuple[ParamDeclaration, ...], tuple[tuple[str, Any], ...], list[DependencyKey], str | None]":
         if provider.fn is None:
             return (), (), (), (), (), (), [], None
 

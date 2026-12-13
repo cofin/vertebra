@@ -1,7 +1,5 @@
 """Native MongoDB document driver, configuration, DocumentDB helpers, and BSON codecs."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.utils.module_loader import lazy_exports

@@ -1,7 +1,5 @@
 """Google FarmHash Fingerprint64 implementation matching Cloud Spanner ``FARM_FINGERPRINT``."""
 
-from __future__ import annotations
-
 from typing import Final
 
 __all__ = ("farm_fingerprint64",)

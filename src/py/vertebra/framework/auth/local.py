@@ -1,7 +1,5 @@
 """Local password authentication, Scrypt/Argon2 hashers, HS256 local access tokens, and DI plugin."""
 
-from __future__ import annotations
-
 import base64
 import binascii
 import hashlib
@@ -235,7 +233,7 @@ class ScryptPasswordHasher:
             f"salt_len={self._salt_len}, dklen={self._dklen})"
         )
 
-    def _matches_params(self, parsed: _ParsedScryptHash) -> bool:
+    def _matches_params(self, parsed: "_ParsedScryptHash") -> bool:
         return (
             parsed.n == self._n
             and parsed.r == self._r
@@ -1199,7 +1197,7 @@ class LocalAuthPlugin(InitPlugin):
         """Managed ``LocalAuthService`` instance."""
         return self._service
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register ``LocalAuthService``, ``LocalAuthConfig``, and ``PasswordHasher`` in app state and DI."""
         app_config.state[self._state_key] = self._service
         app_config.state[f"{self._state_key}_config"] = self._service.config

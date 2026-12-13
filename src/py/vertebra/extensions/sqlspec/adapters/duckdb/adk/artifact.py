@@ -1,7 +1,5 @@
 """DuckDB ADK artifact metadata stores."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -272,7 +270,7 @@ class DuckDBSyncADKArtifactStore(_DuckDBADKArtifactSQLMixin, AdapterSyncADKArtif
 
     __slots__ = ()
 
-    def __init__(self, config: DuckDBSyncConfig, *, read_config: DuckDBSyncConfig | None = None) -> None:
+    def __init__(self, config: "DuckDBSyncConfig", *, read_config: "DuckDBSyncConfig | None" = None) -> None:
         """Initialize the synchronous DuckDB ADK artifact store."""
         super().__init__(config, read_config=read_config)
 
@@ -282,6 +280,6 @@ class DuckDBAsyncADKArtifactStore(_DuckDBADKArtifactSQLMixin, AdapterAsyncADKArt
 
     __slots__ = ()
 
-    def __init__(self, config: DuckDBAsyncConfig, *, read_config: DuckDBAsyncConfig | None = None) -> None:
+    def __init__(self, config: "DuckDBAsyncConfig", *, read_config: "DuckDBAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous DuckDB ADK artifact store."""
         super().__init__(config, read_config=read_config)

@@ -1,7 +1,5 @@
 """Flask storage extension using Vertebra Rust ObjectStore for send_file and storage registry."""
 
-from __future__ import annotations
-
 import mimetypes
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote
@@ -48,7 +46,7 @@ __all__ = (
 
 
 def attach_storage(
-    app: Flask | Any,
+    app: "Flask | Any",
     stores: SyncStorageRegistry
     | AsyncStorageRegistry
     | dict[str, SyncObjectStore]
@@ -85,7 +83,7 @@ def send_storage_file(
     download_name: str | None = None,
     as_attachment: bool = False,
     content_type: str | None = None,
-) -> FlaskResponse | NativeResponse:
+) -> "FlaskResponse | NativeResponse":
     """Read an object from ``store`` and return a Flask ``Response`` (or Vertebra ``Response`` fallback)."""
     data = bytes(store.get(key))
     raw_type = content_type or mimetypes.guess_type(download_name or key)[0] or "application/octet-stream"

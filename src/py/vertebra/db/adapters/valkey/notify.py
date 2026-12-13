@@ -1,7 +1,5 @@
 """Valkey Pub/Sub notification transport, active subscription streaming, and message builders."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from vertebra.db.driver._resp_notify import (
@@ -51,9 +49,9 @@ class SyncValkeyNotificationSource(
     _config_cls: ClassVar[type[ValkeyNotifyConfig]] = ValkeyNotifyConfig
     _driver_label: ClassVar[str] = "SyncValkeyDriver"
 
-    _client: SyncValkeyClient
-    _driver: SyncValkeyDriver | None
-    _listener: SyncValkeyListener | None
+    _client: "SyncValkeyClient"
+    _driver: "SyncValkeyDriver | None"
+    _listener: "SyncValkeyListener | None"
 
     def spublish(self, shard_channel: str, payload: bytes | str) -> None:
         """Publish a payload to the target cluster shard channel."""
@@ -65,7 +63,7 @@ class SyncValkeyNotificationSource(
         """Ensure the native ``vertebra._valkey`` extension is importable."""
         ensure_module("vertebra._valkey", package="vertebra-core[valkey]", extra="valkey")
 
-    def _decode_listener_item(self, item: dict[str, Any]) -> NotificationEvent:
+    def _decode_listener_item(self, item: dict[str, Any]) -> "NotificationEvent":
         """Decode a Valkey listener message mapping into a ``NotificationEvent``."""
         kind, ch, payload, pattern = _parse_valkey_message(item)
         return self._build_notification_event(kind, ch, payload, pattern)
@@ -86,16 +84,16 @@ class AsyncValkeyNotificationSource(
     _config_cls: ClassVar[type[ValkeyNotifyConfig]] = ValkeyNotifyConfig
     _driver_label: ClassVar[str] = "AsyncValkeyDriver"
 
-    _client: AsyncValkeyClient
-    _driver: AsyncValkeyDriver | None
-    _listener: AsyncValkeyListener | None
+    _client: "AsyncValkeyClient"
+    _driver: "AsyncValkeyDriver | None"
+    _listener: "AsyncValkeyListener | None"
 
     async def spublish(self, shard_channel: str, payload: bytes | str) -> None:
         """Publish a payload to the target cluster shard channel."""
         self._ensure_open("spublish")
         await self._client.execute_command("SPUBLISH", shard_channel, payload)
 
-    async def listen(self) -> AsyncIterator[NotificationEvent]:
+    async def listen(self) -> "AsyncIterator[NotificationEvent]":
         """Yield incoming NotificationEvent frames asynchronously across subscribed channels."""
         self._ensure_open("listen")
 
@@ -131,7 +129,7 @@ class AsyncValkeyNotificationSource(
 
     async def _dispatch_listener_op(
         self,
-        listener: AsyncValkeyListener,
+        listener: "AsyncValkeyListener",
         op_name: _SubOpName,
         items: list[str],
     ) -> None:

@@ -1,7 +1,5 @@
 """Redis 7.2+/8.0+ configuration, cluster redirect directives, and Pub/Sub messages."""
 
-from __future__ import annotations
-
 from typing import ClassVar
 
 from vertebra.db.adapters.redis.core import ClusterRedirect, PubSubMessage

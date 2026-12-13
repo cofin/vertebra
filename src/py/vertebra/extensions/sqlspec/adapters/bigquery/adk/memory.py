@@ -1,7 +1,5 @@
 """BigQuery ADK memory stores with GoogleSQL ``VECTOR_SEARCH`` and ``SEARCH`` support."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -343,7 +341,7 @@ class BigQuerySyncADKMemoryStore(_BigQueryADKMemoryMixin, AdapterSyncADKMemorySt
 
     __slots__ = ()
 
-    def __init__(self, config: BigQuerySyncConfig, *, read_config: BigQuerySyncConfig | None = None) -> None:
+    def __init__(self, config: "BigQuerySyncConfig", *, read_config: "BigQuerySyncConfig | None" = None) -> None:
         """Initialize the synchronous BigQuery ADK memory store."""
         super().__init__(config, read_config=read_config)
 
@@ -365,7 +363,7 @@ class BigQueryAsyncADKMemoryStore(_BigQueryADKMemoryMixin, AdapterAsyncADKMemory
 
     __slots__ = ()
 
-    def __init__(self, config: BigQueryAsyncConfig, *, read_config: BigQueryAsyncConfig | None = None) -> None:
+    def __init__(self, config: "BigQueryAsyncConfig", *, read_config: "BigQueryAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous BigQuery ADK memory store."""
         super().__init__(config, read_config=read_config)
 

@@ -1,7 +1,5 @@
 """PostgreSQL SQLSpec adapter TypedDict schemas and session/connection context managers."""
 
-from __future__ import annotations
-
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
@@ -69,7 +67,7 @@ class PostgresConnectionParams(TypedDict):
     """Maximum cached prepared statements per connection."""
     direct_dsn: NotRequired[str | Mapping[str, Any] | None]
     """Direct database DSN bypassing pooler endpoints when needed."""
-    token_provider: NotRequired[DatabaseTokenProvider | None]
+    token_provider: "NotRequired[DatabaseTokenProvider | None]"
     """Cloud database token provider supplying dynamic IAM passwords."""
     ca_pem: NotRequired[str | None]
     """Inline Root CA PEM bundle used for PostgreSQL TLS verification."""

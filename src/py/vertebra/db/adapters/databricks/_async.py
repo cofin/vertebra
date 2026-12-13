@@ -1,7 +1,5 @@
 """Asynchronous pure-Rust Databricks SQL driver."""
 
-from __future__ import annotations
-
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Protocol, Self
@@ -227,7 +225,7 @@ class AsyncDatabricksDriver(_DatabricksDriverBase, AsyncDatabaseDriver[Databrick
         self,
         config: DatabricksConfig,
         *,
-        broker: DriverBroker | None = None,
+        broker: "DriverBroker | None" = None,
         client: AsyncDatabricksClientProtocol | None = None,
     ) -> None:
         """Initialize an asynchronous Databricks driver without performing network I/O."""

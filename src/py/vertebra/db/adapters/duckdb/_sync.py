@@ -1,7 +1,5 @@
 """Synchronous DuckDB analytical driver backed by `vertebra._duckdb`."""
 
-from __future__ import annotations
-
 import inspect
 import logging
 import time
@@ -56,15 +54,15 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
         "_stream_arrow_batches",
     )
 
-    _client: SyncDuckDBClient | None
-    _open_cursor: Callable[..., SyncDuckDBCursor]
+    _client: "SyncDuckDBClient | None"
+    _open_cursor: "Callable[..., SyncDuckDBCursor]"
 
     def __init__(
         self,
         config: DuckDBConfig | None = None,
         *,
         broker: Any = None,
-        _client: SyncDuckDBClient | None = None,
+        _client: "SyncDuckDBClient | None" = None,
     ) -> None:
         resolved, normalized_secrets, dynamic_secrets, bootstrap_statements = self._resolve_duckdb_config(config)
         super().__init__(resolved, broker=broker)
@@ -96,7 +94,7 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
                 client.close()
             raise
 
-    def cursor(self, *, lazy_begin: bool = False) -> SyncDuckDBCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> "SyncDuckDBCursor":
         """Create a native synchronous DBAPI-style cursor on the driver's client."""
         return self._open_cursor(lazy_begin=lazy_begin)
 
@@ -454,11 +452,11 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
 
     if TYPE_CHECKING:
 
-        def _require_client(self) -> SyncDuckDBClient:
+        def _require_client(self) -> "SyncDuckDBClient":
             """Return the active native synchronous DuckDB client or raise `InterfaceError` when closed."""
             ...
 
-    def _bind_client(self, client: SyncDuckDBClient | None) -> None:
+    def _bind_client(self, client: "SyncDuckDBClient | None") -> None:
         """Set the client and bind call slots directly or through secret-aware wrappers."""
         self._bind_calls(client, self._wrap_secret_call)
         if client is None:
@@ -468,7 +466,7 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
             self._open_cursor = client.cursor
             return
 
-        def _open_cursor_with_secrets(*, lazy_begin: bool = False) -> SyncDuckDBCursor:
+        def _open_cursor_with_secrets(*, lazy_begin: bool = False) -> "SyncDuckDBCursor":
             self._refresh_dynamic_secrets(force=False)
             return client.cursor(lazy_begin=lazy_begin)
 

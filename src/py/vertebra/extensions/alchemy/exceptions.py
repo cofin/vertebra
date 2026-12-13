@@ -1,7 +1,5 @@
 """RFC 9457 Problem Details exception handlers for Advanced Alchemy repository errors."""
 
-from __future__ import annotations
-
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -92,13 +90,13 @@ def repository_error_to_problem_details(
 
 
 def exception_to_http_response(
-    request: Request | _AsyncErrorStub | None,
+    request: "Request | _AsyncErrorStub | None",
     exc: RepositoryError,
     *,
     foreign_key_error_status_code: int = 409,
     debug: bool = False,
     type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
-) -> Response:
+) -> "Response":
     """Convert an Advanced Alchemy ``RepositoryError`` into an RFC 9457 ``application/problem+json`` response."""
     problem = repository_error_to_problem_details(
         exc,
@@ -117,13 +115,13 @@ def create_repository_exception_handler(
     foreign_key_error_status_code: int = 409,
     debug: bool = False,
     type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
-) -> ExceptionHandler:
+) -> "ExceptionHandler":
     """Build a Vertebra exception handler mapping ``RepositoryError`` subclasses to RFC 9457 responses."""
 
     def _handle_repository_error(
-        request: Request | _AsyncErrorStub | None,
+        request: "Request | _AsyncErrorStub | None",
         exc: RepositoryError,
-    ) -> Response:
+    ) -> "Response":
         return exception_to_http_response(
             request,
             exc,

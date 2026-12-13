@@ -1,7 +1,5 @@
 """Framework channel bus and first-party channels backend across 5 notification transports."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, Self, cast
 
 from vertebra.db.driver import (
@@ -42,7 +40,7 @@ class ChannelsBackend(ChannelBus):
         history: int = 0,
         node_id: str | None = None,
         maxsize: int = 256,
-        change_feed: ChangeFeed | None = None,
+        change_feed: "ChangeFeed | None" = None,
         **kwargs: Any,
     ) -> Self:
         """Create a ChannelsBackend instance automatically selected from a backend connection URL."""
@@ -67,7 +65,7 @@ def create_channels_backend(
     notification_source: AsyncNotificationSource | None = None,
     sync_notification_source: SyncNotificationSource | None = None,
     change_source: AsyncChangeSource | None = None,
-    change_feed: ChangeFeed | None = None,
+    change_feed: "ChangeFeed | None" = None,
     node_id: str | None = None,
     maxsize: int = 256,
     **kwargs: Any,
@@ -187,7 +185,7 @@ class ChannelsPlugin(InitPlugin):
         """Managed ChannelsBackend instance wired into application state and DI."""
         return self._backend
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Attach the channels backend to app state, dependencies, and shutdown lifecycle."""
         backend = self._backend
         app_config.state[self._state_key] = backend

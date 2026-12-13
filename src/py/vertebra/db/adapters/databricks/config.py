@@ -1,7 +1,5 @@
 """Configuration struct for the Databricks SQL driver."""
 
-from __future__ import annotations
-
 import hashlib
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
@@ -62,19 +60,19 @@ class DatabricksConfig(BaseDatabaseConfig, frozen=True):
     oauth_scope: str = DEFAULT_OAUTH_SCOPE
     """OAuth 2.0 scope requested from ``/oidc/v1/token``."""
 
-    config_file: str | Path | None = None
+    config_file: "str | Path | None" = None
     """Optional path to a ``.databrickscfg`` INI configuration file."""
 
     config_profile: str | None = None
     """Optional profile name within ``.databrickscfg``."""
 
-    cli_provider: DatabricksCliProvider | None = None
+    cli_provider: "DatabricksCliProvider | None" = None
     """Optional explicit CLI token provider (``"databricks"``, ``"az"``, or ``"gcloud"``)."""
 
-    auth_type: DatabricksAuthType = "auto"
+    auth_type: "DatabricksAuthType" = "auto"
     """Authentication resolution mode (``"auto"``, ``"pat"``, ``"oauth-m2m"``, ``"env"``, ``"config-file"``, ``"cli"``, or ``"callback"``)."""
 
-    token_provider: Callable[..., str] | DatabricksTokenProvider | None = None
+    token_provider: "Callable[..., str] | DatabricksTokenProvider | None" = None
     """Optional custom token callback or ``DatabricksTokenProvider`` instance."""
 
     protocol: Literal["auto", "rest", "thrift"] = "auto"
@@ -104,7 +102,7 @@ class DatabricksConfig(BaseDatabaseConfig, frozen=True):
     acquire_timeout: float | None = None
     """Optional shared-memory broker lease acquire timeout in seconds."""
 
-    broker: DriverBroker | None = None
+    broker: "DriverBroker | None" = None
     """Optional shared-memory ``LeaseBroker``, transport, or typed broker lease source."""
 
     dsn: str | None = None

@@ -1,7 +1,5 @@
 """Parameter, body, and validation marker definitions and errors."""
 
-from __future__ import annotations
-
 import functools
 import re
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NewType, TypeVar
@@ -61,7 +59,7 @@ class ParamValidationError(msgspec.ValidationError, VertebraError):
         self,
         message: str,
         *,
-        errors: Sequence[dict[str, Any]] = (),
+        errors: "Sequence[dict[str, Any]]" = (),
         status_code: int = 400,
     ) -> None:
         """Initialize the validation error with HTTP status code and structured error entries."""
@@ -269,7 +267,7 @@ def Body(
     media_type: str = "application/json",
     title: str | None = None,
     description: str | None = None,
-    examples: Sequence[Any] | None = None,
+    examples: "Sequence[Any] | None" = None,
     deprecated: bool | None = None,
     include_in_schema: bool = True,
     multipart_form_part_limit: int | None = None,

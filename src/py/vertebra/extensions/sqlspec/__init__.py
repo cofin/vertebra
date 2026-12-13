@@ -1,7 +1,5 @@
 """SQLSpec extension, PEP 695 generic configurations, and zero-copy object storage integration."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Final
 
 from vertebra.extensions.sqlspec.adapters import __all__ as _ADAPTER_EXPORTS

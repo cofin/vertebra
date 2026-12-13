@@ -1,7 +1,5 @@
 """Shared no-I/O base class and direct async client helpers for PostgreSQL drivers."""
 
-from __future__ import annotations
-
 import contextlib
 import inspect
 from collections.abc import Callable, Sequence
@@ -109,7 +107,7 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
         return self._in_transaction
 
     @staticmethod
-    def strip_jsonb_header(payload: Buffer) -> memoryview:
+    def strip_jsonb_header(payload: "Buffer") -> memoryview:
         """Strip the 1-byte PostgreSQL binary JSONB version prefix (``\\x01``) with zero copy."""
         return PostgreSQLCore.strip_jsonb_header(payload)
 
@@ -128,7 +126,7 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
         return PostgreSQLCore.encode_pgcopy_rows(rows, flags=flags, ext_bytes=ext_bytes)
 
     @staticmethod
-    def parse_pgcopy_binary_rows(payload: Buffer) -> list[tuple[bytes | None, ...]]:
+    def parse_pgcopy_binary_rows(payload: "Buffer") -> list[tuple[bytes | None, ...]]:
         """Parse PostgreSQL binary COPY format stream into row tuples of byte values."""
         return PostgreSQLCore.decode_pgcopy_rows(payload)
 
@@ -137,7 +135,7 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
         config: PostgresChangeConfig,
         checkpoint_store: PostgresCheckpointStore | None = None,
         *,
-        feed: ChangeFeed | None = None,
+        feed: "ChangeFeed | None" = None,
     ) -> AsyncPostgresChangeStreamSource:
         """Create an ``AsyncPostgresChangeStreamSource`` backed by dedicated non-pooled WAL replication streams."""
         self._ensure_open()
@@ -167,7 +165,7 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
         object.__setattr__(self, "_next_savepoint_token", next_token)
         return next_token
 
-    async def _open_direct_async_client(self, *, feature: str) -> AsyncPostgresClient:
+    async def _open_direct_async_client(self, *, feature: str) -> "AsyncPostgresClient":
         """Dial a dedicated non-pooled ``AsyncPostgresClient`` for event streaming."""
         self._ensure_open()
         direct_cfg = PostgreSQLCore.validate_direct_session_config(self.config, feature=feature)
@@ -207,7 +205,7 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
         *,
         queue_capacity: int = 1024,
         reconnect: bool = False,
-    ) -> AsyncPostgresListener:
+    ) -> "AsyncPostgresListener":
         """Open a dedicated non-pooled listener and register it for deterministic driver cleanup."""
         client = await self._open_direct_async_client(feature="LISTEN/NOTIFY")
         try:
@@ -227,7 +225,7 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
         self,
         slot: str,
         publication: str,
-    ) -> PostgresReplicationIdentity:
+    ) -> "PostgresReplicationIdentity":
         """Query server/slot/publication identity over a dedicated non-pooled direct client."""
         client = await self._open_direct_async_client(feature="logical replication")
         try:
@@ -243,7 +241,7 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
         *,
         start_lsn: int | None = None,
         reconnect: bool = False,
-    ) -> AsyncPostgresReplication:
+    ) -> "AsyncPostgresReplication":
         """Open a dedicated non-pooled logical replication stream and track its cleanup."""
         client = await self._open_direct_async_client(feature="logical replication")
         try:

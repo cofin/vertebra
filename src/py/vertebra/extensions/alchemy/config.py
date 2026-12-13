@@ -1,7 +1,5 @@
 """Vertebra-native Advanced Alchemy async and sync engine configuration classes."""
 
-from __future__ import annotations
-
 import copy
 from collections.abc import MutableMapping
 from dataclasses import dataclass, field
@@ -386,7 +384,7 @@ def _guard_and_attach_broker(
     *,
     connection_string: str | None,
     routing_config: RoutingConfig | None,
-    engine_instance: Engine | AsyncEngine | None,
+    engine_instance: "Engine | AsyncEngine | None",
     engine_config: BaseEngineConfig,
     broker: Any,
     is_async: bool,
@@ -424,7 +422,7 @@ def _guard_and_attach_broker(
 
 
 def _register_config_storage(
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str,
+    storage_backend: "ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str",
     storage_key: str,
 ) -> ObjectStoreBackend | None:
     """Register storage_backend in Advanced Alchemy's storages registry and return it if owned by this config."""

@@ -1,7 +1,5 @@
 """Configuration struct for the Agent-to-Agent (A2A) 1.0 service."""
 
-from __future__ import annotations
-
 import re
 from typing import Any
 

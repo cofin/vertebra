@@ -1,7 +1,5 @@
 """Native module loader, option normalizers, and Rust client/pool factories for IBM Db2 LUW."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.db.adapters.db2.config import _normalize_secmec, _normalize_security_option
@@ -47,7 +45,7 @@ class DB2Core:
         return normalize_tls_profile(value, strict_unsupported_by="Db2")
 
     @classmethod
-    def build_rust_kwargs(cls, config: DB2Config) -> dict[str, Any]:
+    def build_rust_kwargs(cls, config: "DB2Config") -> dict[str, Any]:
         """Map ``DB2Config`` fields to native ``vertebra._db2`` constructor keyword arguments."""
         normalized_security = cls.normalize_security_option(config.security)
         uses_token_auth = (
@@ -91,28 +89,28 @@ class DB2Core:
         return kwargs
 
     @classmethod
-    def create_sync_rust_client(cls, config: DB2Config) -> SyncDB2Client:
+    def create_sync_rust_client(cls, config: "DB2Config") -> "SyncDB2Client":
         """Instantiate a native ``vertebra._db2.SyncDB2Client`` from ``config``."""
         mod = cls.require_native_module()
         client: SyncDB2Client = mod.SyncDB2Client(**cls.build_rust_kwargs(config))
         return client
 
     @classmethod
-    def create_async_rust_client(cls, config: DB2Config) -> AsyncDB2Client:
+    def create_async_rust_client(cls, config: "DB2Config") -> "AsyncDB2Client":
         """Instantiate a native ``vertebra._db2.AsyncDB2Client`` from ``config``."""
         mod = cls.require_native_module()
         client: AsyncDB2Client = mod.AsyncDB2Client(**cls.build_rust_kwargs(config))
         return client
 
     @classmethod
-    def create_sync_rust_pool(cls, config: DB2Config) -> SyncDB2Pool:
+    def create_sync_rust_pool(cls, config: "DB2Config") -> "SyncDB2Pool":
         """Instantiate a native ``vertebra._db2.SyncDB2Pool`` from ``config``."""
         mod = cls.require_native_module()
         pool: SyncDB2Pool = mod.SyncDB2Pool(**cls.build_rust_kwargs(config))
         return pool
 
     @classmethod
-    def create_async_rust_pool(cls, config: DB2Config) -> AsyncDB2Pool:
+    def create_async_rust_pool(cls, config: "DB2Config") -> "AsyncDB2Pool":
         """Instantiate a native ``vertebra._db2.AsyncDB2Pool`` from ``config``."""
         mod = cls.require_native_module()
         pool: AsyncDB2Pool = mod.AsyncDB2Pool(**cls.build_rust_kwargs(config))

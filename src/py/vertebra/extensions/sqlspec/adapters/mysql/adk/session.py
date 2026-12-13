@@ -1,7 +1,5 @@
 """MySQL and MariaDB ADK session and event stores."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -64,7 +62,7 @@ class _MySQLADKSessionSQLMixin(_ADKSessionStoreCore):
     _owner_id_column_ddl: str | None
     _owner_id_column_name: str | None
 
-    def _encode_session_timestamp(self, dt: datetime) -> datetime:
+    def _encode_session_timestamp(self, dt: "datetime") -> "datetime":
         return naive_utc(dt)
 
     def _init_common(self, config: Any) -> None:
@@ -246,7 +244,7 @@ class _MySQLADKSessionSQLMixin(_ADKSessionStoreCore):
         app_name: str,
         user_id: str,
         session_id: str,
-        after_timestamp: datetime | None,
+        after_timestamp: "datetime | None",
         limit: int | None,
     ) -> tuple[str, tuple[Any, ...]]:
         clauses = ["s.app_name = ?", "s.user_id = ?", "s.id = ?"]
@@ -362,10 +360,10 @@ class _MySQLADKSessionSQLMixin(_ADKSessionStoreCore):
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, tuple[str, str]]:
         return self._set_metadata_sql(), (key, value)
 
-    def _begin_session_write_sync(self, driver: Any) -> AbstractContextManager[None]:
+    def _begin_session_write_sync(self, driver: Any) -> "AbstractContextManager[None]":
         return explicit_write_tx_sync(driver, self._commit_sync)
 
-    def _begin_session_write_async(self, driver: Any) -> AbstractAsyncContextManager[None]:
+    def _begin_session_write_async(self, driver: Any) -> "AbstractAsyncContextManager[None]":
         return explicit_write_tx_async(driver, self._commit_async)
 
     def _create_session_plan(
@@ -439,7 +437,7 @@ class MySQLSyncADKStore(_MySQLADKSessionSQLMixin, AdapterSyncADKStore):
 
     __slots__ = ()
 
-    def __init__(self, config: MySQLSyncConfig, *, read_config: MySQLSyncConfig | None = None) -> None:
+    def __init__(self, config: "MySQLSyncConfig", *, read_config: "MySQLSyncConfig | None" = None) -> None:
         """Initialize the synchronous MySQL ADK session/event store."""
         super().__init__(config, read_config=read_config)
 
@@ -472,7 +470,7 @@ class MySQLAsyncADKStore(_MySQLADKSessionSQLMixin, AdapterAsyncADKStore):
 
     __slots__ = ()
 
-    def __init__(self, config: MySQLAsyncConfig, *, read_config: MySQLAsyncConfig | None = None) -> None:
+    def __init__(self, config: "MySQLAsyncConfig", *, read_config: "MySQLAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous MySQL ADK session/event store."""
         super().__init__(config, read_config=read_config)
 

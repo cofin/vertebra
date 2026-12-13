@@ -1,7 +1,5 @@
 """Embedded Apache DataFusion analytics federation adapter."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.utils.module_loader import lazy_exports

@@ -1,7 +1,5 @@
 """PostgreSQL Litestar session store backed by Vertebra `PostgresSyncConfig` / `PostgresAsyncConfig`."""
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any, ClassVar
 

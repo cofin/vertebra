@@ -1,7 +1,5 @@
 """Benchmark CLI built with rich-click."""
 
-from __future__ import annotations
-
 import json
 import subprocess
 import time
@@ -95,7 +93,7 @@ def filter_targets(
     return matched
 
 
-def _build_target_hooks(target: Target) -> list[ServerLifecycleHook]:
+def _build_target_hooks(target: "Target") -> "list[ServerLifecycleHook]":
     """Build ServerRunner lifecycle hooks required for a target."""
     hooks: list[ServerLifecycleHook] = []
     if target.broker_mode.lower() == "shm_broker":
@@ -107,7 +105,7 @@ def _build_target_hooks(target: Target) -> list[ServerLifecycleHook]:
     return hooks
 
 
-def _select_driver(target: Target, scenario: Scenario) -> str:
+def _select_driver(target: "Target", scenario: "Scenario") -> str:
     """Select the load driver name for a target and scenario pair."""
     if scenario.driver != "oha":
         return scenario.driver
@@ -119,8 +117,8 @@ def _select_driver(target: Target, scenario: Scenario) -> str:
 
 
 def _build_load_config(
-    target: Target,
-    scenario: Scenario,
+    target: "Target",
+    scenario: "Scenario",
     *,
     driver_name: str,
     duration: int,

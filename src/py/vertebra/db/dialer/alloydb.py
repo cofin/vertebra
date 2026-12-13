@@ -1,7 +1,5 @@
 """Zero-sidecar Google Cloud AlloyDB (:5433) mTLS and MetadataExchange dialer."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import socket
@@ -59,7 +57,7 @@ class AlloyDBClusterURI(FrozenBaseStruct, frozen=True, gc=False, kw_only=True, c
     """AlloyDB primary or read-pool instance resource ID."""
 
     @classmethod
-    def parse(cls, raw: str) -> AlloyDBClusterURI:
+    def parse(cls, raw: str) -> "AlloyDBClusterURI":
         """Parse `projects/<p>/locations/<l>/clusters/<c>/instances/<i>`."""
         trimmed = raw.strip().strip("/")
         parts = trimmed.split("/")

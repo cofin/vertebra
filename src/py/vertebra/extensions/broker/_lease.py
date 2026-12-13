@@ -1,7 +1,5 @@
 """Lease protocols and sync/async connection lease wrappers for the SHM broker."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
@@ -126,7 +124,7 @@ class _BaseConnectionLease:
 class SyncConnectionLease(_BaseConnectionLease):
     """Synchronous connection lease context manager."""
 
-    _transport: _BaseBrokerTransport | None
+    _transport: "_BaseBrokerTransport | None"
 
     def release(self) -> None:
         """Release the connection lease."""
@@ -141,14 +139,14 @@ class SyncConnectionLease(_BaseConnectionLease):
                 self._transport._release_impl(self.lease_id)
             self._released = True
 
-    def __enter__(self) -> SyncConnectionLease:
+    def __enter__(self) -> "SyncConnectionLease":
         return self
 
     def __exit__(
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> None:
         if not self._quarantined:
             self.release()
@@ -157,7 +155,7 @@ class SyncConnectionLease(_BaseConnectionLease):
 class AsyncConnectionLease(_BaseConnectionLease):
     """Asynchronous connection lease context manager."""
 
-    _transport: AsyncBrokerTransport | None
+    _transport: "AsyncBrokerTransport | None"
 
     async def release(self) -> None:
         """Release the connection lease asynchronously."""
@@ -185,14 +183,14 @@ class AsyncConnectionLease(_BaseConnectionLease):
                 self._transport._release_impl(self.lease_id)
             self._released = True
 
-    async def __aenter__(self) -> AsyncConnectionLease:
+    async def __aenter__(self) -> "AsyncConnectionLease":
         return self
 
     async def __aexit__(
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
+        exc_tb: "TracebackType | None",
     ) -> None:
         if not self._quarantined:
             await self.release()

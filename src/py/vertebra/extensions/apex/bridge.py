@@ -1,7 +1,5 @@
 """Vertebra + Oracle APEX reactive islands, offline HLC sync, and federated DataFusion queries."""
 
-from __future__ import annotations
-
 import html
 import re
 from collections.abc import Awaitable, Callable, Sequence

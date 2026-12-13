@@ -1,7 +1,5 @@
 """DuckDB ADK session, event, memory (`fts` + `list_cosine_similarity`), and artifact stores."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from sqlspec.config import ADKConfig

@@ -1,7 +1,5 @@
 """MySQL and MariaDB adapter package."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.utils.module_loader import lazy_exports

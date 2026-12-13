@@ -1,7 +1,5 @@
 """Standalone ``MCPServer`` facade over ``ToolRegistry``, ``MCPCore``, and ``MCPHttpHandler``."""
 
-from __future__ import annotations
-
 import functools
 import inspect
 import logging
@@ -88,11 +86,11 @@ class MCPServer:
         sync_to_thread: bool = True,
         config: MCPConfig | None = None,
         bindings: MCPBindingsConfig | None = None,
-        middleware: Sequence[MCPMiddleware] = (),
+        middleware: "Sequence[MCPMiddleware]" = (),
         registry: ToolRegistry | None = None,
-        telemetry: AgentTelemetryRecorder | None = None,
-        skill_catalog: SkillCatalog | MCPSkillsConfig | None = None,
-        confirmation_gate: ConfirmationGate | None = None,
+        telemetry: "AgentTelemetryRecorder | None" = None,
+        skill_catalog: "SkillCatalog | MCPSkillsConfig | None" = None,
+        confirmation_gate: "ConfirmationGate | None" = None,
         include_tags: Collection[str] | None = None,
         exclude_tags: Collection[str] | None = None,
         transforms: Sequence[ComponentTransform] = (),
@@ -170,7 +168,7 @@ class MCPServer:
         return self._lifespan_state
 
     @property
-    def middleware(self) -> tuple[MCPMiddleware, ...]:
+    def middleware(self) -> "tuple[MCPMiddleware, ...]":
         """Return registered bidirectional middleware in execution order."""
         return self.core.middleware
 
@@ -198,7 +196,7 @@ class MCPServer:
         guards: Sequence[Any] = (),
         icons: Sequence[IconDescriptor | Mapping[str, Any]] | None = None,
         meta: Mapping[str, Any] | None = None,
-        ui: SurfaceTemplate | Surface | None = None,
+        ui: "SurfaceTemplate | Surface | None" = None,
         ui_resource_uri: str | None = None,
         ui_visibility: Sequence[str] | None = None,
         sync_to_thread: bool | None = None,
@@ -221,7 +219,7 @@ class MCPServer:
         guards: Sequence[Any] = (),
         icons: Sequence[IconDescriptor | Mapping[str, Any]] | None = None,
         meta: Mapping[str, Any] | None = None,
-        ui: SurfaceTemplate | Surface | None = None,
+        ui: "SurfaceTemplate | Surface | None" = None,
         ui_resource_uri: str | None = None,
         ui_visibility: Sequence[str] | None = None,
         sync_to_thread: bool | None = None,
@@ -447,7 +445,7 @@ class MCPServer:
         """Disable a component by ``(kind, name)`` or all components matching ``tags``."""
         return self.registry.disable(kind, name, tags=tags)
 
-    def add_transform(self, transform: ComponentTransform) -> MCPServer:
+    def add_transform(self, transform: ComponentTransform) -> "MCPServer":
         """Append a ``ComponentTransform`` to this server's registry and return ``self``."""
         self.registry.add_transform(transform)
         return self
@@ -456,21 +454,21 @@ class MCPServer:
         """Remove a previously attached ``ComponentTransform`` from this server's registry."""
         return self.registry.remove_transform(transform)
 
-    def add_middleware(self, middleware: MCPMiddleware) -> MCPServer:
+    def add_middleware(self, middleware: "MCPMiddleware") -> "MCPServer":
         """Append a bidirectional ``MCPMiddleware`` to this server and return ``self``."""
         self.core.add_middleware(middleware)
         return self
 
     def mount(
         self,
-        other: MCPServer,
+        other: "MCPServer",
         *,
         namespace: str | None = None,
         separator: str = "_",
         as_proxy: bool = False,
         include_tags: Collection[str] | None = None,
         exclude_tags: Collection[str] | None = None,
-    ) -> MCPServer:
+    ) -> "MCPServer":
         """Compose another ``MCPServer`` onto this server with optional namespace, tag filter, or proxy mode.
 
         Args:
@@ -570,17 +568,17 @@ class MCPServer:
         separator: str = "_",
         config: MCPConfig | None = None,
         bindings: MCPBindingsConfig | None = None,
-        middleware: Sequence[MCPMiddleware] = (),
+        middleware: "Sequence[MCPMiddleware]" = (),
         bearer_token: str | None = None,
         headers: Mapping[str, str] | None = None,
         timeout_s: float = 30.0,
         transport: Callable[..., Any] | None = None,
-        http_client: AsyncHttpClient | None = None,
+        http_client: "AsyncHttpClient | None" = None,
         protocol_version: str = MCP_PROTOCOL_VERSION,
-        mode: MCPMode | None = None,
+        mode: "MCPMode | None" = None,
         include_tags: Collection[str] | None = None,
         exclude_tags: Collection[str] | None = None,
-    ) -> MCPProxyServer:
+    ) -> "MCPProxyServer":
         """Create an ``MCPProxyServer`` forwarding MCP operations to an upstream server, client, or URL."""
         factory = import_string("vertebra.agent.mcp.proxy.create_proxy_server")
         return cast(
@@ -619,7 +617,7 @@ class MCPServer:
         allowed_hosts: Sequence[str] | None = None,
         allow_private_addresses: bool = False,
         headers: Mapping[str, str] | None = None,
-        http_client: AsyncHttpRequester | None = None,
+        http_client: "AsyncHttpRequester | None" = None,
         transport: Callable[..., Any] | None = None,
         timeout_s: float = 30.0,
         include_operations: Collection[str] | None = None,
@@ -629,8 +627,8 @@ class MCPServer:
         dns_resolver: Callable[[str, int], Sequence[str] | Awaitable[Sequence[str]]] | None = None,
         config: MCPConfig | None = None,
         bindings: MCPBindingsConfig | None = None,
-        middleware: Sequence[MCPMiddleware] = (),
-    ) -> MCPServer:
+        middleware: "Sequence[MCPMiddleware]" = (),
+    ) -> "MCPServer":
         """Build an ``MCPServer`` whose tools are generated from an OpenAPI 3.x specification.
 
         Every outbound request enforces URL scheme, authority integrity, ``allowed_hosts``, and
@@ -695,7 +693,7 @@ class MCPServer:
         """Exit the active lifespan async context manager and close owned ``MCPCore`` resources."""
         await self._shutdown_with_exc(None, None, None)
 
-    async def __aenter__(self) -> MCPServer:
+    async def __aenter__(self) -> "MCPServer":
         """Enter the server lifespan asynchronously."""
         await self.startup()
         return self
@@ -788,7 +786,7 @@ class MCPServer:
         stdin: AsyncIterable[bytes] | None = None,
         stdout: Callable[[bytes], Awaitable[None]] | None = None,
         max_message_bytes: int = 4_194_304,
-        context: AgentContext | None = None,
+        context: "AgentContext | None" = None,
     ) -> int:
         """Run this MCP server asynchronously over ``"http"`` or ``"stdio"`` transport."""
         if transport not in ("http", "stdio"):
@@ -824,7 +822,7 @@ class MCPServer:
         stdin: AsyncIterable[bytes] | None = None,
         stdout: Callable[[bytes], Awaitable[None]] | None = None,
         max_message_bytes: int = 4_194_304,
-        context: AgentContext | None = None,
+        context: "AgentContext | None" = None,
     ) -> int:
         """Run this MCP server synchronously over ``"http"`` or ``"stdio"`` transport."""
         if transport not in ("http", "stdio"):
@@ -845,7 +843,7 @@ class MCPServer:
 
     def _register_surface_resources(
         self,
-        surface_template: SurfaceTemplate,
+        surface_template: "SurfaceTemplate",
         *,
         tool_name: str,
         tags: Collection[str] | None,
@@ -979,12 +977,12 @@ class _ComposableMCPCore(MCPCore):
         finally:
             await super().aclose()
 
-    def _page_key(self, method: str, params: Any, context: AgentContext) -> Hashable | None:
+    def _page_key(self, method: str, params: Any, context: "AgentContext") -> Hashable | None:
         if self._proxy_dispatcher is not None:
             return None
         return super()._page_key(method, params, context)
 
-    async def _handle_tools_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+    async def _handle_tools_list(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:
         if self._proxy_dispatcher is not None:
             return cast("dict[str, Any]", await self._proxy_dispatcher.list_tools(self, params, context))
         return await super()._handle_tools_list(params, context)
@@ -1015,39 +1013,39 @@ class _ComposableMCPCore(MCPCore):
             defer_stateless_meta=defer_stateless_meta,
         )
 
-    async def _handle_resources_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+    async def _handle_resources_list(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:
         if self._proxy_dispatcher is not None:
             return cast("dict[str, Any]", await self._proxy_dispatcher.list_resources(self, params, context))
         return await super()._handle_resources_list(params, context)
 
     async def _handle_resources_templates_list(
-        self, params: dict[str, Any] | None, context: AgentContext
+        self, params: dict[str, Any] | None, context: "AgentContext"
     ) -> dict[str, Any]:
         if self._proxy_dispatcher is not None:
             return cast("dict[str, Any]", await self._proxy_dispatcher.list_resource_templates(self, params, context))
         return await super()._handle_resources_templates_list(params, context)
 
-    async def _handle_resources_read(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+    async def _handle_resources_read(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:
         if self._proxy_dispatcher is not None:
             return cast("dict[str, Any]", await self._proxy_dispatcher.read_resource(self, params, context))
         return await super()._handle_resources_read(params, context)
 
-    async def _handle_prompts_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+    async def _handle_prompts_list(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:
         if self._proxy_dispatcher is not None:
             return cast("dict[str, Any]", await self._proxy_dispatcher.list_prompts(self, params, context))
         return await super()._handle_prompts_list(params, context)
 
-    async def _handle_prompts_get(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+    async def _handle_prompts_get(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:
         if self._proxy_dispatcher is not None:
             return cast("dict[str, Any]", await self._proxy_dispatcher.get_prompt(self, params, context))
         return await super()._handle_prompts_get(params, context)
 
-    async def _handle_completion(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+    async def _handle_completion(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:
         if self._proxy_dispatcher is not None:
             return cast("dict[str, Any]", await self._proxy_dispatcher.complete(self, params, context))
         return await super()._handle_completion(params, context)
 
-    async def _local_tools_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+    async def _local_tools_list(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:
         return await super()._handle_tools_list(params, context)
 
     async def _local_tools_call(
@@ -1065,28 +1063,28 @@ class _ComposableMCPCore(MCPCore):
             defer_stateless_meta=defer_stateless_meta,
         )
 
-    async def _local_resources_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+    async def _local_resources_list(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:
         return await super()._handle_resources_list(params, context)
 
     async def _local_resources_templates_list(
-        self, params: dict[str, Any] | None, context: AgentContext
+        self, params: dict[str, Any] | None, context: "AgentContext"
     ) -> dict[str, Any]:
         return await super()._handle_resources_templates_list(params, context)
 
-    async def _local_resources_read(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+    async def _local_resources_read(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:
         return await super()._handle_resources_read(params, context)
 
-    async def _local_prompts_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+    async def _local_prompts_list(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:
         return await super()._handle_prompts_list(params, context)
 
-    async def _local_prompts_get(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+    async def _local_prompts_get(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:
         return await super()._handle_prompts_get(params, context)
 
-    async def _local_completion(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+    async def _local_completion(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:
         return await super()._handle_completion(params, context)
 
 
-def _make_mounted_mcp_context(context: AgentContext | None, owner: MCPServer) -> MCPContext:
+def _make_mounted_mcp_context(context: "AgentContext | None", owner: MCPServer) -> MCPContext:
     if context is None:
         return MCPContext(core=owner.core, lifespan_state=owner.lifespan_state)
     return MCPContext(
@@ -1177,7 +1175,7 @@ def _wrap_mounted_reader_lifespan(fn: Callable[..., Any], owner: MCPServer) -> C
     return _mounted_callable
 
 
-def _resolve_surface_template(ui: Any) -> SurfaceTemplate:
+def _resolve_surface_template(ui: Any) -> "SurfaceTemplate":
     builder_mod = ensure_module("vertebra.agent.ui.builder")
     if isinstance(ui, builder_mod.SurfaceTemplate):
         return cast("SurfaceTemplate", ui)
@@ -1192,7 +1190,7 @@ def _merge_ui_meta(
     *,
     ui_resource_uri: str | None,
     ui_visibility: Sequence[str] | None,
-    surface_template: SurfaceTemplate | None = None,
+    surface_template: "SurfaceTemplate | None" = None,
 ) -> dict[str, Any] | None:
     validated_visibility: list[str] | None = None
     if ui_visibility is not None:

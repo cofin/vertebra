@@ -1,7 +1,5 @@
 """MySQL event queue store implementing InnoDB DDL and companion index placement."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NotRequired
 
 from sqlspec.config import EventsConfig
@@ -31,7 +29,7 @@ class MySQLEventQueueStore(BaseEventQueueStore[Any]):
     dialect: ClassVar[str] = "mysql"
     extension_config_options = BaseEventQueueStore.extension_config_options | frozenset({"table_options"})
 
-    def get_schema_targets(self) -> list[SchemaTarget]:
+    def get_schema_targets(self) -> "list[SchemaTarget]":
         """Return ordered `SchemaTarget` definitions for the MySQL event queue table."""
         return super().get_schema_targets()
 
@@ -43,7 +41,7 @@ class MySQLEventQueueStore(BaseEventQueueStore[Any]):
         """Create the MySQL companion index asynchronously only when absent in metadata."""
         await super().reconcile_companion_objects_async(driver)
 
-    def downgrade_drops(self) -> list[DropStatement]:
+    def downgrade_drops(self) -> "list[DropStatement]":
         """Return MySQL downgrade drop statements for the event queue table."""
         return super().downgrade_drops()
 

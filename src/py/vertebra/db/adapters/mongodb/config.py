@@ -1,7 +1,5 @@
 """Configuration struct, URL parser, redaction, and DocumentDB defaults for MongoDB."""
 
-from __future__ import annotations
-
 import hashlib
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
@@ -50,8 +48,8 @@ class MongoDBConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
     password: str | None = None
     auth_source: str | None = None
     auth_mechanism: str | None = None
-    oidc_callback: Callable[[dict[str, Any]], Any] | Callable[[], Any] | None = None
-    token_provider: DatabaseTokenProvider | None = None
+    oidc_callback: "Callable[[dict[str, Any]], Any] | Callable[[], Any] | None" = None
+    token_provider: "DatabaseTokenProvider | None" = None
     server_selection_timeout_ms: int = 5000
     connect_timeout_ms: int = 10_000
     socket_timeout_ms: int | None = None
@@ -73,7 +71,7 @@ class MongoDBConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
     preserve_int_types: bool = False
     preserve_binary: bool = False
     uuid_representation: Literal["standard", "unspecified"] = "standard"
-    broker: DriverBroker | None = None
+    broker: "DriverBroker | None" = None
 
     def __post_init__(self) -> None:
         """Validate MongoDB connection options, TLS/auth constraints, and DocumentDB defaults."""

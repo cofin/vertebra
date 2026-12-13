@@ -1,7 +1,5 @@
 """Caller-scoped continuation grants for MCP multi-round-trip requests."""
 
-from __future__ import annotations
-
 import base64
 import dataclasses
 import hashlib
@@ -74,7 +72,7 @@ CONFIRMED_ACTION_CONTEXT_KEY: Final = "mcp.confirmed_action"
 class MCPInputRequiredError(Exception):
     """Control-flow exception suspending an async MCP handler for MRTR continuation."""
 
-    def __init__(self, input_required: MCPInputRequired) -> None:
+    def __init__(self, input_required: "MCPInputRequired") -> None:
         super().__init__("MCP input required")
         self.input_required = input_required
 
@@ -245,7 +243,7 @@ class CacheMRTRStore:
 
     def __init__(
         self,
-        store: SyncCacheStore | AsyncCacheStore,
+        store: "SyncCacheStore | AsyncCacheStore",
         *,
         key_prefix: str = "vtb:mcp:mrtr:",
         clock: Callable[[], float] = time.time,

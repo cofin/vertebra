@@ -1,7 +1,5 @@
 """DuckDB Litestar session store supporting both sync and async Vertebra DuckDB configs."""
 
-from __future__ import annotations
-
 from datetime import UTC, datetime
 from typing import Any, ClassVar, Final
 

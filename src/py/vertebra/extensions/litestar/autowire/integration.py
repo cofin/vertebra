@@ -1,7 +1,5 @@
 """Vertebra bridge integration for litestar-autowire."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.typing import MissingDependencyError
@@ -37,14 +35,14 @@ class AutowireBridgeIntegration:
         """Integration identifier."""
         return self._name
 
-    def on_autowire(self, context: AutowireContext) -> None:
+    def on_autowire(self, context: "AutowireContext") -> None:
         """Apply Vertebra bridge behaviors to the Autowire discovery context."""
         state = getattr(context.app_config, "state", None)
         if isinstance(state, dict) or state is not None and hasattr(state, "__setitem__"):
             state["vertebra_autowired"] = True
 
 
-def ensure_autowire_before_route_compiler(app_config: AppConfig) -> AppConfig:
+def ensure_autowire_before_route_compiler(app_config: "AppConfig") -> "AppConfig":
     """Ensure AutowirePlugin runs on_app_init before RouteCompiler extracts routes."""
     ensure_module("litestar_autowire", package="litestar-autowire")
     plugins = getattr(app_config, "plugins", None)
@@ -68,9 +66,9 @@ def ensure_autowire_before_route_compiler(app_config: AppConfig) -> AppConfig:
 
 
 def create_autowire_plugin(
-    domain_packages: str | Iterable[str],
+    domain_packages: "str | Iterable[str]",
     *,
-    integrations: Iterable[Any] = (),
+    integrations: "Iterable[Any]" = (),
     discover_controllers: bool = True,
     discover_listeners: bool = True,
     **kwargs: Any,

@@ -1,7 +1,5 @@
 """SQLite task queue backend backed by native WAL stores with lazy schema initialization."""
 
-from __future__ import annotations
-
 import os
 import time
 from typing import TYPE_CHECKING, Any, Final, Self, cast
@@ -177,7 +175,7 @@ class SQLiteQueueBackend(_SqlQueueBackendBase):
 
     async def dequeue(
         self,
-        lanes: Sequence[TaskLane],
+        lanes: "Sequence[TaskLane]",
         *,
         batch_size: int = 1,
         timeout_seconds: float = 0.0,
@@ -250,7 +248,7 @@ class SQLiteQueueBackend(_SqlQueueBackendBase):
 
     async def heartbeat(
         self,
-        task_ids: Sequence[str],
+        task_ids: "Sequence[str]",
         *,
         worker_id: str | None = None,
         lease_seconds: float | None = None,
@@ -483,7 +481,7 @@ class SQLiteQueueBackend(_SqlQueueBackendBase):
         self,
         task_id: str,
         event_type: str,
-        payload: bytes | str | Mapping[str, Any] = b"",
+        payload: "bytes | str | Mapping[str, Any]" = b"",
         *,
         event_id: str | None = None,
         sequence: int | None = None,
@@ -504,7 +502,7 @@ class SQLiteQueueBackend(_SqlQueueBackendBase):
         self,
         task_id: str,
         event_type: str,
-        payload: bytes | str | Mapping[str, Any] = b"",
+        payload: "bytes | str | Mapping[str, Any]" = b"",
         *,
         event_id: str | None = None,
         sequence: int | None = None,

@@ -1,7 +1,5 @@
 """Background task queue bridge for Flask applications backed by QueueService and DI v3."""
 
-from __future__ import annotations
-
 import asyncio
 import concurrent.futures
 from typing import TYPE_CHECKING, Any
@@ -50,8 +48,8 @@ class QueueBackend:
         config: QueueConfig | QueueBackendSettings | None = None,
         *,
         queue_service: QueueService | None = None,
-        di_registry: DIRegistry | None = None,
-        app_di_context: DIContext | None = None,
+        di_registry: "DIRegistry | None" = None,
+        app_di_context: "DIContext | None" = None,
     ) -> None:
         self._di_registry = di_registry
         self._app_di_context = app_di_context
@@ -68,26 +66,26 @@ class QueueBackend:
         return self._queue_service
 
     @property
-    def di_registry(self) -> DIRegistry | None:
+    def di_registry(self) -> "DIRegistry | None":
         """Bound DI registry when configured."""
         return self._di_registry
 
     @property
-    def app_di_context(self) -> DIContext | None:
+    def app_di_context(self) -> "DIContext | None":
         """Bound application DI context when configured."""
         return self._app_di_context
 
-    def init_app(self, app: Flask | Any) -> None:
+    def init_app(self, app: "Flask | Any") -> None:
         """Attach queue service to Flask app extensions."""
         ensure_module("flask", package="flask")
         if hasattr(app, "extensions"):
             app.extensions["vertebra_queue_backend"] = self
             app.extensions[QUEUE_SERVICE_STATE_KEY] = self._queue_service
 
-    def task(self, name: str | None = None) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def task(self, name: str | None = None) -> "Callable[[Callable[..., Any]], Callable[..., Any]]":
         """Decorator registering a callable as a named background task."""
 
-        def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        def _decorator(fn: "Callable[..., Any]") -> "Callable[..., Any]":
             task_name = name or fn.__name__
             self._tasks[task_name] = fn
             self._queue_service.register(TaskDef(name=task_name, fn=fn, lane="io"))
@@ -165,7 +163,7 @@ class QueueBackend:
         )
 
     @staticmethod
-    def _run_coro_sync[T](coro: Coroutine[Any, Any, T]) -> T:
+    def _run_coro_sync[T](coro: "Coroutine[Any, Any, T]") -> T:
         """Execute an async coroutine synchronously whether or not an event loop is running."""
         try:
             asyncio.get_running_loop()

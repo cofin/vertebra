@@ -1,7 +1,5 @@
 """Shared template-method ADK session, memory, and artifact store bases for SQLSpec adapters."""
 
-from __future__ import annotations
-
 from vertebra.extensions.sqlspec._adk._exec import (
     ADKCreateSessionPlan,
     ADKParams,

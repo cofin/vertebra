@@ -1,7 +1,5 @@
 """Store-backed queue backend and DI task dependency provider for litestar-queues."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import inspect as _inspect
@@ -121,7 +119,7 @@ class StoreQueueBackendConfig(msgspec.Struct, frozen=True):
 
     backend_name: ClassVar[str] = "vertebra_store"
 
-    def create_backend(self, config: QueueConfig | None = None) -> StoreQueueBackend:
+    def create_backend(self, config: "QueueConfig | None" = None) -> "StoreQueueBackend":
         """Create a configured StoreQueueBackend instance."""
         return StoreQueueBackend(
             config=config,
@@ -139,7 +137,7 @@ class StoreQueueBackend(BaseQueueBackend):
 
     def __init__(
         self,
-        config: QueueConfig | None = None,
+        config: "QueueConfig | None" = None,
         *,
         store: AsyncQueueStore | None = None,
         notification_source: AsyncNotificationSource | None = None,
@@ -234,7 +232,7 @@ class StoreQueueBackend(BaseQueueBackend):
 
     async def enqueue_many(
         self,
-        requests: Sequence[TaskRequest],
+        requests: "Sequence[TaskRequest]",
     ) -> list[QueuedTaskRecord]:
         """Bulk-enqueue task requests into the backing store."""
         if not requests:
@@ -297,7 +295,7 @@ class StoreQueueBackend(BaseQueueBackend):
         limit: int,
         queues: tuple[str, ...] = (),
         execution_backend: str | None = None,
-        queue_limits: Mapping[str, int] | None = None,
+        queue_limits: "Mapping[str, int] | None" = None,
     ) -> list[QueuedTaskRecord]:
         """Claim ready tasks across specified queues or all queues when empty."""
         _ = execution_backend
@@ -443,7 +441,7 @@ class StoreQueueBackend(BaseQueueBackend):
 
     async def touch_heartbeats(
         self,
-        touches: Sequence[HeartbeatTouch],
+        touches: "Sequence[HeartbeatTouch]",
         *,
         worker_id: str | None = None,
     ) -> HeartbeatTouchResult:
@@ -480,7 +478,7 @@ class StoreQueueBackend(BaseQueueBackend):
 
     async def null_heartbeats(
         self,
-        task_ids: Sequence[UUID],
+        task_ids: "Sequence[UUID]",
         *,
         expected_retry_count: int | None = None,
     ) -> None:
@@ -557,7 +555,7 @@ class StoreQueueBackend(BaseQueueBackend):
                 store_status = "completed"
         return _entry_to_record(entry, store_status=store_status)
 
-    async def get_tasks(self, task_ids: Sequence[UUID]) -> list[QueuedTaskRecord]:
+    async def get_tasks(self, task_ids: "Sequence[UUID]") -> list[QueuedTaskRecord]:
         """Retrieve multiple task records by UUID."""
         records: list[QueuedTaskRecord] = []
         for tid in task_ids:
@@ -587,7 +585,7 @@ class StoreQueueBackend(BaseQueueBackend):
     async def list_tasks(
         self,
         *,
-        status: TaskStatus | Sequence[TaskStatus] | None = None,
+        status: "TaskStatus | Sequence[TaskStatus] | None" = None,
         queue: str | None = None,
         task_name: str | None = None,
         key: str | None = None,
@@ -700,8 +698,8 @@ class StoreQueueBackend(BaseQueueBackend):
         *,
         task_name: str | None = None,
         queue: str | None = None,
-        kwargs: Mapping[str, Any] | None = None,
-        metadata: Mapping[str, Any] | None = None,
+        kwargs: "Mapping[str, Any] | None" = None,
+        metadata: "Mapping[str, Any] | None" = None,
         include_running: bool = False,
     ) -> int:
         """Cancel multiple pending, scheduled, or optionally running tasks."""
@@ -984,7 +982,7 @@ class DITaskDependencyProvider:
         if first_exc is not None:
             raise first_exc
 
-    async def __aenter__(self) -> DITaskDependencyProvider:
+    async def __aenter__(self) -> "DITaskDependencyProvider":
         """Enter the provider lifecycle asynchronously."""
         await self.open()
         return self
@@ -999,7 +997,7 @@ class DITaskDependencyProvider:
         task: Any,
         record: Any,
         context: Any,
-    ) -> AsyncGenerator[Mapping[str, Any]]:
+    ) -> "AsyncGenerator[Mapping[str, Any]]":
         """Enter per-task request and handler DIContext scopes and resolve dependencies."""
         task_registry = self._get_task_registry()
         parent_app_ctx = self._app_di_context
@@ -1209,7 +1207,7 @@ def _build_record_and_entry(
     task_name: str,
     *,
     args: tuple[Any, ...] = (),
-    kwargs: Mapping[str, Any] | None = None,
+    kwargs: "Mapping[str, Any] | None" = None,
     queue: str = "default",
     priority: int = 0,
     max_retries: int = 0,
@@ -1218,7 +1216,7 @@ def _build_record_and_entry(
     key: str | None = None,
     execution_backend: str = "local",
     execution_profile: str | None = None,
-    metadata: Mapping[str, Any] | None = None,
+    metadata: "Mapping[str, Any] | None" = None,
     record_id: UUID | None = None,
     now: datetime | None = None,
 ) -> tuple[QueuedTaskRecord, QueueEntry]:
@@ -1308,8 +1306,8 @@ def _extract_task_callable(task: Any) -> Any:
 def _inspect_task_dependency_bindings(
     task: Any,
     *,
-    di_plugins: Sequence[Any],
-) -> tuple[DependencyBinding, ...]:
+    di_plugins: "Sequence[Any]",
+) -> "tuple[DependencyBinding, ...]":
     """Inspect explicit Dependency-marked parameters for a task, rejecting positional-only ones."""
     fn = _extract_task_callable(task)
     if fn is None:

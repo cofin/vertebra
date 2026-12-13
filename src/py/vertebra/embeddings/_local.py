@@ -1,7 +1,5 @@
 """Local shared-memory embedders: GemmaEmbedder, FastEmbedder, and StaticEmbedder."""
 
-from __future__ import annotations
-
 import contextlib
 import inspect
 from collections.abc import Mapping, Sequence

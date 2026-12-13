@@ -1,7 +1,5 @@
 """Shared adapter benchmark schemas, timing samplers, URI redaction, and comparator."""
 
-from __future__ import annotations
-
 import math
 import statistics
 import sys
@@ -332,7 +330,7 @@ def compare_adapter_reports(
 
 
 def from_postgres_report(
-    report: PostgresBenchmarkReport,
+    report: "PostgresBenchmarkReport",
     *,
     gil_enabled: bool | None = None,
 ) -> AdapterBenchmarkReport:

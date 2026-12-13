@@ -1,7 +1,5 @@
 """Shared RESP3 durable queue store base implementations."""
 
-from __future__ import annotations
-
 import base64
 import time
 import uuid
@@ -204,9 +202,9 @@ class RESPQueueStoreBase[NotificationSourceT: SyncNotificationSource | AsyncNoti
 
     def _compute_next_due_delay(
         self,
-        pairs: Sequence[tuple[str, float]],
+        pairs: "Sequence[tuple[str, float]]",
         raw_records: Any,
-        queues: Sequence[str],
+        queues: "Sequence[str]",
         now_ms: int,
     ) -> float | None:
         if not pairs or not raw_records:
@@ -247,13 +245,13 @@ class SyncRESPQueueStore(RESPQueueStoreBase[SyncNotificationSource], SyncQueueSt
             self._notification_source.publish(f"vtb:queue:{entry.queue}", f"wakeup:{jid}")
         return jid
 
-    def enqueue_many(self, entries: Sequence[QueueEntry]) -> list[str]:
+    def enqueue_many(self, entries: "Sequence[QueueEntry]") -> list[str]:
         """Bulk-enqueue job entries and return their assigned job_id values."""
         return [self.enqueue(entry) for entry in entries]
 
     def claim(
         self,
-        queues: Sequence[str],
+        queues: "Sequence[str]",
         *,
         limit: int = 1,
         worker_id: str,
@@ -327,7 +325,7 @@ class SyncRESPQueueStore(RESPQueueStoreBase[SyncNotificationSource], SyncQueueSt
 
     def heartbeat(
         self,
-        job_ids: Sequence[str],
+        job_ids: "Sequence[str]",
         *,
         worker_id: str,
         lease_seconds: float,
@@ -470,7 +468,7 @@ class SyncRESPQueueStore(RESPQueueStoreBase[SyncNotificationSource], SyncQueueSt
         )
         return int(res or 0) > 0
 
-    def touch_heartbeats(self, job_ids: Sequence[str], *, heartbeat_at_ms: int) -> int:
+    def touch_heartbeats(self, job_ids: "Sequence[str]", *, heartbeat_at_ms: int) -> int:
         """Update heartbeat_at_ms for active claimed jobs and return updated count."""
         if not job_ids:
             return 0
@@ -482,7 +480,7 @@ class SyncRESPQueueStore(RESPQueueStoreBase[SyncNotificationSource], SyncQueueSt
         )
         return int(res or 0)
 
-    def null_heartbeats(self, job_ids: Sequence[str]) -> int:
+    def null_heartbeats(self, job_ids: "Sequence[str]") -> int:
         """Clear heartbeat_at_ms for the given job_ids and return updated count."""
         if not job_ids:
             return 0
@@ -519,7 +517,7 @@ class SyncRESPQueueStore(RESPQueueStoreBase[SyncNotificationSource], SyncQueueSt
         )
         return int(res or 0)
 
-    def next_due_delay(self, queues: Sequence[str]) -> float | None:
+    def next_due_delay(self, queues: "Sequence[str]") -> float | None:
         """Return the delay in seconds until the next scheduled job is due, or None."""
         if not queues:
             return None
@@ -585,13 +583,13 @@ class AsyncRESPQueueStore(RESPQueueStoreBase[AsyncNotificationSource], AsyncQueu
             await self._notification_source.publish(f"vtb:queue:{entry.queue}", f"wakeup:{jid}")
         return jid
 
-    async def enqueue_many(self, entries: Sequence[QueueEntry]) -> list[str]:
+    async def enqueue_many(self, entries: "Sequence[QueueEntry]") -> list[str]:
         """Bulk-enqueue job entries and return their assigned job_id values."""
         return [await self.enqueue(entry) for entry in entries]
 
     async def claim(
         self,
-        queues: Sequence[str],
+        queues: "Sequence[str]",
         *,
         limit: int = 1,
         worker_id: str,
@@ -665,7 +663,7 @@ class AsyncRESPQueueStore(RESPQueueStoreBase[AsyncNotificationSource], AsyncQueu
 
     async def heartbeat(
         self,
-        job_ids: Sequence[str],
+        job_ids: "Sequence[str]",
         *,
         worker_id: str,
         lease_seconds: float,
@@ -808,7 +806,7 @@ class AsyncRESPQueueStore(RESPQueueStoreBase[AsyncNotificationSource], AsyncQueu
         )
         return int(res or 0) > 0
 
-    async def touch_heartbeats(self, job_ids: Sequence[str], *, heartbeat_at_ms: int) -> int:
+    async def touch_heartbeats(self, job_ids: "Sequence[str]", *, heartbeat_at_ms: int) -> int:
         """Update heartbeat_at_ms for active claimed jobs and return updated count."""
         if not job_ids:
             return 0
@@ -820,7 +818,7 @@ class AsyncRESPQueueStore(RESPQueueStoreBase[AsyncNotificationSource], AsyncQueu
         )
         return int(res or 0)
 
-    async def null_heartbeats(self, job_ids: Sequence[str]) -> int:
+    async def null_heartbeats(self, job_ids: "Sequence[str]") -> int:
         """Clear heartbeat_at_ms for the given job_ids and return updated count."""
         if not job_ids:
             return 0
@@ -857,7 +855,7 @@ class AsyncRESPQueueStore(RESPQueueStoreBase[AsyncNotificationSource], AsyncQueu
         )
         return int(res or 0)
 
-    async def next_due_delay(self, queues: Sequence[str]) -> float | None:
+    async def next_due_delay(self, queues: "Sequence[str]") -> float | None:
         """Return the delay in seconds until the next scheduled job is due, or None."""
         if not queues:
             return None

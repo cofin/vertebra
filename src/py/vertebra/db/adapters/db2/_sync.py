@@ -1,7 +1,5 @@
 """Synchronous pure-Rust IBM Db2 LUW (DRDA) driver and connection pool."""
 
-from __future__ import annotations
-
 from collections.abc import Generator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Self
 
@@ -38,13 +36,13 @@ class SyncDB2Pool:
     __slots__ = ("_config", "_pool")
 
     _config: DB2Config
-    _pool: NativeSyncDB2Pool
+    _pool: "NativeSyncDB2Pool"
 
     def __init__(
         self,
         config: DB2Config | str | None = None,
         *,
-        native_pool: NativeSyncDB2Pool | None = None,
+        native_pool: "NativeSyncDB2Pool | None" = None,
         **overrides: Any,
     ) -> None:
         """Create a synchronous Db2 connection pool from ``config`` or an injected native pool."""
@@ -58,7 +56,7 @@ class SyncDB2Pool:
         return self._config
 
     @property
-    def native_pool(self) -> NativeSyncDB2Pool:
+    def native_pool(self) -> "NativeSyncDB2Pool":
         """Return the underlying native ``SyncDB2Pool`` instance."""
         return self._pool
 
@@ -100,7 +98,7 @@ class SyncDB2Pool:
         """Close the pool upon exiting the synchronous context."""
         self.close()
 
-    def acquire(self, *, broker: DriverBroker | None = None) -> SyncDB2Driver:
+    def acquire(self, *, broker: "DriverBroker | None" = None) -> "SyncDB2Driver":
         """Borrow a pooled connection and return a ``SyncDB2Driver`` bound to this pool."""
         if self._pool.closed:
             msg = "SyncDB2Pool is closed"
@@ -116,7 +114,7 @@ class SyncDB2Pool:
                 raise
         return driver
 
-    def release(self, driver: SyncDB2Driver) -> None:
+    def release(self, driver: "SyncDB2Driver") -> None:
         """Return a borrowed ``SyncDB2Driver`` connection back to the pool."""
         driver.close()
 
@@ -124,7 +122,7 @@ class SyncDB2Pool:
         """Close the underlying native Db2 pool idempotently."""
         self._pool.close()
 
-    def _release_client(self, client: SyncDB2Client) -> None:
+    def _release_client(self, client: "SyncDB2Client") -> None:
         """Return a native client back to the underlying pool."""
         self._pool.release(client)
 
@@ -139,7 +137,7 @@ class SyncDB2Driver(_DB2DriverBase["SyncDB2Client"], SyncDatabaseDriver[DB2Confi
         "_pool",
     )
 
-    _client: SyncDB2Client | None
+    _client: "SyncDB2Client | None"
     _in_transaction: bool
     _owns_pool: bool
     _pool: SyncDB2Pool | None
@@ -148,8 +146,8 @@ class SyncDB2Driver(_DB2DriverBase["SyncDB2Client"], SyncDatabaseDriver[DB2Confi
         self,
         config: DB2Config | str | None = None,
         *,
-        broker: DriverBroker | None = None,
-        client: SyncDB2Client | None = None,
+        broker: "DriverBroker | None" = None,
+        client: "SyncDB2Client | None" = None,
         pool: SyncDB2Pool | None = None,
         **overrides: Any,
     ) -> None:
@@ -204,7 +202,7 @@ class SyncDB2Driver(_DB2DriverBase["SyncDB2Client"], SyncDatabaseDriver[DB2Confi
         else:
             client.close()
 
-    def cursor(self, *, lazy_begin: bool = False) -> SyncDB2Cursor:
+    def cursor(self, *, lazy_begin: bool = False) -> "SyncDB2Cursor":
         """Return a native PEP 249 ``SyncDB2Cursor`` bound to this driver's client."""
         return self._ensure_client().cursor(lazy_begin=lazy_begin)
 
@@ -351,7 +349,7 @@ class SyncDB2Driver(_DB2DriverBase["SyncDB2Client"], SyncDatabaseDriver[DB2Confi
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
         *,
         column_index: int = 0,
-    ) -> SyncDB2LobReader:
+    ) -> "SyncDB2LobReader":
         """Open a progressive ``SyncDB2LobReader`` for ``column_index``."""
         return self._ensure_client().stream_lob(sql, parameters, column_index)
 
@@ -361,7 +359,7 @@ class SyncDB2Driver(_DB2DriverBase["SyncDB2Client"], SyncDatabaseDriver[DB2Confi
         if self._client is not None:
             self._client.cancel()
 
-    def _ensure_client(self) -> SyncDB2Client:
+    def _ensure_client(self) -> "SyncDB2Client":
         """Return an open native client, creating it lazily when not yet instantiated."""
         self._check_not_closed()
         client = self._client
@@ -389,7 +387,7 @@ def _wrap_arrow_cursor(raw_cursor: object) -> ArrowCursor:
     return ArrowCursor(raw_cursor)
 
 
-def _iter_sync_arrow_stream(stream: SyncDB2ArrowStream) -> Generator[ArrowCursor]:
+def _iter_sync_arrow_stream(stream: "SyncDB2ArrowStream") -> Generator[ArrowCursor]:
     """Yield wrapped ``ArrowCursor`` batches from ``stream`` and guarantee ``stream.close()``."""
     try:
         for batch in stream:

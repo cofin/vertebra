@@ -1,7 +1,5 @@
 """PostgreSQL ADK session, vector/FTS memory, and artifact metadata stores."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Literal, NotRequired
 
 from sqlspec.config import ADKConfig

@@ -1,7 +1,5 @@
 """Layered authentication policies, mechanism descriptors, outcomes, and compiled runtime plans."""
 
-from __future__ import annotations
-
 from collections.abc import Callable, Mapping
 from typing import Any, Final, Literal, cast, final
 

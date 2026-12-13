@@ -1,7 +1,5 @@
 """Shared RESP3 cluster structs, exception types, CRC16-XMODEM hash slots, and redirect parsers."""
 
-from __future__ import annotations
-
 from collections.abc import Callable
 from typing import Any, ClassVar, Final, Literal, Self
 from urllib.parse import urlparse
@@ -69,7 +67,7 @@ class ClusterRedirect(FrozenBaseStruct, frozen=True, gc=False):
     port: int
 
     @classmethod
-    def parse(cls, error_message: str | bytes) -> ClusterRedirect | None:
+    def parse(cls, error_message: str | bytes) -> "ClusterRedirect | None":
         """Parse a MOVED or ASK error string into a ClusterRedirect struct."""
         return parse_cluster_redirect(error_message)
 

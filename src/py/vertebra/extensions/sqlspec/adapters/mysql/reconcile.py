@@ -1,7 +1,5 @@
 """MySQL extension schema reconciler for Litestar, Events, and ADK stores."""
 
-from __future__ import annotations
-
 from vertebra.extensions.sqlspec._reconcile import AdapterReconcilerSpec, make_adapter_reconciler
 
 __all__ = ("down", "downgrade", "reconcile")

@@ -1,7 +1,5 @@
 """Shared ASGI middleware, static mount, and OpenAPI offload extraction helpers."""
 
-from __future__ import annotations
-
 import hashlib
 import logging
 from pathlib import Path

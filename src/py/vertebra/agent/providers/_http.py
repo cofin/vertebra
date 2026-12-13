@@ -5,8 +5,6 @@ framing, and typed extraction; adapters await one `ProviderDeltaBatch` per wake 
 terminal `ProviderStreamSummary` into a usage delta and tool calls.
 """
 
-from __future__ import annotations
-
 from collections.abc import AsyncGenerator, Callable, Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -69,11 +67,11 @@ class ProviderTransport:
 async def stream_batches(
     stream: ProviderStream,
     incomplete: str,
-    delta: type[ModelDelta],
+    delta: "type[ModelDelta]",
     *,
     next_hop: Callable[[str], ProviderStream] | None = None,
     merge_replay: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
-) -> AsyncGenerator[list[ModelDelta]]:
+) -> "AsyncGenerator[list[ModelDelta]]":
     """Yield one non-empty delta list per native batch and close the stream on exit.
 
     The first list starts with the `raw_started` marker. The last list holds the usage delta and
@@ -151,8 +149,8 @@ def _sum_usage(hops: list[_UsageTuple | None]) -> _UsageTuple | None:
 
 
 def _usage_delta(
-    delta: type[ModelDelta], summary: ProviderStreamSummary, usage: _UsageTuple | None, replay: dict[str, Any] | None
-) -> ModelDelta:
+    delta: "type[ModelDelta]", summary: ProviderStreamSummary, usage: _UsageTuple | None, replay: dict[str, Any] | None
+) -> "ModelDelta":
     return delta(
         event_type="usage",
         usage=GenAiUsage(

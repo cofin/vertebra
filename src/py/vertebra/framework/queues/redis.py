@@ -1,7 +1,5 @@
 """Redis Streams queue backend with visibility timeout and DLQ routing."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from vertebra.framework.queues._resp import (
@@ -47,12 +45,12 @@ class RedisQueueBackend(RESPStreamQueueBackend):
 
     def __init__(
         self,
-        config: QueueConfig | QueueBackendSettings | None = None,
+        config: "QueueConfig | QueueBackendSettings | None" = None,
         *,
         client: AsyncRESPStreamClient | None = None,
         sync_client: SyncRESPStreamClient | None = None,
-        notification_source: AsyncRedisNotificationSource | None = None,
-        sync_notification_source: SyncRedisNotificationSource | None = None,
+        notification_source: "AsyncRedisNotificationSource | None" = None,
+        sync_notification_source: "SyncRedisNotificationSource | None" = None,
     ) -> None:
         """Bind the queue backend to Redis Streams clients and notification sources."""
         super().__init__(
@@ -78,14 +76,24 @@ class _AsyncRedisStreamAdapter(_BaseAsyncRESPStreamAdapter):
     __slots__ = ()
 
     async def xadd(
-        self, stream: str, fields: Mapping[str, Any], id: str = "*", maxlen: int | None = None, approximate: bool = True
+        self,
+        stream: str,
+        fields: "Mapping[str, Any]",
+        id: str = "*",
+        maxlen: int | None = None,
+        approximate: bool = True,
     ) -> str:
         """Append entry to stream."""
         res = await self._client.xadd(stream, dict(fields), id=id, maxlen=maxlen, approximate=approximate)
         return _decode_str(res)
 
     async def xreadgroup(
-        self, group: str, consumer: str, streams: Mapping[str, str], count: int | None = None, block: int | None = None
+        self,
+        group: str,
+        consumer: str,
+        streams: "Mapping[str, str]",
+        count: int | None = None,
+        block: int | None = None,
     ) -> list[Any]:
         """Read entries from streams via consumer group."""
         res = await self._client.xreadgroup(group, consumer, dict(streams), count=count, block_ms=block)
@@ -97,7 +105,7 @@ class _AsyncRedisStreamAdapter(_BaseAsyncRESPStreamAdapter):
         """Read range of stream entries."""
         return _decode_stream_entries(await self._client.xrange(stream, start=min, end=max, count=count))
 
-    async def zadd(self, key: str, mapping: Mapping[str, float]) -> int:
+    async def zadd(self, key: str, mapping: "Mapping[str, float]") -> int:
         """Add members to sorted set."""
         return int(await self._client.zadd(key, dict(mapping)))
 
@@ -116,11 +124,16 @@ class _SyncRedisStreamAdapter(_BaseSyncRESPStreamAdapter):
     __slots__ = ()
 
     def xadd(
-        self, stream: str, fields: Mapping[str, Any], id: str = "*", maxlen: int | None = None, approximate: bool = True
+        self,
+        stream: str,
+        fields: "Mapping[str, Any]",
+        id: str = "*",
+        maxlen: int | None = None,
+        approximate: bool = True,
     ) -> str:
         """Append entry to stream."""
         return _decode_str(self._client.xadd(stream, dict(fields), id=id, maxlen=maxlen, approximate=approximate))
 
-    def zadd(self, key: str, mapping: Mapping[str, float]) -> int:
+    def zadd(self, key: str, mapping: "Mapping[str, float]") -> int:
         """Add members to sorted set."""
         return int(self._client.zadd(key, dict(mapping)))

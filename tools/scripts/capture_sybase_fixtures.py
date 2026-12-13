@@ -1,7 +1,5 @@
 """Capture golden Sybase ASE TDS 5.0 wire fixtures via a host TCP recording proxy."""
 
-from __future__ import annotations
-
 import argparse
 import dataclasses
 import importlib

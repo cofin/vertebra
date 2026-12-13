@@ -1,7 +1,5 @@
 """Asynchronous DuckDB analytical driver backed by `vertebra._duckdb`."""
 
-from __future__ import annotations
-
 import inspect
 import logging
 import time
@@ -58,14 +56,14 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         "_stream_arrow_batches",
     )
 
-    _client: AsyncDuckDBClient | None
+    _client: "AsyncDuckDBClient | None"
 
     def __init__(
         self,
         config: DuckDBConfig | None = None,
         *,
         broker: Any = None,
-        _client: AsyncDuckDBClient | None = None,
+        _client: "AsyncDuckDBClient | None" = None,
     ) -> None:
         resolved, normalized_secrets, dynamic_secrets, bootstrap_statements = self._resolve_duckdb_config(config)
         super().__init__(resolved, broker=broker)
@@ -95,7 +93,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         await self._refresh_dynamic_secrets(force=True)
         return self
 
-    def cursor(self, *, lazy_begin: bool = False) -> AsyncDuckDBCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> "AsyncDuckDBCursor":
         """Create a native asynchronous DBAPI-style cursor on the driver's client."""
         return self._require_client().cursor(lazy_begin=lazy_begin)
 
@@ -456,11 +454,11 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
 
     if TYPE_CHECKING:
 
-        def _require_client(self) -> AsyncDuckDBClient:
+        def _require_client(self) -> "AsyncDuckDBClient":
             """Return the active native asynchronous DuckDB client or raise `InterfaceError` when closed."""
             ...
 
-    def _bind_client(self, client: AsyncDuckDBClient | None) -> None:
+    def _bind_client(self, client: "AsyncDuckDBClient | None") -> None:
         """Set the client and bind call slots directly or through secret-aware wrappers."""
         self._bind_calls(client, self._wrap_secret_call)
 

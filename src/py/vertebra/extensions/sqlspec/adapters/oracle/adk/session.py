@@ -1,7 +1,5 @@
 """Oracle ADK session and event stores."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final
@@ -495,7 +493,7 @@ class OracleSyncADKStore(_OracleADKSessionSQLMixin, AdapterSyncADKStore):
 
     __slots__ = ("_json_storage_override",)
 
-    def __init__(self, config: OracleSyncConfig, *, read_config: OracleSyncConfig | None = None) -> None:
+    def __init__(self, config: "OracleSyncConfig", *, read_config: "OracleSyncConfig | None" = None) -> None:
         """Initialize the synchronous Oracle ADK session store."""
         super().__init__(config, read_config=read_config)
 
@@ -525,7 +523,7 @@ class OracleSyncADKStore(_OracleADKSessionSQLMixin, AdapterSyncADKStore):
     def _user_states_table_ddl(self) -> str:
         return self._build_user_states_ddl(self._storage_mode())
 
-    def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
+    def _provide_state_read_session_sync(self) -> "AbstractContextManager[Any]":
         return self._provide_replica_session(primary=False)
 
     def _reload_created_session_sync(self, app_name: str, user_id: str, session_id: str) -> StoredSession | None:
@@ -590,7 +588,7 @@ class OracleAsyncADKStore(_OracleADKSessionSQLMixin, AdapterAsyncADKStore):
 
     __slots__ = ("_json_storage_override",)
 
-    def __init__(self, config: OracleAsyncConfig, *, read_config: OracleAsyncConfig | None = None) -> None:
+    def __init__(self, config: "OracleAsyncConfig", *, read_config: "OracleAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous Oracle ADK session store."""
         super().__init__(config, read_config=read_config)
 
@@ -620,7 +618,7 @@ class OracleAsyncADKStore(_OracleADKSessionSQLMixin, AdapterAsyncADKStore):
     async def _user_states_table_ddl(self) -> str:
         return self._build_user_states_ddl(await self._storage_mode())
 
-    def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
+    def _provide_state_read_session_async(self) -> "AbstractAsyncContextManager[Any]":
         return self._provide_replica_session(primary=False)
 
     async def _reload_created_session_async(self, app_name: str, user_id: str, session_id: str) -> StoredSession | None:

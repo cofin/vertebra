@@ -1,7 +1,5 @@
 """Shared SQLSpec extension schema reconciler factory for Vertebra adapters."""
 
-from __future__ import annotations
-
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -48,13 +46,12 @@ def make_adapter_reconciler(
     spec: AdapterReconcilerSpec,
     *,
     module_name: str,
-) -> tuple[
-    Callable[[MigrationContext], Awaitable[None] | None],
-    Callable[[MigrationContext], Awaitable[None] | None],
-]:
+) -> (
+    "tuple[Callable[[MigrationContext], Awaitable[None] | None], Callable[[MigrationContext], Awaitable[None] | None]]"
+):
     """Build ``(reconcile, downgrade)`` entrypoints for a SQLSpec adapter module."""
 
-    def reconcile(context: MigrationContext) -> Awaitable[None] | None:
+    def reconcile(context: "MigrationContext") -> Awaitable[None] | None:
         config, driver, is_async = _validate_context(spec, context)
         targets = _resolve_extension_targets(spec, context, config, module_name=module_name)
         if not targets:
@@ -64,7 +61,7 @@ def make_adapter_reconciler(
         _reconcile_sync(spec, driver, config, targets)
         return None
 
-    def downgrade(context: MigrationContext) -> Awaitable[None] | None:
+    def downgrade(context: "MigrationContext") -> Awaitable[None] | None:
         config, driver, is_async = _validate_context(spec, context)
         targets = _resolve_extension_targets(spec, context, config, module_name=module_name)
         if not targets:
@@ -158,7 +155,7 @@ def _runner_extension_name(module_name: str) -> str | None:
     return None
 
 
-def _validate_context(spec: AdapterReconcilerSpec, context: MigrationContext) -> tuple[Any, Any, bool]:
+def _validate_context(spec: AdapterReconcilerSpec, context: "MigrationContext") -> tuple[Any, Any, bool]:
     if context.config is None:
         msg = f"{spec.label} extension reconciliation requires context.config on MigrationContext."
         raise MigrationError(msg)
@@ -220,7 +217,7 @@ def _ordered_extensions(config: Any, source_keys: Mapping[str, Any]) -> list[str
 
 def _resolve_extension_targets(
     spec: AdapterReconcilerSpec,
-    context: MigrationContext,
+    context: "MigrationContext",
     config: Any,
     *,
     module_name: str,
@@ -301,7 +298,7 @@ def _resolve_flags(store: Any, settings: dict[str, Any]) -> tuple[bool, bool]:
     return manage_schema, create_schema
 
 
-def _resolve_litestar_store(spec: AdapterReconcilerSpec, config: Any) -> BaseSQLSpecStore[Any]:
+def _resolve_litestar_store(spec: AdapterReconcilerSpec, config: Any) -> "BaseSQLSpecStore[Any]":
     try:
         store_cls = resolve_extension_store_class(
             config,
@@ -326,7 +323,7 @@ def _resolve_events_store(
     spec: AdapterReconcilerSpec,
     config: Any,
     settings: dict[str, Any],
-) -> tuple[BaseEventQueueStore[Any], str, bool]:
+) -> "tuple[BaseEventQueueStore[Any], str, bool]":
     try:
         store_cls = resolve_extension_store_class(
             config,

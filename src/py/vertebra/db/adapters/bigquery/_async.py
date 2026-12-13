@@ -1,7 +1,5 @@
 """Asynchronous pure-Rust Google Cloud BigQuery driver."""
 
-from __future__ import annotations
-
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
@@ -651,7 +649,7 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         self,
         config: ObjectTableConfig,
         *,
-        store: SyncObjectStore | AsyncObjectStore | None = None,
+        store: "SyncObjectStore | AsyncObjectStore | None" = None,
         where: str | None = None,
         limit: int | None = None,
         presign: bool = True,

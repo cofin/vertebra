@@ -4,8 +4,6 @@ This package provides native registries, handlers, Streamable HTTP/stdio transpo
 progressive skills catalog, durable tasks, and controllers.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.agent._lazy import agent_lazy_exports

@@ -1,7 +1,5 @@
 """Zero-runtime-reflection domain package autowiring."""
 
-from __future__ import annotations
-
 import pkgutil
 from typing import TYPE_CHECKING, Any
 
@@ -74,7 +72,7 @@ class AutowireLoader:
         self,
         app: Any,
         *,
-        service_scope: Scope = "app",
+        service_scope: "Scope" = "app",
     ) -> tuple[tuple[type[Any], ...], tuple[type[Any], ...]]:
         """Scan configured domain packages and register all services and controllers on app."""
         if not self._controllers and not self._services and self.config.domain_packages:
@@ -115,7 +113,7 @@ class AutowirePlugin(InitPlugin):
         self,
         config: AutowireConfig | None = None,
         *,
-        service_scope: Scope = "app",
+        service_scope: "Scope" = "app",
         state_key: str = "autowire_loader",
     ) -> None:
         """Initialize the autowire plugin with scanning configuration and service scope."""
@@ -135,7 +133,7 @@ class AutowirePlugin(InitPlugin):
         """Startup autowire loader holding discovered controllers and services."""
         return self._loader
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Scan configured domain packages and register discovered services and handlers."""
         if (
             self._config.domain_packages

@@ -1,7 +1,5 @@
 """Cloud Spanner synchronous and asynchronous ADK session and event stores."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -671,7 +669,7 @@ class SpannerSyncADKStore(_SpannerADKSessionMixin, AdapterSyncADKStore):
         "_shard_count",
     )
 
-    def __init__(self, config: SpannerSyncConfig, *, read_config: SpannerSyncConfig | None = None) -> None:
+    def __init__(self, config: "SpannerSyncConfig", *, read_config: "SpannerSyncConfig | None" = None) -> None:
         """Initialize the synchronous Cloud Spanner ADK store."""
         super().__init__(config, read_config=read_config)
 
@@ -766,7 +764,7 @@ class SpannerSyncADKStore(_SpannerADKSessionMixin, AdapterSyncADKStore):
             rows = driver.select(sql, params)
         return [self._decode_event_row(row) for row in rows]
 
-    def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
+    def _provide_state_read_session_sync(self) -> "AbstractContextManager[Any]":
         return self._provide_replica_session(primary=False, **self._read_session_kwargs_map)
 
 
@@ -780,7 +778,7 @@ class SpannerAsyncADKStore(_SpannerADKSessionMixin, AdapterAsyncADKStore):
         "_shard_count",
     )
 
-    def __init__(self, config: SpannerAsyncConfig, *, read_config: SpannerAsyncConfig | None = None) -> None:
+    def __init__(self, config: "SpannerAsyncConfig", *, read_config: "SpannerAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous Cloud Spanner ADK store."""
         super().__init__(config, read_config=read_config)
 
@@ -875,5 +873,5 @@ class SpannerAsyncADKStore(_SpannerADKSessionMixin, AdapterAsyncADKStore):
             rows = await driver.select(sql, params)
         return [self._decode_event_row(row) for row in rows]
 
-    def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
+    def _provide_state_read_session_async(self) -> "AbstractAsyncContextManager[Any]":
         return self._provide_replica_session(primary=False, **self._read_session_kwargs_map)

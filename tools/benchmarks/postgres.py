@@ -1,7 +1,5 @@
 """PostgreSQL comparative benchmark capture and deterministic threshold comparator."""
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 import math

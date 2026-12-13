@@ -1,7 +1,5 @@
 """gRPC Length-Prefixed Message (LPM) framing and status message percent-encoding."""
 
-from __future__ import annotations
-
 import struct
 
 from vertebra.extensions.grpc.status import GrpcError, GrpcStatus

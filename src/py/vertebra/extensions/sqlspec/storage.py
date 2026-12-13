@@ -1,7 +1,5 @@
 """SQLSpec ObjectStoreProtocol backend and Arrow Flight codec."""
 
-from __future__ import annotations
-
 import contextlib
 import threading
 from collections.abc import AsyncIterable, AsyncIterator, Buffer, Iterable, Iterator, Mapping
@@ -249,7 +247,7 @@ class ObjectStoreBackend(ObjectStoreBase):
             return f"{authority}/{joined}" if joined else authority
         return f"{authority}{joined}"
 
-    def supports_direct_arrow_write(self, file_format: StorageFormat, *, overwrite: bool = True) -> bool:
+    def supports_direct_arrow_write(self, file_format: "StorageFormat", *, overwrite: bool = True) -> bool:
         """Return True when the backend supports direct streaming writes for `file_format`."""
         lowered = str(file_format).strip().lower()
         return lowered in {"parquet", "arrow", "ipc", "arrow-ipc", "feather", "csv"}
@@ -342,19 +340,19 @@ class ObjectStoreBackend(ObjectStoreBase):
             "version": meta.version,
         }
 
-    def read_arrow_sync(self, path: str | Path, **kwargs: Any) -> ArrowTable:
+    def read_arrow_sync(self, path: str | Path, **kwargs: Any) -> "ArrowTable":
         """Read a Parquet, Arrow IPC, or CSV object into a `pyarrow.Table` synchronously."""
         file_format = self._resolve_arrow_format(path, kwargs)
         return read_table_sync(self._sync_store, self._qualify(path), file_format=file_format, options=kwargs)
 
-    def write_arrow_sync(self, path: str | Path, table: ArrowTable, **kwargs: Any) -> None:
+    def write_arrow_sync(self, path: str | Path, table: "ArrowTable", **kwargs: Any) -> None:
         """Write a Table through bounded native multipart codec output."""
         qualified, file_format, integrity, codec_options = self._prepare_arrow_write(path, kwargs)
         write_batches_sync(
             self._sync_store, qualified, table, file_format=file_format, options=codec_options, **integrity
         )
 
-    def write_arrow_cursor_sync(self, path: str | Path, cursor: ArrowCursor | Any, **kwargs: Any) -> None:
+    def write_arrow_cursor_sync(self, path: str | Path, cursor: "ArrowCursor | Any", **kwargs: Any) -> None:
         """Write IPC cursor buffers through a persistent batch codec reader."""
         qualified, file_format, integrity, codec_options = self._prepare_arrow_write(path, kwargs)
         write_batches_sync(
@@ -368,7 +366,7 @@ class ObjectStoreBackend(ObjectStoreBase):
         file_format: str = "parquet",
         batch_size: int = 65_536,
         **kwargs: Any,
-    ) -> Iterator[ArrowRecordBatch]:
+    ) -> "Iterator[ArrowRecordBatch]":
         """Yield projected batches on demand from each matching native object."""
         resolved_format = normalize_arrow_format(file_format, pattern)
         for rel_path in self._resolve_pattern_matches_sync(pattern):
@@ -391,7 +389,7 @@ class ObjectStoreBackend(ObjectStoreBase):
         for chunk in self.get_stream_sync(path, chunk_size=step):
             yield bytes(chunk)
 
-    def get_stream_sync(self, path: str | Path, *, chunk_size: int | None = None) -> Iterator[StorageBuffer]:
+    def get_stream_sync(self, path: str | Path, *, chunk_size: int | None = None) -> "Iterator[StorageBuffer]":
         """Return native buffer chunks without buffering the object."""
         return self._sync_store.get_stream(self._qualify(path), chunk_size=chunk_size)
 
@@ -401,7 +399,7 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     def open_write_stream_sync(
         self, path: str | Path, *, overwrite: bool = True, **kwargs: Any
-    ) -> AbstractContextManager[Any]:
+    ) -> "AbstractContextManager[Any]":
         """Open a synchronous streaming byte writer backed by native multipart uploads."""
         return self._sync_store.open_writer(
             self._qualify(path),
@@ -543,19 +541,19 @@ class ObjectStoreBackend(ObjectStoreBase):
             "version": meta.version,
         }
 
-    async def read_arrow_async(self, path: str | Path, **kwargs: Any) -> ArrowTable:
+    async def read_arrow_async(self, path: str | Path, **kwargs: Any) -> "ArrowTable":
         """Read a Parquet, Arrow IPC, or CSV object into a `pyarrow.Table` asynchronously."""
         file_format = self._resolve_arrow_format(path, kwargs)
         return await read_table_async(self._async_store, self._qualify(path), file_format=file_format, options=kwargs)
 
-    async def write_arrow_async(self, path: str | Path, table: ArrowTable, **kwargs: Any) -> None:
+    async def write_arrow_async(self, path: str | Path, table: "ArrowTable", **kwargs: Any) -> None:
         """Encode off-loop and upload incrementally using native asynchronous I/O."""
         qualified, file_format, integrity, codec_options = self._prepare_arrow_write(path, kwargs)
         await write_batches_async(
             self._async_store, qualified, table, file_format=file_format, options=codec_options, **integrity
         )
 
-    async def write_arrow_cursor_async(self, path: str | Path, cursor: ArrowCursor | Any, **kwargs: Any) -> None:
+    async def write_arrow_cursor_async(self, path: str | Path, cursor: "ArrowCursor | Any", **kwargs: Any) -> None:
         """Write cursor or buffer IPC through the shared off-loop batch encoder."""
         qualified, file_format, integrity, codec_options = self._prepare_arrow_write(path, kwargs)
         await write_batches_async(
@@ -569,7 +567,7 @@ class ObjectStoreBackend(ObjectStoreBase):
         file_format: str = "parquet",
         batch_size: int = 65_536,
         **kwargs: Any,
-    ) -> AsyncIterator[ArrowRecordBatch]:
+    ) -> "AsyncIterator[ArrowRecordBatch]":
         """Return an `AsyncIterator[ArrowRecordBatch]` streaming matching Parquet, IPC, or CSV objects."""
         resolved_format = normalize_arrow_format(file_format, pattern)
         return self._iter_arrow_async(
@@ -589,7 +587,7 @@ class ObjectStoreBackend(ObjectStoreBase):
             return []
         return [self._unqualify(meta.path) for meta in await self._async_store.glob(self._qualify(pattern))]
 
-    def get_stream_async(self, path: str | Path, *, chunk_size: int | None = None) -> AsyncIterator[StorageBuffer]:
+    def get_stream_async(self, path: str | Path, *, chunk_size: int | None = None) -> "AsyncIterator[StorageBuffer]":
         """Return an asynchronous native buffer iterator."""
         return self._async_store.get_stream(self._qualify(path), chunk_size=chunk_size)
 
@@ -601,7 +599,7 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     def open_write_stream_async(
         self, path: str | Path, *, overwrite: bool = True, **kwargs: Any
-    ) -> AbstractAsyncContextManager[Any]:
+    ) -> "AbstractAsyncContextManager[Any]":
         """Open an asynchronous streaming byte writer backed by native multipart uploads."""
         return self._async_store.open_writer(
             self._qualify(path),
@@ -653,7 +651,7 @@ class ObjectStoreBackend(ObjectStoreBase):
         file_format: str = "parquet",
         batch_size: int = 65_536,
         **kwargs: Any,
-    ) -> AsyncIterator[ArrowRecordBatch]:
+    ) -> "AsyncIterator[ArrowRecordBatch]":
         """Yield Arrow record batches asynchronously."""
         for rel_path in await self._resolve_pattern_matches_async(pattern):
             batches = iter_batches_async(
@@ -939,7 +937,7 @@ class ObjectStoreRegistry(StorageRegistry):
         self,
         uri_or_alias: str | Path,
         *,
-        backend: str | type[ObjectStoreProtocol] | StorageBackendFactory | None = None,
+        backend: "str | type[ObjectStoreProtocol] | StorageBackendFactory | None" = None,
         **kwargs: Any,
     ) -> ObjectStoreProtocol:
         """Resolve a storage URI or named alias using native `ObjectStoreBackend` fallback."""
@@ -969,7 +967,7 @@ class ObjectStoreRegistry(StorageRegistry):
         self,
         uri: str,
         *,
-        backend_override: str | type[ObjectStoreProtocol] | StorageBackendFactory | None = None,
+        backend_override: "str | type[ObjectStoreProtocol] | StorageBackendFactory | None" = None,
         **kwargs: Any,
     ) -> ObjectStoreProtocol:
         """Instantiate a backend for `uri`, preferring `ObjectStoreBackend` when third-party stores are absent."""
@@ -981,7 +979,7 @@ class ObjectStoreRegistry(StorageRegistry):
         except SQLSpecMissingDependencyError:
             return cast("ObjectStoreProtocol", ObjectStoreBackend(uri, **kwargs))
 
-    def _determine_backend_class(self, uri: str) -> StorageBackendFactory:
+    def _determine_backend_class(self, uri: str) -> "StorageBackendFactory":
         """Select the backend factory for `uri`, falling back to `ObjectStoreBackend`."""
         scheme = self._scheme(uri)
         if scheme in _NATIVE_ONLY_SCHEMES:
@@ -1008,7 +1006,7 @@ def register_storage_alias(
     uri_or_store: str | SyncObjectStore | AsyncObjectStore | ObjectStoreBackend,
     *,
     registry: StorageRegistry | None = None,
-    backend: str | type[ObjectStoreProtocol] | StorageBackendFactory | ObjectStoreProtocol | None = None,
+    backend: "str | type[ObjectStoreProtocol] | StorageBackendFactory | ObjectStoreProtocol | None" = None,
     base_path: str = "",
     **kwargs: Any,
 ) -> None:

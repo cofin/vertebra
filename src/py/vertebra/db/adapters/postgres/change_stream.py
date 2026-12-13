@@ -1,7 +1,5 @@
 """Adapter-owned PostgreSQL logical replication change stream and durable checkpoints."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Mapping
@@ -166,7 +164,7 @@ class PostgresCheckpoint(FrozenBaseStruct, frozen=True, gc=False):
         """Return the canonical publication fingerprint component."""
         return self.identity_key[3]
 
-    def advance(self, *, commit_end_lsn: int, next_event_id: int) -> PostgresCheckpoint:
+    def advance(self, *, commit_end_lsn: int, next_event_id: int) -> "PostgresCheckpoint":
         """Return the next monotone checkpoint increment with version + 1."""
         if commit_end_lsn < self.commit_end_lsn:
             raise ValueError(f"commit_end_lsn regression: {commit_end_lsn} < {self.commit_end_lsn}")
@@ -277,7 +275,7 @@ class SQLPostgresCheckpointStore:
 
     def __init__(
         self,
-        driver: _AsyncSqlCheckpointDriver,
+        driver: "_AsyncSqlCheckpointDriver",
         *,
         table_name: str = "vertebra_pg_cdc_checkpoints",
     ) -> None:
@@ -490,7 +488,7 @@ class AsyncPostgresChangeStreamSource(AsyncChangeSource):
 
     def __init__(
         self,
-        driver: PostgresReplicationDriver,
+        driver: "PostgresReplicationDriver",
         config: PostgresChangeConfig,
         checkpoint_store: PostgresCheckpointStore | None = None,
         *,
@@ -672,7 +670,7 @@ class AsyncPostgresChangeStreamSource(AsyncChangeSource):
             self._yield_gate.set()
             await self._close_active_stream(suppress_error=primary_error is not None)
 
-    async def __aenter__(self) -> AsyncPostgresChangeStreamSource:
+    async def __aenter__(self) -> "AsyncPostgresChangeStreamSource":
         """Enter async context manager returning the change source."""
         return self
 
@@ -805,7 +803,7 @@ class AsyncPostgresChangeStreamSource(AsyncChangeSource):
             backoff = min(self._config.max_backoff_seconds, backoff * 2.0)
         return attempts, backoff
 
-    async def _open_fresh_stream(self) -> AsyncPostgresReplication:
+    async def _open_fresh_stream(self) -> "AsyncPostgresReplication":
         """Open a single native replication stream generation with reconnect=False."""
         await self._ensure_initialized()
         assert self._identity is not None

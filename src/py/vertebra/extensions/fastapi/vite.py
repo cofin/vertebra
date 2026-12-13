@@ -1,7 +1,5 @@
 """Vite, AssetManifest, EarlyHintsSpec, and Inertia v3 SSR integration for FastAPI."""
 
-from __future__ import annotations
-
 from typing import Any
 
 from vertebra.build._assets import AssetManifest, EarlyHintsSpec

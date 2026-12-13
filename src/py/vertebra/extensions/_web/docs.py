@@ -1,7 +1,5 @@
 """Shared Starlette and FastAPI OpenAPI and AsyncAPI portal route mounting helpers."""
 
-from __future__ import annotations
-
 from typing import Any
 
 from vertebra.framework.openapi import OpenAPIConfig

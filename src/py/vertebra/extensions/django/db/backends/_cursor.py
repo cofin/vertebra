@@ -1,7 +1,5 @@
 """Shared DB-API cursor wrappers and named-parameter binding helpers for Django database backends."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from typing import Any, Self
 

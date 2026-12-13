@@ -1,7 +1,5 @@
 """Pure-stdlib RFC 6238 TOTP MFA, recovery codes, and two-step MFA login challenges."""
 
-from __future__ import annotations
-
 import base64
 import binascii
 import hashlib

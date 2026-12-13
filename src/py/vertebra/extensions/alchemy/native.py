@@ -1,7 +1,5 @@
 """Native Vertebra AlchemyPlugin implementing InitPlugin, CLIPlugin, and OpenAPISchemaPlugin."""
 
-from __future__ import annotations
-
 import copy
 import inspect
 import logging
@@ -103,7 +101,7 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
         """Application-wide cursor pagination defaults resolved across configured engines."""
         return self._cursor_defaults
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register state, encoders, lifecycle hooks, DI providers, session hooks, and RFC 9457 handlers."""
         self._app_state_fallback = app_config.state
         app_config.state["alchemy_plugin"] = self
@@ -179,7 +177,7 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
 
         return app_config
 
-    def on_cli_init(self, cli: click.Group) -> None:
+    def on_cli_init(self, cli: "click.Group") -> None:
         """Mount the ``vtb db`` Advanced Alchemy command group on the root CLI."""
         cli.add_command(ensure_module("vertebra.extensions.alchemy.cli").db_group)
 
@@ -208,7 +206,7 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
         """Alias for ``to_openapi_schema`` generating the ``FileObject`` schema."""
         return self.to_openapi_schema(field_definition, schema_creator=schema_creator)
 
-    def _bind_app(self, app: Vertebra) -> None:
+    def _bind_app(self, app: "Vertebra") -> None:
         """Retain the live ``Vertebra`` instance once initialization completes."""
         self._app = app
 
@@ -535,13 +533,13 @@ def _make_before_send_hook(
     *,
     active_sessions: dict[int, Any],
     lock: threading.Lock,
-) -> Callable[[Response, Request | _AsyncErrorStub], Any]:
+) -> "Callable[[Response, Request | _AsyncErrorStub], Any]":
     """Create a before_send hook preserving same-thread finalization for sync sessions."""
     is_async = isinstance(cfg, AsyncAlchemyConfig)
 
     if is_async:
 
-        async def _before_send_async(response: Response, request: Request | _AsyncErrorStub) -> Response:
+        async def _before_send_async(response: Response, request: "Request | _AsyncErrorStub") -> Response:
             req_id = request.request_id
             with lock:
                 session = active_sessions.pop(req_id, None)
@@ -552,7 +550,7 @@ def _make_before_send_hook(
             await finalize_async_session(session, should_commit=should_commit, logger=logger, close=True)
             return response
 
-        async def _on_direct_submit_async(request: Request | _AsyncErrorStub, status_code: int) -> None:
+        async def _on_direct_submit_async(request: "Request | _AsyncErrorStub", status_code: int) -> None:
             req_id = request.request_id
             with lock:
                 session = active_sessions.pop(req_id, None)
@@ -564,7 +562,7 @@ def _make_before_send_hook(
         cast("Any", _before_send_async).on_direct_submit = _on_direct_submit_async
         return _before_send_async
 
-    def _before_send_sync(response: Response, request: Request | _AsyncErrorStub) -> Response:
+    def _before_send_sync(response: Response, request: "Request | _AsyncErrorStub") -> Response:
         req_id = request.request_id
         with lock:
             session = active_sessions.pop(req_id, None)
@@ -575,7 +573,7 @@ def _make_before_send_hook(
         finalize_sync_session(session, should_commit=should_commit, logger=logger, close=True)
         return response
 
-    def _on_direct_submit_sync(request: Request | _AsyncErrorStub, status_code: int) -> None:
+    def _on_direct_submit_sync(request: "Request | _AsyncErrorStub", status_code: int) -> None:
         req_id = request.request_id
         with lock:
             session = active_sessions.pop(req_id, None)
@@ -593,13 +591,13 @@ def _make_after_exception_hook(
     *,
     active_sessions: dict[int, Any],
     lock: threading.Lock,
-) -> Callable[[Exception, Request | _AsyncErrorStub], Any]:
+) -> "Callable[[Exception, Request | _AsyncErrorStub], Any]":
     """Create an after_exception hook rolling back and closing any un-finalized request session."""
     is_async = isinstance(cfg, AsyncAlchemyConfig)
 
     if is_async:
 
-        async def _after_exception_async(exc: Exception, request: Request | _AsyncErrorStub) -> None:
+        async def _after_exception_async(exc: Exception, request: "Request | _AsyncErrorStub") -> None:
             _ = exc
             req_id = request.request_id
             with lock:
@@ -610,7 +608,7 @@ def _make_after_exception_hook(
 
         return _after_exception_async
 
-    def _after_exception_sync(exc: Exception, request: Request | _AsyncErrorStub) -> None:
+    def _after_exception_sync(exc: Exception, request: "Request | _AsyncErrorStub") -> None:
         _ = exc
         req_id = request.request_id
         with lock:

@@ -1,7 +1,5 @@
 """Litestar direct signature plan compilation, body resolution, and execution."""
 
-from __future__ import annotations
-
 import enum
 import functools
 import inspect
@@ -54,8 +52,8 @@ _CUSTOM_RESPONSE_RETURN_NAMES: frozenset[str] = frozenset(
 
 
 def compile_direct_signature_plan(
-    entry: ExtractedRoute,
-    compiled: CompiledRoute,
+    entry: "ExtractedRoute",
+    compiled: "CompiledRoute",
 ) -> CompiledHandlerPlan | None:
     """Compile a zero-Request direct invocation plan when the route signature is eligible."""
     handler = compiled.route_handler

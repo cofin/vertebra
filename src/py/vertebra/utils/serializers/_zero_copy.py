@@ -1,7 +1,5 @@
 """Pluggable zero-copy codec and type adapter registry for HTTP, gRPC, and Wasm."""
 
-from __future__ import annotations
-
 import dataclasses
 import inspect
 import struct
@@ -60,7 +58,7 @@ type TypeAdapterKind = Literal[
 def encode_json_into_arena(
     value: Any,
     *,
-    enc_hook: Callable[[Any], Any] | None = None,
+    enc_hook: "Callable[[Any], Any] | None" = None,
     offset: int = 0,
 ) -> memoryview:
     """Encode value into the thread-local JSON bytearray arena at offset and return a memoryview."""
@@ -74,7 +72,7 @@ def encode_json_into_arena(
 def encode_msgpack_into_arena(
     value: Any,
     *,
-    enc_hook: Callable[[Any], Any] | None = None,
+    enc_hook: "Callable[[Any], Any] | None" = None,
     offset: int = 0,
 ) -> memoryview:
     """Encode value into the thread-local MsgPack bytearray arena at offset and return a memoryview."""
@@ -90,7 +88,7 @@ def encode_grpc_frame_into(
     *,
     format: str = "msgpack",
     compressed: bool = False,
-    enc_hook: Callable[[Any], Any] | None = None,
+    enc_hook: "Callable[[Any], Any] | None" = None,
     target_buf: bytearray | None = None,
 ) -> memoryview:
     """Encode value directly at offset 5 of a bytearray and stamp the 5-byte gRPC LPM header in-place."""
@@ -138,7 +136,7 @@ def encode_grpc_frame_bytes(
     *,
     format: str = "msgpack",
     compressed: bool = False,
-    enc_hook: Callable[[Any], Any] | None = None,
+    enc_hook: "Callable[[Any], Any] | None" = None,
 ) -> bytes:
     """Encode value as a 5-byte LPM-framed gRPC message and return immutable bytes."""
     if isinstance(value, bytes | bytearray | memoryview):
@@ -203,11 +201,11 @@ class TypeCodecPlan(msgspec.Struct, frozen=True):
 
     target_type: Any
     kind: TypeAdapterKind
-    json_decoder: Callable[[Any], Any]
-    msgpack_decoder: Callable[[Any], Any]
-    json_encoder: Callable[[Any], bytes]
-    msgpack_encoder: Callable[[Any], bytes]
-    proto_decoder: Callable[[Any], Any] | None = None
+    json_decoder: "Callable[[Any], Any]"
+    msgpack_decoder: "Callable[[Any], Any]"
+    json_encoder: "Callable[[Any], bytes]"
+    msgpack_encoder: "Callable[[Any], bytes]"
+    proto_decoder: "Callable[[Any], Any] | None" = None
 
     def decode_request(self, request: Any, *, format: str = "json") -> Any:
         """Decode a Request or WsgiInput directly from its PEP 3118 SHM buffer without a PyBytes copy."""
@@ -262,13 +260,13 @@ class TypeCodecPlan(msgspec.Struct, frozen=True):
             return self.msgpack_encoder(value)
         return self.json_encoder(value)
 
-    def hydrate_one(self, row: Any, columns: Sequence[str] | tuple[str, ...] | None = None) -> Any:
+    def hydrate_one(self, row: Any, columns: "Sequence[str] | tuple[str, ...] | None" = None) -> Any:
         """Hydrate a single database row or ORM instance into target_type via C-API vectorcall."""
         if self.target_type is None or self.target_type is Any or self.target_type is dict:
             return dict(zip(columns, row, strict=False)) if (columns is not None and not isinstance(row, dict)) else row
         return hydrate_one_vectorcall(self.target_type, row, columns)
 
-    def hydrate_rows(self, rows: Any, columns: Sequence[str] | tuple[str, ...] | None = None) -> list[Any]:
+    def hydrate_rows(self, rows: Any, columns: "Sequence[str] | tuple[str, ...] | None" = None) -> list[Any]:
         """Hydrate a sequence of database rows or ORM instances into list[target_type] via C-API vectorcall."""
         if self.target_type is None or self.target_type is Any or self.target_type is dict:
             if columns is not None:

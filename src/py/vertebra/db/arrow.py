@@ -1,7 +1,5 @@
 """Shared zero-copy Arrow IPC and POSIX SHM (`VTBARROW`) cursor and helpers across database drivers."""
 
-from __future__ import annotations
-
 import contextlib
 import mmap
 import os
@@ -423,7 +421,7 @@ class ArrowCursor:
         columns: Sequence[str] | None = None,
         *,
         threshold_rows: int = ARROW_SHM_THRESHOLD_ROWS,
-    ) -> ArrowCursor:
+    ) -> "ArrowCursor":
         """Build an `ArrowCursor` from tabular rows, using SHM Arrow IPC when threshold is met."""
         if rows and isinstance(rows[0], Mapping):
             dict_rows = [dict(r) for r in rows]

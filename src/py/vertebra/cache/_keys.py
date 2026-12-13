@@ -1,7 +1,5 @@
 """Key encoding, URL validation, envelope framing, and Redis Lua script helpers for ``vertebra.cache``."""
 
-from __future__ import annotations
-
 import hashlib
 import math
 from typing import Any

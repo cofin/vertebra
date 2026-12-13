@@ -1,7 +1,5 @@
 """Zero-copy C-API fastpath dispatcher for opt-in Flask view functions."""
 
-from __future__ import annotations
-
 import inspect
 from collections.abc import Awaitable, Callable
 from typing import Any, Self, cast, get_type_hints

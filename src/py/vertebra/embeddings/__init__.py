@@ -1,7 +1,5 @@
 """Google-first zero-weight and shared-memory local vector embeddings for Vertebra."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from vertebra.utils.module_loader import lazy_exports

@@ -1,7 +1,5 @@
 """Fused direct Litestar v2/v3 HTTPRouteHandler execution and ScopeState.body pre-seeding."""
 
-from __future__ import annotations
-
 import contextlib
 import inspect
 import threading

@@ -1,7 +1,5 @@
 """SQL Server (MSSQL) ADK session and event stores."""
 
-from __future__ import annotations
-
 import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -83,7 +81,7 @@ class _MSSQLADKSessionSQLMixin(_ADKSessionStoreCore):
     def _render_drop_table_sql(self, table_name: str) -> str:
         return drop_if_exists_sql(table_name)
 
-    def _encode_session_timestamp(self, dt: datetime) -> datetime:
+    def _encode_session_timestamp(self, dt: "datetime") -> "datetime":
         return mssql_ensure_utc(dt)
 
     def _init_common(self, config: Any) -> None:
@@ -304,7 +302,7 @@ class _MSSQLADKSessionSQLMixin(_ADKSessionStoreCore):
         app_name: str,
         user_id: str,
         session_id: str,
-        after_timestamp: datetime | None,
+        after_timestamp: "datetime | None",
         limit: int | None,
     ) -> tuple[str, tuple[Any, ...]]:
         top_clause = "TOP (?) " if limit is not None else ""
@@ -438,10 +436,10 @@ class _MSSQLADKSessionSQLMixin(_ADKSessionStoreCore):
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, tuple[str, str]]:
         return self._upsert_metadata_sql(), (key, value)
 
-    def _begin_session_write_sync(self, driver: Any) -> AbstractContextManager[None]:
+    def _begin_session_write_sync(self, driver: Any) -> "AbstractContextManager[None]":
         return explicit_write_tx_sync(driver, self._commit_sync)
 
-    def _begin_session_write_async(self, driver: Any) -> AbstractAsyncContextManager[None]:
+    def _begin_session_write_async(self, driver: Any) -> "AbstractAsyncContextManager[None]":
         return explicit_write_tx_async(driver, self._commit_async)
 
     def _create_session_plan(
@@ -517,7 +515,7 @@ class MSSQLSyncADKStore(_MSSQLADKSessionSQLMixin, AdapterSyncADKStore):
 
     __slots__ = ("_json_column_type", "_native_json")
 
-    def __init__(self, config: MSSQLSyncConfig, *, read_config: MSSQLSyncConfig | None = None) -> None:
+    def __init__(self, config: "MSSQLSyncConfig", *, read_config: "MSSQLSyncConfig | None" = None) -> None:
         """Initialize the synchronous SQL Server ADK store."""
         super().__init__(config, read_config=read_config)
 
@@ -600,7 +598,7 @@ class MSSQLAsyncADKStore(_MSSQLADKSessionSQLMixin, AdapterAsyncADKStore):
 
     __slots__ = ("_json_column_type", "_native_json")
 
-    def __init__(self, config: MSSQLAsyncConfig, *, read_config: MSSQLAsyncConfig | None = None) -> None:
+    def __init__(self, config: "MSSQLAsyncConfig", *, read_config: "MSSQLAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous SQL Server ADK store."""
         super().__init__(config, read_config=read_config)
 

@@ -1,7 +1,5 @@
 """In-memory reference queue backend supporting visibility timeout, scheduling, leases, introspection, and DLQ."""
 
-from __future__ import annotations
-
 import collections
 import time
 import uuid
@@ -101,7 +99,7 @@ class MemoryQueueBackend:
 
     async def dequeue(
         self,
-        lanes: Sequence[TaskLane],
+        lanes: "Sequence[TaskLane]",
         *,
         batch_size: int = 1,
         timeout_seconds: float = 0.0,
@@ -596,7 +594,7 @@ class MemoryQueueBackend:
         self._records.clear()
         self._results.clear()
 
-    def _insert_lane_envelope(self, lane: TaskLane, envelope: TaskEnvelope) -> None:
+    def _insert_lane_envelope(self, lane: "TaskLane", envelope: TaskEnvelope) -> None:
         lane_queue = self._lanes[lane]
         if not lane_queue or envelope.priority <= lane_queue[-1].priority:
             lane_queue.append(envelope)

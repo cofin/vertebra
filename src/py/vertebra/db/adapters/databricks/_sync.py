@@ -1,7 +1,5 @@
 """Synchronous pure-Rust Databricks SQL driver."""
 
-from __future__ import annotations
-
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Protocol, Self
@@ -225,7 +223,7 @@ class SyncDatabricksDriver(_DatabricksDriverBase, SyncDatabaseDriver[DatabricksC
         self,
         config: DatabricksConfig,
         *,
-        broker: DriverBroker | None = None,
+        broker: "DriverBroker | None" = None,
         client: SyncDatabricksClientProtocol | None = None,
     ) -> None:
         """Initialize a synchronous Databricks driver without performing network I/O."""

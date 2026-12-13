@@ -1,7 +1,5 @@
 """Asynchronous framework-neutral cache store across memory, SHM, Valkey, Redis, and object storage."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Self
 
 from vertebra.cache import _keys
@@ -33,9 +31,9 @@ class AsyncCacheStore(_BaseCacheStore):
     __slots__ = ("_backend", "_get", "_set")
 
     _backend: _AsyncCacheBackend
-    _get: Callable[[str], Awaitable[bytes | None]]
-    _set: Callable[[str, bytes, float | None], Awaitable[None]]
-    _l1: AsyncCacheStore | None
+    _get: "Callable[[str], Awaitable[bytes | None]]"
+    _set: "Callable[[str, bytes, float | None], Awaitable[None]]"
+    _l1: "AsyncCacheStore | None"
 
     def __init__(
         self,
@@ -47,7 +45,7 @@ class AsyncCacheStore(_BaseCacheStore):
         key_prefix: str = "vtb:cache:",
         max_value_bytes: int | None = None,
         arena_bytes: int | None = None,
-        _clock: Callable[[], float] | None = None,
+        _clock: "Callable[[], float] | None" = None,
     ) -> None:
         """Initialize an asynchronous cache store for the configured backend URL and optional L1 tier.
 
@@ -92,14 +90,14 @@ class AsyncCacheStore(_BaseCacheStore):
     @classmethod
     def from_driver(
         cls,
-        driver: AsyncValkeyDriver | AsyncRedisDriver | None = None,
+        driver: "AsyncValkeyDriver | AsyncRedisDriver | None" = None,
         *,
         key_prefix: str = "vertebra:",
         capacity: int = 2048,
         client_tracking: bool = True,
         is_valkey: bool = False,
         default_ttl: float | None = None,
-        _clock: Callable[[], float] | None = None,
+        _clock: "Callable[[], float] | None" = None,
     ) -> Self:
         """Use an existing driver with a local LRU, or only the LRU when omitted.
 
@@ -130,7 +128,7 @@ class AsyncCacheStore(_BaseCacheStore):
                     driver.add_invalidation_listener(instance.invalidate_l1)
         return instance
 
-    def invalidate_l1(self, keys: Iterable[str | bytes]) -> None:
+    def invalidate_l1(self, keys: "Iterable[str | bytes]") -> None:
         """Evict logical or driver-prefixed keys from local memory."""
         state = self._l1._state if self._l1 is not None else self._state
         if state is not None:
@@ -284,7 +282,7 @@ class AsyncCacheStore(_BaseCacheStore):
                 await self._l1.set(key, encoded, ttl=remaining_ttl)
         return new_val
 
-    async def get_many(self, keys: Sequence[str]) -> dict[str, bytes]:
+    async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
         """Retrieve all live entries among ``keys`` as a key-to-bytes dictionary."""
         if self._l1 is None:
             return await self._backend.get_many(keys)
@@ -295,12 +293,12 @@ class AsyncCacheStore(_BaseCacheStore):
                 result[key] = val
         return result
 
-    async def set_many(self, entries: Mapping[str, bytes], *, ttl: float | None = None) -> None:
+    async def set_many(self, entries: "Mapping[str, bytes]", *, ttl: float | None = None) -> None:
         """Store multiple ``key -> value`` pairs with an optional shared TTL."""
         for key, value in entries.items():
             await self.set(key, value, ttl=ttl)
 
-    async def delete_many(self, keys: Sequence[str]) -> int:
+    async def delete_many(self, keys: "Sequence[str]") -> int:
         """Delete all ``keys`` from the cache and return the count of live keys removed."""
         unique_keys = list(dict.fromkeys(keys))
         if not unique_keys:
@@ -356,7 +354,7 @@ class AsyncCacheStore(_BaseCacheStore):
         """
         return await self._backend.delete_capped(key)
 
-    async def relay_listener(self, pattern: str) -> AsyncGenerator[tuple[str, bytes]]:
+    async def relay_listener(self, pattern: str) -> "AsyncGenerator[tuple[str, bytes]]":
         """Yield ``(channel, payload)`` for every message on channels matching ``pattern``.
 
         One pattern subscription runs on the store's Redis or Valkey connection and
@@ -369,7 +367,7 @@ class AsyncCacheStore(_BaseCacheStore):
         async for item in self._backend.relay_listener(pattern):
             yield item
 
-    async def stats(self) -> CacheStats:
+    async def stats(self) -> "CacheStats":
         """Return a snapshot of hit, miss, eviction, expiration, size, and capacity metrics."""
         return self._backend.stats()
 
@@ -380,16 +378,16 @@ class AsyncCacheStore(_BaseCacheStore):
         await self._backend.aclose()
 
     @property
-    def driver(self) -> AsyncValkeyDriver | AsyncRedisDriver | None:
+    def driver(self) -> "AsyncValkeyDriver | AsyncRedisDriver | None":
         """Return the configured Redis or Valkey driver, if any."""
         return self._backend.driver if isinstance(self._backend, _AsyncRespBackend) else None
 
     @property
-    def _store(self) -> AsyncObjectStore | None:
+    def _store(self) -> "AsyncObjectStore | None":
         return self._backend.store if isinstance(self._backend, _AsyncObjectBackend) else None
 
     @_store.setter
-    def _store(self, value: AsyncObjectStore | None) -> None:
+    def _store(self, value: "AsyncObjectStore | None") -> None:
         if value is None:
             return
         if isinstance(self._backend, _AsyncObjectBackend):
@@ -415,9 +413,9 @@ class AsyncCacheStore(_BaseCacheStore):
         key_prefix: str,
         max_value_bytes: int | None,
         arena_bytes: int | None,
-        _clock: Callable[[], float] | None,
-        shared_state: _MemoryState | None,
-        l1_store: AsyncCacheStore | None,
+        _clock: "Callable[[], float] | None",
+        shared_state: "_MemoryState | None",
+        l1_store: "AsyncCacheStore | None",
     ) -> None:
         scheme, validated_prefix = self._init_common(
             url=url,

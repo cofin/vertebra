@@ -1,7 +1,5 @@
 """Configuration and value structs for the Google Cloud BigQuery driver."""
 
-from __future__ import annotations
-
 import os
 from typing import Any, ClassVar, Final, Literal, Self
 from urllib.parse import parse_qs, urlparse

@@ -1,7 +1,5 @@
 """Non-blocking GIL-releasing structured logger and Litestar LoggingConfig bridge."""
 
-from __future__ import annotations
-
 import logging
 import time
 import tomllib
@@ -40,7 +38,7 @@ class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     log_format: str = "auto"
 
     @classmethod
-    def from_pyproject(cls, pyproject_path: str | Path = "pyproject.toml") -> LoggingConfig:
+    def from_pyproject(cls, pyproject_path: str | Path = "pyproject.toml") -> "LoggingConfig":
         """Load [tool.vertebra.logging] settings from pyproject.toml.
 
         ``log_format`` comes from the ``format`` key when present. Otherwise an
@@ -96,7 +94,7 @@ class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 return _CallableLogFormatter(fmt=str(fmt), datefmt=datefmt)
         return _CallableLogFormatter("%(levelname)s - %(asctime)s - %(name)s - %(message)s")
 
-    def configure_stdlib(self, root_logger_name: str = "") -> LogHandler:
+    def configure_stdlib(self, root_logger_name: str = "") -> "LogHandler":
         """Configure standard library logging to emit through LogSink off-GIL."""
         sink = LogSink(
             capacity=self.queue_capacity,

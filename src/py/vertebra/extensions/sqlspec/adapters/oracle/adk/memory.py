@@ -1,7 +1,5 @@
 """Oracle ADK 23ai vector and Oracle Text FTS memory stores."""
 
-from __future__ import annotations
-
 import array
 import math
 from collections.abc import Mapping, Sequence
@@ -363,7 +361,7 @@ class OracleSyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterSyncADKMemorySto
         "_vector_dim_override",
     )
 
-    def __init__(self, config: OracleSyncConfig, *, read_config: OracleSyncConfig | None = None) -> None:
+    def __init__(self, config: "OracleSyncConfig", *, read_config: "OracleSyncConfig | None" = None) -> None:
         """Initialize the synchronous Oracle ADK memory store."""
         super().__init__(config, read_config=read_config)
 
@@ -425,7 +423,7 @@ class OracleAsyncADKMemoryStore(_OracleADKMemorySQLMixin, AdapterAsyncADKMemoryS
         "_vector_dim_override",
     )
 
-    def __init__(self, config: OracleAsyncConfig, *, read_config: OracleAsyncConfig | None = None) -> None:
+    def __init__(self, config: "OracleAsyncConfig", *, read_config: "OracleAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous Oracle ADK memory store."""
         super().__init__(config, read_config=read_config)
 

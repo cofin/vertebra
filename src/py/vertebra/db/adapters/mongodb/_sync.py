@@ -1,7 +1,5 @@
 """Synchronous native MongoDB driver powered by vertebra._mongodb."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, Literal, Self, cast, overload
 
 from vertebra.db.adapters.mongodb._base import _MongoDBDriverBase
@@ -29,9 +27,9 @@ class SyncMongoDBDriver(_MongoDBDriverBase):
 
     def __init__(
         self,
-        config: MongoDBConfig | None = None,
+        config: "MongoDBConfig | None" = None,
         *,
-        broker: DriverBroker | None = None,
+        broker: "DriverBroker | None" = None,
     ) -> None:
         """Initialize a lazy synchronous MongoDB driver without opening a connection."""
         super().__init__(config, broker=broker)
@@ -49,7 +47,7 @@ class SyncMongoDBDriver(_MongoDBDriverBase):
 
     def run_command(
         self,
-        command: Mapping[str, Any],
+        command: "Mapping[str, Any]",
         *,
         database: str | None = None,
     ) -> dict[str, Any]:
@@ -72,31 +70,31 @@ class SyncMongoDBDriver(_MongoDBDriverBase):
     @overload
     def run_cursor_command(
         self,
-        command: Mapping[str, Any],
+        command: "Mapping[str, Any]",
         *,
         database: str | None = ...,
         batch_size: int | None = ...,
         raw: Literal[False] = ...,
-    ) -> SyncMongoDBCursor: ...
+    ) -> "SyncMongoDBCursor": ...
 
     @overload
     def run_cursor_command(
         self,
-        command: Mapping[str, Any],
+        command: "Mapping[str, Any]",
         *,
         database: str | None = ...,
         batch_size: int | None = ...,
         raw: Literal[True],
-    ) -> SyncMongoDBRawCursor: ...
+    ) -> "SyncMongoDBRawCursor": ...
 
     def run_cursor_command(
         self,
-        command: Mapping[str, Any],
+        command: "Mapping[str, Any]",
         *,
         database: str | None = None,
         batch_size: int | None = None,
         raw: bool = False,
-    ) -> SyncMongoDBCursor | SyncMongoDBRawCursor:
+    ) -> "SyncMongoDBCursor | SyncMongoDBRawCursor":
         """Run a cursor-producing command and return a typed or raw synchronous cursor."""
         client = self._ensure_client()
         if raw:
@@ -107,48 +105,48 @@ class SyncMongoDBDriver(_MongoDBDriverBase):
     def find(
         self,
         collection: str,
-        filter: Mapping[str, Any] | None = ...,
+        filter: "Mapping[str, Any] | None" = ...,
         *,
         database: str | None = ...,
-        projection: Mapping[str, Any] | None = ...,
-        sort: Mapping[str, Any] | None = ...,
+        projection: "Mapping[str, Any] | None" = ...,
+        sort: "Mapping[str, Any] | None" = ...,
         limit: int | None = ...,
         skip: int | None = ...,
         max_time_ms: int | None = ...,
         batch_size: int | None = ...,
         raw: Literal[False] = ...,
-    ) -> SyncMongoDBCursor: ...
+    ) -> "SyncMongoDBCursor": ...
 
     @overload
     def find(
         self,
         collection: str,
-        filter: Mapping[str, Any] | None = ...,
+        filter: "Mapping[str, Any] | None" = ...,
         *,
         database: str | None = ...,
-        projection: Mapping[str, Any] | None = ...,
-        sort: Mapping[str, Any] | None = ...,
+        projection: "Mapping[str, Any] | None" = ...,
+        sort: "Mapping[str, Any] | None" = ...,
         limit: int | None = ...,
         skip: int | None = ...,
         max_time_ms: int | None = ...,
         batch_size: int | None = ...,
         raw: Literal[True],
-    ) -> SyncMongoDBRawCursor: ...
+    ) -> "SyncMongoDBRawCursor": ...
 
     def find(
         self,
         collection: str,
-        filter: Mapping[str, Any] | None = None,
+        filter: "Mapping[str, Any] | None" = None,
         *,
         database: str | None = None,
-        projection: Mapping[str, Any] | None = None,
-        sort: Mapping[str, Any] | None = None,
+        projection: "Mapping[str, Any] | None" = None,
+        sort: "Mapping[str, Any] | None" = None,
         limit: int | None = None,
         skip: int | None = None,
         max_time_ms: int | None = None,
         batch_size: int | None = None,
         raw: bool = False,
-    ) -> SyncMongoDBCursor | SyncMongoDBRawCursor:
+    ) -> "SyncMongoDBCursor | SyncMongoDBRawCursor":
         """Query documents in ``collection`` and return a typed or raw synchronous cursor."""
         self._ensure_open()
         self._validate_collection(collection)
@@ -183,39 +181,39 @@ class SyncMongoDBDriver(_MongoDBDriverBase):
     def aggregate(
         self,
         collection: str | None,
-        pipeline: Sequence[Mapping[str, Any]],
+        pipeline: "Sequence[Mapping[str, Any]]",
         *,
         database: str | None = ...,
         max_time_ms: int | None = ...,
         allow_disk_use: bool | None = ...,
         batch_size: int | None = ...,
         raw: Literal[False] = ...,
-    ) -> SyncMongoDBCursor: ...
+    ) -> "SyncMongoDBCursor": ...
 
     @overload
     def aggregate(
         self,
         collection: str | None,
-        pipeline: Sequence[Mapping[str, Any]],
+        pipeline: "Sequence[Mapping[str, Any]]",
         *,
         database: str | None = ...,
         max_time_ms: int | None = ...,
         allow_disk_use: bool | None = ...,
         batch_size: int | None = ...,
         raw: Literal[True],
-    ) -> SyncMongoDBRawCursor: ...
+    ) -> "SyncMongoDBRawCursor": ...
 
     def aggregate(
         self,
         collection: str | None,
-        pipeline: Sequence[Mapping[str, Any]],
+        pipeline: "Sequence[Mapping[str, Any]]",
         *,
         database: str | None = None,
         max_time_ms: int | None = None,
         allow_disk_use: bool | None = None,
         batch_size: int | None = None,
         raw: bool = False,
-    ) -> SyncMongoDBCursor | SyncMongoDBRawCursor:
+    ) -> "SyncMongoDBCursor | SyncMongoDBRawCursor":
         """Run an aggregation pipeline on ``collection`` (or the database when ``None``)."""
         self._ensure_open()
         if collection is not None:
@@ -244,12 +242,12 @@ class SyncMongoDBDriver(_MongoDBDriverBase):
     def find_arrow(
         self,
         collection: str,
-        filter: Mapping[str, Any] | None = None,
+        filter: "Mapping[str, Any] | None" = None,
         *,
         database: str | None = None,
-        projection: Mapping[str, Any] | None = None,
-        schema: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
-        sort: Mapping[str, Any] | None = None,
+        projection: "Mapping[str, Any] | None" = None,
+        schema: "Mapping[str, str] | Sequence[tuple[str, str]] | None" = None,
+        sort: "Mapping[str, Any] | None" = None,
         limit: int | None = None,
         skip: int | None = None,
         max_time_ms: int | None = None,
@@ -278,10 +276,10 @@ class SyncMongoDBDriver(_MongoDBDriverBase):
     def aggregate_arrow(
         self,
         collection: str | None,
-        pipeline: Sequence[Mapping[str, Any]],
+        pipeline: "Sequence[Mapping[str, Any]]",
         *,
         database: str | None = None,
-        schema: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+        schema: "Mapping[str, str] | Sequence[tuple[str, str]] | None" = None,
         max_time_ms: int | None = None,
         allow_disk_use: bool | None = None,
         batch_size: int | None = None,
@@ -306,7 +304,7 @@ class SyncMongoDBDriver(_MongoDBDriverBase):
 
     def list_databases(
         self,
-        filter: Mapping[str, Any] | None = None,
+        filter: "Mapping[str, Any] | None" = None,
         *,
         name_only: bool | None = None,
     ) -> list[dict[str, Any]]:
@@ -318,7 +316,7 @@ class SyncMongoDBDriver(_MongoDBDriverBase):
         self,
         *,
         database: str | None = None,
-        filter: Mapping[str, Any] | None = None,
+        filter: "Mapping[str, Any] | None" = None,
         name_only: bool | None = None,
         batch_size: int | None = None,
     ) -> list[dict[str, Any]]:
@@ -335,7 +333,7 @@ class SyncMongoDBDriver(_MongoDBDriverBase):
         self,
         *,
         database: str | None = None,
-        filter: Mapping[str, Any] | None = None,
+        filter: "Mapping[str, Any] | None" = None,
     ) -> list[str]:
         """List collection names in ``database``."""
         client = self._ensure_client()
@@ -360,7 +358,7 @@ class SyncMongoDBDriver(_MongoDBDriverBase):
         self.close()
         return False
 
-    def _ensure_client(self) -> SyncMongoDBClient:
+    def _ensure_client(self) -> "SyncMongoDBClient":
         """Lazily construct and return the native ``SyncMongoDBClient``."""
         self._ensure_open()
         if self._client is None:

@@ -1,7 +1,5 @@
 """BrokerPlugin integration for Vertebra applications."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions.broker.engines import BrokerEngineDiscovery
@@ -27,8 +25,8 @@ class BrokerPlugin(InitPlugin):
     def __init__(
         self,
         config: BrokerConfig | None = None,
-        zpages: ZPagesRegistry | None = None,
-        otel_recorder: DbPoolRecorder | None = None,
+        zpages: "ZPagesRegistry | None" = None,
+        otel_recorder: "DbPoolRecorder | None" = None,
         name: str = "default",
         async_mode: bool = False,
     ) -> None:
@@ -85,7 +83,7 @@ class BrokerPlugin(InitPlugin):
             self.otel_recorder.record_sample(sample)
         return sample
 
-    def register_zpages(self, zpages: ZPagesRegistry) -> None:
+    def register_zpages(self, zpages: "ZPagesRegistry") -> None:
         """Register broker telemetry snapshot provider with ZPagesRegistry."""
         self.zpages = zpages
 
@@ -151,7 +149,7 @@ class BrokerPlugin(InitPlugin):
         if isinstance(dependencies, dict):
             transport = self._transport
 
-            def provide_broker_metrics() -> BrokerMetrics:
+            def provide_broker_metrics() -> "BrokerMetrics":
                 return transport.metrics()
 
             if isinstance(app_config, AppConfig):
@@ -185,7 +183,7 @@ class BrokerPlugin(InitPlugin):
 
         return app_config
 
-    def _resolve_pool_metrics(self, m: BrokerMetrics) -> BrokerMetrics | PoolMetrics:
+    def _resolve_pool_metrics(self, m: "BrokerMetrics") -> "BrokerMetrics | PoolMetrics":
         pool_m = m.pools.get(self.name)
         if pool_m is not None:
             has_pool_activity = (

@@ -1,7 +1,5 @@
 """Native Vertebra SQLSpecPlugin implementing InitPlugin and CLIPlugin without Litestar."""
 
-from __future__ import annotations
-
 import inspect
 import logging
 import sys
@@ -246,7 +244,7 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         """Underlying ``SQLSpec`` registry managing all configured databases."""
         return self._sqlspec
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register pools and providers whose sessions belong to the request scope."""
         self._app_state_fallback = app_config.state
         app_config.state["sqlspec"] = self._sqlspec
@@ -359,11 +357,11 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
             pending.extend(dep_key for _, dep_key in plan.dep_params)
         return False
 
-    def on_cli_init(self, cli: click.Group) -> None:
+    def on_cli_init(self, cli: "click.Group") -> None:
         """Register SQLSpec CLI commands on the root Click command group."""
         ensure_module("vertebra.extensions.sqlspec.cli").register_sqlspec_cli(cli)
 
-    def _bind_app(self, app: Vertebra) -> None:
+    def _bind_app(self, app: "Vertebra") -> None:
         """Retain the live ``Vertebra`` instance once application initialization completes."""
         self._app = app
 

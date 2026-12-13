@@ -1,7 +1,5 @@
 """Cloud Spanner synchronous and asynchronous ADK artifact metadata stores."""
 
-from __future__ import annotations
-
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -328,9 +326,9 @@ class SpannerSyncADKArtifactStore(_SpannerADKArtifactMixin, CloudSyncADKArtifact
 
     def __init__(
         self,
-        config: SpannerSyncConfig,
+        config: "SpannerSyncConfig",
         *,
-        read_config: SpannerSyncConfig | None = None,
+        read_config: "SpannerSyncConfig | None" = None,
         storage_backend: ObjectStoreBackend | str | None = None,
     ) -> None:
         """Initialize the synchronous Cloud Spanner ADK artifact store."""
@@ -350,9 +348,9 @@ class SpannerAsyncADKArtifactStore(_SpannerADKArtifactMixin, CloudAsyncADKArtifa
 
     def __init__(
         self,
-        config: SpannerAsyncConfig,
+        config: "SpannerAsyncConfig",
         *,
-        read_config: SpannerAsyncConfig | None = None,
+        read_config: "SpannerAsyncConfig | None" = None,
         storage_backend: ObjectStoreBackend | str | None = None,
     ) -> None:
         """Initialize the asynchronous Cloud Spanner ADK artifact store."""

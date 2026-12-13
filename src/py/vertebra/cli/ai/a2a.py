@@ -1,7 +1,5 @@
 """CLI commands for A2A 1.0 Agent Card discovery and messaging (vtb ai a2a)."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlparse, urlsplit, urlunsplit

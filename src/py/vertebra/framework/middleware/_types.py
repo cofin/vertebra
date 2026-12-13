@@ -1,7 +1,5 @@
 """Protocol and type aliases for native Vertebra HTTP middleware."""
 
-from __future__ import annotations
-
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -22,7 +20,7 @@ type NextHandler = Callable[[Request], Awaitable[Response]]
 class MiddlewareProtocol(Protocol):
     """Protocol implemented by callable middleware objects wrapping a request pipeline."""
 
-    def __call__(self, request: Request, call_next: NextHandler) -> Response | Awaitable[Response]:
+    def __call__(self, request: "Request", call_next: NextHandler) -> "Response | Awaitable[Response]":
         """Process ``request`` and optionally delegate to ``call_next``."""
         ...
 

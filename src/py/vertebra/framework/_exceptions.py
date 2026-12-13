@@ -1,7 +1,5 @@
 """HTTP and WebSocket exception hierarchy, handler lookup, and error response builders."""
 
-from __future__ import annotations
-
 import http
 import traceback
 from collections.abc import Callable, Mapping
@@ -299,7 +297,7 @@ def get_exception_handler(
 
 
 def create_exception_response(
-    request: Request | _AsyncErrorStub | None,
+    request: "Request | _AsyncErrorStub | None",
     exc: Exception,
     *,
     debug: bool = False,
@@ -341,7 +339,7 @@ def create_exception_response(
 
 
 def create_debug_response(
-    request: Request | _AsyncErrorStub | None,
+    request: "Request | _AsyncErrorStub | None",
     exc: Exception,
 ) -> Response:
     """Build a plain-traceback debug response formatted as text/plain or application/json."""
@@ -391,7 +389,7 @@ def _default_status_phrase(status_code: int) -> str:
         return ""
 
 
-def _extract_request_id(request: Request | _AsyncErrorStub | None) -> int:
+def _extract_request_id(request: "Request | _AsyncErrorStub | None") -> int:
     """Extract an integer request identifier from request, defaulting to 0 when absent."""
     return request.request_id if request is not None else 0
 

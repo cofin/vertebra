@@ -1,7 +1,5 @@
 """Litestar v2 and v3 startup introspection for Rust middleware and asset offloading."""
 
-from __future__ import annotations
-
 import hashlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -45,7 +43,7 @@ __all__ = (
 def offload_middlewares(
     app: Any,
     *,
-    config: VertebraConfig | None = None,
+    config: "VertebraConfig | None" = None,
     strip_python_middleware: bool = True,
 ) -> OffloadPlan:
     """Extract CompressionConfig, CORSConfig, StaticFiles, and OpenAPI from a Litestar v2 or v3 app."""

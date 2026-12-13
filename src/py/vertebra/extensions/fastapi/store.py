@@ -1,7 +1,5 @@
 """Sync and async native CacheStore for FastAPI applications."""
 
-from __future__ import annotations
-
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Self
 
@@ -59,7 +57,7 @@ class CacheStore:
     @classmethod
     def from_valkey(
         cls,
-        config_or_url: ValkeyConfig | str,
+        config_or_url: "ValkeyConfig | str",
         *,
         include_sync: bool = True,
         key_prefix: str = "vertebra",
@@ -71,7 +69,7 @@ class CacheStore:
     @classmethod
     def from_redis(
         cls,
-        config_or_url: RedisConfig | str,
+        config_or_url: "RedisConfig | str",
         *,
         include_sync: bool = True,
         key_prefix: str = "vertebra",
@@ -131,14 +129,14 @@ class CacheStore:
         """Delete every key under this store's ``key_prefix``."""
         await self._async_store.clear()
 
-    async def get_many(self, keys: Sequence[str]) -> dict[str, bytes | None]:
+    async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes | None]:
         """Retrieve multiple keys in a single batch dictionary."""
         found = await self._async_store.get_many(keys)
         return {k: found.get(k) for k in keys}
 
     async def set_many(
         self,
-        mapping: Mapping[str, str | bytes],
+        mapping: "Mapping[str, str | bytes]",
         expires_in: int | timedelta | None = None,
     ) -> None:
         """Store multiple key-value pairs with an optional shared expiration."""

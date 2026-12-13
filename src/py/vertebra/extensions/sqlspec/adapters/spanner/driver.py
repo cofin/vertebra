@@ -1,7 +1,5 @@
 """Cloud Spanner synchronous and asynchronous SQLSpec drivers over pure-Rust Vertebra drivers."""
 
-from __future__ import annotations
-
 import asyncio
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
@@ -188,7 +186,7 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
         self,
         connection: Any,
         statement_config: StatementConfig | None = None,
-        driver_features: SpannerDriverFeatures | dict[str, Any] | None = None,
+        driver_features: "SpannerDriverFeatures | dict[str, Any] | None" = None,
         observability: Any = None,
         *,
         shared_pool: bool = False,
@@ -547,13 +545,13 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
     def select_to_storage(
         self,
         statement: SQL | str,
-        destination: StorageDestination,
+        destination: "StorageDestination",
         /,
         *parameters: Any,
         statement_config: StatementConfig | None = None,
         partitioner: dict[str, object] | None = None,
-        format_hint: StorageFormat | None = None,
-        telemetry: StorageTelemetry | None = None,
+        format_hint: "StorageFormat | None" = None,
+        telemetry: "StorageTelemetry | None" = None,
         **kwargs: Any,
     ) -> StorageBridgeJob:
         """Stream a Spanner SELECT query directly into object storage via Arrow."""
@@ -709,7 +707,7 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
         self,
         connection: Any,
         statement_config: StatementConfig | None = None,
-        driver_features: SpannerDriverFeatures | dict[str, Any] | None = None,
+        driver_features: "SpannerDriverFeatures | dict[str, Any] | None" = None,
         observability: Any = None,
         *,
         shared_pool: bool = False,
@@ -1077,13 +1075,13 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
     async def select_to_storage(
         self,
         statement: SQL | str,
-        destination: StorageDestination,
+        destination: "StorageDestination",
         /,
         *parameters: Any,
         statement_config: StatementConfig | None = None,
         partitioner: dict[str, object] | None = None,
-        format_hint: StorageFormat | None = None,
-        telemetry: StorageTelemetry | None = None,
+        format_hint: "StorageFormat | None" = None,
+        telemetry: "StorageTelemetry | None" = None,
         **kwargs: Any,
     ) -> StorageBridgeJob:
         """Asynchronously stream a Spanner SELECT query directly into object storage via Arrow."""

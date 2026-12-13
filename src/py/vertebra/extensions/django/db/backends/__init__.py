@@ -1,7 +1,5 @@
 """Shared Vertebra DatabaseWrapper mixin for Django database backends."""
 
-from __future__ import annotations
-
 import contextlib
 import logging
 import os
@@ -79,10 +77,10 @@ class DatabaseWrapperMixin:
     ping_sql: str = "SELECT 1"
 
     if TYPE_CHECKING:
-        connection: SyncDBAPIConnection | None
+        connection: "SyncDBAPIConnection | None"
 
         @cached_property
-        def wrap_database_errors(self) -> DatabaseErrorWrapper: ...
+        def wrap_database_errors(self) -> "DatabaseErrorWrapper": ...
 
     def __init__(self, settings_dict: dict[str, Any], alias: str = "default") -> None:
         normalized = dict(settings_dict)

@@ -1,7 +1,5 @@
 """Oracle Thin TNS/TTC packet framing and 26ai VECTOR/OSON binary codecs."""
 
-from __future__ import annotations
-
 import asyncio
 import datetime
 import decimal
@@ -512,7 +510,7 @@ class OracleCore:
     def coerce_bind_parameter(
         value: Any,
         *,
-        features: OracleDriverFeatures | None = None,
+        features: "OracleDriverFeatures | None" = None,
     ) -> Any:
         """Coerce a Python bind parameter according to `OracleDriverFeatures`."""
         if value is None:
@@ -531,7 +529,7 @@ class OracleCore:
         value: Any,
         column_type: str | None = None,
         *,
-        features: OracleDriverFeatures | None = None,
+        features: "OracleDriverFeatures | None" = None,
     ) -> Any:
         """Coerce a decoded Oracle row cell according to column metadata and `OracleDriverFeatures`."""
         if value is None:
@@ -617,7 +615,7 @@ class OracleCore:
     def coerce_parameters(
         parameters: Sequence[Any] | Mapping[str, Any] | None,
         *,
-        features: OracleDriverFeatures,
+        features: "OracleDriverFeatures",
     ) -> list[Any] | dict[str, Any] | None:
         """Coerce mapping or positional bind parameters according to `features`."""
         if parameters is None:
@@ -633,7 +631,7 @@ class OracleCore:
     def coerce_result_rows_and_cols(
         result: Any,
         *,
-        features: OracleDriverFeatures,
+        features: "OracleDriverFeatures",
         out_hints: Mapping[str, str] | Sequence[str] | None = None,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Normalize native result rows or OUT binds and column metadata according to `features`."""

@@ -1,7 +1,5 @@
 """Shared route-compilation primitives, scalar converters, and RouteDispatchProvider registry."""
 
-from __future__ import annotations
-
 import enum
 import inspect
 import sys

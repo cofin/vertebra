@@ -1,7 +1,5 @@
 """Shared SQLite PRAGMA setup, error detection, and option constants for ADK stores."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 

@@ -1,7 +1,5 @@
 """Shared ASGI DirectRouteDispatcher base class, Starlette request resolution, body preseeding, and response buffering."""
 
-from __future__ import annotations
-
 import threading
 from typing import TYPE_CHECKING, Any, ClassVar, Self
 
@@ -108,7 +106,7 @@ class AsgiDirectRouteBase[RouterTableT, CompiledRouteT]:
 
         self._after_bind_app()
 
-    def wrap_asgi(self, fallback_app: Callable[..., Any]) -> Callable[..., Any]:
+    def wrap_asgi(self, fallback_app: "Callable[..., Any]") -> "Callable[..., Any]":
         """Wrap an ASGI 3.0 callable so eligible HTTP requests execute via direct fastpath dispatch."""
         return wrap_asgi_fastpath(self, fallback_app)
 

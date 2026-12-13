@@ -1,7 +1,5 @@
 """Configuration models for the Flask Vertebra extension."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -38,13 +36,13 @@ class VertebraConfig(msgspec.Struct, frozen=True):
     static_folder: str | None = None
     """Optional static directory override passed to ``offload_middlewares``."""
 
-    openapi: OpenAPIConfig | None = None
+    openapi: "OpenAPIConfig | None" = None
     """Optional OpenAPI documentation portal configuration."""
 
-    mcp: MCPConfig | None = None
+    mcp: "MCPConfig | None" = None
     """Optional MCP server route configuration."""
 
-    vite: ViteConfig | None = None
+    vite: "ViteConfig | None" = None
     """Optional Vite asset bridge configuration."""
 
     app_attribute: str = "vertebra"

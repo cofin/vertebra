@@ -1,7 +1,5 @@
 """Oracle ADK artifact metadata stores."""
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -335,7 +333,7 @@ class OracleSyncADKArtifactStore(_OracleADKArtifactSQLMixin, AdapterSyncADKArtif
 
     __slots__ = ("_json_storage_override",)
 
-    def __init__(self, config: OracleSyncConfig, *, read_config: OracleSyncConfig | None = None) -> None:
+    def __init__(self, config: "OracleSyncConfig", *, read_config: "OracleSyncConfig | None" = None) -> None:
         """Initialize synchronous Oracle artifact metadata store."""
         super().__init__(config, read_config=read_config)
 
@@ -352,7 +350,7 @@ class OracleAsyncADKArtifactStore(_OracleADKArtifactSQLMixin, AdapterAsyncADKArt
 
     __slots__ = ("_json_storage_override",)
 
-    def __init__(self, config: OracleAsyncConfig, *, read_config: OracleAsyncConfig | None = None) -> None:
+    def __init__(self, config: "OracleAsyncConfig", *, read_config: "OracleAsyncConfig | None" = None) -> None:
         """Initialize asynchronous Oracle artifact metadata store."""
         super().__init__(config, read_config=read_config)
 

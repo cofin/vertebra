@@ -1,7 +1,5 @@
 """Redis RESP3 wire codecs, CRC16-XMODEM hash slot calculator, and cluster redirect parser."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from vertebra.db.driver._resp import (
@@ -65,7 +63,7 @@ def is_redis_auth_rejection(exc: BaseException) -> bool:
 
 
 def build_redis_client_kwargs(
-    config: RedisConfig,
+    config: "RedisConfig",
     *,
     resolved_password: str | None = None,
 ) -> dict[str, Any]:
@@ -99,7 +97,7 @@ hash_slot = RedisCore.hash_slot
 parse_cluster_redirect = RedisCore.parse_cluster_redirect
 
 
-def _normalize_nodes(nodes: Sequence[tuple[str, int] | str]) -> list[tuple[str, int]]:
+def _normalize_nodes(nodes: "Sequence[tuple[str, int] | str]") -> list[tuple[str, int]]:
     """Normalize (host, port) or 'host:port' node descriptors into (host, port) pairs."""
     return [
         (node[0], int(node[1])) if isinstance(node, (tuple, list)) else (node.split(":")[0], int(node.split(":")[1]))

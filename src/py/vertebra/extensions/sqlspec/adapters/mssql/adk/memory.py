@@ -1,7 +1,5 @@
 """SQL Server (MSSQL) ADK memory stores."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from vertebra.extensions.sqlspec._adk import (
@@ -200,7 +198,7 @@ class _MSSQLADKMemorySQLMixin(_ADKMemoryStoreCore):
         user_id: str,
         limit: int | None,
         scope_filter: Literal["all", "user", "app"],
-        embedding: Sequence[float] | None,
+        embedding: "Sequence[float] | None",
     ) -> tuple[str, tuple[Any, ...], int] | None:
         if not self._enabled:
             msg = "Memory store is disabled"
@@ -216,7 +214,7 @@ class _MSSQLADKMemorySQLMixin(_ADKMemoryStoreCore):
         sql, params = self._build_memory_search_query(query, app_name, user_id, limit_value, scope_filter)
         return sql, params, limit_value
 
-    def _decode_memory_rows(self, rows: Sequence[Any], limit_value: int) -> list[StoredMemory]:
+    def _decode_memory_rows(self, rows: "Sequence[Any]", limit_value: int) -> list[StoredMemory]:
         return [self._row_to_memory(row, deserializer=self._json_deserializer) for row in rows[:limit_value]]
 
     def _is_table_missing(self, exc: Exception) -> bool:
@@ -253,7 +251,7 @@ class MSSQLSyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
 
     __slots__ = ("_json_column_type", "_native_json")
 
-    def __init__(self, config: MSSQLSyncConfig, *, read_config: MSSQLSyncConfig | None = None) -> None:
+    def __init__(self, config: "MSSQLSyncConfig", *, read_config: "MSSQLSyncConfig | None" = None) -> None:
         """Initialize the synchronous SQL Server ADK memory store."""
         super().__init__(config, read_config=read_config)
 
@@ -304,7 +302,7 @@ class MSSQLSyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
         user_id: str,
         limit: int | None = None,
         scope_filter: Literal["all", "user", "app"] = "all",
-        embedding: Sequence[float] | None = None,
+        embedding: "Sequence[float] | None" = None,
     ) -> list[StoredMemory]:
         """Search memory entries matching ``query``."""
         prepared = self._prepare_memory_search(query, app_name, user_id, limit, scope_filter, embedding)
@@ -321,7 +319,7 @@ class MSSQLAsyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
 
     __slots__ = ("_json_column_type", "_native_json")
 
-    def __init__(self, config: MSSQLAsyncConfig, *, read_config: MSSQLAsyncConfig | None = None) -> None:
+    def __init__(self, config: "MSSQLAsyncConfig", *, read_config: "MSSQLAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous SQL Server ADK memory store."""
         super().__init__(config, read_config=read_config)
 
@@ -372,7 +370,7 @@ class MSSQLAsyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
         user_id: str,
         limit: int | None = None,
         scope_filter: Literal["all", "user", "app"] = "all",
-        embedding: Sequence[float] | None = None,
+        embedding: "Sequence[float] | None" = None,
     ) -> list[StoredMemory]:
         """Search memory entries asynchronously."""
         prepared = self._prepare_memory_search(query, app_name, user_id, limit, scope_filter, embedding)

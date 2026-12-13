@@ -6,8 +6,6 @@ HTTP request is validated against URL scheme, authority integrity, explicit ``al
 and private-network / DNS SSRF rules before dispatch.
 """
 
-from __future__ import annotations
-
 import inspect
 import ipaddress
 import re

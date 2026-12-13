@@ -1,7 +1,5 @@
 """DuckDB ADK session and event stores."""
 
-from __future__ import annotations
-
 import logging
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -386,10 +384,10 @@ class _DuckDBADKSessionSQLMixin(_ADKSessionStoreCore):
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, tuple[str, str]]:
         return self._set_metadata_sql(), (key, value)
 
-    def _begin_session_write_sync(self, driver: Any) -> AbstractContextManager[None]:
+    def _begin_session_write_sync(self, driver: Any) -> "AbstractContextManager[None]":
         return explicit_write_tx_sync(driver, self._commit_sync)
 
-    def _begin_session_write_async(self, driver: Any) -> AbstractAsyncContextManager[None]:
+    def _begin_session_write_async(self, driver: Any) -> "AbstractAsyncContextManager[None]":
         return explicit_write_tx_async(driver, self._commit_async)
 
     def _encode_session_timestamp(self, dt: datetime) -> str:
@@ -489,7 +487,7 @@ class DuckDBSyncADKStore(_DuckDBADKSessionSQLMixin, AdapterSyncADKStore):
 
     __slots__ = ()
 
-    def __init__(self, config: DuckDBSyncConfig, *, read_config: DuckDBSyncConfig | None = None) -> None:
+    def __init__(self, config: "DuckDBSyncConfig", *, read_config: "DuckDBSyncConfig | None" = None) -> None:
         """Initialize the synchronous DuckDB ADK session store."""
         super().__init__(config, read_config=read_config)
 
@@ -535,7 +533,7 @@ class DuckDBSyncADKStore(_DuckDBADKSessionSQLMixin, AdapterSyncADKStore):
             val = driver.select_value_or_none(sql, *params)
         return str(val) if val is not None else None
 
-    def _provide_state_read_session_sync(self) -> AbstractContextManager[Any]:
+    def _provide_state_read_session_sync(self) -> "AbstractContextManager[Any]":
         return self._provide_replica_session(primary=False)
 
 
@@ -544,7 +542,7 @@ class DuckDBAsyncADKStore(_DuckDBADKSessionSQLMixin, AdapterAsyncADKStore):
 
     __slots__ = ()
 
-    def __init__(self, config: DuckDBAsyncConfig, *, read_config: DuckDBAsyncConfig | None = None) -> None:
+    def __init__(self, config: "DuckDBAsyncConfig", *, read_config: "DuckDBAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous DuckDB ADK session store."""
         super().__init__(config, read_config=read_config)
 
@@ -590,7 +588,7 @@ class DuckDBAsyncADKStore(_DuckDBADKSessionSQLMixin, AdapterAsyncADKStore):
             val = await driver.select_value_or_none(sql, *params)
         return str(val) if val is not None else None
 
-    def _provide_state_read_session_async(self) -> AbstractAsyncContextManager[Any]:
+    def _provide_state_read_session_async(self) -> "AbstractAsyncContextManager[Any]":
         return self._provide_replica_session(primary=False)
 
 

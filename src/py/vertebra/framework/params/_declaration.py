@@ -1,7 +1,5 @@
 """Normalized parameter declarations and annotation inspection helpers."""
 
-from __future__ import annotations
-
 import dataclasses
 import enum
 import inspect
@@ -83,7 +81,7 @@ class ParamDeclaration(msgspec.Struct, frozen=True):
             msgspec.structs.force_setattr(self, "wire_name", "body")
 
     @property
-    def param_key(self) -> ParamKey:
+    def param_key(self) -> "ParamKey":
         """Canonical ``(location, wire_name)`` deduplication key."""
         return (self.location, self.wire_name)
 
@@ -95,7 +93,7 @@ def extract_param_declaration(
     has_default: bool = False,
     default: Any = None,
     default_factory: Callable[[], Any] | None = None,
-    path_param_names: AbstractSet[str] = frozenset(),
+    path_param_names: "AbstractSet[str]" = frozenset(),
     require_explicit_marker: bool = False,
 ) -> ParamDeclaration | None:
     """Inspect a parameter annotation and return its normalized ``ParamDeclaration``, or ``None``."""

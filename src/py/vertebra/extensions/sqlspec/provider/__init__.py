@@ -1,7 +1,5 @@
 """Shared-memory RPC provider host and zero-copy Arrow IPC buffer for SQLSpec drivers."""
 
-from __future__ import annotations
-
 from vertebra.db.arrow import ArrowCursor
 from vertebra.extensions.broker import (
     AsyncBrokerLeaseSource,

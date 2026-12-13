@@ -1,7 +1,5 @@
 """Litestar v2/v3 handler, layer, plugin, and codec introspection helpers."""
 
-from __future__ import annotations
-
 import functools
 import logging
 import threading

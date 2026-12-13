@@ -1,7 +1,5 @@
 """Explicit upstream Litestar A2A mount for applications that own an SDK handler."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, cast
 
 import msgspec
@@ -21,11 +19,11 @@ __all__ = ["LitestarA2AMount"]
 class LitestarA2AMount(msgspec.Struct, frozen=True, kw_only=True):
     """Configure an upstream A2A mount using its protoc-generated AgentCard."""
 
-    agent_card: AgentCard
-    request_handler: RequestHandler | AgentExecutor
-    config: A2AConfig | None = None
+    agent_card: "AgentCard"
+    request_handler: "RequestHandler | AgentExecutor"
+    config: "A2AConfig | None" = None
 
-    def build_plugin(self) -> LitestarA2A:
+    def build_plugin(self) -> "LitestarA2A":
         """Use Litestar's native SSE transport with the application's SDK handler."""
         ensure_module("litestar_mcp", package="litestar-mcp")
         module = ensure_module("litestar_mcp.a2a.plugin", package="a2a-sdk", extra="a2a")

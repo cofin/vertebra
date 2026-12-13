@@ -1,7 +1,5 @@
 """Accelerated JWT authentication mechanism delegating to neutral security guards."""
 
-from __future__ import annotations
-
 import logging
 import math
 from datetime import UTC, datetime
@@ -39,7 +37,7 @@ class BearerTokenSlot:
         self._sec_mod = ensure_module("litestar_security", package="litestar-security")
         self.name = name
 
-    def extract(self, connection: ASGIConnection[Any, Any, Any, Any]) -> Any:
+    def extract(self, connection: "ASGIConnection[Any, Any, Any, Any]") -> Any:
         """Extract Bearer credential from connection headers."""
         sec_mod = self._sec_mod
         auth_header = connection.headers.get("authorization")
@@ -97,7 +95,7 @@ class JWTAuthenticator:
     async def authenticate(
         self,
         credential: Any,
-        connection: ASGIConnection[Any, Any, Any, Any],
+        connection: "ASGIConnection[Any, Any, Any, Any]",
     ) -> Any:
         """Verify the presented JWT token and produce claims."""
         _ = connection
@@ -147,7 +145,7 @@ class JWTIdentityResolver:
 
     def __init__(
         self,
-        principal_factory: Callable[[dict[str, Any]], Any] | None = None,
+        principal_factory: "Callable[[dict[str, Any]], Any] | None" = None,
     ) -> None:
         """Initialize the identity resolver with an optional principal factory."""
         self._sec_mod = ensure_module("litestar_security", package="litestar-security")
@@ -174,15 +172,15 @@ def create_jwt_authentication_mechanism(
     *,
     leeway_secs: int = 60,
     scheme_name: str = "BearerAuth",
-    security_scheme: SecurityScheme | None = None,
-    principal_factory: Callable[[dict[str, Any]], Any] | None = None,
+    security_scheme: "SecurityScheme | None" = None,
+    principal_factory: "Callable[[dict[str, Any]], Any] | None" = None,
     slot: str = "bearer",
     session_capable: bool = False,
     header_credential: bool | None = None,
     jwks_verifier: JWKSVerifier | None = None,
     issuer: str | None = None,
     audience: str | tuple[str, ...] | None = None,
-) -> AuthenticationMechanism[Any, Any, Any]:
+) -> "AuthenticationMechanism[Any, Any, Any]":
     """Create an AuthenticationMechanism backed by neutral JWTAuthGuard or JWKSVerifier."""
     mechanism_cls = cast("type[JWTAuthenticationMechanism]", __getattr__("JWTAuthenticationMechanism"))
     return mechanism_cls(
@@ -209,8 +207,8 @@ class _JWTAuthenticationMechanismImpl:
         *,
         leeway_secs: int = 60,
         scheme_name: str = "BearerAuth",
-        security_scheme: SecurityScheme | None = None,
-        principal_factory: Callable[[dict[str, Any]], Any] | None = None,
+        security_scheme: "SecurityScheme | None" = None,
+        principal_factory: "Callable[[dict[str, Any]], Any] | None" = None,
         slot: str = "bearer",
         session_capable: bool = False,
         header_credential: bool | None = None,

@@ -1,7 +1,5 @@
 """Verify bidirectional parity between optional imports in Python sources and pyproject.toml extras."""
 
-from __future__ import annotations
-
 import argparse
 import ast
 import re
@@ -33,6 +31,7 @@ _APP_PROVIDED_MODULES: tuple[str, ...] = (
     "advanced_alchemy",
     "alembic",
     "attrs",
+    "brotlicffi",
     "channels",
     "django",
     "django_spanner",
@@ -408,7 +407,7 @@ def _resolve_module_target(module_name: str) -> tuple[str | None, str | None] | 
         return slug, f"vertebra-{slug}"
 
     top_level = module_name.split(".", 1)[0]
-    if top_level in sys.stdlib_module_names or _is_app_provided_module(module_name):
+    if module_name == "compression.zstd" or top_level in sys.stdlib_module_names or _is_app_provided_module(module_name):
         return None
 
     for prefix, mapped_extra in _MODULE_TO_EXTRA:

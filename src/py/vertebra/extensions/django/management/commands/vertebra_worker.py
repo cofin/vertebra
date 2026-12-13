@@ -1,7 +1,5 @@
 """Management command to run the Vertebra task worker for Django 6.0+ tasks."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import logging
@@ -104,7 +102,7 @@ class Command(_BaseCommand):
         once: bool,
         burst: bool,
         di_registry: DIRegistry,
-        app_di_context: DIContext | None = None,
+        app_di_context: "DIContext | None" = None,
     ) -> None:
         effective_queues = queues or ["default"]
         lanes = [

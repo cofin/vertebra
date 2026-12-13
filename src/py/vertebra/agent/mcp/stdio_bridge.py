@@ -5,8 +5,6 @@ SSE relay with Last-Event-ID reconnection, EOF DELETE session teardown, and OIDC
 authentication backed by AsyncGcpIdTokenCache.
 """
 
-from __future__ import annotations
-
 import contextlib
 import os
 import sys

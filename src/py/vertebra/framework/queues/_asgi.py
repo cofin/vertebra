@@ -1,7 +1,5 @@
 """Framework-neutral ASGI queue attachment and lifespan helpers."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 from typing import TYPE_CHECKING, Any
@@ -27,8 +25,8 @@ def attach_queue_service(
     queue_service: QueueService | None = None,
     *,
     config: QueueConfig | QueueBackendSettings | None = None,
-    di_registry: DIRegistry | None = None,
-    app_di_context: DIContext | None = None,
+    di_registry: "DIRegistry | None" = None,
+    app_di_context: "DIContext | None" = None,
 ) -> QueueService:
     """Attach or initialize a ``QueueService`` on an ASGI application ``.state``."""
     service = queue_service or QueueService(
@@ -56,11 +54,11 @@ def get_queue_service(app: Any) -> QueueService:
 async def queue_lifespan(
     app: Any,
     *,
-    lanes: Sequence[LaneConfig] | None = None,
+    lanes: "Sequence[LaneConfig] | None" = None,
     run_worker: bool = False,
-    di_registry: DIRegistry | None = None,
-    app_di_context: DIContext | None = None,
-) -> AsyncGenerator[QueueService]:
+    di_registry: "DIRegistry | None" = None,
+    app_di_context: "DIContext | None" = None,
+) -> "AsyncGenerator[QueueService]":
     """Manage ``QueueService`` and optional background ``WorkerRunner`` lifespan."""
     service = get_queue_service(app)
     worker_task: asyncio.Task[None] | None = None

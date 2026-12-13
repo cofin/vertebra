@@ -1,7 +1,5 @@
 """Project SQLSpec results for drivers without a native wire encoder."""
 
-from __future__ import annotations
-
 from abc import abstractmethod
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
@@ -24,7 +22,7 @@ type WireFormat = Literal["json_bytes", "msgpack_bytes"]
 type JsonMode = Literal["decode", "raw"]
 
 
-def projection_config(config: StatementConfig, *, raw: bool) -> StatementConfig:
+def projection_config(config: "StatementConfig", *, raw: bool) -> "StatementConfig":
     """Preserve the requested JSON representation through SQLSpec's observed dispatch."""
     options = dict(config.execution_args or {})
     options["vertebra_json"] = "raw" if raw else "decode"
@@ -60,7 +58,7 @@ def wire_response(rows: list[dict[str, Any]], format: WireFormat, status: int) -
     return RawMsgPackResponse(encode_msgpack_bytes(rows), status=status)
 
 
-def _raw_json_response(result: SQLResult, status: int) -> RawJsonResponse:
+def _raw_json_response(result: "SQLResult", status: int) -> RawJsonResponse:
     """Preserve a JSON scalar's original representation after syntax validation."""
     row = single_row(result.raw_data[0] if result.data else [], optional=False)
     if row is None or len(row) != 1:
@@ -84,7 +82,7 @@ def _raw_cell(value: Any) -> Any:
     return value
 
 
-def raw_result(result: SQLResult) -> SQLResult:
+def raw_result(result: "SQLResult") -> "SQLResult":
     """Recognize JSON objects and arrays on drivers lacking JSON column metadata."""
     if not result.data:
         return result
@@ -110,7 +108,7 @@ def single_row[T](rows: list[T], *, optional: bool) -> T | None:
     raise NotFoundError(msg)
 
 
-def hydrate_result[T](result: SQLResult, schema_type: type[T], *, one: bool, optional: bool) -> list[T] | T | None:
+def hydrate_result[T](result: "SQLResult", schema_type: type[T], *, one: bool, optional: bool) -> list[T] | T | None:
     """Hydrate positional rows without materializing dictionaries."""
     rows, names = result.raw_data if result.data else ([], [])
     columns = names if rows and isinstance(rows[0], tuple) else None
@@ -128,21 +126,21 @@ class SyncProjection(SyncDriverAdapterBase):
     @overload
     def execute(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         return_format: None = None,
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
-    ) -> SQLResult: ...
+    ) -> "SQLResult": ...
     @overload
     def execute(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         return_format: Literal["json_bytes"],
         response_status: int = 200,
         json_decode_mode: JsonMode = "decode",
@@ -151,10 +149,10 @@ class SyncProjection(SyncDriverAdapterBase):
     @overload
     def execute(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         return_format: Literal["msgpack_bytes"],
         response_status: int = 200,
         json_decode_mode: JsonMode = "decode",
@@ -162,14 +160,14 @@ class SyncProjection(SyncDriverAdapterBase):
     ) -> RawMsgPackResponse: ...
     def execute(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         return_format: WireFormat | None = None,
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
-    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
+    ) -> "SQLResult | RawJsonResponse | RawMsgPackResponse":
         """Execute normally or project the result directly into a response buffer."""
         if return_format is None and json_decode_mode == "decode":
             return super().execute(statement, *parameters, statement_config=statement_config, **kwargs)
@@ -181,20 +179,20 @@ class SyncProjection(SyncDriverAdapterBase):
     @abstractmethod
     def _execute_projection(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         parameters: tuple[Any, ...],
-        statement_config: StatementConfig | None,
+        statement_config: "StatementConfig | None",
         kwargs: dict[str, Any],
         return_format: WireFormat | None,
         json_decode_mode: JsonMode,
-    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse: ...
+    ) -> "SQLResult | RawJsonResponse | RawMsgPackResponse": ...
 
     def select_raw_json_value(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         response_status: int = 200,
         **kwargs: Any,
     ) -> RawJsonResponse:
@@ -206,10 +204,10 @@ class SyncProjection(SyncDriverAdapterBase):
     @overload
     def select[T](
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: type[T],
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
@@ -217,20 +215,20 @@ class SyncProjection(SyncDriverAdapterBase):
     @overload
     def select(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: None = None,
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
     ) -> list[dict[str, Any]]: ...
     def select(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: type[Any] | None = None,
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
@@ -259,10 +257,10 @@ class SyncProjection(SyncDriverAdapterBase):
     @overload
     def select_one[T](
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: type[T],
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
@@ -270,20 +268,20 @@ class SyncProjection(SyncDriverAdapterBase):
     @overload
     def select_one(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: None = None,
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
     ) -> dict[str, Any]: ...
     def select_one(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: type[Any] | None = None,
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
@@ -302,10 +300,10 @@ class SyncProjection(SyncDriverAdapterBase):
     @overload
     def select_one_or_none[T](
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: type[T],
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
@@ -313,20 +311,20 @@ class SyncProjection(SyncDriverAdapterBase):
     @overload
     def select_one_or_none(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: None = None,
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
     ) -> dict[str, Any] | None: ...
     def select_one_or_none(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: type[Any] | None = None,
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
@@ -345,9 +343,9 @@ class SyncProjection(SyncDriverAdapterBase):
     @abstractmethod
     def _select_structs(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         parameters: tuple[Any, ...],
-        config: StatementConfig | None,
+        config: "StatementConfig | None",
         kwargs: dict[str, Any],
         schema_type: type[Any],
         mode: JsonMode,
@@ -365,21 +363,21 @@ class AsyncProjection(AsyncDriverAdapterBase):
     @overload
     async def execute(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         return_format: None = None,
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
-    ) -> SQLResult: ...
+    ) -> "SQLResult": ...
     @overload
     async def execute(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         return_format: Literal["json_bytes"],
         response_status: int = 200,
         json_decode_mode: JsonMode = "decode",
@@ -388,10 +386,10 @@ class AsyncProjection(AsyncDriverAdapterBase):
     @overload
     async def execute(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         return_format: Literal["msgpack_bytes"],
         response_status: int = 200,
         json_decode_mode: JsonMode = "decode",
@@ -399,14 +397,14 @@ class AsyncProjection(AsyncDriverAdapterBase):
     ) -> RawMsgPackResponse: ...
     async def execute(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         return_format: WireFormat | None = None,
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
-    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
+    ) -> "SQLResult | RawJsonResponse | RawMsgPackResponse":
         """Execute normally or project the result directly into a response buffer."""
         if return_format is None and json_decode_mode == "decode":
             return await super().execute(statement, *parameters, statement_config=statement_config, **kwargs)
@@ -418,20 +416,20 @@ class AsyncProjection(AsyncDriverAdapterBase):
     @abstractmethod
     async def _execute_projection(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         parameters: tuple[Any, ...],
-        statement_config: StatementConfig | None,
+        statement_config: "StatementConfig | None",
         kwargs: dict[str, Any],
         return_format: WireFormat | None,
         json_decode_mode: JsonMode,
-    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse: ...
+    ) -> "SQLResult | RawJsonResponse | RawMsgPackResponse": ...
 
     async def select_raw_json_value(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         response_status: int = 200,
         **kwargs: Any,
     ) -> RawJsonResponse:
@@ -443,10 +441,10 @@ class AsyncProjection(AsyncDriverAdapterBase):
     @overload
     async def select[T](
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: type[T],
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
@@ -454,20 +452,20 @@ class AsyncProjection(AsyncDriverAdapterBase):
     @overload
     async def select(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: None = None,
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
     ) -> list[dict[str, Any]]: ...
     async def select(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: type[Any] | None = None,
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
@@ -496,10 +494,10 @@ class AsyncProjection(AsyncDriverAdapterBase):
     @overload
     async def select_one[T](
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: type[T],
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
@@ -507,20 +505,20 @@ class AsyncProjection(AsyncDriverAdapterBase):
     @overload
     async def select_one(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: None = None,
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
     ) -> dict[str, Any]: ...
     async def select_one(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: type[Any] | None = None,
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
@@ -539,10 +537,10 @@ class AsyncProjection(AsyncDriverAdapterBase):
     @overload
     async def select_one_or_none[T](
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: type[T],
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
@@ -550,20 +548,20 @@ class AsyncProjection(AsyncDriverAdapterBase):
     @overload
     async def select_one_or_none(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: None = None,
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
     ) -> dict[str, Any] | None: ...
     async def select_one_or_none(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         /,
-        *parameters: StatementParameters | StatementFilter,
-        statement_config: StatementConfig | None = None,
+        *parameters: "StatementParameters | StatementFilter",
+        statement_config: "StatementConfig | None" = None,
         schema_type: type[Any] | None = None,
         json_decode_mode: JsonMode = "decode",
         **kwargs: Any,
@@ -582,9 +580,9 @@ class AsyncProjection(AsyncDriverAdapterBase):
     @abstractmethod
     async def _select_structs(
         self,
-        statement: Statement | QueryBuilder,
+        statement: "Statement | QueryBuilder",
         parameters: tuple[Any, ...],
-        config: StatementConfig | None,
+        config: "StatementConfig | None",
         kwargs: dict[str, Any],
         schema_type: type[Any],
         mode: JsonMode,

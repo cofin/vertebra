@@ -6,8 +6,6 @@ parsing, ``msgspec`` decoding/conversion, and non-blocking async execution via
 ``anyio.to_thread.run_sync``.
 """
 
-from __future__ import annotations
-
 import functools
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath

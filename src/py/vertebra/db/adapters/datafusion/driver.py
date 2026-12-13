@@ -1,7 +1,5 @@
 """Fail-closed Apache DataFusion federated query engine over normalized PyArrow tables."""
 
-from __future__ import annotations
-
 import re
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -86,7 +84,7 @@ class DataFusionEngine:
     def register_parquet_from_store(
         self,
         name: str,
-        store: SyncObjectStore,
+        store: "SyncObjectStore",
         key: str,
     ) -> TableRegistration:
         """Register a Parquet dataset located in an ObjectStore."""

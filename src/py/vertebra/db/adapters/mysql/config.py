@@ -1,7 +1,5 @@
 """MySQL and MariaDB configuration and statement compilation settings."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Self
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
@@ -502,7 +500,7 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True):
         return dsn.strip()[:11].lower() == "cloudsql://"
 
     @staticmethod
-    def _parse_cloudsql_dsn(dsn: str) -> _ParsedCloudSQLDSN:
+    def _parse_cloudsql_dsn(dsn: str) -> "_ParsedCloudSQLDSN":
         """Parse `cloudsql://[user[:password]@]project:region:instance[/database][?query]`."""
         trimmed = dsn.strip()
         if trimmed[:11].lower() != "cloudsql://":

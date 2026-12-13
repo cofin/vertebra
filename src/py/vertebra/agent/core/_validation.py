@@ -1,7 +1,5 @@
 """Strict numeric limit, timeout, and Host header validation helpers for agent modules."""
 
-from __future__ import annotations
-
 import ipaddress
 import math
 import socket
@@ -193,7 +191,7 @@ def origin_allowed(origin: str | None, host: str | None, allowed_origins: Sequen
     return bool(host and (origin == f"http://{host}" or origin == f"https://{host}"))
 
 
-def cors_allow_origin(origin: str | None, host: str | None, config: MCPConfig) -> str:
+def cors_allow_origin(origin: str | None, host: str | None, config: "MCPConfig") -> str:
     """Return the ``Access-Control-Allow-Origin`` value for an allowed request."""
     if not origin or not origin.isascii() or contains_control_or_whitespace(origin):
         return "*"

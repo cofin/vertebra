@@ -1,7 +1,5 @@
 """Core protocol helpers, exception mapping, connection shim, and typed parameter encoding for Spanner."""
 
-from __future__ import annotations
-
 import base64
 import re
 from collections.abc import Mapping, Sequence

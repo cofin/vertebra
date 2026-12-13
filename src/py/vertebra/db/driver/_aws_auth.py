@@ -1,7 +1,5 @@
 """AWS RDS and Aurora DSQL SigV4 IAM database token providers and credential resolvers."""
 
-from __future__ import annotations
-
 import hashlib
 import hmac
 import inspect

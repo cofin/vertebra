@@ -5,8 +5,6 @@ This module provides msgspec-backed schema derivation (`typing.get_type_hints` -
 immutable `ToolSpec` and `ToolAnnotations` structs, and `msgspec.convert` argument coercion.
 """
 
-from __future__ import annotations
-
 import copy
 import inspect
 import logging
@@ -166,10 +164,10 @@ class ToolAnnotations(FrozenBaseStruct, frozen=True, kw_only=True, cache_hash=Tr
     @classmethod
     def from_value(
         cls,
-        raw: ToolAnnotations | Mapping[str, Any] | None = None,
+        raw: "ToolAnnotations | Mapping[str, Any] | None" = None,
         *,
         requires_confirmation: bool = False,
-    ) -> ToolAnnotations:
+    ) -> "ToolAnnotations":
         """Construct normalized `ToolAnnotations` from a mapping or existing instance."""
         if isinstance(raw, ToolAnnotations):
             if requires_confirmation and not raw.consequential:
@@ -856,7 +854,7 @@ class Tool:
         """Return the tool's annotations, including injected parameters omitted from the input schema."""
         return self._all_hints
 
-    def __get__(self, instance: Any, owner: Any = None) -> Tool:
+    def __get__(self, instance: Any, owner: Any = None) -> "Tool":
         """Bind tool to an instance when accessed as an attribute on an object."""
         if instance is None:
             return self

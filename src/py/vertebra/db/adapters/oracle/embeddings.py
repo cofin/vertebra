@@ -1,7 +1,5 @@
 """Oracle 26ai embedding inference, credential rotation, and vector search."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 import os
@@ -53,7 +51,7 @@ class OracleEmbeddingPushdown:
 
     def __init__(
         self,
-        driver: AsyncOracleDriver | SyncOracleDriver | AsyncDatabaseDriver[Any] | OracleSelectPort,
+        driver: "AsyncOracleDriver | SyncOracleDriver | AsyncDatabaseDriver[Any] | OracleSelectPort",
         model: str = "gemini-embedding-001",
         *,
         dimensions: int = 768,
@@ -98,7 +96,7 @@ class OracleEmbeddingPushdown:
             self._endpoint_url = endpoint_url or ""
 
     @property
-    def driver(self) -> AsyncOracleDriver | SyncOracleDriver | AsyncDatabaseDriver[Any] | OracleSelectPort:
+    def driver(self) -> "AsyncOracleDriver | SyncOracleDriver | AsyncDatabaseDriver[Any] | OracleSelectPort":
         """Return the database driver."""
         return self._driver
 

@@ -1,7 +1,5 @@
 """Subprocess standard I/O MCP client transport using explicit argv execution and safe teardown."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import itertools

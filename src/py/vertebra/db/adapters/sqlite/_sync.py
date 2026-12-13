@@ -1,7 +1,5 @@
 """Synchronous SQLite WAL driver backed by `vertebra._sqlite`."""
 
-from __future__ import annotations
-
 import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
@@ -32,13 +30,13 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
     if TYPE_CHECKING:
         __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_value", "_run_dml")
 
-        def cursor(self, *, lazy_begin: bool = False) -> SyncSQLiteCursor:
+        def cursor(self, *, lazy_begin: bool = False) -> "SyncSQLiteCursor":
             """Return a native synchronous SQLite cursor bound to this driver."""
             ...
     else:
         __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_value", "_run_dml", "cursor")
 
-    _client: SyncSQLiteClient | None
+    _client: "SyncSQLiteClient | None"
     _fetch_dicts: Callable[..., list[dict[str, Any]]]
     _fetch_rows: Callable[..., tuple[list[tuple[Any, ...]], tuple[str, ...]]]
     _fetch_value: Callable[..., Any]
@@ -357,7 +355,7 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         raw_id = self._require_client().last_insert_rowid
         return int(raw_id) if raw_id > 0 else None
 
-    def _bind_client(self, client: SyncSQLiteClient | None) -> None:
+    def _bind_client(self, client: "SyncSQLiteClient | None") -> None:
         """Set the client and bind its native methods, or the closed-driver error when there is none."""
         self._client = client
         if client is None:
@@ -370,7 +368,7 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         self._run_dml = client.execute_dml
         object.__setattr__(self, "cursor", client.cursor)
 
-    def _create_client(self) -> SyncSQLiteClient:
+    def _create_client(self) -> "SyncSQLiteClient":
         """Create a new native SyncSQLiteClient handle."""
         native_mod = self._load_native_module()
         return cast("SyncSQLiteClient", native_mod.SyncSQLiteClient(**self._client_kwargs()))

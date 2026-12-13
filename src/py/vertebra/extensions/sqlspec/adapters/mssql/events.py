@@ -1,7 +1,5 @@
 """SQL Server (MSSQL) event queue store with T-SQL `IF OBJECT_ID` DDL guards."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from sqlspec.extensions.events import BaseEventQueueStore
@@ -39,7 +37,7 @@ class MSSQLEventQueueStore(BaseEventQueueStore[Any]):
         """Create the T-SQL companion queue index asynchronously when absent in `get_indexes()`."""
         await super().reconcile_companion_objects_async(driver)
 
-    def downgrade_drops(self) -> list[DropStatement]:
+    def downgrade_drops(self) -> "list[DropStatement]":
         """Return guarded T-SQL downgrade drop statements for the event queue table."""
         return super().downgrade_drops()
 

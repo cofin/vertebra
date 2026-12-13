@@ -1,7 +1,5 @@
 """Unified stdio runner dispatching ACP and MCP frames by inspecting the client's first frame."""
 
-from __future__ import annotations
-
 import contextlib
 import io
 import sys

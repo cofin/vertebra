@@ -1,7 +1,5 @@
 """PostgreSQL synchronous and asynchronous SQLSpec data dictionaries."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlspec.data_dictionary.dialects.postgres import resolve_postgres_json_type
@@ -28,7 +26,7 @@ class PostgresSyncDataDictionary(_UpstreamPostgresSyncDataDictionary):
 
     dialect: ClassVar[str] = "postgres"
 
-    def get_optimal_type(self, driver: SyncDriverAdapterBase, type_category: str) -> str:
+    def get_optimal_type(self, driver: "SyncDriverAdapterBase", type_category: str) -> str:
         """Return the optimal PostgreSQL SQL type for `type_category`."""
         if type_category == "jsonb":
             return resolve_postgres_json_type(self.get_version(driver))
@@ -36,10 +34,10 @@ class PostgresSyncDataDictionary(_UpstreamPostgresSyncDataDictionary):
 
     def get_indexes(
         self,
-        driver: SyncDriverAdapterBase,
+        driver: "SyncDriverAdapterBase",
         table: str | None = None,
         schema: str | None = None,
-    ) -> list[IndexMetadata]:
+    ) -> "list[IndexMetadata]":
         """Return PostgreSQL index definitions for a table or schema."""
         return _decode_index_columns(super().get_indexes(driver, table=table, schema=schema))
 
@@ -51,7 +49,7 @@ class PostgresAsyncDataDictionary(_UpstreamPostgresAsyncDataDictionary):
 
     dialect: ClassVar[str] = "postgres"
 
-    async def get_optimal_type(self, driver: AsyncDriverAdapterBase, type_category: str) -> str:
+    async def get_optimal_type(self, driver: "AsyncDriverAdapterBase", type_category: str) -> str:
         """Return the optimal PostgreSQL SQL type for `type_category`."""
         if type_category == "jsonb":
             return resolve_postgres_json_type(await self.get_version(driver))
@@ -59,15 +57,15 @@ class PostgresAsyncDataDictionary(_UpstreamPostgresAsyncDataDictionary):
 
     async def get_indexes(
         self,
-        driver: AsyncDriverAdapterBase,
+        driver: "AsyncDriverAdapterBase",
         table: str | None = None,
         schema: str | None = None,
-    ) -> list[IndexMetadata]:
+    ) -> "list[IndexMetadata]":
         """Return PostgreSQL index definitions asynchronously."""
         return _decode_index_columns(await super().get_indexes(driver, table=table, schema=schema))
 
 
-def _decode_index_columns(rows: list[IndexMetadata]) -> list[IndexMetadata]:
+def _decode_index_columns(rows: "list[IndexMetadata]") -> "list[IndexMetadata]":
     """Decode JSON-encoded `columns` entries returned as text or buffers by native drivers."""
     normalized: list[IndexMetadata] = []
     for row in rows:

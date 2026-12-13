@@ -1,7 +1,5 @@
 """Lazy import-string mount specification parsing, resolution, mount runners, and CLI composition."""
 
-from __future__ import annotations
-
 import asyncio
 import concurrent.futures
 import logging
@@ -252,7 +250,7 @@ def load_mounts_pyproject_config(project_dir: Path | None = None) -> tuple[Mount
     return tuple(specs)
 
 
-def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> Vertebra:
+def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> "Vertebra":
     """Construct a composite ``Vertebra`` app from ``VERTEBRA_MOUNTS`` and optional ``VERTEBRA_BASE_APP``.
 
     When the base app is a ``Vertebra`` app, a mount spec replaces the app's own mount at the
@@ -292,7 +290,7 @@ def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> Vert
     return root_app
 
 
-def _apply_mount_overrides(app: Vertebra, mount_specs: Sequence[MountSpec]) -> None:
+def _apply_mount_overrides(app: "Vertebra", mount_specs: Sequence[MountSpec]) -> None:
     """Mount ``mount_specs`` on ``app``, each replacing the app's own mounts at the same prefix.
 
     A replaced mount keeps its position and any later mount at that prefix is dropped. Specs

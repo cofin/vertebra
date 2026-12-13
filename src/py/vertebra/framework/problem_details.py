@@ -1,7 +1,5 @@
 """RFC 9457 Problem Details exception, configuration, response builder, and InitPlugin."""
 
-from __future__ import annotations
-
 import http
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Final
@@ -89,7 +87,7 @@ class ProblemDetailsConfig(msgspec.Struct, frozen=True, kw_only=True):
 
 
 def create_problem_details_response(
-    request: Request | _AsyncErrorStub | None,
+    request: "Request | _AsyncErrorStub | None",
     exc: ProblemDetailsException,
     *,
     type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
@@ -132,13 +130,13 @@ class ProblemDetailsPlugin(InitPlugin):
         """Immutable RFC 9457 Problem Details configuration."""
         return self._config
 
-    def on_app_init(self, app_config: AppConfig) -> AppConfig:
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register RFC 9457 exception handlers on app_config without overriding user handlers."""
         merged_encoders = self._resolve_type_encoders(app_config.type_encoders)
         extra_headers = dict(self._config.extra_headers) if self._config.extra_headers else None
 
         def _problem_details_handler(
-            request: Request | _AsyncErrorStub | None, exc: ProblemDetailsException
+            request: "Request | _AsyncErrorStub | None", exc: ProblemDetailsException
         ) -> Response:
             return create_problem_details_response(
                 request,
@@ -151,7 +149,7 @@ class ProblemDetailsPlugin(InitPlugin):
 
         if self._config.enable_for_all_http_exceptions:
 
-            def _http_exception_handler(request: Request | _AsyncErrorStub | None, exc: HTTPException) -> Response:
+            def _http_exception_handler(request: "Request | _AsyncErrorStub | None", exc: HTTPException) -> Response:
                 if isinstance(exc, ProblemDetailsException):
                     return create_problem_details_response(
                         request,
@@ -220,7 +218,7 @@ class ProblemDetailsPlugin(InitPlugin):
     ) -> ExceptionHandler:
         """Build a Problem Details handler for a mapped domain exception."""
 
-        def _mapped_handler(request: Request | _AsyncErrorStub | None, exc: Any) -> Response:
+        def _mapped_handler(request: "Request | _AsyncErrorStub | None", exc: Any) -> Response:
             problem = converter(exc)
             return create_problem_details_response(
                 request,

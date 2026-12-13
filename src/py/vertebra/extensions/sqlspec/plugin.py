@@ -1,7 +1,5 @@
 """Application plugin and PEP 695 generic configurations for SQLSpec integration."""
 
-from __future__ import annotations
-
 import contextlib
 import copy
 from collections.abc import AsyncGenerator, Awaitable, Generator, Mapping
@@ -475,11 +473,11 @@ class ProxySyncConfig[SyncConfigT](_BaseProxyConfig, SyncDatabaseConfig[Any, Any
         fn = getattr(self.config, "provide_connection", None)
         return fn(*args, **kwargs) if callable(fn) else None
 
-    def derive_pool(self, **overrides: Any) -> ProxySyncConfig[SyncConfigT]:
+    def derive_pool(self, **overrides: Any) -> "ProxySyncConfig[SyncConfigT]":
         """Delegate per-pool configuration cloning to the wrapped SyncConfigT."""
         return cast("ProxySyncConfig[SyncConfigT]", self._derive_proxy_pool(overrides))
 
-    def derive_direct_config(self) -> ProxySyncConfig[SyncConfigT]:
+    def derive_direct_config(self) -> "ProxySyncConfig[SyncConfigT]":
         """Delegate direct-session configuration derivation to the wrapped SyncConfigT."""
         return cast("ProxySyncConfig[SyncConfigT]", self._derive_proxy_direct())
 
@@ -560,11 +558,11 @@ class ProxyAsyncConfig[AsyncConfigT](_BaseProxyConfig, AsyncDatabaseConfig[Any, 
         fn = getattr(self.config, "provide_connection", None)
         return fn(*args, **kwargs) if callable(fn) else None
 
-    def derive_pool(self, **overrides: Any) -> ProxyAsyncConfig[AsyncConfigT]:
+    def derive_pool(self, **overrides: Any) -> "ProxyAsyncConfig[AsyncConfigT]":
         """Delegate per-pool configuration cloning to the wrapped AsyncConfigT."""
         return cast("ProxyAsyncConfig[AsyncConfigT]", self._derive_proxy_pool(overrides))
 
-    def derive_direct_config(self) -> ProxyAsyncConfig[AsyncConfigT]:
+    def derive_direct_config(self) -> "ProxyAsyncConfig[AsyncConfigT]":
         """Delegate direct-session configuration derivation to the wrapped AsyncConfigT."""
         return cast("ProxyAsyncConfig[AsyncConfigT]", self._derive_proxy_direct())
 
@@ -588,7 +586,7 @@ def create_sqlspec_plugin(
     loader: Any = None,
     observability_config: Any = None,
     **kwargs: Any,
-) -> SQLSpecPlugin: ...
+) -> "SQLSpecPlugin": ...
 
 
 @overload
@@ -602,7 +600,7 @@ def create_sqlspec_plugin(
     loader: Any = None,
     observability_config: Any = None,
     **kwargs: Any,
-) -> LitestarSQLSpecPlugin: ...
+) -> "LitestarSQLSpecPlugin": ...
 
 
 @overload
@@ -616,7 +614,7 @@ def create_sqlspec_plugin(
     loader: Any = None,
     observability_config: Any = None,
     **kwargs: Any,
-) -> SQLSpecPlugin | LitestarSQLSpecPlugin: ...
+) -> "SQLSpecPlugin | LitestarSQLSpecPlugin": ...
 
 
 def create_sqlspec_plugin(
@@ -629,7 +627,7 @@ def create_sqlspec_plugin(
     loader: Any = None,
     observability_config: Any = None,
     **kwargs: Any,
-) -> SQLSpecPlugin | LitestarSQLSpecPlugin:
+) -> "SQLSpecPlugin | LitestarSQLSpecPlugin":
     """Create a SQLSpec plugin with registered configs for a Vertebra app, or for a Litestar app on request.
 
     Args:

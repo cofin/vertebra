@@ -1,7 +1,5 @@
 """Shared RESP3 Streams and Lua script queue backend and durable queue store primitives."""
 
-from __future__ import annotations
-
 import logging
 import time
 import urllib.parse
@@ -113,7 +111,7 @@ class AsyncRESPStreamClient(Protocol):
     async def xadd(
         self,
         stream: str,
-        fields: Mapping[str, Any],
+        fields: "Mapping[str, Any]",
         id: str = "*",
         maxlen: int | None = None,
         approximate: bool = True,
@@ -125,7 +123,7 @@ class AsyncRESPStreamClient(Protocol):
         self,
         group: str,
         consumer: str,
-        streams: Mapping[str, str],
+        streams: "Mapping[str, str]",
         count: int | None = None,
         block: int | None = None,
     ) -> list[Any]:
@@ -162,7 +160,7 @@ class AsyncRESPStreamClient(Protocol):
         """Delete stream entries by ID."""
         ...
 
-    async def zadd(self, key: str, mapping: Mapping[str, float]) -> int:
+    async def zadd(self, key: str, mapping: "Mapping[str, float]") -> int:
         """Add members to sorted set."""
         ...
 
@@ -196,7 +194,7 @@ class SyncRESPStreamClient(Protocol):
     def xadd(
         self,
         stream: str,
-        fields: Mapping[str, Any],
+        fields: "Mapping[str, Any]",
         id: str = "*",
         maxlen: int | None = None,
         approximate: bool = True,
@@ -204,7 +202,7 @@ class SyncRESPStreamClient(Protocol):
         """Append entry to stream."""
         ...
 
-    def zadd(self, key: str, mapping: Mapping[str, float]) -> int:
+    def zadd(self, key: str, mapping: "Mapping[str, float]") -> int:
         """Add members to sorted set."""
         ...
 
@@ -390,7 +388,7 @@ class RESPStreamQueueBackend:
 
     async def dequeue(
         self,
-        lanes: Sequence[TaskLane],
+        lanes: "Sequence[TaskLane]",
         *,
         batch_size: int = 1,
         timeout_seconds: float = 0.0,

@@ -1,7 +1,5 @@
 """Vertebra SQLite SQLSpec adapter package with PEP 562 lazy attribute loading."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Final
 
 from vertebra.utils.module_loader import lazy_exports

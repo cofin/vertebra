@@ -1,7 +1,5 @@
 """Shared lazy host-base class binder for optional web-framework extensions."""
 
-from __future__ import annotations
-
 import sys
 import threading
 from typing import TYPE_CHECKING, Any
@@ -40,7 +38,7 @@ class HostBindingSpec(msgspec.Struct, frozen=True):
     base_name: str | None = None
     slots: tuple[str, ...] | None = None
     doc: str | None = None
-    post_bind: Callable[[type[Any]], None] | None = None
+    post_bind: "Callable[[type[Any]], None] | None" = None
 
     def __post_init__(self) -> None:
         """Validate that exactly one base-class resolution source is configured."""
@@ -57,10 +55,10 @@ class HostBindingSpec(msgspec.Struct, frozen=True):
 
 def make_host_binder(
     module_name: str,
-    bindings: Mapping[str, HostBindingSpec],
+    bindings: "Mapping[str, HostBindingSpec]",
     *,
-    exports: Iterable[str] = (),
-) -> tuple[Callable[[str], Any], Callable[[], list[str]]]:
+    exports: "Iterable[str]" = (),
+) -> "tuple[Callable[[str], Any], Callable[[], list[str]]]":
     """Create cached, thread-safe ``__getattr__`` and ``__dir__`` hooks for host-bound classes.
 
     Args:

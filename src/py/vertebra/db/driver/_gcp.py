@@ -1,7 +1,5 @@
 """Shared Google Cloud BigQuery and Spanner row hydration, embedding, and tool helpers."""
 
-from __future__ import annotations
-
 import asyncio
 import re
 from collections.abc import Mapping, Sequence
@@ -81,7 +79,7 @@ def hydrate_query_rows(
 
 
 async def select_rows(
-    driver: AsyncDatabaseDriver[Any] | _SyncSelectPort,
+    driver: "AsyncDatabaseDriver[Any] | _SyncSelectPort",
     sql: str,
     params: Mapping[str, Any] | Sequence[Any] | None = None,
 ) -> list[dict[str, Any]]:

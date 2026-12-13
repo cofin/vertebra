@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import contextlib
 import logging
 import os
@@ -133,7 +131,7 @@ class BrokerHostHook:
         self,
         config: BrokerHookConfig,
         *,
-        host_factory: Callable[[BrokerHookConfig], Any] | None = None,
+        host_factory: "Callable[[BrokerHookConfig], Any] | None" = None,
     ) -> None:
         self.config = config
         self._host_factory = host_factory
@@ -257,7 +255,7 @@ class ServerRunner:
         host: str = "127.0.0.1",
         port: int = 8000,
         env: dict[str, str] | None = None,
-        hooks: Sequence[ServerLifecycleHook] | None = None,
+        hooks: "Sequence[ServerLifecycleHook] | None" = None,
     ) -> None:
         self.cmd = cmd
         self.host = host
@@ -272,7 +270,7 @@ class ServerRunner:
         return self
 
     def __exit__(
-        self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None
+        self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: "TracebackType | None"
     ) -> None:
         self.stop()
 
