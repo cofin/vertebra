@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 use vertebra_core::bridge::{BatchBridge, BridgeResponse, StreamDelivery};
 use vertebra_core::buffer::CacheLine;
+use vertebra_core::layout::CacheLine as LayoutCacheLine;
 use vertebra_core::protocol::flags;
 use vertebra_core::transport::{InProcessRequest, METHOD_TAG_CUSTOM, node_request_flags};
 
@@ -27,7 +28,7 @@ pub(super) const DEFAULT_BRIDGE_MAX_INFLIGHT: usize = 65_536;
 
 /// Sharded O(1) in-flight correlation table for embedded bridge mode.
 pub struct BridgeCorrelation {
-    shards: [Mutex<InFlightRequests>; BRIDGE_SHARDS],
+    shards: [LayoutCacheLine<Mutex<InFlightRequests>>; BRIDGE_SHARDS],
     next_batch: AtomicUsize,
     active_requests: CacheLine<AtomicUsize>,
     sink_registered: AtomicBool,
@@ -50,12 +51,19 @@ impl BridgeCorrelation {
     pub fn with_capacity_and_queue_depth(max_inflight: usize, stream_queue_depth: usize) -> Self {
         let per_shard = (max_inflight / BRIDGE_SHARDS).max(64);
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(InFlightRequests::new(per_shard))),
+            shards: std::array::from_fn(|_| {
+                LayoutCacheLine::new(Mutex::new(InFlightRequests::new(per_shard)))
+            }),
             next_batch: AtomicUsize::new(0),
             active_requests: CacheLine(AtomicUsize::new(0)),
             sink_registered: AtomicBool::new(false),
             streams: ResponseStreamRegistry::with_capacity(stream_queue_depth),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn correlation_shards(&self) -> &[LayoutCacheLine<Mutex<InFlightRequests>>] {
+        &self.shards
     }
 
     /// Return `true` when zero requests are currently in flight.

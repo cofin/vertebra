@@ -13,6 +13,78 @@ use crate::batcher::PendingRequest;
 use crate::body::PendingResponse;
 
 #[test]
+fn correlation_shards_have_independent_cache_lines_and_preserve_capacity() {
+    use std::sync::Mutex;
+    use vertebra_core::layout::{CACHELINE_BYTES, CacheLine};
+    type Shard = Mutex<super::InFlightRequests>;
+
+    const {
+        assert!(std::mem::align_of::<CacheLine<Shard>>() >= CACHELINE_BYTES);
+        assert!(std::mem::size_of::<CacheLine<Shard>>() >= CACHELINE_BYTES);
+    }
+
+    fn verify<'a>(shards: impl Iterator<Item = &'a Shard>, expected_capacity: usize) {
+        let mut previous = None;
+        for shard in shards {
+            let address = std::ptr::from_ref(shard).addr();
+            assert_eq!(address % CACHELINE_BYTES, 0);
+            if let Some(start) = previous {
+                assert!(address - start >= CACHELINE_BYTES);
+            }
+            assert_eq!(shard.lock().unwrap().capacity(), expected_capacity);
+            previous = Some(address);
+        }
+        assert!(previous.is_some());
+    }
+
+    let shm = ShmDispatcher::new(Vec::new(), 1024, DEFAULT_STREAM_QUEUE_DEPTH);
+    verify(
+        (0..shm.shard_count()).map(|i| shm.correlation_shard(i)),
+        1024 / shm.shard_count(),
+    );
+    let bridge = BridgeCorrelation::with_capacity(1024);
+    let shards = bridge.correlation_shards();
+    verify(shards.iter().map(|shard| &shard.0), 1024 / shards.len());
+    let minimum = BridgeCorrelation::with_capacity(1);
+    verify(
+        minimum.correlation_shards().iter().map(|shard| &shard.0),
+        64,
+    );
+}
+
+#[test]
+fn simultaneous_bridge_requests_resolve_exactly_once() {
+    use bytes::Bytes;
+    use std::sync::Barrier;
+
+    let bridge = BridgeCorrelation::with_capacity(1024);
+    let workers = bridge.correlation_shards().len() * 2;
+    let start = Barrier::new(workers);
+    std::thread::scope(|scope| {
+        for worker in 0..workers {
+            let bridge = &bridge;
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                for round in 0..256 {
+                    let (tx, mut rx) = oneshot::channel();
+                    let id = bridge.register_pending(tx).expect("free correlation slot");
+                    let body = Bytes::copy_from_slice(&(round * workers + worker).to_le_bytes());
+                    let response = PendingResponse::unary(200, Bytes::new(), body.clone());
+                    assert!(bridge.complete(id, response));
+                    assert_eq!(rx.try_recv().unwrap().body, body);
+                    assert!(!bridge.cancel_correlation(id));
+                }
+            });
+        }
+    });
+    assert!(bridge.is_empty());
+    for shard in bridge.correlation_shards() {
+        assert_eq!(shard.lock().unwrap().in_flight(), 0);
+    }
+}
+
+#[test]
 fn dispatcher_creates_with_empty_state() {
     let d = Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH);
     match d.backend() {
@@ -140,7 +212,6 @@ async fn shm_dispatcher_round_robin() {
         );
     }
     assert_eq!(total, 8);
-    let _ = ShmDispatcher::shard_count; // anchor the re-export so it's kept
 }
 
 #[tokio::test]

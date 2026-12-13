@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use vertebra_core::buffer::CacheLine;
+use vertebra_core::layout::CacheLine as LayoutCacheLine;
 use vertebra_core::transport::ring_pair::RingPair;
 use vertebra_core::transport::{
     MAX_CUSTOM_METHOD_LEN, METHOD_TAG_CUSTOM, ShmBatchWriter, TransportNode,
@@ -135,7 +136,7 @@ pub struct ShmDispatcher {
     next_worker: AtomicUsize,
     next_batch: AtomicUsize,
     active_requests: CacheLine<AtomicUsize>,
-    correlation_shards: [Mutex<InFlightRequests>; SHM_CORRELATION_SHARDS],
+    correlation_shards: [LayoutCacheLine<Mutex<InFlightRequests>>; SHM_CORRELATION_SHARDS],
     streams: ResponseStreamRegistry,
     closed_backlog: ClosedStreamBacklog,
     lease_table: Mutex<Option<Arc<vertebra_core::broker::ShmLeaseTable>>>,
@@ -172,8 +173,9 @@ impl ShmDispatcher {
         }));
 
         let shard_capacity = max_inflight / SHM_CORRELATION_SHARDS;
-        let correlation_shards =
-            std::array::from_fn(|_| Mutex::new(InFlightRequests::new(shard_capacity)));
+        let correlation_shards = std::array::from_fn(|_| {
+            LayoutCacheLine::new(Mutex::new(InFlightRequests::new(shard_capacity)))
+        });
 
         Arc::new(Self {
             workers,
