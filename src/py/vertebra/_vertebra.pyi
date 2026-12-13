@@ -271,7 +271,10 @@ class RawJsonResponse(Buffer):
         capsule: object,
         status: int = 200,
         headers: Sequence[tuple[str | bytes, str | bytes]] | Mapping[str, str] | None = None,
+        row_count: int = 0,
     ) -> Self: ...
+    @property
+    def _row_count(self) -> int: ...
     @property
     def body(self) -> bytes: ...
     @property
@@ -309,7 +312,10 @@ class RawMsgPackResponse(Buffer):
         capsule: object,
         status: int = 200,
         headers: Sequence[tuple[str | bytes, str | bytes]] | Mapping[str, str] | None = None,
+        row_count: int = 0,
     ) -> Self: ...
+    @property
+    def _row_count(self) -> int: ...
     @property
     def body(self) -> bytes: ...
     @property

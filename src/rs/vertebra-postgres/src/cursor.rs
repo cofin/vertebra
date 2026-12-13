@@ -18,8 +18,8 @@ use vertebra_db::CancelHandle;
 #[cfg(unix)]
 use vertebra_db::py_async::db_runtime_handle;
 use vertebra_db::py_async::{
-    ReadyAwaitable, TaskAwaitable, block_on_db, raw_status, ready_err, ready_ok,
-    spawn_rust_db_task_with_attr_and_cancel, vec_to_raw_response,
+    ReadyAwaitable, TaskAwaitable, WireResult, block_on_db, raw_status, ready_err, ready_ok,
+    spawn_rust_db_task_with_attr_and_cancel,
 };
 use vertebra_db::py_cursor::{BufferedCursorState, build_description_7tuple};
 pub(crate) use vertebra_db::py_errors::cursor_interface_err;
@@ -469,25 +469,34 @@ impl WireFetch {
 }
 
 impl Projection for WireProjection {
-    type Output = (WireOutputFormat, u16, Result<Option<Vec<u8>>, String>);
+    type Output = (WireResult, u16);
 
     fn prepare(self, result: QueryResult) -> Self::Output {
         let format = match self.0 {
             WireFetch::Json | WireFetch::RawJson => WireOutputFormat::JsonBytes,
             WireFetch::MsgPack => WireOutputFormat::MsgPackBytes,
         };
-        let bytes = match self.0 {
+        let row_count = if result.columns.is_empty() {
+            result.affected_rows
+        } else {
+            result.rows.len() as u64
+        };
+        let payload = match self.0 {
             WireFetch::RawJson => extract_raw_json_value(result),
             _ => encode_pg_result(&result, format).map(Some),
         };
-        (format, self.1, bytes)
+        (
+            WireResult {
+                payload,
+                format,
+                row_count,
+            },
+            self.1,
+        )
     }
 
-    fn finish(py: Python<'_>, (format, status, bytes): Self::Output) -> PyResult<Py<PyAny>> {
-        match bytes.map_err(PyValueError::new_err)? {
-            Some(data) => Ok(vec_to_raw_response(py, data, format, status)?.unbind()),
-            None => Ok(py.None()),
-        }
+    fn finish(py: Python<'_>, (encoded, status): Self::Output) -> PyResult<Py<PyAny>> {
+        encoded.into_response(py, status)
     }
 }
 

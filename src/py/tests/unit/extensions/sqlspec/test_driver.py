@@ -2417,16 +2417,25 @@ async def test_observed_projection_keeps_statement_coercions(mode: Literal["sync
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(("mode", "engine"), EMBEDDED_NATIVE_DRIVERS)
-async def test_observed_wire_reports_write_count(mode: Literal["sync", "async"], engine: str) -> None:
+@pytest.mark.parametrize("parse", [True, False])
+async def test_observed_wire_reports_write_count(mode: Literal["sync", "async"], engine: str, parse: bool) -> None:
     native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, engine]
     events: list[StatementEvent] = []
     runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
     driver = adapter(native(config), observability=runtime)
     try:
         await settle(mode, driver.execute("CREATE TABLE items (id INTEGER)"))
-        response = await settle(mode, driver.execute("INSERT INTO items VALUES (1), (2)", return_format="json_bytes"))
-        assert msgspec.json.decode(response.buffer_view()) == []
-        assert events[-1].rows_affected == 2
+        statement_config = driver.statement_config.replace(enable_parsing=parse)
+        for fmt, decode in (("json_bytes", msgspec.json.decode), ("msgpack_bytes", msgspec.msgpack.decode)):
+            response = await settle(
+                mode,
+                driver.execute(
+                    "INSERT INTO items VALUES (1), (2)", statement_config=statement_config, return_format=fmt
+                ),
+            )
+            assert decode(response.buffer_view()) == []
+            assert events[-1].rows_affected == 2
+        assert await settle(mode, driver.select_value("SELECT COUNT(*) FROM items")) == 4
     finally:
         await settle(mode, driver.close())
 

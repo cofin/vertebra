@@ -157,27 +157,10 @@ class _WireProjection(msgspec.Struct, frozen=True):
         response: RawJsonResponse | RawMsgPackResponse | None,
     ) -> ExecutionResult:
         """Report the native row count to SQLSpec without interpreting column values."""
-        count = None
-        if not driver.observability.is_idle:
-            if self.format is None or response is None:
-                count = int(response is not None)
-            elif self.format == "json_bytes":
-                count = len(decode_json(response.buffer_view(), type=list[msgspec.Raw]))
-            else:
-                count = _msgpack_array_length(response.buffer_view())
+        count = response._row_count if response is not None else 0
         return driver.create_execution_result(
             cursor, is_select_result=True, data_row_count=count, special_data={"vertebra_wire": response}
         )
-
-
-def _msgpack_array_length(data: memoryview) -> int:
-    """Read the native encoder's fixarray, array16 or array32 header."""
-    marker = data[0]
-    if marker == 0xDC:
-        return int.from_bytes(data[1:3])
-    if marker == 0xDD:
-        return int.from_bytes(data[1:5])
-    return marker & 0x0F
 
 
 def _json_column_config(

@@ -2,12 +2,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 use vertebra_db::py_async::{
-    TaskAwaitable, raw_status, spawn_blocking_completion, spawn_blocking_completion_with_cancel,
-    spawn_rust_db_task_with_attr, vec_to_raw_response,
+    TaskAwaitable, WireResult, raw_status, spawn_blocking_completion,
+    spawn_blocking_completion_with_cancel, spawn_rust_db_task_with_attr,
 };
 use vertebra_db::wire_encode::WireOutputFormat;
 
@@ -31,30 +30,28 @@ enum WireQuery {
 }
 
 impl WireQuery {
-    fn encode(self, outcome: StatementOutcome) -> Result<Option<Vec<u8>>, String> {
+    fn encode(self, outcome: StatementOutcome) -> WireResult {
         let columns = outcome.columns.as_deref().unwrap_or_default();
-        match self {
-            Self::Rows(format) => {
-                encode_duck_rows(columns, &outcome.rows, outcome.json_col_flags, format).map(Some)
-            }
-            Self::JsonValue => extract_raw_json_value(outcome.rows, columns.len()),
+        let row_count = if columns.is_empty() {
+            outcome.rowcount.max(0) as u64
+        } else {
+            outcome.rows.len() as u64
+        };
+        let (format, payload) = match self {
+            Self::Rows(format) => (
+                format,
+                encode_duck_rows(columns, &outcome.rows, outcome.json_col_flags, format).map(Some),
+            ),
+            Self::JsonValue => (
+                WireOutputFormat::JsonBytes,
+                extract_raw_json_value(outcome.rows, columns.len()),
+            ),
+        };
+        WireResult {
+            payload,
+            format,
+            row_count,
         }
-    }
-
-    fn response(
-        self,
-        py: Python<'_>,
-        encoded: Result<Option<Vec<u8>>, String>,
-        status: u16,
-    ) -> PyResult<Py<PyAny>> {
-        let Some(bytes) = encoded.map_err(PyValueError::new_err)? else {
-            return Ok(py.None());
-        };
-        let format = match self {
-            Self::Rows(format) => format,
-            Self::JsonValue => WireOutputFormat::JsonBytes,
-        };
-        Ok(vec_to_raw_response(py, bytes, format, status)?.unbind())
     }
 }
 
@@ -250,7 +247,7 @@ impl SyncDuckDBClient {
                     .map(|outcome| query.encode(outcome))
             })
             .map_err(|e| e.into_py_err(py))?;
-        query.response(py, encoded, status)
+        encoded.into_response(py, status)
     }
 
     fn run_once(
@@ -525,7 +522,7 @@ impl AsyncDuckDBClient {
                     .run_statement(sql, bound, &cancel_flag)
                     .map(|outcome| query.encode(outcome))
             },
-            move |py, encoded| query.response(py, encoded, status),
+            move |py, encoded| encoded.into_response(py, status),
         )
     }
 

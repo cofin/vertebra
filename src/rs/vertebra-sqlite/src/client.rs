@@ -9,8 +9,8 @@ use pyo3::types::{PyDict, PyList, PySequence, PyString, PyTuple};
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
 use vertebra_db::py_async::{
-    TaskAwaitable, construct_py_arrow_cursor, raw_status, spawn_blocking_completion_with_cancel,
-    vec_to_raw_response,
+    TaskAwaitable, WireResult, construct_py_arrow_cursor, raw_status,
+    spawn_blocking_completion_with_cancel,
 };
 use vertebra_db::py_broker::next_shm_name;
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
@@ -224,27 +224,21 @@ enum WireQuery {
 }
 
 impl WireQuery {
-    fn encode(self, rows: SqliteRowsWireEncoder) -> Result<Option<Vec<u8>>, String> {
-        match self {
-            Self::Rows(format) => encode_rows(&rows, format).map(Some),
-            Self::JsonValue => rows.into_raw_json_value(),
+    fn encode(self, rows: SqliteRowsWireEncoder) -> WireResult {
+        let row_count = if rows.outcome.columns.is_none() {
+            rows.outcome.rowcount.max(0) as u64
+        } else {
+            rows.row_count() as u64
+        };
+        let (format, payload) = match self {
+            Self::Rows(format) => (format, encode_rows(&rows, format).map(Some)),
+            Self::JsonValue => (WireOutputFormat::JsonBytes, rows.into_raw_json_value()),
+        };
+        WireResult {
+            payload,
+            format,
+            row_count,
         }
-    }
-
-    fn response(
-        self,
-        py: Python<'_>,
-        encoded: Result<Option<Vec<u8>>, String>,
-        status: u16,
-    ) -> PyResult<Py<PyAny>> {
-        let Some(data) = encoded.map_err(PyValueError::new_err)? else {
-            return Ok(py.None());
-        };
-        let format = match self {
-            Self::Rows(format) => format,
-            Self::JsonValue => WireOutputFormat::JsonBytes,
-        };
-        Ok(vec_to_raw_response(py, data, format, status)?.unbind())
     }
 }
 
@@ -346,7 +340,7 @@ impl SyncSQLiteClient {
             matches!(query, WireQuery::Rows(_)),
             |rows| query.encode(rows),
         )?;
-        query.response(py, encoded, status)
+        encoded.into_response(py, status)
     }
 }
 
@@ -719,7 +713,7 @@ impl AsyncSQLiteClient {
             params,
             matches!(query, WireQuery::Rows(_)),
             move |rows| query.encode(rows),
-            move |py, encoded| query.response(py, encoded, status),
+            move |py, encoded| encoded.into_response(py, status),
         )
     }
 

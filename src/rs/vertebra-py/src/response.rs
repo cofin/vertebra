@@ -562,16 +562,19 @@ macro_rules! raw_response {
             Py_GIL_DISABLED,
             pyclass(module = "vertebra._vertebra", frozen, immutable_type)
         )]
-        pub struct $name(RawResponse);
+        pub struct $name(RawResponse, u64);
 
         impl $name {
             pub(crate) fn from_bytes(payload: Bytes, status: u16, headers: Vec<Header>) -> Self {
-                Self(RawResponse {
-                    payload,
-                    status,
-                    headers,
-                    media_type: $media,
-                })
+                Self(
+                    RawResponse {
+                        payload,
+                        status,
+                        headers,
+                        media_type: $media,
+                    },
+                    0,
+                )
             }
         }
 
@@ -604,20 +607,24 @@ macro_rules! raw_response {
             }
 
             #[classmethod]
-            #[pyo3(signature = (capsule, status=200, headers=None))]
+            #[pyo3(signature = (capsule, status=200, headers=None, row_count=0))]
             fn _from_bytes_capsule(
                 _cls: &Bound<'_, PyType>,
                 capsule: &Bound<'_, PyCapsule>,
                 status: i64,
                 headers: Option<&Bound<'_, PyAny>>,
+                row_count: u64,
             ) -> PyResult<Self> {
                 let status = raw_status(status)?;
                 let headers = response_headers(headers)?;
-                Ok(Self::from_bytes(
-                    take_raw_payload(capsule)?,
-                    status,
-                    headers,
-                ))
+                let mut response = Self::from_bytes(take_raw_payload(capsule)?, status, headers);
+                response.1 = row_count;
+                Ok(response)
+            }
+
+            #[getter]
+            fn _row_count(&self) -> u64 {
+                self.1
             }
 
             #[getter(body)]
@@ -836,7 +843,11 @@ else:
                 ),
             ] {
                 let original = payload.as_ptr();
-                let raw = vec_to_raw_response(py, payload, format, 201).unwrap();
+                let raw = vec_to_raw_response(py, payload, format, 201, 17).unwrap();
+                assert_eq!(
+                    raw.getattr("_row_count").unwrap().extract::<u64>().unwrap(),
+                    17
+                );
                 assert_eq!(
                     raw.getattr("status").unwrap().extract::<u16>().unwrap(),
                     201
@@ -853,7 +864,7 @@ else:
                 assert!(view.readonly());
                 assert_eq!(view.buf_ptr().cast_const(), original.cast());
             }
-            let error = vec_to_raw_response(py, vec![0x90], WireOutputFormat::MsgPackBytes, 600)
+            let error = vec_to_raw_response(py, vec![0x90], WireOutputFormat::MsgPackBytes, 600, 0)
                 .unwrap_err();
             assert!(error.is_instance_of::<PyValueError>(py));
         });
