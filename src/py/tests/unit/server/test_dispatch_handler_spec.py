@@ -2,14 +2,15 @@
 
 import gc
 import weakref
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from dataclasses import dataclass
 from typing import Annotated, Any, cast
 
 import msgspec
 import pytest
 
 from tests.unit.server._server_doubles import _dispatch_collect, _make_request
-from vertebra._vertebra import Request
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
 from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework._router import (
@@ -23,7 +24,10 @@ from vertebra.framework._router import (
 )
 from vertebra.framework.di import (
     Dependency,
+    DependencyKey,
+    DIContext,
     DIRegistrationError,
+    DIRegistry,
     MissingProviderError,
     Provider,
     TypeDependency,
@@ -42,6 +46,7 @@ from vertebra.framework.params import (
     RequestBody,
     SkipValidation,
 )
+from vertebra.framework.queues.background import BackgroundResponse
 from vertebra.framework.security import Principal, SecurityContext, requires_role
 from vertebra.server._args import _ParamPlan
 from vertebra.server._asgi._queues import AsgiResponse
@@ -1047,3 +1052,140 @@ def test_serialize_fastpath_special_result_uses_is_struct(
 ) -> None:
     """serialize_fastpath_special_result identifies fastpath structs via msgspec.inspect.is_struct."""
     assert serialize_fastpath_special_result(value) == expected
+
+
+class _SessionProbe:
+    """Expose request teardown results without opening a database connection."""
+
+    def __init__(self, *, enabled: bool = True) -> None:
+        self.enabled = enabled
+        self.observed: list[tuple[int | None, BaseException | None]] = []
+
+    def route_requires_session_teardown(
+        self, registry: DIRegistry | None, direct_keys: Sequence[DependencyKey], *, has_di_context: bool = False
+    ) -> bool:
+        return self.enabled and (has_di_context or "session" in direct_keys)
+
+    def session(self, ctx: DIContext) -> str:
+        ctx.add_teardown(self.record)
+        return ctx.scope
+
+    def record(self, ctx: DIContext, exc: BaseException | None) -> None:
+        self.observed.append((ctx.response_status, exc))
+
+
+class _StatusPayload(msgspec.Struct, frozen=True, gc=False):
+    status: int
+
+
+@dataclass(frozen=True)
+class _StatusCodePayload:
+    status_code: int
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        ({"ok": True}, 201),
+        (_StatusPayload(status=500), 201),
+        (_StatusCodePayload(status_code=404), 201),
+        (Response(status=400, body=b"bad"), 400),
+        (BackgroundResponse(content=Response(status=400), background=()), 400),
+        ((409, [], b"conflict"), 409),
+        (RawJsonResponse(b"{}"), 201),
+        (RawMsgPackResponse(b"\x80", status=202), 202),
+    ],
+)
+def test_flagged_route_records_response_status_before_request_scope_exit(
+    is_async: bool, result: Any, expected: int
+) -> None:
+    """Teardown sees the status sent to the client, including route defaults."""
+    probe = _SessionProbe()
+
+    def sync_handler(session: Annotated[str, Dependency("session")]) -> Any:
+        return result
+
+    async def async_handler(session: Annotated[str, Dependency("session")]) -> Any:
+        return result
+
+    handler = get("/", status_code=201)(async_handler if is_async else sync_handler)
+    app = Vertebra(
+        route_handlers=[handler],
+        state={"sqlspec_plugin": probe},
+        dependencies={"session": Provider(probe.session, scope="request")},
+    )
+    compiled = compile_handler_table(app._handlers)
+    hid = handler_id("GET", "/")
+    assert compiled[hid].arg_resolver is None
+    (response,) = _dispatch_collect(partition_batch([_make_request(handler_id=hid)], compiled, []))
+    assert response.status == expected
+    assert probe.observed == [(expected, None)]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("guarded", [False, True])
+@pytest.mark.parametrize("scope", ["request", "handler"])
+def test_scoped_route_records_response_status_for_dynamic_session(is_async: bool, guarded: bool, scope: str) -> None:
+    """A provider solving a session dynamically needs status even across nested scopes."""
+    probe = _SessionProbe()
+
+    def service(ctx: DIContext) -> str:
+        return ctx.solve_sync("session")
+
+    def guard() -> bool:
+        return True
+
+    def sync_handler(value: Annotated[str, Dependency("service")], count: FromQuery[int] = 1) -> str:
+        return value * count
+
+    async def async_handler(value: Annotated[str, Dependency("service")], count: FromQuery[int] = 1) -> str:
+        return value * count
+
+    handler = get("/", guards=(guard,) if guarded else (), status_code=202)(async_handler if is_async else sync_handler)
+    app = Vertebra(
+        route_handlers=[handler],
+        state={"sqlspec_plugin": probe},
+        dependencies={"service": Provider(service, scope=scope), "session": Provider(probe.session, scope="request")},
+    )
+    compiled = compile_handler_table(app._handlers)
+    req = _make_request(handler_id=handler_id("GET", "/"), query="count=2")
+    (response,) = _dispatch_collect(partition_batch([req], compiled, []))
+    assert (response.status, response.body) == (202, b"requestrequest")
+    assert probe.observed == [(202, None)]
+
+
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("mode", ["ok", "disabled", "denied", "error"])
+def test_context_aware_guard_owns_a_live_request_scope(direct: bool, mode: str) -> None:
+    """A guard may be the only consumer of a session, before a rejection or handler error."""
+    probe = _SessionProbe(enabled=mode != "disabled")
+    called = False
+
+    def context_guard(ctx: DIContext) -> bool:
+        return ctx.solve_sync("session") == "request" and mode != "denied"
+
+    def dependent_guard(session: Annotated[str, Dependency("session")]) -> bool:
+        return session == "request" and mode != "denied"
+
+    @get("/", guards=(context_guard if direct else dependent_guard,), status_code=202)
+    def handler() -> str:
+        nonlocal called
+        called = True
+        if mode == "error":
+            raise NotFoundException()
+        return "ok"
+
+    app = Vertebra(
+        route_handlers=[handler],
+        state={"sqlspec_plugin": probe},
+        dependencies={"session": Provider(probe.session, scope="request")},
+    )
+    compiled = compile_handler_table(app._handlers)
+    req = _make_request(handler_id=handler_id("GET", "/"))
+    (response,) = _dispatch_collect(partition_batch([req], compiled, []))
+    assert called is (mode != "denied")
+    assert response.status == {"denied": 403, "error": 404}.get(mode, 202)
+    ((observed, error),) = probe.observed
+    assert observed == (202 if mode == "ok" else None)
+    assert (error is not None) is (mode in {"denied", "error"})

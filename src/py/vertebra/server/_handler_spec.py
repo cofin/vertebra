@@ -68,6 +68,7 @@ from vertebra.server._responses import (
     _apply_content_type,
     _build_response_content_type,
     _build_route_exception_context,
+    _direct_submit_status,
     _extract_unary_tuple_response,
     _is_async_storage_response,
     _is_background_response,
@@ -232,6 +233,7 @@ class _CompiledHandlerPlan(msgspec.Struct, frozen=True):
     has_async_di: bool
     has_gen_di: bool
     can_use_sync_fast: bool
+    capture_response_status: bool
     seed_request: bool
     bound_route: Route | None
     seed_route: bool
@@ -338,6 +340,30 @@ def _resolve_handler_context(
     )
 
 
+def _route_captures_response_status(
+    app_ctx: DIContext | None,
+    registry: DIRegistry | None,
+    direct_keys: Sequence[DependencyKey],
+    *,
+    has_di_context: bool,
+) -> bool:
+    """Ask the SQLSpec plugin at startup whether this route needs a response status.
+
+    A provider accepting DIContext can resolve a session dynamically even when
+    its dependency graph contains no explicit session key.
+    """
+    if app_ctx is None:
+        return False
+    app_state = app_ctx.seeds.get(State)
+    plugin = app_state.get("sqlspec_plugin") if isinstance(app_state, Mapping) else None
+    requires = getattr(plugin, "route_requires_session_teardown", None)
+    if not callable(requires):
+        return False
+    if registry is not None and not has_di_context:
+        has_di_context = any(registry.get_plan(key).is_subgraph_context_aware for key in direct_keys)
+    return bool(requires(registry, direct_keys, has_di_context=has_di_context))
+
+
 def _plan_handler_compilation(
     ctx: _ResolvedHandlerContext,
     *,
@@ -415,7 +441,7 @@ def _plan_handler_compilation(
             has_guard_async_di = has_guard_async_di or plan.is_subgraph_async or plan.requires_thread
             if not is_app_only:
                 guard_has_non_app_di = True
-                has_guard_gen_di = has_guard_gen_di or plan.is_subgraph_generator
+                has_guard_gen_di = has_guard_gen_di or plan.is_subgraph_generator or plan.is_subgraph_context_aware
     elif guard_di_keys:
         guard_has_non_app_di = True
 
@@ -543,6 +569,9 @@ def _plan_handler_compilation(
         has_async_di=has_async_di,
         has_gen_di=has_gen_di,
         can_use_sync_fast=can_use_sync_fast,
+        capture_response_status=_route_captures_response_status(
+            bound_app_ctx, route_registry, all_di_keys, has_di_context=has_di_context_param or guards_need_di_context
+        ),
         seed_request=seed_request,
         bound_route=ctx.bound_route,
         seed_route=seed_route,
@@ -627,6 +656,8 @@ def _build_sync_fast_invoker(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]
 def _build_sync_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
     """Build a specialized unguarded scoped sync invoker by (has_req_scope, has_handler_scope)."""
     handler = plan.handler
+    capture = plan.capture_response_status
+    default_status = plan.status_code
     compiled_plans = plan.compiled_plans
     app_ctx = plan.bound_app_ctx
     registry = plan.route_registry
@@ -643,6 +674,8 @@ def _build_sync_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], 
             def _invoke_req_handler(
                 request: Request,
                 _h: Any = handler,
+                _capture: bool = capture,
+                _status: int = default_status,
                 _plans: tuple[_ParamPlan, ...] = compiled_plans,
                 _extract: _ParamExtractor = extract,
                 _reg: DIRegistry = registry,
@@ -674,13 +707,18 @@ def _build_sync_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], 
                         _reg, "handler", parent=req_ctx, scope_index=_h_idx, allow_lazy_seeds=True
                     ) as handler_ctx,
                 ):
-                    return _h(*_assemble_sync_args(_plans, request, validated, handler_ctx))
+                    result = _h(*_assemble_sync_args(_plans, request, validated, handler_ctx))
+                    if _capture:
+                        req_ctx.response_status = _direct_submit_status(result, _status)
+                    return result
 
             return _name_invoker(_invoke_req_handler, "_invoke_sync_scoped")
 
         def _invoke_req_only(
             request: Request,
             _h: Any = handler,
+            _capture: bool = capture,
+            _status: int = default_status,
             _plans: tuple[_ParamPlan, ...] = compiled_plans,
             _extract: _ParamExtractor = extract,
             _reg: DIRegistry = registry,
@@ -706,7 +744,10 @@ def _build_sync_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], 
                 scope_index=_req_idx,
                 allow_lazy_seeds=True,
             ) as req_ctx:
-                return _h(*_assemble_sync_args(_plans, request, validated, req_ctx))
+                result = _h(*_assemble_sync_args(_plans, request, validated, req_ctx))
+                if _capture:
+                    req_ctx.response_status = _direct_submit_status(result, _status)
+                return result
 
         return _name_invoker(_invoke_req_only, "_invoke_sync_scoped")
 
@@ -751,6 +792,8 @@ def _build_sync_scoped_invoker(plan: _CompiledHandlerPlan) -> Callable[[Any], An
 def _build_async_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
     """Build a specialized unguarded async invoker by (has_req_scope, has_handler_scope)."""
     handler = plan.handler
+    capture = plan.capture_response_status
+    default_status = plan.status_code
     handler_is_async = plan.handler_is_async
     compiled_plans = plan.compiled_plans
     app_ctx = plan.bound_app_ctx
@@ -768,6 +811,8 @@ def _build_async_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any],
             async def _invoke_req_handler(
                 request: Request,
                 _h: Any = handler,
+                _capture: bool = capture,
+                _status: int = default_status,
                 _h_is_async: bool = handler_is_async,
                 _plans: tuple[_ParamPlan, ...] = compiled_plans,
                 _extract: _ParamExtractor = extract,
@@ -801,13 +846,19 @@ def _build_async_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any],
                     ) as handler_ctx,
                 ):
                     result = _h(*(await _assemble_async_args(_plans, request, validated, handler_ctx)))
-                    return await result if _h_is_async or inspect.isawaitable(result) else result
+                    if _h_is_async or inspect.isawaitable(result):
+                        result = await result
+                    if _capture:
+                        req_ctx.response_status = _direct_submit_status(result, _status)
+                    return result
 
             return _name_invoker(_invoke_req_handler, "_invoke_compiled_async")
 
         async def _invoke_req_only(
             request: Request,
             _h: Any = handler,
+            _capture: bool = capture,
+            _status: int = default_status,
             _h_is_async: bool = handler_is_async,
             _plans: tuple[_ParamPlan, ...] = compiled_plans,
             _extract: _ParamExtractor = extract,
@@ -835,7 +886,11 @@ def _build_async_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any],
                 allow_lazy_seeds=True,
             ) as req_ctx:
                 result = _h(*(await _assemble_async_args(_plans, request, validated, req_ctx)))
-                return await result if _h_is_async or inspect.isawaitable(result) else result
+                if _h_is_async or inspect.isawaitable(result):
+                    result = await result
+                if _capture:
+                    req_ctx.response_status = _direct_submit_status(result, _status)
+                return result
 
         return _name_invoker(_invoke_req_only, "_invoke_compiled_async")
 

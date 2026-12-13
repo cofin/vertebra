@@ -5,8 +5,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyTuple};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyList, PyString, PyTuple};
 
 use crate::py_errors::{cursor_interface_err, cursor_programming_err};
 
@@ -377,18 +380,282 @@ where
     Ok(out)
 }
 
+enum StructHydrationPlan<'py> {
+    Identity,
+    Permuted(Vec<usize>),
+    Keywords(Bound<'py, PyTuple>),
+}
+
+impl<'py> StructHydrationPlan<'py> {
+    fn compile(py: Python<'py>, schema: &Bound<'py, PyAny>, columns: &[String]) -> PyResult<Self> {
+        let mut sources = HashMap::with_capacity(columns.len());
+        for (index, name) in columns.iter().enumerate() {
+            if sources.insert(name.as_str(), index).is_some() {
+                return Err(PyTypeError::new_err(format!(
+                    "duplicate column name {name:?}"
+                )));
+            }
+        }
+
+        let keywords = || PyTuple::new(py, columns).map(Self::Keywords);
+        static IS_STRUCT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+        let is_struct = IS_STRUCT.import(py, "msgspec.inspect", "is_struct_type")?;
+        if columns.is_empty() || !is_struct.call1((schema,))?.is_truthy()? {
+            return keywords();
+        }
+        let fields = schema.getattr(pyo3::intern!(py, "__struct_fields__"))?;
+        let Some(positional) = schema.getattr_opt(pyo3::intern!(py, "__match_args__"))? else {
+            return keywords();
+        };
+        let Ok(fields) = fields.cast::<PyTuple>() else {
+            return keywords();
+        };
+        if fields.len() < columns.len() || !positional.eq(fields)? {
+            return keywords();
+        }
+
+        // Only a complete prefix can bind positionally. A gap before a defaulted
+        // field would shift the next selected column into the wrong parameter.
+        let mut order = Vec::new();
+        for (dst, field) in fields.as_slice()[..columns.len()].iter().enumerate() {
+            let Ok(field) = field.cast::<PyString>() else {
+                return keywords();
+            };
+            let Some(&src) = sources.get(field.to_str()?) else {
+                return keywords();
+            };
+            if order.is_empty() {
+                if src == dst {
+                    continue;
+                }
+                order.reserve_exact(columns.len());
+                order.extend(0..dst);
+            }
+            order.push(src);
+        }
+        Ok(if order.is_empty() {
+            Self::Identity
+        } else {
+            Self::Permuted(order)
+        })
+    }
+}
+
+/// Convert cells in source order and call the schema once per row, reusing the
+/// column plan, keyword names, argument storage, and owned cell references.
+pub fn rows_to_structs<'py, T, F>(
+    py: Python<'py>,
+    columns: &[String],
+    rows: &[Vec<T>],
+    schema_type: &Bound<'py, PyAny>,
+    mut convert_cell: F,
+) -> PyResult<Bound<'py, PyList>>
+where
+    F: FnMut(Python<'py>, usize, &T) -> PyResult<Py<PyAny>>,
+{
+    let output = PyList::empty(py);
+    if rows.is_empty() {
+        return Ok(output);
+    }
+    let plan = StructHydrationPlan::compile(py, schema_type, columns)?;
+    let width = columns.len();
+    let (nargs, names) = match &plan {
+        StructHydrationPlan::Keywords(names) => (0, names.as_ptr()),
+        _ => (width, std::ptr::null_mut()),
+    };
+    let mut cells = Vec::with_capacity(width);
+    let mut stack = [std::ptr::null_mut(); 33];
+    let mut heap;
+    let args = if width < stack.len() {
+        &mut stack[..=width]
+    } else {
+        heap = vec![std::ptr::null_mut(); width + 1];
+        heap.as_mut_slice()
+    };
+
+    for row in rows {
+        if row.len() != width {
+            return Err(PyValueError::new_err(format!(
+                "expected {width} columns, got {}",
+                row.len()
+            )));
+        }
+        cells.clear();
+        for (index, cell) in row.iter().enumerate() {
+            cells.push(convert_cell(py, index, cell)?);
+        }
+        if let StructHydrationPlan::Permuted(order) = &plan {
+            for (slot, &index) in args[1..].iter_mut().zip(order) {
+                *slot = cells[index].as_ptr();
+            }
+        } else {
+            for (slot, value) in args[1..].iter_mut().zip(&cells) {
+                *slot = value.as_ptr();
+            }
+        }
+        // SAFETY: The attached thread owns cells and the unique keyword tuple
+        // throughout the call. The array has one writable scratch slot before
+        // the width initialized pointers and is private even on free-threaded Python.
+        let instance = unsafe {
+            Bound::from_owned_ptr_or_err(
+                py,
+                ffi::PyObject_Vectorcall(
+                    schema_type.as_ptr(),
+                    args.as_mut_ptr().add(1),
+                    nargs | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                    names,
+                ),
+            )?
+        };
+        output.append(instance)?;
+    }
+    Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use pyo3::exceptions::PyRuntimeError;
+    use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
     use pyo3::prelude::*;
+    use pyo3::types::{PyList, PyModule};
 
     use super::{
         BufferedCursorState, BufferedExecutingGuard, CursorResultState, PlanLruCache,
-        build_description_7tuple, lock_state, rows_to_tuples,
+        build_description_7tuple, lock_state, rows_to_structs, rows_to_tuples,
     };
+
+    fn hydrate<'py>(
+        py: Python<'py>,
+        schema: &Bound<'py, PyAny>,
+        names: &[&str],
+        rows: &[Vec<usize>],
+    ) -> PyResult<Bound<'py, PyList>> {
+        let columns = names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>();
+        rows_to_structs(py, &columns, rows, schema, |py, _, value| {
+            Ok(value.into_pyobject(py)?.into_any().unbind())
+        })
+    }
+
+    #[test]
+    fn rows_to_structs_preserves_field_order_defaults_and_errors() {
+        Python::initialize();
+        Python::attach(|py| {
+            let models = PyModule::from_code(
+                py,
+                pyo3::ffi::c_str!(
+                    r#"
+import msgspec
+
+class Model(msgspec.Struct):
+    a: int
+    b: int = 0
+    c: int = 0
+
+class Keyword(msgspec.Struct, kw_only=True):
+    a: int
+    b: int
+
+calls = []
+def custom(**kwargs):
+    calls.append(kwargs)
+    return kwargs
+"#
+                ),
+                c"models.py",
+                c"models",
+            )
+            .unwrap();
+            let model = models.getattr("Model").unwrap();
+            for (columns, expected) in [
+                (["a", "b"], (1, 2, 0)),
+                (["b", "a"], (2, 1, 0)),
+                (["c", "a"], (2, 0, 1)),
+            ] {
+                let rows = hydrate(py, &model, &columns, &[vec![1, 2], vec![3, 4]]).unwrap();
+                assert_eq!(rows.len(), 2);
+                assert!(
+                    rows.get_item(0)
+                        .unwrap()
+                        .eq(model.call1(expected).unwrap())
+                        .unwrap()
+                );
+            }
+            let keyword = models.getattr("Keyword").unwrap();
+            let rows = hydrate(py, &keyword, &["b", "a"], &[vec![2, 1]]).unwrap();
+            assert_eq!(
+                rows.get_item(0)
+                    .unwrap()
+                    .getattr("a")
+                    .unwrap()
+                    .extract::<usize>()
+                    .unwrap(),
+                1
+            );
+            let custom = models.getattr("custom").unwrap();
+            let err = hydrate(py, &custom, &["a", "a"], &[vec![1, 2]]).unwrap_err();
+            assert!(err.is_instance_of::<PyTypeError>(py));
+            assert!(models.getattr("calls").unwrap().is_empty().unwrap());
+            let unknown = hydrate(py, &model, &["a", "unknown"], &[vec![1, 2]]).unwrap_err();
+            assert!(unknown.is_instance_of::<PyTypeError>(py));
+            assert!(
+                hydrate(py, &custom, &["a"], &[vec![]])
+                    .unwrap_err()
+                    .is_instance_of::<PyValueError>(py)
+            );
+            assert!(hydrate(py, &model, &["a"], &[]).unwrap().is_empty());
+            let result = hydrate(py, &custom, &["x"], &[vec![2], vec![3]]).unwrap();
+            assert_eq!(
+                result
+                    .get_item(1)
+                    .unwrap()
+                    .get_item("x")
+                    .unwrap()
+                    .extract::<usize>()
+                    .unwrap(),
+                3
+            );
+        });
+    }
+
+    #[test]
+    fn rows_to_structs_wide_permutation_and_keywords() {
+        Python::initialize();
+        Python::attach(|py| {
+            let names = (0..40).map(|i| format!("field_{i}")).collect::<Vec<_>>();
+            let model = py
+                .import("msgspec")
+                .unwrap()
+                .call_method1("defstruct", ("Wide", &names))
+                .unwrap();
+            let reversed = names.iter().rev().map(String::as_str).collect::<Vec<_>>();
+            let rows = [(0..40).collect()];
+            let result = hydrate(py, &model, &reversed, &rows).unwrap();
+            let values = result.get_item(0).unwrap();
+            let dict = hydrate(
+                py,
+                py.get_type::<pyo3::types::PyDict>().as_any(),
+                &reversed,
+                &rows,
+            )
+            .unwrap();
+            let mapping = dict.get_item(0).unwrap();
+            for (index, name) in reversed.iter().copied().enumerate() {
+                assert_eq!(
+                    values.getattr(name).unwrap().extract::<usize>().unwrap(),
+                    index
+                );
+                assert_eq!(
+                    mapping.get_item(name).unwrap().extract::<usize>().unwrap(),
+                    index
+                );
+            }
+        });
+    }
 
     #[derive(Default)]
     struct DummyState {

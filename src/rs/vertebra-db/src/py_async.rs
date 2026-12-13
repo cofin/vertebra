@@ -10,8 +10,11 @@ use std::ffi::{CStr, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
+use crate::wire_encode::WireOutputFormat;
 use pyo3::ffi;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::PyCapsule;
 use vertebra_core::notify::SyncCompletionQueue;
 pub use vertebra_core::py_async::{
     CompletedTask as CompletedDbTask, CompletionDrainer as DbCompletionDrainer,
@@ -53,6 +56,90 @@ pub struct RawBytesCapsule {
     pub len: usize,
     pub ctx: AtomicPtr<c_void>,
     pub drop_fn: unsafe extern "C" fn(*mut c_void),
+}
+
+unsafe extern "C" fn release_vec(ctx: *mut c_void) {
+    // SAFETY: The capsule's single successful claimant returns this producer's Box.
+    unsafe { drop(Box::from_raw(ctx.cast::<Vec<u8>>())) }
+}
+
+unsafe extern "C" fn destroy_raw_bytes_capsule(capsule: *mut ffi::PyObject) {
+    // SAFETY: CPython invokes the destructor once with a live capsule.
+    let raw = unsafe { ffi::PyCapsule_GetPointer(capsule, RAW_BYTES_CAPSULE_NAME.as_ptr()) };
+    if raw.is_null() {
+        // SAFETY: GetPointer set an exception on the attached thread.
+        unsafe { ffi::PyErr_Clear() };
+        return;
+    }
+    // SAFETY: wrap_raw_header transfers this allocation only on success.
+    let header = unsafe { Box::from_raw(raw.cast::<RawBytesCapsule>()) };
+    let ctx = header.ctx.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    if !ctx.is_null() {
+        // SAFETY: The consumer never took ownership of the producer context.
+        unsafe { (header.drop_fn)(ctx) };
+    }
+}
+
+/// Transfer a Vec to another extension without crossing allocators when freeing it.
+pub fn wrap_vec_as_raw_bytes_capsule(py: Python<'_>, data: Vec<u8>) -> PyResult<Bound<'_, PyAny>> {
+    let data = Box::new(data);
+    let header = RawBytesCapsule {
+        ptr: data.as_ptr(),
+        len: data.len(),
+        ctx: AtomicPtr::new(Box::into_raw(data).cast()),
+        drop_fn: release_vec,
+    };
+    // SAFETY: The Vec remains immutable and its allocation belongs to release_vec.
+    unsafe { wrap_raw_header(py, header) }
+}
+
+// SAFETY: header must pin its immutable bytes until drop_fn releases ctx on any thread.
+unsafe fn wrap_raw_header(py: Python<'_>, header: RawBytesCapsule) -> PyResult<Bound<'_, PyAny>> {
+    let raw = std::ptr::NonNull::from(Box::leak(Box::new(header)));
+    // SAFETY: The capsule owns the header on success and invokes our destructor once.
+    let result = unsafe {
+        PyCapsule::new_with_pointer_and_destructor(
+            py,
+            raw.cast(),
+            RAW_BYTES_CAPSULE_NAME,
+            Some(destroy_raw_bytes_capsule),
+        )
+    };
+    match result {
+        Ok(capsule) => Ok(capsule.into_any()),
+        Err(error) => {
+            // SAFETY: No capsule was published, so both allocations are still ours.
+            unsafe {
+                let mut header = Box::from_raw(raw.as_ptr());
+                (header.drop_fn)(*header.ctx.get_mut());
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Construct the core response type through its named capsule ABI.
+pub fn vec_to_raw_response(
+    py: Python<'_>,
+    data: Vec<u8>,
+    format: WireOutputFormat,
+    status: u16,
+) -> PyResult<Bound<'_, PyAny>> {
+    static JSON: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static MSGPACK: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let (slot, class) = match format {
+        WireOutputFormat::JsonBytes => (&JSON, "RawJsonResponse"),
+        WireOutputFormat::MsgPackBytes => (&MSGPACK, "RawMsgPackResponse"),
+    };
+    let constructor = slot.get_or_try_init(py, || -> PyResult<_> {
+        Ok(py
+            .import("vertebra._vertebra")?
+            .getattr(class)?
+            .getattr("_from_bytes_capsule")?
+            .unbind())
+    })?;
+    let capsule = wrap_vec_as_raw_bytes_capsule(py, data)?;
+    constructor.bind(py).call1((capsule, status))
 }
 
 /// Canonical `PyCapsule` name used for cross-extension [`ShmCapsule`] transfers.
@@ -144,19 +231,20 @@ pub fn construct_py_arrow_cursor(
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::CString;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::ffi::{CString, c_void};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use pyo3::prelude::*;
-    use pyo3::types::{PyCFunction, PyDict, PyTuple};
+    use pyo3::types::{PyCFunction, PyCapsule, PyCapsuleMethods, PyDict, PyTuple};
     use vertebra_core::shm::ShmRegion;
 
     use super::{
-        block_on_db, run_sync_with_completion_queue, spawn_rust_db_task_with_attr,
-        spawn_rust_db_task_with_attr_and_cancel, spawn_rust_db_task_with_attr_and_future,
-        wrap_shm_region_capsule,
+        RAW_BYTES_CAPSULE_NAME, RawBytesCapsule, block_on_db, run_sync_with_completion_queue,
+        spawn_rust_db_task_with_attr, spawn_rust_db_task_with_attr_and_cancel,
+        spawn_rust_db_task_with_attr_and_future, wrap_raw_header, wrap_shm_region_capsule,
+        wrap_vec_as_raw_bytes_capsule,
     };
 
     struct DropFlag(Arc<AtomicBool>);
@@ -165,6 +253,68 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn raw_bytes_capsule_drops_only_unclaimed_payloads() {
+        unsafe extern "C" fn release(ctx: *mut c_void) {
+            // SAFETY: The test transfers a Box holding the drop flag below.
+            unsafe { drop(Box::from_raw(ctx.cast::<DropFlag>())) };
+        }
+
+        Python::initialize();
+        Python::attach(|py| {
+            for consume in [false, true] {
+                let dropped = Arc::new(AtomicBool::new(false));
+                let ctx = Box::into_raw(Box::new(DropFlag(dropped.clone()))).cast();
+                let header = RawBytesCapsule {
+                    ptr: b"data".as_ptr(),
+                    len: 4,
+                    ctx: AtomicPtr::new(ctx),
+                    drop_fn: release,
+                };
+                // SAFETY: The test payload is static and release owns the boxed flag.
+                let capsule = unsafe { wrap_raw_header(py, header) }.unwrap();
+                if consume {
+                    let raw = capsule
+                        .cast::<PyCapsule>()
+                        .unwrap()
+                        .pointer_checked(Some(RAW_BYTES_CAPSULE_NAME))
+                        .unwrap();
+                    // SAFETY: The capsule lives across this shared borrow of its header.
+                    let header = unsafe { raw.cast::<RawBytesCapsule>().as_ref() };
+                    assert_eq!(header.ctx.swap(std::ptr::null_mut(), Ordering::AcqRel), ctx);
+                }
+                drop(capsule);
+                assert_eq!(dropped.load(Ordering::SeqCst), !consume);
+                if consume {
+                    // SAFETY: The test claimed the context before dropping the capsule.
+                    unsafe { release(ctx) };
+                    assert!(dropped.load(Ordering::SeqCst));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn raw_bytes_capsule_keeps_the_original_vec_allocation() {
+        Python::initialize();
+        Python::attach(|py| {
+            for payload in [vec![], b"payload".to_vec()] {
+                let ptr = payload.as_ptr();
+                let len = payload.len();
+                let capsule = wrap_vec_as_raw_bytes_capsule(py, payload).unwrap();
+                let raw = capsule
+                    .cast::<PyCapsule>()
+                    .unwrap()
+                    .pointer_checked(Some(RAW_BYTES_CAPSULE_NAME))
+                    .unwrap();
+                // SAFETY: The producer's header is pinned by the capsule.
+                let header = unsafe { raw.cast::<RawBytesCapsule>().as_ref() };
+                assert_eq!(header.ptr, ptr);
+                assert_eq!(header.len, len);
+            }
+        });
     }
 
     #[test]

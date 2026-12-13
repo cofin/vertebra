@@ -49,6 +49,7 @@ from vertebra.server._args import (
     _PreGuardReader,
     _unwrap_optional_type,
 )
+from vertebra.server._responses import _direct_submit_status
 
 if TYPE_CHECKING:
     from vertebra.server._handler_spec import _CompiledHandlerPlan
@@ -750,6 +751,8 @@ def _build_sync_scoped_guarded_req(
 ) -> Callable[[Any], Any]:
     """Build a guarded request-scoped sync invoker specialized by has_handler_scope."""
     handler = plan.handler
+    capture = plan.capture_response_status
+    default_status = plan.status_code
     compiled_plans = plan.compiled_plans
     guards = plan.guard_plans
     app_ctx = plan.bound_app_ctx
@@ -763,6 +766,8 @@ def _build_sync_scoped_guarded_req(
         def _invoke_req_handler(
             request: Request,
             _h: Any = handler,
+            _capture: bool = capture,
+            _status: int = default_status,
             _plans: tuple[_ParamPlan, ...] = compiled_plans,
             _guards: tuple[_GuardPlan, ...] = guards,
             _reg: DIRegistry = registry,
@@ -796,7 +801,10 @@ def _build_sync_scoped_guarded_req(
                 with DIContext(
                     _reg, "handler", parent=req_ctx, scope_index=_h_idx, allow_lazy_seeds=True
                 ) as handler_ctx:
-                    return _h(*_assemble_sync_args(_plans, request, validated, handler_ctx))
+                    result = _h(*_assemble_sync_args(_plans, request, validated, handler_ctx))
+                    if _capture:
+                        req_ctx.response_status = _direct_submit_status(result, _status)
+                    return result
 
         return _name_invoker(_invoke_req_handler, "_invoke_sync_scoped")
 
@@ -805,6 +813,8 @@ def _build_sync_scoped_guarded_req(
         def _invoke_req_no_params(
             request: Request,
             _h: Any = handler,
+            _capture: bool = capture,
+            _status: int = default_status,
             _plans: tuple[_ParamPlan, ...] = compiled_plans,
             _guards: tuple[_GuardPlan, ...] = guards,
             _reg: DIRegistry = registry,
@@ -830,13 +840,18 @@ def _build_sync_scoped_guarded_req(
                 allow_lazy_seeds=True,
             ) as req_ctx:
                 _enforce_guards_sync(_guards, request, req_ctx, _EMPTY_VALIDATED_PARAMS, _app_ctx)
-                return _h(*_assemble_sync_args(_plans, request, _EMPTY_VALIDATED_PARAMS, req_ctx))
+                result = _h(*_assemble_sync_args(_plans, request, _EMPTY_VALIDATED_PARAMS, req_ctx))
+                if _capture:
+                    req_ctx.response_status = _direct_submit_status(result, _status)
+                return result
 
         return _name_invoker(_invoke_req_no_params, "_invoke_sync_scoped")
 
     def _invoke_req_only(
         request: Request,
         _h: Any = handler,
+        _capture: bool = capture,
+        _status: int = default_status,
         _plans: tuple[_ParamPlan, ...] = compiled_plans,
         _guards: tuple[_GuardPlan, ...] = guards,
         _reg: DIRegistry = registry,
@@ -866,7 +881,10 @@ def _build_sync_scoped_guarded_req(
         ) as req_ctx:
             _enforce_guards_sync(_guards, request, req_ctx, validated, _app_ctx)
             validated = _post(request, validated, cached_path, req_ctx)
-            return _h(*_assemble_sync_args(_plans, request, validated, req_ctx))
+            result = _h(*_assemble_sync_args(_plans, request, validated, req_ctx))
+            if _capture:
+                req_ctx.response_status = _direct_submit_status(result, _status)
+            return result
 
     return _name_invoker(_invoke_req_only, "_invoke_sync_scoped")
 
@@ -942,6 +960,8 @@ def _build_async_scoped_guarded_req(
 ) -> Callable[[Any], Any]:
     """Build a guarded request-scoped async invoker specialized by has_handler_scope."""
     handler = plan.handler
+    capture = plan.capture_response_status
+    default_status = plan.status_code
     handler_is_async = plan.handler_is_async
     compiled_plans = plan.compiled_plans
     guards = plan.guard_plans
@@ -956,6 +976,8 @@ def _build_async_scoped_guarded_req(
         async def _invoke_req_handler(
             request: Request,
             _h: Any = handler,
+            _capture: bool = capture,
+            _status: int = default_status,
             _h_is_async: bool = handler_is_async,
             _plans: tuple[_ParamPlan, ...] = compiled_plans,
             _guards: tuple[_GuardPlan, ...] = guards,
@@ -991,13 +1013,19 @@ def _build_async_scoped_guarded_req(
                     _reg, "handler", parent=req_ctx, scope_index=_h_idx, allow_lazy_seeds=True
                 ) as handler_ctx:
                     result = _h(*(await _assemble_async_args(_plans, request, validated, handler_ctx)))
-                    return await result if _h_is_async or inspect.isawaitable(result) else result
+                    if _h_is_async or inspect.isawaitable(result):
+                        result = await result
+                    if _capture:
+                        req_ctx.response_status = _direct_submit_status(result, _status)
+                    return result
 
         return _name_invoker(_invoke_req_handler, "_invoke_compiled_async")
 
     async def _invoke_req_only(
         request: Request,
         _h: Any = handler,
+        _capture: bool = capture,
+        _status: int = default_status,
         _h_is_async: bool = handler_is_async,
         _plans: tuple[_ParamPlan, ...] = compiled_plans,
         _guards: tuple[_GuardPlan, ...] = guards,
@@ -1029,7 +1057,11 @@ def _build_async_scoped_guarded_req(
             await _enforce_guards_async(_guards, request, req_ctx, validated, _app_ctx)
             validated = _post(request, validated, cached_path, req_ctx)
             result = _h(*(await _assemble_async_args(_plans, request, validated, req_ctx)))
-            return await result if _h_is_async or inspect.isawaitable(result) else result
+            if _h_is_async or inspect.isawaitable(result):
+                result = await result
+            if _capture:
+                req_ctx.response_status = _direct_submit_status(result, _status)
+            return result
 
     return _name_invoker(_invoke_req_only, "_invoke_compiled_async")
 

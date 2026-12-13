@@ -12,6 +12,10 @@ use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use vertebra_core::dbrpc::{DBRPC_HEADER_SIZE, DbRpcHeader, DbRpcOp};
 
+use crate::wire_encode::{
+    write_mp_array_hdr, write_mp_bin, write_mp_f64, write_mp_i64, write_mp_str, write_mp_u64,
+};
+
 /// Canonical `PyCapsule` name used for cross-extension [`BrokerEngineCapsule`] registration.
 pub const BROKER_ENGINE_CAPSULE_NAME: &CStr = c"vertebra.BrokerEngineCapsule";
 
@@ -875,89 +879,6 @@ impl<'a> MsgPackReader<'a> {
     }
 }
 
-fn write_mp_u64(buf: &mut Vec<u8>, v: u64) {
-    if v <= 0x7f {
-        buf.push(v as u8);
-    } else if v <= u64::from(u8::MAX) {
-        buf.push(0xcc);
-        buf.push(v as u8);
-    } else if v <= u64::from(u16::MAX) {
-        buf.push(0xcd);
-        buf.extend_from_slice(&(v as u16).to_be_bytes());
-    } else if v <= u64::from(u32::MAX) {
-        buf.push(0xce);
-        buf.extend_from_slice(&(v as u32).to_be_bytes());
-    } else {
-        buf.push(0xcf);
-        buf.extend_from_slice(&v.to_be_bytes());
-    }
-}
-
-fn write_mp_i64(buf: &mut Vec<u8>, v: i64) {
-    if v >= 0 {
-        write_mp_u64(buf, v as u64);
-    } else if v >= -32 {
-        buf.push(v as i8 as u8);
-    } else if v >= i64::from(i8::MIN) {
-        buf.push(0xd0);
-        buf.push(v as i8 as u8);
-    } else if v >= i64::from(i16::MIN) {
-        buf.push(0xd1);
-        buf.extend_from_slice(&(v as i16).to_be_bytes());
-    } else if v >= i64::from(i32::MIN) {
-        buf.push(0xd2);
-        buf.extend_from_slice(&(v as i32).to_be_bytes());
-    } else {
-        buf.push(0xd3);
-        buf.extend_from_slice(&v.to_be_bytes());
-    }
-}
-
-fn write_mp_str(buf: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    if len <= 31 {
-        buf.push(0xa0 | (len as u8));
-    } else if len <= usize::from(u8::MAX) {
-        buf.push(0xd9);
-        buf.push(len as u8);
-    } else if len <= usize::from(u16::MAX) {
-        buf.push(0xda);
-        buf.extend_from_slice(&(len as u16).to_be_bytes());
-    } else {
-        buf.push(0xdb);
-        buf.extend_from_slice(&(len as u32).to_be_bytes());
-    }
-    buf.extend_from_slice(bytes);
-}
-
-fn write_mp_bin(buf: &mut Vec<u8>, bytes: &[u8]) {
-    let len = bytes.len();
-    if len <= usize::from(u8::MAX) {
-        buf.push(0xc4);
-        buf.push(len as u8);
-    } else if len <= usize::from(u16::MAX) {
-        buf.push(0xc5);
-        buf.extend_from_slice(&(len as u16).to_be_bytes());
-    } else {
-        buf.push(0xc6);
-        buf.extend_from_slice(&(len as u32).to_be_bytes());
-    }
-    buf.extend_from_slice(bytes);
-}
-
-fn write_mp_array_hdr(buf: &mut Vec<u8>, len: usize) {
-    if len <= 15 {
-        buf.push(0x90 | (len as u8));
-    } else if len <= usize::from(u16::MAX) {
-        buf.push(0xdc);
-        buf.extend_from_slice(&(len as u16).to_be_bytes());
-    } else {
-        buf.push(0xdd);
-        buf.extend_from_slice(&(len as u32).to_be_bytes());
-    }
-}
-
 fn write_mp_scalar(buf: &mut Vec<u8>, val: &DbRpcScalar) {
     match val {
         DbRpcScalar::Null => buf.push(0xc0),
@@ -965,10 +886,7 @@ fn write_mp_scalar(buf: &mut Vec<u8>, val: &DbRpcScalar) {
         DbRpcScalar::Bool(true) => buf.push(0xc3),
         DbRpcScalar::Int(v) => write_mp_i64(buf, *v),
         DbRpcScalar::UInt(v) => write_mp_u64(buf, *v),
-        DbRpcScalar::Float(v) => {
-            buf.push(0xcb);
-            buf.extend_from_slice(&v.to_be_bytes());
-        }
+        DbRpcScalar::Float(v) => write_mp_f64(buf, *v),
         DbRpcScalar::Str(s) => write_mp_str(buf, s),
         DbRpcScalar::Bytes(b) => write_mp_bin(buf, b),
     }

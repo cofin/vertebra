@@ -813,6 +813,49 @@ else:
     }
 
     #[test]
+    fn raw_response_accepts_driver_vec_without_copying() {
+        use vertebra_db::py_async::vec_to_raw_response;
+        use vertebra_db::wire_encode::WireOutputFormat;
+
+        Python::attach(|py| {
+            crate::ensure_embedded_vertebra_module(py);
+            for (format, payload, media) in [
+                (
+                    WireOutputFormat::JsonBytes,
+                    b"[]".to_vec(),
+                    "application/json",
+                ),
+                (
+                    WireOutputFormat::MsgPackBytes,
+                    vec![0x90],
+                    "application/x-msgpack",
+                ),
+            ] {
+                let original = payload.as_ptr();
+                let raw = vec_to_raw_response(py, payload, format, 201).unwrap();
+                assert_eq!(
+                    raw.getattr("status").unwrap().extract::<u16>().unwrap(),
+                    201
+                );
+                assert_eq!(
+                    raw.getattr("media_type")
+                        .unwrap()
+                        .extract::<String>()
+                        .unwrap(),
+                    media
+                );
+                let view = PyBuffer::<u8>::get(&raw).unwrap();
+                drop(raw);
+                assert!(view.readonly());
+                assert_eq!(view.buf_ptr().cast_const(), original.cast());
+            }
+            let error = vec_to_raw_response(py, vec![0x90], WireOutputFormat::MsgPackBytes, 600)
+                .unwrap_err();
+            assert!(error.is_instance_of::<PyValueError>(py));
+        });
+    }
+
+    #[test]
     fn raw_response_capsule_transfers_once_after_validation() {
         use std::sync::Arc;
 
