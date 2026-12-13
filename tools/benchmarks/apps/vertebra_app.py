@@ -20,7 +20,7 @@ from tools.benchmarks.apps.asgi import (
     app as raw_asgi_app,
 )
 from tools.benchmarks.apps.wsgi import app as raw_wsgi_app
-from vertebra.framework.app import Vertebra
+from vertebra import Vertebra
 from vertebra.framework.params import RequestBody
 
 native_app = Vertebra()
