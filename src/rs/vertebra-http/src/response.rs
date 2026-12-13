@@ -331,16 +331,15 @@ fn accepts_spa_fallback(path: &str, headers: &http::HeaderMap) -> bool {
 
 struct CapturedRequestLog {
     started: Instant,
-    method: String,
-    path: String,
-    query: Option<String>,
+    method: Method,
+    uri: http::Uri,
     protocol: &'static str,
     scheme: &'static str,
-    host: String,
-    client_ip: String,
-    referer: String,
-    user_agent: String,
-    request_id: Option<String>,
+    host: Option<HeaderValue>,
+    peer_ip: std::net::IpAddr,
+    referer: Option<HeaderValue>,
+    user_agent: Option<HeaderValue>,
+    request_id: Option<HeaderValue>,
     trace_context: Option<vertebra_core::telemetry::W3cTraceContext>,
     request_headers: Option<HeaderMap>,
 }
@@ -897,16 +896,13 @@ fn capture_request_log_state(
 ) -> CapturedRequestLog {
     let structured = logger.structured_config();
     let capture_ref_ua = structured.is_none_or(|cfg| cfg.needs_referer_or_ua());
-    let host = parts
-        .headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| parts.uri.authority().map(http::uri::Authority::as_str))
-        .unwrap_or("")
-        .to_owned();
+    let host = structured
+        .and_then(|_| parts.headers.get(header::HOST))
+        .cloned();
     let request_id = structured
         .filter(|cfg| cfg.needs_request_id())
-        .and_then(|_| extract_request_id(&parts.headers).map(str::to_owned));
+        .and_then(|_| parts.headers.get("x-request-id"))
+        .cloned();
     let trace_context = structured
         .filter(|cfg| cfg.needs_trace_context())
         .and_then(|_| extract_trace_context(&parts.headers));
@@ -916,9 +912,8 @@ fn capture_request_log_state(
 
     CapturedRequestLog {
         started: Instant::now(),
-        method: parts.method.as_str().to_owned(),
-        path: parts.uri.path().to_owned(),
-        query: parts.uri.query().map(str::to_owned),
+        method: parts.method.clone(),
+        uri: parts.uri.clone(),
         protocol: match parts.version {
             http::Version::HTTP_10 => "HTTP/1.0",
             http::Version::HTTP_11 => "HTTP/1.1",
@@ -928,54 +923,50 @@ fn capture_request_log_state(
         },
         scheme: if secure { "https" } else { "http" },
         host,
-        client_ip: peer_addr.ip().to_string(),
-        referer: if capture_ref_ua {
-            parts
-                .headers
-                .get(header::REFERER)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("-")
-                .to_owned()
-        } else {
-            String::new()
-        },
-        user_agent: if capture_ref_ua {
-            parts
-                .headers
-                .get(header::USER_AGENT)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("-")
-                .to_owned()
-        } else {
-            String::new()
-        },
+        peer_ip: peer_addr.ip(),
+        referer: capture_ref_ua
+            .then(|| parts.headers.get(header::REFERER).cloned())
+            .flatten(),
+        user_agent: capture_ref_ua
+            .then(|| parts.headers.get(header::USER_AGENT).cloned())
+            .flatten(),
         request_id,
         trace_context,
         request_headers,
     }
 }
 
+fn log_header(value: &Option<HeaderValue>) -> Option<&str> {
+    value.as_ref()?.to_str().ok()
+}
+
 fn emit_access_log(logger: &AccessLogger, captured: CapturedRequestLog, resp: &HttpResponse) {
     let resp_bytes = resp.body().size_hint().lower() as usize;
     let duration_micros = captured.started.elapsed().as_micros() as u64;
+    let client_ip = captured.peer_ip.to_string();
+    let referer = log_header(&captured.referer).unwrap_or("-");
+    let user_agent = log_header(&captured.user_agent).unwrap_or("-");
     if logger.structured_config().is_some() {
-        let req_id = captured
-            .request_id
-            .as_deref()
+        let host = log_header(&captured.host)
+            .or_else(|| captured.uri.authority().map(http::uri::Authority::as_str))
+            .unwrap_or("");
+        let req_id = log_header(&captured.request_id)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .or_else(|| extract_request_id(resp.headers()));
         let trace_ctx = captured
             .trace_context
             .or_else(|| extract_trace_context(resp.headers()));
         logger.log_structured(&StructuredLogContext {
-            method: &captured.method,
-            path: &captured.path,
-            query: captured.query.as_deref(),
+            method: captured.method.as_str(),
+            path: captured.uri.path(),
+            query: captured.uri.query(),
             protocol: captured.protocol,
             scheme: captured.scheme,
-            host: &captured.host,
-            client_ip: &captured.client_ip,
-            referer: &captured.referer,
-            user_agent: &captured.user_agent,
+            host,
+            client_ip: &client_ip,
+            referer,
+            user_agent,
             request_id: req_id,
             trace_context: trace_ctx,
             request_headers: captured.request_headers.as_ref(),
@@ -986,15 +977,15 @@ fn emit_access_log(logger: &AccessLogger, captured: CapturedRequestLog, resp: &H
         });
     } else {
         logger.record(&AccessLogEntry {
-            remote_addr: &captured.client_ip,
-            method: &captured.method,
-            path: &captured.path,
+            remote_addr: &client_ip,
+            method: captured.method.as_str(),
+            path: captured.uri.path(),
             protocol: captured.protocol,
             status: resp.status().as_u16(),
             response_bytes: resp_bytes,
             duration_micros,
-            referer: &captured.referer,
-            user_agent: &captured.user_agent,
+            referer,
+            user_agent,
         });
     }
 }
@@ -1361,7 +1352,7 @@ fn extract_body_headers(headers: &HeaderMap) -> (Option<usize>, Option<&str>) {
     (content_length, active_encoding)
 }
 
-/// Encode an `http::HeaderMap` directly into compact binary `Bytes` in a single pass.
+/// Encode an `http::HeaderMap` directly into compact binary `Bytes` with exact capacity.
 ///
 /// Wire format per header: `[name_len: u8][name: bytes][value_len: u16 LE][value: bytes]`.
 /// Duplicate header names are preserved in iteration order and oversized components are clamped.
@@ -1370,18 +1361,22 @@ pub fn encode_header_map_compact(headers: &HeaderMap) -> Bytes {
     if headers.is_empty() {
         return Bytes::new();
     }
-    let mut buf = Vec::with_capacity(headers.len().saturating_mul(32));
-    for (name, value) in headers.iter() {
-        let n = name.as_str().as_bytes();
-        let v = value.as_bytes();
-        let nlen = n.len().min(u8::MAX as usize);
-        let vlen = v.len().min(u16::MAX as usize);
-        buf.push(nlen as u8);
-        buf.extend_from_slice(&n[..nlen]);
-        buf.extend_from_slice(&(vlen as u16).to_le_bytes());
-        buf.extend_from_slice(&v[..vlen]);
+    Bytes::from(encode_header_map_compact_vec(headers))
+}
+
+fn encode_header_map_compact_vec(headers: &HeaderMap) -> Vec<u8> {
+    use vertebra_core::transport::{compact_pair_len, push_compact_pair};
+    let pairs = || {
+        headers
+            .iter()
+            .map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes()))
+    };
+    let size = pairs().map(|(k, v)| compact_pair_len(k, v)).sum();
+    let mut buf = Vec::with_capacity(size);
+    for (name, value) in pairs() {
+        push_compact_pair(&mut buf, name, value);
     }
-    Bytes::from(buf)
+    buf
 }
 
 /// Build an `HttpResponse` from a `PendingResponse`, taking the streaming branch when `stream_rx` is present.
@@ -2961,7 +2956,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_header_map_compact_single_pass_roundtrips_duplicates_and_long_values() {
+    fn encode_header_map_compact_roundtrips_duplicates_and_long_values() {
         assert!(encode_header_map_compact(&HeaderMap::new()).is_empty());
 
         let mut headers = HeaderMap::new();
@@ -2974,6 +2969,8 @@ mod tests {
             HeaderValue::from_str(&long_val).unwrap(),
         );
 
+        let buf = encode_header_map_compact_vec(&headers);
+        assert_eq!(buf.len(), buf.capacity());
         let encoded = encode_header_map_compact(&headers);
         let decoded: Vec<(&[u8], &[u8])> = iter_raw_headers(&encoded).collect();
         assert_eq!(decoded.len(), 4);

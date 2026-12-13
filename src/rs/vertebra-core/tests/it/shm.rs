@@ -357,7 +357,8 @@ fn tiered_ring_set_default_absorbs_256_burst_active_mask_and_zero_copy_drain() {
         set.send_response(i, 200, b"\x04host\x09\x00localhost", b"ok")
             .expect("300 small responses must fit without overflow");
     }
-    assert_eq!(set.active_tier_mask(), 0b0001);
+    assert_eq!(set.active_tier_mask(), 0);
+    assert!(set.has_any_data());
 
     let mut seen = Vec::with_capacity(300);
     let drained = set

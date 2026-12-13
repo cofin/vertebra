@@ -975,7 +975,7 @@ impl InProcessRequest {
     pub fn path_str(&self) -> &str {
         match &self.path_query {
             InProcessPathQuery::Uri(pq) => pq.path(),
-            InProcessPathQuery::Bytes { path, .. } => std::str::from_utf8(path).unwrap_or(""),
+            InProcessPathQuery::Bytes { path, .. } => fast_utf8_str(path),
         }
     }
 
@@ -1003,7 +1003,7 @@ impl InProcessRequest {
                 if query.is_empty() {
                     None
                 } else {
-                    Some(std::str::from_utf8(query).unwrap_or(""))
+                    Some(fast_utf8_str(query))
                 }
             }
         }
@@ -1527,7 +1527,7 @@ impl BatchSnapshot {
         match &self.backing {
             SnapshotBacking::InProcess { requests } => requests[index].path_str(),
             SnapshotBacking::Slab { .. } | SnapshotBacking::ShmSlot { .. } => {
-                std::str::from_utf8(self.path_bytes(index)).unwrap_or("")
+                fast_utf8_str(self.path_bytes(index))
             }
         }
     }
@@ -1567,9 +1567,9 @@ impl BatchSnapshot {
     pub fn query(&self, index: usize) -> Option<&str> {
         match &self.backing {
             SnapshotBacking::InProcess { requests } => requests[index].query_str(),
-            SnapshotBacking::Slab { .. } | SnapshotBacking::ShmSlot { .. } => self
-                .query_bytes(index)
-                .map(|b| std::str::from_utf8(b).unwrap_or("")),
+            SnapshotBacking::Slab { .. } | SnapshotBacking::ShmSlot { .. } => {
+                self.query_bytes(index).map(fast_utf8_str)
+            }
         }
     }
 
@@ -2142,6 +2142,23 @@ pub fn iter_raw_headers(data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> + '
     })
 }
 
+/// Decode request text, treating malformed bytes as an empty field.
+#[inline]
+pub fn fast_utf8_str(bytes: &[u8]) -> &str {
+    if bytes.is_ascii() {
+        // SAFETY: Every ASCII byte is a complete one-byte UTF-8 code point.
+        unsafe { std::str::from_utf8_unchecked(bytes) }
+    } else {
+        std::str::from_utf8(bytes).unwrap_or("")
+    }
+}
+
+/// Encoded size including the two length fields and wire limits.
+#[inline]
+pub fn compact_pair_len(name: &[u8], value: &[u8]) -> usize {
+    3 + name.len().min(u8::MAX as usize) + value.len().min(u16::MAX as usize)
+}
+
 /// Append one `[name_len: u8][name][value_len: u16 LE][value]` pair in the compact header format.
 ///
 /// Truncates `name` to `u8::MAX` bytes and `value` to `u16::MAX` bytes, the widest lengths the
@@ -2163,11 +2180,11 @@ pub fn encode_headers_compact<K: AsRef<[u8]>, V: AsRef<[u8]>>(headers: &[(K, V)]
     if headers.is_empty() {
         return Vec::new();
     }
-    let estimated_size: usize = headers
+    let size: usize = headers
         .iter()
-        .map(|(k, v)| 3 + k.as_ref().len() + v.as_ref().len())
+        .map(|(k, v)| compact_pair_len(k.as_ref(), v.as_ref()))
         .sum();
-    let mut buf = Vec::with_capacity(estimated_size);
+    let mut buf = Vec::with_capacity(size);
     for (name, value) in headers {
         push_compact_pair(&mut buf, name.as_ref(), value.as_ref());
     }
@@ -2182,15 +2199,26 @@ pub fn encode_headers_compact<K: AsRef<[u8]>, V: AsRef<[u8]>>(headers: &[(K, V)]
 pub fn encode_path_params<'a>(
     params: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> bytes::Bytes {
-    let mut params = params.into_iter().peekable();
-    if params.peek().is_none() {
-        return bytes::Bytes::new();
+    encode_path_params_vec(params).into()
+}
+
+fn encode_path_params_vec<'a>(params: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<u8> {
+    let mut params = params.into_iter();
+    let mut inline = [("", ""); 4];
+    for i in 0..inline.len() {
+        let Some(pair) = params.next() else {
+            return encode_headers_compact(&inline[..i]);
+        };
+        inline[i] = pair;
     }
-    let mut buf = Vec::with_capacity(32);
-    for (name, value) in params {
-        push_compact_pair(&mut buf, name.as_bytes(), value.as_bytes());
-    }
-    buf.into()
+    let Some(next) = params.next() else {
+        return encode_headers_compact(&inline);
+    };
+    let mut pairs = Vec::with_capacity(inline.len() + 1 + params.size_hint().0);
+    pairs.extend(inline);
+    pairs.push(next);
+    pairs.extend(params);
+    encode_headers_compact(&pairs)
 }
 
 /// Decode headers from the compact binary format.
@@ -2211,6 +2239,26 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_text_handles_non_ascii_and_invalid_bytes() {
+        assert_eq!(fast_utf8_str(b"/health"), "/health");
+        assert_eq!(fast_utf8_str("/東京".as_bytes()), "/東京");
+        assert_eq!(fast_utf8_str(&[0xff]), "");
+    }
+
+    #[test]
+    fn compact_params_reserve_only_the_encoded_size() {
+        let name = "x".repeat(260);
+        let value = "y".repeat(65540);
+        for count in [0, 1, 3, 4, 5, 6] {
+            let pairs = std::iter::repeat_n((name.as_str(), value.as_str()), count);
+            let encoded = encode_path_params_vec(pairs);
+            assert_eq!(encoded.len(), encoded.capacity());
+            assert_eq!(encoded.len(), count * (3 + 255 + 65535));
+            assert_eq!(iter_raw_headers(&encoded).count(), count);
+        }
+    }
 
     #[test]
     fn transport_node_layout_matches_ring_reader() {

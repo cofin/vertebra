@@ -41,7 +41,7 @@ pub const MAX_OVERFLOW_RESPONSE_SIZE: usize = 64 * 1024 * 1024;
 pub const RESPONSE_HEADER_SIZE: usize = 24;
 
 /// Active tier bitmask constants stored in `TieredRingSet.small`'s `ShmHeader.active_flags`.
-pub const TIER_BIT_SMALL: u32 = 1 << 0;
+/// Small responses are always polled and need no bit.
 pub const TIER_BIT_MEDIUM: u32 = 1 << 1;
 pub const TIER_BIT_LARGE: u32 = 1 << 2;
 pub const TIER_BIT_XLARGE: u32 = 1 << 3;
@@ -552,7 +552,6 @@ impl TieredRingSet {
         write_fn(unsafe { &mut region.as_mut_slice()[..total_size] });
         let name_bytes = name.as_bytes();
         let env_len = 16 + name_bytes.len();
-        self.mark_tier_active(TIER_BIT_SMALL);
         let send_res = if blocking {
             self.small.send_with(env_len, 0, |slot| {
                 slot[0..4].copy_from_slice(&RESPONSE_OVERFLOW_MAGIC.to_le_bytes());
@@ -570,7 +569,6 @@ impl TieredRingSet {
         };
         if let Err(e) = send_res {
             let _ = crate::shm::shm_unlink_named(&name);
-            self.clear_tier_if_empty(&self.small, TIER_BIT_SMALL);
             return Err(RingPairError::Channel(e));
         }
         Ok(())
@@ -578,6 +576,9 @@ impl TieredRingSet {
 
     #[inline]
     fn mark_tier_active(&self, bit: u32) {
+        if bit == 0 {
+            return;
+        }
         let flags = self.small.active_flags();
         if (flags.load(std::sync::atomic::Ordering::SeqCst) & bit) == 0 {
             flags.fetch_or(bit, std::sync::atomic::Ordering::SeqCst);
@@ -586,7 +587,7 @@ impl TieredRingSet {
 
     #[inline]
     fn clear_tier_if_empty(&self, ring: &SpscRing, bit: u32) {
-        if !ring.has_data_acquire() {
+        if bit != 0 && !ring.has_data_acquire() {
             let flags = self.small.active_flags();
             flags.fetch_and(!bit, std::sync::atomic::Ordering::SeqCst);
             if ring.has_data_acquire() {
@@ -595,7 +596,7 @@ impl TieredRingSet {
         }
     }
 
-    /// Return the bitmask (`TIER_BIT_*`) of currently active response tiers.
+    /// Return the bitmask (`TIER_BIT_*`) of potentially active non-small tiers.
     #[inline]
     pub fn active_tier_mask(&self) -> u32 {
         self.small
@@ -654,21 +655,16 @@ impl TieredRingSet {
     /// Try to receive a zero-copy [`SlotView`] from any active tier.
     pub fn try_recv_view(&self) -> Result<Option<SlotView>, RingPairError> {
         let mask = self.active_tier_mask();
-        if (mask & !TIER_BIT_SMALL) == 0 && !self.has_non_small_data() {
+        if mask == 0 && !self.has_non_small_data() {
             return match self.small.try_recv_view() {
                 Ok(view) => Ok(Some(view)),
-                Err(ChannelError::Empty) => {
-                    if (mask & TIER_BIT_SMALL) != 0 {
-                        self.clear_tier_if_empty(&self.small, TIER_BIT_SMALL);
-                    }
-                    Ok(None)
-                }
+                Err(ChannelError::Empty) => Ok(None),
                 Err(e) => Err(RingPairError::Channel(e)),
             };
         }
 
         let tiers = [
-            (&self.small, TIER_BIT_SMALL),
+            (&self.small, 0),
             (&self.medium, TIER_BIT_MEDIUM),
             (&self.large, TIER_BIT_LARGE),
             (&self.xlarge, TIER_BIT_XLARGE),
@@ -678,7 +674,7 @@ impl TieredRingSet {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for offset in 0..tiers.len() {
             let (ring, bit) = tiers[(start.wrapping_add(offset)) % tiers.len()];
-            if bit != TIER_BIT_SMALL && (mask & bit) == 0 && !ring.has_data_acquire() {
+            if bit != 0 && (mask & bit) == 0 && !ring.has_data_acquire() {
                 continue;
             }
             match ring.try_recv_view() {
@@ -719,7 +715,7 @@ impl TieredRingSet {
 
         let mask = self.active_tier_mask();
         let tiers = [
-            (&self.small, TIER_BIT_SMALL),
+            (&self.small, 0),
             (&self.medium, TIER_BIT_MEDIUM),
             (&self.large, TIER_BIT_LARGE),
             (&self.xlarge, TIER_BIT_XLARGE),
@@ -732,7 +728,7 @@ impl TieredRingSet {
             if total_drained >= max_items {
                 break;
             }
-            if bit != TIER_BIT_SMALL && (mask & bit) == 0 && !ring.has_data_acquire() {
+            if bit != 0 && (mask & bit) == 0 && !ring.has_data_acquire() {
                 continue;
             }
             let remaining = max_items - total_drained;
@@ -772,26 +768,20 @@ impl TieredRingSet {
     /// Try to receive a response from any tier using round-robin rotation and zero-copy slot views.
     pub fn try_recv_response(&self) -> Result<Option<ResponseData>, RingPairError> {
         let mask = self.active_tier_mask();
-        if (mask & !TIER_BIT_SMALL) == 0 && !self.has_non_small_data() {
+        if mask == 0 && !self.has_non_small_data() {
             return match self.small.try_recv_view() {
                 Ok(view) => {
                     let parsed = ResponseData::deserialize(view.as_slice());
                     drop(view);
-                    self.clear_tier_if_empty(&self.small, TIER_BIT_SMALL);
                     parsed.map(Some)
                 }
-                Err(ChannelError::Empty) => {
-                    if (mask & TIER_BIT_SMALL) != 0 {
-                        self.clear_tier_if_empty(&self.small, TIER_BIT_SMALL);
-                    }
-                    Ok(None)
-                }
+                Err(ChannelError::Empty) => Ok(None),
                 Err(e) => Err(RingPairError::Channel(e)),
             };
         }
 
         let tiers = [
-            (&self.small, TIER_BIT_SMALL),
+            (&self.small, 0),
             (&self.medium, TIER_BIT_MEDIUM),
             (&self.large, TIER_BIT_LARGE),
             (&self.xlarge, TIER_BIT_XLARGE),
@@ -801,7 +791,7 @@ impl TieredRingSet {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for offset in 0..tiers.len() {
             let (ring, bit) = tiers[(start.wrapping_add(offset)) % tiers.len()];
-            if bit != TIER_BIT_SMALL && (mask & bit) == 0 && !ring.has_data_acquire() {
+            if bit != 0 && (mask & bit) == 0 && !ring.has_data_acquire() {
                 continue;
             }
             match ring.try_recv_view() {
@@ -823,7 +813,7 @@ impl TieredRingSet {
     #[inline]
     fn select_ring_with_bit(&self, response_size: usize) -> Option<(&Arc<SpscRing>, u32)> {
         if response_size <= self.small.payload_capacity() {
-            Some((&self.small, TIER_BIT_SMALL))
+            Some((&self.small, 0))
         } else if response_size <= self.medium.payload_capacity() {
             Some((&self.medium, TIER_BIT_MEDIUM))
         } else if response_size <= self.large.payload_capacity() {
