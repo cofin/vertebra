@@ -66,7 +66,6 @@ __all__ = (
     "_build_route_exception_context",
     "_classify_return_type",
     "_format_default_native_error",
-    "_guard_native_coro",
     "_has_custom_not_found",
     "_media_type_content_type",
     "_submit_coerced",
@@ -516,18 +515,6 @@ def _format_default_native_error(
     if isinstance(response, Response):
         return response
     return _coerce_response(response, request_id, status_code=500)
-
-
-async def _guard_native_coro(
-    coro: Any,
-    stub: _AsyncErrorStub,
-    ctx: ExceptionDispatchContext,
-) -> Any:
-    """Await a native-batch handler coroutine, converting exceptions into policy responses."""
-    try:
-        return await coro
-    except Exception as exc:
-        return await handle_exception_async(exc, stub, ctx)
 
 
 def _coerce_response(

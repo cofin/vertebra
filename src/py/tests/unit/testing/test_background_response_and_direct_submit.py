@@ -24,11 +24,9 @@ from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.extensions.alchemy import AlchemyPlugin, AsyncAlchemyConfig
 from vertebra.framework.middleware._types import NextHandler
 from vertebra.framework.queues import BackgroundResponse, QueueConfig, QueuePlugin, task
-from vertebra.server import _dispatch as dispatch_mod
 from vertebra.server._dispatch import (
     _compile_worker_middleware_pipeline,
     _run_worker_middleware_request,
-    _try_submit_native_special_return,
     dispatch_batch,
     partition_batch,
 )
@@ -38,6 +36,7 @@ from vertebra.server._loops import EventLoopPool
 from vertebra.server._responses import (
     _DIRECT_SUBMIT_TYPES,
     _await_async_item,
+    _dispatch_special_return,
     _notify_direct_submit,
     _submit_coerced,
     _submit_with_before_send,
@@ -621,16 +620,14 @@ async def test_alchemy_plugin_direct_response_and_background_response_commit_wit
 
 
 @pytest.mark.anyio
-async def test_background_response_native_special_return_fastpath(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify _try_submit_native_special_return handles BackgroundResponse on the bare drive_native_batch path."""
+async def test_background_response_submits_before_running_tasks() -> None:
+    """Background tasks start only after native response submission."""
     events: list[str] = []
     submitted: list[Response] = []
 
     def fake_submit(response: Response) -> None:
         events.append(f"submit:{response.request_id}")
         submitted.append(response)
-
-    monkeypatch.setattr(dispatch_mod, "submit_response", fake_submit)
 
     def sync_task() -> None:
         events.append("sync_task")
@@ -639,7 +636,7 @@ async def test_background_response_native_special_return_fastpath(monkeypatch: p
         await asyncio.sleep(0)
         events.append("async_task")
 
-    sync_outcome = _try_submit_native_special_return(
+    sync_outcome = _dispatch_special_return(
         BackgroundResponse(
             content={"mode": "sync"},
             background=sync_task,
@@ -647,7 +644,7 @@ async def test_background_response_native_special_return_fastpath(monkeypatch: p
             headers={"X-Fastpath": "sync"},
         ),
         request_id=401,
-        default_status=200,
+        submit=fake_submit,
     )
     assert sync_outcome is True
     assert events == ["submit:401", "sync_task"]
@@ -655,7 +652,7 @@ async def test_background_response_native_special_return_fastpath(monkeypatch: p
     assert decode_json(submitted[0].body) == {"mode": "sync"}
     assert {k.lower(): v for k, v in submitted[0].headers}[b"x-fastpath"] == b"sync"
 
-    async_outcome = _try_submit_native_special_return(
+    async_outcome = _dispatch_special_return(
         BackgroundResponse(
             content={"mode": "async"},
             background=async_task,
@@ -663,7 +660,7 @@ async def test_background_response_native_special_return_fastpath(monkeypatch: p
             headers={"X-Fastpath": "async"},
         ),
         request_id=402,
-        default_status=200,
+        submit=fake_submit,
     )
     assert inspect.iscoroutine(async_outcome)
     assert events == ["submit:401", "sync_task", "submit:402"]

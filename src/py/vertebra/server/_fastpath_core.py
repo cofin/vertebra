@@ -37,12 +37,10 @@ __all__ = (
     "get_fastpath_providers",
     "has_custom_exception_handlers",
     "parse_bool_query",
-    "parse_lenient_bool_query",
     "register_fastpath_provider",
     "resolve_fastpath_provider",
     "resolve_scalar_query_converter",
     "resolve_wsgi_relative_path",
-    "scalar_query_converter",
     "serialize_buffered_response",
     "serialize_fastpath_special_result",
     "serialize_litestar_http_exception",
@@ -296,11 +294,6 @@ def parse_bool_query(raw: str) -> bool:
     raise ValueError(msg)
 
 
-def parse_lenient_bool_query(raw: str) -> bool:
-    """Parse a truthy boolean query token leniently."""
-    return raw.strip().lower() in {"1", "true", "t", "yes", "y", "on"}
-
-
 def resolve_scalar_query_converter(annotation: Any) -> Callable[[str], Any] | None:
     """Resolve a strict scalar converter for ``annotation``, or ``None`` for non-scalar types."""
     if annotation is inspect.Parameter.empty or annotation is Any or annotation is str:
@@ -328,17 +321,6 @@ def resolve_scalar_query_converter(annotation: Any) -> Callable[[str], Any] | No
     if isinstance(annotation, type) and issubclass(annotation, enum.Enum):
         return _make_enum_query_converter(annotation)
     return None
-
-
-def scalar_query_converter(annotation: Any) -> Callable[[str], Any]:
-    """Resolve a scalar query converter defaulting unknown annotations to ``str``."""
-    if annotation is int:
-        return int
-    if annotation is float:
-        return float
-    if annotation is bool:
-        return parse_lenient_bool_query
-    return str
 
 
 def coerce_path_param(raw: str, converter: str) -> Any:

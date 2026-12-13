@@ -411,9 +411,10 @@ def test_exception_dispatch_context_flags_overrides_and_merge_route() -> None:
     assert ctx.has_async_exception_hooks is True
     assert ctx.has_custom_pipeline is True
 
-    with_error_handler = ctx.with_overrides(error_handler=_worker_error_handler)
+    with_error_handler = ExceptionDispatchContext(
+        exception_handlers={500: _async_handler}, before_send=(_sync_before_send,), error_handler=_worker_error_handler
+    )
     assert with_error_handler.error_handler is _worker_error_handler
-    assert with_error_handler.with_overrides(error_handler=None) is with_error_handler
 
     assert with_error_handler.merge_route(None) is with_error_handler
 

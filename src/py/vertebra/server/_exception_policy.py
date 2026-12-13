@@ -86,49 +86,6 @@ class ExceptionDispatchContext(msgspec.Struct, frozen=True):
         msgspec.structs.force_setattr(self, "has_async_exception_hooks", async_exc)
         msgspec.structs.force_setattr(self, "has_custom_pipeline", custom)
 
-    def with_overrides(
-        self,
-        *,
-        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
-        after_exception: Sequence[AfterExceptionHookHandler] | None = None,
-        before_send: Sequence[BeforeSendHookHandler] | None = None,
-        debug: bool | None = None,
-        error_handler: Callable[..., Any] | None = None,
-        type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
-    ) -> ExceptionDispatchContext:
-        """Return a new context merging provided overrides and recomputing hook flags."""
-        if (
-            exception_handlers is None
-            and after_exception is None
-            and before_send is None
-            and debug is None
-            and error_handler is None
-            and type_encoders is None
-        ):
-            return self
-        merged_handlers: Mapping[int | type[Exception], ExceptionHandler] = (
-            {**self.exception_handlers, **exception_handlers}
-            if exception_handlers is not None
-            else self.exception_handlers
-        )
-        merged_after = tuple(after_exception) if after_exception is not None else self.after_exception
-        merged_before = tuple(before_send) if before_send is not None else self.before_send
-        merged_debug = bool(debug) if debug is not None else self.debug
-        merged_error_handler = error_handler if error_handler is not None else self.error_handler
-        merged_encoders: Mapping[Any, Callable[[Any], Any]] | None
-        if type_encoders is not None:
-            merged_encoders = {**self.type_encoders, **type_encoders} if self.type_encoders else dict(type_encoders)
-        else:
-            merged_encoders = self.type_encoders
-        return ExceptionDispatchContext(
-            exception_handlers=merged_handlers,
-            after_exception=merged_after,
-            before_send=merged_before,
-            debug=merged_debug,
-            error_handler=merged_error_handler,
-            type_encoders=merged_encoders,
-        )
-
     def merge_route(self, route_ctx: ExceptionDispatchContext | None) -> ExceptionDispatchContext:
         """Merge a route-scoped context over this context while preserving error_handler."""
         if route_ctx is None or (

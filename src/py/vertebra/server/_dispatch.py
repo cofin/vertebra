@@ -2,7 +2,6 @@
 
 import asyncio
 import contextvars
-import dataclasses
 import functools
 import inspect
 import types
@@ -11,7 +10,6 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Annotated, Any, Union, cast, get_args, get_origin, get_type_hints
 
 import msgspec
-from msgspec.inspect import is_struct
 
 import vertebra._vertebra as _native_ext
 from vertebra._vertebra import (
@@ -43,7 +41,6 @@ from vertebra.server._handler_spec import (
 from vertebra.server._responses import (
     _DEFAULT_CONTENT_TYPE,
     _DEFAULT_EXCEPTION_CONTEXT,
-    _DIRECT_SUBMIT_TYPES,
     _RETURN_KIND_BYTES,
     _RETURN_KIND_DIRECT_SUBMIT,
     _RETURN_KIND_OTHER,
@@ -74,6 +71,7 @@ from vertebra.server._responses import (
     submit_response,
     submit_response_raw,
 )
+from vertebra.server._responses import _DIRECT_SUBMIT_TYPES as _DIRECT_SUBMIT_TYPES
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.type_guards import unwrap_type_alias
 
@@ -86,7 +84,6 @@ __all__ = (
     "_compile_worker_middleware_pipeline",
     "_discovery_response",
     "_run_worker_middleware_request",
-    "_try_submit_native_special_return",
     "compile_flattened_mount_spec",
     "dispatch_batch",
     "get_worker_executor",
@@ -550,24 +547,6 @@ _WORKER_MW_BG_TASKS: contextvars.ContextVar[list[Any] | None] = contextvars.Cont
 )
 
 
-def _try_submit_native_special_return(
-    raw: Any,
-    request_id: int,
-    default_status: int = 200,
-) -> bool | Coroutine[Any, Any, None]:
-    """Handle streaming, Arrow, storage, background, buffered struct, or tuple returns from drive_native_batch."""
-    if _is_background_response(raw):
-        return _dispatch_special_return(raw, request_id, submit_response, status_code=default_status)
-    if isinstance(raw, _DIRECT_SUBMIT_TYPES):
-        return _dispatch_special_return(raw, request_id, submit_response, status_code=default_status)
-    if is_struct(raw):
-        if getattr(type(raw), "to_fastpath_tuple", None) is None:
-            return False
-    elif dataclasses.is_dataclass(raw):
-        return False
-    return _dispatch_special_return(raw, request_id, submit_response, status_code=default_status)
-
-
 def _dispatch_app_middleware_partition(
     partitioned: BatchDispatchPlan,
     *,
@@ -795,7 +774,7 @@ def _build_middleware_batch_coros(
         pipeline = _compile_worker_middleware_pipeline(
             app_middleware, batch_handlers, dispatch_ctx, executor, contexts_premerged=contexts_premerged
         )
-    coros = [
+    coros: list[Coroutine[Any, Any, None]] = [
         _run_worker_middleware_request(pipeline, request, dispatch_ctx, submit_response)
         for group in groups
         for _, request, _ in group

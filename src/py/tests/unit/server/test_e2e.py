@@ -16,7 +16,7 @@ from vertebra.server._dispatch import (
 )
 from vertebra.server._handler_spec import compile_handler_table
 from vertebra.server._loops import EventLoopPool
-from vertebra.server._mounts import _build_mount_adapters
+from vertebra.server._mounts import _instantiate_mount_runners
 from vertebra.server._protocol import detect_interface
 from vertebra.server._wsgi._adapter import WsgiAdapter
 
@@ -161,24 +161,24 @@ def test_mount_dispatch_native_handler_takes_priority() -> None:
     assert result.body == b"native wins"
 
 
-def test_build_mount_adapters_auto_detection_wsgi() -> None:
+def test_instantiate_mount_runners_auto_detection_wsgi() -> None:
     def wsgi_app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
         return []
 
-    result = _build_mount_adapters([("/wsgi", wsgi_app, "auto")])
+    result = _instantiate_mount_runners([("/wsgi", wsgi_app, "auto")])
     assert result[0][2] == "wsgi"
 
 
-def test_build_mount_adapters_auto_detection_asgi() -> None:
+def test_instantiate_mount_runners_auto_detection_asgi() -> None:
     async def asgi_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
         pass
 
-    result = _build_mount_adapters([("/asgi", asgi_app, "auto")])
+    result = _instantiate_mount_runners([("/asgi", asgi_app, "auto")])
     assert result[0][2] == "asgi"
 
 
-def test_build_mount_adapters_explicit_protocol_preserved() -> None:
-    result = _build_mount_adapters([("/x", lambda: None, "wsgi")])
+def test_instantiate_mount_runners_explicit_protocol_preserved() -> None:
+    result = _instantiate_mount_runners([("/x", lambda: None, "wsgi")])
     assert result[0][2] == "wsgi"
 
 

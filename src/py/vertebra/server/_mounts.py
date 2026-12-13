@@ -42,7 +42,7 @@ __all__ = (
     "VALID_MOUNT_PROTOCOLS",
     "MountSpec",
     "WorkerStartupError",
-    "_build_mount_adapters",
+    "_instantiate_mount_runners",
     "build_mounted_app_from_env",
     "deserialize_mount_specs",
     "load_mounts_pyproject_config",
@@ -595,14 +595,6 @@ def _instantiate_mount_runners(
             msg = f"Unknown mount protocol: {resolved!r}"
             raise ValueError(msg)
     return result
-
-
-def _build_mount_adapters(
-    mounts: Sequence[tuple[str, Any, str]],
-    loop: EventLoopPool | None = None,
-) -> list[tuple[str, Any, str]]:
-    """Instantiate mount adapters for ``mounts`` using an ``EventLoopPool``."""
-    return _instantiate_mount_runners(mounts, loop)
 
 
 def __getattr__(name: str) -> Any:

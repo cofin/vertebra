@@ -114,7 +114,6 @@ from vertebra.server._websocket_routes import WebSocketRouter
 from vertebra.server._wsgi._adapter import WsgiAdapter
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, WorkerRunner
 from vertebra.server.platform import (
-    CgroupQuota,
     LameDuckController,
     SHMAllocationPolicy,
     ZPagesRegistry,
@@ -158,7 +157,6 @@ class Worker:
         "_app_obj",
         "_batch_timeout_ms",
         "_before_extensions",
-        "_cgroup_quota",
         "_discovery_documents",
         "_exception_context",
         "_gil_report",
@@ -258,7 +256,6 @@ class Worker:
         self._zpage_tasks: set[asyncio.Task[Any]] = set()
         self._realtime: RealtimeConnections | None = None
         self._ws_bridge: AsgiWebSocketRegistry | None = None
-        self._cgroup_quota: CgroupQuota | None = None
         self._gil_report: GilAuditReport | None = None
         self._zpages.register_worker(self._loop_pool_name, self._lame_duck, state="starting")
 
@@ -285,11 +282,6 @@ class Worker:
         `VERTEBRA_LOOP_TELEMETRY` is `1` or `true`.
         """
         return self._loop_recorder
-
-    @property
-    def cgroup_quota(self) -> CgroupQuota | None:
-        """Return the detected cgroup v2 CPU quota."""
-        return self._cgroup_quota
 
     @property
     def gil_report(self) -> GilAuditReport | None:
@@ -343,7 +335,6 @@ class Worker:
     def _setup_runtime(self) -> _WorkerRuntime:
         """Validate environment, initialize transport, compile handlers, resolve mounts, and create loop pool and executor."""
         self._shm_policy.validate_environment()
-        self._cgroup_quota = CgroupQuota.detect()
         self._gil_report = GilAuditReport.audit(before_extensions=self._before_extensions)
 
         worker_idx = int(os.environ.get("VERTEBRA_WORKER_ID", "0"))

@@ -904,7 +904,7 @@ async def test_drive_native_batch_propagates_encoder_type_error(
 async def test_drive_native_batch_routes_inertia_struct_special_return(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """InertiaHttpResponse continues routing through _try_submit_native_special_return via to_fastpath_tuple."""
+    """drive_native_batch finalizes InertiaHttpResponse through to_fastpath_tuple."""
     init_transport()
     loop = asyncio.get_running_loop()
     submitted: list[Response] = []
