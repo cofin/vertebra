@@ -713,18 +713,26 @@ def _export_web_bundle(plugin: AgentPlugin, tmp_path: Path) -> Path:
 
 
 def _node_command() -> list[str] | None:
+    """Start Node directly so teardown signals the server even when PATH points to a shim."""
     node = shutil.which("node")
     if node is None:
         return None
-    completed = subprocess.run([node, "--version"], capture_output=True, text=True, check=False, timeout=10)
-    match = re.fullmatch(r"v(\d+)\.(\d+)\.\d+", completed.stdout.strip())
-    if match is None:
+    completed = subprocess.run(
+        [node, "-p", r'process.version + "\n" + process.execPath'],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    version_text, _, executable = completed.stdout.strip().partition("\n")
+    match = re.fullmatch(r"v(\d+)\.(\d+)\.\d+", version_text)
+    if completed.returncode or match is None or not executable:
         return None
     version = (int(match.group(1)), int(match.group(2)))
     if version >= (23, 6):
-        return [node]
+        return [executable]
     if version >= (22, 6):
-        return [node, "--experimental-strip-types"]
+        return [executable, "--experimental-strip-types"]
     return None
 
 
@@ -810,9 +818,10 @@ async def _run_generated_server(command: list[str], bundle_dir: Path, env: Mappi
         except TimeoutError:
             process.kill()
             await process.wait()
-        if drain is not None:
-            drain.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+        async with asyncio.timeout(5.0):
+            if drain is None:
+                await _drain(stdout)
+            else:
                 await drain
 
 
