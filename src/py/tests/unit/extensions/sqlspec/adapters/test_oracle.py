@@ -27,6 +27,7 @@ from tests.unit.db.adapters.oracle._doubles import (
 from tests.unit.extensions.sqlspec._doubles import TrackingStream
 from tests.unit.extensions.sqlspec.adapters._doubles import ADKExecResult
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.oracle import AsyncOracleDriver, OracleConfig, SyncOracleDriver
 from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.adapters.oracle import (
@@ -56,6 +57,7 @@ from vertebra.extensions.sqlspec.adapters.oracle import (
 from vertebra.extensions.sqlspec.adapters.oracle.adk import OracleADKConfig
 from vertebra.extensions.sqlspec.adapters.oracle.core import build_oracle_statement_config
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import decode_json, decode_msgpack
 
 
 class _FakeOracleCursor:
@@ -766,7 +768,16 @@ class _CountingOracleSyncDriverProxy:
         self.config = inner.config
         self.counts: dict[str, int] = {}
         self.checkout_calls: int = 0
-        self._last_out_binds: Any = None
+        self.execute_with_description = inner.execute_with_description
+        self.execute_dml = inner.execute_dml
+
+    @property
+    def _last_out_binds(self) -> Any:
+        return self._inner.out_binds
+
+    @_last_out_binds.setter
+    def _last_out_binds(self, value: Any) -> None:
+        self._inner._last_out_binds = value
 
     @contextlib.contextmanager
     def checkout_cursor(self, *, lazy_begin: bool = False) -> Generator[_CountingOracleSyncCursor]:
@@ -787,7 +798,16 @@ class _CountingOracleAsyncDriverProxy:
         self.config = inner.config
         self.counts: dict[str, int] = {}
         self.checkout_calls: int = 0
-        self._last_out_binds: Any = None
+        self.execute_with_description = inner.execute_with_description
+        self.execute_dml = inner.execute_dml
+
+    @property
+    def _last_out_binds(self) -> Any:
+        return self._inner.out_binds
+
+    @_last_out_binds.setter
+    def _last_out_binds(self, value: Any) -> None:
+        self._inner._last_out_binds = value
 
     @contextlib.asynccontextmanager
     async def checkout_cursor(self, *, lazy_begin: bool = False) -> AsyncGenerator[_CountingOracleAsyncCursor]:
@@ -844,10 +864,10 @@ class _OracleMatrixStubClient(_StubSyncOracleClient):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
-async def test_oracle_sqlspec_native_cursor_cache_hit_rows_dml_many_returning_and_errors(
+async def test_oracle_sqlspec_single_call_rows_dml_many_returning_and_errors(
     is_async_mode: bool,
 ) -> None:
-    """Verify Oracle SQLSpec adapter uses native cursors for cache-hit select, DML, many, RETURNING, and errors."""
+    """Cache hits avoid cursors on SELECT and retain cursor semantics for batched writes and OUT binds."""
 
     if not is_async_mode:
         stub_client = _OracleMatrixStubClient()
@@ -861,8 +881,7 @@ async def test_oracle_sqlspec_native_cursor_cache_hit_rows_dml_many_returning_an
 
         second = session.select("SELECT 1 AS a FROM dual")
         assert second == [{"a": 1}]
-        assert proxy.counts.get("execute") == 1
-        assert proxy.counts.get("fetchall") == 1
+        assert proxy.counts == {}
 
         typed_res = session.execute("UPDATE items SET name = :name", name=TypedParameter("updated", str))
         assert typed_res.rows_affected == 2
@@ -898,8 +917,7 @@ async def test_oracle_sqlspec_native_cursor_cache_hit_rows_dml_many_returning_an
 
     second = await async_session.select("SELECT 1 AS a FROM dual")
     assert second == [{"a": 1}]
-    assert async_proxy.counts.get("execute") == 1
-    assert async_proxy.counts.get("fetchall") == 1
+    assert async_proxy.counts == {}
 
     typed_res = await async_session.execute("UPDATE items SET name = :name", name=TypedParameter("updated", str))
     assert typed_res.rows_affected == 2
@@ -1058,25 +1076,28 @@ async def _run_oracle_execute(adapter: Any, mode: str, sql: str, *parameters: An
     ],
     ids=["select", "update"],
 )
-async def test_oracle_cache_hit_makes_one_adapter_call_and_one_checkout(
+async def test_oracle_cache_hit_makes_one_native_call_without_checkout(
     mode: str,
     sql: str,
     expected_key: str,
     other_key: str,
 ) -> None:
-    """Verify a cached statement calls one adapter callable and checks out one cursor."""
-    adapter, proxy, _ = _build_oracle_cache_hit_fixture(mode, client_factory=_OracleMatrixStubClient)
+    """A cached query or write invokes its native method without checking out a cursor."""
+    adapter, proxy, client = _build_oracle_cache_hit_fixture(mode, client_factory=_OracleMatrixStubClient)
     counts = _wrap_oracle_cache_hit_state(adapter, mode)
 
     await _run_oracle_execute(adapter, mode, sql)
     before_checkouts = proxy.checkout_calls
+    client.calls.clear()
     counts["fetch"] = 0
     counts["dml"] = 0
 
     await _run_oracle_execute(adapter, mode, sql)
     assert counts[expected_key] == 1
     assert counts[other_key] == 0
-    assert proxy.checkout_calls == before_checkouts + 1
+    assert proxy.checkout_calls == before_checkouts
+    operation = "fetch_rows" if expected_key == "fetch" else "execute_dml"
+    assert [name for name, _ in client.calls].count(operation) == 1
 
 
 @pytest.mark.anyio
@@ -1176,6 +1197,52 @@ async def test_oracle_cache_hit_records_out_binds(mode: str) -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_cached_out_vars_require_cursors(mode: str) -> None:
+    """An OUT descriptor on a cached statement still populates the variable and the connection."""
+    adapter, proxy, _ = _build_oracle_cache_hit_fixture(mode, client_factory=_OracleMatrixStubClient)
+    sql = "INSERT INTO items (name) VALUES (:name) RETURNING id INTO :id"
+    _, run_dml, _ = adapter._cache_hit_state
+    out = _oracle_native.OracleOutBindVar("NUMBER")
+    result = run_dml(sql, {"name": "b", "id": out})
+    rowcount, _ = result if mode == "sync" else await result
+    assert proxy.checkout_calls == 1
+    assert rowcount == 1
+    assert out.getvalue() == 42
+    assert proxy.out_binds == {"id": 42}
+    await _run_oracle_execute(adapter, mode, "SELECT 1 AS a FROM dual")
+    proxy._last_out_binds = {"id": 99}
+    before = proxy.checkout_calls
+    await _run_oracle_execute(adapter, mode, "SELECT 1 AS a FROM dual")
+    assert proxy.checkout_calls == before
+    assert proxy.out_binds is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_execute_response_and_sessionless_options(mode: str) -> None:
+    """Response options leave ordinary bind names available and reject incompatible sessionless requests."""
+    adapter, proxy, client = _build_oracle_cache_hit_fixture(mode, client_factory=_OracleMatrixStubClient)
+    sql = "SELECT 1 AS a FROM dual"
+    json = await _run_oracle_execute(adapter, mode, sql, return_format="json_bytes", response_status=201)
+    packed = await _run_oracle_execute(adapter, mode, sql, return_format="msgpack_bytes", response_status=202)
+    assert isinstance(json, RawJsonResponse)
+    assert isinstance(packed, RawMsgPackResponse)
+    assert (json.status, packed.status) == (201, 202)
+    assert decode_json(json) == decode_msgpack(packed) == [{"a": 1}]
+    await _run_oracle_execute(adapter, mode, "SELECT :response_status AS a FROM dual", response_status=22)
+    assert client.calls[-1][1]["params"] == {"response_status": 22}
+    before = proxy.checkout_calls
+    client.calls.clear()
+    with pytest.raises(ValueError, match="return_format cannot be combined"):
+        await _run_oracle_execute(adapter, mode, sql, return_format="json_bytes", suspend_on_success=True)
+    with pytest.raises(ValueError, match="json_decode_mode"):
+        await _run_oracle_execute(adapter, mode, sql, json_decode_mode="bad", suspend_on_success=True)
+    assert proxy.checkout_calls == before
+    assert client.calls == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_oracle_cache_hit_not_registered_with_execution_args(
     mode: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -1266,7 +1333,7 @@ async def test_oracle_cache_hit_errors_match_method_path(mode: str) -> None:
     assert type(exec_exc_info.value) is type(method_exc_info.value)
     assert exec_exc_info.value.__cause__ is exec_native_err
     assert counts["dml"] == 1
-    assert exec_proxy.checkout_calls == before_checkouts + 1
+    assert exec_proxy.checkout_calls == before_checkouts
 
 
 @pytest.mark.anyio

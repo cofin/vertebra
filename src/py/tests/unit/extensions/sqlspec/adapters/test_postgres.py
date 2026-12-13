@@ -8,6 +8,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, ClassVar, cast
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlspec.config import ADKConfig
@@ -21,6 +22,7 @@ from tests.unit.extensions.sqlspec._doubles import TrackingStream
 from tests.unit.extensions.sqlspec.adapters._doubles import ADKExecResult
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig, SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.types import PostgresQueryResult
+from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.adapters import (
     PostgresAsyncConfig,
     PostgresSyncConfig,
@@ -49,6 +51,28 @@ from vertebra.extensions.sqlspec.adapters.postgres import (
     PostgresSyncADKStore,
 )
 from vertebra.extensions.sqlspec.adapters.postgres.adk import PostgresADKConfig
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+async def test_postgres_inherits_direct_cached_calls(async_mode: bool) -> None:
+    """The PostgreSQL adapter registers the native pair without a cursor wrapper."""
+    driver_type = SQLSpecPostgresAsyncDriver if async_mode else SQLSpecPostgresSyncDriver
+    base = BaseAsyncDriver if async_mode else BaseSyncDriver
+    native = Mock(spec=["execute_with_description", "execute_dml", "cursor"])
+    make_call = AsyncMock if async_mode else Mock
+    native.execute_with_description = make_call(return_value=([(7,)], ("n",)))
+    native.execute_dml = make_call(return_value=(2, None))
+    driver = driver_type(native)
+    assert driver_type._cache_hit_callables is base._cache_hit_callables
+    fetch, dml, _ = driver._cache_hit_state
+    assert fetch is native.execute_with_description
+    assert dml is native.execute_dml
+    rows = fetch("SELECT 7 AS n", ())
+    update = dml("UPDATE t SET n = 7", ())
+    assert (await rows if async_mode else rows) == ([(7,)], ("n",))
+    assert (await update if async_mode else update) == (2, None)
+    native.cursor.assert_not_called()
 
 
 class _PostgresForwardingSpySyncContext:
