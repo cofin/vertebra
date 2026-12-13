@@ -90,23 +90,23 @@ async def test_base_native_kv_store_l1_lru_eviction_and_zero_disable() -> None:
     assert await store.get("k0") == b"v0"
     for idx in range(4, 6):
         await store.set(f"k{idx}", f"v{idx}".encode())
-        assert len(store._l1_cache) <= 4
-    assert list(store._l1_cache.keys()) == ["vertebra:k3", "vertebra:k0", "vertebra:k4", "vertebra:k5"]
+        assert len(store._entries) <= 4
+    assert list(store._entries.keys()) == ["vertebra:k3", "vertebra:k0", "vertebra:k4", "vertebra:k5"]
 
     for idx in range(6, 9):
         await store.set(f"k{idx}", f"v{idx}".encode())
-        assert len(store._l1_cache) == 4
+        assert len(store._entries) == 4
     assert await store.get("k6") == b"v6"
     await store.set("k9", b"v9")
-    assert len(store._l1_cache) == 4
-    assert "vertebra:k6" in store._l1_cache
-    assert list(store._l1_cache.keys()) == ["vertebra:k7", "vertebra:k8", "vertebra:k6", "vertebra:k9"]
+    assert len(store._entries) == 4
+    assert "vertebra:k6" in store._entries
+    assert list(store._entries.keys()) == ["vertebra:k7", "vertebra:k8", "vertebra:k6", "vertebra:k9"]
 
     disabled = BaseKeyValueStore(max_l1_entries=0)
     await disabled.set("ephemeral", b"123")
-    assert len(disabled._l1_cache) == 0
+    assert len(disabled._entries) == 0
     assert await disabled.get("ephemeral") is None
-    assert len(disabled._l1_cache) == 0
+    assert len(disabled._entries) == 0
 
 
 class _RecordingDriver:
@@ -185,7 +185,7 @@ def test_base_key_value_store_l1_cache_thread_safety() -> None:
         futures = [executor.submit(worker, i) for i in range(4)]
         for fut in futures:
             fut.result()
-    assert len(store._l1_cache) <= 64
+    assert len(store._entries) <= 64
 
 
 def test_vertebra_app_import_defers_optional_stores_and_server_mounts() -> None:

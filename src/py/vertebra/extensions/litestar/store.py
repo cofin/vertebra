@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Self, cast
 
 from vertebra.cache import AsyncCacheStore
+from vertebra.cache._backends import ttl_seconds
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
 from vertebra.db.adapters.valkey import AsyncValkeyDriver, ValkeyConfig
 from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
@@ -133,7 +134,7 @@ def swap_response_cache_store(
 class _AsyncCacheStoreAdapter:
     """Litestar Store adapter delegating key-value operations to ``AsyncCacheStore``."""
 
-    __slots__ = ("_cache", "_capacity", "_client_tracking", "_driver", "_key_prefix")
+    __slots__ = ("_cache", "_capacity", "_client_tracking", "_key_prefix", "_l1_url", "_url")
 
     def __init__(
         self,
@@ -153,31 +154,27 @@ class _AsyncCacheStoreAdapter:
         )
         self._client_tracking = client_tracking
         self._capacity = capacity
-        self._cache = AsyncCacheStore(
-            url,
-            l1_url=l1_url,
-            capacity=capacity,
-            key_prefix=f"{self._key_prefix}:",
-        )
+        self._url = url
+        self._l1_url = l1_url
+        prefix = f"{self._key_prefix}:"
         if driver is not None:
-            self._cache._state = None
-            self._cache._driver = driver
-            self._cache._scheme = "redis"
-            if self._cache._l1 is None:
-                self._cache._l1 = AsyncCacheStore(
-                    "memory://",
-                    capacity=capacity,
-                    key_prefix=f"{self._key_prefix}:",
-                )
-        active_driver = driver if driver is not None else self._cache._driver
-        self._driver = active_driver
-        if self._client_tracking and active_driver is not None and hasattr(active_driver, "add_invalidation_listener"):
-            active_driver.add_invalidation_listener(self._on_driver_invalidate)
+            self._cache = AsyncCacheStore.from_driver(
+                driver,
+                key_prefix=prefix,
+                capacity=capacity,
+                client_tracking=client_tracking,
+                is_valkey=isinstance(driver, AsyncValkeyDriver),
+            )
+        else:
+            self._cache = AsyncCacheStore(url, l1_url=l1_url, capacity=capacity, key_prefix=prefix)
+            active = self._cache.driver
+            if client_tracking and active is not None and hasattr(active, "add_invalidation_listener"):
+                active.add_invalidation_listener(self._cache.invalidate_l1)
 
     @property
     def driver(self) -> Any:
         """Underlying Valkey or Redis driver when configured."""
-        return self._driver
+        return self._cache.driver
 
     @property
     def key_prefix(self) -> str:
@@ -191,8 +188,9 @@ class _AsyncCacheStoreAdapter:
         child = self.__class__.__new__(self.__class__)
         _AsyncCacheStoreAdapter.__init__(
             child,
-            url="memory://",
-            driver=self._driver,
+            url=self._url,
+            l1_url=self._l1_url,
+            driver=self.driver,
             client_tracking=self._client_tracking,
             capacity=self._capacity,
             _validated_prefix=child_prefix,
@@ -221,23 +219,11 @@ class _AsyncCacheStoreAdapter:
     ) -> None:
         """Store value under key with an optional expiration duration."""
         raw = value.encode("utf-8") if isinstance(value, str) else bytes(value)
-        ttl_ms = self._ttl_milliseconds(expires_in)
-        ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
-        await self._cache.set(key, raw, ttl=ttl_s)
+        await self._cache.set(key, raw, ttl=ttl_seconds(expires_in))
 
     async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
-        """Retrieve bytes for key if present and unexpired, optionally renewing TTL."""
-        value = await self._cache.get(key)
-        if value is None:
-            return None
-
-        if renew_for is not None:
-            ttl_ms = self._ttl_milliseconds(renew_for)
-            ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
-            remaining = await self._remaining_ttl_seconds(key)
-            if remaining is not None and ttl_s is not None:
-                await self._cache.touch(key, ttl=ttl_s)
-        return value
+        """Renew expiring entries only, preserving permanent keys."""
+        return await self._cache.get_and_renew(key, renew_for=ttl_seconds(renew_for), renew_only_expiring=True)
 
     async def delete(self, key: str) -> None:
         """Delete key from the store if present."""
@@ -253,7 +239,7 @@ class _AsyncCacheStoreAdapter:
 
     async def expires_in(self, key: str) -> int | None:
         """Return remaining TTL in seconds, or None when missing or expired."""
-        remaining = await self._remaining_ttl_seconds(key)
+        remaining = await self._cache.remaining_ttl(key)
         if remaining is None:
             return None
         return max(0, int(remaining))
@@ -266,12 +252,10 @@ class _AsyncCacheStoreAdapter:
         """Store multiple key-value pairs with an optional shared expiration duration."""
         if not mapping:
             return
-        ttl_ms = self._ttl_milliseconds(expires_in)
-        ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
         encoded = {
             key: value.encode("utf-8") if isinstance(value, str) else bytes(value) for key, value in mapping.items()
         }
-        await self._cache.set_many(encoded, ttl=ttl_s)
+        await self._cache.set_many(encoded, ttl=ttl_seconds(expires_in))
 
     async def get_many(self, keys: Sequence[str]) -> dict[str, bytes | None]:
         """Retrieve multiple keys in a single batch dictionary."""
@@ -284,51 +268,6 @@ class _AsyncCacheStoreAdapter:
         """Close the underlying cache store and driver connections."""
         await self._cache.aclose()
 
-    def _make_key(self, key: str) -> str:
-        return f"{self._key_prefix}:{key}"
-
-    @staticmethod
-    def _ttl_milliseconds(expires_in: int | timedelta | None) -> int | None:
-        if expires_in is None:
-            return None
-        seconds = expires_in.total_seconds() if isinstance(expires_in, timedelta) else float(expires_in)
-        if seconds <= 0:
-            raise ValueError("expires_in must be a positive duration")
-        return math.ceil(seconds * 1000)
-
-    async def _remaining_ttl_seconds(self, key: str) -> float | None:
-        if self._cache._state is not None:
-            hit = self._cache._state.get_with_expiry(key, record_stats=False)
-            if hit is None or hit[1] is None:
-                return None
-            remaining = hit[1] - self._cache._clock()
-            return None if remaining <= 0 else remaining
-        if self._cache._l1 is not None and self._cache._l1._state is not None:
-            hit = self._cache._l1._state.get_with_expiry(key, record_stats=False)
-            if hit is not None:
-                if hit[1] is None:
-                    return None
-                remaining = hit[1] - self._cache._l1._clock()
-                if remaining > 0:
-                    return remaining
-                return None
-        if self._cache._driver is not None and hasattr(self._cache._driver, "pttl"):
-            pttl_ms = await self._cache._driver.pttl(self._make_key(key))
-            if pttl_ms in (-2, -1):
-                return None
-            return max(0.0, pttl_ms / 1000.0)
-        return None
-
-    def _on_driver_invalidate(self, keys: Any) -> None:
-        prefix = f"{self._key_prefix}:"
-        if self._cache._l1 is None or self._cache._l1._state is None:
-            return
-        l1_state = self._cache._l1._state
-        for key in keys:
-            str_key = key.decode("utf-8") if isinstance(key, bytes) else str(key)
-            short_key = str_key[len(prefix) :] if str_key.startswith(prefix) else str_key
-            l1_state.delete(short_key)
-
 
 class _MemoryStoreImpl(_AsyncCacheStoreAdapter):
     """Litestar store backed by AsyncCacheStore with optional Valkey/Redis backing."""
@@ -339,12 +278,15 @@ class _MemoryStoreImpl(_AsyncCacheStoreAdapter):
         self,
         *,
         driver: Any = None,
+        url: str = "memory://",
+        l1_url: str | None = None,
         key_prefix: str = "vertebra",
         client_tracking: bool = False,
         capacity: int = 2048,
     ) -> None:
         super().__init__(
-            url="memory://",
+            url=url,
+            l1_url=l1_url,
             driver=driver,
             key_prefix=key_prefix,
             client_tracking=client_tracking,
