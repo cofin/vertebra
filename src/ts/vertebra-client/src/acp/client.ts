@@ -548,13 +548,21 @@ export class ACPClient {
 
   private failAllPending(error: ACPClientError): void {
     for (const entry of this.pending.values()) {
-      if (entry.timer !== null) {
-        clearTimeout(entry.timer);
-      }
+      clearTimeout(entry.timer);
       entry.cleanupAbort?.();
       entry.reject(error);
     }
     this.pending.clear();
+  }
+
+  private takePending(key: string): PendingRequest | undefined {
+    const pending = this.pending.get(key);
+    if (pending) {
+      this.pending.delete(key);
+      clearTimeout(pending.timer);
+      pending.cleanupAbort?.();
+    }
+    return pending;
   }
 
   private sendNotification(method: string, params: Record<string, unknown>): void {
@@ -577,27 +585,15 @@ export class ACPClient {
     const key = requestKey(id);
 
     return new Promise<unknown>((resolve, reject) => {
-      const cleanup = () => {
-        const pending = this.pending.get(key);
-        if (!pending) {
-          return;
-        }
-        this.pending.delete(key);
-        if (pending.timer !== null) {
-          clearTimeout(pending.timer);
-        }
-        pending.cleanupAbort?.();
-      };
-
       const timer = setTimeout(() => {
-        cleanup();
+        this.takePending(key);
         reject(new ACPClientError(`ACP request "${method}" timed out`, { code: ACP_REQUEST_CANCELLED }));
       }, this.requestTimeoutMs);
 
       let cleanupAbort: (() => void) | undefined;
       if (signal) {
         const onAbort = () => {
-          cleanup();
+          this.takePending(key);
           reject(new ACPClientError(`ACP request "${method}" aborted`, { code: ACP_REQUEST_CANCELLED }));
         };
         signal.addEventListener("abort", onAbort, { once: true });
@@ -611,7 +607,7 @@ export class ACPClient {
       try {
         this.sendFrame({ jsonrpc: "2.0", id, method, params });
       } catch (error) {
-        cleanup();
+        this.takePending(key);
         reject(
           error instanceof ACPClientError
             ? error
@@ -712,16 +708,10 @@ export class ACPClient {
       return;
     }
 
-    const key = requestKey(rawId);
-    const pending = this.pending.get(key);
+    const pending = this.takePending(requestKey(rawId));
     if (!pending) {
       return;
     }
-    this.pending.delete(key);
-    if (pending.timer !== null) {
-      clearTimeout(pending.timer);
-    }
-    pending.cleanupAbort?.();
 
     const settle = () => {
       if ("error" in frame && frame.error !== null && frame.error !== undefined) {
