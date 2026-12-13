@@ -1,7 +1,5 @@
 """Unit tests for the Litestar-to-Vertebra source-span-preserving AST codemod engine."""
 
-from __future__ import annotations
-
 import ast
 from pathlib import Path
 from typing import cast
@@ -9,7 +7,7 @@ from typing import cast
 import msgspec
 import pytest
 
-from vertebra.cli._convert_litestar import (
+from vertebra.cli._convert import (
     DEFAULT_EXCLUDED_DIRS,
     ConversionDiagnostic,
     ConversionMode,
@@ -509,6 +507,21 @@ def test_warning_and_info_diagnostics_cover_hooks_state_reserved_params_and_stat
     assert len(by_code["VTB208"]) == 6
     assert len(by_code["VTB209"]) == 1
     assert len(by_code["VTB210"]) == 4
+    ast.parse(converted)
+
+
+def test_request_body_import_survives_rewriting_first_statement() -> None:
+    """A new import and a replacement can both start at character zero."""
+    source = (
+        "from litestar.response import Response\n"
+        "import litestar as ls\n"
+        "@ls.post('/items')\n"
+        "def create(data: int) -> Response: ...\n"
+    )
+    converted, result = convert_source(source, path="create.py")
+    assert converted.startswith("from vertebra import RequestBody\nfrom vertebra._vertebra import Response\n")
+    assert "def create(data: RequestBody[int]) -> Response:" in converted
+    assert result.transforms_applied == 3
     ast.parse(converted)
 
 
