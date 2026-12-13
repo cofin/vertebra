@@ -20,8 +20,8 @@ from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
-    from vertebra.framework._app import Vertebra
     from vertebra.framework._config import AppConfig
+    from vertebra.framework.app import Vertebra
     from vertebra.framework.di import DIRegistry
     from vertebra.framework.queues.base import QueueBackendSettings
 

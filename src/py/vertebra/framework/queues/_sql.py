@@ -1,7 +1,5 @@
 """Shared store-backed helpers for SQL task queue backends."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 import time
@@ -123,7 +121,7 @@ def unpack_queue_settings(
     return store, sync_store, driver, sync_driver
 
 
-async def pop_dead_letter_entry(store: AsyncQueueStore, dlq_id: str) -> QueueEntry | None:
+async def pop_dead_letter_entry(store: "AsyncQueueStore", dlq_id: str) -> QueueEntry | None:
     """Invoke ``pop_dead_letter`` when supported by ``store``, otherwise fall back to ``get_entry``."""
     if isinstance(store, _DeadLetterPopCapable):
         result = store.pop_dead_letter(dlq_id)
@@ -137,7 +135,7 @@ async def pop_dead_letter_entry(store: AsyncQueueStore, dlq_id: str) -> QueueEnt
 class _DeadLetterPopCapable(Protocol):
     """Protocol for queue stores providing atomic dead-letter pop operations."""
 
-    def pop_dead_letter(self, job_id: str) -> QueueEntry | Awaitable[QueueEntry | None] | None:
+    def pop_dead_letter(self, job_id: str) -> "QueueEntry | Awaitable[QueueEntry | None] | None":
         """Atomically remove and return a dead-lettered queue entry."""
         ...
 
@@ -173,7 +171,7 @@ class _SqlQueueBackendBase:
         return envelope
 
     async def dequeue(
-        self, lanes: Sequence[TaskLane], *, batch_size: int = 1, timeout_seconds: float = 0.0
+        self, lanes: "Sequence[TaskLane]", *, batch_size: int = 1, timeout_seconds: float = 0.0
     ) -> list[TaskEnvelope]:
         """Claim ready task envelopes from the backing native queue store."""
         store = self._require_store()
@@ -490,39 +488,22 @@ class _SqlQueueBackendBase:
         key: str,
         task_id: str,
         *,
+        task_name: str = "",
         ttl_seconds: float | None = None,
     ) -> bool:
-        """Reserve a uniqueness identity key in the backing store when supported."""
-        store = self._require_store()
-        reserve_fn = getattr(store, "reserve_identity", None)
-        if callable(reserve_fn):
-            res = reserve_fn(key, job_id=task_id, ttl_seconds=ttl_seconds)
-            existing = await res if inspect.isawaitable(res) else res
-            return existing is None or existing is True
-        return True
+        """Reserve the task identity unless another job owns it."""
+        existing = await self._require_store().reserve_identity(
+            key, job_id=task_id, task_name=task_name, ttl_seconds=ttl_seconds
+        )
+        return existing is None
 
     async def has_identity(self, key: str) -> bool:
-        """Return True when an active reservation exists in the backing store."""
-        store = self._require_store()
-        has_fn = getattr(store, "has_identity", None)
-        if callable(has_fn):
-            res = has_fn(key)
-            val = await res if inspect.isawaitable(res) else res
-            return bool(val)
-        return False
+        """Return whether a reservation is active in the backing store."""
+        return await self._require_store().get_reservation(key) is not None
 
     async def reset_identity(self, key: str, *, expected_task_id: str | None = None) -> bool:
-        """Release a uniqueness identity reservation in the backing store."""
-        store = self._require_store()
-        reset_fn = getattr(store, "reset_identity", None)
-        if callable(reset_fn):
-            res = reset_fn(key, expected_job_id=expected_task_id)
-            return bool(await res if inspect.isawaitable(res) else res)
-        release_fn = getattr(store, "release_unique_key", None)
-        if callable(release_fn):
-            res = release_fn(key)
-            return bool(await res if inspect.isawaitable(res) else res)
-        return False
+        """Release a reservation only if the requested owner still holds it."""
+        return bool(await self._require_store().reset_identity(key, expected_job_id=expected_task_id))
 
     async def on_drain(self) -> None:
         """Optional drain lifecycle hook invoked when a worker enters lame-duck shutdown."""

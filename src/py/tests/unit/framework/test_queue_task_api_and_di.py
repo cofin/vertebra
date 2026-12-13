@@ -1,7 +1,5 @@
 """Unit tests for ergonomic callable @task, TaskResult, discovery, DI-in-tasks, uniqueness, and SQLite wiring."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 import math
@@ -17,6 +15,7 @@ import msgspec
 import pydantic
 import pytest
 
+from tests.unit.framework._queue_doubles import StatefulAsyncQueueStore
 from vertebra import Vertebra
 from vertebra.framework.di import (
     Dependency,
@@ -57,6 +56,7 @@ from vertebra.framework.queues import (
     task,
     task_identity,
 )
+from vertebra.framework.queues.service import identity
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, WorkerRunner
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -137,6 +137,39 @@ async def test_task_decorator_forms_direct_call_and_thread_offload() -> None:
 
     registry = get_task_registry()
     assert {"bare_async", "custom.multiply", "sync.inline"} <= set(registry)
+
+
+@pytest.mark.anyio
+async def test_cancellation_while_logging_start_releases_the_claim() -> None:
+    """A worker interrupted before invocation leaves the task available for another attempt."""
+    started = asyncio.Event()
+
+    class PausedBackend(MemoryQueueBackend):
+        __slots__ = ()
+
+        async def append_event(self, task_id: str, event_type: str, *args: Any, **kwargs: Any) -> None:
+            if event_type == "started" and not started.is_set():
+                started.set()
+                await asyncio.Event().wait()
+
+    @task
+    async def queued_work() -> int:
+        return 42
+
+    service = QueueService(backend=PausedBackend())
+    try:
+        service.register(queued_work)
+        envelope = await service.enqueue("queued_work")
+        worker = asyncio.create_task(service.run_next())
+        async with asyncio.timeout(5):
+            await started.wait()
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+        assert not service.mark_task_cancelled(envelope.task_id)
+        assert await service.run_next() == 42
+    finally:
+        await service.close()
 
 
 @pytest.mark.anyio
@@ -534,6 +567,120 @@ async def test_sqlite_backend_registration_and_legacy_envelope_decode() -> None:
     assert decoded.queue is None
     assert decoded.expires_at is None
     assert TaskRetryPolicy().max_retries == 3
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cleanup", ["terminal", "sync_rollback", "async_rollback"])
+async def test_late_cleanup_preserves_the_current_identity_owner(cleanup: str) -> None:
+    """A delayed cleanup from a previous attempt cannot evict a later owner."""
+    service = QueueService(backend=MemoryQueueBackend())
+
+    @task(unique_by="task")
+    async def unique_work() -> None:
+        pass
+
+    try:
+        service.register(unique_work)
+        previous = await service.enqueue("unique_work", key="once")
+        await service.run_next()
+        current = await service.enqueue("unique_work", key="once")
+        assert current.task_id != previous.task_id
+        if cleanup == "terminal":
+            await identity.release_terminal_identity(service, previous.task_id, envelope=previous)
+        elif cleanup == "sync_rollback":
+            identity.rollback_reservation_sync(service, "once", previous.task_id)
+        else:
+            await identity.rollback_reservation_async(service, "once", previous.task_id)
+        duplicate = await service.enqueue("unique_work", key="once")
+        assert duplicate.task_id == current.task_id
+    finally:
+        await service.close()
+
+
+@pytest.mark.anyio
+async def test_cancellation_before_reservation_returns_releases_unqueued_identity() -> None:
+    """A committed reservation must not prevent retry when its caller is cancelled."""
+    reserved = asyncio.Event()
+
+    class PausedBackend(MemoryQueueBackend):
+        __slots__ = ()
+
+        async def reserve_identity(self, key: str, task_id: str, *, ttl_seconds: float | None = None) -> bool:
+            acquired = await super().reserve_identity(key, task_id, ttl_seconds=ttl_seconds)
+            if not reserved.is_set():
+                reserved.set()
+                await asyncio.Event().wait()
+            return acquired
+
+    @task(unique_by="task")
+    async def unique_work() -> int:
+        return 42
+
+    backend = PausedBackend()
+    service = QueueService(backend=backend)
+    try:
+        service.register(unique_work)
+        async with asyncio.timeout(5):
+            producer = asyncio.create_task(service.enqueue("unique_work", key="once"))
+            await reserved.wait()
+            producer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await producer
+        assert not await backend.has_identity("once")
+        await service.enqueue("unique_work", key="once")
+        assert await service.run_next() == 42
+    finally:
+        await service.close()
+
+
+@pytest.mark.anyio
+async def test_failed_sync_enqueue_releases_sqlite_reservation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An insertion error cannot leave a permanent reservation for a missing job."""
+    backend = SQLiteQueueBackend(dsn="sqlite:///:memory:")
+    service = QueueService(backend=backend)
+
+    @task(unique_by="task")
+    async def unique_work() -> None:
+        pass
+
+    def fail_insert(self: SQLiteQueueBackend, envelope: TaskEnvelope) -> TaskEnvelope:
+        raise RuntimeError("insert failed")
+
+    try:
+        service.register(unique_work)
+        with monkeypatch.context() as patch:
+            patch.setattr(SQLiteQueueBackend, "enqueue_sync", fail_insert)
+            with pytest.raises(RuntimeError, match="insert failed"):
+                service.enqueue_sync("unique_work", key="once")
+        assert not await backend.has_identity("once")
+        accepted = service.enqueue_sync("unique_work", key="once")
+        record = await service.get_task(accepted.task_id)
+        assert record is not None
+        assert record.task_id == accepted.task_id
+    finally:
+        await service.close()
+
+
+@pytest.mark.anyio
+async def test_sql_service_persists_task_name_and_finds_reservations() -> None:
+    """The SQL queue adapter binds the owner and task name required by the store."""
+    store = StatefulAsyncQueueStore()
+    service = QueueService(QueueBackendSettings(kind="postgres", store=store))
+
+    @task(unique_by="task")
+    async def unique_work() -> None:
+        pass
+
+    try:
+        service.register(unique_work)
+        envelope = await service.enqueue("unique_work", key="once")
+        reservation = await store.get_reservation("once")
+        assert reservation is not None
+        assert (reservation.job_id, reservation.task_name) == (envelope.task_id, "unique_work")
+        assert isinstance(service.backend, QueueIdentityCapable)
+        assert await service.backend.has_identity("once")
+    finally:
+        await service.close()
 
 
 @pytest.mark.anyio

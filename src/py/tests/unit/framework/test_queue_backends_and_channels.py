@@ -108,7 +108,7 @@ def test_shm_update_retries_against_latest_record_and_stops_at_limit() -> None:
     ring.get_record.side_effect = [b"a", b"d", b"f"]
     ring.cas_record.side_effect = [False, True, False]
     updated = cas_record_update(ring, "k", decode=bytearray, encode=bytes, mutate=increment)
-    assert updated == b"e"
+    assert updated == bytearray(b"e")
     assert ring.cas_record.call_args_list == [call("k", b"a", b"b"), call("k", b"d", b"e")]
     assert cas_record_update(ring, "k", decode=bytearray, encode=bytes, mutate=increment, max_attempts=1) is None
     assert ring.get_record.call_count == 3
