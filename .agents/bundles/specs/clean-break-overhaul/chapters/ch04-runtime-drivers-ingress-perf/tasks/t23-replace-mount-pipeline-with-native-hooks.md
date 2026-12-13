@@ -6,11 +6,10 @@ title: "Replace pure-Python _mount_pipeline.py shims with native Rust mount hook
 description: "Rewrite src/py/vertebra/server/_mount_pipeline.py onto native Rust AsgiStreamChannel, WsgiMountCapture, and RsgiMountProtocol hooks, deleting pure-Python protocol shims while keeping MiddlewareMountRunner and wrap_mount_runners intact."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
-  - "ch04:t19"
   - "ch04:t21"
   - "ch04:t22"
 read_set:
@@ -30,7 +29,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e7d3d730
 sources:
   - id: mount-pipeline
     resource: "repo:src/py/vertebra/server/_mount_pipeline.py::MiddlewareMountRunner"

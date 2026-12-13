@@ -6,7 +6,7 @@ title: "SQLite schema-epoch column-name cache and presized row lists"
 description: "Cache SQLite column names per SQL text as Arc<[String]> on each worker, invalidate them through a pool-wide schema epoch with no per-query PRAGMA, carry Arc<[String]> through QueryResult, StatementOutcome, and CursorState, and build Python row lists with PyList::new."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -47,7 +47,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 833dc3ee
 sources:
   - id: sqlite-worker
     resource: "repo:src/rs/vertebra-sqlite/src/worker.rs::WorkerSlot"
@@ -149,3 +149,5 @@ uv run --no-sync ruff check src/py/tests/unit/db/adapters/sqlite/test_cursor.py
 - [ ] No per-query `PRAGMA` runs.
 - [ ] `QueryResult`, `StatementOutcome`, and `CursorState` hold `Arc<[String]>` columns, and `QueryResult::into_py`, `QueryResult::to_py_dicts`, and both `execute_pipeline` methods build lists with `PyList::new`.
 - [ ] `cargo test -p vertebra-sqlite` (including `tests/sqlite_client.rs`), Clippy, and Ruff pass. The rebuild and Python test execution happen in `ch04:t07`.
+
+Compare live column names after SQLite re-prepares a statement. External schema edits can preserve column count.

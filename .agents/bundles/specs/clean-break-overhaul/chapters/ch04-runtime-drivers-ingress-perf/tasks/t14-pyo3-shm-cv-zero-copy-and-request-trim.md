@@ -6,7 +6,7 @@ title: "Waiter-guarded SHM CV wake, zero-copy JSON/bytes responses, ASCII paths,
 description: "Guard ShmResponseGuard CV wakes on waiters > 0, reuse static zero-copy Bytes JSON headers and zero-copy large PyBytes bodies, use ASCII-fast wire_str on Request, and delete Request.cached_headers."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 depends_on: []
@@ -42,7 +42,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e7d3d730
 sources:
   - id: py-transport
     resource: "repo:src/rs/vertebra-py/src/transport.rs::ShmResponseGuard"

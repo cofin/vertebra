@@ -6,7 +6,7 @@ title: "Cache local object storage root realpath once per store"
 description: "Resolve and cache _local_root_resolved and _local_root_prefix once in _BaseObjectStore.__init__ and replace per-call Path.resolve() in _resolve_local with os.path.realpath prefix containment."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -25,7 +25,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 37272efa
 sources:
   - id: storage-store
     resource: "repo:src/py/vertebra/storage/_store.py::_BaseObjectStore"

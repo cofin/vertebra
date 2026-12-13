@@ -157,7 +157,7 @@ make check
 make build
 # Check and install missing benchmark load drivers (oha, h2load, ghz, k6)
 make bench-tools
-# make build + bench-run (also bench-run, bench-all, bench-all-run, bench-ft, rs-bench, bench-micro, bench-baseline [NAME=pre-cleanup], bench-check [BASELINE=pre-cleanup], bench-report)
+# make build + bench-run (also bench-run, bench-all, bench-all-run, bench-ft, rs-bench, bench-micro, bench-baseline [NAME=pre-refactor], bench-check [BASELINE=pre-refactor], bench-report)
 make bench
 ```
 

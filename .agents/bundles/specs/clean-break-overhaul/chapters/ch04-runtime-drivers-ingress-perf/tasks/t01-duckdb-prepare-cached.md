@@ -6,7 +6,7 @@ title: "DuckDB prepare_cached reuse and schema-epoch invalidation"
 description: "Run cacheable single DuckDB statements through Connection::prepare_cached, keep multi-statement and schema-changing SQL on Connection::prepare, and flush every pooled connection's statement cache after DDL, rollbacks, and Arrow bulk loads through a shared schema epoch."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 depends_on: []
@@ -42,7 +42,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 833dc3ee
 sources:
   - id: duckdb-exec
     resource: "repo:src/rs/vertebra-duckdb/src/exec.rs::query_rows_on_conn"
@@ -171,3 +171,5 @@ The `rg` command lists two hits: `prepare_statement` and the bulk `INSERT` in `l
 - `duckdb = "=1.20001.0"` (`src/rs/vertebra-duckdb/Cargo.toml`) exports `Connection::prepare_cached(&self, sql: &str) -> Result<CachedStatement<'_>>`, `Connection::set_prepared_statement_cache_capacity(&self, capacity: usize)`, `Connection::flush_prepared_statement_cache(&self)`, and `CachedStatement::discard(self)`. `CachedStatement` derefs to `Statement` and returns to the cache on drop.
 - `Connection::try_clone` gives each clone its own cache with capacity 16, so the capacity call runs per connection.
 - Every statement reaches a connection through `DuckDBInner::execute_sql`, `execute_many_sql`, `query_sql`, `query_arrow_payload`, or `stream_arrow_shm_batches`; client methods that call those (including the `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, and `fetch_structs` methods `ch03:t13` adds through `run_statement` or `query_sql`) reuse statements with no further change.
+
+Invalidate metadata while holding the connection lock, including when an earlier statement in a failed batch changes the schema.

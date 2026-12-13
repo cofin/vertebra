@@ -6,12 +6,11 @@ title: "Migrate Oracle pure-blocking async hand-offs to 2-hop helper"
 description: "Migrate AsyncOracleClient::enqueue_notification in vertebra-oracle/src/client/py.rs and pure-blocking pool methods in pool.rs from 4-hop async wrappers to 2-hop spawn_blocking_completion."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
   - "ch04:t06"
-  - "ch04:t03"
 read_set:
   - "src/rs/vertebra-oracle/src/client/py.rs:1158-1193"
   - "src/rs/vertebra-oracle/src/pool.rs:460-485"
@@ -31,7 +30,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 32ca383e
 sources:
   - id: oracle-client
     resource: "repo:src/rs/vertebra-oracle/src/client/py.rs::enqueue_notification"

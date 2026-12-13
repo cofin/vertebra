@@ -6,7 +6,7 @@ title: "Deduplicate SSRF IP guards into agent/core/_validation.py across oauth_p
 description: "Add unified is_disallowed_ip, parse_literal_ip, and resolve_os_host_ips helpers to src/py/vertebra/agent/core/_validation.py and delete duplicated SSRF IP guard implementations from agent/mcp/oauth_proxy.py and agent/mcp/client.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -28,8 +28,8 @@ estimated_loc: 110
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch05
+claimed_at: 2026-12-13T05:21:00Z
 commit: null
 sources:
   - id: agent-validation

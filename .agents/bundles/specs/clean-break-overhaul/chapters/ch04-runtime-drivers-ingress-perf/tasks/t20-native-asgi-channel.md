@@ -6,7 +6,7 @@ title: "Native Rust AsgiStreamChannel pyclass and stubs"
 description: "Implement native Rust AsgiStreamChannel in vertebra-py/src/asgi/protocol.rs with bounded watermarks, SSE encoding, and EmptyAwaitable fast paths, exported in lib.rs and _vertebra.pyi."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
@@ -32,7 +32,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e7d3d730
 sources:
   - id: asgi-protocol-rs
     resource: "repo:src/rs/vertebra-py/src/asgi/protocol.rs::AsgiProtocol"

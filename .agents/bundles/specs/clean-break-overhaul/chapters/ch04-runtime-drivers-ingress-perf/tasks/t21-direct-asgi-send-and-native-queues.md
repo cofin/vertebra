@@ -6,11 +6,10 @@ title: "Synchronous AsgiSend, delete Python ASGI stream queue wrappers, and dele
 description: "Convert AsgiSend.__call__ to synchronous EmptyAwaitable return, delete pure-Python AsgiStreamReceive/AsgiStreamSend/AsgiStreamQueuePair wrappers in favor of direct native AsgiStreamChannel, and delete pure-Python WsgiAdapter._run_callable."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
-  - "ch04:t19"
   - "ch04:t20"
   - "ch04:t22"
 read_set:
@@ -41,7 +40,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e7d3d730
 sources:
   - id: asgi-queues
     resource: "repo:src/py/vertebra/server/_asgi/_queues.py::AsgiSend"

@@ -6,7 +6,7 @@ title: "Wire DuckDB statement_cache_size config and stubs"
 description: "Accept statement_cache_size in SyncDuckDBClient and AsyncDuckDBClient, update _duckdb.pyi stubs, and forward DuckDBConfig.statement_cache_size from the Python adapter."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
@@ -31,7 +31,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 833dc3ee
 sources:
   - id: duckdb-client
     resource: "repo:src/rs/vertebra-duckdb/src/client.rs::SyncDuckDBClient"

@@ -6,7 +6,7 @@ title: "Deduplicate shared auth timestamp, strict-text, security-epoch, and base
 description: "Extract duplicated UTC timestamp, strict-text, security-epoch, and base64url helpers shared across framework/auth/accounts.py, framework/auth/oauth_accounts.py, and framework/auth/local.py into framework/auth/_common.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -31,8 +31,8 @@ estimated_loc: 115
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch05
+claimed_at: 2026-12-13T05:21:00Z
 commit: null
 sources:
   - id: auth-accounts

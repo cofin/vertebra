@@ -88,3 +88,7 @@ uv run --no-sync pytest src/py/tests/unit/extensions/litestar/test_plugin.py -q 
 - [ ] Zero accesses to private `self._cache._state`, `_driver`, `_l1`, or `_scheme` remain in `extensions/litestar/store.py`.
 - [ ] `_AsyncCacheStoreAdapter` preserves `url` and `l1_url` (`shm://`) and delegates injected drivers, `remaining_ttl`, `get_and_renew`, and invalidation to public `AsyncCacheStore` methods.
 - [ ] `_ObjectKVStoreImpl` ADR-005 tests (`src/py/tests/unit/extensions/litestar/test_plugin.py:661-729`), `ruff`, and `mypy` pass unchanged.
+
+## Notes & Discoveries
+
+Expose url and l1_url on the Litestar memory and response cache constructors to make the existing adapter options usable, including in child namespaces.

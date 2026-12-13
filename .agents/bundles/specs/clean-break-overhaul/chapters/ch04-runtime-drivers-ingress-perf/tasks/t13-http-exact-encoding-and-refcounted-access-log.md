@@ -6,7 +6,7 @@ title: "Exact-size header/path encoding, ref-counted access log, ASCII fast path
 description: "Pre-sum exact capacity in encode_header_map_compact and encode_path_params, store ref-counted or Copy fields in CapturedRequestLog, skip multi-byte UTF-8 re-checks on ASCII paths, and remove TIER_BIT_SMALL."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -33,7 +33,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 8c58f421
 sources:
   - id: http-response
     resource: "repo:src/rs/vertebra-http/src/response.rs::encode_header_map_compact"

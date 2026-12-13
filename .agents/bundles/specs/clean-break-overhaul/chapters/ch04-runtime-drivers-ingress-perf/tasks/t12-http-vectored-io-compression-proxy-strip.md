@@ -6,7 +6,7 @@ title: "HTTP IdleTimeoutStream vectored writes, compressor reuse, and single-pas
 description: "Forward poll_write_vectored on IdleTimeoutStream, cache thread-local zstd and gzip compressors in CompressionOffloadConfig, and strip untrusted proxy headers in one HeaderMap::keys bitmask pass."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -27,7 +27,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 0d1bd554
 sources:
   - id: http-server
     resource: "repo:src/rs/vertebra-http/src/server.rs::IdleTimeoutStream"

@@ -5,13 +5,13 @@ chapter_id: ch04-runtime-drivers-ingress-perf
 title: "Runtime, Drivers, Storage, Ingress, Dispatch, and Benchmark Performance"
 description: "Land measured performance optimizations and clean-break runtime wins across DuckDB, SQLite, Oracle async hand-offs, object storage, HTTP ingress, SHM transport, Python dispatch, native protocol hooks, benchmarks, and free-threaded padding."
 status: stable
-state: active
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch01-wire-routing-discovery
   - ch03-sqlspec-data-plane
 replan_trigger: null
-current_task: ch04:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -19,7 +19,7 @@ parent_prd: null
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: ab00b396
 created_at: "2026-12-12T17:15:00Z"
 tags:
   - performance
@@ -305,48 +305,36 @@ Tasks are grouped into thirteen dependency steps so workers running concurrently
 
 ### Execution Order
 
-- **Step 1 (12 parallel — zero `make dev-ext`)**: `t01`, `t04`, `t05`, `t06`, `t10`, `t12`, `t13`, `t14`, `t15`, `t16`, `t17`, `t24`
-- **Step 2 (3 parallel — zero `make dev-ext`)**: `t02` (after `t01`), `t18` (after `t14`), `t25` (after `t24`)
-- **Step 3 (1 task — Rust `cargo test`, zero `make dev-ext`)**: `t20` (after `t18`)
-- **Step 4 (1 task — serialized `make dev-ext EXT=core` rebuild checkpoint)**: `t22` (after `t02`, `t04`, `t05`, `t06`, `t10`, `t12`, `t13`, `t15`, `t16`, `t17`, `t20`, `t25`)
-- **Step 5 (1 task — serialized `make dev-ext EXT=sqlite` rebuild checkpoint)**: `t07` (after `t04`, `t06`, `t22`)
-- **Step 6 (1 task — serialized `make dev-ext EXT=duckdb` rebuild checkpoint)**: `t08` (after `t02`, `t06`, `t07`)
-- **Step 7 (1 task — serialized live release DuckDB comparator check)**: `t03` (after `t08`)
-- **Step 8 (1 task — serialized `make dev-ext EXT=oracle` rebuild checkpoint)**: `t09` (after `t06`, `t03`)
-- **Step 9 (1 task — serialized `make dev-ext EXT=storage` rebuild checkpoint)**: `t11` (after `t06`, `t10`, `t09`)
-- **Step 10 (1 task — Python dispatch fast paths and `submit=` seam removal)**: `t19` (after `t11`, `t15`, `t17`, `t18`, `t22`)
-- **Step 11 (1 task — synchronous `AsgiSend`, remove Python ASGI queue wrappers, delete `WsgiAdapter._run_callable`)**: `t21` (after `t19`, `t20`, `t22`)
-- **Step 12 (1 task — pure-Python `_mount_pipeline.py` rewrite onto native hooks)**: `t23` (after `t19`, `t21`, `t22`)
-- **Step 13 (1 task — final `CacheLine` dispatcher shard padding and `[profile.release]` lock)**: `t26` (after `t03`, `t05`, `t07`, `t08`, `t09`, `t11`, `t12`, `t13`, `t23`, `t25`)
+Run independent Rust changes, Python changes and benchmark fixes concurrently. Driver migrations depend on the shared blocking completion helper. Protocol adapters depend on the native hooks. Serialize extension installs and verify each against its rebuilt module. Measure SQLite before and after the debug build. Measure DuckDB in release mode and restore the debug extension. Compare release profiles in isolated targets.
 
 ### Task Checklist
 
-- [ ] t01 — DuckDB `prepare_cached` reuse and strict invalidation (tasks/t01-duckdb-prepare-cached.md)
-- [ ] t02 — Wire DuckDB `statement_cache_size` config and stubs (tasks/t02-duckdb-statement-cache-config.md)
-- [ ] t03 — Verify live DuckDB comparator benchmark and update `COMPARATOR_ALLOW_LIST` (tasks/t03-duckdb-bootstrap-defaults-and-comparator.md)
-- [ ] t04 — SQLite schema-epoch column-name cache and safe presized row lists (tasks/t04-sqlite-column-cache-and-presized-rows.md)
-- [ ] t05 — O(1) `PlanLruCache` and inline PID-lease fast paths (tasks/t05-o1-plan-lru-and-inline-pid-lease.md)
-- [ ] t06 — Core 2-hop `spawn_blocking_completion` helper and `CompletionDrainer` trim (tasks/t06-core-async-blocking-helper-and-drainer.md)
-- [ ] t07 — Migrate SQLite async client and cursor to 2-hop blocking helper (tasks/t07-sqlite-2hop-async-migration.md)
-- [ ] t08 — Migrate DuckDB async client and cursor to 2-hop blocking helper (tasks/t08-duckdb-2hop-async-migration.md)
-- [ ] t09 — Migrate Oracle pure-blocking async hand-offs to 2-hop helper (tasks/t09-oracle-2hop-async-migration.md)
-- [ ] t10 — Cache local object storage root realpath once per store (tasks/t10-storage-local-root-cache.md)
-- [ ] t11 — Unify `ObjectStoreEngine` runtime and add local/memory sync fast paths (tasks/t11-storage-native-fastpaths-and-single-runtime.md)
-- [ ] t12 — HTTP `IdleTimeoutStream` vectored writes, compressor reuse, and single-pass proxy strip (tasks/t12-http-vectored-io-compression-proxy-strip.md)
-- [ ] t13 — Exact-size header/path encoding, ref-counted access log, ASCII fast path, and drop `TIER_BIT_SMALL` (tasks/t13-http-exact-encoding-and-refcounted-access-log.md)
-- [ ] t14 — Waiter-guarded SHM CV wake, zero-copy JSON/bytes responses, ASCII paths, and drop `Request.cached_headers` (tasks/t14-pyo3-shm-cv-zero-copy-and-request-trim.md)
-- [ ] t15 — Split query parser fast path and cached `CompressionMiddleware` backend (tasks/t15-query-parser-and-compression-cache.md)
-- [ ] t16 — Internal `DIContext._create_fast` constructor for compiled request and guard scopes (tasks/t16-dicontext-fast-constructor.md)
-- [ ] t17 — Exact `dict`/`list` skip, bound default JSON encoder, and capped return-type memo in `_responses.py` (tasks/t17-responses-fastpath-and-return-memo.md)
-- [ ] t18 — Native Rust `TestResponseSink` context manager for response capture (tasks/t18-native-test-response-sink.md)
-- [ ] t19 — Remove `dispatch_batch` `submit=` seam and land Python dispatch fast paths (tasks/t19-dispatch-fastpaths-and-remove-submit-seam.md)
-- [ ] t20 — Native Rust `AsgiStreamChannel` pyclass and stubs (tasks/t20-native-asgi-channel.md)
-- [ ] t21 — Synchronous `AsgiSend`, delete Python ASGI stream queue wrappers, and delete `WsgiAdapter._run_callable` (tasks/t21-direct-asgi-send-and-native-queues.md)
-- [ ] t22 — Native Rust `WsgiMountCapture` and `RsgiMountProtocol` hooks, exports, rebuild, and tests (tasks/t22-native-wsgi-rsgi-mount-hooks.md)
-- [ ] t23 — Replace pure-Python `_mount_pipeline.py` shims with native Rust mount hooks (tasks/t23-replace-mount-pipeline-with-native-hooks.md)
-- [ ] t24 — Fix `Makefile` `bench-check` baseline, add `static_serving`, and point Criterion router bench at `resolve_method` (tasks/t24-makefile-bench-baseline-and-criterion-router.md)
-- [ ] t25 — Add `vtb-h2c` and `vtb-h2-tls` benchmark targets with ephemeral TLS cert hook (tasks/t25-h2c-and-h2-tls-benchmark-targets.md)
-- [ ] t26 — Free-threaded `CacheLine` dispatcher shard padding and `[profile.release]` lock (tasks/t26-release-profile-and-ft-cacheline-padding.md)
+- [x] [833dc3ee] t01 — DuckDB `prepare_cached` reuse and strict invalidation (tasks/t01-duckdb-prepare-cached.md)
+- [x] [833dc3ee] t02 — Wire DuckDB `statement_cache_size` config and stubs (tasks/t02-duckdb-statement-cache-config.md)
+- [x] [62bd06bd] t03 — Verify live DuckDB comparator benchmark and update `COMPARATOR_ALLOW_LIST` (tasks/t03-duckdb-bootstrap-defaults-and-comparator.md)
+- [x] [833dc3ee] t04 — SQLite schema-epoch column-name cache and safe presized row lists (tasks/t04-sqlite-column-cache-and-presized-rows.md)
+- [x] [2158b8a0] t05 — O(1) `PlanLruCache` and inline PID-lease fast paths (tasks/t05-o1-plan-lru-and-inline-pid-lease.md)
+- [x] [39de7a87] t06 — Core 2-hop `spawn_blocking_completion` helper and `CompletionDrainer` trim (tasks/t06-core-async-blocking-helper-and-drainer.md)
+- [x] [833dc3ee] t07 — Migrate SQLite async client and cursor to 2-hop blocking helper (tasks/t07-sqlite-2hop-async-migration.md)
+- [x] [833dc3ee] t08 — Migrate DuckDB async client and cursor to 2-hop blocking helper (tasks/t08-duckdb-2hop-async-migration.md)
+- [x] [32ca383e] t09 — Migrate Oracle pure-blocking async hand-offs to 2-hop helper (tasks/t09-oracle-2hop-async-migration.md)
+- [x] [37272efa] t10 — Cache local object storage root realpath once per store (tasks/t10-storage-local-root-cache.md)
+- [x] [37272efa] t11 — Unify `ObjectStoreEngine` runtime and add local/memory sync fast paths (tasks/t11-storage-native-fastpaths-and-single-runtime.md)
+- [x] [0d1bd554] t12 — HTTP `IdleTimeoutStream` vectored writes, compressor reuse, and single-pass proxy strip (tasks/t12-http-vectored-io-compression-proxy-strip.md)
+- [x] [8c58f421] t13 — Exact-size header/path encoding, ref-counted access log, ASCII fast path, and drop `TIER_BIT_SMALL` (tasks/t13-http-exact-encoding-and-refcounted-access-log.md)
+- [x] [e7d3d730] t14 — Waiter-guarded SHM CV wake, zero-copy JSON/bytes responses, ASCII paths, and drop `Request.cached_headers` (tasks/t14-pyo3-shm-cv-zero-copy-and-request-trim.md)
+- [x] [90043f45] t15 — Split query parser fast path and cached `CompressionMiddleware` backend (tasks/t15-query-parser-and-compression-cache.md)
+- [x] [c9774dcd] t16 — Internal `DIContext._create_fast` constructor for compiled request and guard scopes (tasks/t16-dicontext-fast-constructor.md)
+- [x] [8af1bf47] t17 — Exact `dict`/`list` skip, bound default JSON encoder, and capped return-type memo in `_responses.py` (tasks/t17-responses-fastpath-and-return-memo.md)
+- [x] [e7d3d730] t18 — Native Rust `TestResponseSink` context manager for response capture (tasks/t18-native-test-response-sink.md)
+- [x] [a6dda1c2] t19 — Remove `dispatch_batch` `submit=` seam and land Python dispatch fast paths (tasks/t19-dispatch-fastpaths-and-remove-submit-seam.md)
+- [x] [e7d3d730] t20 — Native Rust `AsgiStreamChannel` pyclass and stubs (tasks/t20-native-asgi-channel.md)
+- [x] [e7d3d730] t21 — Synchronous `AsgiSend`, delete Python ASGI stream queue wrappers, and delete `WsgiAdapter._run_callable` (tasks/t21-direct-asgi-send-and-native-queues.md)
+- [x] [e7d3d730] t22 — Native Rust `WsgiMountCapture` and `RsgiMountProtocol` hooks, exports, rebuild, and tests (tasks/t22-native-wsgi-rsgi-mount-hooks.md)
+- [x] [e7d3d730] t23 — Replace pure-Python `_mount_pipeline.py` shims with native Rust mount hooks (tasks/t23-replace-mount-pipeline-with-native-hooks.md)
+- [x] [7a0a950c] t24 — Fix `Makefile` `bench-check` baseline, add `static_serving`, and point Criterion router bench at `resolve_method` (tasks/t24-makefile-bench-baseline-and-criterion-router.md)
+- [x] [7a0a950c] t25 — Add `vtb-h2c` and `vtb-h2-tls` benchmark targets with ephemeral TLS cert hook (tasks/t25-h2c-and-h2-tls-benchmark-targets.md)
+- [x] [db34cabc] t26 — Free-threaded `CacheLine` dispatcher shard padding and `[profile.release]` lock (tasks/t26-release-profile-and-ft-cacheline-padding.md)
 
 ### Chapter Verification Commands
 
@@ -359,9 +347,8 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/duckdb src/py/tests/unit/d
 uv run --no-sync ruff check src/py/vertebra/db src/py/vertebra/storage src/py/vertebra/framework src/py/vertebra/server tools/benchmarks
 ```
 
-## 6. Current State & Remaining Plan Snapshot
+## 6. Verification
 
-- **Chapter State**: `planned` (`status: stable`, `planning_status: complete`, `plan_revision: 2`, anchored to `ac9f8e6`).
-- **Completed Tasks**: `0 / 26`.
-- **Next Task**: `ch04:t01` (`tasks/t01-duckdb-prepare-cached.md`) and all other Step 1 parallel roots (`t04`, `t05`, `t06`, `t10`, `t12`, `t13`, `t14`, `t15`, `t16`, `t17`, `t24`).
-- **Open Decisions**: None. Resolved decision: keep `lto = true` and `codegen-units = 1` in `src/rs/Cargo.toml` per `PERF-09` unless `ch04:t26` Criterion measurements show `<= 1%` regression alongside a confirmed release build-time win.
+The final server, framework and benchmark gate passes 2,033 tests in 15.80 seconds with one optional codec skip. The core extension passes 126 Rust tests and Clippy. Stub checks cover core, SQLite, DuckDB, Oracle and storage. The mount tests cover cancellation and retry, and response tests exercise read-only views of mutable exporters.
+
+The direct bound DuckDB point query remains slower than the comparator. SQLSpec and scan results no longer need exceptions. See t03, t07, t25 and t26 for measurements.

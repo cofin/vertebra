@@ -6,15 +6,13 @@ title: "Remove dispatch_batch submit= seam and land Python dispatch fast paths"
 description: "Delete submit= and submit_raw= test seams from dispatch_batch, migrate test suites to TestResponseSink, wire capped sync return memo, make middleware partials lazy, guard async storage resolution, and skip inspect.isawaitable for plain types."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: characterization
 depends_on:
-  - "ch04:t11"
   - "ch04:t15"
   - "ch04:t17"
   - "ch04:t18"
-  - "ch04:t22"
 read_set:
   - "src/py/vertebra/server/_dispatch.py:205-365"
   - "src/py/vertebra/server/_dispatch.py:505-590"
@@ -44,7 +42,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: a6dda1c2
 sources:
   - id: py-dispatch
     resource: "repo:src/py/vertebra/server/_dispatch.py::dispatch_batch"

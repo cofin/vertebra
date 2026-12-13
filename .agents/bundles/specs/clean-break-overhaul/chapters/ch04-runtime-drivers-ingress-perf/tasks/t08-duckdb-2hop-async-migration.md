@@ -6,13 +6,12 @@ title: "Migrate DuckDB async client and cursor to 2-hop blocking helper"
 description: "Move AsyncDuckDBClient (spawn_cancellable, spawn_blocking_op, close) and AsyncDuckDBCursor::spawn_statement from an async Tokio task that awaits spawn_blocking to spawn_blocking_completion_with_cancel and spawn_blocking_completion, delete CancelOnDropGuard, then rebuild _duckdb and run the DuckDB stubtest and pytest checks."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
   - "ch04:t02"
   - "ch04:t06"
-  - "ch04:t07"
 read_set:
   - "src/rs/vertebra-duckdb/src/client.rs::spawn_cancellable"
   - "src/rs/vertebra-duckdb/src/client.rs::spawn_blocking_op"
@@ -39,7 +38,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 833dc3ee
 sources:
   - id: duckdb-client
     resource: "repo:src/rs/vertebra-duckdb/src/client.rs::AsyncDuckDBClient"

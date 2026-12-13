@@ -44,7 +44,7 @@ sources:
 <!-- truth: start -->
 - `make review-route BASE=origin/main` maps modified files to owning areas and shards (covering all 13 PyO3 extensions under `[areas.pyo3-bridge]`).
 - `make lint` / `make lint-all` enforce `bun run typecheck` (`tsc --noEmit` and `tsc -p tsconfig.test.json`), bare `pyright` (`src/py/vertebra` and `tools`), `tools/scripts/check_extras.py`, `tools/scripts/check_package_metadata.py`, and fail-loud 13-extension `mypy.stubtest`; `make review-check` runs local agentic review validation on demand.
-- `make bench-check BASELINE=pre-cleanup` runs `rs-bench` and enforces `<= 3%` throughput regression and `<= 5%` latency increase.
+- `make bench-check BASELINE=pre-refactor` runs `rs-bench` and enforces `<= 3%` throughput regression and `<= 5%` latency increase.
 - Every false-positive suppression is cataloged in `false-positive-suppressions.md` with concrete evidence.
 <!-- truth: end -->
 
@@ -65,8 +65,8 @@ The Vertebra agentic review system provides automated, manifest-driven static an
 3. **Benchmark Regression Gate**:
    - `make rs-bench`: Runs Rust Criterion benchmarks (`vertebra-core`, `vertebra-http`, `vertebra-postgres`).
    - `make bench-micro`: Measures hot-path primitive and warm import latencies.
-   - `make bench-baseline NAME=pre-cleanup`: Runs `rs-bench` and records authoritative baseline metrics.
-   - `make bench-check BASELINE=pre-cleanup`: Runs `rs-bench` and ensures zero regressions exceeding 3% throughput drop or 5% latency increase.
+   - `make bench-baseline NAME=pre-refactor`: Runs `rs-bench` and records authoritative baseline metrics.
+   - `make bench-check BASELINE=pre-refactor`: Runs `rs-bench` and ensures zero regressions exceeding 3% throughput drop or 5% latency increase.
 
 Provenance sources: [^src-review-core-references-areas-toml], [^src-tools-benchmarks-cli-py].
 

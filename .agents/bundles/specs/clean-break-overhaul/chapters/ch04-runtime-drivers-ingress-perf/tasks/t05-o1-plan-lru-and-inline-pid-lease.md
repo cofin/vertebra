@@ -6,7 +6,7 @@ title: "O(1) PlanLruCache and inline PID-lease fast paths"
 description: "Replace PlanLruCache's O(N) VecDeque scans with an O(1) index-linked arena that keeps the public API, and give the PID-lease helpers direct no-broker and native-broker paths with narrowed exception suppression."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -32,7 +32,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 2158b8a0
 sources:
   - id: db-py-cursor
     resource: "repo:src/rs/vertebra-db/src/py_cursor.rs::PlanLruCache"
@@ -72,12 +72,12 @@ Out of scope: `BufferedCursorState` and the rest of `py_cursor.rs`; `_acquire_br
 
 - **`PlanLruCache<V>` (`py_cursor.rs`)**
   - Public API is unchanged: `pub fn new(capacity: usize) -> Self` (clamped with `capacity.max(1)`), `pub fn get(&mut self, key: &str) -> Option<V>`, `pub fn insert(&mut self, key: Box<str>, value: V) -> V`, `pub fn len(&self) -> usize`, `pub fn is_empty(&self) -> bool`, `pub fn clear(&mut self)`, all under `impl<V: Clone>`.
-  - Fields: `capacity: usize`, `index: HashMap<Box<str>, usize>`, `nodes: Vec<Option<LruNode<V>>>`, `free: Vec<usize>`, `head: Option<usize>` (most recently used), `tail: Option<usize>` (least recently used).
+  - Fields: `capacity: usize`, `index: HashMap<Box<str>, usize>`, `nodes: Vec<LruNode<V>>`, `head: Option<usize>` (most recently used), `tail: Option<usize>` (least recently used).
   - Private `struct LruNode<V> { key: Box<str>, value: V, prev: Option<usize>, next: Option<usize> }`.
   - Private helpers: `fn detach(&mut self, idx: usize)` (unlink a node and repair `head`/`tail`), `fn push_front(&mut self, idx: usize)`.
   - `get`: look up `idx` in `index`; when `self.head != Some(idx)`, `detach(idx)` then `push_front(idx)`; return a clone of the value.
-  - `insert`: return the existing value from `self.get(&key)` on a hit without overwriting it. On a miss, while `self.index.len() >= self.capacity`, take `tail`, `detach` it, remove its key from `index`, set its slot to `None`, and push the slot index onto `free`. Then take a slot from `free` (or push a new one), store the node, insert `key.clone()` into `index`, `push_front`, and return `value`.
-  - `clear`: clear `index`, `nodes`, and `free`, and set `head` and `tail` to `None`.
+  - On hit, return the existing value and promote its node. On miss at capacity, replace the detached tail node in place. Otherwise append a new node. Index the key and promote the node.
+  - `clear`: clear `index` and `nodes`, and set `head` and `tail` to `None`.
   - Remove the `VecDeque` import when nothing else in the file uses it.
   - Edge cases: `capacity == 0` behaves as `1`; at capacity `1` a second distinct key evicts the first and `head == tail`; a hit on the current head changes nothing.
 - **PID-lease helpers (`_common.py`)**

@@ -6,7 +6,7 @@ title: "Build shared SQL queue dialect base in db/driver/_sql_queue.py"
 description: "Create SqlQueueDialect, _BaseSqlQueueStore, BaseSyncSqlQueueStore, and BaseAsyncSqlQueueStore in src/py/vertebra/db/driver/_sql_queue.py to eliminate 6,674 LOC of duplicated SQL queue code across Postgres, Oracle, SQLite, and Spanner."
 worksheet_format: full
 status: stable
-state: pending
+state: in_progress
 priority: P0
 verification_strategy: behavior_tdd
 depends_on: []
@@ -29,8 +29,8 @@ estimated_loc: 250
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch05
+claimed_at: 2026-12-13T05:21:00Z
 commit: null
 sources:
   - id: queue-rows
@@ -134,4 +134,4 @@ uv run --no-sync pytest src/py/tests/unit/db/driver/test_sql_queue_base.py src/p
 
 ## Notes & Discoveries
 
-- Keep `_sql_queue.py` engine-neutral with zero imports from `vertebra.db.adapters.*` so companion driver wheel isolation (`ADR-004`) remains intact.
+Keep optional capabilities on the engines that implement them. PostgreSQL owns its CTE and JSONB statements. Oracle owns its named binds and Spanner uses its unqualified companion tables.

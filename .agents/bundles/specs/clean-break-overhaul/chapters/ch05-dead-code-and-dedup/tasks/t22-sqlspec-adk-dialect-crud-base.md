@@ -6,7 +6,7 @@ title: "Add ADKSQLDialect CRUD SQL builders and default state-delta merges to sq
 description: "Introduce ADKSQLDialect and default dialect-parameterized session/memory CRUD SQL builders, drop-table lists, scope predicates, row decoders, and read-modify-upsert state-delta merges in extensions/sqlspec/_adk/{_exec,session,memory}.py."
 worksheet_format: full
 status: stable
-state: pending
+state: in_progress
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -29,8 +29,8 @@ estimated_loc: 240
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch05
+claimed_at: 2026-12-13T05:21:00Z
 commit: null
 sources:
   - id: adk-exec
@@ -129,4 +129,4 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/test_adk.py -q --tb
 
 ## Notes & Discoveries
 
-- Ensure `decode_json_dict` in `_adk/_exec.py` preserves `ch03:t32`'s direct Vertebra `decode_json` fast path.
+Respect SQLSpec session option validation for every engine. Keep BigQuery and Spanner downgrade operations limited to sessions and events. Keep engine-specific server clocks, locks and SQLite trigger order.

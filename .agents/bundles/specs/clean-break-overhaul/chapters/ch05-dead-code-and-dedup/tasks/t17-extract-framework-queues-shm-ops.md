@@ -6,7 +6,7 @@ title: "Extract shared SHM ring wakeup and CAS primitives into framework/queues/
 description: "Create src/py/vertebra/framework/queues/_shm_ops.py holding the four SharedQueue primitives shared by framework/queues/backends.py and extensions/litestar/queues/shm_backend.py (emit_ring_wakeup, drain_ring_wakeups, cas_record_update, cas_delete_fenced_record), and update SharedQueueBackend to delegate to it."
 worksheet_format: full
 status: stable
-state: pending
+state: in_progress
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -24,8 +24,8 @@ estimated_loc: 150
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch05
+claimed_at: 2026-12-13T05:21:00Z
 commit: null
 sources:
   - id: fw-queue-backends

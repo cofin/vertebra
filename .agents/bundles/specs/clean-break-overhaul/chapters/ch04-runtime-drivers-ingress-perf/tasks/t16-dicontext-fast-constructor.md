@@ -6,7 +6,7 @@ title: "Internal DIContext._create_fast constructor for compiled request and gua
 description: "Add DIContext._create_fast bypassing redundant validation and eager MappingProxyType allocation, and wire it into compiled handler and guard request invokers."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -27,7 +27,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: c9774dcd
 sources:
   - id: di-context
     resource: "repo:src/py/vertebra/framework/di/_context.py::DIContext"
@@ -75,8 +75,8 @@ Eliminate per-request `is_frozen`, `validate_scope`, `dict(seeds)` copy, and eag
         request_params: Mapping[ParamKey, Any] | None = None,
     ) -> DIContext:
     ```
-    Construct via `ctx = cls.__new__(cls)` and initialize ALL 16 real `__slots__` directly:
-    - `seed_dict = seeds if seeds is not None else _EMPTY_SEEDS_MAP`
+    Construct via `ctx = cls.__new__(cls)` and share one state initializer with the public constructor:
+    - `seed_dict = seeds or _EMPTY_SEEDS_MAP`
     - `declared_seeds = registry.scope_seeds(scope_index)`
     - `missing_seeds = ({key for key in declared_seeds if key not in seed_dict} or None) if declared_seeds else None`
     - `ctx._registry = registry`

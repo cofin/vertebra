@@ -6,7 +6,7 @@ title: "Split query parser fast path and cached CompressionMiddleware backend"
 description: "Add a split-based fast path for unencoded query strings in params/_request.py and resolve CompressionMiddleware compression backends once at initialization."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -27,7 +27,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 90043f45
 sources:
   - id: params-request
     resource: "repo:src/py/vertebra/framework/params/_request.py::_parse_query_dict"
@@ -64,7 +64,7 @@ Land two measured Python framework hot-path speedups: a split-based unencoded qu
   - Match exact last-value-wins semantics in `_parse_query_dict` and order-preserving list accumulation in `_parse_query_multi_dict`.
 - **Cached compression backend (`middleware/_builtin.py`)**:
   - Add a module-level cached backend resolver (`_resolve_compression_backend(encoding: str, level: int) -> Callable[[bytes], bytes] | None`) that probes optional codecs (`zstd`/`compression.zstd`/`zstandard`, `brotli`, stdlib `gzip`) once and binds a direct callable (`functools.partial` or small closure taking `bytes -> bytes`).
-  - In `CompressionMiddleware.__init__`, pre-compute `self._backends: dict[str, Callable[[bytes], bytes]]` for all enabled encodings once so per-response compression performs a single dict lookup and direct call with zero `importlib`/attribute probing per request.
+  - Each configuration enables one encoding. Store the codec callable and negotiated name directly on the middleware. Codec callables must support concurrent requests.
 - **Code style**: PEP 585/604 types, Google docstrings, zero inline `#` comments.
 
 ## Test Matrix

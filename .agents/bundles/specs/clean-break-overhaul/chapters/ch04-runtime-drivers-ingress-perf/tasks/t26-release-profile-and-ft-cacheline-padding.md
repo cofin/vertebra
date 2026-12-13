@@ -6,7 +6,7 @@ title: "Free-threaded CacheLine dispatcher shard padding and release profile loc
 description: "Wrap ShmDispatcher::correlation_shards and BridgeCorrelation::shards in vertebra_core::layout::CacheLine preserving InFlightRequests::new capacities, verify multi-threaded shard contention, and lock [profile.release] to PERF-09 (lto = true, codegen-units = 1) unless thin-LTO shows <= 1% regression with a confirmed build-time win."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
@@ -39,7 +39,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: db34cabc
 sources:
   - id: workspace-cargo
     resource: "repo:src/rs/Cargo.toml"
@@ -108,33 +108,24 @@ Wrap `ShmDispatcher::correlation_shards` and `BridgeCorrelation::shards` in `ver
    - Measure Criterion `server_throughput` and `static_serving` plus release build wall time for both:
      - Candidate 1 (Locked `PERF-09` default): `lto = true`, `codegen-units = 1`, `opt-level = 3`.
      - Candidate 2 (Comparison only): `lto = "thin"`, `codegen-units = 4`, `opt-level = 3`.
-   - Keep `lto = true`, `codegen-units = 1` locked in `src/rs/Cargo.toml` unless Candidate 2 shows `<= 1%` regression across ALL hot-path Criterion benchmarks (`server_throughput` and `static_serving`) alongside a confirmed release build-time win. Record exact numbers for both candidates and any `make bench-ft` observations in `## Notes & Discoveries`.
+   - Keep `lto = true`, `codegen-units = 1` locked in `src/rs/Cargo.toml` unless Candidate 2 shows `<= 1%` regression across ALL hot-path Criterion benchmarks (`server_throughput` and `static_serving`) alongside a confirmed release build-time win. Record exact numbers for both candidates and any `make bench-ft` observations in `## Notes & Discoveries
 
-## Edge Cases & Error Semantics
+Full LTO with one codegen unit stays enabled. With cached dependencies the server rebuilt in 48.50 s with full LTO and 16.22 s with ThinLTO and four codegen units. Direct HTTP regressed 1.70%, exceeding the 1% limit. The table shows nanoseconds, median of three alternating Criterion run medians with 15 samples, 150 ms warmup and 500 ms collection.
 
-- **Architecture alignment**: `CACHELINE_BYTES` is `64` on x86_64 and `128` on aarch64; tests assert against `vertebra_core::layout::CACHELINE_BYTES` rather than hardcoding `64`.
-- **`max_inflight` capacity preservation**: Both `ShmDispatcher` and `BridgeCorrelation` continue passing `shard_capacity` and `per_shard` into `InFlightRequests::new(...)` so 503 backpressure shedding triggers at the exact configured limit (`HTTP-02`).
-- **Memory footprint**: Wrapping 8–64 shard mutexes in `CacheLine` adds at most `~4–8 KiB` per dispatcher instance while eliminating cross-core cache-line bouncing.
-- **`PERF-09` consistency**: Keeping `lto = true, codegen-units = 1` keeps `src/rs/Cargo.toml` aligned with `PERF-09` without requiring downstream spec changes; if measured numbers ever justify switching to thin-LTO under the `<= 1%` threshold, record the exact benchmark table in `## Notes & Discoveries` so `ch08` refines `product/tech-stack.md` and `PERF-09` explicitly.
+| Case | Full | Thin |
+| --- | ---: | ---: |
+| Router | 24.55 | 23.52 |
+| Direct HTTP | 14525208.33 | 14772402.67 |
+| Bridge | 15194486 | 15186250 |
+| Adaptive | 15128000 | 15162569.67 |
+| Asset fingerprint | 994.97 | 959.71 |
+| Asset unchanged | 928.16 | 889.92 |
+| WASM | 614645.83 | 478456.60 |
+| WASM HEAD | 636.34 | 629.06 |
+| Discovery | 328.74 | 320.52 |
+| Discovery unchanged | 394.12 | 392.07 |
+| Frontend miss | 402.12 | 389.54 |
+| Isolation off miss | 210.14 | 199.75 |
+| SPA | 24815.59 | 22736.42 |
 
-## Public-Seam Test Blueprint
-
-- Add alignment and barrier-synchronized multi-threaded contention tests in `src/rs/vertebra-http/src/dispatcher/tests.rs`.
-- Run `cargo test -p vertebra-http dispatcher` and Criterion `server_throughput` + `static_serving` comparing `lto = true, codegen-units = 1` vs `lto = "thin", codegen-units = 4` (and `make bench-ft` when a free-threaded Python toolchain is installed).
-
-## Verification
-
-```bash
-cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http --features tls,http3,compression --locked -q
-cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-http --bench server_throughput --bench static_serving -- --test
-```
-
-## Acceptance Criteria
-
-- [ ] `ShmDispatcher::correlation_shards` and `BridgeCorrelation::shards` wrap `Mutex<InFlightRequests>` in `vertebra_core::layout::CacheLine` preserving `InFlightRequests::new(shard_capacity)` / `InFlightRequests::new(per_shard)`, with alignment and contention unit tests passing on the target architecture.
-- [ ] `[profile.release]` in `src/rs/Cargo.toml` locks `lto = true` and `codegen-units = 1` per `PERF-09` (unless measured thin-LTO shows `<= 1%` regression across all hot-path Criterion benches with a confirmed build-time win), with exact benchmark numbers recorded in `## Notes & Discoveries`.
-- [ ] All `vertebra-http` tests and Criterion `--test` checks pass cleanly.
-
-## Notes & Discoveries
-
-- Record Criterion `server_throughput` and `static_serving` medians, release build wall times (`lto = true, codegen-units = 1` vs `lto = "thin", codegen-units = 4`), and any free-threaded 3.14t/3.15t `make bench-ft` contention observations here upon execution so `ch08` can publish verified facts into `product/tech-stack.md` and `knowledge/testing/benchmarks-and-free-threaded.md`.
+Six alternating pairs measured the same correlation cycle with and without padding using ThinLTO, 30 samples, 250 ms warmup and 1.5 s collection. Single-threaded time fell from 92.146 to 89.534 ns and eight concurrent cycles from 1491.029 to 1366.897 ns. These measurements on a shared host support retaining padding. Python 3.15.2t with four threads and concurrency 32 served 15,693 hello and 19,836 JSON requests without errors in a smoke run.

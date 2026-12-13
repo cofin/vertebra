@@ -6,22 +6,11 @@ title: "Native Rust WsgiMountCapture and RsgiMountProtocol hooks, exports, rebui
 description: "Implement and export WsgiMountCapture and RsgiMountProtocol/RsgiMountTransport in vertebra-py and _vertebra.pyi, run the serialized make dev-ext EXT=core rebuild checkpoint, and verify all new vertebra-py bindings from Python."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
-  - "ch04:t02"
-  - "ch04:t04"
-  - "ch04:t05"
-  - "ch04:t06"
-  - "ch04:t10"
-  - "ch04:t12"
-  - "ch04:t13"
-  - "ch04:t15"
-  - "ch04:t16"
-  - "ch04:t17"
   - "ch04:t20"
-  - "ch04:t25"
 read_set:
   - "src/rs/vertebra-py/src/wsgi/runner.rs:140-230"
   - "src/rs/vertebra-py/src/wsgi/runner.rs:920-1040"
@@ -45,7 +34,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e7d3d730
 sources:
   - id: wsgi-runner-rs
     resource: "repo:src/rs/vertebra-py/src/wsgi/runner.rs::run_wsgi_callable"

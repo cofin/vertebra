@@ -175,8 +175,6 @@ Measured on 2026-11-21 on 64-bit glibc Linux (release builds, Python 3.12, loopb
 | SQLite async `point_select_1` | 38.79 us | `aiosqlite` 84.75 us | at or ahead | — |
 | SQLSpec SQLite sync `point_select_1` | 2.19 us | `sqlspec-sqlite-sync` 2.97 us | at or ahead | — |
 | SQLAlchemy `sqlite+vtb` `sa_point_select_1` | 26.87 us | `sqlalchemy-vanilla-sync` 26.93 us | at or ahead | — |
-| DuckDB sync `point_select_1` | 361.96 us | `duckdb` 256.33 us | allowed | Each call re-parses and re-prepares its SQL (116–249 us of prepare per call); the driver does not reuse prepared statements. The allocator is not the cause. |
-| SQLSpec DuckDB sync `point_select_1` | 351.87 us | `sqlspec-duckdb-sync` 254.25 us | allowed | Same per-call parse and prepare in the DuckDB driver. |
 | PostgreSQL sync `point_select_1` | 67.51 us | `psycopg-sync` 71.34 us | at or ahead | — |
 | PostgreSQL async pooled `point_select_1` | 71.55 us | `asyncpg` 71.96 us | at or ahead | — |
 | SQLSpec PostgreSQL async `point_select_1` | 71.81 us | `sqlspec-asyncpg` 84.64 us | at or ahead | — |
@@ -202,9 +200,12 @@ Comparatorless async timings: Spanner `2.52 ms`, BigQuery `54.34 ms`, PostgreSQL
 
 ## DuckDB Execution, Cursors & Secrets
 
-- **Statement Facts Cache (`vertebra-duckdb/src/inner.rs`, `sql.rs`)**: `DuckDBInner::run_statement` (`inner.rs`) classifies row-returning statements lexically via `sql_returns_rows` (`sql.rs`); misclassified queries go through `execute_sql` and drop results. The per-pool 256-entry facts cache (`std::sync::RwLock`) clears completely on overflow. Arrow entry points still scan SQL text on every call.
+DuckDB release medians on arm64 macOS use 50 warmups and 500 iterations per case. The direct driver takes 116.71 µs for a bound point select against 89.31 µs for the DuckDB wheel. The 1,000-row scan takes 77.71 µs against 175.02 µs. SQLSpec runs an unparameterized select in 38.54 µs against 219.13 µs. Only the direct driver retains a comparator exception.
+
+- Each DuckDB connection caches up to 256 prepared statements by default. Set `statement_cache_size=0` to disable reuse. A failed execution discards its cached statement. Schema changes and transaction rollback invalidate cached metadata.
+- SQLite compares live column names after stepping a statement. A schema change through a second connection can rename a column without changing the number of columns.
 - **Sync Cursor (`cursor.rs::SyncDuckDBCursor`)**: `lastrowid` is always `None`. `TIMESTAMP` reads back as UTC-aware `datetime` and `UUID` as `str`. Empty `executemany` returns `rowcount == 0` without calling DuckDB or starting a lazy transaction.
-- **Async Cursor (`cursor.rs::AsyncDuckDBCursor`)**: Concurrent `execute`/`executemany` raises `InterfaceError`; fetch and `close` are unblocked. Outcomes apply on `await` inside the completion drainer. Cancellation triggers `CancelOnDropGuard` and clears results immediately while the worker may still be unwinding (untested).
+- Concurrent calls on the same async DuckDB cursor raise `InterfaceError`. Cancellation clears the previous result and signals the running statement. A late completion must leave any later execution intact.
 - **Driver & Secrets (`_sync.py`, `_async.py`)**: Drivers bind single-call methods on connect and swap to `_raise_closed` on close; `_client=` test doubles must implement `fetch_rows`, `fetch_dicts`, `fetch_value`, and `execute_dml`. Dynamic secrets refresh on open, lazily before query/DML/Arrow/transaction dispatch (`force=False` generation/interval check, failing loud when a required dynamic secret refresh fails rather than serving an expired token), on explicit `refresh_secrets()`, and on HTTP 401/403 (re-raising the original error with failed refresh attached as a note). `DuckDBSecretConfig.to_create_secret_sql()` emits `TEMPORARY SECRET` when `persistent=False`, permitted even on `read_only=True` connections. Native cursors are not context managers; close them in `try/finally`.
 
 ## SQL Server, Spanner & BigQuery Cursor Paths

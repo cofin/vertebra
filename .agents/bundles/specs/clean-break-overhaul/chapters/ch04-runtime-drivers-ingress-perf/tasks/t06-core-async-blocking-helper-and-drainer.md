@@ -6,7 +6,7 @@ title: "Core 2-hop spawn_blocking_completion helper and CompletionDrainer trim"
 description: "Add shared spawn_blocking_completion helpers in vertebra-core/src/py_async.rs (re-exported via vertebra-db), and trim CompletionDrainer to one eventfd read, one cancelled check, and an interned attr name."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 depends_on: []
@@ -29,7 +29,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 39de7a87
 sources:
   - id: core-py-async
     resource: "repo:src/rs/vertebra-core/src/py_async.rs::CompletionDrainer"

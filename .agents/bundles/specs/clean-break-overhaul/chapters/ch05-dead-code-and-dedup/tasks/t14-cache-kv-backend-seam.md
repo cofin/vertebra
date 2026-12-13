@@ -6,7 +6,7 @@ title: "Expose public AsyncCacheStore KV seam and capacity == 0 support on cache
 description: "Allow _MemoryState capacity == 0 in cache/_memory.py, add remaining_ttl and ttl_milliseconds in cache/_backends.py, and expose public from_driver, driver, remaining_ttl, get_and_renew, set_if_absent, invalidate_l1, and l1_snapshot APIs on AsyncCacheStore in cache/_async.py without breaking __init__ parity, shm://, or ADR-005 ObjectKVStore."
 worksheet_format: full
 status: stable
-state: pending
+state: in_progress
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -20,6 +20,7 @@ read_set:
   - "src/py/vertebra/framework/stores.py:99-250"
   - "src/py/vertebra/extensions/litestar/store.py:133-332"
 files:
+  - src/py/vertebra/cache/_sync.py
   - src/py/vertebra/cache/_memory.py
   - src/py/vertebra/cache/_backends.py
   - src/py/vertebra/cache/_async.py
@@ -29,8 +30,8 @@ estimated_loc: 200
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch05
+claimed_at: 2026-12-13T05:21:00Z
 commit: null
 sources:
   - id: cache-memory
@@ -121,4 +122,4 @@ uv run --no-sync pytest src/py/tests/unit/cache/test_cache.py -q --tb=short
 
 ## Notes & Discoveries
 
-- Keeping `AsyncCacheStore` as the single unified cache surface preserves `url` and `l1_url` (`shm://`) for `ResponseCacheStore` and avoids a leaky parallel backend class.
+Pass the minimum capacity to the shared initializer in _sync.py. URL stores require at least one slot. Do not populate L1 on a failed write or cache a missing remote key when PTTL reports expiration. Remove the private async driver setter and inject the recording driver through from_driver.

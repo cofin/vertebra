@@ -6,13 +6,12 @@ title: "Unify ObjectStoreEngine runtime and add local/memory sync fast paths"
 description: "Delete STORAGE_RUNTIME to share vertebra_core::py_async runtime, execute sync file:// reads GIL-released on the calling thread, and run default memory:// puts in one native pass."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
   - "ch04:t06"
   - "ch04:t10"
-  - "ch04:t09"
 read_set:
   - "src/rs/vertebra-storage/src/store/engine.rs:35-95"
   - "src/rs/vertebra-storage/src/store/engine.rs:125-175"
@@ -33,7 +32,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 37272efa
 sources:
   - id: storage-engine
     resource: "repo:src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine"

@@ -5,7 +5,7 @@ chapter_id: ch05-dead-code-and-dedup
 title: "Chapter 05: Dead Code Deletion, 17 MiB Slab Removal & Cross-Module Deduplication"
 description: "Delete unused Rust slab BatchWriter allocations (~17 MiB startup RAM), duplicate HTTP compression and test-only twins, 7 dead _vertebra bindings, unused build config, and dead Python helpers/shims while consolidating 6,674 LOC of SQL queues, unifying KV stores on AsyncCacheStore, trimming Litestar queue wrappers, and deduplicating SSRF guards, auth helpers, and SQLSpec ADK CRUD."
 status: stable
-state: planned
+state: active
 planning_status: complete
 depends_on_chapters:
   - ch01-wire-routing-discovery
@@ -228,23 +228,14 @@ OKF v0.3 knowledge chapter promotions and public changelog updates are consolida
 
 ## 5. Implementation Plan
 
-- [ ] t37 — Delete unused DataSlab, TransportArena, and BufferPool from vertebra-core transport (tasks/t37-delete-unused-transport-slab-types.md)
-Every concurrent step runs tasks with separate `files:` and `tests:` write sets, `<= 4` production code files per task, and `estimated_loc <= 250`. At most one Rust task runs per step so workers never concurrently edit or compile `vertebra-http` (`tests/it/main.rs`) or its default `vertebra-py` dependency.
+### Execution order
 
-### Execution Steps
-
-- **Step 1 (9 parallel; 1 Rust `vertebra-core` + 8 Python)**: `ch05:t01`, `ch05:t09`, `ch05:t14`, `ch05:t17`, `ch05:t19`, `ch05:t21`, `ch05:t22`, `ch05:t31`, `ch05:t32`
-- **Step 2 (18 parallel; 1 Rust `vertebra-http`/`vertebra-py` + 17 Python)**: `ch05:t02`, `ch05:t10`, `ch05:t11`, `ch05:t12`, `ch05:t13`, `ch05:t15`, `ch05:t16`, `ch05:t18`, `ch05:t20`, `ch05:t23`, `ch05:t24`, `ch05:t25`, `ch05:t26`, `ch05:t27`, `ch05:t28`, `ch05:t29`, `ch05:t30`, `ch05:t33`
-- **Step 3 (1 Rust task, `--locked`, `vertebra-py` before downstream `vertebra-http`)**: `ch05:t07`
-- **Step 4 (1 Rust task, `--locked`, `vertebra-http`)**: `ch05:t04`
-- **Step 5 (1 Rust task, `--locked`, `vertebra-http`)**: `ch05:t05`
-- **Step 6 (1 Rust task, `--locked`, `vertebra-http`)**: `ch05:t06`
-- **Step 7 (1 Rust task, updates workspace `Cargo.toml`, `vertebra-http/Cargo.toml`, and `src/rs/Cargo.lock` after all `--locked` Rust tasks finish)**: `ch05:t03`
-- **Step 8 (1 task, serialized final `_vertebra` removals, stub update, `make dev-ext EXT=core` rebuild, and stubtest after all Rust and Python tasks finish)**: `ch05:t08`
+Work on independent Python packages in parallel. Remove the bridge writer (t01), then the unused transport types (t37) and migrate callers (t02). Run locked HTTP and bridge checks before t03 changes the Cargo lock. Rebuild the core extension once the binding and stub edits are complete.
 
 ### Task Checklist
 
-- [ ] `ch05:t01` — Delete unused `BatchWriter`, `BufferPool`, `TransportArena`, and `DataSlab` in `vertebra-core` (`tasks/t01-delete-unused-slab-batch-writer.md`)
+- [~] `ch05:t01` — Delete unused `BatchWriter` in `vertebra-core` (`tasks/t01-delete-unused-slab-batch-writer.md`)
+- [ ] `ch05:t37` — Remove unused transport allocation types (`tasks/t37-delete-unused-transport-slab-types.md`)
 - [ ] `ch05:t02` — Migrate all `BatchBridge::init` callers to `BatchBridge::init(max_workers)` (`tasks/t02-update-batch-bridge-init-callers.md`)
 - [ ] `ch05:t03` — Delete duplicate `compress_response_body`, unused `tokio-test` dev-dep, and `[profile.ci]` (`tasks/t03-delete-compress-body-tokio-test-profile-ci.md`)
 - [ ] `ch05:t04` — Remove test-only HTTP twins in `profile.rs`, `cors.rs`, and `access_log.rs` (`tasks/t04-remove-http-twins-profile-cors-access-log.md`)
@@ -252,20 +243,20 @@ Every concurrent step runs tasks with separate `files:` and `tests:` write sets,
 - [ ] `ch05:t06` — Remove test-only `Supervisor` and `CorrelationSlab::sweep_for_worker` twins (`tasks/t06-remove-http-twins-supervisor-correlation.md`)
 - [ ] `ch05:t07` — Remove dead `_vertebra` bindings `stream_file_chunks`, `FileRangeError`, and UUID string wrappers (`tasks/t07-remove-dead-pyo3-file-io-and-uuid-bindings.md`)
 - [ ] `ch05:t08` — Remove dead `_vertebra` DB codec bindings, update `_vertebra.pyi`, rebuild, and verify stubtest (`tasks/t08-remove-dead-pyo3-db-codecs-and-sync-stubs.md`)
-- [ ] `ch05:t09` — Build shared SQL queue dialect base in `db/driver/_sql_queue.py` (`tasks/t09-build-shared-sql-queue-base.md`)
+- [~] `ch05:t09` — Build shared SQL queue dialect base in `db/driver/_sql_queue.py` (`tasks/t09-build-shared-sql-queue-base.md`)
 - [ ] `ch05:t10` — Migrate `db/adapters/postgres/queue.py` onto `db/driver/_sql_queue.py` (`tasks/t10-migrate-postgres-queue-to-shared-base.md`)
 - [ ] `ch05:t11` — Migrate `db/adapters/oracle/queue.py` onto `db/driver/_sql_queue.py` (`tasks/t11-migrate-oracle-queue-to-shared-base.md`)
 - [ ] `ch05:t12` — Migrate `db/adapters/sqlite/queue.py` onto `db/driver/_sql_queue.py` (`tasks/t12-migrate-sqlite-queue-to-shared-base.md`)
 - [ ] `ch05:t13` — Migrate `db/adapters/spanner/queue.py` onto `db/driver/_sql_queue.py` (`tasks/t13-migrate-spanner-queue-to-shared-base.md`)
-- [ ] `ch05:t14` — Expose public `AsyncCacheStore` KV seam and `capacity == 0` support on `cache/{_memory,_backends,_async}.py` (`tasks/t14-cache-kv-backend-seam.md`)
+- [~] `ch05:t14` — Expose public `AsyncCacheStore` KV seam and `capacity == 0` support on `cache/{_memory,_backends,_async}.py` (`tasks/t14-cache-kv-backend-seam.md`)
 - [ ] `ch05:t15` — Delegate `framework/stores.py` onto `AsyncCacheStore` (`tasks/t15-unify-framework-stores-on-cache-backends.md`)
 - [ ] `ch05:t16` — Delegate `src/py/vertebra/extensions/litestar/store.py::_AsyncCacheStoreAdapter` onto public `AsyncCacheStore` APIs (`tasks/t16-unify-litestar-store-on-cache-backends.md`)
-- [ ] `ch05:t17` — Extract shared SHM ring wakeup and CAS primitives into `framework/queues/_shm_ops.py` (`tasks/t17-extract-framework-queues-shm-ops.md`)
+- [~] `ch05:t17` — Extract shared SHM ring wakeup and CAS primitives into `framework/queues/_shm_ops.py` (`tasks/t17-extract-framework-queues-shm-ops.md`)
 - [ ] `ch05:t18` — Trim duplicate `extensions/litestar/queues/` wrappers onto `framework/queues/` (`tasks/t18-trim-litestar-queues-onto-framework-queues.md`)
-- [ ] `ch05:t19` — Deduplicate SSRF IP guards into `agent/core/_validation.py` across `oauth_proxy.py` and `client.py` (`tasks/t19-dedup-mcp-ssrf-guards-oauth-and-client.md`)
+- [~] `ch05:t19` — Deduplicate SSRF IP guards into `agent/core/_validation.py` across `oauth_proxy.py` and `client.py` (`tasks/t19-dedup-mcp-ssrf-guards-oauth-and-client.md`)
 - [ ] `ch05:t20` — Migrate `agent/mcp/openapi.py` SSRF guard onto `agent/core/_validation.py` (`tasks/t20-dedup-mcp-openapi-ssrf-guard.md`)
-- [ ] `ch05:t21` — Deduplicate shared auth timestamp, strict-text, security-epoch, and base64url helpers into `framework/auth/_common.py` (`tasks/t21-dedup-auth-common-helpers.md`)
-- [ ] `ch05:t22` — Add `ADKSQLDialect` CRUD SQL builders and default state-delta merges to `sqlspec/_adk/` (`tasks/t22-sqlspec-adk-dialect-crud-base.md`)
+- [~] `ch05:t21` — Deduplicate shared auth timestamp, strict-text, security-epoch, and base64url helpers into `framework/auth/_common.py` (`tasks/t21-dedup-auth-common-helpers.md`)
+- [~] `ch05:t22` — Add `ADKSQLDialect` CRUD SQL builders and default state-delta merges to `sqlspec/_adk/` (`tasks/t22-sqlspec-adk-dialect-crud-base.md`)
 - [ ] `ch05:t23` — Deduplicate PostgreSQL ADK session and memory CRUD (`tasks/t23-dedup-postgres-adk-crud.md`)
 - [ ] `ch05:t24` — Deduplicate SQLite ADK session and memory CRUD (`tasks/t24-dedup-sqlite-adk-crud.md`)
 - [ ] `ch05:t25` — Deduplicate DuckDB ADK session and memory CRUD (`tasks/t25-dedup-duckdb-adk-crud.md`)
@@ -274,8 +265,8 @@ Every concurrent step runs tasks with separate `files:` and `tests:` write sets,
 - [ ] `ch05:t28` — Deduplicate Oracle ADK session and memory CRUD (`tasks/t28-dedup-oracle-adk-crud.md`)
 - [ ] `ch05:t29` — Deduplicate BigQuery ADK session and memory CRUD (`tasks/t29-dedup-bigquery-adk-crud.md`)
 - [ ] `ch05:t30` — Deduplicate Spanner ADK session and memory CRUD (`tasks/t30-dedup-spanner-adk-crud.md`)
-- [ ] `ch05:t31` — Delete dead Python server helpers `_guard_native_coro`, `scalar_query_converter`, `parse_lenient_bool_query`, and `_try_submit_native_special_return` (`tasks/t31-delete-dead-python-server-dispatch-helpers.md`)
-- [ ] `ch05:t32` — Delete dead Python helpers `_build_mount_adapters`, `ExceptionDispatchContext.with_overrides`, and `Worker.cgroup_quota` (`tasks/t32-delete-dead-python-mount-policy-worker-helpers.md`)
+- [~] `ch05:t31` — Delete dead Python server helpers `_guard_native_coro`, `scalar_query_converter`, `parse_lenient_bool_query`, and `_try_submit_native_special_return` (`tasks/t31-delete-dead-python-server-dispatch-helpers.md`)
+- [~] `ch05:t32` — Delete dead Python helpers `_build_mount_adapters`, `ExceptionDispatchContext.with_overrides`, and `Worker.cgroup_quota` (`tasks/t32-delete-dead-python-mount-policy-worker-helpers.md`)
 - [ ] `ch05:t33` — Delete `Route.with_prefix` (updating `docs/reference/vertebra/application.md`), `framework/email/base.py` compat shim, and `src/py/vertebra/framework/queues/memory.py::release_identity` alias (`tasks/t33-delete-dead-route-email-queue-shims.md`)
 
 ### Chapter Verification Commands
@@ -293,9 +284,6 @@ uv run --no-sync mypy src/py/vertebra/db/ src/py/vertebra/cache/ src/py/vertebra
 uv run --no-sync pytest src/py/tests/unit/ffi/ src/py/tests/unit/db/driver/ src/py/tests/unit/db/adapters/sqlite/test_queue.py src/py/tests/unit/db/adapters/postgres/test_queue.py src/py/tests/unit/db/adapters/oracle/test_queue.py src/py/tests/unit/db/adapters/spanner/test_queue.py src/py/tests/unit/cache/ src/py/tests/unit/framework/test_stores.py src/py/tests/unit/framework/test_kv_stores.py src/py/tests/unit/framework/test_email_providers.py src/py/tests/unit/framework/test_queue_plugin.py src/py/tests/unit/framework/test_queue_backends_and_channels.py src/py/tests/unit/framework/test_queue_introspection_events_and_background.py src/py/tests/unit/framework/auth/ src/py/tests/unit/extensions/litestar/test_plugin.py src/py/tests/unit/extensions/litestar/test_queues.py src/py/tests/unit/extensions/litestar/test_mcp.py src/py/tests/unit/agent/mcp/test_oauth_proxy.py src/py/tests/unit/agent/mcp/test_client.py src/py/tests/unit/agent/mcp/test_composition_and_openapi.py src/py/tests/unit/extensions/sqlspec/test_adk.py src/py/tests/unit/extensions/sqlspec/adapters/ src/py/tests/unit/server/ src/py/tests/unit/testing/test_background_response_and_direct_submit.py -q --tb=short
 ```
 
-## 6. Current State & Remaining Plan Snapshot
+## 6. Progress
 
-- **Chapter State**: `planned` (`planning_status: complete`, `planning_quality: standard`, `plan_revision: 2`, `plan_commit: ac9f8e6`).
-- **Completed Tasks**: `0 / 33`.
-- **Next Ready Tasks (Step 1)**: `ch05:t01`, `ch05:t09`, `ch05:t14`, `ch05:t17`, `ch05:t19`, `ch05:t21`, `ch05:t22`, `ch05:t31`, `ch05:t32`.
-- **Remaining Tasks**: `ch05:t01` through `ch05:t33` (33 tasks total across 8 steps).
+The checklist tracks 34 tasks, including the transport cleanup after the bridge writer is removed.

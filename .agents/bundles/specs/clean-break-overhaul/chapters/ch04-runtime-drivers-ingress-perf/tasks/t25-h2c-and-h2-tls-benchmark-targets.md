@@ -6,7 +6,7 @@ title: "Add vtb-h2c and vtb-h2-tls benchmark targets with ephemeral TLS cert hoo
 description: "Add scheme support to Target and build_url, implement EphemeralTlsCertHook in runner.py, wire it in cli.py, and register vtb-h2c (port 8023) and vtb-h2-tls (port 8024) in targets.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
@@ -33,7 +33,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 7a0a950c
 sources:
   - id: bench-targets
     resource: "repo:tools/benchmarks/targets.py::ALL_TARGETS"
@@ -108,3 +108,7 @@ uv run --no-sync mypy tools/benchmarks/targets.py tools/benchmarks/runner.py too
 - [ ] `EphemeralTlsCertHook` generates temporary self-signed PEM files on `pre_start()` and removes them on `post_stop()`.
 - [ ] `build_url` supports `scheme` and CLI builds `https://` URLs for `vtb-h2-tls`.
 - [ ] Pytest, Ruff, and Mypy checks pass with zero errors.
+
+Send the configured request method and bytes with h2load. Verify response status before reporting throughput.
+
+h2load 1.71 completed 23,707 requests without errors across four one-second local smoke checks. Both h2c and TLS 1.3 served GET /plaintext and POST /echo. These runs check request semantics and protocol negotiation.

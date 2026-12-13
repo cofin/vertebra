@@ -6,7 +6,7 @@ title: "Delete dead Python server helpers _guard_native_coro, scalar_query_conve
 description: "Delete uncalled _guard_native_coro, scalar_query_converter, parse_lenient_bool_query, and _try_submit_native_special_return after verifying src/rs/vertebra-py/src/asgi/finalize.rs string lookups do not reference them, migrating test_background_response_and_direct_submit.py onto live dispatch seams."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -34,8 +34,8 @@ estimated_loc: 80
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch05
+claimed_at: 2026-12-13T05:21:00Z
 commit: null
 sources:
   - id: py-finalize

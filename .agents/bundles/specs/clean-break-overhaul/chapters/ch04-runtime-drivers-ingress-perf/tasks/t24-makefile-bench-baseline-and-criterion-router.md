@@ -6,7 +6,7 @@ title: "Fix Makefile bench-check baseline, add static_serving, and point Criteri
 description: "Fix Makefile bench-baseline and bench-check default from pre-cleanup to pre-refactor, add static_serving to make rs-bench, and point Criterion bench_router_lookup at Router::resolve_method."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -26,7 +26,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 7a0a950c
 sources:
   - id: http-bench
     resource: "repo:src/rs/vertebra-http/benches/server_throughput.rs::bench_router_lookup"

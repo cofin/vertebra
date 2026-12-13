@@ -241,8 +241,8 @@ Keep benchmark-only dependencies strictly in `[dependency-groups]` in [`pyprojec
 
 PyO3 links different CPython ABI symbols when `Py_GIL_DISABLED` is set, so free-threaded artifacts use their own environment and target directory:
 
-1. `UV_PROJECT_ENVIRONMENT=.venv-ft uv sync --python "$FT_PYTHON" --no-dev` builds `.venv-ft` (selecting `3.15t` when installed, else `3.14t`).
-2. `PYO3_PYTHON=$(uv python find "$FT_PYTHON") cargo build --manifest-path src/rs/Cargo.toml --release --target-dir src/rs/target-ft` builds the workspace against `libpython3.15t` / `libpython3.14t` without touching `src/rs/target`.
+1. The target resolves a free-threaded interpreter and checks `Py_GIL_DISABLED`. It runs `uv sync --locked --no-dev --no-install-project` in `.venv-ft` with that interpreter.
+2. Cargo builds only `vertebra-http --bin vertebra-server` in release mode under `src/rs/target-ft` with `PYO3_PYTHON` set to the selected interpreter.
 3. The harness runs from the default `.venv` (`--group bench`) and launches `src/rs/target-ft/release/vertebra-server` with `.venv-ft` site-packages injected ahead of the repo root through `PYTHONPATH` and `LD_LIBRARY_PATH` (`_ft_env` in `targets.py`).
 
 `make clean` removes both `src/rs/target` and `src/rs/target-ft`.

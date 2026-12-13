@@ -6,7 +6,7 @@ title: "Native Rust TestResponseSink context manager for response capture"
 description: "Add TestResponseSink PyO3 context manager in vertebra-py/src/transport.rs capturing native unary, batch, and stream response submissions without Python callback seams."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e7d3d730
 sources:
   - id: py-transport
     resource: "repo:src/rs/vertebra-py/src/transport.rs::ShmResponseGuard"
@@ -48,12 +48,12 @@ tags:
 
 ## Objective & Scope Boundary
 
-Add a native Rust `TestResponseSink` context manager in `vertebra-py/src/transport.rs`, exported from `lib.rs` and typed in `_vertebra.pyi`[^py-transport][^py-lib]. Python tests capture responses from the real native submission pipeline (`submit_batch_raw`, `submit_stream_frame`, and internal `ResponseSubmitter` entry points `submit_raw_inner`, `submit_batch_raw_inner`, `submit_batch_flushed`, and `submit_stream_frames_inner` used by `drive_native_batch`, `drive_rsgi_batch`, `wsgi/pool.rs`, `AsgiProtocol`, `RsgiHttpProtocol`, `WsgiStartResponse`, `sse.rs`, and `grpc.rs`) without `submit=` callback seams. Do not edit `_dispatch.py`, existing dispatch unit tests, or run `make dev-ext EXT=core` in this task (`ch04:t22` runs the serialized `make dev-ext EXT=core` rebuild and executes `test_native_test_response_sink.py`, and `ch04:t19` removes the `submit=` seam and migrates tests).
+Add a native Rust `TestResponseSink` context manager in `vertebra-py/src/transport.rs`, exported from `lib.rs` and typed in `_vertebra.pyi`[^py-transport][^py-lib]. Python tests capture responses from the real native submission pipeline (`submit_batch_raw`, `submit_stream_frame`, and internal `ResponseSubmitter` entry points `submit_raw_inner`, `submit_flushed`, `submit_batch_flushed`, and `submit_stream_frames_inner` used by `drive_native_batch`, `drive_rsgi_batch`, `wsgi/pool.rs`, `AsgiProtocol`, `RsgiHttpProtocol`, `WsgiStartResponse`, `sse.rs`, and `grpc.rs`) without `submit=` callback seams. Do not edit `_dispatch.py`, existing dispatch unit tests, or run `make dev-ext EXT=core` in this task (`ch04:t22` runs the serialized `make dev-ext EXT=core` rebuild and executes `test_native_test_response_sink.py`, and `ch04:t19` removes the `submit=` seam and migrates tests).
 
 ## Bounded Read Manifest
 
 - `src/rs/vertebra-py/src/transport.rs:1-120` — transport state globals and response submission dispatch.
-- `src/rs/vertebra-py/src/transport.rs:360-615` — `ResponseSubmitter` entry points (`submit_raw_inner`, `submit_batch_raw_inner`, `submit_batch_flushed`, `submit_stream_frame_inner`, `submit_stream_frames_inner`).
+- `src/rs/vertebra-py/src/transport.rs:360-615` — `ResponseSubmitter` entry points (`submit_raw_inner`, `submit_flushed`, `submit_batch_flushed`, `submit_stream_frame_inner`, `submit_stream_frames_inner`).
 - `src/rs/vertebra-py/src/transport.rs:830-865` — PyO3 `submit_stream_frame` delegating to `ResponseSubmitter::submit_stream_frame_inner`.
 - `src/rs/vertebra-py/src/transport.rs:1055-1210` — PyO3 `submit_batch_raw` and `submit_batch_raw_shm`.
 - `src/rs/vertebra-py/src/lib.rs:1-140` — `#[pymodule]` class and function registration.
@@ -74,7 +74,7 @@ Add a native Rust `TestResponseSink` context manager in `vertebra-py/src/transpo
    - `#[getter] fn stream_frames(&self, py: Python<'_>) -> PyResult<Vec<(u64, u16, u16, Vec<(String, String)>, Py<PyBytes>)>>`
    - `fn clear(&self)`: empties captured unary and stream records.
 3. **Zero-overhead production hook in `transport.rs` (stable Rust + `RT-04`)**:
-   - Guard sink interception at every unified native submit entry point: `submit_batch_raw`, `ResponseSubmitter::submit_raw_inner`, `ResponseSubmitter::submit_batch_raw_inner`, `ResponseSubmitter::submit_batch_flushed`, and `ResponseSubmitter::submit_stream_frames_inner`.
+   - Guard sink interception at every unified native submit entry point: `submit_batch_raw`, `ResponseSubmitter::submit_raw_inner`, `ResponseSubmitter::submit_flushed`, `ResponseSubmitter::submit_batch_flushed`, and `ResponseSubmitter::submit_stream_frames_inner`.
    - PyO3 `submit_stream_frame` and `ResponseSubmitter::submit_stream_frame_inner` delegate to `submit_stream_frames_inner`. Intercepting `submit_stream_frames_inner` after flag/header validation and returning `Ok(StreamDelivery::Accepted)` captures all stream frames once with zero double-recording.
    - Use a plain branch paired with `Ordering::Acquire` and a `#[cold] #[inline(never)]` slow-path helper (never nightly-only `unlikely(...)` and never `Ordering::Relaxed` for cross-thread publication):
      ```rust
@@ -95,7 +95,7 @@ Add a native Rust `TestResponseSink` context manager in `vertebra-py/src/transpo
 
 ## Public-Seam Test Blueprint
 
-- Add Rust unit tests in `src/rs/vertebra-py/src/transport.rs` verifying `ResponseSubmitter::submit_raw_inner`, `ResponseSubmitter::submit_batch_raw_inner`, `ResponseSubmitter::submit_batch_flushed`, and `ResponseSubmitter::submit_stream_frames_inner` capture into an active `TestResponseSink` without an initialized SHM ring or `BatchBridge`.
+- Add Rust unit tests in `src/rs/vertebra-py/src/transport.rs` verifying `ResponseSubmitter::submit_raw_inner`, `ResponseSubmitter::submit_flushed`, `ResponseSubmitter::submit_batch_flushed`, and `ResponseSubmitter::submit_stream_frames_inner` capture into an active `TestResponseSink` without an initialized SHM ring or `BatchBridge`.
 - Create `src/py/tests/unit/server/test_native_test_response_sink.py` (executed against rebuilt `_vertebra` at `ch04:t22`) testing:
   - Capturing `submit_batch_raw` responses as both `sink.responses` (`Response`) and `sink.raw_responses`.
   - Capturing `submit_stream_frame` chunks via `sink.stream_frames`.
@@ -118,4 +118,6 @@ uv run --no-sync ruff check src/py/vertebra/_vertebra.pyi src/py/tests/unit/serv
 
 ## Notes & Discoveries
 
-- Built against `ch01`'s collapsed two-function submit surface (`submit_batch_raw`, `submit_stream_frame`) plus the real internal `ResponseSubmitter` entry points (`submit_raw_inner`, `submit_batch_raw_inner`, `submit_batch_flushed`, and `submit_stream_frames_inner`) used by `drive_native_batch`, `drive_rsgi_batch`, `wsgi/pool.rs`, `AsgiProtocol`, `RsgiHttpProtocol`, `WsgiStartResponse`, `sse.rs`, and `grpc.rs`.
+- Built against `ch01`'s collapsed two-function submit surface (`submit_batch_raw`, `submit_stream_frame`) plus the real internal `ResponseSubmitter` entry points (`submit_raw_inner`, `submit_flushed`, `submit_batch_flushed`, and `submit_stream_frames_inner`) used by `drive_native_batch`, `drive_rsgi_batch`, `wsgi/pool.rs`, `AsgiProtocol`, `RsgiHttpProtocol`, `WsgiStartResponse`, `sse.rs`, and `grpc.rs`.
+
+Expose a condition-based wait_for(count, timeout) for tests that dispatch to another thread. Release Python while waiting.
