@@ -1,3 +1,4 @@
+import { abortReason, isRequestCompatibleSignal, raceWithAbort } from "./internal/abort";
 import { isSingleSlashRelative } from "./internal/url";
 
 /** Default CSRF cookie name matching Vertebra's server-side `CSRFConfig.cookie_name`. */
@@ -342,46 +343,6 @@ function resolveInitialHeaders(input: RequestInfo | URL, initHeaders?: HeadersIn
   return new Headers();
 }
 
-type NativeAbortSignalCtor = abstract new (...args: never[]) => unknown;
-let cachedNativeSignalCtor: NativeAbortSignalCtor | null | undefined;
-
-function isNativeAbortSignal(signal: AbortSignal): boolean {
-  if (typeof Request === "undefined") {
-    return true;
-  }
-  if (cachedNativeSignalCtor === undefined) {
-    try {
-      const probe = new Request("http://localhost");
-      const ctor = probe.signal?.constructor;
-      cachedNativeSignalCtor = typeof ctor === "function" ? (ctor as NativeAbortSignalCtor) : null;
-    } catch {
-      cachedNativeSignalCtor = null;
-    }
-  }
-  return cachedNativeSignalCtor === null ? true : signal instanceof cachedNativeSignalCtor;
-}
-
-async function raceFetchWithAbort(promise: Promise<Response>, signal: AbortSignal): Promise<Response> {
-  if (signal.aborted) {
-    void promise.catch(() => undefined);
-    throw signal.reason ?? new Error("The operation was aborted");
-  }
-  let onAbort: (() => void) | undefined;
-  const abortPromise = new Promise<never>((_resolve, reject) => {
-    onAbort = () => {
-      reject(signal.reason ?? new Error("The operation was aborted"));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-  try {
-    return await Promise.race([promise, abortPromise]);
-  } finally {
-    if (onAbort) {
-      signal.removeEventListener("abort", onAbort);
-    }
-  }
-}
-
 async function extractForeignRequestBody(input: Request, method: string): Promise<BodyInit | undefined> {
   if (method === "GET" || method === "HEAD") {
     return undefined;
@@ -439,10 +400,10 @@ async function invokeNativeFetch(
   if (
     initialSignal !== undefined &&
     initialSignal !== null &&
-    !isNativeAbortSignal(initialSignal) &&
+    !isRequestCompatibleSignal(initialSignal) &&
     initialSignal.aborted
   ) {
-    throw initialSignal.reason ?? new Error("The operation was aborted");
+    throw abortReason(initialSignal);
   }
 
   let targetInput: RequestInfo | URL = input;
@@ -458,12 +419,12 @@ async function invokeNativeFetch(
   }
 
   const activeSignal = forwardedInit.signal;
-  if (activeSignal !== undefined && activeSignal !== null && !isNativeAbortSignal(activeSignal)) {
+  if (activeSignal !== undefined && activeSignal !== null && !isRequestCompatibleSignal(activeSignal)) {
     if (activeSignal.aborted) {
-      throw activeSignal.reason ?? new Error("The operation was aborted");
+      throw abortReason(activeSignal);
     }
     const { signal: _omitted, ...initWithoutSignal } = forwardedInit;
-    return raceFetchWithAbort(fetchImpl(targetInput, initWithoutSignal), activeSignal);
+    return raceWithAbort(fetchImpl(targetInput, initWithoutSignal), activeSignal);
   }
 
   return omitInitWhenUnmodified && !isForeignRequest ? fetchImpl(targetInput) : fetchImpl(targetInput, forwardedInit);

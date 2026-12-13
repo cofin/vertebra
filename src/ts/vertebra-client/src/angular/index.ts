@@ -3,9 +3,6 @@ import { HttpClient } from "../client/client";
 import type { ClientConfig } from "../client/types";
 import { createSequencedRunner, runTrackedMutation } from "../internal/async_runner";
 
-@Injectable({
-  providedIn: "root",
-})
 export class ClientService {
   private client: HttpClient | null = null;
 
@@ -21,8 +18,10 @@ export class ClientService {
   }
 }
 
+Injectable({ providedIn: "root" })(ClientService);
+
 /**
- * Angular 21 Signal-based query.
+ * Angular signal-based query.
  */
 export function injectQuery<TInput = unknown, TOutput = unknown>(
   method: string,
@@ -64,7 +63,7 @@ export function injectQuery<TInput = unknown, TOutput = unknown>(
 }
 
 /**
- * Angular 21 Signal-based mutation.
+ * Angular signal-based mutation.
  */
 export function injectMutation<TInput = unknown, TOutput = unknown>(method: string, path: string) {
   const service = inject(ClientService);

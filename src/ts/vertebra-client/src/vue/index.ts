@@ -1,4 +1,4 @@
-import { inject, type MaybeRefOrGetter, provide, ref, toValue, watch } from "vue";
+import { inject, type MaybeRefOrGetter, provide, ref, shallowRef, toValue, watch } from "vue";
 import { HttpClient } from "../client/client";
 import type { ClientConfig } from "../client/types";
 import { createSequencedRunner, runTrackedMutation } from "../internal/async_runner";
@@ -30,9 +30,9 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
   options: { enabled?: MaybeRefOrGetter<boolean> } = {},
 ) {
   const client = useClient();
-  const data = ref<TOutput | null>(null);
+  const data = shallowRef<TOutput | null>(null);
   const loading = ref(false);
-  const error = ref<Error | null>(null);
+  const error = shallowRef<Error | null>(null);
 
   const fetchData = createSequencedRunner<TOutput>(
     () => client.call<TInput, TOutput>(method, path, toValue(input)),
@@ -72,7 +72,7 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
 export function useMutation<TInput = unknown, TOutput = unknown>(method: string, path: string) {
   const client = useClient();
   const loading = ref(false);
-  const error = ref<Error | null>(null);
+  const error = shallowRef<Error | null>(null);
 
   const mutate = (input?: TInput) =>
     runTrackedMutation(

@@ -1,4 +1,5 @@
-import { WebSocketClient } from "../websocket";
+import { abortableDelay, forwardAbort, raceWithAbort } from "../internal/abort";
+import type { WebSocketClient } from "../websocket";
 import { NetworkError, TimeoutError, throwParsedError } from "./errors";
 import { computeBackoffDelay } from "./retry";
 import type { ClientCallOptions, ClientConfig, RouteResponse } from "./types";
@@ -36,6 +37,7 @@ class HttpClient {
     { generation: number; result: Promise<boolean>; finished: boolean }
   >();
   private ws: WebSocketClient | null = null;
+  private wsPromise: Promise<WebSocketClient> | null = null;
   private parsedBase: { origin: string; protocol: string; loopback: boolean; hasUserInfo: boolean } | null = null;
 
   constructor(config: ClientConfig) {
@@ -44,7 +46,7 @@ class HttpClient {
       baseURL,
       headers: config.headers || {},
       timeout: config.timeout || 30000,
-      wsURL: config.wsURL || `${config.baseURL.replace(/^http/, "ws")}/__vertebra/ws`,
+      wsURL: config.wsURL || `${baseURL.replace(/^http/, "ws")}/__vertebra/ws`,
       getAccessToken: config.getAccessToken,
       onUnauthorized: config.onUnauthorized,
       credentials: config.credentials,
@@ -98,8 +100,7 @@ class HttpClient {
       options.signal?.throwIfAborted();
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), options.timeout || this.config.timeout);
-      const abortFromCaller = () => controller.abort(options.signal?.reason);
-      options.signal?.addEventListener("abort", abortFromCaller, { once: true });
+      const detach = options.signal && forwardAbort(options.signal, controller);
 
       try {
         const attemptResult = await this.executeAttempt(req, controller.signal, authRetried);
@@ -112,7 +113,7 @@ class HttpClient {
             void response.body?.cancel().catch(() => {
               // Body stream may already be locked or closed before retry.
             });
-            await sleep(delay, options.signal);
+            await abortableDelay(delay, options.signal);
             continue;
           }
           await throwParsedError(response);
@@ -122,13 +123,13 @@ class HttpClient {
       } catch (error: unknown) {
         lastError = mapAttemptError(error, controller.signal, options.signal);
         if (attempt < req.maxAttempts) {
-          await sleep(computeBackoffDelay(attempt, req.initialDelay), options.signal);
+          await abortableDelay(computeBackoffDelay(attempt, req.initialDelay), options.signal);
           continue;
         }
         throw lastError;
       } finally {
         clearTimeout(timeoutId);
-        options.signal?.removeEventListener("abort", abortFromCaller);
+        detach?.();
       }
     }
 
@@ -140,10 +141,31 @@ class HttpClient {
    * Lazy-creates the WebSocket connection on first subscription.
    */
   subscribe<T>(channel: string, callback: (data: T) => void): () => void {
-    if (!this.ws) {
-      this.ws = new WebSocketClient(this.config.wsURL);
-    }
-    return this.ws.subscribe<T>(channel, (data) => callback(data));
+    if (this.ws) return this.ws.subscribe<T>(channel, (data) => callback(data));
+
+    let cancelled = false;
+    let unsubscribe: (() => void) | undefined;
+    this.wsPromise ??= import("../websocket")
+      .then(({ WebSocketClient }) => {
+        this.ws = new WebSocketClient(this.config.wsURL);
+        return this.ws;
+      })
+      .catch((error: unknown) => {
+        this.wsPromise = null;
+        throw error;
+      });
+    void this.wsPromise.then(
+      (ws) => {
+        if (!cancelled) unsubscribe = ws.subscribe<T>(channel, (data) => callback(data));
+      },
+      () => undefined,
+    );
+    return () => {
+      if (cancelled) return;
+      cancelled = true;
+      unsubscribe?.();
+      unsubscribe = undefined;
+    };
   }
 
   /** Parse the configured base URL on first use and reuse the result. */
@@ -179,7 +201,9 @@ class HttpClient {
   /** Set or clear the managed bearer on the per-call headers and return them. */
   private async authHeaders(headers: Headers, signal: AbortSignal): Promise<Headers> {
     signal.throwIfAborted();
-    const token = await waitForSignal(this.config.getAccessToken?.(), signal);
+    const value = this.config.getAccessToken?.();
+    const token = !value || typeof value === "string" ? value : await raceWithAbort(value, signal);
+    signal.throwIfAborted();
     if (token) {
       headers.set("authorization", `Bearer ${token}`);
     } else {
@@ -306,7 +330,7 @@ class HttpClient {
     signal: AbortSignal,
     fetchAttempt: (headers: HeadersInit) => Promise<Response>,
   ): Promise<Response> {
-    if (!(await waitForSignal(this.refreshAuth(previousAuthorization, generation), signal))) {
+    if (!(await raceWithAbort(this.refreshAuth(previousAuthorization, generation), signal))) {
       return response;
     }
     await this.authHeaders(reqHeaders, signal);
@@ -545,43 +569,6 @@ async function fetchResponse(url: string, init: RequestInit): Promise<Response> 
     }
     throw error;
   }
-}
-
-async function waitForSignal<T>(value: T | PromiseLike<T>, signal: AbortSignal): Promise<T> {
-  signal.throwIfAborted();
-  if (typeof (value as PromiseLike<T> | null | undefined)?.then !== "function") {
-    return value as T;
-  }
-  let abort: (() => void) | undefined;
-  const canceled = new Promise<never>((_, reject) => {
-    abort = () => reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-  });
-  try {
-    return await Promise.race([value, canceled]);
-  } finally {
-    if (abort) {
-      signal.removeEventListener("abort", abort);
-    }
-  }
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const canceled = () => {
-      clearTimeout(timer);
-      reject(signal?.reason);
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", canceled);
-      resolve();
-    }, ms);
-    if (signal?.aborted) {
-      canceled();
-    } else {
-      signal?.addEventListener("abort", canceled, { once: true });
-    }
-  });
 }
 
 /** Parse retry delay from response headers or compute exponential backoff. */

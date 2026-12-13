@@ -26,8 +26,8 @@ export default defineConfig({
   dts: true,
   clean: true,
   splitting: true,
-  sourcemap: true,
-  minify: false,
+  sourcemap: false,
+  minify: true,
   treeshake: true,
   external: ["react", "vue", "svelte", "@angular/core", "vite"],
 });

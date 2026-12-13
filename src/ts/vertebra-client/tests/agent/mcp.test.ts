@@ -6,11 +6,8 @@ import {
   MCPClientError,
   parseMcpJsonRpcResponse,
 } from "../../src/agent/index";
-import {
-  MCP_CONFIRMATION_REQUIRED_CODE,
-  MCP_CONFIRMATION_TOKEN_META_KEY,
-  mcpTaskDelay,
-} from "../../src/agent/mcp_protocol";
+import { extractJsonRpcErrorObject } from "../../src/agent/json";
+import { MCP_CONFIRMATION_REQUIRED_CODE, MCP_CONFIRMATION_TOKEN_META_KEY } from "../../src/agent/mcp_protocol";
 import {
   type WebMCPConfirmationApprover,
   type WebMCPConfirmationDecisionContext,
@@ -19,82 +16,15 @@ import {
   type WebMCPConfirmationMode,
   type WebMCPConfirmationRequest,
 } from "../../src/index";
+import { abortableDelay } from "../../src/internal/abort";
 import {
   type BrowserModelContextTool,
   type RegisterWebMCPOptions,
   registerWebMCPTools,
   type WebMCPManifest,
 } from "../../src/webmcp";
+import { createSyntheticAbortController } from "../helpers";
 import { decisionRequests, eventStreamResponse, type RecordedRequest, toolCallRequests, utf8 } from "./helpers";
-
-function createSyntheticAbortController(): {
-  signal: AbortSignal;
-  abort: (reason?: unknown) => void;
-  activeListeners: () => number;
-} {
-  const target = new EventTarget();
-  let aborted = false;
-  let reason: unknown;
-  let listeners = 0;
-  const wrapped = new Map<EventListenerOrEventListenerObject, EventListener>();
-
-  const signal = {
-    get aborted() {
-      return aborted;
-    },
-    get reason() {
-      return reason;
-    },
-    addEventListener(
-      type: string,
-      listener: EventListenerOrEventListenerObject | null,
-      options?: boolean | AddEventListenerOptions,
-    ) {
-      if (!listener) return;
-      const once = typeof options === "object" && options !== null && options.once === true;
-      const fn: EventListener = (event) => {
-        if (once && wrapped.delete(listener)) {
-          listeners -= 1;
-        }
-        if (typeof listener === "function") {
-          listener(event);
-        } else {
-          listener.handleEvent(event);
-        }
-      };
-      wrapped.set(listener, fn);
-      listeners += 1;
-      target.addEventListener(type, fn, options);
-    },
-    removeEventListener(
-      type: string,
-      listener: EventListenerOrEventListenerObject | null,
-      options?: boolean | EventListenerOptions,
-    ) {
-      if (!listener) return;
-      const fn = wrapped.get(listener);
-      if (fn) {
-        wrapped.delete(listener);
-        listeners -= 1;
-        target.removeEventListener(type, fn, options);
-      }
-    },
-    dispatchEvent(event: Event) {
-      return target.dispatchEvent(event);
-    },
-  } as unknown as AbortSignal;
-
-  return {
-    signal,
-    abort(abortReason?: unknown) {
-      if (aborted) return;
-      aborted = true;
-      reason = abortReason;
-      target.dispatchEvent(new Event("abort"));
-    },
-    activeListeners: () => listeners,
-  };
-}
 
 function confirmationChallengeFetch(
   token: string,
@@ -1116,7 +1046,7 @@ describe("MCPClient _meta forwarding and cross-realm AbortSignal handling", () =
     expect(calls).toBe(0);
   });
 
-  it("handles synthetic non-instanceof AbortSignal across callTool, resolveInputs, mcpTaskDelay, and pollTask", async () => {
+  it("handles synthetic non-instanceof AbortSignal across callTool, resolveInputs, abortableDelay, and pollTask", async () => {
     const receivedSignals: Array<AbortSignal | undefined> = [];
     const okCtrl = createSyntheticAbortController();
     const client = new MCPClient({
@@ -1196,7 +1126,7 @@ describe("MCPClient _meta forwarding and cross-realm AbortSignal handling", () =
     expect(inputAbortCtrl.activeListeners()).toBe(0);
 
     const delayAbortCtrl = createSyntheticAbortController();
-    const delayPromise = mcpTaskDelay(5_000, delayAbortCtrl.signal);
+    const delayPromise = abortableDelay(5_000, delayAbortCtrl.signal);
     expect(delayAbortCtrl.activeListeners()).toBe(1);
     delayAbortCtrl.abort();
     await expect(delayPromise).rejects.toThrow("The operation was aborted");
@@ -2512,4 +2442,18 @@ describe("WebMCP -32003 confirmation loop and cross-realm AbortSignal handling",
         handle.dispose();
       }),
   );
+});
+
+describe("JSON-RPC errors", () => {
+  it("preserves structured data and omits absent data", () => {
+    const error = { code: -32603, message: "failed" };
+    expect(extractJsonRpcErrorObject({ ...error, data: undefined, ignored: 1 })).toStrictEqual(error);
+    const withData = { ...error, data: { field: "x" } };
+    expect(extractJsonRpcErrorObject(withData)).toStrictEqual(withData);
+    expect(extractJsonRpcErrorObject({ ...error, data: null })).toStrictEqual({ ...error, data: null });
+  });
+
+  it.each([null, "unknown", [], { code: 1 }, { code: 1.5, message: "bad" }])("rejects invalid error %j", (raw) => {
+    expect(extractJsonRpcErrorObject(raw)).toBeNull();
+  });
 });

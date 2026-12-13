@@ -60,6 +60,8 @@ describe("Svelte adapter", () => {
       emissions.push({ ...state });
     });
 
+    const values: unknown[] = [];
+    const stop = query.data.subscribe((value) => values.push(value));
     expect(get(query.loading)).toBe(true);
     expect(get(query.data)).toBeNull();
 
@@ -87,6 +89,12 @@ describe("Svelte adapter", () => {
     expect(get(query.loading)).toBe(false);
     expect(get(query.error)).toBeInstanceOf(Error);
     expect(get(query.error)?.message).toContain("Server down");
+    expect(values).toEqual([null, { id: 7, version: "v1" }, { id: 7, version: "v3-fresh" }]);
+    mockFetch.mockResolvedValueOnce(jsonResponse({ id: 7, version: "v4" }));
+    await query.refresh();
+    expect(values).toHaveLength(4);
+    expect(values.at(-1)).toEqual({ id: 7, version: "v4" });
+    stop();
 
     unsub();
   });

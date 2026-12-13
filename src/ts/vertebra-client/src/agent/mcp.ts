@@ -1,9 +1,14 @@
+import {
+  abortableDelay,
+  assertNotAborted,
+  combineSignals,
+  isRequestCompatibleSignal,
+  raceWithAbort,
+} from "../internal/abort";
 import { TraceContext } from "../telemetry";
 import { type JsonObject, rpcIdentifier, rpcObject } from "./json";
 import {
-  assertNotAborted,
   encodeMcpHeaderValue,
-  isRequestCompatibleSignal,
   MCP_ACCEPT,
   MCP_CAPABILITIES_META,
   MCP_CLIENT_INFO,
@@ -29,10 +34,8 @@ import {
   type MCPTask,
   mcpParameterHeaders,
   mcpTask,
-  mcpTaskDelay,
   type ParameterHeader,
   parseMcpJsonRpcResponse,
-  raceWithAbort,
   setMcpParameterHeaders,
 } from "./mcp_protocol";
 
@@ -48,42 +51,6 @@ export {
   type MCPTask,
   parseMcpJsonRpcResponse,
 } from "./mcp_protocol";
-
-function combinePollSignals(
-  deadline: AbortSignal,
-  callerSignal?: AbortSignal,
-): { signal: AbortSignal; cleanup?: () => void } {
-  if (!callerSignal) {
-    return { signal: deadline };
-  }
-  if (isRequestCompatibleSignal(callerSignal)) {
-    return { signal: AbortSignal.any([deadline, callerSignal]) };
-  }
-  const controller = new AbortController();
-  const abortFromCaller = () => {
-    controller.abort(callerSignal.reason ?? new Error("The operation was aborted"));
-  };
-  const abortFromDeadline = () => {
-    controller.abort(deadline.reason ?? new Error("The operation was aborted"));
-  };
-  if (callerSignal.aborted) {
-    abortFromCaller();
-    return { signal: controller.signal };
-  }
-  if (deadline.aborted) {
-    abortFromDeadline();
-    return { signal: controller.signal };
-  }
-  callerSignal.addEventListener("abort", abortFromCaller, { once: true });
-  deadline.addEventListener("abort", abortFromDeadline, { once: true });
-  return {
-    signal: controller.signal,
-    cleanup: () => {
-      callerSignal.removeEventListener("abort", abortFromCaller);
-      deadline.removeEventListener("abort", abortFromDeadline);
-    },
-  };
-}
 
 export class MCPClient {
   readonly baseUrl: string;
@@ -639,7 +606,7 @@ export class MCPClient {
     options: { signal?: AbortSignal; timeoutMs?: number; onTask?: (task: MCPTask) => void | Promise<void> } = {},
   ): Promise<MCPTask> {
     const deadline = AbortSignal.timeout(options.timeoutMs ?? 30_000);
-    const { signal, cleanup } = combinePollSignals(deadline, options.signal);
+    const { signal, cleanup } = combineSignals(deadline, options.signal);
     const submitted = new Set<string>();
     try {
       for (;;) {
@@ -654,7 +621,7 @@ export class MCPClient {
           }
         }
         const interval = task.pollIntervalMs;
-        await mcpTaskDelay(
+        await abortableDelay(
           typeof interval === "number" && Number.isFinite(interval) ? Math.max(1, interval) : 250,
           signal,
         );

@@ -1,9 +1,5 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
-import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import * as clientModule from "../src/client/client";
-import * as asyncRunnerModule from "../src/internal/async_runner";
+import { ClientService, injectMutation, injectQuery } from "../src/angular/index";
 import { routeUrl } from "../src/router";
 import { jsonResponse, routes } from "./helpers";
 
@@ -30,9 +26,12 @@ const angularRuntime = vi.hoisted(() => {
     setService(instance: unknown) {
       serviceInstance = instance;
     },
-    Injectable() {
-      return <T extends new (...args: never[]) => unknown>(ctor: T): T => ctor;
+    Injectable(options: unknown) {
+      return (ctor: unknown) => {
+        angularRuntime.decorated = { options, ctor };
+      };
     },
+    decorated: null as { options: unknown; ctor: unknown } | null,
     inject<T>(token: new () => T): T {
       if (!serviceInstance) {
         serviceInstance = new token();
@@ -98,46 +97,12 @@ vi.mock("@angular/core", () => ({
   untracked: angularRuntime.untracked,
 }));
 
-import * as angularCoreMock from "@angular/core";
-import type * as AngularAdapterModule from "../src/angular/index";
-
-function loadAngularAdapter(): typeof AngularAdapterModule {
-  const sourcePath = path.resolve(import.meta.dirname, "../src/angular/index.ts");
-  const source = readFileSync(sourcePath, "utf8");
-  const transpiled = ts.transpileModule(source, {
-    fileName: sourcePath,
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2022,
-      experimentalDecorators: true,
-    },
-  });
-  const moduleExports: Record<string, unknown> = {};
-  const moduleObj = { exports: moduleExports };
-  const localRequire = (specifier: string): unknown => {
-    if (specifier === "@angular/core") {
-      return angularCoreMock;
-    }
-    if (specifier === "../client/client") {
-      return clientModule;
-    }
-    if (specifier === "../internal/async_runner") {
-      return asyncRunnerModule;
-    }
-    throw new Error(`Unexpected import in angular adapter: ${specifier}`);
-  };
-  const executor = new Function("exports", "require", "module", transpiled.outputText) as (
-    exportsObj: Record<string, unknown>,
-    req: (specifier: string) => unknown,
-    mod: { exports: Record<string, unknown> },
-  ) => void;
-  executor(moduleExports, localRequire, moduleObj);
-  return moduleObj.exports as typeof AngularAdapterModule;
-}
-
-const { ClientService, injectMutation, injectQuery } = loadAngularAdapter();
-
 describe("Angular adapter", () => {
+  it("registers ClientService as a root provider", () => {
+    expect(angularRuntime.decorated?.options).toEqual({ providedIn: "root" });
+    expect(angularRuntime.decorated?.ctor).toBe(ClientService);
+  });
+
   beforeEach(() => {
     angularRuntime.reset();
     vi.stubGlobal("fetch", vi.fn());

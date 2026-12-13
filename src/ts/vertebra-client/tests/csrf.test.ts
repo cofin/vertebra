@@ -10,76 +10,8 @@ import {
   isTrustedOrigin,
 } from "../src/csrf";
 import * as rootExports from "../src/index";
-import { jsonResponse } from "./helpers";
-
-function createSyntheticAbortController(): {
-  signal: AbortSignal;
-  abort: (reason?: unknown) => void;
-  activeListeners: () => number;
-} {
-  const target = new EventTarget();
-  let aborted = false;
-  let reason: unknown;
-  let listeners = 0;
-  const wrapped = new Map<EventListenerOrEventListenerObject, EventListener>();
-
-  const signal = {
-    get aborted() {
-      return aborted;
-    },
-    get reason() {
-      return reason;
-    },
-    addEventListener(
-      type: string,
-      listener: EventListenerOrEventListenerObject | null,
-      options?: boolean | AddEventListenerOptions,
-    ) {
-      if (!listener) return;
-      const once = typeof options === "object" && options !== null && options.once === true;
-      const fn: EventListener = (event) => {
-        if (once && wrapped.delete(listener)) {
-          listeners -= 1;
-        }
-        if (typeof listener === "function") {
-          listener(event);
-        } else {
-          listener.handleEvent(event);
-        }
-      };
-      wrapped.set(listener, fn);
-      listeners += 1;
-      target.addEventListener(type, fn, options);
-    },
-    removeEventListener(
-      type: string,
-      listener: EventListenerOrEventListenerObject | null,
-      options?: boolean | EventListenerOptions,
-    ) {
-      if (!listener) return;
-      const fn = wrapped.get(listener);
-      if (fn) {
-        wrapped.delete(listener);
-        listeners -= 1;
-        target.removeEventListener(type, fn, options);
-      }
-    },
-    dispatchEvent(event: Event) {
-      return target.dispatchEvent(event);
-    },
-  } as unknown as AbortSignal;
-
-  return {
-    signal,
-    abort(abortReason?: unknown) {
-      if (aborted) return;
-      aborted = true;
-      reason = abortReason;
-      target.dispatchEvent(new Event("abort"));
-    },
-    activeListeners: () => listeners,
-  };
-}
+import { abortableDelay, combineSignals, raceWithAbort } from "../src/internal/abort";
+import { createSyntheticAbortController, jsonResponse } from "./helpers";
 
 function createForeignUrl(href: string): URL {
   const parsed = new URL(href);
@@ -553,5 +485,43 @@ describe("CSRF helpers (@vertebra/client/csrf)", () => {
       expect(customFetch).toHaveBeenCalledTimes(1);
       expect(customFetch.mock.calls[0]?.[1]?.signal).toBe(customSignalCtrl.signal);
     });
+  });
+});
+
+describe("cross-realm cancellation", () => {
+  it.each(["primary", "secondary"])("does not attach listeners if %s already aborted", (first) => {
+    const primary = createSyntheticAbortController();
+    const secondary = createSyntheticAbortController();
+    const reason = new Error("cancelled");
+    const [aborted, other] = first === "primary" ? [primary, secondary] : [secondary, primary];
+    aborted.abort(reason);
+    const attach = vi.spyOn(other.signal, "addEventListener");
+    const combined = combineSignals(primary.signal, secondary.signal);
+    expect(combined.signal.aborted).toBe(true);
+    expect(combined.signal.reason).toBe(reason);
+    expect(attach).not.toHaveBeenCalled();
+  });
+
+  it("forwards the first abort and releases both sources", () => {
+    const primary = createSyntheticAbortController();
+    const secondary = createSyntheticAbortController();
+    const { signal, cleanup } = combineSignals(primary.signal, secondary.signal);
+    expect([primary.activeListeners(), secondary.activeListeners()]).toEqual([1, 1]);
+    secondary.abort("stopped");
+    expect(signal.reason).toBe("stopped");
+    cleanup?.();
+    expect([primary.activeListeners(), secondary.activeListeners()]).toEqual([0, 0]);
+  });
+
+  it("cancels a delay, observes late failures and removes listeners", async () => {
+    const source = createSyntheticAbortController();
+    const reason = new Error("cancelled");
+    const delay = abortableDelay(60_000, source.signal);
+    expect(source.activeListeners()).toBe(1);
+    source.abort(reason);
+    await expect(delay).rejects.toBe(reason);
+    expect(source.activeListeners()).toBe(0);
+    await expect(raceWithAbort(Promise.reject(new Error("late")), source.signal)).rejects.toBe(reason);
+    await expect(abortableDelay(0)).resolves.toBeUndefined();
   });
 });

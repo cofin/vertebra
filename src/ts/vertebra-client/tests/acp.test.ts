@@ -10,7 +10,9 @@ import {
   type ACPSessionUpdate,
   type ACPWebSocketLike,
 } from "../src/acp";
+import { decodeSocketPayload, extractRpcError } from "../src/acp/parsers";
 import { ACPClient as RootACPClient } from "../src/index";
+import { createDeferred } from "./helpers";
 
 class FakeWebSocket implements ACPWebSocketLike {
   static readonly CONNECTING = 0;
@@ -83,6 +85,59 @@ async function flushMicrotasks(ticks = 6): Promise<void> {
   for (let i = 0; i < ticks; i += 1) {
     await Promise.resolve();
   }
+}
+
+describe("ACP frame parsers", () => {
+  it.each([
+    [{ code: 123, message: "server", data: { id: 3 } }, 123, "server", { id: 3 }],
+    [{ code: 234, message: "" }, 234, "ACP error", undefined],
+    [{ message: "bad request", data: 0 }, -32603, "bad request", 0],
+    [{ code: 1.1, message: "fractional" }, -32603, "fractional", undefined],
+    [{ code: 456 }, 456, "ACP error", undefined],
+    ["plain", -32603, "plain", undefined],
+  ] as const)("preserves ACP error details for %j", (raw, code, message, data) => {
+    const error = extractRpcError(raw);
+    expect(error).toBeInstanceOf(ACPClientError);
+    expect(error).toMatchObject({ name: "ACPClientError", code, message, data });
+  });
+
+  it("decodes exactly the bytes in a text, binary, or sliced frame", () => {
+    const bytes = new TextEncoder().encode("[δ]");
+    expect(decodeSocketPayload("δ")).toBe("δ");
+    expect(decodeSocketPayload(bytes.buffer)).toBe("[δ]");
+    expect(decodeSocketPayload(bytes.subarray(1, -1))).toBe("δ");
+    expect(decodeSocketPayload(new DataView(bytes.buffer, 1, bytes.length - 2))).toBe("δ");
+    expect(decodeSocketPayload({})).toBeNull();
+  });
+});
+
+async function connectedClient() {
+  const ws = new FakeWebSocket("wss://agent.example.com/acp");
+  const errors: ACPClientError[] = [];
+  const client = new ACPClient(ws.url, {
+    webSocketFactory: () => {
+      queueMicrotask(() => ws.simulateOpen());
+      return ws;
+    },
+    onProtocolError: (error) => {
+      errors.push(error);
+    },
+  });
+  await client.connect();
+  const chunk = (text: string) =>
+    ws.simulateMessage({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "s",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+      },
+    });
+  return { client, ws, errors, chunk };
+}
+
+function chunkText(update: ACPSessionUpdate): string | null | undefined {
+  return Array.isArray(update.content) ? undefined : update.content?.text;
 }
 
 describe("ACPClient", () => {
@@ -168,6 +223,78 @@ describe("ACPClient", () => {
           }),
       ).toThrow(TypeError);
     }
+  });
+
+  it("delivers synchronous global and session updates inline", async () => {
+    const { client, ws, chunk } = await connectedClient();
+    const order: string[] = [];
+    client.onUpdate((update) => {
+      order.push(`${chunkText(update)}:global`);
+    });
+    const prompt = client.prompt("s", "ask", {
+      onUpdate: (update) => {
+        order.push(`${chunkText(update)}:session`);
+      },
+    });
+    chunk("A");
+    chunk("B");
+    expect(order).toEqual(["A:global", "A:session", "B:global", "B:session"]);
+    ws.simulateMessage({ jsonrpc: "2.0", id: ws.lastSent().id, result: { stopReason: "end_turn" } });
+    await prompt;
+  });
+
+  it("queues later handlers, updates, and responses behind the first asynchronous handler", async () => {
+    const { client, ws, errors, chunk } = await connectedClient();
+    const gate = createDeferred<void>();
+    const order: string[] = [];
+    client.onUpdate((update) => {
+      order.push(`${chunkText(update)}:h0`);
+    });
+    client.onUpdate(async (update) => {
+      await gate.promise;
+      order.push(`${chunkText(update)}:h1`);
+      if (chunkText(update) === "A") throw new Error("async failure");
+    });
+    const prompt = client
+      .prompt("s", "ask", {
+        onUpdate: (update) => {
+          order.push(`${chunkText(update)}:h2`);
+        },
+      })
+      .then(() => {
+        order.push("done");
+      });
+    chunk("A");
+    chunk("B");
+    ws.simulateMessage({ jsonrpc: "2.0", id: ws.lastSent().id, result: { stopReason: "end_turn" } });
+    expect(order).toEqual(["A:h0"]);
+    await flushMicrotasks();
+    expect(order).toEqual(["A:h0"]);
+    gate.resolve();
+    await prompt;
+    expect(order).toEqual(["A:h0", "A:h1", "A:h2", "B:h0", "B:h1", "B:h2", "done"]);
+    expect(errors).toMatchObject([{ code: -32603, message: "async failure" }]);
+    chunk("C");
+    expect(order.at(-1)).toBe("C:h0");
+  });
+
+  it("isolates synchronous exceptions and snapshots subscriptions before dispatch", async () => {
+    const { client, errors, chunk } = await connectedClient();
+    const order: string[] = [];
+    const unsubscribe = client.onUpdate(() => {
+      unsubscribe();
+      client.onUpdate(() => {
+        order.push("added");
+      });
+      throw new Error("sync failure");
+    });
+    client.onUpdate((update) => {
+      order.push(chunkText(update) ?? "");
+    });
+    chunk("A");
+    chunk("B");
+    expect(order).toEqual(["A", "B", "added"]);
+    expect(errors).toMatchObject([{ code: -32603, message: "sync failure" }]);
   });
 
   it("streams session/update chunks in strict FIFO order and flushes async callbacks before prompt resolves", async () => {
