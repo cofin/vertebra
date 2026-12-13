@@ -6,14 +6,18 @@ from datetime import UTC, datetime
 from typing import Any, Final
 
 from vertebra.extensions.sqlspec._adk import resolve_json_codecs
+from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
 from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
+    "MYSQL_ADK_DIALECT",
     "MYSQL_ADK_EXTENSION_OPTIONS",
     "index_name",
     "naive_utc",
     "resolve_mysql_json_codecs",
 )
+
+MYSQL_ADK_DIALECT: Final = ADKSQLDialect("qmark", include_zero_offset=True, metadata_key_column="`key`")
 
 MYSQL_ADK_EXTENSION_OPTIONS: Final[frozenset[str]] = frozenset(
     {

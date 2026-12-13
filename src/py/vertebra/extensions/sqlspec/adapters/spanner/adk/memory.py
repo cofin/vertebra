@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
 from vertebra.extensions.sqlspec._adk import (
@@ -16,7 +16,9 @@ from vertebra.extensions.sqlspec._adk import (
     returns_when_table_missing,
     returns_when_table_missing_async,
 )
+from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
 from vertebra.extensions.sqlspec.adapters.spanner.adk._common import (
+    SPANNER_ADK_DIALECT,
     SPANNER_ADK_EXTENSION_OPTIONS,
     config_dialect,
     encode_json_text,
@@ -44,13 +46,12 @@ __all__ = (
 )
 
 
-class _SpannerADKMemoryMixin:
+class _SpannerADKMemoryMixin(_ADKMemoryStoreCore):
     """Shared ScaNN vector, full-text ``TOKENIZE_FULLTEXT``, SQL RRF, and Spanner Graph helpers."""
 
     __slots__ = ()
 
-    if TYPE_CHECKING:
-        _json_deserializer: Any
+    _adk_dialect = SPANNER_ADK_DIALECT
 
     adapter_name: ClassVar[str | None] = "vertebra_spanner"
     extension_config_options: ClassVar[frozenset[str]] = SPANNER_ADK_EXTENSION_OPTIONS
@@ -92,14 +93,15 @@ class _SpannerADKMemoryMixin:
         *,
         app_name: str,
         user_id: str,
-        scope_filter: str = "all",
+        scope_filter: Literal["all", "user", "app"] = "all",
         top_k: int = 20,
     ) -> tuple[str, dict[str, Any]]:
         """Build a Spanner SQL vector similarity search query ordered by distance."""
         store = cast("Any", self)
         table = validate_spanner_identifier(store._memory_table, "memory_table")
         dialect = config_dialect(store._config)
-        where, params = self._scope_sql_and_params(app_name, user_id, scope_filter)
+        where, pairs = self._build_memory_scope_where(app_name, user_id, scope_filter)
+        params = dict(pairs)
         params["top_k"] = int(top_k)
         distance_expr = self._vector_distance_expression(dialect)
         sql = (
@@ -117,14 +119,15 @@ class _SpannerADKMemoryMixin:
         app_name: str,
         user_id: str,
         query: str,
-        scope_filter: str = "all",
+        scope_filter: Literal["all", "user", "app"] = "all",
         top_k: int = 20,
     ) -> tuple[str, dict[str, Any]]:
         """Build a Spanner full-text search query ordered by relevance score."""
         store = cast("Any", self)
         table = validate_spanner_identifier(store._memory_table, "memory_table")
         dialect = config_dialect(store._config)
-        where, params = self._scope_sql_and_params(app_name, user_id, scope_filter)
+        where, pairs = self._build_memory_scope_where(app_name, user_id, scope_filter)
+        params = dict(pairs)
         params["query"] = query
         params["top_k"] = int(top_k)
         if dialect == "spangres":
@@ -151,13 +154,14 @@ class _SpannerADKMemoryMixin:
         app_name: str,
         user_id: str,
         query: str,
-        scope_filter: str = "all",
+        scope_filter: Literal["all", "user", "app"] = "all",
         top_k: int = 20,
     ) -> tuple[str, dict[str, Any]]:
         """Build a case-insensitive ``LIKE`` text match query ordered by timestamp."""
         store = cast("Any", self)
         table = validate_spanner_identifier(store._memory_table, "memory_table")
-        where, params = self._scope_sql_and_params(app_name, user_id, scope_filter)
+        where, pairs = self._build_memory_scope_where(app_name, user_id, scope_filter)
+        params = dict(pairs)
         stripped = query.strip()
         params["pattern"] = f"%{escape_like_pattern(stripped.lower())}%" if stripped else "%"
         params["top_k"] = int(top_k)
@@ -175,7 +179,7 @@ class _SpannerADKMemoryMixin:
         app_name: str,
         user_id: str,
         query: str,
-        scope_filter: str = "all",
+        scope_filter: Literal["all", "user", "app"] = "all",
         top_k: int = 10,
         rrf_k: int = 60,
     ) -> tuple[str, dict[str, Any]]:
@@ -183,7 +187,8 @@ class _SpannerADKMemoryMixin:
         store = cast("Any", self)
         table = validate_spanner_identifier(store._memory_table, "memory_table")
         dialect = config_dialect(store._config)
-        where, params = self._scope_sql_and_params(app_name, user_id, scope_filter)
+        where, pairs = self._build_memory_scope_where(app_name, user_id, scope_filter)
+        params = dict(pairs)
         candidate_limit = max(int(top_k) * 2, 50)
         distance_expr = self._vector_distance_expression(dialect)
         params["candidate_limit"] = candidate_limit
@@ -260,6 +265,12 @@ class _SpannerADKMemoryMixin:
         )
         return sql, {"app_name": app_name, "user_id": user_id, "top_k": int(top_k)}
 
+    def _quote_table(self, name: str) -> str:
+        return validate_spanner_identifier(name)
+
+    def _encode_memory_timestamp(self, dt: datetime) -> str:
+        return parse_utc_timestamp(dt).isoformat()
+
     def _init_common(self, config: Any) -> None:
         store = cast("Any", self)
         adk = adk_settings(config)
@@ -315,10 +326,6 @@ class _SpannerADKMemoryMixin:
             table_options=getattr(store, "_memory_table_options", None),
             ttl_days=getattr(store, "_memory_ttl_days", None),
         )
-
-    def _drop_memory_table_sql(self) -> list[str]:
-        store = cast("Any", self)
-        return [f"DROP TABLE IF EXISTS {validate_spanner_identifier(store._memory_table, 'memory_table')}"]
 
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_spanner_table_missing(exc)
@@ -476,36 +483,6 @@ class _SpannerADKMemoryMixin:
             params["owner_id"] = owner_id
         return sql, params
 
-    def _delete_by_session_sql_and_params(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-    ) -> tuple[str, dict[str, Any]]:
-        store = cast("Any", self)
-        table = validate_spanner_identifier(store._memory_table, "memory_table")
-        sql = f"DELETE FROM {table} WHERE session_id = @session_id AND app_name = @app_name AND user_id = @user_id"
-        return sql, {"session_id": session_id, "app_name": app_name, "user_id": user_id}
-
-    def _delete_older_than_sql_and_params(
-        self,
-        days: int,
-        app_name: str | None,
-        scope: str | None,
-    ) -> tuple[str, dict[str, Any]]:
-        store = cast("Any", self)
-        table = validate_spanner_identifier(store._memory_table, "memory_table")
-        cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat()
-        clauses = ["inserted_at < @cutoff"]
-        params: dict[str, Any] = {"cutoff": cutoff}
-        if app_name is not None:
-            clauses.append("app_name = @app_name")
-            params["app_name"] = app_name
-        if scope is not None:
-            clauses.append("scope = @scope")
-            params["scope"] = scope
-        return f"DELETE FROM {table} WHERE {' AND '.join(clauses)}", params
-
     @staticmethod
     def _row_to_stored_memory(
         row: Mapping[str, Any],
@@ -617,20 +594,6 @@ class _SpannerADKMemoryMixin:
                 f"CREATE OR REPLACE PROPERTY GRAPH {safe_graph} NODE TABLES ({table} KEY (id) LABEL Memory)"
             )
         return statements
-
-    @staticmethod
-    def _scope_sql_and_params(app_name: str, user_id: str, scope_filter: str) -> tuple[str, dict[str, Any]]:
-        if scope_filter == "user":
-            return "app_name = @app_name AND scope = 'user' AND user_id = @user_id", {
-                "app_name": app_name,
-                "user_id": user_id,
-            }
-        if scope_filter == "app":
-            return "app_name = @app_name AND scope = 'app'", {"app_name": app_name}
-        return "app_name = @app_name AND ((scope = 'user' AND user_id = @user_id) OR scope = 'app')", {
-            "app_name": app_name,
-            "user_id": user_id,
-        }
 
     @staticmethod
     def _memory_insert_sql(

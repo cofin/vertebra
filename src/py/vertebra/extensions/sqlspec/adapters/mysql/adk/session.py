@@ -5,11 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from sqlspec.extensions.adk import (
-    StoredEvent,
-    StoredSession,
-    normalize_session_list_options,
-)
+from sqlspec.extensions.adk import StoredEvent, StoredSession
 
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKStore,
@@ -21,7 +17,9 @@ from vertebra.extensions.sqlspec._adk import (
     explicit_write_tx_sync,
     merge_scoped_state,
 )
+from vertebra.extensions.sqlspec._adk.session import _ADKSessionStoreCore
 from vertebra.extensions.sqlspec.adapters.mysql.adk._common import (
+    MYSQL_ADK_DIALECT,
     MYSQL_ADK_EXTENSION_OPTIONS,
     index_name,
     naive_utc,
@@ -41,8 +39,6 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
     from datetime import datetime
 
-    from sqlspec.extensions.adk import SessionOrderBy
-
     from vertebra.extensions.sqlspec.adapters.mysql.config import MySQLAsyncConfig, MySQLSyncConfig
 else:
     ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
@@ -53,33 +49,23 @@ __all__ = (
 )
 
 
-class _MySQLADKSessionSQLMixin:
+class _MySQLADKSessionSQLMixin(_ADKSessionStoreCore):
     """Shared MySQL DDL and query builders for synchronous and asynchronous ADK session stores."""
 
     if not TYPE_CHECKING:
         __slots__ = ()
 
+    _adk_dialect = MYSQL_ADK_DIALECT
     adapter_name: ClassVar[str | None] = "vertebra_mysql"
     extension_config_options: ClassVar[frozenset[str]] = MYSQL_ADK_EXTENSION_OPTIONS
     _max_table_name_parts: ClassVar[int] = 2
     _session_reload_failed_template: ClassVar[str] = "Failed to reload newly created MySQL ADK session {session_id}"
 
-    _config: Any
-    _session_table: str
-    _events_table: str
-    _app_state_table: str
-    _user_state_table: str
-    _metadata_table: str
     _owner_id_column_ddl: str | None
     _owner_id_column_name: str | None
-    _json_serializer: Any
-    _json_deserializer: Any
 
-    if TYPE_CHECKING:
-
-        def _commit_sync(self, driver: Any) -> None: ...
-
-        async def _commit_async(self, driver: Any) -> None: ...
+    def _encode_session_timestamp(self, dt: datetime) -> datetime:
+        return naive_utc(dt)
 
     def _init_common(self, config: Any) -> None:
         self._json_serializer, self._json_deserializer = resolve_mysql_json_codecs(config)
@@ -178,24 +164,6 @@ class _MySQLADKSessionSQLMixin:
             ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;"
         )
 
-    def _drop_app_states_table_sql(self) -> str:
-        return f"DROP TABLE IF EXISTS {self._app_state_table}"
-
-    def _drop_user_states_table_sql(self) -> str:
-        return f"DROP TABLE IF EXISTS {self._user_state_table}"
-
-    def _drop_metadata_table_sql(self) -> str:
-        return f"DROP TABLE IF EXISTS {self._metadata_table}"
-
-    def _drop_tables_sql(self) -> list[str]:
-        return [
-            self._drop_metadata_table_sql(),
-            self._drop_user_states_table_sql(),
-            self._drop_app_states_table_sql(),
-            f"DROP TABLE IF EXISTS {self._events_table}",
-            f"DROP TABLE IF EXISTS {self._session_table}",
-        ]
-
     def _create_session_sql_and_params(
         self,
         session_id: str,
@@ -219,12 +187,6 @@ class _MySQLADKSessionSQLMixin:
         )
         return sql, (session_id, app_name, user_id, state_json)
 
-    def _get_session_select_sql(self) -> str:
-        return (
-            f"SELECT id, app_name, user_id, state, create_time, update_time FROM {self._session_table} "
-            "WHERE app_name = ? AND user_id = ? AND id = ?"
-        )
-
     def _get_session_touch_sql(self) -> str:
         return (
             f"UPDATE {self._session_table} SET update_time = UTC_TIMESTAMP(6) "
@@ -236,36 +198,6 @@ class _MySQLADKSessionSQLMixin:
             f"UPDATE {self._session_table} SET state = ?, update_time = UTC_TIMESTAMP(6) "
             "WHERE app_name = ? AND user_id = ? AND id = ?"
         )
-
-    def _list_sessions_sql_and_params(
-        self,
-        app_name: str,
-        user_id: str | None,
-        order_by: SessionOrderBy,
-        descending: bool,
-        limit: int | None,
-        offset: int | None,
-    ) -> tuple[str, tuple[Any, ...]] | None:
-        column, direction, page_limit, page_offset = normalize_session_list_options(order_by, descending, limit, offset)
-        if page_limit == 0:
-            return None
-        params: list[Any] = [app_name]
-        where_clause = "app_name = ?"
-        if user_id is not None:
-            params.append(user_id)
-            where_clause = f"{where_clause} AND user_id = ?"
-        page_clause = ""
-        if page_limit is not None:
-            params.extend((page_limit, page_offset))
-            page_clause = " LIMIT ? OFFSET ?"
-        sql = (
-            f"SELECT id, app_name, user_id, state, create_time, update_time FROM {self._session_table} "
-            f"WHERE {where_clause} ORDER BY {column} {direction}, id {direction}{page_clause}"
-        )
-        return sql, tuple(params)
-
-    def _delete_session_sql(self) -> str:
-        return f"DELETE FROM {self._session_table} WHERE app_name = ? AND user_id = ? AND id = ?"
 
     def _append_event_sql_and_params(self, event_record: StoredEvent) -> tuple[str, tuple[Any, ...]]:
         app_name = event_record["app_name"]
@@ -336,27 +268,10 @@ class _MySQLADKSessionSQLMixin:
         )
         return sql, tuple(params)
 
-    def _delete_before_sql_and_params(
-        self,
-        table_name: str,
-        column_name: str,
-        threshold: datetime,
-        app_name: str | None,
-    ) -> tuple[str, tuple[Any, ...]]:
-        sql = f"DELETE FROM {table_name} WHERE {column_name} < ?"
-        params: list[Any] = [naive_utc(threshold)]
-        if app_name is not None:
-            sql = f"{sql} AND app_name = ?"
-            params.append(app_name)
-        return sql, tuple(params)
-
     def _ensure_app_state_row_sql(self) -> str:
         return (
             f"INSERT IGNORE INTO {self._app_state_table} (app_name, state, update_time) VALUES (?, ?, UTC_TIMESTAMP(6))"
         )
-
-    def _select_app_state_sql(self) -> str:
-        return f"SELECT state FROM {self._app_state_table} WHERE app_name = ?"
 
     def _select_app_state_for_update_sql(self) -> str:
         return f"SELECT state FROM {self._app_state_table} WHERE app_name = ? FOR UPDATE"
@@ -369,9 +284,6 @@ class _MySQLADKSessionSQLMixin:
             f"INSERT IGNORE INTO {self._user_state_table} (app_name, user_id, state, update_time) "
             "VALUES (?, ?, ?, UTC_TIMESTAMP(6))"
         )
-
-    def _select_user_state_sql(self) -> str:
-        return f"SELECT state FROM {self._user_state_table} WHERE app_name = ? AND user_id = ?"
 
     def _select_user_state_for_update_sql(self) -> str:
         return f"SELECT state FROM {self._user_state_table} WHERE app_name = ? AND user_id = ? FOR UPDATE"
@@ -395,9 +307,6 @@ class _MySQLADKSessionSQLMixin:
             "VALUES (?, ?, ?, UTC_TIMESTAMP(6)) "
             "ON DUPLICATE KEY UPDATE state = VALUES(state), update_time = UTC_TIMESTAMP(6)"
         )
-
-    def _get_metadata_sql(self) -> str:
-        return f"SELECT value FROM {self._metadata_table} WHERE `key` = ?"
 
     def _set_metadata_sql(self) -> str:
         return f"INSERT INTO {self._metadata_table} (`key`, value) VALUES (?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value)"
@@ -440,21 +349,15 @@ class _MySQLADKSessionSQLMixin:
     ) -> tuple[str, tuple[Any, ...]]:
         return self._update_session_state_sql(), (self._json_serializer(state), app_name, user_id, session_id)
 
-    def _delete_session_sqls_and_params(
-        self, app_name: str, user_id: str, session_id: str
-    ) -> tuple[tuple[str, tuple[str, str, str]]]:
-        return ((self._delete_session_sql(), (app_name, user_id, session_id)),)
-
-    def _upsert_app_state_sql_and_params(self, app_name: str, state: dict[str, Any]) -> tuple[str, tuple[Any, ...]]:
+    def _upsert_app_state_sql_and_params(
+        self, app_name: str, state: dict[str, Any], *, now: Any = None
+    ) -> tuple[str, tuple[Any, ...]]:
         return self._upsert_app_state_sql(), (app_name, self._json_serializer(state))
 
     def _upsert_user_state_sql_and_params(
-        self, app_name: str, user_id: str, state: dict[str, Any]
+        self, app_name: str, user_id: str, state: dict[str, Any], *, now: Any = None
     ) -> tuple[str, tuple[Any, ...]]:
         return self._upsert_user_state_sql(), (app_name, user_id, self._json_serializer(state))
-
-    def _get_metadata_sql_and_params(self, key: str) -> tuple[str, tuple[str]]:
-        return self._get_metadata_sql(), (key,)
 
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, tuple[str, str]]:
         return self._set_metadata_sql(), (key, value)
@@ -477,26 +380,13 @@ class _MySQLADKSessionSQLMixin:
         insert_sql, insert_params = self._create_session_sql_and_params(
             session_id, app_name, user_id, dict(state), owner_id
         )
-        return WriteThenSelectStatements(
-            write_sql=insert_sql,
-            write_params=insert_params,
-            select_sql=self._get_session_select_sql(),
-            select_params=(app_name, user_id, session_id),
-        )
-
-    def _get_session_sql_and_params(
-        self, app_name: str, user_id: str, session_id: str
-    ) -> tuple[str, tuple[str, str, str]]:
-        return self._get_session_select_sql(), (app_name, user_id, session_id)
+        return self._write_then_get_session(app_name, user_id, session_id, insert_sql, insert_params)
 
     def _get_session_renew_plan(
         self, app_name: str, user_id: str, session_id: str, now: Any
     ) -> WriteThenSelectStatements:
-        return WriteThenSelectStatements(
-            write_sql=self._get_session_touch_sql(),
-            write_params=(app_name, user_id, session_id),
-            select_sql=self._get_session_select_sql(),
-            select_params=(app_name, user_id, session_id),
+        return self._write_then_get_session(
+            app_name, user_id, session_id, self._get_session_touch_sql(), (app_name, user_id, session_id)
         )
 
     def _append_event_update_plan(
@@ -507,18 +397,13 @@ class _MySQLADKSessionSQLMixin:
         state: Mapping[str, Any],
         now: Any,
     ) -> WriteThenSelectStatements:
-        return WriteThenSelectStatements(
-            write_sql=self._update_session_state_sql(),
-            write_params=(self._json_serializer(dict(state)), app_name, user_id, session_id),
-            select_sql=self._get_session_select_sql(),
-            select_params=(app_name, user_id, session_id),
+        return self._write_then_get_session(
+            app_name,
+            user_id,
+            session_id,
+            self._update_session_state_sql(),
+            (self._json_serializer(dict(state)), app_name, user_id, session_id),
         )
-
-    def _get_app_state_sql_and_params(self, app_name: str) -> tuple[str, tuple[str]]:
-        return self._select_app_state_sql(), (app_name,)
-
-    def _get_user_state_sql_and_params(self, app_name: str, user_id: str) -> tuple[str, tuple[str, str]]:
-        return self._select_user_state_sql(), (app_name, user_id)
 
     def _decode_state_value(self, raw: Any) -> dict[str, Any] | None:
         return mysql_json_dict(raw, deserializer=self._json_deserializer)

@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from typing import Final
 
-__all__ = ("POSTGRES_ADK_EXTENSION_OPTIONS",)
+from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
+
+__all__ = (
+    "POSTGRES_ADK_DIALECT",
+    "POSTGRES_ADK_EXTENSION_OPTIONS",
+)
+
+POSTGRES_ADK_DIALECT: Final = ADKSQLDialect("dollar", drop_semicolon=True)
 
 POSTGRES_ADK_EXTENSION_OPTIONS: Final[frozenset[str]] = frozenset(
     {

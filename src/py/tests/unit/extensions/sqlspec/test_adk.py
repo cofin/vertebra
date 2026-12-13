@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections import UserDict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock
 
@@ -13,11 +14,20 @@ from sqlspec.exceptions import ImproperConfigurationError
 
 from vertebra.extensions.sqlspec._adk import _exec
 from vertebra.extensions.sqlspec._adk._exec import (
+    ADKSQLDialect,
     ReturningStatement,
     WriteStatement,
     WriteThenSelectStatements,
     adk_settings,
+    build_memory_scope_where,
     decode_json_dict,
+)
+from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
+from vertebra.extensions.sqlspec._adk.session import _ADKSessionStoreCore
+from vertebra.extensions.sqlspec.adapters.bigquery import (
+    BigQuerySyncADKMemoryStore,
+    BigQuerySyncADKStore,
+    BigQuerySyncConfig,
 )
 from vertebra.extensions.sqlspec.adapters.duckdb import (
     DuckDBAsyncADKArtifactStore,
@@ -28,6 +38,8 @@ from vertebra.extensions.sqlspec.adapters.duckdb import (
     DuckDBSyncConfig,
 )
 from vertebra.extensions.sqlspec.adapters.duckdb.adk import _row_to_memory as _duckdb_row_to_memory
+from vertebra.extensions.sqlspec.adapters.mssql import MSSQLSyncADKMemoryStore, MSSQLSyncConfig
+from vertebra.extensions.sqlspec.adapters.mysql import MySQLSyncADKMemoryStore, MySQLSyncConfig
 from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleAsyncADKArtifactStore,
     OracleAsyncConfig,
@@ -35,10 +47,13 @@ from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleSyncConfig,
 )
 from vertebra.extensions.sqlspec.adapters.postgres.adk import _row_to_stored_memory as _pg_row_to_stored_memory
+from vertebra.extensions.sqlspec.adapters.spanner import SpannerSyncADKStore, SpannerSyncConfig
 from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteAsyncADKMemoryStore,
+    SQLiteAsyncADKStore,
     SQLiteAsyncConfig,
     SQLiteSyncADKMemoryStore,
+    SQLiteSyncADKStore,
     SQLiteSyncConfig,
 )
 from vertebra.utils.serializers import decode_json
@@ -347,3 +362,285 @@ def test_adk_write_plan_structs_are_frozen_msgspec_structs(
 
     with pytest.raises(AttributeError):
         setattr(positional, mutate_attr, "mutated")
+
+
+@pytest.mark.parametrize(
+    ("dialect", "placeholder", "bound"),
+    [
+        (ADKSQLDialect("qmark"), "?", ("a", "u")),
+        (ADKSQLDialect("dollar"), "$2", ("a", "u")),
+        (ADKSQLDialect("colon", named_params=True), ":user_id", {"app_name": "a", "user_id": "u"}),
+        (ADKSQLDialect("at", named_params=True), "@user_id", {"app_name": "a", "user_id": "u"}),
+    ],
+)
+def test_dialect_scope_binds(dialect: ADKSQLDialect, placeholder: str, bound: object) -> None:
+    """Scope predicates and parameter values agree for each placeholder convention."""
+    where, pairs = build_memory_scope_where(dialect, "a", "u", "all")
+    assert where == f"app_name = {dialect.param(1, 'app_name')} AND (user_id = {placeholder} OR scope = 'app')"
+    assert dialect.bind(pairs) == bound
+    where, pairs = build_memory_scope_where(dialect, "a", "u", "app")
+    assert where == f"app_name = {dialect.param(1, 'app_name')} AND scope = 'app'"
+    assert pairs == [("app_name", "a")]
+    assert build_memory_scope_where(ADKSQLDialect("dollar"), "a", "u", "user", start_index=3) == (
+        "app_name = $3 AND user_id = $4 AND scope = 'user'",
+        [("app_name", "a"), ("user_id", "u")],
+    )
+
+
+@pytest.mark.parametrize(
+    ("dialect", "offset", "page", "bound"),
+    [
+        (ADKSQLDialect("dollar"), 2, " LIMIT $2 OFFSET $3", ("a", 5, 2)),
+        (
+            ADKSQLDialect("qmark", limit_style="tsql_offset_fetch"),
+            0,
+            " OFFSET ? ROWS FETCH NEXT ? ROWS ONLY",
+            ("a", 0, 5),
+        ),
+        (
+            ADKSQLDialect("colon", named_params=True, limit_style="offset_fetch"),
+            0,
+            " FETCH NEXT :limit_val ROWS ONLY",
+            {"app_name": "a", "limit_val": 5},
+        ),
+        (
+            ADKSQLDialect("colon", named_params=True, limit_style="offset_fetch"),
+            2,
+            " OFFSET :offset_val ROWS FETCH NEXT :limit_val ROWS ONLY",
+            {"app_name": "a", "limit_val": 5, "offset_val": 2},
+        ),
+    ],
+)
+def test_session_pagination(dialect: ADKSQLDialect, offset: int, page: str, bound: object) -> None:
+    """List across users with a deterministic tie break and engine-specific paging."""
+
+    class Sessions(_ADKSessionStoreCore):
+        _adk_dialect = dialect
+        _session_table = "sessions"
+
+    store = Sessions()
+    assert store._list_sessions_sql_and_params("a", None, limit=0) is None
+    with pytest.raises(ValueError, match="offset requires a limit"):
+        store._list_sessions_sql_and_params("a", None, offset=1)
+    assert store._list_sessions_sql_and_params("a", None, limit=5, offset=offset, descending=False) == (
+        f"SELECT id, app_name, user_id, state, create_time, update_time FROM sessions "
+        f"WHERE app_name = {dialect.param(1, 'app_name')} ORDER BY update_time ASC, id ASC{page}",
+        bound,
+    )
+
+
+def test_shared_session_sql() -> None:
+    """Exercise scoped reads, cascading deletion and table-specific drop hooks."""
+
+    class Sessions(_ADKSessionStoreCore):
+        _adk_dialect = ADKSQLDialect("dollar", drop_semicolon=True, metadata_key_column="[key]")
+        _session_table = "sessions"
+        _events_table = "events"
+        _app_state_table = "app_state"
+        _user_state_table = "user_state"
+        _metadata_table = "metadata"
+
+        def _quote_table(self, name: str) -> str:
+            return f'"{name}"'
+
+    store = Sessions()
+    assert store._drop_tables_sql() == [
+        f'DROP TABLE IF EXISTS "{name}";' for name in ("metadata", "user_state", "app_state", "events", "sessions")
+    ]
+    assert store._get_app_state_sql_and_params("a") == ('SELECT state FROM "app_state" WHERE app_name = $1', ("a",))
+    assert store._get_user_state_sql_and_params("a", "u") == (
+        'SELECT state FROM "user_state" WHERE app_name = $1 AND user_id = $2',
+        ("a", "u"),
+    )
+    assert store._get_metadata_sql_and_params("k") == ('SELECT value FROM "metadata" WHERE [key] = $1', ("k",))
+    assert store._delete_session_sqls_and_params("a", "u", "s") == [
+        ('DELETE FROM "sessions" WHERE app_name = $1 AND user_id = $2 AND id = $3', ("a", "u", "s"))
+    ]
+
+    class Explicit(Sessions):
+        _adk_dialect = ADKSQLDialect(
+            "qmark", delete_events_explicitly=True, delete_returning_clause=" RETURNING 1 AS deleted"
+        )
+
+        def _metadata_key_column(self) -> str:
+            return '"key"'
+
+        def _render_drop_table_sql(self, table_name: str) -> str:
+            return f"DROP {table_name}"
+
+        def _session_extra_where(
+            self, *, table_kind: str, include_lookup_window: bool = False
+        ) -> tuple[str, list[tuple[str, Any]]]:
+            if include_lookup_window:
+                return " AND create_time >= ?", [("window_start", 123)]
+            return (" AND timestamp IS NOT NULL", []) if table_kind == "events" else ("", [])
+
+        def _encode_session_timestamp(self, dt: datetime) -> str:
+            return dt.isoformat()
+
+    explicit = Explicit()
+    assert explicit._drop_tables_sql()[-2:] == ["DROP events", "DROP sessions"]
+    assert explicit._get_metadata_sql_and_params("k") == ('SELECT value FROM "metadata" WHERE "key" = ?', ("k",))
+    query, binds = explicit._get_session_sql_and_params("a", "u", "s")
+    assert query.endswith("WHERE app_name = ? AND user_id = ? AND id = ? AND create_time >= ?")
+    assert binds == ("a", "u", "s", 123)
+    assert explicit._delete_session_sqls_and_params("a", "u", "s") == [
+        (
+            'DELETE FROM "events" WHERE app_name = ? AND user_id = ? AND session_id = ? AND timestamp IS NOT NULL',
+            ("a", "u", "s"),
+        ),
+        ('DELETE FROM "sessions" WHERE app_name = ? AND user_id = ? AND id = ?', ("a", "u", "s")),
+    ]
+    before = datetime(2025, 1, 1, tzinfo=UTC)
+    assert explicit._delete_before_sql_and_params("events", "timestamp", before, "a") == (
+        'DELETE FROM "events" WHERE timestamp < ? AND app_name = ? AND timestamp IS NOT NULL RETURNING 1 AS deleted',
+        (before.isoformat(), "a"),
+    )
+
+
+def test_memory_cleanup_hooks() -> None:
+    """Both delete paths honor partition predicates and return affected rows."""
+
+    class Memory(_ADKMemoryStoreCore):
+        _adk_dialect = ADKSQLDialect("at", named_params=True, delete_returning_clause=" RETURNING 1 AS deleted")
+        _memory_table = "mem"
+
+        def _memory_extra_where(self) -> tuple[str, list[tuple[str, Any]]]:
+            return " AND timestamp >= @start", [("start", 123)]
+
+        def _encode_memory_timestamp(self, dt: datetime) -> str:
+            return dt.isoformat()
+
+    store = Memory()
+    assert store._drop_memory_table_sql() == ["DROP TABLE IF EXISTS mem"]
+    assert store._delete_by_session_sql_and_params("s", "a", "u") == (
+        "DELETE FROM mem WHERE session_id = @session_id AND app_name = @app_name AND user_id = @user_id"
+        " AND timestamp >= @start RETURNING 1 AS deleted",
+        {"session_id": "s", "app_name": "a", "user_id": "u", "start": 123},
+    )
+    start = datetime.now(UTC) - timedelta(days=2)
+    sql, params = store._delete_older_than_sql_and_params(2, "a", "app")
+    assert sql == (
+        "DELETE FROM mem WHERE inserted_at < @cutoff AND app_name = @app_name AND scope = @scope"
+        " AND timestamp >= @start RETURNING 1 AS deleted"
+    )
+    assert isinstance(params, dict)
+    assert start <= datetime.fromisoformat(params.pop("cutoff")) <= datetime.now(UTC) - timedelta(days=2)
+    assert params == {"app_name": "a", "scope": "app", "start": 123}
+
+
+@pytest.mark.anyio
+async def test_session_delta_roundtrip_across_sync_and_async_stores(tmp_path: Path) -> None:
+    """Scoped deltas update matching keys and retain unrelated keys across transactions."""
+    database = str(tmp_path / "deltas.sqlite")
+    sync_config = SQLiteSyncConfig(database=database, share_pool=False)
+    try:
+        sync_store = SQLiteSyncADKStore(sync_config)
+        sync_store.create_tables()
+        sync_store.create_session(
+            "s1",
+            "app",
+            "u",
+            {},
+            app_state_delta={"app:theme": "dark", "app:lang": "en"},
+            user_state_delta={"user:active": False, "user:region": "US"},
+        )
+    finally:
+        sync_config.close()
+    async_config = SQLiteAsyncConfig(database=database, share_pool=False)
+    try:
+        async_store = SQLiteAsyncADKStore(async_config)
+        session = await async_store.create_session(
+            "s2",
+            "app",
+            "u",
+            {"local": 2},
+            app_state_delta={"app:lang": "fr"},
+            user_state_delta={"user:active": True},
+        )
+        assert session["state"] == {
+            "local": 2,
+            "app:theme": "dark",
+            "app:lang": "fr",
+            "user:active": True,
+            "user:region": "US",
+        }
+        assert await async_store.get_app_state("app") == {"app:theme": "dark", "app:lang": "fr"}
+        assert await async_store.get_user_state("app", "u") == {"user:active": True, "user:region": "US"}
+        assert await async_store.get_user_state("app", "other") is None
+    finally:
+        await async_config.close()
+
+
+@pytest.mark.parametrize(("dialect", "column"), [("googlesql", "`key`"), ("spangres", '"key"')])
+def test_spanner_metadata_key_is_per_configuration(dialect: str, column: str) -> None:
+    """Each Spanner configuration resolves its reserved metadata column independently."""
+    config = SpannerSyncConfig(
+        project_id="test", instance_id="test", database_id="test", dialect=dialect, share_pool=False
+    )
+    try:
+        store = SpannerSyncADKStore(config)
+        sql, params = store._get_metadata_sql_and_params("v")
+        assert sql.endswith(f" WHERE {column} = @key LIMIT 1")
+        assert params == {"key": "v"}
+    finally:
+        config.close()
+
+
+def test_bigquery_partition_filter_and_lookup_window() -> None:
+    """Window session reads only and retain required partition filters for deletes."""
+    config = BigQuerySyncConfig(
+        project_id="proj",
+        dataset_id="ds",
+        share_pool=False,
+        extension_config={"adk": {"require_partition_filter": True, "session_lookup_window_days": 7}},
+    )
+    try:
+        sessions = BigQuerySyncADKStore(config)
+        memory = BigQuerySyncADKMemoryStore(config)
+        start = datetime.now(UTC) - timedelta(days=7)
+        reads = [
+            sessions._get_session_sql_and_params("a", "u", "s"),
+            sessions._list_sessions_sql_and_params("a", "u", limit=3),
+        ]
+        for query in reads:
+            assert query is not None
+            sql, params = query
+            assert " AND create_time IS NOT NULL AND create_time >= @window_start" in sql
+            assert isinstance(params, dict)
+            assert start <= datetime.fromisoformat(params["window_start"]) <= datetime.now(UTC) - timedelta(days=7)
+        events, session = sessions._delete_session_sqls_and_params("a", "u", "s")
+        assert events[0].endswith(" AND timestamp IS NOT NULL")
+        assert session[0].endswith(" AND create_time IS NOT NULL")
+        assert events[1] == session[1] == {"id": "s", "app_name": "a", "user_id": "u"}
+        sql, cutoff_params = memory._delete_older_than_sql_and_params(7, "a", None)
+        assert sql.endswith(" WHERE inserted_at < @cutoff AND app_name = @app_name AND timestamp IS NOT NULL")
+        assert isinstance(cutoff_params, dict)
+        assert datetime.fromisoformat(cutoff_params["cutoff"]).tzinfo == UTC
+    finally:
+        config.close()
+
+
+@pytest.mark.parametrize(
+    ("engine", "cutoff"),
+    [
+        ("mysql", "(UTC_TIMESTAMP(6) - INTERVAL ? DAY)"),
+        ("mssql", "DATEADD(day, -?, SYSDATETIMEOFFSET())"),
+    ],
+)
+def test_memory_retention_uses_the_database_clock(engine: str, cutoff: str) -> None:
+    """Preserve server-side retention calculations and positional bind order."""
+    if engine == "mysql":
+        mysql = MySQLSyncConfig(url="mysql://test@127.0.0.1:3306/app", share_pool=False)
+        try:
+            sql, params = MySQLSyncADKMemoryStore(mysql)._delete_older_than_sql_and_params(14, "app", "user")
+        finally:
+            mysql.close()
+    else:
+        mssql = MSSQLSyncConfig(url="mssql://test@127.0.0.1:1433/app", share_pool=False)
+        try:
+            sql, params = MSSQLSyncADKMemoryStore(mssql)._delete_older_than_sql_and_params(14, "app", "user")
+        finally:
+            mssql.close()
+    assert sql.endswith(f" WHERE inserted_at < {cutoff} AND app_name = ? AND scope = ?")
+    assert params == (14, "app", "user")

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from vertebra.extensions.sqlspec._adk import (
@@ -14,7 +14,9 @@ from vertebra.extensions.sqlspec._adk import (
     decode_json_dict,
     escape_like_pattern,
 )
+from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
 from vertebra.extensions.sqlspec.adapters.bigquery.adk._common import (
+    BIGQUERY_ADK_DIALECT,
     BIGQUERY_ADK_EXTENSION_OPTIONS,
     encode_json_text,
     partition_filter_clause,
@@ -42,13 +44,12 @@ __all__ = (
 )
 
 
-class _BigQueryADKMemoryMixin:
+class _BigQueryADKMemoryMixin(_ADKMemoryStoreCore):
     """Shared SQL generation for BigQuery ``VECTOR_SEARCH`` and ``SEARCH`` ADK memory stores."""
 
     __slots__ = ()
 
-    if TYPE_CHECKING:
-        _json_deserializer: Any
+    _adk_dialect = BIGQUERY_ADK_DIALECT
 
     _max_table_name_parts: ClassVar[int] = 3
     adapter_name: ClassVar[str | None] = "vertebra_bigquery"
@@ -80,16 +81,14 @@ class _BigQueryADKMemoryMixin:
         *,
         app_name: str,
         user_id: str,
-        scope_filter: str = "all",
+        scope_filter: Literal["all", "user", "app"] = "all",
         top_k: int = 20,
     ) -> tuple[str, dict[str, Any]]:
         """Build a GoogleSQL ``VECTOR_SEARCH`` query with ``top_k`` and scope filtering."""
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._memory_table)
-        _, _, require_filter, _ = partition_settings(store._config)
-        where, params = self._scope_sql_and_params(
-            app_name, user_id, scope_filter, require_partition_filter=require_filter
-        )
+        where, pairs = self._build_memory_scope_where(app_name, user_id, scope_filter)
+        params = dict(pairs)
         params["top_k"] = top_k
         sql = (
             "SELECT base.id, base.session_id, base.app_name, base.user_id, base.scope, base.event_id, "
@@ -107,16 +106,14 @@ class _BigQueryADKMemoryMixin:
         app_name: str,
         user_id: str,
         query: str,
-        scope_filter: str = "all",
+        scope_filter: Literal["all", "user", "app"] = "all",
         top_k: int = 20,
     ) -> tuple[str, dict[str, Any]]:
         """Build a GoogleSQL ``SEARCH`` full-text query over ``content_text``."""
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._memory_table)
-        _, _, require_filter, _ = partition_settings(store._config)
-        where, params = self._scope_sql_and_params(
-            app_name, user_id, scope_filter, require_partition_filter=require_filter
-        )
+        where, pairs = self._build_memory_scope_where(app_name, user_id, scope_filter)
+        params = dict(pairs)
         params["query"] = query
         params["top_k"] = top_k
         sql = (
@@ -133,16 +130,14 @@ class _BigQueryADKMemoryMixin:
         app_name: str,
         user_id: str,
         query: str,
-        scope_filter: str = "all",
+        scope_filter: Literal["all", "user", "app"] = "all",
         top_k: int = 20,
     ) -> tuple[str, dict[str, Any]]:
         """Build a GoogleSQL case-insensitive ``LIKE`` query ordered by ``timestamp DESC``."""
         store = cast("Any", self)
         table_ref = qualify_store_table(store._config, store._memory_table)
-        _, _, require_filter, _ = partition_settings(store._config)
-        where, params = self._scope_sql_and_params(
-            app_name, user_id, scope_filter, require_partition_filter=require_filter
-        )
+        where, pairs = self._build_memory_scope_where(app_name, user_id, scope_filter)
+        params = dict(pairs)
         stripped = query.strip()
         params["pattern"] = f"%{escape_like_pattern(stripped)}%" if stripped else "%"
         params["top_k"] = top_k
@@ -154,6 +149,16 @@ class _BigQueryADKMemoryMixin:
         )
         return sql, params
 
+    def _quote_table(self, name: str) -> str:
+        return qualify_store_table(self._config, name)
+
+    def _encode_memory_timestamp(self, dt: datetime) -> str:
+        return parse_utc_timestamp(dt).isoformat()
+
+    def _memory_extra_where(self) -> tuple[str, list[tuple[str, Any]]]:
+        _, _, require_filter, _ = partition_settings(self._config)
+        return partition_filter_clause("timestamp", require_filter=require_filter), []
+
     def _build_memory_table_ddl(self) -> list[str]:
         store = cast("Any", self)
         return self._memory_ddl_statements(
@@ -162,10 +167,6 @@ class _BigQueryADKMemoryMixin:
             store._owner_id_column_ddl,
             use_fts=store._use_fts,
         )
-
-    def _drop_memory_table_sql(self) -> list[str]:
-        store = cast("Any", self)
-        return [f"DROP TABLE IF EXISTS {qualify_store_table(store._config, store._memory_table)}"]
 
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_bigquery_table_missing(exc)
@@ -264,37 +265,6 @@ class _BigQueryADKMemoryMixin:
             app_name=app_name, user_id=user_id, query=query, scope_filter=scope_filter, top_k=top_k
         )
 
-    def _delete_by_session_sql_and_params(
-        self, session_id: str, app_name: str, user_id: str
-    ) -> tuple[str, dict[str, Any]]:
-        store = cast("Any", self)
-        table_ref = qualify_store_table(store._config, store._memory_table)
-        _, _, require_filter, _ = partition_settings(store._config)
-        part_filter = partition_filter_clause("timestamp", require_filter=require_filter)
-        sql = (
-            f"DELETE FROM {table_ref} "
-            f"WHERE session_id = @session_id AND app_name = @app_name AND user_id = @user_id{part_filter}"
-        )
-        return sql, {"session_id": session_id, "app_name": app_name, "user_id": user_id}
-
-    def _delete_older_than_sql_and_params(
-        self, days: int, app_name: str | None, scope: str | None
-    ) -> tuple[str, dict[str, Any]]:
-        store = cast("Any", self)
-        table_ref = qualify_store_table(store._config, store._memory_table)
-        _, _, require_filter, _ = partition_settings(store._config)
-        cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat()
-        clauses = ["inserted_at < @cutoff"]
-        params: dict[str, Any] = {"cutoff": cutoff}
-        if app_name is not None:
-            clauses.append("app_name = @app_name")
-            params["app_name"] = app_name
-        if scope is not None:
-            clauses.append("scope = @scope")
-            params["scope"] = scope
-        part_filter = partition_filter_clause("timestamp", require_filter=require_filter)
-        return f"DELETE FROM {table_ref} WHERE {' AND '.join(clauses)}{part_filter}", params
-
     @staticmethod
     def _memory_ddl_statements(config: Any, memory_table: str, owner_id_ddl: str | None, *, use_fts: bool) -> list[str]:
         with_partitioning, expiration_days, require_filter, _ = partition_settings(config)
@@ -333,24 +303,6 @@ class _BigQueryADKMemoryMixin:
             idx_name = quote_bigquery_identifier(f"{memory_table.replace('.', '_')}_fts_idx")
             statements.append(f"CREATE SEARCH INDEX IF NOT EXISTS {idx_name} ON {table_ref}(content_text)")
         return statements
-
-    @staticmethod
-    def _scope_sql_and_params(
-        app_name: str,
-        user_id: str,
-        scope_filter: str,
-        *,
-        require_partition_filter: bool = False,
-    ) -> tuple[str, dict[str, Any]]:
-        params: dict[str, Any] = {"app_name": app_name, "user_id": user_id}
-        if scope_filter == "user":
-            where = "app_name = @app_name AND user_id = @user_id AND scope = 'user'"
-        elif scope_filter == "app":
-            where = "app_name = @app_name AND scope = 'app'"
-        else:
-            where = "app_name = @app_name AND (user_id = @user_id OR scope = 'app')"
-        where += partition_filter_clause("timestamp", require_filter=require_partition_filter)
-        return where, params
 
     @staticmethod
     def _row_to_stored_memory(row: dict[str, Any], *, deserializer: Any = None) -> StoredMemory:

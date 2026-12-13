@@ -12,8 +12,10 @@ from vertebra.extensions.sqlspec._adk import (
     returns_when_table_missing,
     returns_when_table_missing_async,
 )
+from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
 from vertebra.extensions.sqlspec.adapters.mssql.adk._common import (
     JSON_FALLBACK_TYPE,
+    MSSQL_ADK_DIALECT,
     MSSQL_ADK_EXTENSION_OPTIONS,
     detect_json_type_async,
     detect_json_type_sync,
@@ -54,27 +56,32 @@ __all__ = (
 )
 
 
-class _MSSQLADKMemorySQLMixin:
+class _MSSQLADKMemorySQLMixin(_ADKMemoryStoreCore):
     """Shared T-SQL DDL and query builders for synchronous and asynchronous ADK memory stores."""
 
     if not TYPE_CHECKING:
         __slots__ = ()
 
+    _adk_dialect = MSSQL_ADK_DIALECT
     adapter_name: ClassVar[str | None] = "vertebra_mssql"
     extension_config_options: ClassVar[frozenset[str]] = MSSQL_ADK_EXTENSION_OPTIONS
     _max_table_name_parts: ClassVar[int] = 2
 
-    _config: Any
-    _enabled: bool
-    _memory_table: str
     _use_fts: bool
     _max_results: int
     _owner_id_column_ddl: str | None
     _owner_id_column_name: str | None
-    _json_serializer: Any
-    _json_deserializer: Any
     _native_json: bool | None
     _json_column_type: str | None
+
+    def _quote_table(self, name: str) -> str:
+        return mssql_table_ref(name)
+
+    def _render_drop_table_sql(self, table_name: str) -> str:
+        return drop_if_exists_sql(table_name)
+
+    def _memory_cutoff(self, days: int) -> tuple[str, int]:
+        return "DATEADD(day, -?, SYSDATETIMEOFFSET())", int(days)
 
     def _init_common(self, config: Any) -> None:
         self._json_serializer, self._json_deserializer = resolve_mssql_json_codecs(config)
@@ -119,9 +126,6 @@ class _MSSQLADKMemorySQLMixin:
             (f"idx_{table_name}_session", self._memory_table, "session_id"),
             (f"idx_{table_name}_timestamp", self._memory_table, "timestamp DESC"),
         ]
-
-    def _drop_memory_table_sql(self) -> list[str]:
-        return [drop_if_exists_sql(self._memory_table)]
 
     def _build_memory_insert_statement(
         self,
@@ -176,32 +180,6 @@ class _MSSQLADKMemorySQLMixin:
             f"WHERE {where_scope} AND content_text LIKE ? ESCAPE N'\\' ORDER BY timestamp DESC"
         )
         return sql, (limit_value, *scope_params, f"%{escaped}%")
-
-    def _delete_by_session_sql_and_params(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-    ) -> tuple[str, tuple[str, str, str]]:
-        sql = f"DELETE FROM {mssql_table_ref(self._memory_table)} WHERE session_id = ? AND app_name = ? AND user_id = ?"
-        return sql, (session_id, app_name, user_id)
-
-    def _delete_older_than_sql_and_params(
-        self,
-        days: int,
-        app_name: str | None,
-        scope: str | None,
-    ) -> tuple[str, tuple[Any, ...]]:
-        clauses = ["inserted_at < DATEADD(day, -?, SYSDATETIMEOFFSET())"]
-        params: list[Any] = [int(days)]
-        if app_name is not None:
-            clauses.append("app_name = ?")
-            params.append(app_name)
-        if scope is not None:
-            clauses.append("scope = ?")
-            params.append(scope)
-        sql = f"DELETE FROM {mssql_table_ref(self._memory_table)} WHERE {' AND '.join(clauses)}"
-        return sql, tuple(params)
 
     def _prepare_memory_insert(
         self,

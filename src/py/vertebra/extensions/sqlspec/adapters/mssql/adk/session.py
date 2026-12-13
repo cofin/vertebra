@@ -6,11 +6,7 @@ import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from sqlspec.extensions.adk import (
-    StoredEvent,
-    StoredSession,
-    normalize_session_list_options,
-)
+from sqlspec.extensions.adk import StoredEvent, StoredSession
 
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKStore,
@@ -20,8 +16,10 @@ from vertebra.extensions.sqlspec._adk import (
     explicit_write_tx_sync,
     merge_scoped_state,
 )
+from vertebra.extensions.sqlspec._adk.session import _ADKSessionStoreCore
 from vertebra.extensions.sqlspec.adapters.mssql.adk._common import (
     JSON_FALLBACK_TYPE,
+    MSSQL_ADK_DIALECT,
     MSSQL_ADK_EXTENSION_OPTIONS,
     detect_json_type_async,
     detect_json_type_sync,
@@ -50,8 +48,6 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
     from datetime import datetime
 
-    from sqlspec.extensions.adk import SessionOrderBy
-
     from vertebra.extensions.sqlspec.adapters.mssql.config import MSSQLAsyncConfig, MSSQLSyncConfig
 else:
     ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
@@ -64,35 +60,31 @@ __all__ = (
 _logger = logging.getLogger(__name__)
 
 
-class _MSSQLADKSessionSQLMixin:
+class _MSSQLADKSessionSQLMixin(_ADKSessionStoreCore):
     """Shared T-SQL DDL and query builders for synchronous and asynchronous ADK session stores."""
 
     if not TYPE_CHECKING:
         __slots__ = ()
 
+    _adk_dialect = MSSQL_ADK_DIALECT
     adapter_name: ClassVar[str | None] = "vertebra_mssql"
     extension_config_options: ClassVar[frozenset[str]] = MSSQL_ADK_EXTENSION_OPTIONS
     _max_table_name_parts: ClassVar[int] = 2
     _session_reload_failed_template: ClassVar[str] = "Failed to reload newly created MSSQL ADK session {session_id}"
 
-    _config: Any
-    _session_table: str
-    _events_table: str
-    _app_state_table: str
-    _user_state_table: str
-    _metadata_table: str
     _owner_id_column_ddl: str | None
     _owner_id_column_name: str | None
-    _json_serializer: Any
-    _json_deserializer: Any
     _native_json: bool | None
     _json_column_type: str | None
 
-    if TYPE_CHECKING:
+    def _quote_table(self, name: str) -> str:
+        return mssql_table_ref(name)
 
-        def _commit_sync(self, driver: Any) -> None: ...
+    def _render_drop_table_sql(self, table_name: str) -> str:
+        return drop_if_exists_sql(table_name)
 
-        async def _commit_async(self, driver: Any) -> None: ...
+    def _encode_session_timestamp(self, dt: datetime) -> datetime:
+        return mssql_ensure_utc(dt)
 
     def _init_common(self, config: Any) -> None:
         self._json_serializer, self._json_deserializer = resolve_mssql_json_codecs(config)
@@ -230,24 +222,6 @@ class _MSSQLADKSessionSQLMixin:
             (f"idx_{ev_name}_app_timestamp", self._events_table, "app_name, timestamp ASC"),
         ]
 
-    def _drop_app_states_table_sql(self) -> str:
-        return drop_if_exists_sql(self._app_state_table)
-
-    def _drop_user_states_table_sql(self) -> str:
-        return drop_if_exists_sql(self._user_state_table)
-
-    def _drop_metadata_table_sql(self) -> str:
-        return drop_if_exists_sql(self._metadata_table)
-
-    def _drop_tables_sql(self) -> list[str]:
-        return [
-            self._drop_metadata_table_sql(),
-            self._drop_user_states_table_sql(),
-            self._drop_app_states_table_sql(),
-            drop_if_exists_sql(self._events_table),
-            drop_if_exists_sql(self._session_table),
-        ]
-
     def _create_session_sql_and_params(
         self,
         session_id: str,
@@ -277,48 +251,11 @@ class _MSSQLADKSessionSQLMixin:
             "WHERE app_name = ? AND user_id = ? AND id = ?"
         )
 
-    def _get_session_select_sql(self) -> str:
-        return (
-            "SELECT TOP (1) id, app_name, user_id, state, create_time, update_time "
-            f"FROM {mssql_table_ref(self._session_table)} WHERE app_name = ? AND user_id = ? AND id = ?"
-        )
-
     def _update_session_state_sql(self) -> str:
         return (
             f"UPDATE {mssql_table_ref(self._session_table)} SET state = ?, update_time = SYSDATETIMEOFFSET() "
             "WHERE app_name = ? AND user_id = ? AND id = ?"
         )
-
-    def _list_sessions_sql_and_params(
-        self,
-        app_name: str,
-        user_id: str | None,
-        order_by: SessionOrderBy,
-        descending: bool,
-        limit: int | None,
-        offset: int | None,
-    ) -> tuple[str, tuple[Any, ...]] | None:
-        column, direction, page_limit, page_offset = normalize_session_list_options(order_by, descending, limit, offset)
-        if page_limit == 0:
-            return None
-        params: list[Any] = [app_name]
-        where_clause = "app_name = ?"
-        if user_id is not None:
-            params.append(user_id)
-            where_clause = f"{where_clause} AND user_id = ?"
-        page_clause = ""
-        if page_limit is not None:
-            params.extend((page_offset, page_limit))
-            page_clause = " OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
-        sql = (
-            "SELECT id, app_name, user_id, state, create_time, update_time "
-            f"FROM {mssql_table_ref(self._session_table)} "
-            f"WHERE {where_clause} ORDER BY {column} {direction}, id {direction}{page_clause}"
-        )
-        return sql, tuple(params)
-
-    def _delete_session_sql(self) -> str:
-        return f"DELETE FROM {mssql_table_ref(self._session_table)} WHERE app_name = ? AND user_id = ? AND id = ?"
 
     def _append_event_sql_and_params(self, event_record: StoredEvent) -> tuple[str, tuple[Any, ...]]:
         app_name = event_record["app_name"]
@@ -388,23 +325,8 @@ class _MSSQLADKSessionSQLMixin:
         )
         return sql, tuple(params)
 
-    def _delete_before_sql_and_params(
-        self,
-        table: str,
-        column: str,
-        threshold: datetime,
-        app_name: str | None,
-    ) -> tuple[str, tuple[Any, ...]]:
-        sql = f"DELETE FROM {mssql_table_ref(table)} WHERE {column} < ?"
-        params: list[Any] = [mssql_ensure_utc(threshold)]
-        if app_name is not None:
-            sql = f"{sql} AND app_name = ?"
-            params.append(app_name)
-        return sql, tuple(params)
-
-    def _select_app_state_sql(self, *, for_update: bool = False) -> str:
-        lock_hint = " WITH (UPDLOCK, HOLDLOCK)" if for_update else ""
-        return f"SELECT TOP (1) state FROM {mssql_table_ref(self._app_state_table)}{lock_hint} WHERE app_name = ?"
+    def _select_app_state_for_update_sql(self) -> str:
+        return f"SELECT TOP (1) state FROM {mssql_table_ref(self._app_state_table)} WITH (UPDLOCK, HOLDLOCK) WHERE app_name = ?"
 
     def _insert_app_state_sql(self) -> str:
         return (
@@ -418,10 +340,9 @@ class _MSSQLADKSessionSQLMixin:
             "WHERE app_name = ?"
         )
 
-    def _select_user_state_sql(self, *, for_update: bool = False) -> str:
-        lock_hint = " WITH (UPDLOCK, HOLDLOCK)" if for_update else ""
+    def _select_user_state_for_update_sql(self) -> str:
         return (
-            f"SELECT TOP (1) state FROM {mssql_table_ref(self._user_state_table)}{lock_hint} "
+            f"SELECT TOP (1) state FROM {mssql_table_ref(self._user_state_table)} WITH (UPDLOCK, HOLDLOCK) "
             "WHERE app_name = ? AND user_id = ?"
         )
 
@@ -452,9 +373,6 @@ class _MSSQLADKSessionSQLMixin:
             "WHEN MATCHED THEN UPDATE SET state = source.state, update_time = SYSDATETIMEOFFSET() "
             f"WHEN NOT MATCHED THEN INSERT ({insert_cols}) VALUES ({insert_vals}, SYSDATETIMEOFFSET());"
         )
-
-    def _get_metadata_sql(self) -> str:
-        return f"SELECT TOP (1) value FROM {mssql_table_ref(self._metadata_table)} WHERE [key] = ?"
 
     def _upsert_metadata_sql(self) -> str:
         return (
@@ -503,25 +421,19 @@ class _MSSQLADKSessionSQLMixin:
     ) -> tuple[str, tuple[Any, ...]]:
         return self._update_session_state_sql(), (self._json_serializer(state), app_name, user_id, session_id)
 
-    def _delete_session_sqls_and_params(
-        self, app_name: str, user_id: str, session_id: str
-    ) -> tuple[tuple[str, tuple[str, str, str]]]:
-        return ((self._delete_session_sql(), (app_name, user_id, session_id)),)
-
-    def _upsert_app_state_sql_and_params(self, app_name: str, state: dict[str, Any]) -> tuple[str, tuple[Any, ...]]:
+    def _upsert_app_state_sql_and_params(
+        self, app_name: str, state: dict[str, Any], *, now: Any = None
+    ) -> tuple[str, tuple[Any, ...]]:
         sql = self._upsert_state_sql(self._app_state_table, ("app_name",))
         payload = self._json_serializer(state)
         return sql, (app_name, payload)
 
     def _upsert_user_state_sql_and_params(
-        self, app_name: str, user_id: str, state: dict[str, Any]
+        self, app_name: str, user_id: str, state: dict[str, Any], *, now: Any = None
     ) -> tuple[str, tuple[Any, ...]]:
         sql = self._upsert_state_sql(self._user_state_table, ("app_name", "user_id"))
         payload = self._json_serializer(state)
         return sql, (app_name, user_id, payload)
-
-    def _get_metadata_sql_and_params(self, key: str) -> tuple[str, tuple[str]]:
-        return self._get_metadata_sql(), (key,)
 
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, tuple[str, str]]:
         return self._upsert_metadata_sql(), (key, value)
@@ -544,26 +456,13 @@ class _MSSQLADKSessionSQLMixin:
         insert_sql, insert_params = self._create_session_sql_and_params(
             session_id, app_name, user_id, dict(state), owner_id
         )
-        return WriteThenSelectStatements(
-            write_sql=insert_sql,
-            write_params=insert_params,
-            select_sql=self._get_session_select_sql(),
-            select_params=(app_name, user_id, session_id),
-        )
-
-    def _get_session_sql_and_params(
-        self, app_name: str, user_id: str, session_id: str
-    ) -> tuple[str, tuple[str, str, str]]:
-        return self._get_session_select_sql(), (app_name, user_id, session_id)
+        return self._write_then_get_session(app_name, user_id, session_id, insert_sql, insert_params)
 
     def _get_session_renew_plan(
         self, app_name: str, user_id: str, session_id: str, now: Any
     ) -> WriteThenSelectStatements:
-        return WriteThenSelectStatements(
-            write_sql=self._get_session_touch_sql(),
-            write_params=(app_name, user_id, session_id),
-            select_sql=self._get_session_select_sql(),
-            select_params=(app_name, user_id, session_id),
+        return self._write_then_get_session(
+            app_name, user_id, session_id, self._get_session_touch_sql(), (app_name, user_id, session_id)
         )
 
     def _append_event_update_plan(
@@ -574,18 +473,13 @@ class _MSSQLADKSessionSQLMixin:
         state: Mapping[str, Any],
         now: Any,
     ) -> WriteThenSelectStatements:
-        return WriteThenSelectStatements(
-            write_sql=self._update_session_state_sql(),
-            write_params=(self._json_serializer(dict(state)), app_name, user_id, session_id),
-            select_sql=self._get_session_select_sql(),
-            select_params=(app_name, user_id, session_id),
+        return self._write_then_get_session(
+            app_name,
+            user_id,
+            session_id,
+            self._update_session_state_sql(),
+            (self._json_serializer(dict(state)), app_name, user_id, session_id),
         )
-
-    def _get_app_state_sql_and_params(self, app_name: str) -> tuple[str, tuple[str]]:
-        return self._select_app_state_sql(), (app_name,)
-
-    def _get_user_state_sql_and_params(self, app_name: str, user_id: str) -> tuple[str, tuple[str, str]]:
-        return self._select_user_state_sql(), (app_name, user_id)
 
     def _row_field(self, row: Any, name: str, index: int = 0) -> Any:
         return mssql_row_value(row, name, index)
@@ -678,7 +572,7 @@ class MSSQLSyncADKStore(_MSSQLADKSessionSQLMixin, AdapterSyncADKStore):
     def _merge_app_state_delta_sync(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        row = driver.select_one_or_none(self._select_app_state_sql(for_update=True), app_name)
+        row = driver.select_one_or_none(self._select_app_state_for_update_sql(), app_name)
         sql, params, merged = self._merge_state_plan(
             row, (app_name,), delta, self._update_app_state_sql(), self._insert_app_state_sql()
         )
@@ -693,7 +587,7 @@ class MSSQLSyncADKStore(_MSSQLADKSessionSQLMixin, AdapterSyncADKStore):
         delta: Mapping[str, Any],
         now: Any,
     ) -> dict[str, Any]:
-        row = driver.select_one_or_none(self._select_user_state_sql(for_update=True), app_name, user_id)
+        row = driver.select_one_or_none(self._select_user_state_for_update_sql(), app_name, user_id)
         sql, params, merged = self._merge_state_plan(
             row, (app_name, user_id), delta, self._update_user_state_sql(), self._insert_user_state_sql()
         )
@@ -761,7 +655,7 @@ class MSSQLAsyncADKStore(_MSSQLADKSessionSQLMixin, AdapterAsyncADKStore):
     async def _merge_app_state_delta_async(
         self, driver: Any, app_name: str, delta: Mapping[str, Any], now: Any
     ) -> dict[str, Any]:
-        row = await driver.select_one_or_none(self._select_app_state_sql(for_update=True), app_name)
+        row = await driver.select_one_or_none(self._select_app_state_for_update_sql(), app_name)
         sql, params, merged = self._merge_state_plan(
             row, (app_name,), delta, self._update_app_state_sql(), self._insert_app_state_sql()
         )
@@ -776,7 +670,7 @@ class MSSQLAsyncADKStore(_MSSQLADKSessionSQLMixin, AdapterAsyncADKStore):
         delta: Mapping[str, Any],
         now: Any,
     ) -> dict[str, Any]:
-        row = await driver.select_one_or_none(self._select_user_state_sql(for_update=True), app_name, user_id)
+        row = await driver.select_one_or_none(self._select_user_state_for_update_sql(), app_name, user_id)
         sql, params, merged = self._merge_state_plan(
             row, (app_name, user_id), delta, self._update_user_state_sql(), self._insert_user_state_sql()
         )

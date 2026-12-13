@@ -7,7 +7,7 @@ import functools
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 import msgspec
 from sqlspec.exceptions import ImproperConfigurationError
@@ -31,12 +31,15 @@ __all__ = (
     "ADKCreateSessionPlan",
     "ADKParams",
     "ADKRowWritePlan",
+    "ADKSQLDialect",
     "ReturningStatement",
     "WriteStatement",
     "WriteThenSelectStatements",
     "_ADKAdapterHooksMixin",
+    "_ADKSQLMixin",
     "adk_bind_args",
     "adk_settings",
+    "build_memory_scope_where",
     "decode_json_dict",
     "ensure_utc",
     "escape_like_pattern",
@@ -56,6 +59,75 @@ __all__ = (
 _logger = logging.getLogger(__name__)
 
 type ADKParams = Sequence[Any] | Mapping[str, Any]
+
+
+class ADKSQLDialect(msgspec.Struct, frozen=True, gc=False):
+    """SQL conventions shared by the session and memory stores for one engine."""
+
+    placeholder: Literal["qmark", "dollar", "colon", "at"]
+    named_params: bool = False
+    limit_style: Literal["limit_offset", "offset_fetch", "tsql_offset_fetch"] = "limit_offset"
+    include_zero_offset: bool = False
+    drop_if_exists: bool = True
+    drop_semicolon: bool = False
+    drop_state_tables: bool = True
+    metadata_key_column: str = "key"
+    delete_events_explicitly: bool = False
+    delete_returning_clause: str = ""
+    select_one_suffix: str = ""
+
+    def param(self, index: int, name: str) -> str:
+        """Render a one-based placeholder for an internal parameter name."""
+        if self.placeholder == "qmark":
+            return "?"
+        if self.placeholder == "dollar":
+            return f"${index}"
+        return f":{name}" if self.placeholder == "colon" else f"@{name}"
+
+    def bind(self, pairs: Sequence[tuple[str, Any]]) -> tuple[Any, ...] | dict[str, Any]:
+        """Bind in SQL order for positional drivers and by name for named drivers."""
+        return dict(pairs) if self.named_params else tuple(value for _, value in pairs)
+
+    def select_one(self, columns: str, table: str, where: str) -> str:
+        """Render a single-row lookup with the engine's row limit syntax."""
+        top = "TOP (1) " if self.limit_style == "tsql_offset_fetch" else ""
+        return f"SELECT {top}{columns} FROM {table} WHERE {where}{self.select_one_suffix}"
+
+    def pagination(self, pairs: list[tuple[str, Any]], limit: int, offset: int) -> str:
+        """Append pagination parameters in the order required by the engine."""
+        if self.limit_style == "limit_offset":
+            pairs.append(("limit", limit))
+            sql = f" LIMIT {self.param(len(pairs), 'limit')}"
+            if offset or self.include_zero_offset:
+                pairs.append(("offset", offset))
+                sql += f" OFFSET {self.param(len(pairs), 'offset')}"
+            return sql
+        sql = ""
+        if offset or self.limit_style == "tsql_offset_fetch":
+            pairs.append(("offset_val", offset))
+            sql = f" OFFSET {self.param(len(pairs), 'offset_val')} ROWS"
+        pairs.append(("limit_val", limit))
+        return f"{sql} FETCH NEXT {self.param(len(pairs), 'limit_val')} ROWS ONLY"
+
+
+def build_memory_scope_where(
+    dialect: ADKSQLDialect,
+    app_name: str,
+    user_id: str,
+    scope_filter: Literal["all", "user", "app"],
+    *,
+    start_index: int = 1,
+) -> tuple[str, list[tuple[str, Any]]]:
+    """Build an application-bound memory predicate and its ordered parameters."""
+    where = f"app_name = {dialect.param(start_index, 'app_name')}"
+    pairs: list[tuple[str, Any]] = [("app_name", app_name)]
+    if scope_filter == "app":
+        return f"{where} AND scope = 'app'", pairs
+    pairs.append(("user_id", user_id))
+    user = f"user_id = {dialect.param(start_index + 1, 'user_id')}"
+    if scope_filter == "user":
+        return f"{where} AND {user} AND scope = 'user'", pairs
+    return f"{where} AND ({user} OR scope = 'app')", pairs
 
 
 class ReturningStatement(msgspec.Struct, frozen=True):
@@ -356,3 +428,26 @@ class _ADKAdapterHooksMixin:
         if isinstance(row, Sequence) and not isinstance(row, str | bytes | bytearray):
             return row[index] if index < len(row) else None
         return getattr(row, name, None)
+
+
+class _ADKSQLMixin(_ADKAdapterHooksMixin):
+    """Common table references and lifecycle statements for SQL-backed stores."""
+
+    __slots__ = ()
+
+    _adk_dialect: ClassVar[ADKSQLDialect | None] = None
+
+    @property
+    def _dialect(self) -> ADKSQLDialect:
+        if self._adk_dialect is None:
+            raise NotImplementedError
+        return self._adk_dialect
+
+    def _quote_table(self, name: str) -> str:
+        return name
+
+    def _render_drop_table_sql(self, table_name: str) -> str:
+        dialect = self._dialect
+        guard = "IF EXISTS " if dialect.drop_if_exists else ""
+        terminator = ";" if dialect.drop_semicolon else ""
+        return f"DROP TABLE {guard}{self._quote_table(table_name)}{terminator}"

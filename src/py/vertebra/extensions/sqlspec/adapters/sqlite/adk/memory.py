@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from sqlspec.exceptions import SQLParsingError
@@ -17,13 +17,14 @@ from vertebra.extensions.sqlspec._adk import (
     escape_like_pattern,
     item_embedding,
 )
+from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
 from vertebra.extensions.sqlspec.adapters.sqlite.adk._common import (
+    SQLITE_ADK_DIALECT,
     SQLITE_ADK_EXTENSION_OPTIONS,
     _SQLiteADKCommonMixin,
     is_missing_table_error,
 )
 from vertebra.extensions.sqlspec.adapters.sqlite.core import (
-    JULIAN_EPOCH,
     build_sqlite_scope_clause,
     cosine_similarity,
     datetime_to_julian,
@@ -49,24 +50,24 @@ __all__ = (
 logger = logging.getLogger("vertebra.extensions.sqlspec.adapters.sqlite.adk")
 
 
-class _SQLiteADKMemorySQLMixin(_SQLiteADKCommonMixin):
+class _SQLiteADKMemorySQLMixin(_SQLiteADKCommonMixin, _ADKMemoryStoreCore):
     """Shared SQLite DDL and query builders for synchronous and asynchronous ADK memory stores."""
 
     if not TYPE_CHECKING:
         __slots__ = ()
 
+    _adk_dialect = SQLITE_ADK_DIALECT
     extension_config_options: ClassVar[frozenset[str]] = SQLITE_ADK_EXTENSION_OPTIONS
 
     if TYPE_CHECKING:
-        _enabled: bool
         _fts_options: dict[str, Any]
         _max_results: int
-        _memory_table: str
         _owner_id_column_ddl: str | None
         _owner_id_column_name: str | None
         _use_fts: bool
 
-        def _ensure_enabled(self) -> None: ...
+    def _encode_memory_timestamp(self, dt: datetime) -> float | None:
+        return datetime_to_julian(dt)
 
     def _init_common(self, config: Any) -> None:
         super()._init_common(config)
@@ -145,9 +146,9 @@ class _SQLiteADKMemorySQLMixin(_SQLiteADKCommonMixin):
                 f"DROP TRIGGER IF EXISTS {self._memory_table}_ad",
                 f"DROP TRIGGER IF EXISTS {self._memory_table}_au",
                 f"DROP TABLE IF EXISTS {self._memory_table}_fts",
-                f"DROP TABLE IF EXISTS {self._memory_table}",
+                self._render_drop_table_sql(self._memory_table),
             ]
-        return [f"DROP TABLE IF EXISTS {self._memory_table}"]
+        return [self._render_drop_table_sql(self._memory_table)]
 
     def _build_insert_sql_and_params(
         self,
@@ -245,32 +246,6 @@ class _SQLiteADKMemorySQLMixin(_SQLiteADKCommonMixin):
             "ORDER BY timestamp DESC LIMIT ?"
         )
         return sql, (*scope_params, fetch_limit)
-
-    def _delete_by_session_sql_and_params(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-    ) -> tuple[str, tuple[str, str, str]]:
-        sql = f"DELETE FROM {self._memory_table} WHERE session_id = ? AND app_name = ? AND user_id = ?"
-        return sql, (session_id, app_name, user_id)
-
-    def _delete_older_than_sql_and_params(
-        self,
-        days: int,
-        app_name: str | None,
-        scope: str | None,
-    ) -> tuple[str, tuple[Any, ...]]:
-        cutoff_julian = (datetime_to_julian(datetime.now(UTC)) or JULIAN_EPOCH) - days
-        sql = f"DELETE FROM {self._memory_table} WHERE inserted_at < ?"
-        params: list[Any] = [cutoff_julian]
-        if app_name is not None:
-            sql += " AND app_name = ?"
-            params.append(app_name)
-        if scope is not None:
-            sql += " AND scope = ?"
-            params.append(scope)
-        return sql, tuple(params)
 
     def _missing_fts_objects_query(self) -> tuple[tuple[str, ...], str, tuple[str, ...]] | None:
         expected = tuple(self._memory_fts_statements())

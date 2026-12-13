@@ -19,8 +19,11 @@ from vertebra.utils.serializers import decode_json, encode_json
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
+
 __all__ = (
     "JSON_FALLBACK_TYPE",
+    "MSSQL_ADK_DIALECT",
     "MSSQL_ADK_EXTENSION_OPTIONS",
     "detect_json_type_async",
     "detect_json_type_sync",
@@ -31,6 +34,8 @@ __all__ = (
     "resolve_json_init",
     "resolve_mssql_json_codecs",
 )
+
+MSSQL_ADK_DIALECT: Final = ADKSQLDialect("qmark", limit_style="tsql_offset_fetch", metadata_key_column="[key]")
 
 JSON_FALLBACK_TYPE: Final[str] = "NVARCHAR(MAX)"
 _logger = logging.getLogger(__name__)

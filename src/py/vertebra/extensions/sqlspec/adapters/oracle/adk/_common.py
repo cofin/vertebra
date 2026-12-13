@@ -6,6 +6,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any, Final
 
+from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
 from vertebra.extensions.sqlspec.adapters.oracle.core import (
     escape_oracle_literal,
     oracle_resolve_json_storage_mode,
@@ -13,6 +14,7 @@ from vertebra.extensions.sqlspec.adapters.oracle.core import (
 )
 
 __all__ = (
+    "ORACLE_ADK_DIALECT",
     "ORACLE_ADK_EXTENSION_OPTIONS",
     "detect_storage_mode_async",
     "detect_storage_mode_sync",
@@ -20,6 +22,8 @@ __all__ = (
     "plsql_ignore_exists",
     "plsql_ignore_missing",
 )
+
+ORACLE_ADK_DIALECT: Final = ADKSQLDialect("colon", named_params=True, limit_style="offset_fetch")
 
 _logger = logging.getLogger(__name__)
 ORACLE_ADK_EXTENSION_OPTIONS: Final[frozenset[str]] = frozenset(

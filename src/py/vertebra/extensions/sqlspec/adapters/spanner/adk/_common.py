@@ -6,10 +6,12 @@ from collections.abc import Callable, Mapping
 from typing import Any, Final, Literal
 
 from vertebra.extensions.sqlspec._adk import resolve_json_codecs
+from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
 from vertebra.extensions.sqlspec.adapters.spanner.core import normalize_spanner_dialect
 from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
+    "SPANNER_ADK_DIALECT",
     "SPANNER_ADK_EXTENSION_OPTIONS",
     "config_dialect",
     "encode_json_text",
@@ -17,6 +19,15 @@ __all__ = (
     "resolve_spanner_json_codecs",
     "retention_ttl_days",
     "row_deletion_suffix",
+)
+
+SPANNER_ADK_DIALECT: Final = ADKSQLDialect(
+    "at",
+    include_zero_offset=True,
+    named_params=True,
+    delete_events_explicitly=True,
+    drop_state_tables=False,
+    select_one_suffix=" LIMIT 1",
 )
 
 SPANNER_ADK_EXTENSION_OPTIONS: Final[frozenset[str]] = frozenset(

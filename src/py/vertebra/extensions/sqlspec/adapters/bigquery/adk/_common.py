@@ -7,14 +7,26 @@ from collections.abc import Mapping
 from typing import Any, Final
 
 from vertebra.extensions.sqlspec._adk import adk_settings
+from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
 from vertebra.extensions.sqlspec.adapters.bigquery.core import positive_int_or_none
 from vertebra.utils.serializers import encode_json
 
 __all__ = (
+    "BIGQUERY_ADK_DIALECT",
     "BIGQUERY_ADK_EXTENSION_OPTIONS",
     "encode_json_text",
     "partition_filter_clause",
     "partition_settings",
+)
+
+BIGQUERY_ADK_DIALECT: Final = ADKSQLDialect(
+    "at",
+    include_zero_offset=True,
+    named_params=True,
+    metadata_key_column="`key`",
+    delete_events_explicitly=True,
+    drop_state_tables=False,
+    select_one_suffix=" LIMIT 1",
 )
 
 BIGQUERY_ADK_EXTENSION_OPTIONS: Final[frozenset[str]] = frozenset(

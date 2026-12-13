@@ -6,7 +6,6 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from sqlspec.extensions.adk import StoredEvent, StoredSession
-from sqlspec.extensions.adk.store import normalize_session_list_options
 
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKStore,
@@ -15,7 +14,11 @@ from vertebra.extensions.sqlspec._adk import (
     adk_settings,
     merge_scoped_state,
 )
-from vertebra.extensions.sqlspec.adapters.postgres.adk._common import POSTGRES_ADK_EXTENSION_OPTIONS
+from vertebra.extensions.sqlspec._adk.session import _ADKSessionStoreCore
+from vertebra.extensions.sqlspec.adapters.postgres.adk._common import (
+    POSTGRES_ADK_DIALECT,
+    POSTGRES_ADK_EXTENSION_OPTIONS,
+)
 from vertebra.extensions.sqlspec.adapters.postgres.core import (
     POSTGRES_JSON_FALLBACK,
     is_pg_table_missing,
@@ -32,8 +35,6 @@ from vertebra.utils.module_loader import ensure_module
 if TYPE_CHECKING:
     from datetime import datetime
 
-    from sqlspec.extensions.adk import SessionOrderBy
-
     from vertebra.extensions.sqlspec.adapters.postgres.config import PostgresAsyncConfig, PostgresSyncConfig
 else:
     ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
@@ -44,27 +45,26 @@ __all__ = (
 )
 
 
-class _PostgresADKSessionSQLMixin:
+class _PostgresADKSessionSQLMixin(_ADKSessionStoreCore):
     """Shared PostgreSQL DDL and parameterized SQL builders for sync/async ADK session stores."""
 
     __slots__ = ()
 
+    _adk_dialect = POSTGRES_ADK_DIALECT
     extension_config_options: ClassVar[frozenset[str]] = POSTGRES_ADK_EXTENSION_OPTIONS
     _session_not_found_template: ClassVar[str] = (
         "Session {session_id!r} not found during append_event_and_update_state."
     )
 
     if TYPE_CHECKING:
-        _app_state_table: str
-        _config: Any
-        _events_table: str
-        _json_deserializer: Any
-        _json_serializer: Any
-        _metadata_table: str
         _owner_id_column_ddl: str | None
         _owner_id_column_name: str | None
-        _session_table: str
-        _user_state_table: str
+
+    def _quote_table(self, name: str) -> str:
+        return pg_table_ref(name)
+
+    def _encode_session_timestamp(self, dt: datetime) -> datetime:
+        return pg_ensure_utc(dt)
 
     def _build_sessions_ddl(self) -> str:
         return self._sessions_ddl(self._session_table, self._owner_id_column_ddl, adk_settings(self._config))
@@ -80,24 +80,6 @@ class _PostgresADKSessionSQLMixin:
 
     def _build_metadata_ddl(self) -> str:
         return self._metadata_ddl(self._metadata_table)
-
-    def _drop_app_states_table_sql(self) -> str:
-        return f"DROP TABLE IF EXISTS {pg_table_ref(self._app_state_table)};"
-
-    def _drop_user_states_table_sql(self) -> str:
-        return f"DROP TABLE IF EXISTS {pg_table_ref(self._user_state_table)};"
-
-    def _drop_metadata_table_sql(self) -> str:
-        return f"DROP TABLE IF EXISTS {pg_table_ref(self._metadata_table)};"
-
-    def _drop_tables_sql(self) -> list[str]:
-        return [
-            self._drop_metadata_table_sql(),
-            self._drop_user_states_table_sql(),
-            self._drop_app_states_table_sql(),
-            f"DROP TABLE IF EXISTS {pg_table_ref(self._events_table)};",
-            f"DROP TABLE IF EXISTS {pg_table_ref(self._session_table)};",
-        ]
 
     def _create_session_plan(
         self,
@@ -125,16 +107,6 @@ class _PostgresADKSessionSQLMixin:
         )
         return ReturningStatement(sql=sql, params=(session_id, app_name, user_id, state_json))
 
-    def _get_session_sql_and_params(
-        self, app_name: str, user_id: str, session_id: str
-    ) -> tuple[str, tuple[str, str, str]]:
-        table_ref = pg_table_ref(self._session_table)
-        sql = (
-            f"SELECT id, app_name, user_id, state, create_time, update_time FROM {table_ref} "
-            "WHERE app_name = $1 AND user_id = $2 AND id = $3"
-        )
-        return sql, (app_name, user_id, session_id)
-
     def _get_session_renew_plan(self, app_name: str, user_id: str, session_id: str, now: Any) -> ReturningStatement:
         table_ref = pg_table_ref(self._session_table)
         sql = (
@@ -158,41 +130,6 @@ class _PostgresADKSessionSQLMixin:
             "WHERE app_name = $2 AND user_id = $3 AND id = $4"
         )
         return sql, (state_json, app_name, user_id, session_id)
-
-    def _list_sessions_sql_and_params(
-        self,
-        app_name: str,
-        user_id: str | None,
-        *,
-        order_by: SessionOrderBy,
-        descending: bool,
-        limit: int | None,
-        offset: int | None,
-    ) -> tuple[str, list[Any]] | None:
-        col, direction, norm_limit, norm_offset = normalize_session_list_options(order_by, descending, limit, offset)
-        if norm_limit == 0:
-            return None
-        table_ref = pg_table_ref(self._session_table)
-        params: list[Any] = [app_name]
-        where_sql = "app_name = $1"
-        if user_id is not None:
-            params.append(user_id)
-            where_sql = f"{where_sql} AND user_id = ${len(params)}"
-        sql = (
-            f"SELECT id, app_name, user_id, state, create_time, update_time FROM {table_ref} "
-            f"WHERE {where_sql} ORDER BY {col} {direction}, id {direction}"
-        )
-        if norm_limit is not None:
-            params.append(norm_limit)
-            sql += f" LIMIT ${len(params)}"
-        if norm_offset > 0:
-            params.append(norm_offset)
-            sql += f" OFFSET ${len(params)}"
-        return sql, params
-
-    def _delete_session_sql(self) -> str:
-        table_ref = pg_table_ref(self._session_table)
-        return f"DELETE FROM {table_ref} WHERE app_name = $1 AND user_id = $2 AND id = $3"
 
     def _append_event_sql_and_params(self, event_record: StoredEvent) -> tuple[str, tuple[Any, ...]]:
         events_ref = pg_table_ref(self._events_table)
@@ -277,24 +214,6 @@ class _PostgresADKSessionSQLMixin:
         )
         return sql, params
 
-    def _delete_before_sql_and_params(
-        self,
-        table_name: str,
-        time_column: str,
-        before: datetime,
-        app_name: str | None,
-    ) -> tuple[str, tuple[Any, ...]]:
-        table_ref = pg_table_ref(table_name)
-        cutoff = pg_ensure_utc(before)
-        if app_name is not None:
-            return f"DELETE FROM {table_ref} WHERE {time_column} < $1 AND app_name = $2", (cutoff, app_name)
-        return f"DELETE FROM {table_ref} WHERE {time_column} < $1", (cutoff,)
-
-    def _select_state_sql(self, table_name: str, key_columns: tuple[str, ...]) -> str:
-        table_ref = pg_table_ref(table_name)
-        where_sql = " AND ".join(f"{col} = ${idx}" for idx, col in enumerate(key_columns, start=1))
-        return f"SELECT state FROM {table_ref} WHERE {where_sql}"
-
     def _delta_state_sqls(self, table_name: str, key_columns: tuple[str, ...]) -> tuple[str, str, str]:
         table_ref = pg_table_ref(table_name)
         cols = ", ".join((*key_columns, "state", "update_time"))
@@ -311,7 +230,9 @@ class _PostgresADKSessionSQLMixin:
         update_sql = f"UPDATE {table_ref} SET state = $1::jsonb, update_time = CURRENT_TIMESTAMP WHERE {update_where}"
         return ensure_sql, lock_sql, update_sql
 
-    def _upsert_app_state_sql_and_params(self, app_name: str, state: Mapping[str, Any]) -> tuple[str, tuple[Any, ...]]:
+    def _upsert_app_state_sql_and_params(
+        self, app_name: str, state: Mapping[str, Any], *, now: Any = None
+    ) -> tuple[str, tuple[Any, ...]]:
         table_ref = pg_table_ref(self._app_state_table)
         state_json = pg_json_dumps(dict(state), serializer=self._json_serializer)
         sql = (
@@ -325,6 +246,8 @@ class _PostgresADKSessionSQLMixin:
         app_name: str,
         user_id: str,
         state: Mapping[str, Any],
+        *,
+        now: Any = None,
     ) -> tuple[str, tuple[Any, ...]]:
         table_ref = pg_table_ref(self._user_state_table)
         state_json = pg_json_dumps(dict(state), serializer=self._json_serializer)
@@ -334,9 +257,6 @@ class _PostgresADKSessionSQLMixin:
             "ON CONFLICT (app_name, user_id) DO UPDATE SET state = EXCLUDED.state, update_time = CURRENT_TIMESTAMP"
         )
         return sql, (app_name, user_id, state_json)
-
-    def _get_metadata_sql(self) -> str:
-        return f"SELECT value FROM {pg_table_ref(self._metadata_table)} WHERE key = $1"
 
     def _set_metadata_sql(self) -> str:
         table_ref = pg_table_ref(self._metadata_table)
@@ -366,20 +286,6 @@ class _PostgresADKSessionSQLMixin:
 
     def _decode_event_row(self, row: Any) -> StoredEvent:
         return self._row_to_stored_event(row, deserializer=self._json_deserializer)
-
-    def _delete_session_sqls_and_params(
-        self, app_name: str, user_id: str, session_id: str
-    ) -> tuple[tuple[str, tuple[str, str, str]]]:
-        return ((self._delete_session_sql(), (app_name, user_id, session_id)),)
-
-    def _get_metadata_sql_and_params(self, key: str) -> tuple[str, tuple[str]]:
-        return self._get_metadata_sql(), (key,)
-
-    def _get_app_state_sql_and_params(self, app_name: str) -> tuple[str, tuple[str]]:
-        return self._select_state_sql(self._app_state_table, ("app_name",)), (app_name,)
-
-    def _get_user_state_sql_and_params(self, app_name: str, user_id: str) -> tuple[str, tuple[str, str]]:
-        return self._select_state_sql(self._user_state_table, ("app_name", "user_id")), (app_name, user_id)
 
     def _decode_state_value(self, raw: Any) -> dict[str, Any] | None:
         return self._decode_json_dict(raw, deserializer=self._json_deserializer)

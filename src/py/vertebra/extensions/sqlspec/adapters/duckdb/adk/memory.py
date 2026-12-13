@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
 from vertebra.extensions.sqlspec._adk import (
@@ -19,7 +19,9 @@ from vertebra.extensions.sqlspec._adk import (
     returns_when_table_missing,
     returns_when_table_missing_async,
 )
+from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
 from vertebra.extensions.sqlspec.adapters.duckdb.adk._common import (
+    DUCKDB_ADK_DIALECT,
     DUCKDB_ADK_EXTENSION_OPTIONS,
     duckdb_index_name,
 )
@@ -47,28 +49,28 @@ __all__ = (
 logger = logging.getLogger("vertebra.extensions.sqlspec.adapters.duckdb.adk")
 
 
-class _DuckDBADKMemorySQLMixin:
+class _DuckDBADKMemorySQLMixin(_ADKMemoryStoreCore):
     """Shared DuckDB DDL and SQL query builders for sync and async ADK memory stores."""
 
     __slots__ = ()
 
+    _adk_dialect = DUCKDB_ADK_DIALECT
     adapter_name: ClassVar[str | None] = "vertebra_duckdb"
     _max_table_name_parts: ClassVar[int] = 2
     extension_config_options: ClassVar[frozenset[str]] = DUCKDB_ADK_EXTENSION_OPTIONS
 
     if TYPE_CHECKING:
-        _enabled: bool
         _enable_vector: bool
-        _json_deserializer: Any
-        _json_serializer: Any
-        _memory_table: str
         _use_fts: bool
         _max_results: int
         _owner_id_column_ddl: str | None
         _owner_id_column_name: str | None
-        _config: Any
 
-        def _ensure_enabled(self) -> None: ...
+    def _quote_table(self, name: str) -> str:
+        return format_duckdb_identifier(name)
+
+    def _encode_memory_timestamp(self, dt: datetime) -> str:
+        return ensure_utc(dt).isoformat()
 
     def _init_common(self: Any, config: Any) -> None:
         self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
@@ -111,9 +113,6 @@ class _DuckDBADKMemorySQLMixin:
             ");\n"
             f"{index_lines};"
         )
-
-    def _drop_memory_table_sql(self) -> list[str]:
-        return [f"DROP TABLE IF EXISTS {format_duckdb_identifier(self._memory_table)}"]
 
     def _fts_schema_name(self) -> str:
         schema, bare_table = split_schema_and_table(self._memory_table)
@@ -268,35 +267,6 @@ class _DuckDBADKMemorySQLMixin:
             f"FROM {table_ref} WHERE {where_scope} ORDER BY timestamp DESC LIMIT ?"
         )
         return sql, (*scope_params, limit_value)
-
-    def _delete_by_session_sql_and_params(
-        self,
-        session_id: str,
-        app_name: str,
-        user_id: str,
-    ) -> tuple[str, tuple[str, str, str]]:
-        table_ref = format_duckdb_identifier(self._memory_table)
-        sql = f"DELETE FROM {table_ref} WHERE session_id = ? AND app_name = ? AND user_id = ? RETURNING 1 AS deleted"
-        return sql, (session_id, app_name, user_id)
-
-    def _delete_older_than_sql_and_params(
-        self,
-        days: int,
-        app_name: str | None,
-        scope: str | None,
-    ) -> tuple[str, tuple[Any, ...]]:
-        table_ref = format_duckdb_identifier(self._memory_table)
-        cutoff = (datetime.now(UTC) - timedelta(days=int(days))).isoformat()
-        clauses = ["inserted_at < ?"]
-        params: list[Any] = [cutoff]
-        if app_name is not None:
-            clauses.append("app_name = ?")
-            params.append(app_name)
-        if scope is not None:
-            clauses.append("scope = ?")
-            params.append(scope)
-        sql = f"DELETE FROM {table_ref} WHERE {' AND '.join(clauses)} RETURNING 1 AS deleted"
-        return sql, tuple(params)
 
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_duckdb_table_missing(exc)
