@@ -2425,6 +2425,7 @@ async def test_observed_wire_reports_write_count(mode: Literal["sync", "async"],
     driver = adapter(native(config), observability=runtime)
     try:
         await settle(mode, driver.execute("CREATE TABLE items (id INTEGER)"))
+        events.clear()
         statement_config = driver.statement_config.replace(enable_parsing=parse)
         for fmt, decode in (("json_bytes", msgspec.json.decode), ("msgpack_bytes", msgspec.msgpack.decode)):
             response = await settle(
@@ -2434,7 +2435,7 @@ async def test_observed_wire_reports_write_count(mode: Literal["sync", "async"],
                 ),
             )
             assert decode(response.buffer_view()) == []
-            assert events[-1].rows_affected == 2
+        assert [event.rows_affected for event in events] == [2, 2]
         assert await settle(mode, driver.select_value("SELECT COUNT(*) FROM items")) == 4
     finally:
         await settle(mode, driver.close())
