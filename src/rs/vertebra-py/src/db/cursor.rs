@@ -4,6 +4,8 @@ use std::ffi::{CStr, c_int, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::msgspec_bridge::hydrate_rows_vectorcall;
+use crate::response::{RawJsonResponse, RawMsgPackResponse};
 use arrow_array::RecordBatchReader;
 use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
@@ -11,22 +13,23 @@ use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyBufferError, PyNotImplementedError, PyRuntimeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyCapsule, PyDict, PyList, PyString};
+use pyo3::types::{PyBytes, PyCapsule, PyDict, PyList, PyMemoryView, PyString, PyTuple};
 use vertebra_core::shm::{ShmCapsule, ShmRegion};
 use vertebra_db::arrow_shm::{
     ShmArrowFrameHeader, open_shm_arrow_region, read_shm_arrow_frame,
     release_owned_shm_arrow_region, release_shm_arrow_frame, write_shm_arrow_region,
     write_shm_arrow_region_unregistered,
 };
-use vertebra_db::py_async::{SHM_CAPSULE_NAME, wrap_shm_region_capsule};
+use vertebra_db::py_async::{SHM_CAPSULE_NAME, raw_status, wrap_shm_region_capsule};
+use vertebra_db::wire_encode::WireOutputFormat;
 
 use super::arrow_ipc::{
-    OwnedArrowIpcSlice, open_lazy_arrow_ipc_stream, parse_ipc_schema_only,
+    GuardedIpcReader, OwnedArrowIpcSlice, open_lazy_arrow_ipc_stream, parse_ipc_schema_only,
     validate_and_summarize_ipc_bytes,
 };
 use super::arrow_py::{
     MAX_PYLIST_ROWS, PYLIST_BATCH_SIGNAL_CHECK_MASK, PyArrowDecodeHelpers,
-    append_record_batch_to_pylist,
+    append_record_batch_to_pylist, arrow_array_value_to_py,
 };
 
 pub(super) const ARROW_ARRAY_STREAM_CAPSULE_NAME: &CStr = c"arrow_array_stream";
@@ -303,6 +306,45 @@ impl ArrowCursor {
         self.cleanup.is_released()
     }
 
+    pub fn write_ipc_to_shm(
+        py: Python<'_>,
+        shm_name: &str,
+        payload: &[u8],
+        row_count: usize,
+    ) -> PyResult<Self> {
+        let (norm_name, len, region) = py
+            .detach(|| write_shm_arrow_region(shm_name, payload))
+            .map_err(PyRuntimeError::new_err)?;
+        let cleanup = Arc::new(ArrowCursorReleaseGuard::owned(
+            norm_name.clone(),
+            ArrowBacking::Region(region),
+        ));
+        Ok(Self {
+            shm_name: norm_name,
+            byte_len: len,
+            row_count,
+            columns_cache: None,
+            cleanup,
+            validated: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn ipc_reader(&self, py: Python<'_>) -> PyResult<GuardedIpcReader> {
+        let carrier = self.resolve_arrow_backing()?;
+        let skip_frame_scan = self.validated.load(Ordering::Acquire);
+        let validated_flag =
+            (!skip_frame_scan && self.backing().is_some()).then(|| Arc::clone(&self.validated));
+        py.detach(move || open_lazy_arrow_ipc_stream(carrier, skip_frame_scan, validated_flag))
+            .map_err(PyValueError::new_err)
+    }
+
+    fn encode_wire(&self, py: Python<'_>, format: WireOutputFormat) -> PyResult<bytes::Bytes> {
+        let reader = self.ipc_reader(py)?;
+        py.detach(move || super::arrow_wire::encode(reader, format))
+            .map(bytes::Bytes::from)
+            .map_err(PyValueError::new_err)
+    }
+
     fn resolve_arrow_backing(&self) -> PyResult<OwnedArrowIpcSlice> {
         if self.is_released() {
             return Err(PyValueError::new_err("ArrowCursor has been released"));
@@ -408,28 +450,45 @@ impl ArrowCursor {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (shm_name, payload, row_count=0))]
-    pub fn write_ipc_to_shm(
+    #[pyo3(name = "write_ipc_to_shm", signature = (shm_name, payload, row_count=0))]
+    fn write_ipc_buffer(
         py: Python<'_>,
         shm_name: &str,
-        payload: &[u8],
+        payload: &Bound<'_, PyAny>,
         row_count: usize,
     ) -> PyResult<Self> {
-        let (norm_name, len, region) = py
-            .detach(|| write_shm_arrow_region(shm_name, payload))
-            .map_err(PyRuntimeError::new_err)?;
-        let cleanup = Arc::new(ArrowCursorReleaseGuard::owned(
-            norm_name.clone(),
-            ArrowBacking::Region(region),
-        ));
-        Ok(Self {
-            shm_name: norm_name,
-            byte_len: len,
-            row_count,
-            columns_cache: None,
-            cleanup,
-            validated: Arc::new(AtomicBool::new(false)),
-        })
+        if let Ok(bytes) = payload.cast::<PyBytes>() {
+            return Self::write_ipc_to_shm(py, shm_name, bytes.as_bytes(), row_count);
+        }
+        let view = PyMemoryView::from(payload)?;
+        if !view
+            .getattr(pyo3::intern!(py, "c_contiguous"))?
+            .is_truthy()?
+        {
+            return Err(PyBufferError::new_err(
+                "Arrow IPC requires a C-contiguous buffer",
+            ));
+        }
+        let bytes = view.call_method1(pyo3::intern!(py, "cast"), ("B",))?;
+        let buffer = PyBuffer::<u8>::get(&bytes)?;
+        let owner = view.getattr(pyo3::intern!(py, "obj"))?;
+        if buffer.readonly()
+            && (owner.is_instance_of::<PyBytes>() || owner.is_instance_of::<Self>())
+        {
+            // SAFETY: The view pins an immutable bytes object or native Arrow backing
+            // across the detached write. A readonly view of a bytearray is excluded.
+            let data = if buffer.len_bytes() == 0 {
+                &[]
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(buffer.buf_ptr().cast::<u8>(), buffer.len_bytes())
+                }
+            };
+            return Self::write_ipc_to_shm(py, shm_name, data, row_count);
+        }
+        let snapshot = buffer.to_vec(py)?;
+        drop(buffer);
+        Self::write_ipc_to_shm(py, shm_name, &snapshot, row_count)
     }
 
     #[staticmethod]
@@ -684,13 +743,7 @@ impl ArrowCursor {
     }
 
     pub fn to_pylist<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let carrier = self.resolve_arrow_backing()?;
-        let skip_frame_scan = self.validated.load(Ordering::Acquire);
-        let validated_flag =
-            (!skip_frame_scan && self.backing().is_some()).then(|| Arc::clone(&self.validated));
-        let mut reader = py
-            .detach(move || open_lazy_arrow_ipc_stream(carrier, skip_frame_scan, validated_flag))
-            .map_err(PyValueError::new_err)?;
+        let mut reader = self.ipc_reader(py)?;
         let col_keys: Vec<Bound<'py, PyString>> = reader
             .schema()
             .fields()
@@ -730,6 +783,55 @@ impl ArrowCursor {
                 &out,
                 &mut processed_rows,
             )?;
+        }
+        Ok(out)
+    }
+
+    #[pyo3(signature = (status=200))]
+    fn to_json_buffer(&self, py: Python<'_>, status: i64) -> PyResult<RawJsonResponse> {
+        let status = raw_status(status)?;
+        let payload = self.encode_wire(py, WireOutputFormat::JsonBytes)?;
+        Ok(RawJsonResponse::from_bytes(payload, status, Vec::new()))
+    }
+
+    #[pyo3(signature = (status=200))]
+    fn to_msgpack_buffer(&self, py: Python<'_>, status: i64) -> PyResult<RawMsgPackResponse> {
+        let status = raw_status(status)?;
+        let payload = self.encode_wire(py, WireOutputFormat::MsgPackBytes)?;
+        Ok(RawMsgPackResponse::from_bytes(payload, status, Vec::new()))
+    }
+
+    fn to_structs<'py>(
+        &self,
+        py: Python<'py>,
+        schema_type: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let mut reader = self.ipc_reader(py)?;
+        let schema = reader.schema();
+        let names = PyTuple::new(py, schema.fields().iter().map(|field| field.name()))?;
+        let mut helpers = PyArrowDecodeHelpers::new();
+        let out = PyList::empty(py);
+        while let Some(batch) = py.detach(|| reader.next()) {
+            let batch = batch.map_err(|err| PyValueError::new_err(err.to_string()))?;
+            let rows = PyList::empty(py);
+            let mut values = Vec::with_capacity(batch.num_columns());
+            for index in 0..batch.num_rows() {
+                if index % 4096 == 0 {
+                    py.check_signals()?;
+                }
+                values.clear();
+                for column in batch.columns() {
+                    values.push(arrow_array_value_to_py(
+                        py,
+                        column.as_ref(),
+                        index,
+                        &mut helpers,
+                    )?);
+                }
+                rows.append(PyTuple::new(py, &values)?)?;
+            }
+            let records = hydrate_rows_vectorcall(py, schema_type, &rows, Some(&names))?;
+            out.call_method1(pyo3::intern!(py, "extend"), (records,))?;
         }
         Ok(out)
     }

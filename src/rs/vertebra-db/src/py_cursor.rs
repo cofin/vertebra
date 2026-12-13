@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyModuleNotFoundError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -378,6 +378,23 @@ where
         out.push(PyTuple::new(py, cells)?.unbind());
     }
     Ok(out)
+}
+
+/// Encode a structured bind parameter using the framework serializer when installed.
+pub fn encode_json_param(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+    static ENCODER: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let py = obj.py();
+    let encoder = ENCODER.get_or_try_init(py, || -> PyResult<_> {
+        let function = match py.import("vertebra.utils.serializers") {
+            Ok(module) => module.getattr("encode_json")?,
+            Err(err) if err.is_instance_of::<PyModuleNotFoundError>(py) => {
+                py.import("json")?.getattr("dumps")?
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(function.unbind())
+    })?;
+    encoder.bind(py).call1((obj,))?.extract()
 }
 
 enum StructHydrationPlan<'py> {

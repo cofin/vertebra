@@ -58,6 +58,16 @@ pub struct RawBytesCapsule {
     pub drop_fn: unsafe extern "C" fn(*mut c_void),
 }
 
+/// Validate an HTTP status before a driver dispatches any query.
+pub fn raw_status(status: i64) -> PyResult<u16> {
+    match status {
+        100..=599 => Ok(status as u16),
+        _ => Err(pyo3::exceptions::PyValueError::new_err(
+            "HTTP status must be between 100 and 599",
+        )),
+    }
+}
+
 unsafe extern "C" fn release_vec(ctx: *mut c_void) {
     // SAFETY: The capsule's single successful claimant returns this producer's Box.
     unsafe { drop(Box::from_raw(ctx.cast::<Vec<u8>>())) }

@@ -2,34 +2,17 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use duckdb::types::{TimeUnit as DuckTimeUnit, Value as DuckValue};
-use pyo3::exceptions::PyModuleNotFoundError;
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple,
 };
 use vertebra_db::arrow_ffi::try_extract_arrow_ffi;
 use vertebra_db::py_async::construct_py_arrow_cursor;
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
+use vertebra_db::py_cursor::encode_json_param;
 
 use crate::errors::DuckDBClientError;
 use crate::inner::{ArrowResultPayload, BoundParams, BulkLoadSource, ShmArrowPayload};
-
-fn encode_json_param(obj: &Bound<'_, PyAny>) -> PyResult<String> {
-    static ENCODER: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-    let py = obj.py();
-    let encoder = ENCODER.get_or_try_init(py, || -> PyResult<_> {
-        let function = match py.import("vertebra.utils.serializers") {
-            Ok(module) => module.getattr("encode_json")?,
-            Err(err) if err.is_instance_of::<PyModuleNotFoundError>(py) => {
-                py.import("json")?.getattr("dumps")?
-            }
-            Err(err) => return Err(err),
-        };
-        Ok(function.unbind())
-    })?;
-    encoder.bind(py).call1((obj,))?.extract()
-}
 
 fn py_to_duck_value(obj: &Bound<'_, PyAny>) -> Result<DuckValue, DuckDBClientError> {
     if obj.is_none() {

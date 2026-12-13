@@ -12,7 +12,7 @@ use pyo3::types::{
     PyAnyMethods, PyBytes, PyCapsule, PyCapsuleMethods, PyDict, PyList, PyMapping,
     PyMappingMethods, PyMemoryView, PyString, PyTuple, PyType,
 };
-use vertebra_db::py_async::{RAW_BYTES_CAPSULE_NAME, RawBytesCapsule};
+use vertebra_db::py_async::{RAW_BYTES_CAPSULE_NAME, RawBytesCapsule, raw_status};
 
 #[inline]
 fn validate_header_pair<'a>(name: &'a str, value: &'a str) -> PyResult<(&'a [u8], &'a [u8])> {
@@ -453,15 +453,6 @@ fn take_raw_payload(capsule: &Bound<'_, PyCapsule>) -> PyResult<Bytes> {
 }
 
 type Header = (Vec<u8>, Vec<u8>);
-
-fn raw_status(status: i64) -> PyResult<u16> {
-    match status {
-        100..=599 => Ok(status as u16),
-        _ => Err(PyValueError::new_err(
-            "HTTP status must be between 100 and 599",
-        )),
-    }
-}
 
 fn response_headers(headers: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Header>> {
     let Some(headers) = headers else {

@@ -2,6 +2,7 @@
 
 mod arrow_ipc;
 mod arrow_py;
+mod arrow_wire;
 mod codecs;
 mod cursor;
 mod dialers;
