@@ -2298,3 +2298,30 @@ async def test_observed_projection_keeps_json_and_text_distinct(mode: Literal["s
         assert len(events) == 3
     finally:
         await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("observed", [False, True])
+async def test_sqlite_json_numeric_affinity(mode: Literal["sync", "async"], observed: bool) -> None:
+    """SQLite may store valid JSON numbers as native integers or reals."""
+    native, config, adapter = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
+    events: list[Any] = []
+    runtime = ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,)))
+    driver = adapter(native(config), observability=runtime) if observed else adapter(native(config))
+    try:
+        await settle(mode, driver.execute("CREATE TABLE docs(payload JSON, counter INTEGER)"))
+        await settle(mode, driver.execute("INSERT INTO docs VALUES ('123', 1), ('2.5', 2)"))
+        for key, expected in ((1, b"123"), (2, b"2.5")):
+            response = await settle(
+                mode, driver.select_raw_json_value("SELECT payload FROM docs WHERE counter = ?", key)
+            )
+            assert bytes(response.buffer_view()) == expected
+            row = await settle(
+                mode, driver.select_one("SELECT * FROM docs WHERE counter = ?", key, json_decode_mode="raw")
+            )
+            assert isinstance(row["payload"], msgspec.Raw)
+            assert bytes(row["payload"]) == expected
+            assert row["counter"] == key
+    finally:
+        await settle(mode, driver.close())

@@ -15,7 +15,9 @@ use rusqlite::ToSql;
 use rusqlite::types::{ToSqlOutput, ValueRef};
 
 use vertebra_db::py_cursor::{encode_json_param, rows_to_structs};
-use vertebra_db::wire_encode::{RowWireEncoder, WireCell, WireCellSink, validate_json};
+use vertebra_db::wire_encode::{
+    RowWireEncoder, WireCell, WireCellSink, validate_json, write_json_cell,
+};
 
 use crate::errors::SqliteClientError;
 
@@ -74,16 +76,39 @@ impl SqliteValue {
         }
     }
 
-    fn to_py_with_raw_json(&self, py: Python<'_>, column: JsonColumn) -> PyResult<Py<PyAny>> {
-        if let Self::Text(text) = self
-            && column.contains_json(text)
-        {
-            static MSGSPEC_RAW: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-            validate_json(text.as_bytes()).map_err(PyValueError::new_err)?;
-            let raw = MSGSPEC_RAW.import(py, "msgspec", "Raw")?;
-            return Ok(raw.call1((PyBytes::new(py, text.as_bytes()),))?.unbind());
+    fn wire_cell(&self, column: JsonColumn) -> WireCell<'_> {
+        match self {
+            Self::Null => WireCell::Null,
+            Self::Integer(v) => WireCell::I64(*v),
+            Self::Real(v) => WireCell::F64(*v),
+            Self::Text(text) if column.contains_json(text) => WireCell::JsonText(text.as_bytes()),
+            Self::Text(text) => WireCell::Str(text),
+            Self::Blob(bytes) => WireCell::Bytes(bytes),
         }
-        Ok(self.to_py(py))
+    }
+
+    fn json_number(&self) -> Result<Vec<u8>, String> {
+        let mut data = Vec::with_capacity(24);
+        write_json_cell(&mut data, self.wire_cell(JsonColumn::Declared))?;
+        Ok(data)
+    }
+
+    fn to_py_with_raw_json(&self, py: Python<'_>, column: JsonColumn) -> PyResult<Py<PyAny>> {
+        static MSGSPEC_RAW: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+        let numeric;
+        let bytes = match self {
+            Self::Text(text) if column.contains_json(text) => {
+                validate_json(text.as_bytes()).map_err(PyValueError::new_err)?;
+                text.as_bytes()
+            }
+            Self::Integer(_) | Self::Real(_) if column == JsonColumn::Declared => {
+                numeric = self.json_number().map_err(PyValueError::new_err)?;
+                &numeric[..]
+            }
+            _ => return Ok(self.to_py(py)),
+        };
+        let raw = MSGSPEC_RAW.import(py, "msgspec", "Raw")?;
+        Ok(raw.call1((PyBytes::new(py, bytes),))?.unbind())
     }
 
     /// Extract a `SqliteValue` from a Python object.
@@ -402,14 +427,11 @@ pub(crate) struct SqliteRowsWireEncoder {
 }
 
 impl SqliteRowsWireEncoder {
-    fn to_py_cell(&self, py: Python<'_>, col: usize, value: &SqliteValue) -> PyResult<Py<PyAny>> {
-        value.to_py_with_raw_json(
-            py,
-            self.json_columns
-                .get(col)
-                .copied()
-                .unwrap_or(JsonColumn::Plain),
-        )
+    fn json_column(&self, col: usize) -> JsonColumn {
+        self.json_columns
+            .get(col)
+            .copied()
+            .unwrap_or(JsonColumn::Plain)
     }
 
     pub fn to_structs<'py>(
@@ -422,7 +444,7 @@ impl SqliteRowsWireEncoder {
             self.column_names(),
             &self.outcome.rows,
             schema,
-            |py, col, value| self.to_py_cell(py, col, value),
+            |py, col, value| value.to_py_with_raw_json(py, self.json_column(col)),
         )
     }
 
@@ -431,7 +453,7 @@ impl SqliteRowsWireEncoder {
         let mut items = Vec::with_capacity(self.json_columns.len());
         for row in &self.outcome.rows {
             for (col, value) in row.iter().enumerate() {
-                items.push(self.to_py_cell(py, col, value)?);
+                items.push(value.to_py_with_raw_json(py, self.json_column(col))?);
             }
             rows.push(PyTuple::new(py, items.drain(..))?);
         }
@@ -451,7 +473,10 @@ impl SqliteRowsWireEncoder {
                 validate_json(text.as_bytes())?;
                 text.into_bytes()
             }
-            _ => return Err("Expected JSON text or SQL NULL".into()),
+            Some(value @ (SqliteValue::Integer(_) | SqliteValue::Real(_))) => {
+                value.json_number()?
+            }
+            _ => return Err("Expected JSON text, a number or SQL NULL".into()),
         };
         Ok(Some(bytes))
     }
@@ -468,17 +493,7 @@ impl RowWireEncoder for SqliteRowsWireEncoder {
 
     fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
         for (col, value) in self.outcome.rows[row_idx].iter().enumerate() {
-            let cell = match value {
-                SqliteValue::Null => WireCell::Null,
-                SqliteValue::Integer(v) => WireCell::I64(*v),
-                SqliteValue::Real(v) => WireCell::F64(*v),
-                SqliteValue::Text(text) if self.json_columns[col].contains_json(text) => {
-                    WireCell::JsonText(text.as_bytes())
-                }
-                SqliteValue::Text(text) => WireCell::Str(text),
-                SqliteValue::Blob(bytes) => WireCell::Bytes(bytes),
-            };
-            sink.write_cell(col, cell)?;
+            sink.write_cell(col, value.wire_cell(self.json_column(col)))?;
         }
         Ok(())
     }
