@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import contextlib
 import datetime
 import hashlib
 import hmac
@@ -19,6 +18,7 @@ from vertebra.framework.email.providers import (
     _RetryableRestTransport,
 )
 from vertebra.framework.email.smtp import SMTPEmailTransport
+from vertebra.utils.module_loader import import_optional_attr
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -237,6 +237,4 @@ class SESEmailTransport(_RetryableRestTransport):
         return headers
 
 
-_py_sign_headers: Any = None
-with contextlib.suppress(ImportError, AttributeError):
-    from vertebra._storage import sign_aws_sigv4_headers as _py_sign_headers
+_py_sign_headers: Any = import_optional_attr("vertebra._storage", "sign_aws_sigv4_headers")
