@@ -74,7 +74,7 @@ pub(crate) const ERROR_500_HANDLER_BODY: &[u8] = b"internal server error";
 
 static ENCODE_JSON_BYTES_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static DISPATCH_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
-static RESPONSES_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+static STREAMING_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
 static IS_DATACLASS_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static MSGSPEC_STRUCT_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static FORMAT_DEFAULT_NATIVE_ERROR_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -257,15 +257,15 @@ fn try_submit_native_special_checked<'py>(
         .set_item(pyo3::intern!(py, "status_code"), default_status)
         .map_err(SpecialSubmitError::BeforeSubmit)?;
     if !is_direct_async_stream {
-        let responses_mod = RESPONSES_MODULE
+        let streaming_mod = STREAMING_MODULE
             .get_or_try_init(py, || -> PyResult<Py<PyModule>> {
                 Ok(py
-                    .import(pyo3::intern!(py, "vertebra.server.responses"))?
+                    .import(pyo3::intern!(py, "vertebra.server.responses.streaming"))?
                     .unbind())
             })
             .map_err(SpecialSubmitError::BeforeSubmit)?
             .bind(py);
-        let stream_fn = responses_mod
+        let stream_fn = streaming_mod
             .getattr(pyo3::intern!(py, "submit_stream_frame"))
             .map_err(SpecialSubmitError::BeforeSubmit)?;
         let tracked_stream = Py::new(
@@ -1007,6 +1007,7 @@ def raise_base():
 import msgspec
 import vertebra.server._dispatch as _dispatch
 import vertebra.server.responses.streaming as _responses
+from vertebra._vertebra import STREAM_FLAG_HEADERS_SENT, STREAM_FLAG_STREAMING
 from vertebra.framework.queues.background import BackgroundResponse
 
 class FailingFastpathStruct(msgspec.Struct, frozen=True, gc=False):
@@ -1035,6 +1036,10 @@ def make_post_submit_sync_stream():
 
 submitted_unary = []
 submitted_streams = []
+expected_streams = [
+    (303, 200, STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT, [(b"content-type", b"text/plain")], b""),
+    (303, 200, STREAM_FLAG_STREAMING, None, b"chunk-1"),
+]
 _orig_submit = _dispatch.submit_response
 _orig_stream = _responses.submit_stream_frame
 
@@ -1139,22 +1144,9 @@ def restore_spies():
                     fallback_unary.lock().unwrap().is_empty(),
                     "must not synthesize unary 500 after stream headers were sent"
                 );
-                let py_streams = helper.getattr("submitted_streams").unwrap();
-                assert_eq!(py_streams.len().unwrap(), 2);
-                let first_frame = py_streams.get_item(0).unwrap();
-                assert_eq!(
-                    first_frame.get_item(0).unwrap().extract::<u64>().unwrap(),
-                    303
-                );
-                let second_frame = py_streams.get_item(1).unwrap();
-                assert_eq!(
-                    second_frame
-                        .get_item(4)
-                        .unwrap()
-                        .extract::<Vec<u8>>()
-                        .unwrap(),
-                    b"chunk-1"
-                );
+                let frames = helper.getattr("submitted_streams").unwrap();
+                let expected = helper.getattr("expected_streams").unwrap();
+                assert!(frames.eq(&expected).unwrap(), "unexpected frames: {frames}");
             }));
             helper.getattr("restore_spies").unwrap().call0().unwrap();
             if let Err(payload) = result {
