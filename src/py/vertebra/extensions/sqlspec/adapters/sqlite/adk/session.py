@@ -11,7 +11,6 @@ from sqlspec.extensions.adk import (
     StoredSession,
     normalize_session_list_options,
 )
-from sqlspec.utils.serializers import from_json, to_json
 
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKStore,
@@ -33,6 +32,7 @@ from vertebra.extensions.sqlspec.adapters.sqlite.core import (
     julian_to_datetime,
 )
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
@@ -172,7 +172,7 @@ class _SQLiteADKSessionSQLMixin(_SQLiteADKCommonMixin):
         owner_id: Any | None,
         now: Any,
     ) -> WriteStatement:
-        state_json = to_json(dict(state))
+        state_json = encode_json(dict(state))
         if self._owner_id_column_name:
             sql = (
                 f"INSERT INTO {self._session_table} "
@@ -254,7 +254,7 @@ class _SQLiteADKSessionSQLMixin(_SQLiteADKCommonMixin):
         sql = (
             f"UPDATE {self._session_table} SET state = ?, update_time = ? WHERE app_name = ? AND user_id = ? AND id = ?"
         )
-        return sql, (to_json(state), now_julian, app_name, user_id, session_id)
+        return sql, (encode_json(state), now_julian, app_name, user_id, session_id)
 
     def _list_sessions_sql_and_params(
         self,
@@ -303,7 +303,7 @@ class _SQLiteADKSessionSQLMixin(_SQLiteADKCommonMixin):
             session_id,
             event_record.get("invocation_id"),
             datetime_to_julian(event_record["timestamp"]),
-            to_json(event_record["event_data"]),
+            encode_json(event_record["event_data"]),
             session_id,
             app_name,
             user_id,
@@ -323,7 +323,7 @@ class _SQLiteADKSessionSQLMixin(_SQLiteADKCommonMixin):
             event_record["session_id"],
             event_record.get("invocation_id"),
             datetime_to_julian(event_record["timestamp"]),
-            to_json(event_record["event_data"]),
+            encode_json(event_record["event_data"]),
         )
         return sql, params
 
@@ -340,7 +340,7 @@ class _SQLiteADKSessionSQLMixin(_SQLiteADKCommonMixin):
             "WHERE app_name = ? AND user_id = ? AND id = ? "
             "RETURNING id, app_name, user_id, state, create_time, update_time"
         )
-        return ReturningStatement(sql=sql, params=(to_json(dict(state)), now, app_name, user_id, session_id))
+        return ReturningStatement(sql=sql, params=(encode_json(dict(state)), now, app_name, user_id, session_id))
 
     def _get_events_sql_and_params(
         self,
@@ -387,7 +387,7 @@ class _SQLiteADKSessionSQLMixin(_SQLiteADKCommonMixin):
             f"INSERT INTO {self._app_state_table} (app_name, state, update_time) VALUES (?, ?, ?) "
             "ON CONFLICT(app_name) DO UPDATE SET state = excluded.state, update_time = excluded.update_time"
         )
-        return sql, (app_name, to_json(state), datetime_to_julian(datetime.now(UTC)))
+        return sql, (app_name, encode_json(state), datetime_to_julian(datetime.now(UTC)))
 
     def _upsert_user_state_sql_and_params(
         self,
@@ -399,7 +399,7 @@ class _SQLiteADKSessionSQLMixin(_SQLiteADKCommonMixin):
             f"INSERT INTO {self._user_state_table} (app_name, user_id, state, update_time) VALUES (?, ?, ?, ?) "
             "ON CONFLICT(app_name, user_id) DO UPDATE SET state = excluded.state, update_time = excluded.update_time"
         )
-        return sql, (app_name, user_id, to_json(state), datetime_to_julian(datetime.now(UTC)))
+        return sql, (app_name, user_id, encode_json(state), datetime_to_julian(datetime.now(UTC)))
 
     def _get_metadata_sql(self) -> str:
         return f"SELECT value FROM {self._metadata_table} WHERE key = ?"
@@ -487,7 +487,7 @@ class _SQLiteADKSessionSQLMixin(_SQLiteADKCommonMixin):
         return (
             merged,
             self._upsert_state_delta_sql(table_name, key_columns),
-            (*key_values, to_json(merged), now_julian),
+            (*key_values, encode_json(merged), now_julian),
         )
 
     @staticmethod
@@ -495,7 +495,7 @@ class _SQLiteADKSessionSQLMixin(_SQLiteADKCommonMixin):
         """Decode a persisted JSON state payload into a dictionary."""
         if not raw:
             return {}
-        decoded = from_json(raw)
+        decoded = decode_json(raw)
         return dict(decoded) if isinstance(decoded, Mapping) else {}
 
     @staticmethod
@@ -521,7 +521,7 @@ class _SQLiteADKSessionSQLMixin(_SQLiteADKCommonMixin):
             session_id=str(row["session_id"]),
             invocation_id=cast("str", row.get("invocation_id")),
             timestamp=julian_to_datetime(row["timestamp"]) or datetime.now(UTC),
-            event_data=from_json(raw_event) if raw_event else {},
+            event_data=decode_json(raw_event) if raw_event else {},
         )
 
 

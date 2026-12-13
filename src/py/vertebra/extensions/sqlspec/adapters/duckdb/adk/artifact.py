@@ -6,8 +6,6 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from sqlspec.utils.serializers import to_json
-
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKArtifactStore,
     AdapterSyncADKArtifactStore,
@@ -22,6 +20,7 @@ from vertebra.extensions.sqlspec.adapters.duckdb.core import (
 )
 from vertebra.storage import ArtifactReference
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import encode_json
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.duckdb.config import DuckDBAsyncConfig, DuckDBSyncConfig
@@ -83,7 +82,7 @@ class _DuckDBADKArtifactSQLMixin:
             int(record["version"]),
             record.get("mime_type"),
             record["canonical_uri"],
-            to_json(meta) if meta is not None else None,
+            encode_json(meta) if meta is not None else None,
             ensure_utc(record.get("created_at")).isoformat(),
         )
         return sql, params
@@ -113,7 +112,7 @@ class _DuckDBADKArtifactSQLMixin:
             int(reference.version),
             reference.content_type,
             reference.uri,
-            to_json(custom_metadata) if custom_metadata is not None else None,
+            encode_json(custom_metadata) if custom_metadata is not None else None,
             reference.size,
             ensure_utc(reference.updated).isoformat() if reference.updated is not None else None,
             reference.signed_url,

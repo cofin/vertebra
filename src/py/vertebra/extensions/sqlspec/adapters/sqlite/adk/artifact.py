@@ -6,8 +6,6 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from sqlspec.utils.serializers import from_json, to_json
-
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKArtifactStore,
     AdapterSyncADKArtifactStore,
@@ -20,6 +18,7 @@ from vertebra.extensions.sqlspec.adapters.sqlite.core import (
 )
 from vertebra.storage import ArtifactReference
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.sqlite.config import SQLiteAsyncConfig, SQLiteSyncConfig
@@ -77,7 +76,7 @@ class _SQLiteADKArtifactSQLMixin(_SQLiteADKCommonMixin):
             int(record["version"]),
             record.get("mime_type"),
             record["canonical_uri"],
-            to_json(meta) if meta is not None else None,
+            encode_json(meta) if meta is not None else None,
             datetime_to_julian(record["created_at"]),
         )
         return sql, params
@@ -106,7 +105,7 @@ class _SQLiteADKArtifactSQLMixin(_SQLiteADKCommonMixin):
             int(reference.version),
             reference.content_type,
             reference.uri,
-            to_json(custom_metadata) if custom_metadata is not None else None,
+            encode_json(custom_metadata) if custom_metadata is not None else None,
             reference.size,
             datetime_to_julian(reference.updated) if reference.updated is not None else None,
             reference.signed_url,
@@ -240,7 +239,7 @@ class _SQLiteADKArtifactSQLMixin(_SQLiteADKCommonMixin):
                 "version": int(row["version"]),
                 "mime_type": row.get("mime_type"),
                 "canonical_uri": str(row["canonical_uri"]),
-                "custom_metadata": from_json(raw_meta) if raw_meta else None,
+                "custom_metadata": decode_json(raw_meta) if raw_meta else None,
                 "created_at": julian_to_datetime(row["created_at"]) or datetime.now(UTC),
             },
         )

@@ -8,7 +8,6 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from sqlspec.exceptions import SQLParsingError
-from sqlspec.utils.serializers import from_json, to_json
 
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKMemoryStore,
@@ -35,6 +34,7 @@ from vertebra.extensions.sqlspec.adapters.sqlite.core import (
     validate_fts_options,
 )
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.sqlite.config import SQLiteAsyncConfig, SQLiteSyncConfig
@@ -172,9 +172,9 @@ class _SQLiteADKMemorySQLMixin(_SQLiteADKCommonMixin):
                     entry.get("author"),
                     owner_id,
                     datetime_to_julian(entry["timestamp"]),
-                    to_json(entry["content_json"]),
+                    encode_json(entry["content_json"]),
                     entry["content_text"],
-                    to_json(entry["metadata_json"]) if entry.get("metadata_json") is not None else None,
+                    encode_json(entry["metadata_json"]) if entry.get("metadata_json") is not None else None,
                     datetime_to_julian(entry["inserted_at"]),
                     pack_embedding(entry.get("embedding")),
                 )
@@ -197,9 +197,9 @@ class _SQLiteADKMemorySQLMixin(_SQLiteADKCommonMixin):
                 entry["event_id"],
                 entry.get("author"),
                 datetime_to_julian(entry["timestamp"]),
-                to_json(entry["content_json"]),
+                encode_json(entry["content_json"]),
                 entry["content_text"],
-                to_json(entry["metadata_json"]) if entry.get("metadata_json") is not None else None,
+                encode_json(entry["metadata_json"]) if entry.get("metadata_json") is not None else None,
                 datetime_to_julian(entry["inserted_at"]),
                 pack_embedding(entry.get("embedding")),
             )
@@ -357,9 +357,9 @@ class _SQLiteADKMemorySQLMixin(_SQLiteADKCommonMixin):
                 "event_id": str(row["event_id"]),
                 "author": row.get("author"),
                 "timestamp": julian_to_datetime(row["timestamp"]),
-                "content_json": from_json(raw_content) if raw_content else {},
+                "content_json": decode_json(raw_content) if raw_content else {},
                 "content_text": str(row["content_text"]),
-                "metadata_json": from_json(raw_meta) if raw_meta else None,
+                "metadata_json": decode_json(raw_meta) if raw_meta else None,
                 "inserted_at": julian_to_datetime(row["inserted_at"]),
                 "embedding": unpack_embedding(row.get("embedding")),
             },

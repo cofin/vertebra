@@ -5,8 +5,6 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Final
 
-from sqlspec.utils.serializers import from_json, to_json
-
 from vertebra.extensions.sqlspec._adk import adk_settings, resolve_json_codecs
 from vertebra.extensions.sqlspec.adapters.mssql.core import (
     escape_sql_literal,
@@ -16,6 +14,7 @@ from vertebra.extensions.sqlspec.adapters.mssql.core import (
     split_schema_and_table,
 )
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -66,12 +65,12 @@ def resolve_mssql_json_codecs(config: Any) -> tuple[Any, Any]:
     """Resolve JSON serializer and deserializer callables for MSSQL ADK stores."""
     serializer, deserializer = resolve_json_codecs(config)
     if serializer is not None or deserializer is not None:
-        return serializer or to_json, deserializer or from_json
+        return serializer or encode_json, deserializer or decode_json
     statement_config = getattr(config, "statement_config", None)
     param_cfg = getattr(statement_config, "parameter_config", None)
     return (
-        getattr(param_cfg, "json_serializer", None) or to_json,
-        getattr(param_cfg, "json_deserializer", None) or from_json,
+        getattr(param_cfg, "json_serializer", None) or encode_json,
+        getattr(param_cfg, "json_deserializer", None) or decode_json,
     )
 
 

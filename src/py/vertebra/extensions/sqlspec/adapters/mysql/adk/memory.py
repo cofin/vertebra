@@ -6,8 +6,6 @@ import logging
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
-from sqlspec.utils.serializers import from_json
-
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKMemoryStore,
     AdapterSyncADKMemoryStore,
@@ -37,6 +35,7 @@ from vertebra.extensions.sqlspec.adapters.mysql.core import (
     parse_mysql_vector,
 )
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.mysql.config import MySQLAsyncConfig, MySQLSyncConfig
@@ -340,7 +339,7 @@ class _MySQLADKMemorySQLMixin:
         return is_mysql_table_missing(exc)
 
     @staticmethod
-    def _memory_row_to_record(row: Mapping[str, Any], *, deserializer: Any = from_json) -> StoredMemory:
+    def _memory_row_to_record(row: Mapping[str, Any], *, deserializer: Any = decode_json) -> StoredMemory:
         """Decode a MySQL memory row mapping into a ``StoredMemory``."""
         metadata_val = row.get("metadata_json")
         return cast(

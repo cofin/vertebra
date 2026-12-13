@@ -8,8 +8,6 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
-from sqlspec.utils.serializers import from_json, to_json
-
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKMemoryStore,
     AdapterSyncADKMemoryStore,
@@ -34,6 +32,7 @@ from vertebra.extensions.sqlspec.adapters.duckdb.core import (
     split_schema_and_table,
 )
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.duckdb.config import DuckDBAsyncConfig, DuckDBSyncConfig
@@ -153,10 +152,10 @@ class _DuckDBADKMemorySQLMixin:
         for entry in entries:
             emb_null, emb_val = self._embedding_bind_pair(entry)
             metadata_json = entry.get("metadata_json")
-            meta_str = to_json(metadata_json) if metadata_json is not None else None
+            meta_str = encode_json(metadata_json) if metadata_json is not None else None
             ts_iso = ensure_utc(entry["timestamp"]).isoformat()
             ins_iso = ensure_utc(entry["inserted_at"]).isoformat()
-            content_str = to_json(entry["content_json"])
+            content_str = encode_json(entry["content_json"])
             if self._owner_id_column_name:
                 rows.append(
                     (
@@ -209,7 +208,7 @@ class _DuckDBADKMemorySQLMixin:
         dim = len(embedding)
         table_ref = format_duckdb_identifier(self._memory_table)
         where_scope, scope_params = build_duckdb_scope_where(app_name, user_id, scope_filter)
-        vec_json = to_json([float(x) for x in embedding])
+        vec_json = encode_json([float(x) for x in embedding])
         sql = (
             "SELECT id, session_id, app_name, user_id, scope, event_id, author, "
             "timestamp, content_json, content_text, metadata_json, CAST(embedding AS VARCHAR) AS embedding, inserted_at, "
@@ -349,7 +348,7 @@ class _DuckDBADKMemorySQLMixin:
         return vec_plan, fts_plan, ilike_plan
 
     def _decode_memory_row(self, row: Any) -> StoredMemory:
-        return _row_to_memory(row, deserializer=from_json)
+        return _row_to_memory(row, deserializer=decode_json)
 
     @staticmethod
     def _format_duckdb_fts_option(value: object) -> str:
@@ -388,7 +387,7 @@ class _DuckDBADKMemorySQLMixin:
         raw_emb = entry.get("embedding")
         if raw_emb is None:
             return None, "[]"
-        encoded = to_json([float(x) for x in raw_emb])
+        encoded = encode_json([float(x) for x in raw_emb])
         return encoded, encoded
 
 
@@ -666,13 +665,13 @@ def _decode_embedding(raw: Any) -> list[float] | None:
     if raw is None:
         return None
     if isinstance(raw, str):
-        raw = from_json(raw) if raw else None
+        raw = decode_json(raw) if raw else None
     if isinstance(raw, (list, tuple)):
         return [float(x) for x in raw]
     return None
 
 
-def _row_to_memory(row: Any, *, deserializer: Callable[[Any], Any] = from_json) -> StoredMemory:
+def _row_to_memory(row: Any, *, deserializer: Callable[[Any], Any] = decode_json) -> StoredMemory:
     author = duckdb_row_value(row, "author", 6)
     meta_raw = duckdb_row_value(row, "metadata_json", 10)
     emb_raw = duckdb_row_value(row, "embedding", 11)

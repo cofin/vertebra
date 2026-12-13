@@ -11,7 +11,6 @@ from sqlspec.extensions.adk import (
     StoredSession,
     normalize_session_list_options,
 )
-from sqlspec.utils.serializers import from_json
 
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKStore,
@@ -45,6 +44,7 @@ from vertebra.extensions.sqlspec.adapters.mssql.core import (
     split_schema_and_table,
 )
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
@@ -594,7 +594,7 @@ class _MSSQLADKSessionSQLMixin:
         return mssql_json_dict(raw, deserializer=self._json_deserializer)
 
     @staticmethod
-    def _row_to_session(row: Any, *, deserializer: Any = from_json) -> StoredSession:
+    def _row_to_session(row: Any, *, deserializer: Any = decode_json) -> StoredSession:
         return {
             "id": str(mssql_row_value(row, "id", 0)),
             "app_name": str(mssql_row_value(row, "app_name", 1)),
@@ -605,7 +605,7 @@ class _MSSQLADKSessionSQLMixin:
         }
 
     @staticmethod
-    def _row_to_event(row: Any, *, deserializer: Any = from_json) -> StoredEvent:
+    def _row_to_event(row: Any, *, deserializer: Any = decode_json) -> StoredEvent:
         inv = mssql_row_value(row, "invocation_id", 4)
         return {
             "id": str(mssql_row_value(row, "id", 0)),

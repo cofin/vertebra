@@ -5,9 +5,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any, Final
 
-from sqlspec.utils.serializers import from_json, to_json
-
 from vertebra.extensions.sqlspec._adk import resolve_json_codecs
+from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
     "MYSQL_ADK_EXTENSION_OPTIONS",
@@ -38,7 +37,7 @@ MYSQL_ADK_EXTENSION_OPTIONS: Final[frozenset[str]] = frozenset(
 
 def resolve_mysql_json_codecs(config: Any) -> tuple[Any, Any]:
     """Resolve optional JSON serializer and deserializer callables from driver features."""
-    return resolve_json_codecs(config, default_serializer=to_json, default_deserializer=from_json)
+    return resolve_json_codecs(config, default_serializer=encode_json, default_deserializer=decode_json)
 
 
 def naive_utc(value: datetime) -> datetime:

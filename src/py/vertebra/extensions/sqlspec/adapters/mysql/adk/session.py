@@ -10,7 +10,6 @@ from sqlspec.extensions.adk import (
     StoredSession,
     normalize_session_list_options,
 )
-from sqlspec.utils.serializers import from_json
 
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKStore,
@@ -36,6 +35,7 @@ from vertebra.extensions.sqlspec.adapters.mysql.core import (
     mysql_table_options,
 )
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
@@ -524,7 +524,7 @@ class _MySQLADKSessionSQLMixin:
         return mysql_json_dict(raw, deserializer=self._json_deserializer)
 
     @staticmethod
-    def _row_to_session(row: Mapping[str, Any], *, deserializer: Any = from_json) -> StoredSession:
+    def _row_to_session(row: Mapping[str, Any], *, deserializer: Any = decode_json) -> StoredSession:
         """Decode a MySQL session row mapping into a ``StoredSession``."""
         return {
             "id": str(row["id"]),
@@ -536,7 +536,7 @@ class _MySQLADKSessionSQLMixin:
         }
 
     @staticmethod
-    def _row_to_event(row: Mapping[str, Any], *, deserializer: Any = from_json) -> StoredEvent:
+    def _row_to_event(row: Mapping[str, Any], *, deserializer: Any = decode_json) -> StoredEvent:
         """Decode a MySQL event row mapping into a ``StoredEvent``."""
         return {
             "id": str(row["id"]),

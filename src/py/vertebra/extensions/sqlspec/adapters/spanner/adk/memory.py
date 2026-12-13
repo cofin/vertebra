@@ -6,8 +6,6 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
-from sqlspec.utils.serializers import from_json
-
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKMemoryStore,
     AdapterSyncADKMemoryStore,
@@ -33,6 +31,7 @@ from vertebra.extensions.sqlspec.adapters.spanner.core import (
     validate_spanner_identifier,
 )
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.spanner.config import SpannerAsyncConfig, SpannerSyncConfig
@@ -511,7 +510,7 @@ class _SpannerADKMemoryMixin:
     def _row_to_stored_memory(
         row: Mapping[str, Any],
         *,
-        deserializer: Callable[[str], Any] = from_json,
+        deserializer: Callable[[str], Any] = decode_json,
     ) -> StoredMemory:
         emb_raw = row.get("embedding")
         embedding: list[float] | None

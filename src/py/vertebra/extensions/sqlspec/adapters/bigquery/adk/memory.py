@@ -6,8 +6,6 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
-from sqlspec.utils.serializers import from_json
-
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKMemoryStore,
     AdapterSyncADKMemoryStore,
@@ -31,6 +29,7 @@ from vertebra.extensions.sqlspec.adapters.bigquery.core import (
     quote_bigquery_identifier,
 )
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.bigquery.config import BigQueryAsyncConfig, BigQuerySyncConfig
@@ -359,7 +358,7 @@ class _BigQueryADKMemoryMixin:
         embedding: list[float] | None = None
         if raw_embedding is not None:
             if isinstance(raw_embedding, str):
-                loader = deserializer if callable(deserializer) else from_json
+                loader = deserializer if callable(deserializer) else decode_json
                 parsed = loader(raw_embedding)
                 if isinstance(parsed, Sequence) and not isinstance(parsed, (str, bytes, bytearray)):
                     embedding = [float(x) for x in parsed]

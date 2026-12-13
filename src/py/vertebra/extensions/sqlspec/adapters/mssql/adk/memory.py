@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
-from sqlspec.utils.serializers import from_json
-
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKMemoryStore,
     AdapterSyncADKMemoryStore,
@@ -41,6 +39,7 @@ from vertebra.extensions.sqlspec.adapters.mssql.core import (
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -246,7 +245,7 @@ class _MSSQLADKMemorySQLMixin:
         return is_mssql_table_missing(exc)
 
     @staticmethod
-    def _row_to_memory(row: Any, *, deserializer: Any = from_json) -> StoredMemory:
+    def _row_to_memory(row: Any, *, deserializer: Any = decode_json) -> StoredMemory:
         metadata_raw = mssql_row_value(row, "metadata_json", 10)
         author_raw = mssql_row_value(row, "author", 6)
         return cast(

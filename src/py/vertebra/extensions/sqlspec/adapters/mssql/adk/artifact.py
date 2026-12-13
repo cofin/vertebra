@@ -5,8 +5,6 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from sqlspec.utils.serializers import from_json
-
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKArtifactStore,
     AdapterSyncADKArtifactStore,
@@ -32,6 +30,7 @@ from vertebra.extensions.sqlspec.adapters.mssql.core import (
 )
 from vertebra.storage import ArtifactReference
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.mssql.config import MSSQLAsyncConfig, MSSQLSyncConfig
@@ -273,7 +272,7 @@ class _MSSQLADKArtifactSQLMixin:
         return self._row_to_artifact_reference(row)
 
     @staticmethod
-    def _row_to_stored_artifact(row: Any, *, deserializer: Any = from_json) -> StoredArtifact:
+    def _row_to_stored_artifact(row: Any, *, deserializer: Any = decode_json) -> StoredArtifact:
         session_raw = mssql_row_value(row, "session_id", 2)
         custom_raw = mssql_row_value(row, "custom_metadata", 7)
         mime_raw = mssql_row_value(row, "mime_type", 5)

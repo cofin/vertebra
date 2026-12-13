@@ -12,7 +12,6 @@ from sqlspec.extensions.adk import (
     StoredSession,
     normalize_session_list_options,
 )
-from sqlspec.utils.serializers import from_json, to_json
 
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKStore,
@@ -38,6 +37,7 @@ from vertebra.extensions.sqlspec.adapters.duckdb.core import (
     is_duckdb_table_missing,
 )
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
@@ -219,7 +219,7 @@ class _DuckDBADKSessionSQLMixin:
         now_iso: str,
     ) -> tuple[str, tuple[Any, ...]]:
         session_ref = format_duckdb_identifier(self._session_table)
-        state_json = to_json(state)
+        state_json = encode_json(state)
         if self._owner_id_column_name:
             owner_ident = format_duckdb_identifier(self._owner_id_column_name)
             sql = (
@@ -259,7 +259,7 @@ class _DuckDBADKSessionSQLMixin:
         session_ref = format_duckdb_identifier(self._session_table)
         now_iso = datetime.now(UTC).isoformat()
         sql = f"UPDATE {session_ref} SET state = ?, update_time = ? WHERE app_name = ? AND user_id = ? AND id = ?"
-        return sql, (to_json(state), now_iso, app_name, user_id, session_id)
+        return sql, (encode_json(state), now_iso, app_name, user_id, session_id)
 
     def _list_sessions_sql_and_params(
         self,
@@ -315,7 +315,7 @@ class _DuckDBADKSessionSQLMixin:
             session_id,
             event_record["invocation_id"],
             ensure_utc(event_record["timestamp"]).isoformat(),
-            to_json(event_record["event_data"]),
+            encode_json(event_record["event_data"]),
             session_id,
             app_name,
             user_id,
@@ -336,7 +336,7 @@ class _DuckDBADKSessionSQLMixin:
             event_record["session_id"],
             event_record["invocation_id"],
             ensure_utc(event_record["timestamp"]).isoformat(),
-            to_json(event_record["event_data"]),
+            encode_json(event_record["event_data"]),
         )
         return sql, params
 
@@ -354,7 +354,7 @@ class _DuckDBADKSessionSQLMixin:
             "WHERE app_name = ? AND user_id = ? AND id = ? "
             "RETURNING id, app_name, user_id, state, create_time, update_time"
         )
-        return sql, (to_json(state), now_iso, app_name, user_id, session_id)
+        return sql, (encode_json(state), now_iso, app_name, user_id, session_id)
 
     def _get_events_sql_and_params(
         self,
@@ -453,14 +453,14 @@ class _DuckDBADKSessionSQLMixin:
         user_state: dict[str, Any] | None = None,
         merge_scopes: bool = False,
     ) -> StoredSession:
-        deserializer = getattr(self, "_json_deserializer", None) or from_json
+        deserializer = getattr(self, "_json_deserializer", None) or decode_json
         rec = self._row_to_session(row, deserializer=deserializer)
         if merge_scopes:
             rec["state"] = merge_scoped_state(rec["state"], app_state, user_state)
         return rec
 
     def _decode_event_row(self, row: Any) -> StoredEvent:
-        deserializer = getattr(self, "_json_deserializer", None) or from_json
+        deserializer = getattr(self, "_json_deserializer", None) or decode_json
         return self._row_to_event(row, deserializer=deserializer)
 
     def _delete_session_sqls_and_params(
@@ -474,14 +474,14 @@ class _DuckDBADKSessionSQLMixin:
 
     def _upsert_app_state_sql_and_params(self, app_name: str, state: dict[str, Any]) -> tuple[str, tuple[Any, ...]]:
         sql = self._upsert_state_sql(self._app_state_table, ("app_name",))
-        serializer = getattr(self, "_json_serializer", None) or to_json
+        serializer = getattr(self, "_json_serializer", None) or encode_json
         return sql, (app_name, serializer(state), datetime.now(UTC).isoformat())
 
     def _upsert_user_state_sql_and_params(
         self, app_name: str, user_id: str, state: dict[str, Any]
     ) -> tuple[str, tuple[Any, ...]]:
         sql = self._upsert_state_sql(self._user_state_table, ("app_name", "user_id"))
-        serializer = getattr(self, "_json_serializer", None) or to_json
+        serializer = getattr(self, "_json_serializer", None) or encode_json
         return sql, (app_name, user_id, serializer(state), datetime.now(UTC).isoformat())
 
     def _set_metadata_sql_and_params(self, key: str, value: str) -> tuple[str, tuple[str, str]]:
@@ -577,10 +577,10 @@ class _DuckDBADKSessionSQLMixin:
         merged = dict(existing) if existing else {}
         merged.update(delta)
         sql = self._upsert_state_sql(table_name, key_columns)
-        return merged, sql, (*key_values, to_json(merged), now_iso)
+        return merged, sql, (*key_values, encode_json(merged), now_iso)
 
     @staticmethod
-    def _row_to_session(row: Any, *, deserializer: Callable[[Any], Any] = from_json) -> StoredSession:
+    def _row_to_session(row: Any, *, deserializer: Callable[[Any], Any] = decode_json) -> StoredSession:
         return cast(
             "StoredSession",
             {
@@ -594,7 +594,7 @@ class _DuckDBADKSessionSQLMixin:
         )
 
     @staticmethod
-    def _row_to_event(row: Any, *, deserializer: Callable[[Any], Any] = from_json) -> StoredEvent:
+    def _row_to_event(row: Any, *, deserializer: Callable[[Any], Any] = decode_json) -> StoredEvent:
         inv = duckdb_row_value(row, "invocation_id", 2)
         return cast(
             "StoredEvent",

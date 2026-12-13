@@ -6,8 +6,6 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from sqlspec.utils.serializers import from_json
-
 from vertebra.extensions.sqlspec._adk import (
     CloudAsyncADKArtifactStore,
     CloudSyncADKArtifactStore,
@@ -33,6 +31,7 @@ from vertebra.extensions.sqlspec.adapters.spanner.core import (
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.storage import ArtifactReference
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.spanner.config import SpannerAsyncConfig, SpannerSyncConfig
@@ -250,7 +249,7 @@ class _SpannerADKArtifactMixin:
     def _row_to_stored_artifact(
         row: Mapping[str, Any],
         *,
-        deserializer: Callable[[str], Any] = from_json,
+        deserializer: Callable[[str], Any] = decode_json,
     ) -> StoredArtifact:
         custom_raw = row.get("custom_metadata")
         return cast(

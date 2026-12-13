@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import msgspec
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.utils.serializers import from_json
+
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from typing import Protocol
@@ -124,16 +125,24 @@ def decode_json_dict(value: Any, *, deserializer: Any = None) -> dict[str, Any]:
         return {}
     if isinstance(value, dict):
         return dict(value)
-    if isinstance(value, bytes | bytearray | memoryview):
-        value = bytes(value).decode("utf-8")
-    if isinstance(value, str):
-        stripped = value.strip()
-        if not stripped:
+    if not isinstance(value, str | bytes | bytearray | memoryview):
+        return dict(value.items()) if hasattr(value, "items") else {}
+
+    loader = deserializer if callable(deserializer) else decode_json
+    if isinstance(value, memoryview) and not value.c_contiguous:
+        value = value.tobytes()
+    if isinstance(value, str) or loader is not decode_json:
+        text = value if isinstance(value, str) else str(value, "utf-8")
+        value = text.strip()
+        if not value:
             return {}
-        loader = deserializer if callable(deserializer) else from_json
-        parsed = loader(stripped)
-        return parsed if isinstance(parsed, dict) else {"value": parsed}
-    return dict(value) if hasattr(value, "items") else {}
+    elif isinstance(value, memoryview):
+        if all(byte in b" \t\n\r\v\f" for byte in value.cast("B")):
+            return {}
+    elif not value or value.isspace():
+        return {}
+    parsed = loader(value)
+    return parsed if isinstance(parsed, dict) else {"value": parsed}
 
 
 def item_embedding(item: Mapping[str, Any]) -> Sequence[float] | None:

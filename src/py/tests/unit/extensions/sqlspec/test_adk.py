@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+from collections import UserDict
 from datetime import UTC, datetime
 from typing import Any, cast
+from unittest.mock import Mock
 
 import msgspec
 import pytest
 from sqlspec.exceptions import ImproperConfigurationError
-from sqlspec.utils.serializers import from_json
 
+from vertebra.extensions.sqlspec._adk import _exec
 from vertebra.extensions.sqlspec._adk._exec import (
     ReturningStatement,
     WriteStatement,
     WriteThenSelectStatements,
     adk_settings,
+    decode_json_dict,
 )
 from vertebra.extensions.sqlspec.adapters.duckdb import (
     DuckDBAsyncADKArtifactStore,
@@ -38,6 +41,50 @@ from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteSyncADKMemoryStore,
     SQLiteSyncConfig,
 )
+from vertebra.utils.serializers import decode_json
+
+
+@pytest.mark.parametrize("buffer", [bytes, bytearray, memoryview])
+def test_decode_json_dict_passes_buffers_directly_to_default_decoder(
+    buffer: type[bytes | bytearray | memoryview], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a custom decoder needs a stripped text argument."""
+    raw = buffer(b'  {"name":"Ada"}  ')
+    decoder = Mock(wraps=decode_json)
+    monkeypatch.setattr(_exec, "decode_json", decoder)
+    assert decode_json_dict(raw) == {"name": "Ada"}
+    assert decode_json_dict(raw, deserializer=decoder) == {"name": "Ada"}
+    assert decoder.call_count == 2
+    assert all(call.args[0] is raw for call in decoder.call_args_list)
+    custom = Mock(return_value=42)
+    assert decode_json_dict(raw, deserializer=custom) == {"value": 42}
+    custom.assert_called_once_with('{"name":"Ada"}')
+    for blank in (buffer(b""), buffer(b" \t\n\v\f\r")):
+        assert decode_json_dict(blank) == {}
+        assert decode_json_dict(blank, deserializer=custom) == {}
+    assert decoder.call_count == 2
+    assert custom.call_count == 1
+
+
+def test_decode_json_dict_preserves_text_scalars_and_mapping_isolation() -> None:
+    """JSON scalars are wrapped, while existing mappings become distinct shallow copies."""
+
+    class ItemsOnly:
+        def items(self) -> list[tuple[str, int]]:
+            return [("value", 7)]
+
+    original = {"nested": {"key": True}}
+    decoded = decode_json_dict(original)
+    assert decoded is not original and decoded["nested"] is original["nested"]
+    assert decode_json_dict(UserDict(original)) == original
+    assert decode_json_dict(ItemsOnly()) == {"value": 7}
+    assert decode_json_dict(None) == {}
+    assert decode_json_dict(object()) == {}
+    assert decode_json_dict(" \t") == {}
+    assert decode_json_dict("  [1, 2] ") == {"value": [1, 2]}
+    assert decode_json_dict(memoryview(b"1-2-3")[::2]) == {"value": 123}
+    assert decode_json_dict(b"null") == {"value": None}
+    assert decode_json_dict("  Ada ", deserializer=lambda text: {"name": text}) == {"name": "Ada"}
 
 
 @pytest.mark.anyio
@@ -61,7 +108,7 @@ async def test_sqlspec_adk_tuple_mapping_artifact_versions_session_scope_and_sea
         [0.25, 0.75],
         ins_ts,
     )
-    duck_mem = _duckdb_row_to_memory(duck_tuple, deserializer=from_json)
+    duck_mem = _duckdb_row_to_memory(duck_tuple, deserializer=decode_json)
     assert duck_mem["metadata_json"] == {"tag": "v1"}
     assert duck_mem["embedding"] == [0.25, 0.75]
     assert duck_mem["inserted_at"] == ins_ts

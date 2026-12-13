@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from sqlspec.extensions.adk import StoredEvent, StoredSession
 from sqlspec.extensions.adk.store import normalize_session_list_options
-from sqlspec.utils.serializers import from_json
 
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKStore,
@@ -35,6 +34,7 @@ from vertebra.extensions.sqlspec.adapters.spanner.core import (
     validate_spanner_identifier,
 )
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager, AbstractContextManager
@@ -749,7 +749,7 @@ class _SpannerADKSessionMixin:
     def _row_to_stored_session(
         row: Mapping[str, Any],
         *,
-        deserializer: Callable[[str], Any] = from_json,
+        deserializer: Callable[[str], Any] = decode_json,
         app_state: dict[str, Any] | None = None,
         user_state: dict[str, Any] | None = None,
         merge_scopes: bool = False,
@@ -773,7 +773,7 @@ class _SpannerADKSessionMixin:
     def _row_to_stored_event(
         row: Mapping[str, Any],
         *,
-        deserializer: Callable[[str], Any] = from_json,
+        deserializer: Callable[[str], Any] = decode_json,
     ) -> StoredEvent:
         event_data = decode_json_dict(row.get("event_data"), deserializer=deserializer)
         if not event_data and row.get("event_json") is not None:

@@ -6,8 +6,6 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from sqlspec.utils.serializers import from_json
-
 from vertebra.extensions.sqlspec._adk import (
     AdapterAsyncADKArtifactStore,
     AdapterSyncADKArtifactStore,
@@ -27,6 +25,7 @@ from vertebra.extensions.sqlspec.adapters.mysql.core import (
 )
 from vertebra.storage import ArtifactReference
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.mysql.config import MySQLAsyncConfig, MySQLSyncConfig
@@ -253,7 +252,7 @@ class _MySQLADKArtifactSQLMixin:
         return self._row_to_artifact_reference(row)
 
     @staticmethod
-    def _row_to_stored_artifact(row: Mapping[str, Any], *, deserializer: Any = from_json) -> StoredArtifact:
+    def _row_to_stored_artifact(row: Mapping[str, Any], *, deserializer: Any = decode_json) -> StoredArtifact:
         """Decode a MySQL artifact row mapping into a ``StoredArtifact``."""
         session_raw = row.get("session_id")
         custom_raw = row.get("custom_metadata")
