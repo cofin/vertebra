@@ -6,7 +6,7 @@ title: "Move vertebra-core/src/bridge.rs to bridge/mod.rs and extract bridge/tes
 description: "Convert post-ch05 vertebra-core/src/bridge.rs into bridge/mod.rs and extract its inline #[cfg(test)] suite into bridge/tests.rs."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: high
 verification_strategy: characterization
 depends_on:
@@ -24,8 +24,8 @@ estimated_loc: 75
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: core-bridge

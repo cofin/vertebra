@@ -6,7 +6,7 @@ title: "Extract framework/security/_plugin/{token_routes,mechanisms,cli}.py"
 description: "Create token_routes, mechanisms, and cli submodules under framework/security/_plugin/, keeping token_routes lazily loaded to preserve SecurityPlugin import isolation."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: high
 verification_strategy: characterization
 depends_on:
@@ -26,8 +26,8 @@ estimated_loc: 245
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: security-plugin

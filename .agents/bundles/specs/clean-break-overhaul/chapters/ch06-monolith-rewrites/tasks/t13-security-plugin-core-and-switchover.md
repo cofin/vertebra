@@ -6,7 +6,7 @@ title: "Extract framework/security/_plugin/{core,__init__}.py, switch callers, a
 description: "Create SecurityPlugin in framework/security/_plugin/core.py, wire _plugin/__init__.py without importing token_routes, update security/__init__.py and callers, and delete plugin.py and _token_endpoints.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: high
 verification_strategy: characterization
 depends_on:
@@ -37,8 +37,8 @@ estimated_loc: 230
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: security-plugin

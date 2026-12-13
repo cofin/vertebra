@@ -6,7 +6,7 @@ title: "Move vertebra-http/src/assets.rs to assets/mod.rs and extract assets/tes
 description: "Convert vertebra-http/src/assets.rs into assets/mod.rs and extract the 1,036-line #[cfg(test)] suite into assets/tests.rs while preserving #[cfg(test)] hooks on AssetManager."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -25,8 +25,8 @@ estimated_loc: 80
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: http-assets

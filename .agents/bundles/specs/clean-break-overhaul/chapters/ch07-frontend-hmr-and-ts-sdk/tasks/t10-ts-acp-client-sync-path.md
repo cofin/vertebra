@@ -6,7 +6,7 @@ title: "Move ACPClient into src/acp/client.ts with synchronous update fast path 
 description: "Extract ACPClient into src/acp/client.ts with a zero-Promise synchronous notification fast path that promotes to FIFO async queuing only when a handler returns a thenable, and rewrite src/acp.ts into a thin barrel preserving all 54 ACP exports."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: c53f4172
 sources:
   - id: ts-acp
     resource: "repo:src/ts/vertebra-client/src/acp.ts::ACPClient"

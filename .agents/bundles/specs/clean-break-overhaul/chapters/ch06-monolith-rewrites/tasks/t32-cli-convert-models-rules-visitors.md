@@ -6,7 +6,7 @@ title: "Extract cli/_convert/{models,rules,visitors}.py from cli/_convert_litest
 description: "Create models, rules, and AST visitor submodules under src/py/vertebra/cli/_convert/ from cli/_convert_litestar.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: low
 verification_strategy: characterization
 depends_on: []
@@ -24,8 +24,8 @@ estimated_loc: 240
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: cli-convert

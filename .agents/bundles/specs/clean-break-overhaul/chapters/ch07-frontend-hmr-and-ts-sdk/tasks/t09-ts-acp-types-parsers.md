@@ -6,7 +6,7 @@ title: "Extract ACP wire types, error class, and parsers into src/acp/{types,par
 description: "Extract ACP protocol v1 constants, wire interfaces, and ACPClientError into src/acp/types.ts and frame/message parsers into src/acp/parsers.ts reusing shared JSON-RPC error parsing from agent/json.ts."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: characterization
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: c53f4172
 sources:
   - id: ts-acp
     resource: "repo:src/ts/vertebra-client/src/acp.ts::ACPClient"

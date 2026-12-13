@@ -6,7 +6,7 @@ title: "Add Svelte .data identity emit and lazy SessionStore localStorage reads"
 description: "Guard Svelte createQuery/createMutation field stores with Object.is identity checks so object payloads do not re-emit on loading or error transitions, and defer SessionStore localStorage access to O(1) lazy per-key reads on get('user:...')."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -25,9 +25,9 @@ estimated_loc: 115
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch07
-claimed_at: 2026-12-13T05:43:40Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: c53f4172
 sources:
   - id: ts-svelte
     resource: "repo:src/ts/vertebra-client/src/svelte/index.ts::createQuery"

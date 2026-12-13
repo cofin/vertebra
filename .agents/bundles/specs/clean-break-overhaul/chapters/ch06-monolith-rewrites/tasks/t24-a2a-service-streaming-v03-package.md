@@ -6,7 +6,7 @@ title: "Convert agent/a2a/service.py into service/{__init__,streaming,v03,core}.
 description: "Convert agent/a2a/service.py into a same-name package extracting hub wire streaming and A2A 0.3 JSON-RPC handlers into dedicated submodules, keeping all exports intact, and retargeting test_routes.py and test_service.py monkeypatches to defining submodules."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: medium
 verification_strategy: characterization
 depends_on: []
@@ -33,8 +33,8 @@ estimated_loc: 255
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: a2a-service
@@ -99,3 +99,5 @@ uv run --no-sync pytest src/py/tests/unit/agent/a2a/test_service.py src/py/tests
 - `agent/a2a/service.py` is deleted and replaced by `agent/a2a/service/{__init__,streaming,v03,core}.py`.
 - All public and sibling-imported symbols remain exported from `vertebra.agent.a2a.service`, and `test_routes.py` plus `test_service.py` retarget monkeypatches to `service.v03` and `service.streaming`.
 - All static checks and both A2A test suites pass.
+
+Keep shared ownership and serialization helpers in a dependency-free module to avoid circular imports.

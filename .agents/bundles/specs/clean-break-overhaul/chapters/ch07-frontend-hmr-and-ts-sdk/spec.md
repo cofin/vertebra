@@ -5,7 +5,7 @@ chapter_id: ch07-frontend-hmr-and-ts-sdk
 title: "Chapter 07: Unified Rust Dev HMR, Import-Map Subpath Fix & @vertebra/client Overhaul"
 description: "Fix all five end-to-end dev HMR defects on Rust hmr.rs, repair import-map subpath resolution for ../chunk-*.js imports, and modernize @vertebra/client with split ACP/A2UI modules, deduplicated abort/fetch/JSON-RPC helpers, minification without wheel sourcemaps, and runtime optimizations while preserving all 18 root barrel exports."
 status: stable
-state: active
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -15,11 +15,11 @@ depends_on_chapters:
   - ch01-wire-routing-discovery
   - ch05-dead-code-and-dedup
 replan_trigger: null
-current_task: ch07:t01
+current_task: null
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 6be10342
 created_at: "2026-12-12T17:32:00Z"
 tags:
   - frontend-hmr
@@ -241,25 +241,25 @@ Deferred to `ch08-annotations-docs-verification` after `ch07` lands and verifies
 
 ### Task Checklist
 
-- [~] ch07:t01 — Unify Rust `hmr.rs` typed signal events, periodic keepalive pings, and `/__vertebra/hmr-boot.js` (tasks/t01-rust-hmr-events-keepalive-boot.md)
-- [~] ch07:t02 — Expand `HmrNotifier` payloads and wire `vtb dev` and `BuildOrchestrator` watchers (tasks/t02-dev-cli-orchestrator-hmr-wiring.md)
-- [ ] ch07:t03 — Fix `DevMiddleware` `/__vertebra/hmr-boot.js`, `content-length` recalculation, and remove `/__vertebra/ws` (tasks/t03-dev-middleware-boot-content-length.md)
-- [~] ch07:t04 — Fix `build/_import_map.py` explicit `@vertebra/client/*` subpath mappings (tasks/t04-import-map-subpath-resolution.md)
-- [~] ch07:t05 — Extract `internal/abort.ts` and shared `agent/json.ts` RPC error helper and deduplicate `csrf.ts` (tasks/t05-ts-shared-abort-jsonrpc-csrf.md)
-- [ ] ch07:t06 — Deduplicate abort and JSON-RPC error helpers across `agent/mcp_protocol.ts`, `agent/mcp.ts`, and `webmcp.ts` (tasks/t06-ts-dedup-mcp-webmcp.md)
-- [ ] ch07:t07 — Extract A2UI types and copy-on-write JSON Pointer mutation module (tasks/t07-ts-a2ui-types-cow-pointer.md)
-- [ ] ch07:t08 — Split A2UI store and HTML renderer behind thin `src/agent/a2ui.ts` barrel (tasks/t08-ts-a2ui-store-render-barrel.md)
-- [ ] ch07:t09 — Extract ACP wire types, error class, and parsers into `src/acp/{types,parsers}.ts` (tasks/t09-ts-acp-types-parsers.md)
-- [ ] ch07:t10 — Move `ACPClient` into `src/acp/client.ts` with synchronous update fast path and shrink `src/acp.ts` to barrel (tasks/t10-ts-acp-client-sync-path.md)
-- [~] ch07:t11 — Ship per-key `QueryCache.versionOf(key)` and stable React hook identities (tasks/t11-ts-react-cache-version-of.md)
-- [~] ch07:t12 — Lazy-import `WebSocketClient` in `HttpClient.subscribe()`, type `css-update` in `ServerMessage`, and remove dead `computeBackoffDelay` re-export (tasks/t12-ts-lazy-ws-and-types-cleanup.md)
-- [~] ch07:t13 — Switch Angular `ClientService` to plain `Injectable(...)(ClientService)` and Vue composables to `shallowRef` (tasks/t13-ts-angular-injectable-vue-shallowref.md)
-- [~] ch07:t14 — Add Svelte `.data` identity emit and lazy `SessionStore` `localStorage` reads (tasks/t14-ts-svelte-identity-lazy-store.md)
-- [ ] ch07:t15 — Enable full `tsup` minification without wheel sourcemaps and verify all 18 root exports and synced bundle (tasks/t15-ts-minify-bundle-and-exports-check.md)
+- [x] [6be10342] ch07:t01 — Unify Rust `hmr.rs` typed signal events, periodic keepalive pings, and `/__vertebra/hmr-boot.js` (tasks/t01-rust-hmr-events-keepalive-boot.md)
+- [x] [7346f650] ch07:t02 — Expand `HmrNotifier` payloads and wire `vtb dev` and `BuildOrchestrator` watchers (tasks/t02-dev-cli-orchestrator-hmr-wiring.md)
+- [x] [7346f650] ch07:t03 — Fix `DevMiddleware` `/__vertebra/hmr-boot.js`, `content-length` recalculation, and remove `/__vertebra/ws` (tasks/t03-dev-middleware-boot-content-length.md)
+- [x] [7346f650] ch07:t04 — Fix `build/_import_map.py` explicit `@vertebra/client/*` subpath mappings (tasks/t04-import-map-subpath-resolution.md)
+- [x] [c53f4172] ch07:t05 — Extract `internal/abort.ts` and shared `agent/json.ts` RPC error helper and deduplicate `csrf.ts` (tasks/t05-ts-shared-abort-jsonrpc-csrf.md)
+- [x] [c53f4172] ch07:t06 — Deduplicate abort and JSON-RPC error helpers across `agent/mcp_protocol.ts`, `agent/mcp.ts`, and `webmcp.ts` (tasks/t06-ts-dedup-mcp-webmcp.md)
+- [x] [c53f4172] ch07:t07 — Extract A2UI types and copy-on-write JSON Pointer mutation module (tasks/t07-ts-a2ui-types-cow-pointer.md)
+- [x] [c53f4172] ch07:t08 — Split A2UI store and HTML renderer behind thin `src/agent/a2ui.ts` barrel (tasks/t08-ts-a2ui-store-render-barrel.md)
+- [x] [c53f4172] ch07:t09 — Extract ACP wire types, error class, and parsers into `src/acp/{types,parsers}.ts` (tasks/t09-ts-acp-types-parsers.md)
+- [x] [c53f4172] ch07:t10 — Move `ACPClient` into `src/acp/client.ts` with synchronous update fast path and shrink `src/acp.ts` to barrel (tasks/t10-ts-acp-client-sync-path.md)
+- [x] [c53f4172] ch07:t11 — Ship per-key `QueryCache.versionOf(key)` and stable React hook identities (tasks/t11-ts-react-cache-version-of.md)
+- [x] [c53f4172] ch07:t12 — Lazy-import `WebSocketClient` in `HttpClient.subscribe()`, type `css-update` in `ServerMessage`, and remove dead `computeBackoffDelay` re-export (tasks/t12-ts-lazy-ws-and-types-cleanup.md)
+- [x] [c53f4172] ch07:t13 — Switch Angular `ClientService` to plain `Injectable(...)(ClientService)` and Vue composables to `shallowRef` (tasks/t13-ts-angular-injectable-vue-shallowref.md)
+- [x] [c53f4172] ch07:t14 — Add Svelte `.data` identity emit and lazy `SessionStore` `localStorage` reads (tasks/t14-ts-svelte-identity-lazy-store.md)
+- [x] [c53f4172] ch07:t15 — Enable full `tsup` minification without wheel sourcemaps and verify all 18 root exports and synced bundle (tasks/t15-ts-minify-bundle-and-exports-check.md)
 
-- [~] ch07:t16 — Send typed JSON HMR payloads from HmrNotifier and expose CodegenWatcher.is_running (tasks/t16-hmr-notifier-typed-payloads.md)
-- [ ] ch07:t18 — Send periodic JSON keepalive pings on Rust /__vertebra/hmr WebSocket connections (tasks/t18-rust-hmr-keepalive-pings.md)
-- [ ] ch07:t19 — Serve GET and HEAD /__vertebra/hmr-boot.js from Rust hmr.rs in dev mode (tasks/t19-rust-hmr-boot-script.md)
+- [x] [7346f650] ch07:t16 — Send typed JSON HMR payloads from HmrNotifier and expose CodegenWatcher.is_running (tasks/t16-hmr-notifier-typed-payloads.md)
+- [x] [6be10342] ch07:t18 — Send periodic JSON keepalive pings on Rust /__vertebra/hmr WebSocket connections (tasks/t18-rust-hmr-keepalive-pings.md)
+- [x] [6be10342] ch07:t19 — Serve GET and HEAD /__vertebra/hmr-boot.js from Rust hmr.rs in dev mode (tasks/t19-rust-hmr-boot-script.md)
 
 ### Execution Order
 
@@ -283,6 +283,6 @@ uv run --no-sync pytest src/py/tests/unit/framework/test_dev_middleware.py src/p
 make lint-ts && make ts-test && make ts-build
 ```
 
-## 6. Progress
+## 6. Verification
 
-The checklist covers 18 tasks, including the notifier, keepalive and external boot script.
+The SDK passes 381 tests and both type checks. The wheel client matches all 63 built files with 19 JS and declaration entry points and no source maps. The dev chapter passes 149 Python and 24 HMR tests. The extracted wheel serves the boot module, entry and imported chunks and delivers all four signal types in generation order.

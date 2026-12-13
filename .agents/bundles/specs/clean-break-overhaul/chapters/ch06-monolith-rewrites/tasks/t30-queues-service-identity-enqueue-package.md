@@ -6,7 +6,7 @@ title: "Convert framework/queues/service.py into service/{__init__,identity,enqu
 description: "Convert framework/queues/service.py into a same-name package extracting idempotency/identity reservation and envelope/enqueue helpers into dedicated submodules, and retargeting test_queue_plugin.py import_string monkeypatches to queues.service.enqueue."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: medium
 verification_strategy: characterization
 depends_on: []
@@ -29,8 +29,8 @@ estimated_loc: 245
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: queues-service

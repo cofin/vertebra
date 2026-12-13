@@ -6,7 +6,7 @@ title: "Extract internal/abort.ts and shared agent/json.ts RPC error helper and 
 description: "Create src/internal/abort.ts for shared cross-realm AbortSignal, abort racing, signal combining, and abortable delay helpers, add extractJsonRpcErrorObject in src/agent/json.ts, and remove duplicate abort helpers from src/csrf.ts."
 worksheet_format: full
 status: stable
-state: in_progress
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -30,9 +30,9 @@ estimated_loc: 150
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch07
-claimed_at: 2026-12-13T05:43:40Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: c53f4172
 sources:
   - id: ts-csrf
     resource: "repo:src/ts/vertebra-client/src/csrf.ts::csrfFetch"
@@ -131,3 +131,5 @@ bun --cwd src/ts/vertebra-client run test -- tests/csrf.test.ts tests/agent/mcp.
 ## Notes & Discoveries
 
 - `src/ts/vertebra-client/tests/csrf.test.ts:15-82` already defines `createSyntheticAbortController()` with `activeListeners()`, making it straightforward to assert zero listener leaks across `raceWithAbort`, `combineSignals`, and `abortableDelay`.
+
+Share deterministic abort fixtures in tests/helpers.ts.

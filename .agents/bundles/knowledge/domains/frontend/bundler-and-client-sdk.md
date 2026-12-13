@@ -140,11 +140,13 @@ The frontend surface spans the [`_bundler`](../../../../../src/rs/vertebra-bundl
 
 ## Dev HMR channels
 
-- **Rust endpoint (active)**: when `VERTEBRA_DEV=1` (set by `vtb dev`), `vertebra-http` [`hmr.rs`](../../../../../src/rs/vertebra-http/src/hmr.rs)[^src-vertebra-http-src-hmr-rs] serves `GET /__vertebra/hmr` (WebSocket upgrade or JSON status) and `POST /__vertebra/hmr/signal`. Events carry both `type` and `event` fields (`full-reload`, `types-update`). `HmrNotifier` posts to the signal path.
+- **Rust endpoint (active)**: when `VERTEBRA_DEV=1` (set by `vtb dev`), `vertebra-http` [`hmr.rs`](../../../../../src/rs/vertebra-http/src/hmr.rs)[^src-vertebra-http-src-hmr-rs] serves `GET /__vertebra/hmr` (WebSocket upgrade or JSON status) and `POST /__vertebra/hmr/signal`. Events carry both `type` and `event` fields (`full-reload`, `types-update`, `css-update`, `update`). The socket sends a ping every 20 seconds. The CLI sets `VERTEBRA_DEV_CLIENT_DIR` to the packaged JS directory for the boot script and its imports.
 - **Browser client**: `HotReloadClient` (`src/hmr/index.ts`) defaults to `/__vertebra/hmr`, reconnects with [`computeBackoffDelay`](../../../../../src/ts/vertebra-client/src/client/retry.ts)[^src-src-client-retry-ts] (up to 20 attempts, 1 s base, 30 s cap), times out pings at 45 s, handles `connected`, `update`, `css-update`, `full-reload`, `ping` (replies `pong`), `types-update`, and `vertebra:types-changed`, and renders `#__vertebra_error_overlay`.
-- **Python ASGI path**: [`DevMiddleware(app, type_bridge)`](../../../../../src/py/vertebra/framework/dev.py)[^src-framework-dev-py] serves `/__vertebra/types.d.ts`, `/types/version`, `/schemas.zod.ts`, `/schemas.valibot.ts`, `/routes.ts`, `/manifest.json`, `/client/hmr.js`, and a `/__vertebra/ws` socket fed by `broadcast_hmr_event`; it injects the HMR script into HTML responses. [`TypeBridge`](../../../../../src/py/vertebra/framework/dev.py) caches the generated files (including `schemas.valibot.ts`) and versions them with a 12-char SHA-256.
+- [DevMiddleware](../../../../../src/py/vertebra/framework/dev.py)[^src-framework-dev-py] serves generated files and injects `/__vertebra/hmr-boot.js` into uncompressed HTML up to 8 MiB. It passes WebSocket connections through to the app. The boot module connects to the Rust endpoint.
 
 ## TypeScript SDK (`@vertebra/client`)
+
+React reads per-key snapshots through `QueryCache.versionOf(key)`. HTTP subscriptions load the WebSocket module on demand. A2UI copies the ancestors of an edited pointer and isolates the new value from its caller. ACP runs synchronous handlers immediately until one returns a promise, then queues subsequent notifications in arrival order.
 
 | Symbol | Subpath / Source | Responsibility |
 | --- | --- | --- |

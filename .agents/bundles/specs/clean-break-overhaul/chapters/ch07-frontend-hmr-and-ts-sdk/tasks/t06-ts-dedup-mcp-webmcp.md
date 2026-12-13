@@ -6,7 +6,7 @@ title: "Deduplicate abort and JSON-RPC error helpers across agent/mcp_protocol.t
 description: "Replace duplicated cross-realm AbortSignal, combineSignals, abortableDelay, and JSON-RPC error parsing helpers in agent/mcp_protocol.ts, agent/mcp.ts, and webmcp.ts with imports from internal/abort.ts and agent/json.ts."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -37,7 +37,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: c53f4172
 sources:
   - id: ts-mcp-proto
     resource: "repo:src/ts/vertebra-client/src/agent/mcp_protocol.ts::parseMcpJsonRpcResponse"

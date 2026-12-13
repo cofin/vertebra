@@ -6,7 +6,7 @@ title: "Convert agent/mcp/oauth_proxy.py into oauth_proxy/{__init__,models,proxy
 description: "Convert agent/mcp/oauth_proxy.py into a same-name package by extracting PKCE, config/record models, and URL/SSRF/ASGI helpers into models.py, normalizing __all__ to a sorted tuple, and retargeting test_oauth_proxy.py ensure_module monkeypatch to oauth_proxy.models."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -26,8 +26,8 @@ estimated_loc: 245
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: mcp-oauth-proxy
@@ -55,12 +55,12 @@ Convert `src/py/vertebra/agent/mcp/oauth_proxy.py` into a same-name package `src
 ## Contracts & Edge Cases
 
 - `src/py/vertebra/agent/mcp/oauth_proxy/models.py`:
-  - Own `PKCE_METHOD_S256`, `generate_pkce_verifier`, `derive_pkce_challenge`, `verify_pkce_s256`, `RegisteredOAuthClient`, `OAuthProxyConfig`, `OIDCDiscoveryDocument`, `OIDCProxyConfig`, `PKCEAuthorizationRequest`, `OAuthTokenSet`, `_AuthTransaction`, `_ProxyAuthCode`, `_AccessTokenRecord`, `_RefreshTokenRecord`, and shared URL/SSRF/JWT/ASGI helpers (including `_load_jwt_module` calling `ensure_module` and `ch05`'s shared SSRF IP guard).
+  - Own `PKCE_METHOD_S256`, `generate_pkce_verifier`, `derive_pkce_challenge`, `verify_pkce_s256`, `RegisteredOAuthClient`, `OAuthProxyConfig`, `OIDCDiscoveryDocument`, `OIDCProxyConfig`, `PKCEAuthorizationRequest`, `OAuthTokenSet`, `_AuthTransaction`, `_ProxyAuthCode`, `_AccessTokenRecord`, `_RefreshTokenRecord`, and shared URL/SSRF/JWT/ASGI helpers (including `_load_pyjwt` calling `ensure_module` and `ch05`'s shared SSRF IP guard).
 - `src/py/vertebra/agent/mcp/oauth_proxy/proxy.py`:
   - Own `OAuthProxy` (and temporarily `OIDCProxy`, `IntrospectionTokenVerifier`, `OAuthPKCETokenProvider` until `ch06:t19`).
 - `src/py/vertebra/agent/mcp/oauth_proxy/__init__.py`:
   - Re-export all 14 public symbols with a sorted `__all__` **tuple** (upgrading the legacy list).
-- Update `src/py/tests/unit/agent/mcp/test_oauth_proxy.py:624`: retarget `monkeypatch.setattr(oauth_proxy_mod, "ensure_module", _missing_jwt)` to `vertebra.agent.mcp.oauth_proxy.models` (where `_load_jwt_module` invokes `ensure_module`).
+- Update `src/py/tests/unit/agent/mcp/test_oauth_proxy.py:624`: retarget `monkeypatch.setattr(oauth_proxy_mod, "ensure_module", _missing_jwt)` to `vertebra.agent.mcp.oauth_proxy.models` (where `_load_pyjwt` invokes `ensure_module`).
 - Delete `src/py/vertebra/agent/mcp/oauth_proxy.py`. Zero inline `#` comments.
 
 ## Test Matrix

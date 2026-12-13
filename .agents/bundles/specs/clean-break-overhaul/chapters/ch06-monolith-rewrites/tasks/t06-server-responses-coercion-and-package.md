@@ -6,7 +6,7 @@ title: "Extract server/responses/{coercion,__init__}.py from server/_responses.p
 description: "Create server/responses/coercion.py and server/responses/__init__.py preserving direct-submit types, submit_response/submit_response_raw delegates, _classify_return_type and _RETURN_KIND_* constants, before_send hooks, and Rust finalize.rs exports."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: high
 verification_strategy: characterization
 depends_on:
@@ -24,8 +24,8 @@ estimated_loc: 245
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: server-responses

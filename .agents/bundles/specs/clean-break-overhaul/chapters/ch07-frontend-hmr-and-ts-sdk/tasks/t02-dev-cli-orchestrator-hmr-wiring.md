@@ -6,7 +6,7 @@ title: "Expand HmrNotifier payloads and wire vtb dev and BuildOrchestrator watch
 description: "Send typed HMR JSON payloads from HmrNotifier, pass hmr_base_url unconditionally from vtb dev, dispatch CSS and full-reload signals from BuildOrchestrator native dev loops, and run CodegenWatcher during dev mode."
 worksheet_format: full
 status: stable
-state: in_progress
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -32,9 +32,9 @@ estimated_loc: 195
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch07
-claimed_at: 2026-12-13T05:43:40Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 7346f650
 sources:
   - id: codegen-watch
     resource: "repo:src/py/vertebra/build/codegen/_watch.py::HmrNotifier"
@@ -183,3 +183,5 @@ uv run --no-sync pytest src/py/tests/unit/build/codegen/test_codegen_watch.py sr
 ## Notes & Discoveries
 
 - In `src/py/vertebra/cli/dev.py:166`, the existing conditional `if scope is not None else None` disabled HMR signal delivery for all standard apps without `CrossOriginIsolationPolicy`. Removing that guard restores live watcher-to-Rust-HMR signaling across every `vtb dev` workflow.
+
+The CLI supplies the wheel client directory. An IPv6 wildcard listener uses [::1] as its notification host. Use fresh bytecode when regenerating after rapid source edits.

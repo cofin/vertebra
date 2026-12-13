@@ -6,7 +6,7 @@ title: "Convert extensions/sqlspec/proxy.py into proxy/{__init__,base,streaming,
 description: "Convert extensions/sqlspec/proxy.py into a same-name package separating base mixin, chunk row sources, and sync proxy driver while preserving ch03 cached-statement and vectorcall optimizations."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: medium
 verification_strategy: characterization
 depends_on: []
@@ -25,8 +25,8 @@ estimated_loc: 230
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: sqlspec-proxy

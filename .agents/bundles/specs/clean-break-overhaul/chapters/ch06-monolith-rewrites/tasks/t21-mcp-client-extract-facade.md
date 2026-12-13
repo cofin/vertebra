@@ -6,7 +6,7 @@ title: "Extract agent/mcp/client/facade.py from client/http.py"
 description: "Extract MCPClient and its transport resolution logic out of agent/mcp/client/http.py into agent/mcp/client/facade.py and update client/__init__.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -25,8 +25,8 @@ estimated_loc: 160
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: mcp-client

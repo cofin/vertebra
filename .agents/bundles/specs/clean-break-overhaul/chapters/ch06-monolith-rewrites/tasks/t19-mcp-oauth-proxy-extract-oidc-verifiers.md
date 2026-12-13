@@ -6,7 +6,7 @@ title: "Extract agent/mcp/oauth_proxy/{oidc,verifiers}.py from oauth_proxy/proxy
 description: "Extract OIDCProxy into oidc.py and IntrospectionTokenVerifier plus OAuthPKCETokenProvider into verifiers.py, leaving OAuthProxy focused in proxy.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -26,8 +26,8 @@ estimated_loc: 220
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: mcp-oauth-proxy

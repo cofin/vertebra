@@ -6,7 +6,7 @@ title: "Extract server/worker/runtime.py from server/worker/runner.py"
 description: "Move _WorkerRuntime, runtime setup and shutdown, loop telemetry, co-located queue resolution, exception context, and middleware resolution out of worker/runner.py into worker/runtime.py and retarget runtime monkeypatches in unit tests."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: high
 verification_strategy: characterization
 depends_on:
@@ -38,8 +38,8 @@ estimated_loc: 285
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: server-worker

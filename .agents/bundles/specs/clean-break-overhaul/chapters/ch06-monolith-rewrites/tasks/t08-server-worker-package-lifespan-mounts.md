@@ -6,7 +6,7 @@ title: "Convert server/worker.py into server/worker/{__init__,lifespan,mounts,ru
 description: "Convert server/worker.py into the server/worker package by extracting lifespan management and mount orchestration into dedicated submodules, keeping vertebra.server.worker exports identical, and retargeting test monkeypatches and lifespan global lookups to worker.runner and worker.lifespan."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: high
 verification_strategy: characterization
 depends_on:
@@ -47,8 +47,8 @@ estimated_loc: 280
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: server-worker

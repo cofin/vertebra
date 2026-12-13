@@ -6,7 +6,7 @@ title: "Split vertebra-py/src/transport.rs into transport/{mod,stream,submit,tes
 description: "Convert post-ch05 vertebra-py/src/transport.rs into transport/{mod,stream,submit,tests}.rs in one cohesive job preserving #[cfg(test)] TestBridgeGuard and lock_test_bridge re-exports, rebuild _vertebra after all Python pytest tasks complete, and verify stubtest."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: high
 verification_strategy: characterization
 depends_on:
@@ -29,8 +29,8 @@ estimated_loc: 280
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: py-transport

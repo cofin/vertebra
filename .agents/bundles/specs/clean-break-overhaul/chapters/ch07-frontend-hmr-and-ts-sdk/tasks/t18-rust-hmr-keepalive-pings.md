@@ -6,7 +6,7 @@ title: "Send periodic JSON keepalive pings on Rust /__vertebra/hmr WebSocket con
 description: "Give HmrState a configurable keepalive interval (20 s default) and make run_websocket emit a JSON ping text frame on every tick so the 45 s ping timer in HotReloadClient never closes an idle dev socket."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6be10342
 sources:
   - id: http-hmr
     resource: "repo:src/rs/vertebra-http/src/hmr.rs::HmrState"

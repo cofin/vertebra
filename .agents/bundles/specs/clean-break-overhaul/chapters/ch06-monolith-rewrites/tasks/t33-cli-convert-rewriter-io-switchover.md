@@ -6,7 +6,7 @@ title: "Extract cli/_convert/{rewriter,io,__init__}.py, update callers, and dele
 description: "Create rewriter.py, io.py, and __init__.py under cli/_convert/, switch cli/convert.py and test_convert_engine.py to cli._convert, and delete cli/_convert_litestar.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: low
 verification_strategy: characterization
 depends_on:
@@ -29,8 +29,8 @@ estimated_loc: 230
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: cli-convert

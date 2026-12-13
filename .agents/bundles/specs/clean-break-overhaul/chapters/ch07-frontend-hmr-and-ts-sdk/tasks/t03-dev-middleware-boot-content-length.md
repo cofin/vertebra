@@ -6,7 +6,7 @@ title: "Fix DevMiddleware /__vertebra/hmr-boot.js, content-length recalculation,
 description: "Remove the broken Python ASGI /__vertebra/ws WebSocket endpoint from framework/dev.py, serve CSP-safe external /__vertebra/hmr-boot.js calling initHotReload(), buffer HTML responses to recalculate content-length after injection, and forward TypeBridge invalidation through HmrNotifier."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 7346f650
 sources:
   - id: dev-middleware
     resource: "repo:src/py/vertebra/framework/dev.py::DevMiddleware"
@@ -160,3 +160,5 @@ uv run --no-sync pytest src/py/tests/unit/framework/test_dev_middleware.py src/p
 ## Notes & Discoveries
 
 - `src/py/tests/unit/build/test_assets.py:112` instantiates `DevMiddleware(app, TypeBridge(tmp_path))` with two positional arguments; keeping `hmr_base_url` and `hmr_notifier` keyword-only with `None` defaults preserves full caller compatibility.
+
+Bypass partial, encoded and bodyless responses, preserve repeated headers, and discard stale validators after an edit. Serve the same boot module as the native server.

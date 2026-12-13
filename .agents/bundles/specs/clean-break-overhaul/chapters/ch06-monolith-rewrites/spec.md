@@ -5,7 +5,7 @@ chapter_id: ch06-monolith-rewrites
 title: "Chapter 06: Python Package Monolith Splits, Rust Module Splits & tests.rs Extraction"
 description: "Decompose 15 monolithic Python files into cohesive packages under strict layout rules with zero inline comments, hoist the nested import in framework/email/ses.py, and split 10 Rust monoliths while extracting inline #[cfg(test)] suites into tests.rs submodules."
 status: stable
-state: planned
+state: active
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -166,7 +166,7 @@ Live codebase inspection at commit `ac9f8e6` surfaced six concrete structural fa
 | `R-06.04` | `server/worker.py` -> `server/worker/` | Convert `server/worker.py` into `server/worker/{__init__,runner,runtime,mounts,lifespan}.py`, preserving `vertebra.server.worker` exports and internal test-client hooks while retargeting all 13 worker-patching test files to `worker.runner`, `worker.runtime`, and `worker.lifespan`[^server-worker]. |
 | `R-06.05` | `testing/_client.py` -> `testing/` | Split `testing/_client.py` into `testing/{_base,_sync,_async,_capture}.py`, update `testing/__init__.py`, and delete `testing/_client.py`[^testing-client]. |
 | `R-06.06` | `framework/security/plugin.py` -> `framework/security/_plugin/` | Split `plugin.py` and `_token_endpoints.py` into `framework/security/_plugin/{__init__,core,token_routes,mechanisms,cli}.py`, keeping `token_routes.py` lazily loaded via `ensure_module`, update `security/__init__.py` and callers, and delete both legacy files[^security-plugin]. |
-| `R-06.07` | `framework/auth/{accounts,oauth_accounts}.py` | Convert `accounts.py` into `framework/auth/accounts/{__init__,models,tokens,stores,memory,services}.py` (moving `_BASE64URL_CHARS`, `_encode_b64url`, and `_decode_b64url` directly into `tokens.py` while submodules import shared timestamp, strict-text, and security-epoch helpers from `framework/auth/_common.py`) and `oauth_accounts.py` into `framework/auth/oauth_accounts/{__init__,models,tokens,stores,memory,services}.py` without shadowing `framework/auth/oauth.py`[^auth-accounts][^auth-oauth-accounts][^auth-oauth]. |
+| `R-06.07` | `framework/auth/{accounts,oauth_accounts}.py` | Convert `accounts.py` into `framework/auth/accounts/{__init__,models,tokens,stores,memory,services}.py` (imports the base64url helpers from `auth._common` while submodules import shared timestamp, strict-text, and security-epoch helpers from `framework/auth/_common.py`) and `oauth_accounts.py` into `framework/auth/oauth_accounts/{__init__,models,tokens,stores,memory,services}.py` without shadowing `framework/auth/oauth.py`[^auth-accounts][^auth-oauth-accounts][^auth-oauth]. |
 | `R-06.08` | Agent MCP & A2A Packages | Convert `agent/mcp/oauth_proxy.py` -> `oauth_proxy/{__init__,models,proxy,oidc,verifiers}.py`, `agent/mcp/client.py` -> `client/{__init__,models,http,facade}.py` (re-exporting 11 public `__all__` symbols plus 11 sibling-imported route/transport names), `agent/mcp/registry.py` -> `registry/{__init__,helpers,discovery,catalog,core}.py`, and `agent/a2a/service.py` -> `service/{__init__,streaming,v03,execution,core}.py`, retargeting unit-test monkeypatches to defining submodules[^mcp-oauth-proxy][^mcp-client][^mcp-registry][^a2a-service]. |
 | `R-06.09` | Storage, SQLSpec Proxy, Queues & CLI Convert | Convert `storage/_store.py` -> `storage/_store/{__init__,base,sync,async_store}.py` (updating `tools/scripts/verify_wheels.py` sentinel), `extensions/sqlspec/proxy.py` -> `proxy/{__init__,base,streaming,sync,async_driver}.py`, `framework/queues/service.py` -> `service/{__init__,identity,enqueue,execution,queries,core}.py` (retargeting `test_queue_plugin.py` `import_string` patches to `enqueue.py`), and `cli/_convert_litestar.py` -> `cli/_convert/{__init__,models,rules,visitors,rewriter,io}.py`[^storage-store][^sqlspec-proxy][^queues-service][^cli-convert][^verify-wheels]. |
 | `R-06.10` | `vertebra-http` Rust Splits | Split `response.rs`, `assets.rs`, and `config.rs` into `response/{mod,intercepts,ws_upgrade,zpages,encode,tests}.rs`, `assets/{mod,isolation,streaming,index,tests}.rs`, and `config/{mod,allowed_hosts,mounts,tests}.rs` under `--features tls,http3,compression`, preserving all public exports and `#[cfg(test)]` hooks[^http-response][^http-assets][^http-config]. |
@@ -192,7 +192,7 @@ Live codebase inspection at commit `ac9f8e6` surfaced six concrete structural fa
 | `server/worker.py` | `server/worker/{__init__,runner,runtime,mounts,lifespan}.py` | Yes | Zero prod caller edits; retarget monkeypatches and lifespan globals across 13 unit test files to `worker.{runner,runtime,lifespan}` |
 | `testing/_client.py` | `testing/{_base,_sync,_async,_capture}.py` | Yes | `testing/__init__.py` only |
 | `framework/security/plugin.py`, `_token_endpoints.py` | `framework/security/_plugin/{__init__,core,token_routes,mechanisms,cli}.py` | Yes | `security/__init__.py`, `framework/app/routing.py`, `server/_websocket_routes.py`, 4 test files |
-| `framework/auth/accounts.py` | `framework/auth/accounts/{__init__,models,tokens,stores,memory,services}.py` | Yes | None (same module path `vertebra.framework.auth.accounts`; `tokens.py` owns `_BASE64URL_CHARS`, `_encode_b64url`, and `_decode_b64url` locally while submodules import shared helpers from `_common.py`) |
+| `framework/auth/accounts.py` | `framework/auth/accounts/{__init__,models,tokens,stores,memory,services}.py` | Yes | None (same module path `vertebra.framework.auth.accounts`; `tokens.py` imports the base64url helpers from `auth._common` while submodules import shared helpers from `_common.py`) |
 | `framework/auth/oauth_accounts.py` | `framework/auth/oauth_accounts/{__init__,models,tokens,stores,memory,services}.py` | Yes | None (same module path `vertebra.framework.auth.oauth_accounts`; avoids shadowing `oauth.py`) |
 | `agent/mcp/oauth_proxy.py` | `agent/mcp/oauth_proxy/{__init__,models,proxy,oidc,verifiers}.py` | Yes | Zero prod caller edits; convert `__all__` list to tuple; retarget `ensure_module` patch in `src/py/tests/unit/agent/mcp/test_oauth_proxy.py` to `oauth_proxy.models` |
 | `agent/mcp/client.py` | `agent/mcp/client/{__init__,models,http,facade}.py` | Yes | Zero prod caller edits (`__init__.py` re-exports 11 public `__all__` names plus 11 sibling-imported names); retarget `decode_json` patch in `src/py/tests/unit/cli/test_mcp_cli.py` to `client.models` |
@@ -296,61 +296,61 @@ The chapter executes 49 active tasks (`6` redundant Rust split worksheets `ch06:
 
 ### Task Checklist
 
-- [ ] `ch06:t01` — Hoist `vertebra._storage` import in `framework/email/ses.py` onto `import_optional_attr` (tasks/t01-email-ses-hoist-import.md)
-- [ ] `ch06:t02` — Extract `framework/app/{offload,discovery,plugins}.py` from `framework/_app.py` (tasks/t02-framework-app-offload-discovery-plugins.md)
-- [ ] `ch06:t03` — Extract `framework/app/{routing,core,__init__}.py` from `framework/_app.py` (tasks/t03-framework-app-routing-core-package.md)
-- [ ] `ch06:t04` — Switch all Python, Rust `main.rs`, docs, stub, tool, and test imports to `framework/app` and delete `framework/_app.py` (tasks/t04-framework-app-switchover-delete-legacy.md)
-- [ ] `ch06:t05` — Extract `server/responses/{media,background,streaming}.py` from `server/_responses.py` (tasks/t05-server-responses-media-background-streaming.md)
-- [ ] `ch06:t06` — Extract `server/responses/{coercion,__init__}.py` from `server/_responses.py` (tasks/t06-server-responses-coercion-and-package.md)
-- [ ] `ch06:t07` — Switch all callers, `pyproject.toml`, and `finalize.rs` to `server/responses`, retarget test monkeypatches, delete `_responses.py`, and rebuild `_vertebra` (tasks/t07-server-responses-switchover-and-finalize-rs.md)
-- [ ] `ch06:t08` — Convert `server/worker.py` into `server/worker/{__init__,lifespan,mounts,runner}.py` and retarget worker tests (tasks/t08-server-worker-package-lifespan-mounts.md)
-- [ ] `ch06:t09` — Extract `server/worker/runtime.py` from `server/worker/runner.py` and retarget runtime tests (tasks/t09-server-worker-extract-runtime.md)
-- [ ] `ch06:t10` — Extract `testing/{_capture,_base}.py` from `testing/_client.py` (tasks/t10-testing-client-capture-and-base.md)
-- [ ] `ch06:t11` — Extract `testing/{_sync,_async}.py`, update `testing/__init__.py`, and delete `testing/_client.py` (tasks/t11-testing-client-sync-async-switchover.md)
-- [ ] `ch06:t12` — Extract `framework/security/_plugin/{token_routes,mechanisms,cli}.py` (tasks/t12-security-plugin-token-routes-mechanisms-cli.md)
-- [ ] `ch06:t13` — Extract `framework/security/_plugin/{core,__init__}.py`, update callers, and delete `plugin.py` + `_token_endpoints.py` (tasks/t13-security-plugin-core-and-switchover.md)
-- [ ] `ch06:t14` — Convert `framework/auth/accounts.py` into `accounts/{__init__,models,tokens,services}.py` reusing `_common.py` (tasks/t14-auth-accounts-models-tokens-package.md)
-- [ ] `ch06:t15` — Extract `framework/auth/accounts/{stores,memory}.py` from `accounts/services.py` (tasks/t15-auth-accounts-extract-stores-memory.md)
-- [ ] `ch06:t16` — Convert `framework/auth/oauth_accounts.py` into `oauth_accounts/{__init__,models,tokens,services}.py` (tasks/t16-auth-oauth-accounts-models-tokens-package.md)
-- [ ] `ch06:t17` — Extract `framework/auth/oauth_accounts/{stores,memory}.py` from `oauth_accounts/services.py` (tasks/t17-auth-oauth-accounts-extract-stores-memory.md)
-- [ ] `ch06:t18` — Convert `agent/mcp/oauth_proxy.py` into `oauth_proxy/{__init__,models,proxy}.py` and retarget `test_oauth_proxy.py` (tasks/t18-mcp-oauth-proxy-models-and-proxy.md)
-- [ ] `ch06:t19` — Extract `agent/mcp/oauth_proxy/{oidc,verifiers}.py` from `oauth_proxy/proxy.py` (tasks/t19-mcp-oauth-proxy-extract-oidc-verifiers.md)
-- [ ] `ch06:t20` — Convert `agent/mcp/client.py` into `client/{__init__,models,http}.py` with sibling exports and `test_mcp_cli.py` retarget (tasks/t20-mcp-client-models-and-http-package.md)
-- [ ] `ch06:t21` — Extract `agent/mcp/client/facade.py` from `client/http.py` (tasks/t21-mcp-client-extract-facade.md)
-- [ ] `ch06:t22` — Convert `agent/mcp/registry.py` into `registry/{__init__,helpers,discovery,core}.py` (tasks/t22-mcp-registry-helpers-discovery-package.md)
-- [ ] `ch06:t23` — Extract `agent/mcp/registry/catalog.py` from `registry/core.py` (tasks/t23-mcp-registry-extract-catalog.md)
-- [ ] `ch06:t24` — Convert `agent/a2a/service.py` into `service/{__init__,streaming,v03,core}.py` and retarget A2A tests (tasks/t24-a2a-service-streaming-v03-package.md)
-- [ ] `ch06:t25` — Extract `agent/a2a/service/execution.py` from `service/core.py` (tasks/t25-a2a-service-extract-execution.md)
-- [ ] `ch06:t26` — Convert `storage/_store.py` into `_store/{__init__,base,sync}.py` and update `verify_wheels.py` sentinel (tasks/t26-storage-store-base-sync-and-wheel-sentinel.md)
-- [ ] `ch06:t27` — Extract `storage/_store/async_store.py` from `_store/sync.py` (tasks/t27-storage-store-extract-async.md)
-- [ ] `ch06:t28` — Convert `extensions/sqlspec/proxy.py` into `proxy/{__init__,base,streaming,sync}.py` (tasks/t28-sqlspec-proxy-base-streaming-sync-package.md)
-- [ ] `ch06:t29` — Extract `extensions/sqlspec/proxy/async_driver.py` from `proxy/sync.py` (tasks/t29-sqlspec-proxy-extract-async-driver.md)
-- [ ] `ch06:t30` — Convert `framework/queues/service.py` into `service/{__init__,identity,enqueue,core}.py` and retarget `test_queue_plugin.py` (tasks/t30-queues-service-identity-enqueue-package.md)
-- [ ] `ch06:t31` — Extract `framework/queues/service/{execution,queries}.py` from `service/core.py` (tasks/t31-queues-service-extract-execution-queries.md)
-- [ ] `ch06:t32` — Extract `cli/_convert/{models,rules,visitors}.py` from `cli/_convert_litestar.py` (tasks/t32-cli-convert-models-rules-visitors.md)
-- [ ] `ch06:t33` — Extract `cli/_convert/{rewriter,io,__init__}.py`, update callers, and delete `_convert_litestar.py` (tasks/t33-cli-convert-rewriter-io-switchover.md)
-- [ ] `ch06:t34` — Move `vertebra-http/src/response.rs` to `response/mod.rs` and extract `response/tests.rs` (tasks/t34-http-response-mod-and-tests.md)
-- [ ] `ch06:t35` — Extract `vertebra-http/src/response/{intercepts,ws_upgrade}.rs` (tasks/t35-http-response-intercepts-ws-upgrade.md)
-- [ ] `ch06:t36` — Extract `vertebra-http/src/response/{zpages,encode}.rs` (tasks/t36-http-response-zpages-encode.md)
-- [ ] `ch06:t37` — Move `vertebra-http/src/assets.rs` to `assets/mod.rs` and extract `assets/tests.rs` (tasks/t37-http-assets-mod-and-tests.md)
-- [ ] `ch06:t38` — Extract `vertebra-http/src/assets/{isolation,streaming}.rs` (tasks/t38-http-assets-isolation-streaming.md)
-- [ ] `ch06:t39` — Extract `vertebra-http/src/assets/index.rs` (tasks/t39-http-assets-index.md)
-- [ ] `ch06:t40` — Split `vertebra-http/src/config.rs` into `config/{mod,allowed_hosts,mounts,tests}.rs` (tasks/t40-http-config-mod-and-tests.md)
+- [~] `ch06:t01` — Hoist `vertebra._storage` import in `framework/email/ses.py` onto `import_optional_attr` (tasks/t01-email-ses-hoist-import.md)
+- [~] `ch06:t02` — Extract `framework/app/{offload,discovery,plugins}.py` from `framework/_app.py` (tasks/t02-framework-app-offload-discovery-plugins.md)
+- [~] `ch06:t03` — Extract `framework/app/{routing,core,__init__}.py` from `framework/_app.py` (tasks/t03-framework-app-routing-core-package.md)
+- [~] `ch06:t04` — Switch all Python, Rust `main.rs`, docs, stub, tool, and test imports to `framework/app` and delete `framework/_app.py` (tasks/t04-framework-app-switchover-delete-legacy.md)
+- [~] `ch06:t05` — Extract `server/responses/{media,background,streaming}.py` from `server/_responses.py` (tasks/t05-server-responses-media-background-streaming.md)
+- [~] `ch06:t06` — Extract `server/responses/{coercion,__init__}.py` from `server/_responses.py` (tasks/t06-server-responses-coercion-and-package.md)
+- [~] `ch06:t07` — Switch all callers, `pyproject.toml`, and `finalize.rs` to `server/responses`, retarget test monkeypatches, delete `_responses.py`, and rebuild `_vertebra` (tasks/t07-server-responses-switchover-and-finalize-rs.md)
+- [~] `ch06:t08` — Convert `server/worker.py` into `server/worker/{__init__,lifespan,mounts,runner}.py` and retarget worker tests (tasks/t08-server-worker-package-lifespan-mounts.md)
+- [~] `ch06:t09` — Extract `server/worker/runtime.py` from `server/worker/runner.py` and retarget runtime tests (tasks/t09-server-worker-extract-runtime.md)
+- [~] `ch06:t10` — Extract `testing/{_capture,_base}.py` from `testing/_client.py` (tasks/t10-testing-client-capture-and-base.md)
+- [~] `ch06:t11` — Extract `testing/{_sync,_async}.py`, update `testing/__init__.py`, and delete `testing/_client.py` (tasks/t11-testing-client-sync-async-switchover.md)
+- [~] `ch06:t12` — Extract `framework/security/_plugin/{token_routes,mechanisms,cli}.py` (tasks/t12-security-plugin-token-routes-mechanisms-cli.md)
+- [~] `ch06:t13` — Extract `framework/security/_plugin/{core,__init__}.py`, update callers, and delete `plugin.py` + `_token_endpoints.py` (tasks/t13-security-plugin-core-and-switchover.md)
+- [~] `ch06:t14` — Convert `framework/auth/accounts.py` into `accounts/{__init__,models,tokens,services}.py` reusing `_common.py` (tasks/t14-auth-accounts-models-tokens-package.md)
+- [~] `ch06:t15` — Extract `framework/auth/accounts/{stores,memory}.py` from `accounts/services.py` (tasks/t15-auth-accounts-extract-stores-memory.md)
+- [~] `ch06:t16` — Convert `framework/auth/oauth_accounts.py` into `oauth_accounts/{__init__,models,tokens,services}.py` (tasks/t16-auth-oauth-accounts-models-tokens-package.md)
+- [~] `ch06:t17` — Extract `framework/auth/oauth_accounts/{stores,memory}.py` from `oauth_accounts/services.py` (tasks/t17-auth-oauth-accounts-extract-stores-memory.md)
+- [~] `ch06:t18` — Convert `agent/mcp/oauth_proxy.py` into `oauth_proxy/{__init__,models,proxy}.py` and retarget `test_oauth_proxy.py` (tasks/t18-mcp-oauth-proxy-models-and-proxy.md)
+- [~] `ch06:t19` — Extract `agent/mcp/oauth_proxy/{oidc,verifiers}.py` from `oauth_proxy/proxy.py` (tasks/t19-mcp-oauth-proxy-extract-oidc-verifiers.md)
+- [~] `ch06:t20` — Convert `agent/mcp/client.py` into `client/{__init__,models,http}.py` with sibling exports and `test_mcp_cli.py` retarget (tasks/t20-mcp-client-models-and-http-package.md)
+- [~] `ch06:t21` — Extract `agent/mcp/client/facade.py` from `client/http.py` (tasks/t21-mcp-client-extract-facade.md)
+- [~] `ch06:t22` — Convert `agent/mcp/registry.py` into `registry/{__init__,helpers,discovery,core}.py` (tasks/t22-mcp-registry-helpers-discovery-package.md)
+- [~] `ch06:t23` — Extract `agent/mcp/registry/catalog.py` from `registry/core.py` (tasks/t23-mcp-registry-extract-catalog.md)
+- [~] `ch06:t24` — Convert `agent/a2a/service.py` into `service/{__init__,streaming,v03,core}.py` and retarget A2A tests (tasks/t24-a2a-service-streaming-v03-package.md)
+- [~] `ch06:t25` — Extract `agent/a2a/service/execution.py` from `service/core.py` (tasks/t25-a2a-service-extract-execution.md)
+- [~] `ch06:t26` — Convert `storage/_store.py` into `_store/{__init__,base,sync}.py` and update `verify_wheels.py` sentinel (tasks/t26-storage-store-base-sync-and-wheel-sentinel.md)
+- [~] `ch06:t27` — Extract `storage/_store/async_store.py` from `_store/sync.py` (tasks/t27-storage-store-extract-async.md)
+- [~] `ch06:t28` — Convert `extensions/sqlspec/proxy.py` into `proxy/{__init__,base,streaming,sync}.py` (tasks/t28-sqlspec-proxy-base-streaming-sync-package.md)
+- [~] `ch06:t29` — Extract `extensions/sqlspec/proxy/async_driver.py` from `proxy/sync.py` (tasks/t29-sqlspec-proxy-extract-async-driver.md)
+- [~] `ch06:t30` — Convert `framework/queues/service.py` into `service/{__init__,identity,enqueue,core}.py` and retarget `test_queue_plugin.py` (tasks/t30-queues-service-identity-enqueue-package.md)
+- [~] `ch06:t31` — Extract `framework/queues/service/{execution,queries}.py` from `service/core.py` (tasks/t31-queues-service-extract-execution-queries.md)
+- [~] `ch06:t32` — Extract `cli/_convert/{models,rules,visitors}.py` from `cli/_convert_litestar.py` (tasks/t32-cli-convert-models-rules-visitors.md)
+- [~] `ch06:t33` — Extract `cli/_convert/{rewriter,io,__init__}.py`, update callers, and delete `_convert_litestar.py` (tasks/t33-cli-convert-rewriter-io-switchover.md)
+- [~] `ch06:t34` — Move `vertebra-http/src/response.rs` to `response/mod.rs` and extract `response/tests.rs` (tasks/t34-http-response-mod-and-tests.md)
+- [~] `ch06:t35` — Extract `vertebra-http/src/response/{intercepts,ws_upgrade}.rs` (tasks/t35-http-response-intercepts-ws-upgrade.md)
+- [~] `ch06:t36` — Extract `vertebra-http/src/response/{zpages,encode}.rs` (tasks/t36-http-response-zpages-encode.md)
+- [~] `ch06:t37` — Move `vertebra-http/src/assets.rs` to `assets/mod.rs` and extract `assets/tests.rs` (tasks/t37-http-assets-mod-and-tests.md)
+- [~] `ch06:t38` — Extract `vertebra-http/src/assets/{isolation,streaming}.rs` (tasks/t38-http-assets-isolation-streaming.md)
+- [~] `ch06:t39` — Extract `vertebra-http/src/assets/index.rs` (tasks/t39-http-assets-index.md)
+- [~] `ch06:t40` — Split `vertebra-http/src/config.rs` into `config/{mod,allowed_hosts,mounts,tests}.rs` (tasks/t40-http-config-mod-and-tests.md)
 - [-] `ch06:t41` — Deferred: merged into `ch06:t40` (`config/{allowed_hosts,mounts}.rs`) (tasks/t41-http-config-allowed-hosts-mounts.md)
-- [ ] `ch06:t42` — Split `vertebra-core/src/channel.rs` into `channel/{mod,spsc,mpmc,tests}.rs` (tasks/t42-core-channel-mod-and-tests.md)
+- [~] `ch06:t42` — Split `vertebra-core/src/channel.rs` into `channel/{mod,spsc,mpmc,tests}.rs` (tasks/t42-core-channel-mod-and-tests.md)
 - [-] `ch06:t43` — Deferred: merged into `ch06:t42` (`channel/{spsc,mpmc}.rs`) (tasks/t43-core-channel-spsc-mpmc.md)
-- [ ] `ch06:t44` — Extract `vertebra-core/src/transport/{tests,headers}.rs` from `transport/mod.rs` (tasks/t44-core-transport-tests-and-headers.md)
-- [ ] `ch06:t45` — Extract `vertebra-core/src/transport/{node,snapshot}.rs` from `transport/mod.rs` (tasks/t45-core-transport-node-and-snapshot.md)
-- [ ] `ch06:t46` — Split `vertebra-core/src/broker/cache.rs` into `broker/cache/{mod,layout,ops,tests}.rs` (tasks/t46-core-broker-cache-mod-and-tests.md)
+- [~] `ch06:t44` — Extract `vertebra-core/src/transport/{tests,headers}.rs` from `transport/mod.rs` (tasks/t44-core-transport-tests-and-headers.md)
+- [~] `ch06:t45` — Extract `vertebra-core/src/transport/{node,snapshot}.rs` from `transport/mod.rs` (tasks/t45-core-transport-node-and-snapshot.md)
+- [~] `ch06:t46` — Split `vertebra-core/src/broker/cache.rs` into `broker/cache/{mod,layout,ops,tests}.rs` (tasks/t46-core-broker-cache-mod-and-tests.md)
 - [-] `ch06:t47` — Deferred: merged into `ch06:t46` (`broker/cache/{layout,ops}.rs`) (tasks/t47-core-broker-cache-layout-ops.md)
-- [ ] `ch06:t48` — Split `vertebra-core/src/broker/lease.rs` into `broker/lease/{mod,channels,reclaim,tests}.rs` (tasks/t48-core-broker-lease-mod-and-tests.md)
+- [~] `ch06:t48` — Split `vertebra-core/src/broker/lease.rs` into `broker/lease/{mod,channels,reclaim,tests}.rs` (tasks/t48-core-broker-lease-mod-and-tests.md)
 - [-] `ch06:t49` — Deferred: merged into `ch06:t48` (`broker/lease/{channels,reclaim}.rs`) (tasks/t49-core-broker-lease-channels-reclaim.md)
-- [ ] `ch06:t50` — Move `vertebra-core/src/bridge.rs` to `bridge/mod.rs` and extract `bridge/tests.rs` (tasks/t50-core-bridge-mod-and-tests.md)
+- [~] `ch06:t50` — Move `vertebra-core/src/bridge.rs` to `bridge/mod.rs` and extract `bridge/tests.rs` (tasks/t50-core-bridge-mod-and-tests.md)
 - [-] `ch06:t51` — Deferred: dropped unneeded `bridge/types.rs` split (`bridge/` stays `mod.rs` + `tests.rs`) (tasks/t51-core-bridge-types.md)
 - [-] `ch06:t52` — Deferred: merged into `ch06:t53` (`vertebra-py/src/transport/{mod,stream,submit,tests}.rs`) (tasks/t52-py-transport-mod-and-tests.md)
-- [ ] `ch06:t53` — Split `vertebra-py/src/transport.rs` into `transport/{mod,stream,submit,tests}.rs`, rebuild `_vertebra`, and run stubtest (tasks/t53-py-transport-stream-submit.md)
-- [ ] `ch06:t54` — Extract `vertebra-postgres/src/replication/{tests,py_bridge}.rs` from `replication/mod.rs` (tasks/t54-postgres-replication-tests-py-bridge.md)
-- [ ] `ch06:t55` — Extract `vertebra-postgres/src/replication/preflight.rs`, rebuild `_postgres`, and run `make postgres-test` (tasks/t55-postgres-replication-preflight.md)
+- [~] `ch06:t53` — Split `vertebra-py/src/transport.rs` into `transport/{mod,stream,submit,tests}.rs`, rebuild `_vertebra`, and run stubtest (tasks/t53-py-transport-stream-submit.md)
+- [~] `ch06:t54` — Extract `vertebra-postgres/src/replication/{tests,py_bridge}.rs` from `replication/mod.rs` (tasks/t54-postgres-replication-tests-py-bridge.md)
+- [~] `ch06:t55` — Extract `vertebra-postgres/src/replication/preflight.rs`, rebuild `_postgres`, and run `make postgres-test` (tasks/t55-postgres-replication-preflight.md)
 
 ### Chapter Verification Commands
 
@@ -370,8 +370,4 @@ uv run --no-sync pytest src/py/tests/unit/framework/ src/py/tests/unit/server/ s
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **Chapter State**: `status: stable`, `state: planned` (`planning_status: complete`, `planning_quality: standard`, `plan_revision: 2`, `plan_commit: ac9f8e6`).
-- **Completed Tasks**: `0 / 49` active (`6` deferred: `ch06:t41`, `ch06:t43`, `ch06:t47`, `ch06:t49`, `ch06:t51`, `ch06:t52`).
-- **Next Ready Tasks (Step 1)**: `ch06:t02`, `ch06:t05`, `ch06:t16`, `ch06:t20`, `ch06:t24`, `ch06:t26`, `ch06:t28`, `ch06:t30`, `ch06:t32`, `ch06:t42`.
-- **Remaining Tasks**: 49 active tasks (`ch06:t01`–`ch06:t40`, `ch06:t42`, `ch06:t44`–`ch06:t46`, `ch06:t48`, `ch06:t50`, `ch06:t53`–`ch06:t55`).
-- **Resolved Decision**: `src/py/vertebra/framework/auth/oauth_accounts.py` splits into `src/py/vertebra/framework/auth/oauth_accounts/{__init__,models,tokens,stores,memory,services}.py` so it coexists beside existing `framework/auth/oauth.py` with zero module shadowing.
+The 49 implementation worksheets track package and module splits. Preserve the shared auth codecs and response submission paths. The six deferred worksheets are covered by the consolidated tasks.

@@ -6,7 +6,7 @@ title: "Extract testing/{_sync,_async}.py, update testing/__init__.py, and delet
 description: "Move SyncTestClient and create_test_client into testing/_sync.py, AsyncTestClient and create_async_test_client into testing/_async.py, update testing/__init__.py, and delete testing/_client.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -28,8 +28,8 @@ estimated_loc: 210
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: testing-client
@@ -88,3 +88,5 @@ uv run --no-sync pytest src/py/tests/unit/testing/test_client.py src/py/tests/un
 - `src/py/vertebra/testing/_client.py` is deleted and replaced by `_base.py`, `_sync.py`, `_async.py`, and `_capture.py`.
 - `vertebra.testing` public exports (`SyncTestClient`, `AsyncTestClient`, `create_test_client`, `create_async_test_client`) are unchanged.
 - All static checks and testing suites pass.
+
+Retarget the telemetry test import of `_CapturedDirectResult` to `testing._capture`.

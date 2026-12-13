@@ -6,7 +6,7 @@ title: "Extract A2UI types and copy-on-write JSON Pointer mutation module"
 description: "Extract A2UI v1.0 constants and types into src/agent/a2ui/types.ts and implement O(path_depth) copy-on-write JSON Pointer upsert and delete helpers in src/agent/a2ui/pointer.ts preserving untouched sibling references."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: c53f4172
 sources:
   - id: ts-a2ui
     resource: "repo:src/ts/vertebra-client/src/agent/a2ui.ts::A2UISurfaceStore"

@@ -6,7 +6,7 @@ title: "Enable full tsup minification without wheel sourcemaps and verify all 18
 description: "Set minify: true and sourcemap: false in tsup.config.ts, strip .map files in scripts/sync-bundle.mjs, rebuild and sync src/py/vertebra/server/_js/bundle/, and assert all 18 root barrel export groups, zero .map artifacts, zero decorator helper chunks, and lazy WebSocket chunk splitting."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: integration_acceptance
 depends_on:
@@ -36,7 +36,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: c53f4172
 sources:
   - id: ts-tsup
     resource: "repo:src/ts/vertebra-client/tsup.config.ts"

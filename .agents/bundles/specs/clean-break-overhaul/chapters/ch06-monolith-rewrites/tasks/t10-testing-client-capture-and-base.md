@@ -6,7 +6,7 @@ title: "Extract testing/{_capture,_base}.py from testing/_client.py"
 description: "Extract response capture primitives into testing/_capture.py and _BaseTestClient into testing/_base.py while preserving ch01 PyO3 Router and ch04 TestResponseSink integration."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -24,8 +24,8 @@ estimated_loc: 240
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: testing-client

@@ -6,7 +6,7 @@ title: "Split A2UI store and HTML renderer behind thin src/agent/a2ui.ts barrel"
 description: "Extract A2UI projection/HTML rendering into src/agent/a2ui/render.ts and A2UISurfaceStore into src/agent/a2ui/store.ts wired to the CoW pointer helpers, and shrink src/agent/a2ui.ts to a thin re-export barrel preserving all public exports."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: c53f4172
 sources:
   - id: ts-a2ui
     resource: "repo:src/ts/vertebra-client/src/agent/a2ui.ts::A2UISurfaceStore"

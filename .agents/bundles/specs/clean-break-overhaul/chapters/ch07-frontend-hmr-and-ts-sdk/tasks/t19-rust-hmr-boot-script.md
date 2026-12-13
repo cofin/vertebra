@@ -6,7 +6,7 @@ title: "Serve GET and HEAD /__vertebra/hmr-boot.js from Rust hmr.rs in dev mode"
 description: "Add the CSP-safe external boot module /__vertebra/hmr-boot.js to the Rust HMR control plane: GET and HEAD return the script that imports initHotReload from /__vertebra/client/hmr/index.js with Cache-Control: no-store and an exact Content-Length, and other methods return 405 with Allow: GET, HEAD."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: ea74084
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6be10342
 sources:
   - id: http-hmr
     resource: "repo:src/rs/vertebra-http/src/hmr.rs::handle"
@@ -125,3 +125,5 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http hmr -q
 - With `dev_mode` set, `GET /__vertebra/hmr-boot.js` returns the boot module with `Cache-Control: no-store` and an exact `Content-Length`, and `HEAD` returns the same headers with an empty body.
 - Other methods on the path return `405` with `Allow: GET, HEAD`, and the path returns `404` outside dev mode.
 - `cargo fmt --check`, `cargo clippy -p vertebra-http --all-targets -- -D warnings`, and `cargo test -p vertebra-http hmr` pass.
+
+The boot module imports the wheel SDK. Rust dev mode serves JS files from the explicit VERTEBRA_DEV_CLIENT_DIR set by the CLI. Validate path containment, method and metadata. Verify the entry and its imported chunks.

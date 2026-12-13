@@ -6,7 +6,7 @@ title: "Extract framework/queues/service/{execution,queries}.py from service/cor
 description: "Extract task execution, DI resolution, cancellation, result persistence into execution.py and task/result/DLQ/statistics coercion and introspection helpers into queries.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -25,8 +25,8 @@ estimated_loc: 230
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: queues-service

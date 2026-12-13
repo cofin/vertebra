@@ -6,7 +6,7 @@ title: "Extract agent/a2a/service/execution.py from service/core.py"
 description: "Extract task execution, settlement, cancellation, agent card resolution, A2UI artifact builders, and push validation helpers out of agent/a2a/service/core.py into execution.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -24,8 +24,8 @@ estimated_loc: 220
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: a2a-service

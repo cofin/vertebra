@@ -6,7 +6,7 @@ title: "Switch all callers, pyproject.toml, and finalize.rs to server/responses,
 description: "Atomically migrate every vertebra.server._responses import across src/py, src/rs/vertebra-py/src/asgi/finalize.rs, and pyproject.toml BLE001 per-file-ignores to vertebra.server.responses, retarget test monkeypatches to defining submodules, delete _responses.py, and rebuild _vertebra."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: high
 verification_strategy: characterization
 depends_on:
@@ -74,8 +74,8 @@ estimated_loc: 210
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: server-responses

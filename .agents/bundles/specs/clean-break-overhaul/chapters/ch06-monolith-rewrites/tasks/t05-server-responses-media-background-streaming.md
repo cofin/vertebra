@@ -6,7 +6,7 @@ title: "Extract server/responses/{media,background,streaming}.py from server/_re
 description: "Create media, background, and streaming submodules under src/py/vertebra/server/responses/ preserving all ch01-ch05 response encoding, direct-submit, and streaming behavior."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: high
 verification_strategy: characterization
 depends_on: []
@@ -24,8 +24,8 @@ estimated_loc: 240
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: server-responses

@@ -6,7 +6,7 @@ title: "Split vertebra-core/src/channel.rs into channel/{mod,spsc,mpmc,tests}.rs
 description: "Convert vertebra-core/src/channel.rs into channel/mod.rs, split SpscRing/SlotView into channel/spsc.rs and MpmcRing/MpmcSlotView into channel/mpmc.rs, and extract the inline #[cfg(test)] suite into channel/tests.rs in one cohesive job."
 worksheet_format: compact
 status: stable
-state: pending
+state: in_progress
 priority: high
 verification_strategy: characterization
 depends_on: []
@@ -27,8 +27,8 @@ estimated_loc: 265
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: codex:clean-break-ch06
+claimed_at: 2026-12-13T07:18:41Z
 commit: null
 sources:
   - id: core-channel
