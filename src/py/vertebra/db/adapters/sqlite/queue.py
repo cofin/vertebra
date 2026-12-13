@@ -1,35 +1,39 @@
 """SQLite-backed synchronous and asynchronous queue stores with atomic BEGIN IMMEDIATE claims."""
 
-from __future__ import annotations
-
-import time
 import uuid
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra.db.driver._queue_rows import (
+    normalize_job_ids,
     parse_headers,
     parse_table_identifier,
-    row_to_reservation,
+    resolve_companion_table,
+    row_to_queue_entry,
     serialize_headers,
     to_optional_bytes,
     to_optional_int,
+    validate_positive_limit,
+)
+from vertebra.db.driver._sql_queue import (
+    BaseAsyncSqlQueueStore,
+    BaseSyncSqlQueueStore,
+    SqlQueueDialect,
+    SqlStatement,
+    _BaseSqlQueueStore,
 )
 from vertebra.db.driver.capabilities import (
     AsyncQueueCancelRequestCapable,
     AsyncQueueReleaseCapable,
-    AsyncQueueStore,
     QueueEntry,
     QueueHeartbeatResult,
     QueueReservation,
     SyncQueueCancelRequestCapable,
     SyncQueueReleaseCapable,
-    SyncQueueStore,
 )
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
-
     from vertebra.db.adapters.sqlite._async import AsyncSQLiteDriver
     from vertebra.db.adapters.sqlite._sync import SyncSQLiteDriver
 
@@ -39,44 +43,121 @@ __all__ = (
 )
 
 
-class _BaseSQLiteQueueStore:
+class _BaseSQLiteQueueStore(_BaseSqlQueueStore):
     """Shared SQL builders and row normalization for synchronous and asynchronous SQLite queue stores."""
 
-    __slots__ = (
-        "_dlq_table_name",
-        "_driver",
-        "_events_table_name",
-        "_lease_table_name",
-        "_table_name",
-        "_unique_keys_table_name",
+    __slots__ = ("_dlq_table_name", "_events_table_name")
+    _sql_dialect = SqlQueueDialect(
+        "sqlite",
+        "qmark",
+        id_column="task_id",
+        lease_key_column="lease_name",
+        lease_owner_column="holder_id",
+        supports_returning=True,
+        has_dlq_table=True,
     )
-
-    _driver: Any
-    _table_name: str
     _dlq_table_name: str
-    _lease_table_name: str
-    _unique_keys_table_name: str
     _events_table_name: str
 
-    @property
-    def table_name(self) -> str:
-        """Return the resolved queue jobs table identifier."""
-        return self._table_name
+    def _select_entry_columns(self) -> str:
+        return _ENTRY_SELECT_COLUMNS
+
+    def _decode_entry(self, row: Mapping[str, Any]) -> QueueEntry:
+        entry = row_to_queue_entry(row, id_column="task_id", max_attempts_column="max_retries")
+        lane = row.get("lane")
+        if lane is not None and str(lane) != entry.queue:
+            entry.headers.setdefault("lane", str(lane))
+        return entry
+
+    def _sorted_claimed_entries(self, rows: list[dict[str, Any]]) -> list[QueueEntry]:
+        """Sort claimed RETURNING rows by priority DESC, created_at_ms ASC, and insertion rowid."""
+        ordered = sorted(
+            rows,
+            key=lambda row: (
+                -int(row.get("priority") or 0),
+                int(row.get("created_at_ms") or 0),
+                int(row.get("_rowid") or 0),
+            ),
+        )
+        return [self._decode_entry(row) for row in ordered]
+
+    def _renew_claims_sql(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> SqlStatement:
+        sql, params = self._heartbeat_sql(job_ids, worker_id=worker_id, lease_seconds=lease_seconds)
+        return f"{sql} RETURNING task_id, cancel_requested", params
+
+    def _list_entries_sql(self, queue: str | None, status: str | None, limit: int) -> SqlStatement:
+        conditions: list[str] = []
+        params: list[Any] = []
+        if queue is not None:
+            conditions.append("(queue = ? OR lane = ?)")
+            params.extend((queue, queue))
+        if status is not None:
+            conditions.append("status = ?")
+            params.append(status)
+        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        params.append(limit)
+        sql = f"""
+        SELECT {_ENTRY_SELECT_COLUMNS}
+        FROM {self._table_name}
+        {where_clause}
+        ORDER BY created_at_ms ASC, rowid ASC
+        LIMIT ?
+        """
+        return sql, tuple(params)
+
+    def _get_entry_by_key_sql(self, key: str, queue: str | None) -> SqlStatement:
+        params: list[Any] = [key, key]
+        queue_filter = ""
+        if queue is not None:
+            params.extend((queue, queue))
+            queue_filter = "AND (j.queue = ? OR j.lane = ?)"
+        sql = f"""
+        SELECT {_JOINED_ENTRY_SELECT_COLUMNS}
+        FROM {self._table_name} j
+        LEFT JOIN {self._unique_keys_table_name} u ON u.task_id = j.task_id
+        WHERE (u.unique_key = ? OR j.idempotency_key = ?)
+        {queue_filter}
+        ORDER BY j.created_at_ms DESC, j.rowid DESC
+        LIMIT 1
+        """
+        return sql, tuple(params)
+
+    def _interrupt_task_sql(self, job_id: str, *, error: str | None) -> SqlStatement:
+        now_ms = self._now_ms()
+        sql = (
+            f"UPDATE {self._table_name} SET status = 'cancelled', cancel_requested = 1, lease_until_ms = 0, "
+            "worker_id = NULL, completed_at_ms = ?, updated_at_ms = ?"
+        )
+        where = " WHERE task_id = ? AND status IN ('ready', 'scheduled', 'claimed')"
+        if error is None:
+            return sql + where, (now_ms, now_ms, job_id)
+        return sql + ", error = ?" + where, (now_ms, now_ms, error, job_id)
+
+    def _expire_overdue_sql(self, now_ms: int, limit: int | None) -> SqlStatement:
+        predicate = "status IN ('ready', 'scheduled', 'claimed') AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?"
+        params: tuple[int, ...] = (now_ms, now_ms, now_ms)
+        if limit is not None:
+            predicate = f"task_id IN (SELECT task_id FROM {self._table_name} WHERE {predicate} ORDER BY expires_at_ms ASC LIMIT ?)"
+            params += (limit,)
+        sql = (
+            f"UPDATE {self._table_name} SET status = 'expired', lease_until_ms = 0, worker_id = NULL, "
+            f"completed_at_ms = ?, updated_at_ms = ? WHERE {predicate}"
+        )
+        return sql, params
+
+    def _next_due_delay_sql(self, queues: Sequence[str], *, now_ms: int) -> SqlStatement:
+        placeholders = _placeholders(len(queues))
+        sql = (
+            f"SELECT MIN(scheduled_at_ms) AS min_sched FROM {self._table_name} "
+            f"WHERE (queue IN ({placeholders}) OR lane IN ({placeholders})) "
+            "AND status IN ('ready', 'scheduled') AND scheduled_at_ms > ?"
+        )
+        return sql, (*queues, *queues, now_ms)
 
     @property
     def dlq_table_name(self) -> str:
         """Return the resolved dead-letter queue table identifier."""
         return self._dlq_table_name
-
-    @property
-    def lease_table_name(self) -> str:
-        """Return the resolved distributed leases table identifier."""
-        return self._lease_table_name
-
-    @property
-    def unique_keys_table_name(self) -> str:
-        """Return the resolved unique identity keys table identifier."""
-        return self._unique_keys_table_name
 
     @property
     def events_table_name(self) -> str:
@@ -93,23 +174,14 @@ class _BaseSQLiteQueueStore:
         unique_keys_table_name: str | None = None,
         events_table_name: str | None = None,
     ) -> None:
-        self._driver = driver
-        schema, bare_table = parse_table_identifier(table_name, "table_name")
-        self._table_name = f"{schema}.{bare_table}" if schema is not None else bare_table
-        self._dlq_table_name = _resolve_companion_table(dlq_table_name, "dlq_table_name", schema, "vertebra_queue_dlq")
-        self._lease_table_name = _resolve_companion_table(
-            lease_table_name, "lease_table_name", schema, "vertebra_queue_leases"
+        self._init_sql_store(
+            driver, table_name, lease_table_name=lease_table_name, unique_keys_table_name=unique_keys_table_name
         )
-        self._unique_keys_table_name = _resolve_companion_table(
-            unique_keys_table_name, "unique_keys_table_name", schema, "vertebra_queue_unique_keys"
-        )
-        self._events_table_name = _resolve_companion_table(
+        schema = self._table_name.rpartition(".")[0] or None
+        self._dlq_table_name = resolve_companion_table(dlq_table_name, "dlq_table_name", schema, "vertebra_queue_dlq")
+        self._events_table_name = resolve_companion_table(
             events_table_name, "events_table_name", schema, "vertebra_queue_events"
         )
-
-    @staticmethod
-    def _now_ms() -> int:
-        return int(time.time() * 1000)
 
     def _schema_script(self) -> str:
         busy_timeout = max(int(getattr(self._driver.config, "busy_timeout_ms", 5000)), 5000)
@@ -392,35 +464,6 @@ class _BaseSQLiteQueueStore:
         )
         return sql, (new_status, sched_ms, now_ms, job_id, attempt)
 
-    def _heartbeat_sql(
-        self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
-    ) -> tuple[str, tuple[Any, ...]]:
-        ids = _normalize_job_ids(job_ids)
-        now_ms = self._now_ms()
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
-        placeholders = _placeholders(len(ids))
-        sql = (
-            f"UPDATE {self._table_name} "
-            "SET lease_until_ms = ?, heartbeat_at_ms = ?, updated_at_ms = ? "
-            f"WHERE task_id IN ({placeholders}) AND worker_id = ? AND status = 'claimed'"
-        )
-        return sql, (lease_until_ms, now_ms, now_ms, *ids, worker_id)
-
-    def _renew_claims_sql(
-        self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
-    ) -> tuple[str, tuple[Any, ...]]:
-        ids = _normalize_job_ids(job_ids)
-        now_ms = self._now_ms()
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
-        placeholders = _placeholders(len(ids))
-        sql = (
-            f"UPDATE {self._table_name} "
-            "SET lease_until_ms = ?, heartbeat_at_ms = ?, updated_at_ms = ? "
-            f"WHERE task_id IN ({placeholders}) AND worker_id = ? AND status = 'claimed' "
-            "RETURNING task_id, cancel_requested"
-        )
-        return sql, (lease_until_ms, now_ms, now_ms, *ids, worker_id)
-
     def _reap_stale_ops(
         self, *, lease_seconds: float = 300.0, now_ms: int | None = None
     ) -> list[tuple[str, str, tuple[Any, ...]]]:
@@ -465,7 +508,6 @@ class _BaseSQLiteQueueStore:
         ]
 
     def _promote_scheduled_sql(self, *, limit: int, now_ms: int | None = None) -> tuple[str, tuple[Any, ...]]:
-        _validate_positive_limit(limit)
         cutoff_ms = now_ms if now_ms is not None else self._now_ms()
         sql = f"""
         UPDATE {self._table_name}
@@ -581,8 +623,8 @@ class _BaseSQLiteQueueStore:
         ]
 
     def _cleanup_terminal_ops(self, *, before_ms: int, limit: int | None) -> list[tuple[str, str, tuple[Any, ...]]]:
-        _validate_positive_limit(limit)
         if limit is not None:
+            validate_positive_limit(limit)
             delete_jobs_sql = f"""
             DELETE FROM {self._table_name}
             WHERE task_id IN (
@@ -628,7 +670,7 @@ class _BaseSQLiteQueueStore:
         limit: int,
         offset: int,
     ) -> list[tuple[str, str, tuple[Any, ...]]]:
-        _validate_positive_limit(limit)
+        validate_positive_limit(limit)
         if offset < 0:
             msg = f"offset must be non-negative, got {offset!r}"
             raise ValueError(msg)
@@ -791,7 +833,7 @@ class _BaseSQLiteQueueStore:
         after_sequence: int | None,
         limit: int,
     ) -> tuple[str, tuple[Any, ...]]:
-        _validate_positive_limit(limit)
+        validate_positive_limit(limit)
         conditions: list[str] = []
         params: list[Any] = []
         if task_id is not None:
@@ -815,7 +857,7 @@ class _BaseSQLiteQueueStore:
 
 class SyncSQLiteQueueStore(
     _BaseSQLiteQueueStore,
-    SyncQueueStore,
+    BaseSyncSqlQueueStore,
     SyncQueueReleaseCapable,
     SyncQueueCancelRequestCapable,
 ):
@@ -823,11 +865,11 @@ class SyncSQLiteQueueStore(
 
     __slots__ = ()
 
-    _driver: SyncSQLiteDriver
+    _driver: "SyncSQLiteDriver"
 
     def __init__(
         self,
-        driver: SyncSQLiteDriver,
+        driver: "SyncSQLiteDriver",
         *,
         table_name: str = "vertebra_queue_jobs",
         dlq_table_name: str | None = None,
@@ -860,10 +902,6 @@ class SyncSQLiteQueueStore(
         results = self._driver.execute_pipeline(ops)
         return _resolve_enqueue_result(jid, results)
 
-    def enqueue_many(self, entries: Sequence[QueueEntry]) -> list[str]:
-        """Bulk-enqueue job entries and return their assigned identifiers."""
-        return [self.enqueue(entry) for entry in entries]
-
     def claim(
         self,
         queues: Sequence[str],
@@ -873,7 +911,7 @@ class SyncSQLiteQueueStore(
         lease_seconds: float = 30.0,
     ) -> list[QueueEntry]:
         """Atomically expire overdue jobs, promote due scheduled jobs, and claim up to limit ready jobs."""
-        _validate_positive_limit(limit)
+        validate_positive_limit(limit)
         if not queues:
             return []
         ops = self._claim_ops(
@@ -885,7 +923,7 @@ class SyncSQLiteQueueStore(
         )
         results = self._driver.execute_pipeline(ops)
         rows = cast("list[dict[str, Any]]", results[2])
-        return _sorted_claimed_entries(rows)
+        return self._sorted_claimed_entries(rows)
 
     def ack(
         self,
@@ -923,30 +961,6 @@ class SyncSQLiteQueueStore(
         results = self._driver.execute_pipeline(ops)
         return int(results[0]) > 0
 
-    def release(
-        self,
-        job_id: str,
-        *,
-        attempt: int,
-        worker_id: str | None = None,
-        delay_seconds: float | None = None,
-    ) -> bool:
-        """Return a claimed job to ready or scheduled status without incrementing attempt."""
-        return bool(
-            self._driver.execute(
-                *self._release_sql(job_id, attempt=attempt, worker_id=worker_id, delay_seconds=delay_seconds)
-            )
-            > 0
-        )
-
-    def heartbeat(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
-        """Extend the visibility lease for active (job_ids, worker_id) claims."""
-        if not job_ids:
-            return 0
-        return int(
-            self._driver.execute(*self._heartbeat_sql(job_ids, worker_id=worker_id, lease_seconds=lease_seconds))
-        )
-
     def request_cancel(self, job_id: str) -> bool:
         """Flag an active claimed job as cancel-requested without clearing its worker lease."""
         sql = f"UPDATE {self._table_name} SET cancel_requested = 1, updated_at_ms = ? WHERE task_id = ? AND status = 'claimed'"
@@ -954,7 +968,7 @@ class SyncSQLiteQueueStore(
 
     def renew_claims(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> QueueHeartbeatResult:
         """Renew leases for job_ids and report renewed, missed, and cancel-requested jobs."""
-        ids = _normalize_job_ids(job_ids)
+        ids = normalize_job_ids(job_ids)
         if not ids:
             return QueueHeartbeatResult()
         rows = self._driver.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
@@ -964,10 +978,6 @@ class SyncSQLiteQueueStore(
         """Reap expired claims back to ready status or dead-letter exhausted attempts."""
         results = self._driver.execute_pipeline(self._reap_stale_ops(lease_seconds=lease_seconds, now_ms=now_ms))
         return int(results[1])
-
-    def promote_scheduled(self, *, limit: int = 100, now_ms: int | None = None) -> int:
-        """Promote due scheduled jobs into ready status."""
-        return int(self._driver.execute(*self._promote_scheduled_sql(limit=limit, now_ms=now_ms)))
 
     def cancel(self, job_id: str) -> bool:
         """Cancel a ready, scheduled, or claimed job."""
@@ -984,14 +994,6 @@ class SyncSQLiteQueueStore(
         if not rows:
             return None
         return to_optional_bytes(rows[0].get("payload"))
-
-    def get_entry(self, job_id: str) -> QueueEntry | None:
-        """Retrieve a specific queue entry by job_id."""
-        row = self._driver.select_one_or_none(
-            f"SELECT {_ENTRY_SELECT_COLUMNS} FROM {self._table_name} WHERE task_id = ?",
-            (job_id,),
-        )
-        return _row_to_entry(row) if row is not None else None
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
         """Retrieve full task metadata and status fields for task_id."""
@@ -1015,17 +1017,6 @@ class SyncSQLiteQueueStore(
         """Persist raw result bytes onto an existing task record."""
         sql = f"UPDATE {self._table_name} SET result = ?, updated_at_ms = ? WHERE task_id = ?"
         return bool(self._driver.execute(sql, (result, self._now_ms(), task_id)) > 0)
-
-    def list_entries(
-        self,
-        queue: str | None = None,
-        *,
-        status: str | None = None,
-        limit: int = 100,
-    ) -> list[QueueEntry]:
-        """List queue entries matching optional queue and status up to limit."""
-        sql, params = _build_list_entries_sql_and_params(self._table_name, queue, status, limit)
-        return [_row_to_entry(row) for row in self._driver.select(sql, params)]
 
     def list_tasks(
         self,
@@ -1064,7 +1055,7 @@ class SyncSQLiteQueueStore(
 
     def list_dlq(self, limit: int = 100) -> list[dict[str, Any]]:
         """List dead-letter queue records ordered by most recent failure first."""
-        _validate_positive_limit(limit)
+        validate_positive_limit(limit)
         sql = (
             f"SELECT dlq_id, task_id, lane, queue, task_name, payload, headers, error, failed_at_ms "
             f"FROM {self._dlq_table_name} ORDER BY failed_at_ms DESC, rowid DESC LIMIT ?"
@@ -1083,7 +1074,7 @@ class SyncSQLiteQueueStore(
         """Atomically remove and return a dead-lettered queue entry by job_id."""
         results = self._driver.execute_pipeline(self._pop_dead_letter_ops(job_id))
         rows = cast("list[dict[str, Any]]", results[0])
-        return _row_to_entry(rows[0]) if rows else None
+        return self._decode_entry(rows[0]) if rows else None
 
     def cleanup_terminal(self, *, before_ms: int, limit: int | None = None) -> int:
         """Delete oldest terminal records before before_ms while preserving forever reservations."""
@@ -1094,14 +1085,6 @@ class SyncSQLiteQueueStore(
         """Purge terminal tasks older than older_than_seconds (or all terminal tasks when None)."""
         before_ms = _compute_purge_cutoff_ms(self._now_ms(), older_than_seconds)
         return self.cleanup_terminal(before_ms=before_ms, limit=limit)
-
-    def get_entry_by_key(self, key: str, *, queue: str | None = None) -> QueueEntry | None:
-        """Retrieve the most recent queue entry matching an idempotency key or unique reservation."""
-        sql, params = _build_get_entry_by_key_sql_and_params(
-            self._table_name, key, queue, unique_keys_table_name=self._unique_keys_table_name
-        )
-        row = self._driver.select_one_or_none(sql, params)
-        return _row_to_entry(row) if row is not None else None
 
     def reserve_identity(
         self,
@@ -1130,90 +1113,13 @@ class SyncSQLiteQueueStore(
                 return existing
         return self.get_reservation(key)
 
-    def get_reservation(self, key: str) -> QueueReservation | None:
-        """Retrieve an active identity reservation for key, or None."""
-        row = self._driver.select_one_or_none(*self._get_reservation_sql(key))
-        return row_to_reservation(row) if row is not None else None
-
     def has_identity(self, key: str) -> bool:
         """Return True if an active identity reservation exists for key."""
         return self.get_reservation(key) is not None
 
-    def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
-        """Release an identity reservation, optionally fenced by expected_job_id."""
-        if expected_job_id is not None:
-            sql = f"DELETE FROM {self._unique_keys_table_name} WHERE unique_key = ? AND task_id = ?"
-            return bool(self._driver.execute(sql, (key, expected_job_id)) > 0)
-        sql = f"DELETE FROM {self._unique_keys_table_name} WHERE unique_key = ?"
-        return bool(self._driver.execute(sql, (key,)) > 0)
-
-    def assign_worker(self, job_id: str, *, worker_id: str, attempt: int) -> bool:
-        """Record worker_id assignment for an active fenced claim."""
-        sql = (
-            f"UPDATE {self._table_name} SET worker_id = ?, updated_at_ms = ? "
-            "WHERE task_id = ? AND attempt = ? AND status = 'claimed'"
-        )
-        return bool(self._driver.execute(sql, (worker_id, self._now_ms(), job_id, attempt)) > 0)
-
-    def touch_heartbeats(self, job_ids: Sequence[str], *, heartbeat_at_ms: int) -> int:
-        """Update heartbeat_at_ms for active claimed jobs and return updated count."""
-        ids = _normalize_job_ids(job_ids)
-        if not ids:
-            return 0
-        placeholders = _placeholders(len(ids))
-        sql = (
-            f"UPDATE {self._table_name} SET heartbeat_at_ms = ?, updated_at_ms = ? "
-            f"WHERE status = 'claimed' AND task_id IN ({placeholders})"
-        )
-        return int(self._driver.execute(sql, (heartbeat_at_ms, self._now_ms(), *ids)))
-
-    def null_heartbeats(self, job_ids: Sequence[str]) -> int:
-        """Clear heartbeat_at_ms for the given job_ids and return updated count."""
-        ids = _normalize_job_ids(job_ids)
-        if not ids:
-            return 0
-        placeholders = _placeholders(len(ids))
-        sql = (
-            f"UPDATE {self._table_name} SET heartbeat_at_ms = NULL, updated_at_ms = ? WHERE task_id IN ({placeholders})"
-        )
-        return int(self._driver.execute(sql, (self._now_ms(), *ids)))
-
-    def interrupt_task(self, job_id: str, *, error: str | None = None) -> bool:
-        """Interrupt a ready, scheduled, or claimed job with optional error detail."""
-        sql, params = _build_interrupt_task_sql_and_params(self._table_name, job_id, error, self._now_ms())
-        return bool(self._driver.execute(sql, params) > 0)
-
-    def expire_overdue(self, *, now_ms: int, limit: int | None = None) -> int:
-        """Mark overdue jobs with expires_at_ms <= now_ms as expired up to limit."""
-        sql, params = _build_expire_overdue_sql_and_params(self._table_name, now_ms, limit)
-        return int(self._driver.execute(sql, params))
-
-    def next_due_delay(self, queues: Sequence[str]) -> float | None:
-        """Return the delay in seconds until the next scheduled job is due, or None."""
-        if not queues:
-            return None
-        queue_list = list(queues)
-        placeholders = _placeholders(len(queue_list))
-        now_ms = self._now_ms()
-        sql = (
-            f"SELECT MIN(scheduled_at_ms) AS min_sched FROM {self._table_name} "
-            f"WHERE (queue IN ({placeholders}) OR lane IN ({placeholders})) "
-            "AND status IN ('ready', 'scheduled') AND scheduled_at_ms > ?"
-        )
-        row = self._driver.select_one_or_none(sql, (*queue_list, *queue_list, now_ms))
-        if row is None or row.get("min_sched") is None:
-            return None
-        return max(0.0, (int(row["min_sched"]) - now_ms) / 1000.0)
-
     def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Reserve an idempotency key for ttl_seconds."""
         return len(self._driver.select(*self._reserve_unique_key_sql(key, ttl_seconds))) > 0
-
-    def release_unique_key(self, key: str) -> bool:
-        """Release an idempotency key reservation."""
-        return bool(
-            self._driver.execute(f"DELETE FROM {self._unique_keys_table_name} WHERE unique_key = ?", (key,)) > 0
-        )
 
     def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
         """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
@@ -1222,16 +1128,6 @@ class SyncSQLiteQueueStore(
     def renew_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
         """Extend an active distributed leader lease held by owner_id."""
         return bool(self._driver.execute(*self._renew_lease_sql(lease_key, owner_id, ttl_seconds)) > 0)
-
-    def release_lease(self, lease_key: str, *, owner_id: str) -> bool:
-        """Release a held distributed leader lease."""
-        return bool(
-            self._driver.execute(
-                f"DELETE FROM {self._lease_table_name} WHERE lease_name = ? AND holder_id = ?",
-                (lease_key, owner_id),
-            )
-            > 0
-        )
 
     def append_event(
         self,
@@ -1275,14 +1171,10 @@ class SyncSQLiteQueueStore(
         )
         return [_normalize_event_row(row) for row in rows]
 
-    def close(self) -> None:
-        """Close the backing synchronous SQLite driver."""
-        self._driver.close()
-
 
 class AsyncSQLiteQueueStore(
     _BaseSQLiteQueueStore,
-    AsyncQueueStore,
+    BaseAsyncSqlQueueStore,
     AsyncQueueReleaseCapable,
     AsyncQueueCancelRequestCapable,
 ):
@@ -1290,11 +1182,11 @@ class AsyncSQLiteQueueStore(
 
     __slots__ = ()
 
-    _driver: AsyncSQLiteDriver
+    _driver: "AsyncSQLiteDriver"
 
     def __init__(
         self,
-        driver: AsyncSQLiteDriver,
+        driver: "AsyncSQLiteDriver",
         *,
         table_name: str = "vertebra_queue_jobs",
         dlq_table_name: str | None = None,
@@ -1327,10 +1219,6 @@ class AsyncSQLiteQueueStore(
         results = await self._driver.execute_pipeline(ops)
         return _resolve_enqueue_result(jid, results)
 
-    async def enqueue_many(self, entries: Sequence[QueueEntry]) -> list[str]:
-        """Bulk-enqueue job entries and return their assigned identifiers."""
-        return [await self.enqueue(entry) for entry in entries]
-
     async def claim(
         self,
         queues: Sequence[str],
@@ -1340,7 +1228,7 @@ class AsyncSQLiteQueueStore(
         lease_seconds: float = 30.0,
     ) -> list[QueueEntry]:
         """Atomically expire overdue jobs, promote due scheduled jobs, and claim up to limit ready jobs."""
-        _validate_positive_limit(limit)
+        validate_positive_limit(limit)
         if not queues:
             return []
         ops = self._claim_ops(
@@ -1352,7 +1240,7 @@ class AsyncSQLiteQueueStore(
         )
         results = await self._driver.execute_pipeline(ops)
         rows = cast("list[dict[str, Any]]", results[2])
-        return _sorted_claimed_entries(rows)
+        return self._sorted_claimed_entries(rows)
 
     async def ack(
         self,
@@ -1391,32 +1279,6 @@ class AsyncSQLiteQueueStore(
         results = await self._driver.execute_pipeline(ops)
         return int(results[0]) > 0
 
-    async def release(
-        self,
-        job_id: str,
-        *,
-        attempt: int,
-        worker_id: str | None = None,
-        delay_seconds: float | None = None,
-    ) -> bool:
-        """Return a claimed job to ready or scheduled status without incrementing attempt."""
-        return bool(
-            (
-                await self._driver.execute(
-                    *self._release_sql(job_id, attempt=attempt, worker_id=worker_id, delay_seconds=delay_seconds)
-                )
-            )
-            > 0
-        )
-
-    async def heartbeat(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
-        """Extend the visibility lease for active (job_ids, worker_id) claims."""
-        if not job_ids:
-            return 0
-        return int(
-            await self._driver.execute(*self._heartbeat_sql(job_ids, worker_id=worker_id, lease_seconds=lease_seconds))
-        )
-
     async def request_cancel(self, job_id: str) -> bool:
         """Flag an active claimed job as cancel-requested without clearing its worker lease."""
         sql = f"UPDATE {self._table_name} SET cancel_requested = 1, updated_at_ms = ? WHERE task_id = ? AND status = 'claimed'"
@@ -1426,7 +1288,7 @@ class AsyncSQLiteQueueStore(
         self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
     ) -> QueueHeartbeatResult:
         """Renew leases for job_ids and report renewed, missed, and cancel-requested jobs."""
-        ids = _normalize_job_ids(job_ids)
+        ids = normalize_job_ids(job_ids)
         if not ids:
             return QueueHeartbeatResult()
         rows = await self._driver.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
@@ -1436,10 +1298,6 @@ class AsyncSQLiteQueueStore(
         """Reap expired claims back to ready status or dead-letter exhausted attempts."""
         results = await self._driver.execute_pipeline(self._reap_stale_ops(lease_seconds=lease_seconds, now_ms=now_ms))
         return int(results[1])
-
-    async def promote_scheduled(self, *, limit: int = 100, now_ms: int | None = None) -> int:
-        """Promote due scheduled jobs into ready status."""
-        return int(await self._driver.execute(*self._promote_scheduled_sql(limit=limit, now_ms=now_ms)))
 
     async def cancel(self, job_id: str) -> bool:
         """Cancel a ready, scheduled, or claimed job."""
@@ -1456,14 +1314,6 @@ class AsyncSQLiteQueueStore(
         if not rows:
             return None
         return to_optional_bytes(rows[0].get("payload"))
-
-    async def get_entry(self, job_id: str) -> QueueEntry | None:
-        """Retrieve a specific queue entry by job_id."""
-        row = await self._driver.select_one_or_none(
-            f"SELECT {_ENTRY_SELECT_COLUMNS} FROM {self._table_name} WHERE task_id = ?",
-            (job_id,),
-        )
-        return _row_to_entry(row) if row is not None else None
 
     async def get_task(self, task_id: str) -> dict[str, Any] | None:
         """Retrieve full task metadata and status fields for task_id."""
@@ -1487,18 +1337,6 @@ class AsyncSQLiteQueueStore(
         """Persist raw result bytes onto an existing task record."""
         sql = f"UPDATE {self._table_name} SET result = ?, updated_at_ms = ? WHERE task_id = ?"
         return bool((await self._driver.execute(sql, (result, self._now_ms(), task_id))) > 0)
-
-    async def list_entries(
-        self,
-        queue: str | None = None,
-        *,
-        status: str | None = None,
-        limit: int = 100,
-    ) -> list[QueueEntry]:
-        """List queue entries matching optional queue and status up to limit."""
-        sql, params = _build_list_entries_sql_and_params(self._table_name, queue, status, limit)
-        rows = await self._driver.select(sql, params)
-        return [_row_to_entry(row) for row in rows]
 
     async def list_tasks(
         self,
@@ -1537,7 +1375,7 @@ class AsyncSQLiteQueueStore(
 
     async def list_dlq(self, limit: int = 100) -> list[dict[str, Any]]:
         """List dead-letter queue records ordered by most recent failure first."""
-        _validate_positive_limit(limit)
+        validate_positive_limit(limit)
         sql = (
             f"SELECT dlq_id, task_id, lane, queue, task_name, payload, headers, error, failed_at_ms "
             f"FROM {self._dlq_table_name} ORDER BY failed_at_ms DESC, rowid DESC LIMIT ?"
@@ -1557,7 +1395,7 @@ class AsyncSQLiteQueueStore(
         """Atomically remove and return a dead-lettered queue entry by job_id."""
         results = await self._driver.execute_pipeline(self._pop_dead_letter_ops(job_id))
         rows = cast("list[dict[str, Any]]", results[0])
-        return _row_to_entry(rows[0]) if rows else None
+        return self._decode_entry(rows[0]) if rows else None
 
     async def cleanup_terminal(self, *, before_ms: int, limit: int | None = None) -> int:
         """Delete oldest terminal records before before_ms while preserving forever reservations."""
@@ -1568,14 +1406,6 @@ class AsyncSQLiteQueueStore(
         """Purge terminal tasks older than older_than_seconds (or all terminal tasks when None)."""
         before_ms = _compute_purge_cutoff_ms(self._now_ms(), older_than_seconds)
         return await self.cleanup_terminal(before_ms=before_ms, limit=limit)
-
-    async def get_entry_by_key(self, key: str, *, queue: str | None = None) -> QueueEntry | None:
-        """Retrieve the most recent queue entry matching an idempotency key or unique reservation."""
-        sql, params = _build_get_entry_by_key_sql_and_params(
-            self._table_name, key, queue, unique_keys_table_name=self._unique_keys_table_name
-        )
-        row = await self._driver.select_one_or_none(sql, params)
-        return _row_to_entry(row) if row is not None else None
 
     async def reserve_identity(
         self,
@@ -1604,90 +1434,13 @@ class AsyncSQLiteQueueStore(
                 return existing
         return await self.get_reservation(key)
 
-    async def get_reservation(self, key: str) -> QueueReservation | None:
-        """Retrieve an active identity reservation for key, or None."""
-        row = await self._driver.select_one_or_none(*self._get_reservation_sql(key))
-        return row_to_reservation(row) if row is not None else None
-
     async def has_identity(self, key: str) -> bool:
         """Return True if an active identity reservation exists for key."""
         return (await self.get_reservation(key)) is not None
 
-    async def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
-        """Release an identity reservation, optionally fenced by expected_job_id."""
-        if expected_job_id is not None:
-            sql = f"DELETE FROM {self._unique_keys_table_name} WHERE unique_key = ? AND task_id = ?"
-            return bool((await self._driver.execute(sql, (key, expected_job_id))) > 0)
-        sql = f"DELETE FROM {self._unique_keys_table_name} WHERE unique_key = ?"
-        return bool((await self._driver.execute(sql, (key,))) > 0)
-
-    async def assign_worker(self, job_id: str, *, worker_id: str, attempt: int) -> bool:
-        """Record worker_id assignment for an active fenced claim."""
-        sql = (
-            f"UPDATE {self._table_name} SET worker_id = ?, updated_at_ms = ? "
-            "WHERE task_id = ? AND attempt = ? AND status = 'claimed'"
-        )
-        return bool((await self._driver.execute(sql, (worker_id, self._now_ms(), job_id, attempt))) > 0)
-
-    async def touch_heartbeats(self, job_ids: Sequence[str], *, heartbeat_at_ms: int) -> int:
-        """Update heartbeat_at_ms for active claimed jobs and return updated count."""
-        ids = _normalize_job_ids(job_ids)
-        if not ids:
-            return 0
-        placeholders = _placeholders(len(ids))
-        sql = (
-            f"UPDATE {self._table_name} SET heartbeat_at_ms = ?, updated_at_ms = ? "
-            f"WHERE status = 'claimed' AND task_id IN ({placeholders})"
-        )
-        return int(await self._driver.execute(sql, (heartbeat_at_ms, self._now_ms(), *ids)))
-
-    async def null_heartbeats(self, job_ids: Sequence[str]) -> int:
-        """Clear heartbeat_at_ms for the given job_ids and return updated count."""
-        ids = _normalize_job_ids(job_ids)
-        if not ids:
-            return 0
-        placeholders = _placeholders(len(ids))
-        sql = (
-            f"UPDATE {self._table_name} SET heartbeat_at_ms = NULL, updated_at_ms = ? WHERE task_id IN ({placeholders})"
-        )
-        return int(await self._driver.execute(sql, (self._now_ms(), *ids)))
-
-    async def interrupt_task(self, job_id: str, *, error: str | None = None) -> bool:
-        """Interrupt a ready, scheduled, or claimed job with optional error detail."""
-        sql, params = _build_interrupt_task_sql_and_params(self._table_name, job_id, error, self._now_ms())
-        return bool((await self._driver.execute(sql, params)) > 0)
-
-    async def expire_overdue(self, *, now_ms: int, limit: int | None = None) -> int:
-        """Mark overdue jobs with expires_at_ms <= now_ms as expired up to limit."""
-        sql, params = _build_expire_overdue_sql_and_params(self._table_name, now_ms, limit)
-        return int(await self._driver.execute(sql, params))
-
-    async def next_due_delay(self, queues: Sequence[str]) -> float | None:
-        """Return the delay in seconds until the next scheduled job is due, or None."""
-        if not queues:
-            return None
-        queue_list = list(queues)
-        placeholders = _placeholders(len(queue_list))
-        now_ms = self._now_ms()
-        sql = (
-            f"SELECT MIN(scheduled_at_ms) AS min_sched FROM {self._table_name} "
-            f"WHERE (queue IN ({placeholders}) OR lane IN ({placeholders})) "
-            "AND status IN ('ready', 'scheduled') AND scheduled_at_ms > ?"
-        )
-        row = await self._driver.select_one_or_none(sql, (*queue_list, *queue_list, now_ms))
-        if row is None or row.get("min_sched") is None:
-            return None
-        return max(0.0, (int(row["min_sched"]) - now_ms) / 1000.0)
-
     async def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Reserve an idempotency key for ttl_seconds."""
         return len(await self._driver.select(*self._reserve_unique_key_sql(key, ttl_seconds))) > 0
-
-    async def release_unique_key(self, key: str) -> bool:
-        """Release an idempotency key reservation."""
-        return bool(
-            (await self._driver.execute(f"DELETE FROM {self._unique_keys_table_name} WHERE unique_key = ?", (key,))) > 0
-        )
 
     async def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
         """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
@@ -1696,18 +1449,6 @@ class AsyncSQLiteQueueStore(
     async def renew_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
         """Extend an active distributed leader lease held by owner_id."""
         return bool((await self._driver.execute(*self._renew_lease_sql(lease_key, owner_id, ttl_seconds))) > 0)
-
-    async def release_lease(self, lease_key: str, *, owner_id: str) -> bool:
-        """Release a held distributed leader lease."""
-        return bool(
-            (
-                await self._driver.execute(
-                    f"DELETE FROM {self._lease_table_name} WHERE lease_name = ? AND holder_id = ?",
-                    (lease_key, owner_id),
-                )
-            )
-            > 0
-        )
 
     async def append_event(
         self,
@@ -1751,10 +1492,6 @@ class AsyncSQLiteQueueStore(
         )
         return [_normalize_event_row(row) for row in rows]
 
-    async def aclose(self) -> None:
-        """Close the backing asynchronous SQLite driver."""
-        await self._driver.close()
-
     async def close(self) -> None:
         """Alias for ``aclose()`` closing the backing asynchronous SQLite driver."""
         await self.aclose()
@@ -1766,11 +1503,7 @@ _ENTRY_SELECT_COLUMNS = (
     "completed_at_ms, worker_id, heartbeat_at_ms, result, error, created_at_ms"
 )
 
-_JOINED_ENTRY_SELECT_COLUMNS = (
-    "j.task_id, j.lane, j.queue, j.task_name, j.payload, j.attempt, j.max_retries, "
-    "j.lease_until_ms, j.scheduled_at_ms, j.headers, j.priority, j.expires_at_ms, "
-    "j.completed_at_ms, j.worker_id, j.heartbeat_at_ms, j.result, j.error, j.created_at_ms"
-)
+_JOINED_ENTRY_SELECT_COLUMNS = ", ".join(f"j.{name}" for name in _ENTRY_SELECT_COLUMNS.split(", "))
 
 _FULL_TASK_COLUMNS = (
     "task_id, lane, queue, task_name, priority, status, payload, idempotency_key, "
@@ -1782,31 +1515,9 @@ _FULL_TASK_COLUMNS = (
 _STANDARD_STATUSES = ("ready", "scheduled", "claimed", "completed", "dead_letter", "cancelled", "expired")
 
 
-def _resolve_companion_table(override: str | None, field_name: str, schema: str | None, default_bare: str) -> str:
-    """Validate an optional companion table override or derive a schema-qualified default."""
-    if override is not None:
-        comp_schema, comp_bare = parse_table_identifier(override, field_name)
-        return f"{comp_schema}.{comp_bare}" if comp_schema is not None else comp_bare
-    return f"{schema}.{default_bare}" if schema is not None else default_bare
-
-
-def _validate_positive_limit(limit: int | None) -> None:
-    """Reject zero or negative limit values before issuing SQL."""
-    if limit is not None and limit <= 0:
-        msg = f"limit must be a positive integer, got {limit!r}"
-        raise ValueError(msg)
-
-
 def _placeholders(count: int) -> str:
     """Build a comma-separated sequence of positional SQLite ``?`` placeholders."""
     return ", ".join("?" for _ in range(count))
-
-
-def _normalize_job_ids(job_ids: Sequence[str]) -> list[str]:
-    """Normalize a single job identifier string or sequence of identifiers into a list."""
-    if isinstance(job_ids, str):
-        return [job_ids]
-    return list(job_ids)
 
 
 def _compute_purge_cutoff_ms(now_ms: int, older_than_seconds: float | None) -> int:
@@ -1844,19 +1555,6 @@ def _resolve_enqueue_result(default_job_id: str, pipeline_results: list[Any]) ->
     return default_job_id
 
 
-def _sorted_claimed_entries(rows: list[dict[str, Any]]) -> list[QueueEntry]:
-    """Sort claimed RETURNING rows by priority DESC, created_at_ms ASC, and insertion rowid."""
-    ordered = sorted(
-        rows,
-        key=lambda row: (
-            -int(row.get("priority") or 0),
-            int(row.get("created_at_ms") or 0),
-            int(row.get("_rowid") or 0),
-        ),
-    )
-    return [_row_to_entry(row) for row in ordered]
-
-
 def _build_heartbeat_result(requested_ids: Sequence[str], rows: list[dict[str, Any]]) -> QueueHeartbeatResult:
     """Construct a ``QueueHeartbeatResult`` from renewed claim rows."""
     touched: set[str] = set()
@@ -1886,37 +1584,6 @@ def _build_statistics(status_rows: list[dict[str, Any]], dlq_rows: list[dict[str
     stats["dlq"] = int(dlq_rows[0]["cnt"]) if dlq_rows else 0
     stats["total"] = total
     return stats
-
-
-def _row_to_entry(row: dict[str, Any]) -> QueueEntry:
-    """Convert a SQLite queue jobs row dictionary into a ``QueueEntry``."""
-    payload_bytes = to_optional_bytes(row.get("payload"))
-    if payload_bytes is None:
-        payload_bytes = b""
-    headers = parse_headers(row.get("headers"))
-    lane = row.get("lane")
-    queue = str(row["queue"])
-    if lane is not None and str(lane) != queue and "lane" not in headers:
-        headers["lane"] = str(lane)
-    error_val = row.get("error")
-    return QueueEntry(
-        job_id=str(row["task_id"]),
-        queue=queue,
-        task_name=str(row["task_name"]),
-        payload=payload_bytes,
-        attempt=int(row["attempt"]),
-        max_attempts=int(row["max_retries"]),
-        lease_until_ms=int(row.get("lease_until_ms") or 0),
-        scheduled_at_ms=to_optional_int(row.get("scheduled_at_ms")),
-        headers=headers,
-        priority=int(row.get("priority") or 0),
-        expires_at_ms=to_optional_int(row.get("expires_at_ms")),
-        completed_at_ms=to_optional_int(row.get("completed_at_ms")),
-        worker_id=str(row["worker_id"]) if row.get("worker_id") is not None else None,
-        heartbeat_at_ms=to_optional_int(row.get("heartbeat_at_ms")),
-        result=to_optional_bytes(row.get("result")),
-        error=str(error_val) if error_val is not None else None,
-    )
 
 
 def _normalize_task_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -2074,129 +1741,3 @@ def _build_schema_ddl(
     CREATE INDEX IF NOT EXISTS {idx_prefix_events}idx_{bare_events}_seq
         ON {bare_events} (sequence ASC);
     """
-
-
-def _build_list_entries_sql_and_params(
-    table_name: str,
-    queue: str | None,
-    status: str | None,
-    limit: int,
-) -> tuple[str, tuple[Any, ...]]:
-    """Build parameterized SELECT SQL for listing entries across optional queue and status."""
-    _validate_positive_limit(limit)
-    conditions: list[str] = []
-    params: list[Any] = []
-    if queue is not None:
-        conditions.append("(queue = ? OR lane = ?)")
-        params.extend((queue, queue))
-    if status is not None:
-        conditions.append("status = ?")
-        params.append(status)
-    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-    params.append(limit)
-    sql = f"""
-    SELECT {_ENTRY_SELECT_COLUMNS}
-    FROM {table_name}
-    {where_clause}
-    ORDER BY created_at_ms ASC, rowid ASC
-    LIMIT ?
-    """
-    return sql, tuple(params)
-
-
-def _build_get_entry_by_key_sql_and_params(
-    table_name: str,
-    key: str,
-    queue: str | None,
-    *,
-    unique_keys_table_name: str,
-) -> tuple[str, tuple[Any, ...]]:
-    """Build explicit JOIN query locating a job by unique key or idempotency_key."""
-    params: list[Any] = [key, key]
-    queue_filter = ""
-    if queue is not None:
-        params.extend((queue, queue))
-        queue_filter = "AND (j.queue = ? OR j.lane = ?)"
-    sql = f"""
-    SELECT {_JOINED_ENTRY_SELECT_COLUMNS}
-    FROM {table_name} j
-    LEFT JOIN {unique_keys_table_name} u ON u.task_id = j.task_id
-    WHERE (u.unique_key = ? OR j.idempotency_key = ?)
-    {queue_filter}
-    ORDER BY j.created_at_ms DESC, j.rowid DESC
-    LIMIT 1
-    """
-    return sql, tuple(params)
-
-
-def _build_interrupt_task_sql_and_params(
-    table_name: str,
-    job_id: str,
-    error: str | None,
-    now_ms: int,
-) -> tuple[str, tuple[Any, ...]]:
-    """Build UPDATE SQL for interrupting a ready, scheduled, or claimed job."""
-    if error is not None:
-        sql = f"""
-        UPDATE {table_name}
-        SET status = 'cancelled',
-            cancel_requested = 1,
-            lease_until_ms = 0,
-            worker_id = NULL,
-            completed_at_ms = ?,
-            updated_at_ms = ?,
-            error = ?
-        WHERE task_id = ? AND status IN ('ready', 'scheduled', 'claimed')
-        """
-        return sql, (now_ms, now_ms, error, job_id)
-    sql = f"""
-    UPDATE {table_name}
-    SET status = 'cancelled',
-        cancel_requested = 1,
-        lease_until_ms = 0,
-        worker_id = NULL,
-        completed_at_ms = ?,
-        updated_at_ms = ?
-    WHERE task_id = ? AND status IN ('ready', 'scheduled', 'claimed')
-    """
-    return sql, (now_ms, now_ms, job_id)
-
-
-def _build_expire_overdue_sql_and_params(
-    table_name: str,
-    now_ms: int,
-    limit: int | None,
-) -> tuple[str, tuple[Any, ...]]:
-    """Build UPDATE SQL transitioning overdue jobs to expired status."""
-    _validate_positive_limit(limit)
-    if limit is not None:
-        sql = f"""
-        UPDATE {table_name}
-        SET status = 'expired',
-            lease_until_ms = 0,
-            worker_id = NULL,
-            completed_at_ms = ?,
-            updated_at_ms = ?
-        WHERE task_id IN (
-            SELECT task_id
-            FROM {table_name}
-            WHERE status IN ('ready', 'scheduled', 'claimed')
-              AND expires_at_ms IS NOT NULL
-              AND expires_at_ms <= ?
-            ORDER BY expires_at_ms ASC
-            LIMIT ?
-        )
-        """
-        return sql, (now_ms, now_ms, now_ms, limit)
-    sql = f"""
-    UPDATE {table_name}
-    SET status = 'expired',
-        lease_until_ms = 0,
-        worker_id = NULL,
-        completed_at_ms = ?,
-        updated_at_ms = ?
-    WHERE status IN ('ready', 'scheduled', 'claimed')
-      AND expires_at_ms IS NOT NULL
-      AND expires_at_ms <= ?
-    """
-    return sql, (now_ms, now_ms, now_ms)

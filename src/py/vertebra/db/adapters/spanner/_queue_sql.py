@@ -1,9 +1,8 @@
 """Cloud Spanner queue SQL builders, dialect template rendering, and row/payload codecs."""
 
-from __future__ import annotations
-
 import base64
 import re
+from collections.abc import Mapping
 from functools import lru_cache
 from typing import Any, Final
 
@@ -126,7 +125,7 @@ def _normalize_status_filter(status: str | None) -> str | None:
     return {"ready": "pending", "claimed": "running", "completed": "acked"}.get(normalized, normalized)
 
 
-def _row_to_entry(row: dict[str, Any]) -> QueueEntry:
+def _row_to_entry(row: Mapping[str, Any]) -> QueueEntry:
     raw_status = str(row.get("status", "running"))
     raw_attempt = int(row.get("attempt", 1))
     effective_attempt = max(1, raw_attempt + 1) if raw_status == "pending" else max(1, raw_attempt)

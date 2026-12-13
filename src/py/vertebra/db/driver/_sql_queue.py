@@ -1,0 +1,714 @@
+"""SQL queue operations shared by synchronous and asynchronous database adapters."""
+
+import re
+import time
+from collections.abc import Mapping, Sequence
+from functools import lru_cache
+from typing import Any, ClassVar, Literal
+
+import msgspec
+
+from vertebra.db.driver._queue_rows import (
+    normalize_job_ids,
+    parse_table_identifier,
+    resolve_companion_table,
+    row_to_queue_entry,
+    row_to_reservation,
+    validate_positive_limit,
+)
+from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueReservation, SyncQueueStore
+
+__all__ = ("BaseAsyncSqlQueueStore", "BaseSyncSqlQueueStore", "SqlQueueDialect", "SqlStatement")
+
+type SqlStatement = tuple[str, tuple[Any, ...] | dict[str, Any]]
+type _Pairs = list[tuple[str, Any]]
+
+_PARAM = re.compile(r"(?<!:):([a-z][a-z0-9_]*)")
+
+
+class SqlQueueDialect(msgspec.Struct, frozen=True, gc=False):
+    """Bind style and schema conventions for a SQL queue store."""
+
+    name: str
+    placeholder_style: Literal["qmark", "dollar", "colon", "at"]
+    named_params: bool = False
+    id_column: str = "job_id"
+    lease_key_column: str = "lease_key"
+    lease_owner_column: str = "owner_id"
+    list_predicate: Literal["in", "any"] = "in"
+    limit_style: Literal["limit", "fetch_next"] = "limit"
+    supports_returning: bool = False
+    has_dlq_table: bool = False
+
+    def param(self, index: int, name: str) -> str:
+        """Render one placeholder using a one-based positional index."""
+        if self.placeholder_style == "dollar":
+            return f"${index}"
+        if self.placeholder_style == "qmark":
+            return "?"
+        return f":{name}" if self.placeholder_style == "colon" else f"@{name}"
+
+    def bind(self, pairs: Sequence[tuple[str, Any]]) -> tuple[Any, ...] | dict[str, Any]:
+        """Bind an ordered sequence of values for the underlying driver."""
+        if self.named_params:
+            return dict(pairs)
+        if len(pairs) == 1:
+            return (pairs[0][1],)
+        return tuple(value for _, value in pairs)
+
+    def in_clause(
+        self, column: str, values: Sequence[Any], *, start_index: int, name_prefix: str
+    ) -> tuple[str, _Pairs]:
+        """Build a membership predicate and its parameters for a nonempty input."""
+        if self.list_predicate == "any":
+            return f"{column} = ANY({self.param(start_index, name_prefix)})", [(name_prefix, list(values))]
+        pairs = [(f"{name_prefix}{i}", value) for i, value in enumerate(values)]
+        placeholders = ", ".join(self.param(i, name) for i, (name, _) in enumerate(pairs, start_index))
+        return f"{column} IN ({placeholders})", pairs
+
+    def limit_clause(self, limit: int, *, next_index: int, name: str = "limit_val") -> tuple[str, _Pairs]:
+        """Render a bound row limit."""
+        param = self.param(next_index, name)
+        sql = f"FETCH FIRST {param} ROWS ONLY" if self.limit_style == "fetch_next" else f"LIMIT {param}"
+        return sql, [(name, limit)]
+
+    def statement(self, template: str, **values: Any) -> SqlStatement:
+        """Bind a fixed queue statement written with named placeholders."""
+        if self.placeholder_style == "colon":
+            return template, values
+        sql, order = _compile_statement(self, template, tuple(values))
+        if self.named_params:
+            return sql, values
+        if self.placeholder_style == "dollar":
+            return sql, tuple(values.values())
+        return sql, tuple(values[name] for name in order)
+
+
+@lru_cache(maxsize=256)
+def _compile_statement(dialect: SqlQueueDialect, template: str, names: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
+    """Resolve placeholder order once per query shape. Only question marks repeat values."""
+    if dialect.placeholder_style == "qmark":
+        return _PARAM.sub("?", template), tuple(_PARAM.findall(template))
+    params = {name: dialect.param(index, name) for index, name in enumerate(names, 1)}
+    return _PARAM.sub(lambda match: params[match[1]], template), names
+
+
+class _BaseSqlQueueStore:
+    """Build queue statements without owning a transaction or performing driver I/O."""
+
+    __slots__ = ("_driver", "_lease_table_name", "_notification_source", "_table_name", "_unique_keys_table_name")
+
+    _driver: Any
+    _notification_source: Any
+    _table_name: str
+    _lease_table_name: str
+    _unique_keys_table_name: str
+    _sql_dialect: ClassVar[SqlQueueDialect]
+
+    @property
+    def table_name(self) -> str:
+        """Return the resolved jobs table identifier."""
+        return self._table_name
+
+    @property
+    def lease_table_name(self) -> str:
+        """Return the resolved leases table identifier."""
+        return self._lease_table_name
+
+    @property
+    def unique_keys_table_name(self) -> str:
+        """Return the resolved identity reservation table identifier."""
+        return self._unique_keys_table_name
+
+    def _init_sql_store(
+        self,
+        driver: Any,
+        table_name: str,
+        *,
+        notification_source: Any = None,
+        lease_table_name: str | None = None,
+        unique_keys_table_name: str | None = None,
+    ) -> None:
+        self._driver = driver
+        self._notification_source = notification_source
+        schema, table = parse_table_identifier(table_name, "table_name")
+        self._table_name = f"{schema}.{table}" if schema is not None else table
+        self._lease_table_name = resolve_companion_table(
+            lease_table_name, "lease_table_name", schema, "vertebra_queue_leases"
+        )
+        self._unique_keys_table_name = resolve_companion_table(
+            unique_keys_table_name, "unique_keys_table_name", schema, "vertebra_queue_unique_keys"
+        )
+
+    @staticmethod
+    def _now_ms() -> int:
+        return int(time.time() * 1000)
+
+    def _select_entry_columns(self) -> str:
+        return (
+            f"{self._sql_dialect.id_column}, queue, task_name, payload, attempt, max_attempts, "
+            "lease_until_ms, scheduled_at_ms, headers, priority, expires_at_ms, "
+            "completed_at_ms, worker_id, heartbeat_at_ms, result, error, last_error"
+        )
+
+    def _decode_entry(self, row: Mapping[str, Any]) -> QueueEntry:
+        return row_to_queue_entry(row, id_column=self._sql_dialect.id_column)
+
+    def _claim_update(
+        self, changes: str, job_id: str, attempt: int, worker_id: str | None, **values: Any
+    ) -> SqlStatement:
+        sql = (
+            f"UPDATE {self._table_name} SET {changes}, lease_until_ms = 0, worker_id = NULL, updated_at_ms = :now_ms "
+            f"WHERE {self._sql_dialect.id_column} = :job_id AND attempt = :attempt AND status = 'claimed'"
+        )
+        if worker_id is not None:
+            sql += " AND worker_id = :worker_id"
+            values["worker_id"] = worker_id
+        return self._sql_dialect.statement(sql, job_id=job_id, attempt=attempt, **values)
+
+    def _ack_sql(self, job_id: str, *, attempt: int, worker_id: str | None) -> SqlStatement:
+        return self._claim_update(
+            "status = 'completed', completed_at_ms = :now_ms", job_id, attempt, worker_id, now_ms=self._now_ms()
+        )
+
+    def _nack_sql(
+        self, entry: QueueEntry, *, error: str, retry_delay_s: float | None, worker_id: str | None
+    ) -> SqlStatement:
+        now_ms = self._now_ms()
+        if entry.attempt >= entry.max_attempts or retry_delay_s is None:
+            return self._claim_update(
+                "status = 'dead_letter', error = :error, last_error = :error, completed_at_ms = :now_ms",
+                entry.job_id,
+                entry.attempt,
+                worker_id,
+                error=error,
+                now_ms=now_ms,
+            )
+        return self._claim_update(
+            "status = 'ready', attempt = attempt + 1, scheduled_at_ms = :retry_sched_ms, error = :error, last_error = :error",
+            entry.job_id,
+            entry.attempt,
+            worker_id,
+            retry_sched_ms=now_ms + int(retry_delay_s * 1000),
+            error=error,
+            now_ms=now_ms,
+        )
+
+    def _release_sql(
+        self, job_id: str, *, attempt: int, worker_id: str | None, delay_seconds: float | None
+    ) -> SqlStatement:
+        now_ms = self._now_ms()
+        scheduled = now_ms + int(delay_seconds * 1000) if delay_seconds is not None and delay_seconds > 0 else None
+        return self._claim_update(
+            "status = 'ready', scheduled_at_ms = :scheduled_at_ms",
+            job_id,
+            attempt,
+            worker_id,
+            scheduled_at_ms=scheduled,
+            now_ms=now_ms,
+        )
+
+    def _heartbeat_sql(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> SqlStatement:
+        d = self._sql_dialect
+        now_ms = self._now_ms()
+        pairs: _Pairs = [("lease_until_ms", now_ms + int(lease_seconds * 1000)), ("now_ms", now_ms)]
+        if d.placeholder_style == "qmark":
+            pairs.append(("now_ms", now_ms))
+        ids, jobs = d.in_clause(d.id_column, job_ids, start_index=len(pairs) + 1, name_prefix="j")
+        pairs.extend(jobs)
+        pairs.append(("worker_id", worker_id))
+        now = d.param(2, "now_ms")
+        sql = (
+            f"UPDATE {self._table_name} SET lease_until_ms = {d.param(1, 'lease_until_ms')}, "
+            f"heartbeat_at_ms = {now}, updated_at_ms = {now} "
+            f"WHERE {ids} AND worker_id = {d.param(len(pairs), 'worker_id')} AND status = 'claimed'"
+        )
+        return sql, d.bind(pairs)
+
+    def _reap_stale_sql(self) -> SqlStatement:
+        return self._sql_dialect.statement(
+            f"""
+            UPDATE {self._table_name}
+            SET status = CASE WHEN attempt >= max_attempts THEN 'dead_letter' ELSE 'ready' END,
+                attempt = CASE WHEN attempt >= max_attempts THEN attempt ELSE attempt + 1 END,
+                last_error = CASE WHEN attempt >= max_attempts THEN COALESCE(last_error, 'Visibility lease expired') ELSE last_error END,
+                error = CASE WHEN attempt >= max_attempts THEN COALESCE(error, last_error, 'Visibility lease expired') ELSE error END,
+                completed_at_ms = CASE WHEN attempt >= max_attempts THEN :now_ms ELSE completed_at_ms END,
+                worker_id = NULL, lease_until_ms = 0, updated_at_ms = :now_ms
+            WHERE status = 'claimed' AND lease_until_ms <= :now_ms
+            """,
+            now_ms=self._now_ms(),
+        )
+
+    def _promote_scheduled_sql(self, *, limit: int, now_ms: int | None = None) -> SqlStatement:
+        d = self._sql_dialect
+        cutoff = self._now_ms() if now_ms is None else now_ms
+        now = d.param(1, "now_ms")
+        rows, binds = d.limit_clause(limit, next_index=2)
+        sql = (
+            f"UPDATE {self._table_name} SET scheduled_at_ms = NULL, updated_at_ms = {now} "
+            f"WHERE {d.id_column} IN (SELECT {d.id_column} FROM {self._table_name} "
+            f"WHERE status = 'ready' AND scheduled_at_ms IS NOT NULL AND scheduled_at_ms <= {now} {rows})"
+        )
+        pairs = [("now_ms", cutoff)] * (2 if d.placeholder_style == "qmark" else 1)
+        return sql, d.bind([*pairs, *binds])
+
+    def _cancel_sql(self, job_id: str) -> SqlStatement:
+        return self._interrupt_task_sql(job_id, error=None)
+
+    def _get_entry_sql(self, job_id: str) -> SqlStatement:
+        d = self._sql_dialect
+        sql = f"SELECT {self._select_entry_columns()} FROM {self._table_name} WHERE {d.id_column} = {d.param(1, 'job_id')}"
+        return sql, d.bind((("job_id", job_id),))
+
+    def _get_entry_status_sql(self, job_id: str) -> SqlStatement:
+        d = self._sql_dialect
+        sql = f"SELECT status FROM {self._table_name} WHERE {d.id_column} = {d.param(1, 'job_id')}"
+        return sql, d.bind((("job_id", job_id),))
+
+    def _list_entries_sql(self, queue: str | None, status: str | None, limit: int) -> SqlStatement:
+        d = self._sql_dialect
+        pairs = [(name, value) for name, value in (("queue", queue), ("status", status)) if value is not None]
+        conditions = " AND ".join(f"{name} = {d.param(i, name)}" for i, (name, _) in enumerate(pairs, 1))
+        where = f"WHERE {conditions}" if conditions else ""
+        rows, binds = d.limit_clause(limit, next_index=len(pairs) + 1)
+        sql = f"SELECT {self._select_entry_columns()} FROM {self._table_name} {where} ORDER BY created_at_ms ASC {rows}"
+        return sql, d.bind([*pairs, *binds])
+
+    def _cleanup_terminal_sql(self, before_ms: int, limit: int | None) -> SqlStatement:
+        d = self._sql_dialect
+        pairs: _Pairs = [("before_ms", before_ms)]
+        predicate = (
+            "status IN ('completed', 'cancelled', 'dead_letter', 'expired') "
+            f"AND COALESCE(completed_at_ms, updated_at_ms) < {d.param(1, 'before_ms')}"
+        )
+        if limit is not None:
+            rows, binds = d.limit_clause(limit, next_index=2)
+            predicate = (
+                f"{d.id_column} IN (SELECT {d.id_column} FROM {self._table_name} WHERE {predicate} "
+                f"ORDER BY COALESCE(completed_at_ms, updated_at_ms) ASC {rows})"
+            )
+            pairs.extend(binds)
+        return f"DELETE FROM {self._table_name} WHERE {predicate}", d.bind(pairs)
+
+    def _cleanup_expired_unique_keys_sql(self, before_ms: int) -> SqlStatement:
+        return self._sql_dialect.statement(
+            f"DELETE FROM {self._unique_keys_table_name} WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= :before_ms",
+            before_ms=before_ms,
+        )
+
+    def _get_entry_by_key_sql(self, key: str, queue: str | None) -> SqlStatement:
+        d = self._sql_dialect
+        sql = (
+            f"SELECT {self._select_entry_columns()} FROM {self._table_name} WHERE {d.id_column} IN "
+            f"(SELECT {d.id_column} FROM {self._unique_keys_table_name} WHERE unique_key = {d.param(1, 'key')})"
+        )
+        if queue is None:
+            return sql, d.bind((("key", key),))
+        return f"{sql} AND queue = {d.param(2, 'queue')}", d.bind((("key", key), ("queue", queue)))
+
+    def _get_reservation_sql(self, key: str) -> SqlStatement:
+        return self._sql_dialect.statement(
+            f"SELECT unique_key, job_id, task_name, created_at_ms FROM {self._unique_keys_table_name} "
+            "WHERE unique_key = :key AND (expires_at_ms IS NULL OR expires_at_ms > :now_ms)",
+            key=key,
+            now_ms=self._now_ms(),
+        )
+
+    def _reset_identity_sql(self, key: str, expected_job_id: str | None) -> SqlStatement:
+        sql = f"DELETE FROM {self._unique_keys_table_name} WHERE unique_key = :key"
+        if expected_job_id is None:
+            return self._sql_dialect.statement(sql, key=key)
+        sql += f" AND {self._sql_dialect.id_column} = :expected_job_id"
+        return self._sql_dialect.statement(sql, key=key, expected_job_id=expected_job_id)
+
+    def _assign_worker_sql(self, job_id: str, *, worker_id: str, attempt: int) -> SqlStatement:
+        return self._sql_dialect.statement(
+            f"UPDATE {self._table_name} SET worker_id = :worker_id, updated_at_ms = :now_ms "
+            f"WHERE {self._sql_dialect.id_column} = :job_id AND attempt = :attempt AND status = 'claimed'",
+            job_id=job_id,
+            worker_id=worker_id,
+            attempt=attempt,
+            now_ms=self._now_ms(),
+        )
+
+    def _touch_heartbeats_sql(self, job_ids: Sequence[str], heartbeat_at_ms: int) -> SqlStatement:
+        d = self._sql_dialect
+        ids, jobs = d.in_clause(d.id_column, job_ids, start_index=3, name_prefix="j")
+        sql = (
+            f"UPDATE {self._table_name} SET heartbeat_at_ms = {d.param(1, 'heartbeat_at_ms')}, "
+            f"updated_at_ms = {d.param(2, 'now_ms')} WHERE status = 'claimed' AND {ids}"
+        )
+        return sql, d.bind([("heartbeat_at_ms", heartbeat_at_ms), ("now_ms", self._now_ms()), *jobs])
+
+    def _null_heartbeats_sql(self, job_ids: Sequence[str]) -> SqlStatement:
+        d = self._sql_dialect
+        ids, jobs = d.in_clause(d.id_column, job_ids, start_index=2, name_prefix="j")
+        sql = (
+            f"UPDATE {self._table_name} SET heartbeat_at_ms = NULL, updated_at_ms = {d.param(1, 'now_ms')} WHERE {ids}"
+        )
+        return sql, d.bind([("now_ms", self._now_ms()), *jobs])
+
+    def _interrupt_task_sql(self, job_id: str, *, error: str | None) -> SqlStatement:
+        errors = ", error = :error, last_error = :error" if error is not None else ""
+        sql = (
+            f"UPDATE {self._table_name} SET status = 'cancelled', lease_until_ms = 0, worker_id = NULL, "
+            f"completed_at_ms = :now_ms, updated_at_ms = :now_ms{errors} "
+            f"WHERE {self._sql_dialect.id_column} = :job_id AND status IN ('ready', 'claimed')"
+        )
+        if error is None:
+            return self._sql_dialect.statement(sql, job_id=job_id, now_ms=self._now_ms())
+        return self._sql_dialect.statement(sql, job_id=job_id, now_ms=self._now_ms(), error=error)
+
+    def _expire_overdue_sql(self, now_ms: int, limit: int | None) -> SqlStatement:
+        d = self._sql_dialect
+        now = d.param(1, "now_ms")
+        pairs: _Pairs = [("now_ms", now_ms)] * (3 if d.placeholder_style == "qmark" else 1)
+        predicate = f"status IN ('ready', 'claimed') AND expires_at_ms IS NOT NULL AND expires_at_ms <= {now}"
+        if limit is not None:
+            rows, binds = d.limit_clause(limit, next_index=2)
+            predicate = (
+                f"{d.id_column} IN (SELECT {d.id_column} FROM {self._table_name} WHERE {predicate} "
+                f"ORDER BY expires_at_ms ASC {rows})"
+            )
+            pairs.extend(binds)
+        sql = (
+            f"UPDATE {self._table_name} SET status = 'expired', lease_until_ms = 0, worker_id = NULL, "
+            f"completed_at_ms = {now}, updated_at_ms = {now} WHERE {predicate}"
+        )
+        return sql, d.bind(pairs)
+
+    def _next_due_delay_sql(self, queues: Sequence[str], *, now_ms: int) -> SqlStatement:
+        d = self._sql_dialect
+        lanes, pairs = d.in_clause("queue", queues, start_index=1, name_prefix="q")
+        sql = (
+            f"SELECT MIN(scheduled_at_ms) AS min_sched FROM {self._table_name} "
+            f"WHERE {lanes} AND status = 'ready' AND scheduled_at_ms > {d.param(len(pairs) + 1, 'now_ms')}"
+        )
+        pairs.append(("now_ms", now_ms))
+        return sql, d.bind(pairs)
+
+    def _release_unique_key_sql(self, key: str) -> SqlStatement:
+        return self._reset_identity_sql(key, None)
+
+    def _release_lease_sql(self, lease_key: str, *, owner_id: str) -> SqlStatement:
+        d = self._sql_dialect
+        return d.statement(
+            f"DELETE FROM {self._lease_table_name} WHERE {d.lease_key_column} = :lease_key AND {d.lease_owner_column} = :owner_id",
+            lease_key=lease_key,
+            owner_id=owner_id,
+        )
+
+
+class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore):
+    """Execute common synchronous queue operations with adapter-specific SQL hooks."""
+
+    __slots__ = ()
+
+    def enqueue_many(self, entries: Sequence[QueueEntry]) -> list[str]:
+        """Enqueue each entry and return its assigned identifier in input order."""
+        return [self.enqueue(entry) for entry in entries]
+
+    def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
+        """Acknowledge an active claim fenced by attempt and optional worker."""
+        sql, params = self._ack_sql(job_id, attempt=attempt, worker_id=worker_id)
+        return bool(self._driver.execute(sql, params) > 0)
+
+    def nack(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        error: str,
+        retry_delay_s: float | None = None,
+        worker_id: str | None = None,
+    ) -> bool:
+        """Retry a failed claim or dead-letter it after the final attempt."""
+        entry = self.get_entry(job_id)
+        if entry is None or entry.attempt != attempt:
+            return False
+        if worker_id is not None and entry.worker_id is not None and entry.worker_id != worker_id:
+            return False
+        sql, params = self._nack_sql(entry, error=error, retry_delay_s=retry_delay_s, worker_id=worker_id)
+        return bool(self._driver.execute(sql, params) > 0)
+
+    def release(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        delay_seconds: float | None = None,
+    ) -> bool:
+        """Return a claim to the queue without consuming an attempt."""
+        sql, params = self._release_sql(job_id, attempt=attempt, worker_id=worker_id, delay_seconds=delay_seconds)
+        return bool(self._driver.execute(sql, params) > 0)
+
+    def heartbeat(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
+        """Extend active claims held by this worker."""
+        ids = normalize_job_ids(job_ids)
+        if not ids:
+            return 0
+        sql, params = self._heartbeat_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds)
+        return int(self._driver.execute(sql, params))
+
+    def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
+        """Retry or dead-letter claims whose stored lease deadline has passed."""
+        return int(self._driver.execute(*self._reap_stale_sql()))
+
+    def promote_scheduled(self, *, limit: int = 100, now_ms: int | None = None) -> int:
+        """Promote up to limit scheduled jobs due at the given cutoff."""
+        validate_positive_limit(limit)
+        return int(self._driver.execute(*self._promote_scheduled_sql(limit=limit, now_ms=now_ms)))
+
+    def cancel(self, job_id: str) -> bool:
+        """Cancel a pending or claimed job."""
+        return bool(self._driver.execute(*self._cancel_sql(job_id)) > 0)
+
+    def get_entry(self, job_id: str) -> QueueEntry | None:
+        """Retrieve a job by identifier."""
+        row = self._driver.select_one_or_none(*self._get_entry_sql(job_id))
+        return self._decode_entry(row) if row is not None else None
+
+    def get_entry_status(self, job_id: str) -> str | None:
+        """Retrieve the stored job status, if present."""
+        row = self._driver.select_one_or_none(*self._get_entry_status_sql(job_id))
+        status = row.get("status", row.get("STATUS")) if row is not None else None
+        return str(status) if status is not None else None
+
+    def list_entries(
+        self, queue: str | None = None, *, status: str | None = None, limit: int = 100
+    ) -> list[QueueEntry]:
+        """List entries matching the optional queue and status filters."""
+        validate_positive_limit(limit)
+        rows = self._driver.select(*self._list_entries_sql(queue, status, limit))
+        return [self._decode_entry(row) for row in rows]
+
+    def cleanup_terminal(self, *, before_ms: int, limit: int | None = None) -> int:
+        """Prune terminal jobs and expired reservations, preserving permanent reservations."""
+        if limit is not None:
+            validate_positive_limit(limit)
+        count = self._driver.execute(*self._cleanup_terminal_sql(before_ms, limit))
+        self._driver.execute(*self._cleanup_expired_unique_keys_sql(before_ms))
+        return int(count)
+
+    def get_entry_by_key(self, key: str, *, queue: str | None = None) -> QueueEntry | None:
+        """Find a job matching a reservation or idempotency key."""
+        row = self._driver.select_one_or_none(*self._get_entry_by_key_sql(key, queue))
+        return self._decode_entry(row) if row is not None else None
+
+    def get_reservation(self, key: str) -> QueueReservation | None:
+        """Retrieve an active identity reservation."""
+        row = self._driver.select_one_or_none(*self._get_reservation_sql(key))
+        return row_to_reservation(row) if row is not None else None
+
+    def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
+        """Release a reservation only if the optional owner matches."""
+        return bool(self._driver.execute(*self._reset_identity_sql(key, expected_job_id)) > 0)
+
+    def assign_worker(self, job_id: str, *, worker_id: str, attempt: int) -> bool:
+        """Assign a worker to the specified claim attempt."""
+        sql, params = self._assign_worker_sql(job_id, worker_id=worker_id, attempt=attempt)
+        return bool(self._driver.execute(sql, params) > 0)
+
+    def touch_heartbeats(self, job_ids: Sequence[str], *, heartbeat_at_ms: int) -> int:
+        """Update heartbeat times for active claims."""
+        ids = normalize_job_ids(job_ids)
+        if not ids:
+            return 0
+        return int(self._driver.execute(*self._touch_heartbeats_sql(ids, heartbeat_at_ms)))
+
+    def null_heartbeats(self, job_ids: Sequence[str]) -> int:
+        """Clear heartbeat times for the given jobs."""
+        ids = normalize_job_ids(job_ids)
+        if not ids:
+            return 0
+        return int(self._driver.execute(*self._null_heartbeats_sql(ids)))
+
+    def interrupt_task(self, job_id: str, *, error: str | None = None) -> bool:
+        """Cancel a pending or active job with optional error detail."""
+        return bool(self._driver.execute(*self._interrupt_task_sql(job_id, error=error)) > 0)
+
+    def expire_overdue(self, *, now_ms: int, limit: int | None = None) -> int:
+        """Expire jobs that have reached their deadline."""
+        if limit is not None:
+            validate_positive_limit(limit)
+        return int(self._driver.execute(*self._expire_overdue_sql(now_ms, limit)))
+
+    def next_due_delay(self, queues: Sequence[str]) -> float | None:
+        """Return seconds until the next scheduled job across the supplied queues."""
+        if not queues:
+            return None
+        now_ms = self._now_ms()
+        row = self._driver.select_one_or_none(*self._next_due_delay_sql(queues, now_ms=now_ms))
+        due = row.get("min_sched", row.get("MIN_SCHED")) if row is not None else None
+        return max(0.0, (int(due) - now_ms) / 1000.0) if due is not None else None
+
+    def release_unique_key(self, key: str) -> bool:
+        """Release a unique key."""
+        return bool(self._driver.execute(*self._release_unique_key_sql(key)) > 0)
+
+    def release_lease(self, lease_key: str, *, owner_id: str) -> bool:
+        """Release a lease only if its owner still matches."""
+        return bool(self._driver.execute(*self._release_lease_sql(lease_key, owner_id=owner_id)) > 0)
+
+    def close(self) -> None:
+        """Close the backing driver."""
+        self._driver.close()
+
+
+class BaseAsyncSqlQueueStore(_BaseSqlQueueStore, AsyncQueueStore):
+    """Execute common asynchronous queue operations with adapter-specific SQL hooks."""
+
+    __slots__ = ()
+
+    async def enqueue_many(self, entries: Sequence[QueueEntry]) -> list[str]:
+        """Enqueue each entry and return its assigned identifier in input order."""
+        return [await self.enqueue(entry) for entry in entries]
+
+    async def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
+        """Acknowledge an active claim fenced by attempt and optional worker."""
+        sql, params = self._ack_sql(job_id, attempt=attempt, worker_id=worker_id)
+        return bool(await self._driver.execute(sql, params) > 0)
+
+    async def nack(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        error: str,
+        retry_delay_s: float | None = None,
+        worker_id: str | None = None,
+    ) -> bool:
+        """Retry a failed claim or dead-letter it after the final attempt."""
+        entry = await self.get_entry(job_id)
+        if entry is None or entry.attempt != attempt:
+            return False
+        if worker_id is not None and entry.worker_id is not None and entry.worker_id != worker_id:
+            return False
+        sql, params = self._nack_sql(entry, error=error, retry_delay_s=retry_delay_s, worker_id=worker_id)
+        return bool(await self._driver.execute(sql, params) > 0)
+
+    async def release(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        delay_seconds: float | None = None,
+    ) -> bool:
+        """Return a claim to the queue without consuming an attempt."""
+        sql, params = self._release_sql(job_id, attempt=attempt, worker_id=worker_id, delay_seconds=delay_seconds)
+        return bool(await self._driver.execute(sql, params) > 0)
+
+    async def heartbeat(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
+        """Extend active claims held by this worker."""
+        ids = normalize_job_ids(job_ids)
+        if not ids:
+            return 0
+        sql, params = self._heartbeat_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds)
+        return int(await self._driver.execute(sql, params))
+
+    async def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
+        """Retry or dead-letter claims whose stored lease deadline has passed."""
+        return int(await self._driver.execute(*self._reap_stale_sql()))
+
+    async def promote_scheduled(self, *, limit: int = 100, now_ms: int | None = None) -> int:
+        """Promote up to limit scheduled jobs due at the given cutoff."""
+        validate_positive_limit(limit)
+        return int(await self._driver.execute(*self._promote_scheduled_sql(limit=limit, now_ms=now_ms)))
+
+    async def cancel(self, job_id: str) -> bool:
+        """Cancel a pending or claimed job."""
+        return bool(await self._driver.execute(*self._cancel_sql(job_id)) > 0)
+
+    async def get_entry(self, job_id: str) -> QueueEntry | None:
+        """Retrieve a job by identifier."""
+        row = await self._driver.select_one_or_none(*self._get_entry_sql(job_id))
+        return self._decode_entry(row) if row is not None else None
+
+    async def get_entry_status(self, job_id: str) -> str | None:
+        """Retrieve the stored job status, if present."""
+        row = await self._driver.select_one_or_none(*self._get_entry_status_sql(job_id))
+        status = row.get("status", row.get("STATUS")) if row is not None else None
+        return str(status) if status is not None else None
+
+    async def list_entries(
+        self, queue: str | None = None, *, status: str | None = None, limit: int = 100
+    ) -> list[QueueEntry]:
+        """List entries matching the optional queue and status filters."""
+        validate_positive_limit(limit)
+        rows = await self._driver.select(*self._list_entries_sql(queue, status, limit))
+        return [self._decode_entry(row) for row in rows]
+
+    async def cleanup_terminal(self, *, before_ms: int, limit: int | None = None) -> int:
+        """Prune terminal jobs and expired reservations, preserving permanent reservations."""
+        if limit is not None:
+            validate_positive_limit(limit)
+        count = await self._driver.execute(*self._cleanup_terminal_sql(before_ms, limit))
+        await self._driver.execute(*self._cleanup_expired_unique_keys_sql(before_ms))
+        return int(count)
+
+    async def get_entry_by_key(self, key: str, *, queue: str | None = None) -> QueueEntry | None:
+        """Find a job matching a reservation or idempotency key."""
+        row = await self._driver.select_one_or_none(*self._get_entry_by_key_sql(key, queue))
+        return self._decode_entry(row) if row is not None else None
+
+    async def get_reservation(self, key: str) -> QueueReservation | None:
+        """Retrieve an active identity reservation."""
+        row = await self._driver.select_one_or_none(*self._get_reservation_sql(key))
+        return row_to_reservation(row) if row is not None else None
+
+    async def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
+        """Release a reservation only if the optional owner matches."""
+        return bool(await self._driver.execute(*self._reset_identity_sql(key, expected_job_id)) > 0)
+
+    async def assign_worker(self, job_id: str, *, worker_id: str, attempt: int) -> bool:
+        """Assign a worker to the specified claim attempt."""
+        sql, params = self._assign_worker_sql(job_id, worker_id=worker_id, attempt=attempt)
+        return bool(await self._driver.execute(sql, params) > 0)
+
+    async def touch_heartbeats(self, job_ids: Sequence[str], *, heartbeat_at_ms: int) -> int:
+        """Update heartbeat times for active claims."""
+        ids = normalize_job_ids(job_ids)
+        if not ids:
+            return 0
+        return int(await self._driver.execute(*self._touch_heartbeats_sql(ids, heartbeat_at_ms)))
+
+    async def null_heartbeats(self, job_ids: Sequence[str]) -> int:
+        """Clear heartbeat times for the given jobs."""
+        ids = normalize_job_ids(job_ids)
+        if not ids:
+            return 0
+        return int(await self._driver.execute(*self._null_heartbeats_sql(ids)))
+
+    async def interrupt_task(self, job_id: str, *, error: str | None = None) -> bool:
+        """Cancel a pending or active job with optional error detail."""
+        return bool(await self._driver.execute(*self._interrupt_task_sql(job_id, error=error)) > 0)
+
+    async def expire_overdue(self, *, now_ms: int, limit: int | None = None) -> int:
+        """Expire jobs that have reached their deadline."""
+        if limit is not None:
+            validate_positive_limit(limit)
+        return int(await self._driver.execute(*self._expire_overdue_sql(now_ms, limit)))
+
+    async def next_due_delay(self, queues: Sequence[str]) -> float | None:
+        """Return seconds until the next scheduled job across the supplied queues."""
+        if not queues:
+            return None
+        now_ms = self._now_ms()
+        row = await self._driver.select_one_or_none(*self._next_due_delay_sql(queues, now_ms=now_ms))
+        due = row.get("min_sched", row.get("MIN_SCHED")) if row is not None else None
+        return max(0.0, (int(due) - now_ms) / 1000.0) if due is not None else None
+
+    async def release_unique_key(self, key: str) -> bool:
+        """Release a unique key."""
+        return bool(await self._driver.execute(*self._release_unique_key_sql(key)) > 0)
+
+    async def release_lease(self, lease_key: str, *, owner_id: str) -> bool:
+        """Release a lease only if its owner still matches."""
+        return bool(await self._driver.execute(*self._release_lease_sql(lease_key, owner_id=owner_id)) > 0)
+
+    async def aclose(self) -> None:
+        """Close the backing driver."""
+        await self._driver.close()
