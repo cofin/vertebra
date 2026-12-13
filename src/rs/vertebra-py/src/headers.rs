@@ -147,23 +147,53 @@ pub(crate) fn compact_pairs_dict<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<B
     Ok(dict)
 }
 
+pub(crate) fn is_parameterized_root(root: &str) -> bool {
+    root.contains('{')
+}
+
+/// Resolve an ingress-matched template without normalizing the unconsumed suffix.
+pub(crate) fn concrete_root_path<'a>(path: &'a str, template: &'a str) -> Cow<'a, str> {
+    if template.is_empty() || template == "/" {
+        return Cow::Borrowed("");
+    }
+    match match_root_segments(path, template) {
+        Some(rest) => {
+            vertebra_core::router::normalize_request_path(&path[..path.len() - rest.len()])
+        }
+        None => Cow::Borrowed(""),
+    }
+}
+
 /// Match the normalized mount segments, preserving every byte after the last one.
 #[inline]
 pub(crate) fn strip_root_path<'a>(path: &'a str, root_path: &str) -> &'a str {
     if root_path.is_empty() || root_path == "/" {
         return path;
     }
-    let mut rest = path;
-    for segment in root_path.split('/').filter(|s| !s.is_empty()) {
-        let Some(tail) = rest.trim_start_matches('/').strip_prefix(segment) else {
-            return path;
-        };
-        if !tail.is_empty() && !tail.starts_with('/') {
-            return path;
-        }
-        rest = tail;
+    match match_root_segments(path, root_path) {
+        Some("") => "/",
+        Some(rest) => rest,
+        None => path,
     }
-    if rest.is_empty() { "/" } else { rest }
+}
+
+fn match_root_segments<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    let mut rest = path;
+    for segment in root.split('/').filter(|s| !s.is_empty()) {
+        let current = rest.trim_start_matches('/');
+        if segment.starts_with('{') && segment.ends_with('}') {
+            if current.is_empty() {
+                return None;
+            }
+            rest = &current[current.find('/').unwrap_or(current.len())..];
+        } else {
+            rest = current.strip_prefix(segment)?;
+            if !rest.is_empty() && !rest.starts_with('/') {
+                return None;
+            }
+        }
+    }
+    Some(rest)
 }
 
 #[inline]

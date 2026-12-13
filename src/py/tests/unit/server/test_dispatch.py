@@ -1169,12 +1169,36 @@ def test_discovery_handler_id_batch_serves_document_and_304_etag() -> None:
     assert by_id[73].status == 404
 
 
-def test_strip_mount_prefix_parameterized_and_cumulative_root_path() -> None:
+@pytest.mark.parametrize(
+    ("path", "segments", "expected"),
+    [
+        pytest.param("//api/items/", 0, ("", "//api/items/"), id="root"),
+        pytest.param("/api/items", 1, ("/api", "/items"), id="static"),
+        pytest.param("/api//v1/items/", 1, ("/api", "//v1/items/"), id="repeated-after-prefix"),
+        pytest.param("//tenants//42///items/", 2, ("/tenants/42", "///items/"), id="repeated-inside-prefix"),
+        pytest.param("/api/", 1, ("/api", "/"), id="trailing-slash"),
+        pytest.param("/api", 1, ("/api", "/"), id="bare-prefix"),
+    ],
+)
+def test_split_mount_prefix_as_sent(path: str, segments: int, expected: tuple[str, str]) -> None:
+    """Only the consumed prefix folds repeated slashes."""
+    assert _dispatch.split_mount_prefix_as_sent(path, segments) == expected
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_raw"),
+    [
+        ("/tenants/42/orders/9", b"/orders/9"),
+        ("/tenants//42/orders/9/", b"/orders/9/"),
+        ("/tenants//42//orders//9/", b"//orders//9/"),
+    ],
+)
+def test_strip_mount_prefix_parameterized_and_cumulative_root_path(path: str, expected_raw: bytes) -> None:
     """``strip_mount_prefix`` counts prefix segments and records cumulative concrete ``root_path`` in ``state``."""
     child = Vertebra()
     req = Request.from_parts(
         "GET",
-        "/tenants/42/orders/9?expand=items",
+        f"{path}?expand=items",
         request_id=81,
         handler_id=5,
         path_params={"tenant_id": "42", "order_id": "9"},
@@ -1186,6 +1210,7 @@ def test_strip_mount_prefix_parameterized_and_cumulative_root_path() -> None:
         handler_id=9,
     )
     assert stripped_req.path == "/orders/9"
+    assert stripped_req.raw_path == expected_raw
     assert stripped_req.raw_query == b"expand=items"
     assert stripped_req.path_params == {"tenant_id": "42", "order_id": "9"}
     assert stripped_req.handler_id == 9
@@ -1217,12 +1242,12 @@ async def test_compile_flattened_mount_spec_ancestor_middleware_and_sync_to_thre
     sub = Vertebra(route_handlers=[order_detail], middleware=[sub_mark])
     pure_sub = Vertebra(route_handlers=[pure_leaf])
     root = Vertebra()
-    root.mount("/tenants/{tenant_id:int}", sub)
+    root.mount("/tenants/{tenant_id}", sub)
     root.mount("/pure", pure_sub)
     _routes, _mounts, flattened = root.ingress_route_table()
 
     entries_by_path = {entry.full_path: entry for entry in flattened.values()}
-    order_entry = entries_by_path["/tenants/{tenant_id:int}/orders/{order_id:int}"]
+    order_entry = entries_by_path["/tenants/{tenant_id}/orders/{order_id:int}"]
     pure_entry = entries_by_path["/pure/pure/{item_id:int}"]
 
     order_spec = compile_flattened_mount_spec(

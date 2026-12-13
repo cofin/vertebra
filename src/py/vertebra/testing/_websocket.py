@@ -258,7 +258,7 @@ def resolve_websocket_mount(
     or re-invoking lazy factories, preserving each mount's started ``lifespan_state``.
 
     Args:
-        mounts: Top-level compiled mounts sorted longest prefix first.
+        mounts: Top-level compiled mounts in registration order.
         path: Request path beginning with ``"/"``.
 
     Returns:

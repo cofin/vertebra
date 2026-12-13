@@ -615,10 +615,12 @@ class Vertebra:
     ) -> tuple[list[tuple[str, str, int]], list[tuple[str, int]], dict[int, FlattenedMountRoute]]:
         """Build flattened ingress routes, fallback mounts, and flattened route metadata.
 
-        Only isolated mounts contribute native routes. If a parent HTTP or WebSocket route
-        reaches a mount prefix, or a sibling mount overlaps it, the dispatcher handles that
-        mount so parent routes keep their precedence. An isolated mount can still need a
-        fallback for discovery, static files, WebSockets, custom 404s, or nested mounts.
+        Only isolated mounts with static or string prefixes contribute native routes.
+        Other converters require the mount matcher to validate captured segments.
+        If a parent HTTP or WebSocket route reaches a mount prefix, or a sibling mount
+        overlaps it, the dispatcher handles that mount so parent routes keep their
+        precedence. An isolated mount can still need a fallback for discovery, static
+        files, WebSockets, custom 404s, or nested mounts.
 
         Returns:
             Tuple of ``(routes, mounts, flattened)`` where ``routes`` holds
@@ -814,14 +816,11 @@ class Vertebra:
                 del self._discovery_documents[normalized_path]
                 self._discovery_revision += 1
             mount_paths = self._mount_paths
-        if mount_paths:
-            withdrawn = any(
-                discovery_withdraw(f"{mount_path}{normalized_path}", "")
-                for mount_path, ancestors in mount_paths
-                if not self._is_shadowed(f"{mount_path}{normalized_path}", ancestors)
-            )
-        else:
-            withdrawn = discovery_withdraw(normalized_path, "")
+        withdrawn = False
+        for mount_path, ancestors in mount_paths or (("", ()),):
+            joined = f"{mount_path}{normalized_path}"
+            if not self._is_shadowed(joined, ancestors):
+                withdrawn |= discovery_withdraw(joined, "")
         return existed or withdrawn
 
     def extend_dependencies(self, dependencies: DependencyInput) -> DIRegistry:
@@ -1497,7 +1496,7 @@ class Vertebra:
         protocol: str = "auto",
         lazy: bool = True,
     ) -> None:
-        """Mount a WSGI, ASGI, or RSGI sub-application under a path prefix.
+        """Mount a Vertebra, WSGI, ASGI, or RSGI sub-application under a path prefix.
 
         Args:
             prefix: URL path prefix where the sub-application is mounted.
@@ -1691,7 +1690,19 @@ class Vertebra:
 
     @staticmethod
     def _mount_is_isolated(owner: "Vertebra", mount_index: int, prefix: str) -> bool:
-        """Check the mount against its immediate parent's routes and other mounts."""
+        """Check whether a mount can share the parent's native route table.
+
+        Native routes discard converter names. Keep constrained prefixes in the mount
+        matcher so an invalid parameter cannot select a child handler.
+        """
+        if "/:" in prefix or "/*" in prefix:
+            return False
+        if ":" in prefix and any(
+            segment[1:-1].partition(":")[2].strip() not in {"", "str", "string"}
+            for segment in Vertebra._path_segments(prefix)
+            if segment.startswith("{")
+        ):
+            return False
         if any(Vertebra._route_reaches_mount(info.path, prefix) for info in owner._handler_index.values()):
             return False
         if any(Vertebra._route_reaches_mount(route.path, prefix) for route in owner._websocket_routes):

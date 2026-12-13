@@ -163,6 +163,20 @@ async def test_handle_dispatches_bare_prefix_as_root(path: str) -> None:
     assert (status, body) == (200, b"/")
 
 
+@pytest.mark.parametrize("suffix", ["/items/", "//items/"])
+async def test_mounted_handler_preserves_raw_path(suffix: str) -> None:
+    """Native handlers see the normalized route and the original suffix bytes."""
+
+    @get("/items")
+    def items(request: Request) -> dict[str, str]:
+        return {"path": request.path, "raw": request.raw_path.decode("ascii")}
+
+    runner = _runner(Vertebra(route_handlers=[items]))
+    status, body = await _status_and_body(runner, Request.from_parts("GET", f"/sub{suffix}"))
+    assert status == 200
+    assert decode_json(body) == {"path": "/items", "raw": suffix}
+
+
 async def test_handle_reports_mounted_method_not_allowed() -> None:
     """A wrong method under the prefix returns the mounted app's 405 with ``Allow``."""
     response = await _runner(_build_core_sub()).handle(Request.from_parts("POST", "/sub/ping"))
@@ -358,6 +372,10 @@ def _build_children_root() -> Vertebra:
         ("/sub/deep/deeper/ping", {"app": "deeper", "path": "/ping"}),
         ("/sub/asgi/x", {"kind": "asgi", "root_path": "/sub/asgi", "path": "/x"}),
         ("/sub/wsgi/x", {"kind": "wsgi", "script_name": "/sub/wsgi", "path_info": "/x"}),
+        ("/sub/asgi/items/", {"kind": "asgi", "root_path": "/sub/asgi", "path": "/items/"}),
+        ("/sub//asgi//items/", {"kind": "asgi", "root_path": "/sub/asgi", "path": "//items/"}),
+        ("/sub/wsgi/items/", {"kind": "wsgi", "script_name": "/sub/wsgi", "path_info": "/items/"}),
+        ("/sub//wsgi//items/", {"kind": "wsgi", "script_name": "/sub/wsgi", "path_info": "//items/"}),
         ("/sub/rsgi/x", None),
         ("/sub/other", {"app": "sub", "rest": "other"}),
     ],
@@ -804,3 +822,29 @@ async def test_mounted_discovery_document_precedence_over_root_child(
     root = _mounted(sub)
     response = await _root_runner(root).handle(Request.from_parts(method, "/sub/.well-known/x.json"))
     assert (response.status, bytes(response.body)) == (expected_status, expected_body)
+
+
+@pytest.mark.parametrize("protocol", ["asgi", "wsgi"])
+async def test_nested_mount_forwards_concrete_prefix_and_path_params(protocol: str) -> None:
+    """A protocol child sees the concrete root and any captures from both mount levels."""
+
+    async def capture(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        await receive()
+        body = encode_json_bytes([scope["root_path"], scope["path"], scope["path_params"]])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": body})
+
+    sub = Vertebra()
+    if protocol == "asgi":
+        sub.mount("/projects/{project_id:int}", capture, protocol="asgi")
+    else:
+        sub.mount("/projects/{project_id:int}", _wsgi_echo, protocol="wsgi")
+    runner = _root_runner(_mounted(sub, "/tenants/{tenant_id:int}"))
+    req = Request.from_parts("GET", "/tenants//42//projects/9//tasks/", path_params={"tenant_id": "42"})
+    response = await runner.handle(req)
+    assert response.status == 200
+    payload = decode_json(bytes(response.body))
+    if protocol == "asgi":
+        assert payload == ["/tenants/42/projects/9", "//tasks/", {"tenant_id": "42", "project_id": "9"}]
+    else:
+        assert payload == {"kind": "wsgi", "script_name": "/tenants/42/projects/9", "path_info": "//tasks/"}

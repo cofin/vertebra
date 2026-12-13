@@ -12,6 +12,7 @@ from vertebra._vertebra import (
     drive_wsgi_batch,
     run_wsgi_callable,
 )
+from vertebra.server._dispatch import split_mount_prefix_as_sent
 from vertebra.server._fastpath import attach_framework_fastpath
 
 __all__ = (
@@ -27,7 +28,7 @@ class WsgiError(RuntimeError):
 class WsgiAdapter:
     """Adapts a PEP 3333 WSGI callable to Vertebra's request/response pipeline."""
 
-    __slots__ = ("_app", "_mount_prefix")
+    __slots__ = ("_app", "_mount_prefix", "_mount_segments")
 
     def __init__(
         self,
@@ -36,6 +37,7 @@ class WsgiAdapter:
         mount_prefix: str = "",
     ) -> None:
         self._mount_prefix = mount_prefix.rstrip("/")
+        self._mount_segments = self._mount_prefix.split("/")[1:] if "{" in self._mount_prefix else ()
         wrapped = attach_framework_fastpath(app, mount_prefix=self._mount_prefix, protocol="wsgi")
         wsgi_app = getattr(wrapped, "wsgi_app", None)
         if callable(wsgi_app) and (not callable(wrapped) or getattr(wsgi_app, "__vertebra_fastpath_attached__", False)):
@@ -120,9 +122,8 @@ class WsgiAdapter:
             server_name=server_name,
             server_port=server_port,
             url_scheme=url_scheme,
+            root_path=self._mount_prefix,
         )
-        if self._mount_prefix:
-            self._apply_mount_prefix(environ)
         try:
             return run_wsgi_callable(self._app, environ, request_id)
         except RuntimeError as exc:
@@ -141,15 +142,24 @@ class WsgiAdapter:
     def _apply_mount_prefix(self, environ: WsgiEnviron) -> None:
         """Adjust SCRIPT_NAME and PATH_INFO on a WsgiEnviron for mounted apps at segment boundaries."""
         prefix = self._mount_prefix
-        if not prefix:
-            return
         path_info = str(environ.get("PATH_INFO", "/"))
-        if path_info == prefix:
+        if not self._mount_segments and (path_info == prefix or path_info.startswith(f"{prefix}/")):
             environ["SCRIPT_NAME"] = prefix
-            environ["PATH_INFO"] = "/"
-        elif path_info.startswith(f"{prefix}/"):
-            environ["SCRIPT_NAME"] = prefix
-            environ["PATH_INFO"] = path_info[len(prefix) :]
+            environ["PATH_INFO"] = path_info[len(prefix) :] or "/"
+            return
+
+        concrete, remainder = split_mount_prefix_as_sent(path_info, prefix.count("/"))
+        if self._mount_segments:
+            parts = concrete.split("/")[1:]
+            if len(parts) != len(self._mount_segments) or any(
+                expected != actual and not expected.startswith("{")
+                for expected, actual in zip(self._mount_segments, parts, strict=True)
+            ):
+                return
+        elif concrete != prefix:
+            return
+        environ["SCRIPT_NAME"] = concrete
+        environ["PATH_INFO"] = remainder
 
     def _run_callable(
         self,

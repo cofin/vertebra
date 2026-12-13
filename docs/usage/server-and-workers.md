@@ -177,23 +177,10 @@ of `admin_app` answers `{"path":"/users"}`.
   later, are served under each of its mount paths and never at their bare path.
   A document the root app publishes at the same path wins.
 
-In the shared-memory topology, two cases return `404` for a root discovery
-document:
-
-- The root app publishes the document after startup and no mount covers its
-  path.
-- The document's body differs between worker processes, for example because it
-  embeds a value computed at import, and no mount covers its path. The server
-  withdraws its copy and never forwards the request to a worker.
-
-When a mount covers the path, such as an app mounted at `/`, the worker serves
-the root document from Python. The second case has one exception: when the root
-app has no routes or Python middleware of its own and a single ASGI, RSGI, or
-WSGI app at `/`, that app receives the request instead.
-
-Publish root documents at import with the same body in every worker, or use the
-embedded topology. See
-[Discovery documents on the ingress](agent-protocols.md#discovery-documents-on-the-ingress).
+Both embedded and shared-memory workers publish discovery documents to
+the ingress, including documents added after startup. A shared-memory
+update becomes visible when the ingress drains the publication queue.
+See [Discovery documents on the ingress](agent-protocols.md#discovery-documents-on-the-ingress).
 
 ### Root middleware around mounts
 
@@ -235,17 +222,14 @@ app.mount("/api", "service.asgi:app", protocol="asgi")
   under root Python middleware they receive a Python object with the same
   methods.
 
-What each kind of mount adds to a request:
+The server can register a mounted app's routes directly in the native
+router when the prefix is isolated. If a parent route can match under the
+prefix, a sibling mount overlaps it, or a converter must validate a segment,
+the mount dispatcher handles the request. For example, a mount at
+`/tenants/{id:int}` accepts `/tenants/42` and skips `/tenants/abc`.
 
-- **Mounted `Vertebra` app**: The worker runs any Python middleware on the root
-  app, strips the prefix, matches the rest against the mounted app's routes,
-  and rebuilds the request before the mounted app's own middleware runs.
-- **ASGI, RSGI, or WSGI mount under root Python middleware**: The root app's
-  middleware runs once per request around the mounted app.
-- **ASGI, RSGI, or WSGI mount without root Python middleware**: Only the prefix
-  lookup. The mounted app receives the request directly.
-
-Requests that match a route on the root app never reach mount code.
+A parent route wins for the methods it serves. If the parent defines
+`GET /admin`, a child mounted at `/admin` can still handle `POST /`.
 
 ### Override mounts at launch
 

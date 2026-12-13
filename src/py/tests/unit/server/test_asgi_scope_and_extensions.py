@@ -354,6 +354,28 @@ async def test_asgi_protocol_zerocopysend_pathsend_and_lifespan_batch(tmp_path: 
     assert seen_paths_and_states == [("/items", "/v2", 11), ("/", "/v2", 11)]
 
 
+def test_native_asgi_batch_resolves_each_mount_root() -> None:
+    """A shared mount template produces a distinct concrete root for each request."""
+    init_transport()
+    observed: list[tuple[str, str, bytes, str]] = []
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        await receive()
+        observed.append((scope["root_path"], scope["path"], scope["raw_path"], scope["path_params"]["id"]))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    requests = [
+        Request.from_parts("GET", "/tenants//42/api//a%20b/", request_id=720, path_params={"id": "42"}),
+        Request.from_parts("GET", "/tenants/7//api", request_id=721, path_params={"id": "7"}),
+    ]
+    assert drive_asgi_batch(app, requests, root_path="/tenants/{id:int}/api") == 2
+    assert observed == [
+        ("/tenants/42/api", "//a b/", b"//a%20b/", "42"),
+        ("/tenants/7/api", "/", b"/", "7"),
+    ]
+
+
 @pytest.mark.parametrize("missing_key", ["app", "route_handler", "custom_extra"])
 def test_asgi_scope_missing_key_get_pop_setdefault(missing_key: str) -> None:
     """Verify get, pop, and setdefault handle missing known and extra keys without spurious errors."""

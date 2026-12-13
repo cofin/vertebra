@@ -26,6 +26,7 @@ from vertebra.framework._router import _make_handler_id
 from vertebra.framework.middleware._builtin import ProxyHeadersMiddleware
 from vertebra.framework.middleware._pipeline import compile_middleware_chain
 from vertebra.server._discovery import DiscoveryDocument, find_document
+from vertebra.server._dispatch import split_mount_prefix_as_sent
 from vertebra.server._exception_policy import (
     ExceptionDispatchContext,
     apply_before_send_async,
@@ -66,7 +67,6 @@ from vertebra.testing._mounts import (
     _new_native_router,
     _normalize_mount_prefix,
     _normalize_request_path,
-    _split_matched_prefix,
     compile_test_mounts,
     dispatch_http_mount,
 )
@@ -108,7 +108,6 @@ class _MountDispatch(msgspec.Struct, frozen=True, kw_only=True):
 
     mount: CompiledTestMount
     concrete_prefix: str
-    stripped_path: str
     child_raw_path: str
     params: dict[str, str]
 
@@ -431,13 +430,11 @@ class _BaseTestClient:
             return _DiscoveryDispatch(document=doc)
 
         if match.kind == "found" and match.is_mount and match.mount_index is not None:
-            normalized = _normalize_request_path(raw_path)
-            concrete_prefix, stripped_path = _split_matched_prefix(normalized, match.matched_prefix_len or 0)
-            child_raw_path = f"{stripped_path}/" if stripped_path != "/" and raw_path.endswith("/") else stripped_path
+            mount = self._compiled_mounts[match.mount_index]
+            concrete_prefix, child_raw_path = split_mount_prefix_as_sent(raw_path, mount.prefix.count("/"))
             return _MountDispatch(
-                mount=self._compiled_mounts[match.mount_index],
+                mount=mount,
                 concrete_prefix=concrete_prefix,
-                stripped_path=stripped_path,
                 child_raw_path=child_raw_path,
                 params=dict(match.params),
             )
@@ -733,7 +730,7 @@ class _BaseTestClient:
     async def _dispatch_middleware_endpoint(self, request: Request) -> Response:
         """Execute routing, handler invocation, exception handling, and before_send inside the middleware chain."""
         method_upper = request.method.upper()
-        raw_path = request.raw_path.decode("latin-1")
+        raw_path = request.raw_path.decode()
         resolution = self._resolve_http(method_upper, raw_path)
         if isinstance(resolution, _DiscoveryDispatch):
             if_none_match = request.headers.get("if-none-match") or ""

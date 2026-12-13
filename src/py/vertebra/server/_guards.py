@@ -1,7 +1,5 @@
 """Guard plan compilation, security context resolution, enforcement, and guarded invoker builders."""
 
-from __future__ import annotations
-
 import inspect
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_origin
@@ -99,10 +97,17 @@ class _GuardPlan(msgspec.Struct, frozen=True):
     bound_route: Route | None = None
     is_async: bool = False
     args: tuple[_GuardArg, ...] = ()
+    keyword_names: tuple[str, ...] = ()
     security_ctx_di_key: Any = None
     principal_di_key: Any = None
     security_ctx_scope_index: int = -1
     principal_scope_index: int = -1
+
+    def invoke_with_keywords(self, values: list[Any]) -> Any:
+        """Bind the trailing keyword-only parameters by their declared names."""
+        split = len(values) - len(self.keyword_names)
+        kwargs = dict(zip(self.keyword_names, values[split:], strict=True))
+        return self.guard(*values[:split], **kwargs)
 
 
 def _select_security_provider_key(req_ctx: DIContext) -> tuple[DependencyKey | None, bool]:
@@ -279,7 +284,7 @@ def _compile_callable_guard_plan(
     param_decls: list[ParamDeclaration],
     di_keys: list[DependencyKey],
 ) -> _GuardPlan:
-    """Compile positional argument bindings for a callable guard, validating DI scopes and parameter markers."""
+    """Compile argument bindings for a callable guard, validating DI scopes and parameter markers."""
     guard_name = getattr(guard, "__qualname__", None) or getattr(guard, "__name__", repr(guard))
     bindings = (
         route_registry.resolve_callable_bindings(guard)
@@ -390,12 +395,13 @@ def _compile_callable_guard_plan(
             )
             continue
 
-        if position == 0:
-            args.append(_GuardArg(kind="request"))
-            continue
-        if position == 1:
-            args.append(_GuardArg(kind="route", key=bound_route))
-            continue
+        if not binding.is_keyword_only and (inner is Any or inner is object):
+            if position == 0:
+                args.append(_GuardArg(kind="request"))
+                continue
+            if position == 1:
+                args.append(_GuardArg(kind="route", key=bound_route))
+                continue
 
         msg = (
             f"Guard {guard_name!r} parameter {binding.name!r} has unsupported annotation "
@@ -404,7 +410,12 @@ def _compile_callable_guard_plan(
         )
         raise DIRegistrationError(msg)
 
-    return _GuardPlan(guard=guard, is_async=is_async, args=tuple(args))
+    return _GuardPlan(
+        guard=guard,
+        is_async=is_async,
+        args=tuple(args),
+        keyword_names=tuple(binding.name for binding in bindings if binding.is_keyword_only),
+    )
 
 
 def _guard_seed_kind(annotation: Any) -> _GuardArgKind | None:
@@ -591,7 +602,7 @@ def _enforce_guards_sync(
                     call_args.append(sec_ctx.effective_authorization)
                 else:
                     call_args.append(_resolve_guard_static_arg(arg, guard, request, validated, seed_ctx))
-            res = guard(*call_args)
+            res = plan.invoke_with_keywords(call_args) if plan.keyword_names else guard(*call_args)
         if res is not True and res is not None:
             _reject_sync_guard_result(guard, res)
 
@@ -655,14 +666,14 @@ async def _enforce_guards_async(
                     call_args.append(sec_ctx.effective_authorization)
                 else:
                     call_args.append(_resolve_guard_static_arg(arg, guard, request, validated, seed_ctx))
-            res = guard(*call_args)
+            res = plan.invoke_with_keywords(call_args) if plan.keyword_names else guard(*call_args)
         if inspect.isawaitable(res):
             res = await res
         if res is False:
             _raise_guard_rejected(guard)
 
 
-def _build_sync_fast_guarded(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
+def _build_sync_fast_guarded(plan: "_CompiledHandlerPlan") -> Callable[[Any], Any]:
     """Build a guarded pure-sync fast-path invoker with compile-time bound guard/deferred readers."""
     handler = plan.handler
     compiled_plans = plan.compiled_plans
@@ -731,7 +742,7 @@ def _build_sync_fast_guarded(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]
 
 
 def _build_sync_scoped_guarded_req(
-    plan: _CompiledHandlerPlan,
+    plan: "_CompiledHandlerPlan",
     registry: DIRegistry,
     req_idx: int,
     pre_guard: _PreGuardReader,
@@ -860,7 +871,7 @@ def _build_sync_scoped_guarded_req(
     return _name_invoker(_invoke_req_only, "_invoke_sync_scoped")
 
 
-def _build_sync_scoped_guarded(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
+def _build_sync_scoped_guarded(plan: "_CompiledHandlerPlan") -> Callable[[Any], Any]:
     """Build a specialized guarded scoped sync invoker by (has_req_scope, has_handler_scope)."""
     registry = plan.route_registry
     req_idx = plan.req_scope_index
@@ -923,7 +934,7 @@ def _build_sync_scoped_guarded(plan: _CompiledHandlerPlan) -> Callable[[Any], An
 
 
 def _build_async_scoped_guarded_req(
-    plan: _CompiledHandlerPlan,
+    plan: "_CompiledHandlerPlan",
     registry: DIRegistry,
     req_idx: int,
     pre_guard: _PreGuardReader,
@@ -1023,7 +1034,7 @@ def _build_async_scoped_guarded_req(
     return _name_invoker(_invoke_req_only, "_invoke_compiled_async")
 
 
-def _build_async_scoped_guarded(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
+def _build_async_scoped_guarded(plan: "_CompiledHandlerPlan") -> Callable[[Any], Any]:
     """Build a specialized guarded async invoker by (has_req_scope, has_handler_scope)."""
     registry = plan.route_registry
     req_idx = plan.req_scope_index

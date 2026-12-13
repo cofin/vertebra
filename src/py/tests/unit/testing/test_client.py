@@ -1342,6 +1342,27 @@ def test_sync_client_asgi_mount_root_path_and_authority(
         assert body["server"] == expected_server
 
 
+@pytest.mark.parametrize("suffix", ["/items/", "//items/"])
+@pytest.mark.parametrize(
+    ("prefix", "root_key", "path_key"),
+    [("/asgi", "root_path", "path"), ("/wsgi", "script_name", "path_info")],
+)
+def test_sync_client_mount_preserves_path_suffix(prefix: str, root_key: str, path_key: str, suffix: str) -> None:
+    """Mounted applications keep repeated and trailing slashes in their relative paths."""
+    app = Vertebra()
+    app.mount("/asgi", _make_asgi_echo_app("api"))
+    app.mount("/wsgi", _make_wsgi_echo_app("legacy"), protocol="wsgi")
+
+    with SyncTestClient(app) as client:
+        response = client.get(f"{prefix}{suffix}?page=1")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload[root_key] == prefix
+    assert payload[path_key] == suffix
+    assert payload["query_string"] == "page=1"
+
+
 def _build_live_state_ticket_app(*, allow_insecure_loopback: bool = False) -> Vertebra:
     """Build a ``Vertebra`` app mounting a ``LiveStateTicketMount`` at ``/_live``."""
     room = LiveStateRoom("team:doc", _TicketLiveState())
@@ -3180,6 +3201,15 @@ async def test_parameterized_mounts_across_vertebra_wsgi_and_rsgi_targets() -> N
             "path_params": {"tenant_id": "42", "project_id": "9"},
         }
 
+        repeated = await client.get("/tenants//42//projects//9//tasks/")
+        assert repeated.status_code == 200
+        assert repeated.json() == {
+            "root_path": "/tenants/42/projects/9",
+            "path": "//tasks/",
+            "raw_path": "//tasks/",
+            "path_params": {"tenant_id": "42", "project_id": "9"},
+        }
+
         wsgi_res = await client.get("/wsgi/15/items")
         assert wsgi_res.status_code == 200
         assert wsgi_res.json() == {"script_name": "/wsgi/15", "path_info": "/items"}
@@ -3287,3 +3317,25 @@ def test_custom_http_methods_through_test_client(
             assert res.json() == expected_body
         if expected_allow is not None:
             assert res.headers["allow"] == expected_allow
+
+
+@pytest.mark.parametrize("name", ["hello%2Fworld", "hello%20world"])
+def test_wsgi_mount_splits_before_decoding_parameters(name: str) -> None:
+    """Escapes inside the mount prefix cannot move the boundary of PATH_INFO."""
+    app = Vertebra()
+    app.mount("/org/{name}", _make_wsgi_echo_app("legacy"), protocol="wsgi")
+    with SyncTestClient(app) as client:
+        response = client.get(f"/org/{name}/my%20files/")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["script_name"] == f"/org/{name}"
+    assert payload["path_info"] == "/my files/"
+
+
+def test_mount_precedence_ignores_parameter_name_length() -> None:
+    """Equally specific templates tie by registration order."""
+    app = Vertebra()
+    app.mount("/org/{id}", _make_wsgi_echo_app("first"), protocol="wsgi")
+    app.mount("/{username}/bob", _make_wsgi_echo_app("second"), protocol="wsgi")
+    with SyncTestClient(app) as client:
+        assert client.get("/org/bob/files").json()["label"] == "first"

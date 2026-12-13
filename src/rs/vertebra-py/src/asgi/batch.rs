@@ -10,6 +10,7 @@ use pyo3::types::{PyBytes, PyDict, PyTuple};
 
 use vertebra_core::transport::BatchSnapshot;
 
+use crate::headers::{concrete_root_path, is_parameterized_root};
 use crate::request::{Request, RequestBatch};
 use crate::transport::ResponseSubmitter;
 
@@ -277,7 +278,8 @@ fn drive_asgi_targets_inline(
     }
 
     let normalized_root = root_path.trim_end_matches('/');
-    let shared_root: Arc<str> = Arc::from(normalized_root);
+    let shared_root =
+        (!is_parameterized_root(normalized_root)).then(|| Arc::<str>::from(normalized_root));
     let shared_lifespan: Option<Py<PyDict>> = lifespan_state
         .filter(|d| !d.is_empty())
         .map(|d| d.clone().unbind());
@@ -287,8 +289,11 @@ fn drive_asgi_targets_inline(
     let mut completed_inline = 0usize;
 
     targets.for_each(|snap, idx| {
-        let mut scope =
-            AsgiScope::new_with_shared_root(Arc::clone(snap), idx, Arc::clone(&shared_root));
+        let root = match &shared_root {
+            Some(root) => Arc::clone(root),
+            None => Arc::from(concrete_root_path(snap.path(idx), normalized_root)),
+        };
+        let mut scope = AsgiScope::new_with_shared_root(Arc::clone(snap), idx, root);
         if let Some(ref ls) = shared_lifespan {
             scope.set_lifespan_state(ls.clone_ref(py));
         }

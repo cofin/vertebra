@@ -11,7 +11,7 @@ from typing import Any, cast
 
 import pytest
 
-from vertebra._vertebra import Request, WsgiEnviron, WsgiInput, init_transport
+from vertebra._vertebra import Request, WsgiEnviron, WsgiInput, drive_wsgi_batch, init_transport
 from vertebra.server._wsgi._adapter import WsgiAdapter, WsgiError
 from vertebra.server._wsgi._frameworks import (
     FlaskWsgiApp,
@@ -484,6 +484,30 @@ def test_wsgi_spawn_batch_drives_multiple_requests_and_root_path() -> None:
     assert all_seen.wait(timeout=5.0)
 
     assert sorted(seen) == sorted(expected)
+
+
+def test_native_wsgi_batch_resolves_each_mount_root() -> None:
+    """Concurrent requests share server metadata and retain independent WSGI paths."""
+    init_transport()
+    seen: list[tuple[str, str]] = []
+    lock = threading.Lock()
+    complete = threading.Event()
+
+    def app(environ: dict[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
+        with lock:
+            seen.append((environ["SCRIPT_NAME"], environ["PATH_INFO"]))
+            if len(seen) == 2:
+                complete.set()
+        start_response("200 OK", [])
+        return [b"ok"]
+
+    requests = [
+        Request.from_parts("GET", "/tenants//42/api//a%20b/", request_id=722),
+        Request.from_parts("GET", "/tenants/7//api", request_id=723),
+    ]
+    assert drive_wsgi_batch(app, requests, root_path="/tenants/{id:int}/api") == 2
+    assert complete.wait(timeout=5)
+    assert sorted(seen) == [("/tenants/42/api", "//a b/"), ("/tenants/7/api", "/")]
 
 
 def test_wsgi_environ_request_and_scan_in_place_headers() -> None:

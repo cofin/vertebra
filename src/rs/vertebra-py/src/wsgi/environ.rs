@@ -11,7 +11,8 @@ use vertebra_core::transport::{BatchSnapshot, encode_headers_compact};
 
 use super::input::{WsgiFileWrapper, WsgiInput};
 use crate::headers::{
-    decode_latin1, iter_raw_headers, percent_decode_bytes, strip_root_path, wire_latin1_str,
+    concrete_root_path, decode_latin1, is_parameterized_root, iter_raw_headers,
+    percent_decode_bytes, strip_root_path, wire_latin1_str,
 };
 use crate::synthetic::SyntheticRequest;
 
@@ -104,6 +105,7 @@ pub fn intern_static_wsgi_key<'py>(py: Python<'py>, key: &str) -> Bound<'py, PyS
 /// Batch-shared PEP 3333 WSGI server metadata with lazily cached Python strings.
 pub struct WsgiServerConfig {
     pub root_path: String,
+    parameterized_root: bool,
     pub server_name: String,
     pub server_port: u16,
     pub server_port_str: String,
@@ -128,6 +130,7 @@ impl Clone for WsgiServerConfig {
     fn clone(&self) -> Self {
         Self {
             root_path: self.root_path.clone(),
+            parameterized_root: self.parameterized_root,
             server_name: self.server_name.clone(),
             server_port: self.server_port,
             server_port_str: self.server_port_str.clone(),
@@ -162,6 +165,7 @@ impl WsgiServerConfig {
             normalized_root.pop();
         }
         Self {
+            parameterized_root: is_parameterized_root(&normalized_root),
             root_path: normalized_root,
             server_name: server_name.into(),
             server_port,
@@ -309,6 +313,10 @@ impl WsgiEnviron {
             "SCRIPT_NAME" => {
                 if self.config.root_path.is_empty() {
                     pyo3::intern!(py, "").clone().into_any().unbind()
+                } else if self.config.parameterized_root {
+                    let root =
+                        concrete_root_path(self.batch.path(self.index), &self.config.root_path);
+                    wire_latin1_str(py, root.as_bytes())?.into_any().unbind()
                 } else {
                     wire_latin1_str(py, self.config.root_path.as_bytes())?
                         .into_any()

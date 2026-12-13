@@ -49,6 +49,7 @@ from vertebra.framework.security._policy import (
     AuthenticationMechanism,
     SecurityRuntimePlan,
 )
+from vertebra.server._guards import _compile_guard_plans
 from vertebra.typing import Empty
 from vertebra.utils.serializers import encode_json, format_json, schema_components
 from vertebra.utils.type_guards import unwrap_type_alias
@@ -645,6 +646,16 @@ class OpenAPISpecBuilder:
                 if self._is_structured_generic_body_type(binding.annotation):
                     request_body_schema = binding.annotation
 
+        if route.guards:
+            _, guard_decls, guard_keys = _compile_guard_plans(
+                route.guards,
+                bound_route=route,
+                route_registry=effective_registry,
+                path_param_names=path_param_names,
+            )
+            handler_param_decls.extend(guard_decls)
+            di_keys.extend(guard_keys)
+
         provider_param_decls: tuple[ParamDeclaration, ...] = ()
         if effective_registry is not None and di_keys:
             valid_di_keys = [key for key in di_keys if key in effective_registry.providers]
@@ -807,7 +818,7 @@ class OpenAPISpecBuilder:
     ) -> tuple[Any, Any] | None:
         """Return ``(target, unwrapped)`` for msgspec schema resolution, or ``None`` if unrepresentable."""
         unwrapped = unwrap_type_alias(field_def.annotation)
-        if self._is_unrepresentable_schema_type(unwrapped):
+        if isinstance(unwrapped, typing.TypeAliasType) or self._is_unrepresentable_schema_type(unwrapped):
             return None
         has_msgspec_meta = any(isinstance(meta, msgspec.Meta) for meta in field_def.metadata)
         target = schema_type if has_msgspec_meta else field_def.annotation

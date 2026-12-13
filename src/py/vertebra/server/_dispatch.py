@@ -8,7 +8,7 @@ import inspect
 import types
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Annotated, Any, TypeAliasType, Union, cast, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Annotated, Any, Union, cast, get_args, get_origin, get_type_hints
 
 import msgspec
 from msgspec.inspect import is_struct
@@ -70,6 +70,7 @@ from vertebra.server._responses import (
 )
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.type_guards import unwrap_type_alias
 
 if TYPE_CHECKING:
     from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
@@ -86,6 +87,7 @@ __all__ = (
     "get_worker_executor",
     "partition_batch",
     "shutdown_worker_executor",
+    "split_mount_prefix_as_sent",
     "strip_mount_prefix",
 )
 
@@ -936,6 +938,22 @@ def _build_middleware_batch_coros(
     return [_run_worker_middleware_request(pipeline, request, dispatch_ctx, active_submit) for request in requests]
 
 
+def split_mount_prefix_as_sent(raw_path: str, segment_count: int) -> tuple[str, str]:
+    """Return a concrete mount root and the unmodified path following its last segment."""
+    if not segment_count:
+        return "", raw_path or "/"
+    end = 0
+    size = len(raw_path)
+    for _ in range(segment_count):
+        while end < size and raw_path[end] == "/":
+            end += 1
+        end = raw_path.find("/", end)
+        if end < 0:
+            end = size
+            break
+    return normalize_request_path(raw_path[:end]).rstrip("/"), raw_path[end:] or "/"
+
+
 def strip_mount_prefix(
     request: Request,
     prefix: str,
@@ -960,16 +978,7 @@ def strip_mount_prefix(
     Returns:
         Tuple of ``(child_request, cumulative_root_path)``.
     """
-    seg_count = len([seg for seg in prefix.strip("/").split("/") if seg])
-    if seg_count > 0:
-        parts = request.path.lstrip("/").split("/")
-        concrete_parts = parts[:seg_count]
-        trailing_parts = parts[seg_count:]
-        concrete = "/" + "/".join(concrete_parts) if concrete_parts and concrete_parts[0] else ""
-        stripped = "/" + "/".join(trailing_parts) if trailing_parts else "/"
-    else:
-        concrete = ""
-        stripped = request.path or "/"
+    concrete, stripped = split_mount_prefix_as_sent(request.raw_path.decode(), prefix.rstrip("/").count("/"))
     raw_query = request.raw_query
     target = f"{stripped}?{raw_query.decode('latin-1')}" if raw_query else stripped
     child = Request.from_parts(
@@ -993,8 +1002,7 @@ def strip_mount_prefix(
 
 def _annotation_references_types(annotation: Any, targets: tuple[type, ...]) -> bool:
     """Return True when ``annotation`` subclasses any target type after unwrapping aliases, ``Annotated``, and unions."""
-    while isinstance(annotation, TypeAliasType):
-        annotation = annotation.__value__
+    annotation = unwrap_type_alias(annotation)
     origin = get_origin(annotation)
     if origin is Annotated:
         return _annotation_references_types(get_args(annotation)[0], targets)

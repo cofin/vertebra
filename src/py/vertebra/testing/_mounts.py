@@ -1,7 +1,5 @@
 """Mounted sub-application compilation, prefix matching, lifespans, and protocol drivers for test clients."""
 
-from __future__ import annotations
-
 import contextlib
 import inspect
 import urllib.parse
@@ -16,6 +14,7 @@ from vertebra._vertebra import Request, Response
 from vertebra.framework._app import Vertebra
 from vertebra.server._asgi._queues import AsgiReceive, AsgiSend
 from vertebra.server._asgi._runner import AsgiLifespan
+from vertebra.server._dispatch import split_mount_prefix_as_sent
 from vertebra.server._mounts import resolve_mount_target
 from vertebra.server._protocol import detect_interface
 from vertebra.server._responses import _to_str_header_pairs
@@ -98,7 +97,7 @@ class CompiledTestMount(msgspec.Struct, frozen=True):
     target: Any
     protocol: MountProtocol
     lifespan_state: dict[str, Any]
-    children: tuple[CompiledTestMount, ...] = ()
+    children: tuple["CompiledTestMount", ...] = ()
 
 
 def _normalize_mount_prefix(prefix: str) -> str:
@@ -125,7 +124,7 @@ def compile_test_mounts(
     _cache_out: dict[tuple[str, Any], CompiledTestMount] | None = None,
     _nested_caches: dict[int, dict[tuple[str, Any], CompiledTestMount]] | None = None,
 ) -> tuple[CompiledTestMount, ...]:
-    """Resolve and sort all mounted sub-applications registered on ``app``.
+    """Resolve all mounted sub-applications registered on ``app``.
 
     Reuses previously resolved targets and lifespan state dictionaries from
     ``existing_mounts`` so lazy ``"module:factory()"`` specs are invoked at most once across
@@ -139,7 +138,7 @@ def compile_test_mounts(
         _nested_caches: Optional internal per-sub-app cache preserving nested lazy string keys.
 
     Returns:
-        Compiled mounts sorted longest prefix first, preserving registration order on ties.
+        Compiled mounts in registration order.
 
     Raises:
         ValueError: If a mount declares an unsupported protocol name or malformed target string.
@@ -203,7 +202,6 @@ def compile_test_mounts(
             _cache_out[cache_key] = entry
         compiled.append(entry)
 
-    compiled.sort(key=lambda item: len(item.prefix), reverse=True)
     return tuple(compiled)
 
 
@@ -220,9 +218,9 @@ def resolve_test_mount(
     match = router.resolve("GET", path)
     if match.kind != "found" or not match.is_mount or match.mount_index is None:
         return None
-    normalized = _normalize_request_path(path)
-    _, stripped = _split_matched_prefix(normalized, match.matched_prefix_len or 0)
-    return mounts[match.mount_index], stripped
+    mount = mounts[match.mount_index]
+    _, stripped = split_mount_prefix_as_sent(path, mount.prefix.count("/"))
+    return mount, stripped
 
 
 def parse_server_tuple(netloc: str, scheme: str) -> tuple[str, int]:
@@ -299,7 +297,7 @@ def _build_mount_request(
     needs_params_update = bool(path_params) and merged_params != existing_params
     if not parent_root_path and override_path is None and not needs_params_update:
         return request
-    base_path = override_path if override_path is not None else request.raw_path.decode("latin-1")
+    base_path = override_path if override_path is not None else request.raw_path.decode()
     full_path = f"{parent_root_path}{base_path}" if parent_root_path else base_path
     if request.query:
         full_path = f"{full_path}?{request.query}"
@@ -335,14 +333,11 @@ def _dispatch_wsgi_mount(
     """Invoke a mounted WSGI application synchronously and return normalized response parts."""
     concrete_prefix = mount.prefix if matched_prefix is None else matched_prefix
     full_root_path = f"{parent_root_path}{concrete_prefix}"
-    raw_sub_path = request.raw_path.decode("latin-1")
-    override_path = None if _path_matches_prefix(raw_sub_path, concrete_prefix) else request.path
     mount_request = _build_mount_request(
         request,
         scheme=scheme,
         parent_root_path=parent_root_path,
         path_params=path_params,
-        override_path=override_path,
     )
     host, port = parse_server_tuple(netloc, scheme)
     try:
@@ -434,7 +429,7 @@ async def dispatch_http_mount(
         return asgi_response.status, list(asgi_response.headers), body_bytes, None
 
     if mount.protocol == "rsgi":
-        raw_sub_path = request.raw_path.decode("latin-1")
+        raw_sub_path = request.raw_path.decode()
         override_path = None if _path_matches_prefix(raw_sub_path, concrete_prefix) else request.path
         mount_request = _build_mount_request(
             request,

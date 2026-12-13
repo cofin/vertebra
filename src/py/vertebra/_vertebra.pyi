@@ -346,6 +346,8 @@ class Request:
         server_name: str | None = None,
         server_port: int | str | None = None,
         url_scheme: str | None = None,
+        *,
+        root_path: str = "",
     ) -> WsgiEnviron: ...
 
 @final

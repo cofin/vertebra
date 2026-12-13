@@ -1,7 +1,5 @@
 """Unit tests for DI v3 core exceptions, markers, Provider, @provide, and callable inspection."""
 
-from __future__ import annotations
-
 import asyncio
 import functools
 import inspect
@@ -125,7 +123,7 @@ def _build_forward_ref_struct() -> type[msgspec.Struct]:
         """Struct with an unresolvable forward reference and a factory default."""
 
         label: str = "static"
-        items: list[LocalItem] = msgspec.field(default_factory=list)
+        items: "list[LocalItem]" = msgspec.field(default_factory=list)
 
     return ForwardRefStruct
 
@@ -633,6 +631,33 @@ def test_provider_value_rejects_unkeyed_scalars(scalar_value: Any) -> None:
         Provider.value(scalar_value)
 
 
+def test_di_resolves_type_checking_only_markers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """String annotations can use DI markers imported only for static analysis."""
+
+    def consume(named: "NamedDependency[SampleService]", typed: "TypeDependency[SampleService]") -> None:
+        pass
+
+    monkeypatch.delitem(globals(), "NamedDependency")
+    monkeypatch.delitem(globals(), "TypeDependency")
+    named, typed = inspect_callable_bindings(consume)
+    assert named.dependency_key == "named"
+    assert typed.dependency_key is SampleService
+
+
+def test_di_marker_fallback_preserves_application_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A user-defined marker in the function namespace takes precedence over DI defaults."""
+
+    def consume(custom: "NamedDependency[SampleService]", typed: "TypeDependency[SampleService]") -> None:
+        pass
+
+    monkeypatch.setitem(globals(), "NamedDependency", list)
+    monkeypatch.delitem(globals(), "TypeDependency")
+    custom, typed = inspect_callable_bindings(consume)
+    assert custom.annotation == list[SampleService]
+    assert custom.dependency_key is None
+    assert typed.dependency_key is SampleService
+
+
 def test_inspect_callable_bindings_uses_resolved_dependency_hints() -> None:
     """A registered callable retains its dependency key after the defining namespace disappears."""
 
@@ -826,10 +851,10 @@ def test_provider_annotated_with_function_local_class_resolves() -> None:
         def __init__(self, value: str) -> None:
             self.value = value
 
-    def make_token() -> LocalToken:
+    def make_token() -> "LocalToken":
         return LocalToken("local-ok")
 
-    def read_token(token: TypeDependency[LocalToken]) -> str:
+    def read_token(token: "TypeDependency[LocalToken]") -> str:
         return f"seen:{token.value}"
 
     registry = DIRegistry(

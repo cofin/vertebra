@@ -508,7 +508,7 @@ def test_mount_and_parent_routes_share_a_prefix(tmp_path: Path, monkeypatch: pyt
             response = client.request(method, target, headers={"Host": "127.0.0.1"})
             reference[method, target] = (response.status_code, response.content)
     assert served == reference, stderr
-    assert reference["GET", "/admin/"] == (200, b"parent:/admin/")
+    assert reference["GET", "/admin/"] == reference["GET", "/admin"] == (200, b"parent:/admin")
     assert reference["POST", "/admin/"] == (200, b"admin-post:/")
     assert reference["GET", "/admin/5/"] == (200, b"parent-item:5")
     assert reference["GET", "/admin/5/x"] == (200, b"admin:/5/x")

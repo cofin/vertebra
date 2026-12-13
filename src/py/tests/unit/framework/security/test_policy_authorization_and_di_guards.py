@@ -1,7 +1,5 @@
 """Unit tests for layered auth policies, generic Principal, AuthorizationSnapshot, controllers, and DI-in-Guards."""
 
-from __future__ import annotations
-
 import asyncio
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
@@ -15,8 +13,9 @@ from vertebra._vertebra import Request
 from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import NotAuthorizedException
 from vertebra.framework._router import Route, Router, get, post
-from vertebra.framework.di import Dependency, DIContext, Provider, TypeDependency
-from vertebra.framework.params import JSONBody
+from vertebra.framework.di import Dependency, DIContext, DIRegistrationError, NamedDependency, Provider, TypeDependency
+from vertebra.framework.openapi import OpenAPISpecBuilder
+from vertebra.framework.params import FromHeader, JSONBody
 from vertebra.framework.security import (
     NoCredentials,
     PermissionDeniedError,
@@ -74,6 +73,7 @@ from vertebra.framework.security.controllers import PublicController, SecureCont
 from vertebra.server import _guards
 from vertebra.server._dispatch import BatchDispatchPlan, dispatch_batch
 from vertebra.server._handler_spec import HandlerSpec, compile_handler_spec
+from vertebra.testing import SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -389,6 +389,52 @@ def test_controllers_and_auth_layering_innermost_wins_and_conflict_rejection() -
 
     with pytest.raises(ImproperConfigurationError):
         ConflictingController.get_routes()
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_guard_binds_keyword_only_headers_and_dependencies(is_async: bool) -> None:
+    """Guards consume typed headers and share their provider declarations with OpenAPI."""
+    seen: list[tuple[str, int, int]] = []
+
+    def read_limit(x_limit: FromHeader[int], x_token: FromHeader[str]) -> int:
+        return x_limit if x_token == "ok" else 0
+
+    def check(request: Request, *, x_key: FromHeader[int], limit: NamedDependency[int]) -> bool:
+        seen.append((request.path, x_key, limit))
+        return x_key < limit
+
+    async def async_check(request: Request, *, x_key: FromHeader[int], limit: NamedDependency[int]) -> bool:
+        return check(request, x_key=x_key, limit=limit)
+
+    @get("/guarded", guards=(async_check if is_async else check,))
+    def guarded(x_token: FromHeader[str]) -> str:
+        return x_token
+
+    app = Vertebra(route_handlers=[guarded], dependencies={"limit": Provider(read_limit, scope="request")})
+    with SyncTestClient(app) as client:
+        response = client.get("/guarded", headers={"x-key": "5", "x-limit": "7", "x-token": "ok"})
+    assert response.status_code == 200
+    assert seen == [("/guarded", 5, 7)]
+    operation = OpenAPISpecBuilder.from_app(app).build()["paths"]["/guarded"]["get"]
+    assert sorted((p["name"], p["in"], p["required"]) for p in operation["parameters"]) == [
+        ("x-key", "header", True),
+        ("x-limit", "header", True),
+        ("x-token", "header", True),
+    ]
+
+
+def test_guard_rejects_unbound_typed_parameters() -> None:
+    """A typed argument without an explicit marker cannot silently receive a request."""
+
+    def check(value: int) -> bool:
+        return bool(value)
+
+    @get("/invalid", guards=(check,))
+    def guarded() -> str:
+        return "ok"
+
+    with pytest.raises(DIRegistrationError, match="value.*unsupported annotation"):
+        _spec_for(Vertebra(route_handlers=[guarded]), "/invalid")
 
 
 def test_generic_principal_and_current_user_in_sync_and_async_guards_and_handlers() -> None:

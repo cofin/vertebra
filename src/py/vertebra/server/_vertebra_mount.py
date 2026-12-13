@@ -18,6 +18,7 @@ from vertebra.server._dispatch import (
     _compile_worker_middleware_pipeline,
     _discovery_response,
     _run_worker_middleware_request,
+    split_mount_prefix_as_sent,
 )
 from vertebra.server._exception_policy import (
     ExceptionDispatchContext,
@@ -98,7 +99,6 @@ class MountedAppRunner:
         "_outer",
         "_parent_context",
         "_pipeline",
-        "_prefix",
         "_prefix_segment_count",
         "_router",
     )
@@ -132,15 +132,10 @@ class MountedAppRunner:
             executor: Thread pool for ``sync_to_thread`` handlers; ``None`` uses the worker pool.
         """
         self._app = app
-        self._prefix = prefix
-        self._prefix_segment_count: int | None = (
-            len([seg for seg in prefix.strip("/").split("/") if seg]) if "{" in prefix else None
-        )
+        self._prefix_segment_count = prefix.rstrip("/").count("/")
         self._joined_prefix = joined_prefix
         self._context = context
-        self._children: tuple[tuple[str, str, Any, str], ...] = tuple(
-            sorted(children, key=lambda child: len(child[0]), reverse=True)
-        )
+        self._children = tuple(children)
         self._parent_context = parent_context
         router = Router()
         for handler_id, info in app.handler_index.items():
@@ -160,18 +155,8 @@ class MountedAppRunner:
 
     @property
     def children(self) -> tuple[tuple[str, str, Any, str], ...]:
-        """Mounts inside the mounted app, longest relative prefix first."""
+        """Mounts inside the mounted app, in registration order."""
         return self._children
-
-    def _strip_prefix(self, path: str) -> str:
-        """Strip this runner's mount prefix from ``path``, returning a path starting with ``/``."""
-        if not self._prefix:
-            return path or "/"
-        if self._prefix_segment_count is not None:
-            parts = path.lstrip("/").split("/")
-            trailing = parts[self._prefix_segment_count :]
-            return "/" + "/".join(trailing) if trailing else "/"
-        return path[len(self._prefix) :] or "/"
 
     def run(self, request: Request, submit: Callable[[Any], None]) -> Coroutine[Any, Any, None]:
         """Return a coroutine that serves ``request`` inside the parent's middleware and submits the result.
@@ -194,15 +179,12 @@ class MountedAppRunner:
         Returns:
             The mounted app's response, carrying the source request ID.
         """
-        stripped = self._strip_prefix(request.path)
+        concrete, stripped = split_mount_prefix_as_sent(request.raw_path.decode(), self._prefix_segment_count)
         request.state["_vertebra_mount_matched"] = True
         match = self._router.resolve(request.method, stripped)
-        if match.kind == "found" and not match.is_mount and match.handler_id is not None:
-            handler_id = match.handler_id
-            path_params: dict[str, str] | None = dict(match.params) if match.params else None
-        else:
-            handler_id = 0
-            path_params = None
+        handler_id = match.handler_id if not match.is_mount and match.handler_id is not None else 0
+        path_params = request.path_params
+        path_params.update(match.params)
         raw_query = request.raw_query
         nested = Request.from_parts(
             request.method,
@@ -212,11 +194,14 @@ class MountedAppRunner:
             handler_id=handler_id,
             headers=request.headers.asgi_items(),
             tls=request.scheme == "https",
-            path_params=path_params,
+            path_params=path_params or None,
             app=self._app,
             client=request.client,
             http_version=request.http_version,
         )
+        root_path = request.state.get("root_path", "") + concrete
+        if root_path:
+            nested.state["root_path"] = root_path
         try:
             return await self._pipeline(nested)
         except Exception as exc:
@@ -274,13 +259,15 @@ class MountedAppRunner:
         if protocol == "vertebra":
             return cast("Response", await runner.handle(request))
         raw_query = request.raw_query
-        full_path = f"{self._joined_prefix}{request.path}"
+        root_path = request.state.get("root_path", self._joined_prefix)
+        full_path = f"{root_path}{request.raw_path.decode()}"
         child_request = Request.from_parts(
             request.method,
             f"{full_path}?{raw_query.decode('latin-1')}" if raw_query else full_path,
             body=request.body,
             request_id=request.request_id,
             handler_id=0,
+            path_params=request.path_params or None,
             headers=request.headers.asgi_items(),
             tls=request.scheme == "https",
             client=request.client,

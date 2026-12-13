@@ -506,6 +506,22 @@ def test_withdraw_discovery_document_updates_state_and_calls_native_withdraw(
         assert app._discovery_revision == initial_revision + 1
 
 
+def test_withdraw_discovery_document_visits_every_mount(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A successful first withdrawal must not leave later ingress copies active."""
+    withdrawals: list[str] = []
+
+    def withdraw(path: str, etag: str) -> bool:
+        withdrawals.append(path)
+        return True
+
+    app = Vertebra()
+    app._activate_discovery("/one")
+    app._activate_discovery("/two")
+    monkeypatch.setattr(app_module, "discovery_withdraw", withdraw)
+    assert app.withdraw_discovery_document("/.well-known/mcp.json")
+    assert withdrawals == ["/one/.well-known/mcp.json", "/two/.well-known/mcp.json"]
+
+
 def test_withdraw_discovery_document_unknown_path_returns_ingress_result(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(app_module, "discovery_withdraw", lambda _path, _etag: False)
     app = Vertebra()
@@ -726,31 +742,14 @@ def test_ingress_route_table_rejects_cyclic_mounts(cycle: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("raw_prefix", "expected_prefix", "expected_full_path"),
+    ("raw_prefix", "expected_prefix"),
     [
-        pytest.param(
-            "/tenants/{tenant_id:int}",
-            "/tenants/{tenant_id:int}",
-            "/tenants/{tenant_id:int}/orders/{order_id:int}",
-            id="typed-param",
-        ),
-        pytest.param(
-            "//tenants///{tenant_id:int}//",
-            "/tenants/{tenant_id:int}",
-            "/tenants/{tenant_id:int}/orders/{order_id:int}",
-            id="repeated-and-trailing-slashes",
-        ),
-        pytest.param(
-            "/orgs/{org_id}/teams/{team_id:uuid}",
-            "/orgs/{org_id}/teams/{team_id:uuid}",
-            "/orgs/{org_id}/teams/{team_id:uuid}/orders/{order_id:int}",
-            id="multiple-params",
-        ),
+        pytest.param("/tenants/{tenant_id}", "/tenants/{tenant_id}", id="implicit-string"),
+        pytest.param("//tenants///{tenant_id:str}//", "/tenants/{tenant_id:str}", id="explicit-string"),
+        pytest.param("/orgs/{org_id}/teams/{team:string}", "/orgs/{org_id}/teams/{team:string}", id="multiple"),
     ],
 )
-def test_mount_accepts_parameterized_prefixes_and_flattens_child_routes(
-    raw_prefix: str, expected_prefix: str, expected_full_path: str
-) -> None:
+def test_mount_flattens_unconstrained_parameterized_prefixes(raw_prefix: str, expected_prefix: str) -> None:
     root, child = Vertebra(), Vertebra()
 
     @child.get("/orders/{order_id:int}")
@@ -759,14 +758,53 @@ def test_mount_accepts_parameterized_prefixes_and_flattens_child_routes(
 
     root.mount(raw_prefix, child)
     assert root.mounts[0][0] == expected_prefix
-
     routes, mounts, flattened = root.ingress_route_table()
     assert mounts == []
-    assert len(flattened) == 1
     (entry,) = flattened.values()
-    assert entry.full_path == expected_full_path
+    assert entry.full_path == expected_prefix + "/orders/{order_id:int}"
     assert entry.ancestors == (MountAncestor(app=child, relative_prefix=expected_prefix),)
-    assert ("GET", expected_full_path, entry.handler_id) in routes
+    assert routes == [("GET", entry.full_path, entry.handler_id)]
+
+
+@pytest.mark.parametrize(
+    ("prefix", "valid", "invalid", "params"),
+    [
+        pytest.param("/org/:name", "/org/:name", "/org/jim", [], id="literal-colon"),
+        pytest.param("/org/*name", "/org/*name", "/org/jim", [], id="literal-star"),
+        pytest.param("/tenants/{tenant_id:int}", "/tenants/42", "/tenants/abc", [("tenant_id", "42")], id="int"),
+        pytest.param(
+            "/orgs/{org_id}/teams/{team_id:uuid}",
+            "/orgs/a/teams/ea7c5c92-2cb0-4869-b590-bf9bda8c0496",
+            "/orgs/a/teams/42",
+            [("org_id", "a"), ("team_id", "ea7c5c92-2cb0-4869-b590-bf9bda8c0496")],
+            id="uuid",
+        ),
+    ],
+)
+def test_ingress_route_table_preserves_mount_converters(
+    prefix: str, valid: str, invalid: str, params: list[tuple[str, str]]
+) -> None:
+    """Native mount matching must reject invalid parameters before selecting a child handler."""
+    root, child = Vertebra(), Vertebra()
+
+    @child.get("/orders")
+    def orders() -> str:
+        return "orders"
+
+    root.mount(prefix, child)
+    routes, mounts, flattened = root.ingress_route_table()
+    router = _native_ext.Router()
+    for method, path, handler_id in routes:
+        router.add_route(method, path, handler_id)
+    for path, mount_index in mounts:
+        router.add_mount(path, mount_index)
+
+    assert router.resolve("GET", invalid + "/orders").kind == "not_found"
+    match = router.resolve("GET", valid + "/orders")
+    assert match.kind == "found"
+    assert match.mount_index == 0
+    assert match.params == params
+    assert flattened == {}
 
 
 @pytest.mark.parametrize(

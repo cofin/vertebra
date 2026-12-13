@@ -170,15 +170,16 @@ Card, `/.well-known/mcp.json`, the WebMCP manifest, and an A2A Agent Card whose
 origin is fixed by `A2AConfig.base_url` or explicit interfaces. A card whose
 URLs follow request headers stays on the Python route.
 
-The ingress reads `Vertebra.discovery_documents` once at startup. A tool or skill
-registered after mount republishes both manifests. In embedded workers the new
-document replaces the ingress copy. In shared-memory workers a changed document
-withdraws the ingress copy, and each worker's Python route serves its own
-version. Every document listed above keeps a sync Python route, so Litestar,
-Starlette, FastAPI, Flask, Django, and non-Vertebra ASGI servers serve the same
-bytes and ETag. A document you publish with `publish_discovery_document` alone
-has no Python route, so a shared-memory worker can return `404` for it; see
-[Mounted Vertebra apps](server-and-workers.md#mounted-vertebra-apps).
+Registering a tool or skill after mounting republishes both manifests.
+Embedded workers update the ingress directly. Shared-memory workers send
+the new document to the ingress, which polls for updates every 250 ms.
+Only apps attached to the server publish to its cache.
+
+Call `app.withdraw_discovery_document(path)` to remove the cached copy
+at each mount. A worker that holds the document can still answer `GET`,
+`HEAD`, and preflight requests. Pass `keep_worker_fallback=False` to
+remove the local document too. If workers publish different bodies at the
+same path, clients can see different versions as updates arrive.
 
 Serve an app's agent protocol (ACP or MCP) over stdio, bridge a local host to an HTTPS, IAP,
 or Cloud Run server with credential refresh via `run_stdio_http_bridge`

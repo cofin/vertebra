@@ -615,16 +615,19 @@ impl Request {
     }
 
     /// Return a lazy WSGI environ backed by this request's snapshot slot.
-    #[pyo3(signature = (server_name=None, server_port=None, url_scheme=None))]
+    #[pyo3(signature = (server_name=None, server_port=None, url_scheme=None, *, root_path=""))]
     fn wsgi_environ(
         &self,
         server_name: Option<String>,
         server_port: Option<u16>,
         url_scheme: Option<String>,
+        root_path: &str,
     ) -> WsgiEnviron {
-        WsgiEnviron::new(
+        let root = crate::headers::concrete_root_path(self.batch.path(self.index), root_path);
+        WsgiEnviron::with_root_path(
             Arc::clone(&self.batch),
             self.index,
+            root.into_owned(),
             server_name.unwrap_or_else(|| "localhost".to_string()),
             server_port.unwrap_or(8000),
             url_scheme.unwrap_or_else(|| "http".to_string()),

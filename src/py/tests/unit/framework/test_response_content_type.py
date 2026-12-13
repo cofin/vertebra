@@ -13,6 +13,7 @@ from litestar.testing import TestClient
 import vertebra
 from vertebra._vertebra import Request, Response, init_transport
 from vertebra.framework._exceptions import _UnrenderableMediaTypeError, create_exception_response
+from vertebra.framework.openapi import OpenAPISpecBuilder
 from vertebra.server import _dispatch, _handler_spec, _responses
 from vertebra.server import worker as worker_mod
 from vertebra.server._dispatch import dispatch_batch, partition_batch
@@ -620,6 +621,14 @@ type _BytesAlias = bytes
 type _LiteralStrAlias = Literal["ok", "ready"]
 type _JsonAlias = dict[str, int]
 type _ResponseAlias = Response
+
+
+def test_openapi_omits_unresolved_return_alias() -> None:
+    """An opaque return alias leaves the successful response without a guessed schema."""
+    handler = vertebra.get("/")(_handler({"a": 1}, _UnresolvedAlias, is_async=False))
+    app = vertebra.Vertebra(route_handlers=[handler])
+    operation = OpenAPISpecBuilder.from_app(app).build()["paths"]["/"]["get"]
+    assert "content" not in operation["responses"]["200"]
 
 
 def test_with_route_content_type_removed() -> None:

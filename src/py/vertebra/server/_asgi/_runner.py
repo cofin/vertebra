@@ -310,7 +310,7 @@ class AsgiRunner:
         self._mount_prefix = mount_prefix.rstrip("/")
         self._param_mount_segments: tuple[str, ...] | None = (
             tuple(segment for segment in self._mount_prefix.split("/") if segment)
-            if ("{" in self._mount_prefix or "/:" in self._mount_prefix)
+            if "{" in self._mount_prefix
             else None
         )
         self._app = app
@@ -460,7 +460,7 @@ class AsgiRunner:
 
     def spawn_batch(self, requests: RequestBatch | Iterable[Request]) -> list[Any]:
         """Drive a batch of ASGI requests via Rust drive_asgi_batch or chunk-callback tasks."""
-        if self._on_chunk is None and self._param_mount_segments is None:
+        if self._on_chunk is None:
             if isinstance(requests, RequestBatch):
                 if len(requests) == 0:
                     return []
@@ -566,7 +566,7 @@ class AsgiRunner:
         if len(path_segments) < prefix_count:
             return self._mount_prefix
         for tmpl, actual in zip(self._param_mount_segments, path_segments, strict=False):
-            if not (tmpl.startswith("{") and tmpl.endswith("}")) and not tmpl.startswith(":") and tmpl != actual:
+            if not (tmpl.startswith("{") and tmpl.endswith("}")) and tmpl != actual:
                 return self._mount_prefix
         return "/" + "/".join(path_segments[:prefix_count])
 
