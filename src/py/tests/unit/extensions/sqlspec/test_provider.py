@@ -1,7 +1,5 @@
 """Unit tests for Vertebra SQLSpec SHM host providers and lease lifecycle."""
 
-from __future__ import annotations
-
 import asyncio
 import os
 import sqlite3
@@ -46,12 +44,15 @@ from vertebra.extensions.sqlspec.provider import (
     SQLSpecAsyncProvider,
     SQLSpecSyncProvider,
     SyncBrokerLeaseSource,
+    _base,
 )
+from vertebra.extensions.sqlspec.provider.arrow import _ProviderStream
 from vertebra.extensions.sqlspec.proxy import (
     ProxyAsyncDriver,
     ProxyAsyncSessionContext,
     ProxySyncDriver,
 )
+from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 
 
 @pytest.mark.anyio
@@ -126,7 +127,7 @@ async def test_provider_dispatches_sqlspec_sqlite_sequence_params(
             )
         )
         assert sel.ok is True
-        assert sel.rows == [{"id": params[0], "name": params[1]}]
+        assert sel.rows == [list(params)]
         sync_provider.close()
     finally:
         sync_cfg.close_pool()
@@ -161,7 +162,7 @@ async def test_provider_dispatches_sqlspec_sqlite_sequence_params(
             )
         )
         assert sel_async.ok is True
-        assert sel_async.rows == [{"id": params[0], "name": params[1]}]
+        assert sel_async.rows == [list(params)]
         await async_provider.close()
     finally:
         await async_cfg.close_pool()
@@ -228,7 +229,7 @@ async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync"
         assert open_resp.stream_id
         assert open_resp.has_more is True
         assert open_resp.columns == ["id", "name"]
-        assert open_resp.rows == [{"id": 1, "name": "row-1"}, {"id": 2, "name": "row-2"}]
+        assert open_resp.rows == [[1, "row-1"], [2, "row-2"]]
         assert open_resp.stream_id in provider.active_streams
 
         fetch_1 = await settle(
@@ -246,7 +247,7 @@ async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync"
         )
         assert fetch_1.ok is True
         assert fetch_1.has_more is True
-        assert fetch_1.rows == [{"id": 3, "name": "row-3"}, {"id": 4, "name": "row-4"}]
+        assert fetch_1.rows == [[3, "row-3"], [4, "row-4"]]
 
         fetch_2 = await settle(
             mode,
@@ -263,7 +264,7 @@ async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync"
         )
         assert fetch_2.ok is True
         assert fetch_2.has_more is False
-        assert fetch_2.rows == [{"id": 5, "name": "row-5"}]
+        assert fetch_2.rows == [[5, "row-5"]]
         assert open_resp.stream_id not in provider.active_streams
 
         fetch_after_close = await settle(
@@ -320,8 +321,8 @@ async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync"
         assert lazy_driver.yielded_count == 2
         expected_prefix = "s" if mode == "sync" else "as"
         assert lazy_open.rows == [
-            {"id": 1, "name": f"{expected_prefix}-1"},
-            {"id": 2, "name": f"{expected_prefix}-2"},
+            [1, f"{expected_prefix}-1"],
+            [2, f"{expected_prefix}-2"],
         ]
 
         lazy_close = await settle(
@@ -1104,3 +1105,56 @@ async def test_sqlspec_provider_unsupported_rpc_operation_message(mode: Literal[
             await async_cfg.close_pool()
     assert resp.ok is False
     assert resp.error_message == "Unsupported BrokerRPCRequest operation: 'bogus_op'"
+
+
+def test_positional_rpc_preserves_column_order_and_decodes_mapping_rows() -> None:
+    """Project mappings by column order and preserve duplicate columns in tuple results."""
+    provider = SQLSpecSyncProvider(SqliteConfig())
+    result = SQLResult(data=[(1, 2)], row_format="tuple", column_names=["id", "id"])
+    assert provider._extract_sql_result(result) == ([[1, 2]], ["id", "id"], 1)
+    result = SQLResult(data=[{"b": 2, "a": 1}, {"a": 3}], column_names=["a", "b"])
+    assert provider._extract_sql_result(result) == ([[1, 2], [3, None]], ["a", "b"], 2)
+    assert provider._extract_sql_result(SQLResult(rows_affected=4)) == ([], [], 4)
+    stream = _ProviderStream(
+        stream_id="stream",
+        lease_key=(0, 1),
+        chunk_rows=1,
+        stream_obj=SimpleNamespace(column_types={"a": int, "b": int}),
+    )
+    assert provider._finalize_stream_rows(stream, [(1, 2)], exhausted=False, batch_size=1) == (
+        [[1, 2]],
+        ["a", "b"],
+        True,
+    )
+    assert provider._finalize_stream_rows(stream, [{"b": 4, "a": 3}], exhausted=True, batch_size=1) == (
+        [[3, 4]],
+        ["a", "b"],
+        False,
+    )
+    for row in ((1, 2), {"b": 2, "a": 1}):
+        response = provider._ok_select_one_response(BrokerRPCRequest(), (0, 1), row, columns=("a", "b"))
+        decoded = decode_msgpack(encode_msgpack_bytes(response), type=BrokerRPCResponse)
+        assert decoded.rows == [[1, 2]]
+        assert decoded.columns == ["a", "b"]
+    legacy = BrokerRPCResponse(rows=[{"id": 1}])
+    assert decode_msgpack(encode_msgpack_bytes(legacy), type=BrokerRPCResponse).rows == [{"id": 1}]
+
+
+def test_spill_estimate_stops_at_threshold_without_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No complete payload or trailing rows are read once the budget is consumed."""
+
+    class Unreadable(list[Any]):
+        def __iter__(self) -> Any:
+            pytest.fail("inspected a trailing row")
+
+    provider = SQLSpecSyncProvider(SqliteConfig(), arrow_threshold_bytes=128, arrow_threshold_rows=4)
+    monkeypatch.setattr(_base, "encode_msgpack_bytes", lambda _: pytest.fail("encoded twice"))
+    assert not provider._should_spill_select([])
+    assert not provider._should_spill_select([[None, True, 4, 0.5, "hi", b"hi"]])
+    assert provider._should_spill_select([["x" * 128], Unreadable()])
+    assert provider._should_spill_select([[{"nested": [b"x" * 128]}], Unreadable()])
+    assert provider._should_spill_select([[memoryview(b"x" * 128)], Unreadable()])
+    assert provider._should_spill_select([Unreadable()] * 4)
+    cycle: list[Any] = []
+    cycle.append(cycle)
+    assert not provider._should_spill_select([[cycle]])

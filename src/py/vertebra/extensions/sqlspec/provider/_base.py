@@ -1,10 +1,8 @@
 """No-I/O host provider base managing lease bookkeeping, SQLResult normalization, and request routing."""
 
-from __future__ import annotations
-
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
+from typing import Any, ClassVar, NoReturn
 
 import msgspec
 from sqlspec.config import (
@@ -16,9 +14,11 @@ from sqlspec.config import (
 from sqlspec.core import SQLResult
 from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 
+from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import NotFoundError
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
 from vertebra.extensions.sqlspec._leases import validate_broker_lease_source
+from vertebra.extensions.sqlspec.provider.arrow import _ProviderStream
 from vertebra.extensions.sqlspec.provider.rpc import BrokerRPCRequest, BrokerRPCResponse
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import (
@@ -27,10 +27,6 @@ from vertebra.utils.serializers import (
     encode_json_bytes,
     encode_msgpack_bytes,
 )
-
-if TYPE_CHECKING:
-    from vertebra.db.arrow import ArrowCursor
-    from vertebra.extensions.sqlspec.provider.arrow import _ProviderStream
 
 __all__ = ("_BaseSQLSpecProvider",)
 
@@ -263,25 +259,16 @@ class _BaseSQLSpecProvider[UpstreamT]:
             self._lease_streams.clear()
         return keys, arrow_items, remaining_streams
 
-    def _detach_arrow_buffer(self, shm_name: str, key: tuple[int, int] | None = None) -> ArrowCursor | None:
-        """Remove an Arrow SHM segment from provider bookkeeping and return its cursor if tracked."""
+    def _detach_arrow_buffer(self, shm_name: str, key: tuple[int, int]) -> ArrowCursor | None:
+        """Detach only a segment owned by the requesting lease generation."""
         with self._lock:
-            cursor = self._active_arrow_buffers.pop(shm_name, None)
-            if key is not None:
-                lease_names = self._lease_arrow_buffers.get(key)
-                if lease_names is not None:
-                    lease_names.discard(shm_name)
-                    if not lease_names:
-                        self._lease_arrow_buffers.pop(key, None)
-            else:
-                empty_keys: list[tuple[int, int]] = []
-                for lease_key, lease_names in self._lease_arrow_buffers.items():
-                    lease_names.discard(shm_name)
-                    if not lease_names:
-                        empty_keys.append(lease_key)
-                for empty_key in empty_keys:
-                    self._lease_arrow_buffers.pop(empty_key, None)
-        return cursor
+            names = self._lease_arrow_buffers.get(key)
+            if not names or shm_name not in names:
+                return None
+            names.remove(shm_name)
+            if not names:
+                del self._lease_arrow_buffers[key]
+            return self._active_arrow_buffers.pop(shm_name, None)
 
     def _pop_lease_arrow_items(self, key: tuple[int, int]) -> list[tuple[str, ArrowCursor | None]]:
         """Detach and return all VTBARROW SHM buffers associated with a lease key."""
@@ -305,14 +292,19 @@ class _BaseSQLSpecProvider[UpstreamT]:
                 self._lease_arrow_buffers.setdefault(key, set()).add(shm_name)
         return shm_name, int(cursor.byte_len), cols, int(cursor.row_count)
 
-    def _should_spill_select(self, rows: list[dict[str, Any] | list[Any]]) -> bool:
-        """Return True when result rows exceed row-count or byte thresholds for SHM Arrow spill."""
-        row_count = len(rows)
-        if row_count >= self.arrow_threshold_rows:
+    def _should_spill_select(self, rows: Sequence[Sequence[Any] | Mapping[str, Any]]) -> bool:
+        """Stop estimating the payload as soon as either spill threshold is reached."""
+        if not rows:
+            return False
+        if len(rows) >= self.arrow_threshold_rows:
             return True
-        if row_count > 0 and self.arrow_threshold_bytes > 0:
-            encoded = encode_msgpack_bytes(rows)
-            return len(encoded) >= self.arrow_threshold_bytes
+        remaining = self.arrow_threshold_bytes
+        if remaining <= 0:
+            return False
+        for row in rows:
+            remaining -= _estimate_value_bytes(row, remaining)
+            if remaining <= 0:
+                return True
         return False
 
     def _build_spilled_select_response(
@@ -398,18 +390,17 @@ class _BaseSQLSpecProvider[UpstreamT]:
         *,
         exhausted: bool,
         batch_size: int,
-    ) -> tuple[list[dict[str, Any] | list[Any]], list[str], bool]:
-        """Normalize streamed row mappings and compute column names and has_more."""
-        rows: list[dict[str, Any] | list[Any]] = [dict(row) for row in raw_rows]
+    ) -> tuple[list[list[Any] | dict[str, Any]], list[str], bool]:
+        """Keep one column order across all chunks of a stream."""
         if not stream.columns:
-            if rows and isinstance(rows[0], dict):
-                stream.columns = list(rows[0].keys())
+            if raw_rows and isinstance(raw_rows[0], Mapping):
+                stream.columns = list(raw_rows[0])
             elif stream.stream_obj is not None:
                 col_types = stream.stream_obj.column_types
                 if isinstance(col_types, Mapping):
                     stream.columns = [str(col) for col in col_types]
-        has_more = (not exhausted) and (len(rows) >= batch_size)
-        return rows, list(stream.columns), has_more
+        rows: list[list[Any] | dict[str, Any]] = [_positional_row(row, stream.columns) for row in raw_rows]
+        return rows, stream.columns, not exhausted and len(rows) >= batch_size
 
     @staticmethod
     def _decode_raw_frame(payload: bytes | bytearray | memoryview) -> tuple[BrokerRPCRequest, bool]:
@@ -459,24 +450,19 @@ class _BaseSQLSpecProvider[UpstreamT]:
         self,
         request: BrokerRPCRequest,
         key: tuple[int, int],
-        row: Mapping[str, Any] | None,
+        row: Mapping[str, Any] | Sequence[Any] | None,
+        columns: Sequence[str] | None = None,
     ) -> BrokerRPCResponse:
-        """Build a successful BrokerRPCResponse for select_one and select_one_or_none."""
-        if row is None:
-            return self._ok_response(
-                request,
-                in_tx=self._tx_state_for(key, request.in_tx),
-                rows=[],
-                columns=[],
-                rowcount=0,
-            )
-        row_dict = dict(row)
+        """Return zero or one positional row with its column names."""
+        cols = list(columns or ())
+        if not cols and isinstance(row, Mapping):
+            cols = list(row)
         return self._ok_response(
             request,
             in_tx=self._tx_state_for(key, request.in_tx),
-            rows=[row_dict],
-            columns=list(row_dict.keys()),
-            rowcount=1,
+            rows=[] if row is None else [_positional_row(row, cols)],
+            columns=cols,
+            rowcount=int(row is not None),
         )
 
     def _ok_select_value_response(
@@ -524,14 +510,50 @@ class _BaseSQLSpecProvider[UpstreamT]:
         return (sql, params)
 
     @staticmethod
-    def _extract_sql_result(result: SQLResult) -> tuple[list[dict[str, Any] | list[Any]], list[str], int]:
+    def _extract_sql_result(result: SQLResult) -> tuple[list[list[Any] | dict[str, Any]], list[str], int]:
         """Extract normalized (rows, columns, rowcount) from a SQLSpec SQLResult."""
-        raw_rows = result.get_data()
-        columns = list(result.column_names) if result.column_names else []
-        if raw_rows:
-            rows: list[dict[str, Any] | list[Any]] = [dict(row) for row in raw_rows]
-            if not columns and isinstance(rows[0], dict):
-                columns = list(rows[0].keys())
-            return rows, columns, len(rows)
-        affected = result.rows_affected
-        return [], columns, affected if affected >= 0 else 0
+        if not result.data:
+            return [], result.column_names, max(0, result.rows_affected)
+        raw_rows, columns = result.raw_data
+        if not columns and isinstance(raw_rows[0], Mapping):
+            columns = list(raw_rows[0])
+        return [_positional_row(row, columns) for row in raw_rows], columns, len(raw_rows)
+
+
+def _positional_row(row: Sequence[Any] | Mapping[str, Any], columns: list[str]) -> list[Any]:
+    if isinstance(row, Mapping):
+        return [row.get(col) for col in columns]
+    return list(row)
+
+
+def _estimate_value_bytes(value: Any, remaining: int, depth: int = 0) -> int:
+    """Estimate MessagePack size with bounded work for nested values."""
+    if value is None or isinstance(value, bool):
+        return 1
+    if isinstance(value, (int, float)):
+        return 9
+    if isinstance(value, (str, bytes, bytearray)):
+        return len(value) + 5
+    if isinstance(value, memoryview):
+        return value.nbytes + 5
+    if depth >= 4:
+        return 64
+    total = 5
+    if total >= remaining:
+        return total
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            total += _estimate_value_bytes(item, remaining - total, depth + 1)
+            if total >= remaining:
+                break
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            total += _estimate_value_bytes(key, remaining - total, depth + 1)
+            if total >= remaining:
+                break
+            total += _estimate_value_bytes(item, remaining - total, depth + 1)
+            if total >= remaining:
+                break
+    else:
+        return 32
+    return total

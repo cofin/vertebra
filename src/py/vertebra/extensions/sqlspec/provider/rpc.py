@@ -1,7 +1,5 @@
 """RPC request and response wire frames for SQLSpec broker providers."""
 
-from __future__ import annotations
-
 from typing import Any
 
 import msgspec
@@ -31,14 +29,17 @@ class BrokerRPCRequest(msgspec.Struct, frozen=True):
 
 
 class BrokerRPCResponse(msgspec.Struct, frozen=True):
-    """RPC response frame returned from SQLSpecSyncProvider or SQLSpecAsyncProvider to a worker proxy driver."""
+    """A provider response with positional rows ordered by ``columns``.
+
+    External transports may also supply mapping rows.
+    """
 
     request_id: int = 0
     ok: bool = True
     slot_idx: int = 0
     generation: int = 0
-    rows: list[dict[str, Any] | list[Any]] = msgspec.field(default_factory=list)
     columns: list[str] = msgspec.field(default_factory=list)
+    rows: list[list[Any] | dict[str, Any]] = msgspec.field(default_factory=list)
     rowcount: int = 0
     scalar: Any = None
     in_tx: bool = False
