@@ -12,6 +12,9 @@ generated:
   by: flow/0.30.1
   at: "2026-11-16T00:30:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-13T16:11:48Z"
+    commit: 4469f2f8
   - by: agent:coordinator
     at: "2026-12-08T02:15:00Z"
     commit: 8be11953
@@ -41,7 +44,7 @@ sources:
     resource: repo:src/rs/vertebra-sqlite/src/cursor.rs::SyncSQLiteCursor
     title: Native SyncSQLiteCursor and AsyncSQLiteCursor execution, classification, and result-set description
   - id: sqlite-arrow
-    resource: repo:src/rs/vertebra-sqlite/src/arrow_bridge.rs::select_to_arrow
+    resource: repo:src/rs/vertebra-sqlite/src/arrow_bridge.rs::execute_select_to_arrow
     title: SQLite ArrowCursor streaming and dynamic schema inference
   - id: sqlite-sync
     resource: repo:src/py/vertebra/db/adapters/sqlite/_sync.py::SyncSQLiteDriver
@@ -52,6 +55,9 @@ sources:
   - id: sqlite-queue
     resource: repo:src/py/vertebra/db/adapters/sqlite/queue.py
     title: SQLiteQueueStore schema-qualified index DDL and 5-attempt reserve_identity retry loop
+  - id: terminal
+    resource: repo:src/py/vertebra/framework/queues/service/identity.py::release_terminal_identity
+    title: Terminal identity release policy
   - id: queue-service
     resource: repo:src/py/vertebra/framework/queues/service/core.py
     title: QueueService reservation rollback, cross-process dedup lookup, and DI arg binding
@@ -71,31 +77,33 @@ sources:
 
 ### Concurrency, Transactions & Schema Inference
 
+SQLite can store a number in a declared JSON column as `INTEGER` or `REAL`. A raw projection re-encodes the stored value. It cannot recover the input spelling. Ordinary numeric columns keep their Python types [^sqlite-py-client].
+
 - **WAL Write Serialization**: Tune `busy_timeout_ms` on [`SQLiteConfig`](../../../../../src/py/vertebra/db/adapters/sqlite/config.py) to absorb write-lock contention rather than running unbounded retry loops.
 - **Explicit Transaction Scope**: Because `execute_tuples` and `execute_with_description` open no implicit transaction, wrap multi-statement atomic writes in `begin()` / `commit()` / `rollback()` or `pipeline()` (which enters `BEGIN IMMEDIATE`, or `SAVEPOINT` if already inside a transaction) [^sqlite-sync] [^sqlite-worker].
 - **In-Memory Thread Affinity**: [`SqlitePool`](../../../../../src/rs/vertebra-sqlite/src/worker.rs)[^sqlite-worker] routes plain `:memory:` databases through the single writer connection so state persists across queries. Use a shared-cache URI (`file:...?mode=memory&cache=shared`) for concurrent readers.
-- **Dynamic Expression Schema Inference**: [`select_to_arrow`](../../../../../src/rs/vertebra-sqlite/src/arrow_bridge.rs)[^sqlite-arrow] reads declared table column types when present and infers computed expressions from the first non-null row.
+- **Dynamic Expression Schema Inference**: [`execute_select_to_arrow`](../../../../../src/rs/vertebra-sqlite/src/arrow_bridge.rs)[^sqlite-arrow] reads declared table column types when present and infers computed expressions from the first non-null row.
 - **Extension Loading Security**: `sqlite3_enable_load_extension` stays disabled; custom SQLite extensions must be compiled into the binary rather than loaded via SQL.
 
 ### Statement Routing & Cursor Semantics
 
 - **Lexical Reader/Writer Routing & `lazy_begin` (`worker.rs`, `cursor.rs`)**: `analyze_statement_facts` runs a single-pass comment-, quote-, and bind-parameter-aware lexical scan (skipping leading whitespace, comments, `;`, `(`, string/identifier literals, and `:param`/`@param`/`$param` tokens), so read-only queries referencing audit columns such as `created_at` or `updated_at` classify as `read_only = true`. `SqlitePool` executes `WorkerSlot::with_conn` directly under `self.conn.lock()` (with no per-statement `mpsc::channel()` allocation) and keeps `in_transaction` synchronized strictly from `!conn.is_autocommit()` under the writer lock. `SyncSQLiteCursor::execute` and `AsyncSQLiteCursor::execute` skip implicit `BEGIN IMMEDIATE` on read-only statements and non-transactional control commands (`PRAGMA`, `BEGIN`, `COMMIT`, `ROLLBACK`) while keeping `BEGIN IMMEDIATE` for DML/DDL, `SAVEPOINT`, and non-empty `executemany`. `rowcount` is `-1` for read-only statements; `run_many` returns the summed changed-row count only (`lastrowid` is `None`, and `last_insert_rowid()` is unchanged) [^sqlite-worker] [^sqlite-py-cursor].
-- **Facts Cache & Cancellation Queue**: The per-SQL statement facts cache holds 256 entries and clears in full at capacity. Pre-cancelled ops fail at `begin_op` after acquiring the connection lock, and pre-cancelled IDs for closed connections sit in a 4,096-entry eviction queue [^sqlite-worker].
+- **Cancellation**. `InterruptState.pending` tracks operations until a worker claims them or the pool discards them. A queued cancellation prevents the operation from starting. Cancellation of a running operation interrupts its connection. Late callbacks have no effect [^sqlite-worker].
 - **Sync Cursor Locking (`cursor.rs`)**: `SyncSQLiteCursor` serializes `execute` / `executemany` per cursor (two cursors on one client still interleave on the writer). With `lazy_begin`, empty `executemany` opens no transaction. Results completing after `close()` on another thread are discarded [^sqlite-py-cursor].
 - **Async Cursor In-Flight Rules (`cursor.rs`)**: `AsyncSQLiteCursor` rejects concurrent `execute` / `executemany` with `InterfaceError("cursor is already executing")`. Cancelling or dropping an unawaited awaitable interrupts the statement and clears results, rejecting new statements until the worker finishes unwinding. Transactions opened by `lazy_begin` stay open on error or cancellation. Fetch methods drain buffered rows when called, so rows handed to a cancelled or unawaited fetch awaitable are lost [^sqlite-py-cursor].
 
 ### Single-Call Driver Path & SQLAlchemy Autocommit
 
 - **Single-Call Slot Binding**: `SyncSQLiteDriver` and `AsyncSQLiteDriver` bind `fetch_dicts`, `fetch_rows`, `fetch_value`, and `execute_dml` directly in `_bind_client` and swap them to `_raise_closed` on `close()`. Custom `_client=` test doubles must expose those four methods plus `last_statement_rowid`. `lastrowid` reads `client.last_statement_rowid` (untouched by `execute_many`, `cursor()`, or failed statements) [^sqlite-py-cursor].
-- **Release Benchmark Sample (2026-11-21, 2,000 iterations)**: `point_select_1` sync `0.93 us` vs `sqlite3` `1.56 us`, async `42.8 us` vs `aiosqlite` `84.7 us`; `multi_row_select_10` sync `4.81 us` vs `13.22 us`, async `47.6 us` vs `100.2 us`; `cursor_point_select_1` sync `0.74 us` vs `1.33 us`.
 - **SQLAlchemy `AUTOCOMMIT` Isolation**: [`sqlite.py`](../../../../../src/py/vertebra/extensions/sqlalchemy/dialects/sqlite.py) subclasses SQLAlchemy's `BaseSQLiteDialect`, which allows only `READ UNCOMMITTED` and `SERIALIZABLE`. Passing `isolation_level="AUTOCOMMIT"` raises `ArgumentError`; enable autocommit via `connect_args={"autocommit": True}`.
-- **SQLite Queue Store & `QueueService` Contracts**: [`queue.py`](../../../../../src/py/vertebra/db/adapters/sqlite/queue.py)[^sqlite-queue] emits schema-qualified `CREATE INDEX IF NOT EXISTS schema.idx ON bare_table` DDL and retries contended `reserve_identity` calls up to `5` attempts. [`QueueService`](../../../../../src/py/vertebra/framework/queues/service/core.py)[^queue-service] rolls back identity reservations if enqueue fails, resolves existing owner `task_id` across processes on dedup conflict, accepts an `envelope=` fallback in `_release_terminal_identity`, binds DI positional arguments cleanly, and guards synchronous `enqueue` paths against coroutine functions.
+- **Queue identities**. The SQLite store qualifies the schema on the index name and retries contended reservations [^sqlite-queue]. The service releases the reservation when enqueue fails. Terminal cleanup can recover the key from the envelope and preserves forever reservations [^queue-service][^terminal].
 
 [^sqlite-worker]: `src/rs/vertebra-sqlite/src/worker.rs::SqlitePool` — WAL multi-reader single-writer connection pool.
 [^sqlite-py-client]: `src/rs/vertebra-sqlite/src/client.rs::SyncSQLiteClient` — Native `SyncSQLiteClient` and `AsyncSQLiteClient` wrappers.
 [^sqlite-py-cursor]: `src/rs/vertebra-sqlite/src/cursor.rs::SyncSQLiteCursor` — Native `SyncSQLiteCursor` and `AsyncSQLiteCursor` execution, classification, and result-set description.
-[^sqlite-arrow]: `src/rs/vertebra-sqlite/src/arrow_bridge.rs::select_to_arrow` — SQLite `ArrowCursor` streaming and dynamic schema inference.
+[^sqlite-arrow]: `src/rs/vertebra-sqlite/src/arrow_bridge.rs::execute_select_to_arrow` — SQLite `ArrowCursor` streaming and dynamic schema inference.
 [^sqlite-sync]: `src/py/vertebra/db/adapters/sqlite/_sync.py::SyncSQLiteDriver` — Sync/async SQLite adapter layout, autocommit `execute_tuples`, and native-cursor query path.
 [^sqlite-driver]: `src/py/vertebra/db/adapters/sqlite/driver.py` — Python SQLite driver barrel exporting `SyncSQLiteDriver` and `AsyncSQLiteDriver`.
 [^sqlite-queue]: `src/py/vertebra/db/adapters/sqlite/queue.py` — `SQLiteQueueStore` schema-qualified index DDL and `5`-attempt `reserve_identity` retry loop.
 [^queue-service]: `src/py/vertebra/framework/queues/service/core.py` — `QueueService` reservation rollback, cross-process dedup lookup, and DI arg binding.
+[^terminal]: `src/py/vertebra/framework/queues/service/identity.py::release_terminal_identity` — Terminal identity release policy.

@@ -16,6 +16,12 @@ generated:
   at: "2026-11-17T06:55:00Z"
 x-last_reviewed_commit: 8be11953
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-13T16:48:28Z"
+    commit: d64def3b
+  - by: agent:flow-executor
+    at: "2026-12-13T16:35:13Z"
+    commit: 58b4975c
   - by: agent:flow-docs
     at: '2026-12-13T15:48:03Z'
     commit: 30416beb
@@ -35,6 +41,12 @@ verified:
     at: "2026-11-18T14:25:00Z"
     commit: 7ae5ae50
 sources:
+  - id: async-throw
+    resource: https://github.com/litestar-org/sqlspec/issues/1021
+    title: Compiled async exception propagation
+  - id: alias-runtime
+    resource: https://github.com/litestar-org/sqlspec/issues/1020
+    title: SQLSpec runtime parameter unions
   - id: plan-status
     resource: repo:src/py/vertebra/server/_handler_spec.py::_route_captures_response_status
     title: Route status capture at compilation
@@ -141,6 +153,12 @@ sources:
 
 ## Operational Boundaries
 
+### Checking SQLSpec upgrades
+
+Compare the installed wheel with the same revision from source. SQLSpec 0.76.0 and the 0.76.1 source at `774d279` expose `StatementParameters` as a string. Quote the entire union in annotations, such as `"StatementParameters | StatementFilter"`. This avoids an import-time `TypeError`. Runtime consumers using `get_type_hints()` still need a resolvable alias [^alias-runtime].
+
+On the compiled async path, mypyc’s `CPy_YieldFromErrorHandle` calls the deprecated three-argument form of `throw()`. Promoting deprecations to errors can mask the original `OperationalError`. Recheck the compiled wheel under strict warnings when upgrading and compare the exception with the pure Python path [^async-throw].
+
 ### Native `SQLSpecPlugin` Read Routing
 
 - **No Routing Middleware**: [`SQLSpecPlugin`](../../../../../src/py/vertebra/extensions/sqlspec/native.py)[^src-sqlspec-native-plugin] registers `db_replica_session`, `db_replica_connection`, and an opt-in `routing_session_key` session, but it reads no routing headers, sets no primary-pin cookies, and ignores `default_routing_mode`. Handlers choose the primary, replica, or routing session by dependency key.
@@ -151,9 +169,11 @@ sources:
 
 ### Cached statements and projections
 
+SQLSpec 0.76.1 allocates its stream registry on first use. Open streams with `select_stream()`. Session cleanup tests register their stream doubles with `_register_open_stream()` so both eager and lazy registries see them. The driver checks for custom dispatch and result builders before enabling native projections [^src-sqlspec-driver].
+
 - [`BaseSyncDriver`](../../../../../src/py/vertebra/extensions/sqlspec/_driver/base.py)[^src-sqlspec-driver] and `BaseAsyncDriver` register cached executors for compatible hooks. SQLSpec can use cursor dispatch for parameter rebinding. Session exit invalidates the connection for projection calls too.
 - The registry caches sync and async storage pipelines but resolves destination aliases on each lookup. `ObjectStoreBackend._qualify` reuses the resolved local root and checks each absolute candidate against it [^sql-storage].
-- `select_raw_json_value` requires one row and one column. SQL `NULL` becomes JSON `null`. An empty result raises `NotFoundError` and multiple rows raise `MultipleResultsFoundError`. Native struct hydration assumes the caller controls column types. Adapters without type metadata recognize valid JSON arrays and objects in text on explicit raw reads.
+- `select_raw_json_value` requires one row and one column. SQL `NULL` becomes JSON `null`. An empty result raises `NotFoundError`. Multiple rows raise `ValueError` in the native encoders and `MultipleResultsFoundError` in the SQLSpec fallback [^src-sqlspec-driver]. Native struct hydration assumes the caller controls column types. Adapters without type metadata recognize valid JSON arrays and objects in text on explicit raw reads.
 - **SQLite & DuckDB Reconnect Caveat**: `SQLite*Driver` and `DuckDB*Driver` bind the native client's `_fetch_rows` and `_run_dml` callables once at construction when no dynamic DuckDB secrets are configured. Reconnecting the native driver under an existing adapter leaves cached statements bound to the closed client until a new session adapter is constructed. With dynamic DuckDB secrets, cache hits route through `execute_with_description` / `execute_dml` so secret refresh still runs.
 - **Insert IDs & Cancellation**: Both executor and cursor cache-hit paths preserve `last_inserted_id` on `INSERT` when rows change, normalize empty-string `lastrowid` to `None`, and reject `bool` sentinels (`BigQuery*`, `Spanner*`, and `Proxy*` override `resolve_last_inserted_id()` to return `None`). In `BaseAsyncDriver._run_cached_statement`, `asyncio.CancelledError` propagates unmapped.
 
@@ -208,3 +228,5 @@ sources:
 [^duck-reuse]: `src/rs/vertebra-duckdb/src/exec.rs::prepare_cached` — DuckDB cached statements.
 [^duck-options]: `src/py/vertebra/db/adapters/duckdb/config.py` — DuckDB extension and statement-cache defaults.
 [^sql-storage]: `src/py/vertebra/extensions/sqlspec/storage.py::_qualify` — Storage key normalization.
+[^alias-runtime]: [Upstream issue](https://github.com/litestar-org/sqlspec/issues/1020) — SQLSpec runtime parameter unions.
+[^async-throw]: [Upstream issue](https://github.com/litestar-org/sqlspec/issues/1021) — Compiled async exception propagation.

@@ -16,6 +16,9 @@ generated:
   at: '2026-11-04T04:33:00Z'
 x-last_reviewed_commit: 234bd468
 verified:
+- by: agent:flow-executor
+  at: "2026-12-13T16:35:13Z"
+  commit: 7975525e
 - by: agent:flow-docs
   at: '2026-12-13T15:48:03Z'
   commit: 30416beb
@@ -60,7 +63,7 @@ sources:
   resource: repo:src/py/vertebra/extensions/sqlspec/_adk/_exec.py::ADKSQLDialect
   title: ADK SQL binding and pagination
 - id: config-sql
-  resource: repo:src/py/vertebra/extensions/sqlspec/_driver/config.py::native_statement_config
+  resource: repo:src/py/vertebra/extensions/sqlspec/_statement.py::native_statement_config
   title: Shared statement configuration
 - id: sql-projection
   resource: repo:src/py/vertebra/extensions/sqlspec/proxy/base.py::_Projection
@@ -335,7 +338,7 @@ Provenance sources: [^src-extensions-sqlspec-init-py], [^src-extensions-sqlspec-
 [^src-storage-arrow-codecs]: `src/py/vertebra/storage/_arrow.py` — Bounded codecs, format options, and resource ownership.
 [^src-oracle-driver-py]: `src/py/vertebra/db/adapters/oracle/_sync.py::SyncOracleDriver` — Oracle drivers over the standalone `vertebra._oracle` module.
 [^adk-dialect]: `src/py/vertebra/extensions/sqlspec/_adk/_exec.py::ADKSQLDialect` — ADK SQL binding and pagination.
-[^config-sql]: `src/py/vertebra/extensions/sqlspec/_driver/config.py::native_statement_config` — Shared statement configuration.
+[^config-sql]: `src/py/vertebra/extensions/sqlspec/_statement.py::native_statement_config` — Shared statement configuration.
 [^sql-projection]: `src/py/vertebra/extensions/sqlspec/proxy/base.py::_Projection` — Broker result projection.
 [^sql-arrow]: `src/py/vertebra/extensions/sqlspec/provider/arrow.py` — Arrow IPC handoff.
 [^alchemy-cache]: `src/py/vertebra/extensions/alchemy/cache.py` — Tagged cache values.

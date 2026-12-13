@@ -14,6 +14,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-archive
+    at: "2026-12-13T16:44:29Z"
+    commit: 4e918cc9
   - by: agent:flow-docs
     at: '2026-12-13T15:48:03Z'
     commit: 30416beb
@@ -42,6 +45,9 @@ verified:
     at: "2026-11-05T06:09:26Z"
     commit: 80ff8a65e43a2bcef9e48a7763e89a7352118232
 sources:
+  - id: extension-builds
+    resource: repo:Makefile
+    title: Companion extension inventory, build commands and wheel checks
   - id: cache-dto
     resource: repo:src/rs/vertebra-py/src/msgspec_bridge.rs::ColumnPermutationPlan
     title: Decoder lookup and DTO projection
@@ -187,7 +193,9 @@ sources:
 - **PEP 3333 `_WsgiStartResponse` `called` vs `headers_sent`**: [`_WsgiStartResponse`](../../../../src/rs/vertebra-py/src/wsgi/runner.rs)[^src-vertebra-py-src-wsgi-runner-rs] tracks `called` and `headers_sent` separately (setting `headers_sent = true` only on non-empty `write()` or body yield) so error middleware can replace headers before body output and re-raise `exc_info[1]` once `headers_sent` is `true`.
 - Pass a borrowed `slf.as_ptr()` to `PyBuffer_FillInfo`. It increments the exporter reference itself. Copy mutable and strided inputs before releasing the GIL [^wire-submit].
 - **Non-Instantiable `.pyi` Constructors & `Buffer` Typing**: Classes with no native Python constructor (`Request`, `Headers`, `HeadersIterator`, `RequestBatch`, `RequestBatchIterator`, `AsgiScopeIterator`, `WsgiEnviron`, `WsgiEnvironIterator`, `_WsgiStartResponse`, `RsgiTransport`) must omit `__new__` in [`_vertebra.pyi`](../../../../src/py/vertebra/_vertebra.pyi)[^src-vertebra-pyi], and buffer-protocol parameters (such as `RsgiHttpProtocol.response_bytes`) must be typed as `collections.abc.Buffer` without `Any` leakage so `mypy.stubtest vertebra._vertebra` and `pyright` pass.
-- **`PYO3_PYTHON`, Root `maturin develop` & Binary Freshness**: Build `vertebra-http` with `PYO3_PYTHON="$(CURDIR)/.venv/bin/python"` while `prepare_embedded_python_env` and `ensure_embedded_python_path` in [`main.rs`](../../../../src/rs/vertebra-http/src/main.rs) anchor `.venv` resolution. Crate-local `pyproject.toml` files in `vertebra-{bundler,storage,bigquery,duckdb,mssql,mysql,oracle,postgres,redis,sqlite,spanner,valkey}` require `-m <Cargo.toml>`, whereas `vertebra-py` uses root [`pyproject.toml`](../../../../pyproject.toml)[^src-pyproject-toml] and must run `maturin develop` from repository root without `-m`. [`find_server_binary()`](../../../../src/py/vertebra/supervisor/_supervisor.py)[^src-supervisor-supervisor-py] checks `VERTEBRA_SERVER_BINARY`, `CARGO_TARGET_DIR`, packaged `vertebra/bin`, and then workspace target directories (`release` before `debug`, newest by `st_mtime_ns`); keep `duckdb`, `spikard`, and `granian` isolated in `[dependency-groups].bench`.
+- Build `vertebra-http` with `PYO3_PYTHON="$(CURDIR)/.venv/bin/python"`. `prepare_embedded_python_env` and `ensure_embedded_python_path` anchor `.venv` resolution [^src-vertebra-http-src-main-rs].
+- Run `uv run --no-sync maturin develop --uv` at the repository root for `vertebra-py` so maturin uses the root `pyproject.toml` [^src-pyproject-toml]. For any of the 16 companions in `EXTENSIONS`, `make dev-ext EXT=<name>` supplies `-m src/rs/vertebra-<name>/Cargo.toml` and the required feature flags [^extension-builds].
+- `find_server_binary()` checks `VERTEBRA_SERVER_BINARY`, `CARGO_TARGET_DIR`, packaged `vertebra/bin` and workspace targets. It prefers release builds and picks the newest workspace binary within a profile [^src-supervisor-supervisor-py]. The `bench` group includes `duckdb` on Python below 3.14, plus `spikard` and `granian` [^src-pyproject-toml].
 
 Each registered route freezes its own route-local `DIRegistry` (`self._di_registry.merge(effective_route.dependencies).freeze()`), checks divergence against the app and sibling registries on shared `"app"` scope providers (`check_divergence(..., shared_scopes=("app",))`), and shares the single root `"app"` `DIContext` (`__vertebra_app_di_context__`, closed in `app.shutdown()`). Route-local providers never mutate `app.di_registry` or leak into sibling routes, while missing required `Dependency`/`TypeDependency` providers fail fast with `MissingProviderError` at compile time unless a parameter default is provided. [Regression coverage](../../../../src/py/tests/unit/server/test_dispatch_handler_spec.py).
 
@@ -257,3 +265,4 @@ A target-built executable embeds a digest-verified Python runtime and wheel set.
 [^raw-types]: `src/py/vertebra/server/responses/media.py::_DIRECT_SUBMIT_TYPES` — Directly submitted response classes.
 [^raw-response]: `src/rs/vertebra-py/src/response.rs::RawJsonResponse` — Immutable JSON and MessagePack response buffers.
 [^wire-submit]: `src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw` — Batch response handoff.
+[^extension-builds]: `Makefile` — Companion extension inventory, build commands and wheel checks.

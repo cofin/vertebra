@@ -14,6 +14,9 @@ generated:
   by: flow/0.40.0
   at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-13T16:48:28Z"
+    commit: d64def3b
   - by: agent:flow-learn
     at: "2026-12-12T01:56:52Z"
     commit: 565e5a797
@@ -39,6 +42,9 @@ verified:
     at: "2026-11-07T03:55:00Z"
     commit: 067fa901
 sources:
+  - id: asgi-submit
+    resource: repo:src/rs/vertebra-py/src/asgi/finalize.rs::try_submit_native_special_checked
+    title: Submission tracking for native responses
   - id: src-server-worker-py
     resource: repo:src/py/vertebra/server/worker/runner.py
     title: "Python implementation module (src/py/vertebra/server/worker/runner.py)"
@@ -133,6 +139,8 @@ Mounted applications (`App.mount(prefix, app_or_spec, protocol=..., lazy=True)` 
 
 ## ASGI 3.0 (`asgi/`, `_asgi/_runner.py`)
 
+The native finalizer tracks `vertebra.server.responses.streaming.submit_stream_frame`. Patch that module in tests. Once the first frame commits headers, a failing producer must end the stream without submitting a second HTTP response. Test failures on both sides of the first submission [^asgi-submit].
+
 ### Rust `AsgiScope`, `AsgiProtocol` & `drive_asgi_batch` ([`asgi/mod.rs`](../../../../../src/rs/vertebra-py/src/asgi/mod.rs)[^src-vertebra-py-src-asgi-rs])
 
 - **`AsgiScope`** ([`asgi/scope.rs`](../../../../../src/rs/vertebra-py/src/asgi/scope.rs)): Lazy mapping (`immutable_type`, conditional `freelist = 128` on GIL builds) over `Arc<BatchSnapshot>` with a 24-slot inline cache (`KNOWN_KEYS`: `0..14` standard ASGI 3.0, `14..20` Litestar v2/v3, `20..24` Starlette/FastAPI; interned via `pyo3::intern!`, using `PyFrozenDict::empty` and immortal singletons on Python 3.15) tracked by a `u32` `populated_mask` so `Drop` decrements only materialized slots via `trailing_zeros()` instead of scanning all 24 slots. `body_bytes()` reads directly from `BatchSnapshot` without allocating an ASGI request dict.
@@ -203,3 +211,4 @@ Mounted applications (`App.mount(prefix, app_or_spec, protocol=..., lazy=True)` 
 [^src-vertebra-py-src-wsgi-environ-rs]: `src/rs/vertebra-py/src/wsgi/environ.rs` — Rust implementation module (src/rs/vertebra-py/src/wsgi/environ.rs).
 [^src-vertebra-py-src-wsgi-runner-rs]: `src/rs/vertebra-py/src/wsgi/runner.rs` — Rust implementation module (src/rs/vertebra-py/src/wsgi/runner.rs).
 [^src-vertebra-py-src-wsgi-pool-rs]: `src/rs/vertebra-py/src/wsgi/pool.rs` — Rust adaptive WSGI executor and lazy thread pool (src/rs/vertebra-py/src/wsgi/pool.rs).
+[^asgi-submit]: `src/rs/vertebra-py/src/asgi/finalize.rs::try_submit_native_special_checked` — Submission tracking for native responses.

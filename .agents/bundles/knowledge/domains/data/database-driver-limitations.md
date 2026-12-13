@@ -13,6 +13,9 @@ generated:
   by: flow/0.28.0
   at: "2026-11-12T01:15:00Z"
 verified:
+- by: agent:flow-executor
+  at: "2026-12-13T16:35:13Z"
+  commit: d033c298
 - by: agent:flow-docs
   at: '2026-12-13T15:48:03Z'
   commit: 30416beb
@@ -35,6 +38,12 @@ verified:
   at: "2026-11-14T17:15:00Z"
   commit: 1b191388
 sources:
+- id: bson-depth
+  resource: repo:src/rs/vertebra-mongodb/src/bson_encode.rs::validate_raw_depth
+  title: Bounded BSON container and JavaScript scope traversal
+- id: postgres-loop
+  resource: repo:src/rs/vertebra-postgres/src/cursor.rs::PersistentLoopReader
+  title: PostgreSQL event loop reads
 - id: duck-reuse
   resource: repo:src/rs/vertebra-duckdb/src/exec.rs::prepare_cached
   title: DuckDB cached statements
@@ -170,42 +179,11 @@ sources:
 - **Offline Mock Verification**: STS, ECS, IMDSv2, Entra, MSSQL `FEDAUTH`, CockroachDB (`--cluster=<id>`, `RESET ALL`, `cockroach_restart`), AlloyDB `v1beta`/`v1alpha` fallback, Oracle queue stores (`:named` binds, `JSON_VALUE`, `MERGE`), and Spanner queue stores (`FOR UPDATE`, `LEFT JOIN`) are verified against loopback harnesses or fake drivers rather than live cloud services. `vertebra-mysql` gates `MySQLWireTestServer` (`loopback.rs`) behind the Cargo `test-server` feature so release wheels omit the test server while development builds and wire tests enable it [^crdb-alloydb] [^oracle-queue] [^spanner-queue].
 - **CI Gates**: Live DuckDB `httpfs` tests require `VERTEBRA_CONFORMANCE_DUCKDB_HTTPFS=1` (outbound network needed for `INSTALL httpfs`), and `conformance-oracle` in `.github/workflows/ci.yml` uses `continue-on-error: true` to isolate Oracle Free container startup variance [^ci-workflow].
 
-## Arrow IPC Release Timing Baseline
+## Native projections and driver comparisons
 
-Measured on a release build of `vertebra-py` (`maturin develop --release --uv -m src/rs/vertebra-py/Cargo.toml` + `python -m tools.benchmarks.micro --arrow-ipc-only --json`):
+MongoDB counts documents, arrays and JavaScript scopes toward a nesting limit of 128. At depth 129 the driver raises `DataError`. Keep scalar conversion separate from recursive traversal so a valid document fits the default worker stack [^bson-depth].
 
-| Workload | Payload Size | Phase | Median (ms) | p99 (ms) | Ops/sec |
-| --- | --- | --- | --- | --- | --- |
-| `2,000 x (8 rows x 20 cols)` (`tiny_2000x8x20`) | 5.01 MiB | Open (`__arrow_c_stream__`) | 0.510 | 0.539 | 1,959.62 |
-| `2,000 x (8 rows x 20 cols)` (`tiny_2000x8x20`) | 5.01 MiB | Full iteration (`RecordBatchReader`) | 200.816 | 207.463 | 4.98 |
-| `20 x (50,000 rows x 20 cols)` (`large_20x50000x20`) | 163.94 MiB | Open (`__arrow_c_stream__`) | 0.082 | 0.086 | 12,232.27 |
-| `20 x (50,000 rows x 20 cols)` (`large_20x50000x20`) | 163.94 MiB | Full iteration (`RecordBatchReader`) | 469.724 | 475.618 | 2.13 |
-
-## Adapter Results Against Third-Party Drivers
-
-Measured on 2026-11-21 on 64-bit glibc Linux (release builds, Python 3.12, loopback, `tmpfs` containers). Embedded: 2,000 iterations (200 warmup); network: 500 (50 warmup); BigQuery emulator: 100 (10 warmup). All 13 reports pass `python -m tools.benchmarks.adapters.sql check` [^bench-sql-check]:
-
-| Adapter and case | Vertebra | Comparator | Status | Cause of any gap |
-| --- | --- | --- | --- | --- |
-| SQLite sync `point_select_1` | 0.93 us | `sqlite3` 1.57 us | at or ahead | — |
-| SQLite reused cursor `cursor_point_select_1` | 0.75 us | `sqlite3` 1.37 us | at or ahead | — |
-| SQLite async `point_select_1` | 38.79 us | `aiosqlite` 84.75 us | at or ahead | — |
-| SQLSpec SQLite sync `point_select_1` | 2.19 us | `sqlspec-sqlite-sync` 2.97 us | at or ahead | — |
-| SQLAlchemy `sqlite+vtb` `sa_point_select_1` | 26.87 us | `sqlalchemy-vanilla-sync` 26.93 us | at or ahead | — |
-| PostgreSQL sync `point_select_1` | 67.51 us | `psycopg-sync` 71.34 us | at or ahead | — |
-| PostgreSQL async pooled `point_select_1` | 71.55 us | `asyncpg` 71.96 us | at or ahead | — |
-| SQLSpec PostgreSQL async `point_select_1` | 71.81 us | `sqlspec-asyncpg` 84.64 us | at or ahead | — |
-| MySQL sync `point_select_1` | 117.51 us | `pymysql` 122.27 us | at or ahead | — |
-| MySQL async `point_select_1` | 94.48 us | `aiomysql` 144.99 us | at or ahead | — |
-| SQL Server sync `point_select_1` | 354.46 us | `pymssql` 287.92 us | allowed | Dominated by engine round trip; within run-to-run variance. |
-| Oracle sync `point_select_1` (relay on / off) | 99.94 / 92.64 us | `oracledb-sync` 72.17 / 71.56 us | allowed | TNS reset relay + upstream `oracle/rust-oracledb#101` statement cache clear. |
-| Oracle async `point_select_1` (relay on / off) | 164.73 / 152.53 us | `oracledb-async` 100.27 / 104.67 us | allowed | TNS reset relay + `vtb-ora-worker` hand-off + `oracle/rust-oracledb#101`. |
-| Spanner emulator sync `point_select_1` | 2.54 ms | `google-cloud-spanner-sync` 3.21 ms | at or ahead | — |
-| BigQuery emulator sync `point_select_1` | 54.57 ms | `google-cloud-bigquery-sync` 56.45 ms | at or ahead | — |
-| Storage `file://` sync get | 98 us | `obstore` 35 us | behind | The Python path-containment check re-resolves the storage root on every call (about 73 us); the native read is about 18 us. |
-| Storage `memory://` sync put | 2.1 us | `obstore` 1.4 us | behind | Native call is 0.8 us; `PutResult` construction and key normalization add overhead. |
-
-Comparatorless async timings: Spanner `2.52 ms`, BigQuery `54.34 ms`, PostgreSQL `pipeline_select_16` `1.07 ms`. Pooled async PostgreSQL runs clean cached one-shot queries directly on the Python event loop via `PersistentLoopReader` to avoid Tokio wakeups.
+Pooled async PostgreSQL can read cached single statements on the Python event loop via `PersistentLoopReader` [^postgres-loop]. Keep client and pool settings equal when comparing drivers. For Arrow IPC, measure opening a stream separately from iterating the batches. The [benchmark guide](../../testing/benchmarks-and-free-threaded.md) covers release profiles, comparator selection and result storage [^duck-bench].
 
 ## Oracle Session & Pool Caveats
 
@@ -297,3 +275,6 @@ DuckDB release medians on arm64 macOS use 50 warmups and 500 iterations per case
 [^duck-options]: `src/py/vertebra/db/adapters/duckdb/config.py` — DuckDB extension and statement-cache defaults.
 [^sqlite-epoch]: `src/rs/vertebra-sqlite/src/worker.rs::schema_epoch` — SQLite schema invalidation.
 [^duck-bench]: `tools/benchmarks/adapters/sql/comparators.py` — Approved comparator gaps.
+
+[^bson-depth]: `src/rs/vertebra-mongodb/src/bson_encode.rs::validate_raw_depth` checks raw values before materializing a scope.
+[^postgres-loop]: `src/rs/vertebra-postgres/src/cursor.rs::PersistentLoopReader` manages reads from the pooled connection.

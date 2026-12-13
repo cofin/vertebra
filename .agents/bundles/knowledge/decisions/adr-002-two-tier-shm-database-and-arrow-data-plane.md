@@ -14,6 +14,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-archive
+    at: "2026-12-13T16:44:30Z"
+    commit: 4e918cc9
   - by: agent:flow-executor
     at: "2026-11-17T08:15:00Z"
     commit: 5a833832
@@ -30,6 +33,9 @@ verified:
     at: "2026-11-04T04:33:00Z"
     commit: f741701
 sources:
+- id: extension-builds
+  resource: repo:Makefile
+  title: Companion extension inventory, build commands and wheel checks
 - id: src-db-contracts
   resource: repo:src/py/vertebra/db/driver/_common.py
   title: Generic configuration contract and broker dialect identifiers
@@ -113,7 +119,7 @@ The registry's declarative config registration and annotation-only driver import
 
 ## Consequences
 
-- `vertebra-db` implements shared transport, framing, completion queues, `VTBARROW` SHM cursors, and cloud dialers (`CloudSqlDialer` `:3307`, `AlloyDbDialer` `:5433`) with zero external C client libraries required at runtime. All 10 database and cache drivers (`vertebra-bigquery`, `vertebra-spanner`, `vertebra-postgres`, `vertebra-mysql`, `vertebra-mssql`, `vertebra-oracle`, `vertebra-duckdb`, `vertebra-sqlite`, `vertebra-redis`, and `vertebra-valkey`) ship standalone PyO3 driver wheels (`vertebra._*`, alongside `vertebra-bundler` and `vertebra-storage` for 12 total companion PyO3 crates).
+- `vertebra-db` implements shared transport, framing, completion queues, `VTBARROW` SHM cursors and cloud dialers (`CloudSqlDialer` on port 3307 and `AlloyDbDialer` on port 5433) [^src-vertebra-db-src-lib-rs]. The 14 database and cache drivers ship as separate PyO3 wheels. Together with `vertebra-bundler` and `vertebra-storage`, they form the 16 companion extensions in `EXTENSIONS` [^extension-builds]. See [ADR-004](adr-004-optional-driver-wheels-and-shm-ownership.md) for the packaging and ownership rules.
 - `vertebra.extensions.sqlspec`, `vertebra.extensions.alchemy`, and `vertebra.extensions.sqlalchemy` expose drop-in adapter configs and `+vtb` dialects backed by `LeaseBroker`, `StatementCache`, and `hydrate_rows_vectorcall`.
 
 Provenance sources: [^src-vertebra-core-src-broker-rs], [^src-vertebra-db-src-lib-rs], [^src-db-init-py], [^src-extensions-sqlspec-init-py], [^src-extensions-alchemy-init-py], [^src-extensions-sqlalchemy-dialects-py].
@@ -136,3 +142,4 @@ Provenance sources: [^src-vertebra-core-src-broker-rs], [^src-vertebra-db-src-li
 [^src-bigquery-provider]: `src/py/vertebra/db/adapters/bigquery/tools.py` — Adapter-owned BigQuery operations and execution policy.
 [^src-spanner-provider]: `src/py/vertebra/db/adapters/spanner/tools.py` — Adapter-owned Spanner operations and execution policy.
 [^src-channel-bus]: `src/py/vertebra/server/_channels.py` — Engine-neutral channel fan-out and capability bridges.
+[^extension-builds]: `Makefile` — Companion extension inventory, build commands and wheel checks.

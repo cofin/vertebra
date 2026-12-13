@@ -16,12 +16,18 @@ generated:
   at: "2026-12-10T22:36:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-12-13T16:48:28Z"
+    commit: d64def3b
+  - by: agent:flow-executor
     at: "2026-12-11T01:52:33Z"
     commit: ed4e3a6b
   - by: agent:flow-learn
     at: "2026-12-10T22:36:00Z"
     commit: 045964f1
 sources:
+  - id: export-child
+    resource: repo:src/py/tests/unit/agent/test_aistudio_export.py::_node_command
+    title: Node executable selection and server teardown
   - id: a2ui-protocol
     resource: repo:src/py/vertebra/agent/ui/a2ui.py
     title: "A2UI v1.0 constants, MCP capability negotiation, and A2A extension helpers"
@@ -97,6 +103,8 @@ The TypeScript client mirrors the receiving side: [`A2UISurfaceStore`](../../../
 
 ## 3. Google AI Studio Build export
 
+For local export tests, resolve `process.execPath` through the selected Node command and launch that executable directly. A version manager such as Volta can leave the server running when the wrapper receives `terminate()`. Wait for process exit and drain captured output to EOF so the reader also exits [^export-child].
+
 AI Studio Build runs the project behind a proxy that expects the app on `0.0.0.0:3000`, reads `metadata.json`, and supplies secrets declared in `.env.example`; the app never asks the user for an API key. [`export_aistudio_app(app, output_path, *, runtime="web", include_mocks=True, force=False, app_name=None, description=None)`](../../../../../src/py/vertebra/agent/aistudio/exporter.py)[^aistudio-exporter] follows those rules.
 
 - **Source introspection**: accepts an `MCPServer`, `MCPCore`, `ToolRegistry`, a Vertebra or host application with `AgentServices` (MCP, A2A card, ACP path), or a `litestar-mcp` app, and collects tools with `exposure="mcp"`. Name and description come from the arguments, then the MCP config or A2A card, then defaults.
@@ -139,3 +147,4 @@ AI Studio Build runs the project behind a proxy that expects the app on `0.0.0.0
 [^aistudio-cli]: `src/py/vertebra/cli/ai/export.py` — `vtb ai export aistudio` options.
 [^gemini-live]: `src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge` — Gemini Live WebSocket relay, server-side credentials, and confirmed tool dispatch.
 [^a2ui-spec]: A2UI v1.0 specification — protocol messages, MCP extension, and A2A extension.
+[^export-child]: `src/py/tests/unit/agent/test_aistudio_export.py::_node_command` — Node executable selection and server teardown.

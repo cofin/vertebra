@@ -14,6 +14,9 @@ generated:
   at: "2026-12-12T01:56:52Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-12-13T16:48:28Z"
+    commit: d64def3b
+  - by: agent:flow-executor
     at: "2026-12-13T15:43:38Z"
     commit: 73515656
   - by: agent:flow-learn
@@ -44,6 +47,9 @@ verified:
     at: "2026-11-14T22:49:00Z"
     commit: ff9f78cb
 sources:
+  - id: postgres-env
+    resource: repo:Makefile::rust_test_env
+    title: Embedded Python environment for native tests
   - id: src-docs-example-tests
     resource: repo:src/py/tests/unit/docs/test_examples.py
     title: "Native app and workflow documentation examples"
@@ -270,6 +276,8 @@ Vertebra runs verification gates across Rust (`cargo test`), Python (`pytest` + 
 
 ## 2. Test & Lint Targets (`Makefile`)
 
+After changing the PostgreSQL extension, run `make dev-ext EXT=postgres` before `make postgres-test`. Both `postgres-test` and `rs-test` use `rust_test_env` to set the embedded interpreter’s home, import paths and dynamic library search paths for Cargo. The subshell ends before `stubtest` checks the installed extension in the project environment [^postgres-env].
+
 | Target | Command | What It Verifies |
 |---|---|---|
 | `make dev` | `cargo build --workspace` (non-extension crates) + `maturin develop --uv` across all 17 extensions listed in `make stubtest` | Debug native build required after Rust edits before `pytest` (`make build` runs the `--release` counterpart). |
@@ -429,3 +437,4 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-testing-ingress-py]: `src/py/vertebra/testing/_ingress.py`, `_ingress_admission.py`, and `_ingress_ops.py` — In-process ingress harness, admission port, grant table, and operation codec; tests in `src/py/tests/unit/testing/test_ingress_*.py` and `test_client_realtime_ingress.py`.
 [^src-realtime-admission-vectors]: `src/rs/vertebra-http/tests/fixtures/realtime_admission.json` — Shared admission vectors for the Python port and `realtime::tests::admission_vectors` in `src/rs/vertebra-http/src/realtime.rs`.
 [^src-docs-example-tests]: `src/py/tests/unit/docs/test_examples.py` exercises documentation examples.
+[^postgres-env]: `Makefile::rust_test_env` — Embedded Python environment for native tests.
