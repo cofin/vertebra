@@ -14,6 +14,9 @@ generated:
   at: "2026-11-06T18:28:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-12-13T16:56:52Z"
+    commit: d64def3b
+  - by: agent:flow-executor
     at: "2026-12-13T15:43:21Z"
     commit: 73515656
   - by: agent:flow-executor
@@ -32,6 +35,9 @@ verified:
     at: "2026-11-14T22:49:00Z"
     commit: ff9f78cb
 sources:
+  - id: review-index
+    resource: repo:tools/scripts/review_setup/_loaders.py::_get_tracked_files
+    title: Git inventory for review scope checks
   - id: src-makefile
     resource: repo:Makefile
     title: "Canonical polyglot build, test, lint, docs, and benchmark targets"
@@ -197,6 +203,10 @@ Use native Python annotations. Quote individual forward references and types imp
 
 ## Direct Markdown Continuity & Chapter-Batch Loop
 
+Quote commit hashes in YAML frontmatter. A short SHA such as `"298148e2"` becomes a number in some YAML parsers if left unquoted. Check `missing_commits` and `problems` in `flow sync --dry-run --flow <flow_id> --json` before closeout.
+
+Use a checkout with a populated Git index for review checks. The validator uses `git ls-files` to resolve suppression scopes. A bare archive of the sources can falsely report that no files match a scope [^review-index].
+
 1. Resolve `.agents/setup-state.json` (`bundle_root: ".agents/bundles"`, `ignore_policy: "shared"`), read [`.agents/bundles/index.md`](../index.md), and load only the active chapter's `spec.md` and `tasks/*.md`.
 2. Run preflight checks (`chapter_dependencies_closed_and_reviewed`, `chapter_planning_status_complete`, `dependencies_closed`, `worksheet_complete`, `verification_strategy_declared`, `plan_identity_matches`, `target_symbols_exist`).
 3. Implement the chapter's `1..4` vertical-slice tasks in one cohesive pass so shared files are edited once.
@@ -210,3 +220,4 @@ Provenance sources: [`Makefile`](../../../Makefile)[^src-makefile], [`src/rs/Car
 [^src-pyproject-toml]: `pyproject.toml` — Python package metadata, dependencies, and tool configuration.
 [^src-cargo-toml]: `src/rs/Cargo.toml` — Rust crate manifest (src/rs/Cargo.toml).
 [^src-package-json]: `src/ts/vertebra-client/package.json` — TypeScript package manifest (src/ts/vertebra-client/package.json).
+[^review-index]: `tools/scripts/review_setup/_loaders.py::_get_tracked_files` — Git inventory for review scope checks.

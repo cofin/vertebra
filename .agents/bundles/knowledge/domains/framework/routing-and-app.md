@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-12-12T01:58:02Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-13T16:54:57Z"
+    commit: d64def3b
   - by: agent:flow-docs
     at: '2026-12-13T15:48:03Z'
     commit: 30416beb
@@ -35,6 +38,18 @@ verified:
     at: "2026-11-07T03:55:00Z"
     commit: 067fa901
 sources:
+  - id: mount-method
+    resource: repo:src/py/tests/unit/server/test_vertebra_mount.py::test_child_mount_wins_over_parent_method_mismatch_and_not_found
+    title: Per-method dispatch at mounted paths
+  - id: guard-schema
+    resource: repo:src/py/tests/unit/framework/security/test_policy_authorization_and_di_guards.py::test_guard_binds_keyword_only_headers_and_dependencies
+    title: Sync and async guards with nested header declarations
+  - id: guard-sharing
+    resource: repo:src/py/tests/unit/server/test_dispatch_exceptions_and_guards.py
+    title: Request scoping and early rejection
+  - id: guard-inputs
+    resource: repo:src/py/vertebra/server/_guards.py::_compile_callable_guard_plan
+    title: Typed guard parameter bindings
   - id: flat-routing
     resource: repo:src/py/vertebra/framework/app/routing.py::build_ingress_route_table
     title: Flattened routes and fallback mounts
@@ -57,8 +72,8 @@ sources:
     resource: repo:src/py/vertebra/framework/_exceptions.py::_UnrenderableMediaTypeError
     title: Media-type rendering errors
   - id: src-routing-rs-fold
-    resource: repo:src/rs/vertebra-http/src/routing.rs
-    title: "Ingress router with trailing-slash folding"
+    resource: repo:src/rs/vertebra-core/src/router.rs
+    title: "Shared router and request path normalization"
   - id: src-request-app
     resource: repo:src/rs/vertebra-py/src/request.rs
     title: "Native Request with the app getter"
@@ -145,10 +160,10 @@ sources:
 # Python Framework, Routing & Serialization Domain
 
 <!-- truth: start -->
-- `Vertebra`, `Router`, `Controller`, and `Route` compose hierarchical DI, guards, and OpenAPI metadata while hashing normalized route paths with FNV-1a identically to Rust `vertebra-http/src/routing.rs`.
+- `Vertebra`, `Router`, `Controller` and `Route` compose dependencies, guards and OpenAPI metadata. Rust matches the path and method. FNV-1a gives each handler a stable identifier [^router-core].
 - Standalone route decorators declare handlers for explicit assembly through `Vertebra(route_handlers=[...])`, nested `Router` instances, and `Controller` classes. Guard order runs from app through outer and inner routers to controller and handler.
 - One app rejects a second handler for the same HTTP method and normalized path with `ImproperConfigurationError` (`Handler already registered for path '/items' and http method GET`), as Litestar does, and a second WebSocket route at one path with `Duplicate WebSocket route path`. `_check_route_collisions` checks each batch (multi-method handler, controller, router, late `app.register`) before adding any route, so registering one target twice on an app raises; the same target on separate apps is legal. Re-applying a standalone decorator to the same function replaces its earlier route for that method and path (`_attach_routes`).
-- A trailing slash matches the same route, as in Litestar: `@get("/users")` serves `/users/` and `/users//`, and `@get("/items/")` serves `/items`, with no redirect. The ingress `Router` retries a miss on the trimmed path without allocating, the PyO3 `Router` the test clients use shares that router, and discovery documents fold too; handlers still see the raw path [^src-routing-rs-fold].
+- Native routes serve `/users`, `/users/` and `/users//` without a redirect. `request.path` contains the normalized path. Use `request.raw_path` for the original bytes. ASGI and WSGI mounts retain slash distinctions in the suffix [^src-routing-rs-fold][^mount-method].
 - `request.app` returns the `Vertebra` app serving the request: handlers, middleware, and exception handlers in a mounted app get the mounted app, root middleware gets the root, and requests built for foreign ASGI, RSGI, or WSGI mounts return `None` [^src-request-app].
 - `Vertebra` initializes a mutable `AppConfig` through `InitPluginProtocol.on_app_init` hooks (including dynamically appended plugins), freezes an immutable bucketed `PluginRegistry` across six runtime-checkable plugin protocols (`InitPlugin`, `CLIPlugin`, `ReceiveRoutePlugin`, `SerializationPlugin`, `DIPlugin`, `OpenAPISchemaPlugin`), auto-attaches `MsgspecDIPlugin`, and runs `on_app_ready` callbacks.
 - `Vertebra` builds a frozen `di_registry` (`DIRegistry`), enters one root `"app"` `app_di_context` (`DIContext`, seeded with `Vertebra` and `State(dict)`, closed in `shutdown()`, and reopened through `DIContext.reopen()` at the start of the next `startup()`, so the same context object, which compiled handlers and the procedure router hold, serves sequential test clients and restarts with fresh app-scoped instances), and supports post-init `extend_dependencies(...)` which freezes a merged registry and rebinds `app_di_context`. Native registration stores per-app route metadata, a route-local frozen `DIRegistry`, and `app_di_context` on a wrapper; dispatch compiles the effective original handler, so reusing a declaration in a second app leaves the first binding intact.
@@ -169,6 +184,12 @@ sources:
 [`vertebra`](../../../../../src/py/vertebra/__init__.py)[^src-init-py], [`vertebra.framework`](../../../../../src/py/vertebra/framework/__init__.py)[^src-framework-init-py], and [`vertebra.utils`](../../../../../src/py/vertebra/utils/__init__.py) define the Python-facing application container, pre-freeze configuration and plugin protocols, declarative router, PEP 810 `__lazy_modules__` exports, Inertia.js v3 protocol middleware, and JSON/MessagePack serialization primitives.
 
 ## 1. Application Container, Configuration, Plugins & Routing (`app/core.py`, `_config.py`, `_plugins.py`, `_router.py`, `_welcome.py`)
+
+Guards can declare keyword-only parameters such as `x_key: FromHeader[int]` and `limit: NamedDependency[int]`. Use explicit markers for request parameters and named dependencies. An unsupported typed argument raises `DIRegistrationError` during compilation. The guard and handler share request-scoped providers. A guard cannot depend on a handler-scoped provider [^guard-inputs][^guard-sharing].
+
+OpenAPI follows explicit declarations on guards and their providers. A header used by both a provider and the handler appears once in the operation [^guard-schema]. When adding a guard, test both a rejected request and the generated operation.
+
+At a mounted prefix, check the request method before returning 405. For example, a parent `POST /api/x` can coexist with a mounted app that handles `GET /api/x` [^mount-method].
 
 | Symbol | Source | Responsibility |
 |---|---|---|
@@ -284,5 +305,9 @@ Python `_MIME_TYPES` and Rust `mime_for_path` carry this table. Unlisted extensi
 [^raw-response]: `src/rs/vertebra-py/src/response.rs::RawJsonResponse` — Immutable JSON and MessagePack response buffers.
 [^mount-assets]: `src/rs/vertebra-http/src/assets/mod.rs` — Static asset handling.
 [^media-error]: `src/py/vertebra/framework/_exceptions.py::_UnrenderableMediaTypeError` — Media-type rendering errors.
-[^src-routing-rs-fold]: `src/rs/vertebra-http/src/routing.rs` — Ingress router with trailing-slash folding.
+[^src-routing-rs-fold]: `src/rs/vertebra-core/src/router.rs` — Shared router and request path normalization.
 [^src-request-app]: `src/rs/vertebra-py/src/request.rs` — Native Request with the app getter.
+[^guard-inputs]: `src/py/vertebra/server/_guards.py::_compile_callable_guard_plan` — Typed guard parameter bindings.
+[^guard-sharing]: `src/py/tests/unit/server/test_dispatch_exceptions_and_guards.py` — Request scoping and early rejection.
+[^guard-schema]: `src/py/tests/unit/framework/security/test_policy_authorization_and_di_guards.py::test_guard_binds_keyword_only_headers_and_dependencies` — Sync and async guards with nested header declarations.
+[^mount-method]: `src/py/tests/unit/server/test_vertebra_mount.py::test_child_mount_wins_over_parent_method_mismatch_and_not_found` — Per-method dispatch at mounted paths.
