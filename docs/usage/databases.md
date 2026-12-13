@@ -151,55 +151,49 @@ app = Vertebra(
 
 A sync handler declares `db_sync_driver: NamedDependency[Any]` and calls `db_sync_driver.select_one(...)` without `await`.
 
-For SQLSpec-backed Vertebra applications, register `SQLSpecPlugin` directly on `Vertebra` to manage pool lifecycle, request-scoped transaction commit/rollback, dependency injection, and the `vtb sqlspec` CLI without importing Litestar:
+### SQLSpec sessions and responses
+
+Register `SQLSpecPlugin` to manage pools and inject a session into a guard or handler. The session opens on first use. A handler can return query rows directly as JSON or MessagePack.
 
 ```python
-from typing import Any
+from vertebra import RawJsonResponse, TypeDependency, Vertebra, get
+from vertebra.extensions.sqlspec import PostgresAsyncConfig, PostgresAsyncDriver, SQLSpecPlugin
 
-from vertebra import TypeDependency, Vertebra, get
-from vertebra.extensions.sqlspec import (
-    PostgresAsyncConfig,
-    PostgresAsyncDriver,
-    SQLSpecPlugin,
-)
-
-db_config = PostgresAsyncConfig(
-    dsn="postgresql://app_user:secret@localhost:5432/production_db",
-    min_size=5,
-    max_size=20,
-)
+db_config = PostgresAsyncConfig(dsn="postgresql://localhost/orders")
 
 
-@get("/orders/{order_id:int}")
-async def get_order(
-    order_id: int,
+@get("/customers/{customer_id:int}/orders")
+async def list_orders(
+    customer_id: int,
     db_session: TypeDependency[PostgresAsyncDriver],
-) -> dict[str, Any]:
-    """Fetch order record using injected SQLSpec driver session."""
-    rows = await db_session.select(
-        "SELECT id, customer_id, total_cents FROM orders WHERE id = :id",
-        {"id": order_id},
+) -> RawJsonResponse:
+    return await db_session.execute(
+        "SELECT id, total_cents FROM orders WHERE customer_id = :id ORDER BY id",
+        {"id": customer_id},
+        return_format="json_bytes",
     )
-    return rows[0] if rows else {}
 
 
-app = Vertebra(
-    route_handlers=[get_order],
-    plugins=[SQLSpecPlugin(db_config)],
-)
+app = Vertebra(route_handlers=[list_orders], plugins=[SQLSpecPlugin(db_config)])
 ```
 
-With several configs, each driver and connection type held by one config injects by type; a type shared by several configs injects by type only for the default binding, and the others inject by name (`<bind_key>_session`).
+| Query | Result |
+| --- | --- |
+| `execute(sql)` | A SQLSpec result. Bind `:status` and `:response_status` as ordinary parameters. |
+| `execute(sql, return_format="json_bytes")` | A `RawJsonResponse` containing an array of row objects. An empty result produces `[]`. |
+| `execute(sql, return_format="msgpack_bytes")` | A `RawMsgPackResponse` with media type `application/x-msgpack`. |
+| `select_raw_json_value(sql)` | One JSON document. SQL `NULL` becomes JSON `null`. No rows raises SQLSpec's `NotFoundError`. |
+| `execute(sql, json_decode_mode="raw")` | A result with `msgspec.Raw` for JSON cells. Drivers without JSON type metadata can only recognize JSON objects and arrays in text. |
 
-`create_sqlspec_plugin(db_config)` returns the same native `SQLSpecPlugin`. For Litestar applications, pass `framework="litestar"`. Extra keyword arguments go to the selected plugin's constructor, such as `pagination_cursor_secret` for the Litestar plugin, and an option that plugin does not accept raises `TypeError`:
+Use `response_status` on wire responses to select a non-default HTTP status. Pass a mapping for a SQL parameter of the same name. PostgreSQL, SQLite and DuckDB can encode the rows in Rust. Other adapters encode the SQLSpec result in Python.
 
-```python
-from litestar import Litestar
-from vertebra.extensions.sqlspec import create_sqlspec_plugin
+Use `select(sql, schema_type=Order)` with a `msgspec.Struct` when you need Python objects. Direct construction assumes trusted column values. Validate external input separately. A struct constructor does not enforce field annotations.
 
-plugin = create_sqlspec_plugin(db_config, framework="litestar")
-litestar_app = Litestar(route_handlers=[...], plugins=[plugin])
-```
+**Transaction timing**. The request scope releases sessions in reverse order as the handler exits. By default, a 2xx result commits. Redirects commit only with `autocommit_include_redirect` or an explicit status override. Exceptions in a guard or handler roll back even if an exception handler later returns 200. In `manual` mode, commit explicitly before returning. A later change in middleware, serialization failure or interrupted stream cannot undo the transaction. Open a separate session for work that outlives the handler.
+
+With multiple configurations, use `TypeDependency` for a unique driver type or the default binding. Use a named dependency such as `reporting_session` for another binding of the same type.
+
+`create_sqlspec_plugin(db_config)` creates the native plugin. Litestar applications can pass `framework="litestar"` to use SQLSpec's Litestar plugin. Options such as `pagination_cursor_secret` go to the selected constructor.
 
 ## Supported Engines
 
