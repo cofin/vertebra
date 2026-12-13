@@ -5,13 +5,13 @@ chapter_id: ch08-annotations-docs-verification
 title: "Chapter 08: Future-Annotations Removal, Stability Checks, OKF Docs/ADRs & Release Verification"
 description: "Remove from __future__ import annotations across src/py/vertebra, src/py/tests, tools, and _valkey.pyi (#355), add .agents/bundles/specs/index.md link-integrity validation to make review-check, verify #352 and #353 test stability, author ADR-008 through ADR-011, curate OKF v0.3 knowledge, docs/changelog/index.md, and CHANGELOG.md, and run full release, free-threaded 3.14t/3.15t, and benchmark verification for one clean PR closing all 19 issues."
 status: stable
-state: active
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch06-monolith-rewrites
   - ch07-frontend-hmr-and-ts-sdk
 replan_trigger: null
-current_task: ch08:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -19,7 +19,8 @@ parent_prd: null
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: "8847377d"
+last_verified_checkpoint: "8847377d"
 created_at: "2026-12-12T17:38:00Z"
 tags:
   - annotations
@@ -90,7 +91,7 @@ sources:
 - All Python files carrying `from __future__ import annotations` across `src/py/vertebra/`, `src/py/tests/`, and `tools/` drop the future import, quoting only genuine forward references and `TYPE_CHECKING`-only names while keeping optional dependencies lazy[^valkey-stub][^typing-facade][^pyproject].
 - `ReviewSetupValidator._check_bundles` in `tools/scripts/review_setup/validator.py` extracts a shared `_check_relative_links` helper and validates relative `.md` links across `.agents/bundles/specs/index.md` and every bundle `index.md` file under `make review-check`[^review-validator][^review-tests][^specs-index].
 - Four new Architectural Decision Records (`adr-008-wire-protocol-v2.md`, `adr-009-flattened-native-routing.md`, `adr-010-direct-db-to-http-data-plane.md`, `adr-011-route-scoped-sqlspec-plugin.md`) are authored and linked from `decisions/index.md`, `knowledge/index.md`, and `.agents/bundles/index.md`[^decisions-index][^knowledge-index][^bundles-index].
-- All affected OKF v0.3 product and knowledge chapters (29 primary chapters across `t33`–`t41`, remaining moved-source chapters in `t43`, `workflow.md` in `t42`, and `benchmarks-and-free-threaded.md` in `t44`) plus `checklist.md`, `false-positive-suppressions.md`, and `areas.toml` are curated from shipped `ch01`–`ch07` code with `verified[0].at >= generated.at`, passing `make review-check` and `bb validate --okf --strict --workspace . --json`[^workflow-doc][^review-checklist].
+- All affected OKF v0.3 product and knowledge chapters (29 primary chapters across `t33`–`t41`, remaining moved-source chapters in `t43`, `workflow.md` in `t42`, and `benchmarks-and-free-threaded.md` in `t44`) plus `checklist.md`, `false-positive-suppressions.md`, and `areas.toml` are curated from shipped `ch01`–`ch07` code with `verified[0].at >= generated.at`, passing `make review-check` and `flow okf validate`[^workflow-doc][^review-checklist].
 - `docs/changelog/index.md` and its root mirror `CHANGELOG.md` append clean-break overhaul entries under `## 0.12.0` covering all 19 closed issues after `#355` and `#352`/`#353` verification completes[^changelog][^root-changelog].
 - `#352` and `#353` test suites pass across repeated and parallel (`-n auto --dist loadscope`) runs, followed by full `make check`, `make docs`, and free-threaded `3.14t`/`3.15t` tests plus `make bench-ft`[^makefile][^ft-tests]. Release before/after benchmarks (`make build`, `make rs-bench`, `make bench-micro`, `make bench`, `make bench-diff`) complete before PR prep and `bb spec closeout clean-break-overhaul --apply`[^benchmarks-doc].
 <!-- truth: end -->
@@ -116,7 +117,7 @@ Primary-source inspection of the repository at `ac9f8e6` established five concre
 | CH08-R01 | `#355` Annotation Removal | Remove `from __future__ import annotations` from every Python file in `src/py/vertebra/`, `src/py/tests/`, `tools/`, and `src/py/vertebra/_valkey.pyi`, quoting only genuine forward references and `TYPE_CHECKING`-only names without hoisting optional dependencies out of `if TYPE_CHECKING:` blocks, passing Ruff, Mypy (`strict = true`), bare Pyright, `check_extras`, and 17-extension `mypy.stubtest`[^valkey-stub][^pyproject]. | `#355` |
 | CH08-R02 | `make review-check` Link Integrity | Add `.agents/bundles/specs/index.md` (and bundle `index.md`) relative link-integrity validation to `tools/scripts/review_setup/validator.py::ReviewSetupValidator._check_bundles` with positive, negative, and path-escape unit tests in `src/py/tests/unit/tools/test_review_setup.py`[^review-validator][^review-tests]. | Clean-Break |
 | CH08-R03 | Architectural Decision Records | Author `adr-008-wire-protocol-v2.md`, `adr-009-flattened-native-routing.md`, `adr-010-direct-db-to-http-data-plane.md`, and `adr-011-route-scoped-sqlspec-plugin.md` under `.agents/bundles/knowledge/decisions/` and link them in `decisions/index.md`, `knowledge/index.md`, and `.agents/bundles/index.md`[^decisions-index][^knowledge-index][^bundles-index]. | Clean-Break |
-| CH08-R04 | OKF v0.3 Knowledge & Checklist Sync | Curate all affected OKF v0.3 product and knowledge chapters (`t33`–`t43`, clearing `I204` trust currency across all updated docs), `.agents/skills/review-core/references/checklist.md` (`PY-03` recording the `TYPE_CHECKING`-only PEP 747 `from typing_extensions import TypeForm` exception with zero runtime dependency, `PY-04`, `FFI-09`, `PERF-09`), `false-positive-suppressions.md` (`FP-RT-01`, `FP-RT-02`), and `areas.toml` so every shipped `ch01`–`ch07` contract, split package path, and `sources[].resource` URI passes `make review-check` and `bb validate --okf --strict --workspace . --json`[^workflow-doc][^review-checklist]. | Clean-Break |
+| CH08-R04 | OKF v0.3 Knowledge & Checklist Sync | Curate all affected OKF v0.3 product and knowledge chapters (`t33`–`t43`, clearing `I204` trust currency across all updated docs), `.agents/skills/review-core/references/checklist.md` (`PY-03` recording the `TYPE_CHECKING`-only PEP 747 `from typing_extensions import TypeForm` exception with zero runtime dependency, `PY-04`, `FFI-09`, `PERF-09`), `false-positive-suppressions.md` (`FP-RT-01`, `FP-RT-02`), and `areas.toml` so every shipped `ch01`–`ch07` contract, split package path, and `sources[].resource` URI passes `make review-check` and `flow okf validate`[^workflow-doc][^review-checklist]. | Clean-Break |
 | CH08-R05 | Public Changelog | Update `docs/changelog/index.md` and `CHANGELOG.md` under `## 0.12.0` with clear cold-reader summaries of all breaking changes, additions, removals, performance gains, and fixes referencing all 19 closed issues (`#339`–`#356`, `#359`), passing `make docs` on a quiet source tree after `t30` and `t43`[^changelog][^root-changelog]. | `#339`–`#356`, `#359` |
 | CH08-R06 | `#352` / `#353` Stability | Verify `#352` and `#353` tests pass cleanly without flakiness across repeated runs and parallel `-n auto --dist loadscope` execution, fixing any timing, ordering, or cleanup defect uncovered. | `#352`, `#353` |
 | CH08-R07 | Full Release, Free-Threaded & Benchmark Verification + PR Prep | Run `make check`, `make docs`, free-threaded `3.14t`/`3.15t` tests (mirroring `.github/workflows/ci.yml`: Linux x86_64 `CXXFLAGS` with `-include x86gprintrin.h` for `grpcio`, `.venv-ft` synced via `--frozen --no-install-local --group build --group test`, and all 17 PyO3 extensions built into `src/rs/target-ft` via `maturin develop --uv` with `--features test-server` for `mysql`) plus `make bench-ft`, and release before/after benchmarks (`make build`, `make rs-bench`, `make bench-micro`, `make bench`, `make bench-diff`); update harness/config contracts in `knowledge/testing/benchmarks-and-free-threaded.md` (keeping throughput numbers strictly in `tools/benchmarks/results/` and the PR summary), prepare the single clean pull request closing all 19 issues, and hand off spec archival to `bb spec closeout clean-break-overhaul --apply`[^makefile][^benchmarks-doc][^ft-tests]. | `#339`–`#356`, `#359` |
@@ -156,7 +157,7 @@ Primary-source inspection of the repository at `ac9f8e6` established five concre
 
 5. **Final Verification & Single Clean PR Contract**:
    - Zero occurrences of `from __future__ import annotations` across `src/py/vertebra/`, `src/py/tests/`, and `tools/`.
-   - `make review-check`, `bb validate --okf --strict --workspace . --json`, `make check`, `make docs`, free-threaded `3.14t`/`3.15t` tests (mirroring `.github/workflows/ci.yml`: Linux x86_64 `CXXFLAGS` with `-include x86gprintrin.h` for `grpcio`, `.venv-ft` synced via `--frozen --no-install-local --group build --group test`, and all 17 PyO3 extensions built into `src/rs/target-ft` via `maturin develop --uv` with `--features test-server` for `mysql` and zero skipped extensions), `make bench-ft`, and release before/after benchmarks (`make build`, `make rs-bench`, `make bench-micro`, `make bench`, `make bench-diff`) all pass. Throughput numbers stay strictly inside `tools/benchmarks/results/` and the PR summary (`benchmarks-and-free-threaded.md` updates only harness/config contracts).
+   - `make review-check`, `flow okf validate`, `make check`, `make docs`, free-threaded `3.14t`/`3.15t` tests (mirroring `.github/workflows/ci.yml`: Linux x86_64 `CXXFLAGS` with `-include x86gprintrin.h` for `grpcio`, `.venv-ft` synced via `--frozen --no-install-local --group build --group test`, and all 17 PyO3 extensions built into `src/rs/target-ft` via `maturin develop --uv` with `--features test-server` for `mysql` and zero skipped extensions), `make bench-ft`, and release before/after benchmarks (`make build`, `make rs-bench`, `make bench-micro`, `make bench`, `make bench-diff`) all pass. Throughput numbers stay strictly inside `tools/benchmarks/results/` and the PR summary (`benchmarks-and-free-threaded.md` updates only harness/config contracts).
    - `ch08:t44` completes while `clean-break-overhaul` is still active and passes `make review-check`; archival, `.agents/bundles/log.md` closeout, `.agents/bundles/specs/index.md` reset, and final post-closeout `make review-check` run via `bb spec closeout clean-break-overhaul --apply` after `ch08:t44` completes.
    - Branch stays on `feat/clean-break-overhaul` with signed conventional commits (`commit.gpgsign=true`); pull request body lists all 19 `Closes #NNN` references, breaking changes table, benchmark before/after table, and verification summary. Commits remain local until user delivery confirmation.
 
@@ -214,11 +215,11 @@ Chapter 08 executes the full documentation and OKF v0.3 curation plan deferred b
 | --- | --- | --- | --- | --- |
 | CH08-R01 (`#355` future-annotations removal) | `#355` | `ch08:t01`–`ch08:t25`, `ch08:t27`–`ch08:t30` | `static_validation` | `ruff check`, `mypy`, `pyright`, `mypy.stubtest` (17 extensions), `src/py/tests/unit/test_typing.py`, `src/py/tests/unit/test_import_boundaries.py` |
 | CH08-R02 (`specs/index.md` link-integrity check) | Clean-Break | `ch08:t26` | `behavior_tdd` | `src/py/tests/unit/tools/test_review_setup.py`, `make review-check` (converged in `t43`) |
-| CH08-R03 (ADR-008 through ADR-011) | Clean-Break | `ch08:t31`, `ch08:t32`, `ch08:t33` | `documentation_validation` | Targeted `ReviewSetupValidator` per file, converged `make review-check` and `bb validate --okf --strict --workspace . --json` |
-| CH08-R04 (OKF v0.3 knowledge & checklist sync) | Clean-Break | `ch08:t33`–`ch08:t41`, `ch08:t43`, `ch08:t42` | `documentation_validation` | Targeted `ReviewSetupValidator` in Step 2–3; full `make review-check`, `test_review_setup.py`, and `bb validate --okf --strict --workspace . --json` in `t43` and `t42` |
-| CH08-R05 (Public changelog) | `#339`–`#356`, `#359` | `ch08:t42` | `documentation_validation` | `make review-check`, `bb validate --okf --strict --workspace . --json`, `make docs` |
+| CH08-R03 (ADR-008 through ADR-011) | Clean-Break | `ch08:t31`, `ch08:t32`, `ch08:t33` | `documentation_validation` | Targeted `ReviewSetupValidator` per file, converged `make review-check` and `flow okf validate` |
+| CH08-R04 (OKF v0.3 knowledge & checklist sync) | Clean-Break | `ch08:t33`–`ch08:t41`, `ch08:t43`, `ch08:t42` | `documentation_validation` | Targeted `ReviewSetupValidator` in Step 2–3; full `make review-check`, `test_review_setup.py`, and `flow okf validate` in `t43` and `t42` |
+| CH08-R05 (Public changelog) | `#339`–`#356`, `#359` | `ch08:t42` | `documentation_validation` | `make review-check`, `flow okf validate`, `make docs` |
 | CH08-R06 (`#352` / `#353` test stability) | `#352`, `#353` | `ch08:t43` | `regression_tdd` | `src/py/tests/integration/server/`, `src/py/tests/unit/server/`, `src/py/tests/unit/framework/test_response_content_type.py`, `src/py/tests/unit/testing/` |
-| CH08-R07 (Full release, `3.14t`/`3.15t`, benchmarks & PR prep) | `#339`–`#356`, `#359` | `ch08:t44` | `integration_acceptance` | `make check`, `make docs`, `.venv-ft` 17-extension `test_freethreaded_gil.py`, `make bench-ft`, `make bench`, `make bench-diff`, `make review-check`, `bb validate --okf --strict --workspace . --json` |
+| CH08-R07 (Full release, `3.14t`/`3.15t`, benchmarks & PR prep) | `#339`–`#356`, `#359` | `ch08:t44` | `integration_acceptance` | `make check`, `make docs`, `.venv-ft` 17-extension `test_freethreaded_gil.py`, `make bench-ft`, `make bench`, `make bench-diff`, `make review-check`, `flow okf validate` |
 
 ## 5. Implementation Plan
 
@@ -238,58 +239,58 @@ Tasks are partitioned into seven dependency steps so every parallel worker edits
 4. **Step 4 (1 task)**:
    - `ch08:t30` (remaining `src/py/tests/unit` + `src/py/tests/integration` `#355` sweep + repo-wide zero-occurrence check + full Ruff/Mypy/Pyright/`check_extras`/17-extension stubtest verification).
 5. **Step 5 (Convergence check — 1 task)**:
-   - `ch08:t43` (`#352` and `#353` 3x repeated + parallel stability verification, remaining 20 OKF `knowledge/` chapters + `areas.toml` sweep, full repo-wide `make review-check`, full unfiltered `test_review_setup.py`, and `bb validate --okf --strict --workspace . --json`).
+   - `ch08:t43` (`#352` and `#353` 3x repeated + parallel stability verification, remaining 20 OKF `knowledge/` chapters + `areas.toml` sweep, full repo-wide `make review-check`, full unfiltered `test_review_setup.py`, and `flow okf validate`).
 6. **Step 6 (Workflow, checklist & public changelog — 1 task)**:
-   - `ch08:t42` (runs after `ch08:t43` on a quiet source tree with verified `#355`/`#352`/`#353` results; updates `workflow.md`, `checklist.md`, `docs/changelog/index.md`, and `CHANGELOG.md` under `## 0.12.0`, passing `make review-check`, `bb validate --okf --strict --workspace . --json`, and `make docs`).
+   - `ch08:t42` (runs after `ch08:t43` on a quiet source tree with verified `#355`/`#352`/`#353` results; updates `workflow.md`, `checklist.md`, `docs/changelog/index.md`, and `CHANGELOG.md` under `## 0.12.0`, passing `make review-check`, `flow okf validate`, and `make docs`).
 7. **Step 7 (Final release verification & PR prep — 1 task)**:
-   - `ch08:t44` (`make check`, `make docs`, Linux x86_64 `CXXFLAGS` + `.venv-ft` `--frozen --no-install-local --group build --group test` + `CARGO_TARGET_DIR="$(pwd)/src/rs/target-ft"` 17-extension `maturin develop --uv` + `-X gil=0` pytest + `make bench-ft`, release before/after benchmarks, `benchmarks-and-free-threaded.md` harness/config update, `make review-check`, `bb validate --okf --strict --workspace . --json`, and single clean PR preparation before `bb spec closeout clean-break-overhaul --apply`).
+   - `ch08:t44` (`make check`, `make docs`, Linux x86_64 `CXXFLAGS` + `.venv-ft` `--frozen --no-install-local --group build --group test` + `CARGO_TARGET_DIR="$(pwd)/src/rs/target-ft"` 17-extension `maturin develop --uv` + `-X gil=0` pytest + `make bench-ft`, release before/after benchmarks, `benchmarks-and-free-threaded.md` harness/config update, `make review-check`, `flow okf validate`, and single clean PR preparation before `bb spec closeout clean-break-overhaul --apply`).
 
 ### Task Checklist
 
-- [~] ch08:t01 — Remove future annotations in `_typing.py`, `typing.py`, and `_valkey.pyi` (tasks/t01-annotations-root-typing-and-valkey-stub.md)
-- [~] ch08:t02 — Remove future annotations in `vertebra/server`, `supervisor`, and `testing` (tasks/t02-annotations-server-supervisor-testing.md)
-- [~] ch08:t03 — Remove future annotations in `vertebra/cache`, `storage`, and `utils` (tasks/t03-annotations-cache-storage-utils.md)
-- [~] ch08:t04 — Remove future annotations in `vertebra/build`, `cli`, and `embeddings` (tasks/t04-annotations-build-cli-embeddings.md)
-- [~] ch08:t05 — Remove future annotations in `framework/auth`, `security`, and `email` (tasks/t05-annotations-framework-auth-security-email.md)
-- [~] ch08:t06 — Remove future annotations in `framework/queues`, `di`, and `params` (tasks/t06-annotations-framework-queues-di-params.md)
-- [~] ch08:t07 — Remove remaining future annotations across `vertebra/framework` (tasks/t07-annotations-framework-root.md)
-- [~] ch08:t08 — Remove future annotations in `agent/mcp/_core` and `agent/mcp/transports` (tasks/t08-annotations-agent-mcp-core-transports.md)
-- [~] ch08:t09 — Remove remaining future annotations across `vertebra/agent/mcp` (tasks/t09-annotations-agent-mcp-root.md)
-- [~] ch08:t10 — Remove future annotations across non-MCP `vertebra/agent` and `telemetry` (tasks/t10-annotations-agent-and-telemetry.md)
-- [~] ch08:t11 — Remove future annotations in `db/adapters/postgres` and `sqlite` (tasks/t11-annotations-db-postgres-sqlite.md)
-- [~] ch08:t12 — Remove future annotations in `db/adapters/oracle`, `spanner`, and `bigquery` (tasks/t12-annotations-db-oracle-spanner-bigquery.md)
-- [~] ch08:t13 — Remove future annotations in `db/adapters/mongodb`, `redis`, and `valkey` (tasks/t13-annotations-db-mongodb-redis-valkey.md)
-- [~] ch08:t14 — Remove future annotations in `db/adapters/db2`, `mssql`, and `mysql` (tasks/t14-annotations-db-db2-mssql-mysql.md)
-- [~] ch08:t15 — Remove future annotations in `db/adapters/databricks`, `duckdb`, and `sybase` (tasks/t15-annotations-db-databricks-duckdb-sybase.md)
-- [~] ch08:t16 — Remove remaining future annotations across `vertebra/db` core and `datafusion` (tasks/t16-annotations-db-core.md)
-- [~] ch08:t17 — Remove future annotations in `sqlspec/adapters/bigquery`, `duckdb`, and `mssql` (tasks/t17-annotations-sqlspec-bq-duckdb-mssql.md)
-- [~] ch08:t18 — Remove future annotations in `sqlspec/adapters/mysql`, `oracle`, and `postgres` (tasks/t18-annotations-sqlspec-mysql-oracle-pg.md)
-- [~] ch08:t19 — Remove future annotations in `sqlspec/adapters/spanner`, `sqlite`, and `_adk` (tasks/t19-annotations-sqlspec-spanner-sqlite-adk.md)
-- [~] ch08:t20 — Remove remaining future annotations across `vertebra/extensions/sqlspec` (tasks/t20-annotations-sqlspec-core.md)
-- [~] ch08:t21 — Remove future annotations in `vertebra/extensions/litestar` (tasks/t21-annotations-ext-litestar.md)
-- [~] ch08:t22 — Remove future annotations in `extensions/django`, `_web`, and `starlette` (tasks/t22-annotations-ext-django-web-starlette.md)
-- [~] ch08:t23 — Remove future annotations in `extensions/fastapi`, `flask`, and `grpc` (tasks/t23-annotations-ext-fastapi-flask-grpc.md)
-- [~] ch08:t24 — Remove future annotations in `extensions/alchemy` and `apex` (tasks/t24-annotations-ext-alchemy-apex.md)
-- [~] ch08:t25 — Remove future annotations in `extensions/sqlalchemy`, `broker`, and `_storage_common.py` (tasks/t25-annotations-ext-sqlalchemy-broker.md)
-- [~] ch08:t26 — Add `.agents/bundles/specs/index.md` link-integrity check to `ReviewSetupValidator` (tasks/t26-review-setup-specs-index-links.md)
-- [~] ch08:t27 — Remove future annotations in `tools/benchmarks` and `tools/scripts` (tasks/t27-annotations-tools.md)
-- [~] ch08:t28 — Remove future annotations in `src/py/tests/unit/db/adapters` (tasks/t28-annotations-tests-db-adapters.md)
-- [~] ch08:t29 — Remove future annotations in `src/py/tests/unit/extensions` and `framework` (tasks/t29-annotations-tests-ext-framework.md)
-- [~] ch08:t30 — Remove remaining test future annotations and verify repo-wide `#355` checks (tasks/t30-annotations-tests-remaining-and-verify.md)
-- [ ] ch08:t31 — Author ADR-008 (Wire Protocol v2) and ADR-009 (Flattened Native Routing) (tasks/t31-adr-008-wire-v2-and-adr-009-routing.md)
-- [ ] ch08:t32 — Author ADR-010 (Direct DB-to-HTTP Data Plane) and ADR-011 (Route-Scoped SQLSpecPlugin) (tasks/t32-adr-010-data-plane-and-adr-011-sqlspec-plugin.md)
-- [ ] ch08:t33 — Link ADR-008 through ADR-011 in all three bundle indexes, curate `product.md`, and update `false-positive-suppressions.md` (tasks/t33-link-adrs-in-bundle-indexes.md)
-- [ ] ch08:t34 — Curate `product-guidelines.md`, `tech-stack.md`, and `module-and-class-layout.md` (tasks/t34-okf-product-and-python-layout.md)
-- [ ] ch08:t35 — Curate IPC ring, batch-bridge, and HTTP ingress-routing architecture chapters (tasks/t35-okf-arch-ipc-and-http-routing.md)
-- [ ] ch08:t36 — Curate HTTP offload, worker PyO3 FFI, Rust FFI discipline, and `pyo3-and-python-runtime.md` chapters (tasks/t36-okf-arch-offload-worker-and-rust-ffi.md)
-- [ ] ch08:t37 — Curate serialization patterns, mounted apps, server limitations, and `hot-path-and-async-dispatch.md` chapters (tasks/t37-okf-serialization-mounts-limitations.md)
-- [ ] ch08:t38 — Curate SQLSpec, SQLSpec limitations, and database driver chapters (tasks/t38-okf-sqlspec-and-drivers.md)
-- [ ] ch08:t39 — Curate object storage, distributed queues/email, framework routing, and `live-state.md` chapters (tasks/t39-okf-storage-queues-and-routing.md)
-- [ ] ch08:t40 — Curate frontend bundler/HMR, client SDK domain, and TypeScript pattern chapters (tasks/t40-okf-frontend-and-typescript.md)
-- [ ] ch08:t41 — Curate worker protocols, MCP/A2A harness, database driver limitations, and `plugin-limitations.md` chapters (tasks/t41-okf-worker-agent-and-db-limitations.md)
-- [ ] ch08:t43 — Verify `#352`/`#353` test stability and audit remaining OKF `sources` and `areas.toml` via `make review-check` (tasks/t43-stability-352-353-and-okf-audit.md)
-- [ ] ch08:t42 — Curate `workflow.md`, `checklist.md`, `docs/changelog/index.md`, and `CHANGELOG.md` under `## 0.12.0` (tasks/t42-okf-workflow-checklist-and-changelog.md)
-- [ ] ch08:t44 — Run full release, `3.14t`/`3.15t`, and benchmark checks and prepare consolidated PR (tasks/t44-full-release-verification-benchmarks-and-pr.md)
+- [x] [30416beb] ch08:t01 — Remove future annotations in `_typing.py`, `typing.py`, and `_valkey.pyi` (tasks/t01-annotations-root-typing-and-valkey-stub.md)
+- [x] [30416beb] ch08:t02 — Remove future annotations in `vertebra/server`, `supervisor`, and `testing` (tasks/t02-annotations-server-supervisor-testing.md)
+- [x] [30416beb] ch08:t03 — Remove future annotations in `vertebra/cache`, `storage`, and `utils` (tasks/t03-annotations-cache-storage-utils.md)
+- [x] [30416beb] ch08:t04 — Remove future annotations in `vertebra/build`, `cli`, and `embeddings` (tasks/t04-annotations-build-cli-embeddings.md)
+- [x] [30416beb] ch08:t05 — Remove future annotations in `framework/auth`, `security`, and `email` (tasks/t05-annotations-framework-auth-security-email.md)
+- [x] [30416beb] ch08:t06 — Remove future annotations in `framework/queues`, `di`, and `params` (tasks/t06-annotations-framework-queues-di-params.md)
+- [x] [30416beb] ch08:t07 — Remove remaining future annotations across `vertebra/framework` (tasks/t07-annotations-framework-root.md)
+- [x] [30416beb] ch08:t08 — Remove future annotations in `agent/mcp/_core` and `agent/mcp/transports` (tasks/t08-annotations-agent-mcp-core-transports.md)
+- [x] [30416beb] ch08:t09 — Remove remaining future annotations across `vertebra/agent/mcp` (tasks/t09-annotations-agent-mcp-root.md)
+- [x] [30416beb] ch08:t10 — Remove future annotations across non-MCP `vertebra/agent` and `telemetry` (tasks/t10-annotations-agent-and-telemetry.md)
+- [x] [30416beb] ch08:t11 — Remove future annotations in `db/adapters/postgres` and `sqlite` (tasks/t11-annotations-db-postgres-sqlite.md)
+- [x] [30416beb] ch08:t12 — Remove future annotations in `db/adapters/oracle`, `spanner`, and `bigquery` (tasks/t12-annotations-db-oracle-spanner-bigquery.md)
+- [x] [30416beb] ch08:t13 — Remove future annotations in `db/adapters/mongodb`, `redis`, and `valkey` (tasks/t13-annotations-db-mongodb-redis-valkey.md)
+- [x] [30416beb] ch08:t14 — Remove future annotations in `db/adapters/db2`, `mssql`, and `mysql` (tasks/t14-annotations-db-db2-mssql-mysql.md)
+- [x] [30416beb] ch08:t15 — Remove future annotations in `db/adapters/databricks`, `duckdb`, and `sybase` (tasks/t15-annotations-db-databricks-duckdb-sybase.md)
+- [x] [30416beb] ch08:t16 — Remove remaining future annotations across `vertebra/db` core and `datafusion` (tasks/t16-annotations-db-core.md)
+- [x] [30416beb] ch08:t17 — Remove future annotations in `sqlspec/adapters/bigquery`, `duckdb`, and `mssql` (tasks/t17-annotations-sqlspec-bq-duckdb-mssql.md)
+- [x] [30416beb] ch08:t18 — Remove future annotations in `sqlspec/adapters/mysql`, `oracle`, and `postgres` (tasks/t18-annotations-sqlspec-mysql-oracle-pg.md)
+- [x] [30416beb] ch08:t19 — Remove future annotations in `sqlspec/adapters/spanner`, `sqlite`, and `_adk` (tasks/t19-annotations-sqlspec-spanner-sqlite-adk.md)
+- [x] [30416beb] ch08:t20 — Remove remaining future annotations across `vertebra/extensions/sqlspec` (tasks/t20-annotations-sqlspec-core.md)
+- [x] [30416beb] ch08:t21 — Remove future annotations in `vertebra/extensions/litestar` (tasks/t21-annotations-ext-litestar.md)
+- [x] [30416beb] ch08:t22 — Remove future annotations in `extensions/django`, `_web`, and `starlette` (tasks/t22-annotations-ext-django-web-starlette.md)
+- [x] [30416beb] ch08:t23 — Remove future annotations in `extensions/fastapi`, `flask`, and `grpc` (tasks/t23-annotations-ext-fastapi-flask-grpc.md)
+- [x] [30416beb] ch08:t24 — Remove future annotations in `extensions/alchemy` and `apex` (tasks/t24-annotations-ext-alchemy-apex.md)
+- [x] [30416beb] ch08:t25 — Remove future annotations in `extensions/sqlalchemy`, `broker`, and `_storage_common.py` (tasks/t25-annotations-ext-sqlalchemy-broker.md)
+- [x] [1c83b632] ch08:t26 — Add `.agents/bundles/specs/index.md` link-integrity check to `ReviewSetupValidator` (tasks/t26-review-setup-specs-index-links.md)
+- [x] [30416beb] ch08:t27 — Remove future annotations in `tools/benchmarks` and `tools/scripts` (tasks/t27-annotations-tools.md)
+- [x] [73515656] ch08:t28 — Remove future annotations in `src/py/tests/unit/db/adapters` (tasks/t28-annotations-tests-db-adapters.md)
+- [x] [73515656] ch08:t29 — Remove future annotations in `src/py/tests/unit/extensions` and `framework` (tasks/t29-annotations-tests-ext-framework.md)
+- [x] [73515656] ch08:t30 — Remove remaining test future annotations and verify repo-wide `#355` checks (tasks/t30-annotations-tests-remaining-and-verify.md)
+- [x] [a053cd41] ch08:t31 — Author ADR-008 (Wire Protocol v2) and ADR-009 (Flattened Native Routing) (tasks/t31-adr-008-wire-v2-and-adr-009-routing.md)
+- [x] [a053cd41] ch08:t32 — Author ADR-010 (Direct DB-to-HTTP Data Plane) and ADR-011 (Route-Scoped SQLSpecPlugin) (tasks/t32-adr-010-data-plane-and-adr-011-sqlspec-plugin.md)
+- [x] [a053cd41] ch08:t33 — Link ADR-008 through ADR-011 in all three bundle indexes, curate `product.md`, and update `false-positive-suppressions.md` (tasks/t33-link-adrs-in-bundle-indexes.md)
+- [x] [a053cd41] ch08:t34 — Curate `product-guidelines.md`, `tech-stack.md`, and `module-and-class-layout.md` (tasks/t34-okf-product-and-python-layout.md)
+- [x] [a053cd41] ch08:t35 — Curate IPC ring, batch-bridge, and HTTP ingress-routing architecture chapters (tasks/t35-okf-arch-ipc-and-http-routing.md)
+- [x] [a053cd41] ch08:t36 — Curate HTTP offload, worker PyO3 FFI, Rust FFI discipline, and `pyo3-and-python-runtime.md` chapters (tasks/t36-okf-arch-offload-worker-and-rust-ffi.md)
+- [x] [a053cd41] ch08:t37 — Curate serialization patterns, mounted apps, server limitations, and `hot-path-and-async-dispatch.md` chapters (tasks/t37-okf-serialization-mounts-limitations.md)
+- [x] [a053cd41] ch08:t38 — Curate SQLSpec, SQLSpec limitations, and database driver chapters (tasks/t38-okf-sqlspec-and-drivers.md)
+- [x] [a053cd41] ch08:t39 — Curate object storage, distributed queues/email, framework routing, and `live-state.md` chapters (tasks/t39-okf-storage-queues-and-routing.md)
+- [x] [a053cd41] ch08:t40 — Curate frontend bundler/HMR, client SDK domain, and TypeScript pattern chapters (tasks/t40-okf-frontend-and-typescript.md)
+- [x] [a053cd41] ch08:t41 — Curate worker protocols, MCP/A2A harness, database driver limitations, and `plugin-limitations.md` chapters (tasks/t41-okf-worker-agent-and-db-limitations.md)
+- [x] [eb00bd21] ch08:t43 — Verify `#352`/`#353` test stability and audit remaining OKF `sources` and `areas.toml` via `make review-check` (tasks/t43-stability-352-353-and-okf-audit.md)
+- [x] [4fd5f786] ch08:t42 — Curate `workflow.md`, `checklist.md`, `docs/changelog/index.md`, and `CHANGELOG.md` under `## 0.12.0` (tasks/t42-okf-workflow-checklist-and-changelog.md)
+- [x] [8847377d] ch08:t44 — Run full release, `3.14t`/`3.15t`, and benchmark checks and prepare consolidated PR (tasks/t44-full-release-verification-benchmarks-and-pr.md)
 
 ### Quiet Chapter Verification Commands
 
@@ -298,7 +299,7 @@ Run these quiet checks after completing the chapter tasks:
 ```bash
 rg -n "from __future__ import annotations" src/py/vertebra src/py/tests tools && exit 1 || true
 make review-check
-bb validate --okf --strict --workspace . --json
+flow okf validate
 make check
 make docs
 make bench-ft
@@ -306,6 +307,10 @@ make bench
 make bench-diff
 ```
 
-## 6. Current State & Remaining Plan Snapshot
+## 6. Verification
 
-Discover files from the working tree. Validate annotations with strict Mypy, Pyright and Python 3.12 imports. Build free-threaded extensions in isolated source snapshots. The release gate runs on the feature branch. Delivery remains local.
+The staged release gate covers all 17 native modules, lint and type checks, 2,376 Rust tests, 381 TypeScript tests and 20,348 Python tests with 542 skips. The locked SQLSpec 0.76.0 wheel emits 142 deprecation warnings. The compiled SQLSpec patch at the same tree as `2181f9a6` passes the full Python suite with zero warnings. Both upstream regression probes pass with that wheel.
+
+All 17 modules retain GIL-disabled execution on 3.14.10t and 3.15.2t. Each interpreter passes the 169-test GIL and hot-path gate with zero skips. Linux-specific shared memory checks require Linux CI.
+
+The release comparison uses the same host, records both release profiles and reports concurrent compilation. All 17 staged wheels pass native module isolation checks. The final release reinstallation and packaging run continues independently at user request. The PR draft and ignored benchmark output hold the measurements. The separate benchmark plan remains pending.

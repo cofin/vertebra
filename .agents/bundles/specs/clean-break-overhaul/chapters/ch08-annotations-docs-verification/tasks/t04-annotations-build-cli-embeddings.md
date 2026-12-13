@@ -6,7 +6,7 @@ title: "Remove future annotations in vertebra/build, cli, and embeddings"
 description: "Remove from __future__ import annotations across src/py/vertebra/build, src/py/vertebra/cli, and src/py/vertebra/embeddings (#355), quoting only genuine forward and TYPE_CHECKING-only names."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on: []
@@ -26,9 +26,9 @@ estimated_loc: 90
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch08
-claimed_at: 2026-12-13T15:33:56Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 30416beb
 sources:
   - id: build-bundler
     resource: "repo:src/py/vertebra/build/_bundler.py"
@@ -88,5 +88,5 @@ uv run --no-sync pytest src/py/tests/unit/build/test_import_map.py src/py/tests/
 
 ## Acceptance Criteria
 
-- [ ] Zero `from __future__ import annotations` lines remain in `src/py/vertebra/build`, `src/py/vertebra/cli`, and `src/py/vertebra/embeddings`.
-- [ ] `ruff check`, `mypy`, `pyright`, and canonical build/CLI/embeddings tests exit `0`.
+- [x] Zero `from __future__ import annotations` lines remain in `src/py/vertebra/build`, `src/py/vertebra/cli`, and `src/py/vertebra/embeddings`.
+- [x] `ruff check`, `mypy`, `pyright`, and canonical build/CLI/embeddings tests exit `0`.

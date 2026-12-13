@@ -160,11 +160,11 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-postgres wire_encode -q
 
 ## Acceptance Criteria
 
-- [ ] `pub(crate) mod wire_encode;` is declared directly in `src/rs/vertebra-postgres/src/lib.rs` with zero `#[path]` shims in `cursor.rs`.
-- [ ] `PgValue::Uuid` projection constructs `uuid.UUID` via positional arguments with zero `PyDict` allocation.
-- [ ] `JsonDecodeMode::Raw` returns `msgspec.Raw` verbatim for `PgValue::Json` cells using `CachedPythonTypes`.
-- [ ] `PgResultWireEncoder`, `encode_pg_result`, `extract_raw_json_value` (`Result<Option<Vec<u8>>, String>`), and `rows_to_python_structs` (delegating to `vertebra_db::py_cursor::rows_to_structs`) compile and pass Rust unit tests.
-- [ ] `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test -p vertebra-postgres` pass.
+- [x] `pub(crate) mod wire_encode;` is declared directly in `src/rs/vertebra-postgres/src/lib.rs` with zero `#[path]` shims in `cursor.rs`.
+- [x] `PgValue::Uuid` projection constructs `uuid.UUID` via positional arguments with zero `PyDict` allocation.
+- [x] `JsonDecodeMode::Raw` returns `msgspec.Raw` verbatim for `PgValue::Json` cells using `CachedPythonTypes`.
+- [x] `PgResultWireEncoder`, `encode_pg_result`, `extract_raw_json_value` (`Result<Option<Vec<u8>>, String>`), and `rows_to_python_structs` (delegating to `vertebra_db::py_cursor::rows_to_structs`) compile and pass Rust unit tests.
+- [x] `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test -p vertebra-postgres` pass.
 
 ## Notes & Discoveries
 

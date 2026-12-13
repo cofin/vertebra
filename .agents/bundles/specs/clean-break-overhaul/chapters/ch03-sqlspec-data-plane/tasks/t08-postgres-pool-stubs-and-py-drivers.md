@@ -106,9 +106,9 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/postgres/test_pools.py -q 
 
 ## Acceptance Criteria
 
-- [ ] `SyncPostgresPool` and `AsyncPostgresPool` execute single-call wire-encoding and struct-hydration queries without separate lease/release hops.
-- [ ] `src/py/vertebra/_postgres.pyi` passes `stubtest` with full type signatures for all new methods.
-- [ ] `cargo clippy -D warnings` and `test_pools.py` pass.
+- [x] `SyncPostgresPool` and `AsyncPostgresPool` execute single-call wire-encoding and struct-hydration queries without separate lease/release hops.
+- [x] `src/py/vertebra/_postgres.pyi` passes `stubtest` with full type signatures for all new methods.
+- [x] `cargo clippy -D warnings` and `test_pools.py` pass.
 
 ## Notes & Discoveries
 

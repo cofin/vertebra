@@ -26,7 +26,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: 298148e2
+commit: "298148e2"
 sources:
   - id: sqlite-py-sync
     resource: "repo:src/py/vertebra/db/adapters/sqlite/_sync.py::SyncSQLiteDriver"
@@ -136,9 +136,9 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/sqlite/test_cursor.py -q -
 
 ## Acceptance Criteria
 
-- [ ] `SyncSQLiteDriver` and `AsyncSQLiteDriver` expose `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and `json_decode_mode`.
-- [ ] Named and positional parameters work across all five methods.
-- [ ] `ruff check`, `mypy`, and `test_cursor.py` pass.
+- [x] `SyncSQLiteDriver` and `AsyncSQLiteDriver` expose `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and `json_decode_mode`.
+- [x] Named and positional parameters work across all five methods.
+- [x] `ruff check`, `mypy`, and `test_cursor.py` pass.
 
 ## Notes & Discoveries
 

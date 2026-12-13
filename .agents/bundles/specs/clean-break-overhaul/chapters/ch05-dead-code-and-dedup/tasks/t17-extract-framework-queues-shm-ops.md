@@ -89,9 +89,9 @@ uv run --no-sync pytest src/py/tests/unit/framework/test_queue_backends_and_chan
 
 ## Acceptance Criteria
 
-- [ ] `framework/queues/_shm_ops.py` exports only `emit_ring_wakeup`, `drain_ring_wakeups`, `cas_record_update`, and `cas_delete_fenced_record` with zero `litestar_queues` imports or Litestar-only `ctrl:epoch` helpers.
-- [ ] `src/py/vertebra/framework/queues/backends.py::SharedQueueBackend` delegates to `_shm_ops.py`.
-- [ ] `ruff`, `mypy`, and `test_queue_backends_and_channels.py` pass cleanly.
+- [x] `framework/queues/_shm_ops.py` exports only `emit_ring_wakeup`, `drain_ring_wakeups`, `cas_record_update`, and `cas_delete_fenced_record` with zero `litestar_queues` imports or Litestar-only `ctrl:epoch` helpers.
+- [x] `src/py/vertebra/framework/queues/backends.py::SharedQueueBackend` delegates to `_shm_ops.py`.
+- [x] `ruff`, `mypy`, and `test_queue_backends_and_channels.py` pass cleanly.
 
 ## Notes & Discoveries
 

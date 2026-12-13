@@ -95,9 +95,9 @@ uv run --no-sync pytest src/py/tests/unit/extensions/litestar/test_queues.py src
 
 ## Acceptance Criteria
 
-- [ ] `extensions/litestar/queues/shm_backend.py` delegates SHM wakeup/drain and CAS loops to `framework/queues/_shm_ops.py`, keeps Litestar-only `ctrl:epoch` and `wait_for_wakeups` local, and keeps `backend` unloaded on import.
-- [ ] `extensions/litestar/queues/backend.py` trims duplicated `AsyncQueueStore` wrappers onto `framework/queues/_sql.py`.
-- [ ] `ruff`, `mypy`, `test_queues.py`, and `test_mcp.py` pass cleanly.
+- [x] `extensions/litestar/queues/shm_backend.py` delegates SHM wakeup/drain and CAS loops to `framework/queues/_shm_ops.py`, keeps Litestar-only `ctrl:epoch` and `wait_for_wakeups` local, and keeps `backend` unloaded on import.
+- [x] `extensions/litestar/queues/backend.py` trims duplicated `AsyncQueueStore` wrappers onto `framework/queues/_sql.py`.
+- [x] `ruff`, `mypy`, `test_queues.py`, and `test_mcp.py` pass cleanly.
 
 ## Notes & Discoveries
 

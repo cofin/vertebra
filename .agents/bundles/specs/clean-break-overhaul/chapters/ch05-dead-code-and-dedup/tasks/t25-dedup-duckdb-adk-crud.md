@@ -79,5 +79,5 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/adapters/test_duckd
 
 ## Acceptance Criteria
 
-- [ ] Both DuckDB ADK mixins inherit shared CRUD SQL builders and default state-delta merges via `ADKSQLDialect`.
-- [ ] `ruff`, `mypy`, and `test_duckdb.py` pass cleanly.
+- [x] Both DuckDB ADK mixins inherit shared CRUD SQL builders and default state-delta merges via `ADKSQLDialect`.
+- [x] `ruff`, `mypy`, and `test_duckdb.py` pass cleanly.

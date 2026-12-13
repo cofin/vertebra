@@ -120,10 +120,10 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-http --all-targets --
 
 ## Acceptance Criteria
 
-- [ ] `compress_response_body`, `CompressionConfig`, and `negotiate_response_codec` are deleted, and `ResponseCodec` is `pub(crate)`.
-- [ ] `response_compression_negotiation_and_threshold` exercises `CompressionOffloadConfig::compress_if_eligible`.
-- [ ] `tokio-test` and `[profile.ci]` are absent from the manifests and `src/rs/Cargo.lock`.
-- [ ] `vertebra-http` tests and Clippy pass with `--locked`.
+- [x] `compress_response_body`, `CompressionConfig`, and `negotiate_response_codec` are deleted, and `ResponseCodec` is `pub(crate)`.
+- [x] `response_compression_negotiation_and_threshold` exercises `CompressionOffloadConfig::compress_if_eligible`.
+- [x] `tokio-test` and `[profile.ci]` are absent from the manifests and `src/rs/Cargo.lock`.
+- [x] `vertebra-http` tests and Clippy pass with `--locked`.
 
 ## Notes & Discoveries
 

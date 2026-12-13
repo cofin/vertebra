@@ -103,6 +103,6 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-http --all-targets --
 
 ## Acceptance Criteria
 
-- [ ] `rg -n "fn poll_workers\b|fn handle_worker_exit\b|sweep_for_worker" src/rs/vertebra-http` prints nothing.
-- [ ] The supervisor, correlation, and dispatcher tests pass through `poll_workers_with_readers`, `handle_worker_exit_with_readers`, and `take_for_worker`.
-- [ ] Clippy passes with `--locked`.
+- [x] `rg -n "fn poll_workers\b|fn handle_worker_exit\b|sweep_for_worker" src/rs/vertebra-http` prints nothing.
+- [x] The supervisor, correlation, and dispatcher tests pass through `poll_workers_with_readers`, `handle_worker_exit_with_readers`, and `take_for_worker`.
+- [x] Clippy passes with `--locked`.

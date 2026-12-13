@@ -6,7 +6,7 @@ title: "Curate SQLSpec, SQLSpec limitations, and database driver chapters"
 description: "Update sqlspec-alchemy-and-dialects.md, sqlspec-limitations.md, and database-drivers-and-dialers.md for direct DB-to-HTTP return_format, json_decode_mode=raw, route-scoped SQLSpecPlugin, ADKSQLDialect, RowWireEncoder, DuckDB prepare_cached, SQLite caches, 2-hop async drivers, and db/driver/_sql_queue.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: documentation_validation
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: a053cd41
 sources:
   - id: sqlspec-doc
     resource: "repo:.agents/bundles/knowledge/domains/extensions/sqlspec-alchemy-and-dialects.md"
@@ -77,5 +77,5 @@ uv run --no-sync python -c 'from pathlib import Path; import sys; from tools.scr
 
 ## Acceptance Criteria
 
-- [ ] All three database and SQLSpec chapters reflect `ch03`–`ch06` changes with live `sources[].resource` paths and `verified[0].at >= generated.at`.
-- [ ] Targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0` with zero errors.
+- [x] All three database and SQLSpec chapters reflect `ch03`–`ch06` changes with live `sources[].resource` paths and `verified[0].at >= generated.at`.
+- [x] Targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0` with zero errors.

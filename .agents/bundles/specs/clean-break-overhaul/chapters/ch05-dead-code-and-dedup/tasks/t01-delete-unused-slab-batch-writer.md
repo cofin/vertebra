@@ -159,10 +159,10 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-core --all-targets --
 
 ## Acceptance Criteria
 
-- [ ] `rg -n "WriteRequest|BatchWriter|init_with_codec|push_request|seal_batch|try_compress_slab|write_lock|buffer_pool|compression_codec" src/rs/vertebra-core/src/bridge.rs src/rs/vertebra-core/src/lib.rs` prints nothing.
-- [ ] `BatchBridge::init(max_workers: usize)` is the only initializer and allocates no slab, arena, or buffer pool.
-- [ ] The seven rewritten tests and every untouched `bridge.rs` test pass under `--all-features` and `--no-default-features`.
-- [ ] Clippy passes for `vertebra-core` with `-D warnings`.
+- [x] `rg -n "WriteRequest|BatchWriter|init_with_codec|push_request|seal_batch|try_compress_slab|write_lock|buffer_pool|compression_codec" src/rs/vertebra-core/src/bridge.rs src/rs/vertebra-core/src/lib.rs` prints nothing.
+- [x] `BatchBridge::init(max_workers: usize)` is the only initializer and allocates no slab, arena, or buffer pool.
+- [x] The seven rewritten tests and every untouched `bridge.rs` test pass under `--all-features` and `--no-default-features`.
+- [x] Clippy passes for `vertebra-core` with `-D warnings`.
 
 ## Notes & Discoveries
 

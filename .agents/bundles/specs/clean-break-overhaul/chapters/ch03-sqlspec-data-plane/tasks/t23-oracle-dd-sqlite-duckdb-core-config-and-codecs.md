@@ -106,7 +106,7 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/test_data_dictionar
 
 ## Acceptance Criteria
 
-- [ ] Zero `sqlspec.utils.serializers` imports remain in `oracle/data_dictionary.py`, `sqlite/core.py`, and `duckdb/core.py`.
-- [ ] SQLite `default_statement_config()` uses centralized `native_statement_config` (deleting its local duplicate) and DuckDB `default_statement_config()` delegates to `build_cached_statement_config("duckdb", driver_profile)`.
-- [ ] DuckDB SQLSpec `build_connection_config` defaults `parquet_metadata_cache`, `httpfs_connection_caching`, and `enable_http_metadata_cache` to `False`.
-- [ ] `ruff check`, `mypy`, and all three unit test files pass.
+- [x] Zero `sqlspec.utils.serializers` imports remain in `oracle/data_dictionary.py`, `sqlite/core.py`, and `duckdb/core.py`.
+- [x] SQLite `default_statement_config()` uses centralized `native_statement_config` (deleting its local duplicate) and DuckDB `default_statement_config()` delegates to `build_cached_statement_config("duckdb", driver_profile)`.
+- [x] DuckDB SQLSpec `build_connection_config` defaults `parquet_metadata_cache`, `httpfs_connection_caching`, and `enable_http_metadata_cache` to `False`.
+- [x] `ruff check`, `mypy`, and all three unit test files pass.

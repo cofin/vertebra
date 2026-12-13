@@ -123,9 +123,9 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/test_adk.py -q --tb
 
 ## Acceptance Criteria
 
-- [ ] `ADKSQLDialect` and default session/memory CRUD builders and delta-merge methods live in `extensions/sqlspec/_adk/`.
-- [ ] All existing ADK tests continue passing with `_adk_dialect = None` until adapters migrate in `t23`–`t30`.
-- [ ] `ruff`, `mypy`, and `test_adk.py` pass cleanly.
+- [x] `ADKSQLDialect` and default session/memory CRUD builders and delta-merge methods live in `extensions/sqlspec/_adk/`.
+- [x] All existing ADK tests continue passing with `_adk_dialect = None` until adapters migrate in `t23`–`t30`.
+- [x] `ruff`, `mypy`, and `test_adk.py` pass cleanly.
 
 ## Notes & Discoveries
 

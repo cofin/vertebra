@@ -78,6 +78,6 @@ uv run --no-sync ruff check src/py/tests/unit/tools/test_bench_infrastructure.py
 
 ## Acceptance Criteria
 
-- [ ] `Makefile` defaults `bench-baseline` and `bench-check` to `pre-refactor` and runs `static_serving` inside `make rs-bench`.
-- [ ] `bench_router_lookup` calls `Router::resolve_method` on the production HTTP dispatch path.
-- [ ] Criterion `--test` run and `test_bench_infrastructure.py` pass cleanly.
+- [x] `Makefile` defaults `bench-baseline` and `bench-check` to `pre-refactor` and runs `static_serving` inside `make rs-bench`.
+- [x] `bench_router_lookup` calls `Router::resolve_method` on the production HTTP dispatch path.
+- [x] Criterion `--test` run and `test_bench_infrastructure.py` pass cleanly.

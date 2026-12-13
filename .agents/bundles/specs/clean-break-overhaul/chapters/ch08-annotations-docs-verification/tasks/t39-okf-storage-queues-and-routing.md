@@ -6,7 +6,7 @@ title: "Curate object storage, distributed queues/email, framework routing, and 
 description: "Update object-storage.md, distributed-queues-and-email.md, routing-and-app.md, and live-state.md for cached local storage root, single-runtime ObjectStoreEngine, consolidated _sql_queue.py, unified KV stores, framework/app/ and storage/_store/ package splits, Litestar routing rules, and OKF section 5.3 trust currency."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: documentation_validation
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: a053cd41
 sources:
   - id: storage-doc
     resource: "repo:.agents/bundles/knowledge/domains/storage/object-storage.md"
@@ -86,5 +86,5 @@ uv run --no-sync python -c 'from pathlib import Path; import sys; from tools.scr
 
 ## Acceptance Criteria
 
-- [ ] All four domain chapters accurately document storage (`storage/_store/`), queues/email, framework routing, and live-state changes with live post-`ch06` `sources:`.
-- [ ] `verified[0].at >= generated.at` holds on all four files (clearing `I204` on `routing-and-app.md`) and targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0`.
+- [x] All four domain chapters accurately document storage (`storage/_store/`), queues/email, framework routing, and live-state changes with live post-`ch06` `sources:`.
+- [x] `verified[0].at >= generated.at` holds on all four files (clearing `I204` on `routing-and-app.md`) and targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0`.

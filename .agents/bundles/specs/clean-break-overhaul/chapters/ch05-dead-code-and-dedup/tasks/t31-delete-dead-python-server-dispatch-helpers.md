@@ -100,9 +100,9 @@ uv run --no-sync pytest src/py/tests/unit/testing/test_background_response_and_d
 
 ## Acceptance Criteria
 
-- [ ] `_guard_native_coro`, `scalar_query_converter`, `parse_lenient_bool_query`, and `_try_submit_native_special_return` are deleted from source and `__all__`.
-- [ ] All attributes resolved by `src/rs/vertebra-py/src/asgi/finalize.rs` remain exported and tested.
-- [ ] `ruff`, `mypy`, and all three test suites pass cleanly.
+- [x] `_guard_native_coro`, `scalar_query_converter`, `parse_lenient_bool_query`, and `_try_submit_native_special_return` are deleted from source and `__all__`.
+- [x] All attributes resolved by `src/rs/vertebra-py/src/asgi/finalize.rs` remain exported and tested.
+- [x] `ruff`, `mypy`, and all three test suites pass cleanly.
 
 ## Notes & Discoveries
 

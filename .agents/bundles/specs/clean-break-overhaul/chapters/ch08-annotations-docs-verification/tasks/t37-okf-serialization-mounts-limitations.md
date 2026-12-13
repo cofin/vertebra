@@ -6,7 +6,7 @@ title: "Curate serialization patterns, mounted apps, server limitations, and hot
 description: "Update serialization-and-utils.md, mounted-vertebra-apps.md, server-runtime-limitations.md, and hot-path-and-async-dispatch.md for msgspec>=0.23.0 unified serializer pool, PyO3 Router replacing _route_matcher.py, _mount_pipeline.py rewritten onto native mount hooks, unified discovery, VRE2 wire updates, and post-ch06 paths."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: documentation_validation
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: a053cd41
 sources:
   - id: py-serialization
     resource: "repo:.agents/bundles/knowledge/patterns/python/serialization-and-utils.md"
@@ -84,5 +84,5 @@ uv run --no-sync python -c 'from pathlib import Path; import sys; from tools.scr
 
 ## Acceptance Criteria
 
-- [ ] Deleted `server/_route_matcher.py` is removed from `sources:` and prose, and `server/_mount_pipeline.py` is documented accurately as rewritten onto native Rust mount hooks.
-- [ ] All four chapters match shipped code with `verified[0].at >= generated.at`, and targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0`.
+- [x] Deleted `server/_route_matcher.py` is removed from `sources:` and prose, and `server/_mount_pipeline.py` is documented accurately as rewritten onto native Rust mount hooks.
+- [x] All four chapters match shipped code with `verified[0].at >= generated.at`, and targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0`.

@@ -140,6 +140,6 @@ uv run --no-sync mypy src/py/vertebra/db/driver/_common.py
 
 ## Acceptance Criteria
 
-- [ ] `PlanLruCache<V>` runs `get`, `insert`, and eviction without scanning, keeps its public signatures and no-overwrite hit semantics, and the six dependent driver crates compile unchanged.
-- [ ] `_acquire_pid_lease` and `_acquire_pid_lease_async` return `None` directly without a broker, and `_release_pid_lease` releases a native lease directly and suppresses only `RuntimeError`, `OSError`, and `InterfaceError`.
-- [ ] Every command under `## Verification` passes.
+- [x] `PlanLruCache<V>` runs `get`, `insert`, and eviction without scanning, keeps its public signatures and no-overwrite hit semantics, and the six dependent driver crates compile unchanged.
+- [x] `_acquire_pid_lease` and `_acquire_pid_lease_async` return `None` directly without a broker, and `_release_pid_lease` releases a native lease directly and suppresses only `RuntimeError`, `OSError`, and `InterfaceError`.
+- [x] Every command under `## Verification` passes.

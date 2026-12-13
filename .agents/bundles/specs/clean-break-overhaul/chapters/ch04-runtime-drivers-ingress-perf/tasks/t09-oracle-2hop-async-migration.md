@@ -84,6 +84,6 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/oracle/test_core.py src/py
 
 ## Acceptance Criteria
 
-- [ ] `AsyncOracleClient::enqueue_notification` and pure-blocking `pool.rs` operations (`release`, `evict`, `close`) use 2-hop `spawn_blocking_completion` returning `PyResult<TaskAwaitable>`.
-- [ ] Async permit checkout workflows (`acquire_async`, `dispatch_async_raw`) remain intact on `spawn_rust_db_task_with_attr`.
-- [ ] `make dev-ext EXT=oracle`, `cargo test -p vertebra-oracle`, `mypy.stubtest vertebra._oracle`, and Oracle unit suites pass.
+- [x] `AsyncOracleClient::enqueue_notification` and pure-blocking `pool.rs` operations (`release`, `evict`, `close`) use 2-hop `spawn_blocking_completion` returning `PyResult<TaskAwaitable>`.
+- [x] Async permit checkout workflows (`acquire_async`, `dispatch_async_raw`) remain intact on `spawn_rust_db_task_with_attr`.
+- [x] `make dev-ext EXT=oracle`, `cargo test -p vertebra-oracle`, `mypy.stubtest vertebra._oracle`, and Oracle unit suites pass.

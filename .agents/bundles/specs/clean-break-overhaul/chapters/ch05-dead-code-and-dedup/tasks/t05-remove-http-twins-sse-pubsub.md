@@ -113,6 +113,6 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-http --all-targets --
 
 ## Acceptance Criteria
 
-- [ ] `rg -n "fn subscribe_response\b|fn subscribe_pattern\b|fn subscribe_with_replay\b" src/rs/vertebra-http/src` prints nothing.
-- [ ] `CAP_REJECT_BODY` and `PubSubBroker::subscribe_raw` are unchanged.
-- [ ] The SSE and PubSub tests, the `sse_hub` benchmark build, and Clippy pass with `--locked`.
+- [x] `rg -n "fn subscribe_response\b|fn subscribe_pattern\b|fn subscribe_with_replay\b" src/rs/vertebra-http/src` prints nothing.
+- [x] `CAP_REJECT_BODY` and `PubSubBroker::subscribe_raw` are unchanged.
+- [x] The SSE and PubSub tests, the `sse_hub` benchmark build, and Clippy pass with `--locked`.

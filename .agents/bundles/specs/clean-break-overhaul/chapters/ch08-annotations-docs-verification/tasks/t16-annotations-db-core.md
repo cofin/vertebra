@@ -6,7 +6,7 @@ title: "Remove remaining future annotations across vertebra/db core and datafusi
 description: "Remove from __future__ import annotations from db root modules, dbapi, dialer, driver (including _sql_queue.py), and adapters/datafusion across src/py/vertebra/db (#355), confirming zero matches in db/."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on:
@@ -28,9 +28,9 @@ estimated_loc: 130
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch08
-claimed_at: 2026-12-13T15:33:56Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 30416beb
 sources:
   - id: db-common
     resource: "repo:src/py/vertebra/db/driver/_common.py"
@@ -89,5 +89,5 @@ uv run --no-sync pytest src/py/tests/unit/db/driver/test_capabilities.py src/py/
 
 ## Acceptance Criteria
 
-- [ ] Zero `from __future__ import annotations` lines remain anywhere under `src/py/vertebra/db/`.
-- [ ] `ruff check`, `mypy`, `pyright`, and canonical DB driver/Arrow unit tests exit `0`.
+- [x] Zero `from __future__ import annotations` lines remain anywhere under `src/py/vertebra/db/`.
+- [x] `ruff check`, `mypy`, `pyright`, and canonical DB driver/Arrow unit tests exit `0`.

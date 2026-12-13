@@ -94,6 +94,6 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/adapters/test_adapt
 
 ## Acceptance Criteria
 
-- [ ] Zero `sqlspec.utils.serializers` imports remain in `mysql/core.py`, `mssql/core.py`, and `bigquery/core.py`.
-- [ ] All three dialects route `default_statement_config()` through `build_cached_statement_config` with Vertebra codecs.
-- [ ] `ruff check`, `mypy`, and `test_adapter_contract.py` pass.
+- [x] Zero `sqlspec.utils.serializers` imports remain in `mysql/core.py`, `mssql/core.py`, and `bigquery/core.py`.
+- [x] All three dialects route `default_statement_config()` through `build_cached_statement_config` with Vertebra codecs.
+- [x] `ruff check`, `mypy`, and `test_adapter_contract.py` pass.

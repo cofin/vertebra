@@ -148,7 +148,7 @@ The `rg` command prints nothing.
 
 ## Acceptance Criteria
 
-- [ ] No `tokio::task::spawn_blocking` call remains in `vertebra-duckdb/src/client.rs` or `cursor.rs`.
-- [ ] `spawn_cancellable`, `spawn_single_call`, and `AsyncDuckDBCursor::spawn_statement` use `spawn_blocking_completion_with_cancel` with `DUCKDB_COMPLETION_DRAINER_ATTR` and an `interrupt_matching` cancel closure; `spawn_blocking_op` and `close` use `spawn_blocking_completion`.
-- [ ] `CancelOnDropGuard` is deleted and Clippy reports no dead code.
-- [ ] `cargo test -p vertebra-duckdb`, `make dev-ext EXT=duckdb`, `mypy.stubtest vertebra._duckdb`, and the DuckDB config, driver, and cursor pytest modules pass.
+- [x] No `tokio::task::spawn_blocking` call remains in `vertebra-duckdb/src/client.rs` or `cursor.rs`.
+- [x] `spawn_cancellable`, `spawn_single_call`, and `AsyncDuckDBCursor::spawn_statement` use `spawn_blocking_completion_with_cancel` with `DUCKDB_COMPLETION_DRAINER_ATTR` and an `interrupt_matching` cancel closure; `spawn_blocking_op` and `close` use `spawn_blocking_completion`.
+- [x] `CancelOnDropGuard` is deleted and Clippy reports no dead code.
+- [x] `cargo test -p vertebra-duckdb`, `make dev-ext EXT=duckdb`, `mypy.stubtest vertebra._duckdb`, and the DuckDB config, driver, and cursor pytest modules pass.

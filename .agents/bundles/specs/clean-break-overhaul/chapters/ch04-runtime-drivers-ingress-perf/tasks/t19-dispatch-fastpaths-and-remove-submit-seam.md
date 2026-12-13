@@ -115,9 +115,9 @@ uv run --no-sync mypy src/py/vertebra/server/_dispatch.py src/py/vertebra/server
 
 ## Acceptance Criteria
 
-- [ ] `dispatch_batch` no longer accepts `submit=` or `submit_raw=` and contains zero duplicated non-native fallback branches.
-- [ ] Sync return dispatch uses `_classify_return_type`, middleware coercion partials are lazy, storage resolution awaits only when needed, and plain types skip `inspect.isawaitable`.
-- [ ] All 12 migrated test files (including `test_rsgi_protocol.py`) and `test_mount_pipeline.py` pass with zero Ruff or Mypy errors.
+- [x] `dispatch_batch` no longer accepts `submit=` or `submit_raw=` and contains zero duplicated non-native fallback branches.
+- [x] Sync return dispatch uses `_classify_return_type`, middleware coercion partials are lazy, storage resolution awaits only when needed, and plain types skip `inspect.isawaitable`.
+- [x] All 12 migrated test files (including `test_rsgi_protocol.py`) and `test_mount_pipeline.py` pass with zero Ruff or Mypy errors.
 
 ## Notes & Discoveries
 

@@ -126,10 +126,10 @@ uv run --no-sync ruff check src/py/tests/unit/server/test_transport_and_request_
 
 ## Acceptance Criteria
 
-- [ ] `ShmResponseGuard` wakes `Condvar` only when `waiters > 0`.
-- [ ] `FlushedProtocolResponse.headers_raw` uses `bytes::Bytes` across `asgi/finalize.rs`, `asgi/protocol.rs`, `wsgi/runner.rs`, `rsgi/http.rs`, and `transport.rs` (reusing `Bytes::from_static` for JSON, 413, and 500 headers), and immutable `PyBytes >= 4096` wraps zero-copy via `PyBackedBytes::from(obj.clone())`.
-- [ ] `Request.cached_headers` is deleted and `Request::path`/`query` call existing `crate::headers::wire_str(py, ...)`.
-- [ ] `cargo test -p vertebra-py` and Ruff pass cleanly (`make dev-ext EXT=core`, `mypy.stubtest vertebra._vertebra`, and `test_transport_and_request_fastpaths.py` execute at the serialized `ch04:t22` rebuild checkpoint).
+- [x] `ShmResponseGuard` wakes `Condvar` only when `waiters > 0`.
+- [x] `FlushedProtocolResponse.headers_raw` uses `bytes::Bytes` across `asgi/finalize.rs`, `asgi/protocol.rs`, `wsgi/runner.rs`, `rsgi/http.rs`, and `transport.rs` (reusing `Bytes::from_static` for JSON, 413, and 500 headers), and immutable `PyBytes >= 4096` wraps zero-copy via `PyBackedBytes::from(obj.clone())`.
+- [x] `Request.cached_headers` is deleted and `Request::path`/`query` call existing `crate::headers::wire_str(py, ...)`.
+- [x] `cargo test -p vertebra-py` and Ruff pass cleanly (`make dev-ext EXT=core`, `mypy.stubtest vertebra._vertebra`, and `test_transport_and_request_fastpaths.py` execute at the serialized `ch04:t22` rebuild checkpoint).
 
 ## Notes & Discoveries
 

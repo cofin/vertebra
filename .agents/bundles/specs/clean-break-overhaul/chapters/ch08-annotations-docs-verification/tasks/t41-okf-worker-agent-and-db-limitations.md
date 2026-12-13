@@ -6,7 +6,7 @@ title: "Curate worker protocols, MCP/A2A harness, database driver limitations, a
 description: "Update worker-and-protocols.md, mcp-and-a2a-protocol-harness.md, database-driver-limitations.md, and plugin-limitations.md for ch04-ch06 split worker/agent/security packages, native mount hooks, unified SSRF IP guards, and DuckDB statement-reuse benchmark updates."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: documentation_validation
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: a053cd41
 sources:
   - id: worker-domain
     resource: "repo:.agents/bundles/knowledge/domains/server/worker-and-protocols.md"
@@ -84,5 +84,5 @@ uv run --no-sync python -c 'from pathlib import Path; import sys; from tools.scr
 
 ## Acceptance Criteria
 
-- [ ] All four chapters accurately document post-`ch04`/`ch05`/`ch06` modules, limitations, live `sources[].resource` paths, and `verified[0].at >= generated.at`.
-- [ ] Targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0` with zero errors.
+- [x] All four chapters accurately document post-`ch04`/`ch05`/`ch06` modules, limitations, live `sources[].resource` paths, and `verified[0].at >= generated.at`.
+- [x] Targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0` with zero errors.

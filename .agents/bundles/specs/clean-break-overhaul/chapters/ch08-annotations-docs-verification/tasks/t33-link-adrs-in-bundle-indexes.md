@@ -6,7 +6,7 @@ title: "Link ADR-008 through ADR-011 in all three bundle indexes, curate product
 description: "Link ADR-008 through ADR-011 in decisions/index.md, knowledge/index.md, and .agents/bundles/index.md, update broken split-module links and 17-extension count in product/product.md, and update FP-RT-01/FP-RT-02 channel scopes in false-positive-suppressions.md."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: documentation_validation
 depends_on:
@@ -32,7 +32,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: a053cd41
 sources:
   - id: decisions-index
     resource: "repo:.agents/bundles/knowledge/decisions/index.md"
@@ -93,6 +93,6 @@ uv run --no-sync python -c 'from pathlib import Path; import sys; from tools.scr
 
 ## Acceptance Criteria
 
-- [ ] ADR-008 through ADR-011 are linked in `decisions/index.md`, `knowledge/index.md`, and `.agents/bundles/index.md`, with zero frontmatter on subdirectory indexes.
-- [ ] `product/product.md` carries live post-`ch06` links, reports 17 PyO3 extensions, and stamps `verified[0].at >= generated.at`.
-- [ ] `false-positive-suppressions.md` updates `FP-RT-01` and `FP-RT-02` `Scope` to `src/rs/vertebra-core/src/channel/**`, and the targeted `ReviewSetupValidator` check exits `0`.
+- [x] ADR-008 through ADR-011 are linked in `decisions/index.md`, `knowledge/index.md`, and `.agents/bundles/index.md`, with zero frontmatter on subdirectory indexes.
+- [x] `product/product.md` carries live post-`ch06` links, reports 17 PyO3 extensions, and stamps `verified[0].at >= generated.at`.
+- [x] `false-positive-suppressions.md` updates `FP-RT-01` and `FP-RT-02` `Scope` to `src/rs/vertebra-core/src/channel/**`, and the targeted `ReviewSetupValidator` check exits `0`.

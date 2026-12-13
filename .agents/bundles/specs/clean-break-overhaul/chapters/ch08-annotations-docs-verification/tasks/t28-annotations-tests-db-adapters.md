@@ -6,7 +6,7 @@ title: "Remove future annotations in src/py/tests/unit/db/adapters"
 description: "Remove from __future__ import annotations across src/py/tests/unit/db/adapters (88 files) (#355), quoting only genuine forward and TYPE_CHECKING-only names."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on:
@@ -36,9 +36,9 @@ estimated_loc: 215
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch08
-claimed_at: 2026-12-13T15:33:56Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: "73515656"
 sources:
   - id: db-adapter-tests
     resource: "repo:src/py/tests/unit/db/adapters/postgres/test_types.py"
@@ -88,5 +88,5 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters -q --tb=short
 
 ## Acceptance Criteria
 
-- [ ] Zero `from __future__ import annotations` lines remain in `src/py/tests/unit/db/adapters/`.
-- [ ] `ruff check`, `mypy`, and `pytest src/py/tests/unit/db/adapters` exit `0`.
+- [x] Zero `from __future__ import annotations` lines remain in `src/py/tests/unit/db/adapters/`.
+- [x] `ruff check`, `mypy`, and `pytest src/py/tests/unit/db/adapters` exit `0`.

@@ -6,7 +6,7 @@ title: "Remove remaining test future annotations and verify repo-wide #355 check
 description: "Remove from __future__ import annotations from all remaining files in src/py/tests/unit and src/py/tests/integration, verify zero occurrences across the entire repository, and pass Ruff, Mypy strict, bare Pyright, check_extras, test_import_boundaries, and 17-extension mypy.stubtest (#355)."
 worksheet_format: full
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on:
@@ -26,9 +26,9 @@ estimated_loc: 235
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch08
-claimed_at: 2026-12-13T15:33:56Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: "73515656"
 sources:
   - id: import-boundaries
     resource: "repo:src/py/tests/unit/test_import_boundaries.py"
@@ -99,9 +99,9 @@ uv run --no-sync pytest --collect-only src/py/tests/integration -q
 
 ## Acceptance Criteria
 
-- [ ] Zero occurrences of `from __future__ import annotations` exist anywhere across `src/py/vertebra/`, `src/py/tests/`, `tools/`, and `docs/`.
-- [ ] Full Ruff check + format, Mypy (`strict = true`), bare Pyright, `check_extras.py`, and 17-extension `make stubtest` exit `0`.
-- [ ] `test_import_boundaries.py`, `test_freethreaded_gil.py`, remaining unit suites, and `pytest --collect-only src/py/tests/integration` exit `0`.
+- [x] Zero occurrences of `from __future__ import annotations` exist anywhere across `src/py/vertebra/`, `src/py/tests/`, `tools/`, and `docs/`.
+- [x] Full Ruff check + format, Mypy (`strict = true`), bare Pyright, `check_extras.py`, and 17-extension `make stubtest` exit `0`.
+- [x] `test_import_boundaries.py`, `test_freethreaded_gil.py`, remaining unit suites, and `pytest --collect-only src/py/tests/integration` exit `0`.
 
 ## Notes & Discoveries
 

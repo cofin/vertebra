@@ -3,7 +3,7 @@ type: Spec
 parent_flow: clean-break-overhaul
 chapter_id: ch03-sqlspec-data-plane
 title: "Route-Scoped SQLSpecPlugin, Direct DB-to-HTTP Serialization & Driver Cleanups"
-description: "Make SQLSpecPlugin route-scoped and lock-free on DIContext across unguarded and guarded routes, ship zero-copy RawJsonResponse and RawMsgPackResponse buffers with direct Rust wire encoding and centralized PyObject_Vectorcall struct hydration, fix DuckDB defaults and Postgres UUID construction, wire direct engine bindings and lock-guarded centralized StatementConfig, optimize provider/storage/proxy paths, and remove redundant JSON and MessagePack passes."
+description: "Make SQLSpecPlugin route-scoped on DIContext across unguarded and guarded routes, ship zero-copy RawJsonResponse and RawMsgPackResponse buffers with direct Rust wire encoding and centralized PyObject_Vectorcall struct hydration, fix DuckDB defaults and Postgres UUID construction, wire direct engine bindings and lock-guarded centralized StatementConfig, optimize provider/storage/proxy paths, and remove redundant JSON and MessagePack passes."
 status: stable
 state: completed
 planning_status: complete
@@ -123,7 +123,7 @@ The chapter applies the wire and serializer contracts to database sessions, type
 
 | ID | Area | Requirement | Source Anchor |
 | --- | --- | --- | --- |
-| CH03-R01 | Route-Scoped Lock-Free `SQLSpecPlugin` | Extend `DIContext` with lazily allocated attachments, `response_status`, and LIFO teardown callbacks unwound in `_close_sync`/`_close_async`; record `ProviderPlan.context_param` and transitive `is_subgraph_context_aware` keeping sync `DIContext` providers off `solve_sync_fast` (`_args.py`); inspect compiled route DI graphs over `ProviderPlan.dep_params` and `DependencyKey` in `SQLSpecPlugin` and capture `req_ctx.response_status` via `_direct_submit_status` across both `_handler_spec.py` and `_guards.py` on DB routes only, removing app-global `before_send`, `after_exception`, and `self._lock`. | [^sqlspec-native][^di-context][^handler-spec][^server-guards] |
+| CH03-R01 | Route-Scoped `SQLSpecPlugin` | Extend `DIContext` with lazily allocated attachments, `response_status`, and LIFO teardown callbacks unwound in `_close_sync`/`_close_async`; record `ProviderPlan.context_param` and transitive `is_subgraph_context_aware` keeping sync `DIContext` providers off `solve_sync_fast` (`_args.py`); inspect compiled route DI graphs over `ProviderPlan.dep_params` and `DependencyKey` in `SQLSpecPlugin` and capture `req_ctx.response_status` via `_direct_submit_status` across both `_handler_spec.py` and `_guards.py` on DB routes only, removing app-global `before_send`, `after_exception`, and `self._lock`. | [^sqlspec-native][^di-context][^handler-spec][^server-guards] |
 | CH03-R02 | Zero-Copy `RawJsonResponse` & `RawMsgPackResponse` | Add immutable PyO3 `RawJsonResponse` (`"application/json"`) and `RawMsgPackResponse` (`"application/x-msgpack"`) owning `bytes::Bytes` with read-only PEP 3118 buffer export, `buffer_view()`, `memoryview`-returning `to_fastpath_tuple(status=None, headers=None)`, zero-copy `_from_bytes_capsule`, direct native batch fast path in `asgi/finalize.rs`, `_vertebra.pyi` stubs, `_DIRECT_SUBMIT_TYPES` registration, and `_fastpath_core.py` support. | [^py-response][^asgi-finalize][^server-responses] |
 | CH03-R03 | Shared `RowWireEncoder` & Direct Driver Serialization | Implement shared `RowWireEncoder`, `JsonRowSink`, `MsgPackRowSink` (using workspace `serde_json` and `base64`), and cross-extension `RawBytesCapsule` helpers in `vertebra-db`; stream wire rows directly under `py.detach` in `vertebra-postgres`, `vertebra-sqlite`, `vertebra-duckdb`, and `ArrowCursor.to_json_buffer()`/`to_msgpack_buffer()`. | [^vertebra-db-lib][^arrow-cursor-rs] |
 | CH03-R04 | `json_decode_mode="raw"`, `select_raw_json_value()` & UUID Fix | Return `msgspec.Raw` verbatim for JSON/JSONB/`row_to_json`/`json_agg` columns when `json_decode_mode="raw"`, expose `select_raw_json_value()` returning `RawJsonResponse`, and fix Postgres UUID cell projection in `python_values.rs` to pass positional args without allocating `PyDict`. | [^pg-values][^sqlspec-base-driver] |
@@ -147,7 +147,7 @@ DuckDB cache options are opt-in. Prepared statement reuse belongs to chapter 04.
 
 Defer final OKF knowledge promotion, ADR authoring, and public changelog updates to `ch08-annotations-docs-verification` once `ch03`–`ch07` settle, per the root specification. This chapter feeds:
 - `adr-010-direct-db-to-http-data-plane.md` (`RowWireEncoder`, `rows_to_structs`, `RawJsonResponse`, `RawMsgPackResponse`, `return_format`, `json_decode_mode="raw"`, `select_raw_json_value()`).
-- `adr-011-route-scoped-sqlspec-plugin.md` (compile-time DI graph inspection and lock-free `DIContext` teardown).
+- `adr-011-route-scoped-sqlspec-plugin.md` (compile-time DI graph inspection and per-request `DIContext` teardown).
 - Updates to `knowledge/domains/extensions/sqlspec-alchemy-and-dialects.md`, `knowledge/domains/extensions/sqlspec-limitations.md`, `knowledge/architecture/worker/pyo3-ffi-and-batch-dispatch.md`, and `knowledge/domains/data/database-drivers-and-dialers.md`.
 
 ## 4. Requirement-to-Task Traceability Matrix
@@ -171,7 +171,7 @@ The six deferred ADK worksheets are covered by `ch03:t26` and `ch03:t27`.
 ### Task Checklist
 
 - [x] [31e73c2c] ch03:t01 — Add `DIContext` attachments, `response_status`, callback teardown, and provider `DIContext` injection (tasks/t01-dicontext-attachments-and-provider-injection.md)
-- [x] [3521f1f7] ch03:t02 — Refactor `SQLSpecPlugin` to route-scoped lock-free `DIContext` teardown (tasks/t02-route-scoped-lock-free-sqlspec-plugin.md)
+- [x] [3521f1f7] ch03:t02 — Refactor `SQLSpecPlugin` to route-scoped `DIContext` teardown (tasks/t02-route-scoped-lock-free-sqlspec-plugin.md)
 - [x] [d5f8e24b] ch03:t03 — Implement Rust `RawJsonResponse` and `RawMsgPackResponse` with PEP 3118 and native batch fastpath (tasks/t03-rust-raw-json-msgpack-response-types.md)
 - [x] [2132447a] ch03:t04 — Register `RawJsonResponse` and `RawMsgPackResponse` in `_vertebra.pyi`, `_DIRECT_SUBMIT_TYPES`, and `_fastpath_core.py` (tasks/t04-direct-submit-raw-response-python-wiring.md)
 - [x] [e29ef401] ch03:t05 — Add shared `RowWireEncoder` trait, JSON and MsgPack sinks, `RawBytesCapsule`, and `PyObject_Vectorcall` `rows_to_structs` in `vertebra-db` (tasks/t05-vertebra-db-row-wire-encoder-and-capsule.md)

@@ -239,11 +239,11 @@ uv run --no-sync pytest src/py/tests/unit/framework/test_di_context.py src/py/te
 
 ## Acceptance Criteria
 
-- [ ] `DIContext` exposes `response_status`, `get_attachment`, `set_attachment`, `pop_attachment`, and `add_teardown`, and allocates their storage on first use.
-- [ ] `_close_sync` and `_close_async` run callbacks in LIFO order before generator teardowns and clear attachments and `response_status` on every exit path.
-- [ ] `ProviderPlan` carries `context_param` and `is_subgraph_context_aware`, and `has_params` is `True` when `context_param` is set.
-- [ ] `is_pure_sync_no_gen`, `solve_sync_fast`, `_can_solve_subgraph_sync_fast`, and `has_gen_di` all treat a context-aware plan as not sync-fast.
-- [ ] The listed tests, `ruff check`, and `mypy` pass, and the edited Python has no inline `#` comments.
+- [x] `DIContext` exposes `response_status`, `get_attachment`, `set_attachment`, `pop_attachment`, and `add_teardown`, and allocates their storage on first use.
+- [x] `_close_sync` and `_close_async` run callbacks in LIFO order before generator teardowns and clear attachments and `response_status` on every exit path.
+- [x] `ProviderPlan` carries `context_param` and `is_subgraph_context_aware`, and `has_params` is `True` when `context_param` is set.
+- [x] `is_pure_sync_no_gen`, `solve_sync_fast`, `_can_solve_subgraph_sync_fast`, and `has_gen_di` all treat a context-aware plan as not sync-fast.
+- [x] The listed tests, `ruff check`, and `mypy` pass, and the edited Python has no inline `#` comments.
 
 ## Notes & Discoveries
 

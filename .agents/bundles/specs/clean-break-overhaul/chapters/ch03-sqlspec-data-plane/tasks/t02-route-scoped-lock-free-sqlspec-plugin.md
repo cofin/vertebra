@@ -2,7 +2,7 @@
 type: Task
 id: "ch03:t02"
 chapter_id: ch03-sqlspec-data-plane
-title: "Refactor SQLSpecPlugin to route-scoped lock-free DIContext teardown"
+title: "Refactor SQLSpecPlugin to route-scoped DIContext teardown"
 description: "Move SQLSpecPlugin session tracking from plugin-wide locked dictionaries and app-global before_send and after_exception hooks onto request DIContext attachments and teardown callbacks, and expose route_requires_session_teardown for compile-time route inspection."
 worksheet_format: full
 status: stable
@@ -47,10 +47,10 @@ tags:
   - sqlspec
   - plugin
   - di
-  - lock-free
+  - request-scope
 ---
 
-# Task ch03:t02: Refactor `SQLSpecPlugin` to route-scoped lock-free `DIContext` teardown
+# Task ch03:t02: Refactor `SQLSpecPlugin` to route-scoped `DIContext` teardown
 
 ## Objective & Scope Boundary
 
@@ -169,10 +169,10 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/test_native_sqlspec
 
 ## Acceptance Criteria
 
-- [ ] `SQLSpecPlugin` has no `_lock`, `_active_sessions`, or `_secondary_sessions`, and registers no `before_send` or `after_exception` hook.
-- [ ] Session handles live in `DIContext` attachments with `commit_fn`, `rollback_fn`, and `exit_fn` bound at checkout, and one teardown callback per scope and handle kind finalizes them.
-- [ ] `route_requires_session_teardown` returns `True` for direct, type-keyed, and transitive session dependencies and for `has_di_context=True`.
-- [ ] The listed tests, `ruff check`, and `mypy` pass.
+- [x] `SQLSpecPlugin` has no `_lock`, `_active_sessions`, or `_secondary_sessions`, and registers no `before_send` or `after_exception` hook.
+- [x] Session handles live in `DIContext` attachments with `commit_fn`, `rollback_fn`, and `exit_fn` bound at checkout, and one teardown callback per scope and handle kind finalizes them.
+- [x] `route_requires_session_teardown` returns `True` for direct, type-keyed, and transitive session dependencies and for `has_di_context=True`.
+- [x] The listed tests, `ruff check`, and `mypy` pass.
 
 ## Notes & Discoveries
 

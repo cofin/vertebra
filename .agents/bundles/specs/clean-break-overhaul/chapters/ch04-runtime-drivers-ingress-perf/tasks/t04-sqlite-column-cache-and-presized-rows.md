@@ -145,9 +145,9 @@ uv run --no-sync ruff check src/py/tests/unit/db/adapters/sqlite/test_cursor.py
 
 ## Acceptance Criteria
 
-- [ ] Each `WorkerSlot` returns cached `Arc<[String]>` column names for repeated SQL, and DDL, scripts, restores, Arrow loads, and rollbacks move `schema_epoch` so the writer and every reader refresh on their next query.
-- [ ] No per-query `PRAGMA` runs.
-- [ ] `QueryResult`, `StatementOutcome`, and `CursorState` hold `Arc<[String]>` columns, and `QueryResult::into_py`, `QueryResult::to_py_dicts`, and both `execute_pipeline` methods build lists with `PyList::new`.
-- [ ] `cargo test -p vertebra-sqlite` (including `tests/sqlite_client.rs`), Clippy, and Ruff pass. The rebuild and Python test execution happen in `ch04:t07`.
+- [x] Each `WorkerSlot` returns cached `Arc<[String]>` column names for repeated SQL, and DDL, scripts, restores, Arrow loads, and rollbacks move `schema_epoch` so the writer and every reader refresh on their next query.
+- [x] No per-query `PRAGMA` runs.
+- [x] `QueryResult`, `StatementOutcome`, and `CursorState` hold `Arc<[String]>` columns, and `QueryResult::into_py`, `QueryResult::to_py_dicts`, and both `execute_pipeline` methods build lists with `PyList::new`.
+- [x] `cargo test -p vertebra-sqlite` (including `tests/sqlite_client.rs`), Clippy, and Ruff pass. The rebuild and Python test execution happen in `ch04:t07`.
 
 Compare live column names after SQLite re-prepares a statement. External schema edits can preserve column count.

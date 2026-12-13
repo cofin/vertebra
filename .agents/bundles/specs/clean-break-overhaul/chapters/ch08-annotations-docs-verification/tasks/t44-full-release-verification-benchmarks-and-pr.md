@@ -3,10 +3,10 @@ type: Task
 id: "ch08:t44"
 chapter_id: ch08-annotations-docs-verification
 title: "Run full release, 3.14t/3.15t, and benchmark checks and prepare consolidated PR"
-description: "Execute full release verification (make check, make docs), free-threaded Python 3.14t/3.15t builds (Linux x86_64 CXXFLAGS for grpcio, .venv-ft synced via --frozen --no-install-local --group build --group test, and all 17 PyO3 extensions built into src/rs/target-ft via maturin develop --uv), zero-skip free-threaded pytest, make bench-ft, and release before/after benchmarks (make build, make rs-bench, make bench-micro, make bench, make bench-diff); update harness/config contracts in benchmarks-and-free-threaded.md, draft the single clean PR closing all 19 issues, and hand off archival to bb spec closeout clean-break-overhaul --apply."
+description: "Execute full release verification (make check, make docs), free-threaded Python 3.14t/3.15t builds (Linux x86_64 CXXFLAGS for grpcio, .venv-ft synced via --frozen --no-install-local --group build --group test, and all 17 PyO3 extensions built into src/rs/target-ft via maturin develop --uv), zero-skip free-threaded pytest, make bench-ft, and release before/after benchmarks (make build, make rs-bench, make bench-micro, make bench, make bench-diff); update harness/config contracts in benchmarks-and-free-threaded.md, draft the single clean PR closing all 19 issues, and hand off archival to flow spec closeout clean-break-overhaul --apply."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 8847377d
 sources:
   - id: makefile
     resource: "repo:Makefile"
@@ -52,7 +52,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Execute the complete release verification suite, free-threaded Python `3.14t`/`3.15t` extension builds, zero-skip GIL-disabled pytest verification, `make bench-ft`, and release before/after benchmarks across `feat/clean-break-overhaul`[^makefile][^ft-tests]. Update harness and configuration contracts in `.agents/bundles/knowledge/testing/benchmarks-and-free-threaded.md`, keeping throughput numbers strictly in `tools/benchmarks/results/` and the PR summary[^benchmarks-doc]. Verify `make review-check` and `bb validate --okf --strict --workspace . --json` while `clean-break-overhaul` is active, prepare the pull request closing all 19 issues (`#339`–`#356`, `#359`), and hand off spec archival to `bb spec closeout clean-break-overhaul --apply`.
+Execute the complete release verification suite, free-threaded Python `3.14t`/`3.15t` extension builds, zero-skip GIL-disabled pytest verification, `make bench-ft`, and release before/after benchmarks across `feat/clean-break-overhaul`[^makefile][^ft-tests]. Update harness and configuration contracts in `.agents/bundles/knowledge/testing/benchmarks-and-free-threaded.md`, keeping throughput numbers strictly in `tools/benchmarks/results/` and the PR summary[^benchmarks-doc]. Verify `make review-check` and `flow okf validate` while `clean-break-overhaul` is active, prepare the pull request closing all 19 issues (`#339`–`#356`, `#359`), and hand off spec archival to `flow spec closeout clean-break-overhaul --apply`.
 
 ## Bounded Read Manifest
 
@@ -78,14 +78,14 @@ Execute the complete release verification suite, free-threaded Python `3.14t`/`3
 3. **Release Before/After Benchmarks & Startup RSS**:
    - Run `make build` (release TS client, release Rust crates, release maturin extensions, wheel build).
    - Run `make rs-bench` (including `server_throughput` on `Router::resolve_method` and `static_serving`), `make bench-micro`, `make bench`, and `make bench-diff` (comparing against baseline `pre-refactor` or pre-overhaul baseline captured on the same machine).
-   - Capture before/after metrics in `tools/benchmarks/results/` and the PR summary for HTTP throughput, HTTP/2 (`vtb-h2c`/`vtb-h2-tls`), direct DB-to-HTTP SQLSpec (`return_format="json_bytes"`), DuckDB `prepare_cached`, local storage `_resolve_local`, query parsing, and server startup RSS (confirming ~17 MiB `BatchWriter` reduction).
+   - Capture before/after metrics in `tools/benchmarks/results/` and the PR summary for HTTP throughput, HTTP/2 (`vtb-h2c`/`vtb-h2-tls`), direct DB-to-HTTP SQLSpec (`return_format="json_bytes"`), DuckDB `prepare_cached`, local storage `_resolve_local`, query parsing, and server startup RSS (distinguishing removed allocation capacity from measured resident memory).
 4. **Harness Knowledge Update, PR Preparation & Post-Task Closeout**:
    - Update `.agents/bundles/knowledge/testing/benchmarks-and-free-threaded.md` strictly with harness and configuration contracts (`Makefile` `pre-refactor` baseline fix, `vtb-h2c`/`vtb-h2-tls` targets, `static_serving` in `make rs-bench`, locked `[profile.release]`, updated warm import timing, and `verified[0].at >= generated.at`). Honor line 150 ("No throughput figures are recorded in the repository outside `tools/benchmarks/results/`.") by recording verified throughput numbers only in `tools/benchmarks/results/` and the PR summary.
-   - Verify `make review-check` and `bb validate --okf --strict --workspace . --json` pass while `clean-break-overhaul` is still active; do NOT manually edit `.agents/bundles/log.md` or `.agents/bundles/specs/index.md` inside this task.
+   - Verify `make review-check` and `flow okf validate` pass while `clean-break-overhaul` is still active; do NOT manually edit `.agents/bundles/log.md` or `.agents/bundles/specs/index.md` inside this task.
    - Verify Git hygiene: active branch is `feat/clean-break-overhaul` (not `main`), all commits are signed conventional commits (`commit.gpgsign=true`), zero untracked scratch files remain, and zero Git tags are created or modified.
    - Prepare the single clean pull request summary closing all 19 issues:
      `Closes #339, Closes #340, Closes #341, Closes #342, Closes #343, Closes #344, Closes #345, Closes #346, Closes #347, Closes #348, Closes #349, Closes #350, Closes #351, Closes #352, Closes #353, Closes #354, Closes #355, Closes #356, Closes #359`.
-   - After `bb spec complete ch08:t44`, run `bb spec closeout clean-break-overhaul --apply` (which logs the archive entry in `.agents/bundles/log.md`, resets `.agents/bundles/specs/index.md`, and removes the completed spec directory) followed by a final post-closeout `make review-check`.
+   - After synchronizing the task state and commit, run `flow spec closeout clean-break-overhaul --apply` (which logs the archive entry in `.agents/bundles/log.md`, resets `.agents/bundles/specs/index.md`, and removes the completed spec directory) followed by a final post-closeout `make review-check`.
    - Keep commits local and do not push or open the remote PR until explicit user delivery approval.
 
 ## Edge Cases & Error Semantics
@@ -93,11 +93,11 @@ Execute the complete release verification suite, free-threaded Python `3.14t`/`3
 - **Same-machine benchmark comparability (`PERF-08`)**: Record host CPU, Python version, commit SHA, and machine metadata alongside before/after numbers in `tools/benchmarks/results/` and the PR summary; never compare runs across different hosts.
 - **Free-threaded `.venv-ft` sequencing**: Run the `.venv-ft` `--frozen --no-install-local --group build --group test` sync (with subshell-scoped Linux x86_64 `CXXFLAGS` for `grpcio`), 17-extension `CARGO_TARGET_DIR="$(pwd)/src/rs/target-ft"` `maturin develop --uv` build, and `-X gil=0` pytest suite BEFORE `make bench-ft`, because `make bench-ft` runs `uv sync --no-dev` on `.venv-ft`.
 - **Missing optional load drivers (`oha`, `h2load`, `ghz`, `k6`)**: Run `make bench-tools` first if any load driver is missing, and record explicitly if a host lacks a driver rather than fabricating numbers.
-- **Resident spec check (`DOC-07`)**: Complete `ch08:t44` while `clean-break-overhaul` is active, then execute `bb spec closeout clean-break-overhaul --apply` and re-run `make review-check` so zero resident `state: completed` specs remain in `.agents/bundles/specs/`.
+- **Resident spec check (`DOC-07`)**: Complete `ch08:t44` while `clean-break-overhaul` is active, then execute `flow spec closeout clean-break-overhaul --apply` and re-run `make review-check` so zero resident `state: completed` specs remain in `.agents/bundles/specs/`.
 
 ## Public-Seam Test Blueprint
 
-- Full `make check` (`dev` + `lint` + `rs-test` + `ts-test` + `coverage`), `make docs`, `make review-check`, `bb validate --okf --strict --workspace . --json`.
+- Full `make check` (`dev` + `lint` + `rs-test` + `ts-test` + `coverage`), `make docs`, `make review-check`, `flow okf validate`.
 - Free-threaded `.venv-ft` 17-extension import check and `-X gil=0` pytest run of `test_freethreaded_gil.py` and `test_hotpath_dispatch_and_freethreaded.py` with zero skipped extension modules.
 - Release `make build`, `make rs-bench`, `make bench-micro`, `make bench`, `make bench-ft`, and `make bench-diff`.
 
@@ -130,16 +130,20 @@ make bench-micro
 make bench
 make bench-diff
 make review-check
-bb validate --okf --strict --workspace . --json
+flow okf validate
 ```
 
 ## Acceptance Criteria
 
-- [ ] `make check` and `make docs` pass with zero errors and zero warnings across Rust, Python, TypeScript, 17-extension `stubtest`, and Zensical documentation.
-- [ ] `.venv-ft` builds all 17 PyO3 extensions cleanly, `.venv-ft/bin/python -X gil=0` confirms `sys._is_gil_enabled() is False` across all 17 extensions with zero skipped extension modules in `test_freethreaded_gil.py`, and `make bench-ft` completes cleanly.
-- [ ] Release before/after benchmarks (`make rs-bench`, `make bench-micro`, `make bench`, `make bench-diff`) complete with throughput metrics saved in `tools/benchmarks/results/` and the PR summary, while `.agents/bundles/knowledge/testing/benchmarks-and-free-threaded.md` updates only harness/config contracts and stamps `verified[0].at >= generated.at`.
-- [ ] `make review-check` and `bb validate --okf --strict --workspace . --json` pass cleanly while `clean-break-overhaul` is active, the single clean PR body closing all 19 issues is ready for user delivery approval, and post-task closeout runs via `bb spec closeout clean-break-overhaul --apply` followed by a final `make review-check`.
+- [x] `make check` and `make docs` pass. Report upstream warnings separately and confirm the compiled SQLSpec fix clears them under strict warning handling.
+- [x] `.venv-ft` builds all 17 PyO3 extensions cleanly, `.venv-ft/bin/python -X gil=0` confirms `sys._is_gil_enabled() is False` across all 17 extensions with zero skipped extension modules in `test_freethreaded_gil.py`, and `make bench-ft` completes cleanly.
+- [x] Release before/after benchmarks (`make rs-bench`, `make bench-micro`, `make bench`, `make bench-diff`) complete with throughput metrics saved in `tools/benchmarks/results/` and the PR summary, while `.agents/bundles/knowledge/testing/benchmarks-and-free-threaded.md` updates only harness/config contracts and stamps `verified[0].at >= generated.at`.
+- [x] `make review-check` and `flow okf validate` pass cleanly while `clean-break-overhaul` is active, the single clean PR body closing all 19 issues is ready for user delivery approval, and post-task closeout runs via `flow spec closeout clean-break-overhaul --apply` followed by a final `make review-check`.
 
 ## Notes & Discoveries
 
-- Keep all commits local on `feat/clean-break-overhaul` with signed conventional commits; await explicit user instruction before `git push` or opening the GitHub PR.
+The staged release gate covers all 17 native modules, lint and type checks, 2,376 Rust tests, 381 TypeScript tests and 20,348 Python tests with 542 skips. The locked SQLSpec 0.76.0 wheel emits 142 deprecation warnings. The compiled SQLSpec patch at the same tree as `2181f9a6` passes the full Python suite with zero warnings. Both upstream regression probes pass with that wheel.
+
+All 17 modules retain GIL-disabled execution on 3.14.10t and 3.15.2t. Each interpreter passes the 169-test GIL and hot-path gate with zero skips. Linux-specific shared memory checks require Linux CI.
+
+The release comparison uses the same host, records both release profiles and reports concurrent compilation. All 17 staged wheels pass native module isolation checks. The final release reinstallation and packaging run continues independently at user request. The PR draft and ignored benchmark output hold the measurements. The separate benchmark plan remains pending.

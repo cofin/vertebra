@@ -79,6 +79,6 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/oracle/test_queue.py -q --
 
 ## Acceptance Criteria
 
-- [ ] `SyncOracleQueueStore` and `AsyncOracleQueueStore` inherit from `BaseSyncSqlQueueStore` / `BaseAsyncSqlQueueStore`.
-- [ ] All Oracle-specific capabilities (`extra_columns`, `cancel_request_column`, `MERGE`, ORA-00955/ORA-01430 tolerance) pass unchanged.
-- [ ] `ruff`, `mypy`, and `test_queue.py` pass cleanly.
+- [x] `SyncOracleQueueStore` and `AsyncOracleQueueStore` inherit from `BaseSyncSqlQueueStore` / `BaseAsyncSqlQueueStore`.
+- [x] All Oracle-specific capabilities (`extra_columns`, `cancel_request_column`, `MERGE`, ORA-00955/ORA-01430 tolerance) pass unchanged.
+- [x] `ruff`, `mypy`, and `test_queue.py` pass cleanly.

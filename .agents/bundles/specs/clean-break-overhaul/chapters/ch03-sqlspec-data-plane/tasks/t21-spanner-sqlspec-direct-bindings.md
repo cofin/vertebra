@@ -100,6 +100,6 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/adapters/test_spann
 
 ## Acceptance Criteria
 
-- [ ] `SpannerSyncDriver` and `SpannerAsyncDriver` invoke native single-call `execute_with_description` and `execute_dml`/`execute` directly on cached hits when no cursor kwargs are active.
-- [ ] Read-only snapshot enforcement and `staleness`/`request_tag`/`transaction_tag` cursor options remain intact.
-- [ ] `ruff check`, `mypy`, and `test_spanner.py` pass.
+- [x] `SpannerSyncDriver` and `SpannerAsyncDriver` invoke native single-call `execute_with_description` and `execute_dml`/`execute` directly on cached hits when no cursor kwargs are active.
+- [x] Read-only snapshot enforcement and `staleness`/`request_tag`/`transaction_tag` cursor options remain intact.
+- [x] `ruff check`, `mypy`, and `test_spanner.py` pass.

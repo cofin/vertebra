@@ -6,7 +6,7 @@ title: "Curate IPC ring, batch-bridge, and HTTP ingress-routing architecture cha
 description: "Update ring-buffers-and-shm.md, tiered-rings-and-batch-bridge.md, and ingress-and-routing.md for Wire Protocol v2 (VRE2, 64B TransportNode), BatchWriter deletion (~17 MiB RAM), TIER_BIT_SMALL removal, PyO3 matchit Router, flattened routes, unified discovery, and wired TLS/WS ingress."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: documentation_validation
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: a053cd41
 sources:
   - id: ipc-rings
     resource: "repo:.agents/bundles/knowledge/architecture/ipc/ring-buffers-and-shm.md"
@@ -78,5 +78,5 @@ uv run --no-sync python -c 'from pathlib import Path; import sys; from tools.scr
 
 ## Acceptance Criteria
 
-- [ ] All three architecture chapters reflect Wire Protocol v2, `BatchWriter` removal, flattened routing, unified discovery, wired TLS/WS ingress, post-`ch06` paths, and `verified[0].at >= generated.at`.
-- [ ] Targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0` with zero broken `sources[].resource` entries and truth blocks `<= 40` lines.
+- [x] All three architecture chapters reflect Wire Protocol v2, `BatchWriter` removal, flattened routing, unified discovery, wired TLS/WS ingress, post-`ch06` paths, and `verified[0].at >= generated.at`.
+- [x] Targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0` with zero broken `sources[].resource` entries and truth blocks `<= 40` lines.

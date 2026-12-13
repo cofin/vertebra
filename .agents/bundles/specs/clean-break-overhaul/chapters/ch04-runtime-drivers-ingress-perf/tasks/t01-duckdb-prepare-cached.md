@@ -160,11 +160,11 @@ The `rg` command lists two hits: `prepare_statement` and the bulk `INSERT` in `l
 
 ## Acceptance Criteria
 
-- [ ] `execute_statement_on_conn`, `query_rows_on_conn`, `query_arrow_payload_on_conn`, and `stream_arrow_shm_batches_on_conn` take `use_statement_cache` and reach `Connection::prepare_cached` through `prepare_statement` for cacheable single statements.
-- [ ] Multi-statement SQL and schema-changing statements use `Connection::prepare`; schema changes, `rollback_tx`, `rollback_to_savepoint_tx`, and `load_arrow_bulk` move `schema_epoch`, and every worker flushes its cache on its next `execute`.
-- [ ] A failed or interrupted cached statement is discarded.
-- [ ] `DuckDBInner::open` keeps its signature and delegates to `open_with_statement_cache_size` with `DEFAULT_STATEMENT_CACHE_SIZE`.
-- [ ] `cargo test -p vertebra-duckdb`, Clippy, and Ruff on `test_driver.py` pass.
+- [x] `execute_statement_on_conn`, `query_rows_on_conn`, `query_arrow_payload_on_conn`, and `stream_arrow_shm_batches_on_conn` take `use_statement_cache` and reach `Connection::prepare_cached` through `prepare_statement` for cacheable single statements.
+- [x] Multi-statement SQL and schema-changing statements use `Connection::prepare`; schema changes, `rollback_tx`, `rollback_to_savepoint_tx`, and `load_arrow_bulk` move `schema_epoch`, and every worker flushes its cache on its next `execute`.
+- [x] A failed or interrupted cached statement is discarded.
+- [x] `DuckDBInner::open` keeps its signature and delegates to `open_with_statement_cache_size` with `DEFAULT_STATEMENT_CACHE_SIZE`.
+- [x] `cargo test -p vertebra-duckdb`, Clippy, and Ruff on `test_driver.py` pass.
 
 ## Notes & Discoveries
 

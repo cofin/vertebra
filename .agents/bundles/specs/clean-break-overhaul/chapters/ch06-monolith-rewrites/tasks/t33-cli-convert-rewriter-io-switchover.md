@@ -31,7 +31,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: 84532243
+commit: "84532243"
 sources:
   - id: cli-convert
     resource: "repo:src/py/vertebra/cli/_convert_litestar.py::convert_path"

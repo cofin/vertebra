@@ -6,7 +6,7 @@ title: "Add .agents/bundles/specs/index.md link-integrity check to ReviewSetupVa
 description: "Extract _check_relative_links in tools/scripts/review_setup/validator.py::ReviewSetupValidator._check_bundles to validate relative .md links across .agents/bundles/specs/index.md, specs/*/chapters/index.md, and all bundle index.md files under make review-check, with unit tests in test_review_setup.py."
 worksheet_format: full
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -23,9 +23,9 @@ estimated_loc: 85
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch08
-claimed_at: 2026-12-13T15:33:56Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 1c83b632
 sources:
   - id: review-validator
     resource: "repo:tools/scripts/review_setup/validator.py::ReviewSetupValidator"
@@ -113,9 +113,9 @@ uv run --no-sync pytest src/py/tests/unit/tools/test_review_setup.py -k "not tes
 
 ## Acceptance Criteria
 
-- [ ] `ReviewSetupValidator._check_bundles` validates relative `.md` links in `.agents/bundles/specs/index.md`, `specs/*/chapters/index.md`, and all bundle `index.md` files via `_check_relative_links`.
-- [ ] Broken and repo-escaping links (including links to existing files outside `repo_root`) fail `ReviewSetupValidator(repo).validate(frozenset({"bundles"}))` with exact file path and line number.
-- [ ] Isolated `test_review_setup.py` cases (`-k "not test_real_repo"`), `ruff`, `mypy`, and `pyright` exit `0` (repo-wide `make review-check` and `test_real_repo_*` converge in `ch08:t43` after all moved OKF sources and suppressions are repaired).
+- [x] `ReviewSetupValidator._check_bundles` validates relative `.md` links in `.agents/bundles/specs/index.md`, `specs/*/chapters/index.md`, and all bundle `index.md` files via `_check_relative_links`.
+- [x] Broken and repo-escaping links (including links to existing files outside `repo_root`) fail `ReviewSetupValidator(repo).validate(frozenset({"bundles"}))` with exact file path and line number.
+- [x] Isolated `test_review_setup.py` cases (`-k "not test_real_repo"`), `ruff`, `mypy`, and `pyright` exit `0` (repo-wide `make review-check` and `test_real_repo_*` converge in `ch08:t43` after all moved OKF sources and suppressions are repaired).
 
 ## Notes & Discoveries
 

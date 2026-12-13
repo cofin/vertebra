@@ -6,7 +6,7 @@ title: "Curate product-guidelines.md, tech-stack.md, and module-and-class-layout
 description: "Update OKF v0.3 product guidelines, tech stack, and Python layout pattern chapters to reflect BaseStruct gc=True default, msgspec>=0.23.0, zero future annotations (#355), PY-03 TYPE_CHECKING-only PEP 747 TypeForm exception (zero runtime dependency), removed [profile.ci]/tokio-test, locked [profile.release], minified client wheel assets, and ch06 split module paths."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: documentation_validation
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: a053cd41
 sources:
   - id: product-guidelines
     resource: "repo:.agents/bundles/product/product-guidelines.md"
@@ -82,5 +82,5 @@ uv run --no-sync python -c 'from pathlib import Path; import sys; from tools.scr
 
 ## Acceptance Criteria
 
-- [ ] All three files accurately reflect `gc=True` defaults, `msgspec>=0.23.0`, zero future annotations, the `PY-03` `TYPE_CHECKING`-only PEP 747 `TypeForm` exception (zero runtime dependency), locked release profile, post-`ch06` module paths, and `verified[0].at >= generated.at`.
-- [ ] Targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0` with zero broken `sources[].resource` entries and truth blocks `<= 40` lines.
+- [x] All three files accurately reflect `gc=True` defaults, `msgspec>=0.23.0`, zero future annotations, the `PY-03` `TYPE_CHECKING`-only PEP 747 `TypeForm` exception (zero runtime dependency), locked release profile, post-`ch06` module paths, and `verified[0].at >= generated.at`.
+- [x] Targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0` with zero broken `sources[].resource` entries and truth blocks `<= 40` lines.

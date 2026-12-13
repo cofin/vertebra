@@ -125,9 +125,9 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/test_arrow.py src/p
 
 ## Acceptance Criteria
 
-- [ ] `_write_vtbarrow_cursor` performs zero `.to_pybytes()` calls, handles existing `ArrowCursor` via `buffer_view()`, and constructs PyArrow tables from positional rows without intermediate dicts.
-- [ ] `ObjectStoreBackend` caches parsed URI components and resolved local root in `__init__` and invokes neither `urlparse(self.store_uri)` nor `Path(root).resolve()` per `_qualify` / `resolve_uri` call.
-- [ ] `ruff check`, `mypy`, `test_arrow.py`, and `test_storage.py` pass.
+- [x] `_write_vtbarrow_cursor` performs zero `.to_pybytes()` calls, handles existing `ArrowCursor` via `buffer_view()`, and constructs PyArrow tables from positional rows without intermediate dicts.
+- [x] `ObjectStoreBackend` caches parsed URI components and resolved local root in `__init__` and invokes neither `urlparse(self.store_uri)` nor `Path(root).resolve()` per `_qualify` / `resolve_uri` call.
+- [x] `ruff check`, `mypy`, `test_arrow.py`, and `test_storage.py` pass.
 
 ## Notes & Discoveries
 

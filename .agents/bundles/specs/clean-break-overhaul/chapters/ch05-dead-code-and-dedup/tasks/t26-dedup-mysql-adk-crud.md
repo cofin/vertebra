@@ -76,5 +76,5 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/adapters/test_mysql
 
 ## Acceptance Criteria
 
-- [ ] Both MySQL ADK mixins inherit shared CRUD SQL builders via `ADKSQLDialect(placeholder="qmark", metadata_key_column="`key`")`.
-- [ ] `ruff`, `mypy`, and `test_mysql.py` pass cleanly.
+- [x] Both MySQL ADK mixins inherit shared CRUD SQL builders via `ADKSQLDialect(placeholder="qmark", metadata_key_column="`key`")`.
+- [x] `ruff`, `mypy`, and `test_mysql.py` pass cleanly.

@@ -109,7 +109,7 @@ uv run --no-sync mypy src/py/vertebra/server/_asgi/_queues.py src/py/vertebra/se
 
 ## Acceptance Criteria
 
-- [ ] `AsgiSend.__call__` is synchronous and returns `_EMPTY_SEND_AWAITABLE`.
-- [ ] Pure-Python `AsgiStreamReceive`, `AsgiStreamSend`, and `AsgiStreamQueuePair` classes are deleted; `AsgiRunner`, `_mount_pipeline.py`, and `test_realtime_backpressure.py` use native Rust `AsgiStreamChannel` and `encode_sse_message` directly.
-- [ ] `WsgiAdapter._run_callable` is deleted and `run_environ` delegates to Rust `run_wsgi_callable`.
-- [ ] All ASGI, SSE, realtime backpressure, mount pipeline, and WSGI tests, Ruff, and Mypy pass cleanly.
+- [x] `AsgiSend.__call__` is synchronous and returns `_EMPTY_SEND_AWAITABLE`.
+- [x] Pure-Python `AsgiStreamReceive`, `AsgiStreamSend`, and `AsgiStreamQueuePair` classes are deleted; `AsgiRunner`, `_mount_pipeline.py`, and `test_realtime_backpressure.py` use native Rust `AsgiStreamChannel` and `encode_sse_message` directly.
+- [x] `WsgiAdapter._run_callable` is deleted and `run_environ` delegates to Rust `run_wsgi_callable`.
+- [x] All ASGI, SSE, realtime backpressure, mount pipeline, and WSGI tests, Ruff, and Mypy pass cleanly.

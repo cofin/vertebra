@@ -6,7 +6,7 @@ title: "Remove future annotations in sqlspec/adapters/mysql, oracle, and postgre
 description: "Remove from __future__ import annotations across src/py/vertebra/extensions/sqlspec/adapters/{mysql,oracle,postgres} (#355), quoting only genuine forward and TYPE_CHECKING-only names."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on: []
@@ -24,9 +24,9 @@ estimated_loc: 130
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch08
-claimed_at: 2026-12-13T15:33:56Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 30416beb
 sources:
   - id: sqlspec-mysql
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/mysql/driver.py"
@@ -86,5 +86,5 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/test_driver.py -q -
 
 ## Acceptance Criteria
 
-- [ ] Zero `from __future__ import annotations` lines remain in `sqlspec/adapters/{mysql,oracle,postgres}`.
-- [ ] `ruff check`, `mypy`, `pyright`, and `test_driver.py` exit `0`.
+- [x] Zero `from __future__ import annotations` lines remain in `sqlspec/adapters/{mysql,oracle,postgres}`.
+- [x] `ruff check`, `mypy`, `pyright`, and `test_driver.py` exit `0`.

@@ -11,7 +11,7 @@ Chapter catalog for [`clean-break-overhaul`](../spec.md), partitioning the conso
 | [`ch05-dead-code-and-dedup`](ch05-dead-code-and-dedup/spec.md) | 17 MiB `BatchWriter` & Dead Code Removal, SQL Queue Consolidation & Store Dedup | `ch01-wire-routing-discovery`, `ch04-runtime-drivers-ingress-perf` | complete | completed |
 | [`ch07-frontend-hmr-and-ts-sdk`](ch07-frontend-hmr-and-ts-sdk/spec.md) | Unified Rust Dev HMR, Import-Map Subpath Fix & `@vertebra/client` Overhaul | `ch01-wire-routing-discovery`, `ch05-dead-code-and-dedup` | complete | completed |
 | [`ch06-monolith-rewrites`](ch06-monolith-rewrites/spec.md) | Python Package Monolith Splits, Rust Module Splits & `tests.rs` Extraction | `ch05-dead-code-and-dedup`, `ch07-frontend-hmr-and-ts-sdk` | complete | completed |
-| [`ch08-annotations-docs-verification`](ch08-annotations-docs-verification/spec.md) | Future-Annotations Removal (`#355`), `#352`/`#353`, OKF Docs/ADRs & Release Check | `ch06-monolith-rewrites`, `ch07-frontend-hmr-and-ts-sdk` | complete | active |
+| [`ch08-annotations-docs-verification`](ch08-annotations-docs-verification/spec.md) | Future-Annotations Removal (`#355`), `#352`/`#353`, OKF Docs/ADRs & Release Check | `ch06-monolith-rewrites`, `ch07-frontend-hmr-and-ts-sdk` | complete | completed |
 
 ## Execution Order Summary
 

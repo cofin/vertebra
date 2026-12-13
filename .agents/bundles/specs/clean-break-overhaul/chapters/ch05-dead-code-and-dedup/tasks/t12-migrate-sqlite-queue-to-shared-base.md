@@ -93,6 +93,6 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/sqlite/test_queue.py -q --
 
 ## Acceptance Criteria
 
-- [ ] `SyncSQLiteQueueStore` and `AsyncSQLiteQueueStore` inherit from `BaseSyncSqlQueueStore` / `BaseAsyncSqlQueueStore`.
-- [ ] All SQLite companion tables, `BEGIN IMMEDIATE` pipelines, and cancel/renew/DLQ/event behaviors pass unchanged.
-- [ ] `ruff`, `mypy`, and `test_queue.py` pass cleanly.
+- [x] `SyncSQLiteQueueStore` and `AsyncSQLiteQueueStore` inherit from `BaseSyncSqlQueueStore` / `BaseAsyncSqlQueueStore`.
+- [x] All SQLite companion tables, `BEGIN IMMEDIATE` pipelines, and cancel/renew/DLQ/event behaviors pass unchanged.
+- [x] `ruff`, `mypy`, and `test_queue.py` pass cleanly.

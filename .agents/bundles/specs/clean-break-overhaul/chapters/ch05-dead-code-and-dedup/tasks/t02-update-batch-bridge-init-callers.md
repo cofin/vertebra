@@ -113,6 +113,6 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-http -p vertebra-py -
 
 ## Acceptance Criteria
 
-- [ ] Every `BatchBridge::init` call in `src/rs/` passes only the worker count.
-- [ ] `rg -n "DEFAULT_INPROCESS_" src/rs` prints nothing.
-- [ ] `vertebra-http` and `vertebra-py` tests, benches, and Clippy pass with zero warnings.
+- [x] Every `BatchBridge::init` call in `src/rs/` passes only the worker count.
+- [x] `rg -n "DEFAULT_INPROCESS_" src/rs` prints nothing.
+- [x] `vertebra-http` and `vertebra-py` tests, benches, and Clippy pass with zero warnings.

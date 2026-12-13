@@ -6,7 +6,7 @@ title: "Remove future annotations in db/adapters/db2, mssql, and mysql"
 description: "Remove from __future__ import annotations across src/py/vertebra/db/adapters/db2, mssql, and mysql (#355), quoting only genuine forward and TYPE_CHECKING-only names."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on: []
@@ -26,9 +26,9 @@ estimated_loc: 120
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch08
-claimed_at: 2026-12-13T15:33:56Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 30416beb
 sources:
   - id: db-db2
     resource: "repo:src/py/vertebra/db/adapters/db2/driver.py"
@@ -88,5 +88,5 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/db2/test_driver.py src/py/
 
 ## Acceptance Criteria
 
-- [ ] Zero `from __future__ import annotations` lines remain in `db/adapters/db2`, `mssql`, and `mysql`.
-- [ ] `ruff check`, `mypy`, `pyright`, and canonical adapter tests exit `0`.
+- [x] Zero `from __future__ import annotations` lines remain in `db/adapters/db2`, `mssql`, and `mysql`.
+- [x] `ruff check`, `mypy`, `pyright`, and canonical adapter tests exit `0`.

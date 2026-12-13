@@ -174,9 +174,9 @@ uv run --no-sync pytest src/py/tests/unit/server/test_zero_copy_buffer.py src/py
 
 ## Acceptance Criteria
 
-- [ ] `_vertebra.pyi` declares `RawJsonResponse` and `RawMsgPackResponse` with `to_fastpath_tuple(...) -> tuple[int, list[tuple[bytes, bytes]], memoryview]` and passes `python -m mypy.stubtest vertebra._vertebra`.
-- [ ] `_DIRECT_SUBMIT_TYPES`, `_dispatch_special_return`, `_coerce_response`, and `serialize_fastpath_special_result` route both types straight to zero-copy `Response.from_buffer` submission without re-encoding.
-- [ ] Unit tests in `test_zero_copy_buffer.py` and `test_dispatch.py`, `ruff check`, and `mypy` pass.
+- [x] `_vertebra.pyi` declares `RawJsonResponse` and `RawMsgPackResponse` with `to_fastpath_tuple(...) -> tuple[int, list[tuple[bytes, bytes]], memoryview]` and passes `python -m mypy.stubtest vertebra._vertebra`.
+- [x] `_DIRECT_SUBMIT_TYPES`, `_dispatch_special_return`, `_coerce_response`, and `serialize_fastpath_special_result` route both types straight to zero-copy `Response.from_buffer` submission without re-encoding.
+- [x] Unit tests in `test_zero_copy_buffer.py` and `test_dispatch.py`, `ruff check`, and `mypy` pass.
 
 ## Notes & Discoveries
 

@@ -99,6 +99,6 @@ uv run --no-sync pytest src/py/tests/unit/framework/auth/test_local_accounts_mfa
 
 ## Acceptance Criteria
 
-- [ ] `framework/auth/_common.py` is the sole home for `utc_now`, `aware_utc`, `is_strict_text`, `valid_security_epoch`, `encode_b64url`, and `decode_b64url`.
-- [ ] Local duplicate definitions are deleted from `accounts.py`, `oauth_accounts.py`, and `local.py`.
-- [ ] `ruff`, `mypy`, and both auth test suites pass cleanly.
+- [x] `framework/auth/_common.py` is the sole home for `utc_now`, `aware_utc`, `is_strict_text`, `valid_security_epoch`, `encode_b64url`, and `decode_b64url`.
+- [x] Local duplicate definitions are deleted from `accounts.py`, `oauth_accounts.py`, and `local.py`.
+- [x] `ruff`, `mypy`, and both auth test suites pass cleanly.

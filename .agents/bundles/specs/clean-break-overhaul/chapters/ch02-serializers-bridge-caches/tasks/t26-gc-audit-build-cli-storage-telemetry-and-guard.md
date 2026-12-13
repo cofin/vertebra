@@ -132,4 +132,3 @@ uv run --no-sync pytest src/py/tests/unit/test_typing.py src/py/tests/unit/telem
 ## Notes & Discoveries
 
 - Fixed `_PendingRouteSpec` in `src/py/vertebra/framework/openapi.py:467` (introduced by `ch02:t14`) to remove `gc=False` so `test_all_explicit_gc_false_structs_in_vertebra_are_strictly_acyclic` passes with zero violations across all of `src/py/vertebra/`.
-

@@ -109,6 +109,6 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-core --all-targets --
 
 ## Acceptance Criteria
 
-- [ ] `DataSlab`, `TransportArena`, `BufferPool`, `BatchSnapshot::new_pooled`, `impl Drop for BatchSnapshot`, `TransportError::ArenaFull`, and `TransportError::SlabFull` are gone from `vertebra-core`.
-- [ ] `SnapshotBacking::Slab` holds `slab`, `nodes`, and the `compression`-only `decompressed_slab`.
-- [ ] `vertebra-core` tests and Clippy pass under `--all-features` and `--no-default-features`.
+- [x] `DataSlab`, `TransportArena`, `BufferPool`, `BatchSnapshot::new_pooled`, `impl Drop for BatchSnapshot`, `TransportError::ArenaFull`, and `TransportError::SlabFull` are gone from `vertebra-core`.
+- [x] `SnapshotBacking::Slab` holds `slab`, `nodes`, and the `compression`-only `decompressed_slab`.
+- [x] `vertebra-core` tests and Clippy pass under `--all-features` and `--no-default-features`.

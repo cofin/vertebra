@@ -107,7 +107,7 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core -p vertebra-http -
 
 ## Acceptance Criteria
 
-- [ ] `encode_header_map_compact` and `encode_path_params` preserve `bytes::Bytes` return types, compute exact `3 + nlen + vlen` compact wire capacity with zero growth reallocations, and keep `encode_path_params` compatible with non-`Clone` `matchit::ParamsIter`.
-- [ ] `CapturedRequestLog` stores ref-counted/Copy HTTP values instead of cloning strings on the request hot path.
-- [ ] `fast_utf8_str` skips multi-byte UTF-8 scans on ASCII paths/queries.
-- [ ] `TIER_BIT_SMALL` is removed from `ring_pair.rs` and all `vertebra-core` and `vertebra-http` tests pass.
+- [x] `encode_header_map_compact` and `encode_path_params` preserve `bytes::Bytes` return types, compute exact `3 + nlen + vlen` compact wire capacity with zero growth reallocations, and keep `encode_path_params` compatible with non-`Clone` `matchit::ParamsIter`.
+- [x] `CapturedRequestLog` stores ref-counted/Copy HTTP values instead of cloning strings on the request hot path.
+- [x] `fast_utf8_str` skips multi-byte UTF-8 scans on ASCII paths/queries.
+- [x] `TIER_BIT_SMALL` is removed from `ring_pair.rs` and all `vertebra-core` and `vertebra-http` tests pass.

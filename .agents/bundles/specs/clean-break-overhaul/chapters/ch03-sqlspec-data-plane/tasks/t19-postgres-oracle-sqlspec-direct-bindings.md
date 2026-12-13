@@ -108,7 +108,7 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/adapters/test_oracl
 
 ## Acceptance Criteria
 
-- [ ] `OracleSyncDriver` and `OracleAsyncDriver` invoke native `execute_with_description` and `execute_dml` directly when no OUT binds are present while preserving OUT-bind capture when present.
-- [ ] `OracleSyncDriver.execute` and `OracleAsyncDriver.execute` declare `@overload` signatures matching `BaseSyncDriver.execute` / `BaseAsyncDriver.execute` and pass `mypy`.
-- [ ] `PostgresSyncDriver` and `PostgresAsyncDriver` retain zero redundant overrides and pass characterization assertions for inherited direct bindings.
-- [ ] `ruff check`, `mypy`, `test_oracle.py`, and `test_postgres.py` pass.
+- [x] `OracleSyncDriver` and `OracleAsyncDriver` invoke native `execute_with_description` and `execute_dml` directly when no OUT binds are present while preserving OUT-bind capture when present.
+- [x] `OracleSyncDriver.execute` and `OracleAsyncDriver.execute` declare `@overload` signatures matching `BaseSyncDriver.execute` / `BaseAsyncDriver.execute` and pass `mypy`.
+- [x] `PostgresSyncDriver` and `PostgresAsyncDriver` retain zero redundant overrides and pass characterization assertions for inherited direct bindings.
+- [x] `ruff check`, `mypy`, `test_oracle.py`, and `test_postgres.py` pass.

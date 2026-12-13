@@ -6,7 +6,7 @@ title: "Curate frontend bundler/HMR, client SDK domain, and TypeScript pattern c
 description: "Update bundler-hmr-and-ssr.md, bundler-and-client-sdk.md, and client-and-adapter-subpaths.md for unified Rust hmr.rs + /__vertebra/hmr-boot.js, ImportMapGenerator subpath mappings, minified @vertebra/client without wheel sourcemaps, split src/acp and src/agent/a2ui, and preserved 18 root exports."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: documentation_validation
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: a053cd41
 sources:
   - id: frontend-arch
     resource: "repo:.agents/bundles/knowledge/architecture/frontend/bundler-hmr-and-ssr.md"
@@ -77,5 +77,5 @@ uv run --no-sync python -c 'from pathlib import Path; import sys; from tools.scr
 
 ## Acceptance Criteria
 
-- [ ] All three frontend and TypeScript chapters match shipped `ch07` code and paths with `verified[0].at >= generated.at`.
-- [ ] Targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0` with zero errors.
+- [x] All three frontend and TypeScript chapters match shipped `ch07` code and paths with `verified[0].at >= generated.at`.
+- [x] Targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0` with zero errors.

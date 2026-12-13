@@ -76,8 +76,8 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/adapters/test_postg
 
 ## Acceptance Criteria
 
-- [ ] Both PostgreSQL ADK mixins inherit shared CRUD SQL builders via `ADKSQLDialect(placeholder="dollar", drop_semicolon=True)`.
-- [ ] `ruff`, `mypy`, and `test_postgres.py` pass cleanly.
+- [x] Both PostgreSQL ADK mixins inherit shared CRUD SQL builders via `ADKSQLDialect(placeholder="dollar", drop_semicolon=True)`.
+- [x] `ruff`, `mypy`, and `test_postgres.py` pass cleanly.
 
 ## Notes & Discoveries
 

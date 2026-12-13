@@ -91,7 +91,7 @@ uv run --no-sync mypy src/py/vertebra/server/_responses.py
 
 ## Acceptance Criteria
 
-- [ ] `_submit_coerced` and `_await_async_item` short-circuit exact `dict` and `list` without probing direct-submit or streaming types while preserving `submit_raw is None` fallback and `_invoke_on_complete` in `_submit_coerced`, default-JSON `content_type` resolution, and `ctx.before_send` hooks in `_await_async_item`.
-- [ ] Default JSON encoding binds `JSONSerializer.default().encode_bytes` from `vertebra.utils.serializers` with zero direct `msgspec.json.*` calls (`PY-05`), preserving `_normalize_supported_value` and `ch02`'s thread-local encoder pool.
-- [ ] `_classify_return_type` caches return kinds up to `512` entries without unbounded growth.
-- [ ] Pytest, Ruff, and Mypy checks pass with zero errors.
+- [x] `_submit_coerced` and `_await_async_item` short-circuit exact `dict` and `list` without probing direct-submit or streaming types while preserving `submit_raw is None` fallback and `_invoke_on_complete` in `_submit_coerced`, default-JSON `content_type` resolution, and `ctx.before_send` hooks in `_await_async_item`.
+- [x] Default JSON encoding binds `JSONSerializer.default().encode_bytes` from `vertebra.utils.serializers` with zero direct `msgspec.json.*` calls (`PY-05`), preserving `_normalize_supported_value` and `ch02`'s thread-local encoder pool.
+- [x] `_classify_return_type` caches return kinds up to `512` entries without unbounded growth.
+- [x] Pytest, Ruff, and Mypy checks pass with zero errors.

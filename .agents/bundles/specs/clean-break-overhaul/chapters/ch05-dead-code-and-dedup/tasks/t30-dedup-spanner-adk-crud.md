@@ -84,5 +84,5 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/adapters/test_spann
 
 ## Acceptance Criteria
 
-- [ ] Both Spanner ADK mixins inherit shared CRUD SQL builders via `ADKSQLDialect(placeholder="at", named_params=True, delete_events_explicitly=True)` while preserving dynamic GoogleSQL/Spangres `_metadata_key_column` quoting and UTC ISO-8601 `_encode_session_timestamp` / `_encode_memory_timestamp` formatting.
-- [ ] `ruff`, `mypy`, `test_spanner.py`, and `test_spanner_adk_events.py` pass cleanly.
+- [x] Both Spanner ADK mixins inherit shared CRUD SQL builders via `ADKSQLDialect(placeholder="at", named_params=True, delete_events_explicitly=True)` while preserving dynamic GoogleSQL/Spangres `_metadata_key_column` quoting and UTC ISO-8601 `_encode_session_timestamp` / `_encode_memory_timestamp` formatting.
+- [x] `ruff`, `mypy`, `test_spanner.py`, and `test_spanner_adk_events.py` pass cleanly.

@@ -101,6 +101,6 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/adapters/test_spann
 
 ## Acceptance Criteria
 
-- [ ] Local `native_statement_config` duplicate in `spanner/core.py` is deleted and `default_statement_config` caches both `"googlesql"` and `"spangres"` configs through centralized `native_statement_config`.
-- [ ] Zero `sqlspec.utils.serializers` imports remain in `spanner/core.py`, `spanner/events.py`, and `bigquery/adk/_common.py`.
-- [ ] `ruff check`, `mypy`, and both test suites pass.
+- [x] Local `native_statement_config` duplicate in `spanner/core.py` is deleted and `default_statement_config` caches both `"googlesql"` and `"spangres"` configs through centralized `native_statement_config`.
+- [x] Zero `sqlspec.utils.serializers` imports remain in `spanner/core.py`, `spanner/events.py`, and `bigquery/adk/_common.py`.
+- [x] `ruff check`, `mypy`, and both test suites pass.

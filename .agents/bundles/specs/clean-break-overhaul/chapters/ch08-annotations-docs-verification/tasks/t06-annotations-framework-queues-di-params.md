@@ -6,7 +6,7 @@ title: "Remove future annotations in framework/queues, di, and params"
 description: "Remove from __future__ import annotations across src/py/vertebra/framework/queues, src/py/vertebra/framework/di, and src/py/vertebra/framework/params (#355), quoting only genuine forward and TYPE_CHECKING-only names."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on: []
@@ -26,9 +26,9 @@ estimated_loc: 245
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch08
-claimed_at: 2026-12-13T15:33:56Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 30416beb
 sources:
   - id: fw-queues
     resource: "repo:src/py/vertebra/framework/queues/base.py"
@@ -89,5 +89,5 @@ uv run --no-sync pytest src/py/tests/unit/framework/test_di_context.py src/py/te
 
 ## Acceptance Criteria
 
-- [ ] Zero `from __future__ import annotations` lines remain in `framework/queues`, `framework/di`, and `framework/params`.
-- [ ] `ruff check`, `mypy`, `pyright`, and canonical DI/params/queues unit tests exit `0`.
+- [x] Zero `from __future__ import annotations` lines remain in `framework/queues`, `framework/di`, and `framework/params`.
+- [x] `ruff check`, `mypy`, `pyright`, and canonical DI/params/queues unit tests exit `0`.

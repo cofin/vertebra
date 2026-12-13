@@ -6,7 +6,7 @@ title: "Author ADR-010 (Direct DB-to-HTTP Data Plane) and ADR-011 (Route-Scoped 
 description: "Write OKF v0.3 Architectural Decision Records adr-010-direct-db-to-http-data-plane.md and adr-011-route-scoped-sqlspec-plugin.md under .agents/bundles/knowledge/decisions/ citing live ch03 symbols and commits."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: documentation_validation
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: a053cd41
 sources:
   - id: adr-007
     resource: "repo:.agents/bundles/knowledge/decisions/adr-007-agent-streams-on-the-ingress-sse-hub.md"
@@ -51,7 +51,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Create `.agents/bundles/knowledge/decisions/adr-010-direct-db-to-http-data-plane.md` and `.agents/bundles/knowledge/decisions/adr-011-route-scoped-sqlspec-plugin.md` documenting the finalized direct DB-to-HTTP serialization plane and route-scoped lock-free `SQLSpecPlugin` shipped by `ch03`[^adr-007][^py-response][^sqlspec-native][^sqlspec-driver].
+Create `.agents/bundles/knowledge/decisions/adr-010-direct-db-to-http-data-plane.md` and `.agents/bundles/knowledge/decisions/adr-011-route-scoped-sqlspec-plugin.md` documenting the finalized direct DB-to-HTTP serialization plane and route-scoped `SQLSpecPlugin` shipped by `ch03`[^adr-007][^py-response][^sqlspec-native][^sqlspec-driver].
 
 Out of scope: ADR-008 and ADR-009 (`ch08:t31`) and index linking (`ch08:t33`).
 
@@ -67,7 +67,7 @@ Out of scope: ADR-008 and ADR-009 (`ch08:t31`) and index linking (`ch08:t33`).
 ### `.agents/bundles/knowledge/decisions/adr-010-direct-db-to-http-data-plane.md`
 
 - Frontmatter: `type: Decision`, `title: "ADR-010: Direct DB-to-HTTP Data Plane"`, `description`, `status: stable`, `tags: [decisions, adr, sqlspec, data-plane, pyo3]`, `generated`, `verified` (with `verified[0].at >= generated.at` and verified `ch03` implementation commit SHA), and live `repo:` `sources`.
-- Truth block (`<= 40` lines, inline source citations referencing `sources[].id`, zero manual footnote definitions):
+- Truth block (`<= 40` lines, inline source citations referencing `sources[].id`, source footnotes generated from the frontmatter):
   - Shared `RowWireEncoder` trait in `vertebra-db` streams native rows directly into JSON or MessagePack `Vec<u8>` buffers under `py.detach` across `vertebra-postgres`, `vertebra-sqlite`, `vertebra-duckdb`, and `ArrowCursor` (`to_json_buffer`, `to_msgpack_buffer`, `to_structs`).
   - Immutable PyO3 `RawJsonResponse` and `RawMsgPackResponse` in `vertebra-py/src/response.rs` own `bytes::Bytes`, export read-only PEP 3118 buffers, transfer ownership across companion driver wheels via `RawBytesCapsule`, implement `to_fastpath_tuple`, and register in `_DIRECT_SUBMIT_TYPES` for zero-copy dispatch inside `drive_native_batch`.
   - `BaseSyncDriver.execute(..., return_format="json_bytes" | "msgpack_bytes")` and `BaseAsyncDriver.execute(...)` return `RawJsonResponse` or `RawMsgPackResponse` directly; `json_decode_mode="raw"` returns `msgspec.Raw` verbatim alongside `select_raw_json_value()`.
@@ -76,17 +76,17 @@ Out of scope: ADR-008 and ADR-009 (`ch08:t31`) and index linking (`ch08:t33`).
 
 ### `.agents/bundles/knowledge/decisions/adr-011-route-scoped-sqlspec-plugin.md`
 
-- Frontmatter: `type: Decision`, `title: "ADR-011: Route-Scoped Lock-Free SQLSpecPlugin"`, `description`, `status: stable`, `tags: [decisions, adr, sqlspec, di, concurrency]`, `generated`, `verified` (with `verified[0].at >= generated.at`), and live `repo:` `sources`.
+- Frontmatter: `type: Decision`, `title: "ADR-011: Route-Scoped SQLSpec Session Teardown"`, `description`, `status: stable`, `tags: [decisions, adr, sqlspec, di, concurrency]`, `generated`, `verified` (with `verified[0].at >= generated.at`), and live `repo:` `sources`.
 - Truth block (`<= 40` lines, inline source citations referencing `sources[].id`):
   - At application freeze, `SQLSpecPlugin` inspects each compiled route's resolved DI dependency graph (`compile_handler_spec`) to detect which routes request a SQLSpec session or connection.
-  - Non-DB routes incur zero plugin hooks, zero teardown callbacks, and zero lock acquisitions.
+  - Only a session checkout registers a callback under the request scope lock.
   - DB routes receive a pre-bound teardown callback storing active session handles directly on per-request `DIContext` with pre-bound sync or async commit, rollback, and exit callables, eliminating app-global `before_send` and `self._lock` contention under free-threaded Python `3.14t`/`3.15t`.
 - Sections: `## Context`, `## Decision`, `## Alternatives Rejected` (app-global `before_send` + `threading.Lock` session map; `ContextVar`-backed middleware on every request), `## Consequences`.
 
 ## Edge Cases & Error Semantics
 
 - Confirm every `sources[].resource` matches live file paths after `ch06` splits (`server/responses/`, `sqlspec/proxy/`, `framework/app/`).
-- Zero standalone `---` rules, zero manual footnote definitions, zero retired vocabulary words, and zero exclamation marks.
+- Zero standalone `---` rules, source footnotes generated from the frontmatter, zero retired vocabulary words, and zero exclamation marks.
 
 ## Public-Seam Test Blueprint
 
@@ -100,8 +100,8 @@ uv run --no-sync python -c 'from pathlib import Path; import sys; from tools.scr
 
 ## Acceptance Criteria
 
-- [ ] `adr-010-direct-db-to-http-data-plane.md` and `adr-011-route-scoped-sqlspec-plugin.md` exist with valid OKF v0.3 `Decision` frontmatter (`verified[0].at >= generated.at`), bounded truth blocks, live `repo:` `sources`, and inline source citations.
-- [ ] Targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0` with zero errors on both files.
+- [x] `adr-010-direct-db-to-http-data-plane.md` and `adr-011-route-scoped-sqlspec-plugin.md` exist with valid OKF v0.3 `Decision` frontmatter (`verified[0].at >= generated.at`), bounded truth blocks, live `repo:` `sources`, and inline source citations.
+- [x] Targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0` with zero errors on both files.
 
 ## Notes & Discoveries
 

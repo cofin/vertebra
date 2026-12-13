@@ -78,5 +78,5 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/adapters/test_mssql
 
 ## Acceptance Criteria
 
-- [ ] Both MSSQL ADK mixins inherit shared CRUD SQL builders via `ADKSQLDialect`.
-- [ ] `ruff`, `mypy`, and `test_mssql.py` pass cleanly.
+- [x] Both MSSQL ADK mixins inherit shared CRUD SQL builders via `ADKSQLDialect`.
+- [x] `ruff`, `mypy`, and `test_mssql.py` pass cleanly.

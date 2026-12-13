@@ -104,10 +104,10 @@ uv run --no-sync mypy tools/benchmarks/targets.py tools/benchmarks/runner.py too
 
 ## Acceptance Criteria
 
-- [ ] `vtb-h2c` (`8023`) and `vtb-h2-tls` (`8024`) are registered in `targets.py` with zero port collisions and select `h2load`.
-- [ ] `EphemeralTlsCertHook` generates temporary self-signed PEM files on `pre_start()` and removes them on `post_stop()`.
-- [ ] `build_url` supports `scheme` and CLI builds `https://` URLs for `vtb-h2-tls`.
-- [ ] Pytest, Ruff, and Mypy checks pass with zero errors.
+- [x] `vtb-h2c` (`8023`) and `vtb-h2-tls` (`8024`) are registered in `targets.py` with zero port collisions and select `h2load`.
+- [x] `EphemeralTlsCertHook` generates temporary self-signed PEM files on `pre_start()` and removes them on `post_stop()`.
+- [x] `build_url` supports `scheme` and CLI builds `https://` URLs for `vtb-h2-tls`.
+- [x] Pytest, Ruff, and Mypy checks pass with zero errors.
 
 Send the configured request method and bytes with h2load. Verify response status before reporting throughput.
 

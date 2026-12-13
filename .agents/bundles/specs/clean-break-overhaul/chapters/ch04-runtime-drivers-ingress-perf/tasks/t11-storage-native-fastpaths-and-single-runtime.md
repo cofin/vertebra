@@ -113,7 +113,7 @@ uv run --no-sync pytest src/py/tests/unit/storage/test_storage_core_and_ranges.p
 
 ## Acceptance Criteria
 
-- [ ] `STORAGE_RUNTIME` is removed and `vertebra-storage` runs exclusively on `vertebra_core::py_async`'s Tokio runtime.
-- [ ] `try_get_local_sync(path: &str)` and `try_get_range_local_sync(path: &str, offset: u64, length: u64)` return `Option<Result<Bytes, StorageError>>` and run GIL-released on the calling thread without Tokio dispatch.
-- [ ] Unconditional `memory://` `put` checks all ten option/integrity arguments (`if_not_exists`, `if_match`, `if_none_match`, `content_type`, `attributes`, `checksum`, `expected_sha256`, `expected_crc32c`, `expected_md5`, `kms_key_name`) before taking the single-pass zero-clone path.
-- [ ] `make dev-ext EXT=storage`, Cargo tests, `mypy.stubtest vertebra._storage`, and storage backend tests pass.
+- [x] `STORAGE_RUNTIME` is removed and `vertebra-storage` runs exclusively on `vertebra_core::py_async`'s Tokio runtime.
+- [x] `try_get_local_sync(path: &str)` and `try_get_range_local_sync(path: &str, offset: u64, length: u64)` return `Option<Result<Bytes, StorageError>>` and run GIL-released on the calling thread without Tokio dispatch.
+- [x] Unconditional `memory://` `put` checks all ten option/integrity arguments (`if_not_exists`, `if_match`, `if_none_match`, `content_type`, `attributes`, `checksum`, `expected_sha256`, `expected_crc32c`, `expected_md5`, `kms_key_name`) before taking the single-pass zero-clone path.
+- [x] `make dev-ext EXT=storage`, Cargo tests, `mypy.stubtest vertebra._storage`, and storage backend tests pass.

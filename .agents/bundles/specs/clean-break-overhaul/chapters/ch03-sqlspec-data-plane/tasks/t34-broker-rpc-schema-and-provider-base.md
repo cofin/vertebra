@@ -122,9 +122,9 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/test_provider.py -q
 
 ## Acceptance Criteria
 
-- [ ] `BrokerRPCResponse.rows` keeps `list[list[Any] | dict[str, Any]]` wire union compatibility while `_BaseSQLSpecProvider` (`_extract_sql_result`, `_finalize_stream_rows`, and `_ok_select_one_response`) emits positional `list[Any]` rows paired with `columns` without dict-copying.
-- [ ] `_should_spill_select` short-circuits via byte estimation with zero `encode_msgpack_bytes` calls.
-- [ ] `ruff check`, `mypy` (including `provider/_sync.py` and `provider/_async.py`), and `test_provider.py` pass.
+- [x] `BrokerRPCResponse.rows` keeps `list[list[Any] | dict[str, Any]]` wire union compatibility while `_BaseSQLSpecProvider` (`_extract_sql_result`, `_finalize_stream_rows`, and `_ok_select_one_response`) emits positional `list[Any]` rows paired with `columns` without dict-copying.
+- [x] `_should_spill_select` short-circuits via byte estimation with zero `encode_msgpack_bytes` calls.
+- [x] `ruff check`, `mypy` (including `provider/_sync.py` and `provider/_async.py`), and `test_provider.py` pass.
 
 ## Notes & Discoveries
 

@@ -255,11 +255,11 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/test_driver.py src/
 
 ## Acceptance Criteria
 
-- [ ] `BaseSyncDriver.execute` and `BaseAsyncDriver.execute` declare `@overload` signatures mapping `return_format: None = None -> SQLResult` (omitting `response_status` so `:status` SQL binds stay unshadowed), `Literal["json_bytes"] -> RawJsonResponse`, and `Literal["msgpack_bytes"] -> RawMsgPackResponse` (with `response_status: int = 200`), passing `mypy --strict`.
-- [ ] `select`, `select_one`, and `select_one_or_none` use native `fetch_structs` or `vertebra._vertebra.hydrate_rows_vectorcall(schema_type, rows, columns)` / `hydrate_one_vectorcall(schema_type, rows[0], columns)` without referencing Rust-private `ColumnPermutationPlan` in Python.
-- [ ] `extensions/sqlspec/_driver/config.py` exports lock-guarded `build_cached_statement_config` (accepting `DriverParameterProfile | Callable`) and `native_statement_config`, both keyed with `compiled_cache_enabled`.
-- [ ] Cache storage pipelines under a lock per registry without holding destinations or stale aliases.
-- [ ] `ruff check`, `mypy`, `test_driver.py`, and `test_cache_hit.py` pass.
+- [x] `BaseSyncDriver.execute` and `BaseAsyncDriver.execute` declare `@overload` signatures mapping `return_format: None = None -> SQLResult` (omitting `response_status` so `:status` SQL binds stay unshadowed), `Literal["json_bytes"] -> RawJsonResponse`, and `Literal["msgpack_bytes"] -> RawMsgPackResponse` (with `response_status: int = 200`), passing `mypy --strict`.
+- [x] `select`, `select_one`, and `select_one_or_none` use native `fetch_structs` or `vertebra._vertebra.hydrate_rows_vectorcall(schema_type, rows, columns)` / `hydrate_one_vectorcall(schema_type, rows[0], columns)` without referencing Rust-private `ColumnPermutationPlan` in Python.
+- [x] `extensions/sqlspec/_driver/config.py` exports lock-guarded `build_cached_statement_config` (accepting `DriverParameterProfile | Callable`) and `native_statement_config`, both keyed with `compiled_cache_enabled`.
+- [x] Cache storage pipelines under a lock per registry without holding destinations or stale aliases.
+- [x] `ruff check`, `mypy`, `test_driver.py`, and `test_cache_hit.py` pass.
 
 ## Notes & Discoveries
 

@@ -76,5 +76,5 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/adapters/test_sqlit
 
 ## Acceptance Criteria
 
-- [ ] Both SQLite ADK mixins inherit shared CRUD SQL builders and default state-delta merges via `ADKSQLDialect(placeholder="qmark")`.
-- [ ] `ruff`, `mypy`, and `test_sqlite.py` pass cleanly.
+- [x] Both SQLite ADK mixins inherit shared CRUD SQL builders and default state-delta merges via `ADKSQLDialect(placeholder="qmark")`.
+- [x] `ruff`, `mypy`, and `test_sqlite.py` pass cleanly.

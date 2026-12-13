@@ -88,5 +88,5 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/adapters/test_bigqu
 
 ## Acceptance Criteria
 
-- [ ] Both BigQuery ADK mixins inherit shared CRUD SQL builders and default state-delta merges via `ADKSQLDialect(placeholder="at", named_params=True, metadata_key_column="`key`", delete_events_explicitly=True)` while preserving `partition_filter_clause`, `lookup_window_days`, and UTC ISO-8601 timestamp cutoffs via `_session_extra_where`, `_memory_extra_where`, `_encode_session_timestamp`, and `_encode_memory_timestamp`.
-- [ ] `ruff`, `mypy`, `test_bigquery.py`, and `test_bigquery_adk_events.py` pass cleanly.
+- [x] Both BigQuery ADK mixins inherit shared CRUD SQL builders and default state-delta merges via `ADKSQLDialect(placeholder="at", named_params=True, metadata_key_column="`key`", delete_events_explicitly=True)` while preserving `partition_filter_clause`, `lookup_window_days`, and UTC ISO-8601 timestamp cutoffs via `_session_extra_where`, `_memory_extra_where`, `_encode_session_timestamp`, and `_encode_memory_timestamp`.
+- [x] `ruff`, `mypy`, `test_bigquery.py`, and `test_bigquery_adk_events.py` pass cleanly.

@@ -112,9 +112,9 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/duckdb/test_cursor.py -q -
 
 ## Acceptance Criteria
 
-- [ ] `_duckdb.pyi` passes `stubtest` with updated defaults and new methods.
-- [ ] `SyncDuckDBDriver` and `AsyncDuckDBDriver` expose `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and `json_decode_mode`.
-- [ ] `ruff check`, `mypy`, and `test_cursor.py` pass.
+- [x] `_duckdb.pyi` passes `stubtest` with updated defaults and new methods.
+- [x] `SyncDuckDBDriver` and `AsyncDuckDBDriver` expose `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and `json_decode_mode`.
+- [x] `ruff check`, `mypy`, and `test_cursor.py` pass.
 
 ## Notes & Discoveries
 

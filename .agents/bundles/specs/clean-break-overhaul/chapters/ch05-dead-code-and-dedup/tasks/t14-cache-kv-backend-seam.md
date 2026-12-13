@@ -116,9 +116,9 @@ uv run --no-sync pytest src/py/tests/unit/cache/test_cache.py -q --tb=short
 
 ## Acceptance Criteria
 
-- [ ] `_MemoryState` supports `capacity == 0` and `snapshot_entries(key_prefix=...)`.
-- [ ] `ttl_milliseconds` and `remaining_ttl` live in `cache/_backends.py`, and `AsyncCacheStore` (`cache/_async.py`) exports `from_driver`, `driver`, `remaining_ttl`, `get_and_renew`, `set_if_absent`, `invalidate_l1`, and `l1_snapshot` with zero changes to `__init__` parity or `_AsyncObjectBackend`.
-- [ ] All existing and new tests in `test_cache.py`, plus `ruff` and `mypy`, pass cleanly.
+- [x] `_MemoryState` supports `capacity == 0` and `snapshot_entries(key_prefix=...)`.
+- [x] `ttl_milliseconds` and `remaining_ttl` live in `cache/_backends.py`, and `AsyncCacheStore` (`cache/_async.py`) exports `from_driver`, `driver`, `remaining_ttl`, `get_and_renew`, `set_if_absent`, `invalidate_l1`, and `l1_snapshot` with zero changes to `__init__` parity or `_AsyncObjectBackend`.
+- [x] All existing and new tests in `test_cache.py`, plus `ruff` and `mypy`, pass cleanly.
 
 ## Notes & Discoveries
 

@@ -86,9 +86,9 @@ uv run --no-sync mypy src/py/vertebra/server/_mount_pipeline.py
 
 ## Acceptance Criteria
 
-- [ ] `_mount_pipeline.py` runs ASGI, WSGI, and RSGI mounts over native Rust `AsgiStreamChannel`, `WsgiMountCapture`, and `RsgiMountProtocol` hooks with pure-Python `_RsgiHttpShim`/`_RsgiTransportShim`/`_WsgiCall` shims removed.
-- [ ] `MiddlewareMountRunner` and `wrap_mount_runners` remain exported from `src/py/vertebra/server/_mount_pipeline.py`.
-- [ ] `test_mount_pipeline.py`, `test_mount_pipeline_rsgi.py`, `test_worker.py`, Ruff, and Mypy pass with zero errors.
+- [x] `_mount_pipeline.py` runs ASGI, WSGI, and RSGI mounts over native Rust `AsgiStreamChannel`, `WsgiMountCapture`, and `RsgiMountProtocol` hooks with pure-Python `_RsgiHttpShim`/`_RsgiTransportShim`/`_WsgiCall` shims removed.
+- [x] `MiddlewareMountRunner` and `wrap_mount_runners` remain exported from `src/py/vertebra/server/_mount_pipeline.py`.
+- [x] `test_mount_pipeline.py`, `test_mount_pipeline_rsgi.py`, `test_worker.py`, Ruff, and Mypy pass with zero errors.
 
 ## Notes & Discoveries
 

@@ -131,9 +131,9 @@ The `rg` command prints nothing.
 
 ## Acceptance Criteria
 
-- [ ] No `spawn_rust_db_task_with_attr_and_cancel` call and no `tokio::task::spawn_blocking` call remains in `vertebra-sqlite/src/client.rs` or `cursor.rs`; every async method uses `spawn_blocking_completion_with_cancel` with `SQLITE_COMPLETION_DRAINER_ATTR` and `cancel_pool.cancel_operation(op_id)`.
-- [ ] `cargo test -p vertebra-sqlite`, Clippy, `make dev-ext EXT=sqlite`, `mypy.stubtest vertebra._sqlite`, and the SQLite cursor, driver, and pipeline pytest modules pass.
-- [ ] The `point_select_1` medians meet the `1.10` bound and are recorded under `## Notes & Discoveries`.
+- [x] No `spawn_rust_db_task_with_attr_and_cancel` call and no `tokio::task::spawn_blocking` call remains in `vertebra-sqlite/src/client.rs` or `cursor.rs`; every async method uses `spawn_blocking_completion_with_cancel` with `SQLITE_COMPLETION_DRAINER_ATTR` and `cancel_pool.cancel_operation(op_id)`.
+- [x] `cargo test -p vertebra-sqlite`, Clippy, `make dev-ext EXT=sqlite`, `mypy.stubtest vertebra._sqlite`, and the SQLite cursor, driver, and pipeline pytest modules pass.
+- [x] The `point_select_1` medians meet the `1.10` bound and are recorded under `## Notes & Discoveries`.
 
 ## Notes & Discoveries
 

@@ -102,6 +102,6 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/mssql/test_driver.py src/p
 
 ## Acceptance Criteria
 
-- [ ] `SyncMSSQLDriver.execute_dml` and `AsyncMSSQLDriver.execute_dml` return `(rowcount, None)`.
-- [ ] `MSSQLSyncDriver` and `MSSQLAsyncDriver` register the cached-statement executor automatically via `_single_call_pair`.
-- [ ] `ruff check`, `mypy`, and both MSSQL unit test modules pass.
+- [x] `SyncMSSQLDriver.execute_dml` and `AsyncMSSQLDriver.execute_dml` return `(rowcount, None)`.
+- [x] `MSSQLSyncDriver` and `MSSQLAsyncDriver` register the cached-statement executor automatically via `_single_call_pair`.
+- [x] `ruff check`, `mypy`, and both MSSQL unit test modules pass.

@@ -109,5 +109,5 @@ uv run --no-sync ruff check src/py/vertebra/_vertebra.pyi src/py/tests/unit/serv
 
 ## Acceptance Criteria
 
-- [ ] `WsgiMountCapture`, `RsgiMountProtocol`, and `RsgiMountTransport` are implemented in Rust, exported in `lib.rs`, typed cleanly in `_vertebra.pyi`, and exercised directly by Python behavioral tests in `test_mount_native_hooks.py`.
-- [ ] Serialized `make dev-ext EXT=core`, `cargo test -p vertebra-py`, `mypy.stubtest vertebra._vertebra`, and all four `vertebra-py` Python test suites (`t14`, `t18`, `t20`, `t22`) pass with zero warnings.
+- [x] `WsgiMountCapture`, `RsgiMountProtocol`, and `RsgiMountTransport` are implemented in Rust, exported in `lib.rs`, typed cleanly in `_vertebra.pyi`, and exercised directly by Python behavioral tests in `test_mount_native_hooks.py`.
+- [x] Serialized `make dev-ext EXT=core`, `cargo test -p vertebra-py`, `mypy.stubtest vertebra._vertebra`, and all four `vertebra-py` Python test suites (`t14`, `t18`, `t20`, `t22`) pass with zero warnings.

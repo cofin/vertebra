@@ -114,6 +114,6 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/bigquery/test_driver.py sr
 
 ## Acceptance Criteria
 
-- [ ] `SyncBigQueryDriver.execute_dml` and `AsyncBigQueryDriver.execute_dml` return `(rowcount, None)`.
-- [ ] `BigQuerySyncDriver` and `BigQueryAsyncDriver` bind directly to native `execute_with_description` and `execute_dml` on cached statement hits.
-- [ ] `ruff check`, `mypy`, and both BigQuery test modules pass.
+- [x] `SyncBigQueryDriver.execute_dml` and `AsyncBigQueryDriver.execute_dml` return `(rowcount, None)`.
+- [x] `BigQuerySyncDriver` and `BigQueryAsyncDriver` bind directly to native `execute_with_description` and `execute_dml` on cached statement hits.
+- [x] `ruff check`, `mypy`, and both BigQuery test modules pass.

@@ -128,9 +128,9 @@ uv run --no-sync pytest src/py/tests/unit/db/driver/test_sql_queue_base.py src/p
 
 ## Acceptance Criteria
 
-- [ ] `db/driver/_sql_queue.py` provides `SqlQueueDialect`, `_BaseSqlQueueStore`, `BaseSyncSqlQueueStore`, and `BaseAsyncSqlQueueStore` with full strict typing and zero inline `#` comments.
-- [ ] `db/driver/_queue_rows.py` provides `resolve_companion_table`, `validate_positive_limit`, `normalize_job_ids`, and `row_to_queue_entry`.
-- [ ] `test_sql_queue_base.py`, `test_capabilities.py`, `ruff`, and `mypy` pass cleanly.
+- [x] `db/driver/_sql_queue.py` provides `SqlQueueDialect`, `_BaseSqlQueueStore`, `BaseSyncSqlQueueStore`, and `BaseAsyncSqlQueueStore` with full strict typing and zero inline `#` comments.
+- [x] `db/driver/_queue_rows.py` provides `resolve_companion_table`, `validate_positive_limit`, `normalize_job_ids`, and `row_to_queue_entry`.
+- [x] `test_sql_queue_base.py`, `test_capabilities.py`, `ruff`, and `mypy` pass cleanly.
 
 ## Notes & Discoveries
 

@@ -6,7 +6,7 @@ title: "Remove future annotations in extensions/fastapi, flask, and grpc"
 description: "Remove from __future__ import annotations across src/py/vertebra/extensions/{fastapi,flask,grpc} (#355), quoting only genuine forward and TYPE_CHECKING-only names."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on: []
@@ -26,9 +26,9 @@ estimated_loc: 150
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch08
-claimed_at: 2026-12-13T15:33:56Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 30416beb
 sources:
   - id: ext-fastapi
     resource: "repo:src/py/vertebra/extensions/fastapi/plugin.py"
@@ -88,5 +88,5 @@ uv run --no-sync pytest src/py/tests/unit/extensions/fastapi/test_plugin.py src/
 
 ## Acceptance Criteria
 
-- [ ] Zero `from __future__ import annotations` lines remain in `extensions/{fastapi,flask,grpc}`.
-- [ ] `ruff check`, `mypy`, `pyright`, and canonical FastAPI/Flask/gRPC tests exit `0`.
+- [x] Zero `from __future__ import annotations` lines remain in `extensions/{fastapi,flask,grpc}`.
+- [x] `ruff check`, `mypy`, `pyright`, and canonical FastAPI/Flask/gRPC tests exit `0`.

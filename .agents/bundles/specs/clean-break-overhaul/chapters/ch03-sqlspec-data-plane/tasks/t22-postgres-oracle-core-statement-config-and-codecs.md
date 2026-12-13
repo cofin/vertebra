@@ -96,6 +96,6 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/adapters/test_postg
 
 ## Acceptance Criteria
 
-- [ ] Local duplicated `native_statement_config` copies in `postgres/core.py` and `oracle/core.py` are deleted and replaced by centralized `native_statement_config` from `extensions/sqlspec/_driver/config.py` with Vertebra codecs.
-- [ ] Zero `sqlspec.utils.serializers` imports remain in the three edited modules.
-- [ ] `ruff check`, `mypy`, and `test_postgres_compiler.py` pass.
+- [x] Local duplicated `native_statement_config` copies in `postgres/core.py` and `oracle/core.py` are deleted and replaced by centralized `native_statement_config` from `extensions/sqlspec/_driver/config.py` with Vertebra codecs.
+- [x] Zero `sqlspec.utils.serializers` imports remain in the three edited modules.
+- [x] `ruff check`, `mypy`, and `test_postgres_compiler.py` pass.

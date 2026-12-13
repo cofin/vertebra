@@ -6,7 +6,7 @@ title: "Verify #352/#353 test stability and audit remaining OKF sources via make
 description: "Run repeated and parallel (-n auto --dist loadscope) stability checks on #352 and #353 test suites (server mounts, WebSockets, discovery, response content types, and free-threaded paths), fix any flakiness uncovered, and audit/repair all remaining stale sources[].resource, links, and areas.toml shard globs across .agents/bundles/knowledge via make review-check and bb validate --okf --strict."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -28,7 +28,10 @@ read_set:
 files:
   - .agents/bundles/knowledge
   - .agents/skills/review-core/references/areas.toml
+  - src/rs/vertebra-http/src/response/mod.rs
 tests:
+  - src/py/tests/integration/db/test_duckdb_native.py
+  - src/py/tests/unit/db/adapters/postgres/test_copy.py
   - src/py/tests/integration/server/test_server_nested_vertebra.py
   - src/py/tests/unit/framework/test_response_content_type.py
   - src/py/tests/unit/tools/test_review_setup.py
@@ -38,7 +41,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: eb00bd21
 sources:
   - id: nested-server-tests
     resource: "repo:src/py/tests/integration/server/test_server_nested_vertebra.py"
@@ -75,7 +78,7 @@ Complete two convergence checks before the final release run:
 ## Symbol & Signature Contracts
 
 - **`#352` and `#353` Stability Protocol**:
-  - When `gh` is authenticated on the execution host, inspect `gh issue view 352 353 --json title,body` to confirm exact named test targets in addition to the full PR `#338` server, mount, WebSocket, discovery, response content-type, and test-client suites.
+  - Include `test_duckdb_native_arrow_shm_batches_and_bulk_load` (#352) and `test_async_copy_cancelled_aclose_and_unawaited_bad_write_sync_with_client_close` (#353) in every pass.
   - Execute 3 consecutive runs (sequential plus `-n auto --dist loadscope`) of:
     - `src/py/tests/integration/server/`
     - `src/py/tests/unit/server/`
@@ -131,8 +134,8 @@ bb validate --okf --strict --workspace . --json
 
 ## Acceptance Criteria
 
-- [ ] `#352` and `#353` target suites pass 3 consecutive parallel (`-n auto --dist loadscope`) runs with zero failures or flakiness.
-- [ ] `make review-check`, full unfiltered `test_review_setup.py`, and `bb validate --okf --strict --workspace . --json` (zero `I204` `lost_trust_concepts`) pass with zero findings across the entire repository.
+- [x] `#352` and `#353` target suites pass 3 consecutive parallel (`-n auto --dist loadscope`) runs with zero failures or flakiness.
+- [x] `make review-check`, full unfiltered `test_review_setup.py`, and `bb validate --okf --strict --workspace . --json` (zero `I204` `lost_trust_concepts`) pass with zero findings across the entire repository.
 
 ## Notes & Discoveries
 

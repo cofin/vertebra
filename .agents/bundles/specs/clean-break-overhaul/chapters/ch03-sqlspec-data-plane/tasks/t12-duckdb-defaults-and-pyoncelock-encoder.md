@@ -142,10 +142,10 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/duckdb/test_config.py -q -
 
 ## Acceptance Criteria
 
-- [ ] `DuckdbConfig` (Rust), `vertebra._vertebra.duckdb_bootstrap_statements` (`codecs.rs` and `_vertebra.pyi`), and `DuckDBConfig` (Python) default `parquet_metadata_cache`, `httpfs_connection_caching`, and `enable_http_metadata_cache` to `False`.
-- [ ] The `httpfs_connection_caching` string-replace hack is deleted and `SET http_keep_alive = true` is emitted directly on opt-in.
-- [ ] `vertebra-duckdb/src/values.rs` caches its JSON bind encoder in `PyOnceLock`.
-- [ ] `cargo test -p vertebra-db`, `cargo clippy`, `mypy.stubtest vertebra._vertebra`, `ruff check`, `mypy`, and `test_config.py` pass.
+- [x] `DuckdbConfig` (Rust), `vertebra._vertebra.duckdb_bootstrap_statements` (`codecs.rs` and `_vertebra.pyi`), and `DuckDBConfig` (Python) default `parquet_metadata_cache`, `httpfs_connection_caching`, and `enable_http_metadata_cache` to `False`.
+- [x] The `httpfs_connection_caching` string-replace hack is deleted and `SET http_keep_alive = true` is emitted directly on opt-in.
+- [x] `vertebra-duckdb/src/values.rs` caches its JSON bind encoder in `PyOnceLock`.
+- [x] `cargo test -p vertebra-db`, `cargo clippy`, `mypy.stubtest vertebra._vertebra`, `ruff check`, `mypy`, and `test_config.py` pass.
 
 ## Notes & Discoveries
 

@@ -105,9 +105,9 @@ uv run --no-sync ruff check src/py/vertebra/_vertebra.pyi src/py/tests/unit/serv
 
 ## Acceptance Criteria
 
-- [ ] `AsgiStreamChannel` (reusing `EmptyAwaitable` and existing `vertebra_core::py_async::ReadyAwaitable` via `ready_ok`) and `encode_sse_message` are implemented in Rust, exported in `lib.rs`, and declared cleanly in `_vertebra.pyi`.
-- [ ] Uncontended channel operations return ready awaitables without allocating `asyncio.Future` objects, while backpressure, `maxsize`, and watermark hysteresis match `AsgiStreamQueuePair`.
-- [ ] `cargo test -p vertebra-py` and Ruff pass cleanly (`make dev-ext EXT=core`, `mypy.stubtest vertebra._vertebra`, and `test_asgi_native_channel.py` run at the serialized `ch04:t22` rebuild checkpoint).
+- [x] `AsgiStreamChannel` (reusing `EmptyAwaitable` and existing `vertebra_core::py_async::ReadyAwaitable` via `ready_ok`) and `encode_sse_message` are implemented in Rust, exported in `lib.rs`, and declared cleanly in `_vertebra.pyi`.
+- [x] Uncontended channel operations return ready awaitables without allocating `asyncio.Future` objects, while backpressure, `maxsize`, and watermark hysteresis match `AsgiStreamQueuePair`.
+- [x] `cargo test -p vertebra-py` and Ruff pass cleanly (`make dev-ext EXT=core`, `mypy.stubtest vertebra._vertebra`, and `test_asgi_native_channel.py` run at the serialized `ch04:t22` rebuild checkpoint).
 
 ## Notes & Discoveries
 

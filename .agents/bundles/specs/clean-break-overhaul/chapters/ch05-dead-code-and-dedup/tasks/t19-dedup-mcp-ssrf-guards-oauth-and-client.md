@@ -96,6 +96,6 @@ uv run --no-sync pytest src/py/tests/unit/agent/mcp/test_oauth_proxy.py src/py/t
 
 ## Acceptance Criteria
 
-- [ ] `is_disallowed_ip`, `parse_literal_ip`, and `resolve_os_host_ips` live once in `agent/core/_validation.py`.
-- [ ] `oauth_proxy.py` and `client.py` remove their duplicate IP guard functions and both enforce CGNAT, 6to4, Teredo, and IPv4-mapped IPv6 checks.
-- [ ] `ruff`, `mypy`, `test_oauth_proxy.py`, and `test_client.py` pass cleanly.
+- [x] `is_disallowed_ip`, `parse_literal_ip`, and `resolve_os_host_ips` live once in `agent/core/_validation.py`.
+- [x] `oauth_proxy.py` and `client.py` remove their duplicate IP guard functions and both enforce CGNAT, 6to4, Teredo, and IPv4-mapped IPv6 checks.
+- [x] `ruff`, `mypy`, `test_oauth_proxy.py`, and `test_client.py` pass cleanly.

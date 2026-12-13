@@ -82,6 +82,6 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/spanner/test_queue.py -q -
 
 ## Acceptance Criteria
 
-- [ ] `SyncSpannerQueueStore` and `AsyncSpannerQueueStore` inherit from `BaseSyncSqlQueueStore` / `BaseAsyncSqlQueueStore`.
-- [ ] All FarmHash sharding, receipt handle, GoogleSQL, and Spangres contracts remain intact.
-- [ ] `ruff`, `mypy`, and `test_queue.py` pass cleanly.
+- [x] `SyncSpannerQueueStore` and `AsyncSpannerQueueStore` inherit from `BaseSyncSqlQueueStore` / `BaseAsyncSqlQueueStore`.
+- [x] All FarmHash sharding, receipt handle, GoogleSQL, and Spangres contracts remain intact.
+- [x] `ruff`, `mypy`, and `test_queue.py` pass cleanly.

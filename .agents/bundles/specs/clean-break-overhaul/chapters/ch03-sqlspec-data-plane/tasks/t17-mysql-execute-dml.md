@@ -108,6 +108,6 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/mysql/test_driver.py src/p
 
 ## Acceptance Criteria
 
-- [ ] `SyncMySQLDriver.execute_dml` and `AsyncMySQLDriver.execute_dml` return `(rowcount, last_insert_id | None)`.
-- [ ] `MySQLSyncDriver` and `MySQLAsyncDriver` register the cached-statement executor automatically via `_single_call_pair`.
-- [ ] `ruff check`, `mypy`, and both MySQL unit test modules pass.
+- [x] `SyncMySQLDriver.execute_dml` and `AsyncMySQLDriver.execute_dml` return `(rowcount, last_insert_id | None)`.
+- [x] `MySQLSyncDriver` and `MySQLAsyncDriver` register the cached-statement executor automatically via `_single_call_pair`.
+- [x] `ruff check`, `mypy`, and both MySQL unit test modules pass.

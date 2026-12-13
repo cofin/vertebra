@@ -218,11 +218,11 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-db --features pyo3 rows
 
 ## Acceptance Criteria
 
-- [ ] `src/rs/vertebra-db/Cargo.toml` opts into workspace `base64` and `serde_json` without adding any non-workspace crate.
-- [ ] `vertebra_db::wire_encode` exports `WireOutputFormat`, `WireCell`, `WireCellSink`, `RowWireEncoder`, `encode_rows_to_json`, `encode_rows_to_msgpack`, and `encode_rows`.
-- [ ] `vertebra_db::py_async` (`#[cfg(feature = "pyo3")]`) exports `RAW_BYTES_CAPSULE_NAME`, `RawBytesCapsule`, `wrap_vec_as_raw_bytes_capsule`, and `vec_to_raw_response` matching `vertebra-py`'s ABI layout.
-- [ ] `vertebra_db::py_cursor::rows_to_structs` (`#[cfg(feature = "pyo3")]`) enforces `is_msgspec_struct && !kw_only`, contiguous prefix `0..n`, duplicate/unknown handling, and `PyObject_Vectorcall` with `Keywords` fallback.
-- [ ] `cargo fmt --check`, `cargo clippy --features pyo3 -D warnings`, and `cargo test -p vertebra-db --features pyo3` pass.
+- [x] `src/rs/vertebra-db/Cargo.toml` opts into workspace `base64` and `serde_json` without adding any non-workspace crate.
+- [x] `vertebra_db::wire_encode` exports `WireOutputFormat`, `WireCell`, `WireCellSink`, `RowWireEncoder`, `encode_rows_to_json`, `encode_rows_to_msgpack`, and `encode_rows`.
+- [x] `vertebra_db::py_async` (`#[cfg(feature = "pyo3")]`) exports `RAW_BYTES_CAPSULE_NAME`, `RawBytesCapsule`, `wrap_vec_as_raw_bytes_capsule`, and `vec_to_raw_response` matching `vertebra-py`'s ABI layout.
+- [x] `vertebra_db::py_cursor::rows_to_structs` (`#[cfg(feature = "pyo3")]`) enforces `is_msgspec_struct && !kw_only`, contiguous prefix `0..n`, duplicate/unknown handling, and `PyObject_Vectorcall` with `Keywords` fallback.
+- [x] `cargo fmt --check`, `cargo clippy --features pyo3 -D warnings`, and `cargo test -p vertebra-db --features pyo3` pass.
 
 ## Notes & Discoveries
 

@@ -105,6 +105,6 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/postgres/test_change_strea
 
 ## Acceptance Criteria
 
-- [ ] `src/py/vertebra/db/adapters/postgres/change_stream.py::_record_to_payload` executes zero throwaway `encode_json_bytes` calls.
-- [ ] `src/py/vertebra/framework/live.py::_encoding_changed(frame: StateDeltaFrame, canonical: bytes) -> bool` short-circuits returning `False` with zero `frame.encode()` calls when `isinstance(frame.value, _IMMUTABLE_DELTA_TYPES)`, while still detecting in-place mutations on mutable container values.
-- [ ] `ruff check`, `mypy`, and both unit test suites pass.
+- [x] `src/py/vertebra/db/adapters/postgres/change_stream.py::_record_to_payload` executes zero throwaway `encode_json_bytes` calls.
+- [x] `src/py/vertebra/framework/live.py::_encoding_changed(frame: StateDeltaFrame, canonical: bytes) -> bool` short-circuits returning `False` with zero `frame.encode()` calls when `isinstance(frame.value, _IMMUTABLE_DELTA_TYPES)`, while still detecting in-place mutations on mutable container values.
+- [x] `ruff check`, `mypy`, and both unit test suites pass.

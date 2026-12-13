@@ -87,7 +87,7 @@ uv run --no-sync pytest src/py/tests/unit/framework/test_stores.py src/py/tests/
 
 ## Acceptance Criteria
 
-- [ ] `framework/stores.py` delegates all L1 LRU, TTL, RESP3 invalidation, and `SCAN`/`UNLINK` work to `AsyncCacheStore` (`cache/_async.py`) and `ttl_milliseconds` (`cache/_backends.py`).
-- [ ] `BaseKeyValueStore._entries` returns `self._cache.l1_snapshot()`, `_l1_cache` and `_lock` are removed, and all `test_stores.py` assertions (including line 188) pass against `_entries`.
-- [ ] Zero duplicated `OrderedDict`, `threading.Lock`, or raw `SCAN`/`UNLINK` loops remain in `framework/stores.py`.
-- [ ] `ruff`, `mypy`, `test_stores.py`, `test_kv_stores.py`, and `test_refresh_tokens.py` pass cleanly.
+- [x] `framework/stores.py` delegates all L1 LRU, TTL, RESP3 invalidation, and `SCAN`/`UNLINK` work to `AsyncCacheStore` (`cache/_async.py`) and `ttl_milliseconds` (`cache/_backends.py`).
+- [x] `BaseKeyValueStore._entries` returns `self._cache.l1_snapshot()`, `_l1_cache` and `_lock` are removed, and all `test_stores.py` assertions (including line 188) pass against `_entries`.
+- [x] Zero duplicated `OrderedDict`, `threading.Lock`, or raw `SCAN`/`UNLINK` loops remain in `framework/stores.py`.
+- [x] `ruff`, `mypy`, `test_stores.py`, `test_kv_stores.py`, and `test_refresh_tokens.py` pass cleanly.

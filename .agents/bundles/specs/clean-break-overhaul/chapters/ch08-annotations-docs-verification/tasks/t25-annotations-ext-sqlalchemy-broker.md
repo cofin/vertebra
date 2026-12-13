@@ -6,7 +6,7 @@ title: "Remove future annotations in extensions/sqlalchemy, broker, and _storage
 description: "Remove from __future__ import annotations across src/py/vertebra/extensions/sqlalchemy, src/py/vertebra/extensions/broker, and src/py/vertebra/extensions/_storage_common.py (#355)."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on: []
@@ -25,9 +25,9 @@ estimated_loc: 150
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch08
-claimed_at: 2026-12-13T15:33:56Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 30416beb
 sources:
   - id: ext-sqlalchemy
     resource: "repo:src/py/vertebra/extensions/sqlalchemy/async_adapter.py"
@@ -86,5 +86,5 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlalchemy/test_dialects.py
 
 ## Acceptance Criteria
 
-- [ ] Zero `from __future__ import annotations` lines remain in `extensions/sqlalchemy`, `extensions/broker`, and `_storage_common.py`.
-- [ ] `ruff check`, `mypy`, `pyright`, and canonical SQLAlchemy/broker tests exit `0`.
+- [x] Zero `from __future__ import annotations` lines remain in `extensions/sqlalchemy`, `extensions/broker`, and `_storage_common.py`.
+- [x] `ruff check`, `mypy`, `pyright`, and canonical SQLAlchemy/broker tests exit `0`.

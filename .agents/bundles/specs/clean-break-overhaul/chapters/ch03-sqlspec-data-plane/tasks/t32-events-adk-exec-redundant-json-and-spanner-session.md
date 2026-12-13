@@ -138,7 +138,7 @@ test -z "$(rg -l "sqlspec\.utils\.serializers" src/py/vertebra/extensions/sqlspe
 
 ## Acceptance Criteria
 
-- [ ] `sqlspec/events.py::_try_encode_notify_payload(event_id, payload, metadata, max_bytes)` encodes once via `encode_notify_payload`, catches `EventChannelError` for `> 7999`-byte envelopes to spill cleanly, preserves `event_id`, `payload`, and `metadata` compatibility with `decode_notify_payload`, updates `_plan_notify_batch`, and decodes each notification once on dequeue.
-- [ ] `src/py/vertebra/extensions/sqlspec/_adk/_exec.py::decode_json_dict` preserves `*, deserializer: Any = None`, `dict(value)` shallow copy, whitespace-only handling, `{"value": parsed}` wrapping, and `hasattr(value, "items")` fallback while decoding `bytes | bytearray | memoryview` directly via `decode_json` when `deserializer is None or deserializer is decode_json`.
-- [ ] Zero `sqlspec.utils.serializers` imports remain anywhere in `src/py/vertebra/extensions/sqlspec/`.
-- [ ] `ruff check`, `mypy`, `test_events.py`, and `test_adk.py` pass.
+- [x] `sqlspec/events.py::_try_encode_notify_payload(event_id, payload, metadata, max_bytes)` encodes once via `encode_notify_payload`, catches `EventChannelError` for `> 7999`-byte envelopes to spill cleanly, preserves `event_id`, `payload`, and `metadata` compatibility with `decode_notify_payload`, updates `_plan_notify_batch`, and decodes each notification once on dequeue.
+- [x] `src/py/vertebra/extensions/sqlspec/_adk/_exec.py::decode_json_dict` preserves `*, deserializer: Any = None`, `dict(value)` shallow copy, whitespace-only handling, `{"value": parsed}` wrapping, and `hasattr(value, "items")` fallback while decoding `bytes | bytearray | memoryview` directly via `decode_json` when `deserializer is None or deserializer is decode_json`.
+- [x] Zero `sqlspec.utils.serializers` imports remain anywhere in `src/py/vertebra/extensions/sqlspec/`.
+- [x] `ruff check`, `mypy`, `test_events.py`, and `test_adk.py` pass.

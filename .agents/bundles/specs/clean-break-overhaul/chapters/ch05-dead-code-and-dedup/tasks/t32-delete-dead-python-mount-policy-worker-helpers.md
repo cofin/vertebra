@@ -94,5 +94,5 @@ uv run --no-sync pytest src/py/tests/unit/server/test_e2e.py src/py/tests/unit/s
 
 ## Acceptance Criteria
 
-- [ ] `_build_mount_adapters`, `ExceptionDispatchContext.with_overrides`, and `Worker.cgroup_quota` (plus `_cgroup_quota` `__slots__` entry and unused `CgroupQuota.detect()`) are deleted.
-- [ ] `ruff`, `mypy`, `test_e2e.py`, `test_exception_policy.py`, and `test_runtime_tuning.py` pass cleanly.
+- [x] `_build_mount_adapters`, `ExceptionDispatchContext.with_overrides`, and `Worker.cgroup_quota` (plus `_cgroup_quota` `__slots__` entry and unused `CgroupQuota.detect()`) are deleted.
+- [x] `ruff`, `mypy`, `test_e2e.py`, `test_exception_policy.py`, and `test_runtime_tuning.py` pass cleanly.

@@ -6,7 +6,7 @@ title: "Curate workflow.md, checklist.md, docs/changelog/index.md, and CHANGELOG
 description: "Update workflow.md for specs/index.md link-integrity checks and removed [profile.ci], sync review-core checklist.md (PY-03, PY-04, FFI-09, PERF-09), and append clean-break release notes under ## 0.12.0 in both docs/changelog/index.md and CHANGELOG.md referencing all 19 closed issues (#339-#356, #359) after #355 and #352/#353 verification completes."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: documentation_validation
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 4fd5f786
 sources:
   - id: workflow-doc
     resource: "repo:.agents/bundles/knowledge/workflow.md"
@@ -118,8 +118,8 @@ diff -u <(tail -n +4 CHANGELOG.md) <(tail -n +4 docs/changelog/index.md)
 
 ## Acceptance Criteria
 
-- [ ] `workflow.md` (`verified[0].at >= generated.at`) and `checklist.md` (`PY-03`, `PY-04`, `FFI-09`, `PERF-09`) reflect all shipped `ch01`–`ch08` conventions and pass `make review-check` and `bb validate --okf --strict --workspace . --json`.
-- [ ] `docs/changelog/index.md` and `CHANGELOG.md` append identical clean-break release notes under `## 0.12.0` referencing all 19 issues (`#339`–`#356`, `#359`) and `/__vertebra/hmr-boot.js`, and `make docs` exits `0`.
+- [x] `workflow.md` (`verified[0].at >= generated.at`) and `checklist.md` (`PY-03`, `PY-04`, `FFI-09`, `PERF-09`) reflect all shipped `ch01`–`ch08` conventions and pass `make review-check` and `bb validate --okf --strict --workspace . --json`.
+- [x] `docs/changelog/index.md` and `CHANGELOG.md` append identical clean-break release notes under `## 0.12.0` referencing all 19 issues (`#339`–`#356`, `#359`) and `/__vertebra/hmr-boot.js`, and `make docs` exits `0`.
 
 ## Notes & Discoveries
 

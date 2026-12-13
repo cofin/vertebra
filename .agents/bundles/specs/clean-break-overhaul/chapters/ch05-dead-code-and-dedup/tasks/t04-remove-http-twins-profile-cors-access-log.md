@@ -116,6 +116,6 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-http --all-targets --
 
 ## Acceptance Criteria
 
-- [ ] `rg -n "fn try_handle\b|handle_cpu_profile_sync|format_utc_clf_timestamp|fn resolve_allow_origin\b" src/rs/vertebra-http` prints nothing.
-- [ ] `impl CorsOffloadConfig` exposes `compile` as its only public method.
-- [ ] The targeted unit and integration tests and Clippy pass with `--locked`.
+- [x] `rg -n "fn try_handle\b|handle_cpu_profile_sync|format_utc_clf_timestamp|fn resolve_allow_origin\b" src/rs/vertebra-http` prints nothing.
+- [x] `impl CorsOffloadConfig` exposes `compile` as its only public method.
+- [x] The targeted unit and integration tests and Clippy pass with `--locked`.

@@ -61,31 +61,9 @@ Fix two client-side runtime inefficiencies:
 ## Contracts & Edge Cases
 
 - **`src/ts/vertebra-client/src/svelte/index.ts`**:
-  - Remove the unused `derived` import from `"svelte/store"`, keeping `{ type Readable, writable }`.
-  - Add helper:
-    ```ts
-    function selectField<TState, TValue>(
-      source: Readable<TState>,
-      selector: (state: TState) => TValue,
-    ): Readable<TValue> {
-      return {
-        subscribe(run: (value: TValue) => void): () => void {
-          let hasValue = false;
-          let current!: TValue;
-          return source.subscribe((state) => {
-            const next = selector(state);
-            if (!hasValue || !Object.is(current, next)) {
-              hasValue = true;
-              current = next;
-              run(next);
-            }
-          });
-        },
-      };
-    }
-    ```
-  - Use `selectField(state, (current) => current.data)`, `selectField(state, (current) => current.loading)`, and `selectField(state, (current) => current.error)` in `createQuery`, and `selectField` for `loading` and `error` in `createMutation`.
-  - Initial `subscribe` emits synchronously (`hasValue` starts `false`), keeping `svelte/store`'s `get(...)` contract intact.
+  - Implement `selectField` with `derived` and an `Object.is` identity check. Svelte queues invalidations before delivering changes to the combined stores.
+  - Use selectors for data, loading and error on queries, and loading and error on mutations. Initial subscription is synchronous.
+  - Combining loading and data on success, or loading and error on failure, emits a single coherent completion snapshot.
   - When `refresh()` sets `loading: true` (`onStart`) or `error: err` (`onError`) without replacing `data`, `Object.is(current, next)` is `true` and `query.data` emits zero duplicate notifications even when `data` is a non-null object.
 - **`src/ts/vertebra-client/src/store/index.ts`**:
   - Remove `this.loadPersistence()` and the eager constructor scan.

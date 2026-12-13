@@ -77,5 +77,5 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/adapters/test_oracl
 
 ## Acceptance Criteria
 
-- [ ] Both Oracle ADK mixins inherit shared CRUD SQL builders via `ADKSQLDialect(placeholder="colon", named_params=True, limit_style="offset_fetch")`.
-- [ ] `ruff`, `mypy`, and `test_oracle.py` pass cleanly.
+- [x] Both Oracle ADK mixins inherit shared CRUD SQL builders via `ADKSQLDialect(placeholder="colon", named_params=True, limit_style="offset_fetch")`.
+- [x] `ruff`, `mypy`, and `test_oracle.py` pass cleanly.

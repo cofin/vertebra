@@ -84,6 +84,6 @@ uv run --no-sync mypy src/py/vertebra/framework/params/_request.py src/py/verteb
 
 ## Acceptance Criteria
 
-- [ ] `_parse_query_dict` and `_parse_query_multi_dict` take the split fast path when `"%"` and `"+"` are absent and match `parse_qsl` on every edge case.
-- [ ] `CompressionMiddleware` caches resolved compression backend callables once in `__init__`.
-- [ ] Pytest, Ruff, and Mypy checks pass with zero errors.
+- [x] `_parse_query_dict` and `_parse_query_multi_dict` take the split fast path when `"%"` and `"+"` are absent and match `parse_qsl` on every edge case.
+- [x] `CompressionMiddleware` caches resolved compression backend callables once in `__init__`.
+- [x] Pytest, Ruff, and Mypy checks pass with zero errors.

@@ -31,7 +31,7 @@ plan_commit: adc70241
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: 298148e2
+commit: "298148e2"
 sources:
   - id: sqlite-value
     resource: "repo:src/rs/vertebra-sqlite/src/value.rs::SqliteValue"
@@ -148,9 +148,9 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/sqlite/test_driver.py -q -
 
 ## Acceptance Criteria
 
-- [ ] `vertebra-sqlite/src/value.rs` caches its JSON bind encoder in `PyOnceLock` with zero per-bind `py.import("json")` calls.
-- [ ] `SyncSQLiteClient` and `AsyncSQLiteClient` expose `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and `json_decode_mode="raw"`.
-- [ ] `_sqlite.pyi` passes `stubtest` and all Rust and Python SQLite unit tests pass.
+- [x] `vertebra-sqlite/src/value.rs` caches its JSON bind encoder in `PyOnceLock` with zero per-bind `py.import("json")` calls.
+- [x] `SyncSQLiteClient` and `AsyncSQLiteClient` expose `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and `json_decode_mode="raw"`.
+- [x] `_sqlite.pyi` passes `stubtest` and all Rust and Python SQLite unit tests pass.
 
 ## Notes & Discoveries
 

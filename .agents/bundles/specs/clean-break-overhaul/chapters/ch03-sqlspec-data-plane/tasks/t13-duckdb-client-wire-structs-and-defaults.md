@@ -135,9 +135,9 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/duckdb/test_driver.py -q -
 
 ## Acceptance Criteria
 
-- [ ] `SyncDuckDBClient(":memory:")` and `AsyncDuckDBClient(":memory:")` default `parquet_metadata_cache`, `httpfs_connection_caching`, and `enable_http_metadata_cache` to `false` and load neither `parquet` nor `httpfs`.
-- [ ] Both clients expose `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and `json_decode_mode="raw"`.
-- [ ] `cargo clippy -D warnings`, `cargo test -p vertebra-duckdb`, and `test_driver.py` pass.
+- [x] `SyncDuckDBClient(":memory:")` and `AsyncDuckDBClient(":memory:")` default `parquet_metadata_cache`, `httpfs_connection_caching`, and `enable_http_metadata_cache` to `false` and load neither `parquet` nor `httpfs`.
+- [x] Both clients expose `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and `json_decode_mode="raw"`.
+- [x] `cargo clippy -D warnings`, `cargo test -p vertebra-duckdb`, and `test_driver.py` pass.
 
 ## Notes & Discoveries
 

@@ -95,7 +95,7 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http --features tls,htt
 
 ## Acceptance Criteria
 
-- [ ] `IdleTimeoutStream` forwards `is_write_vectored` and `poll_write_vectored` and tracks activity on `n > 0`.
-- [ ] `CompressionOffloadConfig` reuses thread-local zstd and gzip compressor state with bounded scratch memory while matching `minimum_size` and live header behavior.
-- [ ] `tls.rs` strips untrusted proxy headers in a single `headers.keys()` bitmask pass preserving the unconditional 6-header identity vs conditional forwarding-header split.
-- [ ] `cargo test -p vertebra-http --features tls,http3,compression` passes with zero warnings.
+- [x] `IdleTimeoutStream` forwards `is_write_vectored` and `poll_write_vectored` and tracks activity on `n > 0`.
+- [x] `CompressionOffloadConfig` reuses thread-local zstd and gzip compressor state with bounded scratch memory while matching `minimum_size` and live header behavior.
+- [x] `tls.rs` strips untrusted proxy headers in a single `headers.keys()` bitmask pass preserving the unconditional 6-header identity vs conditional forwarding-header split.
+- [x] `cargo test -p vertebra-http --features tls,http3,compression` passes with zero warnings.

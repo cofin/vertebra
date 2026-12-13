@@ -4,7 +4,7 @@ flow_id: clean-break-overhaul
 title: "Vertebra Clean-Break Overhaul"
 description: "Single consolidated clean-break PR closing 19 open issues across Wire Protocol v2, native routing, serializers, direct DB-to-HTTP SQLSpec serialization, runtime performance headroom, dead code removal, monolith splits, dev HMR, TypeScript SDK, and annotation cleanup."
 status: stable
-state: active
+state: completed
 has_chapters: true
 chapters:
   - ch02-serializers-bridge-caches
@@ -15,8 +15,8 @@ chapters:
   - ch07-frontend-hmr-and-ts-sdk
   - ch06-monolith-rewrites
   - ch08-annotations-docs-verification
-current_chapter: ch08-annotations-docs-verification
-current_task: ch08:t01
+current_chapter: null
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -24,7 +24,9 @@ parent_prd: null
 plan_revision: 4
 plan_commit: ea74084
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_chapter: ch08-annotations-docs-verification
+last_reviewed_commit: "8847377d"
+last_verified_checkpoint: "8847377d"
 created_at: "2026-12-12T16:47:26Z"
 tags:
   - architecture
@@ -141,7 +143,7 @@ sources:
 - Breaking changes are approved across wire layouts, dead shims, module paths, and serializer defaults. Every product feature stays intact, including all 18 `@vertebra/client/src/index.ts` root exports[^ts-index] and wired TLS XFCC/DER and WebSocket mount fields[^http-tls][^http-server].
 - `ch01` delivers Wire Protocol v2 (24-byte SHM response frame, 64-byte `TransportNode`, two PyO3 submit functions) and PyO3 `matchit` `Router` replacing `server/_route_matcher.py`[^ring-pair][^transport-node][^http-routing]. It also lands Litestar path normalization, parameterized mounts, flattened mounted routes, unified discovery, and WebSocket bridge fixes[^py-ws-bridge].
 - `ch02` bumps `msgspec>=0.23.0`, unifies thread-local serializer pools, and cuts buffer copies[^serializers-json]. It rebuilds `msgspec_bridge.rs` with L1/L2 caches and `ColumnPermutationPlan` hydration, and flips `BaseStruct`/`FrozenBaseStruct` to `gc=True` with an explicit `gc=False` audit[^msgspec-bridge][^typing-structs].
-- `ch03` delivers direct DB-to-HTTP SQLSpec serialization (`execute(..., return_format='json_bytes'|'msgpack_bytes')` returning zero-copy `RawJsonResponse`/`RawMsgPackResponse`) plus `json_decode_mode='raw'`[^sqlspec-driver][^py-response]. It also makes `SQLSpecPlugin` route-scoped and lock-free on `DIContext` and removes driver copy overhead[^sqlspec-plugin].
+- `ch03` delivers direct DB-to-HTTP SQLSpec serialization (`execute(..., return_format='json_bytes'|'msgpack_bytes')` returning zero-copy `RawJsonResponse`/`RawMsgPackResponse`) plus `json_decode_mode='raw'`[^sqlspec-driver][^py-response]. It also makes `SQLSpecPlugin` route-scoped on `DIContext` and removes driver copy overhead[^sqlspec-plugin].
 - `ch04` folds in measured performance headroom across DuckDB `prepare_cached`, SQLite metadata caches, 2-hop async driver hand-offs, and local storage root caching[^perf-research][^alloc-research][^duckdb-exec][^sqlite-client]. It also adds HTTP ingress vectored writes, compressor reuse, Python dispatch fast paths, and benchmark parity.
 - `ch05` deletes dead Rust, Python, and build code including the unused 17 MiB startup `BatchWriter` allocation and consolidates 6,674 LOC of duplicated SQL queue stores into `db/driver/_sql_queue.py` plus unified KV stores[^core-bridge][^sql-queues].
 - `ch06` splits Python and Rust monoliths into cohesive packages and `tests.rs` submodules following Vertebra layout rules with zero inline Python `#` comments[^framework-app][^py-responses].
@@ -199,7 +201,7 @@ This specification consolidates all eight workstreams into one clean-break PR on
 3. **Direct DB-to-HTTP SQLSpec Data Plane (`ch03`)**:
    - **Zero-Copy Response Buffers**: `RawJsonResponse` and `RawMsgPackResponse` are immutable PyO3 classes in `vertebra-py/src/response.rs` owning a Rust `Bytes` payload. Each exports a read-only PEP 3118 buffer (`__buffer__`), provides `to_fastpath_tuple(status, headers)`, and registers in `_DIRECT_SUBMIT_TYPES` so worker dispatch submits without copying into Python `bytes`[^py-response][^py-responses].
    - **Direct Wire Encoding**: A shared `RowWireEncoder` trait in `vertebra-db` streams native database columns directly into a `Vec<u8>` JSON or MessagePack buffer inside `py.detach(|| ...)`, implemented in `vertebra-postgres`, `vertebra-sqlite`, and `vertebra-duckdb` plus `ArrowCursor.to_json_buffer()` and `ArrowCursor.to_msgpack_buffer()`. `BaseSyncDriver.execute(..., return_format="json_bytes" | "msgpack_bytes")` and `BaseAsyncDriver.execute(...)` return `RawJsonResponse` or `RawMsgPackResponse` directly[^sqlspec-driver]. `json_decode_mode="raw"` returns `msgspec.Raw` verbatim for JSON, JSONB, `row_to_json`, and `json_agg` columns, paired with `select_raw_json_value()`.
-   - **Route-Scoped Lock-Free `SQLSpecPlugin`**: At app freeze, `SQLSpecPlugin` inspects each compiled route's resolved DI dependency graph. Routes that do not request a SQLSpec session or connection incur zero plugin hooks and zero locks. DB routes receive a pre-bound teardown callback storing active session handles directly on `DIContext` with pre-bound sync or async commit/rollback callables, removing app-global `before_send` and `self._lock`[^sqlspec-plugin].
+   - **Route-Scoped `SQLSpecPlugin`**: At app freeze, `SQLSpecPlugin` inspects each compiled route's resolved DI dependency graph. Direct, transitive and dynamic `DIContext` access enable status capture. Session checkout registers a closer under the request scope lock. Commit, rollback and manager exit execute without holding a plugin-wide lock[^sqlspec-plugin].
 
 4. **Performance Headroom & Clean-Break Removals (`ch04`, `ch05`, `ch06`)**:
    - **DuckDB Statement Cache**: `Connection::prepare_cached` in `vertebra-duckdb/src/exec.rs` reuses prepared statements with bypass and invalidation on multi-statement SQL, whitespace boundaries, DDL (`ALTER`/`DROP`/`SET` schema), rollback, and Arrow bulk load[^duckdb-exec]. Cache capacity respects `statement_cache_size` plus row and byte limits, and `:memory:` connections skip `parquet`/`httpfs` autoload[^alloc-research].
@@ -315,12 +317,12 @@ Work is partitioned into eight cohesive chapters coordinated through [the chapte
 
 - [x] [eb524a03] ch02-serializers-bridge-caches — `msgspec>=0.23.0`, Unified Serializer Pool, L1/L2 `msgspec_bridge.rs`, Vectorcall Hydration & Struct GC Safety (chapters/ch02-serializers-bridge-caches/spec.md)
 - [x] [67bd21a8] ch01-wire-routing-discovery — Wire Protocol v2, PyO3 `matchit` Router, Discovery, Ingress TLS/WS Wiring & WS Bridge (chapters/ch01-wire-routing-discovery/spec.md)
-- [x] [81942fa8] ch03-sqlspec-data-plane — Route-Scoped Lock-Free `SQLSpecPlugin`, Direct DB-to-HTTP `RawJsonResponse`/`RawMsgPackResponse` & Driver/Pipeline Cleanups (chapters/ch03-sqlspec-data-plane/spec.md)
+- [x] [81942fa8] ch03-sqlspec-data-plane — Route-Scoped `SQLSpecPlugin`, Direct DB-to-HTTP `RawJsonResponse`/`RawMsgPackResponse` & Driver/Pipeline Cleanups (chapters/ch03-sqlspec-data-plane/spec.md)
 - [x] [ab00b396] ch04-runtime-drivers-ingress-perf — DuckDB `prepare_cached`, SQLite Caches, 2-Hop Async Drivers, Storage & Ingress Fast Paths, Benchmark Parity (chapters/ch04-runtime-drivers-ingress-perf/spec.md)
 - [x] [f05a5da2] ch05-dead-code-and-dedup — 17 MiB `BatchWriter` & Dead Code Removal, 6,674 LOC SQL Queue Consolidation, KV Store & Helper Dedup (chapters/ch05-dead-code-and-dedup/spec.md)
 - [x] [6be10342] ch07-frontend-hmr-and-ts-sdk — Unified Rust Dev HMR, Import-Map Subpath Fix & `@vertebra/client` Clean-Break Overhaul (chapters/ch07-frontend-hmr-and-ts-sdk/spec.md)
 - [x] [7db01c75] ch06-monolith-rewrites — Cohesive Python Package Splits, Rust Module Splits & `tests.rs` Extraction (chapters/ch06-monolith-rewrites/spec.md)
-- [~] ch08-annotations-docs-verification — Repo-Wide Future-Annotations Removal (`#355`), `#352`/`#353` Stability, OKF Knowledge/ADRs, Changelog & Full Release Check (chapters/ch08-annotations-docs-verification/spec.md)
+- [x] [8847377d] ch08-annotations-docs-verification — Repo-Wide Future-Annotations Removal (`#355`), `#352`/`#353` Stability, OKF Knowledge/ADRs, Changelog & Full Release Check (chapters/ch08-annotations-docs-verification/spec.md)
 
 ### Execution Order
 
@@ -361,10 +363,10 @@ make bench-ft
 make bench
 ```
 
-## 6. Current State & Remaining Plan Snapshot
+## 6. Verification
 
-- The next chapter is `ch08-annotations-docs-verification`. The task worksheets track implementation commits and the chapter specs record reviews.
-- **Path Contract (`#356`)**: `Request.path` is normalized for native handlers; `Request.raw_path` is the bytes as sent; ASGI `scope["path"]`, WSGI `PATH_INFO`, and framework URL matching use the path as sent, so mounted and primary ASGI and WSGI apps keep their own trailing-slash rules.
-- The routing chapter covers guard arguments and OpenAPI dependency declarations informed by Litestar PRs #5361 and #4896.
-- Check each remaining chapter against the current symbols before implementation. Annotations, documentation and verification remain.
-- The branch targets #339–#356 and #359. Track #360–#375 separately except where their behavior overlaps the contracts above.
+The staged release gate covers all 17 native modules, lint and type checks, 2,376 Rust tests, 381 TypeScript tests and 20,348 Python tests with 542 skips. The locked SQLSpec 0.76.0 wheel emits 142 deprecation warnings. The compiled SQLSpec patch at the same tree as `2181f9a6` passes the full Python suite with zero warnings. Both upstream regression probes pass with that wheel.
+
+All 17 modules retain GIL-disabled execution on 3.14.10t and 3.15.2t. Each interpreter passes the 169-test GIL and hot-path gate with zero skips. Linux-specific shared memory checks require Linux CI.
+
+The release comparison uses the same host, records both release profiles and reports concurrent compilation. All 17 staged wheels pass native module isolation checks. The final release reinstallation and packaging run continues independently at user request. The PR draft and ignored benchmark output hold the measurements. The separate benchmark plan remains pending.

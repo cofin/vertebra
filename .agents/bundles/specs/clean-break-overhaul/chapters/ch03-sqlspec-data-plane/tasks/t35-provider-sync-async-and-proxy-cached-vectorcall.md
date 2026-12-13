@@ -140,9 +140,9 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/test_proxy.py -q --
 
 ## Acceptance Criteria
 
-- [ ] `SQLSpecSyncProvider` and `SQLSpecAsyncProvider` emit positional `list[list[Any]]` rows across `execute`, `select`, `select_one`, and `stream_fetch`.
-- [ ] `ProxySyncDriver` and `ProxyAsyncDriver` register `set_cached_statement_executor` using `BaseSyncDriver._run_cached_statement` / `BaseAsyncDriver._run_cached_statement` and `_map_proxy_exception`, hydrate `msgspec.Struct` via `hydrate_rows_vectorcall(schema_type, ...)` / `hydrate_one_vectorcall(schema_type, ...)` (inline) and `ArrowCursor.to_structs` (spilled), and declare `@overload` `execute(..., return_format=..., response_status=200)` plus `select_raw_json_value(..., response_status=200)` passing `mypy`.
-- [ ] `ruff check`, `mypy`, and `test_proxy.py` pass.
+- [x] `SQLSpecSyncProvider` and `SQLSpecAsyncProvider` emit positional `list[list[Any]]` rows across `execute`, `select`, `select_one`, and `stream_fetch`.
+- [x] `ProxySyncDriver` and `ProxyAsyncDriver` register `set_cached_statement_executor` using `BaseSyncDriver._run_cached_statement` / `BaseAsyncDriver._run_cached_statement` and `_map_proxy_exception`, hydrate `msgspec.Struct` via `hydrate_rows_vectorcall(schema_type, ...)` / `hydrate_one_vectorcall(schema_type, ...)` (inline) and `ArrowCursor.to_structs` (spilled), and declare `@overload` `execute(..., return_format=..., response_status=200)` plus `select_raw_json_value(..., response_status=200)` passing `mypy`.
+- [x] `ruff check`, `mypy`, and `test_proxy.py` pass.
 
 ## Notes & Discoveries
 

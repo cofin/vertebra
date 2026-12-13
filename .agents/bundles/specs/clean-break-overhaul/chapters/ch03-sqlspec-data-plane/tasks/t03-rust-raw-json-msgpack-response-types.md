@@ -157,9 +157,9 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-py response -q
 
 ## Acceptance Criteria
 
-- [ ] `RawJsonResponse` (`"application/json"`) and `RawMsgPackResponse` (`"application/x-msgpack"`) are exported from `vertebra._vertebra` with PEP 3118 read-only buffer protocol, `buffer_view()`, `memoryview`-returning `to_fastpath_tuple`, and `_from_bytes_capsule`.
-- [ ] `asgi/finalize.rs` submits `RawJsonResponse` and `RawMsgPackResponse` directly from `Bytes` without intermediate `PyBytes` allocation.
-- [ ] `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test -p vertebra-py` pass.
+- [x] `RawJsonResponse` (`"application/json"`) and `RawMsgPackResponse` (`"application/x-msgpack"`) are exported from `vertebra._vertebra` with PEP 3118 read-only buffer protocol, `buffer_view()`, `memoryview`-returning `to_fastpath_tuple`, and `_from_bytes_capsule`.
+- [x] `asgi/finalize.rs` submits `RawJsonResponse` and `RawMsgPackResponse` directly from `Bytes` without intermediate `PyBytes` allocation.
+- [x] `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test -p vertebra-py` pass.
 
 ## Notes & Discoveries
 

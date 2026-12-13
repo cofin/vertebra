@@ -6,7 +6,7 @@ title: "Author ADR-008 (Wire Protocol v2) and ADR-009 (Flattened Native Routing)
 description: "Write OKF v0.3 Architectural Decision Records adr-008-wire-protocol-v2.md and adr-009-flattened-native-routing.md under .agents/bundles/knowledge/decisions/ citing live ch01 symbols and commits."
 worksheet_format: full
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: documentation_validation
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: a053cd41
 sources:
   - id: adr-007
     resource: "repo:.agents/bundles/knowledge/decisions/adr-007-agent-streams-on-the-ingress-sse-hub.md"
@@ -70,7 +70,7 @@ Out of scope: ADR-010 and ADR-011 (`ch08:t32`) and index linking (`ch08:t33`).
 ### `.agents/bundles/knowledge/decisions/adr-008-wire-protocol-v2.md`
 
 - Frontmatter: `type: Decision`, `title: "ADR-008: Wire Protocol v2"`, `description`, `status: stable`, `tags: [decisions, adr, wire-protocol, ipc, shm]`, `generated`, `verified` (with `verified[0].at >= generated.at` and verified `ch01`/`ch06` implementation commit SHA), and `sources` pointing strictly to live post-`ch06` `repo:` paths.
-- Truth block (`<= 40` lines, inline source citations referencing `sources[].id`, zero manual footnote definitions):
+- Truth block (`<= 40` lines, inline source citations referencing `sources[].id`, source footnotes generated from the frontmatter):
   - 24-byte `VRE2` (`0x56_52_45_32`) unified SHM response frame replacing the 20-byte `VRES` / 22-byte `VRSF` split, keeping `flags: u16` intact on small and `VROV` overflow frames (`#359`).
   - 64-byte `#[repr(C)]` `TransportNode` carrying `custom_method_len: u8` (`METHOD_TAG_CUSTOM = 255`) in the data slab after `peer_addr` (`#346`), verified by compile-time `size_of::<TransportNode>() == 64`.
   - Two-function PyO3 submit surface (`submit_batch_raw`, `submit_stream_frame`), `init_transport(mode)` without dead sizing args/env vars, and fail-loud `BatchBridge` error propagation.
@@ -90,7 +90,7 @@ Out of scope: ADR-010 and ADR-011 (`ch08:t32`) and index linking (`ch08:t33`).
 ## Edge Cases & Error Semantics
 
 - Confirm every `sources[].resource` points to the exact file path existing on disk after `ch06` splits (`transport/mod.rs` vs `transport/`, `bridge.rs` vs `bridge/`, `framework/app/`).
-- Zero standalone `---` rules in Markdown bodies, zero manual footnote definitions, zero retired vocabulary words, and zero exclamation marks.
+- Zero standalone `---` rules in Markdown bodies, source footnotes generated from the frontmatter, zero retired vocabulary words, and zero exclamation marks.
 
 ## Public-Seam Test Blueprint
 
@@ -104,8 +104,8 @@ uv run --no-sync python -c 'from pathlib import Path; import sys; from tools.scr
 
 ## Acceptance Criteria
 
-- [ ] `adr-008-wire-protocol-v2.md` and `adr-009-flattened-native-routing.md` exist with valid OKF v0.3 `Decision` frontmatter (`verified[0].at >= generated.at`), bounded truth blocks, live `repo:` `sources`, and inline source citations.
-- [ ] Targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0` with zero errors on both files.
+- [x] `adr-008-wire-protocol-v2.md` and `adr-009-flattened-native-routing.md` exist with valid OKF v0.3 `Decision` frontmatter (`verified[0].at >= generated.at`), bounded truth blocks, live `repo:` `sources`, and inline source citations.
+- [x] Targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0` with zero errors on both files.
 
 ## Notes & Discoveries
 

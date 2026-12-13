@@ -151,10 +151,10 @@ uv run --no-sync pytest src/py/tests/unit/server/test_dispatch_handler_spec.py -
 
 ## Acceptance Criteria
 
-- [ ] `_CompiledHandlerPlan.capture_response_status` is `True` only when the app-state plugin reports the route.
-- [ ] All nine request-scoped invokers record `_direct_submit_status(result, plan.status_code)` on `req_ctx` before the scope exits when the flag is set.
-- [ ] A guard dependency with `is_subgraph_context_aware` keeps the route off the sync-fast guarded invoker.
-- [ ] The listed tests, `ruff check`, and `mypy` pass.
+- [x] `_CompiledHandlerPlan.capture_response_status` is `True` only when the app-state plugin reports the route.
+- [x] All nine request-scoped invokers record `_direct_submit_status(result, plan.status_code)` on `req_ctx` before the scope exits when the flag is set.
+- [x] A guard dependency with `is_subgraph_context_aware` keeps the route off the sync-fast guarded invoker.
+- [x] The listed tests, `ruff check`, and `mypy` pass.
 
 ## Notes & Discoveries
 

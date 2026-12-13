@@ -75,5 +75,5 @@ uv run --no-sync pytest src/py/tests/unit/agent/mcp/test_composition_and_openapi
 
 ## Acceptance Criteria
 
-- [ ] Zero duplicated SSRF IP guard logic remains anywhere in `src/py/vertebra/agent/mcp/`.
-- [ ] `ruff`, `mypy`, and `test_composition_and_openapi.py` pass cleanly.
+- [x] Zero duplicated SSRF IP guard logic remains anywhere in `src/py/vertebra/agent/mcp/`.
+- [x] `ruff`, `mypy`, and `test_composition_and_openapi.py` pass cleanly.

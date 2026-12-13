@@ -123,5 +123,5 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/adapters/test_mysql
 
 ## Acceptance Criteria
 
-- [ ] Zero `sqlspec.utils.serializers` imports remain in `mysql/adk/`, `mssql/adk/`, and `spanner/adk/{_common,artifact,memory}.py`.
-- [ ] `ruff check`, `mypy`, and all three test suites pass.
+- [x] Zero `sqlspec.utils.serializers` imports remain in `mysql/adk/`, `mssql/adk/`, and `spanner/adk/{_common,artifact,memory}.py`.
+- [x] `ruff check`, `mypy`, and all three test suites pass.

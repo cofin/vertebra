@@ -139,9 +139,9 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-core -p vertebra-db -
 
 ## Acceptance Criteria
 
-- [ ] `CompletionDrainer::__call__` performs one eventfd read (`drain_into`) and one `is_future_cancelled` check per item, and `ensure_completion_ring` interns `attr_name`.
-- [ ] `spawn_blocking_completion` (`-> PyResult<TaskAwaitable>`) and `spawn_blocking_completion_with_cancel` (`-> PyResult<Bound<'py, TaskAwaitable>>` with `OnCancel`) execute in 2 hops with `(map_ok, map_err)`, `catch_unwind` panic mapping, and `on_unawaited_drop` wiring, and are re-exported from `vertebra-db`.
-- [ ] `cargo test -p vertebra-core -p vertebra-db` and Clippy pass.
+- [x] `CompletionDrainer::__call__` performs one eventfd read (`drain_into`) and one `is_future_cancelled` check per item, and `ensure_completion_ring` interns `attr_name`.
+- [x] `spawn_blocking_completion` (`-> PyResult<TaskAwaitable>`) and `spawn_blocking_completion_with_cancel` (`-> PyResult<Bound<'py, TaskAwaitable>>` with `OnCancel`) execute in 2 hops with `(map_ok, map_err)`, `catch_unwind` panic mapping, and `on_unawaited_drop` wiring, and are re-exported from `vertebra-db`.
+- [x] `cargo test -p vertebra-core -p vertebra-db` and Clippy pass.
 
 ## Notes & Discoveries
 

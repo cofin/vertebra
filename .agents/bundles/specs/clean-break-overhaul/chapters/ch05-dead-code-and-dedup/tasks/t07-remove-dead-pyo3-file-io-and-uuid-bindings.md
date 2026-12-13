@@ -85,6 +85,6 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-py --all-targets -- -
 
 ## Acceptance Criteria
 
-- [ ] `stream_file_chunks`, `FileRangeError`, `uuid4_str`, `uuid4_hex`, and `uuid7_str` are deleted from `vertebra-py`.
-- [ ] `read_file_range_sync` and `vertebra-core::id` remain intact and tested.
-- [ ] `cargo test -p vertebra-py` and Clippy pass cleanly.
+- [x] `stream_file_chunks`, `FileRangeError`, `uuid4_str`, `uuid4_hex`, and `uuid7_str` are deleted from `vertebra-py`.
+- [x] `read_file_range_sync` and `vertebra-core::id` remain intact and tested.
+- [x] `cargo test -p vertebra-py` and Clippy pass cleanly.

@@ -165,9 +165,9 @@ uv run --no-sync pytest src/py/tests/unit/db/test_arrow.py -q --tb=short
 
 ## Acceptance Criteria
 
-- [ ] Rust and Python `ArrowCursor` expose `to_json_buffer(status=200)`, `to_msgpack_buffer(status=200)`, and `to_structs(schema_type)` (delegating to `crate::msgspec_bridge::hydrate_rows_vectorcall`).
-- [ ] `NativeArrowCursor.write_ipc_to_shm` snapshots writable buffers under the GIL and writes read-only contiguous PEP 3118 buffers directly under `py.detach` with documented `// SAFETY:` invariants.
-- [ ] `python -m mypy.stubtest vertebra._vertebra`, `cargo clippy -D warnings`, `ruff check`, `mypy`, and `test_arrow.py` pass.
+- [x] Rust and Python `ArrowCursor` expose `to_json_buffer(status=200)`, `to_msgpack_buffer(status=200)`, and `to_structs(schema_type)` (delegating to `crate::msgspec_bridge::hydrate_rows_vectorcall`).
+- [x] `NativeArrowCursor.write_ipc_to_shm` snapshots writable buffers under the GIL and writes read-only contiguous PEP 3118 buffers directly under `py.detach` with documented `// SAFETY:` invariants.
+- [x] `python -m mypy.stubtest vertebra._vertebra`, `cargo clippy -D warnings`, `ruff check`, `mypy`, and `test_arrow.py` pass.
 
 ## Notes & Discoveries
 

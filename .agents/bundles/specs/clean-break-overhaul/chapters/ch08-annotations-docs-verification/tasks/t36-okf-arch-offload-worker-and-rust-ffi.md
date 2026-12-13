@@ -6,7 +6,7 @@ title: "Curate HTTP offload, worker PyO3 FFI, Rust FFI discipline, and PyO3 runt
 description: "Update protocol-and-offload-modules.md, pyo3-ffi-and-batch-dispatch.md, ffi-and-gil-discipline.md, and pyo3-and-python-runtime.md for vectored writes, compressor reuse, HMR keepalive, 2-function submit surface, Raw*Response, L1/L2/LRU msgspec_bridge, 2-hop async drivers, TestResponseSink, native mount hooks, and post-ch06 paths."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: documentation_validation
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: ac9f8e6
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: a053cd41
 sources:
   - id: http-offload
     resource: "repo:.agents/bundles/knowledge/architecture/http/protocol-and-offload-modules.md"
@@ -85,5 +85,5 @@ uv run --no-sync python -c 'from pathlib import Path; import sys; from tools.scr
 
 ## Acceptance Criteria
 
-- [ ] All four chapters accurately document offload, FFI, and free-threaded Rust bridge changes across `ch01`–`ch07` with `verified[0].at >= generated.at`.
-- [ ] Targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0` with zero broken `sources[].resource` entries and truth blocks `<= 40` lines.
+- [x] All four chapters accurately document offload, FFI, and free-threaded Rust bridge changes across `ch01`–`ch07` with `verified[0].at >= generated.at`.
+- [x] Targeted `ReviewSetupValidator` (`bundles`, `privacy`) exits `0` with zero broken `sources[].resource` entries and truth blocks `<= 40` lines.

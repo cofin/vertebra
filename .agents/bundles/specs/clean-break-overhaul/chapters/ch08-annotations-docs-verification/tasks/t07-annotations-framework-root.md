@@ -6,7 +6,7 @@ title: "Remove remaining future annotations across vertebra/framework"
 description: "Remove from __future__ import annotations from inertia, middleware, ssr, framework root modules, and ch06 split packages across src/py/vertebra/framework (#355), confirming zero matches in framework/."
 worksheet_format: compact
 status: stable
-state: in_progress
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on:
@@ -25,9 +25,9 @@ estimated_loc: 245
 plan_revision: 3
 plan_commit: ac9f8e6
 state_revision: 1
-claimed_by: codex:clean-break-ch08
-claimed_at: 2026-12-13T15:33:56Z
-commit: null
+claimed_by: null
+claimed_at: null
+commit: 30416beb
 sources:
   - id: fw-init
     resource: "repo:src/py/vertebra/framework/__init__.py"
@@ -88,5 +88,5 @@ uv run --no-sync pytest src/py/tests/unit/framework/test_app.py src/py/tests/uni
 
 ## Acceptance Criteria
 
-- [ ] Zero `from __future__ import annotations` lines remain anywhere under `src/py/vertebra/framework/`.
-- [ ] `ruff check`, `mypy`, `pyright`, and canonical framework tests exit `0`.
+- [x] Zero `from __future__ import annotations` lines remain anywhere under `src/py/vertebra/framework/`.
+- [x] `ruff check`, `mypy`, `pyright`, and canonical framework tests exit `0`.

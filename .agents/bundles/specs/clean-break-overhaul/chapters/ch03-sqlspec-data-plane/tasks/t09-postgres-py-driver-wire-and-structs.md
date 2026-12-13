@@ -155,9 +155,9 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/postgres/test_driver.py sr
 
 ## Acceptance Criteria
 
-- [ ] `SyncPostgreSQLDriver` and `AsyncPostgreSQLDriver` expose `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and `json_decode_mode`.
-- [ ] Pinned transaction and pooled autocommit routing both work and preserve IAM retry semantics.
-- [ ] `ruff check`, `mypy`, `test_driver.py`, and `test_types.py` pass.
+- [x] `SyncPostgreSQLDriver` and `AsyncPostgreSQLDriver` expose `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and `json_decode_mode`.
+- [x] Pinned transaction and pooled autocommit routing both work and preserve IAM retry semantics.
+- [x] `ruff check`, `mypy`, `test_driver.py`, and `test_types.py` pass.
 
 ## Notes & Discoveries
 

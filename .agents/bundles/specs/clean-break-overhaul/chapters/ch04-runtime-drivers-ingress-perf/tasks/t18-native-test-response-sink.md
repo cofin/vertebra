@@ -112,9 +112,9 @@ uv run --no-sync ruff check src/py/vertebra/_vertebra.pyi src/py/tests/unit/serv
 
 ## Acceptance Criteria
 
-- [ ] `TestResponseSink` captures native unary, batch, and stream submissions across threads, removes entries by `Arc::ptr_eq` identity in `__exit__`, and restores cleanly on exit or exception.
-- [ ] Uninstrumented production submissions check `TEST_SINK_DEPTH.load(Ordering::Acquire) > 0` with a `#[cold] #[inline(never)]` capture slow-path helper (zero nightly `unlikely(...)` calls and `RT-04`-compliant `Acquire`/`Release` pairing).
-- [ ] `cargo test -p vertebra-py` and Ruff pass cleanly (`make dev-ext EXT=core`, `mypy.stubtest vertebra._vertebra`, and `test_native_test_response_sink.py` run at the serialized `ch04:t22` rebuild checkpoint).
+- [x] `TestResponseSink` captures native unary, batch, and stream submissions across threads, removes entries by `Arc::ptr_eq` identity in `__exit__`, and restores cleanly on exit or exception.
+- [x] Uninstrumented production submissions check `TEST_SINK_DEPTH.load(Ordering::Acquire) > 0` with a `#[cold] #[inline(never)]` capture slow-path helper (zero nightly `unlikely(...)` calls and `RT-04`-compliant `Acquire`/`Release` pairing).
+- [x] `cargo test -p vertebra-py` and Ruff pass cleanly (`make dev-ext EXT=core`, `mypy.stubtest vertebra._vertebra`, and `test_native_test_response_sink.py` run at the serialized `ch04:t22` rebuild checkpoint).
 
 ## Notes & Discoveries
 

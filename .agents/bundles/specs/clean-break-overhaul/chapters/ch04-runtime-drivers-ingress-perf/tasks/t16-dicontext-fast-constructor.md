@@ -120,6 +120,6 @@ uv run --no-sync mypy src/py/vertebra/framework/di/_context.py src/py/vertebra/s
 
 ## Acceptance Criteria
 
-- [ ] `DIContext._create_fast` accepts `(cls, registry, scope, scope_index, *, parent=None, seeds=None, request_params=None)` and initializes all 16 real `__slots__` (including `_attachments`, `_response_status`, `_teardown_callbacks`) with lazy `MappingProxyType` on `.seeds`.
-- [ ] Compiled handler invokers (`_handler_spec.py`) and guard runners (`_guards.py`) use `DIContext._create_fast`.
-- [ ] Public `DIContext(...)` validation remains intact and Pytest, Ruff, and Mypy pass cleanly.
+- [x] `DIContext._create_fast` accepts `(cls, registry, scope, scope_index, *, parent=None, seeds=None, request_params=None)` and initializes all 16 real `__slots__` (including `_attachments`, `_response_status`, `_teardown_callbacks`) with lazy `MappingProxyType` on `.seeds`.
+- [x] Compiled handler invokers (`_handler_spec.py`) and guard runners (`_guards.py`) use `DIContext._create_fast`.
+- [x] Public `DIContext(...)` validation remains intact and Pytest, Ruff, and Mypy pass cleanly.

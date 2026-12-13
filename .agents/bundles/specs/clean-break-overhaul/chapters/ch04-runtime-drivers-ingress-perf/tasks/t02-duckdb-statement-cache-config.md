@@ -100,6 +100,6 @@ uv run --no-sync mypy src/py/vertebra/db/adapters/duckdb/_base.py
 
 ## Acceptance Criteria
 
-- [ ] `SyncDuckDBClient` and `AsyncDuckDBClient` accept `statement_cache_size` (default `256`) and expose the read-only getter.
-- [ ] `_native_client_kwargs` forwards the clamped `DuckDBConfig.statement_cache_size`, and `_duckdb.pyi` matches the Rust signature and getter on both classes.
-- [ ] `cargo test -p vertebra-duckdb`, Clippy, Ruff, and Mypy pass. The rebuild, `mypy.stubtest vertebra._duckdb`, and `test_config.py` execution happen in `ch04:t08`.
+- [x] `SyncDuckDBClient` and `AsyncDuckDBClient` accept `statement_cache_size` (default `256`) and expose the read-only getter.
+- [x] `_native_client_kwargs` forwards the clamped `DuckDBConfig.statement_cache_size`, and `_duckdb.pyi` matches the Rust signature and getter on both classes.
+- [x] `cargo test -p vertebra-duckdb`, Clippy, Ruff, and Mypy pass. The rebuild, `mypy.stubtest vertebra._duckdb`, and `test_config.py` execution happen in `ch04:t08`.

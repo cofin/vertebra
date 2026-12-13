@@ -76,6 +76,6 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/postgres/test_queue.py -q 
 
 ## Acceptance Criteria
 
-- [ ] `SyncPostgresQueueStore` and `AsyncPostgresQueueStore` inherit from `BaseSyncSqlQueueStore` / `BaseAsyncSqlQueueStore`.
-- [ ] `src/py/vertebra/db/adapters/postgres/queue.py` shrinks substantially by removing duplicated CRUD methods while keeping zero inline `#` comments.
-- [ ] `ruff`, `mypy`, and `test_queue.py` pass cleanly.
+- [x] `SyncPostgresQueueStore` and `AsyncPostgresQueueStore` inherit from `BaseSyncSqlQueueStore` / `BaseAsyncSqlQueueStore`.
+- [x] `src/py/vertebra/db/adapters/postgres/queue.py` shrinks substantially by removing duplicated CRUD methods while keeping zero inline `#` comments.
+- [x] `ruff`, `mypy`, and `test_queue.py` pass cleanly.

@@ -116,9 +116,9 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/postgres/test_single_call.
 
 ## Acceptance Criteria
 
-- [ ] `SyncPostgresClient` and `AsyncPostgresClient` expose `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and `json_decode_mode` on single-call query methods.
-- [ ] Sync and async wire encoding runs outside the GIL and returns zero-copy `RawJsonResponse` / `RawMsgPackResponse` via `RawBytesCapsule`.
-- [ ] `cargo clippy -D warnings`, `cargo test -p vertebra-postgres`, and `test_single_call.py` pass.
+- [x] `SyncPostgresClient` and `AsyncPostgresClient` expose `fetch_json_bytes`, `fetch_msgpack_bytes`, `fetch_raw_json_value`, `fetch_structs`, and `json_decode_mode` on single-call query methods.
+- [x] Sync and async wire encoding runs outside the GIL and returns zero-copy `RawJsonResponse` / `RawMsgPackResponse` via `RawBytesCapsule`.
+- [x] `cargo clippy -D warnings`, `cargo test -p vertebra-postgres`, and `test_single_call.py` pass.
 
 ## Notes & Discoveries
 

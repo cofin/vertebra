@@ -108,6 +108,6 @@ uv run --no-sync pytest src/py/tests/unit/framework/test_email_providers.py src/
 
 ## Acceptance Criteria
 
-- [ ] `Route.with_prefix` (including `- with_prefix` in `docs/reference/vertebra/application.md`), `EmailService.send_with_receipt` / `str` compat shim, and `MemoryQueueBackend.release_identity` are deleted.
-- [ ] `EmailService.send(message)` returns `EmailReceipt` directly across direct, queued, and Django mail callers.
-- [ ] `ruff`, `mypy`, and all four test suites pass cleanly.
+- [x] `Route.with_prefix` (including `- with_prefix` in `docs/reference/vertebra/application.md`), `EmailService.send_with_receipt` / `str` compat shim, and `MemoryQueueBackend.release_identity` are deleted.
+- [x] `EmailService.send(message)` returns `EmailReceipt` directly across direct, queued, and Django mail callers.
+- [x] `ruff`, `mypy`, and all four test suites pass cleanly.

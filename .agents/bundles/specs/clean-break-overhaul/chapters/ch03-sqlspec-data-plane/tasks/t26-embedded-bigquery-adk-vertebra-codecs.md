@@ -117,5 +117,5 @@ uv run --no-sync pytest src/py/tests/unit/extensions/sqlspec/adapters/test_sqlit
 
 ## Acceptance Criteria
 
-- [ ] Zero `sqlspec.utils.serializers` imports remain across SQLite, DuckDB, and BigQuery ADK stores.
-- [ ] `ruff check`, `mypy`, and all three test suites pass.
+- [x] Zero `sqlspec.utils.serializers` imports remain across SQLite, DuckDB, and BigQuery ADK stores.
+- [x] `ruff check`, `mypy`, and all three test suites pass.

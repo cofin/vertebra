@@ -113,6 +113,6 @@ uv run --no-sync pytest src/py/tests/unit/ffi/test_ffi.py -q --tb=short
 
 ## Acceptance Criteria
 
-- [ ] All 7 dead `_vertebra` functions are absent from both `vertebra._vertebra` and `src/py/vertebra/_vertebra.pyi`.
-- [ ] `make dev-ext EXT=core` and `mypy.stubtest vertebra._vertebra` exit 0.
-- [ ] `vertebra-py` Cargo tests and `test_ffi.py` pass cleanly.
+- [x] All 7 dead `_vertebra` functions are absent from both `vertebra._vertebra` and `src/py/vertebra/_vertebra.pyi`.
+- [x] `make dev-ext EXT=core` and `mypy.stubtest vertebra._vertebra` exit 0.
+- [x] `vertebra-py` Cargo tests and `test_ffi.py` pass cleanly.

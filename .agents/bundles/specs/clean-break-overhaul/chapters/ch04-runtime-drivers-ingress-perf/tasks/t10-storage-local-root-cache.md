@@ -85,6 +85,6 @@ uv run --no-sync mypy src/py/vertebra/storage/_store.py
 
 ## Acceptance Criteria
 
-- [ ] `_BaseObjectStore.__slots__` declares `"_local_root_resolved"` and `"_local_root_prefix"`, and `_BaseObjectStore.__init__` populates both once per store.
-- [ ] `_resolve_local` enforces realpath containment against `..`, sibling-prefix paths, and escaping symlinks without per-call `self._local_root.resolve()`.
-- [ ] Pytest, Ruff, and Mypy checks pass with zero errors.
+- [x] `_BaseObjectStore.__slots__` declares `"_local_root_resolved"` and `"_local_root_prefix"`, and `_BaseObjectStore.__init__` populates both once per store.
+- [x] `_resolve_local` enforces realpath containment against `..`, sibling-prefix paths, and escaping symlinks without per-call `self._local_root.resolve()`.
+- [x] Pytest, Ruff, and Mypy checks pass with zero errors.
