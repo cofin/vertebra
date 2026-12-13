@@ -454,6 +454,20 @@ def test_comparator_check_allows_slower_duckdb_case() -> None:
     assert outcomes[0].reason == COMPARATOR_ALLOW_LIST["vertebra-duckdb-sync"]
 
 
+def test_comparator_check_fails_slower_sqlspec_duckdb_case() -> None:
+    """The SQLSpec adapter must meet the upstream DuckDB session median."""
+    report = _report(
+        "sqlspec:duckdb",
+        [
+            ("point_select_1", "vertebra-sqlspec-duckdb-sync", 0.25),
+            ("point_select_1", "sqlspec-duckdb-sync", 0.20),
+        ],
+    )
+    (outcome,) = check_report_against_comparators(report)
+    assert outcome.status == "fail"
+    assert outcome.median_ratio == 1.25
+
+
 @pytest.mark.parametrize(
     ("vertebra_driver", "comparator_driver"),
     [
