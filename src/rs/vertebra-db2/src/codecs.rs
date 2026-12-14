@@ -76,6 +76,15 @@ pub struct Db2ColumnMeta {
 impl Db2ColumnMeta {
     /// Build [`Db2ColumnMeta`] from an upstream DRDA [`ColumnDescription`].
     pub fn from_upstream(col: &justybase_db2::network::ddm::ColumnDescription) -> Self {
+        Self::from_upstream_with_casing(col, false)
+    }
+
+    /// Build [`Db2ColumnMeta`] from an upstream DRDA [`ColumnDescription`], folding ASCII
+    /// column names to lowercase when `lowercase` is enabled.
+    pub fn from_upstream_with_casing(
+        col: &justybase_db2::network::ddm::ColumnDescription,
+        lowercase: bool,
+    ) -> Self {
         let sql_type = db2_sql_type_from_drda(col.sql_type, col.length, col.precision, col.scale);
         let display_size = usize::try_from(col.length).ok().filter(|&n| n > 0);
         let precision = match sql_type {
@@ -87,7 +96,11 @@ impl Db2ColumnMeta {
             _ => u8::try_from(col.scale).ok().filter(|&s| s > 0),
         };
         Self {
-            name: col.name.clone(),
+            name: if lowercase {
+                col.name.to_ascii_lowercase()
+            } else {
+                col.name.clone()
+            },
             sql_type,
             nullable: col.nullable,
             display_size,

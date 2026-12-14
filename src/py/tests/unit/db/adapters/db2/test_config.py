@@ -229,12 +229,13 @@ def test_pool_key_stable_without_raw_secrets() -> None:
     key_a = cfg_a.pool_key()
     key_b = cfg_b.pool_key()
     assert key_a == key_b
-    assert len(key_a) == 15
+    assert len(key_a) == 16
     assert key_a[0] == "db2"
     assert key_a[1] == "db2.example.com"
     assert key_a[2] == 50_001
     assert key_a[5] == "kerberos+ssl"
     assert key_a[14] is True
+    assert key_a[15] is True
     rendered = repr(key_a)
     assert secret_pw not in rendered
     assert "super-secret-kerberos-ticket" not in rendered
@@ -314,3 +315,17 @@ def test_resolve_driver_config_and_registry_dispatch() -> None:
     resolved_from_none = resolve_driver_config(None, {"host": "db2.local", "database": "prod"})
     assert resolved_from_none.host == "db2.local"
     assert resolved_from_none.database == "prod"
+
+
+def test_enable_lowercase_column_names_config_and_url() -> None:
+    """``DB2Config.enable_lowercase_column_names`` defaults to ``True``, parses query params, and validates bools."""
+    default_cfg = DB2Config(host="db2.local", database="mydb")
+    assert default_cfg.enable_lowercase_column_names is True
+    assert "enable_lowercase_column_names=True" in repr(default_cfg)
+
+    url_false = DB2Config.from_url("db2://u:p@db2.local:50000/mydb?enable_lowercase_column_names=false")
+    assert url_false.enable_lowercase_column_names is False
+    assert url_false.pool_key() != default_cfg.pool_key()
+
+    with pytest.raises(ImproperConfigurationError, match=r"DB2Config\.enable_lowercase_column_names"):
+        DB2Config(host="db2.local", database="mydb", enable_lowercase_column_names=cast("Any", "yes"))

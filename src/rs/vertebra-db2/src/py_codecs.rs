@@ -20,6 +20,8 @@ struct PyCodecTypes {
     date: Py<PyType>,
     time: Py<PyType>,
     datetime: Py<PyType>,
+    utc: Py<PyAny>,
+    encode_json: Py<PyAny>,
     memoryview: Py<PyType>,
 }
 
@@ -30,6 +32,11 @@ fn codec_types(py: Python<'_>) -> PyResult<&'static PyCodecTypes> {
         let decimal_mod = py.import("decimal")?;
         let dt_mod = py.import("datetime")?;
         let builtins = py.import("builtins")?;
+        let utc = dt_mod.getattr("timezone")?.getattr("utc")?.unbind();
+        let encode_json = match py.import("vertebra.utils.serializers") {
+            Ok(mod_ser) => mod_ser.getattr("encode_json")?.unbind(),
+            Err(_) => py.import("json")?.getattr("dumps")?.unbind(),
+        };
         Ok(PyCodecTypes {
             decimal: decimal_mod
                 .getattr("Decimal")?
@@ -38,12 +45,40 @@ fn codec_types(py: Python<'_>) -> PyResult<&'static PyCodecTypes> {
             date: dt_mod.getattr("date")?.cast_into::<PyType>()?.unbind(),
             time: dt_mod.getattr("time")?.cast_into::<PyType>()?.unbind(),
             datetime: dt_mod.getattr("datetime")?.cast_into::<PyType>()?.unbind(),
+            utc,
+            encode_json,
             memoryview: builtins
                 .getattr("memoryview")?
                 .cast_into::<PyType>()?
                 .unbind(),
         })
     })
+}
+
+fn serialize_json_param(
+    py: Python<'_>,
+    types: &PyCodecTypes,
+    obj: &Bound<'_, PyAny>,
+) -> Result<String, Db2Error> {
+    let encoded = types
+        .encode_json
+        .bind(py)
+        .call1((obj,))
+        .map_err(|err| Db2Error::data(err.to_string()))?;
+    if let Ok(s) = encoded.cast::<PyString>() {
+        return s
+            .to_str()
+            .map(ToString::to_string)
+            .map_err(|err| Db2Error::data(err.to_string()));
+    }
+    if let Ok(b) = encoded.cast::<PyBytes>() {
+        return std::str::from_utf8(b.as_bytes())
+            .map(ToString::to_string)
+            .map_err(|err| Db2Error::data(err.to_string()));
+    }
+    Err(Db2Error::data(
+        "JSON encoder must return str or UTF-8 bytes for Db2 parameters",
+    ))
 }
 
 fn is_rejected_param_container(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
@@ -131,36 +166,37 @@ pub fn py_any_to_db2_param(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Result<Db2
         let tzinfo = obj
             .getattr("tzinfo")
             .map_err(|err| Db2Error::data(err.to_string()))?;
-        if !tzinfo.is_none() {
-            return Err(Db2Error::data(
-                "timezone-aware datetime is not supported by Db2 TIMESTAMP; pass a naive datetime",
-            ));
-        }
-        let year: i32 = obj
+        let dt_bound = if tzinfo.is_none() {
+            obj.clone()
+        } else {
+            obj.call_method1("astimezone", (types.utc.bind(py),))
+                .map_err(|err| Db2Error::data(err.to_string()))?
+        };
+        let year: i32 = dt_bound
             .getattr("year")
             .and_then(|v| v.extract())
             .map_err(|err| Db2Error::data(err.to_string()))?;
-        let month: u32 = obj
+        let month: u32 = dt_bound
             .getattr("month")
             .and_then(|v| v.extract())
             .map_err(|err| Db2Error::data(err.to_string()))?;
-        let day: u32 = obj
+        let day: u32 = dt_bound
             .getattr("day")
             .and_then(|v| v.extract())
             .map_err(|err| Db2Error::data(err.to_string()))?;
-        let hour: u32 = obj
+        let hour: u32 = dt_bound
             .getattr("hour")
             .and_then(|v| v.extract())
             .map_err(|err| Db2Error::data(err.to_string()))?;
-        let minute: u32 = obj
+        let minute: u32 = dt_bound
             .getattr("minute")
             .and_then(|v| v.extract())
             .map_err(|err| Db2Error::data(err.to_string()))?;
-        let second: u32 = obj
+        let second: u32 = dt_bound
             .getattr("second")
             .and_then(|v| v.extract())
             .map_err(|err| Db2Error::data(err.to_string()))?;
-        let micro: u32 = obj
+        let micro: u32 = dt_bound
             .getattr("microsecond")
             .and_then(|v| v.extract())
             .map_err(|err| Db2Error::data(err.to_string()))?;
@@ -224,6 +260,10 @@ pub fn py_any_to_db2_param(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Result<Db2
         let time = NaiveTime::from_hms_micro_opt(hour, minute, second, micro)
             .ok_or_else(|| Db2Error::data("invalid time components"))?;
         return Ok(Db2Param::Time(time));
+    }
+
+    if obj.is_instance_of::<PyDict>() || obj.is_instance_of::<PyList>() {
+        return Ok(Db2Param::String(serialize_json_param(py, types, obj)?));
     }
 
     match copy_contiguous_buffer(obj) {
@@ -360,6 +400,7 @@ pub fn cell_to_py(py: Python<'_>, value: &Db2CellValue) -> PyResult<Py<PyAny>> {
                     t.minute(),
                     t.second(),
                     micro,
+                    types.utc.bind(py),
                 ))?
                 .unbind())
         }
@@ -490,15 +531,18 @@ mod tests {
     }
 
     #[test]
-    fn test_temporals_bytes_and_aware_datetime_rejected() {
+    fn test_temporals_bytes_json_and_utc_datetime_roundtrip() {
         Python::initialize();
         Python::attach(|py| {
             let expr = CString::new(concat!(
                 "(__import__('datetime').date(2026, 12, 8), ",
                 "__import__('datetime').time(10, 20, 30, 456000), ",
                 "__import__('datetime').datetime(2026, 12, 8, 10, 20, 30, 456000), ",
+                "__import__('datetime').datetime(2026, 12, 8, 12, 0, 0, tzinfo=__import__('datetime').timezone(__import__('datetime').timedelta(hours=2))), ",
                 "bytearray(b'xyz'), ",
-                "memoryview(b'mv'))"
+                "memoryview(b'mv'), ",
+                "{'nested': [1, True], 'tag': 'vtb'}, ",
+                "['alpha', 42])"
             ))
             .expect("c");
             let obj = py.eval(&expr, None, None).expect("eval");
@@ -508,21 +552,28 @@ mod tests {
             let expected_dt = expected_date
                 .and_hms_micro_opt(10, 20, 30, 456_000)
                 .expect("dt");
-            assert_eq!(
-                params,
-                vec![
-                    Db2Param::Date(expected_date),
-                    Db2Param::Time(expected_time),
-                    Db2Param::Timestamp(expected_dt),
-                    Db2Param::Bytes(b"xyz".to_vec()),
-                    Db2Param::Bytes(b"mv".to_vec()),
-                ]
-            );
+            let expected_utc_dt = expected_date
+                .and_hms_micro_opt(10, 0, 0, 0)
+                .expect("utc dt");
+            assert_eq!(params[0], Db2Param::Date(expected_date));
+            assert_eq!(params[1], Db2Param::Time(expected_time));
+            assert_eq!(params[2], Db2Param::Timestamp(expected_dt));
+            assert_eq!(params[3], Db2Param::Timestamp(expected_utc_dt));
+            assert_eq!(params[4], Db2Param::Bytes(b"xyz".to_vec()));
+            assert_eq!(params[5], Db2Param::Bytes(b"mv".to_vec()));
+            let Db2Param::String(ref dict_json) = params[6] else {
+                panic!("expected String for dict JSON param");
+            };
+            assert!(dict_json.contains("\"tag\"") && dict_json.contains("\"vtb\""));
+            let Db2Param::String(ref list_json) = params[7] else {
+                panic!("expected String for list JSON param");
+            };
+            assert!(list_json.contains("\"alpha\"") && list_json.contains("42"));
 
-            let aware = py
+            let aware_time = py
                 .eval(
                     &CString::new(
-                        "(__import__('datetime').datetime(2026, 12, 8, tzinfo=__import__('datetime').timezone.utc),)",
+                        "(__import__('datetime').time(10, 20, tzinfo=__import__('datetime').timezone.utc),)",
                     )
                     .expect("c"),
                     None,
@@ -530,7 +581,9 @@ mod tests {
                 )
                 .expect("eval");
             assert_eq!(
-                extract_py_params(py, Some(&aware)).expect_err("aware").kind,
+                extract_py_params(py, Some(&aware_time))
+                    .expect_err("aware time")
+                    .kind,
                 Db2ErrorKind::Data
             );
         });
@@ -604,6 +657,9 @@ mod tests {
                     .expect("bytes"),
                 b"raw"
             );
+            let ts_obj = tup.bind(py).get_item(9).expect("9");
+            let tz_attr = ts_obj.getattr("tzinfo").expect("tzinfo");
+            assert!(!tz_attr.is_none(), "decoded timestamp must be UTC-aware");
 
             let cols = vec![
                 Db2ColumnMeta {

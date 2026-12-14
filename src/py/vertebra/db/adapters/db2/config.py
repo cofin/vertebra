@@ -86,6 +86,8 @@ class DB2Config(BaseDatabaseConfig, frozen=True):
     """Default row batch size for streaming Arrow results."""
     lob_chunk_size: int = 65_536
     """Chunk size in bytes for progressive LOB streaming."""
+    enable_lowercase_column_names: bool = True
+    """Lowercase unquoted result column names (matching Db2 uppercase identifier folding)."""
     broker: "DriverBroker | None" = None
     """Optional shared-memory ``LeaseBroker``, transport, or typed broker lease source."""
 
@@ -108,7 +110,8 @@ class DB2Config(BaseDatabaseConfig, frozen=True):
             f"security={self.normalized_security!r}, secmec={self.secmec!r}, "
             f"tls_enabled={self.effective_tls_enabled!r}, tls_profile={self.tls_profile!r}, "
             f"ca_pem={ca_repr}, krb_token={token_repr}, krb_principal={self.krb_principal!r}, "
-            f"token_provider={provider_name!r})"
+            f"token_provider={provider_name!r}, "
+            f"enable_lowercase_column_names={self.enable_lowercase_column_names!r})"
         )
 
     @property
@@ -197,6 +200,7 @@ class DB2Config(BaseDatabaseConfig, frozen=True):
             ca_sha256,
             self.krb_principal,
             bool(self.krb_token or self.token_provider),
+            self.enable_lowercase_column_names,
         )
 
     def _validate_strings_and_endpoints(self) -> None:
@@ -294,6 +298,8 @@ class DB2Config(BaseDatabaseConfig, frozen=True):
                 f"DB2Config.pool_max_size ({self.pool_max_size})"
             )
             raise ImproperConfigurationError(msg)
+
+        _require_bool("enable_lowercase_column_names", self.enable_lowercase_column_names)
 
 
 def resolve_driver_config(
@@ -453,6 +459,13 @@ def _reject_memory_target(value: str, field_name: str) -> None:
         raise ImproperConfigurationError(msg)
 
 
+def _require_bool(field_name: str, value: object) -> None:
+    """Validate that ``value`` is a ``bool``."""
+    if not isinstance(value, bool):
+        msg = f"DB2Config.{field_name} must be a bool (got {value!r})"
+        raise ImproperConfigurationError(msg)
+
+
 def _require_positive_int(field_name: str, value: object) -> None:
     """Validate that ``value`` is a positive integer (rejecting booleans and non-positive values)."""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -531,6 +544,11 @@ def _apply_url_query_params(
         kwargs["connect_timeout_ms"] = _parse_int_query("connect_timeout_ms", query_params["connect_timeout_ms"])
     if "query_timeout_ms" in query_params:
         kwargs["query_timeout_ms"] = _parse_int_query("query_timeout_ms", query_params["query_timeout_ms"])
+    if "enable_lowercase_column_names" in query_params:
+        kwargs["enable_lowercase_column_names"] = _parse_bool_query(
+            "enable_lowercase_column_names",
+            query_params["enable_lowercase_column_names"],
+        )
 
 
 def _validate_override_downgrades(overrides: Mapping[str, Any], *, is_db2s: bool) -> None:

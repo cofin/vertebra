@@ -71,6 +71,7 @@ class DB2Core:
             "statement_cache_capacity": config.statement_cache_size,
             "fetch_batch_size": config.fetch_batch_size,
             "lob_chunk_size": config.lob_chunk_size,
+            "enable_lowercase_column_names": config.enable_lowercase_column_names,
         }
         if not uses_token_auth:
             kwargs["password"] = config.password

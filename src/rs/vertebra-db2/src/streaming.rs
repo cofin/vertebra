@@ -12,7 +12,7 @@ use crate::arrow_export::{
     Db2ColumnBuilder, Db2RowStream, ShmArrowBatchPart, append_upstream_value, build_arrow_schema,
     new_column_builders, next_shm_batch, stream_to_shm_region,
 };
-use crate::codecs::{Db2ColumnMeta, Db2Param, param_to_upstream};
+use crate::codecs::{Db2ColumnMeta, Db2Param, Db2SqlType, param_to_upstream};
 use crate::connection::{Db2Connection, marks_broken};
 use crate::errors::Db2Error;
 use crate::pool::PooledDb2Connection;
@@ -93,10 +93,19 @@ impl<'r, 's> UpstreamRowStream<'r, 's> {
     /// Wrap an active [`justybase_db2::Db2RowReader`], inferring fallback column metadata from the
     /// first row only when the DRDA server omitted `SQLDARD` (as in synthetic replay fixtures).
     pub async fn open(reader: &'r mut justybase_db2::Db2RowReader<'s>) -> Result<Self, Db2Error> {
+        Self::open_with_casing(reader, false).await
+    }
+
+    /// Wrap an active [`justybase_db2::Db2RowReader`], folding column names to lowercase when
+    /// `lowercase` is `true` and falling back to first-row inference when `SQLDARD` is omitted.
+    pub async fn open_with_casing(
+        reader: &'r mut justybase_db2::Db2RowReader<'s>,
+        lowercase: bool,
+    ) -> Result<Self, Db2Error> {
         let mut columns: Vec<Db2ColumnMeta> = reader
             .columns()
             .iter()
-            .map(Db2ColumnMeta::from_upstream)
+            .map(|c| Db2ColumnMeta::from_upstream_with_casing(c, lowercase))
             .collect();
         let mut pending_first_row = None;
         if columns.is_empty()
@@ -310,24 +319,63 @@ impl Db2LobChunkSource for Db2LobChannel {
     }
 }
 
-/// Validate `column_index` and extract a progressive [`justybase_db2::Db2LobValue`] from a row.
+/// Resolved LOB payload from a row: either a progressive DRDA locator or inline `EXTDTA` bytes.
+#[derive(Debug)]
+pub(crate) enum Db2ExtractedLob {
+    Progressive(justybase_db2::Db2LobValue),
+    Inline { data: Vec<u8>, is_binary: bool },
+}
+
+/// Validate `column_index` and extract either a progressive locator or an inline LOB value.
 pub(crate) fn extract_lob_from_row(
     row: &[justybase_db2::Db2Value],
-    column_count: usize,
+    columns: &[Db2ColumnMeta],
     column_index: usize,
-) -> Result<justybase_db2::Db2LobValue, Db2Error> {
-    if column_index >= column_count {
+) -> Result<Db2ExtractedLob, Db2Error> {
+    if column_index >= columns.len() {
         return Err(Db2Error::programming(format!(
-            "LOB column_index {column_index} out of bounds for result with {column_count} column(s)"
+            "LOB column_index {column_index} out of bounds for result with {} column(s)",
+            columns.len()
         )));
     }
+    let col_type = columns[column_index].sql_type;
     match row.get(column_index) {
-        Some(justybase_db2::Db2Value::Lob(lob)) => Ok(*lob),
+        Some(justybase_db2::Db2Value::Lob(lob)) => Ok(Db2ExtractedLob::Progressive(*lob)),
         Some(justybase_db2::Db2Value::Null) => Err(Db2Error::data(format!(
             "LOB column at index {column_index} is NULL"
         ))),
+        Some(justybase_db2::Db2Value::Bytes(bytes))
+            if matches!(
+                col_type,
+                Db2SqlType::Blob
+                    | Db2SqlType::Binary
+                    | Db2SqlType::VarBinary
+                    | Db2SqlType::Clob
+                    | Db2SqlType::DbClob
+                    | Db2SqlType::Xml
+            ) =>
+        {
+            Ok(Db2ExtractedLob::Inline {
+                data: bytes.clone(),
+                is_binary: matches!(
+                    col_type,
+                    Db2SqlType::Blob | Db2SqlType::Binary | Db2SqlType::VarBinary
+                ),
+            })
+        }
+        Some(justybase_db2::Db2Value::Text(text))
+            if matches!(
+                col_type,
+                Db2SqlType::Clob | Db2SqlType::DbClob | Db2SqlType::Xml
+            ) =>
+        {
+            Ok(Db2ExtractedLob::Inline {
+                data: text.as_bytes().to_vec(),
+                is_binary: false,
+            })
+        }
         Some(_) => Err(Db2Error::data(format!(
-            "column at index {column_index} is not a progressive LOB"
+            "column at index {column_index} is not a LOB column"
         ))),
         None => Err(Db2Error::data(format!(
             "row has {} column(s), cannot access LOB column_index {column_index}",
@@ -345,6 +393,7 @@ pub async fn run_to_arrow_shm(
 ) -> Result<ShmArrowBatchPart, Db2Error> {
     validate_and_plan(conn, sql, params)?;
     let values: Vec<justybase_db2::Db2Value> = params.iter().map(param_to_upstream).collect();
+    let lowercase_columns = conn.config.enable_lowercase_column_names;
     let timeout = Duration::from_millis(conn.config.query_timeout_ms);
     let cancel = conn.cancel.clone();
 
@@ -364,7 +413,9 @@ pub async fn run_to_arrow_shm(
                 match opened {
                     Ok(mut reader) => {
                         let export_res = async {
-                            let mut stream = UpstreamRowStream::open(&mut reader).await?;
+                            let mut stream =
+                                UpstreamRowStream::open_with_casing(&mut reader, lowercase_columns)
+                                    .await?;
                             stream_to_shm_region(&mut stream, chunk_rows).await
                         }
                         .await;
@@ -421,6 +472,7 @@ pub async fn open_arrow_batch_stream(
     let (tx, rx) = mpsc::channel::<Result<ShmArrowBatchPart, Db2Error>>(1);
     let (conn_tx, conn_rx) = oneshot::channel::<Db2OwnedConn>();
     let values: Vec<justybase_db2::Db2Value> = params.iter().map(param_to_upstream).collect();
+    let lowercase_columns = conn.config.enable_lowercase_column_names;
 
     db_runtime_handle().spawn(async move {
         let eff_chunk = chunk_rows.max(1);
@@ -445,7 +497,8 @@ pub async fn open_arrow_batch_stream(
                 Ok(mut reader) => {
                     let mut dropped_early = false;
                     let mut stream_err: Option<Db2Error> = None;
-                    match UpstreamRowStream::open(&mut reader).await {
+                    match UpstreamRowStream::open_with_casing(&mut reader, lowercase_columns).await
+                    {
                         Err(err) => {
                             stream_err = Some(err);
                         }
@@ -542,6 +595,7 @@ pub async fn open_lob_stream(
     let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Vec<u8>, Db2Error>>(4);
     let (conn_tx, conn_rx) = oneshot::channel::<Db2OwnedConn>();
     let values: Vec<justybase_db2::Db2Value> = params.iter().map(param_to_upstream).collect();
+    let lob_chunk_size = conn.config.lob_chunk_size.max(1);
 
     db_runtime_handle().spawn(async move {
         enum LobProducerOutcome {
@@ -568,7 +622,12 @@ pub async fn open_lob_stream(
             match open_res {
                 Err(err) => LobProducerOutcome::SetupUpstreamError(err),
                 Ok(mut reader) => {
-                    let col_count = reader.columns().len();
+                    let col_metas: Vec<Db2ColumnMeta> = reader
+                        .columns()
+                        .iter()
+                        .map(Db2ColumnMeta::from_upstream)
+                        .collect();
+                    let col_count = col_metas.len();
                     if column_index >= col_count {
                         let _ = reader.close().await;
                         LobProducerOutcome::SetupError(Db2Error::programming(format!(
@@ -587,12 +646,43 @@ pub async fn open_lob_stream(
                                 LobProducerOutcome::SetupUpstreamError(err)
                             }
                             Ok(Some(first_row)) => {
-                                match extract_lob_from_row(&first_row, col_count, column_index) {
+                                match extract_lob_from_row(&first_row, &col_metas, column_index) {
                                     Err(err) => {
                                         let _ = reader.close().await;
                                         LobProducerOutcome::SetupError(err)
                                     }
-                                    Ok(lob) => {
+                                    Ok(Db2ExtractedLob::Inline { data, is_binary }) => {
+                                        match reader.close().await {
+                                            Err(err) => LobProducerOutcome::SetupUpstreamError(err),
+                                            Ok(()) => {
+                                                let byte_length = data.len() as u64;
+                                                let meta_sent = meta_tx.take().is_some_and(|mtx| {
+                                                    mtx.send(Ok((byte_length, is_binary))).is_ok()
+                                                });
+                                                if !meta_sent {
+                                                    LobProducerOutcome::DroppedEarly
+                                                } else {
+                                                    let mut dropped_early = false;
+                                                    for chunk in data.chunks(lob_chunk_size) {
+                                                        if chunk_tx
+                                                            .send(Ok(chunk.to_vec()))
+                                                            .await
+                                                            .is_err()
+                                                        {
+                                                            dropped_early = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                    if dropped_early {
+                                                        LobProducerOutcome::DroppedEarly
+                                                    } else {
+                                                        LobProducerOutcome::Done
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(Db2ExtractedLob::Progressive(lob)) => {
                                         let is_binary =
                                             lob.encoding == justybase_db2::Db2LobEncoding::Binary;
                                         let byte_length = lob.byte_length;
@@ -858,18 +948,50 @@ mod tests {
 
     #[test]
     fn test_open_lob_stream_bounds_helpers() {
+        let make_col = |sql_type| Db2ColumnMeta {
+            name: "c".to_string(),
+            sql_type,
+            nullable: true,
+            display_size: None,
+            precision: None,
+            scale: None,
+        };
+        let cols = vec![
+            make_col(Db2SqlType::Blob),
+            make_col(Db2SqlType::VarChar),
+            make_col(Db2SqlType::Blob),
+            make_col(Db2SqlType::Clob),
+        ];
         let row = vec![
             justybase_db2::Db2Value::Null,
             justybase_db2::Db2Value::Text("not a lob".to_string()),
+            justybase_db2::Db2Value::Bytes(b"inline-blob".to_vec()),
+            justybase_db2::Db2Value::Text("inline-clob".to_string()),
         ];
 
-        let oob = extract_lob_from_row(&row, 2, 2).expect_err("out of bounds");
+        let oob = extract_lob_from_row(&row, &cols, 4).expect_err("out of bounds");
         assert_eq!(oob.kind, Db2ErrorKind::Programming);
 
-        let null_err = extract_lob_from_row(&row, 2, 0).expect_err("null lob");
+        let null_err = extract_lob_from_row(&row, &cols, 0).expect_err("null lob");
         assert_eq!(null_err.kind, Db2ErrorKind::Data);
 
-        let non_lob = extract_lob_from_row(&row, 2, 1).expect_err("non-lob");
+        let non_lob = extract_lob_from_row(&row, &cols, 1).expect_err("non-lob");
         assert_eq!(non_lob.kind, Db2ErrorKind::Data);
+
+        match extract_lob_from_row(&row, &cols, 2).expect("inline blob") {
+            Db2ExtractedLob::Inline { data, is_binary } => {
+                assert_eq!(data, b"inline-blob");
+                assert!(is_binary);
+            }
+            Db2ExtractedLob::Progressive(_) => panic!("expected inline blob"),
+        }
+
+        match extract_lob_from_row(&row, &cols, 3).expect("inline clob") {
+            Db2ExtractedLob::Inline { data, is_binary } => {
+                assert_eq!(data, b"inline-clob");
+                assert!(!is_binary);
+            }
+            Db2ExtractedLob::Progressive(_) => panic!("expected inline clob"),
+        }
     }
 }

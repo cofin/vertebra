@@ -21,7 +21,10 @@ from vertebra.db.adapters.db2 import (
 from vertebra.db.driver import NotSupportedError, OperationalError, QueryCancelledError
 from vertebra.utils.module_loader import ensure_module
 
-pytestmark = [pytest.mark.driver_engine("db2")]
+_DB2_TLS_ENABLED = bool(
+    os.environ.get("VERTEBRA_DB2_TLS_DSN", "").strip() and os.environ.get("VERTEBRA_DB2_TLS_CA_PEM", "").strip()
+)
+_DB2_TLS_MARKS = [pytest.mark.driver_engine("db2")] if _DB2_TLS_ENABLED else []
 
 _AMD64_MACHINES = frozenset({"x86_64", "amd64"})
 _UNTRUSTED_CA_PEM = (
@@ -95,6 +98,7 @@ def db2_tls_config() -> tuple[str, bytes]:
     return tls_dsn, ca_pem
 
 
+@pytest.mark.driver_engine("db2")
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_db2_prepared_sql_and_savepoints(db2_config: DB2Config, mode: str) -> None:
@@ -149,6 +153,7 @@ async def test_db2_prepared_sql_and_savepoints(db2_config: DB2Config, mode: str)
                 await _drop_table_async(driver, table)
 
 
+@pytest.mark.driver_engine("db2")
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_db2_zero_row_arrow_and_large_stream_above_32_mib(db2_config: DB2Config, mode: str) -> None:
@@ -156,10 +161,10 @@ async def test_db2_zero_row_arrow_and_large_stream_above_32_mib(db2_config: DB2C
     table = f"VTB_LIVE_DB2_ARROW_{mode.upper()}"
     ddl = f"CREATE TABLE {table} (ID BIGINT NOT NULL PRIMARY KEY, PAYLOAD VARCHAR(1024))"
     wide_cte = (
-        "WITH RECURSIVE gen(n, payload) AS ("
-        "SELECT 1, REPEAT('X', 4000) FROM SYSIBM.SYSDUMMY1 "
+        "WITH gen(n, payload) AS ("
+        "SELECT 1, CAST(REPEAT('X', 4000) AS VARCHAR(4000)) FROM SYSIBM.SYSDUMMY1 "
         "UNION ALL "
-        "SELECT n + 1, REPEAT('X', 4000) FROM gen WHERE n < 9000"
+        "SELECT n + 1, payload FROM gen WHERE n < 9000"
         ") SELECT n, payload FROM gen"
     )
     if mode == "sync":
@@ -212,6 +217,7 @@ async def test_db2_zero_row_arrow_and_large_stream_above_32_mib(db2_config: DB2C
                 await _drop_table_async(driver, table)
 
 
+@pytest.mark.driver_engine("db2")
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_db2_progressive_blob_and_clob_streaming(db2_config: DB2Config, mode: str) -> None:
@@ -279,12 +285,13 @@ async def test_db2_progressive_blob_and_clob_streaming(db2_config: DB2Config, mo
                 await _drop_table_async(driver, table)
 
 
+@pytest.mark.driver_engine("db2")
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_db2_query_interrupt(db2_config: DB2Config, mode: str) -> None:
     """Verify DRDA ``cancel()`` interrupts a long query or skips when the server sent no interrupt token."""
     long_query = (
-        "WITH RECURSIVE spin(n) AS ("
+        "WITH spin(n) AS ("
         "SELECT 1 FROM SYSIBM.SYSDUMMY1 UNION ALL SELECT n + 1 FROM spin WHERE n < 2000000"
         ") SELECT COUNT(*) FROM spin"
     )
@@ -327,15 +334,20 @@ async def test_db2_query_interrupt(db2_config: DB2Config, mode: str) -> None:
                 pytest.skip("Db2 server did not provide a DRDA interrupt token")
 
 
-def test_db2_tls_custom_ca_and_cancel_after_tls_handshake(db2_tls_config: tuple[str, bytes]) -> None:
+@pytest.mark.parametrize("mark_trigger", [pytest.param("tls", marks=_DB2_TLS_MARKS)])
+def test_db2_tls_custom_ca_and_cancel_after_tls_handshake(
+    db2_tls_config: tuple[str, bytes],
+    mark_trigger: str,
+) -> None:
     """Verify matching custom ``ca_pem`` connects, wrong CA fails with ``OperationalError``, and TLS cancel works."""
+    _ = mark_trigger
     tls_dsn, ca_pem = db2_tls_config
     good_cfg = DB2Config.from_url(tls_dsn, ca_pem=ca_pem)
     with SyncDB2Driver(good_cfg) as driver:
         assert driver.select_value("VALUES (1)", value_type=int) == 1
         if driver.cancel_supported:
             long_query = (
-                "WITH RECURSIVE spin(n) AS ("
+                "WITH spin(n) AS ("
                 "SELECT 1 FROM SYSIBM.SYSDUMMY1 UNION ALL SELECT n + 1 FROM spin WHERE n < 2000000"
                 ") SELECT COUNT(*) FROM spin"
             )
@@ -355,6 +367,7 @@ def test_db2_tls_custom_ca_and_cancel_after_tls_handshake(db2_tls_config: tuple[
         bad_driver.select_value("VALUES (1)")
 
 
+@pytest.mark.driver_engine("db2")
 @pytest.mark.anyio
 async def test_db2_pool_concurrent_checkout_sync_and_async(db2_config: DB2Config) -> None:
     """Verify concurrent sync and async pool checkouts return exact values and leave ``borrowed_size == 0``."""
@@ -363,7 +376,7 @@ async def test_db2_pool_concurrent_checkout_sync_and_async(db2_config: DB2Config
         def _sync_worker(val: int) -> int:
             drv = sync_pool.acquire()
             try:
-                return int(drv.select_value("VALUES (?)", (val,), value_type=int))
+                return int(drv.select_value("VALUES (CAST(? AS BIGINT))", (val,), value_type=int))
             finally:
                 sync_pool.release(drv)
 
@@ -378,7 +391,7 @@ async def test_db2_pool_concurrent_checkout_sync_and_async(db2_config: DB2Config
         async def _async_worker(val: int) -> Any:
             drv = await async_pool.acquire()
             try:
-                return await drv.select_value("VALUES (?)", (val,), value_type=int)
+                return await drv.select_value("VALUES (CAST(? AS BIGINT))", (val,), value_type=int)
             finally:
                 await async_pool.release(drv)
 

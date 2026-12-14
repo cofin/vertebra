@@ -505,7 +505,7 @@ impl AsyncDB2Client {
     #[new]
     #[pyo3(
         signature = (dsn = None, **kwargs),
-        text_signature = "(dsn=None, *, host=None, port=None, database=None, user=None, password=None, application_name=None, current_schema=None, security=None, secmec=None, tls_enabled=None, tls_profile=None, trust_server_certificate=None, ca_pem=None, server_name=None, krb_token=None, krb_principal=None, token_provider=None, connect_timeout_ms=None, query_timeout_ms=None, pool_min_size=None, pool_max_size=None, statement_cache_capacity=None, fetch_batch_size=None, lob_chunk_size=None)"
+        text_signature = "(dsn=None, *, host=None, port=None, database=None, user=None, password=None, application_name=None, current_schema=None, security=None, secmec=None, tls_enabled=None, tls_profile=None, trust_server_certificate=None, ca_pem=None, server_name=None, krb_token=None, krb_principal=None, token_provider=None, connect_timeout_ms=None, query_timeout_ms=None, pool_min_size=None, pool_max_size=None, statement_cache_capacity=None, fetch_batch_size=None, lob_chunk_size=None, enable_lowercase_column_names=None)"
     )]
     fn new(
         py: Python<'_>,
@@ -570,6 +570,11 @@ impl AsyncDB2Client {
     #[getter]
     fn cancel_supported(&self) -> bool {
         self.core.cancel_supported()
+    }
+
+    #[getter]
+    fn enable_lowercase_column_names(&self) -> bool {
+        self.core.config.enable_lowercase_column_names
     }
 
     fn __repr__(&self) -> String {
