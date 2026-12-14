@@ -346,7 +346,7 @@ vtb info [OPTIONS]
 
 #### `vtb routes`
 
-List application routes sorted by path and method.
+List application routes sorted by path, method, and name.
 
 ```bash
 vtb routes [OPTIONS]
@@ -358,7 +358,8 @@ vtb routes [OPTIONS]
 | `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--method` | `text` | - | Filter routes by HTTP/WebSocket method (case-insensitive). |
 | `--tag` | `text` | - | Filter routes by tag (case-insensitive). |
-| `--json` | `flag` | `False` | Emit route entries as JSON. |
+| `--format` | `choice(table | tree | json)` | - | Output format: table, tree, or json (defaults to table). |
+| `--json` | `flag` | `False` | Alias for --format json. |
 
 #### `vtb schema`
 
