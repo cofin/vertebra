@@ -14,6 +14,9 @@ import attrs
 import msgspec
 import pydantic
 import pytest
+import sqlalchemy as sa
+from pydantic_core import core_schema
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
 
 from vertebra._vertebra import (
     Request,
@@ -30,6 +33,7 @@ from vertebra.typing import (
     CamelizedBaseStruct,
     FrozenBaseStruct,
     FrozenCamelizedStruct,
+    LazyLoadError,
 )
 from vertebra.utils.serializers import (
     JSONSerializer,
@@ -45,6 +49,7 @@ from vertebra.utils.serializers import (
     encode_json,
     encode_json_bytes,
     encode_json_bytes_with_encoders,
+    encode_json_into,
     encode_json_into_arena,
     encode_json_sorted,
     encode_jsonl,
@@ -53,8 +58,11 @@ from vertebra.utils.serializers import (
     encode_msgpack_into_arena,
     get_default_json_serializer,
     get_default_msgpack_serializer,
+    get_pydantic_type_adapter,
+    to_json_builtins,
 )
 from vertebra.utils.serializers import _json as _json_mod
+from vertebra.utils.serializers import _pydantic as _pydantic_mod
 from vertebra.utils.serializers import _schema as _schema_mod
 from vertebra.utils.serializers import _zero_copy as _zero_copy_mod
 
@@ -735,6 +743,13 @@ class _SampleAttrsPayload:
     token: str
 
 
+class _StructWithNestedAttrs(msgspec.Struct):
+    """Struct containing a nested attrs payload for unified zero-copy pool verification."""
+
+    label: str
+    nested: _SampleAttrsPayload
+
+
 class _ArenaTag:
     """Custom non-native type used to exercise explicit enc_hook dispatch in arena helpers."""
 
@@ -946,15 +961,19 @@ def test_type_codec_plan_gc_pydantic_memoryview_and_bounded_registry() -> None:
 
 
 def test_type_codec_registry_concurrent_barrier_uses_calling_thread_pooled_encoders() -> None:
-    """Verify compiled TypeCodecPlan resolves calling-thread pooled encoders concurrently across 8 threads."""
+    """Verify compiled TypeCodecPlan shares calling-thread pooled encoders for struct and attrs across 8 threads."""
     struct_plan = TypeCodecRegistry.compile(MyStruct)
     pyd_plan = TypeCodecRegistry.compile(_SamplePydanticPayload)
     attrs_plan = TypeCodecRegistry.compile(_SampleAttrsPayload)
+    nested_plan = TypeCodecRegistry.compile(_StructWithNestedAttrs)
 
     assert struct_plan.json_encoder is _zero_copy_mod._encode_zero_copy_json
     assert struct_plan.msgpack_encoder is _zero_copy_mod._encode_zero_copy_msgpack
-    assert attrs_plan.json_encoder is _zero_copy_mod._encode_attrs_json
-    assert attrs_plan.msgpack_encoder is _zero_copy_mod._encode_attrs_msgpack
+    assert attrs_plan.json_encoder is _zero_copy_mod._encode_zero_copy_json
+    assert attrs_plan.msgpack_encoder is _zero_copy_mod._encode_zero_copy_msgpack
+    assert not hasattr(_zero_copy_mod, "_attrs_enc_hook")
+    assert not hasattr(_zero_copy_mod, "_encode_attrs_json")
+    assert not hasattr(_zero_copy_mod, "_encode_attrs_msgpack")
 
     thread_count = 8
     barrier = threading.Barrier(thread_count)
@@ -962,8 +981,11 @@ def test_type_codec_registry_concurrent_barrier_uses_calling_thread_pooled_encod
     def _worker(tid: int) -> tuple[int, int, int]:
         barrier.wait(timeout=5.0)
         sample_struct = MyStruct(id=tid, data=f"t-{tid}")
-        sample_pyd = _SamplePydanticPayload(item_id=tid, token=f"token-{tid}")
-        sample_attrs = _SampleAttrsPayload(item_id=tid, token=f"attrs-{tid}")
+        sample_pyd = _SamplePydanticPayload(item_id=tid, token="test-token-placeholder")
+        sample_attrs = _SampleAttrsPayload(item_id=tid, token="test-token-placeholder")
+        nested_struct = _StructWithNestedAttrs(label=f"outer-{tid}", nested=sample_attrs)
+        nested_dict = {"nested": sample_attrs}
+        nested_list = [sample_attrs]
         for _ in range(25):
             assert struct_plan.decode_buffer(struct_plan.encode(sample_struct, format="json")) == sample_struct
             assert (
@@ -976,12 +998,39 @@ def test_type_codec_registry_concurrent_barrier_uses_calling_thread_pooled_encod
                 attrs_plan.decode_buffer(attrs_plan.encode(sample_attrs, format="msgpack"), format="msgpack")
                 == sample_attrs
             )
+            assert decode_json(_zero_copy_mod._encode_zero_copy_json(nested_struct)) == {
+                "label": f"outer-{tid}",
+                "nested": {"item_id": tid, "token": "test-token-placeholder"},
+            }
+            assert decode_msgpack(_zero_copy_mod._encode_zero_copy_msgpack(nested_struct)) == {
+                "label": f"outer-{tid}",
+                "nested": {"item_id": tid, "token": "test-token-placeholder"},
+            }
+            assert nested_plan.decode_buffer(nested_plan.encode(nested_struct, format="json")) == nested_struct
+            assert decode_json(_zero_copy_mod._encode_zero_copy_json(nested_dict)) == {
+                "nested": {"item_id": tid, "token": "test-token-placeholder"}
+            }
+            assert decode_msgpack(_zero_copy_mod._encode_zero_copy_msgpack(nested_list)) == [
+                {"item_id": tid, "token": "test-token-placeholder"}
+            ]
         json_pool = _schema_mod._THREAD_ENCODER_POOL.json_encoders
         mp_pool = _schema_mod._THREAD_ENCODER_POOL.msgpack_encoders
+        json_key = (_zero_copy_mod._default_zero_copy_json_enc_hook, "string", "canonical", None)
+        mp_key = (_zero_copy_mod._default_zero_copy_msgpack_enc_hook, "string", "canonical")
+        assert (
+            _schema_mod.get_thread_json_encoder(enc_hook=_zero_copy_mod._default_zero_copy_json_enc_hook)
+            is (json_pool[json_key])
+        )
+        assert (
+            _schema_mod.get_thread_msgpack_encoder(enc_hook=_zero_copy_mod._default_zero_copy_msgpack_enc_hook)
+            is (mp_pool[mp_key])
+        )
+        assert len(json_pool) == 1
+        assert len(mp_pool) == 1
         return (
-            id(json_pool[(_zero_copy_mod._default_zero_copy_enc_hook, "string", "canonical", None)]),
-            id(mp_pool[(_zero_copy_mod._default_zero_copy_enc_hook, "string", "canonical")]),
-            id(json_pool[(_zero_copy_mod._attrs_enc_hook, "string", "canonical", None)]),
+            id(json_pool[json_key]),
+            id(mp_pool[mp_key]),
+            len(json_pool),
         )
 
     with ThreadPoolExecutor(max_workers=thread_count) as pool:
@@ -990,10 +1039,387 @@ def test_type_codec_registry_concurrent_barrier_uses_calling_thread_pooled_encod
 
     assert len({row[0] for row in encoder_ids}) == thread_count
     assert len({row[1] for row in encoder_ids}) == thread_count
-    assert len({row[2] for row in encoder_ids}) == thread_count
+    assert all(row[2] == 1 for row in encoder_ids)
 
 
 def test_json_path_values_match_messagepack() -> None:
     path = Path("logs") / "run.log"
     assert decode_json(encode_json_bytes({"file": path})) == {"file": str(path)}
     assert encode_json_bytes_with_encoders(path, {Path: lambda _: "custom"}) == b'"custom"'
+
+
+class _PydanticModelUnsorted(pydantic.BaseModel):
+    b: decimal.Decimal
+    a: int
+
+    @pydantic.field_serializer("a")
+    def _ser_a(self, value: int) -> str:
+        return f"a:{value}"
+
+
+class _PydanticModelAlt(pydantic.BaseModel):
+    label: str
+
+
+class _PydanticRoot(pydantic.RootModel[list[int]]):
+    pass
+
+
+@pydantic.dataclasses.dataclass
+class _PydanticDataclassUnsorted:
+    b: decimal.Decimal
+    a: int
+
+    @pydantic.field_serializer("a")
+    def _ser_a(self, value: int) -> str:
+        return f"dc:{value}"
+
+
+class _CustomSchemaToken:
+    def __init__(self, code: int) -> None:
+        self.code = code
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _CustomSchemaToken) and self.code == other.code
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls,
+        _source_type: Any,
+        _handler: Any,
+    ) -> core_schema.CoreSchema:
+        return core_schema.no_info_after_validator_function(
+            cls,
+            core_schema.int_schema(),
+            serialization=core_schema.plain_serializer_function_ser_schema(lambda v: f"tok:{v.code}"),
+        )
+
+
+class _StructWrapper(msgspec.Struct):
+    item: Any
+
+
+def _assert_no_raw_in_tree(value: Any) -> None:
+    assert not isinstance(value, msgspec.Raw)
+    if isinstance(value, dict):
+        for k, v in value.items():
+            _assert_no_raw_in_tree(k)
+            _assert_no_raw_in_tree(v)
+    elif isinstance(value, list):
+        for item in value:
+            _assert_no_raw_in_tree(item)
+
+
+@pytest.mark.parametrize(
+    ("sample", "expected_json", "expected_sorted_json", "supports_nested_hook", "supports_msgpack_bytes"),
+    [
+        (
+            _PydanticModelUnsorted(b=decimal.Decimal("12.50"), a=7),
+            b'{"b":"12.50","a":"a:7"}',
+            b'{"a":"a:7","b":"12.50"}',
+            True,
+            True,
+        ),
+        (
+            _PydanticRoot([3, 1, 2]),
+            b"[3,1,2]",
+            b"[3,1,2]",
+            True,
+            True,
+        ),
+        (
+            _PydanticDataclassUnsorted(b=decimal.Decimal("9.25"), a=4),
+            b'{"b":"9.25","a":"dc:4"}',
+            b'{"a":"dc:4","b":"9.25"}',
+            False,
+            False,
+        ),
+        (
+            _CustomSchemaToken(42),
+            b'"tok:42"',
+            b'"tok:42"',
+            True,
+            False,
+        ),
+    ],
+    ids=["base-model", "root-model", "pydantic-dataclass", "custom-core-schema"],
+)
+def test_pydantic_v2_json_fastpath_sorted_builtins_and_msgpack_isolation(
+    sample: Any,
+    expected_json: bytes,
+    expected_sorted_json: bytes,
+    supports_nested_hook: bool,
+    supports_msgpack_bytes: bool,
+) -> None:
+    """Verify unordered JSON-bytes Raw fast paths stay isolated from sorted, builtin, and MessagePack paths."""
+    assert encode_json_bytes(sample) == expected_json
+    assert encode_json_sorted(sample) == expected_sorted_json
+
+    buf = bytearray(b"hdr:")
+    encode_json_into(sample, buf, offset=4)
+    assert bytes(buf) == b"hdr:" + expected_json
+
+    arena_mv = encode_json_into_arena(sample, offset=2)
+    assert bytes(arena_mv[2:]) == expected_json
+    arena_mv.release()
+
+    builtins_val = to_json_builtins(sample)
+    _assert_no_raw_in_tree(builtins_val)
+    assert builtins_val == decode_json(expected_json)
+
+    if supports_nested_hook:
+        nested_dict = {"z": sample, "a": 1}
+        nested_list = [sample]
+        nested_struct = _StructWrapper(item=sample)
+
+        assert decode_json(encode_json_bytes(nested_dict)) == {"z": decode_json(expected_json), "a": 1}
+        assert decode_json(encode_json_bytes(nested_list)) == [decode_json(expected_json)]
+        assert decode_json(encode_json_bytes(nested_struct)) == {"item": decode_json(expected_json)}
+
+        nested_buf = bytearray()
+        encode_json_into(nested_dict, nested_buf)
+        assert decode_json(nested_buf) == {"z": decode_json(expected_json), "a": 1}
+
+        nested_arena = encode_json_into_arena(nested_struct)
+        assert decode_json(bytes(nested_arena)) == {"item": decode_json(expected_json)}
+        nested_arena.release()
+
+        expected_sorted_nested = encode_json_bytes(_recursively_key_sorted({"z": decode_json(expected_json), "a": 1}))
+        assert encode_json_sorted(nested_dict) == expected_sorted_nested
+
+        nested_builtins = to_json_builtins(nested_dict)
+        _assert_no_raw_in_tree(nested_builtins)
+        assert nested_builtins == decode_json(encode_json_bytes(nested_dict))
+
+        assert decode_json(JSONSerializer.default()._encoder.encode(nested_dict)) == {
+            "z": decode_json(expected_json),
+            "a": 1,
+        }
+        assert decode_json(encode_json_bytes_with_encoders(nested_dict, {Path: str})) == {
+            "z": decode_json(expected_json),
+            "a": 1,
+        }
+
+        grpc_json = encode_grpc_frame_into(nested_struct, format="json")
+        assert decode_json(bytes(grpc_json[5:])) == {"item": decode_json(expected_json)}
+        grpc_json.release()
+
+        grpc_mp = encode_grpc_frame_into(nested_struct, format="msgpack")
+        assert decode_msgpack(bytes(grpc_mp[5:])) == {"item": decode_json(expected_json)}
+        grpc_mp.release()
+
+    if supports_msgpack_bytes:
+        mp_top = encode_msgpack_bytes(sample)
+        assert decode_msgpack(mp_top) == decode_json(expected_json)
+        mp_nested = encode_msgpack_bytes({"m": sample, "arr": [sample], "s": _StructWrapper(item=sample)})
+        assert decode_msgpack(mp_nested) == {
+            "m": decode_json(expected_json),
+            "arr": [decode_json(expected_json)],
+            "s": {"item": decode_json(expected_json)},
+        }
+
+
+def test_json_serializer_non_default_formats_do_not_bypass_with_raw() -> None:
+    """Verify non-default decimal_format or uuid_format disables Raw fast path and preserves format options."""
+    sample_dec = decimal.Decimal("1.5")
+    sample_uuid = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    model = _PydanticModelUnsorted(b=sample_dec, a=3)
+
+    num_serializer = JSONSerializer(decimal_format="number")
+    hex_serializer = JSONSerializer(uuid_format="hex")
+
+    assert num_serializer._bytes_enc_hook is _json_mod._normalize_supported_value
+    assert hex_serializer._bytes_enc_hook is _json_mod._normalize_supported_value
+    assert num_serializer.encode_bytes({"d": sample_dec, "m": model}) == b'{"d":1.5,"m":{"b":"1.5","a":"a:3"}}'
+    assert hex_serializer.encode_bytes({"u": sample_uuid, "m": model}) == (
+        b'{"u":"12345678123456781234567812345678","m":{"b":"1.5","a":"a:3"}}'
+    )
+
+    buf = bytearray()
+    num_serializer.encode_into(model, buf)
+    assert bytes(buf) == b'{"b":"1.5","a":"a:3"}'
+
+
+@pytest.mark.parametrize(
+    ("target_type", "sample_value", "expected_wire", "uses_type_adapter_cache"),
+    [
+        (
+            _PydanticModelUnsorted,
+            _PydanticModelUnsorted(b=decimal.Decimal("3.5"), a=2),
+            b'{"b":"3.5","a":"a:2"}',
+            False,
+        ),
+        (
+            _PydanticDataclassUnsorted,
+            _PydanticDataclassUnsorted(b=decimal.Decimal("4.5"), a=5),
+            b'{"b":"4.5","a":"dc:5"}',
+            False,
+        ),
+        (
+            list[_PydanticModelAlt],
+            [_PydanticModelAlt(label="first"), _PydanticModelAlt(label="second")],
+            b'[{"label":"first"},{"label":"second"}]',
+            True,
+        ),
+        (
+            dict[str, _PydanticModelAlt],
+            {"k": _PydanticModelAlt(label="val")},
+            b'{"k":{"label":"val"}}',
+            True,
+        ),
+        (
+            _PydanticModelAlt | _PydanticModelUnsorted,
+            _PydanticModelAlt(label="union"),
+            b'{"label":"union"}',
+            True,
+        ),
+        (
+            Annotated[_PydanticModelAlt, "meta"],
+            _PydanticModelAlt(label="annotated"),
+            b'{"label":"annotated"}',
+            True,
+        ),
+        (
+            _CustomSchemaToken,
+            _CustomSchemaToken(99),
+            b'"tok:99"',
+            True,
+        ),
+    ],
+    ids=[
+        "base-model",
+        "pydantic-dataclass",
+        "list-model",
+        "dict-model",
+        "union-models",
+        "annotated-model",
+        "custom-core-schema",
+    ],
+)
+def test_type_codec_registry_pydantic_and_compound_type_adapter_plans(
+    target_type: Any,
+    sample_value: Any,
+    expected_wire: bytes,
+    uses_type_adapter_cache: bool,
+) -> None:
+    """Verify TypeCodecRegistry compiles direct and compound Pydantic targets into kind='pydantic' plans."""
+    plan = TypeCodecRegistry.compile(target_type)
+    assert plan.kind == "pydantic"
+
+    json_encoded = plan.encode(sample_value, format="json")
+    assert json_encoded == expected_wire
+
+    mp_encoded = plan.encode(sample_value, format="msgpack")
+    assert decode_msgpack(mp_encoded) == decode_json(expected_wire)
+
+    if target_type is not _CustomSchemaToken:
+        if target_type is _PydanticModelUnsorted:
+            json_input = b'{"b":"3.5","a":2}'
+        elif target_type is _PydanticDataclassUnsorted:
+            json_input = b'{"b":"4.5","a":5}'
+        else:
+            json_input = json_encoded
+        assert plan.decode_buffer(json_input, format="json") == sample_value
+        assert plan.decode_buffer(memoryview(json_input), format="json") == sample_value
+
+        mp_input = encode_msgpack_bytes(decode_json(json_input))
+        assert plan.decode_buffer(mp_input, format="msgpack") == sample_value
+        assert plan.decode_buffer(memoryview(mp_input), format="msgpack") == sample_value
+    else:
+        assert plan.decode_buffer(b"99", format="json") == sample_value
+        assert plan.decode_buffer(memoryview(b"99"), format="json") == sample_value
+        mp_int = encode_msgpack_bytes(99)
+        assert plan.decode_buffer(mp_int, format="msgpack") == sample_value
+        assert plan.decode_buffer(memoryview(mp_int), format="msgpack") == sample_value
+
+    if uses_type_adapter_cache:
+        assert target_type in _pydantic_mod._TYPE_ADAPTER_CACHE
+        assert get_pydantic_type_adapter(target_type) is _pydantic_mod._TYPE_ADAPTER_CACHE[target_type]
+
+
+class _SerializerOrmBase(DeclarativeBase):
+    pass
+
+
+class _SerializerOrmChild(_SerializerOrmBase):
+    __tablename__ = "serializer_orm_child"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    parent_id: Mapped[int] = mapped_column(sa.ForeignKey("serializer_orm_parent.id"))
+    label: Mapped[str] = mapped_column()
+
+
+class _SerializerOrmParent(_SerializerOrmBase):
+    __tablename__ = "serializer_orm_parent"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    data: Mapped[str] = mapped_column()
+    secret: Mapped[str] = mapped_column(deferred=True)
+    children: Mapped[list[_SerializerOrmChild]] = relationship()
+
+
+class _ParentSecretStruct(msgspec.Struct, frozen=True):
+    id: int
+    data: str
+    secret: str
+
+
+class _ParentChildrenStruct(msgspec.Struct, frozen=True):
+    id: int
+    data: str
+    children: list[Any]
+
+
+@pytest.mark.parametrize("use_generator", [False, True], ids=["single-row", "generator-iterable"])
+def test_type_codec_plan_orm_to_struct_projects_scalars_and_accepts_generator(use_generator: bool) -> None:
+    """Verify TypeCodecPlan.orm_to_struct projects loaded SQLAlchemy scalar fields and accepts generators."""
+    engine = sa.create_engine("sqlite://")
+    _SerializerOrmBase.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add(_SerializerOrmParent(id=1, data="alpha", secret="hidden-1"))
+        session.add(_SerializerOrmParent(id=2, data="beta", secret="hidden-2"))
+        session.commit()
+
+    plan = TypeCodecRegistry.compile(MyStruct)
+    with Session(engine) as session:
+        rows = session.scalars(sa.select(_SerializerOrmParent).order_by(_SerializerOrmParent.id)).all()
+        if use_generator:
+            result = plan.orm_to_struct((row for row in rows), ["id", "data"], no_lazy_load=True)
+            assert result == [MyStruct(id=1, data="alpha"), MyStruct(id=2, data="beta")]
+        else:
+            result = plan.orm_to_struct(rows[0], ["id", "data"], no_lazy_load=True)
+            assert result == MyStruct(id=1, data="alpha")
+
+
+@pytest.mark.parametrize(
+    ("scenario", "target_type"),
+    [
+        ("deferred_column", _ParentSecretStruct),
+        ("unloaded_relationship", _ParentChildrenStruct),
+    ],
+)
+def test_type_codec_plan_orm_to_struct_forwards_no_lazy_load_raises(
+    scenario: str,
+    target_type: type[Any],
+) -> None:
+    """Verify TypeCodecPlan.orm_to_struct forwards no_lazy_load=True and raises LazyLoadError on unloaded attrs."""
+    engine = sa.create_engine("sqlite://")
+    _SerializerOrmBase.metadata.create_all(engine)
+    with Session(engine) as session:
+        parent = _SerializerOrmParent(id=1, data="ada", secret="top-secret")
+        parent.children = [_SerializerOrmChild(id=10, label="child-a")]
+        session.add(parent)
+        session.commit()
+
+    plan = TypeCodecRegistry.compile(target_type)
+    with Session(engine) as session:
+        row = session.scalars(sa.select(_SerializerOrmParent).order_by(_SerializerOrmParent.id)).first()
+        assert row is not None
+        with pytest.raises(LazyLoadError):
+            plan.orm_to_struct(row, no_lazy_load=True)
+
+        hydrated = plan.orm_to_struct(row, no_lazy_load=False)
+        assert hydrated.id == 1
+        assert hydrated.data == "ada"
+        if scenario == "deferred_column":
+            assert hydrated.secret == "top-secret"
+        else:
+            assert len(hydrated.children) == 1

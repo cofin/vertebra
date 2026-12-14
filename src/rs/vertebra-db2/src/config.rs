@@ -152,6 +152,7 @@ pub struct Db2ClientConfig {
     pub statement_cache_capacity: usize,
     pub fetch_batch_size: usize,
     pub lob_chunk_size: usize,
+    pub enable_lowercase_column_names: bool,
 }
 
 impl fmt::Debug for Db2ClientConfig {
@@ -177,6 +178,10 @@ impl fmt::Debug for Db2ClientConfig {
             .field("statement_cache_capacity", &self.statement_cache_capacity)
             .field("fetch_batch_size", &self.fetch_batch_size)
             .field("lob_chunk_size", &self.lob_chunk_size)
+            .field(
+                "enable_lowercase_column_names",
+                &self.enable_lowercase_column_names,
+            )
             .finish()
     }
 }
@@ -349,6 +354,7 @@ pub fn parse_db2_dsn_unvalidated(dsn: &str) -> Result<Db2ClientConfig, Db2Error>
     let mut application_name = "vertebra".to_string();
     let mut connect_timeout_ms = DEFAULT_CONNECT_TIMEOUT_MS;
     let mut query_timeout_ms = DEFAULT_QUERY_TIMEOUT_MS;
+    let mut enable_lowercase_column_names = true;
 
     for (key, value) in parsed.query_pairs() {
         let lower_key = key.to_ascii_lowercase();
@@ -401,6 +407,9 @@ pub fn parse_db2_dsn_unvalidated(dsn: &str) -> Result<Db2ClientConfig, Db2Error>
                 query_timeout_ms = val
                     .parse::<u64>()
                     .map_err(|_| Db2Error::config(format!("invalid query_timeout_ms `{val}`")))?;
+            }
+            "enable_lowercase_column_names" => {
+                enable_lowercase_column_names = parse_bool_query(&lower_key, val)?;
             }
             _ => {}
         }
@@ -487,6 +496,7 @@ pub fn parse_db2_dsn_unvalidated(dsn: &str) -> Result<Db2ClientConfig, Db2Error>
         statement_cache_capacity: DEFAULT_PLAN_CACHE_CAPACITY,
         fetch_batch_size: DEFAULT_FETCH_BATCH_SIZE,
         lob_chunk_size: DEFAULT_LOB_CHUNK_SIZE,
+        enable_lowercase_column_names,
     })
 }
 
@@ -874,5 +884,15 @@ F8PbnGy0AHB7MhgJ2b6z5v0J7z9m9eG6q1Y0e6W9vN0eK4w4e7Z7vN0eK4w4e7Z7\n\
         };
         let prov_dbg = format!("{tok_cfg:?}");
         assert!(prov_dbg.contains("<provider>"));
+    }
+
+    #[test]
+    fn test_enable_lowercase_column_names_dsn_option() {
+        let default_cfg = parse_db2_dsn("db2://u:p@h/DB").expect("default");
+        assert!(default_cfg.enable_lowercase_column_names);
+
+        let disabled =
+            parse_db2_dsn("db2://u:p@h/DB?enable_lowercase_column_names=false").expect("disabled");
+        assert!(!disabled.enable_lowercase_column_names);
     }
 }

@@ -11,6 +11,13 @@ import vertebra.framework as framework_mod
 from vertebra import NotFoundException, Vertebra, get, post
 from vertebra._vertebra import Request, Response
 from vertebra.build._assets import AssetManifest, EarlyHintsSpec, ManifestEntry
+from vertebra.framework._negotiation import (
+    accepts_encoding,
+    negotiate_encoding,
+    negotiate_media_type,
+    parse_qvalue,
+    rank_accepted_encodings,
+)
 from vertebra.framework.middleware import NextHandler
 from vertebra.framework.problem_details import PROBLEM_DETAILS_MEDIA_TYPE, ProblemDetailsConfig, ProblemDetailsPlugin
 from vertebra.framework.static import SPAConfig, SPAPlugin, StaticFilesConfig, StaticFilesPlugin
@@ -194,9 +201,15 @@ def test_static_wasm_mime_caching_and_etag_304(tmp_path: Path) -> None:
     ("accept_encoding", "expected_encoding", "expected_body"),
     [
         ("gzip, br, zstd", "zstd", b"zstd-payload"),
-        ("zstd;q=0, br;q=0.8, gzip", "br", b"br-payload"),
+        ("zstd;q=0, br;q=0.8, gzip", "gzip", b"gzip-payload"),
+        ("br;q=0.5, gzip;q=0.9", "gzip", b"gzip-payload"),
+        ("br;q=0.9, gzip;q=0.5", "br", b"br-payload"),
+        ("x-gzip", "gzip", b"gzip-payload"),
+        ("zstd;q=0, *", "br", b"br-payload"),
         ("zstd;q=0, br;q=0, gzip;q=0.5", "gzip", b"gzip-payload"),
         ("zstd;q=0, br;q=0, gzip;q=0", None, b"raw-wasm-bytes"),
+        ("*;q=0", None, b"raw-wasm-bytes"),
+        ("gzip;q=1.5", None, b"raw-wasm-bytes"),
         ("", None, b"raw-wasm-bytes"),
     ],
 )
@@ -206,7 +219,7 @@ def test_static_precompressed_sidecar_negotiation_and_q_values(
     expected_encoding: str | None,
     expected_body: bytes,
 ) -> None:
-    """Verify .zst > .br > .gz sidecar negotiation honors q=0 and always emits Vary: Accept-Encoding."""
+    """Verify RFC 9110 q-value precedence and zstd > br > gzip tie-breaking on static sidecars."""
     (tmp_path / "engine.wasm").write_bytes(b"raw-wasm-bytes")
     (tmp_path / "engine.wasm.zst").write_bytes(b"zstd-payload")
     (tmp_path / "engine.wasm.br").write_bytes(b"br-payload")
@@ -236,6 +249,129 @@ def test_static_precompressed_sidecar_negotiation_and_q_values(
         assert "content-encoding" not in resp.headers
     else:
         assert resp.headers["content-encoding"] == expected_encoding
+
+
+def test_static_sidecar_falls_back_when_top_ranked_missing(tmp_path: Path) -> None:
+    """Serve the next highest-ranked existing sidecar when the top-ranked file is absent."""
+    (tmp_path / "app.js").write_bytes(b"raw-js")
+    (tmp_path / "app.js.br").write_bytes(b"br-js")
+
+    app = Vertebra(
+        plugins=[
+            StaticFilesPlugin(
+                StaticFilesConfig(
+                    path="/static",
+                    directories=(tmp_path,),
+                    precompressed=True,
+                )
+            )
+        ]
+    )
+
+    with SyncTestClient(app) as client:
+        resp = client.get("/static/app.js", headers={"Accept-Encoding": "gzip;q=0.9, br;q=0.5"})
+
+    assert resp.status_code == 200
+    assert resp.content == b"br-js"
+    assert resp.headers["content-encoding"] == "br"
+    assert "Accept-Encoding" in resp.headers["vary"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("0", 0.0),
+        ("0.0", 0.0),
+        ("0.75", 0.75),
+        ("1.0", 1.0),
+        (" 0.5 ", 0.5),
+        ("-0.1", None),
+        ("1.5", None),
+        ("nan", None),
+        ("NaN", None),
+        ("inf", None),
+        ("-inf", None),
+        ("bad", None),
+        ("", None),
+        ("0_5", None),
+    ],
+)
+def test_parse_qvalue_bounds_and_invalid_inputs(raw: str, expected: float | None) -> None:
+    """Verify parse_qvalue enforces finite values in [0.0, 1.0]."""
+    assert parse_qvalue(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("accept_encoding", "expected_ranked", "expected_best"),
+    [
+        ("zstd;q=0, br;q=0.8, gzip", ("gzip", "br"), "gzip"),
+        ("br;q=0.5, gzip;q=0.9", ("gzip", "br"), "gzip"),
+        ("br;q=0.5, gzip;q=0.5, zstd;q=0.5", ("zstd", "br", "gzip"), "zstd"),
+        ("zstd;q=0, *", ("br", "gzip"), "br"),
+        ("*;q=0", (), None),
+        ("x-gzip;q=0.7, brotli;q=0.4", ("gzip", "br"), "gzip"),
+        ("gzip;q=0, gzip;q=1.0", (), None),
+        ("gzip;q=1.5, br;q=0.3", ("br",), "br"),
+        ("gzip;q=nan, gzip;q=-0.2, gzip;q=inf, gzip;q=bad", (), None),
+        ("", (), None),
+        (None, (), None),
+    ],
+)
+def test_rank_and_negotiate_encoding_rfc9110(
+    accept_encoding: str | None,
+    expected_ranked: tuple[str, ...],
+    expected_best: str | None,
+) -> None:
+    """Verify encoding ranking, q=0 latching, alias normalization, and malformed q-value handling."""
+    assert rank_accepted_encodings(accept_encoding) == expected_ranked
+    assert negotiate_encoding(accept_encoding) == expected_best
+
+
+@pytest.mark.parametrize(
+    ("accept_encoding", "target", "expected"),
+    [
+        ("x-gzip;q=0.7", "gzip", True),
+        ("gzip", "x-gzip", True),
+        ("brotli;q=0.6", "br", True),
+        ("br;q=0.6", "brotli", True),
+        ("gzip;q=0, *", "gzip", False),
+        ("*", "zstd", True),
+        ("*;q=0", "gzip", False),
+    ],
+)
+def test_accepts_encoding_aliases_and_exclusions(
+    accept_encoding: str,
+    target: str,
+    expected: bool,
+) -> None:
+    """Verify accepts_encoding handles x-gzip/brotli aliases and q=0 exclusions."""
+    assert accepts_encoding(accept_encoding, target) is expected
+
+
+@pytest.mark.parametrize(
+    ("accept", "available", "default", "expected"),
+    [
+        ("text/plain;q=0.5, application/json;q=0.9", ("application/json", "text/plain"), None, "application/json"),
+        ("text/plain;q=0.9, application/json;q=0.5", ("application/json", "text/plain"), None, "text/plain"),
+        ("text/*;q=0.8, */*;q=0.1", ("application/json", "text/plain"), None, "text/plain"),
+        ("application/json;q=0, text/plain", ("application/json", "text/plain"), None, "text/plain"),
+        ("text/plain;q=0.5, text/*;q=0.9", ("text/plain", "text/html"), None, "text/html"),
+        ("text/html;level=1;q=0.4, text/html;q=0.9", ("text/html;level=1", "text/html"), None, "text/html"),
+        ("*/*;q=0", ("application/json", "text/plain"), None, None),
+        ("*/*;q=0", ("application/json", "text/plain"), "application/json", "application/json"),
+        ("   ", ("application/json", "text/plain"), "application/json", "application/json"),
+        (None, ("application/json", "text/plain"), "application/json", "application/json"),
+        ("application/json;q=bad", ("application/json", "text/plain"), "application/json", "application/json"),
+    ],
+)
+def test_negotiate_media_type_rfc9110(
+    accept: str | None,
+    available: tuple[str, ...],
+    default: str | None,
+    expected: str | None,
+) -> None:
+    """Verify RFC 9110 Accept media-range specificity, q-values, exclusions, and default fallback."""
+    assert negotiate_media_type(accept, available, default=default) == expected
 
 
 @pytest.mark.parametrize(

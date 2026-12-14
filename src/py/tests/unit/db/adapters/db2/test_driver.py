@@ -850,3 +850,35 @@ def test_sync_extension_gil_used_false_across_threads() -> None:
 
     assert len(results) == 4
     assert all(entry == (False, 50_000) for entry in results)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_load_from_arrow_uses_unquoted_db2_identifiers(mode: _Mode) -> None:
+    """``load_from_arrow`` emits unquoted SQL identifiers so Db2 folds names consistently with DDL."""
+    driver, client = _build_driver(mode)
+    cursor = ArrowCursor.from_rows([(1, "alpha", 10), (2, "beta", 20)], ("id", "label", "amount"))
+    inserted = await _maybe_await(driver.load_from_arrow("vtb_conformance_items", cursor))
+    assert inserted == 2
+    assert client.calls[-1] == (
+        "execute_many",
+        (
+            "INSERT INTO vtb_conformance_items (id, label, amount) VALUES (?, ?, ?)",
+            [(1, "alpha", 10), (2, "beta", 20)],
+        ),
+    )
+
+    with pytest.raises(ValueError, match="Invalid SQL identifier"):
+        await _maybe_await(driver.load_from_arrow("bad-table-name", cursor))
+
+
+def test_native_enable_lowercase_column_names_property() -> None:
+    """Native ``SyncDB2Client`` and ``AsyncDB2Client`` expose ``enable_lowercase_column_names``."""
+    db2_mod = pytest.importorskip("vertebra._db2")
+    sync_default = db2_mod.SyncDB2Client("db2://db2inst1:secret@127.0.0.1:50000/testdb")
+    assert sync_default.enable_lowercase_column_names is True
+    async_disabled = db2_mod.AsyncDB2Client(
+        "db2://db2inst1:secret@127.0.0.1:50000/testdb",
+        enable_lowercase_column_names=False,
+    )
+    assert async_disabled.enable_lowercase_column_names is False

@@ -54,6 +54,8 @@ __all__ = ("DatabaseWrapper", "OracleCursorWrapper")
 class OracleCursorWrapper(_NamedFormatCursorWrapper):
     """Cursor wrapper translating Django ``%s`` placeholders to Oracle ``:arg0`` named binds."""
 
+    __slots__ = ()
+
     _param_prefix = "arg"
 
     def _translate_sql(self, query: str) -> tuple[str, int]:

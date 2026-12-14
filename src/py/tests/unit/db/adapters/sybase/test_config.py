@@ -95,6 +95,8 @@ def test_from_url_parses_query_options_and_applies_overrides() -> None:
         "sybase://sa:pw@db/app?tls_mode=unknown",
         "sybase://sa:pw@db/app?tls_profile=strict",
         "sybase://sa:pw@db/app?password_encryption=plaintext",
+        "sybase://sa:pw@db/app?enable_lowercase_column_names=maybe",
+        "sybase://sa:pw@db/app?enable_lowercase_column_names=invalid",
     ],
 )
 def test_from_url_rejects_unknown_schemes_and_invalid_options(bad_url: str) -> None:
@@ -129,6 +131,8 @@ def test_from_url_rejects_unknown_schemes_and_invalid_options(bad_url: str) -> N
         {"database": "bad]db"},
         {"database": "bad\ndb"},
         {"database": "a" * 256},
+        {"enable_lowercase_column_names": "true"},
+        {"enable_lowercase_column_names": 1},
     ],
 )
 def test_sybase_config_validation_rejects_invalid_fields(kwargs: dict[str, Any]) -> None:
@@ -177,9 +181,57 @@ def test_pool_key_covers_protocol_and_tls_fields_and_repr_redacts_password() -> 
         SybaseConfig.from_url("sybases://sa:topsecret@db.local:5000/app?password_encryption=required"),
         SybaseConfig.from_url("sybases://sa:topsecret@db.local:5000/app?tls_profile=strict"),
         SybaseConfig.from_url("sybase://sa:topsecret@db.local:5000/app"),
+        SybaseConfig.from_url("sybases://sa:topsecret@db.local:5000/app?enable_lowercase_column_names=true"),
     )
     for variant in variants:
         assert variant.pool_key() != base.pool_key()
+    assert "enable_lowercase_column_names=False" in repr(base)
+    assert "enable_lowercase_column_names=True" in repr(variants[-1])
+
+
+def test_enable_lowercase_column_names_default_and_for_database() -> None:
+    """enable_lowercase_column_names defaults to False and is preserved across for_database."""
+    default_cfg = SybaseConfig()
+    assert default_cfg.enable_lowercase_column_names is False
+
+    enabled = SybaseConfig.from_url("sybase://sa@127.0.0.1:5000/master?enable_lowercase_column_names=true")
+    assert enabled.enable_lowercase_column_names is True
+    other = enabled.for_database("other")
+    assert other.enable_lowercase_column_names is True
+    assert other.pool_key() != enabled.pool_key()
+    assert other.pool_key() != SybaseConfig.from_url("sybase://sa@127.0.0.1:5000/other").pool_key()
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        ("true", True),
+        ("TRUE", True),
+        ("1", True),
+        ("yes", True),
+        (" Yes ", True),
+        ("on", True),
+        ("ON", True),
+        ("false", False),
+        ("FALSE", False),
+        ("0", False),
+        ("no", False),
+        (" No ", False),
+        ("off", False),
+        ("OFF", False),
+    ],
+)
+def test_from_url_parses_enable_lowercase_column_names_variants_and_override(
+    raw_value: str,
+    expected: bool,
+) -> None:
+    """from_url parses boolean query variants for enable_lowercase_column_names and honors overrides."""
+    url = f"sybase://sa@127.0.0.1:5000/master?enable_lowercase_column_names={raw_value}"
+    cfg = SybaseConfig.from_url(url)
+    assert cfg.enable_lowercase_column_names is expected
+
+    overridden = SybaseConfig.from_url(url, enable_lowercase_column_names=not expected)
+    assert overridden.enable_lowercase_column_names is (not expected)
 
 
 def test_sybase_config_accepts_broker_with_zero_upward_imports() -> None:

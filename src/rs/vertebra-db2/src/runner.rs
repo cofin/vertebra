@@ -289,6 +289,7 @@ impl Db2StatementRunner {
         }
 
         let values: Vec<justybase_db2::Db2Value> = params.iter().map(param_to_upstream).collect();
+        let lowercase_columns = conn.config.enable_lowercase_column_names;
         let timeout = Duration::from_millis(conn.config.query_timeout_ms);
         let cancel = conn.cancel.clone();
 
@@ -314,7 +315,7 @@ impl Db2StatementRunner {
                         let mut columns: Vec<Db2ColumnMeta> = reader
                             .columns()
                             .iter()
-                            .map(Db2ColumnMeta::from_upstream)
+                            .map(|c| Db2ColumnMeta::from_upstream_with_casing(c, lowercase_columns))
                             .collect();
                         let mut rows = Vec::new();
                         let fetch_res: Result<(), Db2Error> = async {

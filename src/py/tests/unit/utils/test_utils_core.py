@@ -13,8 +13,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import msgspec
+import pydantic
 import pytest
 
+from vertebra import typing as vertebra_typing_mod
+from vertebra._typing import _FallbackBaseModel
 from vertebra.typing import NUMPY_INSTALLED, CamelizedBaseStruct, MissingDependencyError
 from vertebra.utils import module_loader as module_loader_mod
 from vertebra.utils.config_tools import (
@@ -876,7 +879,114 @@ def test_to_json_builtins_matches_json_roundtrip_and_rejects_unsupported() -> No
         "idx": 3,
         "label": "three",
     }
-    assert normalize_fallback_value(decimal.Decimal("1.5"), format_name="JSON") == 1.5
+    assert normalize_fallback_value(decimal.Decimal("1.5"), format_name="JSON") == "1.5"
 
     with pytest.raises(TypeError, match="unsupported JSON value"):
         to_json_builtins(object())
+
+
+class _SubDecimal(decimal.Decimal):
+    """Decimal subclass for fallback normalization tests."""
+
+
+class _PydanticV2DecimalModel(pydantic.BaseModel):
+    """Pydantic v2 BaseModel with Decimal and custom field serializer."""
+
+    amount: decimal.Decimal
+    label: str
+
+    @pydantic.field_serializer("label")
+    def _serialize_label(self, value: str) -> str:
+        return value.upper()
+
+
+@pydantic.dataclasses.dataclass
+class _PydanticV2DecimalDataclass:
+    """Pydantic v2 dataclass with Decimal and custom field serializer."""
+
+    amount: decimal.Decimal
+    label: str
+
+    @pydantic.field_serializer("label")
+    def _serialize_label(self, value: str) -> str:
+        return value.upper()
+
+
+class _LegacyV1DictOnly:
+    """Synthetic v1-shaped object exposing only .dict()."""
+
+    def dict(self) -> dict[str, int]:
+        """Return v1-style dictionary payload."""
+        return {"a": 1}
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_fallback", "expected_builtins"),
+    [
+        pytest.param(
+            decimal.Decimal("12345678901234567890.1234567890"),
+            "12345678901234567890.1234567890",
+            "12345678901234567890.1234567890",
+            id="high-precision-decimal",
+        ),
+        pytest.param(
+            _SubDecimal("12345678901234567890.1234567890"),
+            "12345678901234567890.1234567890",
+            "12345678901234567890.1234567890",
+            id="decimal-subclass",
+        ),
+        pytest.param(
+            _PydanticV2DecimalModel(
+                amount=decimal.Decimal("12345678901234567890.1234567890"),
+                label="ok",
+            ),
+            {"amount": "12345678901234567890.1234567890", "label": "OK"},
+            {"amount": "12345678901234567890.1234567890", "label": "OK"},
+            id="pydantic-basemodel-decimal-serializer",
+        ),
+        pytest.param(
+            _PydanticV2DecimalDataclass(
+                amount=decimal.Decimal("12345678901234567890.1234567890"),
+                label="ok",
+            ),
+            {"amount": "12345678901234567890.1234567890", "label": "OK"},
+            {"amount": "12345678901234567890.1234567890", "label": "OK"},
+            id="pydantic-dataclass-decimal-serializer",
+        ),
+    ],
+)
+def test_normalize_fallback_and_to_json_builtins_preserve_decimal_and_pydantic_v2(
+    value: Any,
+    expected_fallback: Any,
+    expected_builtins: Any,
+) -> None:
+    """Verify Decimal, Decimal subclasses, BaseModel, and Pydantic dataclasses preserve exact decimal strings."""
+    assert normalize_fallback_value(value, format_name="JSON") == expected_fallback
+    assert to_json_builtins(value) == expected_builtins
+
+
+@pytest.mark.parametrize(
+    "v1_obj",
+    [
+        pytest.param(_LegacyV1DictOnly(), id="top-level-v1-dict"),
+    ],
+)
+def test_normalize_fallback_and_to_json_builtins_reject_v1_dict_only(v1_obj: Any) -> None:
+    """Verify synthetic Pydantic v1 objects exposing only .dict() raise TypeError."""
+    with pytest.raises(TypeError, match="unsupported JSON value: _LegacyV1DictOnly"):
+        normalize_fallback_value(v1_obj, format_name="JSON")
+    with pytest.raises(TypeError, match="unsupported JSON value: _LegacyV1DictOnly"):
+        to_json_builtins(v1_obj)
+
+
+def test_normalize_fallback_value_uses_model_dump_when_pydantic_serializer_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify BaseModel instances without __pydantic_serializer__ fall back to model_dump(mode='json')."""
+    monkeypatch.setattr(vertebra_typing_mod, "BaseModel", _FallbackBaseModel)
+    instance = _FallbackBaseModel(amount=decimal.Decimal("1.5"), label="fallback")
+    assert normalize_fallback_value(instance, format_name="JSON") == {
+        "amount": decimal.Decimal("1.5"),
+        "label": "fallback",
+    }
+    assert to_json_builtins(instance) == {"amount": "1.5", "label": "fallback"}

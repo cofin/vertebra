@@ -1,4 +1,5 @@
 use super::{AssetManager, Manifest, StaticAssetServeConfig};
+use crate::compression::{ResponseCodec, negotiate_accept_encoding, rank_accepted_encodings};
 use http::HeaderValue;
 use hyper::body::Bytes;
 use std::borrow::Cow;
@@ -340,10 +341,22 @@ impl AssetManager {
             }
         };
         let sidecar = if want_sidecar {
-            asset
-                .sidecars
-                .iter()
-                .position(|sidecar| accepts_encoding(accept_encoding, sidecar.encoding))
+            let mut avail = [ResponseCodec::Zstd; 3];
+            let mut avail_len = 0usize;
+            for sidecar in &asset.sidecars {
+                if let Some(codec) = ResponseCodec::from_encoding(sidecar.encoding)
+                    && avail_len < avail.len()
+                {
+                    avail[avail_len] = codec;
+                    avail_len += 1;
+                }
+            }
+            negotiate_accept_encoding(accept_encoding, &avail[..avail_len]).and_then(|chosen| {
+                asset
+                    .sidecars
+                    .iter()
+                    .position(|sidecar| sidecar.encoding == chosen.as_str())
+            })
         } else {
             None
         };
@@ -644,49 +657,23 @@ pub(crate) fn is_protected_build_metadata(clean_path: &str) -> bool {
     false
 }
 
-fn accepts_encoding(accept_encoding: &str, target: &str) -> bool {
-    for raw_item in accept_encoding.split(',') {
-        let mut segments = raw_item.trim().split(';');
-        let Some(token) = segments.next() else {
-            continue;
-        };
-        if !token.trim().eq_ignore_ascii_case(target) {
-            continue;
-        }
-        let mut allowed = true;
-        for param in segments {
-            let trimmed = param.trim();
-            if let Some(q_str) = trimmed
-                .strip_prefix("q=")
-                .or_else(|| trimmed.strip_prefix("Q="))
-                && let Ok(q) = q_str.trim().parse::<f32>()
-                && q <= 0.0
-            {
-                allowed = false;
-            }
-        }
-        if allowed {
-            return true;
-        }
-    }
-    false
-}
-
 fn resolve_precompressed_sidecar(
     base_path: &Path,
     accept_encoding: &str,
 ) -> Option<(PathBuf, &'static str, u64)> {
+    let (ranked, count) = rank_accepted_encodings(accept_encoding);
+    if count == 0 {
+        return None;
+    }
     let base_os = base_path.as_os_str();
-    for (extension, encoding) in SIDECARS {
-        if accepts_encoding(accept_encoding, encoding) {
-            let mut candidate_os = base_os.to_os_string();
-            candidate_os.push(extension);
-            let candidate = PathBuf::from(candidate_os);
-            if let Ok(metadata) = std::fs::metadata(&candidate)
-                && metadata.is_file()
-            {
-                return Some((candidate, encoding, metadata.len()));
-            }
+    for &codec in &ranked[..count] {
+        let mut candidate_os = base_os.to_os_string();
+        candidate_os.push(codec.sidecar_extension());
+        let candidate = PathBuf::from(candidate_os);
+        if let Ok(metadata) = std::fs::metadata(&candidate)
+            && metadata.is_file()
+        {
+            return Some((candidate, codec.as_str(), metadata.len()));
         }
     }
     None

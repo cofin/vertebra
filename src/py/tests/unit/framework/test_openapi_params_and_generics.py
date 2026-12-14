@@ -20,6 +20,7 @@ from vertebra.framework.di import DIRegistry, NamedDependency, Provider, TypeDep
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPIPlugin, OpenAPISpecBuilder
 from vertebra.framework.params import (
     Body,
+    BodyKwarg,
     CookieParameter,
     FromCookie,
     FromHeader,
@@ -189,7 +190,10 @@ def test_openapi_emits_path_query_header_cookie_params_with_constraints_and_meta
         order_param = params[("query", "order")]
         assert order_param["required"] is False
         assert order_param["description"] == "Sort direction"
-        assert order_param["schema"] == {"$ref": "#/components/schemas/SortOrder"}
+        assert order_param["schema"] == {
+            "allOf": [{"$ref": "#/components/schemas/SortOrder"}],
+            "default": "asc",
+        }
         assert "SortOrder" in spec["components"]["schemas"]
         assert spec["components"]["schemas"]["SortOrder"]["enum"] == ["asc", "desc"]
 
@@ -1018,3 +1022,131 @@ def test_preencoded_response_media_and_status() -> None:
         paths = builder.build()["paths"]
         assert paths["/rows"]["post"]["responses"]["201"]["content"] == {"application/json": {}}
         assert paths["/packed"]["get"]["responses"]["200"]["content"] == {"application/x-msgpack": {}}
+
+
+def test_openapi_bare_ref_stays_unwrapped_and_metadata_wraps_in_allof() -> None:
+    """Bare $ref schemas stay unwrapped while use-site metadata wraps $ref in allOf."""
+
+    @get("/bare")
+    def bare_ref_route(
+        order: Annotated[SortOrder, QueryParameter()],
+        count: Annotated[int, msgspec.Meta(ge=1), QueryParameter(le=10)],
+    ) -> MyItem:
+        _ = (order, count)
+        return MyItem(id=1, name="bare")
+
+    @get("/wrapped")
+    def wrapped_ref_route(
+        titled: Annotated[SortOrder, QueryParameter(title="Sort Order")],
+        ro: Annotated[SortOrder, QueryParameter(read_only=True)],
+        const_order: Annotated[SortOrder, QueryParameter(const=True)],
+        defaulted: Annotated[SortOrder, QueryParameter()] = SortOrder.DESC,
+    ) -> MyItem:
+        _ = (titled, ro, const_order, defaulted)
+        return MyItem(id=2, name="wrapped")
+
+    app = Vertebra(route_handlers=[bare_ref_route, wrapped_ref_route], openapi_config=OpenAPIConfig(title="AllOf API"))
+    for spec in (
+        app.plugins.get(OpenAPIPlugin).builder.build(),
+        OpenAPISpecBuilder.from_app(app).build(),
+    ):
+        bare_params = _params_by_key(spec["paths"]["/bare"]["get"])
+        assert bare_params[("query", "order")]["schema"] == {"$ref": "#/components/schemas/SortOrder"}
+        assert bare_params[("query", "count")]["schema"] == {"type": "integer", "minimum": 1, "maximum": 10}
+        assert spec["paths"]["/bare"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/MyItem"
+        }
+
+        wrapped_params = _params_by_key(spec["paths"]["/wrapped"]["get"])
+        assert wrapped_params[("query", "titled")]["schema"] == {
+            "allOf": [{"$ref": "#/components/schemas/SortOrder"}],
+            "title": "Sort Order",
+        }
+        assert wrapped_params[("query", "ro")]["schema"] == {
+            "allOf": [{"$ref": "#/components/schemas/SortOrder"}],
+            "readOnly": True,
+        }
+        assert wrapped_params[("query", "const_order")]["schema"] == {
+            "allOf": [{"$ref": "#/components/schemas/SortOrder"}],
+            "const": True,
+        }
+        assert wrapped_params[("query", "defaulted")]["schema"] == {
+            "allOf": [{"$ref": "#/components/schemas/SortOrder"}],
+            "default": "desc",
+        }
+
+
+def test_openapi_body_kwarg_metadata_and_route_media_type() -> None:
+    """BodyKwarg metadata, schema omission, optionality, constraints, and route.media_type flow into OpenAPI."""
+
+    @post("/items-full", media_type="application/vnd.vertebra+json", status_code=201)
+    def create_full(
+        payload: Annotated[
+            MyItem,
+            BodyKwarg(
+                title="Custom Item Body",
+                description="Item payload to create",
+                examples=({"id": 1, "name": "widget"},),
+                deprecated=True,
+                read_only=True,
+                const=True,
+                media_type="application/vnd.custom+json",
+            ),
+        ],
+    ) -> MyItem:
+        return payload
+
+    @post("/items-optional-text", media_type="text/plain")
+    def create_text(
+        payload: Annotated[
+            str,
+            BodyKwarg(min_length=2, max_length=32, media_type="text/plain", description="Plain text body"),
+        ] = "hi",
+    ) -> str:
+        return payload
+
+    @post("/items-hidden-body")
+    def hidden_body(
+        payload: Annotated[MyItem, Body(include_in_schema=False)],
+    ) -> MyItem:
+        return payload
+
+    app = Vertebra(
+        route_handlers=[create_full, create_text, hidden_body],
+        openapi_config=OpenAPIConfig(title="Body Meta API"),
+    )
+    for spec in (
+        app.plugins.get(OpenAPIPlugin).builder.build(),
+        OpenAPISpecBuilder.from_app(app).build(),
+    ):
+        full_op = spec["paths"]["/items-full"]["post"]
+        full_body = full_op["requestBody"]
+        assert full_body["required"] is True
+        assert full_body["description"] == "Item payload to create"
+        full_media = full_body["content"]["application/vnd.custom+json"]
+        assert full_media["example"] == {"id": 1, "name": "widget"}
+        assert full_media["schema"] == {
+            "allOf": [{"$ref": "#/components/schemas/MyItem"}],
+            "title": "Custom Item Body",
+            "readOnly": True,
+            "const": True,
+            "deprecated": True,
+            "description": "Item payload to create",
+        }
+        assert full_op["responses"]["201"]["content"]["application/vnd.vertebra+json"]["schema"] == {
+            "$ref": "#/components/schemas/MyItem"
+        }
+
+        text_op = spec["paths"]["/items-optional-text"]["post"]
+        assert text_op["requestBody"]["required"] is False
+        assert text_op["requestBody"]["description"] == "Plain text body"
+        assert text_op["requestBody"]["content"]["text/plain"]["schema"] == {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 32,
+            "description": "Plain text body",
+        }
+        assert text_op["responses"]["200"]["content"]["text/plain"]["schema"] == {"type": "string"}
+
+        hidden_op = spec["paths"]["/items-hidden-body"]["post"]
+        assert "requestBody" not in hidden_op

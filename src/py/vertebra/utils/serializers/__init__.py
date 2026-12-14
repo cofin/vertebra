@@ -35,6 +35,7 @@ from vertebra.utils.serializers._schema import (
 )
 
 if TYPE_CHECKING:
+    from vertebra.utils.serializers._pydantic import get_pydantic_type_adapter
     from vertebra.utils.serializers._zero_copy import (
         GRPC_LPM_HEADER_LEN,
         TypeAdapterKind,
@@ -81,10 +82,12 @@ __all__ = (
     "format_json",
     "get_default_json_serializer",
     "get_default_msgpack_serializer",
+    "get_pydantic_type_adapter",
     "schema_components",
     "to_json_builtins",
 )
 
+_PYDANTIC_MODULE = "vertebra.utils.serializers._pydantic"
 _ZERO_COPY_MODULE = "vertebra.utils.serializers._zero_copy"
 __getattr__, __dir__ = lazy_exports(
     __name__,
@@ -100,5 +103,6 @@ __getattr__, __dir__ = lazy_exports(
         "encode_grpc_frame_into": (_ZERO_COPY_MODULE, "encode_grpc_frame_into"),
         "encode_json_into_arena": (_ZERO_COPY_MODULE, "encode_json_into_arena"),
         "encode_msgpack_into_arena": (_ZERO_COPY_MODULE, "encode_msgpack_into_arena"),
+        "get_pydantic_type_adapter": (_PYDANTIC_MODULE, "get_pydantic_type_adapter"),
     },
 )

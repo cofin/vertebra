@@ -2,27 +2,33 @@
 
 import datetime as dt
 import decimal
+import threading
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from types import GenericAlias
 from typing import TYPE_CHECKING, Any, Final, Literal, Self, cast, overload
 
 import msgspec
 
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.typing import MissingDependencyError
+from vertebra.utils.schema import can_vectorcall_hydrate_schema
 from vertebra.utils.serializers import (
     TypeCodecRegistry,
     decode_json,
     decode_msgpack,
     encode_json_bytes,
     encode_msgpack_bytes,
+    get_pydantic_type_adapter,
 )
+from vertebra.utils.type_guards import is_dataclass, is_pydantic_model
 
 try:
     from advanced_alchemy.cache import NO_VALUE, CacheConfig, CacheManager, setup_cache_listeners
     from advanced_alchemy.filters import LimitOffsetFilter
     from advanced_alchemy.service import CursorPagination, OffsetPagination, ResultConverter, find_filter
     from sqlalchemy import inspect as sa_inspect
+    from sqlalchemy.engine import Row
 except ImportError as exc:
     raise MissingDependencyError(
         "advanced-alchemy",
@@ -35,7 +41,6 @@ if TYPE_CHECKING:
     from advanced_alchemy.repository.typing import ModelOrRowMappingT
     from advanced_alchemy.utils.serialization import ModelDTOT
     from sqlalchemy import ColumnElement, RowMapping
-    from sqlalchemy.engine.row import Row
 
 __all__ = (
     "NO_VALUE",
@@ -181,18 +186,23 @@ def msgspec_model_serializer(
     format: Literal["msgpack", "json"] = "msgpack",
 ) -> bytes:
     """Serialize a SQLAlchemy model or schema value to MessagePack or JSON bytes via msgspec."""
-    mapper = sa_inspect(value.__class__, raiseerr=False)
+    model_meta = _mapped_model_columns(value.__class__)
 
-    if mapper is not None:
+    if model_meta is not None:
+        model_name, table_name, column_keys = model_meta
+        state = getattr(value, "_sa_instance_state", None)
+        unloaded = state.unloaded if state is not None else ()
+        inst_dict = state.dict if state is not None else None
         encode_value = _encode_column_value if format == "json" else _encode_msgpack_column_value
         data: dict[str, object] = {
-            _MODEL_KEY: value.__class__.__name__,
-            _TABLE_KEY: getattr(value.__class__, "__tablename__", value.__class__.__name__),
+            _MODEL_KEY: model_name,
+            _TABLE_KEY: table_name,
         }
-        for column in mapper.columns:
-            if getattr(column, "_insert_sentinel", False):
+        for key in column_keys:
+            if key in unloaded:
                 continue
-            data[column.key] = encode_value(getattr(value, column.key))
+            raw_val = inst_dict[key] if inst_dict is not None and key in inst_dict else getattr(value, key)
+            data[key] = encode_value(raw_val)
         payload: object = data
     else:
         payload = value
@@ -239,9 +249,10 @@ def msgspec_model_deserializer[T](
             raise ValueError(msg)
         return schema_type(**parsed)
 
-    plan = TypeCodecRegistry.compile(schema_type)
-    if plan.kind in ("msgspec", "dataclass", "attrs"):
-        return cast("T", plan.hydrate_one(parsed))
+    if can_vectorcall_hydrate_schema(schema_type):
+        plan = TypeCodecRegistry.compile(schema_type)
+        if plan.kind in ("msgspec", "dataclass", "attrs"):
+            return cast("T", plan.hydrate_one(parsed))
     return msgspec.convert(parsed, type=schema_type)
 
 
@@ -262,7 +273,7 @@ class SchemaServiceMixin:
     @overload
     def to_schema(
         self,
-        data: "ModelProtocol | RowMapping | Row[Any] | Mapping[str, object]",
+        data: "ModelProtocol | RowMapping | Row[*tuple[Any, ...]] | Mapping[str, object]",
         *,
         schema_type: "type[ModelDTOT]",
         format: Literal["msgpack", "json"] = "msgpack",
@@ -281,7 +292,7 @@ class SchemaServiceMixin:
     @overload
     def to_schema(
         self,
-        data: "ModelProtocol | RowMapping | Row[Any] | Mapping[str, object]",
+        data: "ModelProtocol | RowMapping | Row[*tuple[Any, ...]] | Mapping[str, object]",
         total: int | None = None,
         *,
         schema_type: "type[ModelDTOT]",
@@ -302,7 +313,7 @@ class SchemaServiceMixin:
     @overload
     def to_schema(
         self,
-        data: "ModelProtocol | RowMapping | Row[Any] | Mapping[str, object]",
+        data: "ModelProtocol | RowMapping | Row[*tuple[Any, ...]] | Mapping[str, object]",
         total: int | None = None,
         filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
@@ -313,11 +324,11 @@ class SchemaServiceMixin:
     @overload
     def to_schema(
         self,
-        data: "Sequence[Row[Any]]",
+        data: "Sequence[Row[*tuple[Any, ...]]]",
         total: int,
         *,
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> "OffsetPagination[Row[Any]]": ...
+    ) -> "OffsetPagination[Row[*tuple[Any, ...]]]": ...
 
     @overload
     def to_schema(
@@ -331,7 +342,7 @@ class SchemaServiceMixin:
     @overload
     def to_schema(
         self,
-        data: "Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[Any]] | Sequence[Mapping[str, object]]",
+        data: "Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[*tuple[Any, ...]]] | Sequence[Mapping[str, object]]",
         *,
         schema_type: "type[ModelDTOT]",
         format: Literal["msgpack", "json"] = "msgpack",
@@ -351,7 +362,7 @@ class SchemaServiceMixin:
     @overload
     def to_schema(
         self,
-        data: "Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[Any]] | Sequence[Mapping[str, object]]",
+        data: "Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[*tuple[Any, ...]]] | Sequence[Mapping[str, object]]",
         total: int | None = None,
         filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
@@ -374,7 +385,7 @@ class SchemaServiceMixin:
     @overload
     def to_schema(
         self,
-        data: "Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[Any]] | Sequence[Mapping[str, object]]",
+        data: "Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[*tuple[Any, ...]]] | Sequence[Mapping[str, object]]",
         total: int | None = None,
         filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
@@ -398,7 +409,7 @@ class SchemaServiceMixin:
     @overload
     def to_schema(
         self,
-        data: "Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[Any]] | Sequence[Mapping[str, object]]",
+        data: "Sequence[ModelProtocol] | Sequence[RowMapping] | Sequence[Row[*tuple[Any, ...]]] | Sequence[Mapping[str, object]]",
         total: int | None = None,
         filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
@@ -418,14 +429,14 @@ class SchemaServiceMixin:
 
     def to_schema(
         self,
-        data: "ModelOrRowMappingT | Sequence[ModelOrRowMappingT] | ModelProtocol | Sequence[ModelProtocol] | RowMapping | Sequence[RowMapping] | Row[Any] | Sequence[Row[Any]] | Mapping[str, object] | Sequence[Mapping[str, object]] | CursorPagination[Any]",
+        data: "ModelOrRowMappingT | Sequence[ModelOrRowMappingT] | ModelProtocol | Sequence[ModelProtocol] | RowMapping | Sequence[RowMapping] | Row[*tuple[Any, ...]] | Sequence[Row[*tuple[Any, ...]]] | Mapping[str, object] | Sequence[Mapping[str, object]] | CursorPagination[Any]",
         total: int | None = None,
         filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
         schema_type: "type[ModelDTOT] | None" = None,
         pagination_type: Literal["limit_offset", "cursor"] | None = None,
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> "ModelOrRowMappingT | OffsetPagination[ModelOrRowMappingT] | ModelDTOT | OffsetPagination[ModelDTOT] | CursorPagination[ModelOrRowMappingT] | CursorPagination[ModelDTOT] | OffsetPagination[Row[Any]]":
+    ) -> "ModelOrRowMappingT | OffsetPagination[ModelOrRowMappingT] | ModelDTOT | OffsetPagination[ModelDTOT] | CursorPagination[ModelOrRowMappingT] | CursorPagination[ModelDTOT] | OffsetPagination[Row[*tuple[Any, ...]]] | Row[*tuple[Any, ...]]":
         """Convert ORM model instance(s) into ``schema_type``, ``OffsetPagination``, or ``CursorPagination``."""
         _ = format
         if isinstance(data, CursorPagination):
@@ -468,26 +479,29 @@ class SchemaServiceMixin:
                 ),
             )
         if schema_type is None:
-            if isinstance(data, Sequence) and not isinstance(data, (str, bytes, bytearray)):
+            if _is_batch_sequence(data):
                 return cast(
                     "OffsetPagination[ModelOrRowMappingT]",
-                    _build_pagination(list(data), filters, total),
+                    _build_pagination(list(cast("Sequence[Any]", data)), filters, total),
                 )
             return cast("ModelOrRowMappingT", data)
 
-        if isinstance(data, Sequence) and not isinstance(data, (str, bytes, bytearray)):
-            items = list(data)
-            projected_seq = _project_sequence_zero_copy(items, schema_type)
+        if _is_batch_sequence(data):
+            seq_data = cast("Sequence[Any]", data)
+            items = seq_data if type(seq_data) is list else list(seq_data)
+            projected_seq = _project_sequence(items, schema_type)
             if projected_seq is not None:
                 return cast("OffsetPagination[ModelDTOT]", _build_pagination(projected_seq, filters, total))
-        elif not hasattr(schema_type, "__pydantic_validator__"):
+        elif _is_pydantic_base_model(schema_type):
+            validator = cast("Any", schema_type).__pydantic_validator__
+            return cast("ModelDTOT", validator.validate_python(data, from_attributes=True))
+        elif can_vectorcall_hydrate_schema(schema_type):
             plan = TypeCodecRegistry.compile(schema_type)
-            if (
-                plan.kind in ("msgspec", "dataclass", "attrs")
-                and not isinstance(data, Mapping)
-                and hasattr(data, "__dict__")
-            ):
-                return cast("ModelDTOT", plan.orm_to_struct(data))
+            if plan.kind in ("msgspec", "dataclass", "attrs"):
+                if isinstance(data, (Row, Mapping)):
+                    return cast("ModelDTOT", plan.hydrate_one(data))
+                if hasattr(data, "__dict__"):
+                    return cast("ModelDTOT", plan.orm_to_struct(data))
 
         converter_fn: Any = ResultConverter.to_schema
         return cast(
@@ -552,6 +566,42 @@ _EXT_DATETIME: Final[int] = 2
 _EXT_DATE: Final[int] = 3
 _EXT_TIME: Final[int] = 4
 _EXT_DECIMAL: Final[int] = 5
+_MODEL_COLUMNS_CACHE_MAX_SIZE: Final[int] = 1024
+_MODEL_COLUMNS_CACHE_LOCK: Final[threading.Lock] = threading.Lock()
+_MODEL_COLUMNS_CACHE: dict[type[Any], tuple[str, str, tuple[str, ...]]] = {}
+
+
+def _mapped_model_columns(model_cls: type[Any]) -> tuple[str, str, tuple[str, ...]] | None:
+    """Return cached ``(model_name, table_name, column_keys)`` for a SQLAlchemy mapped class, or ``None``."""
+    global _MODEL_COLUMNS_CACHE
+    cached = _MODEL_COLUMNS_CACHE.get(model_cls)
+    if cached is not None:
+        return cached
+    if not hasattr(model_cls, "__mapper__"):
+        return None
+    mapper = sa_inspect(model_cls, raiseerr=False)
+    if mapper is None:
+        return None
+    column_keys = tuple(
+        attr.key
+        for attr in mapper.column_attrs
+        if not any(getattr(col, "_insert_sentinel", False) for col in attr.columns)
+    )
+    meta = (
+        model_cls.__name__,
+        str(getattr(model_cls, "__tablename__", model_cls.__name__)),
+        column_keys,
+    )
+    with _MODEL_COLUMNS_CACHE_LOCK:
+        existing = _MODEL_COLUMNS_CACHE.get(model_cls)
+        if existing is not None:
+            return existing
+        updated = dict(_MODEL_COLUMNS_CACHE)
+        if len(updated) >= _MODEL_COLUMNS_CACHE_MAX_SIZE:
+            del updated[next(iter(updated))]
+        updated[model_cls] = meta
+        _MODEL_COLUMNS_CACHE = updated
+    return meta
 
 
 def _normalize_ttl(expiration_time: int | None) -> float | None:
@@ -642,9 +692,24 @@ def _build_pagination[T](
     )
 
 
-def _project_sequence_zero_copy[T](items: list[Any], schema_type: type[T]) -> list[T] | None:
-    """Project a sequence of ORM models or mappings via ``TypeCodecRegistry``, or return ``None`` on fallback."""
-    if hasattr(schema_type, "__pydantic_validator__"):
+def _is_batch_sequence(data: object) -> bool:
+    """Return True when ``data`` is a batch sequence rather than a string, bytes-like, or SQLAlchemy ``Row``."""
+    return isinstance(data, Sequence) and not isinstance(data, (str, bytes, bytearray, Row))
+
+
+def _is_pydantic_base_model(schema_type: object) -> bool:
+    """Return True when ``schema_type`` is a Pydantic ``BaseModel`` subclass rather than a dataclass."""
+    return is_pydantic_model(schema_type) and not is_dataclass(schema_type)
+
+
+def _project_sequence[T](items: list[Any], schema_type: type[T]) -> list[T] | None:
+    """Project a sequence of ORM models, rows, or mappings via vectorcall or cached TypeAdapter."""
+    if _is_pydantic_base_model(schema_type):
+        if not items:
+            return []
+        adapter = get_pydantic_type_adapter(GenericAlias(list, (schema_type,)))
+        return cast("list[T]", adapter.validate_python(items, from_attributes=True))
+    if not can_vectorcall_hydrate_schema(schema_type):
         return None
     plan = TypeCodecRegistry.compile(schema_type)
     if plan.kind not in ("msgspec", "dataclass", "attrs"):
@@ -652,10 +717,10 @@ def _project_sequence_zero_copy[T](items: list[Any], schema_type: type[T]) -> li
     if not items:
         return []
     first = items[0]
-    if not isinstance(first, Mapping) and hasattr(first, "__dict__"):
+    if isinstance(first, (Row, Mapping)):
+        return cast("list[T]", plan.hydrate_rows(items))
+    if hasattr(first, "__dict__"):
         return cast("list[T]", plan.orm_to_struct(items))
-    if isinstance(first, Mapping):
-        return [cast("T", plan.hydrate_one(dict(item))) for item in items]
     return None
 
 
@@ -664,8 +729,8 @@ def _project_sequence_items[T](
     items: list[Any],
     schema_type: type[T],
 ) -> list[T]:
-    """Project sequence items via ``TypeCodecRegistry``, falling back to ``ResultConverter.to_schema``."""
-    projected = _project_sequence_zero_copy(items, schema_type)
+    """Project sequence items via ``_project_sequence``, falling back to ``ResultConverter.to_schema``."""
+    projected = _project_sequence(items, schema_type)
     if projected is not None:
         return projected
     converter_fn: Any = ResultConverter.to_schema

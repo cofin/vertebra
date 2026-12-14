@@ -3,17 +3,27 @@
 Aligned with vtb.
 """
 
+import dataclasses
 import datetime
+import decimal
+import enum
+import os
 import threading
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast, overload
 
 import msgspec
 from msgspec.json import Decoder, Encoder
 
+from vertebra.typing import PYDANTIC_INSTALLED
+from vertebra.utils.serializers._pydantic import (
+    get_pydantic_serializer,
+    get_pydantic_type_adapter,
+)
 from vertebra.utils.serializers._schema import (
     DecimalFormat,
     JsonUuidFormat,
     get_thread_json_encoder,
+    is_uuid_instance,
     normalize_fallback_value,
 )
 
@@ -50,7 +60,15 @@ _CUSTOM_ENCODERS: "dict[tuple[tuple[Any, Callable[[Any], Any]], ...], Encoder]" 
 class JSONSerializer:
     """Msgspec-based JSON serializer."""
 
-    __slots__ = ("_decimal_format", "_decoder", "_decoder_lock", "_encoder", "_typed_decoders", "_uuid_format")
+    __slots__ = (
+        "_bytes_enc_hook",
+        "_decimal_format",
+        "_decoder",
+        "_decoder_lock",
+        "_encoder",
+        "_typed_decoders",
+        "_uuid_format",
+    )
 
     _default: "ClassVar[JSONSerializer | None]" = None
 
@@ -62,8 +80,13 @@ class JSONSerializer:
     ) -> None:
         self._decimal_format: Final[DecimalFormat] = decimal_format
         self._uuid_format: Final[JsonUuidFormat] = uuid_format
+        self._bytes_enc_hook: Final[Callable[[Any], Any]] = (
+            _normalize_json_bytes_value
+            if (decimal_format == "string" and uuid_format == "canonical")
+            else _normalize_supported_value
+        )
         self._encoder: Final[Encoder] = Encoder(
-            enc_hook=_normalize_supported_value,
+            enc_hook=self._bytes_enc_hook,
             decimal_format=decimal_format,
             uuid_format=uuid_format,
         )
@@ -87,8 +110,14 @@ class JSONSerializer:
 
     def encode_bytes(self, data: Any) -> bytes:
         """Encode Python data directly into UTF-8 JSON bytes."""
+        if (
+            self._bytes_enc_hook is _normalize_json_bytes_value
+            and not isinstance(data, type)
+            and (pydantic_ser := get_pydantic_serializer(data)) is not None
+        ):
+            return cast("bytes", pydantic_ser.to_json(data))
         encoder = get_thread_json_encoder(
-            enc_hook=_normalize_supported_value,
+            enc_hook=self._bytes_enc_hook,
             decimal_format=self._decimal_format,
             uuid_format=self._uuid_format,
         )
@@ -96,6 +125,12 @@ class JSONSerializer:
 
     def encode_sorted(self, data: Any) -> bytes:
         """Encode data to UTF-8 JSON with mapping keys and struct fields in sorted order."""
+        if (
+            not isinstance(data, type)
+            and dataclasses.is_dataclass(data)
+            and (pydantic_ser := get_pydantic_serializer(data)) is not None
+        ):
+            data = pydantic_ser.to_python(data, mode="json")
         encoder = get_thread_json_encoder(
             enc_hook=_normalize_supported_value,
             decimal_format=self._decimal_format,
@@ -106,8 +141,15 @@ class JSONSerializer:
 
     def encode_into(self, data: Any, buffer: bytearray, offset: int = 0) -> None:
         """Encode Python data directly into a pre-allocated ``bytearray`` at ``offset`` with zero allocation."""
+        if (
+            self._bytes_enc_hook is _normalize_json_bytes_value
+            and not isinstance(data, type)
+            and (pydantic_ser := get_pydantic_serializer(data)) is not None
+        ):
+            _write_bytes_into(buffer, cast("bytes", pydantic_ser.to_json(data)), offset)
+            return
         encoder = get_thread_json_encoder(
-            enc_hook=_normalize_supported_value,
+            enc_hook=self._bytes_enc_hook,
             decimal_format=self._decimal_format,
             uuid_format=self._uuid_format,
         )
@@ -116,7 +158,7 @@ class JSONSerializer:
     def encode_lines(self, items: "Iterable[Any]") -> bytes:
         """Encode an iterable of records into newline-delimited JSON bytes."""
         encoder = get_thread_json_encoder(
-            enc_hook=_normalize_supported_value,
+            enc_hook=self._bytes_enc_hook,
             decimal_format=self._decimal_format,
             uuid_format=self._uuid_format,
         )
@@ -228,7 +270,7 @@ def _build_custom_encoder(frozen_map: "Mapping[Any, Callable[[Any], Any]]") -> E
             encoder = frozen_map.get(base)
             if encoder is not None:
                 return encoder(value)
-        return _normalize_supported_value(value)
+        return _normalize_json_bytes_value(value)
 
     return Encoder(enc_hook=_enc_hook)
 
@@ -350,12 +392,45 @@ def decode_json_lines(data: "Buffer | str", *, type: Any = Any) -> list[Any]:
 
 def to_json_builtins(data: Any) -> Any:
     """Convert Python data into JSON-compatible builtin containers and primitives."""
+    if (
+        not isinstance(data, type)
+        and dataclasses.is_dataclass(data)
+        and (pydantic_ser := get_pydantic_serializer(data)) is not None
+    ):
+        return pydantic_ser.to_python(data, mode="json")
     return msgspec.to_builtins(data, str_keys=True, enc_hook=_normalize_supported_value)
 
 
 def format_json(value: Any, *, indent: int = 2) -> str:
     """Format Python data into a pretty-printed JSON string."""
     return msgspec.json.format(encode_json_bytes(value), indent=indent).decode("utf-8")
+
+
+def _write_bytes_into(buffer: bytearray, raw: bytes, offset: int) -> None:
+    """Write ``raw`` bytes into ``buffer`` at ``offset``, matching ``msgspec`` buffer semantics."""
+    if offset < 0:
+        buffer.extend(raw)
+        return
+    if offset > len(buffer):
+        buffer.extend(b"\x00" * (offset - len(buffer)))
+    else:
+        del buffer[offset:]
+    buffer.extend(raw)
+
+
+def _normalize_json_bytes_value(value: Any) -> Any:
+    """Convert non-native values for unordered JSON-bytes encoders, emitting ``msgspec.Raw`` for Pydantic v2."""
+    if not isinstance(value, type) and (pydantic_ser := get_pydantic_serializer(value)) is not None:
+        return msgspec.Raw(pydantic_ser.to_json(value))
+    value_type = type(value)
+    if (
+        PYDANTIC_INSTALLED
+        and hasattr(value_type, "__get_pydantic_core_schema__")
+        and not isinstance(value, (datetime.datetime, datetime.date, os.PathLike, decimal.Decimal, enum.Enum))
+        and not is_uuid_instance(value)
+    ):
+        return msgspec.Raw(get_pydantic_type_adapter(value_type).dump_json(value))
+    return _normalize_supported_value(value)
 
 
 def _normalize_supported_value(value: Any) -> Any:
@@ -365,4 +440,9 @@ def _normalize_supported_value(value: Any) -> Any:
         return convert_datetime_to_gmt_iso(value)
     if value_type is datetime.date or isinstance(value, datetime.date):
         return convert_date_to_iso(value)
-    return normalize_fallback_value(value, format_name="JSON")
+    try:
+        return normalize_fallback_value(value, format_name="JSON")
+    except TypeError:
+        if PYDANTIC_INSTALLED and hasattr(value_type, "__get_pydantic_core_schema__"):
+            return get_pydantic_type_adapter(value_type).dump_python(value, mode="json")
+        raise

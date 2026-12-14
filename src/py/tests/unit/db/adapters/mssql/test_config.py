@@ -390,3 +390,130 @@ def test_mssql_tls_profile_from_url_and_dsn_parameter() -> None:
         client.close()
     with pytest.raises(InterfaceError, match="encryption mode `strict`"):
         mssql_native.SyncMSSQLClient("mssql://sa:pw@sql.internal:1433/master?encrypt=required&tls_profile=strict")
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_host", "expected_port", "expected_instance"),
+    [
+        ({}, "127.0.0.1", 1433, None),
+        ({"instance_name": "SQLEXPRESS"}, "127.0.0.1", None, "SQLEXPRESS"),
+        ({"host": "db\\SQLEXPRESS"}, "db", None, "SQLEXPRESS"),
+        ({"host": "db.local\\SQLEXPRESS", "port": 50000}, "db.local", 50000, "SQLEXPRESS"),
+        ({"port": 50000, "instance_name": "SQLEXPRESS"}, "127.0.0.1", 50000, "SQLEXPRESS"),
+    ],
+)
+def test_mssql_config_named_instance_constructor(
+    kwargs: dict[str, Any],
+    expected_host: str,
+    expected_port: int | None,
+    expected_instance: str | None,
+) -> None:
+    """Verify `MSSQLConfig` defaults port to 1433 only when no instance is set and splits `host\\instance`."""
+    cfg = MSSQLConfig(**kwargs)
+    assert cfg.host == expected_host
+    assert cfg.port == expected_port
+    assert cfg.instance_name == expected_instance
+    assert f"instance_name={expected_instance!r}" in repr(cfg)
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_host", "expected_port", "expected_instance"),
+    [
+        ("mssql://sa:pw@db\\SQLEXPRESS/mydb", "db", None, "SQLEXPRESS"),
+        ("mssql://sa:pw@db%5CSQLEXPRESS/mydb", "db", None, "SQLEXPRESS"),
+        ("mssql://sa:pw@db.local%5cMyInst/mydb", "db.local", None, "MyInst"),
+        ("mssql://sa:pw@db/mydb?instance_name=MyInst", "db", None, "MyInst"),
+        ("mssql://sa:pw@db:51234/mydb?instance=MyInst", "db", 51234, "MyInst"),
+        ("mssql://sa:pw@db.local:14330/mydb?instance_name=SQLEXPRESS", "db.local", 14330, "SQLEXPRESS"),
+    ],
+)
+def test_mssql_config_named_instance_from_url(
+    url: str,
+    expected_host: str,
+    expected_port: int | None,
+    expected_instance: str | None,
+) -> None:
+    """Verify `MSSQLConfig.from_url` preserves instance casing and omits default port for dynamic instances."""
+    cfg = MSSQLConfig.from_url(url)
+    assert cfg.host == expected_host
+    assert cfg.port == expected_port
+    assert cfg.instance_name == expected_instance
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"host": "db\\"},
+        {"host": "\\INST"},
+        {"host": "a\\b\\c"},
+        {"host": "db\\A", "instance_name": "B"},
+        {"instance_name": "A" * 33},
+        {"instance_name": "INST;bad"},
+        {"instance_name": "INST\x00bad"},
+        {"port": True},
+        {"port": 0},
+        {"port": 70000},
+    ],
+)
+def test_mssql_config_named_instance_rejects_invalid_inputs(kwargs: dict[str, Any]) -> None:
+    """Verify `MSSQLConfig` rejects malformed `host\\instance`, invalid instance names, and bool/out-of-range ports."""
+    with pytest.raises(ImproperConfigurationError):
+        MSSQLConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "mssql://sa:pw@db%5C/mydb",
+        "mssql://sa:pw@%5CINST/mydb",
+        "mssql://sa:pw@a%5Cb%5Cc/mydb",
+        "mssql://sa:pw@db%5CA/mydb?instance_name=B",
+        "mssql://sa:pw@db/mydb?instance_name=A&instance=B",
+        f"mssql://sa:pw@db/mydb?instance_name={'X' * 33}",
+    ],
+)
+def test_mssql_config_named_instance_from_url_rejects_invalid_inputs(url: str) -> None:
+    """Verify `MSSQLConfig.from_url` rejects malformed authority instances and conflicting query parameters."""
+    with pytest.raises(ImproperConfigurationError):
+        MSSQLConfig.from_url(url)
+
+
+def test_mssql_config_pool_key_distinguishes_instances_and_ignores_case() -> None:
+    """Verify `MSSQLConfig.pool_key` handles `port=None`, distinguishes instances, and folds instance case."""
+    inst1_upper = MSSQLConfig(host="db", instance_name="INST1")
+    inst1_lower = MSSQLConfig(host="db", instance_name="inst1")
+    inst2 = MSSQLConfig(host="db", instance_name="INST2")
+    default_port = MSSQLConfig(host="db", port=1433)
+
+    assert inst1_upper.port is None
+    assert inst1_upper.pool_key() == inst1_lower.pool_key()
+    assert inst1_upper.pool_key() != inst2.pool_key()
+    assert inst1_upper.pool_key() != default_port.pool_key()
+
+
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        MSSQLConfig(host="db", instance_name="SQLEXPRESS"),
+        MSSQLConfig(host="db\\SQLEXPRESS"),
+        MSSQLConfig.from_url("mssql://sa:pw@db%5CSQLEXPRESS/mydb"),
+    ],
+)
+@pytest.mark.anyio
+async def test_mssql_core_creates_native_clients_for_named_instances(cfg: MSSQLConfig) -> None:
+    """Verify `MSSQLCore` constructs real sync and async native clients preserving `port=None` and `instance_name`."""
+    sync_client = MSSQLCore.create_sync_rust_client(cfg)
+    try:
+        assert sync_client.host == "db"
+        assert sync_client.instance_name == "SQLEXPRESS"
+        assert sync_client.port is None
+    finally:
+        sync_client.close()
+
+    async_client = MSSQLCore.create_async_rust_client(cfg)
+    try:
+        assert async_client.host == "db"
+        assert async_client.instance_name == "SQLEXPRESS"
+        assert async_client.port is None
+    finally:
+        await async_client.close()

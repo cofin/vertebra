@@ -2,9 +2,9 @@
 
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, NewType, cast, get_args, get_origin
 from uuid import UUID
 
 import msgspec
@@ -29,6 +29,7 @@ from vertebra.framework.params import (
     KwargDefinition,
     LayerParameters,
     MsgPackBody,
+    MultipartBody,
     ParamConflictError,
     ParamDeclaration,
     ParameterKwarg,
@@ -43,8 +44,11 @@ from vertebra.framework.params import (
     compile_request_params,
     extract_param_declaration,
 )
+from vertebra.framework.params._declaration import _attach_merged_meta
+from vertebra.framework.params._multipart import decode_multipart_body
 from vertebra.server._handler_spec import compile_handler_spec
-from vertebra.typing import Empty, VertebraError
+from vertebra.testing import AsyncTestClient, SyncTestClient
+from vertebra.typing import Empty, EmptyType, VertebraError
 
 
 class ItemPayload(msgspec.Struct, frozen=True):
@@ -73,6 +77,11 @@ class SampleService:
 
 type AliasedTenantHeader = Annotated[str, HeaderParameter("X-Tenant")]
 type OptionalIntQuery = FromQuery[int | None]
+type BadEmptyUnionAlias = EmptyType | int
+type PlainMetaAlias = Annotated[int, msgspec.Meta(gt=0, title="inner")]
+type GenericMetaAlias[T] = Annotated[T, msgspec.Meta(gt=0)]
+type CallableAlias[T, R] = Callable[[T], R]
+UserIdNewType = NewType("UserIdNewType", int)
 
 
 def _make_request(
@@ -1177,3 +1186,914 @@ def test_query_parser_matches_url_decoding(qs: str) -> None:
         expected.setdefault(key, []).append(value)
     assert _parse_query_dict(qs) == dict(pairs)
     assert _parse_query_multi_dict(qs) == expected
+
+
+@pytest.mark.parametrize(
+    ("annotation", "has_default", "default"),
+    [
+        (EmptyType, False, None),
+        (Empty, False, None),
+        (int | EmptyType, False, None),
+        (list[EmptyType], False, None),
+        (dict[str, EmptyType], False, None),
+        (cast("Any", FromQuery)[int | EmptyType], False, None),
+        (BadEmptyUnionAlias, False, None),
+        (msgspec.UnsetType, False, None),
+        (FromQuery[msgspec.UnsetType], False, None),
+        (int, True, msgspec.UNSET),
+        (int, True, Empty),
+        (Annotated[int, QueryParameter("q", default=msgspec.UNSET)], False, None),
+        (Annotated[ItemPayload, BodyKwarg(default=msgspec.UNSET)], False, None),
+    ],
+    ids=[
+        "empty_type",
+        "empty_literal",
+        "union_empty_type",
+        "list_empty_type",
+        "dict_empty_type",
+        "from_query_union_empty_type",
+        "alias_empty_type",
+        "top_level_unset_type",
+        "from_query_unset_type",
+        "signature_default_unset",
+        "signature_default_empty",
+        "param_kwarg_default_unset",
+        "body_kwarg_default_unset",
+    ],
+)
+def test_sentinel_rejection_raises_param_conflict(annotation: Any, has_default: bool, default: Any) -> None:
+    """EmptyType, top-level UnsetType, and UNSET/Empty defaults raise ParamConflictError."""
+    with pytest.raises(ParamConflictError):
+        extract_param_declaration("param", annotation, has_default=has_default, default=default)
+
+
+def test_union_with_unset_type_without_unset_default_and_dependency_sentinel_stay_allowed() -> None:
+    """Unions with UnsetType (without default=UNSET) and Dependency annotations remain valid."""
+    union_decl = extract_param_declaration("param", cast("Any", FromQuery)[str | msgspec.UnsetType])
+    assert union_decl is not None
+    assert union_decl.location == "query"
+    assert extract_param_declaration("dep_empty", Annotated[EmptyType, Dependency()]) is None
+    assert extract_param_declaration("dep_unset", Annotated[msgspec.UnsetType, Dependency()]) is None
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        Annotated[ItemPayload, Body(), Body()],
+        Annotated[ItemPayload, Body(), Body(media_type="application/x-msgpack")],
+        Annotated[int, QueryParameter("q"), QueryParameter("q")],
+        Annotated[int, QueryParameter("q", ge=1), QueryParameter("q", le=10)],
+    ],
+    ids=[
+        "duplicate_identical_body",
+        "duplicate_differing_body",
+        "duplicate_identical_query_param",
+        "duplicate_differing_query_param",
+    ],
+)
+def test_duplicate_body_or_parameter_kwarg_markers_raise(annotation: Any) -> None:
+    """Duplicate BodyKwarg or ParameterKwarg markers raise ParamConflictError."""
+    with pytest.raises(ParamConflictError):
+        extract_param_declaration("param", annotation)
+
+
+def test_raw_body_and_type_alias_unwrapping_preserve_semantics() -> None:
+    """RawBody stays un-unwrapped while NewType and generic/Callable TypeAliasType unwrap cleanly."""
+    raw_decl = extract_param_declaration("payload", RawBody)
+    assert raw_decl is not None
+    assert raw_decl.location == "body"
+    assert raw_decl.annotation is RawBody
+
+    newtype_decl = extract_param_declaration("user_id", UserIdNewType)
+    assert newtype_decl is not None
+    assert newtype_decl.location == "query"
+    assert newtype_decl.annotation is int
+
+    alias_decl = extract_param_declaration(
+        "count",
+        Annotated[PlainMetaAlias, msgspec.Meta(title="outer"), QueryParameter(le=100)],
+    )
+    assert alias_decl is not None
+    assert alias_decl.location == "query"
+    assert alias_decl.constraints == QueryParameter(le=100)
+    alias_meta = [item for item in get_args(alias_decl.annotation)[1:] if isinstance(item, msgspec.Meta)]
+    assert alias_meta == [msgspec.Meta(gt=0, title="outer")]
+
+    generic_decl = extract_param_declaration("score", GenericMetaAlias[int])
+    assert generic_decl is not None
+    assert generic_decl.location == "query"
+    assert get_args(generic_decl.annotation) == (int, msgspec.Meta(gt=0))
+
+    callable_dep = extract_param_declaration("fn", Annotated[CallableAlias[int, str], Dependency()])
+    assert callable_dep is None
+
+    seq_decl = extract_param_declaration("tags", Annotated[list[str], msgspec.Meta(min_length=1)])
+    assert seq_decl is not None
+    assert seq_decl.location == "query"
+    compiled = compile_request_params([seq_decl])
+    assert compiled.extract_and_validate(_make_request(query="tags=a&tags=b"))[seq_decl.param_key] == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    ("base_annotation", "expected_field", "expected_value", "wrap_optional"),
+    [
+        ("Gt", "gt", 0, False),
+        ("Ge", "ge", 1, False),
+        ("Lt", "lt", 10, False),
+        ("Le", "le", 100, False),
+        ("Interval", "gt", 0, True),
+        ("Len", "min_length", 2, False),
+        ("MultipleOf", "multiple_of", 5, False),
+    ],
+)
+def test_annotated_types_unwrap_into_single_msgspec_meta(
+    base_annotation: str,
+    expected_field: str,
+    expected_value: int,
+    wrap_optional: bool,
+) -> None:
+    """annotated_types constraints unwrap and merge into a single msgspec.Meta without duplicates."""
+    at = pytest.importorskip("annotated_types")
+    constraint_map: dict[str, tuple[Any, type[Any]]] = {
+        "Gt": (at.Gt(0), int),
+        "Ge": (at.Ge(1), int),
+        "Lt": (at.Lt(10), int),
+        "Le": (at.Le(100), int),
+        "Interval": (at.Interval(gt=0, le=50), int),
+        "Len": (at.Len(min_length=2, max_length=8), str),
+        "MultipleOf": (at.MultipleOf(5), int),
+    }
+    constraint, scalar = constraint_map[base_annotation]
+    inner: Any = Annotated[scalar, constraint]
+    annotation = inner | None if wrap_optional else inner
+    decl = extract_param_declaration("val", annotation)
+    assert decl is not None
+    assert decl.location == "query"
+
+    target = (
+        next(arg for arg in get_args(decl.annotation) if arg is not type(None)) if wrap_optional else decl.annotation
+    )
+    assert get_origin(target) is Annotated
+    metas = [item for item in get_args(target)[1:] if isinstance(item, msgspec.Meta)]
+    assert len(metas) == 1
+    assert getattr(metas[0], expected_field) == expected_value
+    msgspec.inspect.type_info(decl.annotation)
+
+
+def test_attach_merged_meta_folds_nested_and_optional_annotations() -> None:
+    """_attach_merged_meta tightens bounds and never emits duplicate msgspec.Meta instances."""
+    at = pytest.importorskip("annotated_types")
+    type PosInt = Annotated[int, at.Gt(0)]
+
+    nested = extract_param_declaration(
+        "nested",
+        Annotated[Annotated[int, msgspec.Meta(gt=0)], QueryParameter(le=100)],
+    )
+    assert nested is not None
+    assert get_origin(nested.annotation) is Annotated
+    merged_nested = _attach_merged_meta(
+        nested.annotation, nested.constraints._msgspec_meta() if nested.constraints else None
+    )
+    assert get_args(merged_nested) == (int, msgspec.Meta(gt=0, le=100))
+    msgspec.inspect.type_info(merged_nested)
+
+    optional_alias = extract_param_declaration(
+        "opt",
+        Annotated[PosInt | None, QueryParameter(le=100)],
+    )
+    assert optional_alias is not None
+    merged_opt = _attach_merged_meta(
+        optional_alias.annotation,
+        optional_alias.constraints._msgspec_meta() if optional_alias.constraints else None,
+    )
+    opt_arm = next(arg for arg in get_args(merged_opt) if arg is not type(None))
+    assert get_args(opt_arm) == (int, msgspec.Meta(gt=0, le=100))
+    msgspec.inspect.type_info(merged_opt)
+
+    tightened = _attach_merged_meta(
+        Annotated[int, msgspec.Meta(gt=1, le=50, title="base")],
+        msgspec.Meta(gt=5, le=20, title="override"),
+    )
+    assert get_args(tightened) == (int, msgspec.Meta(gt=5, le=20, title="override"))
+
+
+def test_param_declaration_preserves_body_kwarg_metadata() -> None:
+    """Body(...) OpenAPI metadata remains accessible on ParamDeclaration.body_kwarg."""
+    body_marker = Body(
+        title="Create",
+        description="New item",
+        examples=({"name": "a"},),
+        deprecated=True,
+        include_in_schema=False,
+    )
+    decl = extract_param_declaration("payload", Annotated[ItemPayload, body_marker])
+    assert decl is not None
+    assert decl.location == "body"
+    assert decl.body_kwarg == body_marker
+    assert decl.body_kwarg is not None
+    assert decl.body_kwarg.title == "Create"
+    assert decl.body_kwarg.description == "New item"
+    assert decl.body_kwarg.examples == ({"name": "a"},)
+    assert decl.body_kwarg.deprecated is True
+    assert decl.body_kwarg.include_in_schema is False
+
+
+def test_merged_body_declarations_preserve_and_validate_body_kwarg() -> None:
+    """Merging compatible body declarations preserves non-None body_kwarg and rejects conflicts."""
+    marker = Body(title="Create", description="Payload")
+    plain_decl = extract_param_declaration("payload", ItemPayload)
+    marked_decl = extract_param_declaration("payload", Annotated[ItemPayload, marker])
+    msgpack_plain = extract_param_declaration(
+        "payload", Annotated[ItemPayload, Body(media_type="application/x-msgpack")]
+    )
+    msgpack_marked = extract_param_declaration(
+        "payload",
+        Annotated[ItemPayload, Body(media_type="application/x-msgpack", title="Binary")],
+    )
+    assert plain_decl is not None
+    assert marked_decl is not None
+    assert msgpack_plain is not None
+    assert msgpack_marked is not None
+
+    merged_first = compile_request_params([plain_decl, marked_decl])
+    assert merged_first.body_declaration is not None
+    assert merged_first.body_declaration.body_kwarg == marker
+
+    merged_second = compile_request_params([marked_decl, plain_decl])
+    assert merged_second.body_declaration is not None
+    assert merged_second.body_declaration.body_kwarg == marker
+
+    merged_identical = compile_request_params([marked_decl, marked_decl])
+    assert merged_identical.body_declaration is not None
+    assert merged_identical.body_declaration.body_kwarg == marker
+
+    other_decl = extract_param_declaration("p", Annotated[ItemPayload, Body(title="Other")])
+    assert other_decl is not None
+    with pytest.raises(ParamConflictError):
+        compile_request_params([marked_decl, other_decl])
+
+    with pytest.raises(ParamConflictError):
+        compile_request_params([msgpack_plain, msgpack_marked])
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected_valid"),
+    [
+        ("0", False),
+        ("1", True),
+        ("5", True),
+        ("10", True),
+        ("11", False),
+    ],
+)
+def test_merged_meta_runtime_enforcement_combines_alias_and_marker(
+    raw_value: str,
+    expected_valid: bool,
+) -> None:
+    """Annotated type constraints and QueryParameter bounds merge into one Meta enforced at runtime."""
+    at = pytest.importorskip("annotated_types")
+    type PosInt = Annotated[int, at.Gt(0)]
+
+    decl = extract_param_declaration("n", Annotated[PosInt, QueryParameter("n", le=10)])
+    assert decl is not None
+    compiled = compile_request_params([decl])
+    assert compiled._dec_hook is None
+
+    request = _make_request(query=f"n={raw_value}")
+    if expected_valid:
+        assert compiled.extract_and_validate(request)[("query", "n")] == int(raw_value)
+    else:
+        with pytest.raises(ParamValidationError) as exc_info:
+            compiled.extract_and_validate(request)
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.errors[0]["source"] == "query"
+        assert exc_info.value.errors[0]["key"] == "n"
+
+
+@pytest.mark.parametrize(
+    ("case_id", "body", "expected_keys"),
+    [
+        (
+            "nested_items_field",
+            b'{"items": [{"name": "ok", "count": 1}, {"name": 123, "count": 2}]}',
+            ("items[1].name",),
+        ),
+        (
+            "matrix_2d_index",
+            b'{"matrix": [[1, "bad"], [3, 4]]}',
+            ("matrix[0][1]",),
+        ),
+        (
+            "root_list_of_models",
+            b'[{"name": "ok", "count": "bad"}]',
+            ("[0].count",),
+        ),
+        (
+            "multi_error_order",
+            b'{"items": [{"count": "bad"}], "matrix": [[1, "oops"]]}',
+            ("items[0].name", "items[0].count", "matrix[0][1]"),
+        ),
+        (
+            "deep_nested_tags_index",
+            b'{"items": [{"name": "a", "count": 1}, {"name": "b", "count": 2}, {"name": "c", "count": 3, "tags": [123]}]}',
+            ("items[2].tags[0]",),
+        ),
+    ],
+)
+def test_pydantic_body_validation_errors_format_bracketed_keys(
+    case_id: str,
+    body: bytes,
+    expected_keys: tuple[str, ...],
+) -> None:
+    """Pydantic ValidationError loc tuples format into bracketed body keys preserving order."""
+    pytest.importorskip("pydantic")
+    import pydantic
+
+    class SubItem(pydantic.BaseModel):
+        name: str
+        count: int
+        tags: list[str] = []
+
+    class NestedBody(pydantic.BaseModel):
+        items: list[SubItem] = []
+        matrix: list[list[int]] = []
+
+    annotation: Any = JSONBody[list[SubItem]] if case_id == "root_list_of_models" else JSONBody[NestedBody]
+    decl = extract_param_declaration("payload", annotation)
+    assert decl is not None
+    compiled = compile_request_params([decl])
+
+    with pytest.raises(ParamValidationError) as exc_info:
+        compiled.extract_and_validate(_make_request(body=body))
+
+    err = exc_info.value
+    assert err.status_code == 400
+    assert tuple(item["key"] for item in err.errors) == expected_keys
+    assert all(item["source"] == "body" for item in err.errors)
+    assert all(bool(item["message"]) for item in err.errors)
+
+
+def test_pydantic_root_body_error_without_loc_omits_key() -> None:
+    """Root-level Pydantic ValidationError with empty loc omits 'key' while keeping source='body'."""
+    pytest.importorskip("pydantic")
+    import pydantic
+
+    class RootPositivePayload(pydantic.BaseModel):
+        value: int
+
+        @pydantic.model_validator(mode="before")
+        @classmethod
+        def _must_be_object(cls, data: Any) -> Any:
+            if isinstance(data, int):
+                msg = "must be positive"
+                raise ValueError(msg)
+            return data
+
+    decl = extract_param_declaration("payload", JSONBody[RootPositivePayload])
+    assert decl is not None
+    compiled = compile_request_params([decl])
+
+    with pytest.raises(ParamValidationError) as exc_info:
+        compiled.extract_and_validate(_make_request(body=b"0"))
+
+    err = exc_info.value
+    assert err.status_code == 400
+    assert len(err.errors) == 1
+    assert err.errors[0]["source"] == "body"
+    assert "key" not in err.errors[0]
+    assert "must be positive" in err.errors[0]["message"]
+
+
+@pytest.mark.parametrize(
+    ("location_type", "wire_name", "request_kwargs", "expected_source"),
+    [
+        (FromQuery, "uid", {"query": "uid=42"}, "query"),
+        (FromHeader, "x-uid", {"headers": {"X-Uid": "42"}}, "header"),
+        (FromPath, "uid", {"path_params": {"uid": "42"}}, "path"),
+        (FromCookie, "uid", {"headers": {"Cookie": "uid=42"}}, "cookie"),
+    ],
+    ids=["query", "header", "path", "cookie"],
+)
+def test_custom_pydantic_core_schema_lax_param_decoding_and_positional_parity(
+    location_type: Any,
+    wire_name: str,
+    request_kwargs: dict[str, Any],
+    expected_source: str,
+) -> None:
+    """Custom __get_pydantic_core_schema__ parameters coerce lax inputs across all parameter locations."""
+    pytest.importorskip("pydantic")
+    from pydantic_core import core_schema
+
+    from vertebra.utils.serializers import _pydantic as pydantic_cache_mod
+
+    class CustomId:
+        def __init__(self, value: int) -> None:
+            self.value = value
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, CustomId) and self.value == other.value
+
+        @classmethod
+        def __get_pydantic_core_schema__(cls, _source_type: Any, _handler: Any) -> Any:
+            def _validate(raw: Any) -> "CustomId":
+                parsed = int(raw)
+                if parsed <= 0:
+                    msg = "id must be positive"
+                    raise ValueError(msg)
+                return cls(parsed)
+
+            return core_schema.no_info_plain_validator_function(_validate)
+
+    annotation = cast("Any", location_type)[CustomId]
+    param_name = "x_uid" if location_type is FromHeader else "uid"
+    path_names = {"uid"} if location_type is FromPath else frozenset()
+    decl = extract_param_declaration(param_name, annotation, path_param_names=path_names)
+    assert decl is not None
+
+    compiled = compile_request_params([decl])
+    assert compiled._dec_hook is not None
+    positional = compiled.compile_positional_extractor((decl.param_key,))
+    assert positional is not None
+
+    req = _make_request(**request_kwargs)
+    assert decl.param_key == (expected_source, wire_name)
+    assert compiled.extract_and_validate(req)[decl.param_key] == CustomId(42)
+    assert positional(req, {}) == (CustomId(42),)
+    assert CustomId in pydantic_cache_mod._TYPE_ADAPTER_CACHE
+
+
+def test_custom_pydantic_param_validation_failure_emits_structured_error() -> None:
+    """Failing __get_pydantic_core_schema__ and nested Pydantic parameter errors strip Pydantic traces."""
+    pytest.importorskip("pydantic")
+    from pydantic_core import core_schema
+
+    class PositiveId:
+        def __init__(self, value: int) -> None:
+            self.value = value
+
+        @classmethod
+        def __get_pydantic_core_schema__(cls, _source_type: Any, _handler: Any) -> Any:
+            def _validate(raw: Any) -> "PositiveId":
+                parsed = int(raw)
+                if parsed <= 0:
+                    msg = "must be positive"
+                    raise ValueError(msg)
+                return cls(parsed)
+
+            return core_schema.no_info_plain_validator_function(_validate)
+
+    class NestedPair:
+        @classmethod
+        def __get_pydantic_core_schema__(cls, _source_type: Any, _handler: Any) -> Any:
+            from vertebra.utils.serializers import decode_json
+
+            return core_schema.no_info_before_validator_function(
+                lambda raw: decode_json(raw) if isinstance(raw, (str, bytes)) else raw,
+                core_schema.typed_dict_schema(
+                    {
+                        "items": core_schema.typed_dict_field(
+                            core_schema.list_schema(core_schema.int_schema()),
+                        ),
+                    }
+                ),
+            )
+
+    scalar_decl = extract_param_declaration("uid", FromQuery[PositiveId])
+    list_decl = extract_param_declaration("uids", FromQuery[list[PositiveId]])
+    nested_decl = extract_param_declaration("pair", FromHeader[NestedPair])
+    assert scalar_decl is not None
+    assert list_decl is not None
+    assert nested_decl is not None
+
+    scalar_compiled = compile_request_params([scalar_decl])
+    scalar_pos = scalar_compiled.compile_positional_extractor((scalar_decl.param_key,))
+    assert scalar_pos is not None
+
+    for runner in (
+        lambda req: scalar_compiled.extract_and_validate(req),
+        lambda req: scalar_pos(req, {}),
+    ):
+        with pytest.raises(ParamValidationError) as scalar_exc:
+            runner(_make_request(query="uid=0"))
+        assert scalar_exc.value.status_code == 400
+        assert scalar_exc.value.errors[0]["source"] == "query"
+        assert scalar_exc.value.errors[0]["key"] == "uid"
+        assert "must be positive" in scalar_exc.value.errors[0]["message"]
+        assert "\n" not in scalar_exc.value.errors[0]["message"]
+        assert "errors.pydantic.dev" not in scalar_exc.value.errors[0]["message"]
+
+    list_compiled = compile_request_params([list_decl])
+    with pytest.raises(ParamValidationError) as list_exc:
+        list_compiled.extract_and_validate(_make_request(query="uids=5&uids=0"))
+    assert list_exc.value.status_code == 400
+    assert list_exc.value.errors[0]["source"] == "query"
+    assert list_exc.value.errors[0]["key"] == "uids[1]"
+
+    nested_compiled = compile_request_params([nested_decl])
+    with pytest.raises(ParamValidationError) as nested_exc:
+        nested_compiled.extract_and_validate(_make_request(headers={"pair": '{"items": [1, "bad"]}'}))
+    assert nested_exc.value.status_code == 400
+    assert nested_exc.value.errors[0]["source"] == "header"
+    assert nested_exc.value.errors[0]["key"] == "pair.items[1]"
+
+
+@pytest.mark.parametrize("use_mapping", [False, True], ids=["sequence_predicates", "mapping_lookup"])
+def test_type_decoders_precedence_over_pydantic_core_schema(use_mapping: bool) -> None:
+    """type_decoders take precedence over __get_pydantic_core_schema__ while non-matching types still use Pydantic."""
+    pytest.importorskip("pydantic")
+    from pydantic_core import core_schema
+
+    class OverriddenId:
+        def __init__(self, raw: str, via: str) -> None:
+            self.raw = raw
+            self.via = via
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, OverriddenId) and self.raw == other.raw and self.via == other.via
+
+        @classmethod
+        def __get_pydantic_core_schema__(cls, _source_type: Any, _handler: Any) -> Any:
+            return core_schema.no_info_plain_validator_function(lambda v: cls(str(v), "pydantic"))
+
+    class FallbackId:
+        def __init__(self, value: int) -> None:
+            self.value = value
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, FallbackId) and self.value == other.value
+
+        @classmethod
+        def __get_pydantic_core_schema__(cls, _source_type: Any, _handler: Any) -> Any:
+            return core_schema.no_info_plain_validator_function(lambda v: cls(int(v)))
+
+    overridden_decl = extract_param_declaration("oid", FromQuery[OverriddenId])
+    fallback_decl = extract_param_declaration("fid", FromQuery[FallbackId])
+    assert overridden_decl is not None
+    assert fallback_decl is not None
+
+    type_decoders: Any = (
+        {OverriddenId: lambda raw: OverriddenId(str(raw), "mapping")}
+        if use_mapping
+        else [(lambda tp: tp is OverriddenId, lambda _tp, raw: OverriddenId(str(raw), "sequence"))]
+    )
+    compiled = compile_request_params([overridden_decl, fallback_decl], type_decoders=type_decoders)
+    validated = compiled.extract_and_validate(_make_request(query="oid=abc&fid=99"))
+
+    expected_via = "mapping" if use_mapping else "sequence"
+    assert validated[("query", "oid")] == OverriddenId("abc", expected_via)
+    assert validated[("query", "fid")] == FallbackId(99)
+
+
+def test_plain_scalar_enum_uuid_routes_keep_dec_hook_none() -> None:
+    """Standard scalar, Enum, and UUID parameters compile with _dec_hook=None for zero overhead."""
+    import enum
+
+    class Mode(enum.StrEnum):
+        FAST = "fast"
+
+    decls = [
+        extract_param_declaration("count", FromQuery[int]),
+        extract_param_declaration("uid", FromPath[UUID], path_param_names={"uid"}),
+        extract_param_declaration("mode", FromQuery[Mode]),
+    ]
+    resolved = [decl for decl in decls if decl is not None]
+    compiled = compile_request_params(resolved)
+    assert compiled._dec_hook is None
+
+
+@pytest.mark.anyio
+async def test_upload_file_methods_and_lazy_exports() -> None:
+    """Verify UploadFile sync/async buffer methods and lazy exports across package roots."""
+    from vertebra import UploadFile as TopUploadFile
+    from vertebra.framework import UploadFile as FrameworkUploadFile
+    from vertebra.framework.params import UploadFile as ParamsUploadFile
+
+    assert TopUploadFile is FrameworkUploadFile is ParamsUploadFile
+
+    upload = ParamsUploadFile(
+        b"hello-vertebra",
+        filename="greeting.txt",
+        content_type="text/plain",
+        headers={"x-custom": "test-token-placeholder"},
+    )
+    assert upload.filename == "greeting.txt"
+    assert upload.content_type == "text/plain"
+    assert upload.headers == {"x-custom": "test-token-placeholder"}
+    assert upload.size == 14
+    assert "greeting.txt" in repr(upload)
+    assert upload.read(5) == b"hello"
+    assert await upload.aread() == b"-vertebra"
+    assert upload.seek(0) == 0
+    assert await upload.aseek(6) == 6
+    assert await upload.aread() == b"vertebra"
+    upload.close()
+    await upload.aclose()
+
+
+def test_multipart_upload_file_variants_sync_client() -> None:
+    """Verify UploadFile, UploadFile | None, and list[UploadFile] decode via SyncTestClient."""
+    from vertebra import UploadFile
+
+    app = Vertebra()
+
+    @app.post("/required")
+    async def upload_required(file: UploadFile) -> dict[str, Any]:
+        data = await file.aread()
+        return {"filename": file.filename, "content_type": file.content_type, "size": file.size, "text": data.decode()}
+
+    @app.post("/optional")
+    async def upload_optional(file: UploadFile | None = None) -> dict[str, Any]:
+        if file is None:
+            return {"present": False}
+        return {"present": True, "filename": file.filename, "size": file.size}
+
+    @app.post("/many")
+    async def upload_many(files: list[UploadFile]) -> list[dict[str, Any]]:
+        return [{"filename": item.filename, "content": item.read().decode()} for item in files]
+
+    with SyncTestClient(app) as client:
+        res_req = client.post("/required", files={"file": ("note.txt", b"payload-1", "text/plain")})
+        assert res_req.status_code == 200
+        assert res_req.json() == {
+            "filename": "note.txt",
+            "content_type": "text/plain",
+            "size": 9,
+            "text": "payload-1",
+        }
+        assert client.post("/required").status_code == 400
+
+        assert client.post("/optional").json() == {"present": False}
+        res_opt = client.post("/optional", files={"file": ("opt.bin", b"\x00\x01")})
+        assert res_opt.status_code == 200
+        assert res_opt.json() == {"present": True, "filename": "opt.bin", "size": 2}
+
+        assert client.post("/many").json() == []
+        res_many = client.post(
+            "/many",
+            files=[("files", ("a.txt", b"alpha", "text/plain")), ("files", ("b.txt", b"beta", "text/plain"))],
+        )
+        assert res_many.status_code == 200
+        assert res_many.json() == [
+            {"filename": "a.txt", "content": "alpha"},
+            {"filename": "b.txt", "content": "beta"},
+        ]
+
+
+@pytest.mark.anyio
+async def test_multipart_upload_file_variants_async_client() -> None:
+    """Verify UploadFile, UploadFile | None, and list[UploadFile] decode via AsyncTestClient."""
+    from vertebra import UploadFile
+
+    app = Vertebra()
+
+    @app.post("/required")
+    async def upload_required(file: UploadFile) -> dict[str, Any]:
+        data = await file.aread()
+        return {"filename": file.filename, "content_type": file.content_type, "size": file.size, "text": data.decode()}
+
+    @app.post("/optional")
+    async def upload_optional(file: UploadFile | None = None) -> dict[str, Any]:
+        if file is None:
+            return {"present": False}
+        return {"present": True, "filename": file.filename, "size": file.size}
+
+    @app.post("/many")
+    async def upload_many(files: list[UploadFile]) -> list[dict[str, Any]]:
+        return [{"filename": item.filename, "content": item.read().decode()} for item in files]
+
+    async with AsyncTestClient(app) as client:
+        res_req = await client.post("/required", files={"file": ("note.txt", b"payload-1", "text/plain")})
+        assert res_req.status_code == 200
+        assert res_req.json() == {
+            "filename": "note.txt",
+            "content_type": "text/plain",
+            "size": 9,
+            "text": "payload-1",
+        }
+        assert (await client.post("/required")).status_code == 400
+
+        assert (await client.post("/optional")).json() == {"present": False}
+        res_opt = await client.post("/optional", files={"file": ("opt.bin", b"\x00\x01")})
+        assert res_opt.status_code == 200
+        assert res_opt.json() == {"present": True, "filename": "opt.bin", "size": 2}
+
+        assert (await client.post("/many")).json() == []
+        res_many = await client.post(
+            "/many",
+            files=[("files", ("a.txt", b"alpha", "text/plain")), ("files", ("b.txt", b"beta", "text/plain"))],
+        )
+        assert res_many.status_code == 200
+        assert res_many.json() == [
+            {"filename": "a.txt", "content": "alpha"},
+            {"filename": "b.txt", "content": "beta"},
+        ]
+
+
+def test_multipart_mixed_models_quoted_boundary_and_error_semantics() -> None:
+    """Verify mixed msgspec/dataclass/Pydantic/dict multipart models, quoted boundaries, 400, and 413 limits."""
+    from vertebra import UploadFile
+
+    class UploadForm(msgspec.Struct, frozen=True):
+        title: str
+        count: int
+        document: UploadFile
+        attachments: list[UploadFile] = []
+
+    @dataclass(frozen=True)
+    class DataclassUploadForm:
+        label: str
+        document: UploadFile
+
+    app = Vertebra()
+
+    @app.post("/struct")
+    def submit_struct(payload: MultipartBody[UploadForm]) -> dict[str, Any]:
+        return {
+            "title": payload.title,
+            "count": payload.count,
+            "doc": payload.document.filename,
+            "attachments": [item.filename for item in payload.attachments],
+        }
+
+    @app.post("/dataclass")
+    def submit_dataclass(payload: DataclassUploadForm) -> dict[str, Any]:
+        return {"label": payload.label, "doc": payload.document.filename, "size": payload.document.size}
+
+    @app.post("/dict")
+    def submit_dict(payload: MultipartBody[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "note": payload["note"],
+            "file": payload["doc"].filename,
+        }
+
+    @app.post("/limited")
+    def submit_limited(
+        payload: Annotated[UploadFile, Body(media_type="multipart/form-data", multipart_form_part_limit=2)],
+    ) -> dict[str, Any]:
+        return {"filename": payload.filename}
+
+    @app.post("/limited-default-media")
+    def submit_limited_default_media(
+        payload: Annotated[list[UploadFile], Body(multipart_form_part_limit=2)],
+    ) -> dict[str, Any]:
+        return {"count": len(payload)}
+
+    boundary = "----QuotedBoundary42"
+    quoted_payload = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="title"\r\n\r\n'
+        "annual-report\r\n"
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="count"\r\n\r\n'
+        "7\r\n"
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="document"; filename="summary.pdf"\r\n'
+        "Content-Type: application/pdf\r\n\r\n"
+        "PDFDATA\r\n"
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="attachments"; filename="extra.txt"\r\n'
+        "Content-Type: text/plain\r\n\r\n"
+        "EXTRA\r\n"
+        f"--{boundary}--\r\n"
+    ).encode()
+
+    with SyncTestClient(app) as client:
+        res_quoted = client.post(
+            "/struct",
+            content=quoted_payload,
+            headers={"Content-Type": f'multipart/form-data; charset=utf-8; boundary="{boundary}"'},
+        )
+        assert res_quoted.status_code == 200
+        assert res_quoted.json() == {
+            "title": "annual-report",
+            "count": 7,
+            "doc": "summary.pdf",
+            "attachments": ["extra.txt"],
+        }
+
+        res_dc = client.post(
+            "/dataclass",
+            data={"label": "spec"},
+            files={"document": ("dc.bin", b"1234")},
+        )
+        assert res_dc.status_code == 200
+        assert res_dc.json() == {"label": "spec", "doc": "dc.bin", "size": 4}
+
+        res_dict = client.post(
+            "/dict",
+            data={"note": "hello"},
+            files={"doc": ("note.md", b"# hi", "text/markdown")},
+        )
+        assert res_dict.status_code == 200
+        assert res_dict.json() == {"note": "hello", "file": "note.md"}
+
+        bad_boundary = client.post(
+            "/limited",
+            content=b"--x\r\n",
+            headers={"Content-Type": "multipart/form-data"},
+        )
+        assert bad_boundary.status_code == 400
+
+        ok_limit = client.post(
+            "/limited",
+            files=[("a", ("a.txt", b"1")), ("b", ("b.txt", b"2"))],
+        )
+        assert ok_limit.status_code == 200
+
+        too_many = client.post(
+            "/limited",
+            files=[("a", ("a.txt", b"1")), ("b", ("b.txt", b"2")), ("c", ("c.txt", b"3"))],
+        )
+        assert too_many.status_code == 413
+
+        too_many_default_media = client.post(
+            "/limited-default-media",
+            files=[("a", ("a.txt", b"1")), ("b", ("b.txt", b"2")), ("c", ("c.txt", b"3"))],
+        )
+        assert too_many_default_media.status_code == 413
+
+
+def test_multipart_fallback_request_and_pydantic_model() -> None:
+    """Verify decode_multipart_body supports pure-Python fallback Requests and Pydantic BaseModel forms."""
+    pytest.importorskip("pydantic")
+    from pydantic import BaseModel
+
+    from vertebra import UploadFile
+
+    class PydanticUploadForm(BaseModel):
+        title: str
+        count: int
+        file: UploadFile
+
+    class FallbackRequest:
+        def __init__(self, body: bytes, headers: dict[str, str]) -> None:
+            self.body = body
+            self.headers = headers
+
+    boundary = "----FallbackBoundary99"
+    body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="title"\r\n\r\n'
+        "fallback\r\n"
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="count"\r\n\r\n'
+        "12\r\n"
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="file"; filename="fb.txt"\r\n'
+        "Content-Type: text/plain\r\n\r\n"
+        "from-fallback\r\n"
+        f"--{boundary}--\r\n"
+    ).encode()
+
+    decoded = decode_multipart_body(
+        FallbackRequest(body, {"content-type": f"multipart/form-data; boundary={boundary}"}),
+        PydanticUploadForm,
+    )
+    assert isinstance(decoded, PydanticUploadForm)
+    assert decoded.title == "fallback"
+    assert decoded.count == 12
+    assert decoded.file.filename == "fb.txt"
+    assert decoded.file.read() == b"from-fallback"
+
+    assert decode_multipart_body(FallbackRequest(b"", {}), UploadFile | None, optional=True) is None
+    assert decode_multipart_body(FallbackRequest(b"", {}), list[UploadFile]) == []
+    with pytest.raises(ParamValidationError) as missing_exc:
+        decode_multipart_body(FallbackRequest(b"", {}), UploadFile)
+    assert missing_exc.value.status_code == 400
+
+
+def test_multipart_nested_pydantic_sequence_validation_uses_bracketed_loc_key() -> None:
+    """Verify multipart nested Pydantic ValidationError paths emit bracketed items[0].name keys."""
+    pytest.importorskip("pydantic")
+    from pydantic import BaseModel, Json
+
+    from vertebra.utils.serializers import encode_json_bytes
+
+    class ItemInput(BaseModel):
+        name: str
+
+    class BatchUpload(BaseModel):
+        items: list[Json[ItemInput]]
+
+    boundary = "----MultipartBracketLoc99"
+    bad_item = encode_json_bytes({"wrong": 1})
+    body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="items"\r\n'
+        "Content-Type: application/json\r\n\r\n"
+        f"{bad_item.decode()}\r\n"
+        f"--{boundary}--\r\n"
+    ).encode()
+
+    class FallbackRequest:
+        def __init__(self, raw_body: bytes, headers: dict[str, str]) -> None:
+            self.body = raw_body
+            self.headers = headers
+
+    with pytest.raises(ParamValidationError) as exc_info:
+        decode_multipart_body(
+            FallbackRequest(body, {"content-type": f"multipart/form-data; boundary={boundary}"}),
+            BatchUpload,
+        )
+    assert exc_info.value.status_code == 400
+    assert any(err.get("key") == "items[0].name" for err in exc_info.value.errors)

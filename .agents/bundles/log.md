@@ -1,7 +1,13 @@
 # Bundle Activity Log
 
+## 2026-12-14
+
+- 2026-12-14 `archive`: issues-360-375-parity (Issues 360-375 Parity, sqlspec 0.76.1, and Native Performance Overhaul) — 45 task(s) closed; removed from specs/
+- 2026-12-14 `sync`: Closed 0 task(s), recorded 42 commit(s), freed 0 claim(s), updated 6 file(s).
+
 ## 2026-12-13
 
+- 2026-12-13 `plan`: Planned `issues-360-375-parity` at revision 1 (5 chapters, 45 tasks covering GitHub issues `#360`–`#375` and `sqlspec>=0.76.1`); stamped `status: stable` and `plan_commit: 5a01824`. Ready for implementation on branch `feat/issues-360-375-parity`.
 - **archive**: `clean-break-overhaul` — Vertebra Clean-Break Overhaul (`ac9f8e66..3b64cbd4`). Eight chapters cover 257 completed tasks and 13 duplicate worksheets consolidated into sibling tasks. [ADRs 008–011](knowledge/decisions/index.md) record response framing, routing, direct query responses and request-scoped transactions. [Testing](knowledge/testing/index.md) covers free-threaded builds and release comparisons. The compiled SQLSpec fixes pass the Python suite with zero warnings.
 - 2026-12-13 `plan`: Planned and approved `external-benchmarks-suite` at revision 3 (4 chapters, 13 tasks, public `docs/` omitted); stamped `status: stable` and `plan_commit: 78303f46` across root spec, chapters, and task worksheets. Implementation deferred.
 

@@ -144,6 +144,7 @@ fn default_unvalidated_config() -> Db2ClientConfig {
         statement_cache_capacity: DEFAULT_PLAN_CACHE_CAPACITY,
         fetch_batch_size: DEFAULT_FETCH_BATCH_SIZE,
         lob_chunk_size: DEFAULT_LOB_CHUNK_SIZE,
+        enable_lowercase_column_names: true,
     }
 }
 
@@ -177,6 +178,7 @@ pub(crate) fn build_config_from_kwargs(
     let mut statement_cache_capacity_kw: Option<usize> = None;
     let mut fetch_batch_size_kw: Option<usize> = None;
     let mut lob_chunk_size_kw: Option<usize> = None;
+    let mut enable_lowercase_column_names_kw: Option<bool> = None;
 
     if let Some(dict) = kwargs {
         for (raw_k, val) in dict.iter() {
@@ -324,6 +326,10 @@ pub(crate) fn build_config_from_kwargs(
                         lob_chunk_size_kw = Some(n);
                     }
                 }
+                "enable_lowercase_column_names" => {
+                    enable_lowercase_column_names_kw =
+                        extract_bool_opt("enable_lowercase_column_names", &val)?;
+                }
                 unknown => {
                     return Err(Db2Error::programming(format!(
                         "unknown Db2 configuration keyword `{unknown}`"
@@ -448,6 +454,9 @@ pub(crate) fn build_config_from_kwargs(
     }
     if let Some(chunk) = lob_chunk_size_kw {
         cfg.lob_chunk_size = chunk;
+    }
+    if let Some(lowercase) = enable_lowercase_column_names_kw {
+        cfg.enable_lowercase_column_names = lowercase;
     }
 
     if let Some(tok_bytes) = krb_token_kw {

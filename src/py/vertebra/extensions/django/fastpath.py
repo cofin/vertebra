@@ -1,8 +1,9 @@
 """Zero-copy C-API fastpath, @vertebra_view decorator, and StructuredView for Django."""
 
 import inspect
-from collections.abc import Awaitable, Callable
-from typing import Any, ClassVar, Protocol, Self, cast, get_type_hints, overload
+from collections.abc import Awaitable, Callable, Mapping
+from types import MappingProxyType
+from typing import Any, ClassVar, Final, Protocol, Self, cast, get_type_hints, overload
 
 import msgspec
 
@@ -34,6 +35,7 @@ __all__ = (
 )
 
 _DEFAULT_MAX_BODY_BYTES: int = 10 * 1024 * 1024
+_EMPTY_CONVERTERS_MAP: Final[Mapping[str, str]] = MappingProxyType({})
 
 
 class StructuredView:
@@ -101,6 +103,18 @@ class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
 
     is_fastpath_eligible: bool = False
     """Whether this route explicitly opted into direct fastpath dispatch."""
+
+    param_converters_map: Mapping[str, str] = _EMPTY_CONVERTERS_MAP
+    """Cached immutable mapping from path parameter name to converter type name."""
+
+    def __post_init__(self) -> None:
+        """Populate ``param_converters_map`` when constructed directly without it."""
+        if not self.param_converters_map and self.param_converters:
+            msgspec.structs.force_setattr(
+                self,
+                "param_converters_map",
+                MappingProxyType(dict(self.param_converters)),
+            )
 
 
 class DirectRouteDispatcher(WsgiDirectRouteBase[RouteCompiler, CompiledRoute]):
@@ -279,7 +293,7 @@ def _compile_single_callback(
     except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
         hints = {}
 
-    path_param_names = {p_name for p_name, _ in param_converters}
+    param_converters_map = MappingProxyType(dict(param_converters)) if param_converters else _EMPTY_CONVERTERS_MAP
     body_param_name: str | None = None
     body_type: Any = None
     body_is_msgspec = False
@@ -295,11 +309,11 @@ def _compile_single_callback(
         if (
             p_name == "request"
             or ann is Request
-            or (idx == 0 and p_name not in path_param_names and ann is inspect.Parameter.empty)
+            or (idx == 0 and p_name not in param_converters_map and ann is inspect.Parameter.empty)
         ):
             accepts_request = True
             continue
-        if p_name in path_param_names or param.kind in {
+        if p_name in param_converters_map or param.kind in {
             inspect.Parameter.VAR_POSITIONAL,
             inspect.Parameter.VAR_KEYWORD,
         }:
@@ -325,6 +339,7 @@ def _compile_single_callback(
         is_async=is_async,
         status_code=status_code,
         param_converters=param_converters,
+        param_converters_map=param_converters_map,
         body_param_name=body_param_name,
         body_type=body_type,
         body_is_msgspec=body_is_msgspec,
@@ -452,9 +467,10 @@ def _prepare_django_kwargs(
     """Build keyword arguments and Request handle for a compiled Django view."""
     request_id = int(getattr(request_or_environ, "request_id", 0))
     kwargs: dict[str, Any] = {}
-    converter_map = dict(compiled.param_converters)
-    for k, v in path_params.items():
-        kwargs[k] = coerce_path_param(v, converter_map.get(k, "str"))
+    if path_params:
+        converter_map = compiled.param_converters_map
+        for k, v in path_params.items():
+            kwargs[k] = coerce_path_param(v, converter_map.get(k, "str"))
 
     req_obj: Request | None = None
     if isinstance(request_or_environ, Request):

@@ -12,9 +12,12 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
+import pydantic
 import pytest
+from pydantic_core import core_schema
 
 from vertebra._vertebra import AsgiProtocol, AsgiScope
+from vertebra.extensions.litestar._direct_plan import _PydanticBodyDecoder
 from vertebra.extensions.litestar.channels import (
     ChannelsBackend,
     create_channels_plugin,
@@ -52,7 +55,9 @@ from vertebra.server._fastpath_core import (
     unregister_fastpath_provider,
 )
 from vertebra.utils.module_loader import import_optional
+from vertebra.utils.serializers import _pydantic as _pydantic_mod
 from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers._pydantic import get_pydantic_type_adapter
 
 
 class CreateOrderPayload(msgspec.Struct, frozen=True, gc=False):
@@ -1514,3 +1519,167 @@ def test_litestar_compiled_route_collects_cyclic_metadata_references() -> None:
     gc.collect()
 
     assert anchor_ref() is None
+
+
+class _LitestarPydanticModel(pydantic.BaseModel):
+    name: str
+    qty: int = 1
+
+
+@pydantic.dataclasses.dataclass
+class _LitestarPydanticDataclass:
+    sku: str
+    qty: int
+
+    @pydantic.field_validator("sku")
+    @classmethod
+    def _validate_sku(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("sku must not be empty")
+        return stripped
+
+    @pydantic.field_serializer("sku")
+    def _serialize_sku(self, value: str) -> str:
+        return value.upper()
+
+
+class _LitestarCustomSchemaBody:
+    """Custom non-BaseModel type exposing Pydantic v2 __get_pydantic_core_schema__."""
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, _source_type: Any, _handler: Any) -> core_schema.CoreSchema:
+        inner = core_schema.typed_dict_schema(
+            {
+                "label": core_schema.typed_dict_field(core_schema.str_schema(min_length=2)),
+            }
+        )
+        return core_schema.no_info_after_validator_function(
+            cls._from_dict,
+            inner,
+        )
+
+    @classmethod
+    def _from_dict(cls, value: Any) -> "_LitestarCustomSchemaBody":
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, dict):
+            return cls(label=str(value["label"]))
+        raise TypeError("expected mapping payload")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("body_type", "raw_body", "expected_status", "expected_payload", "uses_type_adapter"),
+    [
+        pytest.param(
+            _LitestarPydanticModel,
+            b'{"name":"ssd","qty":3}',
+            201,
+            {"name": "ssd", "qty": 3},
+            False,
+            id="basemodel-valid",
+        ),
+        pytest.param(
+            _LitestarPydanticModel,
+            b'{"name":"ssd","qty":"bad"}',
+            None,
+            None,
+            False,
+            id="basemodel-invalid-fallback",
+        ),
+        pytest.param(
+            _LitestarPydanticDataclass,
+            b'{"sku":"  nvme-2  ","qty":4}',
+            201,
+            {"sku": "NVME-2", "qty": 4},
+            False,
+            id="dataclass-valid-serializer",
+        ),
+        pytest.param(
+            _LitestarPydanticDataclass,
+            b'{"sku":"   ","qty":4}',
+            None,
+            None,
+            False,
+            id="dataclass-validator-reject-fallback",
+        ),
+        pytest.param(
+            list[_LitestarPydanticModel],
+            b'[{"name":"ram","qty":2}]',
+            201,
+            [{"name": "ram", "qty": 2}],
+            True,
+            id="list-model-valid",
+        ),
+        pytest.param(
+            list[_LitestarPydanticModel],
+            b'[{"name":"ram","qty":"bad"}]',
+            None,
+            None,
+            True,
+            id="list-model-invalid-fallback",
+        ),
+        pytest.param(
+            _LitestarCustomSchemaBody,
+            b'{"label":"omega"}',
+            201,
+            {"label": "omega"},
+            True,
+            id="custom-schema-valid",
+        ),
+        pytest.param(
+            _LitestarCustomSchemaBody,
+            b'{"label":"x"}',
+            None,
+            None,
+            True,
+            id="custom-schema-invalid-fallback",
+        ),
+    ],
+)
+async def test_litestar_direct_plan_pydantic_typeadapter_and_dataclass_dispatch(
+    body_type: Any,
+    raw_body: bytes,
+    expected_status: int | None,
+    expected_payload: Any,
+    uses_type_adapter: bool,
+) -> None:
+    """Verify Litestar DirectRouteDispatcher handles BaseModel, Pydantic dataclasses, compounds, and custom schemas."""
+
+    async def handle_body(data: Any) -> Any:
+        if isinstance(data, _LitestarCustomSchemaBody):
+            return {"label": data.label}
+        if isinstance(data, list):
+            return [item.model_dump() for item in data]
+        return data
+
+    handle_body.__annotations__ = {"data": cast("Any", JSONBody)[body_type], "return": Any}
+    route_handler = post("/pydantic-body")(handle_body)
+    app = Litestar(route_handlers=[route_handler])
+    fp = DirectRouteDispatcher.from_app(app)
+
+    plan = next(iter(fp._direct_plans.values()))
+    assert isinstance(plan.body_decoder, _PydanticBodyDecoder)
+    if uses_type_adapter:
+        assert body_type in _pydantic_mod._TYPE_ADAPTER_CACHE
+        assert plan.body_decoder.decode == get_pydantic_type_adapter(body_type).validate_json
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": raw_body, "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    scope = AsgiScope.from_parts(method="POST", path="/pydantic-body", body=raw_body)
+    res = await fp.dispatch(scope, noop_receive, noop_send)
+    if expected_status is None:
+        assert res is None
+    else:
+        assert res is not None
+        status, _headers, resp_body = res
+        assert status == expected_status
+        assert decode_json(bytes(resp_body)) == expected_payload

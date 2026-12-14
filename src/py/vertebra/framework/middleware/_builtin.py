@@ -1,6 +1,5 @@
 """Python fallback middlewares matching Rust vertebra-http offload semantics."""
 
-import contextlib
 import gzip
 import ipaddress
 import logging
@@ -12,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from vertebra._vertebra import Request, Response
+from vertebra.framework._negotiation import accepts_encoding
 from vertebra.framework.middleware._config import (
     AllowedHostsConfig,
     CompressionConfig,
@@ -293,7 +293,7 @@ class CompressionMiddleware:
             return response
 
         accept_encoding = request.headers.get("accept-encoding")
-        if self._compress is None or not accept_encoding or not _accepts_backend(accept_encoding, self._config.backend):
+        if self._compress is None or not accept_encoding or not accepts_encoding(accept_encoding, self._encoding):
             response.set_header("vary", _vary_value(decoded_headers, ("Accept-Encoding",)))
             return response
         updated_headers = _append_vary_token(decoded_headers, "Accept-Encoding")
@@ -1011,27 +1011,6 @@ def _merge_response_headers(response: Response, extra_headers: Sequence[tuple[st
     if vary_tokens:
         response.set_header("vary", _vary_value(_decode_response_headers(response.headers), vary_tokens))
     return response
-
-
-def _accepts_backend(accept_encoding: str, backend: str) -> bool:
-    target_tokens = {"gzip", "x-gzip"} if backend == "gzip" else ({"br"} if backend == "brotli" else {"zstd"})
-    best_q: float | None = None
-    for raw_part in accept_encoding.split(","):
-        segments = raw_part.strip().split(";")
-        token = segments[0].strip().lower()
-        if token not in target_tokens:
-            continue
-        q = 1.0
-        for param in segments[1:]:
-            trimmed = param.strip()
-            if trimmed[:2].lower() == "q=":
-                with contextlib.suppress(ValueError):
-                    q = float(trimmed[2:].strip())
-        if q <= 0.0:
-            best_q = 0.0
-        elif best_q != 0.0:
-            best_q = q if best_q is None else max(best_q, q)
-    return best_q is not None and best_q > 0.0
 
 
 @lru_cache(maxsize=64)

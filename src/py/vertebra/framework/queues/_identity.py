@@ -60,6 +60,9 @@ def _normalize_identity_value(value: Any) -> Any:
             for field_name in value.__struct_fields__
             if (field_value := getattr(value, field_name)) is not msgspec.UNSET
         }
+    pydantic_ser = getattr(type(value), "__pydantic_serializer__", None)
+    if pydantic_ser is not None:
+        return _normalize_identity_value(pydantic_ser.to_python(value))
     if is_dataclass_instance(value):
         return {
             field.name: _normalize_identity_value(getattr(value, field.name)) for field in dataclasses.fields(value)
@@ -67,9 +70,7 @@ def _normalize_identity_value(value: Any) -> Any:
     if is_attrs_instance(value):
         return _normalize_identity_value(vertebra_typing.attrs_asdict(value, recurse=False))
     if PYDANTIC_INSTALLED and isinstance(value, vertebra_typing.BaseModel):
-        model: Any = value
-        dumped = model.model_dump() if hasattr(model, "model_dump") else model.dict()
-        return _normalize_identity_value(dumped)
+        return _normalize_identity_value(value.model_dump())
     return value
 
 

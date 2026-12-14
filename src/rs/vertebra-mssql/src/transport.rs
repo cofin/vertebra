@@ -97,11 +97,57 @@ impl MssqlSession {
     pub async fn connect(config: &MssqlClientConfig) -> Result<Self, MssqlError> {
         install_rustls_provider();
         let mut target_host = config.host.clone();
-        let mut target_port = config.port;
+        let mut used_browser_cache = false;
+        let mut target_port =
+            if let Some(proxy_addr) = config.cloudsql.as_ref().and_then(|c| c.proxy_addr) {
+                config.port.unwrap_or(proxy_addr.port())
+            } else if let Some(explicit_port) = config.port {
+                explicit_port
+            } else if let Some(ref inst) = config.instance_name {
+                let (resolved_port, from_cache) = crate::browser::resolve_instance_port(
+                    &config.host,
+                    inst,
+                    config.browser_port,
+                    config.connect_timeout,
+                )
+                .await?;
+                used_browser_cache = from_cache;
+                resolved_port
+            } else {
+                return Err(MssqlError::config(
+                    "MSSQL port is required unless instance_name or cloudsql is configured",
+                ));
+            };
 
         for hop in 0..=MAX_ROUTING_REDIRECTS {
             let conn_opts = config.to_connect_options(&target_host, target_port)?;
-            let stream = TransportStream::connect(&conn_opts).await?;
+            let stream = match TransportStream::connect(&conn_opts).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    let mssql_err = MssqlError::from(err);
+                    if hop == 0
+                        && used_browser_cache
+                        && mssql_err.kind == MssqlErrorKind::ConnectionFailure
+                        && let Some(ref inst) = config.instance_name
+                    {
+                        crate::browser::invalidate_cached_port(&config.host, inst);
+                        let refreshed_port = crate::browser::query_sql_browser_on_port(
+                            &config.host,
+                            inst,
+                            config.browser_port,
+                            config.connect_timeout,
+                        )
+                        .await?;
+                        crate::browser::cache_instance_port(&config.host, inst, refreshed_port);
+                        target_port = refreshed_port;
+                        used_browser_cache = false;
+                        let retry_opts = config.to_connect_options(&target_host, target_port)?;
+                        TransportStream::connect(&retry_opts).await?
+                    } else {
+                        return Err(mssql_err);
+                    }
+                }
+            };
             let pre_encrypted = stream.is_tls();
             let tib_cfg = config.to_tiberius_config(&target_host, target_port, pre_encrypted);
 

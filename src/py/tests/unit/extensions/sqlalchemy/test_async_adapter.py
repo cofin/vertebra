@@ -319,3 +319,264 @@ async def test_asyncio_adapter_receives_native_async_cursor() -> None:
             await greenlet_spawn(cursor.close)
     finally:
         await greenlet_spawn(adapted.close)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "sqlite_buffer",
+        "zero_copy_sentinel",
+        "non_list_tuple",
+        "reexecute_dml_nextset",
+        "soft_close_drain",
+    ],
+)
+@pytest.mark.anyio
+async def test_async_cursor_indexed_buffer_fetch_semantics(case: str) -> None:
+    """Verify indexed list buffer semantics across live SQLite and fake async cursors."""
+    if case == "sqlite_buffer":
+        engine = create_async_engine("sqlite+vtb_async:///:memory:")
+        try:
+            async with engine.connect() as conn:
+                raw_conn = await conn.get_raw_connection()
+                adapted = cast("SQLAlchemyAsyncConnection", raw_conn.dbapi_connection)
+                cur = await greenlet_spawn(adapted.cursor)
+                try:
+                    assert isinstance(cur, SQLAlchemyAsyncCursor)
+                    assert not hasattr(cur, "_rows")
+                    assert not hasattr(cur, "__dict__")
+
+                    await greenlet_spawn(cur.execute, "SELECT 10")
+                    assert cur.fetchone() == (10,)
+                    assert cur._rows_list == []
+                    assert cur._row_idx == 0
+                    assert cur.fetchone() is None
+
+                    await greenlet_spawn(
+                        cur.execute,
+                        "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4",
+                    )
+                    assert cur.fetchmany(0) == []
+                    assert cur.fetchmany(-1) == []
+                    assert cur._row_idx == 0
+                    assert len(cur._rows_list) == 4
+
+                    cur.arraysize = 2
+                    assert cur.fetchmany(None) == [(1,), (2,)]
+                    assert cur.fetchall() == [(3,), (4,)]
+                    assert cur._rows_list == []
+                    assert cur._row_idx == 0
+
+                    await greenlet_spawn(
+                        cur.execute,
+                        "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3",
+                    )
+                    collected: list[Any] = []
+                    for row in cur:
+                        collected.append(row)
+                        break
+                    assert collected == [(1,)]
+                    assert cur.fetchone() == (2,)
+                    assert list(cur) == [(3,)]
+                    assert cur._rows_list == []
+                    assert cur._row_idx == 0
+                    assert cur.fetchone() is None
+                finally:
+                    await greenlet_spawn(cur.close)
+        finally:
+            await engine.dispose()
+        return
+
+    sentinel_rows: list[tuple[int]] = [(1,), (2,), (3,)]
+    close_calls = 0
+
+    class _BufferFakeCursor:
+        def __init__(self) -> None:
+            self.description: tuple[tuple[Any, ...], ...] | None = (("id", None, None, None, None, None, None),)
+            self.rowcount: int = 0
+            self.lastrowid: int | None = None
+            self.arraysize: int = 1
+            self._payload: Any = sentinel_rows
+            self._next_sets: list[tuple[Any, tuple[tuple[Any, ...], ...] | None]] = []
+
+        async def execute(self, operation: str, parameters: Any = None) -> None:
+            _ = parameters
+            if operation.startswith("INSERT"):
+                self.description = None
+                self._payload = []
+                return
+            self.description = (("id", None, None, None, None, None, None),)
+            if operation == "SECOND":
+                self._payload = [(100,), (200,)]
+                self._next_sets = [([(300,), (400,)], self.description)]
+            elif case == "non_list_tuple":
+                self._payload = ((7,), (8,))
+            else:
+                self._payload = sentinel_rows
+
+        async def executemany(self, operation: str, seq_of_parameters: Any) -> None:
+            _ = (operation, seq_of_parameters)
+
+        async def nextset(self) -> bool | None:
+            if not self._next_sets:
+                self.description = None
+                self._payload = []
+                return None
+            rows, desc = self._next_sets.pop(0)
+            self.description = desc
+            self._payload = rows
+            return True
+
+        async def fetchall(self) -> Any:
+            return self._payload
+
+        async def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+
+    class _BufferFakeConnection:
+        def __init__(self) -> None:
+            self.autocommit = False
+
+        def cursor(self) -> _BufferFakeCursor:
+            return _BufferFakeCursor()
+
+    dbapi = AsyncSQLAlchemyDBAPI(dialect="sqlite")
+    adapted_fake = SQLAlchemyAsyncConnection(dbapi, cast("Any", _BufferFakeConnection()))
+    cur = await greenlet_spawn(adapted_fake.cursor)
+    assert isinstance(cur, SQLAlchemyAsyncCursor)
+
+    if case == "zero_copy_sentinel":
+        await greenlet_spawn(cur.execute, "SELECT")
+        fetched = cur.fetchall()
+        assert fetched is sentinel_rows
+        assert cur.fetchall() == []
+        fetched.append((999,))
+        assert cur.fetchall() == []
+
+        sentinel_rows.pop()
+        await greenlet_spawn(cur.execute, "SELECT")
+        many_all = cur.fetchmany(10)
+        assert many_all is sentinel_rows
+        many_all.append((888,))
+        assert cur.fetchall() == []
+    elif case == "non_list_tuple":
+        await greenlet_spawn(cur.execute, "SELECT")
+        fetched = cur.fetchall()
+        assert type(fetched) is list
+        assert fetched == [(7,), (8,)]
+    elif case == "reexecute_dml_nextset":
+        await greenlet_spawn(cur.execute, "SELECT")
+        assert cur.fetchone() == (1,)
+        assert cur._row_idx == 1
+
+        await greenlet_spawn(cur.execute, "SECOND")
+        assert cur._row_idx == 0
+        assert cur.fetchone() == (100,)
+
+        assert await greenlet_spawn(cur.nextset) is True
+        assert cur._row_idx == 0
+        assert cur.fetchone() == (300,)
+
+        await greenlet_spawn(cur.execute, "INSERT INTO t VALUES (1)")
+        assert cur._rows_list == []
+        assert cur._row_idx == 0
+        assert cur.fetchall() == []
+    elif case == "soft_close_drain":
+        await greenlet_spawn(cur.execute, "SELECT")
+        await cur._async_soft_close()
+        assert close_calls == 1
+        assert cur.fetchone() == (1,)
+        assert cur.fetchall() == [(2,), (3,)]
+        await greenlet_spawn(cur.close)
+        assert close_calls == 1
+        assert cur._rows_list == []
+        assert cur._row_idx == 0
+        return
+
+    await greenlet_spawn(cur.close)
+    assert close_calls == 1
+
+
+@pytest.mark.parametrize("supports_aiter", [True, False])
+@pytest.mark.anyio
+async def test_async_streaming_cursor_preserves_server_side_streaming(
+    supports_aiter: bool,
+) -> None:
+    """Verify server-side streaming cursor delegates directly with zero __dict__."""
+    fetchall_calls = 0
+    fetchone_calls = 0
+    fetchmany_calls: list[int | None] = []
+    close_calls = 0
+
+    class _BaseStreamCursor:
+        def __init__(self) -> None:
+            self.description: tuple[tuple[Any, ...], ...] | None = (("id", None, None, None, None, None, None),)
+            self.rowcount: int = -1
+            self.lastrowid: int | None = None
+            self.arraysize: int = 1
+            self._rows: list[tuple[int]] = []
+
+        async def execute(self, operation: str, parameters: Any = None) -> None:
+            _ = (operation, parameters)
+            self._rows = [(1,), (2,), (3,), (4,), (5,)]
+
+        async def fetchone(self) -> tuple[int] | None:
+            nonlocal fetchone_calls
+            fetchone_calls += 1
+            return self._rows.pop(0) if self._rows else None
+
+        async def fetchmany(self, size: int | None = None) -> list[tuple[int]]:
+            nonlocal fetchmany_calls
+            fetchmany_calls.append(size)
+            limit = self.arraysize if size is None else size
+            batch = self._rows[:limit]
+            self._rows = self._rows[limit:]
+            return batch
+
+        async def fetchall(self) -> list[tuple[int]]:
+            nonlocal fetchall_calls
+            fetchall_calls += 1
+            rows = self._rows
+            self._rows = []
+            return rows
+
+        async def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+
+    class _AiterStreamCursor(_BaseStreamCursor):
+        async def __aiter__(self) -> Any:
+            while self._rows:
+                yield self._rows.pop(0)
+
+    class _StreamFakeConnection:
+        def __init__(self) -> None:
+            self.autocommit = False
+
+        def cursor(self) -> _BaseStreamCursor:
+            return _AiterStreamCursor() if supports_aiter else _BaseStreamCursor()
+
+    dbapi = AsyncSQLAlchemyDBAPI(dialect="sqlite")
+    adapted = SQLAlchemyAsyncConnection(dbapi, cast("Any", _StreamFakeConnection()))
+    ss_cur = await greenlet_spawn(adapted.cursor, True)
+    assert isinstance(ss_cur, SQLAlchemyAsyncStreamingCursor)
+    assert not hasattr(ss_cur, "__dict__")
+
+    await greenlet_spawn(ss_cur.execute, "SELECT id FROM t")
+    assert fetchall_calls == 0
+
+    assert await greenlet_spawn(ss_cur.fetchone) == (1,)
+    assert fetchone_calls == 1
+    assert await greenlet_spawn(ss_cur.fetchmany, 2) == [(2,), (3,)]
+    assert fetchmany_calls == [2]
+    assert await greenlet_spawn(ss_cur.fetchall) == [(4,), (5,)]
+    assert fetchall_calls == 1
+
+    await greenlet_spawn(ss_cur.execute, "SELECT id FROM t")
+    assert fetchall_calls == 1
+    assert await greenlet_spawn(list, ss_cur) == [(1,), (2,), (3,), (4,), (5,)]
+
+    await greenlet_spawn(ss_cur.close)
+    assert close_calls == 1
+    assert ss_cur._cursor is None

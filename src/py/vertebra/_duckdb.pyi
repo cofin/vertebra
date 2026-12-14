@@ -33,6 +33,8 @@ class SyncDuckDBClient:
         *,
         read_only: bool = False,
         max_connections: int = 4,
+        min_connections: int = 1,
+        pool_recycle_seconds: int | None = None,
         max_memory_bytes: int | None = None,
         threads: int | None = None,
         temp_directory: str | None = None,
@@ -53,7 +55,16 @@ class SyncDuckDBClient:
         """Return whether the worker pool was opened in read-only mode."""
     @property
     def max_connections(self) -> int:
-        """Return the configured number of pooled DuckDB worker connections."""
+        """Return the configured maximum number of pooled DuckDB worker connections."""
+    @property
+    def min_connections(self) -> int:
+        """Return the configured minimum number of pooled DuckDB worker connections."""
+    @property
+    def pool_recycle_seconds(self) -> int | None:
+        """Return the configured connection recycle age in seconds, if enabled."""
+    @property
+    def open_connections(self) -> int:
+        """Return the number of currently open DuckDB connections in the pool."""
     @property
     def statement_cache_size(self) -> int:
         """Return the prepared-statement cache capacity of each pooled connection."""
@@ -243,6 +254,8 @@ class AsyncDuckDBClient:
         *,
         read_only: bool = False,
         max_connections: int = 4,
+        min_connections: int = 1,
+        pool_recycle_seconds: int | None = None,
         max_memory_bytes: int | None = None,
         threads: int | None = None,
         temp_directory: str | None = None,
@@ -263,7 +276,16 @@ class AsyncDuckDBClient:
         """Return whether the worker pool was opened in read-only mode."""
     @property
     def max_connections(self) -> int:
-        """Return the configured number of pooled DuckDB worker connections."""
+        """Return the configured maximum number of pooled DuckDB worker connections."""
+    @property
+    def min_connections(self) -> int:
+        """Return the configured minimum number of pooled DuckDB worker connections."""
+    @property
+    def pool_recycle_seconds(self) -> int | None:
+        """Return the configured connection recycle age in seconds, if enabled."""
+    @property
+    def open_connections(self) -> int:
+        """Return the number of currently open DuckDB connections in the pool."""
     @property
     def statement_cache_size(self) -> int:
         """Return the prepared-statement cache capacity of each pooled connection."""

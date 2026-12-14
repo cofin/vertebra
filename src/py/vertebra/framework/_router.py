@@ -3,6 +3,9 @@
 import functools
 import inspect
 import math
+import operator
+import types
+import typing
 import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, cast
@@ -10,6 +13,7 @@ from uuid import UUID
 
 import msgspec
 
+from vertebra.framework._cache import CacheExpiration, validate_cache_expiration, validate_cache_key_builder
 from vertebra.framework._exceptions import (
     ExceptionHandler,
     NoRouteMatchFoundException,
@@ -44,6 +48,9 @@ __all__ = (
     "DependencyInput",
     "ParamSpec",
     "ParametersInput",
+    "ResponseSpec",
+    "ResponseStatusKey",
+    "ResponsesInput",
     "Route",
     "Router",
     "TypeEncodersInput",
@@ -56,6 +63,7 @@ __all__ = (
     "get",
     "handler_id",
     "head",
+    "http_query",
     "is_servable_websocket_handler",
     "normalize_path",
     "normalize_prefix",
@@ -70,11 +78,86 @@ __all__ = (
 
 type DependencyInput = Mapping[DependencyKey, Provider | Callable[..., Any]] | Sequence[Provider] | None
 type ParametersInput = LayerParameters | Sequence[ParameterKwarg] | None
+type ResponseStatusKey = int | str
+type ResponsesInput = Mapping[int | str, "ResponseSpec"] | None
 type TypeEncodersInput = Mapping[Any, Callable[[Any], Any]] | None
 
 WEBSOCKET_METHOD: Final = "WEBSOCKET"
 _WS_METHOD_ALIAS: Final = "WS"
 _RESERVED_WEBSOCKET_PREFIX: Final = "/__vertebra/ws/"
+_VALID_RESPONSE_RANGE_KEYS: Final = frozenset({"1XX", "2XX", "3XX", "4XX", "5XX"})
+
+
+class ResponseSpec(msgspec.Struct, frozen=True):
+    """OpenAPI response specification for an HTTP status code, status range, or default response."""
+
+    data_container: Any = None
+    description: str = "Additional response"
+    media_type: str | None = None
+    examples: tuple[Any, ...] | dict[str, Any] | None = None
+    headers: dict[str, Any] | None = None
+    generate_examples: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate ``media_type`` and normalize ``examples`` and ``headers`` containers."""
+        if self.media_type is not None and not self.media_type.strip():
+            msg = "ResponseSpec media_type must be a non-empty string when provided"
+            raise ValueError(msg)
+        raw_examples: Any = self.examples
+        if isinstance(raw_examples, Mapping):
+            msgspec.structs.force_setattr(self, "examples", dict(raw_examples))
+        elif isinstance(raw_examples, Sequence) and not isinstance(raw_examples, (str, bytes, bytearray)):
+            msgspec.structs.force_setattr(self, "examples", tuple(raw_examples))
+        raw_headers: Any = self.headers
+        if isinstance(raw_headers, Mapping):
+            msgspec.structs.force_setattr(self, "headers", dict(raw_headers))
+
+
+def _validate_response_key(key: Any) -> str:
+    """Validate an OpenAPI response status key and return its canonical wire string."""
+    if isinstance(key, bool):
+        msg = f"Invalid response status key {key!r}: booleans are not valid HTTP status codes"
+        raise ValueError(msg)
+    if isinstance(key, int):
+        if 100 <= key <= 599:
+            return str(key)
+        msg = f"Invalid response status code {key!r}: expected an integer in 100..599"
+        raise ValueError(msg)
+    if isinstance(key, str):
+        if key == "default" or key in _VALID_RESPONSE_RANGE_KEYS:
+            return key
+        if len(key) == 3 and key.isascii() and key.isdigit() and 100 <= int(key) <= 599:
+            return key
+        msg = f"Invalid response status key {key!r}: expected '100'..'599', '1XX'..'5XX', or 'default'"
+        raise ValueError(msg)
+    msg = f"Response status key must be int or str, got {type(key).__name__}"
+    raise TypeError(msg)
+
+
+def _coerce_responses(responses: ResponsesInput) -> dict[int | str, ResponseSpec]:
+    """Validate and copy a mapping of status codes, ranges, or ``'default'`` to ResponseSpec."""
+    raw_responses: Any = responses
+    if raw_responses is None:
+        return {}
+    if not isinstance(raw_responses, Mapping):
+        msg = f"responses must be a Mapping or None, got {type(raw_responses).__name__}"
+        raise TypeError(msg)
+    if not raw_responses:
+        return {}
+    coerced: dict[int | str, ResponseSpec] = {}
+    seen_wire_keys: set[str] = set()
+    for key, value in raw_responses.items():
+        wire_key = _validate_response_key(key)
+        if wire_key in seen_wire_keys:
+            msg = f"Duplicate equivalent response status key {key!r} (wire key {wire_key!r})"
+            raise ValueError(msg)
+        raw_value: Any = value
+        if not isinstance(raw_value, ResponseSpec):
+            msg = f"Response entry for {key!r} must be a ResponseSpec instance, got {type(raw_value).__name__}"
+            raise TypeError(msg)
+        seen_wire_keys.add(wire_key)
+        coerced[key] = raw_value
+    return coerced
 
 
 class WebSocketRouteOptions(msgspec.Struct, frozen=True, kw_only=True):
@@ -144,6 +227,12 @@ class Route(msgspec.Struct, frozen=True):
     """WebSocket settings; set for every ``WEBSOCKET`` route and only for those."""
     media_type: str | None = None
     """Response ``content-type`` for plain results; ``None`` infers it from the return annotation."""
+    responses: dict[int | str, ResponseSpec] = msgspec.field(default_factory=dict)
+    """OpenAPI additional response specifications keyed by status code, range, or ``'default'``."""
+    cache: CacheExpiration = False
+    """Response cache TTL policy (``False``, ``True``, seconds, ``CACHE_FOREVER``, or callable)."""
+    cache_key_builder: Callable[[Any], str] | None = None
+    """Optional per-route cache key builder overriding ``ResponseCacheConfig.key_builder``."""
 
     def __post_init__(self) -> None:
         """Normalize method, path, dependencies, metadata, and compile path segments if not pre-supplied."""
@@ -202,6 +291,14 @@ class Route(msgspec.Struct, frozen=True):
             msgspec.structs.force_setattr(self, "middleware", tuple(raw_middleware))
         elif not raw_middleware and not isinstance(raw_middleware, tuple):
             msgspec.structs.force_setattr(self, "middleware", ())
+        raw_responses: Any = self.responses
+        if raw_responses or type(raw_responses) is not dict:
+            msgspec.structs.force_setattr(self, "responses", _coerce_responses(raw_responses))
+        validate_cache_expiration(self.cache)
+        validate_cache_key_builder(self.cache_key_builder)
+        if norm_method == WEBSOCKET_METHOD and self.cache is not False:
+            msg = "WebSocket routes do not support response caching"
+            raise ImproperConfigurationError(msg)
 
     def with_context(
         self,
@@ -219,6 +316,8 @@ class Route(msgspec.Struct, frozen=True):
         type_encoders: TypeEncodersInput = None,
         include_in_schema: bool | None = None,
         auth: "AuthenticationPolicy | None" = None,
+        cache: CacheExpiration | None = None,
+        cache_key_builder: Callable[[Any], str] | None = None,
     ) -> "Route":
         """Return a copy of this Route merging parent prefix, dependencies, guards, middleware, and metadata."""
         normalized_prefix = normalize_prefix(prefix)
@@ -247,6 +346,8 @@ class Route(msgspec.Struct, frozen=True):
         resolved_include_in_schema = (
             self.include_in_schema if include_in_schema is None else (self.include_in_schema and include_in_schema)
         )
+        resolved_cache = self.cache if cache is None else cache
+        resolved_key_builder = self.cache_key_builder if cache_key_builder is None else cache_key_builder
 
         return Route(
             method=self.method,
@@ -268,6 +369,9 @@ class Route(msgspec.Struct, frozen=True):
             include_in_schema=resolved_include_in_schema,
             websocket=self.websocket,
             media_type=self.media_type,
+            responses=dict(self.responses),
+            cache=resolved_cache,
+            cache_key_builder=resolved_key_builder,
         )
 
     def reverse(self, **path_params: Any) -> str:
@@ -456,7 +560,8 @@ class Controller:
     @classmethod
     def get_routes(cls, instance: "Controller | None" = None) -> "tuple[Route, ...]":
         """Collect and bind all HTTP Route definitions declared on this Controller."""
-        resolved_instance, ctrl_deps = cls._resolve_binding_mode(instance)
+        typevar_map = _resolve_controller_typevar_map(cls)
+        resolved_instance, ctrl_deps = cls._resolve_binding_mode(instance, typevar_map=typevar_map)
         ctrl_params = coerce_layer_parameters(cls.parameters)
         ctrl_opt = _merge_layer_auth_opt(cls.opt, cls.auth, layer=f"Controller {cls.__qualname__}")
         collected: list[Route] = []
@@ -471,9 +576,11 @@ class Controller:
                     continue
                 if resolved_instance is not None:
                     bound_fn: Callable[..., Any] = getattr(resolved_instance, attr_name)
+                    if typevar_map:
+                        bound_fn = _specialize_bound_callable(raw_val, bound_fn, typevar_map, drop_self=True)
                 else:
                     ctrl_key = f"__controller_{cls.__qualname__}__"
-                    bound_fn = cls._bind_controller_method(raw_val, cls, ctrl_key)
+                    bound_fn = cls._bind_controller_method(raw_val, cls, ctrl_key, typevar_map=typevar_map)
                 collected.extend(
                     route_def.with_context(
                         prefix=cls.path,
@@ -496,7 +603,8 @@ class Controller:
     @classmethod
     def get_procedures(cls, instance: "Controller | None" = None) -> tuple[Procedure, ...]:
         """Collect and bind all RPC Procedure definitions declared on this Controller."""
-        resolved_instance, ctrl_deps = cls._resolve_binding_mode(instance)
+        typevar_map = _resolve_controller_typevar_map(cls)
+        resolved_instance, ctrl_deps = cls._resolve_binding_mode(instance, typevar_map=typevar_map)
         ctrl_opt = _merge_layer_auth_opt(cls.opt, cls.auth, layer=f"Controller {cls.__qualname__}")
         collected: list[Procedure] = []
         for base in reversed(cls.__mro__):
@@ -507,33 +615,87 @@ class Controller:
                     continue
                 if resolved_instance is not None:
                     bound_fn = raw_val.fn.__get__(resolved_instance, cls)
+                    if typevar_map:
+                        bound_fn = _specialize_bound_callable(raw_val.fn, bound_fn, typevar_map, drop_self=True)
                 else:
                     ctrl_key = f"__controller_{cls.__qualname__}__"
-                    bound_fn = cls._bind_controller_method(raw_val.fn, cls, ctrl_key)
-                collected.append(
-                    raw_val.with_context(
-                        fn=bound_fn,
-                        dependencies=ctrl_deps,
-                        guards=cls.guards,
-                        opt=ctrl_opt,
-                    )
+                    bound_fn = cls._bind_controller_method(raw_val.fn, cls, ctrl_key, typevar_map=typevar_map)
+                proc = raw_val.with_context(
+                    fn=bound_fn,
+                    dependencies=ctrl_deps,
+                    guards=cls.guards,
+                    opt=ctrl_opt,
                 )
+                if typevar_map and (proc.input_type is None or proc.output_type is None):
+                    inferred_in, inferred_out = Procedure._infer_procedure_types(
+                        bound_fn,
+                        proc.input_type,
+                        proc.output_type,
+                    )
+                    if inferred_in is not proc.input_type or inferred_out is not proc.output_type:
+                        proc = Procedure(
+                            name=proc.name,
+                            kind=proc.kind,
+                            fn=proc.fn,
+                            input_type=inferred_in,
+                            output_type=inferred_out,
+                            dependencies=proc.dependencies,
+                            guards=proc.guards,
+                            opt=proc.opt,
+                        )
+                collected.append(proc)
         return tuple(collected)
 
     @classmethod
     def _resolve_binding_mode(
         cls,
         instance: "Controller | None",
+        *,
+        typevar_map: Mapping[Any, Any] | None = None,
     ) -> "tuple[Controller | None, dict[DependencyKey, Provider]]":
         """Determine whether to bind to a singleton Controller instance or inject the Controller per request."""
         merged_deps = coerce_dependencies(cls.dependencies)
         if instance is not None:
             return instance, merged_deps
-        init_bindings = inspect_callable_bindings(cls)
+        effective_map = _resolve_controller_typevar_map(cls) if typevar_map is None else typevar_map
+        if not effective_map or cls.__init__ is object.__init__:
+            init_bindings = inspect_callable_bindings(cls)
+            if all(b.has_default and b.marker is None for b in init_bindings):
+                return cls(), merged_deps
+            ctrl_key = f"__controller_{cls.__qualname__}__"
+            merged_deps[ctrl_key] = Provider(cls, key=ctrl_key, kind="named", scope="request")
+            return None, merged_deps
+
+        init_sig, init_hints, changed = _substitute_callable_signature(
+            cls.__init__,
+            effective_map,
+            skip_receiver=True,
+            return_override=cls,
+        )
+        init_bindings = inspect_callable_bindings(cls, signature=init_sig, hints=init_hints)
         if all(b.has_default and b.marker is None for b in init_bindings):
             return cls(), merged_deps
         ctrl_key = f"__controller_{cls.__qualname__}__"
-        merged_deps[ctrl_key] = Provider(cls, key=ctrl_key, kind="named", scope="request")
+        if not changed:
+            merged_deps[ctrl_key] = Provider(cls, key=ctrl_key, kind="named", scope="request")
+            return None, merged_deps
+
+        def _create_controller(*args: Any, **kwargs: Any) -> Controller:
+            return cls(*args, **kwargs)
+
+        _create_controller.__name__ = cls.__name__
+        _create_controller.__qualname__ = cls.__qualname__
+        _create_controller.__module__ = cls.__module__
+        _create_controller.__doc__ = cls.__doc__
+        _create_controller.__annotations__ = init_hints
+        cast("Any", _create_controller).__signature__ = init_sig
+        merged_deps[ctrl_key] = Provider(
+            _create_controller,
+            key=ctrl_key,
+            kind="named",
+            scope="request",
+            return_type=cls,
+        )
         return None, merged_deps
 
     @staticmethod
@@ -541,24 +703,32 @@ class Controller:
         raw_fn: Callable[..., Any],
         ctrl_cls: "type[Controller]",
         ctrl_dep_key: str,
+        typevar_map: Mapping[Any, Any] | None = None,
     ) -> Callable[..., Any]:
         """Wrap an unbound Controller method so self is resolved via DI per request."""
-        sig = inspect.signature(raw_fn)
-        params = list(sig.parameters.values())
         ctrl_ann: Any = Annotated[ctrl_cls, Dependency(ctrl_dep_key)]
-        if params and params[0].name == "self":
-            new_self_param = params[0].replace(
-                name="_controller_self",
-                annotation=ctrl_ann,
+        if typevar_map:
+            new_sig, raw_annotations, changed = _substitute_callable_signature(
+                raw_fn,
+                typevar_map,
+                self_replacement=("_controller_self", ctrl_ann),
             )
-            new_params = [new_self_param, *params[1:]]
         else:
-            new_params = params
-
-        new_sig = sig.replace(parameters=new_params)
-        raw_annotations = dict(getattr(raw_fn, "__annotations__", {}) or {})
-        raw_annotations.pop("self", None)
-        raw_annotations["_controller_self"] = ctrl_ann
+            sig = inspect.signature(raw_fn)
+            params = list(sig.parameters.values())
+            if params and params[0].name == "self":
+                new_self_param = params[0].replace(
+                    name="_controller_self",
+                    annotation=ctrl_ann,
+                )
+                new_params = [new_self_param, *params[1:]]
+            else:
+                new_params = params
+            new_sig = sig.replace(parameters=new_params)
+            raw_annotations = dict(getattr(raw_fn, "__annotations__", {}) or {})
+            raw_annotations.pop("self", None)
+            raw_annotations["_controller_self"] = ctrl_ann
+            changed = False
 
         if inspect.iscoroutinefunction(raw_fn):
 
@@ -566,17 +736,20 @@ class Controller:
             async def _async_bound(_controller_self: Any, *args: Any, **kwargs: Any) -> Any:
                 return await raw_fn(_controller_self, *args, **kwargs)
 
-            cast("Any", _async_bound).__signature__ = new_sig
-            _async_bound.__annotations__ = raw_annotations
-            return _async_bound
+            wrapper: Callable[..., Any] = _async_bound
+        else:
 
-        @functools.wraps(raw_fn)
-        def _sync_bound(_controller_self: Any, *args: Any, **kwargs: Any) -> Any:
-            return raw_fn(_controller_self, *args, **kwargs)
+            @functools.wraps(raw_fn)
+            def _sync_bound(_controller_self: Any, *args: Any, **kwargs: Any) -> Any:
+                return raw_fn(_controller_self, *args, **kwargs)
 
-        cast("Any", _sync_bound).__signature__ = new_sig
-        _sync_bound.__annotations__ = raw_annotations
-        return _sync_bound
+            wrapper = _sync_bound
+
+        if changed and hasattr(wrapper, "__wrapped__"):
+            delattr(wrapper, "__wrapped__")
+        cast("Any", wrapper).__signature__ = new_sig
+        wrapper.__annotations__ = raw_annotations
+        return wrapper
 
 
 class Router:
@@ -671,6 +844,76 @@ class Router:
             self.routes.append(self._bind_route(route_def))
         return target
 
+    def query(
+        self,
+        path: str = "/",
+        *,
+        name: str | None = None,
+        include_in_schema: bool = True,
+        sync_to_thread: bool = False,
+        dependencies: DependencyInput = None,
+        guards: Sequence[Callable[..., Any]] | None = None,
+        middleware: "MiddlewareInput" = None,
+        tags: Sequence[str] = (),
+        status_code: int = 200,
+        media_type: str | None = None,
+        responses: ResponsesInput = None,
+        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+        opt: Mapping[str, Any] | None = None,
+        parameters: ParametersInput = None,
+        type_encoders: TypeEncodersInput = None,
+        auth: "AuthenticationPolicy | None" = None,
+        cache: CacheExpiration = False,
+        cache_key_builder: Callable[[Any], str] | None = None,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        """Register an HTTP QUERY handler directly on this Router and return the handler unchanged."""
+        if name is not None and not name.strip():
+            msg = "Route name must be a non-empty string when provided"
+            raise ValueError(msg)
+        validate_cache_expiration(cache)
+        validate_cache_key_builder(cache_key_builder)
+        normalized_path = _normalize_path(path)
+        segments = _compile_path_template(normalized_path)
+        coerced_deps = coerce_dependencies(dependencies)
+        coerced_exc: dict[int | type[Exception], ExceptionHandler] = (
+            dict(exception_handlers) if exception_handlers else {}
+        )
+        coerced_opt = _merge_layer_auth_opt(opt, auth, layer="Router.query")
+        coerced_params = coerce_layer_parameters(parameters)
+        coerced_encoders = dict(type_encoders) if type_encoders else {}
+        coerced_responses = _coerce_responses(responses)
+        resolved_media_type: str | None = getattr(media_type, "value", media_type)
+
+        def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
+            bound_route = self._bind_route(
+                Route(
+                    method="QUERY",
+                    path=normalized_path,
+                    handler=handler,
+                    segments=segments,
+                    sync_to_thread=sync_to_thread,
+                    dependencies=dict(coerced_deps),
+                    guards=tuple(guards) if guards else (),
+                    middleware=tuple(middleware) if middleware else (),
+                    tags=tuple(tags),
+                    status_code=status_code,
+                    media_type=resolved_media_type,
+                    responses=dict(coerced_responses),
+                    exception_handlers=dict(coerced_exc),
+                    opt=dict(coerced_opt),
+                    parameters=coerced_params,
+                    type_encoders=dict(coerced_encoders),
+                    name=name,
+                    include_in_schema=include_in_schema,
+                    cache=cache,
+                    cache_key_builder=cache_key_builder,
+                )
+            )
+            self.routes.append(bound_route)
+            return handler
+
+        return decorator
+
     def _bind_route(self, target_route: "Route") -> "Route":
         """Layer this Router's path, dependencies, guards, tags, and metadata around ``target_route``."""
         return target_route.with_context(
@@ -708,11 +951,14 @@ def route(
     tags: Sequence[str] = (),
     status_code: int = 200,
     media_type: str | None = None,
+    responses: ResponsesInput = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
     auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method for one or more HTTP methods."""
     methods = (http_method,) if isinstance(http_method, str) else tuple(http_method)
@@ -726,6 +972,8 @@ def route(
         if len(methods) > 1:
             msg = f"Route name {name!r} cannot be assigned to multiple HTTP methods {list(methods)!r}"
             raise RouteNameCollisionError(msg)
+    validate_cache_expiration(cache)
+    validate_cache_key_builder(cache_key_builder)
     normalized_path = _normalize_path(path)
     segments = _compile_path_template(normalized_path)
     coerced_deps = coerce_dependencies(dependencies)
@@ -733,6 +981,7 @@ def route(
     coerced_opt = _merge_layer_auth_opt(opt, auth, layer="route")
     coerced_params = coerce_layer_parameters(parameters)
     coerced_encoders = dict(type_encoders) if type_encoders else {}
+    coerced_responses = _coerce_responses(responses)
     resolved_media_type: str | None = getattr(media_type, "value", media_type)
 
     def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
@@ -751,12 +1000,15 @@ def route(
                     tags=tuple(tags),
                     status_code=status_code,
                     media_type=resolved_media_type,
+                    responses=dict(coerced_responses),
                     exception_handlers=dict(coerced_exc),
                     opt=dict(coerced_opt),
                     parameters=coerced_params,
                     type_encoders=dict(coerced_encoders),
                     name=name,
                     include_in_schema=include_in_schema,
+                    cache=cache,
+                    cache_key_builder=cache_key_builder,
                 )
                 for method in methods
             ],
@@ -780,11 +1032,14 @@ def get(
     tags: Sequence[str] = (),
     status_code: int = 200,
     media_type: str | None = None,
+    responses: ResponsesInput = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
     auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP GET route."""
     return _route(
@@ -799,11 +1054,14 @@ def get(
         tags=tags,
         status_code=status_code,
         media_type=media_type,
+        responses=responses,
         exception_handlers=exception_handlers,
         opt=opt,
         parameters=parameters,
         type_encoders=type_encoders,
         auth=auth,
+        cache=cache,
+        cache_key_builder=cache_key_builder,
     )
 
 
@@ -819,11 +1077,14 @@ def post(
     tags: Sequence[str] = (),
     status_code: int = 200,
     media_type: str | None = None,
+    responses: ResponsesInput = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
     auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP POST route."""
     return _route(
@@ -838,11 +1099,14 @@ def post(
         tags=tags,
         status_code=status_code,
         media_type=media_type,
+        responses=responses,
         exception_handlers=exception_handlers,
         opt=opt,
         parameters=parameters,
         type_encoders=type_encoders,
         auth=auth,
+        cache=cache,
+        cache_key_builder=cache_key_builder,
     )
 
 
@@ -858,11 +1122,14 @@ def put(
     tags: Sequence[str] = (),
     status_code: int = 200,
     media_type: str | None = None,
+    responses: ResponsesInput = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
     auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP PUT route."""
     return _route(
@@ -877,11 +1144,14 @@ def put(
         tags=tags,
         status_code=status_code,
         media_type=media_type,
+        responses=responses,
         exception_handlers=exception_handlers,
         opt=opt,
         parameters=parameters,
         type_encoders=type_encoders,
         auth=auth,
+        cache=cache,
+        cache_key_builder=cache_key_builder,
     )
 
 
@@ -897,11 +1167,14 @@ def delete(
     tags: Sequence[str] = (),
     status_code: int = 200,
     media_type: str | None = None,
+    responses: ResponsesInput = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
     auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP DELETE route."""
     return _route(
@@ -916,11 +1189,14 @@ def delete(
         tags=tags,
         status_code=status_code,
         media_type=media_type,
+        responses=responses,
         exception_handlers=exception_handlers,
         opt=opt,
         parameters=parameters,
         type_encoders=type_encoders,
         auth=auth,
+        cache=cache,
+        cache_key_builder=cache_key_builder,
     )
 
 
@@ -936,11 +1212,14 @@ def patch(
     tags: Sequence[str] = (),
     status_code: int = 200,
     media_type: str | None = None,
+    responses: ResponsesInput = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
     auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP PATCH route."""
     return _route(
@@ -955,11 +1234,14 @@ def patch(
         tags=tags,
         status_code=status_code,
         media_type=media_type,
+        responses=responses,
         exception_handlers=exception_handlers,
         opt=opt,
         parameters=parameters,
         type_encoders=type_encoders,
         auth=auth,
+        cache=cache,
+        cache_key_builder=cache_key_builder,
     )
 
 
@@ -975,11 +1257,14 @@ def head(
     tags: Sequence[str] = (),
     status_code: int = 200,
     media_type: str | None = None,
+    responses: ResponsesInput = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
     auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP HEAD route."""
     return _route(
@@ -994,11 +1279,14 @@ def head(
         tags=tags,
         status_code=status_code,
         media_type=media_type,
+        responses=responses,
         exception_handlers=exception_handlers,
         opt=opt,
         parameters=parameters,
         type_encoders=type_encoders,
         auth=auth,
+        cache=cache,
+        cache_key_builder=cache_key_builder,
     )
 
 
@@ -1014,11 +1302,14 @@ def options(
     tags: Sequence[str] = (),
     status_code: int = 200,
     media_type: str | None = None,
+    responses: ResponsesInput = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
     auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP OPTIONS route."""
     return _route(
@@ -1033,11 +1324,59 @@ def options(
         tags=tags,
         status_code=status_code,
         media_type=media_type,
+        responses=responses,
         exception_handlers=exception_handlers,
         opt=opt,
         parameters=parameters,
         type_encoders=type_encoders,
         auth=auth,
+        cache=cache,
+        cache_key_builder=cache_key_builder,
+    )
+
+
+def http_query(
+    path: str = "/",
+    *,
+    name: str | None = None,
+    include_in_schema: bool = True,
+    sync_to_thread: bool = False,
+    dependencies: DependencyInput = None,
+    guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: "MiddlewareInput" = None,
+    tags: Sequence[str] = (),
+    status_code: int = 200,
+    media_type: str | None = None,
+    responses: ResponsesInput = None,
+    exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+    opt: Mapping[str, Any] | None = None,
+    parameters: ParametersInput = None,
+    type_encoders: TypeEncodersInput = None,
+    auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Decorate a function or Controller method as an HTTP QUERY route."""
+    return _route(
+        "QUERY",
+        path,
+        name=name,
+        include_in_schema=include_in_schema,
+        sync_to_thread=sync_to_thread,
+        dependencies=dependencies,
+        guards=guards,
+        middleware=middleware,
+        tags=tags,
+        status_code=status_code,
+        media_type=media_type,
+        responses=responses,
+        exception_handlers=exception_handlers,
+        opt=opt,
+        parameters=parameters,
+        type_encoders=type_encoders,
+        auth=auth,
+        cache=cache,
+        cache_key_builder=cache_key_builder,
     )
 
 
@@ -1227,11 +1566,14 @@ def _route(
     tags: Sequence[str] = (),
     status_code: int = 200,
     media_type: str | None = None,
+    responses: ResponsesInput = None,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
     auth: "AuthenticationPolicy | None" = None,
+    cache: CacheExpiration = False,
+    cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Construct a route decorator attaching Route metadata to the target callable."""
     return route(
@@ -1246,11 +1588,14 @@ def _route(
         tags=tags,
         status_code=status_code,
         media_type=media_type,
+        responses=responses,
         exception_handlers=exception_handlers,
         opt=opt,
         parameters=parameters,
         type_encoders=type_encoders,
         auth=auth,
+        cache=cache,
+        cache_key_builder=cache_key_builder,
     )
 
 
@@ -1534,3 +1879,189 @@ def _attach_routes(handler: Callable[..., Any], routes: Sequence[Route]) -> None
         route for route in getattr(handler, "__vertebra_routes__", ()) if (route.method, route.path) not in declared
     ]
     cast("Any", handler).__vertebra_routes__ = [*kept, *routes]
+
+
+def _resolve_controller_typevar_map(cls: "type[Controller]") -> dict[typing.TypeVar, Any]:
+    """Resolve ``__orig_bases__`` ``TypeVar`` bindings recursively across generic ``Controller`` bases."""
+    resolved: dict[typing.TypeVar, Any] = {}
+
+    def _walk(current: type[Any], current_map: Mapping[Any, Any]) -> None:
+        if current is Controller or current is object:
+            return
+        own_orig_bases: tuple[Any, ...] = current.__dict__.get("__orig_bases__", ())
+        if not own_orig_bases:
+            for base in current.__bases__:
+                _walk(base, {})
+            return
+        for orig_base in own_orig_bases:
+            origin = typing.get_origin(orig_base)
+            if origin is typing.Generic:
+                continue
+            if origin is None:
+                if isinstance(orig_base, type):
+                    _walk(orig_base, {})
+                continue
+            type_params: tuple[Any, ...] = getattr(origin, "__parameters__", ())
+            type_args = typing.get_args(orig_base)
+            child_map: dict[Any, Any] = {}
+            for param, arg in zip(type_params, type_args, strict=False):
+                resolved_arg = _substitute_controller_type_params(arg, current_map)
+                child_map[param] = resolved_arg
+                if resolved_arg is not param and isinstance(param, typing.TypeVar):
+                    resolved.setdefault(param, resolved_arg)
+            _walk(origin, child_map)
+
+    _walk(cls, {})
+    return resolved
+
+
+def _substitute_controller_type_params(annotation: Any, mapping: Mapping[Any, Any]) -> Any:
+    """Substitute bound ``TypeVar`` instances inside ``annotation`` while preserving wrappers and metadata."""
+    if not mapping:
+        return annotation
+    try:
+        if annotation in mapping:
+            return mapping[annotation]
+    except TypeError:
+        pass
+
+    origin = typing.get_origin(annotation)
+    if origin is None:
+        return annotation
+
+    args = typing.get_args(annotation)
+    if not args:
+        return annotation
+
+    if origin is Annotated:
+        inner = args[0]
+        new_inner = _substitute_controller_type_params(inner, mapping)
+        if new_inner is inner:
+            return annotation
+        return cast("Any", Annotated)[(new_inner, *args[1:])]
+
+    if origin is typing.Union or origin is types.UnionType:
+        new_args = tuple(_substitute_controller_type_params(arg, mapping) for arg in args)
+        if all(new_arg is old_arg for new_arg, old_arg in zip(new_args, args, strict=True)):
+            return annotation
+        try:
+            return functools.reduce(operator.or_, new_args)
+        except TypeError:
+            return cast("Any", typing.Union)[new_args]
+
+    if len(args) == 2 and isinstance(args[0], list):
+        new_param_types = [_substitute_controller_type_params(arg, mapping) for arg in args[0]]
+        new_return = _substitute_controller_type_params(args[1], mapping)
+        if new_return is args[1] and all(new_p is old_p for new_p, old_p in zip(new_param_types, args[0], strict=True)):
+            return annotation
+        return origin[new_param_types, new_return]
+
+    new_args = tuple(_substitute_controller_type_params(arg, mapping) for arg in args)
+    if all(new_arg is old_arg for new_arg, old_arg in zip(new_args, args, strict=True)):
+        return annotation
+    if len(new_args) == 1:
+        return origin[new_args[0]]
+    return origin[new_args]
+
+
+def _substitute_callable_signature(
+    raw_fn: Callable[..., Any],
+    typevar_map: Mapping[Any, Any],
+    *,
+    drop_self: bool = False,
+    skip_receiver: bool = False,
+    self_replacement: tuple[str, Any] | None = None,
+    return_override: Any = inspect.Signature.empty,
+) -> tuple[inspect.Signature, dict[str, Any], bool]:
+    """Build a specialized ``Signature`` and annotations dict for ``raw_fn`` under ``typevar_map``."""
+    try:
+        raw_hints = typing.get_type_hints(raw_fn, include_extras=True)
+    except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
+        raw_hints = dict(getattr(raw_fn, "__annotations__", {}) or {})
+
+    sig = inspect.signature(raw_fn)
+    params = list(sig.parameters.values())
+    new_params: list[inspect.Parameter] = []
+    new_annotations: dict[str, Any] = {}
+    changed = False
+
+    for index, param in enumerate(params):
+        is_leading_receiver = index == 0 and param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+        if skip_receiver and is_leading_receiver:
+            continue
+        if drop_self and index == 0 and param.name == "self":
+            continue
+        if self_replacement is not None and index == 0 and param.name == "self":
+            replacement_name, replacement_ann = self_replacement
+            new_params.append(param.replace(name=replacement_name, annotation=replacement_ann))
+            new_annotations[replacement_name] = replacement_ann
+            continue
+
+        orig_ann = raw_hints.get(param.name, param.annotation)
+        if orig_ann is not inspect.Parameter.empty:
+            sub_ann = _substitute_controller_type_params(orig_ann, typevar_map)
+            if sub_ann is not orig_ann:
+                changed = True
+            new_params.append(param.replace(annotation=sub_ann))
+            new_annotations[param.name] = sub_ann
+        else:
+            new_params.append(param)
+
+    if return_override is not inspect.Signature.empty:
+        new_annotations["return"] = return_override
+        new_sig = sig.replace(parameters=new_params, return_annotation=return_override)
+    else:
+        orig_ret = raw_hints.get("return", sig.return_annotation)
+        if orig_ret is not inspect.Signature.empty:
+            sub_ret = _substitute_controller_type_params(orig_ret, typevar_map)
+            if sub_ret is not orig_ret:
+                changed = True
+            new_annotations["return"] = sub_ret
+            new_sig = sig.replace(parameters=new_params, return_annotation=sub_ret)
+        else:
+            new_sig = sig.replace(parameters=new_params)
+
+    return new_sig, new_annotations, changed
+
+
+def _specialize_bound_callable(
+    raw_fn: Callable[..., Any],
+    bound_fn: Callable[..., Any],
+    typevar_map: Mapping[Any, Any],
+    *,
+    drop_self: bool,
+) -> Callable[..., Any]:
+    """Wrap ``bound_fn`` with concrete substituted ``__annotations__`` and ``__signature__`` when needed."""
+    if not typevar_map:
+        return bound_fn
+    new_sig, new_annotations, changed = _substitute_callable_signature(
+        raw_fn,
+        typevar_map,
+        drop_self=drop_self,
+    )
+    if not changed:
+        return bound_fn
+
+    if inspect.iscoroutinefunction(raw_fn):
+
+        @functools.wraps(raw_fn)
+        async def _async_specialized(*args: Any, **kwargs: Any) -> Any:
+            return await bound_fn(*args, **kwargs)
+
+        wrapper: Callable[..., Any] = _async_specialized
+    else:
+
+        @functools.wraps(raw_fn)
+        def _sync_specialized(*args: Any, **kwargs: Any) -> Any:
+            return bound_fn(*args, **kwargs)
+
+        wrapper = _sync_specialized
+
+    if hasattr(wrapper, "__wrapped__"):
+        delattr(wrapper, "__wrapped__")
+    wrapper.__annotations__ = new_annotations
+    cast("Any", wrapper).__signature__ = new_sig
+    return wrapper

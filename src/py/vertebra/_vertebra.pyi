@@ -6,6 +6,7 @@ from types import TracebackType
 from typing import Any, Final, Literal, Self, final, overload
 
 from vertebra.framework.app import Vertebra
+from vertebra.typing import LazyLoadError as LazyLoadError
 from vertebra.typing import VertebraError
 
 __version__: str
@@ -73,6 +74,7 @@ __all__ = [
     "InterfaceError",
     "InternalError",
     "JWTGuard",
+    "LazyLoadError",
     "LeaseBroker",
     "LeaseGrant",
     "LogSink",
@@ -215,6 +217,7 @@ __all__ = [
     "pack_grpc_lpm_frame",
     "parse_bytes",
     "parse_duration",
+    "parse_multipart_body",
     "parse_tnsnames_ora",
     "parse_traceparent",
     "pascalize",
@@ -398,6 +401,13 @@ class Request:
     def http_version(self) -> str: ...
     @property
     def method(self) -> str: ...
+    def parse_multipart(
+        self,
+        /,
+        max_fields: int = 128,
+        max_file_size: int = 16777216,
+        max_total_size: int = 33554432,
+    ) -> list[tuple[str, str | None, str | None, str | bytes, bool]]: ...
     @property
     def path(self) -> str: ...
     @property
@@ -985,6 +995,13 @@ class Router:
     def mount_count(self) -> int: ...
 
 def normalize_request_path(path: str) -> str: ...
+def parse_multipart_body(
+    body: Buffer,
+    content_type: str,
+    max_fields: int = 128,
+    max_file_size: int = 16777216,
+    max_total_size: int = 33554432,
+) -> list[tuple[str, str | None, str | None, str | bytes, bool]]: ...
 def init_transport(mode: str = "inprocess") -> None: ...
 def get_batch(timeout_ms: int = 100) -> RequestBatch | None: ...
 def get_request_notify_fd() -> int: ...
@@ -1140,14 +1157,18 @@ def hydrate_rows_vectorcall[T](
 @overload
 def orm_to_struct_vectorcall[T](
     schema_type: type[T],
-    orm_obj: list[object] | tuple[object, ...],
-    fields: tuple[str, ...] | None = None,
+    orm_obj: list[object] | tuple[object, ...] | Iterable[object],
+    fields: Sequence[str] | None = None,
+    *,
+    no_lazy_load: bool = False,
 ) -> list[T]: ...
 @overload
 def orm_to_struct_vectorcall[T](
     schema_type: type[T],
     orm_obj: object,
-    fields: tuple[str, ...] | None = None,
+    fields: Sequence[str] | None = None,
+    *,
+    no_lazy_load: bool = False,
 ) -> T: ...
 def pack_grpc_lpm_frame(
     payload: Buffer,

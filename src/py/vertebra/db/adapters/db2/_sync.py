@@ -7,7 +7,7 @@ from vertebra._vertebra import InterfaceError
 from vertebra.db.adapters.db2._base import _DB2DriverBase
 from vertebra.db.adapters.db2.config import DB2Config, resolve_driver_config
 from vertebra.db.adapters.db2.core import DB2Core
-from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
+from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, _table_to_rows_and_cols
 from vertebra.db.driver._sync import SyncDatabaseDriver
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
@@ -329,6 +329,29 @@ class SyncDB2Driver(_DB2DriverBase["SyncDB2Client"], SyncDatabaseDriver[DB2Confi
         """Execute a query and return a zero-copy ``ArrowCursor``."""
         raw_cursor: object = self._ensure_client().select_to_arrow(sql, parameters)
         return _wrap_arrow_cursor(raw_cursor)
+
+    def load_from_arrow(
+        self,
+        table_name: str,
+        data: Any,
+        *,
+        columns: Sequence[str] | None = None,
+        **kwargs: Any,
+    ) -> int:
+        """Bulk-load an ``ArrowCursor``, PyArrow Table, Polars DataFrame, or row sequence into ``table_name``."""
+        validate_identifier(table_name, "table_name", allow_dots=True)
+        if columns is not None:
+            for col in columns:
+                validate_identifier(str(col), "column", allow_dots=False)
+        rows, cols = _table_to_rows_and_cols(data, columns)
+        for col in cols:
+            validate_identifier(str(col), "column", allow_dots=False)
+        if not rows or not cols:
+            return 0
+        col_sql = ", ".join(str(col) for col in cols)
+        placeholders = ", ".join("?" for _ in cols)
+        sql = f"INSERT INTO {table_name} ({col_sql}) VALUES ({placeholders})"
+        return self.execute_many(sql, rows, **kwargs)
 
     def stream_arrow_batches(
         self,

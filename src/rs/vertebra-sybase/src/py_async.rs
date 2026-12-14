@@ -53,7 +53,8 @@ impl AsyncSybaseClient {
         server_name = None,
         connect_timeout_ms = None,
         query_timeout_ms = None,
-        statement_cache_capacity = 128
+        statement_cache_capacity = 128,
+        enable_lowercase_column_names = None
     ))]
     #[allow(
         clippy::too_many_arguments,
@@ -80,6 +81,7 @@ impl AsyncSybaseClient {
         connect_timeout_ms: Option<i64>,
         query_timeout_ms: Option<i64>,
         statement_cache_capacity: usize,
+        enable_lowercase_column_names: Option<bool>,
     ) -> PyResult<Self> {
         let cfg = build_client_config(
             py,
@@ -102,6 +104,7 @@ impl AsyncSybaseClient {
             connect_timeout_ms,
             query_timeout_ms,
             statement_cache_capacity,
+            enable_lowercase_column_names,
         )?;
         let inner = SybaseClient::new(cfg).map_err(|e| sybase_error_to_py(py, e))?;
         Ok(Self {
@@ -182,6 +185,11 @@ impl AsyncSybaseClient {
     #[getter]
     fn statement_cache_capacity(&self) -> usize {
         self.inner.config().statement_cache_capacity
+    }
+
+    #[getter]
+    fn enable_lowercase_column_names(&self) -> bool {
+        self.inner.config().enable_lowercase_column_names
     }
 
     #[getter]
@@ -531,6 +539,7 @@ mod tests {
             Some(50),
             Some(50),
             128,
+            None,
         )
         .expect("async client")
     }

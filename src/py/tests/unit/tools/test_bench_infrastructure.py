@@ -287,7 +287,7 @@ def test_ci_matrix_jobs_restore_the_uv_cache_that_build_native_saves(job: str) -
 
 @pytest.mark.parametrize("job", ["test-rust", "test-rust-macos"])
 def test_ci_rust_test_jobs_provision_embedded_pyo3_python_dependencies(job: str) -> None:
-    """Rust test jobs provision msgspec, anyio, and pydantic for embedded PyO3 tests."""
+    """Rust test jobs provision the Python packages imported by embedded PyO3 tests."""
     step = next(
         step
         for step in _ci_jobs()[job]["steps"]
@@ -297,6 +297,9 @@ def test_ci_rust_test_jobs_provision_embedded_pyo3_python_dependencies(job: str)
     assert '"msgspec>=0.23.0"' in run_cmd
     assert '"anyio>=4.0"' in run_cmd
     assert '"pydantic>=2.9.0"' in run_cmd
+    assert '"attrs>=24.0.0"' in run_cmd
+    assert '"sqlalchemy>=2.1.0"' in run_cmd
+    assert '"django>=6.0"' in run_cmd
 
 
 @cache

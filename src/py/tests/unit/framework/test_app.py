@@ -8,7 +8,7 @@ import sys
 import time
 from collections.abc import Callable
 from types import ModuleType
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 from uuid import UUID
 
 import jwt as pyjwt
@@ -21,6 +21,7 @@ import vertebra.framework as framework_pkg
 import vertebra.framework as vtb_framework
 from tests.unit._wire import StubRequester, SyncStubRequester, WireResponse, WireServer
 from vertebra import (
+    CACHE_FOREVER,
     AppConfig,
     CLIPlugin,
     DIPlugin,
@@ -28,14 +29,33 @@ from vertebra import (
     OpenAPISchemaPlugin,
     PluginRegistry,
     ReceiveRoutePlugin,
+    ResponseCacheConfig,
     SerializationPlugin,
     Vertebra,
+    default_cache_key_builder,
 )
 from vertebra._vertebra import HttpResponse, Request, Response
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.build.codegen._metadata import RouteCollector
 from vertebra.framework import MsgspecDIPlugin, NoRouteMatchFoundException, RouteNameCollisionError
-from vertebra.framework._router import Controller, Route, Router, get, handler_id, post, route, websocket
+from vertebra.framework._cache import CompiledRouteCache
+from vertebra.framework._router import (
+    Controller,
+    ResponseSpec,
+    Route,
+    Router,
+    delete,
+    get,
+    handler_id,
+    head,
+    http_query,
+    options,
+    patch,
+    post,
+    put,
+    route,
+    websocket,
+)
 from vertebra.framework._websocket import WebSocket
 from vertebra.framework.app import HandlerInfo, State, _make_handler_id
 from vertebra.framework.autowire import AutowireConfig, AutowireLoader
@@ -57,9 +77,11 @@ from vertebra.framework.security import (
     RateLimitGuard,
     SecurityContext,
 )
+from vertebra.framework.stores import MemoryStore
 from vertebra.server._discovery import DiscoveryDocument
 from vertebra.server._dispatch import dispatch_batch, partition_batch
 from vertebra.server._handler_spec import compile_handler_table
+from vertebra.testing import SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_grpc_frame, encode_grpc_frame_into, encode_json_bytes
 
@@ -1097,6 +1119,9 @@ async def test_jwks_verifier_fetch_failures_and_guards() -> None:
         ("SerializationPlugin", SerializationPlugin),
         ("DIPlugin", DIPlugin),
         ("OpenAPISchemaPlugin", OpenAPISchemaPlugin),
+        ("CACHE_FOREVER", CACHE_FOREVER),
+        ("ResponseCacheConfig", ResponseCacheConfig),
+        ("default_cache_key_builder", default_cache_key_builder),
     ],
 )
 def test_top_level_and_framework_lazy_exports(symbol_name: str, expected_obj: Any) -> None:
@@ -1765,7 +1790,7 @@ def test_app_enable_docs_marks_internal_routes_excluded_from_schema() -> None:
     assert all(entry.include_in_schema is False for entry in docs_routes)
 
 
-@pytest.mark.parametrize("method_name", ["get", "post", "put", "delete", "patch", "head", "options"])
+@pytest.mark.parametrize("method_name", ["get", "post", "put", "delete", "patch", "head", "options", "query"])
 def test_app_method_decorators_register_name_and_include_in_schema(method_name: str) -> None:
     """All Vertebra HTTP method decorators forward name and include_in_schema onto registered routes."""
     app = Vertebra()
@@ -1780,3 +1805,261 @@ def test_app_method_decorators_register_name_and_include_in_schema(method_name: 
     assert app.routes[0].name == route_name
     assert app.routes[0].include_in_schema is False
     assert app.route_reverse(route_name, item_id=11) == "/items/11"
+
+
+def test_app_query_registers_route_populates_handler_index_and_rejects_duplicates() -> None:
+    """Vertebra.query registers a QUERY route, populates handler_index, and enforces collision checks."""
+    app = Vertebra()
+
+    @app.query("/search")
+    def search_items() -> dict[str, str]:
+        return {"status": "ok"}
+
+    assert len(app.routes) == 1
+    assert app.routes[0].method == "QUERY"
+    assert app.routes[0].path == "/search"
+
+    expected_id = _make_handler_id("QUERY", "/search")
+    assert expected_id in app.handler_index
+    info = app.handler_index[expected_id]
+    assert isinstance(info, HandlerInfo)
+    assert info.method == "QUERY"
+    assert info.path == "/search"
+
+    with pytest.raises(ImproperConfigurationError):
+
+        @app.query("/search")
+        def duplicate_search() -> dict[str, str]:
+            return {"status": "duplicate"}
+
+
+@pytest.mark.parametrize(
+    ("method_name", "expected_method"),
+    [
+        ("get", "GET"),
+        ("post", "POST"),
+        ("put", "PUT"),
+        ("delete", "DELETE"),
+        ("patch", "PATCH"),
+        ("head", "HEAD"),
+        ("options", "OPTIONS"),
+        ("query", "QUERY"),
+    ],
+)
+def test_app_method_decorators_propagate_responses(method_name: str, expected_method: str) -> None:
+    """Vertebra HTTP decorators propagate validated responses onto registered Route instances."""
+    app = Vertebra()
+    not_found = ResponseSpec(dict[str, str], description="Missing item")
+    fallback = ResponseSpec(description="Fallback error")
+    decorator_factory = getattr(app, method_name)
+
+    def handler() -> str:
+        return "ok"
+
+    decorator_factory("/items", responses={404: not_found, "default": fallback})(handler)
+
+    assert len(app.routes) == 1
+    assert app.routes[0].method == expected_method
+    assert app.routes[0].responses == {404: not_found, "default": fallback}
+
+
+def test_app_route_propagates_responses_and_rejects_invalid_status_eagerly() -> None:
+    """Vertebra.route forwards responses= and rejects invalid response keys at decorator creation."""
+    app = Vertebra()
+    conflict = ResponseSpec(dict[str, str], description="Conflict")
+
+    @app.route("/items", http_method=("GET", "QUERY"), responses={409: conflict})
+    def handle_items() -> str:
+        return "ok"
+
+    assert len(app.routes) == 2
+    assert all(entry.responses == {409: conflict} for entry in app.routes)
+
+    with pytest.raises(ValueError, match="99"):
+        app.get("/x", responses={99: ResponseSpec()})
+
+    with pytest.raises(ValueError, match="Duplicate equivalent"):
+        app.post("/y", responses={404: ResponseSpec(), "404": ResponseSpec()})
+
+
+def test_app_debug_setter_refreshes_bound_hooks_and_live_test_client() -> None:
+    """Toggling app.debug refreshes bound route metadata and triggers live table refresh in SyncTestClient."""
+    app = Vertebra(debug=False)
+
+    @app.get("/boom")
+    def boom() -> str:
+        msg = "kaboom"
+        raise RuntimeError(msg)
+
+    @app.websocket("/ws")
+    async def ws_handler(socket: WebSocket) -> None:
+        await socket.accept()
+        await socket.close()
+
+    http_id = _make_handler_id("GET", "/boom")
+    ws_id = _make_handler_id("WEBSOCKET", "/ws")
+    initial_http_route = app.routes[0]
+
+    assert app.debug is False
+    assert cast("Any", app._handlers[http_id]).__vertebra_app_hooks__[2] is False
+    assert cast("Any", app._websocket_handlers[ws_id]).__vertebra_app_hooks__[2] is False
+
+    app.debug = False
+    assert app.routes[0] is initial_http_route
+
+    with SyncTestClient(app) as client:
+        sanitized_first = client.get("/boom")
+        assert sanitized_first.status_code == 500
+        assert sanitized_first.json() == {"status_code": 500, "detail": "Internal Server Error"}
+
+        app.debug = True
+        assert app.debug is True
+        assert cast("Any", app._handlers[http_id]).__vertebra_app_hooks__[2] is True
+        assert cast("Any", app._websocket_handlers[ws_id]).__vertebra_app_hooks__[2] is True
+
+        debug_response = client.get("/boom")
+        assert debug_response.status_code == 500
+        debug_payload = debug_response.json()
+        assert "traceback" in debug_payload
+
+        app.debug = False
+        assert app.debug is False
+        assert cast("Any", app._handlers[http_id]).__vertebra_app_hooks__[2] is False
+        assert cast("Any", app._websocket_handlers[ws_id]).__vertebra_app_hooks__[2] is False
+
+        sanitized_second = client.get("/boom")
+        assert sanitized_second.status_code == 500
+        assert sanitized_second.json() == {"status_code": 500, "detail": "Internal Server Error"}
+
+
+def test_response_cache_config_store_provisioning_and_uncached_isolation() -> None:
+    """Vertebra auto-provisions MemoryStore when configured or cached routes register, without touching uncached apps."""
+    uncached_app = Vertebra()
+
+    @uncached_app.get("/plain")
+    def plain() -> str:
+        return "plain"
+
+    assert uncached_app.response_cache_config is None
+    assert "response_cache" not in uncached_app.stores
+    plain_hid = _make_handler_id("GET", "/plain")
+    assert not hasattr(uncached_app._handlers[plain_hid], "__vertebra_response_cache__")
+
+    cfg = ResponseCacheConfig(store="custom_cache", default_expiration=120)
+    configured_app = Vertebra(response_cache_config=cfg)
+    assert configured_app.response_cache_config == cfg
+    assert isinstance(configured_app.stores["custom_cache"], MemoryStore)
+
+    preset_store = MemoryStore(key_prefix="preset")
+    preset_app = Vertebra(
+        stores={"response_cache": preset_store},
+        response_cache_config=ResponseCacheConfig(),
+    )
+    assert preset_app.stores["response_cache"] is preset_store
+
+
+def test_route_cache_auto_provisions_default_store_and_compiled_metadata() -> None:
+    """Cached routes auto-provision MemoryStore and attach CompiledRouteCache onto route wrappers."""
+
+    def custom_builder(_req: Any) -> str:
+        return "custom-key"
+
+    app = Vertebra()
+
+    @app.get("/cached", cache=45, cache_key_builder=custom_builder)
+    def cached_handler() -> str:
+        return "cached"
+
+    @app.get("/uncached")
+    def uncached_handler() -> str:
+        return "uncached"
+
+    assert isinstance(app.stores["response_cache"], MemoryStore)
+    cached_hid = _make_handler_id("GET", "/cached")
+    uncached_hid = _make_handler_id("GET", "/uncached")
+    cache_meta = getattr(app._handlers[cached_hid], "__vertebra_response_cache__", None)
+    assert isinstance(cache_meta, CompiledRouteCache)
+    assert cache_meta.store is app.stores["response_cache"]
+    assert cache_meta.expiration == 45
+    assert cache_meta.key_builder is custom_builder
+    assert not hasattr(app._handlers[uncached_hid], "__vertebra_response_cache__")
+
+
+@pytest.mark.parametrize(
+    ("decorator_factory", "expected_method"),
+    [
+        (get, "GET"),
+        (post, "POST"),
+        (put, "PUT"),
+        (delete, "DELETE"),
+        (patch, "PATCH"),
+        (head, "HEAD"),
+        (options, "OPTIONS"),
+        (http_query, "QUERY"),
+    ],
+)
+def test_standalone_decorators_propagate_cache_settings_through_router(
+    decorator_factory: Callable[..., Any],
+    expected_method: str,
+) -> None:
+    """Standalone HTTP decorators preserve cache and cache_key_builder through Router and Controller wrapping."""
+
+    def custom_key(_req: Any) -> str:
+        return "v2:custom"
+
+    def item_handler() -> str:
+        return "ok"
+
+    decorated_handler = decorator_factory("/items", cache=CACHE_FOREVER, cache_key_builder=custom_key)(item_handler)
+
+    router = Router("/api", route_handlers=[decorated_handler])
+    app = Vertebra([router])
+
+    assert len(app.routes) == 1
+    registered = app.routes[0]
+    assert registered.method == expected_method
+    assert registered.path == "/api/items"
+    assert registered.cache == CACHE_FOREVER
+    assert registered.cache_key_builder is custom_key
+    hid = _make_handler_id(expected_method, "/api/items")
+    meta = getattr(app._handlers[hid], "__vertebra_response_cache__", None)
+    assert isinstance(meta, CompiledRouteCache)
+    assert meta.key_builder is custom_key
+
+
+@pytest.mark.parametrize("method_name", ["get", "post", "put", "delete", "patch", "head", "options", "query"])
+def test_app_and_router_decorators_propagate_and_validate_cache(method_name: str) -> None:
+    """Vertebra.*, Router.query, and route() propagate cache and reject negative expirations."""
+    app = Vertebra()
+    app_decorator = getattr(app, method_name)
+
+    def app_cached() -> str:
+        return "ok"
+
+    app_decorator("/app-cached", cache=True)(app_cached)
+
+    @route("/multi", http_method=("GET", "HEAD"), cache=15)
+    def multi_cached() -> str:
+        return "ok"
+
+    router = Router("/r")
+
+    @router.query("/q", cache=30)
+    def router_query_cached() -> str:
+        return "ok"
+
+    app.register(multi_cached)
+    app.register(router)
+
+    assert any(r.path == "/app-cached" and r.cache is True for r in app.routes)
+    assert sum(1 for r in app.routes if r.path == "/multi" and r.cache == 15) == 2
+    assert any(r.path == "/r/q" and r.cache == 30 for r in app.routes)
+
+    with pytest.raises(ImproperConfigurationError, match=">= 0"):
+        app_decorator("/bad", cache=-5)
+    with pytest.raises(ImproperConfigurationError, match=">= 0"):
+        route("/bad", http_method="GET", cache=-1)
+    with pytest.raises(ImproperConfigurationError, match=">= 0"):
+        router.query("/bad", cache=-2)
+    with pytest.raises(ImproperConfigurationError, match=">= 0"):
+        Route(method="GET", path="/bad", handler=app_cached, cache=-10)

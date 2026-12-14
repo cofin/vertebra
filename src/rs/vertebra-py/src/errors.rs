@@ -54,6 +54,7 @@ struct AllExceptionTypes {
 }
 
 static ALL_EXCEPTION_TYPES: PyOnceLock<AllExceptionTypes> = PyOnceLock::new();
+static LAZY_LOAD_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
 fn new_exception_class<'py>(
     py: Python<'py>,
@@ -445,9 +446,57 @@ pub fn auth_error_to_py(py: Python<'_>, message: String) -> PyErr {
     }
 }
 
+/// Resolve or initialize the cached `LazyLoadError` class from `vertebra._typing`.
+pub fn lazy_load_error_type(py: Python<'_>) -> PyResult<&'static Py<PyType>> {
+    LAZY_LOAD_ERROR.get_or_try_init(py, || {
+        let loaded = py
+            .import("vertebra._typing")
+            .and_then(|m| m.getattr("LazyLoadError"))
+            .and_then(|cls| cls.cast_into::<PyType>().map_err(Into::into));
+        match loaded {
+            Ok(ty) => Ok(ty.unbind()),
+            Err(err) => {
+                #[cfg(test)]
+                {
+                    let _ = err;
+                    let rt_err = py.get_type::<pyo3::exceptions::PyRuntimeError>();
+                    let exc_base = py.get_type::<pyo3::exceptions::PyException>();
+                    let vertebra_err = new_exception_class(
+                        py,
+                        "VertebraError",
+                        &PyTuple::new(py, [&exc_base])?,
+                        "Stand-in VertebraError",
+                        &[],
+                    )?;
+                    new_exception_class(
+                        py,
+                        "LazyLoadError",
+                        &PyTuple::new(py, [&rt_err, vertebra_err.bind(py)])?,
+                        "Stand-in LazyLoadError",
+                        &[],
+                    )
+                }
+                #[cfg(not(test))]
+                {
+                    Err(err)
+                }
+            }
+        }
+    })
+}
+
+/// Construct a Python `LazyLoadError` exception with the given message.
+pub fn lazy_load_error(py: Python<'_>, message: String) -> PyErr {
+    match lazy_load_error_type(py) {
+        Ok(ty) => PyErr::from_type(ty.bind(py).clone(), (message,)),
+        Err(e) => e,
+    }
+}
+
 /// Register the `DatabaseError` and `GoogleCloudError` hierarchies on `vertebra._vertebra`.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
+    m.add("LazyLoadError", lazy_load_error_type(py)?.bind(py))?;
     let all = all_exception_types(py)?;
     m.add("DatabaseError", all.db.database.bind(py))?;
     m.add("InterfaceError", all.db.interface.bind(py))?;
@@ -493,7 +542,8 @@ mod tests {
     use pyo3::types::{PyTuple, PyType};
 
     use super::{
-        AllExceptionTypes, auth_error_with, build_all_exception_types, new_exception_class,
+        AllExceptionTypes, auth_error_with, build_all_exception_types, lazy_load_error,
+        lazy_load_error_type, new_exception_class,
     };
 
     fn stand_in_types(py: Python<'_>) -> (Bound<'_, PyType>, AllExceptionTypes) {
@@ -638,6 +688,20 @@ mod tests {
                     .unwrap()
                     .is_instance_of::<PyTuple>()
             );
+        });
+    }
+
+    #[test]
+    fn lazy_load_error_type_and_constructor() {
+        Python::attach(|py| {
+            let ty = lazy_load_error_type(py).unwrap().bind(py);
+            assert!(
+                ty.is_subclass(&py.get_type::<pyo3::exceptions::PyRuntimeError>())
+                    .unwrap()
+            );
+            let err = lazy_load_error(py, "unloaded field".to_owned());
+            assert!(err.is_instance(py, ty));
+            assert!(err.to_string().contains("unloaded field"));
         });
     }
 }

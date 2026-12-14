@@ -2,11 +2,12 @@
 
 from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar, Final, Self
-from urllib.parse import parse_qsl, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlparse, urlunparse
 
 import msgspec
 
 from vertebra.db.adapters.mssql.core import (
+    _DEFAULT_MSSQL_DSN,
     MSSQL_DIALECT_TAG,
     MSSQLCore,
 )
@@ -27,6 +28,92 @@ from vertebra.typing import ImproperConfigurationError
 
 __all__ = ("MSSQLConfig",)
 
+_DEFAULT_MSSQL_PORT: Final[int] = 1433
+_MAX_INSTANCE_NAME_BYTES: Final[int] = 32
+
+
+def _validate_instance_name(raw: object) -> str:
+    """Validate and trim a SQL Server instance name per MC-SQLR constraints."""
+    if not isinstance(raw, str):
+        msg = "MSSQLConfig.instance_name must be a string"
+        raise ImproperConfigurationError(msg)
+    trimmed = raw.strip()
+    if not trimmed:
+        msg = "MSSQLConfig.instance_name must not be empty"
+        raise ImproperConfigurationError(msg)
+    if len(trimmed.encode("utf-8")) > _MAX_INSTANCE_NAME_BYTES:
+        msg = f"MSSQLConfig.instance_name exceeds {_MAX_INSTANCE_NAME_BYTES} bytes"
+        raise ImproperConfigurationError(msg)
+    for ch in trimmed:
+        if ch in {"\x00", ";", "\\"} or ord(ch) < 0x20 or ord(ch) == 0x7F:
+            msg = f"MSSQLConfig.instance_name contains forbidden character {ch!r}"
+            raise ImproperConfigurationError(msg)
+    return trimmed
+
+
+def _validate_port(port: object) -> None:
+    """Validate an explicit TCP port as a non-boolean integer in `1..=65535`."""
+    if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
+        msg = f"MSSQLConfig.port must be in 1..=65535 (got {port})"
+        raise ImproperConfigurationError(msg)
+
+
+def _split_host_instance(raw_host: str) -> tuple[str, str | None]:
+    """Split a `host\\instance` string into `(host, instance_name)` preserving instance casing."""
+    if "\\" not in raw_host:
+        return (raw_host, None)
+    host_part, inst_part = raw_host.split("\\", 1)
+    if "\\" in inst_part:
+        msg = f"Invalid MSSQLConfig.host {raw_host!r}: multiple backslashes are not allowed"
+        raise ImproperConfigurationError(msg)
+    if not host_part.strip():
+        msg = f"Invalid MSSQLConfig.host {raw_host!r}: host must not be empty"
+        raise ImproperConfigurationError(msg)
+    if not inst_part.strip():
+        msg = f"Invalid MSSQLConfig.host {raw_host!r}: instance name must not be empty"
+        raise ImproperConfigurationError(msg)
+    return (host_part, _validate_instance_name(inst_part))
+
+
+def _parse_authority_host_port(netloc: str, url: str) -> tuple[str | None, str | None, int | None]:
+    """Extract `(host, instance_name, port)` from raw URL netloc before lowercasing."""
+    if not netloc:
+        return (None, None, None)
+    host_port = netloc.rsplit("@", 1)[-1]
+    if not host_port:
+        return (None, None, None)
+    if host_port.startswith("["):
+        end_idx = host_port.find("]")
+        if end_idx == -1:
+            msg = f"Invalid IPv6 host in MSSQL URL: {url!r}"
+            raise ImproperConfigurationError(msg)
+        bracketed = host_port[1:end_idx]
+        after_close = host_port[end_idx + 1 :]
+        if ":" in after_close:
+            before_colon, port_str = after_close.rsplit(":", 1)
+            raw_host = f"{bracketed}{before_colon}"
+        else:
+            raw_host = f"{bracketed}{after_close}"
+            port_str = None
+    elif ":" in host_port:
+        raw_host, port_str = host_port.rsplit(":", 1)
+    else:
+        raw_host = host_port
+        port_str = None
+
+    explicit_port: int | None = None
+    if port_str is not None and port_str != "":
+        if not port_str.isdigit():
+            msg = f"Invalid port {port_str!r} in MSSQL URL"
+            raise ImproperConfigurationError(msg)
+        explicit_port = int(port_str)
+
+    unquoted_host = unquote(raw_host)
+    if not unquoted_host:
+        return (None, None, explicit_port)
+    parsed_host, parsed_instance = _split_host_instance(unquoted_host)
+    return (parsed_host, parsed_instance, explicit_port)
+
 
 class MSSQLConfig(BaseDatabaseConfig, frozen=True):
     """Configuration for the native SQL Server (TDS 7.4) driver."""
@@ -38,12 +125,14 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
     sync_driver_name: ClassVar[str] = "SyncMSSQLDriver"
     async_driver_name: ClassVar[str] = "AsyncMSSQLDriver"
 
-    dsn: str = "mssql://127.0.0.1:1433/master"
+    dsn: str = _DEFAULT_MSSQL_DSN
     """SQL Server connection URI (`mssql://host:port/database`)."""
     host: str = "127.0.0.1"
     """SQL Server TDS endpoint hostname or IP address."""
-    port: int = 1433
-    """SQL Server TDS TCP port (default `1433`)."""
+    port: int | None = None
+    """SQL Server TDS TCP port (defaults to `1433` when `instance_name` is `None`)."""
+    instance_name: str | None = None
+    """Optional SQL Server named instance resolved via SQL Server Browser UDP 1434 when `port` is `None`."""
     database: str = "master"
     """Initial database catalog selected during TDS7 Login."""
     user: str = "sa"
@@ -101,6 +190,7 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
         for field_name, value in (
             ("dsn", self.dsn),
             ("host", self.host),
+            ("instance_name", self.instance_name),
             ("database", self.database),
             ("user", self.user),
             ("application_name", self.application_name),
@@ -109,12 +199,30 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
             if value is not None and "\x00" in value:
                 msg = f"MSSQLConfig.{field_name} must not contain NUL bytes"
                 raise ImproperConfigurationError(msg)
+        host_part, host_instance = _split_host_instance(self.host)
+        if host_instance is not None:
+            msgspec.structs.force_setattr(self, "host", host_part)
+            if self.instance_name is None:
+                msgspec.structs.force_setattr(self, "instance_name", host_instance)
+            else:
+                validated_explicit = _validate_instance_name(self.instance_name)
+                if validated_explicit.lower() != host_instance.lower():
+                    msg = (
+                        f"Conflicting MSSQLConfig instance names: host specifies {host_instance!r} "
+                        f"and instance_name specifies {validated_explicit!r}"
+                    )
+                    raise ImproperConfigurationError(msg)
+                msgspec.structs.force_setattr(self, "instance_name", validated_explicit)
+        elif self.instance_name is not None:
+            msgspec.structs.force_setattr(self, "instance_name", _validate_instance_name(self.instance_name))
         if not self.host or not self.host.strip():
             msg = "MSSQLConfig.host must not be empty"
             raise ImproperConfigurationError(msg)
-        if int(self.port) < 1 or int(self.port) > 65535:
-            msg = f"MSSQLConfig.port must be in 1..=65535 (got {self.port})"
-            raise ImproperConfigurationError(msg)
+        if self.port is None:
+            if self.instance_name is None:
+                msgspec.structs.force_setattr(self, "port", _DEFAULT_MSSQL_PORT)
+        else:
+            _validate_port(self.port)
         if self.encryption.strip().lower() not in _VALID_ENCRYPTION_MODES:
             msg = f"Unsupported MSSQLConfig.encryption mode: {self.encryption!r}"
             raise ImproperConfigurationError(msg)
@@ -141,8 +249,9 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
         provider_name = type(self.token_provider).__name__ if self.token_provider is not None else None
         return (
             f"MSSQLConfig(dsn={redacted_dsn!r}, host={self.host!r}, port={self.port!r}, "
-            f"database={self.database!r}, user={self.user!r}, password='[REDACTED]', "
-            f"encryption={self.encryption!r}, trust_server_certificate={self.trust_server_certificate!r}, "
+            f"instance_name={self.instance_name!r}, database={self.database!r}, user={self.user!r}, "
+            f"password='[REDACTED]', encryption={self.encryption!r}, "
+            f"trust_server_certificate={self.trust_server_certificate!r}, "
             f"read_only_intent={self.read_only_intent!r}, cloud_sql_instance={self.cloud_sql_instance!r}, "
             f"token_provider={provider_name!r})"
         )
@@ -173,10 +282,37 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
         parsed = urlparse(url)
         query_params = dict(parse_qsl(parsed.query)) if parsed.query else {}
         kwargs: dict[str, Any] = {"dsn": url}
-        if parsed.hostname:
-            kwargs["host"] = parsed.hostname
-        if parsed.port is not None:
-            kwargs["port"] = int(parsed.port)
+        parsed_host, authority_instance, explicit_port = _parse_authority_host_port(parsed.netloc, url)
+        if parsed_host:
+            kwargs["host"] = parsed_host
+        kwargs["port"] = explicit_port
+
+        query_instance: str | None = None
+        raw_query_instance_name = query_params.get("instance_name")
+        raw_query_instance = query_params.get("instance")
+        if raw_query_instance_name is not None and raw_query_instance is not None:
+            v1 = _validate_instance_name(raw_query_instance_name)
+            v2 = _validate_instance_name(raw_query_instance)
+            if v1.lower() != v2.lower():
+                msg = f"Conflicting MSSQL instance query parameters: {v1!r} and {v2!r}"
+                raise ImproperConfigurationError(msg)
+            query_instance = v1
+        elif raw_query_instance_name is not None:
+            query_instance = _validate_instance_name(raw_query_instance_name)
+        elif raw_query_instance is not None:
+            query_instance = _validate_instance_name(raw_query_instance)
+
+        resolved_instance: str | None = authority_instance
+        if query_instance is not None:
+            if resolved_instance is not None and resolved_instance.lower() != query_instance.lower():
+                msg = (
+                    f"Conflicting MSSQL instance names in URL: authority specifies {resolved_instance!r} "
+                    f"and query specifies {query_instance!r}"
+                )
+                raise ImproperConfigurationError(msg)
+            if resolved_instance is None:
+                resolved_instance = query_instance
+        kwargs["instance_name"] = resolved_instance
         db_name = parsed.path.lstrip("/") if parsed.path else ""
         if db_name:
             kwargs["database"] = db_name
@@ -233,7 +369,8 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
         base_key = (
             "mssql",
             self.host.lower(),
-            int(self.port),
+            self.port,
+            (self.instance_name or "").lower(),
             self.database,
             self.user,
             self.cloud_sql_instance or "",

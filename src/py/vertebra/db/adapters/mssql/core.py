@@ -1,7 +1,7 @@
 """SQL Server (TDS 7.4) `@P1` placeholder rewriter, client factory, and Arrow helpers."""
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 import vertebra._vertebra as _vertebra
 from vertebra.db.arrow import ArrowCursor, _table_to_rows_and_cols, is_arrow_bulk_input
@@ -18,6 +18,8 @@ __all__ = (
     "MSSQLCore",
     "rewrite_mssql_placeholders",
 )
+
+_DEFAULT_MSSQL_DSN: Final[str] = "mssql://127.0.0.1:1433/master"
 
 
 class MSSQLCore:
@@ -50,7 +52,7 @@ class MSSQLCore:
         mssql_mod = cls.require_native_module()
         resolved_token = aad_token if aad_token is not None else config.resolve_aad_token_sync()
         kwargs = cls._build_rust_client_kwargs(config, dialer=dialer, aad_token=resolved_token)
-        client: SyncMSSQLClient = mssql_mod.SyncMSSQLClient(config.dsn, **kwargs)
+        client: SyncMSSQLClient = mssql_mod.SyncMSSQLClient(cls._resolve_effective_dsn(config), **kwargs)
         return client
 
     @classmethod
@@ -71,8 +73,15 @@ class MSSQLCore:
         else:
             resolved_token = None
         kwargs = cls._build_rust_client_kwargs(config, dialer=dialer, aad_token=resolved_token)
-        client: AsyncMSSQLClient = mssql_mod.AsyncMSSQLClient(config.dsn, **kwargs)
+        client: AsyncMSSQLClient = mssql_mod.AsyncMSSQLClient(cls._resolve_effective_dsn(config), **kwargs)
         return client
+
+    @staticmethod
+    def _resolve_effective_dsn(config: "MSSQLConfig") -> str | None:
+        """Omit the default `:1433` DSN string when a named instance or dynamic port is configured."""
+        if config.dsn == _DEFAULT_MSSQL_DSN and (config.instance_name is not None or config.port is None):
+            return None
+        return config.dsn
 
     @staticmethod
     def is_auth_rejection(exc: BaseException) -> bool:
@@ -166,7 +175,8 @@ class MSSQLCore:
         ) = cls._resolve_dialer_fields(config, dialer)
         return {
             "host": config.host,
-            "port": int(config.port),
+            "port": config.port,
+            "instance_name": config.instance_name,
             "database": config.database,
             "user": config.user,
             "password": config.password,

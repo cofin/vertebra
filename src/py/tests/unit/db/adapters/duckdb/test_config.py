@@ -23,6 +23,7 @@ from vertebra.db.adapters.duckdb import (
     DuckDBSecretConfig,
     SyncDuckDBDriver,
 )
+from vertebra.extensions.sqlspec.adapters.duckdb.core import build_connection_config
 from vertebra.storage import GCSConfig
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
@@ -558,3 +559,119 @@ def test_native_duckdb_client_rejects_negative_statement_cache_size() -> None:
     """Direct native callers must pass an unsigned capacity."""
     with pytest.raises(OverflowError):
         SyncDuckDBClient(":memory:", statement_cache_size=-1)
+
+
+def test_duckdb_config_pool_defaults() -> None:
+    """`DuckDBConfig` defaults to `pool_min_size=1`, `pool_max_size=10`, and `pool_recycle_seconds=None`."""
+    cfg = DuckDBConfig()
+    assert cfg.pool_min_size == 1
+    assert cfg.pool_max_size == 10
+    assert cfg.pool_recycle_seconds is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "driver_cls",
+    [SyncDuckDBDriver, AsyncDuckDBDriver],
+    ids=["sync_driver", "async_driver"],
+)
+async def test_duckdb_driver_forwards_pool_min_max_and_recycle_to_native_client(
+    driver_cls: type[SyncDuckDBDriver] | type[AsyncDuckDBDriver],
+) -> None:
+    """Sync and async DuckDB drivers open lazily and forward min/max connections and recycle age."""
+    driver = driver_cls(
+        DuckDBConfig(
+            database=":memory:",
+            pool_min_size=2,
+            pool_max_size=5,
+            pool_recycle_seconds=45,
+        )
+    )
+    try:
+        assert driver._client is not None
+        assert driver._client.open_connections == 1
+        assert driver._client.min_connections == 2
+        assert driver._client.max_connections == 5
+        assert driver._client.pool_recycle_seconds == 45
+    finally:
+        if isinstance(driver, AsyncDuckDBDriver):
+            await driver.close()
+        else:
+            driver.close()
+
+
+@pytest.mark.parametrize(
+    ("bad_kwargs", "match_pattern"),
+    [
+        ({"pool_max_size": True}, "pool_max_size"),
+        ({"pool_min_size": 0, "pool_max_size": 10}, "pool_min_size"),
+        ({"pool_min_size": -1, "pool_max_size": 10}, "pool_min_size"),
+        ({"pool_min_size": True, "pool_max_size": 10}, "pool_min_size"),
+        ({"pool_min_size": 11, "pool_max_size": 10}, "pool_min_size"),
+        ({"pool_recycle_seconds": 0}, "pool_recycle_seconds"),
+        ({"pool_recycle_seconds": -1}, "pool_recycle_seconds"),
+        ({"pool_recycle_seconds": True}, "pool_recycle_seconds"),
+        ({"pool_recycle_seconds": 1.5}, "pool_recycle_seconds"),
+        ({"pool_recycle_seconds": "10"}, "pool_recycle_seconds"),
+    ],
+    ids=[
+        "bool_pool_max",
+        "zero_pool_min",
+        "negative_pool_min",
+        "bool_pool_min",
+        "min_exceeds_max",
+        "zero_recycle",
+        "negative_recycle",
+        "bool_recycle",
+        "float_recycle",
+        "str_recycle",
+    ],
+)
+def test_duckdb_driver_rejects_invalid_pool_sizing_and_recycle(
+    bad_kwargs: dict[str, Any],
+    match_pattern: str,
+) -> None:
+    """`_DuckDBDriverBase._resolve_duckdb_config` rejects invalid pool bounds and recycle seconds with `InterfaceError`."""
+    cfg = DuckDBConfig(**bad_kwargs)
+    with pytest.raises(InterfaceError, match=match_pattern):
+        SyncDuckDBDriver(cfg)
+    with pytest.raises(InterfaceError, match=match_pattern):
+        AsyncDuckDBDriver(cfg)
+
+
+@pytest.mark.parametrize(
+    ("connection_config", "expected_min", "expected_max", "expected_recycle"),
+    [
+        (
+            {"database": ":memory:", "pool_min_size": 2, "pool_max_size": 4, "pool_recycle_seconds": 60},
+            2,
+            4,
+            60,
+        ),
+        (
+            {"dsn": "duckdb:///:memory:", "pool_min_size": 3, "pool_max_size": 6, "pool_recycle_seconds": 90},
+            3,
+            6,
+            90,
+        ),
+        (
+            {"database": ":memory:"},
+            1,
+            10,
+            None,
+        ),
+    ],
+    ids=["explicit_database", "dsn_override", "defaults"],
+)
+def test_duckdb_sqlspec_build_connection_config_forwards_pool_recycle_seconds(
+    connection_config: dict[str, Any],
+    expected_min: int,
+    expected_max: int,
+    expected_recycle: int | None,
+) -> None:
+    """SQLSpec `build_connection_config` preserves `pool_min_size`, `pool_max_size`, and `pool_recycle_seconds`."""
+    cfg = build_connection_config(connection_config=connection_config)
+    assert cfg.pool_min_size == expected_min
+    assert cfg.pool_max_size == expected_max
+    assert cfg.pool_recycle_seconds == expected_recycle
+    assert "pool_recycle_seconds" not in cfg.config

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import msgspec
 
 from vertebra._vertebra import Request
+from vertebra.framework._cache import CacheExpiration, ResponseCacheConfig
 from vertebra.framework._config import AppConfig, CrossOriginIsolationMode, CrossOriginIsolationPolicy
 from vertebra.framework._exceptions import (
     ExceptionHandler,
@@ -23,6 +24,7 @@ from vertebra.framework._router import (
     Controller,
     DependencyInput,
     ParametersInput,
+    ResponsesInput,
     Route,
     Router,
     TypeEncodersInput,
@@ -42,6 +44,7 @@ from vertebra.framework.di import (
 from vertebra.framework.params import LayerParameters, coerce_layer_parameters
 from vertebra.framework.procedures import Procedure, ProcedureRouter
 from vertebra.framework.security.websocket import WebSocketSecurityConfig
+from vertebra.framework.stores import MemoryStore
 from vertebra.typing import LifecycleHook
 from vertebra.utils.module_loader import import_module
 
@@ -135,6 +138,7 @@ class Vertebra:
         "_procedure_router",
         "_proxy_headers_config",
         "_request_logging_config",
+        "_response_cache_config",
         "_route_di_registries",
         "_route_layers",
         "_routers",
@@ -167,6 +171,7 @@ class Vertebra:
         proxy_headers_config: "ProxyHeadersConfig | None" = None,
         allowed_hosts_config: "AllowedHostsConfig | None" = None,
         request_logging_config: "RequestLoggingConfig | None" = None,
+        response_cache_config: ResponseCacheConfig | None = None,
         exception_handlers: Mapping[int | type[Exception], Callable[..., Any]] | None = None,
         after_exception: Sequence[Callable[..., Any]] = (),
         before_send: Sequence[Callable[..., Any]] = (),
@@ -204,6 +209,7 @@ class Vertebra:
             proxy_headers_config=proxy_headers_config,
             allowed_hosts_config=allowed_hosts_config,
             request_logging_config=request_logging_config,
+            response_cache_config=response_cache_config,
             exception_handlers=dict(exception_handlers) if exception_handlers else {},
             after_exception=list(after_exception),
             before_send=list(before_send),
@@ -308,6 +314,9 @@ class Vertebra:
         self._proxy_headers_config: ProxyHeadersConfig | None = app_config.proxy_headers_config
         self._allowed_hosts_config: AllowedHostsConfig | None = app_config.allowed_hosts_config
         self._request_logging_config: RequestLoggingConfig | None = app_config.request_logging_config
+        self._response_cache_config: ResponseCacheConfig | None = app_config.response_cache_config
+        if self._response_cache_config is not None and self._response_cache_config.store not in self._stores:
+            self._stores[self._response_cache_config.store] = MemoryStore()
         self._exception_handlers: dict[int | type[Exception], Callable[..., Any]] = dict(app_config.exception_handlers)
         self._after_exception: tuple[Callable[..., Any], ...] = tuple(app_config.after_exception)
         self._before_send: tuple[Callable[..., Any], ...] = tuple(app_config.before_send)
@@ -457,6 +466,11 @@ class Vertebra:
         return self._request_logging_config
 
     @property
+    def response_cache_config(self) -> ResponseCacheConfig | None:
+        """Configured response caching policy, or None when using route-level defaults."""
+        return self._response_cache_config
+
+    @property
     def exception_handlers(self) -> dict[int | type[Exception], Callable[..., Any]]:
         """Shallow copy of registered exception handlers keyed by status code or exception type."""
         return dict(self._exception_handlers)
@@ -549,6 +563,14 @@ class Vertebra:
     def debug(self) -> bool:
         """Whether debug/development mode is enabled on this application."""
         return self._debug
+
+    @debug.setter
+    def debug(self, value: bool) -> None:
+        """Update application debug mode and refresh bound route hook metadata."""
+        new_value = bool(value)
+        if self._debug != new_value:
+            self._debug = new_value
+            app_plugins.refresh_bound_route_metadata(self)
 
     @property
     def _vertebra_offload_config_json(self) -> str | None:
@@ -668,11 +690,14 @@ class Vertebra:
         tags: Sequence[str] = (),
         status_code: int = 200,
         media_type: str | None = None,
+        responses: ResponsesInput = None,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
         auth: "AuthenticationPolicy | None" = None,
+        cache: CacheExpiration = False,
+        cache_key_builder: Callable[[Any], str] | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a handler for one or more HTTP methods."""
         return routing.build_route(
@@ -688,11 +713,14 @@ class Vertebra:
             tags=tags,
             status_code=status_code,
             media_type=media_type,
+            responses=responses,
             exception_handlers=exception_handlers,
             opt=opt,
             parameters=parameters,
             type_encoders=type_encoders,
             auth=auth,
+            cache=cache,
+            cache_key_builder=cache_key_builder,
         )
 
     def get(
@@ -708,11 +736,14 @@ class Vertebra:
         tags: Sequence[str] = (),
         status_code: int = 200,
         media_type: str | None = None,
+        responses: ResponsesInput = None,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
         auth: "AuthenticationPolicy | None" = None,
+        cache: CacheExpiration = False,
+        cache_key_builder: Callable[[Any], str] | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a GET handler."""
         return self.route(
@@ -727,11 +758,14 @@ class Vertebra:
             tags=tags,
             status_code=status_code,
             media_type=media_type,
+            responses=responses,
             exception_handlers=exception_handlers,
             opt=opt,
             parameters=parameters,
             type_encoders=type_encoders,
             auth=auth,
+            cache=cache,
+            cache_key_builder=cache_key_builder,
         )
 
     def post(
@@ -747,11 +781,14 @@ class Vertebra:
         tags: Sequence[str] = (),
         status_code: int = 200,
         media_type: str | None = None,
+        responses: ResponsesInput = None,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
         auth: "AuthenticationPolicy | None" = None,
+        cache: CacheExpiration = False,
+        cache_key_builder: Callable[[Any], str] | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a POST handler."""
         return self.route(
@@ -766,11 +803,14 @@ class Vertebra:
             tags=tags,
             status_code=status_code,
             media_type=media_type,
+            responses=responses,
             exception_handlers=exception_handlers,
             opt=opt,
             parameters=parameters,
             type_encoders=type_encoders,
             auth=auth,
+            cache=cache,
+            cache_key_builder=cache_key_builder,
         )
 
     def put(
@@ -786,11 +826,14 @@ class Vertebra:
         tags: Sequence[str] = (),
         status_code: int = 200,
         media_type: str | None = None,
+        responses: ResponsesInput = None,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
         auth: "AuthenticationPolicy | None" = None,
+        cache: CacheExpiration = False,
+        cache_key_builder: Callable[[Any], str] | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a PUT handler."""
         return self.route(
@@ -805,11 +848,14 @@ class Vertebra:
             tags=tags,
             status_code=status_code,
             media_type=media_type,
+            responses=responses,
             exception_handlers=exception_handlers,
             opt=opt,
             parameters=parameters,
             type_encoders=type_encoders,
             auth=auth,
+            cache=cache,
+            cache_key_builder=cache_key_builder,
         )
 
     def delete(
@@ -825,11 +871,14 @@ class Vertebra:
         tags: Sequence[str] = (),
         status_code: int = 200,
         media_type: str | None = None,
+        responses: ResponsesInput = None,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
         auth: "AuthenticationPolicy | None" = None,
+        cache: CacheExpiration = False,
+        cache_key_builder: Callable[[Any], str] | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a DELETE handler."""
         return self.route(
@@ -844,11 +893,14 @@ class Vertebra:
             tags=tags,
             status_code=status_code,
             media_type=media_type,
+            responses=responses,
             exception_handlers=exception_handlers,
             opt=opt,
             parameters=parameters,
             type_encoders=type_encoders,
             auth=auth,
+            cache=cache,
+            cache_key_builder=cache_key_builder,
         )
 
     def patch(
@@ -864,11 +916,14 @@ class Vertebra:
         tags: Sequence[str] = (),
         status_code: int = 200,
         media_type: str | None = None,
+        responses: ResponsesInput = None,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
         auth: "AuthenticationPolicy | None" = None,
+        cache: CacheExpiration = False,
+        cache_key_builder: Callable[[Any], str] | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a PATCH handler."""
         return self.route(
@@ -883,11 +938,14 @@ class Vertebra:
             tags=tags,
             status_code=status_code,
             media_type=media_type,
+            responses=responses,
             exception_handlers=exception_handlers,
             opt=opt,
             parameters=parameters,
             type_encoders=type_encoders,
             auth=auth,
+            cache=cache,
+            cache_key_builder=cache_key_builder,
         )
 
     def head(
@@ -903,11 +961,14 @@ class Vertebra:
         tags: Sequence[str] = (),
         status_code: int = 200,
         media_type: str | None = None,
+        responses: ResponsesInput = None,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
         auth: "AuthenticationPolicy | None" = None,
+        cache: CacheExpiration = False,
+        cache_key_builder: Callable[[Any], str] | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a HEAD handler."""
         return self.route(
@@ -922,11 +983,14 @@ class Vertebra:
             tags=tags,
             status_code=status_code,
             media_type=media_type,
+            responses=responses,
             exception_handlers=exception_handlers,
             opt=opt,
             parameters=parameters,
             type_encoders=type_encoders,
             auth=auth,
+            cache=cache,
+            cache_key_builder=cache_key_builder,
         )
 
     def options(
@@ -942,11 +1006,14 @@ class Vertebra:
         tags: Sequence[str] = (),
         status_code: int = 200,
         media_type: str | None = None,
+        responses: ResponsesInput = None,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
         auth: "AuthenticationPolicy | None" = None,
+        cache: CacheExpiration = False,
+        cache_key_builder: Callable[[Any], str] | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register an OPTIONS handler."""
         return self.route(
@@ -961,11 +1028,59 @@ class Vertebra:
             tags=tags,
             status_code=status_code,
             media_type=media_type,
+            responses=responses,
             exception_handlers=exception_handlers,
             opt=opt,
             parameters=parameters,
             type_encoders=type_encoders,
             auth=auth,
+            cache=cache,
+            cache_key_builder=cache_key_builder,
+        )
+
+    def query(
+        self,
+        path: str,
+        *,
+        name: str | None = None,
+        include_in_schema: bool = True,
+        sync_to_thread: bool = False,
+        dependencies: DependencyInput = None,
+        guards: Sequence[Callable[..., Any]] | None = None,
+        middleware: "MiddlewareInput" = None,
+        tags: Sequence[str] = (),
+        status_code: int = 200,
+        media_type: str | None = None,
+        responses: ResponsesInput = None,
+        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+        opt: Mapping[str, Any] | None = None,
+        parameters: ParametersInput = None,
+        type_encoders: TypeEncodersInput = None,
+        auth: "AuthenticationPolicy | None" = None,
+        cache: CacheExpiration = False,
+        cache_key_builder: Callable[[Any], str] | None = None,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        """Register a QUERY handler."""
+        return self.route(
+            path,
+            http_method="QUERY",
+            name=name,
+            include_in_schema=include_in_schema,
+            sync_to_thread=sync_to_thread,
+            dependencies=dependencies,
+            guards=guards,
+            middleware=middleware,
+            tags=tags,
+            status_code=status_code,
+            media_type=media_type,
+            responses=responses,
+            exception_handlers=exception_handlers,
+            opt=opt,
+            parameters=parameters,
+            type_encoders=type_encoders,
+            auth=auth,
+            cache=cache,
+            cache_key_builder=cache_key_builder,
         )
 
     def websocket(

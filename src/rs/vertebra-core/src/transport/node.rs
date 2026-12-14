@@ -6,7 +6,7 @@ pub const METHOD_TAG_CUSTOM: u8 = 255;
 /// Maximum byte length of a custom HTTP method stored in the request data slab.
 pub const MAX_CUSTOM_METHOD_LEN: usize = 64;
 
-/// Map an HTTP method name to its wire tag (`0..=8` for standard methods, `255` for custom).
+/// Map an HTTP method name to its wire tag (`0..=9` for standard methods, `255` for custom).
 #[inline]
 pub fn method_tag_from_str(method: &str) -> u8 {
     match method.len() {
@@ -16,6 +16,7 @@ pub fn method_tag_from_str(method: &str) -> u8 {
         4 if method.eq_ignore_ascii_case("HEAD") => 5,
         5 if method.eq_ignore_ascii_case("PATCH") => 4,
         5 if method.eq_ignore_ascii_case("TRACE") => 7,
+        5 if method.eq_ignore_ascii_case("QUERY") => 9,
         6 if method.eq_ignore_ascii_case("DELETE") => 3,
         7 if method.eq_ignore_ascii_case("OPTIONS") => 6,
         7 if method.eq_ignore_ascii_case("CONNECT") => 8,
@@ -32,7 +33,7 @@ pub fn method_tag_from_str(method: &str) -> u8 {
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
 pub struct TransportNode {
-    /// HTTP method as a compact byte tag (0=GET, 1=POST, …, 7=TRACE, 8=CONNECT, 255=custom).
+    /// HTTP method as a compact byte tag (0=GET, 1=POST, …, 7=TRACE, 8=CONNECT, 9=QUERY, 255=custom).
     pub method_tag: u8,
     /// HTTP version tag (0=1.0, 1=1.1, 2=2, 3=3).
     pub http_version_tag: u8,
@@ -171,6 +172,7 @@ impl TransportNode {
             6 => "OPTIONS",
             7 => "TRACE",
             8 => "CONNECT",
+            9 => "QUERY",
             _ => "UNKNOWN",
         }
     }

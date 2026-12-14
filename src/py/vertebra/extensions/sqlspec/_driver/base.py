@@ -237,12 +237,26 @@ def _wire_projection(
     return fetch
 
 
+def _map_cached_error(exc: Exception, custom_mapper: ExceptionMapper) -> Exception | None:
+    """Map native exceptions from cached executors while preserving existing SQLSpecError values."""
+    if isinstance(exc, SQLSpecError):
+        return None
+    return custom_mapper(exc) or BaseSyncDriver._map_native_database_exception(exc)
+
+
 class BaseSyncDriver(SyncProjection):
     """Base synchronous SQLSpec adapter implementing template-method execution over Vertebra drivers."""
 
-    __slots__ = ("_driver_closed", "_exception_handler", "_native_projections_enabled", "_shared_pool")
+    __slots__ = (
+        "_driver_closed",
+        "_exception_handler",
+        "_native_projections_enabled",
+        "_raw_select_state",
+        "_shared_pool",
+    )
 
     dialect: Any = "generic"
+    _enable_raw_select_executor: ClassVar[bool] = False
     _execution_parameter_style: ClassVar[ParameterStyle | None] = None
     _arrow_execution_options: ClassVar[tuple[str, ...]] = (
         "return_format",
@@ -276,6 +290,10 @@ class BaseSyncDriver(SyncProjection):
                 owner=self._cache_hit_owner(),
             )
         )
+        self._raw_select_state: Any = None
+        if self._native_projections_enabled and self._enable_raw_select_executor and callables is not None:
+            self._raw_select_executor = BaseSyncDriver._run_raw_select
+            self._raw_select_state = (callables[0], callables[1], self._map_exception)
 
     @property
     def native_driver(self) -> Any:
@@ -1044,11 +1062,7 @@ class BaseSyncDriver(SyncProjection):
                 )
             rowcount, lastrowid = state[1](compiled_sql, params or ())
         except Exception as exc:
-            if isinstance(exc, SQLSpecError):
-                raise
-            mapped = state[2](exc)
-            if mapped is None:
-                mapped = BaseSyncDriver._map_native_database_exception(exc)
+            mapped = _map_cached_error(exc, state[2])
             if mapped is None:
                 raise
             raise mapped from exc
@@ -1057,6 +1071,28 @@ class BaseSyncDriver(SyncProjection):
         if operation_type != "INSERT" or affected_rows <= 0:
             return DMLResult(operation_type, affected_rows, None)
         return DMLResult(operation_type, affected_rows, BaseSyncDriver._normalize_last_inserted_id(lastrowid))
+
+    @staticmethod
+    def _run_raw_select(
+        connection: Any,
+        sql: str,
+        params: Any,
+        cached: "CachedQuery",
+        statement_config: StatementConfig,
+        state: "_CacheHitState",
+    ) -> tuple[list[Any], list[str], Literal["tuple"]] | None:
+        """Run a warm cached SELECT directly into raw rows without allocating a SQLResult."""
+        _ = (connection, sql, statement_config)
+        if not cached.operation_profile.returns_rows:
+            return None
+        try:
+            rows, names = state[0](cached.compiled_sql, params or ())
+        except Exception as exc:
+            mapped = _map_cached_error(exc, state[2])
+            if mapped is None:
+                raise
+            raise mapped from exc
+        return (rows, list(names), "tuple")
 
     def _connection_in_transaction(self) -> bool:
         """Report whether the wrapped native driver currently has an active transaction."""
@@ -1096,9 +1132,16 @@ class BaseSyncDriver(SyncProjection):
 class BaseAsyncDriver(AsyncProjection):
     """Base asynchronous SQLSpec adapter implementing template-method execution over Vertebra drivers."""
 
-    __slots__ = ("_driver_closed", "_exception_handler", "_native_projections_enabled", "_shared_pool")
+    __slots__ = (
+        "_driver_closed",
+        "_exception_handler",
+        "_native_projections_enabled",
+        "_raw_select_state",
+        "_shared_pool",
+    )
 
     dialect: Any = "generic"
+    _enable_raw_select_executor: ClassVar[bool] = False
     _execution_parameter_style: ClassVar[ParameterStyle | None] = None
     _arrow_execution_options: ClassVar[tuple[str, ...]] = (
         "return_format",
@@ -1132,6 +1175,10 @@ class BaseAsyncDriver(AsyncProjection):
                 owner=self._cache_hit_owner(),
             )
         )
+        self._raw_select_state: Any = None
+        if self._native_projections_enabled and self._enable_raw_select_executor and callables is not None:
+            self._raw_select_executor = BaseAsyncDriver._run_raw_select
+            self._raw_select_state = (callables[0], callables[1], self._map_exception)
 
     @property
     def native_driver(self) -> Any:
@@ -1649,11 +1696,7 @@ class BaseAsyncDriver(AsyncProjection):
                 )
             rowcount, lastrowid = await state[1](compiled_sql, params or ())
         except Exception as exc:
-            if isinstance(exc, SQLSpecError):
-                raise
-            mapped = state[2](exc)
-            if mapped is None:
-                mapped = BaseSyncDriver._map_native_database_exception(exc)
+            mapped = _map_cached_error(exc, state[2])
             if mapped is None:
                 raise
             raise mapped from exc
@@ -1662,6 +1705,28 @@ class BaseAsyncDriver(AsyncProjection):
         if operation_type != "INSERT" or affected_rows <= 0:
             return DMLResult(operation_type, affected_rows, None)
         return DMLResult(operation_type, affected_rows, BaseSyncDriver._normalize_last_inserted_id(lastrowid))
+
+    @staticmethod
+    async def _run_raw_select(
+        connection: Any,
+        sql: str,
+        params: Any,
+        cached: "CachedQuery",
+        statement_config: StatementConfig,
+        state: "_CacheHitState",
+    ) -> tuple[list[Any], list[str], Literal["tuple"]] | None:
+        """Run a warm cached SELECT by awaiting one driver call without allocating a SQLResult."""
+        _ = (connection, sql, statement_config)
+        if not cached.operation_profile.returns_rows:
+            return None
+        try:
+            rows, names = await state[0](cached.compiled_sql, params or ())
+        except Exception as exc:
+            mapped = _map_cached_error(exc, state[2])
+            if mapped is None:
+                raise
+            raise mapped from exc
+        return (rows, list(names), "tuple")
 
     def _connection_in_transaction(self) -> bool:
         """Report whether the wrapped async native driver currently has an active transaction."""

@@ -159,20 +159,21 @@ def is_uuid_instance(value: Any) -> bool:
 
 def normalize_fallback_value(value: Any, *, format_name: str) -> Any:
     """Convert shared non-native values into serializer-compatible objects."""
-    if isinstance(value, os.PathLike) or is_uuid_instance(value):
+    if isinstance(value, (os.PathLike, Decimal)) or is_uuid_instance(value):
         return str(value)
-    if isinstance(value, Decimal):
-        return float(value)
     if isinstance(value, enum.Enum):
         return value.value
-    if PYDANTIC_INSTALLED and isinstance(value, vertebra_typing.BaseModel):
-        return _dump_pydantic_model(value)
+    pydantic_ser = getattr(type(value), "__pydantic_serializer__", None)
+    if pydantic_ser is not None:
+        return pydantic_ser.to_python(value, mode="json")
     if is_dataclass_instance(value):
         return dataclass_to_dict(value)
     if is_attrs_instance(value):
         return vertebra_typing.attrs_asdict(value, recurse=True)
     if msgspec.inspect.is_struct(value):
         return _dump_msgspec_fields(value)
+    if PYDANTIC_INSTALLED and isinstance(value, vertebra_typing.BaseModel):
+        return value.model_dump(mode="json")
     numpy_value = numpy_array_enc_hook(value)
     if numpy_value is not value:
         return numpy_value
@@ -210,10 +211,3 @@ class _UUIDTypeCache:
 def _dump_msgspec_fields(value: Any) -> dict[str, Any]:
     """Dump fields of a msgspec Struct into a dictionary."""
     return {field_name: value.__getattribute__(field_name) for field_name in value.__struct_fields__}
-
-
-def _dump_pydantic_model(value: Any) -> Any:
-    """Dump a Pydantic model instance to a dictionary."""
-    if hasattr(value, "model_dump"):
-        return value.model_dump()
-    return value.dict()

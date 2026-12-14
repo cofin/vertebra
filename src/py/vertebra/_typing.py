@@ -40,6 +40,7 @@ __all__ = (
     "HandlerID",
     "ImproperConfigurationError",
     "IntegrityError",
+    "LazyLoadError",
     "LifecycleHook",
     "MissingDependencyError",
     "NumpyArray",
@@ -126,6 +127,10 @@ class PreconditionError(VertebraError, OSError):
 
 class IntegrityError(VertebraError, OSError):
     """Raised when an object storage content receipt or verified read mismatches an expected digest."""
+
+
+class LazyLoadError(RuntimeError, VertebraError):
+    """Raised when accessing an unloaded ORM attribute while lazy loading is disabled."""
 
 
 class UnsupportedBackendError(VertebraError):

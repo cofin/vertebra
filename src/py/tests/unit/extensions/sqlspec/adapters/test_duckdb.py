@@ -2,17 +2,18 @@
 
 import importlib.util
 import sys
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from importlib import import_module
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import UUID
 
 import msgspec
 import pytest
 from sqlglot import parse_one
-from sqlspec import sql
+from sqlspec import SQLResult, sql
 from sqlspec.config import ADKConfig
 from sqlspec.core.hashing import hash_optimized_expression
 from sqlspec.exceptions import (
@@ -21,8 +22,11 @@ from sqlspec.exceptions import (
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.utils.schema import to_schema as sqlspec_to_schema
 
-from tests.unit.extensions.sqlspec._doubles import TrackingStream
+from tests.unit.db._doubles import settle
+from tests.unit.extensions.sqlspec._doubles import TrackingStream, enter_context
 from tests.unit.extensions.sqlspec.adapters._doubles import RecordingAsyncConn, RecordingSyncConn
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
+from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, DuckDBSecretConfig, SyncDuckDBDriver
 from vertebra.extensions.sqlspec.adapters.duckdb import (
     DUCKDB_COPY_FILENAME_FOLLOWS_QUERY,
     DuckDBAsyncConfig,
@@ -1427,3 +1431,195 @@ async def test_duckdb_adk_memory_ilike_wildcard_escaping(is_async_mode: bool) ->
 
     assert {hit["id"] for hit in pct_hits} == {"dk-1", "dk-3"}
     assert [hit["id"] for hit in combo_hits] == ["dk-3"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_raw_select_executor_skips_sql_result_and_preserves_wire_formats(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real DuckDB drivers bypass SQLResult on warm select* calls while preserving Struct, wire, and raw JSON."""
+
+    @dataclass
+    class _ItemRow:
+        id: int
+        name: str
+
+    class _ItemStruct(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+        id: int
+        name: str
+
+    cfg: DuckDBSyncConfig | DuckDBAsyncConfig = (
+        DuckDBSyncConfig(database=":memory:", share_pool=False)
+        if mode == "sync"
+        else DuckDBAsyncConfig(database=":memory:", share_pool=False)
+    )
+    original_create = SQLResult.create_cached_select
+    create_calls = 0
+
+    def _spy_create_cached_select(*args: Any, **kwargs: Any) -> Any:
+        nonlocal create_calls
+        create_calls += 1
+        return original_create(*args, **kwargs)
+
+    monkeypatch.setattr(SQLResult, "create_cached_select", staticmethod(_spy_create_cached_select))
+
+    try:
+        async with enter_context(mode, cfg.provide_session()) as driver:
+            assert driver._raw_select_executor is not None
+            await settle(
+                mode,
+                driver.execute_script("CREATE TABLE items (id INTEGER, name VARCHAR, payload JSON);"),
+            )
+            await settle(
+                mode,
+                driver.execute_many(
+                    "INSERT INTO items (id, name, payload) VALUES (?, ?, ?)",
+                    [(1, "alpha", '{"k": 1}'), (2, "beta", '{"k": 2}')],
+                ),
+            )
+
+            await settle(mode, driver.select("SELECT id, name FROM items ORDER BY id"))
+            await settle(mode, driver.select_one("SELECT id, name FROM items WHERE id = ?", 1))
+            await settle(mode, driver.select_one_or_none("SELECT id, name FROM items WHERE id = ?", 999))
+            await settle(mode, driver.select_value("SELECT name FROM items WHERE id = ?", 1))
+            await settle(mode, driver.select_value_or_none("SELECT name FROM items WHERE id = ?", 999))
+            await settle(mode, driver.select("SELECT id, name FROM items ORDER BY id", schema_type=_ItemRow))
+            create_calls = 0
+
+            assert await settle(mode, driver.select("SELECT id, name FROM items ORDER BY id")) == [
+                {"id": 1, "name": "alpha"},
+                {"id": 2, "name": "beta"},
+            ]
+            assert await settle(mode, driver.select_one("SELECT id, name FROM items WHERE id = ?", 1)) == {
+                "id": 1,
+                "name": "alpha",
+            }
+            assert await settle(mode, driver.select_one_or_none("SELECT id, name FROM items WHERE id = ?", 2)) == {
+                "id": 2,
+                "name": "beta",
+            }
+            assert await settle(mode, driver.select_one_or_none("SELECT id, name FROM items WHERE id = ?", 999)) is None
+            assert await settle(mode, driver.select_value("SELECT name FROM items WHERE id = ?", 1)) == "alpha"
+            assert await settle(mode, driver.select_value_or_none("SELECT name FROM items WHERE id = ?", 999)) is None
+            assert await settle(
+                mode, driver.select("SELECT id, name FROM items ORDER BY id", schema_type=_ItemRow)
+            ) == [
+                _ItemRow(id=1, name="alpha"),
+                _ItemRow(id=2, name="beta"),
+            ]
+            assert create_calls == 0
+
+            assert await settle(
+                mode, driver.select("SELECT id, name FROM items ORDER BY id", schema_type=_ItemStruct)
+            ) == [
+                _ItemStruct(id=1, name="alpha"),
+                _ItemStruct(id=2, name="beta"),
+            ]
+            wire_json = await settle(
+                mode, driver.execute("SELECT id, name FROM items ORDER BY id", return_format="json_bytes")
+            )
+            assert isinstance(wire_json, RawJsonResponse)
+            assert msgspec.json.decode(wire_json) == [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]
+
+            wire_msgpack = await settle(
+                mode, driver.execute("SELECT id, name FROM items ORDER BY id", return_format="msgpack_bytes")
+            )
+            assert isinstance(wire_msgpack, RawMsgPackResponse)
+            assert msgspec.msgpack.decode(wire_msgpack) == [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]
+
+            raw_value = await settle(mode, driver.select_raw_json_value("SELECT payload FROM items WHERE id = ?", 1))
+            assert isinstance(raw_value, RawJsonResponse)
+            assert bytes(raw_value) == b'{"k": 1}'
+
+            raw_row = await settle(
+                mode, driver.select_one("SELECT payload FROM items WHERE id = ?", 1, json_decode_mode="raw")
+            )
+            assert isinstance(raw_row["payload"], msgspec.Raw)
+            assert msgspec.json.decode(raw_row["payload"]) == {"k": 1}
+    finally:
+        await settle(mode, cfg.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_raw_select_executor_dynamic_secrets_and_subclass_overrides(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Dynamic DuckDB secrets bind execute_with_description for raw selects and subclasses disable fast path."""
+    token_state = {"generation": 1}
+
+    class _RotatingBearerProvider:
+        @property
+        def generation(self) -> int:
+            return token_state["generation"]
+
+        def __call__(self) -> dict[str, Any]:
+            return {"bearer_token": f"bearer-tok-{self.generation}"}
+
+    secret = DuckDBSecretConfig(
+        name="vtb_sqlspec_raw_secret",
+        secret_type="http",
+        value_provider=_RotatingBearerProvider(),
+        scope="https://datasets.example.com/",
+    )
+    native: Any = (
+        SyncDuckDBDriver(DuckDBConfig(secrets=(secret,)))
+        if mode == "sync"
+        else AsyncDuckDBDriver(DuckDBConfig(secrets=(secret,)))
+    )
+    try:
+        driver: Any = DuckDBSyncDriver(native) if mode == "sync" else DuckDBAsyncDriver(native)
+        assert driver._raw_select_executor is not None
+        assert driver._cache_hit_state[0] == native.execute_with_description
+
+        assert await settle(mode, driver.select_value("SELECT 1")) == 1
+        assert await settle(mode, driver.select_value("SELECT 1")) == 1
+        assert native._secret_generations["vtb_sqlspec_raw_secret"] == 1
+        token_state["generation"] = 2
+        assert await settle(mode, driver.select_value("SELECT 1")) == 1
+        assert native._secret_generations["vtb_sqlspec_raw_secret"] == 2
+    finally:
+        await settle(mode, native.close())
+
+    execute_calls = 0
+    if mode == "sync":
+
+        class _ExecuteSubSync(DuckDBSyncDriver):
+            def execute(self, statement: Any, /, *parameters: Any, **kwargs: Any) -> Any:
+                nonlocal execute_calls
+                execute_calls += 1
+                return super().execute(statement, *parameters, **kwargs)
+
+        class _CursorSubSync(DuckDBSyncDriver):
+            def with_cursor(self, connection: Any) -> Any:
+                return super().with_cursor(connection)
+
+        plain_native: Any = SyncDuckDBDriver(DuckDBConfig(database=":memory:"))
+        exec_driver: Any = _ExecuteSubSync(plain_native)
+        cursor_driver: Any = _CursorSubSync(plain_native)
+    else:
+
+        class _ExecuteSubAsync(DuckDBAsyncDriver):
+            async def execute(self, statement: Any, /, *parameters: Any, **kwargs: Any) -> Any:
+                nonlocal execute_calls
+                execute_calls += 1
+                return await super().execute(statement, *parameters, **kwargs)
+
+        class _CursorSubAsync(DuckDBAsyncDriver):
+            def with_cursor(self, connection: Any) -> Any:
+                return super().with_cursor(connection)
+
+        plain_native = AsyncDuckDBDriver(DuckDBConfig(database=":memory:"))
+        exec_driver = _ExecuteSubAsync(plain_native)
+        cursor_driver = _CursorSubAsync(plain_native)
+
+    try:
+        assert exec_driver._raw_select_executor is None
+        assert cursor_driver._raw_select_executor is None
+        assert await settle(mode, exec_driver.select_one("SELECT 1 AS a")) == {"a": 1}
+        assert await settle(mode, exec_driver.select_one("SELECT 1 AS a")) == {"a": 1}
+        assert execute_calls == 2
+    finally:
+        await settle(mode, plain_native.close())

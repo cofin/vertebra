@@ -28,10 +28,11 @@ def rewrite_mssql_placeholders(sql: str) -> tuple[str, int]: ...
 class SyncMSSQLClient:
     def __new__(
         cls,
-        dsn: str = "mssql://localhost:1433/master",
+        dsn: str | None = None,
         *,
         host: str | None = None,
         port: int | None = None,
+        instance_name: str | None = None,
         database: str | None = None,
         user: str | None = None,
         password: str | None = None,
@@ -60,7 +61,9 @@ class SyncMSSQLClient:
     @property
     def host(self) -> str: ...
     @property
-    def port(self) -> int: ...
+    def port(self) -> int | None: ...
+    @property
+    def instance_name(self) -> str | None: ...
     @property
     def database(self) -> str: ...
     @property
@@ -148,10 +151,11 @@ class SyncMSSQLCursor:
 class AsyncMSSQLClient:
     def __new__(
         cls,
-        dsn: str = "mssql://localhost:1433/master",
+        dsn: str | None = None,
         *,
         host: str | None = None,
         port: int | None = None,
+        instance_name: str | None = None,
         database: str | None = None,
         user: str | None = None,
         password: str | None = None,
@@ -180,7 +184,9 @@ class AsyncMSSQLClient:
     @property
     def host(self) -> str: ...
     @property
-    def port(self) -> int: ...
+    def port(self) -> int | None: ...
+    @property
+    def instance_name(self) -> str | None: ...
     @property
     def database(self) -> str: ...
     @property

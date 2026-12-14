@@ -66,6 +66,8 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
     """Per-statement execution timeout in milliseconds."""
     statement_cache_capacity: int = 128
     """Maximum number of prepared statements cached per session."""
+    enable_lowercase_column_names: bool = False
+    """Lowercase result column names returned by queries (opt-in; defaults to ``False``)."""
     broker: "DriverBroker | None" = None
     """Optional shared-memory ``LeaseBroker``, transport, or typed broker lease source."""
 
@@ -94,6 +96,10 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
             raise ImproperConfigurationError(msg)
         if isinstance(self.statement_cache_capacity, bool) or self.statement_cache_capacity < 0:
             msg = f"SybaseConfig.statement_cache_capacity must be >= 0 (got {self.statement_cache_capacity})"
+            raise ImproperConfigurationError(msg)
+        raw_lowercase: Any = self.enable_lowercase_column_names
+        if not isinstance(raw_lowercase, bool):
+            msg = f"SybaseConfig.enable_lowercase_column_names must be a bool (got {raw_lowercase!r})"
             raise ImproperConfigurationError(msg)
 
         normalized_tls_mode = self._normalize_tls_mode(self.tls_mode)
@@ -126,7 +132,8 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
             f"database={self.database!r}, user={self.user!r}, password='[REDACTED]', "
             f"charset={self.charset!r}, packet_size={self.packet_size!r}, "
             f"tls_mode={self.tls_mode!r}, tls_profile={self.tls_profile!r}, "
-            f"password_encryption={self.password_encryption!r})"
+            f"password_encryption={self.password_encryption!r}, "
+            f"enable_lowercase_column_names={self.enable_lowercase_column_names!r})"
         )
 
     @classmethod
@@ -185,6 +192,11 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
         for int_key in ("packet_size", "connect_timeout_ms", "query_timeout_ms", "statement_cache_capacity"):
             if int_key in query_params:
                 kwargs[int_key] = cls._parse_int_query(query_params[int_key], int_key)
+        if "enable_lowercase_column_names" in query_params:
+            kwargs["enable_lowercase_column_names"] = cls._parse_bool_query(
+                query_params["enable_lowercase_column_names"],
+                "enable_lowercase_column_names",
+            )
 
         kwargs.update(overrides)
         return cls(**kwargs)
@@ -211,6 +223,7 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
             self.password_encryption,
             self.charset.lower(),
             int(self.packet_size),
+            self.enable_lowercase_column_names,
         )
 
     def for_database(self, database: str) -> Self:
@@ -330,6 +343,17 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
             raise ImproperConfigurationError(msg) from exc
 
     @staticmethod
+    def _parse_bool_query(raw: str, field_name: str) -> bool:
+        """Parse a boolean URL query parameter or raise ``ImproperConfigurationError``."""
+        normalized = raw.strip().lower()
+        if normalized in _TRUE_QUERY_VALUES:
+            return True
+        if normalized in _FALSE_QUERY_VALUES:
+            return False
+        msg = f"Invalid boolean value for SybaseConfig.{field_name}: {raw!r}"
+        raise ImproperConfigurationError(msg)
+
+    @staticmethod
     def _redact_dsn(dsn: str) -> str:
         """Return ``dsn`` with any embedded URI password replaced by ``[REDACTED]``."""
         raw_scheme, sep, rest = dsn.partition("://")
@@ -372,3 +396,5 @@ _VALID_PASSWORD_ENCRYPTION_MODES: Final[frozenset[str]] = frozenset({"auto", "re
 _MIN_PACKET_SIZE: Final[int] = 512
 _MAX_PACKET_SIZE: Final[int] = 65535
 _MAX_DATABASE_NAME_BYTES: Final[int] = 255
+_TRUE_QUERY_VALUES: Final[frozenset[str]] = frozenset({"true", "1", "yes", "on"})
+_FALSE_QUERY_VALUES: Final[frozenset[str]] = frozenset({"false", "0", "no", "off"})

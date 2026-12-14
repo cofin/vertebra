@@ -100,6 +100,7 @@ uuid = { version = "1.23", features = ["v4"] }
 webpki-root-certs = "1"
 matchit = "0.9"
 mimalloc = { version = "0.1.52", default-features = false }
+multer = "3.1.0"
 jsonwebtoken = { version = "11.1", features = ["rust_crypto"] }
 lz4_flex = "0.14"
 zstd = "0.14"

@@ -207,11 +207,13 @@ def build_connection_config(
     init_stmts = raw.pop("init_statements", ())
     extensions = raw.pop("extensions", ())
     secrets = raw.pop("secrets", ())
+    pool_recycle_seconds = raw.pop("pool_recycle_seconds", None)
 
     kwargs: dict[str, Any] = {
         "read_only": bool(raw.pop("read_only", False)),
         "pool_min_size": int(raw.pop("pool_min_size", 1)),
         "pool_max_size": int(raw.pop("pool_max_size", 10)),
+        "pool_recycle_seconds": pool_recycle_seconds,
         "statement_cache_size": int(raw.pop("statement_cache_size", 256)),
         "parquet_metadata_cache": bool(raw.pop("parquet_metadata_cache", False)),
         "httpfs_connection_caching": bool(raw.pop("httpfs_connection_caching", False)),
@@ -451,7 +453,6 @@ _ARROW_SAFE_SCALAR_TYPES: Final[frozenset[str]] = frozenset(
 )
 _IGNORED_DUCKDB_CONFIG_KEYS: Final[tuple[str, ...]] = (
     "pool_timeout",
-    "pool_recycle_seconds",
     "health_check_interval",
     "memory_ceiling_fraction",
     "reject_tmpfs_temp_directory",

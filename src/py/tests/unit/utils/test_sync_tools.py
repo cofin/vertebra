@@ -2,7 +2,8 @@
 
 import asyncio
 import sys
-from typing import TYPE_CHECKING
+import threading
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -162,3 +163,99 @@ def test_run_wrapper_delegates_to_create_event_loop_and_honors_env(
 
     assert asyncio.run(_call_from_running_loop(), loop_factory=create_event_loop) == 63
     assert len(factory_calls) == 1
+
+
+@pytest.mark.parametrize("timeout_value", [0.01, 5, None, "custom", "never"])
+def test_portal_call_preserves_timeout_kwarg_and_run_wrapper(timeout_value: Any) -> None:
+    """Verify Portal.call and run_() forward timeout kwargs verbatim without popping."""
+
+    async def _echo_timeout(*, timeout: Any) -> Any:
+        await asyncio.sleep(0)
+        return timeout
+
+    with PortalProvider() as portal:
+        assert portal.call(_echo_timeout, timeout=timeout_value) is timeout_value
+
+    wrapped = run_(_echo_timeout)
+
+    async def _invoke_inside_loop() -> Any:
+        return wrapped(timeout=timeout_value)
+
+    assert asyncio.run(_invoke_inside_loop()) is timeout_value
+
+
+def test_portal_call_with_timeout_avoids_kwarg_collisions() -> None:
+    """Verify call_with_timeout isolates positional func and timeout from callee kwargs."""
+
+    async def _echo_kwargs(*, func: str, timeout: int) -> tuple[str, int]:
+        await asyncio.sleep(0)
+        return func, timeout
+
+    async def _echo_timeout(*, timeout: int) -> int:
+        await asyncio.sleep(0)
+        return timeout
+
+    provider = PortalProvider()
+    with provider as portal:
+        assert portal.call_with_timeout(_echo_timeout, 5.0, timeout=123) == 123
+        assert provider.call_with_timeout(_echo_timeout, 2, timeout=99) == 99
+        assert portal.call_with_timeout(_echo_kwargs, 5.0, func="ok", timeout=456) == ("ok", 456)
+
+
+def test_portal_call_with_timeout_cancels_slow_coroutine() -> None:
+    """Verify call_with_timeout cancels the scheduled task and raises RuntimeError on timeout."""
+    cancelled = threading.Event()
+
+    async def _slow_coro() -> None:
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    with PortalProvider() as portal:
+        with pytest.raises(RuntimeError, match="Portal call timed out after 0.05 seconds"):
+            portal.call_with_timeout(_slow_coro, 0.05)
+        assert cancelled.wait(timeout=2.0)
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [0, -0.5, float("nan"), float("inf"), float("-inf"), True, False, "1.0", None],
+)
+def test_portal_call_with_timeout_rejects_invalid_timeout(bad_timeout: Any) -> None:
+    """Verify invalid timeouts raise ValueError before scheduling any coroutine."""
+    scheduled = False
+
+    async def _should_not_run() -> None:
+        nonlocal scheduled
+        scheduled = True
+
+    provider = PortalProvider()
+    with provider as portal:
+        with pytest.raises(ValueError, match="Portal timeout must be a positive finite number"):
+            portal.call_with_timeout(_should_not_run, bad_timeout)
+        with pytest.raises(ValueError, match="Portal timeout must be a positive finite number"):
+            provider.call_with_timeout(_should_not_run, bad_timeout)
+
+    assert not scheduled
+
+
+def test_portal_call_and_call_with_timeout_require_running_provider() -> None:
+    """Verify call and call_with_timeout fail when PortalProvider is stopped or unstarted."""
+
+    async def _echo_timeout(*, timeout: int) -> int:
+        return timeout
+
+    provider = PortalProvider()
+    with pytest.raises(RuntimeError, match=r"Portal provider not running\. Call start\(\) first\."):
+        provider.call_with_timeout(_echo_timeout, 1.0, timeout=1)
+    with pytest.raises(RuntimeError, match=r"Portal provider not running\. Call start\(\) first\."):
+        provider.call(_echo_timeout, timeout=1)
+
+    provider.start()
+    provider.stop()
+    with pytest.raises(RuntimeError, match=r"Portal provider not running\. Call start\(\) first\."):
+        provider.portal.call_with_timeout(_echo_timeout, 1.0, timeout=1)
+    with pytest.raises(RuntimeError, match=r"Portal provider not running\. Call start\(\) first\."):
+        provider.portal.call(_echo_timeout, timeout=1)

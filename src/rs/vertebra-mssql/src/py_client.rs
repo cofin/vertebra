@@ -15,8 +15,11 @@ use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 use vertebra_db::{AuthType, CloudSqlInstanceUri, IpType, LeaseGuard, TlsProfile};
 
 use crate::MSSQL_COMPLETION_DRAINER_ATTR;
+use crate::browser::validate_instance_name;
 use crate::client::MssqlClient;
-use crate::config::{MssqlClientConfig, MssqlCloudSqlConfig, MssqlEncryptionMode};
+use crate::config::{
+    MssqlClientConfig, MssqlCloudSqlConfig, MssqlEncryptionMode, split_host_instance,
+};
 use crate::cursor;
 use crate::errors::{MssqlError, mssql_error_to_py};
 use crate::params::{prepare_many_sql_and_params, prepare_sql_and_params};
@@ -83,9 +86,10 @@ fn extract_arrow_ingest_source(
 }
 
 fn build_mssql_config(
-    dsn: &str,
+    dsn: Option<&str>,
     host: Option<String>,
     port: Option<i64>,
+    instance_name: Option<String>,
     database: Option<String>,
     user: Option<String>,
     password: Option<String>,
@@ -109,17 +113,43 @@ fn build_mssql_config(
     cloudsql_proxy_addr: Option<String>,
     aad_token: Option<String>,
 ) -> Result<MssqlClientConfig, MssqlError> {
-    let mut cfg = if dsn.trim().is_empty() {
-        MssqlClientConfig::default()
-    } else {
-        MssqlClientConfig::parse_dsn(dsn)?
+    let (mut cfg, dsn_has_explicit_port) = match dsn {
+        Some(raw) if !raw.trim().is_empty() => {
+            MssqlClientConfig::parse_dsn_with_explicit_port(raw)?
+        }
+        _ => (MssqlClientConfig::default(), false),
     };
 
-    if let Some(h) = host {
-        if h.trim().is_empty() {
+    if let Some(raw_host) = host {
+        if raw_host.trim().is_empty() {
             return Err(MssqlError::config("MSSQL host must not be empty"));
         }
-        cfg.host = h;
+        let (parsed_host, host_instance) = split_host_instance(&raw_host)?;
+        if parsed_host.trim().is_empty() {
+            return Err(MssqlError::config("MSSQL host must not be empty"));
+        }
+        cfg.host = parsed_host;
+        if let Some(inst) = host_instance {
+            if let Some(ref existing) = cfg.instance_name
+                && !existing.eq_ignore_ascii_case(&inst)
+            {
+                return Err(MssqlError::config(format!(
+                    "conflicting MSSQL instance names `{existing}` and `{inst}`"
+                )));
+            }
+            cfg.instance_name = Some(inst);
+        }
+    }
+    if let Some(inst) = instance_name {
+        let valid = validate_instance_name(&inst)?;
+        if let Some(ref existing) = cfg.instance_name
+            && !existing.eq_ignore_ascii_case(&valid)
+        {
+            return Err(MssqlError::config(format!(
+                "conflicting MSSQL instance names `{existing}` and `{valid}`"
+            )));
+        }
+        cfg.instance_name = Some(valid);
     }
     if let Some(p) = port {
         let parsed_port = u16::try_from(p).ok().filter(|v| *v >= 1).ok_or_else(|| {
@@ -127,7 +157,9 @@ fn build_mssql_config(
                 "MSSQL TCP port `{p}` is out of bounds; expected 1..=65535"
             ))
         })?;
-        cfg.port = parsed_port;
+        cfg.port = Some(parsed_port);
+    } else if !dsn_has_explicit_port && cfg.instance_name.is_some() {
+        cfg.port = None;
     }
     if let Some(db) = database.filter(|s| !s.trim().is_empty()) {
         cfg.database = db;
@@ -260,10 +292,11 @@ impl SyncMSSQLClient {
 impl SyncMSSQLClient {
     #[new]
     #[pyo3(signature = (
-        dsn="mssql://localhost:1433/master",
+        dsn=None,
         *,
         host=None,
         port=None,
+        instance_name=None,
         database=None,
         user=None,
         password=None,
@@ -289,9 +322,10 @@ impl SyncMSSQLClient {
     ))]
     fn new(
         py: Python<'_>,
-        dsn: &str,
+        dsn: Option<&str>,
         host: Option<String>,
         port: Option<i64>,
+        instance_name: Option<String>,
         database: Option<String>,
         user: Option<String>,
         password: Option<String>,
@@ -319,6 +353,7 @@ impl SyncMSSQLClient {
             dsn,
             host,
             port,
+            instance_name,
             database,
             user,
             password,
@@ -361,8 +396,13 @@ impl SyncMSSQLClient {
     }
 
     #[getter]
-    fn port(&self) -> u16 {
+    fn port(&self) -> Option<u16> {
         self.inner.config().port
+    }
+
+    #[getter]
+    fn instance_name(&self) -> Option<&str> {
+        self.inner.config().instance_name.as_deref()
     }
 
     #[getter]
@@ -444,9 +484,10 @@ impl SyncMSSQLClient {
         let cfg = self.inner.config();
         let aad_token = cfg.effective_aad_token().as_ref().map(|_| "[REDACTED]");
         format!(
-            "SyncMSSQLClient(dsn={cfg}, host={:?}, port={}, database={:?}, user={:?}, password=\"[REDACTED]\", aad_token={:?}, encryption={:?}, cloudsql_instance={:?}, closed={})",
+            "SyncMSSQLClient(dsn={cfg}, host={:?}, port={:?}, instance_name={:?}, database={:?}, user={:?}, password=\"[REDACTED]\", aad_token={:?}, encryption={:?}, cloudsql_instance={:?}, closed={})",
             cfg.host,
             cfg.port,
+            cfg.instance_name,
             cfg.database,
             cfg.user,
             aad_token,
@@ -691,10 +732,11 @@ impl AsyncMSSQLClient {
 impl AsyncMSSQLClient {
     #[new]
     #[pyo3(signature = (
-        dsn="mssql://localhost:1433/master",
+        dsn=None,
         *,
         host=None,
         port=None,
+        instance_name=None,
         database=None,
         user=None,
         password=None,
@@ -720,9 +762,10 @@ impl AsyncMSSQLClient {
     ))]
     fn new(
         py: Python<'_>,
-        dsn: &str,
+        dsn: Option<&str>,
         host: Option<String>,
         port: Option<i64>,
+        instance_name: Option<String>,
         database: Option<String>,
         user: Option<String>,
         password: Option<String>,
@@ -750,6 +793,7 @@ impl AsyncMSSQLClient {
             dsn,
             host,
             port,
+            instance_name,
             database,
             user,
             password,
@@ -792,8 +836,13 @@ impl AsyncMSSQLClient {
     }
 
     #[getter]
-    fn port(&self) -> u16 {
+    fn port(&self) -> Option<u16> {
         self.inner.config().port
+    }
+
+    #[getter]
+    fn instance_name(&self) -> Option<&str> {
+        self.inner.config().instance_name.as_deref()
     }
 
     #[getter]
@@ -875,9 +924,10 @@ impl AsyncMSSQLClient {
         let cfg = self.inner.config();
         let aad_token = cfg.effective_aad_token().as_ref().map(|_| "[REDACTED]");
         format!(
-            "AsyncMSSQLClient(dsn={cfg}, host={:?}, port={}, database={:?}, user={:?}, password=\"[REDACTED]\", aad_token={:?}, encryption={:?}, cloudsql_instance={:?}, closed={})",
+            "AsyncMSSQLClient(dsn={cfg}, host={:?}, port={:?}, instance_name={:?}, database={:?}, user={:?}, password=\"[REDACTED]\", aad_token={:?}, encryption={:?}, cloudsql_instance={:?}, closed={})",
             cfg.host,
             cfg.port,
+            cfg.instance_name,
             cfg.database,
             cfg.user,
             aad_token,
@@ -1174,5 +1224,130 @@ impl AsyncMSSQLClient {
 
     fn statement_cache_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         stmt_cache_stats_to_py(py, &self.inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::errors::MssqlErrorKind;
+
+    fn build_simple(
+        dsn: Option<&str>,
+        host: Option<String>,
+        port: Option<i64>,
+        instance_name: Option<String>,
+    ) -> Result<MssqlClientConfig, MssqlError> {
+        build_mssql_config(
+            dsn,
+            host,
+            port,
+            instance_name,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            5,
+            10,
+            128,
+            false,
+            None,
+            "PUBLIC",
+            "PASSWORD",
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn build_mssql_config_handles_named_instances_and_nullable_port() {
+        let host_inst = build_simple(None, Some(r"db\SQLEXPRESS".to_string()), None, None).unwrap();
+        assert_eq!(host_inst.host, "db");
+        assert_eq!(host_inst.instance_name.as_deref(), Some("SQLEXPRESS"));
+        assert_eq!(host_inst.port, None);
+
+        let dsn_explicit_port = build_simple(
+            Some("mssql://sa:pw@db:14330/master?instance_name=SQLEXPRESS"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(dsn_explicit_port.host, "db");
+        assert_eq!(dsn_explicit_port.port, Some(14330));
+        assert_eq!(
+            dsn_explicit_port.instance_name.as_deref(),
+            Some("SQLEXPRESS")
+        );
+
+        let dsn_no_port_plus_inst_kwarg = build_simple(
+            Some("mssql://sa:pw@db/master"),
+            None,
+            None,
+            Some("SQLEXPRESS".to_string()),
+        )
+        .unwrap();
+        assert_eq!(dsn_no_port_plus_inst_kwarg.port, None);
+        assert_eq!(
+            dsn_no_port_plus_inst_kwarg.instance_name.as_deref(),
+            Some("SQLEXPRESS")
+        );
+
+        let dsn_explicit_1433_plus_inst_kwarg = build_simple(
+            Some("mssql://sa:pw@db:1433/master"),
+            None,
+            None,
+            Some("SQLEXPRESS".to_string()),
+        )
+        .unwrap();
+        assert_eq!(dsn_explicit_1433_plus_inst_kwarg.port, Some(1433));
+        assert_eq!(
+            dsn_explicit_1433_plus_inst_kwarg.instance_name.as_deref(),
+            Some("SQLEXPRESS")
+        );
+
+        let conflict = build_simple(
+            None,
+            Some(r"db\INST_A".to_string()),
+            None,
+            Some("INST_B".to_string()),
+        )
+        .expect_err("conflicting instance names must fail");
+        assert_eq!(conflict.kind, MssqlErrorKind::Interface);
+
+        let sync_client = SyncMSSQLClient {
+            inner: Arc::new(MssqlClient::new(host_inst).unwrap()),
+            lease: Arc::new(Mutex::new(None)),
+        };
+        assert_eq!(sync_client.port(), None);
+        assert_eq!(sync_client.instance_name(), Some("SQLEXPRESS"));
+        let sync_repr = sync_client.__repr__();
+        assert!(sync_repr.contains("port=None"), "{sync_repr}");
+        assert!(
+            sync_repr.contains("instance_name=Some(\"SQLEXPRESS\")"),
+            "{sync_repr}"
+        );
+
+        let async_client = AsyncMSSQLClient {
+            inner: Arc::new(MssqlClient::new(dsn_explicit_port).unwrap()),
+            lease: Arc::new(Mutex::new(None)),
+        };
+        assert_eq!(async_client.port(), Some(14330));
+        assert_eq!(async_client.instance_name(), Some("SQLEXPRESS"));
+        let async_repr = async_client.__repr__();
+        assert!(async_repr.contains("port=Some(14330)"), "{async_repr}");
+        assert!(
+            async_repr.contains("instance_name=Some(\"SQLEXPRESS\")"),
+            "{async_repr}"
+        );
     }
 }

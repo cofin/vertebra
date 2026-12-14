@@ -10,6 +10,7 @@ from vertebra.testing._base import (
     _BaseTestClient,
     _BodyContentInput,
     _CookiesInput,
+    _FilesInput,
     _FormDataInput,
     _HeadersInput,
     _QueryParamsInput,
@@ -84,6 +85,7 @@ class AsyncTestClient(_BaseTestClient):
         content: "_BodyContentInput" = None,
         data: "_FormDataInput" = None,
         json: Any = None,
+        files: "_FilesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Dispatch a single HTTP request asynchronously and return a ``TestResponse``."""
@@ -96,6 +98,7 @@ class AsyncTestClient(_BaseTestClient):
             content=content,
             data=data,
             json=json,
+            files=files,
             client=client,
         )
         return await self._dispatch_async(
@@ -128,6 +131,7 @@ class AsyncTestClient(_BaseTestClient):
         content: "_BodyContentInput" = None,
         data: "_FormDataInput" = None,
         json: Any = None,
+        files: "_FilesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Send an asynchronous HTTP ``POST`` request."""
@@ -140,6 +144,7 @@ class AsyncTestClient(_BaseTestClient):
             content=content,
             data=data,
             json=json,
+            files=files,
             client=client,
         )
 
@@ -153,6 +158,7 @@ class AsyncTestClient(_BaseTestClient):
         content: "_BodyContentInput" = None,
         data: "_FormDataInput" = None,
         json: Any = None,
+        files: "_FilesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Send an asynchronous HTTP ``PUT`` request."""
@@ -165,6 +171,7 @@ class AsyncTestClient(_BaseTestClient):
             content=content,
             data=data,
             json=json,
+            files=files,
             client=client,
         )
 
@@ -178,6 +185,7 @@ class AsyncTestClient(_BaseTestClient):
         content: "_BodyContentInput" = None,
         data: "_FormDataInput" = None,
         json: Any = None,
+        files: "_FilesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Send an asynchronous HTTP ``PATCH`` request."""
@@ -190,6 +198,7 @@ class AsyncTestClient(_BaseTestClient):
             content=content,
             data=data,
             json=json,
+            files=files,
             client=client,
         )
 
@@ -203,6 +212,7 @@ class AsyncTestClient(_BaseTestClient):
         content: "_BodyContentInput" = None,
         data: "_FormDataInput" = None,
         json: Any = None,
+        files: "_FilesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Send an asynchronous HTTP ``DELETE`` request."""
@@ -215,6 +225,7 @@ class AsyncTestClient(_BaseTestClient):
             content=content,
             data=data,
             json=json,
+            files=files,
             client=client,
         )
 
@@ -241,6 +252,33 @@ class AsyncTestClient(_BaseTestClient):
     ) -> TestResponse:
         """Send an asynchronous HTTP ``OPTIONS`` request."""
         return await self.request("OPTIONS", url, params=params, headers=headers, cookies=cookies, client=client)
+
+    async def query(
+        self,
+        url: str,
+        *,
+        params: "_QueryParamsInput" = None,
+        headers: "_HeadersInput" = None,
+        cookies: "_CookiesInput" = None,
+        content: "_BodyContentInput" = None,
+        data: "_FormDataInput" = None,
+        json: Any = None,
+        files: "_FilesInput" = None,
+        client: tuple[str, int] | None = None,
+    ) -> TestResponse:
+        """Send an asynchronous HTTP ``QUERY`` request."""
+        return await self.request(
+            "QUERY",
+            url,
+            params=params,
+            headers=headers,
+            cookies=cookies,
+            content=content,
+            data=data,
+            json=json,
+            files=files,
+            client=client,
+        )
 
     @contextlib.asynccontextmanager
     async def websocket_connect(

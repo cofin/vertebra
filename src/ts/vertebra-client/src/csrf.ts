@@ -7,8 +7,8 @@ export const DEFAULT_CSRF_COOKIE_NAME = "vtb_csrf";
 /** Default CSRF request header name matching Vertebra's server-side `CSRFConfig.header_name`. */
 export const DEFAULT_CSRF_HEADER_NAME = "x-csrf-token";
 
-/** HTTP methods considered safe under RFC 9110 that never carry an auto-injected CSRF header. */
-export const CSRF_SAFE_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "OPTIONS", "TRACE"]);
+/** HTTP methods considered safe (RFC 9110 and HTTP QUERY) that never carry an auto-injected CSRF header. */
+export const CSRF_SAFE_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "OPTIONS", "TRACE", "QUERY"]);
 
 const DEFAULT_CSRF_META_NAME = "csrf-token";
 const DEFAULT_CSRF_GLOBAL_KEY = "__VERTEBRA_CSRF_TOKEN__";

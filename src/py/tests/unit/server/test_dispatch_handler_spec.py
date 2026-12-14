@@ -11,6 +11,7 @@ import pytest
 
 from tests.unit.server._server_doubles import _dispatch_collect, _make_request
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
+from vertebra.framework._cache import CACHE_FOREVER, ResponseCacheConfig, default_cache_key_builder
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework._router import (
     Controller,
@@ -81,6 +82,7 @@ from vertebra.server._realtime import RealtimeRequest, _Entry
 from vertebra.server._routing import ExtractedRoute
 from vertebra.server._websocket_routes import WebSocketRouteMatch
 from vertebra.server.responses import ResponseContentType, _AsyncErrorStub
+from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
 
 
@@ -1191,3 +1193,437 @@ def test_context_aware_guard_owns_a_live_request_scope(direct: bool, mode: str) 
     ((observed, error),) = probe.observed
     assert observed == (202 if mode == "ok" else None)
     assert (error is not None) is (mode in {"denied", "error"})
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_uncached_route_keeps_unwrapped_handler_spec_invoker(is_async: bool) -> None:
+    """Uncached routes (cache=False) compile identically without any cache wrapper or store allocation."""
+
+    def sync_plain(name: FromQuery[str] = "world") -> dict[str, str]:
+        return {"hello": name}
+
+    async def async_plain(name: FromQuery[str] = "world") -> dict[str, str]:
+        return {"hello": name}
+
+    app = Vertebra()
+    decorator = app.get("/uncached", cache=False)
+    registered_handler = decorator(async_plain if is_async else sync_plain)
+    uncached_spec = compile_handler_spec(app._handlers[handler_id("GET", "/uncached")])
+    bare_fn = async_plain if is_async else sync_plain
+    bare_spec = compile_handler_spec(bare_fn)
+
+    assert "response_cache" not in app.stores
+    assert not hasattr(registered_handler, "__vertebra_response_cache__")
+    assert uncached_spec.invoker.__name__ == bare_spec.invoker.__name__
+    assert uncached_spec.is_async is is_async
+    assert uncached_spec.arg_resolver is not None
+
+    cached_app = Vertebra()
+    cached_app.get("/cached", cache=True)(async_plain if is_async else sync_plain)
+    cached_spec = compile_handler_spec(cached_app._handlers[handler_id("GET", "/cached")])
+    expected_name = "_invoke_cached_async" if is_async else "_invoke_cached_sync"
+    assert cached_spec.invoker.__name__ == expected_name
+    assert cached_spec.is_async is is_async
+    assert cached_spec.arg_resolver is None
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("cache_setting", "use_custom_builder"),
+    [
+        (True, False),
+        (30, False),
+        (CACHE_FOREVER, False),
+        ("callable", False),
+        (True, True),
+    ],
+    ids=["default-bool", "int-30", "forever", "callable-ttl", "custom-key-builder"],
+)
+def test_compiled_response_cache_hits_and_ttl_via_sync_test_client(
+    is_async: bool,
+    cache_setting: Any,
+    use_custom_builder: bool,
+) -> None:
+    """SyncTestClient caches sync and async routes in app.stores and skips re-invocation on hits."""
+    calls = 0
+
+    def ttl_for_request(_request: Any) -> int:
+        return 15
+
+    def custom_key(request: Any) -> str:
+        return f"custom:{request.method}:{request.path}"
+
+    effective_cache: Any = ttl_for_request if cache_setting == "callable" else cache_setting
+    key_builder = custom_key if use_custom_builder else None
+
+    def sync_handler() -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"count": calls}
+
+    async def async_handler() -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"count": calls}
+
+    app = Vertebra(response_cache_config=ResponseCacheConfig(default_expiration=45))
+    app.get("/items", cache=effective_cache, cache_key_builder=key_builder)(async_handler if is_async else sync_handler)
+
+    with SyncTestClient(app) as client:
+        first = client.get("/items")
+        second = client.get("/items")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json() == {"count": 1}
+    assert second.json() == {"count": 1}
+    assert calls == 1
+
+    store = app.stores["response_cache"]
+    entries = list(store._entries.items())
+    assert len(entries) == 1
+    raw_key, (_payload, expires_at) = entries[0]
+    stored_key = raw_key.removeprefix("vertebra:")
+    if use_custom_builder:
+        assert stored_key == "custom:GET:/items"
+    else:
+        assert stored_key.startswith("v2:")
+    if cache_setting == CACHE_FOREVER:
+        assert expires_at is None
+    else:
+        assert expires_at is not None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("cache_setting", "use_custom_builder"),
+    [
+        (True, False),
+        (30, False),
+        (CACHE_FOREVER, False),
+        ("callable", False),
+        (True, True),
+    ],
+    ids=["default-bool", "int-30", "forever", "callable-ttl", "custom-key-builder"],
+)
+async def test_compiled_response_cache_hits_and_ttl_via_async_test_client(
+    is_async: bool,
+    cache_setting: Any,
+    use_custom_builder: bool,
+) -> None:
+    """AsyncTestClient caches sync and async routes in app.stores and honors TTL policies."""
+    calls = 0
+
+    def ttl_for_request(_request: Any) -> int:
+        return 15
+
+    def custom_key(request: Any) -> str:
+        return f"custom:{request.method}:{request.path}"
+
+    effective_cache: Any = ttl_for_request if cache_setting == "callable" else cache_setting
+    key_builder = custom_key if use_custom_builder else None
+
+    def sync_handler() -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"count": calls}
+
+    async def async_handler() -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"count": calls}
+
+    app = Vertebra(response_cache_config=ResponseCacheConfig(default_expiration=45))
+    app.get("/items", cache=effective_cache, cache_key_builder=key_builder)(async_handler if is_async else sync_handler)
+
+    async with AsyncTestClient(app) as client:
+        first = await client.get("/items")
+        second = await client.get("/items")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json() == {"count": 1}
+    assert second.json() == {"count": 1}
+    assert calls == 1
+
+    store = app.stores["response_cache"]
+    keys = list(store._entries.keys())
+    assert len(keys) == 1
+    stored_key = keys[0].removeprefix("vertebra:")
+    if use_custom_builder:
+        assert stored_key == "custom:GET:/items"
+    else:
+        assert stored_key.startswith("v2:")
+    ttl_remaining = await store.expires_in(stored_key)
+    if cache_setting == CACHE_FOREVER:
+        assert ttl_remaining is None
+    else:
+        assert ttl_remaining is not None and ttl_remaining > 0
+
+
+def test_compiled_response_cache_key_isolation_and_query_canonicalization() -> None:
+    """Distinct hosts, schemes, and paths do not collide, while reordered queries share a cache entry."""
+    calls = 0
+
+    app = Vertebra()
+
+    @app.get("/a/b", cache=True)
+    def path_a_b(c: FromQuery[str] = "") -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"route": "a/b", "c": c, "call": calls}
+
+    @app.get("/a", cache=True)
+    def path_a(
+        request: Request,
+        b: FromQuery[str] = "",
+        a: FromQuery[str] = "",
+    ) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {
+            "route": "a",
+            "a": a,
+            "b": b,
+            "host": request.headers.get("host"),
+            "scheme": request.scheme,
+            "call": calls,
+        }
+
+    with SyncTestClient(app, base_url="http://alpha.example") as alpha_http:
+        r1 = alpha_http.get("/a?b=2&a=1")
+        r2 = alpha_http.get("/a?a=1&b=2")
+        assert r1.json()["call"] == 1
+        assert r2.json()["call"] == 1
+
+        r_host = alpha_http.get("/a?a=1&b=2", headers={"Host": "beta.example"})
+        assert r_host.json()["call"] == 2
+        assert r_host.json()["host"] == "beta.example"
+
+        r_ab = alpha_http.get("/a/b?c=1")
+        assert r_ab.json()["call"] == 3
+        r_a_delim = alpha_http.get("/a?b=c=1")
+        assert r_a_delim.json()["call"] == 4
+
+    with SyncTestClient(app, base_url="https://alpha.example") as alpha_https:
+        r_https = alpha_https.get("/a?a=1&b=2")
+        assert r_https.json()["call"] == 5
+        assert r_https.json()["scheme"] == "https"
+
+
+class StreamingResponse:
+    """Minimal StreamingResponse stand-in exposing status_code and body_iterator."""
+
+    def __init__(self, body_iterator: Any, *, status_code: int = 200) -> None:
+        self.status_code = status_code
+        self.headers: list[tuple[str, str]] = [("content-type", "text/plain")]
+        self.body_iterator = body_iterator
+
+
+class EventStream:
+    """Minimal EventStream stand-in exposing status and stream."""
+
+    def __init__(self, stream: Any, *, status: int = 200) -> None:
+        self.status = status
+        self.headers: list[tuple[str, str]] = [("content-type", "text/event-stream")]
+        self.stream = stream
+
+
+class FileResponse:
+    """Minimal FileResponse stand-in verifying no caching or attribute buffering occurs."""
+
+    def __init__(self, path: str, *, status_code: int = 200) -> None:
+        self.path = path
+        self.status_code = status_code
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "set-cookie-mixed-case",
+        "set-cookie-multiple",
+        "status-400",
+        "status-503",
+        "exception",
+        "sync-generator",
+        "async-generator",
+        "streaming-response",
+        "event-stream",
+        "zero-ttl",
+    ],
+)
+async def test_compiled_response_cache_skips_uncacheable_responses(case: str) -> None:
+    """Responses with Set-Cookie, errors, streams, or zero TTL bypass caching cleanly."""
+    calls = 0
+
+    def build_sync_result() -> Any:
+        nonlocal calls
+        calls += 1
+        if case == "set-cookie-mixed-case":
+            return Response(
+                status=200, body=f"c-{calls}".encode(), headers=[("Set-Cookie", "sid=test-token-placeholder")]
+            )
+        if case == "set-cookie-multiple":
+            return Response(
+                status=200,
+                body=f"c-{calls}".encode(),
+                headers=[("SET-COOKIE", "a=1"), ("set-cookie", "b=2")],
+            )
+        if case == "status-400":
+            return Response(status=400, body=f"err-{calls}".encode())
+        if case == "status-503":
+            return Response(status=503, body=f"err-{calls}".encode())
+        if case == "exception":
+            raise NotFoundException(detail=f"missing-{calls}")
+        if case == "sync-generator":
+
+            def gen() -> Iterator[bytes]:
+                yield f"chunk-{calls}".encode()
+
+            return gen()
+        if case == "streaming-response":
+
+            def stream_gen() -> Iterator[bytes]:
+                yield f"stream-{calls}".encode()
+
+            return StreamingResponse(stream_gen())
+        if case == "event-stream":
+
+            async def sse_gen() -> AsyncIterator[bytes]:
+                yield f"data: {calls}\n\n".encode()
+
+            return EventStream(sse_gen())
+        return {"call": calls}
+
+    async def async_gen_handler() -> AsyncIterator[bytes]:
+        nonlocal calls
+        calls += 1
+        yield f"async-{calls}".encode()
+
+    app = Vertebra()
+    ttl_setting: Any = 0 if case == "zero-ttl" else True
+    if case == "async-generator":
+        app.get("/target", cache=ttl_setting)(async_gen_handler)
+    else:
+        app.get("/target", cache=ttl_setting)(build_sync_result)
+
+    async with AsyncTestClient(app) as client:
+        first = await client.get("/target")
+        second = await client.get("/target")
+
+    assert calls == 2
+    assert app.stores["response_cache"]._entries == {}
+    if case in {"set-cookie-mixed-case", "set-cookie-multiple"}:
+        assert first.status_code == 200
+        assert first.text == "c-1"
+        assert second.text == "c-2"
+    elif case == "status-400":
+        assert (first.status_code, second.status_code) == (400, 400)
+        assert (first.text, second.text) == ("err-1", "err-2")
+    elif case == "status-503":
+        assert (first.status_code, second.status_code) == (503, 503)
+    elif case == "exception":
+        assert (first.status_code, second.status_code) == (404, 404)
+    elif case == "sync-generator":
+        assert (first.text, second.text) == ("chunk-1", "chunk-2")
+    elif case == "async-generator":
+        assert (first.text, second.text) == ("async-1", "async-2")
+    elif case == "streaming-response":
+        assert (first.text, second.text) == ("stream-1", "stream-2")
+    elif case == "event-stream":
+        assert (first.text, second.text) == ("data: 1\n\n", "data: 2\n\n")
+    else:
+        assert (first.json(), second.json()) == ({"call": 1}, {"call": 2})
+
+
+def test_compiled_response_cache_skips_file_response_without_materializing() -> None:
+    """FileResponse objects pass through _invoke_cached_sync without caching or coercion."""
+    calls = 0
+    app = Vertebra()
+
+    @app.get("/file", cache=True)
+    def file_route() -> Any:
+        nonlocal calls
+        calls += 1
+        return FileResponse(f"/tmp/file-{calls}.txt")
+
+    spec = compile_handler_spec(app._handlers[handler_id("GET", "/file")])
+    req = _make_request(handler_id=handler_id("GET", "/file"), path="/file")
+    first = spec.invoker(req)
+    second = spec.invoker(req)
+
+    assert isinstance(first, FileResponse)
+    assert isinstance(second, FileResponse)
+    assert first.path == "/tmp/file-1.txt"
+    assert second.path == "/tmp/file-2.txt"
+    assert calls == 2
+    assert app.stores["response_cache"]._entries == {}
+
+
+@pytest.mark.parametrize(
+    "corrupt_payload",
+    [b"\xc1\xff\xfe", encode_msgpack_bytes([999]), encode_msgpack_bytes([50, [], b"bad-status"])],
+    ids=["invalid-msgpack", "wrong-tuple-arity", "invalid-http-status"],
+)
+def test_compiled_response_cache_corrupt_bytes_fail_open_sync(corrupt_payload: bytes) -> None:
+    """Corrupt or incompatible cached bytes fail open on the sync MemoryStore fast path."""
+    calls = 0
+
+    app = Vertebra()
+
+    @app.get("/items", cache=True)
+    def sync_handler() -> dict[str, int]:
+        nonlocal calls
+        calls += 1
+        return {"fresh": calls}
+
+    store = app.stores["response_cache"]
+    probe_req = Request.from_parts("GET", "/items", headers=[("Host", "testserver")])
+    cache_key = default_cache_key_builder(probe_req)
+    store._cache._state.set(cache_key, corrupt_payload, 60.0)
+
+    with SyncTestClient(app) as client:
+        first = client.get("/items")
+        second = client.get("/items")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json() == {"fresh": 1}
+    assert second.json() == {"fresh": 1}
+    assert calls == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "corrupt_payload",
+    [b"\xc1\xff\xfe", encode_msgpack_bytes([999]), encode_msgpack_bytes([50, [], b"bad-status"])],
+    ids=["invalid-msgpack", "wrong-tuple-arity", "invalid-http-status"],
+)
+async def test_compiled_response_cache_corrupt_bytes_fail_open_async(corrupt_payload: bytes) -> None:
+    """Corrupt or incompatible cached bytes fail open on the async cache path and recompute."""
+    calls = 0
+
+    app = Vertebra()
+
+    @app.get("/items", cache=True)
+    async def async_handler() -> dict[str, int]:
+        nonlocal calls
+        calls += 1
+        return {"fresh": calls}
+
+    store = app.stores["response_cache"]
+    probe_req = Request.from_parts("GET", "/items", headers=[("Host", "testserver")])
+    cache_key = default_cache_key_builder(probe_req)
+    await store.set(cache_key, corrupt_payload, expires_in=60)
+
+    async with AsyncTestClient(app) as client:
+        first = await client.get("/items")
+        second = await client.get("/items")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json() == {"fresh": 1}
+    assert second.json() == {"fresh": 1}
+    assert calls == 1

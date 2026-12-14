@@ -1,16 +1,19 @@
 """Unit tests for Django ORM bridges, ArrowQuerySet, and native database backends."""
 
+import dataclasses
 import subprocess
 import sys
-from types import MappingProxyType, ModuleType, SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from types import GenericAlias, MappingProxyType, ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+import attrs
 import django
 import msgspec
 import pyarrow as pa
 import pydantic
 import pytest
 from django.conf import settings
+from django.db import models
 from django.db.backends.base.base import BaseDatabaseWrapper
 
 from vertebra._vertebra import hydrate_rows_vectorcall, orm_to_struct_vectorcall
@@ -27,8 +30,14 @@ from vertebra.extensions.django import (
     rows_to_structs,
 )
 from vertebra.extensions.django import orm as django_orm_module
+from vertebra.extensions.django.db.backends._cursor import (
+    _FormatCursorWrapper,
+    _named_param_keys,
+    _NamedFormatCursorWrapper,
+    bind_named_args,
+)
 from vertebra.extensions.django.db.backends.mysql import DatabaseWrapper as MySQLDatabaseWrapper
-from vertebra.extensions.django.db.backends.mysql.base import _format_to_qmark
+from vertebra.extensions.django.db.backends.mysql.base import MySQLCursorWrapper, _format_to_qmark
 from vertebra.extensions.django.db.backends.oracle import DatabaseWrapper as OracleDatabaseWrapper
 from vertebra.extensions.django.db.backends.oracle.base import OracleCursorWrapper, _format_to_named
 from vertebra.extensions.django.db.backends.postgresql import DatabaseWrapper as PostgresDatabaseWrapper
@@ -45,7 +54,8 @@ from vertebra.extensions.flask import provide_driver as flask_provide_driver
 from vertebra.extensions.litestar import provide_driver as litestar_provide_driver
 from vertebra.extensions.sqlspec.adapters import PostgresSyncConfig, SQLiteSyncConfig
 from vertebra.extensions.starlette import provide_driver as starlette_provide_driver
-from vertebra.typing import MissingDependencyError, reset_dependency_cache
+from vertebra.typing import LazyLoadError, MissingDependencyError, reset_dependency_cache
+from vertebra.utils.serializers import get_pydantic_type_adapter
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -702,21 +712,21 @@ class PlainOrderModel:
             OrderRecord,
             None,
             [OrderRecord(id=1, sku="A-100", qty=10)],
-            False,
+            True,
         ),
         (
             [{"id": 1, "sku": "A-100", "qty": 99}],
             OrderRecordWithDefault,
             ("id", "sku"),
             [OrderRecordWithDefault(id=1, sku="A-100", qty=1)],
-            False,
+            True,
         ),
         (
             [{"id": 1, "sku": "A-100", "extra": 99}],
             OrderRecordWithDefault,
             None,
             [OrderRecordWithDefault(id=1, sku="A-100", qty=1)],
-            False,
+            True,
         ),
         (
             [
@@ -726,7 +736,7 @@ class PlainOrderModel:
             OrderRecord,
             None,
             [OrderRecord(id=1, sku="A-100", qty=10), OrderRecord(id=2, sku="B-200", qty=25)],
-            False,
+            True,
         ),
         (
             [
@@ -895,11 +905,17 @@ def test_model_to_struct_mappings_and_objects(
 
 def test_models_to_structs_batches_orm_objects_in_single_ffi_call(monkeypatch: pytest.MonkeyPatch) -> None:
     """models_to_structs projects ORM object sequences in one orm_to_struct_vectorcall call."""
-    calls: list[Any] = []
+    calls: list[tuple[Any, bool]] = []
 
-    def _spy_orm_vectorcall(schema: type[Any], obj: Any, fields: Any = None) -> Any:
-        calls.append(obj)
-        return orm_to_struct_vectorcall(schema, obj, fields)
+    def _spy_orm_vectorcall(
+        schema: type[Any],
+        obj: Any,
+        fields: Any = None,
+        *,
+        no_lazy_load: bool = False,
+    ) -> Any:
+        calls.append((obj, no_lazy_load))
+        return orm_to_struct_vectorcall(schema, obj, fields, no_lazy_load=no_lazy_load)
 
     monkeypatch.setattr(django_orm_module, "orm_to_struct_vectorcall", _spy_orm_vectorcall)
 
@@ -913,11 +929,18 @@ def test_models_to_structs_batches_orm_objects_in_single_ffi_call(monkeypatch: p
         OrderRecord(id=2, sku="B-200", qty=25),
     ]
     assert len(calls) == 1
-    assert calls[0] is orm_objects
+    assert calls[0][0] is orm_objects
+    assert calls[0][1] is True
 
     gen_projected = models_to_structs((item for item in orm_objects), OrderRecord)
     assert gen_projected == projected
     assert len(calls) == 2
+    assert calls[1][1] is True
+
+    assert models_to_structs(orm_objects, OrderRecord, no_lazy_load=False) == projected
+    assert len(calls) == 3
+    assert calls[2][0] is orm_objects
+    assert calls[2][1] is False
 
     assert models_to_structs([], OrderRecord) == []
     assert models_to_structs(
@@ -937,4 +960,614 @@ def test_models_to_structs_batches_orm_objects_in_single_ffi_call(monkeypatch: p
     assert models_to_structs(orm_objects, PlainOrderModel, fields=("id", "sku", "qty")) == [
         PlainOrderModel(id=1, sku="A-100", qty=10),
         PlainOrderModel(id=2, sku="B-200", qty=25),
+    ]
+
+
+@dataclasses.dataclass(frozen=True)
+class OrderDataclass:
+    """Safe flat dataclass target for Django ORM vectorcall tests."""
+
+    id: int
+    sku: str
+    qty: int = 1
+
+
+@attrs.define(frozen=True)
+class OrderAttrs:
+    """Safe flat attrs target for Django ORM vectorcall tests."""
+
+    id: int
+    sku: str
+    qty: int = 1
+
+
+@pydantic.dataclasses.dataclass
+class OrderPydanticDataclass:
+    """Pydantic dataclass target for batch TypeAdapter validation tests."""
+
+    id: int
+    sku: str
+    qty: int = 1
+
+
+class _LazyAuthor(models.Model):
+    """Django model representing a related author for lazy-load tests."""
+
+    name = models.CharField(max_length=100)
+
+    class Meta:
+        app_label = "vertebra_django"
+
+
+class _LazyBook(models.Model):
+    """Django model with deferred fields, ForeignKey relation, and property."""
+
+    title = models.CharField(max_length=100)
+    pages = models.IntegerField(default=100)
+    author = models.ForeignKey(_LazyAuthor, null=True, on_delete=models.CASCADE, related_name="books")
+
+    class Meta:
+        app_label = "vertebra_django"
+
+    @property
+    def label(self) -> str:
+        return f"Book:{self.title}"
+
+
+class BookScalarStruct(msgspec.Struct, frozen=True, gc=False):
+    """Struct requesting scalar fields including possibly deferred pages."""
+
+    id: int
+    title: str
+    pages: int
+
+
+class BookWithAuthorStruct(msgspec.Struct, frozen=True, gc=False):
+    """Struct requesting a ForeignKey relation."""
+
+    id: int
+    title: str
+    author: Any
+
+
+class BookWithLabelStruct(msgspec.Struct, frozen=True, gc=False):
+    """Struct requesting a Django model @property."""
+
+    id: int
+    title: str
+    label: str
+
+
+@dataclasses.dataclass(frozen=True)
+class BookScalarDataclass:
+    """Dataclass requesting scalar fields including possibly deferred pages."""
+
+    id: int
+    title: str
+    pages: int
+
+
+@dataclasses.dataclass(frozen=True)
+class BookWithAuthorDataclass:
+    """Dataclass requesting a ForeignKey relation."""
+
+    id: int
+    title: str
+    author: Any
+
+
+class BookScalarPydantic(pydantic.BaseModel):
+    """Pydantic model requesting scalar fields including possibly deferred pages."""
+
+    id: int
+    title: str
+    pages: int
+
+
+class BookWithAuthorPydantic(pydantic.BaseModel):
+    """Pydantic model requesting a ForeignKey relation."""
+
+    id: int
+    title: str
+    author: Any
+
+
+class PlainBookScalar:
+    """Plain Python class requesting scalar fields."""
+
+    def __init__(self, id: int, title: str, pages: int) -> None:
+        self.id = id
+        self.title = title
+        self.pages = pages
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, PlainBookScalar):
+            return NotImplemented
+        return (self.id, self.title, self.pages) == (other.id, other.title, other.pages)
+
+
+class PlainBookWithAuthor:
+    """Plain Python class requesting a ForeignKey relation."""
+
+    def __init__(self, id: int, title: str, author: Any) -> None:
+        self.id = id
+        self.title = title
+        self.author = author
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, PlainBookWithAuthor):
+            return NotImplemented
+        return (self.id, self.title, self.author) == (other.id, other.title, other.author)
+
+
+@pytest.mark.parametrize(
+    ("target_type", "expect_vectorcall"),
+    [
+        (OrderDataclass, True),
+        (OrderAttrs, True),
+        (OrderPydanticModel, False),
+        (OrderPydanticDataclass, False),
+    ],
+    ids=["dataclass", "attrs", "pydantic-basemodel", "pydantic-dataclass"],
+)
+def test_django_orm_dataclass_attrs_and_pydantic_batch_routing(
+    monkeypatch: pytest.MonkeyPatch,
+    target_type: type[Any],
+    expect_vectorcall: bool,
+) -> None:
+    """Safe dataclass/attrs route via vectorcall while Pydantic targets batch-validate via TypeAdapter(list[T])."""
+    row_calls: list[Any] = []
+    orm_calls: list[Any] = []
+    adapter_calls: list[Any] = []
+    orig_get_adapter = get_pydantic_type_adapter
+
+    def _spy_hydrate_rows(schema: type[Any], input_rows: Any, cols: Any = None) -> list[Any]:
+        row_calls.append(input_rows)
+        return hydrate_rows_vectorcall(schema, input_rows, cols)
+
+    def _spy_orm_vectorcall(
+        schema: type[Any],
+        obj: Any,
+        fields: Any = None,
+        *,
+        no_lazy_load: bool = False,
+    ) -> Any:
+        orm_calls.append(obj)
+        return orm_to_struct_vectorcall(schema, obj, fields, no_lazy_load=no_lazy_load)
+
+    def _spy_get_adapter(tp: Any) -> Any:
+        adapter_calls.append(tp)
+        return orig_get_adapter(tp)
+
+    monkeypatch.setattr(django_orm_module, "hydrate_rows_vectorcall", _spy_hydrate_rows)
+    monkeypatch.setattr(django_orm_module, "orm_to_struct_vectorcall", _spy_orm_vectorcall)
+    monkeypatch.setattr(django_orm_module, "get_pydantic_type_adapter", _spy_get_adapter)
+
+    dict_rows = [{"id": 1, "sku": "A-100", "qty": 10, "extra": "drop"}, {"id": 2, "sku": "B-200"}]
+    tuple_rows = [(1, "A-100", 10), (2, "B-200", 1)]
+    orm_objects = [
+        SimpleNamespace(id=1, sku="A-100", qty=10),
+        SimpleNamespace(id=2, sku="B-200", qty=1),
+    ]
+    expected = [target_type(id=1, sku="A-100", qty=10), target_type(id=2, sku="B-200", qty=1)]
+
+    assert model_to_struct(dict_rows[0], target_type) == expected[0]
+    assert model_to_struct(orm_objects[0], target_type) == expected[0]
+    assert rows_to_structs(dict_rows, target_type) == expected
+    assert rows_to_structs(tuple_rows, target_type) == expected
+    assert models_to_structs(orm_objects, target_type) == expected
+
+    if expect_vectorcall:
+        assert len(row_calls) == 2
+        assert row_calls[0] is dict_rows
+        assert row_calls[1] is tuple_rows
+        assert len(orm_calls) == 2
+        assert orm_calls[0] is orm_objects[0]
+        assert orm_calls[1] is orm_objects
+        assert adapter_calls == []
+    else:
+        assert row_calls == []
+        assert orm_calls == []
+        assert adapter_calls == [GenericAlias(list, (target_type,))] * 3
+        with pytest.raises(pydantic.ValidationError):
+            models_to_structs([SimpleNamespace(id="not-an-int", sku="A-100", qty=10)], target_type)
+        with pytest.raises(pydantic.ValidationError):
+            rows_to_structs([{"id": "not-an-int", "sku": "A-100", "qty": 10}], target_type)
+
+
+@pytest.mark.parametrize(
+    ("scalar_target", "author_target", "scalar_fields", "author_fields"),
+    [
+        (BookScalarStruct, BookWithAuthorStruct, None, None),
+        (BookScalarDataclass, BookWithAuthorDataclass, None, None),
+        (BookScalarPydantic, BookWithAuthorPydantic, None, None),
+        (PlainBookScalar, PlainBookWithAuthor, ("id", "title", "pages"), ("id", "title", "author")),
+    ],
+    ids=["msgspec-struct", "dataclass", "pydantic-basemodel", "plain-class"],
+)
+def test_django_orm_no_lazy_load_guard_and_opt_out(
+    scalar_target: type[Any],
+    author_target: type[Any],
+    scalar_fields: tuple[str, ...] | None,
+    author_fields: tuple[str, ...] | None,
+) -> None:
+    """Enforce no_lazy_load=True on deferred fields and unloaded relations while allowing cached/NULL FKs and @property."""
+    deferred_book = _LazyBook.from_db("default", ["id", "title"], [1, "Dune"])
+    with pytest.raises(LazyLoadError):
+        model_to_struct(deferred_book, scalar_target, fields=scalar_fields)
+    with pytest.raises(LazyLoadError):
+        models_to_structs([deferred_book], scalar_target, fields=scalar_fields)
+    with pytest.raises(LazyLoadError):
+        ORMBridge.to_struct(deferred_book, scalar_target, fields=scalar_fields)
+    with pytest.raises(LazyLoadError):
+        ORMBridge.to_structs([deferred_book], scalar_target, fields=scalar_fields)
+
+    deferred_book.__dict__["pages"] = 412
+    assert model_to_struct(deferred_book, scalar_target, fields=scalar_fields) == scalar_target(
+        id=1,
+        title="Dune",
+        pages=412,
+    )
+
+    unloaded_fk_book = _LazyBook.from_db("default", ["id", "title", "author_id"], [2, "Messiah", 7])
+    with pytest.raises(LazyLoadError):
+        model_to_struct(unloaded_fk_book, author_target, fields=author_fields)
+    with pytest.raises(LazyLoadError):
+        models_to_structs([unloaded_fk_book], author_target, fields=author_fields)
+
+    author = _LazyAuthor(id=7, name="Frank Herbert")
+    cached_fk_book = _LazyBook.from_db("default", ["id", "title", "author_id"], [3, "Children", 7])
+    cached_fk_book._state.fields_cache["author"] = author
+    assert model_to_struct(cached_fk_book, author_target, fields=author_fields) == author_target(
+        id=3,
+        title="Children",
+        author=author,
+    )
+    assert models_to_structs([cached_fk_book], author_target, fields=author_fields) == [
+        author_target(id=3, title="Children", author=author)
+    ]
+
+    null_fk_book = _LazyBook.from_db("default", ["id", "title", "author_id"], [4, "God Emperor", None])
+    assert model_to_struct(null_fk_book, author_target, fields=author_fields) == author_target(
+        id=4,
+        title="God Emperor",
+        author=None,
+    )
+    assert models_to_structs([null_fk_book], author_target, fields=author_fields) == [
+        author_target(id=4, title="God Emperor", author=None)
+    ]
+
+    assert model_to_struct(deferred_book, BookWithLabelStruct) == BookWithLabelStruct(
+        id=1,
+        title="Dune",
+        label="Book:Dune",
+    )
+
+    loaded_book = _LazyBook.from_db("default", ["id", "title", "pages"], [5, "Heretics", 500])
+    assert model_to_struct(loaded_book, scalar_target, fields=scalar_fields, no_lazy_load=False) == scalar_target(
+        id=5,
+        title="Heretics",
+        pages=500,
+    )
+
+    fake_deferred = SimpleNamespace(
+        id=6,
+        title="Chapterhouse",
+        pages=430,
+        _state=SimpleNamespace(fields_cache={}),
+        get_deferred_fields=lambda: {"pages"},
+    )
+    with pytest.raises(LazyLoadError):
+        model_to_struct(fake_deferred, scalar_target, fields=scalar_fields)
+    assert model_to_struct(fake_deferred, scalar_target, fields=scalar_fields, no_lazy_load=False) == scalar_target(
+        id=6,
+        title="Chapterhouse",
+        pages=430,
+    )
+
+
+def test_format_cursor_wrapper_slots_and_direct_dbapi_forwarding() -> None:
+    """_FormatCursorWrapper uses __slots__ and forwards hot DB-API methods without __getattr__."""
+    calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+    getattr_calls: list[str] = []
+
+    class _RecordingCursor:
+        __slots__ = ()
+        description = (("id", None),)
+        rowcount = 3
+
+        def fetchone(self) -> tuple[int]:
+            calls.append(("fetchone", (), {}))
+            return (1,)
+
+        def fetchmany(self, *args: Any) -> list[tuple[int]]:
+            calls.append(("fetchmany", args, {}))
+            return [(1,), (2,)]
+
+        def fetchall(self) -> list[tuple[int]]:
+            calls.append(("fetchall", (), {}))
+            return [(1,), (2,), (3,)]
+
+        def close(self) -> str:
+            calls.append(("close", (), {}))
+            return "closed"
+
+        def nextset(self) -> bool:
+            calls.append(("nextset", (), {}))
+            return True
+
+        def setinputsizes(self, *args: Any, **kwargs: Any) -> str:
+            calls.append(("setinputsizes", args, kwargs))
+            return "inputsizes"
+
+        def setoutputsize(self, *args: Any, **kwargs: Any) -> str:
+            calls.append(("setoutputsize", args, kwargs))
+            return "outputsize"
+
+        def execute(self, sql: str, params: Any = ()) -> None:
+            calls.append(("execute", (sql, params), {}))
+
+        def executemany(self, sql: str, params: Any) -> None:
+            calls.append(("executemany", (sql, params), {}))
+
+    class _SpyFormatCursorWrapper(_FormatCursorWrapper):
+        __slots__ = ()
+
+        def __getattr__(self, name: str) -> Any:
+            getattr_calls.append(name)
+            return super().__getattr__(name)
+
+    class _TestNamedCursorWrapper(_NamedFormatCursorWrapper):
+        __slots__ = ()
+        _param_prefix: ClassVar[str] = "p"
+
+        def _translate_sql(self, query: str) -> tuple[str, int]:
+            return query, query.count("%s")
+
+    cursor = _RecordingCursor()
+    base_wrapper = _FormatCursorWrapper(cursor)
+    wrapper = _SpyFormatCursorWrapper(cursor)
+    named_wrapper = _TestNamedCursorWrapper(cursor)
+
+    assert not hasattr(base_wrapper, "__dict__")
+    assert not hasattr(named_wrapper, "__dict__")
+    with pytest.raises(AttributeError):
+        object.__getattribute__(wrapper, "__dict__")
+
+    assert wrapper.fetchone() == (1,)
+    assert wrapper.fetchmany() == [(1,), (2,)]
+    assert wrapper.fetchmany(5) == [(1,), (2,)]
+    assert wrapper.fetchall() == [(1,), (2,), (3,)]
+    assert wrapper.nextset() is True
+    assert wrapper.setinputsizes([10, 20]) == "inputsizes"
+    assert wrapper.setinputsizes(arg0="str") == "inputsizes"
+    assert wrapper.setoutputsize(4096, 1) == "outputsize"
+    assert wrapper.setoutputsize(size=4096, column=1) == "outputsize"
+    assert wrapper.close() == "closed"
+
+    with wrapper as entered:
+        assert entered is wrapper
+
+    assert getattr_calls == []
+    assert wrapper.description == (("id", None),)
+    assert wrapper.rowcount == 3
+    assert getattr_calls == ["description", "rowcount"]
+
+    assert calls == [
+        ("fetchone", (), {}),
+        ("fetchmany", (), {}),
+        ("fetchmany", (5,), {}),
+        ("fetchall", (), {}),
+        ("nextset", (), {}),
+        ("setinputsizes", ([10, 20],), {}),
+        ("setinputsizes", (), {"arg0": "str"}),
+        ("setoutputsize", (4096, 1), {}),
+        ("setoutputsize", (), {"size": 4096, "column": 1}),
+        ("close", (), {}),
+        ("close", (), {}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("args", "count", "prefix", "expected"),
+    [
+        (None, 2, "p", ()),
+        ({"p0": 1}, 1, "p", {"p0": 1}),
+        ([1, 2], 0, "p", [1, 2]),
+        ("abc", 1, "p", "abc"),
+        (b"abc", 1, "p", b"abc"),
+        ([], 2, "p", {}),
+        ([10, "hi"], 2, "p", {"p0": 10, "p1": "hi"}),
+        ((10,), 2, "p", {"p0": 10}),
+        ([1, 2, 3], 2, "p", {"p0": 1, "p1": 2, "p2": 3}),
+    ],
+    ids=[
+        "none",
+        "mapping",
+        "zero-count",
+        "str",
+        "bytes",
+        "empty-sequence",
+        "exact-sequence",
+        "short-sequence",
+        "long-sequence",
+    ],
+)
+def test_bind_named_args_caches_key_tuples_and_handles_edge_inputs(
+    args: Any,
+    count: int,
+    prefix: str,
+    expected: Any,
+) -> None:
+    """bind_named_args reuses cached key tuples and handles edge inputs across execute and executemany."""
+    _named_param_keys.cache_clear()
+    result = bind_named_args(args, count, prefix)
+    assert result == expected
+
+    if isinstance(args, (list, tuple)) and count > 0:
+        before_hits = _named_param_keys.cache_info().hits
+        repeated = bind_named_args(list(args), count, prefix)
+        assert repeated == expected
+        assert _named_param_keys.cache_info().hits == before_hits + 1
+
+    recorded: list[tuple[str, Any]] = []
+
+    class _RecordingCursor:
+        def execute(self, sql: str, params: Any = ()) -> None:
+            recorded.append((sql, params))
+
+        def executemany(self, sql: str, params: Any) -> None:
+            recorded.append((sql, params))
+
+        def close(self) -> None:
+            return None
+
+    class _TestNamedCursorWrapper(_NamedFormatCursorWrapper):
+        __slots__ = ()
+        _param_prefix: ClassVar[str] = "p"
+
+        def _translate_sql(self, query: str) -> tuple[str, int]:
+            return query, query.count("%s")
+
+    named_wrapper = _TestNamedCursorWrapper(_RecordingCursor())
+    _named_param_keys.cache_clear()
+
+    named_wrapper.execute("SELECT %s, %s", [1, 2])
+    assert recorded[0] == ("SELECT %s, %s", {"p0": 1, "p1": 2})
+
+    hits_before_executemany = _named_param_keys.cache_info().hits
+    named_wrapper.executemany(
+        "INSERT INTO t VALUES (%s, %s)",
+        [(10, 20), [30, 40], {"p0": 50, "p1": 60}, (70,)],
+    )
+    assert _named_param_keys.cache_info().hits == hits_before_executemany + 1
+    assert recorded[1] == (
+        "INSERT INTO t VALUES (%s, %s)",
+        [{"p0": 10, "p1": 20}, {"p0": 30, "p1": 40}, {"p0": 50, "p1": 60}, {"p0": 70}],
+    )
+
+    named_wrapper.executemany("INSERT INTO t VALUES (1, 2)", [("ignored",)])
+    assert recorded[2] == ("INSERT INTO t VALUES (1, 2)", [("ignored",)])
+
+
+@pytest.mark.parametrize(
+    (
+        "wrapper_cls",
+        "execute_sql",
+        "execute_args",
+        "expected_sql",
+        "expected_args",
+        "many_sql",
+        "many_rows",
+        "expected_many_sql",
+        "expected_many_args",
+    ),
+    [
+        (
+            MySQLCursorWrapper,
+            "SELECT %s",
+            [1],
+            "SELECT ?",
+            [1],
+            "INSERT INTO t VALUES (%s, %s)",
+            [(1, 2), (3, 4)],
+            "INSERT INTO t VALUES (?, ?)",
+            [(1, 2), (3, 4)],
+        ),
+        (
+            OracleCursorWrapper,
+            "SELECT %s, %s",
+            [10, "hi"],
+            "SELECT :arg0, :arg1",
+            {"arg0": 10, "arg1": "hi"},
+            "INSERT INTO t VALUES (%s, %s)",
+            [(10, "a"), [20, "b"]],
+            "INSERT INTO t VALUES (:arg0, :arg1)",
+            [{"arg0": 10, "arg1": "a"}, {"arg0": 20, "arg1": "b"}],
+        ),
+        (
+            SpannerCursorWrapper,
+            "SELECT %s, %s",
+            [1, 2],
+            "SELECT @p0, @p1",
+            {"p0": 1, "p1": 2},
+            "INSERT INTO t VALUES (%s, %s)",
+            [(1, 2), [3, 4]],
+            "INSERT INTO t VALUES (@p0, @p1)",
+            [{"p0": 1, "p1": 2}, {"p0": 3, "p1": 4}],
+        ),
+    ],
+    ids=["mysql", "oracle", "spanner"],
+)
+def test_django_backend_cursor_wrappers_use_slots_and_direct_forwarding(
+    wrapper_cls: type[Any],
+    execute_sql: str,
+    execute_args: list[Any],
+    expected_sql: str,
+    expected_args: Any,
+    many_sql: str,
+    many_rows: list[Any],
+    expected_many_sql: str,
+    expected_many_args: Any,
+) -> None:
+    """Concrete Django cursor wrappers declare __slots__ = (), bind parameters, and forward DB-API methods directly."""
+    calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _RecordingCursor:
+        __slots__ = ()
+
+        def execute(self, sql: str, params: Any = ()) -> str:
+            calls.append(("execute", (sql, params)))
+            return "executed"
+
+        def executemany(self, sql: str, params: Any) -> str:
+            calls.append(("executemany", (sql, params)))
+            return "executed-many"
+
+        def fetchone(self) -> tuple[int]:
+            calls.append(("fetchone", ()))
+            return (1,)
+
+        def fetchmany(self, size: int | None = None) -> list[tuple[int]]:
+            calls.append(("fetchmany", () if size is None else (size,)))
+            return [(1,), (2,)]
+
+        def fetchall(self) -> list[tuple[int]]:
+            calls.append(("fetchall", ()))
+            return [(1,), (2,), (3,)]
+
+        def close(self) -> str:
+            calls.append(("close", ()))
+            return "closed"
+
+    _named_param_keys.cache_clear()
+    wrapper = wrapper_cls(_RecordingCursor())
+
+    assert "__slots__" in wrapper_cls.__dict__
+    assert wrapper_cls.__dict__["__slots__"] == ()
+    assert not hasattr(wrapper, "__dict__")
+    with pytest.raises(AttributeError):
+        object.__getattribute__(wrapper, "__dict__")
+    with pytest.raises(AttributeError):
+        wrapper.unexpected_attr = 123
+
+    assert wrapper.execute(execute_sql, execute_args) == "executed"
+    assert calls[-1] == ("execute", (expected_sql, expected_args))
+
+    hits_before_many = _named_param_keys.cache_info().hits
+    assert wrapper.executemany(many_sql, many_rows) == "executed-many"
+    assert calls[-1] == ("executemany", (expected_many_sql, expected_many_args))
+    if wrapper_cls in (OracleCursorWrapper, SpannerCursorWrapper):
+        assert _named_param_keys.cache_info().hits == hits_before_many + 1
+
+    assert wrapper.fetchone() == (1,)
+    assert wrapper.fetchmany(2) == [(1,), (2,)]
+    assert wrapper.fetchall() == [(1,), (2,), (3,)]
+    assert wrapper.close() == "closed"
+
+    assert calls[2:] == [
+        ("fetchone", ()),
+        ("fetchmany", (2,)),
+        ("fetchall", ()),
+        ("close", ()),
     ]

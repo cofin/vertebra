@@ -5,13 +5,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use _sybase::client::SybaseClient;
-use _sybase::codecs::{SybaseCellValue, SybaseDecimal};
+use _sybase::codecs::{SybaseCellValue, SybaseDecimal, SybaseTypeId};
 use _sybase::config::{SybaseClientConfig, SybasePasswordEncryption};
 use _sybase::errors::SybaseErrorKind;
 use _sybase::params::SybaseParam;
+use _sybase::tds::login::TDS_LOG_SUCCEED;
+use _sybase::tds::packet::{
+    DEFAULT_MAX_MESSAGE_BYTES, PacketType, TDS_INITIAL_PACKET_SIZE, TdsPacketStream,
+    write_tds_message,
+};
+use _sybase::tds::requests::TDS_TOKEN_LANGUAGE;
+use _sybase::tds::tokens::DoneStatus;
 use arrow_array::RecordBatch;
 use arrow_schema::DataType;
 use chrono::{NaiveDate, NaiveTime};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 use vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow;
 
 use crate::server::{GOLDEN_SELECT_SQL, LoopbackConfig, LoopbackServer, MockAuthMode};
@@ -251,4 +260,200 @@ async fn attention_cancels_delayed_query_and_allows_next_select_one() {
     assert!(recorded.iter().any(|s| s == "ATTENTION"));
 
     client.close().await.expect("close");
+}
+
+struct MixedCaseLoopbackServer {
+    port: u16,
+    task: JoinHandle<()>,
+}
+
+impl Drop for MixedCaseLoopbackServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn push_u8_str(buf: &mut Vec<u8>, value: &str) {
+    buf.push(value.len() as u8);
+    buf.extend_from_slice(value.as_bytes());
+}
+
+fn push_done_tok(buf: &mut Vec<u8>, status: u16, count: i32) {
+    buf.push(0xFD);
+    buf.extend_from_slice(&status.to_le_bytes());
+    buf.extend_from_slice(&0_u16.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+}
+
+fn build_plain_login_ack_reply() -> Vec<u8> {
+    let mut reply = Vec::new();
+    for (env_type, new_val, old_val) in [(1_u8, "master", ""), (4_u8, "4096", "512")] {
+        let mut body = Vec::new();
+        body.push(env_type);
+        push_u8_str(&mut body, new_val);
+        push_u8_str(&mut body, old_val);
+        reply.push(0xE3);
+        reply.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        reply.extend_from_slice(&body);
+    }
+
+    let mut ack = Vec::new();
+    ack.push(TDS_LOG_SUCCEED);
+    ack.extend_from_slice(&[5, 0, 0, 0]);
+    ack.push(3);
+    ack.extend_from_slice(b"ASE");
+    ack.extend_from_slice(&[16, 0, 0, 0]);
+    reply.push(0xAD);
+    reply.extend_from_slice(&(ack.len() as u16).to_le_bytes());
+    reply.extend_from_slice(&ack);
+
+    reply.push(0xE2);
+    reply.extend_from_slice(&4_u16.to_le_bytes());
+    reply.extend_from_slice(&[1, 1, 0xFF, 2]);
+    push_done_tok(&mut reply, 0, 0);
+    reply
+}
+
+fn build_mixed_case_select_reply() -> Vec<u8> {
+    let mut fmt2 = Vec::new();
+    fmt2.extend_from_slice(&3_u16.to_le_bytes());
+    for (label, name) in [
+        ("USER_ID", "USER_ID"),
+        ("DisplayName", "DisplayName"),
+        ("TotalCount", "RAW_COL"),
+    ] {
+        push_u8_str(&mut fmt2, label);
+        push_u8_str(&mut fmt2, "");
+        push_u8_str(&mut fmt2, "");
+        push_u8_str(&mut fmt2, "");
+        push_u8_str(&mut fmt2, name);
+        fmt2.extend_from_slice(&0_u32.to_le_bytes());
+        fmt2.extend_from_slice(&0_u32.to_le_bytes());
+        fmt2.push(SybaseTypeId::Int4 as u8);
+        fmt2.push(0);
+    }
+
+    let mut reply = Vec::new();
+    reply.push(0x61);
+    reply.extend_from_slice(&(fmt2.len() as u32).to_le_bytes());
+    reply.extend_from_slice(&fmt2);
+    reply.push(0xD1);
+    reply.extend_from_slice(&1_i32.to_le_bytes());
+    reply.extend_from_slice(&2_i32.to_le_bytes());
+    reply.extend_from_slice(&3_i32.to_le_bytes());
+    push_done_tok(&mut reply, DoneStatus::COUNT, 1);
+    reply
+}
+
+async fn start_mixed_case_loopback_server() -> MixedCaseLoopbackServer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let _ = stream.set_nodelay(true);
+            tokio::spawn(async move {
+                let mut pkt = TdsPacketStream::new();
+                let Ok((PacketType::Login, _, _)) = pkt
+                    .read_full_message(&mut stream, DEFAULT_MAX_MESSAGE_BYTES)
+                    .await
+                else {
+                    return;
+                };
+                if write_tds_message(
+                    &mut stream,
+                    PacketType::Reply,
+                    &build_plain_login_ack_reply(),
+                    TDS_INITIAL_PACKET_SIZE,
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+                while let Ok((_, _, body)) = pkt
+                    .read_full_message(&mut stream, DEFAULT_MAX_MESSAGE_BYTES)
+                    .await
+                {
+                    if body.is_empty() || body[0] != TDS_TOKEN_LANGUAGE {
+                        continue;
+                    }
+                    let sql = if body.len() > 6 {
+                        String::from_utf8_lossy(&body[6..]).into_owned()
+                    } else {
+                        String::new()
+                    };
+                    let reply = if sql.starts_with("SET CHAINED OFF") {
+                        let mut d = Vec::new();
+                        push_done_tok(&mut d, 0, 0);
+                        d
+                    } else {
+                        build_mixed_case_select_reply()
+                    };
+                    if write_tds_message(&mut stream, PacketType::Reply, &reply, 4096)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    MixedCaseLoopbackServer { port, task }
+}
+
+#[tokio::test]
+async fn lowercase_column_names_controls_query_result_and_arrow_schema() {
+    let srv = start_mixed_case_loopback_server().await;
+
+    for (flag, expected_labels, expected_raw_name) in [
+        (
+            false,
+            vec!["USER_ID", "DisplayName", "TotalCount"],
+            "RAW_COL",
+        ),
+        (
+            true,
+            vec!["user_id", "displayname", "totalcount"],
+            "raw_col",
+        ),
+    ] {
+        let dsn = format!(
+            "sybase://sa@127.0.0.1:{}/master?password_encryption=disabled&enable_lowercase_column_names={flag}",
+            srv.port
+        );
+        let cfg = SybaseClientConfig::from_dsn(&dsn).expect("dsn");
+        let client = SybaseClient::new(cfg).expect("client");
+
+        let res = client
+            .execute_statement(
+                "SELECT USER_ID, DisplayName, RAW_COL AS TotalCount FROM t",
+                &[],
+            )
+            .await
+            .expect("query result");
+        let labels: Vec<&str> = res.columns.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, expected_labels);
+        assert_eq!(res.columns[2].name, expected_raw_name);
+
+        let (_shm_name, byte_len, row_count, region) = client
+            .select_to_arrow(
+                "SELECT USER_ID, DisplayName, RAW_COL AS TotalCount FROM t",
+                &[],
+            )
+            .await
+            .expect("select_to_arrow");
+        assert_eq!(row_count, 1);
+        // SAFETY: `region` was finalized and remains owned for this slice read.
+        let bytes = unsafe { &region.as_slice()[..16 + byte_len] };
+        let decoded = decode_arrow_ipc_or_vtbarrow(bytes).expect("decode vtbarrow");
+        let schema = decoded.schema();
+        let field_names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(field_names, expected_labels);
+
+        client.close().await.expect("close");
+    }
 }

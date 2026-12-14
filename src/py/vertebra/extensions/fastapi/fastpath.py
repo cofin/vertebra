@@ -50,6 +50,12 @@ from vertebra.server._fastpath_core import (
     serialize_buffered_response,
 )
 from vertebra.utils.serializers import decode_json, encode_json_bytes, get_default_json_serializer
+from vertebra.utils.serializers._pydantic import (
+    get_pydantic_serializer,
+    get_pydantic_type_adapter,
+    get_pydantic_validator,
+    is_pydantic_schema_type,
+)
 from vertebra.utils.type_guards import (
     is_coroutine_callable,
     is_msgspec_struct_type,
@@ -115,7 +121,7 @@ class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
     """Whether ``body_type`` is a ``msgspec.Struct`` subclass."""
 
     body_is_pydantic: bool
-    """Whether ``body_type`` is a Pydantic ``BaseModel`` subclass."""
+    """Whether ``body_type`` is a Pydantic schema type."""
 
     response_serializer: Callable[[Any], bytes] | None
     """Optional pre-compiled validated response model JSON serializer."""
@@ -445,9 +451,10 @@ def _decode_body_payload(
                 pass
         if body_decoder is not None:
             return body_decoder(body)
-        validator = getattr(body_type, "__pydantic_validator__", None)
+        validator = get_pydantic_validator(body_type)
         if validator is not None:
             return validator.validate_json(body)
+        return get_pydantic_type_adapter(body_type).validate_json(body)
 
     if body_decoder is not None:
         if native_req is not None and len(body) > 0:
@@ -590,7 +597,7 @@ async def _serialize_fastapi_result(
     if compiled.status_code in _EMPTY_BODY_STATUS_CODES or compiled.status_code < 200:
         return compiled.status_code, [], b""
 
-    pydantic_ser = getattr(result, "__pydantic_serializer__", None)
+    pydantic_ser = get_pydantic_serializer(result)
     if compiled.response_serializer is not None:
         payload = compiled.response_serializer(result)
     elif pydantic_ser is not None:
@@ -671,8 +678,8 @@ def _build_response_serializer(
     if has_filter_flags or response_model is not None:
         return None, False
 
-    pydantic_ser = getattr(return_annotation, "__pydantic_serializer__", None)
-    pydantic_val = getattr(return_annotation, "__pydantic_validator__", None)
+    pydantic_ser = get_pydantic_serializer(return_annotation) if isinstance(return_annotation, type) else None
+    pydantic_val = get_pydantic_validator(return_annotation)
     to_json_direct = getattr(pydantic_ser, "to_json", None) if pydantic_ser is not None else None
     validate_direct = getattr(pydantic_val, "validate_python", None) if pydantic_val is not None else None
     if callable(to_json_direct):
@@ -682,6 +689,16 @@ def _build_response_serializer(
             return bytes(cast("bytes", to_json_direct(target)))
 
         return _serialize_direct, True
+    if is_pydantic_schema_type(return_annotation):
+        adapter = get_pydantic_type_adapter(return_annotation)
+        validate_adapter = adapter.validate_python
+        dump_adapter_json = adapter.dump_json
+
+        def _serialize_adapter_direct(val: Any) -> bytes:
+            validated = validate_adapter(val)
+            return bytes(cast("bytes", dump_adapter_json(validated)))
+
+        return _serialize_adapter_direct, True
     return None, True
 
 
@@ -698,9 +715,12 @@ def _build_body_decoder(
     if body_is_msgspec:
         return get_default_json_serializer().get_decoder(body_type)
     if body_is_pydantic:
-        validator = getattr(body_type, "__pydantic_validator__", None)
-        validate_json = getattr(validator, "validate_json", None) if validator is not None else None
-        return cast("Callable[[Any], Any]", validate_json) if callable(validate_json) else None
+        validator = get_pydantic_validator(body_type)
+        if validator is not None:
+            validate_json = getattr(validator, "validate_json", None)
+            if callable(validate_json):
+                return cast("Callable[[Any], Any]", validate_json)
+        return cast("Callable[[Any], Any]", get_pydantic_type_adapter(body_type).validate_json)
     if body_type is not Any and body_type is not inspect.Parameter.empty:
         try:
             return get_default_json_serializer().get_decoder(body_type)
@@ -790,6 +810,7 @@ def _compile_routes_from_table(
                     p_name == body_param_name
                     or is_msgspec_struct_type(ann)
                     or is_pydantic_model_type(ann)
+                    or is_pydantic_schema_type(ann)
                     or (is_field_info_descriptor(default_obj) and type(default_obj).__name__ == "Body")
                     or (p_name in {"body", "payload", "data"} and entry.method in {"POST", "PUT", "PATCH"})
                 )
@@ -797,7 +818,11 @@ def _compile_routes_from_table(
                 if not meta_ok:
                     has_unsupported_params = True
                     continue
-                if not is_body_candidate and (is_msgspec_struct_type(base_ann) or is_pydantic_model_type(base_ann)):
+                if not is_body_candidate and (
+                    is_msgspec_struct_type(base_ann)
+                    or is_pydantic_model_type(base_ann)
+                    or is_pydantic_schema_type(base_ann)
+                ):
                     is_body_candidate = True
 
                 if is_field_info_descriptor(default_obj):
@@ -835,7 +860,7 @@ def _compile_routes_from_table(
         resp_serializer, resp_supported = _build_response_serializer(entry.route, entry.response_field, ret_ann)
         explicit_sync = getattr(endpoint, "__vertebra_sync_to_thread__", None)
         body_is_msgspec = is_msgspec_struct_type(body_type)
-        body_is_pydantic = is_pydantic_model_type(body_type)
+        body_is_pydantic = is_pydantic_schema_type(body_type)
         body_decoder = _build_body_decoder(
             body_param_name,
             body_type,

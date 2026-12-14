@@ -117,8 +117,12 @@ def test_build_rust_kwargs_forwards_password_when_no_token() -> None:
     kwargs = DB2Core.build_rust_kwargs(cfg)
     assert kwargs["password"] == "pw"
     assert kwargs["port"] == 50_010
+    assert kwargs["enable_lowercase_column_names"] is True
     assert "krb_token" not in kwargs
     assert "token_provider" not in kwargs
+
+    custom = DB2Config(host="db2.local", database="appdb", enable_lowercase_column_names=False)
+    assert DB2Core.build_rust_kwargs(custom)["enable_lowercase_column_names"] is False
 
 
 def test_require_native_module_raises_missing_dependency_when_wheel_absent(

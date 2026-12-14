@@ -7,7 +7,7 @@ import types
 from collections.abc import Callable, Sequence
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeAliasType, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NewType, TypeAliasType, Union, get_args, get_origin
 from uuid import UUID
 
 import msgspec
@@ -22,11 +22,11 @@ from vertebra.framework.params._markers import (
     ParameterLocation,
     RawBody,
     _ascii_lower,
-    _constraint_signature,
     _Location,
     _SkipValidation,
 )
-from vertebra.typing import Empty
+from vertebra.framework.params._multipart import is_multipart_upload_annotation
+from vertebra.typing import Empty, EmptyType
 
 if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 __all__ = (
     "ParamDeclaration",
     "_allows_none",
+    "_attach_merged_meta",
     "extract_param_declaration",
 )
 
@@ -70,6 +71,8 @@ class ParamDeclaration(msgspec.Struct, frozen=True):
     """True when runtime validation is bypassed via ``SkipValidation``."""
     multipart_form_part_limit: int | None = None
     """Optional maximum number of multipart parts forwarded from ``BodyKwarg``."""
+    body_kwarg: BodyKwarg | None = None
+    """Optional ``BodyKwarg`` descriptor preserving schema metadata for body parameters."""
 
     def __post_init__(self) -> None:
         """Normalize wire_name casing for headers and canonical body key."""
@@ -102,7 +105,17 @@ def extract_param_declaration(
     extracted = _extract_annotation_markers(name, metadata)
     if extracted is None:
         return None
-    loc_marker, param_marker, body_marker, skip_validation = extracted
+    loc_marker, param_marker, body_marker, skip_validation, extra_meta = extracted
+
+    if _contains_empty_type(raw_annotation):
+        msg = f"Parameter {name!r} cannot use EmptyType or Empty in its type annotation"
+        raise ParamConflictError(msg)
+    if base_type is msgspec.UnsetType or base_type is msgspec.UNSET:
+        msg = f"Parameter {name!r} cannot use msgspec.UnsetType as a top-level parameter annotation"
+        raise ParamConflictError(msg)
+
+    if extra_meta is not None:
+        base_type = _attach_merged_meta(base_type, extra_meta)
 
     is_raw_body = base_type is RawBody
     has_explicit_marker = loc_marker is not None or param_marker is not None or body_marker is not None or is_raw_body
@@ -119,6 +132,7 @@ def extract_param_declaration(
     effective_has_default, effective_default = _resolve_effective_default(
         name,
         param_marker,
+        body_marker,
         has_default=has_default,
         default=default,
         default_factory=default_factory,
@@ -158,6 +172,10 @@ def extract_param_declaration(
         location = "query"
         wire_name = explicit_name if explicit_name is not None else name
         constraints = param_marker
+    elif is_multipart_upload_annotation(base_type):
+        location = "body"
+        wire_name = "body"
+        media_type = "multipart/form-data"
     elif _is_structured_body_type(base_type):
         location = "body"
         wire_name = "body"
@@ -180,6 +198,7 @@ def extract_param_declaration(
         default_factory=default_factory,
         skip_validation=skip_validation,
         multipart_form_part_limit=multipart_form_part_limit,
+        body_kwarg=body_marker,
     )
 
 
@@ -197,11 +216,156 @@ _SCALAR_QUERY_TYPES: Final[frozenset[type[Any]]] = frozenset(
     }
 )
 _SEQUENCE_ORIGINS: Final[frozenset[Any]] = frozenset({list, tuple, set, frozenset, Sequence})
+_ANNOTATED_TYPES_FIELDS: Final[tuple[str, ...]] = (
+    "gt",
+    "ge",
+    "lt",
+    "le",
+    "multiple_of",
+    "min_length",
+    "max_length",
+)
+_META_LOWER_BOUND_FIELDS: Final[frozenset[str]] = frozenset({"gt", "ge", "min_length"})
+_META_UPPER_BOUND_FIELDS: Final[frozenset[str]] = frozenset({"lt", "le", "max_length"})
+_META_ALL_FIELDS: Final[tuple[str, ...]] = (
+    "gt",
+    "ge",
+    "lt",
+    "le",
+    "multiple_of",
+    "min_length",
+    "max_length",
+    "pattern",
+    "tz",
+    "title",
+    "description",
+    "examples",
+    "extra_json_schema",
+    "extra",
+)
+
+
+def _contains_empty_type(annotation: Any, seen: set[int] | None = None) -> bool:
+    """Return True when ``annotation`` or any nested type node is ``EmptyType`` or ``Empty``."""
+    if annotation is EmptyType or isinstance(annotation, EmptyType):
+        return True
+    if seen is None:
+        seen = set()
+    obj_id = id(annotation)
+    if obj_id in seen:
+        return False
+    seen.add(obj_id)
+    if isinstance(annotation, TypeAliasType):
+        return _contains_empty_type(annotation.__value__, seen)
+    if isinstance(annotation, NewType):
+        return _contains_empty_type(annotation.__supertype__, seen)
+    if isinstance(annotation, list):
+        return any(_contains_empty_type(item, seen) for item in annotation)
+    origin = get_origin(annotation)
+    if origin is not None and _contains_empty_type(origin, seen):
+        return True
+    args = get_args(annotation)
+    if args:
+        return any(_contains_empty_type(arg, seen) for arg in args)
+    return False
+
+
+def _extract_annotated_types_meta(item: Any) -> msgspec.Meta | None:
+    """Extract ``msgspec.Meta`` structurally from an ``annotated_types`` constraint object."""
+    mro = type(item).__mro__
+    if not any(cls.__module__ == "annotated_types" for cls in mro):
+        return None
+    if any(cls.__name__ == "GroupedMetadata" for cls in mro):
+        merged: msgspec.Meta | None = None
+        for sub_item in item:
+            sub_meta = _extract_annotated_types_meta(sub_item)
+            merged = _merge_msgspec_meta(merged, sub_meta)
+        return merged
+    meta_kwargs: dict[str, Any] = {}
+    for field in _ANNOTATED_TYPES_FIELDS:
+        value = getattr(item, field, None)
+        if value is not None:
+            meta_kwargs[field] = value
+    if not meta_kwargs:
+        return None
+    return msgspec.Meta(**meta_kwargs)
+
+
+def _merge_msgspec_meta(first: msgspec.Meta | None, second: msgspec.Meta | None) -> msgspec.Meta | None:
+    """Merge two ``msgspec.Meta`` instances by tightening bounds and overriding metadata."""
+    if first is None:
+        return second
+    if second is None:
+        return first
+    merged_kwargs: dict[str, Any] = {}
+    for field in _META_ALL_FIELDS:
+        v1 = getattr(first, field)
+        v2 = getattr(second, field)
+        if field in _META_LOWER_BOUND_FIELDS:
+            value = max(v1, v2) if v1 is not None and v2 is not None else (v2 if v2 is not None else v1)
+        elif field in _META_UPPER_BOUND_FIELDS:
+            value = min(v1, v2) if v1 is not None and v2 is not None else (v2 if v2 is not None else v1)
+        else:
+            value = v2 if v2 is not None else v1
+        if value is not None:
+            merged_kwargs[field] = value
+    if not merged_kwargs:
+        return None
+    return msgspec.Meta(**merged_kwargs)
+
+
+def _attach_merged_meta(annotation: Any, extra_meta: msgspec.Meta | None) -> Any:
+    """Fold existing ``Meta``/``annotated_types`` metadata with ``extra_meta`` into one ``Annotated`` layer."""
+    cursor = annotation
+    merged_meta: msgspec.Meta | None = None
+    other_non_meta: list[Any] = []
+    while get_origin(cursor) is Annotated:
+        args = get_args(cursor)
+        if not args:
+            break
+        cursor = args[0]
+        for item in args[1:]:
+            if isinstance(item, msgspec.Meta):
+                merged_meta = _merge_msgspec_meta(merged_meta, item)
+            else:
+                at_meta = _extract_annotated_types_meta(item)
+                if at_meta is not None:
+                    merged_meta = _merge_msgspec_meta(merged_meta, at_meta)
+                else:
+                    other_non_meta.append(item)
+
+    merged_meta = _merge_msgspec_meta(merged_meta, extra_meta)
+    origin = get_origin(cursor)
+    if origin in (Union, types.UnionType):
+        args = get_args(cursor)
+        non_none = [arg for arg in args if arg is not type(None)]
+        if len(non_none) == 1 and len(non_none) < len(args):
+            wrapped_arm = _attach_merged_meta(non_none[0], merged_meta)
+            rebuilt = wrapped_arm | None
+            if other_non_meta:
+                return Annotated[(rebuilt, *other_non_meta)]
+            return rebuilt
+
+    if merged_meta is None and not other_non_meta:
+        return cursor
+    meta_items: list[Any] = [merged_meta, *other_non_meta] if merged_meta is not None else other_non_meta
+    return Annotated[(cursor, *meta_items)]
+
+
+def _strip_annotated(annotation: Any) -> Any:
+    """Unwrap outer ``Annotated`` layers without modifying non-``Annotated`` types."""
+    cursor = annotation
+    while get_origin(cursor) is Annotated:
+        args = get_args(cursor)
+        if not args:
+            break
+        cursor = args[0]
+    return cursor
 
 
 def _unwrap_annotated(raw_annotation: Any) -> tuple[Any, tuple[Any, ...]]:
-    """Unwrap nested Annotated and TypeAliasType wrappers into (base_type, metadata)."""
-    metadata: list[Any] = []
+    """Unwrap nested Annotated, TypeAliasType, NewType (except RawBody), and normalize union arms."""
+    layers: list[tuple[Any, ...]] = []
     cursor = raw_annotation
     seen: set[int] = set()
     while True:
@@ -209,6 +373,11 @@ def _unwrap_annotated(raw_annotation: Any) -> tuple[Any, tuple[Any, ...]]:
         if obj_id in seen:
             break
         seen.add(obj_id)
+        if cursor is RawBody:
+            break
+        if isinstance(cursor, NewType):
+            cursor = cursor.__supertype__
+            continue
         if isinstance(cursor, TypeAliasType):
             cursor = cursor.__value__
             continue
@@ -218,7 +387,7 @@ def _unwrap_annotated(raw_annotation: Any) -> tuple[Any, tuple[Any, ...]]:
             if not args:
                 break
             cursor = args[0]
-            metadata.extend(args[1:])
+            layers.append(args[1:])
             continue
         if isinstance(origin, TypeAliasType):
             type_params = origin.__type_params__
@@ -227,21 +396,54 @@ def _unwrap_annotated(raw_annotation: Any) -> tuple[Any, tuple[Any, ...]]:
                 cursor = _substitute_type_params(origin.__value__, dict(zip(type_params, type_args, strict=True)))
                 continue
         break
+
+    origin = get_origin(cursor)
+    if origin in (Union, types.UnionType):
+        arms = get_args(cursor)
+        normalized_arms: list[Any] = []
+        for arm in arms:
+            if arm is type(None):
+                normalized_arms.append(arm)
+                continue
+            arm_base, arm_metadata = _unwrap_annotated(arm)
+            arm_meta: msgspec.Meta | None = None
+            arm_other: list[Any] = []
+            for item in arm_metadata:
+                if isinstance(item, msgspec.Meta):
+                    arm_meta = _merge_msgspec_meta(arm_meta, item)
+                else:
+                    at_meta = _extract_annotated_types_meta(item)
+                    if at_meta is not None:
+                        arm_meta = _merge_msgspec_meta(arm_meta, at_meta)
+                    else:
+                        arm_other.append(item)
+            arm_target = Annotated[(arm_base, *arm_other)] if arm_other else arm_base
+            normalized_arms.append(_attach_merged_meta(arm_target, arm_meta))
+        rebuilt: Any = normalized_arms[0]
+        for arm in normalized_arms[1:]:
+            rebuilt = rebuilt | arm
+        cursor = rebuilt
+
+    metadata: list[Any] = []
+    for layer in reversed(layers):
+        metadata.extend(layer)
     return cursor, tuple(metadata)
 
 
 def _extract_annotation_markers(
     name: str,
     metadata: tuple[Any, ...],
-) -> tuple[_Location | None, ParameterKwarg | None, BodyKwarg | None, bool] | None:
+) -> tuple[_Location | None, ParameterKwarg | None, BodyKwarg | None, bool, msgspec.Meta | None] | None:
+    if any(isinstance(item, Dependency) for item in metadata):
+        return None
+
     loc_marker: _Location | None = None
     param_marker: ParameterKwarg | None = None
     body_marker: BodyKwarg | None = None
     skip_validation = False
+    extra_meta: msgspec.Meta | None = None
 
     for item in metadata:
-        if isinstance(item, Dependency):
-            return None
         if isinstance(item, _SkipValidation):
             skip_validation = True
             continue
@@ -263,30 +465,24 @@ def _extract_annotation_markers(
             continue
         if isinstance(item, ParameterKwarg):
             if param_marker is not None:
-                if (
-                    param_marker.param_type is not None
-                    and item.param_type is not None
-                    and param_marker.param_type != item.param_type
-                ):
-                    msg = (
-                        f"Parameter {name!r} declares conflicting locations "
-                        f"{param_marker.param_type!r} and {item.param_type!r}"
-                    )
-                    raise ParamConflictError(msg)
-                if _constraint_signature(param_marker) != _constraint_signature(item):
-                    msg = f"Parameter {name!r} declares conflicting ParameterKwarg constraint markers"
-                    raise ParamConflictError(msg)
-            else:
-                param_marker = item
+                msg = f"Parameter {name!r} declares duplicate ParameterKwarg markers"
+                raise ParamConflictError(msg)
+            param_marker = item
             continue
         if isinstance(item, BodyKwarg):
-            if body_marker is not None and body_marker.media_type != item.media_type:
-                msg = f"Parameter {name!r} declares conflicting Body() media types {body_marker.media_type!r} and {item.media_type!r}"
+            if body_marker is not None:
+                msg = f"Parameter {name!r} declares duplicate BodyKwarg markers"
                 raise ParamConflictError(msg)
             body_marker = item
             continue
+        if isinstance(item, msgspec.Meta):
+            extra_meta = _merge_msgspec_meta(extra_meta, item)
+            continue
+        at_meta = _extract_annotated_types_meta(item)
+        if at_meta is not None:
+            extra_meta = _merge_msgspec_meta(extra_meta, at_meta)
 
-    return loc_marker, param_marker, body_marker, skip_validation
+    return loc_marker, param_marker, body_marker, skip_validation, extra_meta
 
 
 def _validate_marker_combinations(
@@ -316,14 +512,24 @@ def _validate_marker_combinations(
 def _resolve_effective_default(
     name: str,
     param_marker: ParameterKwarg | None,
+    body_marker: BodyKwarg | None = None,
     *,
     has_default: bool,
     default: Any,
     default_factory: Callable[[], Any] | None,
 ) -> tuple[bool, Any]:
+    if has_default and (default is msgspec.UNSET or default is Empty or isinstance(default, EmptyType)):
+        msg = f"Parameter {name!r} cannot use sentinel {default!r} as a default value"
+        raise ParamConflictError(msg)
+    if body_marker is not None and body_marker.default is msgspec.UNSET:
+        msg = f"Parameter {name!r} cannot use msgspec.UNSET as BodyKwarg default"
+        raise ParamConflictError(msg)
     effective_has_default = has_default
     effective_default = default
     if param_marker is not None:
+        if param_marker.default is msgspec.UNSET:
+            msg = f"Parameter {name!r} cannot use msgspec.UNSET as ParameterKwarg default"
+            raise ParamConflictError(msg)
         if param_marker.default is not Empty:
             if default_factory is not None:
                 msg = f"Parameter {name!r} cannot combine a default factory with ParameterKwarg default {param_marker.default!r}"
@@ -343,8 +549,13 @@ def _resolve_effective_default(
 
 def _substitute_type_params(annotation: Any, mapping: dict[Any, Any]) -> Any:
     """Substitute PEP 695 TypeVar parameters inside a generic TypeAliasType value."""
-    if annotation in mapping:
-        return mapping[annotation]
+    if isinstance(annotation, list):
+        return [_substitute_type_params(item, mapping) for item in annotation]
+    try:
+        if annotation in mapping:
+            return mapping[annotation]
+    except TypeError:
+        pass
     origin = get_origin(annotation)
     if origin is None:
         return annotation
@@ -360,57 +571,63 @@ def _substitute_type_params(annotation: Any, mapping: dict[Any, Any]) -> Any:
         for arm in new_args[1:]:
             result = result | arm
         return result
+    if len(new_args) == 1:
+        return origin[new_args[0]]
     return origin[new_args]
 
 
 def _allows_none(annotation: Any) -> bool:
     """Return True when annotation is NoneType, Any, or a union including NoneType."""
-    if annotation is Any or annotation is type(None):
+    stripped = _strip_annotated(annotation)
+    if stripped is Any or stripped is type(None):
         return True
-    origin = get_origin(annotation)
+    origin = get_origin(stripped)
     if origin in (Union, types.UnionType):
-        return any(arg is type(None) for arg in get_args(annotation))
+        return any(_allows_none(arg) for arg in get_args(stripped))
     return False
 
 
 def _is_sequence_type(annotation: Any) -> bool:
     """Return True when annotation (or its non-None union arm) is a sequence collection type."""
-    origin = get_origin(annotation)
+    stripped = _strip_annotated(annotation)
+    origin = get_origin(stripped)
     if origin in (Union, types.UnionType):
-        return any(_is_sequence_type(arg) for arg in get_args(annotation) if arg is not type(None))
+        return any(_is_sequence_type(arg) for arg in get_args(stripped) if _strip_annotated(arg) is not type(None))
     return origin in _SEQUENCE_ORIGINS
 
 
 def _is_structured_body_type(annotation: Any) -> bool:
     """Return True when annotation is a structured payload type decoded from request body."""
-    if inspect.isclass(annotation):
+    stripped = _strip_annotated(annotation)
+    if inspect.isclass(stripped):
         return (
-            is_struct_type(annotation)
-            or dataclasses.is_dataclass(annotation)
-            or hasattr(annotation, "__pydantic_validator__")
-            or hasattr(annotation, "__attrs_attrs__")
-            or hasattr(annotation, "FromString")
+            is_struct_type(stripped)
+            or dataclasses.is_dataclass(stripped)
+            or hasattr(stripped, "__pydantic_validator__")
+            or hasattr(stripped, "__attrs_attrs__")
+            or hasattr(stripped, "FromString")
         )
-    origin = get_origin(annotation)
+    origin = get_origin(stripped)
     if origin in (Union, types.UnionType):
-        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+        non_none = [arg for arg in get_args(stripped) if _strip_annotated(arg) is not type(None)]
         return bool(non_none) and all(_is_structured_body_type(arg) for arg in non_none)
     return False
 
 
 def _is_implicit_query_type(annotation: Any) -> bool:
     """Return True when an unmarked annotation represents a scalar or query collection type."""
-    if annotation in _SCALAR_QUERY_TYPES:
+    stripped = _strip_annotated(annotation)
+    if stripped in _SCALAR_QUERY_TYPES:
         return True
-    if inspect.isclass(annotation) and issubclass(annotation, enum.Enum):
+    if inspect.isclass(stripped) and issubclass(stripped, enum.Enum):
         return True
-    origin = get_origin(annotation)
+    origin = get_origin(stripped)
     if origin is Literal:
         return True
     if origin in (Union, types.UnionType):
-        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+        non_none = [arg for arg in get_args(stripped) if _strip_annotated(arg) is not type(None)]
         return bool(non_none) and all(_is_implicit_query_type(arg) for arg in non_none)
     if origin in _SEQUENCE_ORIGINS:
-        args = get_args(annotation)
+        args = get_args(stripped)
         return bool(args) and all(_is_implicit_query_type(arg) for arg in args if arg is not Ellipsis)
     return False

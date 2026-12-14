@@ -10,6 +10,10 @@ use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::OnceLockExt;
 use pyo3::types::{PyBytes, PyDict, PyString};
 
+use vertebra_core::multipart::{
+    MultipartError, MultipartLimits, MultipartPartValue, ParsedMultipart,
+    parse_multipart_body_sync as parse_multipart_core_sync,
+};
 use vertebra_core::router::normalize_request_path;
 use vertebra_core::transport::{
     BatchSnapshot, MAX_CUSTOM_METHOD_LEN, METHOD_TAG_CUSTOM, TransportNode, encode_headers_compact,
@@ -35,6 +39,7 @@ pub(crate) fn intern_http_method<'py>(py: Python<'py>, name: &str) -> Bound<'py,
         "OPTIONS" => pyo3::intern!(py, "OPTIONS").clone(),
         "CONNECT" => pyo3::intern!(py, "CONNECT").clone(),
         "TRACE" => pyo3::intern!(py, "TRACE").clone(),
+        "QUERY" => pyo3::intern!(py, "QUERY").clone(),
         _ => PyString::new(py, name),
     }
 }
@@ -76,6 +81,66 @@ fn ensure_gc_tracked<T: pyo3::PyClass>(obj: &Bound<'_, T>) {
     }
     #[cfg(Py_GIL_DISABLED)]
     let _ = obj;
+}
+
+pub type MultipartPartPyTuple = (String, Option<String>, Option<String>, Py<PyAny>, bool);
+
+fn multipart_error_to_py(err: MultipartError) -> PyErr {
+    match err {
+        MultipartError::TooManyFields { .. }
+        | MultipartError::FileTooLarge { .. }
+        | MultipartError::TotalSizeTooLarge { .. } => {
+            pyo3::exceptions::PyValueError::new_err(format!("multipart_limit: {err}"))
+        }
+        MultipartError::MissingBoundary | MultipartError::Malformed(_) => {
+            pyo3::exceptions::PyValueError::new_err(err.to_string())
+        }
+    }
+}
+
+fn parsed_multipart_to_py(py: Python<'_>, parsed: ParsedMultipart) -> Vec<MultipartPartPyTuple> {
+    parsed
+        .parts
+        .into_iter()
+        .map(|part| {
+            let (value, is_file) = match part.value {
+                MultipartPartValue::Text(text) => {
+                    (PyString::new(py, &text).into_any().unbind(), false)
+                }
+                MultipartPartValue::File(bytes) => {
+                    (PyBytes::new(py, &bytes).into_any().unbind(), true)
+                }
+            };
+            (part.name, part.filename, part.content_type, value, is_file)
+        })
+        .collect()
+}
+
+/// Parse a `multipart/form-data` byte buffer in Rust with the GIL released.
+#[pyfunction]
+#[pyo3(signature = (body, content_type, max_fields=128, max_file_size=16_777_216, max_total_size=33_554_432))]
+pub fn parse_multipart_body(
+    py: Python<'_>,
+    body: &Bound<'_, PyAny>,
+    content_type: &str,
+    max_fields: usize,
+    max_file_size: usize,
+    max_total_size: usize,
+) -> PyResult<Vec<MultipartPartPyTuple>> {
+    let body_bytes = if let Ok(py_bytes) = body.cast::<PyBytes>() {
+        crate::transport::extract_pybytes_into_bytes(py_bytes)
+    } else {
+        crate::response::extract_byte_buffer(py, body)?
+    };
+    let limits = MultipartLimits {
+        max_fields,
+        max_file_size,
+        max_total_size,
+    };
+    let parsed = py
+        .detach(|| parse_multipart_core_sync(body_bytes, content_type, &limits))
+        .map_err(multipart_error_to_py)?;
+    Ok(parsed_multipart_to_py(py, parsed))
 }
 
 #[inline]
@@ -457,6 +522,41 @@ impl Request {
             target_type,
             format,
         )
+    }
+
+    /// Parse this request's `multipart/form-data` body in Rust with the GIL released.
+    #[pyo3(signature = (max_fields=128, max_file_size=16_777_216, max_total_size=33_554_432))]
+    pub fn parse_multipart(
+        &self,
+        py: Python<'_>,
+        max_fields: usize,
+        max_file_size: usize,
+        max_total_size: usize,
+    ) -> PyResult<Vec<MultipartPartPyTuple>> {
+        let limits = MultipartLimits {
+            max_fields,
+            max_file_size,
+            max_total_size,
+        };
+        let parsed = py
+            .detach(|| {
+                let mut content_type: Option<&str> = None;
+                for (name, value) in iter_raw_headers(self.batch.headers_raw(self.index)) {
+                    if name.eq_ignore_ascii_case(b"content-type") {
+                        let ct = std::str::from_utf8(value).map_err(|_| {
+                            MultipartError::Malformed(
+                                "invalid UTF-8 in Content-Type header".to_string(),
+                            )
+                        })?;
+                        content_type = Some(ct);
+                        break;
+                    }
+                }
+                let body_bytes = self.batch.body_bytes_owned(self.index);
+                parse_multipart_core_sync(body_bytes, content_type.unwrap_or(""), &limits)
+            })
+            .map_err(multipart_error_to_py)?;
+        Ok(parsed_multipart_to_py(py, parsed))
     }
 
     // SAFETY: Invoked by CPython's buffer protocol with the GIL attached (`slf` is a live
@@ -1066,5 +1166,84 @@ assert req_clean.raw_path == b"/users/42"
         assert_eq!(connect.node(0).method_tag, 8);
         assert_eq!(connect.node(0).custom_method_len, 0);
         assert_eq!(connect.method(0), "CONNECT");
+    }
+
+    #[test]
+    fn request_parse_multipart_and_module_function() {
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            locals
+                .set_item("Request", py.get_type::<Request>())
+                .unwrap();
+            locals
+                .set_item(
+                    "parse_multipart_body",
+                    pyo3::wrap_pyfunction!(parse_multipart_body, py).unwrap(),
+                )
+                .unwrap();
+
+            let script = CString::new(
+                r#"
+boundary = b"----VertebraPyMultipartBoundary"
+ct = f"multipart/form-data; boundary={boundary.decode()}; charset=utf-8"
+payload = (
+    b"--" + boundary + b"\r\n"
+    b'Content-Disposition: form-data; name="title"\r\n\r\n'
+    b"hello-world\r\n"
+    b"--" + boundary + b"\r\n"
+    b'Content-Disposition: form-data; name="raw"\r\n\r\n'
+    b"\xff\xfe\x00\r\n"
+    b"--" + boundary + b"\r\n"
+    b'Content-Disposition: form-data; name="doc"; filename="data.bin"\r\n'
+    b"Content-Type: application/octet-stream\r\n\r\n"
+    b"\x89PNG\r\n\x1a\n\r\n"
+    b"--" + boundary + b"--\r\n"
+)
+
+req = Request.from_parts("POST", "/upload", payload, headers=[("Content-Type", ct)])
+parts_req = req.parse_multipart()
+parts_fn = parse_multipart_body(memoryview(payload), ct)
+assert parts_req == parts_fn
+assert parts_req == [
+    ("title", None, None, "hello-world", False),
+    ("raw", None, None, b"\xff\xfe\x00", True),
+    ("doc", "data.bin", "application/octet-stream", b"\x89PNG\r\n\x1a\n", True),
+]
+
+empty_req = Request.from_parts("POST", "/upload", b"", headers=[("content-type", ct)])
+assert empty_req.parse_multipart() == []
+assert parse_multipart_body(b"", ct) == []
+
+missing_req = Request.from_parts("POST", "/upload", payload)
+for call in (
+    lambda: missing_req.parse_multipart(),
+    lambda: parse_multipart_body(payload, "multipart/form-data"),
+    lambda: parse_multipart_body(b"corrupt", ct),
+):
+    try:
+        call()
+        raise AssertionError("expected ValueError for missing/malformed boundary")
+    except ValueError as exc:
+        assert not str(exc).startswith("multipart_limit:")
+
+for call in (
+    lambda: req.parse_multipart(max_fields=2),
+    lambda: req.parse_multipart(max_file_size=4),
+    lambda: req.parse_multipart(max_total_size=16),
+    lambda: parse_multipart_body(payload, ct, max_fields=2),
+    lambda: parse_multipart_body(payload, ct, max_file_size=4),
+    lambda: parse_multipart_body(payload, ct, max_total_size=16),
+):
+    try:
+        call()
+        raise AssertionError("expected ValueError for multipart limit")
+    except ValueError as exc:
+        assert str(exc).startswith("multipart_limit:")
+"#,
+            )
+            .unwrap();
+
+            py.run(script.as_c_str(), Some(&locals), None).unwrap();
+        });
     }
 }

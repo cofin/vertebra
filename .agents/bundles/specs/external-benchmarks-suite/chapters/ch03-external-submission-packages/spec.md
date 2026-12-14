@@ -4,8 +4,8 @@ kind: Spec
 parent_prd: null
 parent_flow: external-benchmarks-suite
 chapter_id: ch03-external-submission-packages
-title: "Chapter 03: HttpArena, The Benchmarker v2 & Local Archived TFB Packages"
-description: "Author PR-ready external benchmark packages under tools/benchmarks/external/ for HttpArena (frameworks, free-threaded, engines, and ORM entries), The Benchmarker v2 (port 3000, 6 routes), and local archived TFB (6 Dockerfiles), backed by offline manifest and route contract tests."
+title: "Chapter 03: Lean HttpArena, The Benchmarker v2 & Local Archived TFB Packages"
+description: "Author lean PR-ready external benchmark packages under tools/benchmarks/external/ for HttpArena (3 entries: vertebra, vertebra-asgi, vertebra-grpc), The Benchmarker v2 (python/vertebra/ on port 3000), and local archived TFB (3 Dockerfiles), backed by offline manifest and route contract tests."
 status: stable
 state: planned
 planning_status: complete
@@ -16,32 +16,33 @@ replan_trigger: null
 current_task: "ch03:t01"
 planning_quality: standard
 planning_degraded_reason: null
-plan_revision: 3
-plan_commit: 78303f46
+plan_revision: 4
+plan_commit: 5a018240
 state_revision: 1
 last_verified_checkpoint: null
 last_reviewed_commit: null
 created_at: "2026-12-13T15:50:00Z"
 generated:
-  by: flow/0.26.0
-  at: "2026-12-13T15:50:00Z"
+  by: black-belt/0.3
+  at: "2026-12-13T22:25:00Z"
 verified:
-  - by: agent:spec-reviewer
-    at: "2026-12-13T16:12:00Z"
-    commit: 78303f46
+  - by: agent:bb-code-reviewer
+    at: "2026-12-13T22:45:00Z"
+    commit: 5a018240
 tags:
   - http-arena
   - techempower
   - benchmarks
   - docker
   - postgres
+  - grpc
 sources:
   - id: root-spec
     resource: repo:.agents/bundles/specs/external-benchmarks-suite/spec.md
     title: "Root specification for external-benchmarks-suite"
   - id: research-tfb
     resource: repo:.agents/bundles/specs/external-benchmarks-suite/research/techempower-benchmarks_20261213.md
-    title: "Primary-Source Audit: TechEmpower Status, Requirements, and Active Alternatives"
+    title: "Primary-Source Audit: External HTTP/Database Benchmark Contracts and PostgreSQL Ablation"
   - id: data-backend
     resource: repo:tools/benchmarks/apps/_data_backend.py::DataBackend
     title: "Shared benchmark backend and query helpers"
@@ -51,67 +52,85 @@ sources:
   - id: app-native
     resource: repo:tools/benchmarks/apps/data_native.py::create_native_data_app
     title: "Vertebra native benchmark application"
+  - id: grpc-registry
+    resource: repo:src/py/vertebra/extensions/grpc/registry.py::GrpcServiceRegistry
+    title: "Vertebra native protobuf gRPC registry"
 ---
 
-# Chapter 03: HttpArena, The Benchmarker v2 & Local Archived TFB Packages
+# Chapter 03: Lean HttpArena, The Benchmarker v2 & Local Archived TFB Packages
 
 <!-- truth: start -->
-- `tools/benchmarks/external/http_arena/frameworks/` houses self-contained PR-ready entries for `vertebra` (`frameworks` + `vertebra-postgres`), `vertebra-ft` (`3.14t`/`3.15t` + `vertebra-postgres`), `vertebra-asgi` & `vertebra-rsgi` (`engines` + `asyncpg`), and `vertebra-sqlspec` & `vertebra-alchemy`, each with `meta.json`, `app.py`, dual-mode `Dockerfile`, and `run.sh`.
-- `tools/benchmarks/external/the_benchmarker/python/vertebra/` implements the mandatory v2 contract on port `3000` (`GET /`, `GET /user/{id}`, `POST /user`, JSON serialize, JSON decode 100 items, multipart upload) with `config.yaml` omitting `specs: v1` and zero `tools.*` imports.
-- `tools/benchmarks/external/techempower/frameworks/Python/vertebra/` implements `benchmark_config.json`, self-contained `app.py` (zero `tools.*` imports), and 6 Dockerfiles (`vertebra`, `vertebra-ft`, `vertebra-asyncpg`, `vertebra-psycopg`, `vertebra-sqlspec`, `vertebra-alchemy`) with `VERTEBRA_SERVER_HEADER=vertebra` and `VERTEBRA_H1_PIPELINE_FLUSH=1`.
-- Every Dockerfile supports `ARG INSTALL_SOURCE=pypi|source` so PyPI-based upstream PRs build directly from each entry's folder with zero `../../` or `tools.*` runtime dependencies while `INSTALL_SOURCE=source` builds from repo context.
-- `test_external_benchmark_submissions.py` verifies all manifests, Dockerfiles, routes, XSS escaping, dynamic JSON encoding (`encode_json_bytes`), and full-body upload reads offline.
+- `tools/benchmarks/external/http_arena/frameworks/` ships 3 self-contained PR-ready entries (`vertebra`, `vertebra-asgi`, `vertebra-grpc`) matching HttpArena's exact `meta.json` schema (`display_name`, `language`, `engine`, `type`, `tests`, `maintainers`, optional `mode`/`completeness`/`spec`), multi-port `launcher.py`, and `ARG INSTALL_SOURCE=pypi|source` `Dockerfile`s.
+- `vertebra` implements Standard-mode `/fortunes` via Jinja2 `templates/fortunes.html` (`autoescape=True`), 9-column `/async-db?min=&max=&limit=` returning `{"items": [...], "count": N}`, `/json/{count}?m=`, `POST /json?k=` strict RFC 8259 recursive array reverse+rotate, TLS `POST /echo` (`8gbit`), built-in Rust static mount `/static` -> `/data/static`, `/ws` echo, `/baseline11`, `/baseline2`, `/pipeline`, and `/delay/{ms}`.
+- `vertebra-grpc` serves `/benchmark.BenchmarkService/GetSum` (`SumRequest{a,b} -> SumReply{result}`) via `GrpcServiceRegistry` on `:8080` (`VERTEBRA_H2C=1`) and `:8443` (TLS), avoiding `MSG_PEEK` overhead on `vertebra`'s HTTP/1.1 profiles.
+- `tools/benchmarks/external/the_benchmarker/python/vertebra/` ships upstream Mustache-compatible `config.yaml` (`specs: v2`), `pyproject.toml`, `server.py` (all 6 `.spec/v2/*.feature` routes on port `3000`), and `README.md`.
+- `tools/benchmarks/external/techempower/frameworks/Python/vertebra/` ships `benchmark_config.json`, self-contained `app.py`, `README.md`, and 3 Dockerfiles (`vertebra.dockerfile`, `vertebra-ft.dockerfile`, `vertebra-sqlspec.dockerfile`) with `VERTEBRA_SERVER_HEADER=vertebra` and `VERTEBRA_H1_PIPELINE_FLUSH=1`.
+- `test_external_benchmark_submissions.py` verifies all manifests, Dockerfiles, zero `tools.*` imports, and route edge cases completely offline.
 <!-- truth: end -->
 
 ## 1. Specification, Context & Provenance
 
-Chapter 03 delivers `R6`, `R7`, `R8`, and the submission contract portion of `R9` from the root spec[^root-spec] using the verified upstream requirements in the research audit[^research-tfb].
+Chapter 03 delivers `R6`, `R7`, `R8`, and the submission contract portion of `R9` from the root spec[^root-spec] against the verified upstream contracts in the primary-source audit[^research-tfb].
 
 ## 2. Requirements, Concrete Contracts & Architecture
 
 ### Concrete Contracts
 
 - **HttpArena Package (`tools/benchmarks/external/http_arena/`)**[^research-tfb]:
-  - Six self-contained entry directories under `frameworks/`: `vertebra`, `vertebra-ft`, `vertebra-asgi`, `vertebra-rsgi`, `vertebra-sqlspec`, `vertebra-alchemy` (each folder can be copied 1:1 into `http-arena/HttpArena/frameworks/<name>/` with zero `tools.*` or `../../` runtime dependencies).
-  - Each `app.py` follows the contract patterns in `DataBackend`[^data-backend], `PostgresWorldDriver`[^db-postgres], and `create_native_data_app`[^app-native], reading `DATABASE_URL` / `PG*`, `/data/dataset.json` (falling back cleanly to a deterministic fixture when absent in local tests), TLS cert paths (`TLS_CERT`, `TLS_KEY`), and ports (`8080` HTTP/1.1, `8081` HTTPS, `8082` `h2c`, `8443` H2/H3 TLS). Implements plaintext, pipelined, `/json` dynamic serialization of `/data/dataset.json` via `vertebra.utils.serializers.encode_json_bytes`, `POST /upload` consuming the full `RequestBody[bytes]` / ASGI `receive()` stream and returning byte count, `/async-db`, `/fortunes` (200-row query + synthetic row + sort + `html.escape`), and unary gRPC (`vertebra.rpc.ProcedureService/get_json` and `get_async_db` via `Procedure` on `VERTEBRA_H2C=1` port `8082` and TLS HTTP/2 port `8443`, dispatched in `run.sh` by `PROFILE`).
-  - Each `meta.json` specifies `name`, `display_name`, `language: "python"`, `league` (`"frameworks"` or `"engines"`), `type` (`"flagship"` for `vertebra` / `"emerging"` for `vertebra-ft` and variants), `maintainers`, and `profiles`.
+  - Three self-contained entry directories under `frameworks/` (`vertebra`, `vertebra-asgi`, `vertebra-grpc`), each copyable 1:1 into `http-arena/HttpArena/frameworks/<name>/` with zero `tools.*` or `../../` runtime imports and `ARG INSTALL_SOURCE=pypi|source` `Dockerfile`s (default `pypi`).
+  - `frameworks/vertebra/`:
+    - `meta.json`: `display_name: "Vertebra"`, `language: "Python"`, `engine: "vertebra-http"`, `type: "emerging"`, `mode: "standard"`, `completeness: {"routing": true, "middleware": true, "request": true, "response": true}`, `description`, `repo: "https://github.com/cofin/vertebra"`, `enabled: true`, `spec: ["h1", "h2", "h3", "ws"]`, `maintainers: ["cofin"]`, and exact `tests` keys from `scripts/lib/profiles.sh` (`baseline`, `limited-conn`, `async`, `latency-1m`, `latency-10k`, `json`, `json-comp`, `json-tls`, `8gbit`, `static-tls`, `async-db`, `fortunes`, `baseline-h2`, `static-h2`, `baseline-h2c`, `json-h2c`, `baseline-h3`, `static-h3`, `echo-ws`, `echo-ws-pipeline`, `echo-ws-limited`).
+    - `app.py` + `templates/fortunes.html`: follows the conventions in `DataBackend`[^data-backend], `PostgresWorldDriver`[^db-postgres], and `create_native_data_app`[^app-native]. Implements `GET`/`POST /baseline11`, `GET /baseline2`, `GET /pipeline`, `GET /delay/{ms}`, `GET /json/{count}?m=`, and `POST /json?k=` (strict RFC 8259 decode up to 1 MiB, reversing and right-rotating every array by `k % len(arr)`). Also serves `POST /echo` (full body read as `application/octet-stream`), `/static/*` via Rust static mount (`/data/static`, `precompressed=True`), `/ws` echo, `/async-db?min=&max=&limit=` (9-column `items` returning `{"items": [...], "count": N}`), and `/fortunes` via Jinja2 `templates/fortunes.html` (`autoescape=True`). Uses `vertebra-postgres` + SHM `LeaseBroker` when `DATABASE_URL` is configured.
+    - `launcher.py`: spawns `vtb run` processes for `:8080`, `:8082` (`VERTEBRA_H2C=1`), and when `/certs/server.crt` + `/certs/server.key` exist, `:8081` (TLS HTTP/1.1) and `:8443` (TLS HTTP/2 + `VERTEBRA_HTTP3=1`), forwarding `SIGTERM`/`SIGINT`.
+  - `frameworks/vertebra-asgi/`:
+    - `meta.json`: `display_name: "Vertebra ASGI"`, `language: "Python"`, `engine: "vertebra-http"`, `type: "engine"` (omits `mode` and `completeness`), `spec: ["h1"]`, `maintainers: ["cofin"]`, `tests: ["baseline", "limited-conn", "async", "latency-1m", "latency-10k", "json", "json-comp", "json-tls", "8gbit", "static-tls", "async-db", "fortunes"]`.
+    - `app.py` + `launcher.py`: raw ASGI 3.0 application loading `asyncpg` via `vertebra.utils.module_loader.import_optional` (so default dev-venv `pyright` passes without `asyncpg` installed) on `:8080` and `:8081` (TLS when certs exist) launched with `vtb run --asgi`.
+  - `frameworks/vertebra-grpc/`:
+    - `meta.json`: `display_name: "Vertebra gRPC"`, `language: "Python"`, `engine: "vertebra-http"`, `type: "emerging"`, `mode: "standard"` (omits `completeness` per HttpArena gRPC rules), `maintainers: ["cofin"]`, `tests: ["unary-grpc", "unary-grpc-tls"]`.
+    - `app.py` + `launcher.py`: uses `GrpcServiceRegistry`[^grpc-registry] to serve `/benchmark.BenchmarkService/GetSum` with `SumRequest` and `SumReply` implementing `SerializeToString` and `FromString` (so `_is_protobuf_type` selects native protobuf on `content-type: application/grpc`) on `:8080` (`VERTEBRA_H2C=1`) and `:8443` (TLS when certs exist).
+  - Type-check isolation (`pyproject.toml`): exclude `^tools/benchmarks/external/` from bulk `[tool.mypy]` so standalone `app.py`/`launcher.py` files never collide with duplicate-module errors during `make lint-all`, while running separate per-entry `mypy` checks in each task and `make bench-external-check`.
 - **The Benchmarker v2 Package (`tools/benchmarks/external/the_benchmarker/python/vertebra/`)**[^research-tfb]:
-  - `config.yaml`: framework metadata (`language: python`, `framework: vertebra`, `version`) without `specs: v1`.
-  - `app.py`: self-contained `Vertebra` app (zero `tools.*` imports) bound to `0.0.0.0:3000` serving `GET /` (empty `200`), `GET /user/{id}` (`200` JSON `{"id": id}`), `POST /user` (empty `200`), JSON serialize via `encode_json_bytes`, JSON deserialize 100-item payload via `decode_json`, and multipart upload via `MultipartBody[bytes]` / `RequestBody[bytes]`.
-  - `Dockerfile`: `ARG INSTALL_SOURCE=pypi|source` building/running `vtb run app:app --host 0.0.0.0 --port 3000`.
+  - `config.yaml`: explicit `specs: v2`, `reviewers: [cofin]`, `framework: {website, github: cofin/vertebra, version, engines: [vertebra]}`, and `language.engines.vertebra.command` launching `vtb run server:app --host 0.0.0.0 --port 3000 --workers $(nproc) --no-banner` with `VERTEBRA_ACCESS_LOG=0`.
+  - `pyproject.toml`: PEP 621 manifest declaring `vertebra-core` so upstream `python/Dockerfile` (`pip install .`) builds directly.
+  - `server.py`: self-contained `Vertebra` app on port `3000` passing all `.spec/v2/{routing,serialization,deserialization,upload}.feature` requirements (`GET /`, `GET /user/{id}` 8 ASCII digits, `POST /user`, `GET /serialization?seed=` raw query validation + 100 objects, `POST /deserialization` `415` before parse + no query string + 100-item `int`/integral `float` checksum, `POST /upload` `415` before parse + `boundary` validation + exact 1 `"file"` upload ignoring `filename=""` + 256 KiB+ SHA-256).
 - **Local Archived TFB Suite (`tools/benchmarks/external/techempower/frameworks/Python/vertebra/`)**[^research-tfb]:
-  - `benchmark_config.json`: `"framework": "vertebra"` and `"tests"` map for `"default"` (`vertebra.dockerfile`, `vertebra-postgres` + `LeaseBroker`, `orm: Raw`), `"vertebra-ft"` (`vertebra-ft.dockerfile`, `3.14t`/`3.15t` + `vertebra-postgres`, `orm: Raw`), `"vertebra-asyncpg"` (`vertebra-asyncpg.dockerfile`, `orm: Raw`), `"vertebra-psycopg"` (`vertebra-psycopg.dockerfile`, `orm: Raw`), `"vertebra-sqlspec"` (`vertebra-sqlspec.dockerfile`, `orm: Micro`), and `"vertebra-alchemy"` (`vertebra-alchemy.dockerfile`, `orm: Full`). All entries configure `port: 8080`, `approach: Realistic`, `database: Postgres`, and all 7 URL keys (`/json`, `/plaintext`, `/db`, `/queries?queries=`, `/fortunes`, `/updates?queries=`, `/cached-queries?count=`).
-  - `app.py`: self-contained standalone TFB runner adapter (zero `tools.*` runtime imports) bridging TFB env vars (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`) and `VTB_BENCH_DB_ADAPTER` / `VTB_BENCH_BROKER_MODE`, launched via `vtb run app:app --host 0.0.0.0 --port 8080 --topology shm --workers <N>` (or `--topology embedded --threads <N>` for `vertebra-ft`) with `VERTEBRA_SERVER_HEADER=vertebra` and `VERTEBRA_H1_PIPELINE_FLUSH=1`.
+  - `benchmark_config.json`: `"framework": "vertebra"` with 3 entries: `"default"` (`vertebra.dockerfile`, native `vertebra-postgres` + SHM `LeaseBroker`, `orm: Raw`), `"vertebra-ft"` (`vertebra-ft.dockerfile`, `3.14t`/`3.15t` free-threaded + `vertebra-postgres`, `orm: Raw`), and `"vertebra-sqlspec"` (`vertebra-sqlspec.dockerfile`, `SQLSpec` + `vertebra-postgres`, `orm: Micro`). All 3 specify `port: 8080`, `approach: "Realistic"`, `classification: "Micro"`, `database: "Postgres"`, `webserver: "None"`, and all 7 URLs.
+  - `app.py`: self-contained TFB app (zero `tools.*` imports) bridging `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE` and `VTB_BENCH_DB_ADAPTER` / `VTB_BENCH_BROKER_MODE`, paired with the 3 Dockerfiles setting `VERTEBRA_SERVER_HEADER=vertebra`, `VERTEBRA_H1_PIPELINE_FLUSH=1`, and `ARG INSTALL_SOURCE=pypi|source`.
 
 ### Non-Goals / Out-of-Scope
 
-- Do not open upstream PRs from automation or modify `src/py/vertebra/` package data.
-- Do not hardcode `JSON` responses or inspect `Content-Length` without reading request bodies.
+- Do not open upstream PRs from automation or add benchmark code to `src/py/vertebra/`.
+- Do not add `vertebra-ft`, `vertebra-rsgi`, `vertebra-sqlspec`, or `vertebra-alchemy` under `http_arena/`, or `vertebra-asyncpg`, `vertebra-psycopg`, or `vertebra-alchemy` under `techempower/`.
+- Do not hardcode `/json` bytes or render HttpArena Standard-mode `/fortunes` via Python string concatenation.
 
 ### Failure Modes & Invariants
 
-- Test key `"default"` maps to `vertebra.dockerfile` (`<framework>.dockerfile`), and every named test `<k>` maps 1:1 to `<k>.dockerfile`, enforced by `test_external_benchmark_submissions.py`.
-- All Dockerfiles validate `INSTALL_SOURCE` (`pypi` or `source`) at build time and fail fast on unknown values, with zero runtime imports from `tools.*` inside container `app.py` entrypoints.
+- Every HttpArena `meta.json` uses exact upstream keys and profile names from `scripts/lib/profiles.sh` with zero obsolete keys (`league`, `name`, `profiles`).
+- Every TFB test key maps 1:1 to `<framework>.dockerfile` (`default`) or `<test_key>.dockerfile`.
+- Every `Dockerfile` validates `INSTALL_SOURCE` (`pypi` or `source`) at build time and fails fast on unknown values.
+- Zero external entrypoint files import from `tools.*` or parent paths.
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Usage instructions and dual-mode Docker commands live in package-local `README.md` files under `tools/benchmarks/external/` and in `.agents/bundles/knowledge/testing/benchmarks-and-free-threaded.md` (`ch04:t02`). Public `docs/` pages are excluded from this PR.
+Build and validation commands live in package-local `README.md` files under `tools/benchmarks/external/` and in `.agents/bundles/knowledge/testing/benchmarks-and-free-threaded.md` (`ch04:t02`). Public `docs/` pages are excluded from this PR.
 
 ## 4. Requirement-to-Task Traceability Matrix
 
 | Requirement | Task | Files / Tests |
 | --- | --- | --- |
-| `R6` HttpArena submission package | `ch03:t01` | `tools/benchmarks/external/http_arena/**` |
-| `R7` The Benchmarker v2 package | `ch03:t02` | `tools/benchmarks/external/the_benchmarker/python/vertebra/**` |
-| `R8` Local archived TFB package | `ch03:t03` | `tools/benchmarks/external/techempower/frameworks/Python/vertebra/**` |
+| `R6` HttpArena `vertebra` flagship entry + `README.md` | `ch03:t01` | `tools/benchmarks/external/http_arena/README.md`, `frameworks/vertebra/**` |
+| `R6` HttpArena `vertebra-asgi` engine & `vertebra-grpc` entries | `ch03:t05` | `tools/benchmarks/external/http_arena/frameworks/{vertebra-asgi,vertebra-grpc}/**` |
+| `R7` The Benchmarker v2 port `3000` package | `ch03:t02` | `tools/benchmarks/external/the_benchmarker/python/vertebra/**` |
+| `R8` Lean local archived TFB 3-Dockerfile suite | `ch03:t03` | `tools/benchmarks/external/techempower/frameworks/Python/vertebra/**` |
 | `R9` External submission contract tests | `ch03:t04` | `src/py/tests/unit/tools/test_external_benchmark_submissions.py` |
 
 ## 5. Implementation Plan
 
-- [ ] `ch03:t01` — Create PR-ready HttpArena package covering `vertebra`, `vertebra-ft`, `vertebra-asgi`, `vertebra-rsgi`, `vertebra-sqlspec`, and `vertebra-alchemy` (tasks/t01-http-arena-submission.md)
-- [ ] `ch03:t02` — Create PR-ready The Benchmarker v2 package on port `3000` (tasks/t02-the-benchmarker-v2-submission.md)
-- [ ] `ch03:t03` — Create local archived TFB reference suite with 6 PostgreSQL/runtime permutations (tasks/t03-tfb-local-reference-suite.md)
-- [ ] `ch03:t04` — Add offline contract tests validating all external manifests, Dockerfiles, and routes (tasks/t04-external-submission-contract-tests.md)
+- [ ] `ch03:t01` — Create HttpArena `vertebra` flagship entry (`meta.json`, Jinja2 `/fortunes`, full HTTP/1.1/2/3/WS/DB endpoints, `launcher.py`, `Dockerfile`) and `README.md` (tasks/t01-http-arena-submission.md)
+- [ ] `ch03:t05` — Create HttpArena `vertebra-asgi` engine entry and `vertebra-grpc` protobuf entry (`benchmark.BenchmarkService/GetSum`) (tasks/t05-http-arena-engine-and-grpc.md)
+- [ ] `ch03:t02` — Create PR-ready The Benchmarker v2 package (`config.yaml`, `pyproject.toml`, `server.py`, `README.md`) on port `3000` (tasks/t02-the-benchmarker-v2-submission.md)
+- [ ] `ch03:t03` — Create lean local archived TFB reference suite (`benchmark_config.json`, `app.py`, 3 Dockerfiles, `README.md`) (tasks/t03-tfb-local-reference-suite.md)
+- [ ] `ch03:t04` — Add offline contract tests validating all external manifests, Dockerfiles, and route edge cases (tasks/t04-external-submission-contract-tests.md)
 
 ### Chapter Recovery Checkpoint (`< 60s`)
 
@@ -121,10 +140,4 @@ uv run --no-sync pytest src/py/tests/unit/tools/test_external_benchmark_submissi
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Chapter 03 is `state: planned`; `ch03:t01`, `ch03:t02`, and `ch03:t03` create disjoint external directories and execute in parallel once Chapters 01–02 finish, followed by `ch03:t04`.
-
-[^root-spec]: `.agents/bundles/specs/external-benchmarks-suite/spec.md` — Root specification for `external-benchmarks-suite`.
-[^research-tfb]: `.agents/bundles/specs/external-benchmarks-suite/research/techempower-benchmarks_20261213.md` — Primary-Source Audit: TechEmpower Status, Requirements, and Active Alternatives.
-[^data-backend]: `tools/benchmarks/apps/_data_backend.py::DataBackend` — Shared benchmark backend and query helpers.
-[^db-postgres]: `tools/benchmarks/apps/db/postgres.py::PostgresWorldDriver` — Native PostgreSQL, asyncpg, and psycopg `WorldDriver`s.
-[^app-native]: `tools/benchmarks/apps/data_native.py::create_native_data_app` — Vertebra native benchmark application.
+Chapter 03 is `state: planned`; `ch03:t01`, `ch03:t05`, `ch03:t02`, and `ch03:t03` author separate external directories and run in parallel once Chapters 01–02 finish, followed by `ch03:t04`.

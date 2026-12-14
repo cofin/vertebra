@@ -8,6 +8,7 @@
 
 pub mod arrow_export;
 pub mod broker;
+pub mod browser;
 pub mod bulk_load;
 pub mod client;
 pub mod codecs;

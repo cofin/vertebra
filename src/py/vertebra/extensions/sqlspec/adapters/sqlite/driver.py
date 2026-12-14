@@ -1,7 +1,7 @@
 """SQLite synchronous and asynchronous SQLSpec driver adapters."""
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlspec.core import ParameterStyle, StatementConfig
 
@@ -27,6 +27,7 @@ class SQLiteSyncDriver(BaseSyncDriver):
     __slots__ = ("_data_dictionary",)
 
     dialect: str = "sqlite"
+    _enable_raw_select_executor: ClassVar[bool] = True
     _execution_parameter_style = ParameterStyle.QMARK
 
     def __init__(
@@ -74,6 +75,7 @@ class SQLiteAsyncDriver(BaseAsyncDriver):
     __slots__ = ("_data_dictionary",)
 
     dialect: str = "sqlite"
+    _enable_raw_select_executor: ClassVar[bool] = True
     _execution_parameter_style = ParameterStyle.QMARK
 
     def __init__(

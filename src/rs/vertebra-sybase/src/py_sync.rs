@@ -72,6 +72,7 @@ pub(crate) fn build_client_config(
     connect_timeout_ms: Option<i64>,
     query_timeout_ms: Option<i64>,
     statement_cache_capacity: usize,
+    enable_lowercase_column_names: Option<bool>,
 ) -> PyResult<SybaseClientConfig> {
     let outcome: Result<SybaseClientConfig, SybaseError> = (|| {
         let mut cfg = if dsn.trim().is_empty() {
@@ -148,6 +149,9 @@ pub(crate) fn build_client_config(
             cfg.query_timeout = Duration::from_millis(ms as u64);
         }
         cfg.statement_cache_capacity = statement_cache_capacity;
+        if let Some(enabled) = enable_lowercase_column_names {
+            cfg.enable_lowercase_column_names = enabled;
+        }
 
         cfg.validate()?;
         Ok(cfg)
@@ -310,7 +314,8 @@ impl SyncSybaseClient {
         server_name = None,
         connect_timeout_ms = None,
         query_timeout_ms = None,
-        statement_cache_capacity = 128
+        statement_cache_capacity = 128,
+        enable_lowercase_column_names = None
     ))]
     #[allow(
         clippy::too_many_arguments,
@@ -337,6 +342,7 @@ impl SyncSybaseClient {
         connect_timeout_ms: Option<i64>,
         query_timeout_ms: Option<i64>,
         statement_cache_capacity: usize,
+        enable_lowercase_column_names: Option<bool>,
     ) -> PyResult<Self> {
         let cfg = build_client_config(
             py,
@@ -359,6 +365,7 @@ impl SyncSybaseClient {
             connect_timeout_ms,
             query_timeout_ms,
             statement_cache_capacity,
+            enable_lowercase_column_names,
         )?;
         let inner = SybaseClient::new(cfg).map_err(|e| sybase_error_to_py(py, e))?;
         Ok(Self {
@@ -439,6 +446,11 @@ impl SyncSybaseClient {
     #[getter]
     fn statement_cache_capacity(&self) -> usize {
         self.inner.config().statement_cache_capacity
+    }
+
+    #[getter]
+    fn enable_lowercase_column_names(&self) -> bool {
+        self.inner.config().enable_lowercase_column_names
     }
 
     #[getter]
@@ -708,6 +720,7 @@ mod tests {
                 None,
                 None,
                 128,
+                None,
             )
             .expect("client");
             let repr = client.__repr__();
@@ -741,6 +754,7 @@ mod tests {
                 None,
                 None,
                 128,
+                None,
             )
             .expect("client");
             assert_eq!(client.port(), 5002);
@@ -773,6 +787,7 @@ mod tests {
                 None,
                 None,
                 128,
+                None,
             )
             .err()
             .expect("invalid packet_size");

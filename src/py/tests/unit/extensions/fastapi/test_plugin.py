@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import msgspec
+import pydantic
 import pytest
 import starlette.requests
 from advanced_alchemy.config import EngineConfig, RoutingConfig
@@ -26,7 +27,8 @@ from advanced_alchemy.extensions.fastapi import (
 )
 from fastapi import Body, Cookie, Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
+from pydantic_core import core_schema
 from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
@@ -126,7 +128,9 @@ from vertebra.framework.vite import clear_vite_bridges
 from vertebra.server._fastpath import attach_framework_fastpath
 from vertebra.server._fastpath_core import get_attached_fastpath, resolve_fastpath_provider
 from vertebra.server._mounts import _instantiate_mount_runners
+from vertebra.utils.serializers import _pydantic as _pydantic_mod
 from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers._pydantic import get_pydantic_type_adapter
 
 
 class _OrderInput(msgspec.Struct, frozen=True, gc=False):
@@ -779,6 +783,62 @@ def test_fastapi_alchemy_factory_and_app_binding() -> None:
 class _PydanticItem(BaseModel):
     name: str
     qty: int = 1
+
+
+class _AltPydanticItem(BaseModel):
+    code: str
+    active: bool = True
+
+
+@pydantic.dataclasses.dataclass
+class _PydanticDataclassItem:
+    sku: str
+    qty: int
+
+    @field_validator("sku")
+    @classmethod
+    def _validate_sku(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("sku must not be empty")
+        return stripped
+
+    @field_serializer("sku")
+    def _serialize_sku(self, value: str) -> str:
+        return value.upper()
+
+
+class _CustomCoreSchemaBody:
+    """Custom non-BaseModel type exposing Pydantic v2 __get_pydantic_core_schema__."""
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, _source_type: Any, _handler: Any) -> core_schema.CoreSchema:
+        dict_schema = core_schema.no_info_after_validator_function(
+            cls._from_dict,
+            core_schema.typed_dict_schema(
+                {
+                    "label": core_schema.typed_dict_field(core_schema.str_schema(min_length=2)),
+                }
+            ),
+        )
+        return core_schema.json_or_python_schema(
+            json_schema=dict_schema,
+            python_schema=core_schema.union_schema([core_schema.is_instance_schema(cls), dict_schema]),
+            serialization=core_schema.plain_serializer_function_ser_schema(
+                lambda inst: {"label": inst.label},
+            ),
+        )
+
+    @classmethod
+    def _from_dict(cls, value: Any) -> "_CustomCoreSchemaBody":
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, dict):
+            return cls(label=str(value["label"]))
+        raise TypeError("expected mapping payload")
 
 
 def _build_hs256_jwt(claims: dict[str, Any], secret: bytes) -> str:
@@ -1875,3 +1935,283 @@ async def test_fastapi_compiled_route_typed_generic_body_decoder(
         assert decode_json(bytes(resp_body)) == expected_payload
     else:
         assert "detail" in decode_json(bytes(resp_body))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("body_type", "use_native_scope", "raw_body", "expected_status", "expected_payload"),
+    [
+        pytest.param(
+            _PydanticDataclassItem,
+            True,
+            b'{"sku":"  gpu-1  ","qty":2}',
+            200,
+            {"sku": "GPU-1", "qty": 2},
+            id="dataclass-native-valid",
+        ),
+        pytest.param(
+            _PydanticDataclassItem,
+            False,
+            b'{"sku":"  gpu-1  ","qty":2}',
+            200,
+            {"sku": "GPU-1", "qty": 2},
+            id="dataclass-dict-valid",
+        ),
+        pytest.param(
+            _PydanticDataclassItem,
+            True,
+            b'{"sku":"   ","qty":2}',
+            422,
+            None,
+            id="dataclass-native-validator-422",
+        ),
+        pytest.param(
+            _PydanticDataclassItem,
+            False,
+            b'{"sku":"   ","qty":2}',
+            422,
+            None,
+            id="dataclass-dict-validator-422",
+        ),
+        pytest.param(
+            list[_PydanticItem],
+            True,
+            b'[{"name":"ssd","qty":3}]',
+            200,
+            [{"name": "ssd", "qty": 3}],
+            id="list-model-native-valid",
+        ),
+        pytest.param(
+            list[_PydanticItem],
+            False,
+            b'[{"name":"ssd","qty":"bad"}]',
+            422,
+            None,
+            id="list-model-dict-422",
+        ),
+        pytest.param(
+            dict[str, _PydanticItem],
+            True,
+            b'{"primary":{"name":"nic","qty":4}}',
+            200,
+            {"primary": {"name": "nic", "qty": 4}},
+            id="dict-model-native-valid",
+        ),
+        pytest.param(
+            dict[str, _PydanticItem],
+            False,
+            b'{"primary":{"name":"nic","qty":"bad"}}',
+            422,
+            None,
+            id="dict-model-dict-422",
+        ),
+        pytest.param(
+            _PydanticItem | _AltPydanticItem,
+            True,
+            b'{"code":"X9","active":false}',
+            200,
+            {"code": "X9", "active": False},
+            id="union-model-native-valid",
+        ),
+        pytest.param(
+            _PydanticItem | _AltPydanticItem,
+            False,
+            b'{"unexpected":1}',
+            422,
+            None,
+            id="union-model-dict-422",
+        ),
+        pytest.param(
+            _CustomCoreSchemaBody,
+            True,
+            b'{"label":"alpha"}',
+            200,
+            {"label": "alpha"},
+            id="custom-schema-native-valid",
+        ),
+        pytest.param(
+            _CustomCoreSchemaBody,
+            False,
+            b'{"label":"x"}',
+            422,
+            None,
+            id="custom-schema-dict-422",
+        ),
+    ],
+)
+async def test_fastapi_compiled_route_pydantic_typeadapter_compound_and_dataclass_dispatch(
+    body_type: Any,
+    use_native_scope: bool,
+    raw_body: bytes,
+    expected_status: int,
+    expected_payload: Any,
+) -> None:
+    """Verify FastAPI compiled direct dispatch supports Pydantic dataclasses, compound types, and custom schemas."""
+    app = FastAPI(title="Compound Pydantic Fastpath")
+    plugin = VertebraPlugin(app)
+
+    async def echo_payload(payload: Any) -> Any:
+        return payload
+
+    echo_payload.__annotations__ = {"payload": body_type, "return": body_type}
+    app.post("/echo")(echo_payload)
+
+    plugin.ensure_finalized(app)
+    assert plugin.router_table is not None
+    matched = plugin.router_table.match("POST", "/echo")
+    assert matched is not None
+    compiled = plugin.compiled_routes[matched.handler_id]
+    assert compiled.body_is_pydantic is True
+    assert compiled.body_decoder is not None
+    assert compiled.response_serializer is not None
+
+    if body_type is _PydanticDataclassItem:
+        assert compiled.body_decoder == cast("Any", _PydanticDataclassItem).__pydantic_validator__.validate_json
+    else:
+        assert body_type in _pydantic_mod._TYPE_ADAPTER_CACHE
+        assert compiled.body_decoder == get_pydantic_type_adapter(body_type).validate_json
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": raw_body, "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    scope: Any = (
+        AsgiScope.from_parts(method="POST", path="/echo", body=raw_body)
+        if use_native_scope
+        else {"type": "http", "method": "POST", "path": "/echo", "query_string": b"", "headers": []}
+    )
+    res = await dispatch_handler_direct(
+        compiled,
+        scope=scope,
+        path_params={},
+        body=raw_body,
+        receive=noop_receive,
+        send=noop_send,
+    )
+    assert res is not None
+    status, _headers, resp_body = res
+    assert status == expected_status
+    decoded = decode_json(bytes(resp_body))
+    if expected_payload is not None:
+        assert decoded == expected_payload
+    else:
+        assert "detail" in decoded
+
+
+class _ReturnProbeModel(BaseModel):
+    tag: str
+    count: int
+
+
+class _ReturnProbeAltModel(BaseModel):
+    flag: bool
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("return_type", "handler_result", "expected_json", "uses_type_adapter_cache"),
+    [
+        pytest.param(
+            _PydanticDataclassItem,
+            _PydanticDataclassItem(sku="nvme-1", qty=5),
+            {"sku": "NVME-1", "qty": 5},
+            False,
+            id="dataclass-field-serializer",
+        ),
+        pytest.param(
+            list[_ReturnProbeModel],
+            [{"tag": "ram", "count": 2}],
+            [{"tag": "ram", "count": 2}],
+            True,
+            id="list-model-return",
+        ),
+        pytest.param(
+            dict[str, _ReturnProbeModel],
+            {"slot0": _ReturnProbeModel(tag="cpu", count=1)},
+            {"slot0": {"tag": "cpu", "count": 1}},
+            True,
+            id="dict-model-return",
+        ),
+        pytest.param(
+            _ReturnProbeModel | _ReturnProbeAltModel,
+            _ReturnProbeAltModel(flag=True),
+            {"flag": True},
+            True,
+            id="union-model-return",
+        ),
+        pytest.param(
+            _CustomCoreSchemaBody,
+            _CustomCoreSchemaBody(label="beta"),
+            {"label": "beta"},
+            True,
+            id="custom-schema-return",
+        ),
+    ],
+)
+async def test_fastapi_compiled_route_compound_pydantic_response_serializer_and_cache(
+    return_type: Any,
+    handler_result: Any,
+    expected_json: Any,
+    uses_type_adapter_cache: bool,
+) -> None:
+    """Verify _build_response_serializer handles compound Pydantic returns via shared TypeAdapter cache."""
+
+    async def get_value() -> Any:
+        return handler_result
+
+    get_value.__annotations__ = {"return": return_type}
+    routes = [
+        SimpleNamespace(
+            path="/value",
+            endpoint=get_value,
+            methods=["GET"],
+            status_code=200,
+            name="get_value",
+            dependant=None,
+            body_field=None,
+            response_field=None,
+        )
+    ]
+    app = SimpleNamespace(
+        routes=routes,
+        user_middleware=[],
+        exception_handlers={},
+        dependency_overrides={},
+        openapi_url="/openapi.json",
+        openapi=lambda: {"openapi": "3.1.0", "info": {"title": "Return API", "version": "1.0.0"}, "paths": {}},
+        state=SimpleNamespace(),
+        router=SimpleNamespace(routes=routes, default_response_class=None),
+    )
+    plugin = VertebraPlugin(app)
+    table = RouteCompiler().compile(app)
+    matched = table.match("GET", "/value")
+    assert matched is not None
+    compiled = plugin.compiled_routes[matched.handler_id]
+    assert compiled.has_unsupported_response_model is False
+    assert compiled.response_serializer is not None
+
+    if uses_type_adapter_cache:
+        assert return_type in _pydantic_mod._TYPE_ADAPTER_CACHE
+        assert get_pydantic_type_adapter(return_type) is _pydantic_mod._TYPE_ADAPTER_CACHE[return_type]
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    scope = AsgiScope.from_parts(method="GET", path="/value")
+    res = await dispatch_handler_direct(
+        compiled,
+        scope=scope,
+        path_params={},
+        body=b"",
+        receive=noop_receive,
+        send=noop_send,
+    )
+    assert res is not None
+    status, _headers, resp_body = res
+    assert status == 200
+    assert decode_json(bytes(resp_body)) == expected_json

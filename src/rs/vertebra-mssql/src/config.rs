@@ -11,6 +11,7 @@ use vertebra_db::{
     AuthType, CloudSqlDialer, CloudSqlInstanceUri, ConnectOptions, EndpointTarget, IpType, TlsMode,
 };
 
+use crate::browser::{SQL_BROWSER_UDP_PORT, validate_instance_name};
 use crate::errors::{MssqlError, MssqlErrorKind};
 
 /// Default SQL Server TCP port (`1433`).
@@ -146,7 +147,9 @@ impl MssqlCloudSqlConfig {
 pub struct MssqlClientConfig {
     pub dsn: String,
     pub host: String,
-    pub port: u16,
+    pub port: Option<u16>,
+    pub instance_name: Option<String>,
+    pub browser_port: u16,
     pub database: String,
     pub user: String,
     pub password: String,
@@ -180,6 +183,8 @@ impl Clone for MssqlClientConfig {
             dsn: self.dsn.clone(),
             host: self.host.clone(),
             port: self.port,
+            instance_name: self.instance_name.clone(),
+            browser_port: self.browser_port,
             database: self.database.clone(),
             user: self.user.clone(),
             password: self.password.clone(),
@@ -210,6 +215,8 @@ impl std::fmt::Debug for MssqlClientConfig {
         f.debug_struct("MssqlClientConfig")
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("instance_name", &self.instance_name)
+            .field("browser_port", &self.browser_port)
             .field("database", &self.database)
             .field("user", &self.user)
             .field("password", &"[REDACTED]")
@@ -232,11 +239,28 @@ impl std::fmt::Debug for MssqlClientConfig {
 
 impl std::fmt::Display for MssqlClientConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "mssql://{}:[REDACTED]@{}:{}/{}",
-            self.user, self.host, self.port, self.database
-        )
+        match (self.port, &self.instance_name) {
+            (Some(port), Some(inst)) => write!(
+                f,
+                "mssql://{}:[REDACTED]@{}:{}/{}?instance_name={}",
+                self.user, self.host, port, self.database, inst
+            ),
+            (Some(port), None) => write!(
+                f,
+                "mssql://{}:[REDACTED]@{}:{}/{}",
+                self.user, self.host, port, self.database
+            ),
+            (None, Some(inst)) => write!(
+                f,
+                "mssql://{}:[REDACTED]@{}\\{}/{}",
+                self.user, self.host, inst, self.database
+            ),
+            (None, None) => write!(
+                f,
+                "mssql://{}:[REDACTED]@{}/{}",
+                self.user, self.host, self.database
+            ),
+        }
     }
 }
 
@@ -245,7 +269,9 @@ impl Default for MssqlClientConfig {
         Self {
             dsn: "mssql://localhost:1433/master".to_string(),
             host: "127.0.0.1".to_string(),
-            port: DEFAULT_MSSQL_PORT,
+            port: Some(DEFAULT_MSSQL_PORT),
+            instance_name: None,
+            browser_port: SQL_BROWSER_UDP_PORT,
             database: "master".to_string(),
             user: "sa".to_string(),
             password: String::new(),
@@ -353,9 +379,17 @@ impl MssqlClientConfig {
     }
 
     fn validate_fields(&self) -> Result<(), MssqlError> {
-        if self.port == 0 {
+        if self.port == Some(0) {
             return Err(MssqlError::config(
                 "MSSQL TCP port must be between 1 and 65535",
+            ));
+        }
+        if let Some(ref inst) = self.instance_name {
+            validate_instance_name(inst)?;
+        }
+        if self.port.is_none() && self.instance_name.is_none() && self.cloudsql.is_none() {
+            return Err(MssqlError::config(
+                "MSSQL port is required unless instance_name or cloudsql is configured",
             ));
         }
         for (field, value) in [
@@ -403,6 +437,9 @@ impl MssqlClientConfig {
         let mut cfg = TiberiusConfig::new();
         cfg.host(host);
         cfg.port(port);
+        if let Some(ref inst) = self.instance_name {
+            cfg.instance_name(inst);
+        }
         cfg.database(&self.database);
         cfg.application_name(&self.application_name);
         if let Some(ref token) = self.effective_aad_token() {
@@ -516,6 +553,12 @@ impl MssqlClientConfig {
     /// Parse a SQL Server DSN and validate its fields, leaving the TLS profile check to the
     /// caller so keyword overrides of the encryption mode are applied first.
     pub(crate) fn parse_dsn(dsn: &str) -> Result<Self, MssqlError> {
+        let (cfg, _) = Self::parse_dsn_with_explicit_port(dsn)?;
+        Ok(cfg)
+    }
+
+    /// Parse a SQL Server DSN and return `(config, explicit_port_in_dsn)`.
+    pub(crate) fn parse_dsn_with_explicit_port(dsn: &str) -> Result<(Self, bool), MssqlError> {
         let trimmed = dsn.trim();
         if trimmed.is_empty() {
             return Err(MssqlError::config("MSSQL DSN must not be empty"));
@@ -530,6 +573,7 @@ impl MssqlClientConfig {
             dsn: trimmed.to_string(),
             ..Self::default()
         };
+        let mut explicit_port = false;
 
         let rest = if let Some(stripped) = trimmed.strip_prefix("mssql+vertebra://") {
             stripped
@@ -572,17 +616,42 @@ impl MssqlClientConfig {
         };
 
         if !host_port.is_empty() {
-            if let Some((h, p_str)) = host_port.rsplit_once(':') {
-                if !h.is_empty() {
-                    cfg.host = h.trim_matches(['[', ']']).to_string();
+            let (raw_host_inst, port_str_opt) = if let Some(rest_after_open) =
+                host_port.strip_prefix('[')
+            {
+                let Some((inside_brackets, after_close)) = rest_after_open.split_once(']') else {
+                    return Err(MssqlError::config(format!(
+                        "invalid MSSQL IPv6 host `{host_port}` in DSN: missing closing `]`"
+                    )));
+                };
+                if let Some((before_colon, port_s)) = after_close.rsplit_once(':') {
+                    (format!("{inside_brackets}{before_colon}"), Some(port_s))
+                } else {
+                    (format!("{inside_brackets}{after_close}"), None)
                 }
-                if !p_str.is_empty() {
-                    cfg.port = p_str.parse::<u16>().map_err(|_| {
-                        MssqlError::config(format!("invalid MSSQL TCP port `{p_str}` in DSN"))
-                    })?;
-                }
+            } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+                (h.to_string(), Some(p_str))
             } else {
-                cfg.host = host_port.trim_matches(['[', ']']).to_string();
+                (host_port.to_string(), None)
+            };
+
+            if !raw_host_inst.is_empty() {
+                let (parsed_host, parsed_instance) = split_host_instance(&raw_host_inst)?;
+                if !parsed_host.is_empty() {
+                    cfg.host = parsed_host;
+                }
+                if let Some(inst) = parsed_instance {
+                    cfg.instance_name = Some(inst);
+                }
+            }
+            if let Some(p_str) = port_str_opt
+                && !p_str.is_empty()
+            {
+                let parsed_port = p_str.parse::<u16>().map_err(|_| {
+                    MssqlError::config(format!("invalid MSSQL TCP port `{p_str}` in DSN"))
+                })?;
+                cfg.port = Some(parsed_port);
+                explicit_port = true;
             }
         }
 
@@ -616,6 +685,18 @@ impl MssqlClientConfig {
                     "applicationintent" | "application_intent" => {
                         cfg.read_only_intent = val.eq_ignore_ascii_case("readonly");
                     }
+                    "instance_name" | "instance" => {
+                        let validated = validate_instance_name(&val)?;
+                        if let Some(ref existing) = cfg.instance_name {
+                            if !existing.eq_ignore_ascii_case(&validated) {
+                                return Err(MssqlError::config(format!(
+                                    "conflicting MSSQL instance names `{existing}` and `{validated}` in DSN"
+                                )));
+                            }
+                        } else {
+                            cfg.instance_name = Some(validated);
+                        }
+                    }
                     "connect_timeout" | "login_timeout" => {
                         if let Ok(secs) = val.parse::<u64>() {
                             cfg.connect_timeout = Duration::from_secs(secs.max(1));
@@ -643,9 +724,38 @@ impl MssqlClientConfig {
             }
         }
 
+        if !explicit_port && cfg.instance_name.is_some() {
+            cfg.port = None;
+        }
+
         cfg.validate_fields()?;
-        Ok(cfg)
+        Ok((cfg, explicit_port))
     }
+}
+
+/// Split an optional `host\instance` (or `%5C`-escaped) endpoint into `(host, instance_name)`.
+pub fn split_host_instance(raw_host: &str) -> Result<(String, Option<String>), MssqlError> {
+    let normalized = raw_host.replace("%5C", "\\").replace("%5c", "\\");
+    let Some((host_part, inst_part)) = normalized.split_once('\\') else {
+        return Ok((normalized, None));
+    };
+    if inst_part.contains('\\') {
+        return Err(MssqlError::config(format!(
+            "invalid MSSQL host\\instance `{raw_host}`: multiple backslashes are not allowed"
+        )));
+    }
+    if host_part.trim().is_empty() {
+        return Err(MssqlError::config(format!(
+            "invalid MSSQL host\\instance `{raw_host}`: host must not be empty"
+        )));
+    }
+    if inst_part.trim().is_empty() {
+        return Err(MssqlError::config(format!(
+            "invalid MSSQL host\\instance `{raw_host}`: instance name must not be empty"
+        )));
+    }
+    let validated_inst = validate_instance_name(inst_part)?;
+    Ok((host_part.to_string(), Some(validated_inst)))
 }
 
 fn validate_pem_bytes(field: &str, bytes: &[u8]) -> Result<(), MssqlError> {
@@ -703,7 +813,8 @@ mod tests {
         assert_eq!(cfg.user, "sa");
         assert_eq!(cfg.password, "Str0ng!Pass");
         assert_eq!(cfg.host, "sql.example.internal");
-        assert_eq!(cfg.port, 14330);
+        assert_eq!(cfg.port, Some(14330));
+        assert_eq!(cfg.instance_name, None);
         assert_eq!(cfg.database, "sales");
         assert_eq!(cfg.encryption, MssqlEncryptionMode::Strict);
         assert!(cfg.trust_server_certificate);
@@ -786,5 +897,79 @@ mod tests {
         .to_string();
         assert!(message.contains("`compatible`"), "{message}");
         assert!(message.contains("`strict`"), "{message}");
+    }
+
+    #[test]
+    fn named_instance_dsn_parsing_validation_and_tiberius_forwarding() {
+        let backslash =
+            MssqlClientConfig::from_dsn(r"mssql://sa:pw@myhost\SQLEXPRESS/mydb").unwrap();
+        assert_eq!(backslash.host, "myhost");
+        assert_eq!(backslash.instance_name.as_deref(), Some("SQLEXPRESS"));
+        assert_eq!(backslash.port, None);
+        assert_eq!(backslash.database, "mydb");
+        assert_eq!(
+            format!("{backslash}"),
+            r"mssql://sa:[REDACTED]@myhost\SQLEXPRESS/mydb"
+        );
+
+        let escaped =
+            MssqlClientConfig::from_dsn("mssql://sa:pw@myhost%5CSQLEXPRESS/mydb").unwrap();
+        assert_eq!(escaped.host, "myhost");
+        assert_eq!(escaped.instance_name.as_deref(), Some("SQLEXPRESS"));
+        assert_eq!(escaped.port, None);
+
+        let query_only =
+            MssqlClientConfig::from_dsn("mssql://sa:pw@myhost/mydb?instance_name=SQLEXPRESS")
+                .unwrap();
+        assert_eq!(query_only.host, "myhost");
+        assert_eq!(query_only.instance_name.as_deref(), Some("SQLEXPRESS"));
+        assert_eq!(query_only.port, None);
+
+        let explicit_port =
+            MssqlClientConfig::from_dsn("mssql://sa:pw@myhost:50000/mydb?instance_name=SQLEXPRESS")
+                .unwrap();
+        assert_eq!(explicit_port.host, "myhost");
+        assert_eq!(explicit_port.instance_name.as_deref(), Some("SQLEXPRESS"));
+        assert_eq!(explicit_port.port, Some(50000));
+        assert_eq!(
+            format!("{explicit_port}"),
+            "mssql://sa:[REDACTED]@myhost:50000/mydb?instance_name=SQLEXPRESS"
+        );
+
+        let same_case_insensitive = MssqlClientConfig::from_dsn(
+            r"mssql://sa:pw@myhost\SQLEXPRESS/mydb?instance=sqlexpress",
+        )
+        .unwrap();
+        assert_eq!(
+            same_case_insensitive.instance_name.as_deref(),
+            Some("SQLEXPRESS")
+        );
+        assert_eq!(same_case_insensitive.port, None);
+
+        let _tib_cfg = backslash.to_tiberius_config("myhost", 51433, false);
+
+        for invalid_dsn in [
+            r"mssql://sa:pw@myhost\/mydb",
+            r"mssql://sa:pw@\SQLEXPRESS/mydb",
+            r"mssql://sa:pw@a\b\c/mydb",
+            r"mssql://sa:pw@myhost\INST_A/mydb?instance_name=INST_B",
+            "mssql://sa:pw@myhost/mydb?instance_name=INST_A&instance=INST_B",
+            "mssql://sa:pw@myhost:0/mydb?instance_name=SQLEXPRESS",
+        ] {
+            let err = MssqlClientConfig::from_dsn(invalid_dsn)
+                .expect_err("invalid named instance DSN must fail");
+            assert_eq!(err.kind, MssqlErrorKind::Interface, "{invalid_dsn}: {err}");
+        }
+
+        let missing_port_and_instance = MssqlClientConfig {
+            port: None,
+            instance_name: None,
+            cloudsql: None,
+            ..MssqlClientConfig::default()
+        };
+        let err = missing_port_and_instance
+            .validate()
+            .expect_err("missing port without instance_name or cloudsql must fail");
+        assert_eq!(err.kind, MssqlErrorKind::Interface);
     }
 }

@@ -230,6 +230,8 @@ class DuckDBConfig(BaseDatabaseConfig, frozen=True):
     """Minimum number of pooled DuckDB cursors per worker."""
     pool_max_size: int = 10
     """Maximum number of pooled DuckDB cursors per worker."""
+    pool_recycle_seconds: int | None = None
+    """Optional maximum idle lifetime in seconds before a pooled DuckDB connection is recycled."""
     statement_cache_size: int = 256
     """Maximum number of prepared analytical statements cached per worker."""
     broker: Any = None

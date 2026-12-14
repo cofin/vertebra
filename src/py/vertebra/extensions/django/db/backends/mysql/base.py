@@ -45,6 +45,8 @@ __all__ = ("DatabaseWrapper", "MySQLCursorWrapper")
 class MySQLCursorWrapper(_FormatCursorWrapper):
     """Cursor wrapper translating Django ``%s`` placeholders to ``?`` outside string literals and comments."""
 
+    __slots__ = ()
+
     def execute(self, query: str, args: Any = None) -> Any:
         """Execute query with translated placeholders."""
         translated = _format_to_qmark(query) if args is not None else query

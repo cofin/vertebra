@@ -1,9 +1,8 @@
 """SQLAlchemy asyncio DBAPI adapter wrapping standalone ``vertebra.db.dbapi`` connections."""
 
-import collections
 import inspect
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy.connectors.asyncio import (
@@ -13,7 +12,8 @@ from sqlalchemy.connectors.asyncio import (
     AsyncAdapt_dbapi_ss_cursor,
     AsyncAdapt_terminate,
 )
-from sqlalchemy.util.concurrency import await_
+from sqlalchemy.util import EMPTY_DICT
+from sqlalchemy.util.concurrency import await_, in_greenlet
 
 import vertebra.db.dbapi._sync as dbapi_sync
 from vertebra.db.dbapi._async import AsyncDBAPIModule
@@ -61,9 +61,90 @@ _logger = logging.getLogger(__name__)
 class SQLAlchemyAsyncCursor(AsyncAdapt_dbapi_cursor):
     """SQLAlchemy asyncio cursor adapting native async cursors with synchronous ``setinputsizes``."""
 
-    __slots__ = ()
+    __slots__ = ("_rows_list", "_row_idx")
 
     _awaitable_cursor_close: bool = True
+    _rows_list: list[Any]
+    _row_idx: int
+
+    def __init__(self, adapt_connection: AsyncAdapt_dbapi_connection) -> None:
+        """Initialize the cursor with an indexed list row buffer."""
+        self._adapt_connection = adapt_connection
+        self._connection = adapt_connection._connection
+        self._cursor = self._aenter_cursor(self._make_new_cursor(self._connection))
+        self._soft_closed_memoized = EMPTY_DICT
+        self._rows_list = []
+        self._row_idx = 0
+
+    def close(self) -> None:
+        """Clear buffered rows and close the underlying cursor when not soft-closed."""
+        self._rows_list = []
+        self._row_idx = 0
+        raw_cursor: Any = self._cursor
+        if raw_cursor is None or bool(self._soft_closed_memoized):
+            return
+        if not self._awaitable_cursor_close:
+            raw_cursor.close()
+        elif in_greenlet():
+            await_(raw_cursor.close())
+
+    def fetchone(self) -> Any | None:
+        """Return the next buffered row or ``None`` when exhausted."""
+        idx = self._row_idx
+        rows = self._rows_list
+        if idx < len(rows):
+            row = rows[idx]
+            next_idx = idx + 1
+            if next_idx >= len(rows):
+                self._rows_list = []
+                self._row_idx = 0
+            else:
+                self._row_idx = next_idx
+            return row
+        return None
+
+    def fetchmany(self, size: int | None = None) -> list[Any]:
+        """Return up to ``size`` buffered rows."""
+        if size is None:
+            size = self.arraysize
+        if size <= 0:
+            return []
+        idx = self._row_idx
+        rows = self._rows_list
+        total = len(rows)
+        if idx >= total:
+            return []
+        end = idx + size
+        if idx == 0 and end >= total:
+            self._rows_list = []
+            self._row_idx = 0
+            return rows
+        batch = rows[idx:end]
+        if end >= total:
+            self._rows_list = []
+            self._row_idx = 0
+        else:
+            self._row_idx = end
+        return batch
+
+    def fetchall(self) -> Sequence[Any]:
+        """Return all remaining buffered rows and clear the buffer."""
+        rows = self._rows_list
+        idx = self._row_idx
+        self._rows_list = []
+        self._row_idx = 0
+        if idx == 0:
+            return rows
+        return rows[idx:]
+
+    def __iter__(self) -> Iterator[Any]:
+        """Iterate remaining buffered rows, preserving position on early break."""
+        while self._row_idx < len(self._rows_list):
+            idx = self._row_idx
+            self._row_idx = idx + 1
+            yield self._rows_list[idx]
+        self._rows_list = []
+        self._row_idx = 0
 
     def _aenter_cursor(self, cursor: Any) -> Any:
         """Return the cursor unchanged; Vertebra cursors need no asynchronous entry."""
@@ -99,10 +180,14 @@ class SQLAlchemyAsyncCursor(AsyncAdapt_dbapi_cursor):
         """Advance to the next result set and buffer returned rows."""
         try:
             has_next = await_(self._cursor.nextset())
-            if has_next and self._cursor.description and not self.server_side:
-                self._rows = collections.deque(await_(self._cursor.fetchall()))
-            elif not has_next and not self.server_side:
-                self._rows.clear()
+            if not self.server_side:
+                description: Any = self._cursor.description
+                if has_next and description is not None:
+                    fetched = await_(self._cursor.fetchall())
+                    self._rows_list = fetched if type(fetched) is list else list(fetched)
+                else:
+                    self._rows_list = []
+                self._row_idx = 0
         except Exception as error:
             _logger.debug("SQLAlchemy async cursor operation failed", exc_info=True)
             self._adapt_connection._handle_exception(error)
@@ -122,9 +207,11 @@ class SQLAlchemyAsyncCursor(AsyncAdapt_dbapi_cursor):
             if not self.server_side:
                 description: Any = self._cursor.description
                 if description is not None:
-                    self._rows = collections.deque(await self._cursor.fetchall())
+                    fetched = await self._cursor.fetchall()
+                    self._rows_list = fetched if type(fetched) is list else list(fetched)
                 else:
-                    self._rows.clear()
+                    self._rows_list = []
+                self._row_idx = 0
             return result
 
     async def _executemany_async(
@@ -137,9 +224,11 @@ class SQLAlchemyAsyncCursor(AsyncAdapt_dbapi_cursor):
             if not self.server_side:
                 description: Any = self._cursor.description
                 if description is not None:
-                    self._rows = collections.deque(await self._cursor.fetchall())
+                    fetched = await self._cursor.fetchall()
+                    self._rows_list = fetched if type(fetched) is list else list(fetched)
                 else:
-                    self._rows.clear()
+                    self._rows_list = []
+                self._row_idx = 0
             return result
 
 
