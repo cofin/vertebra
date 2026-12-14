@@ -1,9 +1,8 @@
 """Unified Pydantic v2 runtime inspection and bounded TypeAdapter cache."""
 
-import dataclasses
 import threading
 from types import GenericAlias
-from typing import Annotated, Any, ClassVar, Final, TypeAliasType, get_args, get_origin
+from typing import Annotated, Any, ClassVar, Final, NewType, TypeAliasType, get_args, get_origin
 
 from vertebra.typing import PYDANTIC_INSTALLED, MissingDependencyError
 from vertebra.utils.module_loader import import_optional_attr
@@ -15,8 +14,15 @@ __all__ = (
     "get_pydantic_type_adapter",
     "get_pydantic_validator",
     "has_pydantic_core_schema",
-    "is_pydantic_dataclass_type",
     "is_pydantic_schema_type",
+)
+
+_PYDANTIC_CLASS_ATTRS: Final[tuple[str, ...]] = (
+    "__pydantic_core_schema__",
+    "__pydantic_validator__",
+    "__pydantic_serializer__",
+    "__get_pydantic_core_schema__",
+    "__pydantic_complete__",
 )
 
 _TYPE_ADAPTER_CACHE_MAX_SIZE: Final[int] = 1024
@@ -106,15 +112,6 @@ def has_pydantic_core_schema(target_type: Any) -> bool:
     )
 
 
-def is_pydantic_dataclass_type(target_type: Any) -> bool:
-    """Return True when ``target_type`` is a ``@pydantic.dataclasses.dataclass`` class."""
-    return (
-        isinstance(target_type, type)
-        and dataclasses.is_dataclass(target_type)
-        and hasattr(target_type, "__pydantic_validator__")
-    )
-
-
 def is_pydantic_schema_type(target_type: Any) -> bool:
     """Return True when ``target_type`` is a Pydantic schema class, compound annotation, or custom core-schema type."""
     if not PYDANTIC_INSTALLED:
@@ -133,9 +130,12 @@ def _is_pydantic_schema_type_inner(target_type: Any, seen: set[int]) -> bool:
     while True:
         if isinstance(current, TypeAliasType):
             unwrapped = unwrap_type_alias(current)
-            if unwrapped is current:
+            if unwrapped is current or isinstance(unwrapped, TypeAliasType):
                 return False
             current = unwrapped
+            continue
+        if isinstance(current, NewType):
+            current = current.__supertype__
             continue
         if get_origin(current) is Annotated:
             annotated_args = get_args(current)
@@ -152,14 +152,16 @@ def _is_pydantic_schema_type_inner(target_type: Any, seen: set[int]) -> bool:
         seen.add(current_id)
 
     if isinstance(current, type):
-        return hasattr(current, "__pydantic_validator__") or hasattr(current, "__get_pydantic_core_schema__")
+        return any(hasattr(current, attr) for attr in _PYDANTIC_CLASS_ATTRS)
 
     origin = get_origin(current)
     if origin is None:
         return False
-    if isinstance(origin, type) and (
-        hasattr(origin, "__pydantic_validator__") or hasattr(origin, "__get_pydantic_core_schema__")
-    ):
+    if isinstance(origin, TypeAliasType):
+        unwrapped_origin = unwrap_type_alias(origin)
+        if unwrapped_origin is not origin and _is_pydantic_schema_type_inner(unwrapped_origin, seen):
+            return True
+    elif isinstance(origin, type) and any(hasattr(origin, attr) for attr in _PYDANTIC_CLASS_ATTRS):
         return True
     return any(
         _is_pydantic_schema_type_inner(arg, seen)

@@ -2813,6 +2813,58 @@ pub fn hydrate_one_vectorcall<'py>(
     }
 }
 
+fn can_use_pydantic_list_shortcut<'py>(
+    py: Python<'py>,
+    schema_type: &Bound<'py, PyAny>,
+    entry: &TypeDispatchEntry,
+    rows_arg: &Bound<'py, PyAny>,
+) -> PyResult<bool> {
+    // SAFETY: `py` witnesses the attached GIL and `schema_type.as_ptr()` is a valid `PyObject*`.
+    if unsafe { ffi::PyType_Check(schema_type.as_ptr()) == 0 } {
+        return Ok(true);
+    }
+    let has_class_validator = entry
+        .get_or_init_pydantic_validate_python(py, schema_type)?
+        .is_some();
+    for item_res in rows_arg.try_iter()? {
+        let item = item_res?;
+        let ptr = item.as_ptr();
+        // SAFETY: `py` witnesses the attached GIL and `ptr` is a live `PyObject*` owned by `item`.
+        if unsafe { ffi::PyDict_CheckExact(ptr) != 0 } {
+            continue;
+        }
+        // SAFETY: `py` witnesses the attached GIL; `ptr` and `schema_type` are valid `PyObject*`s.
+        let is_same = unsafe { ffi::PyObject_IsInstance(ptr, schema_type.as_ptr()) };
+        if is_same < 0 {
+            return Err(PyErr::fetch(py));
+        }
+        if is_same != 0 {
+            continue;
+        }
+        // SAFETY: `py` witnesses the attached GIL and `ptr` is a valid borrowed `PyObject*`.
+        let is_seq = unsafe { ffi::PyTuple_Check(ptr) != 0 || ffi::PyList_Check(ptr) != 0 };
+        if is_seq {
+            return Ok(false);
+        }
+        if !has_class_validator {
+            // SAFETY: `py` witnesses the attached GIL and `ptr` is a valid borrowed `PyObject*`.
+            let is_primitive = unsafe {
+                ptr == ffi::Py_None()
+                    || ffi::PyBool_Check(ptr) != 0
+                    || ffi::PyLong_CheckExact(ptr) != 0
+                    || ffi::PyFloat_CheckExact(ptr) != 0
+                    || ffi::PyUnicode_CheckExact(ptr) != 0
+                    || ffi::PyBytes_CheckExact(ptr) != 0
+            };
+            if is_primitive {
+                continue;
+            }
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// Hydrate a sequence of database rows (`list`/`tuple` of `dict`, `tuple`, `Record`, or ORM objects) into `list[schema_type]`.
 #[pyfunction]
 #[pyo3(signature = (schema_type, rows, columns=None))]
@@ -2824,23 +2876,25 @@ pub fn hydrate_rows_vectorcall<'py>(
 ) -> PyResult<Bound<'py, PyList>> {
     let dispatch_box = lookup_or_create_dispatch_box(py, schema_type)?;
     let entry = &dispatch_box.get().entry;
+    let mut rows_source = rows.clone();
+    let explicit_columns = columns.is_some_and(|c| !c.is_none());
     if entry.kind == DispatchKind::Pydantic
-        && columns.is_none()
+        && !explicit_columns
         && let Some(list_val) = entry.get_or_init_pydantic_list_validate_python(py, schema_type)?
     {
-        let rows_arg: Bound<'py, PyAny> = if let Ok(list) = rows.cast::<PyList>() {
+        let rows_arg: Bound<'py, PyAny> = if let Ok(list) = rows_source.cast::<PyList>() {
             if list.is_empty() {
                 return Ok(PyList::empty(py));
             }
-            rows.clone()
-        } else if let Ok(tuple) = rows.cast::<PyTuple>() {
+            rows_source.clone()
+        } else if let Ok(tuple) = rows_source.cast::<PyTuple>() {
             if tuple.is_empty() {
                 return Ok(PyList::empty(py));
             }
-            rows.clone()
+            rows_source.clone()
         } else {
             let materialized = PyList::empty(py);
-            for item_res in rows.try_iter()? {
+            for item_res in rows_source.try_iter()? {
                 materialized.append(item_res?)?;
             }
             if materialized.is_empty() {
@@ -2848,10 +2902,12 @@ pub fn hydrate_rows_vectorcall<'py>(
             }
             materialized.into_any()
         };
-        let validated = list_val.bind(py).call1((rows_arg,))?;
-        return Ok(validated.cast_into::<PyList>()?);
+        if can_use_pydantic_list_shortcut(py, schema_type, entry, &rows_arg)? {
+            let validated = list_val.bind(py).call1((rows_arg,))?;
+            return Ok(validated.cast_into::<PyList>()?);
+        }
+        rows_source = rows_arg;
     }
-    let explicit_columns = columns.is_some_and(|c| !c.is_none());
     let kwnames = normalize_columns_tuple_with_entry(py, columns, schema_type, entry)?;
     let plan = build_column_permutation_plan(py, entry, schema_type, &kwnames);
     if explicit_columns && matches!(plan, ColumnPermutationPlan::Keywords) {
@@ -2868,7 +2924,7 @@ pub fn hydrate_rows_vectorcall<'py>(
     // owned hydrated pointer at `i < len` (decref'ing `out_list` on error), and
     // `Bound::from_owned_ptr` adopts the populated `PyList*`.
     unsafe {
-        let rows_ptr = rows.as_ptr();
+        let rows_ptr = rows_source.as_ptr();
         if ffi::PyList_Check(rows_ptr) != 0 {
             let snapshot = PyListSnapshot {
                 items: snapshot_pylist_items(py, rows_ptr),
@@ -2933,7 +2989,7 @@ pub fn hydrate_rows_vectorcall<'py>(
     }
 
     let out = PyList::empty(py);
-    for item_res in rows.try_iter()? {
+    for item_res in rows_source.try_iter()? {
         let item = item_res?;
         // SAFETY: `py` witnesses the attached GIL and `item.as_ptr()` is a valid borrowed
         // `PyObject*` kept alive by `item` for `hydrate_single_item`.
@@ -3017,6 +3073,7 @@ fn hash_kwnames_tuple(py: Python<'_>, kwnames: &Bound<'_, PyTuple>) -> PyResult<
     for i in 0..n {
         // SAFETY: `i < n` is in bounds of live `PyTuple` `kwnames`.
         let item_ptr = unsafe { ffi::PyTuple_GET_ITEM(kwnames_ptr, i as ffi::Py_ssize_t) };
+        // SAFETY: `py` witnesses the attached GIL and `item_ptr` is a non-null borrowed `PyObject*` inside live `kwnames`.
         let item = unsafe { Bound::from_borrowed_ptr(py, item_ptr) };
         let s = item
             .cast::<PyString>()
@@ -3114,6 +3171,7 @@ fn lookup_in_mro<'py>(
         }
         // SAFETY: `dict_ptr` is a freshly owned `PyObject*` from `PyType_GetDict`.
         let dict_bound = unsafe { Bound::from_owned_ptr(py, dict_ptr) };
+        // SAFETY: `py` witnesses the attached GIL and `dict_bound` holds a live owned `PyObject*`.
         if unsafe { ffi::PyDict_Check(dict_bound.as_ptr()) == 0 } {
             continue;
         }
@@ -3212,9 +3270,11 @@ impl OrmExtractionPlan {
         for (i, expected) in self.field_names.iter().enumerate() {
             // SAFETY: `i < kwnames.len()` is in bounds of live `PyTuple` `kwnames`.
             let item_ptr = unsafe { ffi::PyTuple_GET_ITEM(kwnames_ptr, i as ffi::Py_ssize_t) };
+            // SAFETY: `py` witnesses the attached GIL and `item_ptr` is a non-null borrowed element of live `kwnames`.
             if unsafe { ffi::PyUnicode_Check(item_ptr) == 0 } {
                 return false;
             }
+            // SAFETY: `PyUnicode_Check(item_ptr) != 0` was just verified and `item_ptr` stays alive via `kwnames`.
             let s =
                 unsafe { Bound::from_borrowed_ptr(py, item_ptr).cast_into_unchecked::<PyString>() };
             if s.to_str().ok() != Some(expected.as_str()) {
@@ -3265,6 +3325,7 @@ fn compile_orm_extraction_plan<'py>(
     for i in 0..n {
         // SAFETY: `i < n` is in bounds of live `PyTuple` `kwnames`.
         let key_ptr = unsafe { ffi::PyTuple_GET_ITEM(kwnames_ptr, i as ffi::Py_ssize_t) };
+        // SAFETY: `py` witnesses the attached GIL and `key_ptr` is a non-null borrowed element of `kwnames`.
         let key_bound = unsafe { Bound::from_borrowed_ptr(py, key_ptr) };
         let name = key_bound
             .cast::<PyString>()
@@ -3406,6 +3467,7 @@ fn sa_unloaded_contains<'py>(
     };
     // SAFETY: `unloaded_set.as_ptr()` and `key_ptr` are live `PyObject*` references under `py`.
     if unsafe { ffi::PyAnySet_Check(unloaded_set.as_ptr()) != 0 } {
+        // SAFETY: `PyAnySet_Check` succeeded above and `key_ptr` is a valid hashable `PyObject*` under `py`.
         let rc = unsafe { ffi::PySet_Contains(unloaded_set.as_ptr(), key_ptr) };
         return match rc {
             1 => Ok(true),
@@ -3413,6 +3475,7 @@ fn sa_unloaded_contains<'py>(
             _ => Err(PyErr::fetch(py)),
         };
     }
+    // SAFETY: `py` witnesses the attached GIL and `key_ptr` is a live borrowed `PyObject*`.
     let key_bound = unsafe { Bound::from_borrowed_ptr(py, key_ptr) };
     unloaded_set.contains(&key_bound)
 }
@@ -3425,12 +3488,15 @@ fn mapping_or_dict_contains<'py>(
 ) -> PyResult<bool> {
     // SAFETY: `container.as_ptr()` and `key_ptr` are live `PyObject*` references under `py`.
     if unsafe { ffi::PyDict_Check(container.as_ptr()) != 0 } {
+        // SAFETY: `container.as_ptr()` is a valid `PyDict*` and `key_ptr` is a live `PyObject*` under `py`.
         if let Some(val_ptr) = unsafe { dict_get_item_ref(py, container.as_ptr(), key_ptr)? } {
+            // SAFETY: `dict_get_item_ref` returned a freshly owned reference to release.
             unsafe { ffi::Py_DECREF(val_ptr) };
             return Ok(true);
         }
         return Ok(false);
     }
+    // SAFETY: `py` witnesses the attached GIL and `key_ptr` is a live borrowed `PyObject*`.
     let key_bound = unsafe { Bound::from_borrowed_ptr(py, key_ptr) };
     container.contains(&key_bound)
 }
@@ -3454,6 +3520,7 @@ fn django_relation_is_cached<'py>(
         let state_opt: Option<Bound<'py, PyAny>> = if !inst_dict_ptr.is_null() {
             // SAFETY: `inst_dict_ptr` is a valid `PyDict*` under `py`.
             unsafe { dict_get_item_ref(py, inst_dict_ptr, intern!(py, "_state").as_ptr())? }
+                // SAFETY: `p` is a non-null freshly owned `PyObject*` from `dict_get_item_ref`.
                 .map(|p| unsafe { Bound::from_owned_ptr(py, p) })
         } else {
             // SAFETY: `orm_ptr` is a live `PyObject*` under `py`.
@@ -3472,6 +3539,7 @@ fn django_relation_is_cached<'py>(
                     intern!(py, "_prefetched_objects_cache").as_ptr(),
                 )?
             }
+            // SAFETY: `p` is a non-null freshly owned `PyObject*` from `dict_get_item_ref`.
             .map(|p| unsafe { Bound::from_owned_ptr(py, p) })
         } else {
             None
@@ -3482,6 +3550,7 @@ fn django_relation_is_cached<'py>(
                 .and_then(|s| s.getattr(intern!(py, "_prefetched_objects_cache")).ok())
         })
         .or_else(|| {
+            // SAFETY: `py` witnesses the attached GIL and `orm_ptr` is a live borrowed `PyObject*`.
             let orm_bound = unsafe { Bound::from_borrowed_ptr(py, orm_ptr) };
             orm_bound
                 .getattr(intern!(py, "_prefetched_objects_cache"))
@@ -3542,6 +3611,7 @@ unsafe fn hydrate_orm_with_plan<'py>(
         // a fresh owned `PyDict*` or NULL with `AttributeError` on slotted objects.
         let dict_ptr = unsafe { ffi::PyObject_GenericGetDict(orm_ptr, ptr::null_mut()) };
         if dict_ptr.is_null() {
+            // SAFETY: `py` witnesses the attached GIL when clearing the pending `AttributeError`.
             unsafe { ffi::PyErr_Clear() };
             OwnedPyPtr(ptr::null_mut())
         } else {
@@ -3551,6 +3621,7 @@ unsafe fn hydrate_orm_with_plan<'py>(
         OwnedPyPtr(ptr::null_mut())
     };
     let inst_dict_ptr =
+        // SAFETY: `_inst_dict_guard.0` is a live non-null owned `PyObject*` when `!is_null()`.
         if !_inst_dict_guard.0.is_null() && unsafe { ffi::PyDict_Check(_inst_dict_guard.0) != 0 } {
             _inst_dict_guard.0
         } else {
@@ -3568,6 +3639,7 @@ unsafe fn hydrate_orm_with_plan<'py>(
         let strategy = plan.strategies[i];
         match strategy {
             FieldExtractKind::DictFirstScalar | FieldExtractKind::DictFirstPlain => {
+                // SAFETY: `inst_dict_ptr` is a verified `PyDict*` and `key_ptr` is a live `PyObject*` under `py`.
                 if !inst_dict_ptr.is_null()
                     && let Some(val_ptr) = unsafe { dict_get_item_ref(py, inst_dict_ptr, key_ptr)? }
                 {
@@ -6696,6 +6768,117 @@ class DeferredOrmItem:
                 .extract()
                 .unwrap();
             assert_eq!(after_rc, baseline_rc);
+        });
+    }
+
+    #[test]
+    fn test_hydrate_rows_vectorcall_pydantic_skips_shortcut_for_non_dict_rows() {
+        Python::attach(|py| {
+            let m = run_py_module(
+                py,
+                r#"
+from collections.abc import Mapping
+import pydantic
+from pydantic import BaseModel
+
+class ItemModel(BaseModel):
+    id: int
+    name: str
+
+@pydantic.dataclasses.dataclass
+class ItemPydanticDc:
+    id: int
+    name: str
+
+class RowMappingDouble(Mapping):
+    def __init__(self, id, name):
+        self._data = {"id": id, "name": name}
+    def __getitem__(self, key):
+        return self._data[key]
+    def __iter__(self):
+        return iter(self._data)
+    def __len__(self):
+        return len(self._data)
+
+class OrmItem:
+    def __init__(self, id, name):
+        self.id = id
+        self.name = name
+"#,
+                "test_pyd_batch_non_dict_mod",
+            );
+
+            for schema_name in ["ItemModel", "ItemPydanticDc"] {
+                let schema_cls = m.getattr(schema_name).unwrap();
+                let mapping_row = m
+                    .getattr("RowMappingDouble")
+                    .unwrap()
+                    .call1((1i64, "map"))
+                    .unwrap();
+                let orm_row = m.getattr("OrmItem").unwrap().call1((2i64, "orm")).unwrap();
+                let tuple_row = (3i64, "tup");
+
+                let mapping_batch = PyList::new(py, [&mapping_row]).unwrap();
+                let res_mapping =
+                    hydrate_rows_vectorcall(py, &schema_cls, mapping_batch.as_any(), None).unwrap();
+                assert_eq!(res_mapping.len(), 1);
+                assert_eq!(
+                    res_mapping
+                        .get_item(0)
+                        .unwrap()
+                        .getattr("name")
+                        .unwrap()
+                        .extract::<String>()
+                        .unwrap(),
+                    "map"
+                );
+
+                let orm_batch = PyList::new(py, [&orm_row]).unwrap();
+                let res_orm =
+                    hydrate_rows_vectorcall(py, &schema_cls, orm_batch.as_any(), None).unwrap();
+                assert_eq!(res_orm.len(), 1);
+                assert_eq!(
+                    res_orm
+                        .get_item(0)
+                        .unwrap()
+                        .getattr("name")
+                        .unwrap()
+                        .extract::<String>()
+                        .unwrap(),
+                    "orm"
+                );
+
+                let tuple_batch = PyList::new(py, [tuple_row]).unwrap();
+                let res_tuple =
+                    hydrate_rows_vectorcall(py, &schema_cls, tuple_batch.as_any(), None).unwrap();
+                assert_eq!(res_tuple.len(), 1);
+                assert_eq!(
+                    res_tuple
+                        .get_item(0)
+                        .unwrap()
+                        .getattr("name")
+                        .unwrap()
+                        .extract::<String>()
+                        .unwrap(),
+                    "tup"
+                );
+
+                let locals = PyDict::new(py);
+                locals.set_item("src", mapping_batch).unwrap();
+                let gen_obj = py.eval(c"(r for r in src)", None, Some(&locals)).unwrap();
+                let res_gen = hydrate_rows_vectorcall(py, &schema_cls, &gen_obj, None).unwrap();
+                assert_eq!(res_gen.len(), 1);
+                assert_eq!(
+                    res_gen
+                        .get_item(0)
+                        .unwrap()
+                        .getattr("id")
+                        .unwrap()
+                        .extract::<i64>()
+                        .unwrap(),
+                    1
+                );
+            }
         });
     }
 }

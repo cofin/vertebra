@@ -4,7 +4,7 @@ import operator
 import re
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Any, Final, NewType, TypeAliasType, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import parse_qsl
 
 import msgspec
@@ -17,11 +17,14 @@ from vertebra.framework.params._markers import (
     ParamValidationError,
     RawBody,
     _constraint_signature,
+    _extract_pydantic_validation_entries,
     _parse_msgspec_error,
+    _pydantic_dec_hook,
 )
 from vertebra.framework.params._multipart import decode_multipart_body, is_multipart_upload_annotation
 from vertebra.framework.security._surface import _parse_cookies
-from vertebra.utils.serializers import TypeCodecRegistry, get_pydantic_type_adapter
+from vertebra.utils.serializers import TypeCodecRegistry
+from vertebra.utils.serializers._pydantic import is_pydantic_schema_type
 
 if TYPE_CHECKING:
     from vertebra._vertebra import Request
@@ -459,7 +462,7 @@ def compile_request_params(
         if decl.skip_validation:
             continue
 
-        if not needs_custom_dec_hook and _contains_custom_pydantic_param_type(decl.annotation):
+        if not needs_custom_dec_hook and is_pydantic_schema_type(decl.annotation):
             needs_custom_dec_hook = True
 
         field_name = f"p_{idx}"
@@ -583,47 +586,6 @@ def _build_constrained_field_type(annotation: Any, marker: "ParameterKwarg | Non
     return _attach_merged_meta(annotation, marker._msgspec_meta())
 
 
-def _contains_custom_pydantic_param_type(annotation: Any, seen: set[int] | None = None) -> bool:
-    """Return True when ``annotation`` or a nested arm/element defines a Pydantic validator or core schema."""
-    if seen is None:
-        seen = set()
-    obj_id = id(annotation)
-    if obj_id in seen:
-        return False
-    seen.add(obj_id)
-
-    if isinstance(annotation, TypeAliasType):
-        return _contains_custom_pydantic_param_type(annotation.__value__, seen)
-    if isinstance(annotation, NewType):
-        return _contains_custom_pydantic_param_type(annotation.__supertype__, seen)
-
-    origin = get_origin(annotation)
-    if origin is Annotated:
-        args = get_args(annotation)
-        return bool(args) and _contains_custom_pydantic_param_type(args[0], seen)
-    if isinstance(origin, TypeAliasType):
-        return _contains_custom_pydantic_param_type(origin.__value__, seen) or any(
-            _contains_custom_pydantic_param_type(arg, seen)
-            for arg in get_args(annotation)
-            if arg is not type(None) and arg is not Ellipsis
-        )
-
-    if isinstance(annotation, type):
-        return hasattr(annotation, "__get_pydantic_core_schema__") or hasattr(annotation, "__pydantic_validator__")
-
-    if origin is not None:
-        if isinstance(origin, type) and (
-            hasattr(origin, "__get_pydantic_core_schema__") or hasattr(origin, "__pydantic_validator__")
-        ):
-            return True
-        return any(
-            _contains_custom_pydantic_param_type(arg, seen)
-            for arg in get_args(annotation)
-            if arg is not type(None) and arg is not Ellipsis
-        )
-    return False
-
-
 def _build_dec_hook(type_decoders: TypeDecodersInput) -> Callable[[type[Any], Any], Any]:
     """Build a msgspec ``dec_hook`` evaluating ``type_decoders`` before Pydantic lax decoding."""
     if isinstance(type_decoders, Mapping):
@@ -646,14 +608,7 @@ def _build_dec_hook(type_decoders: TypeDecodersInput) -> Callable[[type[Any], An
                 if predicate(target_type):
                     return decoder(target_type, obj)
 
-        validator = getattr(target_type, "__pydantic_validator__", None)
-        if validator is not None:
-            return validator.validate_python(obj, strict=False)
-        if hasattr(target_type, "__get_pydantic_core_schema__"):
-            return get_pydantic_type_adapter(target_type).validate_python(obj, strict=False)
-
-        msg = f"Objects of type {target_type!r} are not supported"
-        raise NotImplementedError(msg)
+        return _pydantic_dec_hook(target_type, obj)
 
     return _dec_hook
 
@@ -721,48 +676,6 @@ def _resolve_missing_skip_validation(decl: "ParamDeclaration") -> Any:
         errors=({"key": decl.wire_name, "message": message, "source": decl.location},),
         status_code=400,
     )
-
-
-def _format_pydantic_loc(loc: Sequence[Any], *, prefix: str | None = None) -> str | None:
-    """Format a Pydantic ``ValidationError`` ``loc`` tuple into bracketed dot notation."""
-    parts: list[str] = [prefix] if prefix else []
-    for segment in loc:
-        if isinstance(segment, int) and not isinstance(segment, bool):
-            if parts:
-                parts[-1] = f"{parts[-1]}[{segment}]"
-            else:
-                parts.append(f"[{segment}]")
-        else:
-            parts.append(str(segment))
-    return ".".join(parts) if parts else None
-
-
-def _extract_pydantic_validation_entries(
-    exc: BaseException,
-    *,
-    source: str,
-    prefix: str | None = None,
-) -> tuple[dict[str, Any], ...] | None:
-    """Extract structured Litestar-compatible error entries from a Pydantic ``ValidationError``."""
-    if type(exc).__name__ != "ValidationError":
-        return None
-    errors_fn = getattr(exc, "errors", None)
-    if not callable(errors_fn):
-        return None
-    raw_errors: Any = errors_fn()
-    if not raw_errors:
-        return None
-    entries: list[dict[str, Any]] = []
-    for item in raw_errors:
-        entry: dict[str, Any] = {
-            "message": str(item.get("msg", "")),
-            "source": source,
-        }
-        key = _format_pydantic_loc(item.get("loc", ()), prefix=prefix)
-        if key is not None:
-            entry["key"] = key
-        entries.append(entry)
-    return tuple(entries) if entries else None
 
 
 def _build_param_validation_error(

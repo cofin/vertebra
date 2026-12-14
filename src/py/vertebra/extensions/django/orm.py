@@ -42,24 +42,19 @@ def model_to_struct[T](
     if isinstance(instance, Mapping):
         if vectorcall_ok:
             return hydrate_one_vectorcall(struct_type, instance, field_names)
-        if is_pydantic_model(target_cls) and not dataclasses.is_dataclass(target_cls):
-            validator = cast("Any", struct_type).__pydantic_validator__
-            if fields is not None:
-                projected = {name: instance[name] for name in field_names if name in instance}
-                return cast("T", validator.validate_python(projected))
-            payload = instance if type(instance) is dict else dict(instance)
-            return cast("T", validator.validate_python(payload))
-        if hasattr(target_cls, "__pydantic_validator__"):
-            dc_payload = (
-                instance
-                if (type(instance) is dict and fields is None)
-                else (
-                    {name: instance[name] for name in field_names if name in instance}
-                    if field_names
-                    else dict(instance)
+        validator = getattr(target_cls, "__pydantic_validator__", None)
+        if validator is not None:
+            is_dc = dataclasses.is_dataclass(target_cls)
+            if fields is None and not is_dc:
+                payload = instance if type(instance) is dict else dict(instance)
+                return cast("T", validator.validate_python(payload))
+            if fields is not None or is_dc:
+                projected = (
+                    instance
+                    if (type(instance) is dict and fields is None)
+                    else {name: instance[name] for name in field_names if name in instance}
                 )
-            )
-            return cast("T", cast("Any", struct_type).__pydantic_validator__.validate_python(dc_payload))
+                return cast("T", validator.validate_python(projected))
         if is_struct_type(target_cls):
             if fields is not None:
                 return to_schema(
@@ -71,7 +66,7 @@ def model_to_struct[T](
         return struct_type(**data)
 
     if vectorcall_ok:
-        rust_no_lazy_load = _prepare_vectorcall_lazy_check(instance, field_names, no_lazy_load=no_lazy_load)
+        rust_no_lazy_load = _prepare_batch_vectorcall_lazy_check((instance,), field_names, no_lazy_load=no_lazy_load)
         return cast(
             "T",
             orm_to_struct_vectorcall(struct_type, instance, field_names, no_lazy_load=rust_no_lazy_load),
@@ -79,18 +74,11 @@ def model_to_struct[T](
 
     if no_lazy_load:
         _check_django_lazy_loads(instance, field_names, check_deferred=True)
-    if is_pydantic_model(target_cls) and not dataclasses.is_dataclass(target_cls):
-        validator = cast("Any", struct_type).__pydantic_validator__
-        if fields is None:
+    validator = getattr(target_cls, "__pydantic_validator__", None)
+    if validator is not None:
+        if fields is None and is_pydantic_model(target_cls) and not dataclasses.is_dataclass(target_cls):
             return cast("T", validator.validate_python(instance, from_attributes=True))
         return cast("T", validator.validate_python({name: getattr(instance, name) for name in field_names}))
-    if hasattr(target_cls, "__pydantic_validator__"):
-        return cast(
-            "T",
-            cast("Any", struct_type).__pydantic_validator__.validate_python(
-                {name: getattr(instance, name) for name in field_names}
-            ),
-        )
     if is_struct_type(target_cls):
         if fields is not None:
             return to_schema({name: getattr(instance, name) for name in field_names}, schema_type=struct_type)
@@ -120,16 +108,10 @@ def models_to_structs[T](
         for item in items:
             _check_django_lazy_loads(item, field_names, check_deferred=True)
     target_cls: Any = struct_type
-    if is_pydantic_model(target_cls) and not dataclasses.is_dataclass(target_cls):
-        adapter = get_pydantic_type_adapter(GenericAlias(list, (struct_type,)))
-        if fields is None:
-            return cast("list[T]", adapter.validate_python(items, from_attributes=True))
-        return cast(
-            "list[T]",
-            adapter.validate_python([{name: getattr(inst, name) for name in field_names} for inst in items]),
-        )
     if hasattr(target_cls, "__pydantic_validator__"):
         adapter = get_pydantic_type_adapter(GenericAlias(list, (struct_type,)))
+        if fields is None and is_pydantic_model(target_cls) and not dataclasses.is_dataclass(target_cls):
+            return cast("list[T]", adapter.validate_python(items, from_attributes=True))
         return cast(
             "list[T]",
             adapter.validate_python([{name: getattr(inst, name) for name in field_names} for inst in items]),
@@ -356,26 +338,6 @@ def _check_django_lazy_loads(
         if isinstance(getattr(model_cls, name, None), property):
             continue
         raise LazyLoadError(f"Cannot access unloaded Django attribute '{name}' with no_lazy_load=True")
-
-
-def _prepare_vectorcall_lazy_check(
-    instance: Any,
-    field_names: tuple[str, ...],
-    *,
-    no_lazy_load: bool,
-) -> bool:
-    """Enforce Django relation checks ahead of C-API vectorcall and return the Rust ``no_lazy_load`` flag."""
-    if not no_lazy_load or getattr(instance, "_state", None) is None:
-        return no_lazy_load
-    model_cls = type(instance)
-    if hasattr(model_cls, "_meta"):
-        _, cached_relations, prefetched_relations = _django_lazy_plan(model_cls, field_names)
-        if not cached_relations and not prefetched_relations:
-            return True
-        _check_django_lazy_loads(instance, field_names, check_deferred=True)
-        return False
-    _check_django_lazy_loads(instance, field_names, check_deferred=True)
-    return False
 
 
 def _prepare_batch_vectorcall_lazy_check(

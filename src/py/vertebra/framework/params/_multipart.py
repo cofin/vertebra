@@ -22,7 +22,12 @@ import msgspec
 
 from vertebra._vertebra import parse_multipart_body
 from vertebra.framework._exceptions import PayloadTooLargeException
-from vertebra.framework.params._markers import ParamValidationError, _parse_msgspec_error
+from vertebra.framework.params._markers import (
+    ParamValidationError,
+    _extract_pydantic_validation_entries,
+    _parse_msgspec_error,
+    _pydantic_dec_hook,
+)
 from vertebra.utils.module_loader import import_module
 from vertebra.utils.serializers import get_pydantic_type_adapter
 from vertebra.utils.serializers._pydantic import get_pydantic_validator, is_pydantic_schema_type
@@ -464,17 +469,6 @@ def _build_model_payload(
     return payload
 
 
-def _multipart_dec_hook(target_type: type[Any], obj: Any) -> Any:
-    """Decode nested Pydantic types encountered inside ``msgspec.convert`` during multipart binding."""
-    validator = get_pydantic_validator(target_type)
-    if validator is not None:
-        return validator.validate_python(obj, strict=False)
-    if hasattr(target_type, "__get_pydantic_core_schema__"):
-        return get_pydantic_type_adapter(target_type).validate_python(obj, strict=False)
-    msg = f"Objects of type {target_type!r} are not supported"
-    raise NotImplementedError(msg)
-
-
 def _convert_structured_payload(payload: dict[str, Any], target_type: Any, non_none: Any) -> Any:
     """Validate and convert an assembled multipart dictionary into ``target_type``."""
     try:
@@ -483,26 +477,14 @@ def _convert_structured_payload(payload: dict[str, Any], target_type: Any, non_n
             return pyd_validator.validate_python(payload, strict=False)
         if is_pydantic_schema_type(target_type):
             return get_pydantic_type_adapter(target_type).validate_python(payload, strict=False)
-        return msgspec.convert(payload, type=target_type, strict=False, dec_hook=_multipart_dec_hook)
+        return msgspec.convert(payload, type=target_type, strict=False, dec_hook=_pydantic_dec_hook)
     except (msgspec.ValidationError, msgspec.DecodeError, ValueError, TypeError) as exc:
-        if type(exc).__name__ == "ValidationError":
-            errors_fn = getattr(exc, "errors", None)
-            if callable(errors_fn):
-                raw_errors: Any = errors_fn()
-                if raw_errors:
-                    entries = tuple(
-                        {
-                            "message": str(item.get("msg", "")),
-                            "source": "body",
-                            **({"key": ".".join(str(seg) for seg in item.get("loc", ()))} if item.get("loc") else {}),
-                        }
-                        for item in raw_errors
-                    )
-                    raise ParamValidationError(
-                        entries[0]["message"],
-                        errors=entries,
-                        status_code=400,
-                    ) from exc
+        if (entries := _extract_pydantic_validation_entries(exc, source="body")) is not None:
+            raise ParamValidationError(
+                entries[0]["message"],
+                errors=entries,
+                status_code=400,
+            ) from exc
         raw_message = str(exc)
         if isinstance(exc, msgspec.ValidationError):
             clean_message, key = _parse_msgspec_error(raw_message)

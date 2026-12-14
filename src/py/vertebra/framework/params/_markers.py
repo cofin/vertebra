@@ -2,14 +2,13 @@
 
 import functools
 import re
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NewType, TypeVar
+from collections.abc import Sequence
+from typing import Annotated, Any, Final, Literal, NewType, TypeVar
 
 import msgspec
 
 from vertebra.typing import Empty, VertebraError
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
+from vertebra.utils.serializers._pydantic import get_pydantic_type_adapter, get_pydantic_validator
 
 __all__ = (
     "Body",
@@ -36,7 +35,10 @@ __all__ = (
     "SkipValidation",
     "URLEncodedBody",
     "_constraint_signature",
+    "_extract_pydantic_validation_entries",
+    "_format_pydantic_loc",
     "_parse_msgspec_error",
+    "_pydantic_dec_hook",
 )
 
 type ParameterLocation = Literal["path", "query", "header", "cookie", "body"]
@@ -367,3 +369,56 @@ def _parse_msgspec_error(raw_message: str) -> tuple[str, str | None]:
         return clean_message, key
 
     return clean_message, (at_path or None)
+
+
+def _format_pydantic_loc(loc: Sequence[Any], *, prefix: str | None = None) -> str | None:
+    """Format a Pydantic ``ValidationError`` ``loc`` tuple into bracketed dot notation."""
+    parts: list[str] = [prefix] if prefix else []
+    for segment in loc:
+        if isinstance(segment, int) and not isinstance(segment, bool):
+            if parts:
+                parts[-1] = f"{parts[-1]}[{segment}]"
+            else:
+                parts.append(f"[{segment}]")
+        else:
+            parts.append(str(segment))
+    return ".".join(parts) if parts else None
+
+
+def _extract_pydantic_validation_entries(
+    exc: BaseException,
+    *,
+    source: str,
+    prefix: str | None = None,
+) -> tuple[dict[str, Any], ...] | None:
+    """Extract structured Litestar-compatible error entries from a Pydantic ``ValidationError``."""
+    if type(exc).__name__ != "ValidationError":
+        return None
+    errors_fn = getattr(exc, "errors", None)
+    if not callable(errors_fn):
+        return None
+    raw_errors: Any = errors_fn()
+    if not raw_errors:
+        return None
+    entries: list[dict[str, Any]] = []
+    for item in raw_errors:
+        entry: dict[str, Any] = {
+            "message": str(item.get("msg", "")),
+            "source": source,
+        }
+        key = _format_pydantic_loc(item.get("loc", ()), prefix=prefix)
+        if key is not None:
+            entry["key"] = key
+        entries.append(entry)
+    return tuple(entries) if entries else None
+
+
+def _pydantic_dec_hook(target_type: type[Any], obj: Any) -> Any:
+    """Decode Pydantic models, dataclasses, or custom core-schema types inside ``msgspec.convert``."""
+    validator = get_pydantic_validator(target_type)
+    if validator is not None:
+        return validator.validate_python(obj, strict=False)
+    if hasattr(target_type, "__get_pydantic_core_schema__"):
+        return get_pydantic_type_adapter(target_type).validate_python(obj, strict=False)
+    msg = f"Objects of type {target_type!r} are not supported"
+    raise NotImplementedError(msg)

@@ -2060,3 +2060,40 @@ def test_multipart_fallback_request_and_pydantic_model() -> None:
     with pytest.raises(ParamValidationError) as missing_exc:
         decode_multipart_body(FallbackRequest(b"", {}), UploadFile)
     assert missing_exc.value.status_code == 400
+
+
+def test_multipart_nested_pydantic_sequence_validation_uses_bracketed_loc_key() -> None:
+    """Verify multipart nested Pydantic ValidationError paths emit bracketed items[0].name keys."""
+    pytest.importorskip("pydantic")
+    from pydantic import BaseModel, Json
+
+    from vertebra.utils.serializers import encode_json_bytes
+
+    class ItemInput(BaseModel):
+        name: str
+
+    class BatchUpload(BaseModel):
+        items: list[Json[ItemInput]]
+
+    boundary = "----MultipartBracketLoc99"
+    bad_item = encode_json_bytes({"wrong": 1})
+    body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="items"\r\n'
+        "Content-Type: application/json\r\n\r\n"
+        f"{bad_item.decode()}\r\n"
+        f"--{boundary}--\r\n"
+    ).encode()
+
+    class FallbackRequest:
+        def __init__(self, raw_body: bytes, headers: dict[str, str]) -> None:
+            self.body = raw_body
+            self.headers = headers
+
+    with pytest.raises(ParamValidationError) as exc_info:
+        decode_multipart_body(
+            FallbackRequest(body, {"content-type": f"multipart/form-data; boundary={boundary}"}),
+            BatchUpload,
+        )
+    assert exc_info.value.status_code == 400
+    assert any(err.get("key") == "items[0].name" for err in exc_info.value.errors)

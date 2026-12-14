@@ -1,10 +1,10 @@
 """Handler dispatch specification compilation, invoker builders, and protocol wrappers."""
 
 import asyncio
-import contextlib
 import contextvars
 import functools
 import inspect
+import logging
 import types
 from collections.abc import AsyncIterable, Callable, Iterator, Mapping, Sequence
 from datetime import timedelta
@@ -1603,6 +1603,9 @@ def _prepare_cache_write(
     return response, payload, ttl
 
 
+_CACHE_LOGGER = logging.getLogger(__name__)
+
+
 def _wrap_response_cache_spec(spec: HandlerSpec, route_cache: CompiledRouteCache) -> HandlerSpec:
     """Wrap a compiled ``HandlerSpec`` invoker with sync-memory or async store response caching."""
     base_invoker = spec.invoker
@@ -1629,8 +1632,10 @@ def _wrap_response_cache_spec(spec: HandlerSpec, route_cache: CompiledRouteCache
                 cached_resp = _build_cached_hit_response(raw_cached, request.request_id)
                 if cached_resp is not None:
                     return cached_resp
-                with contextlib.suppress(Exception):
+                try:
                     memory_state.delete(key)
+                except Exception:
+                    _CACHE_LOGGER.debug("Failed to delete malformed cached response for %r", key, exc_info=True)
             raw = base_invoker(request)
             result, payload, ttl = _prepare_cache_write(
                 raw,
@@ -1659,8 +1664,10 @@ def _wrap_response_cache_spec(spec: HandlerSpec, route_cache: CompiledRouteCache
             cached_resp = _build_cached_hit_response(raw_cached, request.request_id)
             if cached_resp is not None:
                 return cached_resp
-            with contextlib.suppress(Exception):
+            try:
                 await store.delete(key)
+            except Exception:
+                _CACHE_LOGGER.debug("Failed to delete malformed cached response for %r", key, exc_info=True)
         if base_is_async:
             raw = await base_invoker(request)
         elif base_in_thread:

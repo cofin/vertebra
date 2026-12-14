@@ -49,7 +49,6 @@ from vertebra.utils.serializers._pydantic import (
     get_pydantic_type_adapter,
     get_pydantic_validator,
     has_pydantic_core_schema,
-    is_pydantic_dataclass_type,
     is_pydantic_schema_type,
 )
 from vertebra.utils.text import camelize, kebabize, snake_case
@@ -1220,8 +1219,6 @@ def test_pydantic_helpers_and_recursive_schema_inspection() -> None:
     assert has_pydantic_core_schema(_SamplePydanticModel) is True
     assert has_pydantic_core_schema(_CustomCoreSchemaValue) is True
     assert has_pydantic_core_schema(_SampleDataclass) is False
-    assert is_pydantic_dataclass_type(_SamplePydanticDataclass) is True
-    assert is_pydantic_dataclass_type(_SampleDataclass) is False
     assert is_pydantic_schema_type(_SamplePydanticModel) is True
     assert is_pydantic_schema_type(_SamplePydanticDataclass) is True
     assert is_pydantic_schema_type(_CustomCoreSchemaValue) is True

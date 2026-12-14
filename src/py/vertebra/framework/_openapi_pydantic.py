@@ -1,15 +1,15 @@
 """Native Pydantic v2 detection, forward-ref rebuild, and batched OpenAPI JSON Schema generation."""
 
-import contextlib
 import dataclasses
 import inspect
-import types
+import logging
 import typing
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Annotated, Any, Literal, TypeAliasType
 
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import get_pydantic_type_adapter
+from vertebra.utils.serializers._pydantic import is_pydantic_schema_type
 from vertebra.utils.type_guards import unwrap_type_alias
 
 __all__ = (
@@ -20,75 +20,7 @@ __all__ = (
 )
 
 SchemaMode = Literal["validation", "serialization"]
-
-_PYDANTIC_CLASS_ATTRS: tuple[str, ...] = (
-    "__pydantic_core_schema__",
-    "__pydantic_validator__",
-    "__pydantic_serializer__",
-    "__get_pydantic_core_schema__",
-    "__pydantic_complete__",
-)
-_PYDANTIC_CONTAINER_ORIGINS: tuple[Any, ...] = (
-    typing.Union,
-    types.UnionType,
-    list,
-    tuple,
-    set,
-    frozenset,
-    dict,
-    Sequence,
-    Mapping,
-    Iterable,
-)
-
-
-def _has_pydantic_class_marker(candidate: type[Any]) -> bool:
-    """Return True when ``candidate`` exposes a Pydantic v2 schema or codec attribute."""
-    return any(hasattr(candidate, attr) for attr in _PYDANTIC_CLASS_ATTRS)
-
-
-def _is_pydantic_schema_type_inner(annotation: Any, seen: set[int]) -> bool:
-    """Recursively inspect ``annotation`` for Pydantic v2 markers with cycle protection."""
-    obj_id = id(annotation)
-    if obj_id in seen:
-        return False
-    seen.add(obj_id)
-
-    if isinstance(annotation, TypeAliasType):
-        unwrapped = unwrap_type_alias(annotation)
-        if unwrapped is annotation or isinstance(unwrapped, TypeAliasType):
-            return False
-        return _is_pydantic_schema_type_inner(unwrapped, seen)
-
-    origin = typing.get_origin(annotation)
-    if origin is Annotated:
-        annotated_args = typing.get_args(annotation)
-        if not annotated_args:
-            return False
-        return _is_pydantic_schema_type_inner(annotated_args[0], seen)
-
-    if inspect.isclass(annotation):
-        return _has_pydantic_class_marker(annotation)
-
-    if origin is not None:
-        if _is_pydantic_schema_type_inner(origin, seen):
-            return True
-        if origin in _PYDANTIC_CONTAINER_ORIGINS:
-            return any(
-                _is_pydantic_schema_type_inner(arg, seen) for arg in typing.get_args(annotation) if arg is not Ellipsis
-            )
-
-    return False
-
-
-def is_pydantic_schema_type(annotation: Any) -> bool:
-    """Return True when ``annotation`` contains or resolves to a Pydantic v2 schema type.
-
-    Inspects ``BaseModel`` subclasses, ``@pydantic.dataclasses.dataclass`` types, custom
-    ``__get_pydantic_core_schema__`` types, PEP 695 ``TypeAliasType`` aliases, ``Annotated``
-    wrappers, unions, and generic containers without importing ``pydantic``.
-    """
-    return _is_pydantic_schema_type_inner(annotation, set())
+_LOGGER = logging.getLogger(__name__)
 
 
 def _rebuild_pydantic_types_inner(annotation: Any, seen: set[int]) -> None:
@@ -116,14 +48,18 @@ def _rebuild_pydantic_types_inner(annotation: Any, seen: set[int]) -> None:
         if getattr(annotation, "__pydantic_complete__", True) is False:
             model_rebuild = getattr(annotation, "model_rebuild", None)
             if callable(model_rebuild):
-                with contextlib.suppress(Exception):
+                try:
                     model_rebuild(raise_errors=False)
+                except (AttributeError, NameError, TypeError, ValueError, RuntimeError):
+                    _LOGGER.debug("Pydantic model_rebuild failed for %r", annotation, exc_info=True)
             elif dataclasses.is_dataclass(annotation) and hasattr(annotation, "__pydantic_validator__"):
                 pydantic_dc = import_optional("pydantic.dataclasses")
                 rebuild_dataclass = getattr(pydantic_dc, "rebuild_dataclass", None)
                 if callable(rebuild_dataclass):
-                    with contextlib.suppress(Exception):
+                    try:
                         rebuild_dataclass(annotation, raise_errors=False)
+                    except (AttributeError, NameError, TypeError, ValueError, RuntimeError):
+                        _LOGGER.debug("Pydantic rebuild_dataclass failed for %r", annotation, exc_info=True)
 
         generic_meta = getattr(annotation, "__pydantic_generic_metadata__", None)
         if isinstance(generic_meta, Mapping):
