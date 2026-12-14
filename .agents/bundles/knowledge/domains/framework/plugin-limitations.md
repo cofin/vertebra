@@ -83,6 +83,12 @@ sources:
   - id: src-framework-static-py
     resource: repo:src/py/vertebra/framework/static.py
     title: StaticFilesPlugin and SPAPlugin Python fallback middleware
+  - id: src-framework-negotiation-py
+    resource: repo:src/py/vertebra/framework/_negotiation.py
+    title: Pure-stdlib RFC 9110 Accept and Accept-Encoding negotiation helpers
+  - id: src-middleware-builtin-py
+    resource: repo:src/py/vertebra/framework/middleware/_builtin.py
+    title: Python fallback CompressionMiddleware optional Brotli and Zstd codecs
 ---
 
 # Built-In Plugin Limitations
@@ -103,6 +109,7 @@ sources:
 - Custom `AuthorizationSnapshot` DI overrides are narrowed through `resolve_authorization(snap, sec_ctx.restrictions)` so route/credential restrictions are never bypassed; `StepUpGrantState.evidence_traits()` retains `purpose:<x>` traits, while bare `req.purpose` values do not match `evidence.methods` or `amr` directly [^src-server-guards-py] [^src-security-principal-py] [^src-security-step-up-py].
 - `cryptography>=42.0` is an optional extra (`vertebra-core[cryptography]`) rather than a core dependency; `KVSessionStore`/`SQLSpecSessionStore` multi-key account index and `rebind` updates are non-transactional across independent KV writes, `AsgiWebSocketRegistry` runs no background periodic recheck watcher, and OAuth handoff `ProviderTokenSet` encryption depends on a caller-configured secret protector [^src-pyproject-toml] [^src-security-sessions-py] [^src-asgi-ws-bridge-py] [^src-auth-oauth-accounts-py].
 - The `StaticFilesPlugin` and `SPAPlugin` Python fallback reads whole files and ignores `Range`, and under a plugin mounted at `/` protected names shadow native routes in both runtimes [^src-framework-static-py].
+- `CompressionMiddleware` delegates `Accept-Encoding` negotiation to `vertebra.framework._negotiation.accepts_encoding`, while runtime Brotli compression requires optional `brotli` or `brotlicffi` (absent in the default test `.venv`, causing `test_compression_middleware_cache.py` Brotli cases to skip) [^src-framework-negotiation-py] [^src-middleware-builtin-py].
 <!-- truth: end -->
 
 ## Operational Boundaries
@@ -137,4 +144,6 @@ Current plugin capabilities live in [Framework Subdomains](subdomains.md).
 [^src-auth-oauth-accounts-py]: `src/py/vertebra/framework/auth/oauth_accounts/services.py` — `OAuthAccountService` account ID generation and `ProviderTokenSet` storage.
 [^src-pyproject-toml]: `pyproject.toml` — Optional `cryptography` dependency extra declaration.
 [^src-framework-static-py]: `src/py/vertebra/framework/static.py` — `StaticFilesPlugin` and `SPAPlugin` Python fallback middleware.
+[^src-framework-negotiation-py]: `src/py/vertebra/framework/_negotiation.py` — Pure-stdlib RFC 9110 `Accept` and `Accept-Encoding` negotiation helpers.
+[^src-middleware-builtin-py]: `src/py/vertebra/framework/middleware/_builtin.py` — Python fallback `CompressionMiddleware` optional Brotli and Zstd codecs.
 [^limit-options]: `src/py/vertebra/framework/security/_config.py::RateLimitConfig` — Rate-limit key defaults and store policy.

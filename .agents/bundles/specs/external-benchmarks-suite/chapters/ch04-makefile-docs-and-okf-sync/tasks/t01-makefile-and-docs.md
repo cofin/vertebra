@@ -16,8 +16,8 @@ files:
   - Makefile
 tests: []
 estimated_loc: 25
-plan_revision: 3
-plan_commit: 78303f46
+plan_revision: 4
+plan_commit: 5a018240
 claimed_by: null
 claimed_at: null
 commit: null
@@ -45,8 +45,8 @@ Add `bench-pg-ablation` and `bench-external-check` targets to `Makefile`[^makefi
 
 ## Contracts & Edge Cases
 
-- `bench-pg-ablation`: depends on `build` and runs `uv run --no-sync --group bench --group postgres-bench python -m tools.benchmarks run -t pg-ablation -s http_arena_db ${BENCH_ARGS}`.
-- `bench-external-check`: runs offline pytest on `test_external_bench_drivers.py` and `test_external_benchmark_submissions.py`.
+- `bench-pg-ablation`: depends on `build` and runs `uv run --no-sync --group bench --group postgres-bench python -m tools.benchmarks run -t pg-ablation -s http_arena_db $${BENCH_ARGS:-}` (using the `.ONESHELL` `$${BENCH_ARGS:-}` idiom from `bench-run`).
+- `bench-external-check`: runs per-entry `mypy` across each standalone package under `tools/benchmarks/external/` followed by offline pytest on `test_external_bench_drivers.py` and `test_external_benchmark_submissions.py`.
 - Register both targets in `.PHONY` and `make help` descriptions.
 
 ## Test Matrix
@@ -63,6 +63,3 @@ make bench-external-check
 
 - `make bench-external-check` exits `0` offline.
 - `make help` lists `bench-pg-ablation` and `bench-external-check`.
-
-[^ch04-spec]: repo:.agents/bundles/specs/external-benchmarks-suite/chapters/ch04-makefile-docs-and-okf-sync/spec.md
-[^makefile]: repo:Makefile

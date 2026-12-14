@@ -17,19 +17,19 @@ replan_trigger: null
 current_task: "ch04:t01"
 planning_quality: standard
 planning_degraded_reason: null
-plan_revision: 3
-plan_commit: 78303f46
+plan_revision: 4
+plan_commit: 5a018240
 state_revision: 1
 last_verified_checkpoint: null
 last_reviewed_commit: null
 created_at: "2026-12-13T15:50:00Z"
 generated:
-  by: flow/0.26.0
-  at: "2026-12-13T15:50:00Z"
+  by: black-belt/0.3
+  at: "2026-12-13T22:25:00Z"
 verified:
-  - by: agent:spec-reviewer
-    at: "2026-12-13T16:12:00Z"
-    commit: 78303f46
+  - by: agent:bb-code-reviewer
+    at: "2026-12-13T22:45:00Z"
+    commit: 5a018240
 tags:
   - makefile
   - okf-docs
@@ -52,26 +52,27 @@ sources:
 # Chapter 04: Makefile Targets & OKF Knowledge Sync
 
 <!-- truth: start -->
-- `Makefile` adds `bench-pg-ablation` (runs 2D Postgres ablation matrix via `tools.benchmarks`) and `bench-external-check` (runs offline external submission + driver contract tests).
-- Public Zensical documentation under `docs/` and `zensical.toml` is intentionally excluded from this PR.
-- `.agents/bundles/knowledge/testing/benchmarks-and-free-threaded.md` and `.agents/bundles/knowledge/architecture/http/ingress-and-routing.md` are updated in present tense with `sources:` and `[^id]:` footnotes.
-- Chapter closeout runs `make lint-all`, `flow okf validate`, `make bench-external-check`, and `make check` before PR creation.
+- `Makefile` adds `bench-pg-ablation` (runs the PostgreSQL SHM ablation preset via `tools.benchmarks` with `$${BENCH_ARGS:-}`) and `bench-external-check` (runs per-entry `mypy` and offline external submission and driver contract tests).
+- Public Zensical documentation under `docs/` and `zensical.toml` is excluded from this PR.
+- `AGENTS.md`, `.agents/bundles/knowledge/workflow.md`, `.agents/bundles/knowledge/testing/benchmarks-and-free-threaded.md`, and `.agents/bundles/knowledge/architecture/http/ingress-and-routing.md` are updated in present tense using `sources:` frontmatter with inline `[^id]` citations and zero manual `[^id]:` body blocks.
+- Chapter closeout runs `make lint-all`, `make review-check`, `bb okf validate --strict`, `make bench-external-check`, and `make check` before PR creation.
 <!-- truth: end -->
 
 ## 1. Specification, Context & Provenance
 
-Chapter 04 delivers `R9` (`Makefile` targets and OKF knowledge updates) from the root spec[^root-spec] and closes `[0/3 files documented]`.
+Chapter 04 delivers `R9` (`Makefile` targets, `DOC-08` command sync, and OKF knowledge updates) from the root spec[^root-spec] and closes `[0/5 files documented]`.
 
 ## 2. Requirements, Concrete Contracts & Architecture
 
 ### Concrete Contracts
 
 - **`Makefile` (`Makefile`)**[^makefile]:
-  - `bench-pg-ablation`: depends on `build`, then executes `uv run --no-sync --group bench --group postgres-bench python -m tools.benchmarks run -t pg-ablation -s http_arena_db ${BENCH_ARGS}`.
-  - `bench-external-check`: runs offline `uv run --no-sync pytest src/py/tests/unit/tools/test_external_bench_drivers.py src/py/tests/unit/tools/test_external_benchmark_submissions.py -q --tb=short` (no Docker or live Postgres required).
-- **OKF Knowledge Chapters**[^okf-bench][^okf-http]:
-  - Update `benchmarks-and-free-threaded.md` with `AsyncpgWorldDriver` / `PsycopgAsyncWorldDriver`, `/fortunes` / `/async-db` endpoints, `8171`–`8178` targets, `tools/benchmarks/external/`, and `Makefile` targets.
-  - Update `ingress-and-routing.md` with `ServerConfig.server_header` (`VERTEBRA_SERVER_HEADER`) and `ServerConfig.h1_pipeline_flush` (`VERTEBRA_H1_PIPELINE_FLUSH`).
+  - `bench-pg-ablation`: depends on `build`, then executes `uv run --no-sync --group bench --group postgres-bench python -m tools.benchmarks run -t pg-ablation -s http_arena_db $${BENCH_ARGS:-}`.
+  - `bench-external-check`: runs per-entry `mypy` over each standalone submission under `tools/benchmarks/external/` plus offline `uv run --no-sync pytest src/py/tests/unit/tools/test_external_bench_drivers.py src/py/tests/unit/tools/test_external_benchmark_submissions.py -q --tb=short` (no Docker or live Postgres required).
+- **`AGENTS.md`, `workflow.md` & OKF Knowledge Chapters**[^okf-bench][^okf-http]:
+  - Add `bench-pg-ablation` and `bench-external-check` to `AGENTS.md` and `.agents/bundles/knowledge/workflow.md` (`DOC-08` parity with `Makefile`).
+  - Update `benchmarks-and-free-threaded.md` with `psycopg[binary,pool]` in `postgres-bench`, `AsyncpgWorldDriver` / `PsycopgAsyncWorldDriver`, SQLSpec `ProxyAsyncConfig` SHM ablation (`8171`–`8175`), `/fortunes` / `/async-db` endpoints, lean `tools/benchmarks/external/` packages (`http_arena`, `the_benchmarker`, `techempower`), and `Makefile` targets.
+  - Update `ingress-and-routing.md` with `ServerConfig.server_header` (`VERTEBRA_SERVER_HEADER`), `dispatch_request` `apply_server_header`, and `ServerConfig.h1_pipeline_flush` (`VERTEBRA_H1_PIPELINE_FLUSH`).
 
 ### Non-Goals / Out-of-Scope
 
@@ -80,35 +81,30 @@ Chapter 04 delivers `R9` (`Makefile` targets and OKF knowledge updates) from the
 
 ### Failure Modes & Invariants
 
-- `flow okf validate` must report `0 errors` after updating OKF knowledge chapters.
+- `bb okf validate --strict` reports `0 errors` after updating OKF knowledge chapters.
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Chapter 04 owns the 3 non-public files listed in root `spec.md` Section 3 (`Makefile`, `.agents/bundles/knowledge/testing/benchmarks-and-free-threaded.md`, `.agents/bundles/knowledge/architecture/http/ingress-and-routing.md`).
+Chapter 04 owns the 5 files listed in root `spec.md` Section 3 (`Makefile`, `AGENTS.md`, `.agents/bundles/knowledge/workflow.md`, `.agents/bundles/knowledge/testing/benchmarks-and-free-threaded.md`, `.agents/bundles/knowledge/architecture/http/ingress-and-routing.md`).
 
 ## 4. Requirement-to-Task Traceability Matrix
 
 | Requirement | Task | Files / Tests |
 | --- | --- | --- |
 | `R9` `Makefile` targets | `ch04:t01` | `Makefile` |
-| `R9` OKF knowledge sync & PR gate | `ch04:t02` | `benchmarks-and-free-threaded.md`, `ingress-and-routing.md` |
+| `R9` `AGENTS.md`, `workflow.md`, OKF knowledge sync & PR checks | `ch04:t02` | `AGENTS.md`, `workflow.md`, `benchmarks-and-free-threaded.md`, `ingress-and-routing.md` |
 
 ## 5. Implementation Plan
 
 - [ ] `ch04:t01` — Add `Makefile` benchmark targets (`bench-pg-ablation`, `bench-external-check`) (tasks/t01-makefile-and-docs.md)
-- [ ] `ch04:t02` — Update OKF knowledge chapters and run full verification gate before PR (tasks/t02-okf-knowledge-and-verification.md)
+- [ ] `ch04:t02` — Update OKF knowledge chapters and run final verification checks before PR (tasks/t02-okf-knowledge-and-verification.md)
 
 ### Chapter Recovery Checkpoint (`< 60s`)
 
 ```bash
-uv run --no-sync pytest src/py/tests/unit/tools/test_external_bench_drivers.py src/py/tests/unit/tools/test_external_benchmark_submissions.py -q --tb=short && flow okf validate
+uv run --no-sync pytest src/py/tests/unit/tools/test_external_bench_drivers.py src/py/tests/unit/tools/test_external_benchmark_submissions.py -q --tb=short && bb okf validate --strict
 ```
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Chapter 04 is `state: planned`; `ch04:t01` runs first, followed by `ch04:t02` and final `/flow:finish` closeout for the single PR.
-
-[^root-spec]: `.agents/bundles/specs/external-benchmarks-suite/spec.md` — Root specification for `external-benchmarks-suite`.
-[^makefile]: `Makefile` — Canonical build, lint, test, and benchmark `Makefile` targets.
-[^okf-bench]: `.agents/bundles/knowledge/testing/benchmarks-and-free-threaded.md` — Benchmark suite and free-threaded OKF knowledge chapter.
-[^okf-http]: `.agents/bundles/knowledge/architecture/http/ingress-and-routing.md` — HTTP ingress and routing OKF knowledge chapter.
+Chapter 04 is `state: planned`; `ch04:t01` runs first, followed by `ch04:t02` and final closeout for the single PR.
