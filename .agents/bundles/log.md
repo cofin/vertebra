@@ -2,6 +2,7 @@
 
 ## 2026-12-14
 
+- 2026-12-14 `sync`: Closed 0 task(s), recorded 0 commit(s), freed 0 claim(s), updated 5 file(s).
 - 2026-12-14 `archive`: issues-360-375-parity (Issues 360-375 Parity, sqlspec 0.76.1, and Native Performance Overhaul) — 45 task(s) closed; removed from specs/
 - 2026-12-14 `sync`: Closed 0 task(s), recorded 42 commit(s), freed 0 claim(s), updated 6 file(s).
 
