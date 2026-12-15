@@ -1,5 +1,7 @@
 """Database connection broker and cross-process statement cache extension."""
 
+from typing import TYPE_CHECKING
+
 from vertebra.extensions.broker._config import (
     BrokerConfig,
     BrokerMetrics,
@@ -33,11 +35,14 @@ from vertebra.extensions.broker.errors import (
     LeaseQuarantinedError,
 )
 from vertebra.extensions.broker.host import BrokerHost, ShutdownReport
-from vertebra.extensions.broker.plugin import BrokerPlugin
 from vertebra.extensions.broker.transport import (
     AsyncBrokerTransport,
     SyncBrokerTransport,
 )
+from vertebra.utils.module_loader import lazy_exports
+
+if TYPE_CHECKING:
+    from vertebra.extensions.broker.plugin import BrokerPlugin
 
 __all__ = (
     "DBRPC_HEADER_SIZE",
@@ -67,4 +72,10 @@ __all__ = (
     "SyncBrokerStream",
     "SyncBrokerTransport",
     "SyncConnectionLease",
+)
+
+__getattr__, __dir__ = lazy_exports(
+    __name__,
+    __all__,
+    {"BrokerPlugin": ("vertebra.extensions.broker.plugin", "BrokerPlugin")},
 )

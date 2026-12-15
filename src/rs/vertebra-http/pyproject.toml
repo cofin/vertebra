@@ -1,0 +1,133 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "vertebra-server"
+version = "0.12.0"
+description = "Native Rust HTTP/1.1, HTTP/2, HTTP/3, and gRPC server runtime, web framework, and CLI for Vertebra."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+    "vertebra-core==0.12.0",
+    "pyyaml>=6.0",
+    "rich>=13.0",
+    "rich-click>=1.7",
+]
+classifiers = [
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://cofin.github.io/vertebra/"
+Documentation = "https://cofin.github.io/vertebra/"
+Source = "https://github.com/cofin/vertebra/tree/main/src/rs/vertebra-http"
+Issues = "https://github.com/cofin/vertebra/issues"
+Changelog = "https://cofin.github.io/vertebra/changelog/"
+
+[project.entry-points."sqlalchemy.dialects"]
+"postgresql.vertebra" = "vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect"
+"postgresql.vtb" = "vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect"
+"postgresql.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.postgresql:AsyncPostgreSQLDialect"
+"postgresql.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.postgresql:AsyncPostgreSQLDialect"
+"oracle.vertebra" = "vertebra.extensions.sqlalchemy.dialects.oracle:SyncOracleDialect"
+"oracle.vtb" = "vertebra.extensions.sqlalchemy.dialects.oracle:SyncOracleDialect"
+"oracle.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.oracle:AsyncOracleDialect"
+"oracle.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.oracle:AsyncOracleDialect"
+"mysql.vertebra" = "vertebra.extensions.sqlalchemy.dialects.mysql:SyncMySQLDialect"
+"mysql.vtb" = "vertebra.extensions.sqlalchemy.dialects.mysql:SyncMySQLDialect"
+"mysql.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.mysql:AsyncMySQLDialect"
+"mysql.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.mysql:AsyncMySQLDialect"
+"sqlite.vertebra" = "vertebra.extensions.sqlalchemy.dialects.sqlite:SyncSQLiteDialect"
+"sqlite.vtb" = "vertebra.extensions.sqlalchemy.dialects.sqlite:SyncSQLiteDialect"
+"sqlite.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.sqlite:AsyncSQLiteDialect"
+"sqlite.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.sqlite:AsyncSQLiteDialect"
+"mssql.vertebra" = "vertebra.extensions.sqlalchemy.dialects.mssql:SyncMSSQLDialect"
+"mssql.vtb" = "vertebra.extensions.sqlalchemy.dialects.mssql:SyncMSSQLDialect"
+"mssql.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.mssql:AsyncMSSQLDialect"
+"mssql.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.mssql:AsyncMSSQLDialect"
+"duckdb.vertebra" = "vertebra.extensions.sqlalchemy.dialects.duckdb:SyncDuckDBDialect"
+"duckdb.vtb" = "vertebra.extensions.sqlalchemy.dialects.duckdb:SyncDuckDBDialect"
+"duckdb.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.duckdb:AsyncDuckDBDialect"
+"duckdb.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.duckdb:AsyncDuckDBDialect"
+"bigquery.vertebra" = "vertebra.extensions.sqlalchemy.dialects.bigquery:SyncBigQueryDialect"
+"bigquery.vtb" = "vertebra.extensions.sqlalchemy.dialects.bigquery:SyncBigQueryDialect"
+"bigquery.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.bigquery:AsyncBigQueryDialect"
+"bigquery.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.bigquery:AsyncBigQueryDialect"
+"spanner.vertebra" = "vertebra.extensions.sqlalchemy.dialects.spanner:SyncSpannerDialect"
+"spanner.vtb" = "vertebra.extensions.sqlalchemy.dialects.spanner:SyncSpannerDialect"
+"spanner.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.spanner:AsyncSpannerDialect"
+"spanner.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.spanner:AsyncSpannerDialect"
+"spangres.vertebra" = "vertebra.extensions.sqlalchemy.dialects.spanner:SyncSpangresDialect"
+"spangres.vtb" = "vertebra.extensions.sqlalchemy.dialects.spanner:SyncSpangresDialect"
+"spangres.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.spanner:AsyncSpangresDialect"
+"spangres.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.spanner:AsyncSpangresDialect"
+
+[project.entry-points."vertebra.agent.host_adapters"]
+litestar = "vertebra.extensions.litestar.agent:on_litestar_app_init"
+
+[project.entry-points."vertebra.cli.litestar"]
+run = "vertebra.cli.litestar:build_litestar_run_command"
+
+[project.entry-points."vertebra.cli.plugins"]
+alchemy = "vertebra.cli.alchemy:register_alchemy_cli"
+sqlspec = "vertebra.cli.sqlspec:register_sqlspec_cli"
+
+[project.entry-points."vertebra.server.lifespan_hooks"]
+fastapi = "vertebra.extensions.fastapi.plugin:enter_fastapi_server_lifespan"
+litestar = "vertebra.extensions.litestar.plugin:enter_litestar_server_lifespan"
+
+[tool.maturin]
+bindings = "bin"
+python-source = "../../py"
+python-packages = ["vertebra"]
+module-name = "vertebra"
+features = ["tls", "http3", "compression"]
+include = [
+    { path = "vertebra/__main__.py", format = ["sdist", "wheel"] },
+    { path = "vertebra/framework/**/*", format = ["sdist", "wheel"] },
+    { path = "vertebra/server/**/*", format = ["sdist", "wheel"] },
+    { path = "vertebra/server/_js/bundle/**/*", format = ["sdist", "wheel"] },
+    { path = "vertebra/cli/**/*", format = ["sdist", "wheel"] },
+    { path = "vertebra/supervisor/**/*", format = ["sdist", "wheel"] },
+    { path = "vertebra/agent/**/*", format = ["sdist", "wheel"] },
+    { path = "vertebra/build/**/*", format = ["sdist", "wheel"] },
+    { path = "vertebra/testing/**/*", format = ["sdist", "wheel"] },
+    { path = "vertebra/extensions/**/*", format = ["sdist", "wheel"] },
+]
+exclude = [
+    "**/__pycache__/**",
+    "**/*.pyc",
+    "**/py/vertebra/build/packaging/_tauri_launcher/target/**",
+    "**/py/vertebra/__init__.py",
+    "**/py/vertebra/py.typed",
+    "**/py/vertebra/typing.py",
+    "**/py/vertebra/_typing.py",
+    "**/py/vertebra/*.pyi",
+    "**/py/vertebra/*.so",
+    "**/py/vertebra/*.pyd",
+    "**/py/vertebra/*.dylib",
+    "**/py/vertebra/utils/**",
+    "**/py/vertebra/db/**",
+    "**/py/vertebra/storage/**",
+    "**/py/vertebra/telemetry/**",
+    "**/py/vertebra/cache/**",
+    "**/py/vertebra/embeddings/**",
+    "**/py/vertebra/wasm/**",
+    "**/py/vertebra/bin/**",
+]

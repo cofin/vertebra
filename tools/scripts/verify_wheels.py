@@ -15,12 +15,16 @@ from tools.scripts._wheel_verify import (
     verify_extension_wheel_contents,
     verify_isolated_wheel_pair,
     verify_sdist_contents,
+    verify_server_wheel,
+    verify_slim_core_wheel,
     verify_standalone_extension_wheel,
 )
 
 CompanionPackage = Literal["storage", "bigquery", "databricks", "db2", "spanner", "bundler", "oracle", "postgres"]
 StandalonePackage = Literal["sqlite", "duckdb", "mysql", "mssql", "redis", "valkey", "mongodb", "sybase"]
 WheelPackage = Literal[
+    "core",
+    "server",
     "storage",
     "bigquery",
     "databricks",
@@ -71,6 +75,10 @@ __all__ = (
     "verify_companion_wheel_contents",
     "verify_core_wheel_excludes_companion",
     "verify_isolated_venv_contract",
+    "verify_server_package",
+    "verify_server_wheel",
+    "verify_slim_core_package",
+    "verify_slim_core_wheel",
     "verify_standalone_package",
 )
 
@@ -89,6 +97,7 @@ class CompanionWheelSpec(msgspec.Struct, frozen=True, gc=False):
     leaked_core_attr: str
     preinstall_probe: str
     postinstall_probe: str
+    python_owner: Literal["core", "server"] = "core"
     forbidden_native_libs: tuple[str, ...] = ()
     required_entries: tuple[str, ...] = ()
 
@@ -285,6 +294,7 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
         install_target="vertebra-core[bundler]",
         exports=("Bundler", "BundleConfig", "FREE_THREADED", "GIL_USED", "minify_css"),
         leaked_core_attr="Bundler",
+        python_owner="server",
         preinstall_probe=(
             "from vertebra.utils.module_loader import ensure_module\n"
             "try:\n"
@@ -389,7 +399,6 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
             "import asyncio\n"
             "import vertebra.db.adapters.postgres as pg_pkg\n"
             "from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver\n"
-            "from vertebra.framework.queues.backends.postgres import PostgreSQLQueueBackend\n"
             "assert pathlib.Path(pg_pkg.__file__).resolve().is_relative_to(venv_root), pg_pkg.__file__\n"
             "def _expect_missing(label, probe):\n"
             "    try:\n"
@@ -403,7 +412,6 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
             "        raise AssertionError(f'{label} did not raise MissingDependencyError')\n"
             "_expect_missing('SyncPostgreSQLDriver.connect', lambda: SyncPostgreSQLDriver().connect())\n"
             "_expect_missing('AsyncPostgreSQLDriver.connect', lambda: asyncio.run(AsyncPostgreSQLDriver().connect()))\n"
-            "_expect_missing('PostgreSQLQueueBackend', lambda: PostgreSQLQueueBackend())\n"
         ),
         postinstall_probe=(
             "import socket\n"
@@ -557,6 +565,7 @@ def verify_isolated_venv_contract(
     companion_wheel: Path,
     *,
     package: CompanionPackage,
+    server_wheel: Path | None = None,
 ) -> None:
     """Verify outside-checkout `vertebra-core` fails loud pre-install and works cleanly post-install."""
     spec = COMPANION_SPECS[package]
@@ -582,13 +591,62 @@ def verify_isolated_venv_contract(
         f"assert not hasattr(_vertebra, {spec.leaked_core_attr!r})\n"
         f"{spec.postinstall_probe}"
     )
+    extra_base_wheels = (server_wheel,) if server_wheel is not None else ()
     verify_isolated_wheel_pair(
         temp_prefix=f"vtb-{package}-venv-",
         core_wheel=core_wheel,
         ext_wheel=companion_wheel,
         preinstall_code=preinstall_code,
         postinstall_code=postinstall_code,
+        extra_base_wheels=extra_base_wheels,
     )
+
+
+def verify_slim_core_package(
+    *,
+    repo_root: Path,
+    core_wheel: Path | None = None,
+    wheel_dir: Path | None = None,
+) -> Path:
+    """Build if needed and verify slim ``vertebra-core`` archive exclusions and dependencies."""
+    if core_wheel is not None:
+        verify_slim_core_wheel(core_wheel)
+        return core_wheel
+    resolved_core = _find_optional_archive(wheel_dir, "vertebra_core-*.whl")
+    if resolved_core is not None:
+        verify_slim_core_wheel(resolved_core)
+        return resolved_core
+    with tempfile.TemporaryDirectory(prefix="vtb-core-wheel-check-") as tmp:
+        built_core = build_dist(repo_root, repo_root, Path(tmp) / "core", kind="wheel")
+        verify_slim_core_wheel(built_core)
+        return built_core
+
+
+def verify_server_package(
+    *,
+    repo_root: Path,
+    core_wheel: Path | None = None,
+    server_wheel: Path | None = None,
+    wheel_dir: Path | None = None,
+) -> None:
+    """Build if needed and verify ``vertebra-core`` and ``vertebra-server`` split, pin, and non-overlap."""
+    with tempfile.TemporaryDirectory(prefix="vtb-server-wheel-check-") as tmp:
+        out_dir = Path(tmp)
+        resolved_core = core_wheel or _find_optional_archive(wheel_dir, "vertebra_core-*.whl")
+        if resolved_core is None:
+            resolved_core = build_dist(repo_root, repo_root, out_dir / "core", kind="wheel")
+
+        resolved_server = server_wheel or _find_optional_archive(wheel_dir, "vertebra_server-*.whl")
+        if resolved_server is None:
+            resolved_server = build_dist(
+                repo_root,
+                repo_root / "src" / "rs" / "vertebra-http",
+                out_dir / "server",
+                kind="wheel",
+            )
+
+        verify_slim_core_wheel(resolved_core)
+        verify_server_wheel(resolved_server, resolved_core)
 
 
 def verify_companion_package(
@@ -596,6 +654,7 @@ def verify_companion_package(
     *,
     repo_root: Path,
     core_wheel: Path | None = None,
+    server_wheel: Path | None = None,
     wheel_dir: Path | None = None,
     sdist_dir: Path | None = None,
 ) -> None:
@@ -606,6 +665,17 @@ def verify_companion_package(
         resolved_core = core_wheel or _find_optional_archive(wheel_dir, "vertebra_core-*.whl")
         if resolved_core is None:
             resolved_core = build_dist(repo_root, repo_root, out_dir / "core", kind="wheel")
+
+        resolved_server: Path | None = None
+        if spec.python_owner == "server":
+            resolved_server = server_wheel or _find_optional_archive(wheel_dir, "vertebra_server-*.whl")
+            if resolved_server is None:
+                resolved_server = build_dist(
+                    repo_root,
+                    repo_root / "src" / "rs" / "vertebra-http",
+                    out_dir / "server",
+                    kind="wheel",
+                )
 
         companion_wheel = _find_prebuilt_archive(wheel_dir, f"vertebra_{package}-*.whl")
         if companion_wheel is None:
@@ -625,10 +695,26 @@ def verify_companion_package(
                 kind="sdist",
             )
 
-        verify_core_wheel_excludes_companion(resolved_core, package=package)
+        if spec.python_owner == "server":
+            assert resolved_server is not None
+            verify_core_wheel_excludes(
+                resolved_core,
+                required_entries=(),
+                stub_entry=spec.stub_entry,
+                binary_prefix=spec.binary_prefix,
+                package_label=package,
+            )
+            verify_core_wheel_excludes_companion(resolved_server, package=package)
+        else:
+            verify_core_wheel_excludes_companion(resolved_core, package=package)
         verify_companion_wheel_contents(companion_wheel, package=package)
         verify_companion_sdist_contents(companion_sdist, package=package)
-        verify_isolated_venv_contract(resolved_core, companion_wheel, package=package)
+        verify_isolated_venv_contract(
+            resolved_core,
+            companion_wheel,
+            package=package,
+            server_wheel=resolved_server,
+        )
 
 
 def verify_standalone_package(
@@ -684,6 +770,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     repo_root = Path(__file__).resolve().parents[2]
     package: str = args.package
+    if package == "core":
+        verify_slim_core_package(repo_root=repo_root, wheel_dir=args.wheel_dir)
+        sys.stdout.write("Verified slim vertebra-core wheel isolation.\n")
+        return 0
+
+    if package == "server":
+        verify_server_package(repo_root=repo_root, wheel_dir=args.wheel_dir)
+        sys.stdout.write("Verified vertebra-core and vertebra-server wheel split and isolation.\n")
+        return 0
+
     if package in COMPANION_SPECS:
         verify_companion_package(
             package,

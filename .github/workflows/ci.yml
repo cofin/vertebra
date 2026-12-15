@@ -299,7 +299,7 @@ jobs:
             py-lint-venv-${{ runner.os }}-3.12-
       - name: Install Python lint dependencies without compiling Rust
         if: steps.py-lint-cache.outputs.cache-hit != 'true'
-        run: uv sync --frozen --no-install-local --all-extras --group test --group lint --group build --group polars
+        run: uv sync --frozen --no-install-local --all-extras --group dev --group polars
       - name: Check Python lint, formatting, static types, and extras parity
         run: make lint-py
 
@@ -452,7 +452,7 @@ jobs:
           path: src
       - name: Install Python 3.14 build, lint, and test dependencies
         if: steps.py314-venv.outputs.cache-hit != 'true'
-        run: uv sync --frozen --no-install-local --group build --group lint --group test
+        run: uv sync --frozen --no-install-local --group dev
       - name: Build native wheels, sdists, and server binary for Python 3.14
         if: steps.wheels-cache.outputs.cache-hit != 'true' || needs.changes.outputs.need_native_build == 'true'
         env:
@@ -533,7 +533,7 @@ jobs:
           path: src
       - name: Install missing test dependencies if cache missed
         if: steps.py314-venv.outputs.cache-hit != 'true'
-        run: uv sync --frozen --no-install-local --group test
+        run: uv sync --frozen --no-install-local --extra server --group test
       - name: Install prebuilt 3.14 wheels
         run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
       - name: Run Python 3.14 canary tests with sys.monitoring coverage
@@ -618,7 +618,7 @@ jobs:
             CXXFLAGS="$(uv run --no-project --python "$PYTHON_VERSION" python -c 'import sysconfig; print(sysconfig.get_config_var("CFLAGS") or "")') -include x86gprintrin.h"
             export CXXFLAGS
           fi
-          uv sync --frozen --no-install-local --group build --group lint --group test
+          uv sync --frozen --no-install-local --group dev
       - name: Build native wheels and server binary for Python ${{ matrix.python-version }}
         if: steps.wheels-cache.outputs.cache-hit != 'true' || needs.changes.outputs.need_native_build == 'true'
         env:
@@ -858,9 +858,9 @@ jobs:
           CACHE_HIT: ${{ steps.py314-venv.outputs.cache-hit }}
         run: |
           if [ "$CACHE_HIT" != "true" ]; then
-            uv sync --frozen --no-install-local --group test
+            uv sync --frozen --no-install-local --extra server --group test
           fi
-          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages core,postgres,duckdb
+          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages core,server,postgres,duckdb
       - name: Run zero-skip PostgreSQL ${{ matrix.pg_version }} conformance
         env:
           VERTEBRA_CONFORMANCE_DOCKER: "1"
@@ -916,9 +916,9 @@ jobs:
           CACHE_HIT: ${{ steps.py314-venv.outputs.cache-hit }}
         run: |
           if [ "$CACHE_HIT" != "true" ]; then
-            uv sync --frozen --no-install-local --group test
+            uv sync --frozen --no-install-local --extra server --group test
           fi
-          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages "core,${WHEEL_PACKAGE}"
+          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages "core,server,${WHEEL_PACKAGE}"
       - name: Run zero-skip ${{ matrix.engine }} ${{ matrix.version }} conformance
         env:
           TARGET_ENGINE: ${{ matrix.engine }}
@@ -960,9 +960,9 @@ jobs:
           CACHE_HIT: ${{ steps.py314-venv.outputs.cache-hit }}
         run: |
           if [ "$CACHE_HIT" != "true" ]; then
-            uv sync --frozen --no-install-local --group test
+            uv sync --frozen --no-install-local --extra server --group test
           fi
-          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages core,oracle
+          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages core,server,oracle
       - name: Run zero-skip Oracle 23ai conformance
         run: make db-conformance ENGINE=oracle VERSION=23ai
 

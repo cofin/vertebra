@@ -2,6 +2,7 @@
 
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -20,10 +21,37 @@ __all__ = (
     "verify_extension_wheel_contents",
     "verify_isolated_wheel_pair",
     "verify_sdist_contents",
+    "verify_server_wheel",
+    "verify_slim_core_wheel",
     "verify_standalone_extension_wheel",
 )
 
 NATIVE_SUFFIXES: tuple[str, ...] = (".so", ".pyd", ".dylib")
+_DIST_SPLIT_RE = re.compile(r"[<>=!~;\[\s@]")
+_EXTRA_MARKER_RE = re.compile(r"\bextra\s*==")
+_SLIM_CORE_FORBIDDEN_PREFIXES: tuple[str, ...] = (
+    "vertebra/framework/",
+    "vertebra/server/",
+    "vertebra/cli/",
+    "vertebra/supervisor/",
+    "vertebra/agent/",
+    "vertebra/build/",
+    "vertebra/testing/",
+    "vertebra/extensions/",
+    "vertebra/bin/",
+    "vertebra/server/_js/bundle/",
+)
+_SERVER_REQUIRED_PREFIXES: tuple[str, ...] = (
+    "vertebra/framework/",
+    "vertebra/server/",
+    "vertebra/cli/",
+    "vertebra/supervisor/",
+    "vertebra/agent/",
+    "vertebra/build/",
+    "vertebra/testing/",
+    "vertebra/extensions/",
+    "vertebra/server/_js/bundle/",
+)
 
 
 def build_dist(repo_root: Path, package_dir: Path, out_dir: Path, *, kind: str) -> Path:
@@ -60,6 +88,109 @@ def build_dist(repo_root: Path, package_dir: Path, out_dir: Path, *, kind: str) 
         msg = f"Expected exactly 1 built {pattern} in {out_dir}, found: {matches}"
         raise RuntimeError(msg)
     return matches[0]
+
+
+def verify_slim_core_wheel(wheel_path: Path) -> None:
+    """Assert slim ``vertebra-core`` omits server/framework trees and requires only ``anyio`` and ``msgspec``."""
+    with zipfile.ZipFile(wheel_path) as zf:
+        names = zf.namelist()
+
+    leaked = sorted(
+        name for name in names if name == "vertebra/__main__.py" or name.startswith(_SLIM_CORE_FORBIDDEN_PREFIXES)
+    )
+    if leaked:
+        msg = f"Core wheel {wheel_path.name} leaked server/framework entries: {leaked}"
+        raise RuntimeError(msg)
+
+    _, requires = _read_wheel_metadata(wheel_path)
+    non_extra, raw_non_extra = _split_requires_dist(requires)
+    if non_extra != {"anyio", "msgspec"}:
+        msg = f"Core wheel {wheel_path.name} must require only anyio and msgspec (found {sorted(raw_non_extra)})"
+        raise RuntimeError(msg)
+
+
+def verify_server_wheel(server_wheel: Path, core_wheel: Path) -> None:
+    """Assert ``vertebra-server`` ships server/CLI/JS assets, pins ``vertebra-core``, and does not overlap core."""
+    with zipfile.ZipFile(server_wheel) as zf:
+        server_names = zf.namelist()
+    with zipfile.ZipFile(core_wheel) as zf:
+        core_names = zf.namelist()
+
+    missing_prefixes = [
+        prefix for prefix in _SERVER_REQUIRED_PREFIXES if not any(name.startswith(prefix) for name in server_names)
+    ]
+    if missing_prefixes:
+        msg = f"Server wheel {server_wheel.name} is missing required package trees: {missing_prefixes}"
+        raise RuntimeError(msg)
+
+    has_binary = any(
+        name.endswith((".data/scripts/vertebra-server", ".data/scripts/vertebra-server.exe"))
+        or name in {"vertebra/bin/vertebra-server", "vertebra/bin/vertebra-server.exe"}
+        for name in server_names
+    )
+    if not has_binary:
+        msg = f"Server wheel {server_wheel.name} is missing the vertebra-server binary"
+        raise RuntimeError(msg)
+
+    core_vtb = {name for name in core_names if name.startswith("vertebra/")}
+    server_vtb = {name for name in server_names if name.startswith("vertebra/")}
+    overlap = sorted(core_vtb & server_vtb)
+    if overlap:
+        msg = f"Overlapping vertebra/ entries between {core_wheel.name} and {server_wheel.name}: {overlap}"
+        raise RuntimeError(msg)
+
+    core_version, _ = _read_wheel_metadata(core_wheel)
+    if not core_version:
+        msg = f"Core wheel {core_wheel.name} METADATA is missing Version"
+        raise RuntimeError(msg)
+
+    _, server_requires = _read_wheel_metadata(server_wheel)
+    non_extra, raw_non_extra = _split_requires_dist(server_requires)
+    expected_pin = f"vertebra-core=={core_version}"
+    normalized_pins = {re.sub(r"\s+", "", item.split(";", 1)[0]).lower() for item in raw_non_extra}
+    if expected_pin.lower() not in normalized_pins:
+        msg = f"Server wheel {server_wheel.name} must require {expected_pin!r} (found {sorted(raw_non_extra)})"
+        raise RuntimeError(msg)
+
+    missing_deps = sorted({"pyyaml", "rich", "rich-click"} - non_extra)
+    if missing_deps:
+        msg = f"Server wheel {server_wheel.name} is missing required CLI dependencies: {missing_deps}"
+        raise RuntimeError(msg)
+
+
+def _read_wheel_metadata(wheel_path: Path) -> tuple[str | None, tuple[str, ...]]:
+    with zipfile.ZipFile(wheel_path) as zf:
+        meta_entry = next((name for name in zf.namelist() if name.endswith(".dist-info/METADATA")), None)
+        if meta_entry is None:
+            msg = f"Wheel {wheel_path.name} is missing .dist-info/METADATA"
+            raise RuntimeError(msg)
+        raw_text = zf.read(meta_entry).decode("utf-8")
+
+    version: str | None = None
+    requires: list[str] = []
+    for line in raw_text.splitlines():
+        if not line.strip():
+            break
+        if line.startswith("Version:"):
+            version = line.removeprefix("Version:").strip()
+        elif line.startswith("Requires-Dist:"):
+            requires.append(line.removeprefix("Requires-Dist:").strip())
+    return version, tuple(requires)
+
+
+def _split_requires_dist(requires: tuple[str, ...]) -> tuple[set[str], list[str]]:
+    non_extra_dists: set[str] = set()
+    raw_non_extra: list[str] = []
+    for req in requires:
+        if ";" in req:
+            marker = req.split(";", 1)[1]
+            if _EXTRA_MARKER_RE.search(marker):
+                continue
+        raw_non_extra.append(req)
+        base = _DIST_SPLIT_RE.split(req, maxsplit=1)[0].strip()
+        if base:
+            non_extra_dists.add(re.sub(r"[-_.]+", "-", base).lower())
+    return non_extra_dists, raw_non_extra
 
 
 def verify_core_wheel_excludes(
@@ -206,6 +337,7 @@ def verify_isolated_wheel_pair(
     ext_wheel: Path,
     preinstall_code: str,
     postinstall_code: str,
+    extra_base_wheels: tuple[Path, ...] = (),
 ) -> None:
     """Create an isolated venv, verify core-only failure contracts, install extension, and run smoke checks."""
     with tempfile.TemporaryDirectory(prefix=temp_prefix) as tmp:
@@ -220,6 +352,8 @@ def verify_isolated_wheel_pair(
         _seed_third_party_runtime_deps(venv_purelib)
 
         _install_wheel_no_deps(venv_python, venv_purelib, core_wheel, run_dir)
+        for base_wheel in extra_base_wheels:
+            _install_wheel_no_deps(venv_python, venv_purelib, base_wheel, run_dir)
         _run_isolated_python(venv_python, run_dir, preinstall_code)
 
         _install_wheel_no_deps(venv_python, venv_purelib, ext_wheel, run_dir)
