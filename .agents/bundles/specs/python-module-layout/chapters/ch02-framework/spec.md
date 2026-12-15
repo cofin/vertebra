@@ -18,7 +18,7 @@ planning_degraded_reason: null
 plan_revision: 2
 plan_commit: "85a6ab7"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: ed33e760
 created_at: "2026-12-15T01:43:09Z"
 tags:
   - python-layout
@@ -161,10 +161,10 @@ Every source file and directory named in the approved layout plan for `framework
 
 ## 5. Implementation Plan
 
-- [x] `ch02:t01` — Append Chapter 02 `framework/` rows to the Chapter 01 move map, create docstring-only `__init__.py` files for `routing/`, `frontend/`, and `realtime/`, and run the AST rewrite script (`tasks/t01-move-map-and-subpackage-moves.md`)
-- [x] `ch02:t02` — Hand-merge `middleware/_types.py` and `middleware/_pipeline.py` into `middleware/pipeline.py`, update `middleware/__init__.py`, and create docstring-only `queues/backends/__init__.py` (`tasks/t02-middleware-merge-and-package-inits.md`)
-- [x] `ch02:t03` — Update lazy-export tables and `TYPE_CHECKING` imports in `vertebra/__init__.py`, `framework/__init__.py`, and `framework/queues/__init__.py` (`tasks/t03-framework-and-queues-lazy-exports.md`)
-- [x] `ch02:t04` — Update `__file__`-relative paths in `vite.py` and `dev.py`, update framework and import-boundary tests, verify `pyproject.toml` and zero old paths, and run the Chapter 02 checks (`tasks/t04-relative-paths-boundary-and-verify.md`)
+- [x] [ed33e76] `ch02:t01` — Append Chapter 02 `framework/` rows to the Chapter 01 move map, create docstring-only `__init__.py` files for `routing/`, `frontend/`, and `realtime/`, and run the AST rewrite script (`tasks/t01-move-map-and-subpackage-moves.md`)
+- [x] [ed33e76] `ch02:t02` — Hand-merge `middleware/_types.py` and `middleware/_pipeline.py` into `middleware/pipeline.py`, update `middleware/__init__.py`, and create docstring-only `queues/backends/__init__.py` (`tasks/t02-middleware-merge-and-package-inits.md`)
+- [x] [ed33e76] `ch02:t03` — Update lazy-export tables and `TYPE_CHECKING` imports in `vertebra/__init__.py`, `framework/__init__.py`, and `framework/queues/__init__.py` (`tasks/t03-framework-and-queues-lazy-exports.md`)
+- [x] [ed33e76] `ch02:t04` — Update `__file__`-relative paths in `vite.py` and `dev.py`, update framework and import-boundary tests, verify `pyproject.toml` and zero old paths, and run the Chapter 02 checks (`tasks/t04-relative-paths-boundary-and-verify.md`)
 
 ### Chapter Verification
 
