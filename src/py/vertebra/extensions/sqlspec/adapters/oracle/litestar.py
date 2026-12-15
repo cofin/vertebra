@@ -6,7 +6,6 @@ from typing import Any, ClassVar
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore, CompanionIndex
 from sqlspec.migrations.schema import SchemaTarget
 
-from vertebra.extensions.sqlspec._litestar import AdapterLitestarStore
 from vertebra.extensions.sqlspec.adapters.oracle.core import (
     escape_oracle_literal,
     is_oracle_table_missing,
@@ -17,6 +16,7 @@ from vertebra.extensions.sqlspec.adapters.oracle.core import (
     oracle_table_ref,
     validate_oracle_table_name,
 )
+from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore
 
 __all__ = ("OracleLitestarStore",)
 

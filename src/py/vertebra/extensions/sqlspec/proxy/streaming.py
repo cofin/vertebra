@@ -4,11 +4,11 @@ from typing import TYPE_CHECKING, Any
 
 from sqlspec.core import SQL
 
-from vertebra.extensions.sqlspec.proxy.base import _BaseProxyDriverMixin, _raise_for_error
+from vertebra.extensions.sqlspec.proxy._common import _BaseProxyDriverMixin, _raise_for_error
 
 if TYPE_CHECKING:
-    from vertebra.extensions.sqlspec.proxy.async_driver import ProxyAsyncDriver
-    from vertebra.extensions.sqlspec.proxy.sync import ProxySyncDriver
+    from vertebra.extensions.sqlspec.proxy._async import ProxyAsyncDriver
+    from vertebra.extensions.sqlspec.proxy._sync import ProxySyncDriver
 
 __all__ = ("_BrokerChunkAsyncRowSource", "_BrokerChunkSyncRowSource")
 

@@ -36,9 +36,9 @@ from vertebra._vertebra import OperationalError as NativeOperationalError
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver.capabilities import AsyncPipelineCapable, SyncPipelineCapable
 from vertebra.db.rls import TenantPredicate
-from vertebra.extensions.sqlspec._driver.config import AsyncAdapterConfig, SyncAdapterConfig
-from vertebra.extensions.sqlspec._driver.contexts import _DriverAsyncCursorContext, _DriverSyncCursorContext
-from vertebra.extensions.sqlspec._statement import native_statement_config
+from vertebra.extensions.sqlspec.driver.config import AsyncAdapterConfig, SyncAdapterConfig
+from vertebra.extensions.sqlspec.driver.contexts import _DriverAsyncCursorContext, _DriverSyncCursorContext
+from vertebra.extensions.sqlspec.statement import native_statement_config
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, ensure_pyarrow, import_optional
 from vertebra.utils.serializers import TypeCodecRegistry, decode_json
@@ -91,7 +91,7 @@ if TYPE_CHECKING:
     from sqlspec.storage.pipeline import AsyncStoragePipeline, SyncStoragePipeline
     from sqlspec.typing import StatementParameters
 
-from vertebra.extensions.sqlspec._driver.projection import (
+from vertebra.extensions.sqlspec.driver.projection import (
     AsyncProjection,
     JsonMode,
     SyncProjection,

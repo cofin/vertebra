@@ -3,14 +3,14 @@
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
-from vertebra.extensions.sqlspec._adk import adk_settings, resolve_json_codecs
-from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
 from vertebra.extensions.sqlspec.adapters.sqlite.core import (
     SQLITE_TABLE_NOT_FOUND_TEXT,
     apply_pragmas_async,
     apply_pragmas_sync,
     extension_pragma_statements,
 )
+from vertebra.extensions.sqlspec.adk import adk_settings, resolve_json_codecs
+from vertebra.extensions.sqlspec.adk._common import ADKSQLDialect
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (

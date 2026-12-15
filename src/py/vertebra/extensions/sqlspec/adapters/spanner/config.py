@@ -18,13 +18,6 @@ from vertebra.db.adapters.spanner import (
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.driver import NotSupportedError
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.extensions.sqlspec._driver import (
-    AsyncAdapterConfig,
-    InitializedConnections,
-    LazyStoreAttr,
-    SyncAdapterConfig,
-    _AdapterLifecycleMixin,
-)
 from vertebra.extensions.sqlspec.adapters.spanner._typing import (
     SpannerAsyncConnectionContext,
     SpannerAsyncSessionContext,
@@ -46,6 +39,13 @@ from vertebra.extensions.sqlspec.adapters.spanner.core import (
 from vertebra.extensions.sqlspec.adapters.spanner.driver import (
     SpannerAsyncDriver,
     SpannerSyncDriver,
+)
+from vertebra.extensions.sqlspec.driver import (
+    AsyncAdapterConfig,
+    InitializedConnections,
+    LazyStoreAttr,
+    SyncAdapterConfig,
+    _AdapterLifecycleMixin,
 )
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.typing import ImproperConfigurationError

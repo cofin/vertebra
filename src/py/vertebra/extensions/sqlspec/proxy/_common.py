@@ -39,7 +39,7 @@ from vertebra._vertebra import ArrowCursor as NativeArrowCursor
 from vertebra._vertebra import hydrate_one_vectorcall, hydrate_rows_vectorcall
 from vertebra.db.arrow import ArrowCursor
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
-from vertebra.extensions.sqlspec._driver.projection import WireFormat, raw_result, single_row, wire_response
+from vertebra.extensions.sqlspec.driver.projection import WireFormat, raw_result, single_row, wire_response
 from vertebra.extensions.sqlspec.provider import BrokerRPCRequest, BrokerRPCResponse, _coerce_pyarrow_table
 from vertebra.extensions.sqlspec.provider.arrow import _is_arrow_segment_name
 from vertebra.utils.module_loader import import_optional

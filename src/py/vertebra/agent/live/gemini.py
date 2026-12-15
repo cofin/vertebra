@@ -14,14 +14,7 @@ import msgspec
 from vertebra._vertebra import AsyncGcpTokenCache
 from vertebra.agent.agents import AgentGroup
 from vertebra.agent.confirmation import ConfirmationGate, ConfirmationTicket
-from vertebra.agent.core._async import maybe_await
-from vertebra.agent.core._validation import (
-    match_allowed_host,
-    origin_allowed,
-    require_positive_finite,
-    require_positive_int,
-    validate_allowed_host_patterns,
-)
+from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
 from vertebra.agent.core.guards import (
     BudgetExceededError,
@@ -29,6 +22,13 @@ from vertebra.agent.core.guards import (
     RateLimitExceededError,
 )
 from vertebra.agent.core.schema import Tool, ToolArgumentError, ToolCall
+from vertebra.agent.core.validation import (
+    match_allowed_host,
+    origin_allowed,
+    require_positive_finite,
+    require_positive_int,
+    validate_allowed_host_patterns,
+)
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.framework.security.websocket import WebSocketSecurityConfig, extract_websocket_handshake
 from vertebra.utils.module_loader import ensure_module

@@ -8,7 +8,7 @@ from urllib.parse import quote, unquote
 
 import msgspec
 
-from vertebra.agent.core._async import maybe_await
+from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException

@@ -10,8 +10,8 @@ from uuid import UUID
 import msgspec
 
 from vertebra._vertebra import SharedQueue
-from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.extensions.litestar.queues._time import _ensure_utc, _parse_dt
+from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.framework.queues.backends.shm import (
     cas_delete_fenced_record,
     cas_record_update,

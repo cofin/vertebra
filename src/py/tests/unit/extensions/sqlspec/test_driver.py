@@ -96,18 +96,6 @@ from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.extensions.sqlspec._driver import (
-    AsyncAdapterConfig,
-    BaseAsyncDriver,
-    BaseSyncDriver,
-    InitializedConnections,
-    LazyStoreAttr,
-    SyncAdapterConfig,
-    _AdapterAsyncConnectionContext,
-    _AdapterLifecycleMixin,
-    _AdapterSyncConnectionContext,
-    native_statement_config,
-)
 from vertebra.extensions.sqlspec.adapters import DuckDBAsyncConfig, DuckDBSyncConfig
 from vertebra.extensions.sqlspec.adapters.bigquery._typing import (
     BigQueryAsyncConnectionContext,
@@ -172,6 +160,18 @@ from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteSyncSessionContext,
 )
 from vertebra.extensions.sqlspec.adapters.sqlite.driver import SQLiteSyncDriver
+from vertebra.extensions.sqlspec.driver import (
+    AsyncAdapterConfig,
+    BaseAsyncDriver,
+    BaseSyncDriver,
+    InitializedConnections,
+    LazyStoreAttr,
+    SyncAdapterConfig,
+    _AdapterAsyncConnectionContext,
+    _AdapterLifecycleMixin,
+    _AdapterSyncConnectionContext,
+    native_statement_config,
+)
 from vertebra.typing import (
     ImproperConfigurationError,
     MissingDependencyError,
@@ -1206,8 +1206,8 @@ modules = [
     "vertebra.extensions.sqlspec.provider",
     "vertebra.extensions.sqlspec.proxy",
     "vertebra.extensions.sqlspec.storage",
-    "vertebra.extensions.sqlspec._driver",
-    "vertebra.extensions.sqlspec._reconcile",
+    "vertebra.extensions.sqlspec.driver",
+    "vertebra.extensions.sqlspec.reconcile",
 ]
 adapters = ("bigquery", "duckdb", "mssql", "mysql", "oracle", "postgres", "spanner", "sqlite")
 for adapter in adapters:
@@ -1952,7 +1952,7 @@ async def test_enterprise_async_sqlspec_session_raises_missing_dependency(
 async def test_sqlspec_bases_reuse_one_exception_handler() -> None:
     """Verify BaseSyncDriver and BaseAsyncDriver reuse a single exception handler instance across calls."""
     pytest.importorskip("sqlspec")
-    from vertebra.extensions.sqlspec._driver import BaseSyncDriver
+    from vertebra.extensions.sqlspec.driver import BaseSyncDriver
 
     sync_native = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
     async_native = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))

@@ -21,7 +21,6 @@ from vertebra.agent.core.jsonrpc import (
     parse_request,
     truncate_method_name,
 )
-from vertebra.agent.mcp._catalog_pages import CatalogPage, page_etag
 from vertebra.agent.mcp._core.base import (
     CACHEABLE_METHODS,
     EXTENSION_OWNABLE_METHODS,
@@ -29,6 +28,7 @@ from vertebra.agent.mcp._core.base import (
     RATE_LIMITED,
     CoreBase,
 )
+from vertebra.agent.mcp.catalog_pages import CatalogPage, page_etag
 from vertebra.agent.mcp.context import MCPContext
 from vertebra.agent.mcp.models import (
     HEADER_MISMATCH,

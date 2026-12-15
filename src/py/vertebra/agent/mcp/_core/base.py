@@ -18,9 +18,9 @@ if TYPE_CHECKING:
     from vertebra.agent.core.schema import Tool, ToolSpec
     from vertebra.agent.core.sse import SseEventIdSequence, SseFrame, SseStreamBroker
     from vertebra.agent.core.sse_hub import StreamBody
-    from vertebra.agent.mcp._catalog_pages import CatalogPage, CatalogPageCache
     from vertebra.agent.mcp._core.streams import PendingServerRequest
     from vertebra.agent.mcp._core.subscriptions import ListenRegistration
+    from vertebra.agent.mcp.catalog_pages import CatalogPage, CatalogPageCache
     from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionCatalogScope, MCPExtensionRegistry
     from vertebra.agent.mcp.models import (
         ContentBlock,

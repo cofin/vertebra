@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlspec.core import ParameterStyle, StatementConfig
 
-from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.adapters.sqlite.core import (
     default_statement_config,
     map_sqlite_exception,
@@ -14,6 +13,7 @@ from vertebra.extensions.sqlspec.adapters.sqlite.data_dictionary import (
     SQLiteAsyncDataDictionary,
     SQLiteSyncDataDictionary,
 )
+from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.sqlite._typing import SQLiteDriverFeatures

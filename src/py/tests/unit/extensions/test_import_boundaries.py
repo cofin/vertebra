@@ -45,7 +45,7 @@ def _extract_imported_modules(source: str) -> list[str]:
     ["postgres", "oracle", "sqlite", "mysql", "mssql", "duckdb", "spanner", "bigquery"],
 )
 def test_isolated_adapter_core_has_no_driver_or_sibling_imports(adapter_name: str) -> None:
-    """Adapter core modules import neither _driver nor sibling adapters."""
+    """Adapter core modules import neither vertebra.extensions.sqlspec.driver nor sibling adapters."""
     core_path = _SQLSPEC_ADAPTERS_ROOT / adapter_name / "core.py"
     tree = ast.parse(core_path.read_text(encoding="utf-8"), filename=str(core_path))
 
@@ -53,7 +53,7 @@ def test_isolated_adapter_core_has_no_driver_or_sibling_imports(adapter_name: st
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             mod = node.module or ""
-            if "_driver" in mod:
+            if mod == "vertebra.extensions.sqlspec.driver" or mod.startswith("vertebra.extensions.sqlspec.driver."):
                 forbidden_modules.append(mod)
             if mod.startswith("vertebra.extensions.sqlspec.adapters."):
                 target_adapter = mod.removeprefix("vertebra.extensions.sqlspec.adapters.").split(".")[0]
@@ -67,9 +67,14 @@ def test_isolated_adapter_core_has_no_driver_or_sibling_imports(adapter_name: st
                 forbidden_modules.append(f"{'.' * node.level}{mod}")
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if "_driver" in alias.name or (
-                    alias.name.startswith("vertebra.extensions.sqlspec.adapters.")
-                    and alias.name.removeprefix("vertebra.extensions.sqlspec.adapters.").split(".")[0] != adapter_name
+                if (
+                    alias.name == "vertebra.extensions.sqlspec.driver"
+                    or alias.name.startswith("vertebra.extensions.sqlspec.driver.")
+                    or (
+                        alias.name.startswith("vertebra.extensions.sqlspec.adapters.")
+                        and alias.name.removeprefix("vertebra.extensions.sqlspec.adapters.").split(".")[0]
+                        != adapter_name
+                    )
                 ):
                     forbidden_modules.append(alias.name)
                 if adapter_name == "spanner" and (

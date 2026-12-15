@@ -18,12 +18,12 @@ from urllib.parse import quote
 import msgspec
 
 from vertebra.agent.agents import AgentMessage
-from vertebra.agent.core._stream_host import StreamHostMixin
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import ToolCall
 from vertebra.agent.core.sse import SseFrame, SseStreamBroker
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, resolve_stream_broker
+from vertebra.agent.core.stream_host import StreamHostMixin
 from vertebra.agent.runtime import AgentRuntime, AgentStreamFrame, TurnRequest, TurnResponse
 from vertebra.agent.sessions import ANONYMOUS_OWNER, AgentSessionStore, MemorySessionStore
 from vertebra.telemetry.genai import GenAiUsage

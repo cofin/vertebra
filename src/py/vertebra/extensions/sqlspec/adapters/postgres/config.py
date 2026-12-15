@@ -18,12 +18,6 @@ from vertebra.db.cloud import (
     validate_connector_retry_config,
 )
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.extensions.sqlspec._driver import (
-    AsyncAdapterConfig,
-    LazyStoreAttr,
-    SyncAdapterConfig,
-    _AdapterLifecycleMixin,
-)
 from vertebra.extensions.sqlspec.adapters.postgres._typing import (
     PostgresAsyncConnectionContext,
     PostgresAsyncSessionContext,
@@ -38,6 +32,12 @@ from vertebra.extensions.sqlspec.adapters.postgres.events import (
     PostgresAsyncEventsBackend,
     PostgresEventQueueStore,
     PostgresSyncEventsBackend,
+)
+from vertebra.extensions.sqlspec.driver import (
+    AsyncAdapterConfig,
+    LazyStoreAttr,
+    SyncAdapterConfig,
+    _AdapterLifecycleMixin,
 )
 
 if TYPE_CHECKING:

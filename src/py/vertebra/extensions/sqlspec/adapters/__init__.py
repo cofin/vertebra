@@ -8,12 +8,6 @@ if TYPE_CHECKING:
     from vertebra.db.arrow import ArrowCursor
     from vertebra.db.cloud.gcp import AsyncAlloyDBDialer, AsyncCloudSQLDialer, SyncAlloyDBDialer, SyncCloudSQLDialer
     from vertebra.db.rls import TenantPredicate
-    from vertebra.extensions.sqlspec._driver import (
-        AsyncAdapterConfig,
-        BaseAsyncDriver,
-        BaseSyncDriver,
-        SyncAdapterConfig,
-    )
     from vertebra.extensions.sqlspec.adapters.bigquery import (
         BIGQUERY_STATEMENT_CONFIG,
         BigQueryADKConfig,
@@ -257,6 +251,12 @@ if TYPE_CHECKING:
         SQLiteSyncSessionContext,
         datetime_to_julian,
         julian_to_datetime,
+    )
+    from vertebra.extensions.sqlspec.driver import (
+        AsyncAdapterConfig,
+        BaseAsyncDriver,
+        BaseSyncDriver,
+        SyncAdapterConfig,
     )
 
 __all__ = (
@@ -515,15 +515,15 @@ _ENGINE_PREFIXES: Final[tuple[tuple[str, str], ...]] = (
 _EXPLICIT_EXPORTS: Final[dict[str, str]] = {
     "ARROW_MIN_ROWS": "vertebra.extensions.sqlspec.adapters.duckdb",
     "ArrowCursor": "vertebra.db.arrow",
-    "AsyncAdapterConfig": "vertebra.extensions.sqlspec._driver",
+    "AsyncAdapterConfig": "vertebra.extensions.sqlspec.driver",
     "AsyncAlloyDBDialer": "vertebra.db.cloud.gcp",
     "AsyncCloudSQLDialer": "vertebra.db.cloud.gcp",
     "BIGQUERY_STATEMENT_CONFIG": "vertebra.extensions.sqlspec.adapters.bigquery",
-    "BaseAsyncDriver": "vertebra.extensions.sqlspec._driver",
-    "BaseSyncDriver": "vertebra.extensions.sqlspec._driver",
+    "BaseAsyncDriver": "vertebra.extensions.sqlspec.driver",
+    "BaseSyncDriver": "vertebra.extensions.sqlspec.driver",
     "DEFAULT_SPANNER_SCOPES": "vertebra.extensions.sqlspec.adapters.spanner",
     "DUCKDB_COPY_FILENAME_FOLLOWS_QUERY": "vertebra.extensions.sqlspec.adapters.duckdb",
-    "SyncAdapterConfig": "vertebra.extensions.sqlspec._driver",
+    "SyncAdapterConfig": "vertebra.extensions.sqlspec.driver",
     "SyncAlloyDBDialer": "vertebra.db.cloud.gcp",
     "SyncCloudSQLDialer": "vertebra.db.cloud.gcp",
     "TenantPredicate": "vertebra.db.rls",

@@ -15,7 +15,7 @@ import msgspec
 from anyio.streams.memory import MemoryObjectSendStream
 
 from vertebra import __version__
-from vertebra.agent.core._validation import require_positive_finite, require_positive_int
+from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.agent.mcp.client import (
     MCPClientError,
     RootsSpec,

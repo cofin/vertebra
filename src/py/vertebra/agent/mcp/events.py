@@ -13,11 +13,11 @@ from typing import Any, Protocol
 
 import msgspec
 
-from vertebra.agent.core._async import maybe_await
-from vertebra.agent.core._validation import require_positive_int
+from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
+from vertebra.agent.core.validation import require_positive_int
 from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.protocol import MCPParameterHeaders, compile_mcp_parameter_headers
 from vertebra.utils.serializers import encode_json_sorted

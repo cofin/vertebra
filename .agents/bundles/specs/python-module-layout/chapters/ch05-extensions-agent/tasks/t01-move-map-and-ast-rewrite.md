@@ -6,7 +6,7 @@ title: "Append Chapter 05 rows to move-map.json and execute AST/path rewrite"
 description: "Append all 35 extensions/ and agent/ move rows to move-map.json, run rewrite_layout.py --chapter ch05-extensions-agent --apply, remove empty leftover directories, and collapse split imports with ruff."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on: []
@@ -45,6 +45,8 @@ tags:
   - extensions
   - agent
   - ast-rewrite
+completed_at: 2026-12-15T05:05:02Z
+blocked_reason: null
 ---
 
 # `ch05:t01` — Append Chapter 05 rows to `move-map.json` and execute AST/path rewrite

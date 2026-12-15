@@ -6,11 +6,11 @@ import inspect
 from collections.abc import AsyncGenerator, AsyncIterable, Generator, Iterable
 from typing import Any
 
-from vertebra.extensions._web.asgi_headers import set_content_length
 from vertebra.extensions.litestar.offload import (
     _is_default_local_filesystem,
     _is_empty_sentinel,
 )
+from vertebra.extensions.web.asgi_headers import set_content_length
 from vertebra.typing import Empty
 from vertebra.utils.serializers import encode_json_bytes
 

@@ -3,7 +3,7 @@
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
-from vertebra.extensions.sqlspec._driver import (
+from vertebra.extensions.sqlspec.driver import (
     _AdapterAsyncConnectionContext,
     _AdapterAsyncSessionContext,
     _AdapterSyncConnectionContext,

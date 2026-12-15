@@ -17,7 +17,6 @@ from typing import Final
 
 import msgspec
 
-from vertebra.agent.core._validation import require_positive_finite, require_positive_int
 from vertebra.agent.core.sse import (
     RESYNC_FRAME,
     Follower,
@@ -29,6 +28,7 @@ from vertebra.agent.core.sse import (
     frame_flags,
     mark_frame,
 )
+from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.cache import SyncCacheStore
 from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes

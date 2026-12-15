@@ -4,12 +4,12 @@ import logging
 from collections.abc import Mapping
 from typing import Any, Final
 
-from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
 from vertebra.extensions.sqlspec.adapters.oracle.core import (
     escape_oracle_literal,
     oracle_resolve_json_storage_mode,
     oracle_table_feature_clause,
 )
+from vertebra.extensions.sqlspec.adk._common import ADKSQLDialect
 
 __all__ = (
     "ORACLE_ADK_DIALECT",

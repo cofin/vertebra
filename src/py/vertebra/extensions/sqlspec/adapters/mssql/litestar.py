@@ -7,7 +7,6 @@ from sqlspec.extensions.litestar.store import MAX_TABLE_NAME_LENGTH, VALID_TABLE
 from sqlspec.migrations.schema import SchemaTarget
 from sqlspec.utils.text import split_qualified_identifier
 
-from vertebra.extensions.sqlspec._litestar import AdapterLitestarStore
 from vertebra.extensions.sqlspec.adapters.mssql.core import (
     escape_sql_literal,
     is_mssql_table_missing,
@@ -17,6 +16,7 @@ from vertebra.extensions.sqlspec.adapters.mssql.core import (
     quote_bracket_identifier,
     split_schema_and_table,
 )
+from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore
 
 __all__ = ("MSSQLLitestarStore",)
 

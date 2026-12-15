@@ -10,14 +10,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 from anyio import CancelScope
 
 from vertebra.db.adapters.oracle import AsyncOraclePool, SyncOraclePool
-from vertebra.extensions.sqlspec._driver import (
-    InitializedConnections,
-    _AdapterAsyncConnectionContext,
-    _AdapterAsyncSessionContext,
-    _AdapterSyncConnectionContext,
-    _AdapterSyncSessionContext,
-    _record_exit_exception,
-)
 from vertebra.extensions.sqlspec.adapters.oracle.core import (
     OracleSessionContextConfig,
     apply_oracle_session_attrs,
@@ -25,6 +17,14 @@ from vertebra.extensions.sqlspec.adapters.oracle.core import (
     build_oracle_checkout_operations,
     build_oracle_release_operations,
     validate_sessionless_transaction_args,
+)
+from vertebra.extensions.sqlspec.driver import (
+    InitializedConnections,
+    _AdapterAsyncConnectionContext,
+    _AdapterAsyncSessionContext,
+    _AdapterSyncConnectionContext,
+    _AdapterSyncSessionContext,
+    _record_exit_exception,
 )
 from vertebra.typing import ImproperConfigurationError
 

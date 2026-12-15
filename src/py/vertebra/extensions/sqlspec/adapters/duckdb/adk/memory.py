@@ -6,18 +6,6 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
-from vertebra.extensions.sqlspec._adk import (
-    AdapterAsyncADKMemoryStore,
-    AdapterSyncADKMemoryStore,
-    StoredMemory,
-    adk_settings,
-    ensure_utc,
-    escape_like_pattern,
-    resolve_json_codecs,
-    returns_when_table_missing,
-    returns_when_table_missing_async,
-)
-from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
 from vertebra.extensions.sqlspec.adapters.duckdb.adk._common import (
     DUCKDB_ADK_DIALECT,
     DUCKDB_ADK_EXTENSION_OPTIONS,
@@ -31,6 +19,18 @@ from vertebra.extensions.sqlspec.adapters.duckdb.core import (
     is_duckdb_table_missing,
     split_schema_and_table,
 )
+from vertebra.extensions.sqlspec.adk import (
+    AdapterAsyncADKMemoryStore,
+    AdapterSyncADKMemoryStore,
+    StoredMemory,
+    adk_settings,
+    ensure_utc,
+    escape_like_pattern,
+    resolve_json_codecs,
+    returns_when_table_missing,
+    returns_when_table_missing_async,
+)
+from vertebra.extensions.sqlspec.adk.memory import _ADKMemoryStoreCore
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json
 

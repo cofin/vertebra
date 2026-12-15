@@ -17,7 +17,7 @@ from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import NotFoundError
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
-from vertebra.extensions.sqlspec._leases import validate_broker_lease_source
+from vertebra.extensions.sqlspec.leases import validate_broker_lease_source
 from vertebra.extensions.sqlspec.provider.arrow import _ProviderStream
 from vertebra.extensions.sqlspec.provider.rpc import BrokerRPCRequest, BrokerRPCResponse
 from vertebra.typing import ImproperConfigurationError

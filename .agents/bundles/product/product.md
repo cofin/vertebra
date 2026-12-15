@@ -52,7 +52,7 @@ sources:
     resource: repo:src/py/vertebra/db/rls.py
     title: "Engine-neutral tenant configuration and ANSI predicates"
   - id: src-tenant-sqlspec-py
-    resource: repo:src/py/vertebra/extensions/sqlspec/_driver/base.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/driver/base.py
     title: "Engine-owned session enforcement and unsupported-adapter refusal"
   - id: src-bigquery-tools-py
     resource: repo:src/py/vertebra/db/adapters/bigquery/tools.py
@@ -174,7 +174,7 @@ Provenance sources: [^src-readme-md], [^src-pyproject-toml], [^src-wasm-init-py]
 [^src-vertebra-redis-lib-rs]: `src/rs/vertebra-redis/src/lib.rs` — Rust PyO3 extension module (vertebra._redis).
 [^src-vertebra-valkey-lib-rs]: `src/rs/vertebra-valkey/src/lib.rs` — Rust PyO3 extension module (vertebra._valkey).
 [^src-tenant-rls-py]: `src/py/vertebra/db/rls.py` — Engine-neutral tenant configuration and ANSI predicates.
-[^src-tenant-sqlspec-py]: `src/py/vertebra/extensions/sqlspec/_driver/base.py` — Engine-owned session enforcement and unsupported-adapter refusal.
+[^src-tenant-sqlspec-py]: `src/py/vertebra/extensions/sqlspec/driver/base.py` — Engine-owned session enforcement and unsupported-adapter refusal.
 [^src-bigquery-tools-py]: `src/py/vertebra/db/adapters/bigquery/tools.py` — Adapter-owned BigQuery tool provider.
 [^src-spanner-tools-py]: `src/py/vertebra/db/adapters/spanner/tools.py` — Adapter-owned Spanner tool provider.
 [^src-agent-tools-py]: `src/py/vertebra/agent/tools/__init__.py` — Generic tool-provider bridge.

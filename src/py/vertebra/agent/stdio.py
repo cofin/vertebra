@@ -9,7 +9,7 @@ from typing import Any, cast
 import anyio.to_thread
 import msgspec
 
-from vertebra.agent.core._validation import require_positive_int
+from vertebra.agent.core.validation import require_positive_int
 from vertebra.agent.mcp.stdio import run_stdio_server
 from vertebra.agent.services import AgentServices
 from vertebra.typing import ImproperConfigurationError

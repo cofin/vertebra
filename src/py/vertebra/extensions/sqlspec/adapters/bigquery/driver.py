@@ -10,11 +10,6 @@ from sqlspec.storage import StorageBridgeJob
 
 from vertebra.db.adapters.bigquery import BigQueryCore, ObjectRef, ObjectTableConfig
 from vertebra.db.driver import NotSupportedError
-from vertebra.extensions.sqlspec._driver import (
-    BaseAsyncDriver,
-    BaseSyncDriver,
-    _arrow_cursor_to_pyarrow,
-)
 from vertebra.extensions.sqlspec.adapters.bigquery.core import (
     compile_bigquery_statement,
     default_statement_config,
@@ -26,6 +21,11 @@ from vertebra.extensions.sqlspec.adapters.bigquery.core import (
 from vertebra.extensions.sqlspec.adapters.bigquery.data_dictionary import (
     BigQueryAsyncDataDictionary,
     BigQuerySyncDataDictionary,
+)
+from vertebra.extensions.sqlspec.driver import (
+    BaseAsyncDriver,
+    BaseSyncDriver,
+    _arrow_cursor_to_pyarrow,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_pyarrow

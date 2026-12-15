@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, Final, cast
 import msgspec
 
 from vertebra.agent.confirmation import ConfirmationGate
-from vertebra.agent.core._validation import cors_allow_origin
 from vertebra.agent.core.context import AgentContext, LoweredHeaders
 from vertebra.agent.core.jsonrpc import (
     FRAME_KIND_BATCH_REQUEST,
@@ -21,8 +20,9 @@ from vertebra.agent.core.jsonrpc import (
     JSONRPCError,
 )
 from vertebra.agent.core.sse import StreamLimitExceededError
-from vertebra.agent.mcp._catalog_pages import page_etag
+from vertebra.agent.core.validation import cors_allow_origin
 from vertebra.agent.mcp._core.base import CACHEABLE_METHODS, MCP_LOG_LEVEL_INDEX, CoreBase
+from vertebra.agent.mcp.catalog_pages import page_etag
 from vertebra.agent.mcp.models import (
     HEADER_MISMATCH,
     MCP_PROTOCOL_VERSION,

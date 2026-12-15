@@ -3,7 +3,6 @@
 import logging
 from typing import TYPE_CHECKING, Any, Final
 
-from vertebra.extensions.sqlspec._adk import adk_settings, resolve_json_codecs
 from vertebra.extensions.sqlspec.adapters.mssql.core import (
     escape_sql_literal,
     mssql_row_value,
@@ -11,13 +10,14 @@ from vertebra.extensions.sqlspec.adapters.mssql.core import (
     quote_bracket_identifier,
     split_schema_and_table,
 )
+from vertebra.extensions.sqlspec.adk import adk_settings, resolve_json_codecs
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
+from vertebra.extensions.sqlspec.adk._common import ADKSQLDialect
 
 __all__ = (
     "JSON_FALLBACK_TYPE",

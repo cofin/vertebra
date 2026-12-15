@@ -24,12 +24,12 @@ from sqlspec.storage.registry import StorageRegistry
 
 import vertebra._storage as native_st
 from vertebra.db.arrow import ArrowCursor
-from vertebra.extensions._storage_common import normalize_storage_uri
 from vertebra.extensions.sqlspec.storage import (
     ObjectStoreBackend,
     ObjectStoreRegistry,
     register_storage_alias,
 )
+from vertebra.extensions.storage_common import normalize_storage_uri
 from vertebra.storage import (
     ArtifactReference,
     AsyncObjectStore,

@@ -7,12 +7,12 @@ chapter_id: ch05-extensions-agent
 title: "Chapter 05: extensions/ & agent/ Alignment"
 description: "Rename extensions/_web/, extensions/_storage_common.py, extensions/sqlspec/ shared modules and proxy/provider splits, plus agent/_lazy.py, agent/core/ leaks, and two agent/mcp/ modules without behavior changes."
 status: draft
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch04-support
 replan_trigger: null
-current_task: ch05:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
@@ -153,8 +153,8 @@ Moving whole files via `git mv` with the Chapter 01 AST rewrite script keeps all
 
 ## 5. Implementation Plan
 
-- [ ] `ch05:t01` — Append all 35 Chapter 05 per-file rows (including `_adk/_exec.py` -> `adk/_common.py`) to `move-map.json`, run `rewrite_layout.py --chapter ch05-extensions-agent --apply`, clean empty old directories, and run `ruff check --fix` (`tasks/t01-move-map-and-ast-rewrite.md`)
-- [ ] `ch05:t02` — Verify and finalize `extensions/sqlspec` and `agent/` package roots, update `tests/unit/extensions/test_import_boundaries.py` to match `vertebra.extensions.sqlspec.driver`, verify dynamic test string sites, confirm zero leftover old paths and underscore leaks, and pass Chapter 05 verification (`tasks/t02-extensions-package-roots-and-sqlspec-adapters.md`)
+- [x] `ch05:t01` — Append all 35 Chapter 05 per-file rows (including `_adk/_exec.py` -> `adk/_common.py`) to `move-map.json`, run `rewrite_layout.py --chapter ch05-extensions-agent --apply`, clean empty old directories, and run `ruff check --fix` (`tasks/t01-move-map-and-ast-rewrite.md`)
+- [x] `ch05:t02` — Verify and finalize `extensions/sqlspec` and `agent/` package roots, update `tests/unit/extensions/test_import_boundaries.py` to match `vertebra.extensions.sqlspec.driver`, verify dynamic test string sites, confirm zero leftover old paths and underscore leaks, and pass Chapter 05 verification (`tasks/t02-extensions-package-roots-and-sqlspec-adapters.md`)
 
 ### Chapter Check
 

@@ -6,16 +6,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from sqlspec.extensions.adk import StoredEvent, StoredSession
 
-from vertebra.extensions.sqlspec._adk import (
-    AdapterAsyncADKStore,
-    AdapterSyncADKStore,
-    WriteStatement,
-    WriteThenSelectStatements,
-    merge_scoped_state,
-    returns_when_table_missing,
-    returns_when_table_missing_async,
-)
-from vertebra.extensions.sqlspec._adk.session import _ADKSessionStoreCore
 from vertebra.extensions.sqlspec.adapters.bigquery.adk._common import (
     BIGQUERY_ADK_DIALECT,
     BIGQUERY_ADK_EXTENSION_OPTIONS,
@@ -30,6 +20,16 @@ from vertebra.extensions.sqlspec.adapters.bigquery.core import (
     qualify_store_table,
     quote_bigquery_identifier,
 )
+from vertebra.extensions.sqlspec.adk import (
+    AdapterAsyncADKStore,
+    AdapterSyncADKStore,
+    WriteStatement,
+    WriteThenSelectStatements,
+    merge_scoped_state,
+    returns_when_table_missing,
+    returns_when_table_missing_async,
+)
+from vertebra.extensions.sqlspec.adk.session import _ADKSessionStoreCore
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:

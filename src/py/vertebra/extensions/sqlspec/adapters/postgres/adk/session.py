@@ -5,14 +5,6 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from sqlspec.extensions.adk import StoredEvent, StoredSession
 
-from vertebra.extensions.sqlspec._adk import (
-    AdapterAsyncADKStore,
-    AdapterSyncADKStore,
-    ReturningStatement,
-    adk_settings,
-    merge_scoped_state,
-)
-from vertebra.extensions.sqlspec._adk.session import _ADKSessionStoreCore
 from vertebra.extensions.sqlspec.adapters.postgres.adk._common import (
     POSTGRES_ADK_DIALECT,
     POSTGRES_ADK_EXTENSION_OPTIONS,
@@ -28,6 +20,14 @@ from vertebra.extensions.sqlspec.adapters.postgres.core import (
     pg_table_ref,
     postgres_storage_params_sql,
 )
+from vertebra.extensions.sqlspec.adk import (
+    AdapterAsyncADKStore,
+    AdapterSyncADKStore,
+    ReturningStatement,
+    adk_settings,
+    merge_scoped_state,
+)
+from vertebra.extensions.sqlspec.adk.session import _ADKSessionStoreCore
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:

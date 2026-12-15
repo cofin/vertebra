@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.cache.keys import resolve_relative_key_prefix
-from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
+from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json, decode_msgpack, encode_json_bytes, encode_msgpack_bytes
 

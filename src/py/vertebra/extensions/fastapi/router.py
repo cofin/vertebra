@@ -8,7 +8,7 @@ from uuid import UUID
 
 import msgspec
 
-from vertebra.extensions._web.state import join_mount_path
+from vertebra.extensions.web.state import join_mount_path
 from vertebra.server.routing.compiled import has_custom_exception_handlers
 from vertebra.server.routing.paths import (
     RouterTable as CoreRouterTable,

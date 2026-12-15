@@ -8,8 +8,8 @@ from typing import Any, ClassVar, Final, Protocol, Self, cast, get_type_hints, o
 import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron, WsgiInput
-from vertebra.extensions._web.wsgi_fastpath import WsgiDirectRouteBase, http_status_line
 from vertebra.extensions.django.router import RouteCompiler
+from vertebra.extensions.web.wsgi_fastpath import WsgiDirectRouteBase, http_status_line
 from vertebra.server.routing.compiled import (
     CompiledRouteBase,
     coerce_path_param,

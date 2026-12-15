@@ -17,8 +17,8 @@ import anyio.to_thread
 import msgspec
 
 from vertebra._vertebra import AsyncHttpClient
-from vertebra.agent.core._async import maybe_await
-from vertebra.agent.core._validation import is_disallowed_ip, parse_literal_ip, resolve_os_host_ips
+from vertebra.agent.core.awaitables import maybe_await
+from vertebra.agent.core.validation import is_disallowed_ip, parse_literal_ip, resolve_os_host_ips
 from vertebra.agent.mcp.auth import MCPAuthError
 from vertebra.agent.mcp.models import MCPHttpResponse
 from vertebra.utils.module_loader import ensure_module

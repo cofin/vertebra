@@ -27,7 +27,6 @@ from tests.unit.extensions.sqlspec.adapters._doubles import ADKExecResult
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.oracle import AsyncOracleDriver, OracleConfig, SyncOracleDriver
-from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleAsyncADKArtifactStore,
     OracleAsyncADKMemoryStore,
@@ -54,6 +53,7 @@ from vertebra.extensions.sqlspec.adapters.oracle import (
 )
 from vertebra.extensions.sqlspec.adapters.oracle.adk import OracleADKConfig
 from vertebra.extensions.sqlspec.adapters.oracle.core import build_oracle_statement_config
+from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, decode_msgpack
 

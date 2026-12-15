@@ -1,6 +1,6 @@
 """Shared template-method ADK session, memory, and artifact store bases for SQLSpec adapters."""
 
-from vertebra.extensions.sqlspec._adk._exec import (
+from vertebra.extensions.sqlspec.adk._common import (
     ADKCreateSessionPlan,
     ADKParams,
     ADKRowWritePlan,
@@ -24,19 +24,19 @@ from vertebra.extensions.sqlspec._adk._exec import (
     rows_affected,
     validate_event_scope,
 )
-from vertebra.extensions.sqlspec._adk.artifact import (
+from vertebra.extensions.sqlspec.adk.artifact import (
     AdapterAsyncADKArtifactStore,
     AdapterSyncADKArtifactStore,
     CloudAsyncADKArtifactStore,
     CloudSyncADKArtifactStore,
     StoredArtifact,
 )
-from vertebra.extensions.sqlspec._adk.memory import (
+from vertebra.extensions.sqlspec.adk.memory import (
     AdapterAsyncADKMemoryStore,
     AdapterSyncADKMemoryStore,
     StoredMemory,
 )
-from vertebra.extensions.sqlspec._adk.session import (
+from vertebra.extensions.sqlspec.adk.session import (
     AdapterAsyncADKStore,
     AdapterSyncADKStore,
     merge_scoped_state,

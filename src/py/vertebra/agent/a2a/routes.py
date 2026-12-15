@@ -26,7 +26,7 @@ from vertebra.agent.a2a import models, wire
 from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import AgentCard
 from vertebra.agent.a2a.service import HUB_WIRE, A2AService, HubWireRequest
-from vertebra.agent.core._async import aclose_quietly
+from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext, CallerIdentity, current_agent_context, enter_request_task
 from vertebra.agent.core.identity import IdentityRequest, resolve_caller_identity
 from vertebra.agent.core.jsonrpc import JSONRPCException

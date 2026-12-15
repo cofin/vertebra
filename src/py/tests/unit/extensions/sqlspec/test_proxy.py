@@ -56,12 +56,12 @@ from vertebra.extensions.alchemy import (
 )
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
 from vertebra.extensions.broker.transport import AsyncBrokerTransport, BrokerConfig, SyncBrokerTransport
-from vertebra.extensions.sqlspec._leases import quarantine_lease
 from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteAsyncConfig,
     SQLiteSyncConfig,
     SQLiteSyncDriver,
 )
+from vertebra.extensions.sqlspec.leases import quarantine_lease
 from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig, ProxySyncConfig
 from vertebra.extensions.sqlspec.provider import (
     AsyncBrokerLeaseSource,
@@ -77,7 +77,7 @@ from vertebra.extensions.sqlspec.proxy import (
     ProxySyncDriver,
     ProxySyncSessionContext,
 )
-from vertebra.extensions.sqlspec.proxy.base import _raise_for_error
+from vertebra.extensions.sqlspec.proxy._common import _raise_for_error
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import encode_json_bytes
 

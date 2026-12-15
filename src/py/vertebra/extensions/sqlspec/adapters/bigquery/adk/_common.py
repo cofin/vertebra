@@ -4,9 +4,9 @@ import math
 from collections.abc import Mapping
 from typing import Any, Final
 
-from vertebra.extensions.sqlspec._adk import adk_settings
-from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
 from vertebra.extensions.sqlspec.adapters.bigquery.core import positive_int_or_none
+from vertebra.extensions.sqlspec.adk import adk_settings
+from vertebra.extensions.sqlspec.adk._common import ADKSQLDialect
 from vertebra.utils.serializers import encode_json
 
 __all__ = (

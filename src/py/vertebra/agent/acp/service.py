@@ -50,9 +50,9 @@ from vertebra.agent.acp.sessions import (
 from vertebra.agent.agents import AgentGroup
 from vertebra.agent.bridges.mcp import DiscoveredMCPTools, discover_mcp_tools
 from vertebra.agent.confirmation import ConfirmationTicket
-from vertebra.agent.core._validation import match_allowed_host
 from vertebra.agent.core.context import AgentContext, CallerIdentity, CancellationToken
 from vertebra.agent.core.schema import Tool, ToolAnnotations, ToolCall, ToolSpec
+from vertebra.agent.core.validation import match_allowed_host
 from vertebra.agent.mcp.client import MCPStreamableHttpClient
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.mcp.skills import SkillCatalog

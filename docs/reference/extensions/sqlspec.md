@@ -15,14 +15,14 @@
       summary: false
       separate_signature: false
 
-::: vertebra.extensions.sqlspec._driver.SyncAdapterConfig
+::: vertebra.extensions.sqlspec.driver.SyncAdapterConfig
     options:
       heading_level: 4
       members: false
       summary: false
       show_bases: false
 
-::: vertebra.extensions.sqlspec._driver.AsyncAdapterConfig
+::: vertebra.extensions.sqlspec.driver.AsyncAdapterConfig
     options:
       heading_level: 4
       members: false

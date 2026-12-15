@@ -5,8 +5,8 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Self, cast, get_type_hints
 
 from vertebra._vertebra import Request, Response, WsgiEnviron, WsgiInput
-from vertebra.extensions._web.wsgi_fastpath import WsgiDirectRouteBase
 from vertebra.extensions.flask.router import RouteCompiler
+from vertebra.extensions.web.wsgi_fastpath import WsgiDirectRouteBase
 from vertebra.server.routing.compiled import CompiledRouteBase, coerce_path_param
 from vertebra.server.routing.direct import serialize_fastpath_special_result
 from vertebra.utils.serializers import decode_json, encode_json_bytes

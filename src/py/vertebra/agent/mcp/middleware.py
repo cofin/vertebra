@@ -7,7 +7,7 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, Final
 
-from vertebra.agent.core._validation import require_positive_finite, require_positive_int
+from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.agent.mcp._core.base import CONFIRMATION_TOKEN_META_KEY
 from vertebra.utils.serializers import encode_json_bytes, encode_json_sorted
 

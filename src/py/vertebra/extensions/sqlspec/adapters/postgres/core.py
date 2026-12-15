@@ -42,7 +42,7 @@ from vertebra._vertebra import DataError as NativeDataError
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra._vertebra import NotFoundError as NativeNotFoundError
 from vertebra._vertebra import OperationalError as NativeOperationalError
-from vertebra.extensions.sqlspec._statement import native_statement_config
+from vertebra.extensions.sqlspec.statement import native_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 

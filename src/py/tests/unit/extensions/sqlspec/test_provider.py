@@ -44,7 +44,9 @@ from vertebra.extensions.sqlspec.provider import (
     SQLSpecAsyncProvider,
     SQLSpecSyncProvider,
     SyncBrokerLeaseSource,
-    _base,
+)
+from vertebra.extensions.sqlspec.provider import (
+    _common as _base,
 )
 from vertebra.extensions.sqlspec.provider.arrow import _ProviderStream
 from vertebra.extensions.sqlspec.proxy import (

@@ -132,11 +132,11 @@ sources:
     resource: repo:src/py/vertebra/extensions/litestar/_direct_plan.py
     title: "Litestar direct signature plan compilation and execution (src/py/vertebra/extensions/litestar/_direct_plan.py)"
   - id: src-extensions-web-fastpath-base-py
-    resource: repo:src/py/vertebra/extensions/_web/fastpath_base.py
-    title: "Shared ASGI DirectRouteDispatcher base class (src/py/vertebra/extensions/_web/fastpath_base.py)"
+    resource: repo:src/py/vertebra/extensions/web/fastpath_base.py
+    title: "Shared ASGI DirectRouteDispatcher base class (src/py/vertebra/extensions/web/fastpath_base.py)"
   - id: src-extensions-web-wsgi-fastpath-py
-    resource: repo:src/py/vertebra/extensions/_web/wsgi_fastpath.py
-    title: "Shared WSGI/ASGI DirectRouteDispatcher base class (src/py/vertebra/extensions/_web/wsgi_fastpath.py)"
+    resource: repo:src/py/vertebra/extensions/web/wsgi_fastpath.py
+    title: "Shared WSGI/ASGI DirectRouteDispatcher base class (src/py/vertebra/extensions/web/wsgi_fastpath.py)"
   - id: src-agent-core-context-py
     resource: repo:src/py/vertebra/agent/core/context.py::enter_request_task
     title: "Task entry before agent context binding on the native eager path"
@@ -191,7 +191,7 @@ Native `App` registrations hold route metadata on an app-owned callable. At star
 
 - **Direct `Request::body` & Zero-Copy Buffer Coercion (`_submit_coerced` / `_coerce_response`)**: [`Request::body`](../../../../../src/rs/vertebra-py/src/request.rs)[^src-vertebra-py-src-request-rs] materializes Python `bytes` directly from the `BatchSnapshot` body slice (`PyBytes::new`), while `req.body_view` exposes a zero-copy `memoryview`. [`_submit_coerced` and `_coerce_response`](../../../../../src/py/vertebra/server/responses/coercion.py)[^src-server-responses-py] accept `_RAW_BUFFER_TYPES` (`bytes`, `bytearray`, `memoryview`), `str`, `Response`, and `msgspec`-serializable values (`encode_json_bytes`), forwarding buffers directly to Rust `submit_batch_raw` (`PyBuffer` extraction).
 - **Unpinning `BatchSnapshot` & Lazy Async Error Metadata Across `await`**: On default async native routes (`not effective_ctx.has_custom_pipeline`), `Worker._process_native_batch` and [`dispatch_batch`](../../../../../src/py/vertebra/server/dispatch/batch.py)[^src-server-dispatch-py] pass 4-tuples `(coro, req_id, status_code, req_or_none)` directly to `drive_native_batch` (omitting `req` and skipping eager `_AsyncErrorStub` when `spec.error_method` and `spec.error_path` are static on `HandlerSpec`, and falling back to `_await_async_item` with `_AsyncErrorStub` only when needed) so suspended I/O tasks never pin `Arc<BatchSnapshot>` buffers or pay per-request error-stub allocation on the success path.
-- **Loop-Local & Fused Fast Paths**: Use [`SyncLoopShardedResource[T]` / `AsyncLoopShardedResource[T]`](../../../../../src/py/vertebra/utils/sync_tools.py) to shard non-thread-safe primitives across `EventLoopPool` loops on free-threaded Python `3.14t`/`3.15t`. Host-framework fast paths share [`AsgiDirectRouteBase`](../../../../../src/py/vertebra/extensions/_web/fastpath_base.py)[^src-extensions-web-fastpath-base-py] across Litestar, Starlette, and FastAPI and [`WsgiDirectRouteBase`](../../../../../src/py/vertebra/extensions/_web/wsgi_fastpath.py)[^src-extensions-web-wsgi-fastpath-py] across Flask and Django, while Litestar pairs [`DirectRouteDispatcher` / `dispatch_handler_direct`](../../../../../src/py/vertebra/extensions/litestar/fastpath.py)[^src-extensions-litestar-fastpath-py] with [`compile_direct_signature_plan` / `execute_direct_signature_plan`](../../../../../src/py/vertebra/extensions/litestar/_direct_plan.py)[^src-extensions-litestar-direct-plan-py] for fused direct dispatch.
+- **Loop-Local & Fused Fast Paths**: Use [`SyncLoopShardedResource[T]` / `AsyncLoopShardedResource[T]`](../../../../../src/py/vertebra/utils/sync_tools.py) to shard non-thread-safe primitives across `EventLoopPool` loops on free-threaded Python `3.14t`/`3.15t`. Host-framework fast paths share [`AsgiDirectRouteBase`](../../../../../src/py/vertebra/extensions/web/fastpath_base.py)[^src-extensions-web-fastpath-base-py] across Litestar, Starlette, and FastAPI and [`WsgiDirectRouteBase`](../../../../../src/py/vertebra/extensions/web/wsgi_fastpath.py)[^src-extensions-web-wsgi-fastpath-py] across Flask and Django, while Litestar pairs [`DirectRouteDispatcher` / `dispatch_handler_direct`](../../../../../src/py/vertebra/extensions/litestar/fastpath.py)[^src-extensions-litestar-fastpath-py] with [`compile_direct_signature_plan` / `execute_direct_signature_plan`](../../../../../src/py/vertebra/extensions/litestar/_direct_plan.py)[^src-extensions-litestar-direct-plan-py] for fused direct dispatch.
 - **Prepared Database & Tool Boundaries**: Prepared statement retention, native parameter bind modes, and Arrow zero-copy rules are documented in [Database Drivers, Native Dialers & Arrow Zero-Copy](../../domains/data/database-drivers-and-dialers.md), while typed tool schema compilation and confirmation gates live in [MCP, WebMCP & A2A Protocol Harness](../../domains/agent/mcp-and-a2a-protocol-harness.md).
 
 ## 4. Task Entry Before Agent Context Binding
@@ -229,8 +229,8 @@ Provenance sources: [^src-server-rsgi-adapter-py], [^src-server-wsgi-adapter-py]
 [^src-utils-sync-tools-py]: `src/py/vertebra/utils/sync_tools.py` — Python implementation module (src/py/vertebra/utils/sync_tools.py).
 [^src-extensions-litestar-fastpath-py]: `src/py/vertebra/extensions/litestar/fastpath.py` — Python implementation module (src/py/vertebra/extensions/litestar/fastpath.py).
 [^src-extensions-litestar-direct-plan-py]: `src/py/vertebra/extensions/litestar/_direct_plan.py` — Litestar direct signature plan compilation and execution.
-[^src-extensions-web-fastpath-base-py]: `src/py/vertebra/extensions/_web/fastpath_base.py` — Shared ASGI DirectRouteDispatcher skeleton (`AsgiDirectRouteBase`) for Litestar, Starlette, and FastAPI.
-[^src-extensions-web-wsgi-fastpath-py]: `src/py/vertebra/extensions/_web/wsgi_fastpath.py` — Shared WSGI/ASGI DirectRouteDispatcher skeleton (`WsgiDirectRouteBase`) for Flask and Django.
+[^src-extensions-web-fastpath-base-py]: `src/py/vertebra/extensions/web/fastpath_base.py` — Shared ASGI DirectRouteDispatcher skeleton (`AsgiDirectRouteBase`) for Litestar, Starlette, and FastAPI.
+[^src-extensions-web-wsgi-fastpath-py]: `src/py/vertebra/extensions/web/wsgi_fastpath.py` — Shared WSGI/ASGI DirectRouteDispatcher skeleton (`WsgiDirectRouteBase`) for Flask and Django.
 [^src-agent-core-context-py]: `src/py/vertebra/agent/core/context.py::enter_request_task` — Task entry before agent context binding on the native eager path.
 [^src-vertebra-py-src-asgi-rs]: `src/rs/vertebra-py/src/asgi/batch.rs::drive_native_batch` — Eager native coroutine stepping with `PyIter_Send`.
 [^src-vertebra-py-src-request-rs]: `src/rs/vertebra-py/src/request.rs` — Rust Request PyO3 binding and direct Request::body access (src/rs/vertebra-py/src/request.rs).

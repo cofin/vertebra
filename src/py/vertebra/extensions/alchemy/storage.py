@@ -8,7 +8,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Buffer, Callable, Iter
 from pathlib import Path
 from typing import TYPE_CHECKING, Self, cast
 
-from vertebra.extensions._storage_common import normalize_storage_uri, resolve_object_store_pair
+from vertebra.extensions.storage_common import normalize_storage_uri, resolve_object_store_pair
 from vertebra.storage import (
     AsyncGcpTokenCache,
     AsyncObjectStore,

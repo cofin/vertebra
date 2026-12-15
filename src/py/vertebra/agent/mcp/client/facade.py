@@ -3,7 +3,7 @@
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any, Self, cast
 
-from vertebra.agent.core._validation import require_positive_finite, require_positive_int
+from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.agent.mcp.client.http import MCPStreamableHttpClient
 from vertebra.agent.mcp.client.models import (
     CallToolResult,

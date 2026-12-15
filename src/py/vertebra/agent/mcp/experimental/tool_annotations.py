@@ -5,7 +5,7 @@ from typing import Any, Literal
 
 import msgspec
 
-from vertebra.agent.core._async import maybe_await
+from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.mcp.extensions import ExtensionBinding
 

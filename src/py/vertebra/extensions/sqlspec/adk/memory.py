@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 
-from vertebra.extensions.sqlspec._adk._exec import (
+from vertebra.extensions.sqlspec.adk._common import (
     ADKParams,
     _ADKSQLMixin,
     adk_bind_args,

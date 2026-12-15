@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 from sqlspec.extensions.adk import BaseAsyncADKStore, BaseSyncADKStore, StoredEvent, StoredSession
 from sqlspec.extensions.adk.store import normalize_session_list_options
 
-from vertebra.extensions.sqlspec._adk._exec import (
+from vertebra.extensions.sqlspec.adk._common import (
     ADKCreateSessionPlan,
     ADKParams,
     ADKRowWritePlan,

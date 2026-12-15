@@ -25,7 +25,6 @@ from sqlspec.extensions.events import (
 from sqlspec.migrations.schema import DropStatement, SchemaTarget, metadata_has_index
 
 from vertebra.db.adapters.postgres.notify import AsyncPostgresNotificationSource, SyncPostgresNotificationSource
-from vertebra.extensions.sqlspec._driver import _build_companion_index
 from vertebra.extensions.sqlspec.adapters.postgres.core import (
     is_pg_table_missing,
     pg_ensure_utc,
@@ -37,6 +36,7 @@ from vertebra.extensions.sqlspec.adapters.postgres.core import (
     postgres_storage_params_sql,
     validate_pg_table_name,
 )
+from vertebra.extensions.sqlspec.driver import _build_companion_index
 from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:

@@ -20,10 +20,10 @@ from typing import TYPE_CHECKING, Any, Literal, cast, overload
 import anyio
 import msgspec
 
-from vertebra.agent.core._async import maybe_await
-from vertebra.agent.core._validation import require_positive_finite, require_positive_int
+from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.cursor import decode_cursor, encode_cursor, paginate_sequence
 from vertebra.agent.core.sse import SseFrame, SseStreamBroker
+from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.agent.mcp._cache_index import (
     CLAIM_LEASE_S,
     CLAIM_WRITE_WINDOW_S,

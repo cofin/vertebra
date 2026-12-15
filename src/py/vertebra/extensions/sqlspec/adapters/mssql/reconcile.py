@@ -1,6 +1,6 @@
 """MSSQL extension schema reconciler for Litestar, Events, and ADK stores."""
 
-from vertebra.extensions.sqlspec._reconcile import AdapterReconcilerSpec, make_adapter_reconciler
+from vertebra.extensions.sqlspec.reconcile import AdapterReconcilerSpec, make_adapter_reconciler
 
 __all__ = ("down", "downgrade", "reconcile")
 

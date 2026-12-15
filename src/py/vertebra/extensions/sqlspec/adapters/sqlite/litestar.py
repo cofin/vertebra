@@ -6,7 +6,6 @@ from typing import Any, ClassVar, NotRequired
 from sqlspec.config import LitestarConfig
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore
 
-from vertebra.extensions.sqlspec._litestar import AdapterLitestarStore
 from vertebra.extensions.sqlspec.adapters.sqlite.core import (
     apply_pragmas_async,
     apply_pragmas_sync,
@@ -14,6 +13,7 @@ from vertebra.extensions.sqlspec.adapters.sqlite.core import (
     extension_pragma_statements,
     julian_to_datetime,
 )
+from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore
 
 __all__ = ("SQLiteLitestarConfig", "SQLiteLitestarStore")
 

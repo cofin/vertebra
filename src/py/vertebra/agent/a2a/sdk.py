@@ -28,7 +28,7 @@ from vertebra.agent.a2a.service import (
     UNSUPPORTED_OPERATION,
     A2AService,
 )
-from vertebra.agent.core._async import maybe_await
+from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
 from vertebra.utils.serializers import encode_json_bytes

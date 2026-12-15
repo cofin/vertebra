@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from vertebra.extensions.sqlspec._adk._exec import (
+from vertebra.extensions.sqlspec.adk._common import (
     _ADKAdapterHooksMixin,
     adk_bind_args,
     returns_when_table_missing,

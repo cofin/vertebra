@@ -17,10 +17,10 @@ from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.routes import A2AHttpHandler
 from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.controller import AgentChatController
-from vertebra.agent.core._async import aclose_quietly
-from vertebra.agent.core._validation import match_allowed_host, origin_allowed
+from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext, LoweredHeaders
 from vertebra.agent.core.schema import Tool
+from vertebra.agent.core.validation import match_allowed_host, origin_allowed
 from vertebra.agent.mcp.controllers import PromptController, SkillController
 from vertebra.agent.mcp.models import MCPConfig, PromptEntry, ResourceEntry, ResourceTemplateEntry
 from vertebra.agent.mcp.registry import ToolRegistry

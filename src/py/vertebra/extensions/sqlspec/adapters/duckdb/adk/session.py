@@ -7,7 +7,18 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from sqlspec.extensions.adk import StoredEvent, StoredSession
 
-from vertebra.extensions.sqlspec._adk import (
+from vertebra.extensions.sqlspec.adapters.duckdb.adk._common import (
+    DUCKDB_ADK_DIALECT,
+    DUCKDB_ADK_EXTENSION_OPTIONS,
+    duckdb_index_name,
+)
+from vertebra.extensions.sqlspec.adapters.duckdb.core import (
+    duckdb_json_dict,
+    duckdb_row_value,
+    format_duckdb_identifier,
+    is_duckdb_table_missing,
+)
+from vertebra.extensions.sqlspec.adk import (
     AdapterAsyncADKStore,
     AdapterSyncADKStore,
     ReturningStatement,
@@ -20,18 +31,7 @@ from vertebra.extensions.sqlspec._adk import (
     returns_when_table_missing,
     returns_when_table_missing_async,
 )
-from vertebra.extensions.sqlspec._adk.session import _ADKSessionStoreCore
-from vertebra.extensions.sqlspec.adapters.duckdb.adk._common import (
-    DUCKDB_ADK_DIALECT,
-    DUCKDB_ADK_EXTENSION_OPTIONS,
-    duckdb_index_name,
-)
-from vertebra.extensions.sqlspec.adapters.duckdb.core import (
-    duckdb_json_dict,
-    duckdb_row_value,
-    format_duckdb_identifier,
-    is_duckdb_table_missing,
-)
+from vertebra.extensions.sqlspec.adk.session import _ADKSessionStoreCore
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json
 

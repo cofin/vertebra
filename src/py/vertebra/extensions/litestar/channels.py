@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import anyio
 
-from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
+from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.framework.realtime.channels import create_channels_backend
 from vertebra.server.channels import ChannelBus
 from vertebra.utils.module_loader import ensure_module

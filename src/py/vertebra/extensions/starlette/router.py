@@ -2,8 +2,8 @@
 
 from typing import TYPE_CHECKING, Any
 
-from vertebra.extensions._web.offload import mount_has_wrapped_middleware
-from vertebra.extensions._web.state import join_mount_path
+from vertebra.extensions.web.offload import mount_has_wrapped_middleware
+from vertebra.extensions.web.state import join_mount_path
 from vertebra.server.routing.paths import (
     PARAM_CONVERTERS,
     BaseRouteCompiler,

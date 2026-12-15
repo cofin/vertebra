@@ -14,7 +14,7 @@ from msgspec.inspect import is_struct
 
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.extensions.sqlspec._driver.contexts import (
+from vertebra.extensions.sqlspec.driver.contexts import (
     _AdapterAsyncConnectionContext,
     _AdapterAsyncSessionContext,
     _AdapterSyncConnectionContext,

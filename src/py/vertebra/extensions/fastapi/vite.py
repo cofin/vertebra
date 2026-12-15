@@ -3,7 +3,7 @@
 from typing import Any
 
 from vertebra.build.assets import AssetManifest, EarlyHintsSpec
-from vertebra.extensions._web.vite import BaseViteExtension
+from vertebra.extensions.web.vite import BaseViteExtension
 from vertebra.framework.frontend.inertia import InertiaConfig, InertiaHttpResponse
 from vertebra.framework.frontend.ssr import render_page_shell
 from vertebra.framework.frontend.vite import (

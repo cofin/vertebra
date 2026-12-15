@@ -15,8 +15,8 @@ from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConf
 
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
-from vertebra.extensions.sqlspec._driver.base import BaseAsyncDriver
-from vertebra.extensions.sqlspec._driver.projection import (
+from vertebra.extensions.sqlspec.driver.base import BaseAsyncDriver
+from vertebra.extensions.sqlspec.driver.projection import (
     AsyncProjection,
     JsonMode,
     WireFormat,
@@ -26,7 +26,7 @@ from vertebra.extensions.sqlspec._driver.projection import (
     validate_projection,
     wire_response,
 )
-from vertebra.extensions.sqlspec._leases import (
+from vertebra.extensions.sqlspec.leases import (
     acquire_lease_async,
     extract_lease_coords,
     quarantine_lease_async,
@@ -38,7 +38,7 @@ from vertebra.extensions.sqlspec.provider import (
     SQLSpecAsyncProvider,
     _unlink_arrow_shm,
 )
-from vertebra.extensions.sqlspec.proxy.base import (
+from vertebra.extensions.sqlspec.proxy._common import (
     _RAW_ROWS,
     _TUPLE_ROWS,
     _BaseProxyDriverMixin,

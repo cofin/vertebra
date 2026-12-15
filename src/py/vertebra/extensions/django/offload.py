@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from vertebra.extensions._web.offload import build_openapi_offload_spec
+from vertebra.extensions.web.offload import build_openapi_offload_spec
 from vertebra.server.offload import (
     CompressionOffloadSpec,
     CorsOffloadSpec,

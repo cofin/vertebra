@@ -8,14 +8,14 @@ from typing import Any, ClassVar
 from sqlspec.config import AsyncDatabaseConfig, NoPoolAsyncConfig
 from sqlspec.driver import AsyncDriverAdapterBase
 
-from vertebra.extensions.sqlspec._driver.projection import AsyncProjection
-from vertebra.extensions.sqlspec._leases import (
+from vertebra.extensions.sqlspec.driver.projection import AsyncProjection
+from vertebra.extensions.sqlspec.leases import (
     acquire_lease_async,
     extract_lease_coords,
     quarantine_lease_async,
     release_lease_async,
 )
-from vertebra.extensions.sqlspec.provider._base import AsyncSQLSpecUpstream, _BaseSQLSpecProvider
+from vertebra.extensions.sqlspec.provider._common import AsyncSQLSpecUpstream, _BaseSQLSpecProvider
 from vertebra.extensions.sqlspec.provider.arrow import (
     _ProviderStream,
     _unlink_arrow_shm,

@@ -20,9 +20,9 @@ from vertebra.agent.mcp import (
     MCPHttpRequest,
     MCPServer,
 )
-from vertebra.agent.mcp._sse_text import sse_events
 from vertebra.agent.mcp.mrtr import MRTRManager
 from vertebra.agent.mcp.protocol import CLIENT_CAPABILITIES_META
+from vertebra.agent.mcp.sse_text import sse_events
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 _FULL_CAPS: dict[str, Any] = {

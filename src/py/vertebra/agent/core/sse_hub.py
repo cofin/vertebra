@@ -28,13 +28,13 @@ from vertebra._vertebra import (
     sse_open_topic,
     sse_publish,
 )
-from vertebra.agent.core._validation import require_positive_finite
 from vertebra.agent.core.sse import (
     ReplayMode,
     SseFrame,
     SseStreamBroker,
 )
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
+from vertebra.agent.core.validation import require_positive_finite
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 
 __all__ = (

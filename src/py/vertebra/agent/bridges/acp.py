@@ -15,8 +15,8 @@ from vertebra.agent.acp.connection import ACPProtocolError
 from vertebra.agent.acp.models import ACPConfig, ACPSessionUpdate
 from vertebra.agent.acp.service import ACPService
 from vertebra.agent.agents import Agent, AgentGroup
-from vertebra.agent.core._validation import require_positive_int
 from vertebra.agent.core.schema import Tool, ToolAnnotations, ToolSpec
+from vertebra.agent.core.validation import require_positive_int
 from vertebra.agent.mcp.skills import SkillCatalog
 from vertebra.agent.runtime import AgentRuntime, BatchedModelProvider, ModelProvider
 from vertebra.agent.sessions import AgentSessionStore

@@ -11,8 +11,8 @@ import anyio
 import msgspec
 
 from vertebra import __version__
-from vertebra.agent.core._async import maybe_await
-from vertebra.agent.core._validation import require_non_negative_int, require_positive_finite
+from vertebra.agent.core.awaitables import maybe_await
+from vertebra.agent.core.validation import require_non_negative_int, require_positive_finite
 from vertebra.agent.mcp.client.models import (
     _INPUT_METHODS,
     _MAX_PAGINATION_PAGES,

@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING, Any
 
-from vertebra.extensions._web.state import set_app_state_attr
+from vertebra.extensions.web.state import set_app_state_attr
 from vertebra.framework.frontend.vite import ViteBridge, ViteConfig
 
 if TYPE_CHECKING:

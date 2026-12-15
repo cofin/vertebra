@@ -10,9 +10,9 @@ import msgspec
 from vertebra.agent.acp.connection import ACPTransport
 from vertebra.agent.acp.models import ACPMCPServerConfig
 from vertebra.agent.acp.routes import AsgiWebSocketACPTransport
-from vertebra.agent.core._async import maybe_await
-from vertebra.agent.core._validation import match_allowed_host, origin_allowed, require_positive_int
+from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
+from vertebra.agent.core.validation import match_allowed_host, origin_allowed, require_positive_int
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.framework.security.websocket import WebSocketSecurityConfig, extract_websocket_handshake
 from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins

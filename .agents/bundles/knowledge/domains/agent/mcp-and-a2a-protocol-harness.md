@@ -65,7 +65,7 @@ verified:
     commit: 18baadcd
 sources:
   - id: peer-validation
-    resource: repo:src/py/vertebra/agent/core/_validation.py::is_disallowed_ip
+    resource: repo:src/py/vertebra/agent/core/validation.py::is_disallowed_ip
     title: Shared address policy
   - id: auth-common
     resource: repo:src/py/vertebra/framework/auth/_common.py
@@ -128,7 +128,7 @@ sources:
     resource: repo:src/py/vertebra/agent/mcp/_cache_index.py::CacheSlotIndex
     title: Time-bucketed member index and leased revision claims over AsyncCacheStore
   - id: mcp-catalog-pages
-    resource: repo:src/py/vertebra/agent/mcp/_catalog_pages.py::CatalogPageCache
+    resource: repo:src/py/vertebra/agent/mcp/catalog_pages.py::CatalogPageCache
     title: Bounded cache of encoded MCP list-result pages and owner-scoped ETags
   - id: mcp-sessions
     resource: repo:src/py/vertebra/agent/mcp/sessions.py::MCPSessionStore
@@ -344,7 +344,7 @@ MCP resource reads preserve binary data and return private zero-TTL cache hints.
 [^mcp-sse]: `src/py/vertebra/agent/core/sse_cache.py::CacheSseStreamBroker` — SSE replay broker with per-frame `SyncCacheStore` slots alongside `SseStreamBroker` in `agent/core/sse.py`.
 [^mcp-tasks]: `src/py/vertebra/agent/mcp/tasks.py::MCPTaskStore` — Owner-isolated async task records, deadline-heap expiry, `QueueService` dispatch, and `CacheMCPTaskStore`.
 [^mcp-cache-index]: `src/py/vertebra/agent/mcp/_cache_index.py::CacheSlotIndex` — Time-bucketed member index and leased revision claims.
-[^mcp-catalog-pages]: `src/py/vertebra/agent/mcp/_catalog_pages.py::CatalogPageCache` — Encoded list-result pages and owner-scoped ETags.
+[^mcp-catalog-pages]: `src/py/vertebra/agent/mcp/catalog_pages.py::CatalogPageCache` — Encoded list-result pages and owner-scoped ETags.
 [^mcp-sessions]: `src/py/vertebra/agent/mcp/sessions.py::MCPSessionStore` — Owner-scoped sessions, subscriptions, and `CacheMCPSessionStore`.
 [^agent-plugin]: `src/py/vertebra/agent/plugin.py::AgentPlugin` — Native and host-framework MCP/A2A mounting.
 [^src-typing-public-py]: `src/py/vertebra/typing.py` — Neutral `ToolProvider` and `ToolPolicyError` exports.
@@ -387,7 +387,7 @@ MCP resource reads preserve binary data and return private zero-TTL cache hints.
 [^src-agent-ui-builder-py]: `src/py/vertebra/agent/ui/builder.py` — A2UI v1.0 dual `Surface` builder and SEP-1865 HTML fallback.
 [^src-agent-aistudio-py]: `src/py/vertebra/agent/aistudio/exporter.py` — Google AI Studio Build exporter for Python 3.12+ and Node 22 runtimes.
 [^src-agent-live-gemini-py]: `src/py/vertebra/agent/live/gemini.py` — `GeminiLiveBridge` ASGI WebSocket mount and server-side tool dispatch.
-[^peer-validation]: `src/py/vertebra/agent/core/_validation.py::is_disallowed_ip` — Shared address policy.
+[^peer-validation]: `src/py/vertebra/agent/core/validation.py::is_disallowed_ip` — Shared address policy.
 [^auth-common]: `src/py/vertebra/framework/auth/_common.py` — Authentication utilities.
 [^rpc-envelope]: `src/py/vertebra/agent/core/jsonrpc.py::_RawJSONRPCEnvelope` — Deferred JSON-RPC decoding.
 [^a2a-shared]: `src/py/vertebra/agent/a2a/service/shared.py` — A2A response conversion.

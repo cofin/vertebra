@@ -10,7 +10,6 @@ from sqlspec.core import ParameterStyle, StatementConfig
 from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
 from vertebra.db.driver import AsyncDatabaseDriver, SyncDatabaseDriver
-from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.adapters.duckdb import DuckDBAsyncDriver, DuckDBSyncDriver
 from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteAsyncConfig,
@@ -18,6 +17,7 @@ from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteSyncConfig,
     SQLiteSyncDriver,
 )
+from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator, Iterable, Mapping, Sequence

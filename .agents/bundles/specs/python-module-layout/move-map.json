@@ -1400,6 +1400,286 @@
       "new": "vertebra.build.codegen.watch",
       "old_file": "src/py/vertebra/build/codegen/_watch.py",
       "new_file": "src/py/vertebra/build/codegen/watch.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions._web",
+      "new": "vertebra.extensions.web",
+      "old_file": "src/py/vertebra/extensions/_web/__init__.py",
+      "new_file": "src/py/vertebra/extensions/web/__init__.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions._web.asgi_headers",
+      "new": "vertebra.extensions.web.asgi_headers",
+      "old_file": "src/py/vertebra/extensions/_web/asgi_headers.py",
+      "new_file": "src/py/vertebra/extensions/web/asgi_headers.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions._web.docs",
+      "new": "vertebra.extensions.web.docs",
+      "old_file": "src/py/vertebra/extensions/_web/docs.py",
+      "new_file": "src/py/vertebra/extensions/web/docs.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions._web.fastpath_base",
+      "new": "vertebra.extensions.web.fastpath_base",
+      "old_file": "src/py/vertebra/extensions/_web/fastpath_base.py",
+      "new_file": "src/py/vertebra/extensions/web/fastpath_base.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions._web.host_bind",
+      "new": "vertebra.extensions.web.host_bind",
+      "old_file": "src/py/vertebra/extensions/_web/host_bind.py",
+      "new_file": "src/py/vertebra/extensions/web/host_bind.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions._web.offload",
+      "new": "vertebra.extensions.web.offload",
+      "old_file": "src/py/vertebra/extensions/_web/offload.py",
+      "new_file": "src/py/vertebra/extensions/web/offload.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions._web.state",
+      "new": "vertebra.extensions.web.state",
+      "old_file": "src/py/vertebra/extensions/_web/state.py",
+      "new_file": "src/py/vertebra/extensions/web/state.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions._web.vite",
+      "new": "vertebra.extensions.web.vite",
+      "old_file": "src/py/vertebra/extensions/_web/vite.py",
+      "new_file": "src/py/vertebra/extensions/web/vite.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions._web.wsgi_fastpath",
+      "new": "vertebra.extensions.web.wsgi_fastpath",
+      "old_file": "src/py/vertebra/extensions/_web/wsgi_fastpath.py",
+      "new_file": "src/py/vertebra/extensions/web/wsgi_fastpath.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions._web.wsgi_shared",
+      "new": "vertebra.extensions.web.wsgi_shared",
+      "old_file": "src/py/vertebra/extensions/_web/wsgi_shared.py",
+      "new_file": "src/py/vertebra/extensions/web/wsgi_shared.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions._storage_common",
+      "new": "vertebra.extensions.storage_common",
+      "old_file": "src/py/vertebra/extensions/_storage_common.py",
+      "new_file": "src/py/vertebra/extensions/storage_common.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec._adk",
+      "new": "vertebra.extensions.sqlspec.adk",
+      "old_file": "src/py/vertebra/extensions/sqlspec/_adk/__init__.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/adk/__init__.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec._adk._exec",
+      "new": "vertebra.extensions.sqlspec.adk._common",
+      "old_file": "src/py/vertebra/extensions/sqlspec/_adk/_exec.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/adk/_common.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec._adk.artifact",
+      "new": "vertebra.extensions.sqlspec.adk.artifact",
+      "old_file": "src/py/vertebra/extensions/sqlspec/_adk/artifact.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/adk/artifact.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec._adk.memory",
+      "new": "vertebra.extensions.sqlspec.adk.memory",
+      "old_file": "src/py/vertebra/extensions/sqlspec/_adk/memory.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/adk/memory.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec._adk.session",
+      "new": "vertebra.extensions.sqlspec.adk.session",
+      "old_file": "src/py/vertebra/extensions/sqlspec/_adk/session.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/adk/session.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec._driver",
+      "new": "vertebra.extensions.sqlspec.driver",
+      "old_file": "src/py/vertebra/extensions/sqlspec/_driver/__init__.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/driver/__init__.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec._driver.base",
+      "new": "vertebra.extensions.sqlspec.driver.base",
+      "old_file": "src/py/vertebra/extensions/sqlspec/_driver/base.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/driver/base.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec._driver.config",
+      "new": "vertebra.extensions.sqlspec.driver.config",
+      "old_file": "src/py/vertebra/extensions/sqlspec/_driver/config.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/driver/config.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec._driver.contexts",
+      "new": "vertebra.extensions.sqlspec.driver.contexts",
+      "old_file": "src/py/vertebra/extensions/sqlspec/_driver/contexts.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/driver/contexts.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec._driver.projection",
+      "new": "vertebra.extensions.sqlspec.driver.projection",
+      "old_file": "src/py/vertebra/extensions/sqlspec/_driver/projection.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/driver/projection.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec._leases",
+      "new": "vertebra.extensions.sqlspec.leases",
+      "old_file": "src/py/vertebra/extensions/sqlspec/_leases.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/leases.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec._litestar",
+      "new": "vertebra.extensions.sqlspec.litestar",
+      "old_file": "src/py/vertebra/extensions/sqlspec/_litestar.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/litestar.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec._reconcile",
+      "new": "vertebra.extensions.sqlspec.reconcile",
+      "old_file": "src/py/vertebra/extensions/sqlspec/_reconcile.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/reconcile.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec._statement",
+      "new": "vertebra.extensions.sqlspec.statement",
+      "old_file": "src/py/vertebra/extensions/sqlspec/_statement.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/statement.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec.proxy.sync",
+      "new": "vertebra.extensions.sqlspec.proxy._sync",
+      "old_file": "src/py/vertebra/extensions/sqlspec/proxy/sync.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/proxy/_sync.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec.proxy.async_driver",
+      "new": "vertebra.extensions.sqlspec.proxy._async",
+      "old_file": "src/py/vertebra/extensions/sqlspec/proxy/async_driver.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/proxy/_async.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec.proxy.base",
+      "new": "vertebra.extensions.sqlspec.proxy._common",
+      "old_file": "src/py/vertebra/extensions/sqlspec/proxy/base.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/proxy/_common.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.extensions.sqlspec.provider._base",
+      "new": "vertebra.extensions.sqlspec.provider._common",
+      "old_file": "src/py/vertebra/extensions/sqlspec/provider/_base.py",
+      "new_file": "src/py/vertebra/extensions/sqlspec/provider/_common.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.agent._lazy",
+      "new": "vertebra.agent.lazy",
+      "old_file": "src/py/vertebra/agent/_lazy.py",
+      "new_file": "src/py/vertebra/agent/lazy.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.agent.core._async",
+      "new": "vertebra.agent.core.awaitables",
+      "old_file": "src/py/vertebra/agent/core/_async.py",
+      "new_file": "src/py/vertebra/agent/core/awaitables.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.agent.core._validation",
+      "new": "vertebra.agent.core.validation",
+      "old_file": "src/py/vertebra/agent/core/_validation.py",
+      "new_file": "src/py/vertebra/agent/core/validation.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.agent.core._stream_host",
+      "new": "vertebra.agent.core.stream_host",
+      "old_file": "src/py/vertebra/agent/core/_stream_host.py",
+      "new_file": "src/py/vertebra/agent/core/stream_host.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.agent.mcp._catalog_pages",
+      "new": "vertebra.agent.mcp.catalog_pages",
+      "old_file": "src/py/vertebra/agent/mcp/_catalog_pages.py",
+      "new_file": "src/py/vertebra/agent/mcp/catalog_pages.py"
+    },
+    {
+      "chapter": "ch05-extensions-agent",
+      "kind": "move",
+      "old": "vertebra.agent.mcp._sse_text",
+      "new": "vertebra.agent.mcp.sse_text",
+      "old_file": "src/py/vertebra/agent/mcp/_sse_text.py",
+      "new_file": "src/py/vertebra/agent/mcp/sse_text.py"
     }
   ],
   "symbol_entries": [

@@ -749,8 +749,8 @@ for mod in (
 ):
     sys.modules[mod] = None
 
-from vertebra.extensions._web import fastpath_base
-from vertebra.extensions._web.docs import mount_starlette_docs_routes
+from vertebra.extensions.web import fastpath_base
+from vertebra.extensions.web.docs import mount_starlette_docs_routes
 from vertebra.extensions.starlette import (
     OpenAPIConfig,
     VertebraPlugin,
@@ -901,11 +901,11 @@ async def test_starlette_msgspec_response_static_mount_guards_and_cache_lru(
     from starlette.routing import Mount
     from starlette.staticfiles import StaticFiles
 
-    from vertebra.extensions._web.offload import extract_asgi_static_mounts
     from vertebra.extensions.starlette import JSONResponse, StarletteOffloadMiddleware
     from vertebra.extensions.starlette.offload import has_non_offloadable_middleware
     from vertebra.extensions.starlette.plugin import _maybe_compress_body
     from vertebra.extensions.starlette.router import extract_routes
+    from vertebra.extensions.web.offload import extract_asgi_static_mounts
 
     resp = JSONResponse({"msg": "fast"})
     assert isinstance(resp, StarletteJSONResponse)

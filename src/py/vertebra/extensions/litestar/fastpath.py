@@ -6,7 +6,6 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from vertebra.extensions._web.fastpath_base import AsgiDirectRouteBase
 from vertebra.extensions.litestar._direct_plan import (
     compile_direct_signature_plan,
     execute_direct_signature_plan,
@@ -33,6 +32,7 @@ from vertebra.extensions.litestar.offload import (
     _supports_v2_layer_resolution,
 )
 from vertebra.extensions.litestar.router import RouterTable, extract_routes
+from vertebra.extensions.web.fastpath_base import AsgiDirectRouteBase
 from vertebra.server.offload import is_rust_offload_active
 from vertebra.server.routing.compiled import (
     CompiledHandlerPlan,

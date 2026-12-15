@@ -45,12 +45,6 @@ from vertebra._vertebra import (
 from vertebra._vertebra import OperationalError as NativeOperationalError
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
 from vertebra.db.driver import DelegatedAsyncDatabaseDriver
-from vertebra.extensions.sqlspec._driver import (
-    BaseAsyncDriver,
-    BaseSyncDriver,
-    build_cached_statement_config,
-    native_statement_config,
-)
 from vertebra.extensions.sqlspec.adapters.bigquery.driver import BigQueryAsyncDriver, BigQuerySyncDriver
 from vertebra.extensions.sqlspec.adapters.duckdb.core import driver_profile as duckdb_profile
 from vertebra.extensions.sqlspec.adapters.duckdb.driver import DuckDBAsyncDriver, DuckDBSyncDriver
@@ -61,6 +55,12 @@ from vertebra.extensions.sqlspec.adapters.oracle.driver import OracleAsyncDriver
 from vertebra.extensions.sqlspec.adapters.postgres.driver import PostgresAsyncDriver, PostgresSyncDriver
 from vertebra.extensions.sqlspec.adapters.spanner.driver import SpannerAsyncDriver, SpannerSyncDriver
 from vertebra.extensions.sqlspec.adapters.sqlite.driver import SQLiteAsyncDriver, SQLiteSyncDriver
+from vertebra.extensions.sqlspec.driver import (
+    BaseAsyncDriver,
+    BaseSyncDriver,
+    build_cached_statement_config,
+    native_statement_config,
+)
 from vertebra.utils.serializers import decode_json, encode_json
 
 

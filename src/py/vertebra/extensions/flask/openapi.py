@@ -2,8 +2,8 @@
 
 from typing import TYPE_CHECKING, Any
 
-from vertebra.extensions._web.wsgi_shared import build_openapi_operation
 from vertebra.extensions.flask.router import convert_werkzeug_rule
+from vertebra.extensions.web.wsgi_shared import build_openapi_operation
 from vertebra.framework.openapi import (
     AsyncAPIDocsConfig,
     DocsBackendType,

@@ -13,7 +13,7 @@ import pytest
 import vertebra.agent
 import vertebra.agent.mcp
 import vertebra.agent.providers
-from vertebra.agent._lazy import agent_lazy_exports
+from vertebra.agent.lazy import agent_lazy_exports
 from vertebra.typing import MissingDependencyError
 
 _AGENT_PACKAGES: tuple[types.ModuleType, ...] = (

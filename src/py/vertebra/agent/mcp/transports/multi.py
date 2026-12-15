@@ -9,7 +9,7 @@ from typing import Any, Final, Self
 
 import anyio
 
-from vertebra.agent.core._validation import require_positive_finite, require_positive_int
+from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.agent.mcp.client import (
     MCPClientError,
     MCPMode,

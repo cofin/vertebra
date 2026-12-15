@@ -2,11 +2,11 @@
 
 from typing import Final
 
-from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
 from vertebra.extensions.sqlspec.adapters.duckdb.core import (
     format_duckdb_identifier,
     split_schema_and_table,
 )
+from vertebra.extensions.sqlspec.adk._common import ADKSQLDialect
 
 __all__ = (
     "DUCKDB_ADK_DIALECT",

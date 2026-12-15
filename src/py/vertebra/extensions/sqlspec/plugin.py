@@ -12,7 +12,7 @@ from vertebra.extensions.broker import (
     ChannelMessage,
     SyncBrokerTransport,
 )
-from vertebra.extensions.sqlspec._leases import validate_broker_lease_source
+from vertebra.extensions.sqlspec.leases import validate_broker_lease_source
 from vertebra.extensions.sqlspec.provider import (
     AsyncBrokerLeaseSource,
     SQLSpecAsyncProvider,

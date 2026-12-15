@@ -8,12 +8,12 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
 from anyio import CancelScope
 
-from vertebra.extensions.sqlspec._driver import (
+from vertebra.extensions.sqlspec.adapters.spanner.core import SpannerConnection
+from vertebra.extensions.sqlspec.driver import (
     _AdapterAsyncConnectionContext,
     _AdapterSyncConnectionContext,
     _record_exit_exception,
 )
-from vertebra.extensions.sqlspec.adapters.spanner.core import SpannerConnection
 
 if TYPE_CHECKING:
     from sqlspec.core import StatementConfig

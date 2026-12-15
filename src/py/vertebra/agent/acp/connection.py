@@ -14,8 +14,8 @@ import msgspec
 
 from vertebra._vertebra import classify_jsonrpc_frame
 from vertebra.agent.acp.models import ACP_REQUEST_CANCELLED
-from vertebra.agent.core._async import maybe_await
-from vertebra.agent.core._validation import require_positive_finite, require_positive_int
+from vertebra.agent.core.awaitables import maybe_await
+from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = (

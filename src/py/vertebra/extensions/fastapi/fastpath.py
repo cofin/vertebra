@@ -10,16 +10,6 @@ from urllib.parse import parse_qsl
 import anyio.to_thread
 import msgspec
 
-from vertebra.extensions._web.fastpath_base import (
-    AsgiDirectRouteBase,
-    get_buffered_response_types,
-)
-from vertebra.extensions._web.fastpath_base import (
-    get_starlette_request_cls as _get_starlette_request_cls,
-)
-from vertebra.extensions._web.fastpath_base import (
-    preseed_request_body as _preseed_request_body,
-)
 from vertebra.extensions.fastapi.dependencies import (
     CompiledDependantPlan,
     RequestParamValidationError,
@@ -37,6 +27,16 @@ from vertebra.extensions.fastapi.offload import has_non_offloadable_middleware
 from vertebra.extensions.fastapi.router import (
     RouterTable,
     extract_routes,
+)
+from vertebra.extensions.web.fastpath_base import (
+    AsgiDirectRouteBase,
+    get_buffered_response_types,
+)
+from vertebra.extensions.web.fastpath_base import (
+    get_starlette_request_cls as _get_starlette_request_cls,
+)
+from vertebra.extensions.web.fastpath_base import (
+    preseed_request_body as _preseed_request_body,
 )
 from vertebra.server.routing.compiled import (
     UNSET_DEFAULT,

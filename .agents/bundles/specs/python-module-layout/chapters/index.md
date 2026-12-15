@@ -8,7 +8,7 @@ Chapter catalog for [`python-module-layout`](../spec.md). Organizes the single-P
 | [`ch02-framework`](ch02-framework/spec.md) | `framework/` Domain Subpackages & Leak Cleanup | `ch01-server` | complete | completed |
 | [`ch03-data`](ch03-data/spec.md) | `db/` Driver Consolidation, Adapter Merges & `db/cloud/` | `ch02-framework` | complete | completed |
 | [`ch04-support`](ch04-support/spec.md) | `storage/`, `cache/`, `testing/`, `embeddings/`, `utils/` & `build/` | `ch03-data` | complete | completed |
-| [`ch05-extensions-agent`](ch05-extensions-agent/spec.md) | `extensions/` & `agent/` Alignment | `ch04-support` | complete | planned |
+| [`ch05-extensions-agent`](ch05-extensions-agent/spec.md) | `extensions/` & `agent/` Alignment | `ch04-support` | complete | completed |
 | [`ch06-checks-docs`](ch06-checks-docs/spec.md) | Import-Boundary Tests, Changelog, Knowledge Chapters & Full Verification | `ch05-extensions-agent` | complete | planned |
 
 ## Execution Order Summary

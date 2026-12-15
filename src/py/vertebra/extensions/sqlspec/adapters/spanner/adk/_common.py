@@ -3,9 +3,9 @@
 from collections.abc import Callable, Mapping
 from typing import Any, Final, Literal
 
-from vertebra.extensions.sqlspec._adk import resolve_json_codecs
-from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
 from vertebra.extensions.sqlspec.adapters.spanner.core import normalize_spanner_dialect
+from vertebra.extensions.sqlspec.adk import resolve_json_codecs
+from vertebra.extensions.sqlspec.adk._common import ADKSQLDialect
 from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (

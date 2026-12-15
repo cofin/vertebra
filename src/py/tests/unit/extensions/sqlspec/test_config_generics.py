@@ -21,7 +21,7 @@ from litestar.testing import TestClient
 from sqlspec.extensions.litestar import SQLSpecPlugin as LitestarSQLSpecPlugin
 
 import vertebra.extensions.sqlspec as sqlspec_ext
-import vertebra.extensions.sqlspec._driver.config as sqlspec_driver_config
+import vertebra.extensions.sqlspec.driver.config as sqlspec_driver_config
 from vertebra.db.adapters.bigquery import AsyncBigQueryDriver, BigQueryConfig, SyncBigQueryDriver
 from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver

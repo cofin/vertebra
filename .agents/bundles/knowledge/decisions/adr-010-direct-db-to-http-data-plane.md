@@ -21,7 +21,7 @@ verified:
   commit: 57b99760
 sources:
 - id: wire-prepare
-  resource: repo:src/py/vertebra/extensions/sqlspec/_driver/base.py::_WireProjection
+  resource: repo:src/py/vertebra/extensions/sqlspec/driver/base.py::_WireProjection
   title: Per-execution native projection
 - id: observed-write
   resource: repo:src/py/tests/unit/extensions/sqlspec/test_driver.py::test_observed_wire_reports_write_count
@@ -48,7 +48,7 @@ sources:
   resource: repo:src/py/vertebra/server/responses/media.py::_DIRECT_SUBMIT_TYPES
   title: Directly submitted response classes
 - id: driver-wire
-  resource: repo:src/py/vertebra/extensions/sqlspec/_driver/base.py::BaseSyncDriver
+  resource: repo:src/py/vertebra/extensions/sqlspec/driver/base.py::BaseSyncDriver
   title: Sync and async SQLSpec projections
 - id: arrow-wire
   resource: repo:src/rs/vertebra-py/src/db/arrow_wire.rs
@@ -98,9 +98,9 @@ On a wire projection, `response_status` sets the HTTP status. Without a wire for
 [^capsule-wire]: `src/rs/vertebra-db/src/py_async.rs::RawBytesCapsule` — Buffer ownership transfer between extensions.
 [^raw-response]: `src/rs/vertebra-py/src/response.rs::RawJsonResponse` — Immutable JSON and MessagePack response buffers.
 [^raw-types]: `src/py/vertebra/server/responses/media.py::_DIRECT_SUBMIT_TYPES` — Directly submitted response classes.
-[^driver-wire]: `src/py/vertebra/extensions/sqlspec/_driver/base.py::BaseSyncDriver` — Sync and async SQLSpec projections.
+[^driver-wire]: `src/py/vertebra/extensions/sqlspec/driver/base.py::BaseSyncDriver` — Sync and async SQLSpec projections.
 [^arrow-wire]: `src/rs/vertebra-py/src/db/arrow_wire.rs` — Arrow record batch encoding.
 [^arrow-cursor]: `src/rs/vertebra-py/src/db/cursor.rs` — Arrow cursor projection methods.
 [^wire-count]: `src/rs/vertebra-db/src/py_async.rs::WireResult` — Encoded response and native count.
 [^observed-write]: `src/py/tests/unit/extensions/sqlspec/test_driver.py::test_observed_wire_reports_write_count` — One observer event per projected write.
-[^wire-prepare]: `src/py/vertebra/extensions/sqlspec/_driver/base.py::_WireProjection` — Per-execution native projection.
+[^wire-prepare]: `src/py/vertebra/extensions/sqlspec/driver/base.py::_WireProjection` — Per-execution native projection.

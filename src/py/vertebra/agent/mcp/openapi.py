@@ -16,7 +16,9 @@ from urllib.parse import quote, unquote, urlencode, urlsplit
 import anyio.to_thread
 import msgspec
 
-from vertebra.agent.core._validation import (
+from vertebra.agent.core.guards import PermissionDeniedError
+from vertebra.agent.core.schema import Tool, ToolAnnotations, ToolArgumentError
+from vertebra.agent.core.validation import (
     is_disallowed_ip,
     match_allowed_host,
     parse_literal_ip,
@@ -24,8 +26,6 @@ from vertebra.agent.core._validation import (
     resolve_os_host_ips,
     validate_allowed_host_patterns,
 )
-from vertebra.agent.core.guards import PermissionDeniedError
-from vertebra.agent.core.schema import Tool, ToolAnnotations, ToolArgumentError
 from vertebra.agent.mcp.models import TextContent, ToolCallOutput
 from vertebra.agent.mcp.transforms import coerce_tags, matches_tag_filter
 from vertebra.typing import FrozenBaseStruct

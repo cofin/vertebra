@@ -11,10 +11,10 @@ from typing import Any, Protocol, cast
 
 import msgspec
 
-from vertebra.agent.core._async import maybe_await
-from vertebra.agent.core._validation import require_non_negative_finite, require_positive_finite, require_positive_int
+from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.identity import caller_identity_from_principal, extract_bearer_token
+from vertebra.agent.core.validation import require_non_negative_finite, require_positive_finite, require_positive_int
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
 
 __all__ = [

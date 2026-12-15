@@ -6,7 +6,7 @@ title: "Finalize extensions and agent package roots, update adapter boundary tes
 description: "Audit and finalize lazy-export tables across extensions/sqlspec and agent/, update src/py/tests/unit/extensions/test_import_boundaries.py to match vertebra.extensions.sqlspec.driver, verify dynamic test string sites, confirm zero old paths and underscore leaks, and pass Chapter 05 verification."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
@@ -75,6 +75,8 @@ tags:
   - extensions
   - sqlspec
   - lazy-exports
+completed_at: 2026-12-15T05:05:02Z
+blocked_reason: null
 ---
 
 # `ch05:t02` — Finalize `extensions` and `agent` package roots, update adapter boundary test, and verify Chapter 05

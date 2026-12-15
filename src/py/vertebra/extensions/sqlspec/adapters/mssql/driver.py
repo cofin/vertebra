@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING, Any, cast
 from sqlspec.core import ParameterStyle, StatementConfig
 from sqlspec.driver import validate_savepoint_name
 
-from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.adapters.mssql.core import (
     default_statement_config,
     map_mssql_exception,
@@ -14,6 +13,7 @@ from vertebra.extensions.sqlspec.adapters.mssql.data_dictionary import (
     MSSQLAsyncDataDictionary,
     MSSQLSyncDataDictionary,
 )
+from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.mssql._typing import MSSQLDriverFeatures

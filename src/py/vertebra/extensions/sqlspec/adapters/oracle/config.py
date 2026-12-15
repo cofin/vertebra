@@ -20,13 +20,6 @@ from vertebra.db.adapters.oracle.config import (
 )
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.extensions.sqlspec._driver import (
-    AsyncAdapterConfig,
-    InitializedConnections,
-    LazyStoreAttr,
-    SyncAdapterConfig,
-    _AdapterLifecycleMixin,
-)
 from vertebra.extensions.sqlspec.adapters.oracle._typing import (
     OracleAsyncConnectionContext,
     OracleAsyncSessionContext,
@@ -45,6 +38,13 @@ from vertebra.extensions.sqlspec.adapters.oracle.events import (
     OracleAsyncEventsBackend,
     OracleEventQueueStore,
     OracleSyncEventsBackend,
+)
+from vertebra.extensions.sqlspec.driver import (
+    AsyncAdapterConfig,
+    InitializedConnections,
+    LazyStoreAttr,
+    SyncAdapterConfig,
+    _AdapterLifecycleMixin,
 )
 from vertebra.typing import ImproperConfigurationError
 

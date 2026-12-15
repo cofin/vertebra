@@ -17,7 +17,7 @@ from typing import Any
 import anyio
 import msgspec
 
-from vertebra.agent.core._validation import require_non_negative_int, require_positive_finite
+from vertebra.agent.core.validation import require_non_negative_int, require_positive_finite
 from vertebra.agent.mcp._cache_index import (
     CLAIM_LEASE_S,
     CLAIM_WRITE_WINDOW_S,

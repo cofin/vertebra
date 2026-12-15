@@ -21,7 +21,7 @@ import anyio
 import msgspec
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
-from vertebra.agent.core._validation import require_positive_int
+from vertebra.agent.core.validation import require_positive_int
 from vertebra.typing import VertebraError
 
 if TYPE_CHECKING:

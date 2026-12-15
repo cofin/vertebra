@@ -12,8 +12,7 @@ from typing import Annotated, Any, Union, get_args, get_origin, overload
 
 import msgspec
 
-from vertebra.agent.core._async import maybe_await
-from vertebra.agent.core._validation import require_positive_finite
+from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.guards import GuardChain, GuardProtocol
 from vertebra.agent.core.schema import (
@@ -24,6 +23,7 @@ from vertebra.agent.core.schema import (
     coerce_icons,
     strip_docstring_sections,
 )
+from vertebra.agent.core.validation import require_positive_finite
 from vertebra.agent.mcp.models import (
     PromptArgument,
     PromptEntry,

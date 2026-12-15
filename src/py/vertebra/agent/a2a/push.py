@@ -19,12 +19,12 @@ import msgspec
 
 from vertebra.agent.a2a.models import A2ATaskUpdate, PushNotificationConfig
 from vertebra.agent.a2a.tasks import TASK_NOT_FOUND, task_not_found
-from vertebra.agent.core._validation import (
+from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
+from vertebra.agent.core.validation import (
     require_non_negative_finite,
     require_positive_finite,
     require_positive_int,
 )
-from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.cache import SyncCacheStore
 from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.utils.http_client import AsyncHttpClient, HttpClientError

@@ -3,8 +3,8 @@
 from datetime import UTC, datetime
 from typing import Any, Final
 
-from vertebra.extensions.sqlspec._adk import resolve_json_codecs
-from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
+from vertebra.extensions.sqlspec.adk import resolve_json_codecs
+from vertebra.extensions.sqlspec.adk._common import ADKSQLDialect
 from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (

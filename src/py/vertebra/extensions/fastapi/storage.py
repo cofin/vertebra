@@ -1,6 +1,6 @@
 """Sync and async object storage integration for FastAPI applications."""
 
-from vertebra.extensions._web.state import attach_state_storage as attach_storage
+from vertebra.extensions.web.state import attach_state_storage as attach_storage
 from vertebra.framework.storage import (
     AsyncObjectStore,
     AsyncStorageRegistry,

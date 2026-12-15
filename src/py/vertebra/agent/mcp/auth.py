@@ -17,7 +17,7 @@ import anyio
 import msgspec
 
 from vertebra._vertebra import AsyncHttpClient
-from vertebra.agent.core._async import maybe_await
+from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.identity import caller_identity_from_principal, extract_bearer_token
 from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPHttpResponse
