@@ -18,7 +18,7 @@ from typing import Any
 import msgspec
 
 from vertebra.framework.app import Vertebra
-from vertebra.framework.realtime_auth import LiveStateTicketMount, RoomSocket
+from vertebra.framework.realtime.auth import LiveStateTicketMount, RoomSocket
 from vertebra.utils.serializers import decode_json
 
 __all__ = (

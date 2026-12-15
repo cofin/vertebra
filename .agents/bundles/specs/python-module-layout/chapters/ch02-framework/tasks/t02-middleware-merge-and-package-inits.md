@@ -6,7 +6,7 @@ title: "Merge middleware/pipeline.py and scaffold queues/backends/__init__.py"
 description: "Hand-assemble middleware/pipeline.py from _types.py and _pipeline.py, update middleware/__init__.py lazy exports, and create docstring-only queues/backends/__init__.py."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on:
@@ -45,6 +45,8 @@ tags:
   - python-layout
   - middleware
   - queues
+completed_at: 2026-12-15T04:04:28Z
+blocked_reason: null
 ---
 
 # `ch02:t02` — Merge `middleware/pipeline.py` and scaffold `queues/backends/__init__.py`

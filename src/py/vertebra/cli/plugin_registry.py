@@ -15,8 +15,8 @@ import click
 import msgspec
 
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
-from vertebra.framework._plugins import CLIPlugin, CLIPluginProtocol
 from vertebra.framework.app import Vertebra
+from vertebra.framework.plugins import CLIPlugin, CLIPluginProtocol
 from vertebra.server.realtime.sessions import collect_realtime_mounts, ingress_eligible_mounts
 from vertebra.server.routing.compiled import _is_loaded_instance
 from vertebra.utils.module_loader import import_optional, resolve_app

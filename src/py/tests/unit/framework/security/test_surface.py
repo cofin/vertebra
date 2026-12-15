@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from vertebra.framework.security import MCPSurfaceMiddleware
-from vertebra.framework.security import _surface as security_surface_mod
+from vertebra.framework.security import surface as security_surface_mod
 
 
 @pytest.mark.anyio

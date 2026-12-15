@@ -55,7 +55,7 @@ from vertebra.telemetry.otel import EventLoopRecorder
 from vertebra.utils.module_loader import ensure_module, import_app, import_optional
 
 if TYPE_CHECKING:
-    from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
+    from vertebra.framework.middleware.pipeline import MiddlewareCallable, NextHandler
     from vertebra.framework.queues.service import QueueService
     from vertebra.server.worker.runner import Worker
 

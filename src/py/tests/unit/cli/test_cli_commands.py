@@ -39,9 +39,9 @@ from vertebra.cli.plugin_registry import (
 )
 from vertebra.cli.theme import Console
 from vertebra.extensions.litestar.plugin import VertebraPlugin
-from vertebra.framework._plugins import CLIPlugin as FrameworkCLIPlugin
-from vertebra.framework._plugins import CLIPluginProtocol as FrameworkCLIPluginProtocol
 from vertebra.framework.app import _make_handler_id
+from vertebra.framework.plugins import CLIPlugin as FrameworkCLIPlugin
+from vertebra.framework.plugins import CLIPluginProtocol as FrameworkCLIPluginProtocol
 from vertebra.server.dispatch.handlers import compile_handler_table
 from vertebra.server.mounts.spec import resolve_mount_target
 from vertebra.server.worker import Worker, WorkerStartupError

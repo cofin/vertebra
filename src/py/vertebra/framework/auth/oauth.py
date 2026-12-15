@@ -18,9 +18,9 @@ import anyio
 import msgspec
 
 from vertebra._vertebra import AsyncHttpClient, HttpClientError
-from vertebra.framework._expiry import ExpiringStore
-from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
+from vertebra.framework.expiring_store import ExpiringStore
+from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.security import JWKSConfig, JWKSVerifier, Principal
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from types import TracebackType
     from urllib.parse import SplitResult
 
-    from vertebra.framework._config import AppConfig
+    from vertebra.framework.config import AppConfig
     from vertebra.utils.http_client import AsyncHttpRequester
 
 __all__ = (

@@ -11,16 +11,16 @@ import vertebra.framework as framework_mod
 from vertebra import NotFoundException, Vertebra, get, post
 from vertebra._vertebra import Request, Response
 from vertebra.build._assets import AssetManifest, EarlyHintsSpec, ManifestEntry
-from vertebra.framework._negotiation import (
+from vertebra.framework.frontend.static import SPAConfig, SPAPlugin, StaticFilesConfig, StaticFilesPlugin
+from vertebra.framework.middleware import NextHandler
+from vertebra.framework.problem_details import PROBLEM_DETAILS_MEDIA_TYPE, ProblemDetailsConfig, ProblemDetailsPlugin
+from vertebra.framework.routing.negotiation import (
     accepts_encoding,
     negotiate_encoding,
     negotiate_media_type,
     parse_qvalue,
     rank_accepted_encodings,
 )
-from vertebra.framework.middleware import NextHandler
-from vertebra.framework.problem_details import PROBLEM_DETAILS_MEDIA_TYPE, ProblemDetailsConfig, ProblemDetailsPlugin
-from vertebra.framework.static import SPAConfig, SPAPlugin, StaticFilesConfig, StaticFilesPlugin
 from vertebra.server.worker import _resolve_app_middlewares
 from vertebra.testing import AsyncTestClient, SyncTestClient
 

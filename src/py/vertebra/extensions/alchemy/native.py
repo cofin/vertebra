@@ -16,8 +16,8 @@ from vertebra.extensions.alchemy.config import (
     SyncAlchemyConfig,
 )
 from vertebra.extensions.alchemy.exceptions import create_repository_exception_handler
-from vertebra.framework._plugins import CLIPlugin, FieldDefinition, InitPlugin, OpenAPISchemaPlugin
 from vertebra.framework.di import Dependency, Provider
+from vertebra.framework.plugins import CLIPlugin, FieldDefinition, InitPlugin, OpenAPISchemaPlugin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, import_string
 from vertebra.utils.serializers._schema import resolve_uuid_utils_type
@@ -46,8 +46,8 @@ except ImportError as exc:
 if TYPE_CHECKING:
     import click
 
-    from vertebra.framework._config import AppConfig
     from vertebra.framework.app import Vertebra
+    from vertebra.framework.config import AppConfig
     from vertebra.server.responses import _AsyncErrorStub
 
 __all__ = ("AlchemyPlugin",)

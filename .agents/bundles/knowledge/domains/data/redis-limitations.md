@@ -31,7 +31,7 @@ sources:
     resource: repo:src/rs/vertebra-redis/src/pubsub.rs::AsyncRedisListener
     title: Dedicated socket pub/sub listener and multiplexed push streaming
   - id: redis-queue-py
-    resource: repo:src/py/vertebra/framework/queues/redis.py::RedisQueueBackend
+    resource: repo:src/py/vertebra/framework/queues/backends/redis.py::RedisQueueBackend
     title: Redis Streams consumer groups and sorted-set delayed task scheduling
 ---
 
@@ -61,4 +61,4 @@ sources:
 [^resp-py]: `src/py/vertebra/db/driver/_resp.py::ClusterRedirect` — Shared RESP3 cluster redirect, CRC16-XMODEM slot, and `RESP3Error` primitives.
 [^redis-client-core-rs]: `src/rs/vertebra-resp/src/client.rs::RespEngine` — Pure-Rust RESP3 client engine and EVALSHA-to-EVAL script fallback.
 [^redis-pubsub-rs]: `src/rs/vertebra-redis/src/pubsub.rs::AsyncRedisListener` — Dedicated socket pub/sub listener and multiplexed push streaming.
-[^redis-queue-py]: `src/py/vertebra/framework/queues/redis.py::RedisQueueBackend` — Redis Streams consumer groups and sorted-set delayed task scheduling.
+[^redis-queue-py]: `src/py/vertebra/framework/queues/backends/redis.py::RedisQueueBackend` — Redis Streams consumer groups and sorted-set delayed task scheduling.

@@ -2,7 +2,7 @@
 
 The `Vertebra` application class and the `Controller`, `Router`, and `Route`
 routing primitives defined in `vertebra.framework.app` and
-`vertebra.framework._router`.
+`vertebra.framework.routing.router`.
 
 ::: vertebra.framework.app.Vertebra
     options:
@@ -38,7 +38,7 @@ routing primitives defined in `vertebra.framework.app` and
       members: false
       summary: false
 
-::: vertebra.framework._router.Controller
+::: vertebra.framework.routing.router.Controller
     options:
       heading_level: 3
       separate_signature: false
@@ -47,7 +47,7 @@ routing primitives defined in `vertebra.framework.app` and
         - get_routes
         - get_procedures
 
-::: vertebra.framework._router.Router
+::: vertebra.framework.routing.router.Router
     options:
       heading_level: 3
       separate_signature: false
@@ -55,7 +55,7 @@ routing primitives defined in `vertebra.framework.app` and
       members:
         - register
 
-::: vertebra.framework._router.Route
+::: vertebra.framework.routing.router.Route
     options:
       heading_level: 3
       separate_signature: false

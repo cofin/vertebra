@@ -394,7 +394,7 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
             "import asyncio\n"
             "import vertebra.db.adapters.postgres as pg_pkg\n"
             "from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver\n"
-            "from vertebra.framework.queues.postgres import PostgreSQLQueueBackend\n"
+            "from vertebra.framework.queues.backends.postgres import PostgreSQLQueueBackend\n"
             "assert pathlib.Path(pg_pkg.__file__).resolve().is_relative_to(venv_root), pg_pkg.__file__\n"
             "def _expect_missing(label, probe):\n"
             "    try:\n"

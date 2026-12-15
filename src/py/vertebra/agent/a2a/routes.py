@@ -31,7 +31,7 @@ from vertebra.agent.core.context import AgentContext, CallerIdentity, current_ag
 from vertebra.agent.core.identity import IdentityRequest, resolve_caller_identity
 from vertebra.agent.core.jsonrpc import JSONRPCException
 from vertebra.agent.core.sse import SseFrame
-from vertebra.framework._router import Route
+from vertebra.framework.routing.router import Route
 from vertebra.server.discovery import DiscoveryDocument
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes

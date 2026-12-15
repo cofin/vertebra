@@ -30,7 +30,7 @@ from vertebra.db.adapters.databricks import AsyncDatabricksDriver, DatabricksCon
 from vertebra.db.adapters.db2 import AsyncDB2Driver, DB2Config, SyncDB2Driver
 from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
-from vertebra.framework.queues.postgres import PostgreSQLQueueBackend
+from vertebra.framework.queues.backends.postgres import PostgreSQLQueueBackend
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import reset_dependency_cache
 

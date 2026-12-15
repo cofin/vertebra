@@ -16,23 +16,6 @@ import vertebra
 import vertebra.framework
 from vertebra import Vertebra
 from vertebra._vertebra import Request
-from vertebra.framework import _router, procedures
-from vertebra.framework._exceptions import RouteNameCollisionError
-from vertebra.framework._router import (
-    Controller,
-    ResponseSpec,
-    Route,
-    Router,
-    delete,
-    get,
-    head,
-    http_query,
-    options,
-    patch,
-    post,
-    put,
-    route,
-)
 from vertebra.framework.di import (
     Dependency,
     DIContext,
@@ -47,14 +30,32 @@ from vertebra.framework.di import (
     inspect_callable_bindings,
     provide,
 )
+from vertebra.framework.exceptions import RouteNameCollisionError
 from vertebra.framework.openapi import OpenAPISpecBuilder
 from vertebra.framework.params import Body, FromQuery, ParameterKwarg
-from vertebra.framework.procedures import (
+from vertebra.framework.routing import procedures
+from vertebra.framework.routing import router as _router
+from vertebra.framework.routing.procedures import (
     Procedure,
     ProcedureRouter,
     mutation,
     query,
     subscription,
+)
+from vertebra.framework.routing.router import (
+    Controller,
+    ResponseSpec,
+    Route,
+    Router,
+    delete,
+    get,
+    head,
+    http_query,
+    options,
+    patch,
+    post,
+    put,
+    route,
 )
 from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext, requires_role
 from vertebra.testing import SyncTestClient

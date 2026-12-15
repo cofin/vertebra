@@ -15,20 +15,20 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkab
 
 import msgspec
 
-from vertebra.framework.security._policy import (
+from vertebra.framework.security.events import SecurityEvent, SecurityEventSink, emit_security_event
+from vertebra.framework.security.policy import (
     Authenticated,
     AuthenticationMechanism,
     InvalidCredentials,
     VerificationUnavailable,
 )
-from vertebra.framework.security._principal import (
+from vertebra.framework.security.principal import (
     AssuranceTrait,
     AuthenticationEvidence,
     NoCredentials,
     Principal,
 )
-from vertebra.framework.security._surface import _find_cookie
-from vertebra.framework.security.events import SecurityEvent, SecurityEventSink, emit_security_event
+from vertebra.framework.security.surface import _find_cookie
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_string
 from vertebra.utils.serializers import decode_json, encode_json_bytes

@@ -8,11 +8,11 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 import msgspec
 
 from vertebra._vertebra import Request, Response
-from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
-from vertebra.framework.middleware._types import NextHandler
-from vertebra.framework.security._crypto import KeyRing
-from vertebra.framework.security._surface import (
+from vertebra.framework.middleware.pipeline import NextHandler
+from vertebra.framework.plugins import InitPlugin
+from vertebra.framework.security.crypto import KeyRing
+from vertebra.framework.security.surface import (
     _find_cookie,
     _matches_excluded_path,
     _normalize_exclude_patterns,
@@ -22,9 +22,9 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from vertebra.framework._config import AppConfig
     from vertebra.framework.app import Vertebra
-    from vertebra.framework.security._surface import _NormalizedExcludePatterns
+    from vertebra.framework.config import AppConfig
+    from vertebra.framework.security.surface import _NormalizedExcludePatterns
 
 __all__ = (
     "ServerSideSessionConfig",

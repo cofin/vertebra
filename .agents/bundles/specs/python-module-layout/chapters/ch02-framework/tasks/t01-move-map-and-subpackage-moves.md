@@ -6,7 +6,7 @@ title: "Append framework move-map rows, scaffold subpackages, and run AST rewrit
 description: "Record all Chapter 02 framework/ moves in the Chapter 01 move map, create docstring-only __init__.py files for routing/, frontend/, and realtime/, and run the AST rewrite script across the repository."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on: []
@@ -40,6 +40,8 @@ tags:
   - python-layout
   - framework
   - move-map
+completed_at: 2026-12-15T04:04:28Z
+blocked_reason: null
 ---
 
 # `ch02:t01` — Append `framework/` move-map rows, scaffold subpackages, and run AST rewrite

@@ -21,8 +21,8 @@ from typing import (
 import msgspec
 
 from vertebra._vertebra import parse_multipart_body
-from vertebra.framework._exceptions import PayloadTooLargeException
-from vertebra.framework.params._markers import (
+from vertebra.framework.exceptions import PayloadTooLargeException
+from vertebra.framework.params.markers import (
     ParamValidationError,
     _extract_pydantic_validation_entries,
     _parse_msgspec_error,

@@ -27,8 +27,8 @@ from vertebra._vertebra import (
     try_get_batch,
 )
 from vertebra._vertebra import normalize_request_path as _normalize_request_path
-from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework.app import Vertebra
+from vertebra.framework.exceptions import NotFoundException
 from vertebra.server.discovery import find_document
 from vertebra.server.dispatch.batch import (
     _REALTIME_HANDLER_ID,
@@ -97,7 +97,7 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
-    from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
+    from vertebra.framework.middleware.pipeline import MiddlewareCallable, NextHandler
     from vertebra.framework.queues.service import QueueService
     from vertebra.server.discovery import DiscoveryDocument
     from vertebra.server.responses import ResponseContentType

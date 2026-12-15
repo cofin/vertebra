@@ -15,7 +15,7 @@
 
 ## Queue Backends
 
-::: vertebra.framework.queues.memory.MemoryQueueBackend
+::: vertebra.framework.queues.backends.memory.MemoryQueueBackend
     options:
       heading_level: 3
       members:
@@ -24,7 +24,7 @@
         - ack
         - nack
 
-::: vertebra.framework.queues.sqlite.SQLiteQueueBackend
+::: vertebra.framework.queues.backends.sqlite.SQLiteQueueBackend
     options:
       heading_level: 3
       members:
@@ -33,7 +33,7 @@
         - ack
         - nack
 
-::: vertebra.framework.queues.postgres.PostgreSQLQueueBackend
+::: vertebra.framework.queues.backends.postgres.PostgreSQLQueueBackend
     options:
       heading_level: 3
       members:
@@ -42,7 +42,7 @@
         - ack
         - nack
 
-::: vertebra.framework.queues.redis.RedisQueueBackend
+::: vertebra.framework.queues.backends.redis.RedisQueueBackend
     options:
       heading_level: 3
       members:
@@ -51,7 +51,7 @@
         - ack
         - nack
 
-::: vertebra.framework.queues.valkey.ValkeyQueueBackend
+::: vertebra.framework.queues.backends.valkey.ValkeyQueueBackend
     options:
       heading_level: 3
       members:
@@ -60,7 +60,7 @@
         - ack
         - nack
 
-::: vertebra.framework.queues.oracle.OracleQueueBackend
+::: vertebra.framework.queues.backends.oracle.OracleQueueBackend
     options:
       heading_level: 3
       members:
@@ -69,7 +69,7 @@
         - ack
         - nack
 
-::: vertebra.framework.queues.spanner.SpannerQueueBackend
+::: vertebra.framework.queues.backends.spanner.SpannerQueueBackend
     options:
       heading_level: 3
       members:

@@ -16,7 +16,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from jwt.algorithms import ECAlgorithm
 
-import vertebra.framework.security._config as security_config_mod
+import vertebra.framework.security.config as security_config_mod
 from tests.unit._wire import StubRequester
 from tests.unit.framework.security._security_doubles import (
     _CSRF_SECRET,
@@ -35,7 +35,7 @@ from vertebra.framework import NotAuthorizedException, TooManyRequestsException,
 from vertebra.framework.app import Vertebra, _make_handler_id
 from vertebra.framework.auth.local import LocalAccessTokenIssuer
 from vertebra.framework.di import DIContext, Provider, TypeDependency
-from vertebra.framework.procedures import query
+from vertebra.framework.routing.procedures import query
 from vertebra.framework.security import (
     CsrfConfig,
     CsrfMiddleware,
@@ -64,7 +64,7 @@ from vertebra.framework.security import (
     required,
     requires_role,
 )
-from vertebra.framework.security._plugin import mechanisms
+from vertebra.framework.security.plugin import mechanisms
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.testing import AsyncTestClient, SyncTestClient
@@ -991,17 +991,17 @@ async def test_security_plugin_token_cookies_properties_di_and_lazy_config_impor
                 """
                 import sys
 
-                import vertebra.framework.security._config
+                import vertebra.framework.security.config
 
                 forbidden = {
-                    "vertebra.framework.security._plugin.token_routes",
+                    "vertebra.framework.security.plugin.token_routes",
                     "vertebra.framework.security.refresh_tokens",
                     "vertebra.framework.security._refresh_stores",
                     "vertebra.framework.stores",
                 }
                 assert not (loaded := forbidden.intersection(sys.modules)), loaded
 
-                from vertebra.framework.security._plugin import SecurityPlugin
+                from vertebra.framework.security.plugin import SecurityPlugin
                 from vertebra.framework.security.operations import FixedWindowOperationRateLimiter
 
                 SecurityPlugin()

@@ -5,8 +5,8 @@ from collections.abc import Callable
 
 import pytest
 
-from vertebra.framework.live import LiveState, LiveStateRoom
-from vertebra.framework.realtime_auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
+from vertebra.framework.realtime.auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
+from vertebra.framework.realtime.live import LiveState, LiveStateRoom
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.server.realtime.sessions import RealtimeConnections, RealtimeRequest, encode_reply
 from vertebra.testing._ingress_ops import (

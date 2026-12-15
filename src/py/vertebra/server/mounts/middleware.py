@@ -15,7 +15,7 @@ from vertebra._vertebra import (
     WsgiMountCapture,
     encode_sse_message,
 )
-from vertebra.framework.middleware._pipeline import compile_middleware_chain
+from vertebra.framework.middleware.pipeline import compile_middleware_chain
 from vertebra.server.dispatch.batch import _WORKER_MW_SPECIAL, _run_worker_middleware_request
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
 from vertebra.server.loops import get_loop_task_set, spawn_loop_task
@@ -30,7 +30,7 @@ from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
 from vertebra.server.responses import get_worker_executor, submit_response
 
 if TYPE_CHECKING:
-    from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
+    from vertebra.framework.middleware.pipeline import MiddlewareCallable, NextHandler
     from vertebra.server.loops import EventLoopPool
 
 __all__ = ("MiddlewareMountRunner", "wrap_mount_runners")

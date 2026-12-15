@@ -20,11 +20,11 @@ import pytest
 
 from tests.unit.server._server_doubles import _make_request
 from vertebra._vertebra import Request, Response
-from vertebra.framework._router import get, handler_id
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Provider
+from vertebra.framework.frontend.static import StaticFilesConfig, StaticFilesPlugin
 from vertebra.framework.middleware import CORSConfig, NextHandler
-from vertebra.framework.static import StaticFilesConfig, StaticFilesPlugin
+from vertebra.framework.routing.router import get, handler_id
 from vertebra.server import responses, worker
 from vertebra.server import worker as server_worker_module
 from vertebra.server.dispatch.batch import (

@@ -3,13 +3,13 @@
 from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions._web.state import set_app_state_attr
-from vertebra.framework.vite import ViteBridge, ViteConfig
+from vertebra.framework.frontend.vite import ViteBridge, ViteConfig
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from vertebra.build._assets import AssetManifest, EarlyHintsSpec
-    from vertebra.framework.inertia import InertiaConfig
+    from vertebra.framework.frontend.inertia import InertiaConfig
 
 __all__ = ("BaseViteExtension",)
 

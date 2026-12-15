@@ -361,7 +361,7 @@ def test_exceptions_configs_stores_testing_channels_alchemy_and_ecosystem_rewrit
         "from vertebra.testing import AsyncTestClient, SyncTestClient, create_async_test_client, create_test_client"
         in converted
     )
-    assert "from vertebra.framework.channels import ChannelsPlugin" in converted
+    assert "from vertebra.framework.realtime.channels import ChannelsPlugin" in converted
     assert "from litestar.channels.backends.memory import MemoryChannelsBackend" in converted
     assert "from litestar.channels.backends.redis import RedisChannelsBackend" in converted
     assert "from vertebra.extensions.alchemy import AlchemyPlugin" in converted
@@ -369,9 +369,9 @@ def test_exceptions_configs_stores_testing_channels_alchemy_and_ecosystem_rewrit
     assert "from vertebra.framework.security import SecurityPlugin" in converted
     assert "from vertebra.framework.queues import QueuePlugin" in converted
     assert "from vertebra.framework.email import EmailPlugin" in converted
-    assert "from vertebra.framework.htmx import HTMXPlugin" in converted
-    assert "from vertebra.framework.vite import VitePlugin" in converted
-    assert "from vertebra.framework.inertia import InertiaConfig" in converted
+    assert "from vertebra.framework.frontend.htmx import HTMXPlugin" in converted
+    assert "from vertebra.framework.frontend.vite import VitePlugin" in converted
+    assert "from vertebra.framework.frontend.inertia import InertiaConfig" in converted
     assert "from vertebra.framework.autowire import AutowirePlugin" in converted
     assert "from vertebra.agent.mcp import LitestarMCP" in converted
 

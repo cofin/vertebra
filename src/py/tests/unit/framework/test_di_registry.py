@@ -9,7 +9,7 @@ import msgspec
 import pytest
 
 from vertebra.framework.di import DIContext, DIScopeError
-from vertebra.framework.di._core import (
+from vertebra.framework.di.core import (
     DEFAULT_SCOPES,
     CaptiveDependencyError,
     CircularDependencyError,
@@ -25,7 +25,7 @@ from vertebra.framework.di._core import (
     TypeDependency,
     provide,
 )
-from vertebra.framework.di._registry import (
+from vertebra.framework.di.registry import (
     DIRegistry,
     ProviderPlan,
     ValueGraphDivergence,

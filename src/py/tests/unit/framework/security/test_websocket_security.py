@@ -10,14 +10,14 @@ from typing import Any
 import httpx2
 import pytest
 
-from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
-from vertebra.framework.realtime_auth import (
+from vertebra.framework.realtime.auth import (
     LIVE_STATE_PROTOCOL,
     LiveStateTicketMount,
     MemoryRealtimeTicketStore,
     RealtimeSession,
     WebViewOriginPolicy,
 )
+from vertebra.framework.realtime.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security.websocket import (
     IssuedWebSocketConnectToken,

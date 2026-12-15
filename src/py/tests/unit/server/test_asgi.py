@@ -32,10 +32,10 @@ from vertebra._vertebra import (
     drive_native_batch,
     init_transport,
 )
-from vertebra.framework._exceptions import NotFoundException
-from vertebra.framework._router import get
+from vertebra.framework.exceptions import NotFoundException
 from vertebra.framework.params import ParamValidationError
 from vertebra.framework.queues.background import BackgroundResponse
+from vertebra.framework.routing.router import get
 from vertebra.framework.security import PermissionDeniedError
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, handle_exception_sync
 from vertebra.server.dispatch.handlers import compile_handler_spec

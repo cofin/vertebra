@@ -565,9 +565,9 @@ def test_js_generate_types_emits_inertia_and_asyncapi_targets_end_to_end(
         (
             "import msgspec\n"
             "from vertebra import Vertebra\n"
-            "from vertebra.framework._router import Route\n"
+            "from vertebra.framework.routing.router import Route\n"
             "from vertebra.framework.asyncapi import AsyncAPIConfig, AsyncAPIPlugin, AsyncServerDef\n"
-            "from vertebra.framework.inertia import InertiaConfig, InertiaPlugin\n\n"
+            "from vertebra.framework.frontend.inertia import InertiaConfig, InertiaPlugin\n\n"
             "class EventPayload(msgspec.Struct):\n"
             "    topic: str\n\n"
             "class PageData(msgspec.Struct):\n"

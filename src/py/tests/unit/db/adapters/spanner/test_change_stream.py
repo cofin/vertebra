@@ -24,7 +24,7 @@ from vertebra.db.driver.capabilities import (
     AsyncChangeSource,
     SyncChangeSource,
 )
-from vertebra.framework.channels import ChannelBus
+from vertebra.framework.realtime.channels import ChannelBus
 from vertebra.storage import SyncObjectStore
 from vertebra.utils.serializers import encode_json
 

@@ -16,7 +16,8 @@ from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
 from vertebra.db.adapters.valkey import AsyncValkeyDriver
 from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteSyncConfig
 from vertebra.extensions.sqlspec.store import SQLSpecStore
-from vertebra.framework._cache import (
+from vertebra.framework.app import Vertebra
+from vertebra.framework.routing.response_cache import (
     CACHE_FOREVER,
     ResponseCacheConfig,
     _CachedResponseEnvelope,
@@ -25,7 +26,6 @@ from vertebra.framework._cache import (
     default_cache_response_filter,
     encode_cached_response,
 )
-from vertebra.framework.app import Vertebra
 from vertebra.framework.storage import MemoryConfig, StoragePlugin
 from vertebra.framework.stores import (
     AtomicKeyValueStoreProtocol,

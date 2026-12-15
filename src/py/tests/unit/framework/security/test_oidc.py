@@ -9,7 +9,7 @@ import pytest
 from tests.unit._wire import StubRequester
 from tests.unit.framework.security._security_doubles import _rsa_pair
 from vertebra._vertebra import HttpResponse, Request
-from vertebra.framework._exceptions import NotAuthorizedException, ServiceUnavailableException
+from vertebra.framework.exceptions import NotAuthorizedException, ServiceUnavailableException
 from vertebra.framework.security import OidcInvokerGuard, PermissionDeniedError
 from vertebra.utils.serializers import encode_json_bytes
 

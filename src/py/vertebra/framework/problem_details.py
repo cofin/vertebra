@@ -7,16 +7,16 @@ from typing import TYPE_CHECKING, Any, Final
 import msgspec
 
 from vertebra._vertebra import Request, Response
-from vertebra.framework._exceptions import (
+from vertebra.framework.exceptions import (
     ExceptionHandler,
     HTTPException,
     log_traceback_opt_in,
 )
-from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.plugins import InitPlugin
 from vertebra.utils.serializers import encode_json_bytes_with_encoders
 
 if TYPE_CHECKING:
-    from vertebra.framework._config import AppConfig
+    from vertebra.framework.config import AppConfig
     from vertebra.server.responses import _AsyncErrorStub
 
 __all__ = (

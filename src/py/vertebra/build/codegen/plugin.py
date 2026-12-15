@@ -28,7 +28,7 @@ from vertebra.build.codegen.procedures import (
 from vertebra.build.codegen.protobuf import ProtobufGenerator
 from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.build.codegen.zod import ZodGenerator
-from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.plugins import InitPlugin
 from vertebra.utils.serializers import format_json
 
 __all__ = (

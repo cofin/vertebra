@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 
-from vertebra.framework._exceptions import ExceptionHandler
+from vertebra.framework.exceptions import ExceptionHandler
 from vertebra.framework.params import LayerParameters
 from vertebra.utils.module_loader import import_module
 

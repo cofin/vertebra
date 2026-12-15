@@ -255,7 +255,7 @@ sources:
     resource: repo:src/py/vertebra/testing/_websocket.py
     title: In-process SyncWebSocketTestSession, AsyncWebSocketTestSession, and WebSocketDenialError
   - id: src-live-state-plugin
-    resource: repo:src/py/vertebra/framework/realtime_auth.py::LiveStatePlugin
+    resource: repo:src/py/vertebra/framework/realtime/auth.py::LiveStatePlugin
     title: Init plugin mounting LiveStateTicketMount at app construction
   - id: src-testing-ingress-py
     resource: repo:src/py/vertebra/testing/_ingress.py
@@ -338,7 +338,7 @@ Unit tests under `src/py/tests/unit/` follow a mirrored `tests/unit/<pkg>/test_<
 | `unit/test_import_boundaries.py`, `db/test_import_boundaries.py`, `extensions/test_import_boundaries.py` | Consolidated AST and import-boundary gates across core, database, and extension packages[^src-core-import-boundary-tests][^src-db-import-boundary-tests][^src-ext-import-boundary-tests]. |
 | `unit/test_{typing,freethreaded_gil,conftest_shm_cleanup}.py` | Cross-cutting Python typing contract, free-threaded GIL, and shared-memory cleanup suites. |
 
-`src/py/tests/unit/test_import_boundaries.py` holds the 5 permanent architectural import-boundary gates (framework extension subprocess isolation, cross-extension AST import ban, database adapter upward import ban against `vertebra.agent`, Google embedder boundary against `vertebra.storage`, and Valkey queue backend isolation from `vertebra.framework.queues.redis`)[^src-core-import-boundary-tests]. Sync and async twin tests with identical assertions parametrize over `mode` (`"sync"`, `"async"`) and resolve results via `settle(mode, value)` instead of duplicating test bodies. Shared test doubles live in `_<topic>_doubles.py` or `_doubles.py` modules rather than importing another `test_*.py` file.
+`src/py/tests/unit/test_import_boundaries.py` holds the 5 permanent architectural import-boundary gates (framework extension subprocess isolation, cross-extension AST import ban, database adapter upward import ban against `vertebra.agent`, Google embedder boundary against `vertebra.storage`, and Valkey queue backend isolation from `vertebra.framework.queues.backends.redis`)[^src-core-import-boundary-tests]. Sync and async twin tests with identical assertions parametrize over `mode` (`"sync"`, `"async"`) and resolve results via `settle(mode, value)` instead of duplicating test bodies. Shared test doubles live in `_<topic>_doubles.py` or `_doubles.py` modules rather than importing another `test_*.py` file.
 
 ## 5. Suite Inventory, Shared-Memory Hygiene & Boundary Evidence
 
@@ -441,7 +441,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-testing-mounts-py]: `src/py/vertebra/testing/_mounts.py` — In-process mounted sub-app compilation, longest-prefix resolution, and LIFO lifespan manager.
 [^src-server-rsgi-websocket-py]: `src/py/vertebra/server/protocols/rsgi/websocket.py` — RSGI 1.6 WebSocket protocol served through the ASGI WebSocket session (src/py/vertebra/server/protocols/rsgi/websocket.py).
 [^src-testing-websocket-py]: `src/py/vertebra/testing/_websocket.py` — In-process `SyncWebSocketTestSession`, `AsyncWebSocketTestSession`, and `WebSocketDenialError`.
-[^src-live-state-plugin]: `src/py/vertebra/framework/realtime_auth.py::LiveStatePlugin` — Init plugin mounting `LiveStateTicketMount` at app construction.
+[^src-live-state-plugin]: `src/py/vertebra/framework/realtime/auth.py::LiveStatePlugin` — Init plugin mounting `LiveStateTicketMount` at app construction.
 [^src-testing-ingress-py]: `src/py/vertebra/testing/_ingress.py`, `_ingress_admission.py`, and `_ingress_ops.py` — In-process ingress harness, admission port, grant table, and operation codec; tests in `src/py/tests/unit/testing/test_ingress_*.py` and `test_client_realtime_ingress.py`.
 [^src-realtime-admission-vectors]: `src/rs/vertebra-http/tests/fixtures/realtime_admission.json` — Shared admission vectors for the Python port and `realtime::tests::admission_vectors` in `src/rs/vertebra-http/src/realtime.rs`.
 [^src-docs-example-tests]: `src/py/tests/unit/docs/test_examples.py` exercises documentation examples.

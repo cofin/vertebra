@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 import msgspec
 
 from vertebra._vertebra import Request, Response, parse_traceparent
-from vertebra.framework._exceptions import (
+from vertebra.framework.exceptions import (
     AfterExceptionHookHandler,
     BeforeSendHookHandler,
     ExceptionHandler,
@@ -24,7 +24,7 @@ from vertebra.framework._exceptions import (
     create_exception_response,
     get_exception_handler,
 )
-from vertebra.framework.params._markers import ParamValidationError, _parse_msgspec_error
+from vertebra.framework.params.markers import ParamValidationError, _parse_msgspec_error
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders
 

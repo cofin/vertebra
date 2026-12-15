@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 import msgspec
 
 from vertebra.framework import params as params_module
-from vertebra.framework.di._core import (
+from vertebra.framework.di.core import (
     DependencyKey,
     DIContextClosedError,
     DIException,
@@ -27,7 +27,7 @@ from vertebra.framework.di._core import (
     format_dependency_key,
     unwrap_optional_type,
 )
-from vertebra.framework.di._registry import DIRegistry, ProviderPlan, _match_seed_key
+from vertebra.framework.di.registry import DIRegistry, ProviderPlan, _match_seed_key
 
 if TYPE_CHECKING:
     from vertebra.framework.params import ParamKey

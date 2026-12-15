@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, cast, overload
 
 import msgspec
 
-from vertebra.framework.di._core import inspect_callable_bindings, unwrap_optional_type
+from vertebra.framework.di.core import inspect_callable_bindings, unwrap_optional_type
 from vertebra.framework.queues.background import QueuedBackgroundTask
 from vertebra.framework.queues.base import (
     TERMINAL_STATUSES,

@@ -38,7 +38,7 @@ Implementation guide for the Rust Hyper/Tokio/Quinn ingress engine, `response::h
    - Native HS256 JWT validation (`JWTGuard`) lives in `src/rs/vertebra-py/src/telemetry.rs` rather than `vertebra-http`; enforce constant-time token comparisons (`profile.rs`) and header redaction (`access_log.rs`) in ingress.
 
 3. **Radix Router & Offload Paths (`HTTP-08`, `HTTP-10`)**:
-   - Keep `RouteTable` (`routing.rs`) path normalization (`normalize_typed_path` in `vertebra-core/src/router.rs`) and FNV-1a handler hashes identical between Rust and Python (`vertebra.framework._router`).
+   - Keep `RouteTable` (`routing.rs`) path normalization (`normalize_typed_path` in `vertebra-core/src/router.rs`) and FNV-1a handler hashes identical between Rust and Python (`vertebra.framework.routing.router`).
    - Keep mounted sub-apps (`MOUNT_HANDLER_BASE | mount_idx`) out of matchit: `Router` resolves them by longest prefix for every HTTP method, after a parent miss or a parent catch-all no deeper than the prefix, and builds only through `Router::from_table`.
    - Canonicalize static asset offload paths (`assets/`) and verify the resolved path remains inside the configured root directory.
 

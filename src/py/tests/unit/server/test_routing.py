@@ -10,8 +10,9 @@ import pytest
 
 from vertebra._vertebra import Response as NativeResponse
 from vertebra.db.arrow import ArrowCursor
-from vertebra.framework._exceptions import NotFoundException
-from vertebra.framework._router import (
+from vertebra.framework.app import _make_handler_id
+from vertebra.framework.exceptions import NotFoundException
+from vertebra.framework.routing.router import (
     ParamSpec,
     Router,
     _compile_path_extractor,
@@ -23,7 +24,6 @@ from vertebra.framework._router import (
     post,
     put,
 )
-from vertebra.framework.app import _make_handler_id
 from vertebra.server.offload import (
     CompressionOffloadSpec,
     CorsOffloadSpec,

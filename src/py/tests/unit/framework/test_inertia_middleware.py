@@ -11,7 +11,7 @@ import pytest
 from vertebra._vertebra import Request
 from vertebra.framework import Vertebra
 from vertebra.framework.di import TypeDependency
-from vertebra.framework.inertia import (
+from vertebra.framework.frontend.inertia import (
     AsyncInertiaMiddleware,
     DeepMergeProp,
     DeferredProp,
@@ -27,7 +27,7 @@ from vertebra.framework.inertia import (
     SyncInertiaMiddleware,
     inertia,
 )
-from vertebra.framework.ssr import (
+from vertebra.framework.frontend.ssr import (
     AsyncSSRClient,
     CircuitBreakerOpenError,
     CircuitState,

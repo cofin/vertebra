@@ -8,7 +8,7 @@ import pytest
 from vertebra._vertebra import AsgiStreamChannel
 from vertebra.db.driver import NotificationEvent
 from vertebra.extensions.django.channels import ChannelLayer
-from vertebra.framework.channels import create_channels_backend
+from vertebra.framework.realtime.channels import create_channels_backend
 from vertebra.server.channels import ChannelBus
 from vertebra.server.protocols.asgi.queues import (
     DEFAULT_STREAM_QUEUE_MAXSIZE,

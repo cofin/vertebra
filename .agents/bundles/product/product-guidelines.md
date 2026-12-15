@@ -40,8 +40,8 @@ sources:
     resource: repo:src/py/vertebra/server/protocols/asgi/runner.py
     title: "Python implementation module (src/py/vertebra/server/protocols/asgi/runner.py)"
   - id: src-framework-router-py
-    resource: repo:src/py/vertebra/framework/_router.py
-    title: "Python implementation module (src/py/vertebra/framework/_router.py)"
+    resource: repo:src/py/vertebra/framework/routing/router.py
+    title: "Python implementation module (src/py/vertebra/framework/routing/router.py)"
   - id: src-utils-serializers-py
     resource: repo:src/py/vertebra/utils/serializers/__init__.py
     title: "Python implementation module (src/py/vertebra/utils/serializers/__init__.py)"
@@ -127,7 +127,7 @@ Per-request and per-batch paths minimize heap allocations, copies, and cross-thr
 
 ## 5. Polyglot Boundary & Git Discipline
 
-- **Single FNV-1a Route Identity**: Rust ([`routing.rs`](../../../src/rs/vertebra-http/src/routing.rs)) matches routes and passes a `u64` handler ID to Python workers. Any path normalization or FNV-1a change must keep Rust and [`_router.py`](../../../src/py/vertebra/framework/_router.py)[^src-framework-router-py] identical.
+- **Single FNV-1a Route Identity**: Rust ([`routing.rs`](../../../src/rs/vertebra-http/src/routing.rs)) matches routes and passes a `u64` handler ID to Python workers. Any path normalization or FNV-1a change must keep Rust and [`_router.py`](../../../src/py/vertebra/framework/routing/router.py)[^src-framework-router-py] identical.
 - **Dependency Hygiene**: Keep benchmark-only packages (`duckdb`, `uvicorn`, `httptools`, `uvloop`, `granian`, `spikard`) in `[dependency-groups].bench` and documentation tools in `[dependency-groups].doc` in [`pyproject.toml`](../../../pyproject.toml), never in `dev`.
 - **Boundary-Only Validation**: Validate only at untrusted boundaries (public API arguments, wire and protocol decode, FFI, optional imports, and host-framework objects). Do not add redundant `isinstance`, `hasattr`, `getattr`-with-default, `callable`, or `inspect.isawaitable` re-checks on values produced by Vertebra code or declared in its stubs; internal re-checks fail `make lint-all`.
 - **Public-Surface Change Approval**: Any change to a documented public name, argument, return value, error contract, or fallback requires an approved register row in the governing spec before implementation proceeds.
@@ -145,7 +145,7 @@ Provenance sources: [^src-server-asgi-runner-py], [^src-vertebra-http-src-lib-rs
 [^src-init-py]: `src/py/vertebra/__init__.py` — Python implementation module (src/py/vertebra/__init__.py).
 [^src-server-dispatch-py]: `src/py/vertebra/server/dispatch/batch.py` — Python implementation module (src/py/vertebra/server/dispatch/batch.py).
 [^src-server-asgi-runner-py]: `src/py/vertebra/server/protocols/asgi/runner.py` — Python implementation module (src/py/vertebra/server/protocols/asgi/runner.py).
-[^src-framework-router-py]: `src/py/vertebra/framework/_router.py` — Python implementation module (src/py/vertebra/framework/_router.py).
+[^src-framework-router-py]: `src/py/vertebra/framework/routing/router.py` — Python implementation module (src/py/vertebra/framework/routing/router.py).
 [^src-utils-serializers-py]: `src/py/vertebra/utils/serializers/__init__.py` — Python implementation module (src/py/vertebra/utils/serializers/__init__.py).
 [^src-typing-py]: `src/py/vertebra/typing.py` — Python implementation module (src/py/vertebra/typing.py).
 [^src-typing-py-2]: `src/py/vertebra/_typing.py` — Python implementation module (src/py/vertebra/_typing.py).

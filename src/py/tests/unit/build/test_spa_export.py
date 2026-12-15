@@ -31,7 +31,7 @@ from vertebra.build.spa import (
     export_static_spa,
 )
 from vertebra.cli.js import js
-from vertebra.framework._config import CrossOriginIsolationPolicy
+from vertebra.framework.config import CrossOriginIsolationPolicy
 from vertebra.utils.serializers import decode_json, encode_json
 
 

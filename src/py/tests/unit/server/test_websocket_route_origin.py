@@ -5,9 +5,9 @@ from collections.abc import Sequence
 import pytest
 
 from tests.unit.server._server_doubles import AsgiWebSocketPeer
-from vertebra.framework._websocket import WebSocket
 from vertebra.framework.app import Vertebra
-from vertebra.framework.middleware._config import ProxyHeadersConfig
+from vertebra.framework.middleware.config import ProxyHeadersConfig
+from vertebra.framework.routing.websocket import WebSocket
 from vertebra.server.dispatch.websocket import WebSocketRouteApp, WebSocketRouter
 
 pytestmark = pytest.mark.anyio

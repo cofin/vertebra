@@ -26,7 +26,7 @@ from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.identity import IdentitySource, resolve_caller_identity
 from vertebra.extensions.grpc import GrpcError, GrpcStatus
 from vertebra.extensions.grpc.routes import grpc_stream_route, grpc_unary_route
-from vertebra.framework._router import Route
+from vertebra.framework.routing.router import Route
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:

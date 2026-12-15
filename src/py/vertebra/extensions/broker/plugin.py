@@ -8,9 +8,9 @@ from vertebra.extensions.broker.transport import (
     BrokerConfig,
     SyncBrokerTransport,
 )
-from vertebra.framework._config import AppConfig
-from vertebra.framework._plugins import InitPlugin
+from vertebra.framework.config import AppConfig
 from vertebra.framework.di import Provider
+from vertebra.framework.plugins import InitPlugin
 from vertebra.telemetry.otel import DbPoolMetricSample
 
 if TYPE_CHECKING:

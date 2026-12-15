@@ -11,11 +11,11 @@ import httpx2
 import pytest
 
 from vertebra._vertebra import Request
-from vertebra.framework import Vertebra, realtime_auth
+from vertebra.framework import Vertebra
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import TypeDependency
-from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
-from vertebra.framework.realtime_auth import (
+from vertebra.framework.realtime import auth as realtime_auth
+from vertebra.framework.realtime.auth import (
     LIVE_STATE_PROTOCOL,
     LiveStatePlugin,
     LiveStateTicketMount,
@@ -23,6 +23,7 @@ from vertebra.framework.realtime_auth import (
     RealtimeSession,
     WebViewOriginPolicy,
 )
+from vertebra.framework.realtime.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.server.protocols.asgi import run_asgi_websocket

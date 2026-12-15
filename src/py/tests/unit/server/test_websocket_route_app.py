@@ -8,10 +8,10 @@ import pytest
 
 from tests.unit.server._server_doubles import AsgiWebSocketPeer
 from vertebra._vertebra import Request
-from vertebra.framework._exceptions import HTTPException, NotAuthorizedException, WebSocketException
-from vertebra.framework._websocket import WebSocket
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Provider, TypeDependency
+from vertebra.framework.exceptions import HTTPException, NotAuthorizedException, WebSocketException
+from vertebra.framework.routing.websocket import WebSocket
 from vertebra.server.dispatch.websocket import WebSocketRouteApp, WebSocketRouter
 
 pytestmark = pytest.mark.anyio

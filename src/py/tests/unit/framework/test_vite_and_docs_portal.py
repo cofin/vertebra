@@ -29,7 +29,8 @@ from vertebra.extensions.litestar.vite import (
     _StaticBeforeRequestHook,
 )
 from vertebra.framework import Vertebra
-from vertebra.framework.inertia import AsyncInertiaMiddleware, InertiaConfig, SyncInertiaMiddleware, inertia
+from vertebra.framework.frontend.inertia import AsyncInertiaMiddleware, InertiaConfig, SyncInertiaMiddleware, inertia
+from vertebra.framework.frontend.ssr import SSRRenderTimeoutError, SyncEmbeddedSSRClient, render_page_shell
 from vertebra.framework.openapi import (
     AsyncAPIDocsConfig,
     ElementsDocsConfig,
@@ -40,7 +41,6 @@ from vertebra.framework.openapi import (
     ScalarSpecSource,
     SwaggerDocsConfig,
 )
-from vertebra.framework.ssr import SSRRenderTimeoutError, SyncEmbeddedSSRClient, render_page_shell
 from vertebra.utils.serializers import decode_json
 
 

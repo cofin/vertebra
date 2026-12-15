@@ -1,6 +1,6 @@
 # Inertia v3, QuickJS SSR & HTMX
 
-Server-driven UI primitives in `vertebra.framework.inertia`, `vertebra.framework.ssr`, and `vertebra.framework.htmx` for Inertia v3 responses, pooled QuickJS or sidecar SSR, and HTMX helpers. See [Frontend, Inertia & SSR](../usage/frontend-and-ssr.md) for usage examples.
+Server-driven UI primitives in `vertebra.framework.frontend.inertia`, `vertebra.framework.frontend.ssr`, and `vertebra.framework.frontend.htmx` for Inertia v3 responses, pooled QuickJS or sidecar SSR, and HTMX helpers. See [Frontend, Inertia & SSR](../usage/frontend-and-ssr.md) for usage examples.
 
 | Subsystem | Purpose |
 | --- | --- |
@@ -11,129 +11,129 @@ Server-driven UI primitives in `vertebra.framework.inertia`, `vertebra.framework
 
 ## Inertia v3 Configuration & Responses
 
-::: vertebra.framework.inertia.InertiaConfig
+::: vertebra.framework.frontend.inertia.InertiaConfig
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.inertia.InertiaPlugin
+::: vertebra.framework.frontend.inertia.InertiaPlugin
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.inertia.InertiaResponse
+::: vertebra.framework.frontend.inertia.InertiaResponse
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.inertia.SyncInertiaMiddleware
+::: vertebra.framework.frontend.inertia.SyncInertiaMiddleware
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.inertia.AsyncInertiaMiddleware
+::: vertebra.framework.frontend.inertia.AsyncInertiaMiddleware
     options:
       heading_level: 3
 
 ## Inertia v3 Prop Descriptors
 
-::: vertebra.framework.inertia.DeferredProp
+::: vertebra.framework.frontend.inertia.DeferredProp
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.inertia.MergeProp
+::: vertebra.framework.frontend.inertia.MergeProp
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.inertia.DeepMergeProp
+::: vertebra.framework.frontend.inertia.DeepMergeProp
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.inertia.OnceProp
+::: vertebra.framework.frontend.inertia.OnceProp
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.inertia.ScrollProp
+::: vertebra.framework.frontend.inertia.ScrollProp
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.inertia.OptionalProp
+::: vertebra.framework.frontend.inertia.OptionalProp
     options:
       heading_level: 4
       members: false
 
 ## QuickJS Server-Side Rendering
 
-::: vertebra.framework.ssr.SSRConfig
+::: vertebra.framework.frontend.ssr.SSRConfig
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.ssr.SSRPlugin
+::: vertebra.framework.frontend.ssr.SSRPlugin
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.ssr.SSRResult
+::: vertebra.framework.frontend.ssr.SSRResult
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.ssr.SyncEmbeddedSSRClient
+::: vertebra.framework.frontend.ssr.SyncEmbeddedSSRClient
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.ssr.AsyncEmbeddedSSRClient
+::: vertebra.framework.frontend.ssr.AsyncEmbeddedSSRClient
     options:
       heading_level: 3
 
-::: vertebra.framework.ssr.SyncSidecarSSRClient
+::: vertebra.framework.frontend.ssr.SyncSidecarSSRClient
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.ssr.AsyncSidecarSSRClient
+::: vertebra.framework.frontend.ssr.AsyncSidecarSSRClient
     options:
       heading_level: 4
       members: false
 
 ## HTMX Request & Response Helpers
 
-::: vertebra.framework.htmx.HTMXPlugin
+::: vertebra.framework.frontend.htmx.HTMXPlugin
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.htmx.HxSwap
+::: vertebra.framework.frontend.htmx.HxSwap
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.htmx.HTMXRequest
+::: vertebra.framework.frontend.htmx.HTMXRequest
     options:
       heading_level: 3
 
-::: vertebra.framework.htmx.HTMXResponse
+::: vertebra.framework.frontend.htmx.HTMXResponse
     options:
       heading_level: 3
 
-::: vertebra.framework.vite.ViteConfig
+::: vertebra.framework.frontend.vite.ViteConfig
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.vite.ViteBridge
+::: vertebra.framework.frontend.vite.ViteBridge
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework.vite.VitePlugin
+::: vertebra.framework.frontend.vite.VitePlugin
     options:
       heading_level: 4
       members: false

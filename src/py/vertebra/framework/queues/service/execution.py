@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from vertebra.framework.di import DIContext, DIRegistrationError, MissingProviderError
-from vertebra.framework.di._core import inspect_callable_bindings, unwrap_optional_type
+from vertebra.framework.di.core import inspect_callable_bindings, unwrap_optional_type
 from vertebra.framework.queues.base import (
     TASK_RELEASED,
     DeadLetterEntry,

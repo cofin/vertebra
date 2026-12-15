@@ -6,7 +6,7 @@ title: "Update __file__-relative depths, boundary test, and verify Chapter 02"
 description: "Update __file__-relative parent depths in framework/frontend/vite.py and framework/frontend/dev.py with fallback unit tests, update test_app.py lazy-submodule expectations and test_import_boundaries.py Valkey path, verify zero old paths and underscore leaks, and run Chapter 02 checks."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
@@ -54,6 +54,8 @@ tags:
   - python-layout
   - relative-paths
   - verification
+completed_at: 2026-12-15T04:04:28Z
+blocked_reason: null
 ---
 
 # `ch02:t04` — Update `__file__`-relative depths, boundary test, and verify Chapter 02

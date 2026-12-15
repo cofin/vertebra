@@ -23,8 +23,8 @@ import vertebra.framework as vertebra_framework
 from vertebra._vertebra import AsgiScope, Request, Response, drive_native_batch, init_transport
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework.di import DIRegistrationError
-from vertebra.framework.htmx import HTMXResponse
-from vertebra.framework.inertia import InertiaHttpResponse
+from vertebra.framework.frontend.htmx import HTMXResponse
+from vertebra.framework.frontend.inertia import InertiaHttpResponse
 from vertebra.framework.params import FromHeader, RequestBody
 from vertebra.framework.queues.background import BackgroundResponse
 from vertebra.server.dispatch import batch as _dispatch
@@ -1353,8 +1353,8 @@ def test_per_loop_stream_task_tracking_across_sharded_pool_and_external_loop() -
 def test_premerged_route_exception_context_skips_per_request_merge(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Worker.run pre-merges route exception contexts once with zero per-request merges."""
     import vertebra.server.worker as worker_mod
-    from vertebra.framework._router import get
     from vertebra.framework.app import Vertebra
+    from vertebra.framework.routing.router import get
     from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
 
     class _CustomBoom(Exception):
@@ -1422,9 +1422,9 @@ def test_specialized_scoped_invokers_enforce_guards_and_close_scopes() -> None:
     from collections.abc import AsyncIterator, Iterator
     from typing import Annotated
 
-    from vertebra.framework._router import get
     from vertebra.framework.app import Vertebra
     from vertebra.framework.di import Dependency, Provider
+    from vertebra.framework.routing.router import get
     from vertebra.framework.security import PermissionDeniedError
 
     events: list[str] = []

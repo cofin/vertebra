@@ -14,7 +14,7 @@ from tests.unit.framework.security._security_doubles import (
     _rsa_pair,
 )
 from vertebra._vertebra import HttpResponse
-from vertebra.framework._exceptions import NotAuthorizedException, ServiceUnavailableException
+from vertebra.framework.exceptions import NotAuthorizedException, ServiceUnavailableException
 from vertebra.framework.security import (
     JWKSConfig,
     JWKSUnavailableError,
@@ -23,7 +23,7 @@ from vertebra.framework.security import (
     MemoryAccessTokenRevocationStore,
     SecurityPlugin,
 )
-from vertebra.framework.security._plugin import mechanisms
+from vertebra.framework.security.plugin import mechanisms
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes
 

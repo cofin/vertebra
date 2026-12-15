@@ -56,10 +56,10 @@ sources:
     resource: repo:src/py/vertebra/build/_typecheck.py
     title: "Managed tsgo checksum table defaulting empty (fail-closed)"
   - id: ssr-ipc-py
-    resource: repo:src/py/vertebra/framework/ssr/_ipc.py
+    resource: repo:src/py/vertebra/framework/frontend/ssr/_ipc.py
     title: "StdioIPCTransport correlation ID validation, deadlines, and shutdown sync"
   - id: inertia-redirects-py
-    resource: repo:src/py/vertebra/framework/inertia/_redirects.py
+    resource: repo:src/py/vertebra/framework/frontend/inertia/_redirects.py
     title: "Inertia redirect header percent-encoding for non-ASCII locations"
   - id: codegen-ts-py
     resource: repo:src/py/vertebra/build/codegen/_typescript.py
@@ -102,7 +102,7 @@ sources:
 - **WebMCP Headless Confirmation Gate**: [`registerWebMCPTools`](../../../../../src/ts/vertebra-client/src/webmcp.ts)[^webmcp-ts] gates tools with `requiresConfirmation: true` through `resolveConfirmation`. Without an explicit `onConfirm: WebMCPConfirmationHandler` or a browser `globalThis.confirm` function, execution fails closed with `WebMCPConfirmationDeclinedError`, an `Error` subclass whose message is `WebMCP tool call '<name>' cancelled: user confirmation declined`.
 - **Release Git-Pin Check**: [`release.yaml`](../../../../../.github/workflows/release.yaml)[^release-yaml] runs `validate_release_manifest` before wheel and sdist builds, rejecting any `[tool.uv.sources]` git pin in [`pyproject.toml`](../../../../../pyproject.toml)[^pyproject-toml]. Both `sqlspec` (`>=0.75.0`) and `advanced-alchemy` (`>=1.13.0b5`) resolve from published PyPI specifiers with zero upstream git pins.
 - **`NODE_PATH` Scope Outside `frontend_root`**: [`export_static_spa`](../../../../../src/py/vertebra/build/spa.py)[^build-spa-py] prepends `<frontend_root>/node_modules` to `NODE_PATH` for its Bun subprocesses, so static and Tauri builds resolve frontend packages for sources outside `frontend_root`. The native `--target assets` bundler, `vtb js typecheck`, and `vtb js test` do not add that directory, so sources outside `frontend_root` resolve packages only from their own ancestor `node_modules/` directories there.
-- **Native npm, `tsgo`, QuickJS & SSR Bounds**: [`npm.rs`](../../../../../src/rs/vertebra-bundler/src/npm.rs)[^bundler-npm-rs] rejects invalid package name characters, non-`http`/`https` tarball URLs, downloads over `128 MiB`, and tarballs exceeding `50,000` entries; offline lockfile checks via `verify_lockfile_satisfies` do not refresh non-`latest` dist-tags. [`_typecheck.py`](../../../../../src/py/vertebra/build/_typecheck.py)[^build-typecheck-py] leaves `TSGO_CHECKSUMS = {}` so managed downloads require caller-supplied SHA-256 digests. [`test_runner.rs`](../../../../../src/rs/vertebra-bundler/src/test_runner.rs)[^bundler-test-runner-rs] recreates the QuickJS runtime and context after timeouts or unsettled jobs, and [`_ipc.py`](../../../../../src/py/vertebra/framework/ssr/_ipc.py)[^ssr-ipc-py] closes newly spawned child processes if `close()` races with startup.
+- **Native npm, `tsgo`, QuickJS & SSR Bounds**: [`npm.rs`](../../../../../src/rs/vertebra-bundler/src/npm.rs)[^bundler-npm-rs] rejects invalid package name characters, non-`http`/`https` tarball URLs, downloads over `128 MiB`, and tarballs exceeding `50,000` entries; offline lockfile checks via `verify_lockfile_satisfies` do not refresh non-`latest` dist-tags. [`_typecheck.py`](../../../../../src/py/vertebra/build/_typecheck.py)[^build-typecheck-py] leaves `TSGO_CHECKSUMS = {}` so managed downloads require caller-supplied SHA-256 digests. [`test_runner.rs`](../../../../../src/rs/vertebra-bundler/src/test_runner.rs)[^bundler-test-runner-rs] recreates the QuickJS runtime and context after timeouts or unsettled jobs, and [`_ipc.py`](../../../../../src/py/vertebra/framework/frontend/ssr/_ipc.py)[^ssr-ipc-py] closes newly spawned child processes if `close()` races with startup.
 
 Related domain capabilities live in [Frontend Bundler, Codegen & Client SDK Domain](bundler-and-client-sdk.md), [Standalone & Onefile Packaging, Wheel Matrix, and PGO Tooling](packaging-and-pgo.md), and [WASM Plugin Host & Browser Bridge](wasm.md).
 
@@ -117,7 +117,7 @@ Related domain capabilities live in [Frontend Bundler, Codegen & Client SDK Doma
 [^bundler-npm-rs]: `src/rs/vertebra-bundler/src/npm.rs` — Native npm tarball bounds, atomic staging extraction, and `verify_lockfile_satisfies`.
 [^bundler-test-runner-rs]: `src/rs/vertebra-bundler/src/test_runner.rs` — Embedded Oxc transform diagnostics and QuickJS runtime/context reset.
 [^build-typecheck-py]: `src/py/vertebra/build/_typecheck.py` — Managed `tsgo` checksum table defaulting empty (fail-closed).
-[^ssr-ipc-py]: `src/py/vertebra/framework/ssr/_ipc.py` — `StdioIPCTransport` correlation ID validation, deadlines, and shutdown synchronization.
-[^inertia-redirects-py]: `src/py/vertebra/framework/inertia/_redirects.py` — Inertia redirect header percent-encoding for non-ASCII locations.
+[^ssr-ipc-py]: `src/py/vertebra/framework/frontend/ssr/_ipc.py` — `StdioIPCTransport` correlation ID validation, deadlines, and shutdown synchronization.
+[^inertia-redirects-py]: `src/py/vertebra/framework/frontend/inertia/_redirects.py` — Inertia redirect header percent-encoding for non-ASCII locations.
 [^build-spa-py]: `src/py/vertebra/build/spa.py` — `export_static_spa` Bun subprocess `NODE_PATH` environment from `frontend_root`.
 [^codegen-ts-py]: `src/py/vertebra/build/codegen/_typescript.py` — `toRoute()` specificity ranking (static, parameterized, catch-all).

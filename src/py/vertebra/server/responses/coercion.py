@@ -16,7 +16,7 @@ from vertebra._vertebra import (
     TopicSubscription,
     submit_batch_raw,
 )
-from vertebra.framework._exceptions import NotFoundException, get_exception_handler
+from vertebra.framework.exceptions import NotFoundException, get_exception_handler
 from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
     apply_before_send_async,
@@ -70,8 +70,8 @@ from vertebra.storage._streaming import StreamingStorageResponse
 from vertebra.utils.serializers import encode_json_bytes_with_encoders
 
 if TYPE_CHECKING:
-    from vertebra.framework._router import Route
     from vertebra.framework.queues.background import BackgroundResponse
+    from vertebra.framework.routing.router import Route
     from vertebra.server.loops import EventLoopPool
 
 __all__ = (

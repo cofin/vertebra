@@ -288,6 +288,446 @@
       "new": "vertebra.cli.logging_setup",
       "old_file": "src/py/vertebra/cli/_logging.py",
       "new_file": "src/py/vertebra/cli/logging_setup.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework._config",
+      "new": "vertebra.framework.config",
+      "old_file": "src/py/vertebra/framework/_config.py",
+      "new_file": "src/py/vertebra/framework/config.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework._exceptions",
+      "new": "vertebra.framework.exceptions",
+      "old_file": "src/py/vertebra/framework/_exceptions.py",
+      "new_file": "src/py/vertebra/framework/exceptions.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework._plugins",
+      "new": "vertebra.framework.plugins",
+      "old_file": "src/py/vertebra/framework/_plugins.py",
+      "new_file": "src/py/vertebra/framework/plugins.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework._store_utils",
+      "new": "vertebra.framework.store_utils",
+      "old_file": "src/py/vertebra/framework/_store_utils.py",
+      "new_file": "src/py/vertebra/framework/store_utils.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework._expiry",
+      "new": "vertebra.framework.expiring_store",
+      "old_file": "src/py/vertebra/framework/_expiry.py",
+      "new_file": "src/py/vertebra/framework/expiring_store.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework._router",
+      "new": "vertebra.framework.routing.router",
+      "old_file": "src/py/vertebra/framework/_router.py",
+      "new_file": "src/py/vertebra/framework/routing/router.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework._websocket",
+      "new": "vertebra.framework.routing.websocket",
+      "old_file": "src/py/vertebra/framework/_websocket.py",
+      "new_file": "src/py/vertebra/framework/routing/websocket.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.procedures",
+      "new": "vertebra.framework.routing.procedures",
+      "old_file": "src/py/vertebra/framework/procedures.py",
+      "new_file": "src/py/vertebra/framework/routing/procedures.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework._negotiation",
+      "new": "vertebra.framework.routing.negotiation",
+      "old_file": "src/py/vertebra/framework/_negotiation.py",
+      "new_file": "src/py/vertebra/framework/routing/negotiation.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework._cache",
+      "new": "vertebra.framework.routing.response_cache",
+      "old_file": "src/py/vertebra/framework/_cache.py",
+      "new_file": "src/py/vertebra/framework/routing/response_cache.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.vite",
+      "new": "vertebra.framework.frontend.vite",
+      "old_file": "src/py/vertebra/framework/vite.py",
+      "new_file": "src/py/vertebra/framework/frontend/vite.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.static",
+      "new": "vertebra.framework.frontend.static",
+      "old_file": "src/py/vertebra/framework/static.py",
+      "new_file": "src/py/vertebra/framework/frontend/static.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.htmx",
+      "new": "vertebra.framework.frontend.htmx",
+      "old_file": "src/py/vertebra/framework/htmx.py",
+      "new_file": "src/py/vertebra/framework/frontend/htmx.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.fragments",
+      "new": "vertebra.framework.frontend.fragments",
+      "old_file": "src/py/vertebra/framework/fragments.py",
+      "new_file": "src/py/vertebra/framework/frontend/fragments.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.dev",
+      "new": "vertebra.framework.frontend.dev",
+      "old_file": "src/py/vertebra/framework/dev.py",
+      "new_file": "src/py/vertebra/framework/frontend/dev.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.inertia",
+      "new": "vertebra.framework.frontend.inertia",
+      "old_file": "src/py/vertebra/framework/inertia/__init__.py",
+      "new_file": "src/py/vertebra/framework/frontend/inertia/__init__.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.inertia._redirects",
+      "new": "vertebra.framework.frontend.inertia._redirects",
+      "old_file": "src/py/vertebra/framework/inertia/_redirects.py",
+      "new_file": "src/py/vertebra/framework/frontend/inertia/_redirects.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.inertia._state",
+      "new": "vertebra.framework.frontend.inertia._state",
+      "old_file": "src/py/vertebra/framework/inertia/_state.py",
+      "new_file": "src/py/vertebra/framework/frontend/inertia/_state.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.ssr",
+      "new": "vertebra.framework.frontend.ssr",
+      "old_file": "src/py/vertebra/framework/ssr/__init__.py",
+      "new_file": "src/py/vertebra/framework/frontend/ssr/__init__.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.ssr._circuit_breaker",
+      "new": "vertebra.framework.frontend.ssr._circuit_breaker",
+      "old_file": "src/py/vertebra/framework/ssr/_circuit_breaker.py",
+      "new_file": "src/py/vertebra/framework/frontend/ssr/_circuit_breaker.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.ssr._ipc",
+      "new": "vertebra.framework.frontend.ssr._ipc",
+      "old_file": "src/py/vertebra/framework/ssr/_ipc.py",
+      "new_file": "src/py/vertebra/framework/frontend/ssr/_ipc.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.live",
+      "new": "vertebra.framework.realtime.live",
+      "old_file": "src/py/vertebra/framework/live.py",
+      "new_file": "src/py/vertebra/framework/realtime/live.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.channels",
+      "new": "vertebra.framework.realtime.channels",
+      "old_file": "src/py/vertebra/framework/channels.py",
+      "new_file": "src/py/vertebra/framework/realtime/channels.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.realtime_auth",
+      "new": "vertebra.framework.realtime.auth",
+      "old_file": "src/py/vertebra/framework/realtime_auth.py",
+      "new_file": "src/py/vertebra/framework/realtime/auth.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.di._core",
+      "new": "vertebra.framework.di.core",
+      "old_file": "src/py/vertebra/framework/di/_core.py",
+      "new_file": "src/py/vertebra/framework/di/core.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.di._registry",
+      "new": "vertebra.framework.di.registry",
+      "old_file": "src/py/vertebra/framework/di/_registry.py",
+      "new_file": "src/py/vertebra/framework/di/registry.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.params._declaration",
+      "new": "vertebra.framework.params.declaration",
+      "old_file": "src/py/vertebra/framework/params/_declaration.py",
+      "new_file": "src/py/vertebra/framework/params/declaration.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.params._markers",
+      "new": "vertebra.framework.params.markers",
+      "old_file": "src/py/vertebra/framework/params/_markers.py",
+      "new_file": "src/py/vertebra/framework/params/markers.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.params._request",
+      "new": "vertebra.framework.params.request",
+      "old_file": "src/py/vertebra/framework/params/_request.py",
+      "new_file": "src/py/vertebra/framework/params/request.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.middleware._builtin",
+      "new": "vertebra.framework.middleware.builtin",
+      "old_file": "src/py/vertebra/framework/middleware/_builtin.py",
+      "new_file": "src/py/vertebra/framework/middleware/builtin.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.middleware._config",
+      "new": "vertebra.framework.middleware.config",
+      "old_file": "src/py/vertebra/framework/middleware/_config.py",
+      "new_file": "src/py/vertebra/framework/middleware/config.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "merge",
+      "old": "vertebra.framework.middleware._types",
+      "new": "vertebra.framework.middleware.pipeline",
+      "old_file": "src/py/vertebra/framework/middleware/_types.py",
+      "new_file": "src/py/vertebra/framework/middleware/pipeline.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "merge",
+      "old": "vertebra.framework.middleware._pipeline",
+      "new": "vertebra.framework.middleware.pipeline",
+      "old_file": "src/py/vertebra/framework/middleware/_pipeline.py",
+      "new_file": "src/py/vertebra/framework/middleware/pipeline.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.security._config",
+      "new": "vertebra.framework.security.config",
+      "old_file": "src/py/vertebra/framework/security/_config.py",
+      "new_file": "src/py/vertebra/framework/security/config.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.security._crypto",
+      "new": "vertebra.framework.security.crypto",
+      "old_file": "src/py/vertebra/framework/security/_crypto.py",
+      "new_file": "src/py/vertebra/framework/security/crypto.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.security._policy",
+      "new": "vertebra.framework.security.policy",
+      "old_file": "src/py/vertebra/framework/security/_policy.py",
+      "new_file": "src/py/vertebra/framework/security/policy.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.security._principal",
+      "new": "vertebra.framework.security.principal",
+      "old_file": "src/py/vertebra/framework/security/_principal.py",
+      "new_file": "src/py/vertebra/framework/security/principal.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.security._surface",
+      "new": "vertebra.framework.security.surface",
+      "old_file": "src/py/vertebra/framework/security/_surface.py",
+      "new_file": "src/py/vertebra/framework/security/surface.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.security._plugin",
+      "new": "vertebra.framework.security.plugin",
+      "old_file": "src/py/vertebra/framework/security/_plugin/__init__.py",
+      "new_file": "src/py/vertebra/framework/security/plugin/__init__.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.security._plugin.cli",
+      "new": "vertebra.framework.security.plugin.cli",
+      "old_file": "src/py/vertebra/framework/security/_plugin/cli.py",
+      "new_file": "src/py/vertebra/framework/security/plugin/cli.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.security._plugin.core",
+      "new": "vertebra.framework.security.plugin.core",
+      "old_file": "src/py/vertebra/framework/security/_plugin/core.py",
+      "new_file": "src/py/vertebra/framework/security/plugin/core.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.security._plugin.mechanisms",
+      "new": "vertebra.framework.security.plugin.mechanisms",
+      "old_file": "src/py/vertebra/framework/security/_plugin/mechanisms.py",
+      "new_file": "src/py/vertebra/framework/security/plugin/mechanisms.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.security._plugin.token_routes",
+      "new": "vertebra.framework.security.plugin.token_routes",
+      "old_file": "src/py/vertebra/framework/security/_plugin/token_routes.py",
+      "new_file": "src/py/vertebra/framework/security/plugin/token_routes.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.queues.backends",
+      "new": "vertebra.framework.queues.backends.core",
+      "old_file": "src/py/vertebra/framework/queues/backends.py",
+      "new_file": "src/py/vertebra/framework/queues/backends/core.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.queues.memory",
+      "new": "vertebra.framework.queues.backends.memory",
+      "old_file": "src/py/vertebra/framework/queues/memory.py",
+      "new_file": "src/py/vertebra/framework/queues/backends/memory.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.queues.oracle",
+      "new": "vertebra.framework.queues.backends.oracle",
+      "old_file": "src/py/vertebra/framework/queues/oracle.py",
+      "new_file": "src/py/vertebra/framework/queues/backends/oracle.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.queues.postgres",
+      "new": "vertebra.framework.queues.backends.postgres",
+      "old_file": "src/py/vertebra/framework/queues/postgres.py",
+      "new_file": "src/py/vertebra/framework/queues/backends/postgres.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.queues.redis",
+      "new": "vertebra.framework.queues.backends.redis",
+      "old_file": "src/py/vertebra/framework/queues/redis.py",
+      "new_file": "src/py/vertebra/framework/queues/backends/redis.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.queues.valkey",
+      "new": "vertebra.framework.queues.backends.valkey",
+      "old_file": "src/py/vertebra/framework/queues/valkey.py",
+      "new_file": "src/py/vertebra/framework/queues/backends/valkey.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.queues.spanner",
+      "new": "vertebra.framework.queues.backends.spanner",
+      "old_file": "src/py/vertebra/framework/queues/spanner.py",
+      "new_file": "src/py/vertebra/framework/queues/backends/spanner.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.queues.sqlite",
+      "new": "vertebra.framework.queues.backends.sqlite",
+      "old_file": "src/py/vertebra/framework/queues/sqlite.py",
+      "new_file": "src/py/vertebra/framework/queues/backends/sqlite.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.queues._resp",
+      "new": "vertebra.framework.queues.backends.resp",
+      "old_file": "src/py/vertebra/framework/queues/_resp.py",
+      "new_file": "src/py/vertebra/framework/queues/backends/resp.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.queues._sql",
+      "new": "vertebra.framework.queues.backends.sql",
+      "old_file": "src/py/vertebra/framework/queues/_sql.py",
+      "new_file": "src/py/vertebra/framework/queues/backends/sql.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.queues._shm_ops",
+      "new": "vertebra.framework.queues.backends.shm",
+      "old_file": "src/py/vertebra/framework/queues/_shm_ops.py",
+      "new_file": "src/py/vertebra/framework/queues/backends/shm.py"
+    },
+    {
+      "chapter": "ch02-framework",
+      "kind": "move",
+      "old": "vertebra.framework.queues._identity",
+      "new": "vertebra.framework.queues.identity",
+      "old_file": "src/py/vertebra/framework/queues/_identity.py",
+      "new_file": "src/py/vertebra/framework/queues/identity.py"
     }
   ],
   "symbol_entries": []

@@ -5,9 +5,9 @@ from typing import Any
 
 import pytest
 
-from vertebra.framework import live as live_mod
 from vertebra.framework.app import State
-from vertebra.framework.live import (
+from vertebra.framework.realtime import live as live_mod
+from vertebra.framework.realtime.live import (
     HybridLogicalClock,
     LiveState,
     LiveStateRoom,
@@ -688,7 +688,7 @@ def test_project_frame_passes_through_non_delta_opcodes() -> None:
 
 
 def test_live_module_does_not_eagerly_import_security_principal() -> None:
-    """Verify vertebra.framework.live keeps Principal strictly under TYPE_CHECKING."""
+    """Verify vertebra.framework.realtime.live keeps Principal strictly under TYPE_CHECKING."""
     assert "Principal" not in vars(live_mod)
 
 
@@ -911,7 +911,7 @@ async def test_projected_publish_isolates_publish_and_projector_failures(
 
     groups_state, groups_room, published = broken_group_room
     groups_state.secret_note = "s2"
-    with caplog.at_level("ERROR", logger="vertebra.framework.live"), pytest.raises(RuntimeError, match="boom"):
+    with caplog.at_level("ERROR", logger="vertebra.framework.realtime.live"), pytest.raises(RuntimeError, match="boom"):
         await groups_room.broadcast_pending()
 
     by_channel = {ch: StateDeltaFrame.decode(payload).value for ch, payload in published}
@@ -1029,7 +1029,7 @@ async def test_client_frame_logs_other_group_projector_failure_without_raising(
     """Verify a client frame reaches healthy groups and the caller while another group's projector error is only logged."""
     state, room, published = broken_group_room
 
-    with caplog.at_level("ERROR", logger="vertebra.framework.live"):
+    with caplog.at_level("ERROR", logger="vertebra.framework.realtime.live"):
         reply = await room.handle_client_frame(_field_set(state, "secret_note", "s2"), principal=_ADMIN)
 
     assert [StateDeltaFrame.decode(raw).value for raw in reply] == ["s2"]
@@ -1053,7 +1053,7 @@ async def test_client_action_logs_other_group_projector_failure_without_raising(
         call_id=4,
         value={"title": "v2", "secret_note": "s2"},
     ).encode()
-    with caplog.at_level("ERROR", logger="vertebra.framework.live"):
+    with caplog.at_level("ERROR", logger="vertebra.framework.realtime.live"):
         reply = await room.handle_client_frame(call_bytes, principal=_ADMIN)
 
     assert reply[:-1] == room.published_frames
@@ -1214,7 +1214,7 @@ async def test_projector_mutating_its_input_frame_is_withheld_from_every_group(
     room.attach_viewer(guest)
 
     state.entry = {"secret": "s1"}
-    with caplog.at_level("ERROR", logger="vertebra.framework.live"), pytest.raises(RuntimeError, match="in place"):
+    with caplog.at_level("ERROR", logger="vertebra.framework.realtime.live"), pytest.raises(RuntimeError, match="in place"):
         await room.broadcast_pending()
     assert published == []
     assert StateDeltaFrame.decode(room.published_frames[-1]).value == {"secret": "s1"}
@@ -1229,7 +1229,7 @@ async def test_projector_mutating_its_input_frame_is_withheld_from_every_group(
     ).encode()
     for client_frame in (_field_set(state, "entry", {"secret": "s2"}), call_bytes):
         caplog.clear()
-        with caplog.at_level("ERROR", logger="vertebra.framework.live"), pytest.raises(RuntimeError, match="in place"):
+        with caplog.at_level("ERROR", logger="vertebra.framework.realtime.live"), pytest.raises(RuntimeError, match="in place"):
             await room.handle_client_frame(client_frame, principal=guest)
         assert published == []
         assert "'ledger'" in caplog.text
@@ -1270,7 +1270,7 @@ async def test_unencodable_in_place_edit_withholds_only_its_own_frame(caplog: py
 
     state.note = "healthy"
     state.entry = {"secret": "s1"}
-    with caplog.at_level("ERROR", logger="vertebra.framework.live"), pytest.raises(RuntimeError, match="in place"):
+    with caplog.at_level("ERROR", logger="vertebra.framework.realtime.live"), pytest.raises(RuntimeError, match="in place"):
         await room.broadcast_pending()
     assert {ch: StateDeltaFrame.decode(payload).value for ch, payload in published} == {
         "ledger#guest": "healthy",
@@ -1280,7 +1280,7 @@ async def test_unencodable_in_place_edit_withholds_only_its_own_frame(caplog: py
 
     published.clear()
     caplog.clear()
-    with caplog.at_level("ERROR", logger="vertebra.framework.live"):
+    with caplog.at_level("ERROR", logger="vertebra.framework.realtime.live"):
         reply = await room.handle_client_frame(_field_set(state, "entry", {"secret": "s2"}), principal=blind)
     assert reply == []
     assert published == []

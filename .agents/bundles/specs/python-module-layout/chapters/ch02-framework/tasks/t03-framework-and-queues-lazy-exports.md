@@ -6,7 +6,7 @@ title: "Update lazy-export tables in vertebra, framework, and queues"
 description: "Align lazy_exports _EXPORT_MAP, __lazy_modules__, and TYPE_CHECKING imports in vertebra/__init__.py, vertebra/framework/__init__.py, and vertebra/framework/queues/__init__.py with the reorganized framework subpackages."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on:
@@ -47,6 +47,8 @@ tags:
   - python-layout
   - lazy-exports
   - framework
+completed_at: 2026-12-15T04:04:28Z
+blocked_reason: null
 ---
 
 # `ch02:t03` — Update lazy-export tables in `vertebra`, `framework`, and `queues`

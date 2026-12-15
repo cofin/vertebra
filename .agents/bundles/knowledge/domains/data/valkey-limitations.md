@@ -28,7 +28,7 @@ sources:
     resource: repo:src/rs/vertebra-valkey/src/pubsub.rs::AsyncValkeyListener
     title: Dedicated socket pub/sub listener and multiplexed push streaming
   - id: valkey-queue-py
-    resource: repo:src/py/vertebra/framework/queues/valkey.py::ValkeyQueueBackend
+    resource: repo:src/py/vertebra/framework/queues/backends/valkey.py::ValkeyQueueBackend
     title: Valkey Streams consumer groups and sorted-set delayed task scheduling
 ---
 
@@ -58,4 +58,4 @@ sources:
 [^resp-py]: `src/py/vertebra/db/driver/_resp.py::ClusterRedirect` — Shared RESP3 cluster redirect, CRC16-XMODEM slot, and `RESP3Error` primitives.
 [^valkey-client-rs]: `src/rs/vertebra-valkey/src/client.rs::AsyncValkeyClient` — Pure-Rust RESP3 client engine, cluster `slot_map`, Valkey 9.0 hash expiration, and CLIENT CAPA.
 [^valkey-pubsub-rs]: `src/rs/vertebra-valkey/src/pubsub.rs::AsyncValkeyListener` — Dedicated socket pub/sub listener and multiplexed push streaming.
-[^valkey-queue-py]: `src/py/vertebra/framework/queues/valkey.py::ValkeyQueueBackend` — Valkey Streams consumer groups and sorted-set delayed task scheduling.
+[^valkey-queue-py]: `src/py/vertebra/framework/queues/backends/valkey.py::ValkeyQueueBackend` — Valkey Streams consumer groups and sorted-set delayed task scheduling.

@@ -54,7 +54,7 @@ sources:
     resource: repo:src/py/vertebra/extensions/fastapi/fastpath.py
     title: FastAPI direct route response serializer and TypeAdapter fallback
   - id: router-generic-controller-py
-    resource: repo:src/py/vertebra/framework/_router.py::Controller
+    resource: repo:src/py/vertebra/framework/routing/router.py::Controller
     title: Generic Controller[T] TypeVar substitution and constructor factory wrapper
 ---
 
@@ -70,7 +70,7 @@ sources:
 - `src/py/tests/unit/framework/_queue_doubles.py` exceeds 1,000 lines because it consolidates both queue executor/stream doubles and RESP store doubles (`InMemoryRESPQueueStoreDriver`, `InMemoryAsyncRESPQueueStoreDriver`) shared across the framework queue test suites.
 - `src/py/vertebra/extensions/litestar/_direct_plan.py` wires `TypeAdapter` decoding via `_PydanticBodyDecoder` for `BaseModel`, `@pydantic.dataclasses.dataclass`, compound types, and custom `__get_pydantic_core_schema__` request bodies, while `execute_direct_signature_plan` continues encoding responses with `encode_json_bytes` (`__pydantic_serializer__` covers `BaseModel` and Pydantic dataclasses, not arbitrary custom core-schema return objects without `__pydantic_serializer__`) [^litestar-direct-plan-py].
 - In `src/py/vertebra/extensions/fastapi/fastpath.py`, real `FastAPI` routes with return annotations populate `route.response_field` (`_build_response_serializer` uses `response_field._type_adapter`), so the `get_pydantic_type_adapter(return_annotation)` response serializer branch applies only when `response_field is None` and `response_model is None` [^fastapi-fastpath-py].
-- Generic `Controller[T]` specialization in `src/py/vertebra/framework/_router.py` removes `__wrapped__` from specialized method wrappers and uses a factory wrapper (`_create_controller`) for specialized constructor DI (`Provider.fn`) because `di._core._safe_get_type_hints` calls `inspect.unwrap` and `DIRegistry._resolve_provider_dependencies` calls `resolve_callable_bindings` without `hints=` [^router-generic-controller-py].
+- Generic `Controller[T]` specialization in `src/py/vertebra/framework/routing/router.py` removes `__wrapped__` from specialized method wrappers and uses a factory wrapper (`_create_controller`) for specialized constructor DI (`Provider.fn`) because `di._core._safe_get_type_hints` calls `inspect.unwrap` and `DIRegistry._resolve_provider_dependencies` calls `resolve_callable_bindings` without `hints=` [^router-generic-controller-py].
 <!-- truth: end -->
 
 ## Operational Boundaries
@@ -95,4 +95,4 @@ Current framework extension capabilities live in [Framework Extensions: Litestar
 [^litestar-vite-plugin-py]: `src/py/vertebra/extensions/litestar/vite/plugin.py` — Slotted `VertebraVitePlugin(VitePlugin)` exposing `client_aliases`.
 [^litestar-direct-plan-py]: `src/py/vertebra/extensions/litestar/_direct_plan.py` — Litestar direct signature plan body decoder and JSON encoding path.
 [^fastapi-fastpath-py]: `src/py/vertebra/extensions/fastapi/fastpath.py` — FastAPI direct route response serializer and TypeAdapter fallback.
-[^router-generic-controller-py]: `src/py/vertebra/framework/_router.py::Controller` — Generic `Controller[T]` `TypeVar` substitution and constructor factory wrapper.
+[^router-generic-controller-py]: `src/py/vertebra/framework/routing/router.py::Controller` — Generic `Controller[T]` `TypeVar` substitution and constructor factory wrapper.

@@ -303,8 +303,8 @@ ticket and cookie sessions and authorizes the specific tenant and topic.
 from collections.abc import Mapping
 
 from vertebra import Vertebra
-from vertebra.framework.live import LiveState, LiveStateRoom
-from vertebra.framework.realtime_auth import (
+from vertebra.framework.realtime.live import LiveState, LiveStateRoom
+from vertebra.framework.realtime.auth import (
     LiveStatePlugin,
     LiveStateTicketMount,
     RealtimeSession,
@@ -522,13 +522,13 @@ its new visibility group.
 from collections.abc import AsyncIterator
 from typing import Any
 
-from vertebra.framework.live import (
+from vertebra.framework.realtime.live import (
     LiveState,
     LiveStateRoom,
     StateDeltaFrame,
     StateOpcode,
 )
-from vertebra.framework.realtime_auth import LiveStateTicketMount
+from vertebra.framework.realtime.auth import LiveStateTicketMount
 from vertebra.framework.security import Principal
 
 

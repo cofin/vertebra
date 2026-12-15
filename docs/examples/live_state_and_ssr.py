@@ -7,7 +7,7 @@ import asyncio
 from collections.abc import AsyncIterator
 
 from vertebra import Vertebra, get
-from vertebra.framework.live import LiveState, LiveStateRoom, live_action
+from vertebra.framework.realtime.live import LiveState, LiveStateRoom, live_action
 from vertebra.utils.serializers import encode_json_bytes
 
 

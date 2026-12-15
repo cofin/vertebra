@@ -81,10 +81,10 @@ sources:
     resource: repo:src/py/vertebra/build/_import_map.py
     title: "Python implementation module (src/py/vertebra/build/_import_map.py)"
   - id: src-framework-ssr-init-py
-    resource: repo:src/py/vertebra/framework/ssr/__init__.py
-    title: "Python implementation module (src/py/vertebra/framework/ssr/__init__.py)"
+    resource: repo:src/py/vertebra/framework/frontend/ssr/__init__.py
+    title: "Python implementation module (src/py/vertebra/framework/frontend/ssr/__init__.py)"
   - id: src-framework-vite-py
-    resource: repo:src/py/vertebra/framework/vite.py
+    resource: repo:src/py/vertebra/framework/frontend/vite.py
     title: "Framework-neutral Vite asset manifest, HMR tags, and @vertebra/client alias helpers"
   - id: src-litestar-vite-plugin-py
     resource: repo:src/py/vertebra/extensions/litestar/vite/plugin.py
@@ -133,7 +133,7 @@ The Python class (`SourceWatcherHandle`, exported as `SourceWatcher`) takes `(wa
 - **Cache**: always on. Key is FNV-1a 64 over `component + ":" + page_json`; a hit requires the same pool `generation` and age under a fixed 60 s TTL (`cache_len` exposes the entry count).
 - **Reload**: `invalidate()` re-reads the bundle, increments `generation`, and clears the cache; stale slots rebuild on next checkout. `shutdown()` clears slots and cache.
 
-`SSRPool.render(component, page_json)` releases the GIL and returns `SSRResult(head, body)`. [`SyncEmbeddedSSRClient` and `AsyncEmbeddedSSRClient`](../../../../../src/py/vertebra/framework/ssr/__init__.py)[^src-framework-ssr-init-py] wrap `SSRPool` directly, while `SSRFrame.encode` and `SSRFrame.decode` handle 4-byte big-endian length-prefixed JSON framing for sidecar IPC.
+`SSRPool.render(component, page_json)` releases the GIL and returns `SSRResult(head, body)`. [`SyncEmbeddedSSRClient` and `AsyncEmbeddedSSRClient`](../../../../../src/py/vertebra/framework/frontend/ssr/__init__.py)[^src-framework-ssr-init-py] wrap `SSRPool` directly, while `SSRFrame.encode` and `SSRFrame.decode` handle 4-byte big-endian length-prefixed JSON framing for sidecar IPC.
 
 ## Declarations and CSS minification (`declarations.rs`, `css.rs`)
 
@@ -163,7 +163,7 @@ The Python class (`SourceWatcherHandle`, exported as `SourceWatcher`) takes `(wa
 ## Vite Virtual Module & Full `@vertebra/client/*` Aliases
 
 - **Virtual route manifest (`vite/index.ts`)**: [`vitePlugin`](../../../../../src/ts/vertebra-client/src/vite/index.ts)[^src-ts-vite-index-ts] resolves `virtual:vertebra-types` (configurable via `virtualModuleName`), fetches `${serverUrl}/__vertebra/manifest.json` during `load`, normalizes `manifest.routes` entries to `{ method, path }` (defaulting `method` to `"GET"` and mapping `entry.route` to `path`) and `manifest.websocketRoutes` entries to `{ method: "WS", path }`, and emits frozen runtime JS exports (`export const routes = Object.freeze(...); export const websocketRoutes = Object.freeze(...);`, or `EMPTY_MANIFEST_MODULE` on fetch failure). In `configureServer` with `hmr=true`, it polls `/__vertebra/types/version` every second (and immediately in `handleHotUpdate` on `.py` changes) to invalidate the virtual module and send custom HMR event `"vertebra:types-update"`.
-- **Vite `@vertebra/client/*` aliases (`framework/vite.py`, `extensions/litestar/vite/plugin.py`)**: [`get_vertebra_client_vite_aliases()`](../../../../../src/py/vertebra/framework/vite.py)[^src-framework-vite-py] maps `@vertebra/client` and every `@vertebra/client/<subpath>` entry from `load_client_subpaths()` to its compiled `dist/` file (or `src/` entry in source checkouts without `dist/`). [`create_vite_plugin(..., include_client_alias=True)`](../../../../../src/py/vertebra/extensions/litestar/vite/plugin.py)[^src-litestar-vite-plugin-py] instantiates the slotted `VertebraVitePlugin(VitePlugin)` subclass (`__slots__ = ("client_aliases",)`), attaching those full alias mappings to `plugin.client_aliases` when `include_client_alias` is `True` (or `{}` when `False`).
+- **Vite `@vertebra/client/*` aliases (`framework/vite.py`, `extensions/litestar/vite/plugin.py`)**: [`get_vertebra_client_vite_aliases()`](../../../../../src/py/vertebra/framework/frontend/vite.py)[^src-framework-vite-py] maps `@vertebra/client` and every `@vertebra/client/<subpath>` entry from `load_client_subpaths()` to its compiled `dist/` file (or `src/` entry in source checkouts without `dist/`). [`create_vite_plugin(..., include_client_alias=True)`](../../../../../src/py/vertebra/extensions/litestar/vite/plugin.py)[^src-litestar-vite-plugin-py] instantiates the slotted `VertebraVitePlugin(VitePlugin)` subclass (`__slots__ = ("client_aliases",)`), attaching those full alias mappings to `plugin.client_aliases` when `include_client_alias` is `True` (or `{}` when `False`).
 
 Provenance sources: [^src-vertebra-bundler-src-bundler-rs], [^src-vertebra-bundler-src-config-rs], [^src-vertebra-bundler-src-hmr-rs], [^src-vertebra-bundler-src-ssr-rs], [^src-vertebra-bundler-src-errors-rs].
 
@@ -184,8 +184,8 @@ Provenance sources: [^src-vertebra-bundler-src-bundler-rs], [^src-vertebra-bundl
 [^src-build-config-py]: `src/py/vertebra/build/_config.py` — Python implementation module (src/py/vertebra/build/_config.py).
 [^src-build-vite-py]: `src/py/vertebra/build/_vite.py` — Python implementation module (src/py/vertebra/build/_vite.py).
 [^src-build-import-map-py]: `src/py/vertebra/build/_import_map.py` — Python implementation module (src/py/vertebra/build/_import_map.py).
-[^src-framework-ssr-init-py]: `src/py/vertebra/framework/ssr/__init__.py` — Python implementation module (src/py/vertebra/framework/ssr/__init__.py).
-[^src-framework-vite-py]: `src/py/vertebra/framework/vite.py` — Framework-neutral Vite asset manifest, HMR tags, and `@vertebra/client` alias helpers.
+[^src-framework-ssr-init-py]: `src/py/vertebra/framework/frontend/ssr/__init__.py` — Python implementation module (src/py/vertebra/framework/frontend/ssr/__init__.py).
+[^src-framework-vite-py]: `src/py/vertebra/framework/frontend/vite.py` — Framework-neutral Vite asset manifest, HMR tags, and `@vertebra/client` alias helpers.
 [^src-litestar-vite-plugin-py]: `src/py/vertebra/extensions/litestar/vite/plugin.py` — Litestar `VertebraVitePlugin` integration exposing `client_aliases`.
 [^src-ts-vite-index-ts]: `src/ts/vertebra-client/src/vite/index.ts` — Vite plugin fetching `/__vertebra/manifest.json` and polling `/__vertebra/types/version`.
 [^dev-cli]: `src/py/vertebra/cli/dev.py::hmr_base_url` — Dev listener selection.

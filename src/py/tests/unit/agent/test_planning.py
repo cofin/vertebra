@@ -36,7 +36,7 @@ from vertebra.agent.workflow_store import (
     SQLiteWorkflowCheckpointStore,
     StoredCheckpoint,
 )
-from vertebra.framework.live import LiveStateRoom
+from vertebra.framework.realtime.live import LiveStateRoom
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 

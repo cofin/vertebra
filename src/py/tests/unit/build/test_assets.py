@@ -18,8 +18,8 @@ from vertebra.build._assets import (
 from vertebra.build._config import BuildConfig
 from vertebra.build._vite import DevServerProcess
 from vertebra.build.spa import export_static_spa
-from vertebra.framework._config import AppConfig
-from vertebra.framework.dev import DevMiddleware, TypeBridge
+from vertebra.framework.config import AppConfig
+from vertebra.framework.frontend.dev import DevMiddleware, TypeBridge
 from vertebra.server.offload import OffloadPlan, StaticMountOffloadSpec
 from vertebra.utils.serializers import decode_json
 

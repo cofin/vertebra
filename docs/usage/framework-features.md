@@ -616,12 +616,12 @@ Pass built-in plugins directly to `Vertebra(plugins=[...])`:
 | `StoresPlugin` | `vertebra.framework.stores` | Wires `MemoryStore`, `ValkeyStore`, and `RedisStore` caches into `app.stores` and DI. |
 | `QueuePlugin` | `vertebra.framework.queues` | Configures `QueueService`, `@task` registration, DI binding, and worker CLI discovery. |
 | `EmailPlugin` | `vertebra.framework.email` | Registers `EmailService` (composing `QueueService` when present) and shutdown cleanup. |
-| `ChannelsPlugin` | `vertebra.framework.channels` | Wires pub/sub `ChannelsBackend` and `ChannelBus` dependencies and shutdown cleanup. |
-| `LiveStatePlugin` | `vertebra.framework.realtime_auth` | Mounts `LiveStateTicketMount` WebSocket rooms and registers DI providers. |
-| `InertiaPlugin` | `vertebra.framework.inertia` | Negotiates Inertia v3 HTML / SSR vs `X-Inertia` JSON responses on native routes. |
-| `SSRPlugin` | `vertebra.framework.ssr` | Manages embedded QuickJS or sidecar SSR pools, DI providers, and pool shutdown. |
-| `HTMXPlugin` | `vertebra.framework.htmx` | Provides request-scoped `HTMXRequest` injection alongside native `HTMXResponse` routes. |
-| `VitePlugin` | `vertebra.framework.vite` | Registers `ViteBridge` manifest resolution and HMR tag helpers in DI. |
+| `ChannelsPlugin` | `vertebra.framework.realtime.channels` | Wires pub/sub `ChannelsBackend` and `ChannelBus` dependencies and shutdown cleanup. |
+| `LiveStatePlugin` | `vertebra.framework.realtime.auth` | Mounts `LiveStateTicketMount` WebSocket rooms and registers DI providers. |
+| `InertiaPlugin` | `vertebra.framework.frontend.inertia` | Negotiates Inertia v3 HTML / SSR vs `X-Inertia` JSON responses on native routes. |
+| `SSRPlugin` | `vertebra.framework.frontend.ssr` | Manages embedded QuickJS or sidecar SSR pools, DI providers, and pool shutdown. |
+| `HTMXPlugin` | `vertebra.framework.frontend.htmx` | Provides request-scoped `HTMXRequest` injection alongside native `HTMXResponse` routes. |
+| `VitePlugin` | `vertebra.framework.frontend.vite` | Registers `ViteBridge` manifest resolution and HMR tag helpers in DI. |
 | `ZPagesPlugin` | `vertebra.server.platform` | Configures `ZPagesRegistry` (`/taskz`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`) and `LameDuckController`. |
 | `TelemetryPlugin` | `vertebra.telemetry` | Configures structured logging, request `TraceContext` spans, `SpanExporter`, and `GenAiRecorder`. |
 | `GrpcPlugin` | `vertebra.extensions.grpc` | Registers `@grpc_method` handlers, native protobuf routes, and optional ASGI mounts. |

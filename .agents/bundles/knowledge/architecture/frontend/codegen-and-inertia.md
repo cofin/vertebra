@@ -66,14 +66,14 @@ sources:
     resource: repo:src/py/vertebra/build/_orchestrator.py
     title: "BuildOrchestrator runtime routes.ts codegen emitter"
   - id: src-framework-inertia-init-py
-    resource: repo:src/py/vertebra/framework/inertia/__init__.py
-    title: "Python implementation module (src/py/vertebra/framework/inertia/__init__.py)"
+    resource: repo:src/py/vertebra/framework/frontend/inertia/__init__.py
+    title: "Python implementation module (src/py/vertebra/framework/frontend/inertia/__init__.py)"
   - id: src-framework-ssr-init-py
-    resource: repo:src/py/vertebra/framework/ssr/__init__.py
+    resource: repo:src/py/vertebra/framework/frontend/ssr/__init__.py
     title: "SSR clients and render_page_shell HTML shell renderer"
   - id: src-framework-router-py
-    resource: repo:src/py/vertebra/framework/_router.py
-    title: "Python implementation module (src/py/vertebra/framework/_router.py)"
+    resource: repo:src/py/vertebra/framework/routing/router.py
+    title: "Python implementation module (src/py/vertebra/framework/routing/router.py)"
   - id: src-tests-unit-build-codegen-test-codegen-extractor-py
     resource: repo:src/py/tests/unit/build/codegen/test_codegen_extractor.py
     title: "Python implementation module (src/py/tests/unit/build/codegen/test_codegen_extractor.py)"
@@ -139,7 +139,7 @@ flowchart LR
 
 ## Inertia v3 (`framework/inertia/__init__.py`)
 
-[`SyncInertiaMiddleware(config=None, ssr_client=None)` and `AsyncInertiaMiddleware(config=None, ssr_client=None)`](../../../../../src/py/vertebra/framework/inertia/__init__.py)[^src-framework-inertia-init-py] inherit `_BaseInertiaMiddleware` and turn an `InertiaResponse(component, props, encrypt_history, clear_history)` (helper `inertia()`) into an `InertiaHttpResponse(status, headers, body, early_hints)`. `AsyncInertiaMiddleware` awaits async prop callables and async iterables via `_resolve_async_value`, while `SyncInertiaMiddleware` resolves synchronous callables.
+[`SyncInertiaMiddleware(config=None, ssr_client=None)` and `AsyncInertiaMiddleware(config=None, ssr_client=None)`](../../../../../src/py/vertebra/framework/frontend/inertia/__init__.py)[^src-framework-inertia-init-py] inherit `_BaseInertiaMiddleware` and turn an `InertiaResponse(component, props, encrypt_history, clear_history)` (helper `inertia()`) into an `InertiaHttpResponse(status, headers, body, early_hints)`. `AsyncInertiaMiddleware` awaits async prop callables and async iterables via `_resolve_async_value`, while `SyncInertiaMiddleware` resolves synchronous callables.
 
 A [native route](../../../../../docs/usage/frontend-and-ssr.md#inertia-v3) awaits `AsyncInertiaMiddleware.process(request, inertia(component, props))` and returns its status, headers, and body through the native response tuple.
 
@@ -147,7 +147,7 @@ A [native route](../../../../../docs/usage/frontend-and-ssr.md#inertia-v3) await
 - **Headers & URLs**: Header lookups (`_get_header`) are case-insensitive across mapping and sequence header formats, and `_build_request_url` preserves query strings on `page["url"]` and `409` conflict redirects.
 - **Conflict**: An `X-Inertia: true` `GET` whose `X-Inertia-Version` differs returns `409` with `X-Inertia-Location: <request.url>`.
 - **XHR visit**: `200`, `Content-Type: application/json`, `X-Inertia: true`, `Vary: X-Inertia`, body is the JSON page object.
-- **Initial visit & SSR shell**: `200` HTML rendered by [`render_page_shell`](../../../../../src/py/vertebra/framework/ssr/__init__.py)[^src-framework-ssr-init-py] with `<div id="app">`, optional SSR `head`/`body` from `ssr_client.render(page)` when `ssr_enabled` (CSR fallback on error), resolved `asset_manifest` tags (`early_hints` emitting HTTP `Link` headers and `csp_nonce_header` nonce propagation), `static_props`, and `<script data-page="app" type="application/json">`; templates containing only `<!--ssr-body-->` (without `<!--inertia-->` or `@inertia`) still receive the `<div id="app">` wrapper and `data-page` script.
+- **Initial visit & SSR shell**: `200` HTML rendered by [`render_page_shell`](../../../../../src/py/vertebra/framework/frontend/ssr/__init__.py)[^src-framework-ssr-init-py] with `<div id="app">`, optional SSR `head`/`body` from `ssr_client.render(page)` when `ssr_enabled` (CSR fallback on error), resolved `asset_manifest` tags (`early_hints` emitting HTTP `Link` headers and `csp_nonce_header` nonce propagation), `static_props`, and `<script data-page="app" type="application/json">`; templates containing only `<!--ssr-body-->` (without `<!--inertia-->` or `@inertia`) still receive the `<div id="app">` wrapper and `data-page` script.
 - **Page object & shared data**: `component`, `props` (configured `shared_data` merged first and preserved during partial reloads), `url`, `version`, optional `encryptHistory`/`clearHistory`, and metadata `deferredProps`, `mergeProps`, `prependProps`, `deepMergeProps`, `scrollProps`, and `onceProps`.
 - **Prop wrappers & reset**: `DeferredProp(once=..., expires_in=...)`, `MergeProp(prepend=...)`, `DeepMergeProp`, `OnceProp(expires_in=...)`, `ScrollProp`, and `OptionalProp`. `DeferredProp.once` emits `onceProps` metadata and honors `X-Inertia-Except-Once-Props`, while `X-Inertia-Reset` clears merge and `onceProps` metadata for named props without emitting non-standard fields. Partial reloads honor `X-Inertia-Partial-Component`, `X-Inertia-Partial-Data`, and `X-Inertia-Partial-Except`.
 
@@ -167,7 +167,7 @@ Provenance sources: [^src-build-codegen-typescript-py], [^src-build-codegen-mani
 [^src-build-codegen-procedures-py]: `src/py/vertebra/build/codegen/procedures.py` — Python implementation module (src/py/vertebra/build/codegen/procedures.py).
 [^src-build-codegen-plugin-py]: `src/py/vertebra/build/codegen/plugin.py` — Python implementation module (src/py/vertebra/build/codegen/plugin.py).
 [^src-build-orchestrator-py]: `src/py/vertebra/build/_orchestrator.py` — `BuildOrchestrator` runtime `routes.ts` codegen emitter.
-[^src-framework-inertia-init-py]: `src/py/vertebra/framework/inertia/__init__.py` — Python implementation module (src/py/vertebra/framework/inertia/__init__.py).
-[^src-framework-ssr-init-py]: `src/py/vertebra/framework/ssr/__init__.py` — SSR clients and `render_page_shell` HTML shell renderer.
-[^src-framework-router-py]: `src/py/vertebra/framework/_router.py` — Python implementation module (src/py/vertebra/framework/_router.py).
+[^src-framework-inertia-init-py]: `src/py/vertebra/framework/frontend/inertia/__init__.py` — Python implementation module (src/py/vertebra/framework/frontend/inertia/__init__.py).
+[^src-framework-ssr-init-py]: `src/py/vertebra/framework/frontend/ssr/__init__.py` — SSR clients and `render_page_shell` HTML shell renderer.
+[^src-framework-router-py]: `src/py/vertebra/framework/routing/router.py` — Python implementation module (src/py/vertebra/framework/routing/router.py).
 [^src-tests-unit-build-codegen-test-codegen-extractor-py]: `src/py/tests/unit/build/codegen/test_codegen_extractor.py` — Python implementation module (src/py/tests/unit/build/codegen/test_codegen_extractor.py).

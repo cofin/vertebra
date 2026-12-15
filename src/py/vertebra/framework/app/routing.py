@@ -7,19 +7,28 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra._vertebra import Request, Response
-from vertebra.framework._cache import (
+from vertebra.framework.app import core, plugins
+from vertebra.framework.app.offload import _RouteLayers
+from vertebra.framework.di import (
+    DependencyKey,
+    Provider,
+    coerce_dependencies,
+)
+from vertebra.framework.exceptions import (
+    ExceptionHandler,
+    NotFoundException,
+    RouteNameCollisionError,
+)
+from vertebra.framework.params import coerce_layer_parameters
+from vertebra.framework.routing.procedures import Procedure, ProcedureRouter
+from vertebra.framework.routing.response_cache import (
     CacheExpiration,
     CompiledRouteCache,
     ResponseCacheConfig,
     validate_cache_expiration,
     validate_cache_key_builder,
 )
-from vertebra.framework._exceptions import (
-    ExceptionHandler,
-    NotFoundException,
-    RouteNameCollisionError,
-)
-from vertebra.framework._router import (
+from vertebra.framework.routing.router import (
     WEBSOCKET_METHOD,
     Controller,
     DependencyInput,
@@ -38,19 +47,10 @@ from vertebra.framework._router import (
     normalize_prefix,
     validate_websocket_options,
 )
-from vertebra.framework._websocket import WEBSOCKET_AUTHORIZATION_STATE_KEY, WEBSOCKET_STATE_KEY, WebSocket
-from vertebra.framework.app import core, plugins
-from vertebra.framework.app.offload import _RouteLayers
-from vertebra.framework.di import (
-    DependencyKey,
-    Provider,
-    coerce_dependencies,
-)
-from vertebra.framework.params import coerce_layer_parameters
-from vertebra.framework.procedures import Procedure, ProcedureRouter
+from vertebra.framework.routing.websocket import WEBSOCKET_AUTHORIZATION_STATE_KEY, WEBSOCKET_STATE_KEY, WebSocket
 from vertebra.framework.security import Principal, SecurityContext
-from vertebra.framework.security._plugin import _SECURITY_CONTEXT_STATE_KEY
-from vertebra.framework.security._principal import AuthorizationSnapshot
+from vertebra.framework.security.plugin import _SECURITY_CONTEXT_STATE_KEY
+from vertebra.framework.security.principal import AuthorizationSnapshot
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization, WebSocketSecurityConfig
 from vertebra.framework.stores import MemoryStore
 from vertebra.typing import ImproperConfigurationError
@@ -59,8 +59,8 @@ from vertebra.utils.serializers import encode_grpc_frame_into
 
 if TYPE_CHECKING:
     from vertebra.framework.app.core import Vertebra
-    from vertebra.framework.middleware._types import MiddlewareInput
-    from vertebra.framework.security._policy import AuthenticationPolicy
+    from vertebra.framework.middleware.pipeline import MiddlewareInput
+    from vertebra.framework.security.policy import AuthenticationPolicy
 
 __all__ = (
     "_connect_authorization_from_state",

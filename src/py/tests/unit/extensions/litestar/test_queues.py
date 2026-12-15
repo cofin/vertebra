@@ -42,7 +42,7 @@ from vertebra.framework.di import (
     Provider,
     TypeDependency,
 )
-from vertebra.framework.queues.backends import SharedQueueBackend as FrameworkSharedQueueBackend
+from vertebra.framework.queues.backends.core import SharedQueueBackend as FrameworkSharedQueueBackend
 from vertebra.framework.queues.base import QueueConfig as FrameworkQueueConfig
 from vertebra.framework.queues.base import TaskEnvelope
 from vertebra.typing import MissingDependencyError

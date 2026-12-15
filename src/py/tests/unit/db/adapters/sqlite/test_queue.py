@@ -20,6 +20,7 @@ from vertebra.db.driver.capabilities import (
     SyncQueueReleaseCapable,
     SyncQueueStore,
 )
+from vertebra.framework.queues.backends.sqlite import SQLiteQueueBackend
 from vertebra.framework.queues.base import (
     QueueBackend,
     QueueBackendSettings,
@@ -27,7 +28,6 @@ from vertebra.framework.queues.base import (
     TaskEnvelope,
     TaskResultRecord,
 )
-from vertebra.framework.queues.sqlite import SQLiteQueueBackend
 
 if TYPE_CHECKING:
     from pathlib import Path

@@ -28,12 +28,12 @@ from vertebra import (
 from vertebra._vertebra import STREAM_FLAG_FINAL, Request, Response
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.cli.plugin_registry import _extract_offload_config_json
+from vertebra.framework.frontend.static import StaticFilesConfig, StaticFilesPlugin
 from vertebra.framework.middleware import (
     CORSMiddleware,
     MiddlewareProtocol,
     build_builtin_middlewares,
 )
-from vertebra.framework.static import StaticFilesConfig, StaticFilesPlugin
 from vertebra.server import responses
 from vertebra.server.dispatch.batch import (
     _compile_worker_middleware_pipeline,

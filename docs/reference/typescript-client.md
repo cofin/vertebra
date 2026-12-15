@@ -186,7 +186,7 @@ import {
 
 | Export | Kind | Description |
 | --- | --- | --- |
-| `LiveStateClient` | Class | Synchronizes component state with `vertebra.framework.live.LiveState` over binary delta frames. |
+| `LiveStateClient` | Class | Synchronizes component state with `vertebra.framework.realtime.live.LiveState` over binary delta frames. |
 | `LiveStateListener` | Type | Listener callback invoked whenever a state snapshot or delta patch is applied. |
 | `LiveStateTicketOptions` | Type | Authenticated HTTP client and fixed path used for ticket issuance. |
 | `LiveStateTransportCodec` | Type | MessagePack encoder and decoder preserving 64-bit state and timestamp fields. |

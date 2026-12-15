@@ -20,9 +20,9 @@ from vertebra._vertebra import (
     normalize_request_path,
     submit_batch_raw,
 )
-from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework.app import FlattenedMountRoute, MountAncestor, State, Vertebra
-from vertebra.framework.middleware._pipeline import compile_middleware_chain
+from vertebra.framework.exceptions import NotFoundException
+from vertebra.framework.middleware.pipeline import compile_middleware_chain
 from vertebra.server.discovery import DiscoveryDocument, find_document
 from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
@@ -77,7 +77,7 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.type_guards import unwrap_type_alias
 
 if TYPE_CHECKING:
-    from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
+    from vertebra.framework.middleware.pipeline import MiddlewareCallable, NextHandler
     from vertebra.server.loops import EventLoopPool
 
 __all__ = (

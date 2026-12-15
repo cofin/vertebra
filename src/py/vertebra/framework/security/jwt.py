@@ -10,8 +10,8 @@ import msgspec
 
 from vertebra import _vertebra
 from vertebra._vertebra import AsyncHttpClient, HttpClientError, SyncHttpClient
-from vertebra.framework._exceptions import NotAuthorizedException, ServiceUnavailableException
-from vertebra.framework.security._principal import JWKSUnavailableError, _principal_from_claims
+from vertebra.framework.exceptions import NotAuthorizedException, ServiceUnavailableException
+from vertebra.framework.security.principal import JWKSUnavailableError, _principal_from_claims
 from vertebra.framework.security.revocation import (
     AccessTokenRevocationStore,
     RevocationUnavailable,
@@ -25,8 +25,8 @@ from vertebra.utils.validation import validate_https_url, validate_strict_audien
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from vertebra.framework.security._config import JWKSConfig
-    from vertebra.framework.security._principal import AuthenticatedPrincipal
+    from vertebra.framework.security.config import JWKSConfig
+    from vertebra.framework.security.principal import AuthenticatedPrincipal
     from vertebra.utils.http_client import AsyncHttpRequester, SyncHttpRequester
 
 __all__ = (

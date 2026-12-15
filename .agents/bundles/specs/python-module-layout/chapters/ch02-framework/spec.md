@@ -7,12 +7,12 @@ chapter_id: ch02-framework
 title: "Chapter 02: framework/ Domain Subpackages & Leak Cleanup"
 description: "Group flat framework/ modules into routing/, frontend/, realtime/, and queues/backends/, remove directory-escaping underscores, merge middleware/pipeline.py, update lazy exports and __file__-relative depths in vite.py and dev.py, and verify zero remaining old paths."
 status: draft
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch01-server
 replan_trigger: null
-current_task: ch02:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
@@ -161,10 +161,10 @@ Every source file and directory named in the approved layout plan for `framework
 
 ## 5. Implementation Plan
 
-- [ ] `ch02:t01` — Append Chapter 02 `framework/` rows to the Chapter 01 move map, create docstring-only `__init__.py` files for `routing/`, `frontend/`, and `realtime/`, and run the AST rewrite script (`tasks/t01-move-map-and-subpackage-moves.md`)
-- [ ] `ch02:t02` — Hand-merge `middleware/_types.py` and `middleware/_pipeline.py` into `middleware/pipeline.py`, update `middleware/__init__.py`, and create docstring-only `queues/backends/__init__.py` (`tasks/t02-middleware-merge-and-package-inits.md`)
-- [ ] `ch02:t03` — Update lazy-export tables and `TYPE_CHECKING` imports in `vertebra/__init__.py`, `framework/__init__.py`, and `framework/queues/__init__.py` (`tasks/t03-framework-and-queues-lazy-exports.md`)
-- [ ] `ch02:t04` — Update `__file__`-relative paths in `vite.py` and `dev.py`, update framework and import-boundary tests, verify `pyproject.toml` and zero old paths, and run the Chapter 02 checks (`tasks/t04-relative-paths-boundary-and-verify.md`)
+- [x] `ch02:t01` — Append Chapter 02 `framework/` rows to the Chapter 01 move map, create docstring-only `__init__.py` files for `routing/`, `frontend/`, and `realtime/`, and run the AST rewrite script (`tasks/t01-move-map-and-subpackage-moves.md`)
+- [x] `ch02:t02` — Hand-merge `middleware/_types.py` and `middleware/_pipeline.py` into `middleware/pipeline.py`, update `middleware/__init__.py`, and create docstring-only `queues/backends/__init__.py` (`tasks/t02-middleware-merge-and-package-inits.md`)
+- [x] `ch02:t03` — Update lazy-export tables and `TYPE_CHECKING` imports in `vertebra/__init__.py`, `framework/__init__.py`, and `framework/queues/__init__.py` (`tasks/t03-framework-and-queues-lazy-exports.md`)
+- [x] `ch02:t04` — Update `__file__`-relative paths in `vite.py` and `dev.py`, update framework and import-boundary tests, verify `pyproject.toml` and zero old paths, and run the Chapter 02 checks (`tasks/t04-relative-paths-boundary-and-verify.md`)
 
 ### Chapter Verification
 

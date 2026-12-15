@@ -31,7 +31,7 @@ sources:
     resource: repo:src/py/vertebra/db/adapters/postgres/change_stream.py::AsyncPostgresChangeStreamSource
     title: Durable CAS checkpoint-before-ack change stream coordinator and SQLPostgresCheckpointStore
   - id: pg-queue-py
-    resource: repo:src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend
+    resource: repo:src/py/vertebra/framework/queues/backends/postgres.py::PostgreSQLQueueBackend
     title: Native PostgreSQL queue store integration
   - id: pg-sqlspec-py
     resource: repo:src/py/vertebra/extensions/sqlspec/adapters/postgres/config.py::PostgresSyncConfig
@@ -82,7 +82,7 @@ sources:
 [^pg-config-py]: `src/py/vertebra/db/adapters/postgres/config.py::PostgreSQLConfig` — Pooler mode gating, `derive_direct_config`, and `direct_dsn` resolution.
 [^pg-supervisor]: `src/rs/vertebra-postgres/src/replication/supervisor.rs::ReplicationSupervisor` — Multi-generation verified reconnect supervisor and pooler/identity checks.
 [^pg-change-stream]: `src/py/vertebra/db/adapters/postgres/change_stream.py::AsyncPostgresChangeStreamSource` — Durable CAS checkpoint-before-ack change stream coordinator and `SQLPostgresCheckpointStore`.
-[^pg-queue-py]: `src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend` — Native PostgreSQL queue store integration.
+[^pg-queue-py]: `src/py/vertebra/framework/queues/backends/postgres.py::PostgreSQLQueueBackend` — Native PostgreSQL queue store integration.
 [^pg-sqlspec-py]: `src/py/vertebra/extensions/sqlspec/adapters/postgres/config.py::PostgresSyncConfig` — PostgreSQL SQLSpec adapter configs and `ParameterStyle.NUMERIC` driver.
 [^pg-arrow-py]: `src/py/vertebra/db/arrow.py::ArrowCursor` — Zero-copy `VTBARROW` cursor, Arrow C Stream export, and optional `pyarrow`/`polars` conversion.
 [^pg-session-rs]: `src/rs/vertebra-postgres/src/session/connection_tx.rs::PostgresConnection.reset_for_pool_return` — CockroachDB `RESET ALL` / `cockroach_restart` and AlloyDB `v1beta`/`v1alpha` fallback contracts.

@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 import msgspec
 
-from vertebra.framework._plugins import CLIPlugin, InitPlugin
 from vertebra.framework.di import Dependency, DependencyKey, DIContext, DIRegistry, Provider
+from vertebra.framework.plugins import CLIPlugin, InitPlugin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 
@@ -33,8 +33,8 @@ if TYPE_CHECKING:
 
     import click
 
-    from vertebra.framework._config import AppConfig
     from vertebra.framework.app import Vertebra
+    from vertebra.framework.config import AppConfig
 
 __all__ = ("SQLSpecPlugin",)
 

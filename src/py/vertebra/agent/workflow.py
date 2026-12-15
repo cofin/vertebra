@@ -3,7 +3,7 @@
 Provides declarative DAG workflow specification and execution with Kahn's
 topological wave parallelism, conditional edge branching, timeout enforcement,
 resumable checkpoints, OpenTelemetry span instrumentation, and real-time
-Hybrid Logical Clock (HLC) StateDeltaFrame broadcasting over vertebra.framework.live.
+Hybrid Logical Clock (HLC) StateDeltaFrame broadcasting over vertebra.framework.realtime.live.
 """
 
 import hashlib
@@ -26,7 +26,7 @@ from vertebra.agent.core._validation import require_positive_finite, require_pos
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.telemetry import AgentTelemetryRecorder
-from vertebra.framework.live import LiveState, LiveStateRoom
+from vertebra.framework.realtime.live import LiveState, LiveStateRoom
 from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
 from vertebra.utils.sync_tools import SyncLoopShardedResource
 

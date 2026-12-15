@@ -123,8 +123,8 @@ from vertebra.extensions.litestar.router import RouterTable as LitestarRouterTab
 from vertebra.extensions.starlette import VertebraPlugin as StarletteVertebraPlugin
 from vertebra.extensions.starlette.fastpath import serialize_buffered_response
 from vertebra.framework.app import Vertebra
+from vertebra.framework.frontend.vite import clear_vite_bridges
 from vertebra.framework.queues import MemoryQueueBackend, task
-from vertebra.framework.vite import clear_vite_bridges
 from vertebra.server.mounts.spec import _instantiate_mount_runners
 from vertebra.server.routing.compiled import get_attached_fastpath, resolve_fastpath_provider
 from vertebra.server.routing.direct import attach_framework_fastpath

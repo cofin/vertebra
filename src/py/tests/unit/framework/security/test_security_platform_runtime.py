@@ -29,7 +29,7 @@ from vertebra.framework import (
 )
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import Provider, TypeDependency
-from vertebra.framework.inertia import InertiaConfig, SyncInertiaMiddleware, inertia
+from vertebra.framework.frontend.inertia import InertiaConfig, SyncInertiaMiddleware, inertia
 from vertebra.framework.security import (
     RUNTIME_PLAN_OPT_KEY,
     AuthenticationMechanism,

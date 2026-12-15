@@ -12,22 +12,12 @@ import jwt as pyjwt
 import pytest
 
 import vertebra.framework.security as security_pkg
-import vertebra.framework.security._config as security_config_mod
+import vertebra.framework.security.config as security_config_mod
 import vertebra.framework.security.refresh_tokens as refresh_tokens_mod
 from vertebra._vertebra import Request, Response
 from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteSyncConfig
 from vertebra.framework.auth.accounts import LocalAccountState
 from vertebra.framework.auth.local import LocalAccessTokenIssuer
-from vertebra.framework.security._config import TokenCookieConfig
-from vertebra.framework.security._crypto import KeyRing
-from vertebra.framework.security._policy import InvalidCredentials, VerificationUnavailable
-from vertebra.framework.security._principal import (
-    AssuranceTrait,
-    AuthenticationEvidence,
-    Principal,
-    SecurityContext,
-    requires_assurance,
-)
 from vertebra.framework.security._refresh_stores import (
     KVRefreshTokenStore,
     MemoryRefreshTokenStore,
@@ -39,6 +29,8 @@ from vertebra.framework.security._refresh_stores import (
     SQLSpecRefreshTokenStore,
     hash_refresh_token,
 )
+from vertebra.framework.security.config import TokenCookieConfig
+from vertebra.framework.security.crypto import KeyRing
 from vertebra.framework.security.events import MemorySecurityEventSink
 from vertebra.framework.security.operations import (
     REFRESH_ROTATE,
@@ -47,6 +39,14 @@ from vertebra.framework.security.operations import (
     RateLimitAttempt,
     RateLimitDecision,
     RateLimitPolicy,
+)
+from vertebra.framework.security.policy import InvalidCredentials, VerificationUnavailable
+from vertebra.framework.security.principal import (
+    AssuranceTrait,
+    AuthenticationEvidence,
+    Principal,
+    SecurityContext,
+    requires_assurance,
 )
 from vertebra.framework.security.refresh_tokens import (
     CookieTokenResponse,

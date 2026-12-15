@@ -19,14 +19,14 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, cast
 
 import msgspec
 
-from vertebra.framework._plugins import InitPlugin, RouteLabels
-from vertebra.framework._router import Route
 from vertebra.framework.di import Provider
+from vertebra.framework.plugins import InitPlugin, RouteLabels
+from vertebra.framework.routing.router import Route
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
-    from vertebra.framework._config import AppConfig
+    from vertebra.framework.config import AppConfig
     from vertebra.server.lanes import LaneConfig, LaneMetrics, WorkerRunner
     from vertebra.server.loops import EventLoopPool, LoopTaskSnapshot
     from vertebra.telemetry.otel import EventLoopRecorder

@@ -9,8 +9,8 @@ from cryptography.exceptions import InvalidTag
 from litestar_security.accounts import operations as litestar_operations
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
 
-from vertebra.framework.security import _crypto as crypto_mod
-from vertebra.framework.security._crypto import (
+from vertebra.framework.security import crypto as crypto_mod
+from vertebra.framework.security.crypto import (
     AESGCMSecretProtector,
     KeyRing,
     ProtectedSecret,

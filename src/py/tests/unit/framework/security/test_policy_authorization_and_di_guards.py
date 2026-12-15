@@ -11,12 +11,12 @@ import pytest
 
 from vertebra._vertebra import Request
 from vertebra._vertebra import TestResponseSink as NativeSink
-from vertebra.framework._exceptions import NotAuthorizedException
-from vertebra.framework._router import Route, Router, get, post
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Dependency, DIContext, DIRegistrationError, NamedDependency, Provider, TypeDependency
+from vertebra.framework.exceptions import NotAuthorizedException
 from vertebra.framework.openapi import OpenAPISpecBuilder
 from vertebra.framework.params import FromHeader, JSONBody
+from vertebra.framework.routing.router import Route, Router, get, post
 from vertebra.framework.security import (
     NoCredentials,
     PermissionDeniedError,
@@ -27,7 +27,8 @@ from vertebra.framework.security import (
     requires_scope,
     requires_tenant,
 )
-from vertebra.framework.security._policy import (
+from vertebra.framework.security.controllers import PublicController, SecureController
+from vertebra.framework.security.policy import (
     AUTH_OPT_KEY,
     RUNTIME_PLAN_OPT_KEY,
     Authenticated,
@@ -51,7 +52,7 @@ from vertebra.framework.security._policy import (
     public,
     required,
 )
-from vertebra.framework.security._principal import (
+from vertebra.framework.security.principal import (
     AssuranceTrait,
     AuthenticationEvidence,
     AuthorizationDecision,
@@ -70,7 +71,6 @@ from vertebra.framework.security._principal import (
     requires_tenant_role,
     resolve_authorization,
 )
-from vertebra.framework.security.controllers import PublicController, SecureController
 from vertebra.server.dispatch import guards as _guards
 from vertebra.server.dispatch.batch import BatchDispatchPlan, dispatch_batch
 from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_spec

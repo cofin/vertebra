@@ -9,16 +9,16 @@ import pytest
 import vertebra
 import vertebra.framework as framework_pkg
 from vertebra._vertebra import Request, Response
-from vertebra.framework import _exceptions as exceptions_mod
+from vertebra.framework import exceptions as exceptions_mod
 from vertebra.framework import problem_details as problem_details_mod
-from vertebra.framework._config import AppConfig
-from vertebra.framework._exceptions import (
+from vertebra.framework.config import AppConfig
+from vertebra.framework.exceptions import (
     BadRequestException,
     HTTPException,
     NotFoundException,
     get_exception_handler,
 )
-from vertebra.framework._plugins import InitPlugin, InitPluginProtocol, PluginRegistry
+from vertebra.framework.plugins import InitPlugin, InitPluginProtocol, PluginRegistry
 from vertebra.framework.problem_details import (
     PROBLEM_DETAILS_MEDIA_TYPE,
     ProblemDetailsConfig,
@@ -427,10 +427,10 @@ def test_lazy_import_hygiene_does_not_eagerly_load_problem_details() -> None:
     script = (
         "import sys, vertebra; "
         "assert 'vertebra.framework.problem_details' not in sys.modules; "
-        "assert 'vertebra.framework._exceptions' not in sys.modules; "
+        "assert 'vertebra.framework.exceptions' not in sys.modules; "
         "import vertebra.framework; "
         "assert 'vertebra.framework.problem_details' not in sys.modules; "
-        "assert 'vertebra.framework._exceptions' not in sys.modules; "
+        "assert 'vertebra.framework.exceptions' not in sys.modules; "
         "cls = vertebra.ProblemDetailsPlugin; "
         "assert 'vertebra.framework.problem_details' in sys.modules; "
         "assert cls.__name__ == 'ProblemDetailsPlugin'"

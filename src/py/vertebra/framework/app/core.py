@@ -10,17 +10,30 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import msgspec
 
 from vertebra._vertebra import Request
-from vertebra.framework._cache import CacheExpiration, ResponseCacheConfig
-from vertebra.framework._config import AppConfig, CrossOriginIsolationMode, CrossOriginIsolationPolicy
-from vertebra.framework._exceptions import (
+from vertebra.framework.app import discovery, offload, routing
+from vertebra.framework.app import plugins as app_plugins
+from vertebra.framework.app.offload import _RouteLayers
+from vertebra.framework.config import AppConfig, CrossOriginIsolationMode, CrossOriginIsolationPolicy
+from vertebra.framework.di import (
+    DEFAULT_SCOPES,
+    DependencyKey,
+    DIContext,
+    DIRegistry,
+    Provider,
+    coerce_dependencies,
+)
+from vertebra.framework.exceptions import (
     ExceptionHandler,
     NoRouteMatchFoundException,
 )
-from vertebra.framework._plugins import (
+from vertebra.framework.params import LayerParameters, coerce_layer_parameters
+from vertebra.framework.plugins import (
     MsgspecDIPlugin,
     PluginRegistry,
 )
-from vertebra.framework._router import (
+from vertebra.framework.routing.procedures import Procedure, ProcedureRouter
+from vertebra.framework.routing.response_cache import CacheExpiration, ResponseCacheConfig
+from vertebra.framework.routing.router import (
     Controller,
     DependencyInput,
     ParametersInput,
@@ -30,33 +43,20 @@ from vertebra.framework._router import (
     TypeEncodersInput,
     _merge_layer_auth_opt,
 )
-from vertebra.framework.app import discovery, offload, routing
-from vertebra.framework.app import plugins as app_plugins
-from vertebra.framework.app.offload import _RouteLayers
-from vertebra.framework.di import (
-    DEFAULT_SCOPES,
-    DependencyKey,
-    DIContext,
-    DIRegistry,
-    Provider,
-    coerce_dependencies,
-)
-from vertebra.framework.params import LayerParameters, coerce_layer_parameters
-from vertebra.framework.procedures import Procedure, ProcedureRouter
 from vertebra.framework.security.websocket import WebSocketSecurityConfig
 from vertebra.framework.stores import MemoryStore
 from vertebra.typing import LifecycleHook
 from vertebra.utils.module_loader import import_module
 
 if TYPE_CHECKING:
-    from vertebra.framework.middleware._config import (
+    from vertebra.framework.middleware.config import (
         AllowedHostsConfig,
         CompressionConfig,
         CORSConfig,
         ProxyHeadersConfig,
     )
-    from vertebra.framework.middleware._types import MiddlewareCallable, MiddlewareInput
-    from vertebra.framework.security._policy import AuthenticationPolicy
+    from vertebra.framework.middleware.pipeline import MiddlewareCallable, MiddlewareInput
+    from vertebra.framework.security.policy import AuthenticationPolicy
     from vertebra.server.discovery import DiscoveryDocument
     from vertebra.server.offload import OffloadPlan, StaticMountOffloadSpec
     from vertebra.telemetry.logger import RequestLoggingConfig

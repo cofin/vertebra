@@ -15,23 +15,23 @@ from typing import Any, Protocol, runtime_checkable
 
 import msgspec
 
-from vertebra.framework.security._policy import (
-    Authenticated,
-    AuthenticationMechanism,
-    InvalidCredentials,
-    VerificationUnavailable,
-)
-from vertebra.framework.security._principal import (
-    AuthenticationEvidence,
-    CredentialRestrictions,
-    NoCredentials,
-    Principal,
-)
 from vertebra.framework.security.events import (
     NoOpSecurityEventSink,
     SecurityEvent,
     SecurityEventSink,
     emit_security_event,
+)
+from vertebra.framework.security.policy import (
+    Authenticated,
+    AuthenticationMechanism,
+    InvalidCredentials,
+    VerificationUnavailable,
+)
+from vertebra.framework.security.principal import (
+    AuthenticationEvidence,
+    CredentialRestrictions,
+    NoCredentials,
+    Principal,
 )
 from vertebra.typing import ImproperConfigurationError
 

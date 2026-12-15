@@ -5,7 +5,7 @@ import tracemalloc
 
 import pytest
 
-from vertebra.framework._expiry import ExpiringStore
+from vertebra.framework.expiring_store import ExpiringStore
 
 
 def test_put_take_and_expiry_order() -> None:

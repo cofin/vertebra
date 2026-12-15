@@ -8,8 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra._vertebra import Request, Response, Router, normalize_request_path
-from vertebra.framework._exceptions import MethodNotAllowedException
-from vertebra.framework.middleware._pipeline import compile_middleware_chain
+from vertebra.framework.exceptions import MethodNotAllowedException
+from vertebra.framework.middleware.pipeline import compile_middleware_chain
 from vertebra.server.discovery import find_document
 from vertebra.server.dispatch.batch import (
     _WORKER_MW_BG_TASKS,
@@ -29,7 +29,7 @@ from vertebra.server.responses import get_worker_executor
 
 if TYPE_CHECKING:
     from vertebra.framework.app import Vertebra
-    from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
+    from vertebra.framework.middleware.pipeline import MiddlewareCallable, NextHandler
     from vertebra.server.discovery import DiscoveryDocument
     from vertebra.server.protocols.asgi.queues import AsgiResponse
 

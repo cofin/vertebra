@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 
 import anyio
 
-from vertebra.framework._store_utils import (
+from vertebra.framework.store_utils import (
     calculate_expires_at,
     coerce_bytes,
     ensure_utc,

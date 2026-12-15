@@ -20,7 +20,7 @@ from vertebra import Provider, ProxyHeadersConfig, TypeDependency, Vertebra, get
 from vertebra._vertebra import GrpcResponseStream, Request, Response, TopicSubscription
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.extensions.alchemy import AlchemyPlugin, AsyncAlchemyConfig
-from vertebra.framework.middleware._types import NextHandler
+from vertebra.framework.middleware.pipeline import NextHandler
 from vertebra.framework.queues import BackgroundResponse, QueueConfig, QueuePlugin, task
 from vertebra.server.dispatch.batch import (
     _compile_worker_middleware_pipeline,

@@ -27,7 +27,7 @@ from vertebra.framework.di import (
     MissingProviderError,
     inspect_callable_bindings,
 )
-from vertebra.framework.queues._sql import decode_queue_result
+from vertebra.framework.queues.backends.sql import decode_queue_result
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, lazy_exports
 from vertebra.utils.serializers import decode_json, encode_json_bytes

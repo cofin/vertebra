@@ -11,17 +11,6 @@ import pytest
 
 from tests.unit.server._server_doubles import _dispatch_collect, _make_request
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
-from vertebra.framework._cache import CACHE_FOREVER, ResponseCacheConfig, default_cache_key_builder
-from vertebra.framework._exceptions import NotFoundException
-from vertebra.framework._router import (
-    Controller,
-    ParamSpec,
-    Router,
-    _compile_path_extractor,
-    get,
-    handler_id,
-    post,
-)
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import (
     Dependency,
@@ -33,6 +22,7 @@ from vertebra.framework.di import (
     Provider,
     TypeDependency,
 )
+from vertebra.framework.exceptions import NotFoundException
 from vertebra.framework.params import (
     FromCookie,
     FromHeader,
@@ -48,6 +38,16 @@ from vertebra.framework.params import (
     SkipValidation,
 )
 from vertebra.framework.queues.background import BackgroundResponse
+from vertebra.framework.routing.response_cache import CACHE_FOREVER, ResponseCacheConfig, default_cache_key_builder
+from vertebra.framework.routing.router import (
+    Controller,
+    ParamSpec,
+    Router,
+    _compile_path_extractor,
+    get,
+    handler_id,
+    post,
+)
 from vertebra.framework.security import Principal, SecurityContext, requires_role
 from vertebra.server.dispatch.arguments import _ParamPlan
 from vertebra.server.dispatch.batch import BatchDispatchPlan, partition_batch

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from vertebra.framework.app import Vertebra
-from vertebra.framework.middleware._builtin import build_builtin_middlewares
+from vertebra.framework.middleware.builtin import build_builtin_middlewares
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
 from vertebra.server.mounts.nested import MountedAppRunner
 from vertebra.server.mounts.spec import (
@@ -27,7 +27,7 @@ from vertebra.server.worker.lifespan import _enter_shared_lifespan
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from vertebra.framework.middleware._types import MiddlewareCallable
+    from vertebra.framework.middleware.pipeline import MiddlewareCallable
     from vertebra.server.worker.runner import Worker
     from vertebra.server.worker.runtime import _WorkerRuntime
 

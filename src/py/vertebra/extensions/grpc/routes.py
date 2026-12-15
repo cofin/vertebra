@@ -1,6 +1,6 @@
 """Native routes that serve unary and server-streaming gRPC with HTTP/2 trailers.
 
-Each helper returns a ``POST`` :class:`~vertebra.framework._router.Route` whose endpoint
+Each helper returns a ``POST`` :class:`~vertebra.framework.routing.router.Route` whose endpoint
 decodes one protobuf request, drives a :class:`~vertebra._vertebra.GrpcResponseStream`,
 maps errors to ``grpc-status`` trailers, enforces ``grpc-timeout``, and stops when the
 client closes the stream. Rust frames every message and writes headers and trailers.
@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator, Awaitable, Buffer, Callable
 
 from vertebra._vertebra import GrpcResponseStream, Request, grpc_timeout_seconds
 from vertebra.extensions.grpc.status import GrpcError, GrpcStatus
-from vertebra.framework._router import Route
+from vertebra.framework.routing.router import Route
 
 __all__ = ("GrpcStreamCall", "GrpcUnaryCall", "grpc_stream_route", "grpc_unary_route")
 

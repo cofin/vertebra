@@ -27,7 +27,7 @@ except ImportError as exc:
 
 if TYPE_CHECKING:
     from vertebra._vertebra import Request, Response
-    from vertebra.framework._exceptions import ExceptionHandler
+    from vertebra.framework.exceptions import ExceptionHandler
     from vertebra.server.responses import _AsyncErrorStub
 
 __all__ = (

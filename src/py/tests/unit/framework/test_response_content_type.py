@@ -13,7 +13,7 @@ from litestar.testing import TestClient
 
 import vertebra
 from vertebra._vertebra import Request, Response, init_transport
-from vertebra.framework._exceptions import _UnrenderableMediaTypeError, create_exception_response
+from vertebra.framework.exceptions import _UnrenderableMediaTypeError, create_exception_response
 from vertebra.framework.openapi import OpenAPISpecBuilder
 from vertebra.server import responses
 from vertebra.server import worker as worker_mod

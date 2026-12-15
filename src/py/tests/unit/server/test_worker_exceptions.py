@@ -10,11 +10,11 @@ import pytest
 
 import vertebra.server.worker as worker_mod
 from vertebra._vertebra import Request, Response, init_transport
-from vertebra.framework._exceptions import HTTPException, NotFoundException
-from vertebra.framework._router import get
 from vertebra.framework.app import Vertebra
-from vertebra.framework.htmx import HTMXResponse
+from vertebra.framework.exceptions import HTTPException, NotFoundException
+from vertebra.framework.frontend.htmx import HTMXResponse
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsException, ProblemDetailsPlugin
+from vertebra.framework.routing.router import get
 from vertebra.server.dispatch.exceptions import handle_exception_sync
 from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_table
 from vertebra.server.loops import EventLoopPool

@@ -3,7 +3,7 @@
 import contextlib
 from typing import Any
 
-from vertebra.framework.vite import (
+from vertebra.framework.frontend.vite import (
     AssetManifest,
     EarlyHintsSpec,
     ViteBridge,

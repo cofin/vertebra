@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import msgspec
 
-from vertebra.framework._exceptions import ServiceUnavailableException
+from vertebra.framework.exceptions import ServiceUnavailableException
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_string
 

@@ -5,13 +5,13 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
-from vertebra.framework._plugins import InitPlugin
-from vertebra.framework._router import Controller, Router
 from vertebra.framework.di import Provider
+from vertebra.framework.plugins import InitPlugin
+from vertebra.framework.routing.router import Controller, Router
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from vertebra.framework._config import AppConfig
+    from vertebra.framework.config import AppConfig
     from vertebra.framework.di import Scope
 
 __all__ = (

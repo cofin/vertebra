@@ -8,7 +8,7 @@ import msgspec
 import pytest
 from starlette.websockets import WebSocket as StarletteWebSocket
 
-from vertebra.framework._router import (
+from vertebra.framework.routing.router import (
     Controller,
     Route,
     Router,
@@ -17,7 +17,7 @@ from vertebra.framework._router import (
     is_servable_websocket_handler,
     websocket,
 )
-from vertebra.framework._websocket import WebSocket
+from vertebra.framework.routing.websocket import WebSocket
 from vertebra.framework.security.websocket import MemoryWebSocketConnectTokenStore, WebSocketSecurityConfig
 from vertebra.typing import ImproperConfigurationError
 

@@ -22,7 +22,7 @@ from tools.benchmarks.apps._data_backend import (
 )
 from vertebra.extensions.grpc import GrpcServiceRegistry, grpc_method
 from vertebra.framework.app import Vertebra
-from vertebra.framework.procedures import Procedure
+from vertebra.framework.routing.procedures import Procedure
 
 __all__ = (
     "GRPC_PACKAGE",

@@ -39,7 +39,7 @@ sources:
     resource: repo:src/ts/vertebra-client/scripts/sync-bundle.mjs
     title: Wheel asset staging
   - id: boot-middleware
-    resource: repo:src/py/vertebra/framework/dev.py::DevMiddleware
+    resource: repo:src/py/vertebra/framework/frontend/dev.py::DevMiddleware
     title: Development HTML injection
   - id: lazy-subscribe
     resource: repo:src/ts/vertebra-client/src/client/client.ts::subscribe
@@ -78,8 +78,8 @@ sources:
     resource: repo:src/py/vertebra/build/_import_map.py
     title: "Python implementation module (src/py/vertebra/build/_import_map.py)"
   - id: src-framework-dev-py
-    resource: repo:src/py/vertebra/framework/dev.py
-    title: "Python implementation module (src/py/vertebra/framework/dev.py)"
+    resource: repo:src/py/vertebra/framework/frontend/dev.py
+    title: "Python implementation module (src/py/vertebra/framework/frontend/dev.py)"
   - id: src-build-codegen-extractor-py
     resource: repo:src/py/vertebra/build/codegen/_extractor.py
     title: "Python implementation module (src/py/vertebra/build/codegen/_extractor.py)"
@@ -146,7 +146,7 @@ The frontend surface spans the [`_bundler`](../../../../../src/rs/vertebra-bundl
 | --- | --- | --- |
 | `Bundler`, `BundleConfig`, `BundleDevConfig`, `BundleResult`, `BundleOutput` | `vertebra.build` (lazy facade over `vertebra._bundler`) | Config-first single-entry Oxc transform (`Bundler(config, dev_config=...).build()`, context-managed dev watcher `start_dev`/`stop_dev`/`poll_events`). |
 | `SourceWatcher` (`SourceWatcherHandle`), `HmrEvent` | `vertebra.build` (`HmrEvent` Rust-internal) | Debounced file watcher; Python drains changed paths with `poll_events(timeout_ms=None)`. |
-| `SSRPool`, `SSRResult` | `_bundler` only (wrapped by `vertebra.framework.ssr`) | QuickJS slot pool, fixed 60 s render cache, generation-based reload, `PoolExhausted` when all slots are busy. |
+| `SSRPool`, `SSRResult` | `_bundler` only (wrapped by `vertebra.framework.frontend.ssr`) | QuickJS slot pool, fixed 60 s render cache, generation-based reload, `PoolExhausted` when all slots are busy. |
 | `TypeDeclarationGenerator`, `minify_css` | `vertebra.build` | `.d.ts` isolated declaration emission and CSS comment/whitespace minification. |
 | `BundlerError` | raised as `RuntimeError` | `Io`, `Parse`, `Transform`, `Watcher`, `Ssr`, `PoolExhausted`. |
 
@@ -225,7 +225,7 @@ Provenance sources: [^src-bundler-pyi], [^src-build-orchestrator-py], [^src-buil
 [^src-build-assets-py]: `src/py/vertebra/build/_assets.py` — Asset manifest parser, `ManifestEntry.target`, and `AssetManifest.worker_paths` lookup.
 [^src-build-orchestrator-py]: `src/py/vertebra/build/_orchestrator.py` — Python implementation module (src/py/vertebra/build/_orchestrator.py).
 [^src-build-import-map-py]: `src/py/vertebra/build/_import_map.py` — Python implementation module (src/py/vertebra/build/_import_map.py).
-[^src-framework-dev-py]: `src/py/vertebra/framework/dev.py` — Python implementation module (src/py/vertebra/framework/dev.py).
+[^src-framework-dev-py]: `src/py/vertebra/framework/frontend/dev.py` — Python implementation module (src/py/vertebra/framework/frontend/dev.py).
 [^src-build-codegen-extractor-py]: `src/py/vertebra/build/codegen/_extractor.py` — Python implementation module (src/py/vertebra/build/codegen/_extractor.py).
 [^src-build-codegen-plugin-py]: `src/py/vertebra/build/codegen/plugin.py` — Python implementation module (src/py/vertebra/build/codegen/plugin.py).
 [^src-vertebra-http-src-hmr-rs]: `src/rs/vertebra-http/src/hmr.rs` — Rust implementation module (src/rs/vertebra-http/src/hmr.rs).
@@ -243,7 +243,7 @@ Provenance sources: [^src-bundler-pyi], [^src-build-orchestrator-py], [^src-buil
 [^src-src-agent-index-ts]: `src/ts/vertebra-client/src/agent/index.ts` — TypeScript agent SDK module (src/ts/vertebra-client/src/agent/index.ts).
 [^dev-hmr]: `src/rs/vertebra-http/src/hmr.rs::HMR_BOOT_PATH` — Development assets and socket keepalive.
 [^stage-bundle]: `src/ts/vertebra-client/scripts/sync-bundle.mjs` — Wheel asset staging.
-[^boot-middleware]: `src/py/vertebra/framework/dev.py::DevMiddleware` — Development HTML injection.
+[^boot-middleware]: `src/py/vertebra/framework/frontend/dev.py::DevMiddleware` — Development HTML injection.
 [^lazy-subscribe]: `src/ts/vertebra-client/src/client/client.ts::subscribe` — WebSocket subscription lifecycle.
 [^pointer-write]: `src/ts/vertebra-client/src/agent/a2ui/pointer.ts` — JSON Pointer updates.
 [^acp-dispatch]: `src/ts/vertebra-client/src/acp/client.ts::dispatchSessionUpdate` — Notification ordering.

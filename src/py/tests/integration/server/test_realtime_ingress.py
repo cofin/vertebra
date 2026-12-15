@@ -21,7 +21,7 @@ from websockets.typing import Origin, Subprotocol
 
 import vertebra.cli as _vtb_cli
 from tests.integration.server.conftest import _reserve_ephemeral_port, _wait_until_healthy
-from vertebra.framework.live import LiveState, StateDeltaFrame, StateOpcode
+from vertebra.framework.realtime.live import LiveState, StateDeltaFrame, StateOpcode
 from vertebra.supervisor import EmbeddedPythonRuntime, find_server_binary
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -35,8 +35,8 @@ _REALTIME_APP = textwrap.dedent(
     from pathlib import Path
 
     from vertebra.framework.app import Vertebra
-    from vertebra.framework.live import LiveState, LiveStateRoom
-    from vertebra.framework.realtime_auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
+    from vertebra.framework.realtime.live import LiveState, LiveStateRoom
+    from vertebra.framework.realtime.auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
     from vertebra.framework.security import Principal, SecurityContext
 
     REVOKED = Path(__file__).with_name("revoked")

@@ -3,7 +3,7 @@
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from vertebra.framework.ssr import SSRResult, prerender_routes
+from vertebra.framework.frontend.ssr import SSRResult, prerender_routes
 from vertebra.utils.serializers import decode_json
 
 

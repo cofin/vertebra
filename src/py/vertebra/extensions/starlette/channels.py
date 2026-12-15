@@ -3,7 +3,7 @@
 from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions._web.state import attach_state_channels
-from vertebra.framework.channels import ChannelsBackend as FrameworkChannelsBackend
+from vertebra.framework.realtime.channels import ChannelsBackend as FrameworkChannelsBackend
 from vertebra.server.channels import ChannelBus
 
 if TYPE_CHECKING:

@@ -256,11 +256,11 @@ from `vertebra.framework.stores` (neither imports `litestar` or `advanced_alchem
 | `advanced-alchemy` | `AlchemyPlugin`, `AsyncAlchemyConfig`, `SyncAlchemyConfig`, `vtb db` CLI | `vertebra.extensions.alchemy` |
 | `litestar-queues` / `litestar-saq` | `QueuePlugin`, `@task`, `BackgroundResponse`, `vtb queues` CLI | `vertebra.framework.queues` |
 | `litestar-email` | `EmailPlugin` | `vertebra.framework.email` |
-| `litestar-htmx` | `HTMXPlugin`, `HTMXRequest`, `HTMXResponse` | `vertebra.framework.htmx` |
+| `litestar-htmx` | `HTMXPlugin`, `HTMXRequest`, `HTMXResponse` | `vertebra.framework.frontend.htmx` |
 | `litestar-vite` | `VitePlugin`, `InertiaPlugin`, `FragmentEngine`, `vite_fragment` | `vertebra.framework.{vite,inertia,fragments}` |
 | `litestar-autowire` | `AutowirePlugin` | `vertebra.framework.autowire` |
 | `litestar-mcp` / A2A | `AgentPlugin`, `MCPCore`, `A2AService`, `vtb ai` CLI | `vertebra.agent` |
-| `litestar.channels` | `ChannelsPlugin` | `vertebra.framework.channels` |
+| `litestar.channels` | `ChannelsPlugin` | `vertebra.framework.realtime.channels` |
 | `litestar.plugins.problem_details` | `ProblemDetailsPlugin`, `ProblemDetailsConfig` | `vertebra` |
 
 ## Testing and Async JSON/YAML Fixtures

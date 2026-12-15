@@ -8,8 +8,6 @@ from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 import msgspec
 
 from vertebra._vertebra import Request
-from vertebra.framework._router import WEBSOCKET_METHOD, Route
-from vertebra.framework._websocket import WebSocket
 from vertebra.framework.app import State, Vertebra
 from vertebra.framework.di import (
     DependencyKey,
@@ -27,8 +25,10 @@ from vertebra.framework.params import (
     RequestParams,
     extract_param_declaration,
 )
+from vertebra.framework.routing.router import WEBSOCKET_METHOD, Route
+from vertebra.framework.routing.websocket import WebSocket
 from vertebra.framework.security import Principal, SecurityContext
-from vertebra.framework.security._principal import AuthorizationSnapshot
+from vertebra.framework.security.principal import AuthorizationSnapshot
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
 
 if TYPE_CHECKING:

@@ -11,7 +11,7 @@ _ROOT_APP_MODULE = """\
 import os
 
 from vertebra import CORSConfig, Vertebra
-from vertebra.framework.static import StaticFilesConfig, StaticFilesPlugin
+from vertebra.framework.frontend.static import StaticFilesConfig, StaticFilesPlugin
 from vertebra.server.discovery import DiscoveryDocument
 
 

@@ -16,13 +16,13 @@ from vertebra.cli.plugin_registry import (
     ensure_vertebra_integration,
     enter_app_server_lifespan,
 )
-from vertebra.framework.live import LiveState, LiveStateRoom
-from vertebra.framework.realtime_auth import (
+from vertebra.framework.realtime.auth import (
     LIVE_STATE_PROTOCOL,
     LiveStateTicketMount,
     RealtimeSession,
     WebViewOriginPolicy,
 )
+from vertebra.framework.realtime.live import LiveState, LiveStateRoom
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -222,7 +222,7 @@ async def test_root_mount_stays_on_asgi(monkeypatch: pytest.MonkeyPatch, caplog:
     """A LiveState mount at ``/`` does not abort startup; it skips the ingress and grants tickets over ASGI."""
     import httpx2
 
-    from vertebra.framework.realtime_auth import MemoryRealtimeTicketStore
+    from vertebra.framework.realtime.auth import MemoryRealtimeTicketStore
 
     monkeypatch.delenv("VERTEBRA_OFFLOAD_CONFIG", raising=False)
     store = MemoryRealtimeTicketStore()

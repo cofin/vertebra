@@ -5,7 +5,7 @@ Covers:
 - framework extension cross-extension AST import ban
 - database adapters upward import ban against ``vertebra.agent``
 - Google embedder import boundary against ``vertebra.storage``
-- Valkey queue backend isolation from ``vertebra.framework.queues.redis``
+- Valkey queue backend isolation from ``vertebra.framework.queues.backends.redis``
 """
 
 import ast
@@ -77,9 +77,9 @@ def test_google_embedder_does_not_import_storage() -> None:
 
 
 def test_valkey_queue_backend_does_not_import_redis() -> None:
-    """Verify vertebra.framework.queues.valkey avoids redis queue module and redis imports."""
-    source_path = _REPO_ROOT / "src/py/vertebra/framework/queues/valkey.py"
-    assert _find_forbidden_imports(source_path, ("vertebra.framework.queues.redis", "redis")) == []
+    """Verify vertebra.framework.queues.backends.valkey avoids redis queue module and redis imports."""
+    source_path = _REPO_ROOT / "src/py/vertebra/framework/queues/backends/valkey.py"
+    assert _find_forbidden_imports(source_path, ("vertebra.framework.queues.backends.redis", "redis")) == []
 
 
 def _iter_imported_targets(py_file: Path) -> list[tuple[int, str, set[str]]]:

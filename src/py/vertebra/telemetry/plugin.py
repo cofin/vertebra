@@ -13,8 +13,8 @@ import msgspec
 
 from vertebra._vertebra import Request
 from vertebra._vertebra import Response as NativeResponse
-from vertebra.framework._plugins import InitPlugin, RouteLabels
 from vertebra.framework.di import Provider, TypeDependency
+from vertebra.framework.plugins import InitPlugin, RouteLabels
 from vertebra.telemetry.logger import LoggingConfig, LogHandler, RequestLoggingConfig
 from vertebra.telemetry.otel import (
     DbPoolRecorder,
@@ -26,7 +26,7 @@ from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from vertebra.framework._config import AppConfig
+    from vertebra.framework.config import AppConfig
 
 __all__ = (
     "OpenSpanInfo",

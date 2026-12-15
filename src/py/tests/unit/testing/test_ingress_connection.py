@@ -6,14 +6,14 @@ import httpx2
 import pytest
 
 from vertebra.framework import Vertebra
-from vertebra.framework._exceptions import WebSocketDisconnect
-from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode
-from vertebra.framework.realtime_auth import (
+from vertebra.framework.exceptions import WebSocketDisconnect
+from vertebra.framework.realtime.auth import (
     LIVE_STATE_PROTOCOL,
     LiveStateTicketMount,
     RealtimeSession,
     WebViewOriginPolicy,
 )
+from vertebra.framework.realtime.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.testing._ingress import SOCKET_QUEUE_DEPTH, IngressRealtimeHarness
 from vertebra.testing._websocket import AsyncWebSocketTestSession, WebSocketDenialError, build_websocket_scope

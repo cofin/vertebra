@@ -14,7 +14,7 @@ from typing import Protocol, runtime_checkable
 
 import msgspec
 
-from vertebra.framework.security._crypto import KeyRing
+from vertebra.framework.security.crypto import KeyRing
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (

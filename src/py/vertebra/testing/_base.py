@@ -11,10 +11,10 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 import msgspec
 
 from vertebra._vertebra import Request, Response, Router
-from vertebra.framework._exceptions import HTTPException, MethodNotAllowedException, NotFoundException
-from vertebra.framework._router import _make_handler_id
-from vertebra.framework.middleware._builtin import ProxyHeadersMiddleware
-from vertebra.framework.middleware._pipeline import compile_middleware_chain
+from vertebra.framework.exceptions import HTTPException, MethodNotAllowedException, NotFoundException
+from vertebra.framework.middleware.builtin import ProxyHeadersMiddleware
+from vertebra.framework.middleware.pipeline import compile_middleware_chain
+from vertebra.framework.routing.router import _make_handler_id
 from vertebra.server.discovery import DiscoveryDocument, find_document
 from vertebra.server.dispatch.batch import split_mount_prefix_as_sent
 from vertebra.server.dispatch.exceptions import (
@@ -69,7 +69,7 @@ from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with
 
 if TYPE_CHECKING:
     from vertebra.framework.app import Vertebra
-    from vertebra.framework.middleware._types import NextHandler
+    from vertebra.framework.middleware.pipeline import NextHandler
     from vertebra.framework.queues.background import BackgroundResponse
 
 __all__ = (

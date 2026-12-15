@@ -4,7 +4,7 @@ Vertebra packages `@vertebra/client` inside `vertebra-core`. The SDK works with 
 
 ## Built-In Browser Distribution
 
-Apps using `vertebra.framework.dev.DevMiddleware` can import the bundled SDK from `/__vertebra/client/*` directly in HTML:
+Apps using `vertebra.framework.frontend.dev.DevMiddleware` can import the bundled SDK from `/__vertebra/client/*` directly in HTML:
 
 ```html
 <script type="module">

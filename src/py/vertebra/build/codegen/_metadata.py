@@ -14,11 +14,11 @@ import msgspec
 from vertebra._vertebra import Request
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import TypeNode, UnknownType
-from vertebra.framework._exceptions import RouteNameCollisionError
-from vertebra.framework._router import Route, WebSocketRouteOptions, is_servable_websocket_handler
-from vertebra.framework._websocket import WebSocket
 from vertebra.framework.app import State, Vertebra
 from vertebra.framework.di import DIRegistry, inspect_callable_bindings
+from vertebra.framework.exceptions import RouteNameCollisionError
+from vertebra.framework.routing.router import Route, WebSocketRouteOptions, is_servable_websocket_handler
+from vertebra.framework.routing.websocket import WebSocket
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
 from vertebra.utils.text import slugify

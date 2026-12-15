@@ -19,7 +19,7 @@ from vertebra._vertebra import (
     TopicSubscription,
 )
 from vertebra.db.arrow import ArrowCursor
-from vertebra.framework._exceptions import _UnrenderableMediaTypeError
+from vertebra.framework.exceptions import _UnrenderableMediaTypeError
 from vertebra.storage._streaming import StreamingStorageResponse
 from vertebra.utils.serializers import (
     JSONSerializer,

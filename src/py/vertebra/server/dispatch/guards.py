@@ -7,8 +7,6 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_origin
 import msgspec
 
 from vertebra._vertebra import Request
-from vertebra.framework._exceptions import NotAuthorizedException
-from vertebra.framework._router import Route
 from vertebra.framework.app import State, Vertebra
 from vertebra.framework.di import (
     DependencyKey,
@@ -19,11 +17,13 @@ from vertebra.framework.di import (
     MissingProviderError,
     inspect_callable_bindings,
 )
+from vertebra.framework.exceptions import NotAuthorizedException
 from vertebra.framework.params import (
     ParamDeclaration,
     ParamKey,
     extract_param_declaration,
 )
+from vertebra.framework.routing.router import Route
 from vertebra.framework.security import (
     Guard,
     PermissionDeniedError,
@@ -31,7 +31,7 @@ from vertebra.framework.security import (
     SecurityContext,
     collect_guard_security_keys,
 )
-from vertebra.framework.security._principal import (
+from vertebra.framework.security.principal import (
     AuthorizationPredicate,
     AuthorizationSnapshot,
     resolve_authorization,

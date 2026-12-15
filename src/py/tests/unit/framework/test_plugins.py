@@ -8,13 +8,13 @@ from typing import Annotated, Any, cast
 import msgspec
 import pytest
 
-from vertebra.framework._config import (
+from vertebra.framework.config import (
     AppConfig,
     CrossOriginIsolationPolicy,
     _isolation_path,
     _path_in_scope,
 )
-from vertebra.framework._plugins import (
+from vertebra.framework.plugins import (
     CLIPlugin,
     CLIPluginProtocol,
     DIPlugin,
@@ -199,12 +199,12 @@ def test_base_plugin_default_hooks_are_safe_noops() -> None:
 
 
 def test_importing_plugins_module_does_not_import_click() -> None:
-    """Importing vertebra.framework._plugins avoids loading Click at runtime."""
+    """Importing vertebra.framework.plugins avoids loading Click at runtime."""
     result = subprocess.run(
         [
             sys.executable,
             "-c",
-            "import sys, vertebra.framework._plugins; assert 'click' not in sys.modules",
+            "import sys, vertebra.framework.plugins; assert 'click' not in sys.modules",
         ],
         check=False,
         capture_output=True,

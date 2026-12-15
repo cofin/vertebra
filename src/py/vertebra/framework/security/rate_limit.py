@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 import anyio
 
 from vertebra import _vertebra
-from vertebra.framework.security._surface import _forwarded_hop
 from vertebra.framework.security.operations import RateLimitDecision
+from vertebra.framework.security.surface import _forwarded_hop
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.text import validate_identifier

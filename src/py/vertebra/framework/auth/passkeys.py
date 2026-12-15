@@ -20,15 +20,15 @@ from urllib.parse import urlsplit
 import msgspec
 from anyio import CancelScope, to_thread
 
-from vertebra.framework._expiry import ExpiringStore
-from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
+from vertebra.framework.expiring_store import ExpiringStore
+from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.security import Principal
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
-    from vertebra.framework._config import AppConfig
+    from vertebra.framework.config import AppConfig
 
 __all__ = (
     "MemoryPasskeyStore",

@@ -108,7 +108,7 @@ def test_lazy_vertebra_import_and_native_server_import() -> None:
         "import sys; "
         "import vertebra; "
         "heavy = [m for m in ('pydantic', 'attrs', 'attr', 'numpy', 'orjson', 'rich', "
-        "'vertebra.framework.app', 'vertebra.framework._router') if m in sys.modules]; "
+        "'vertebra.framework.app', 'vertebra.framework.routing.router') if m in sys.modules]; "
         "assert not heavy, f'Unexpected eager imports: {heavy}'; "
         "import vertebra.server.dispatch.batch; "
         "assert vertebra.Vertebra is not None"
@@ -580,7 +580,7 @@ _ENUM_BASE_NAMES: frozenset[str] = frozenset(
 
 _SEEDED_ACYCLIC_STRUCTS: frozenset[tuple[str, str]] = frozenset(
     {
-        ("vertebra.framework.security._principal", "CredentialRestrictions"),
+        ("vertebra.framework.security.principal", "CredentialRestrictions"),
     }
 )
 

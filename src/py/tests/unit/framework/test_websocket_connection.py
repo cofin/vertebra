@@ -6,8 +6,8 @@ from typing import Any
 import pytest
 
 from vertebra._vertebra import Request
-from vertebra.framework._exceptions import WebSocketDisconnect, WebSocketException
-from vertebra.framework._websocket import WebSocket
+from vertebra.framework.exceptions import WebSocketDisconnect, WebSocketException
+from vertebra.framework.routing.websocket import WebSocket
 
 
 class _Money:

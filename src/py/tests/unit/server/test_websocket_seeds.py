@@ -8,14 +8,14 @@ from typing import Any
 import pytest
 
 from vertebra._vertebra import Request
-from vertebra.framework._router import Route, handler_id
-from vertebra.framework._websocket import WEBSOCKET_AUTHORIZATION_STATE_KEY, WEBSOCKET_STATE_KEY, WebSocket
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import DIRegistrationError, MissingProviderError, Provider, TypeDependency
+from vertebra.framework.routing.router import Route, handler_id
+from vertebra.framework.routing.websocket import WEBSOCKET_AUTHORIZATION_STATE_KEY, WEBSOCKET_STATE_KEY, WebSocket
 from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin
-from vertebra.framework.security._plugin import _SECURITY_CONTEXT_STATE_KEY
-from vertebra.framework.security._principal import AuthorizationSnapshot
 from vertebra.framework.security.jwt import JWTAuthGuard
+from vertebra.framework.security.plugin import _SECURITY_CONTEXT_STATE_KEY
+from vertebra.framework.security.principal import AuthorizationSnapshot
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.testing import SyncTestClient

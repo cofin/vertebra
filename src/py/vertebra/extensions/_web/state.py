@@ -4,7 +4,7 @@ import contextlib
 from types import SimpleNamespace
 from typing import Any
 
-from vertebra.framework.channels import create_channels_backend
+from vertebra.framework.realtime.channels import create_channels_backend
 from vertebra.framework.storage import (
     AsyncObjectStore,
     AsyncStorageRegistry,

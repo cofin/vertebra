@@ -32,7 +32,7 @@ from vertebra.framework.auth.oauth_accounts.tokens import (
     decode_provider_tokens,
     encode_provider_tokens,
 )
-from vertebra.framework.security._crypto import ProtectedSecret, SecretProtector
+from vertebra.framework.security.crypto import ProtectedSecret, SecretProtector
 from vertebra.framework.security.events import SecurityEvent, SecurityEventSink, emit_security_event
 from vertebra.framework.security.revocation import SecurityEpochStore
 from vertebra.utils.validation import FrozenDict

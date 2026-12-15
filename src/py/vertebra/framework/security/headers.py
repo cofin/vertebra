@@ -14,7 +14,7 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.validation import FrozenDict
 
 if TYPE_CHECKING:
-    from vertebra.framework._router import Route
+    from vertebra.framework.routing.router import Route
 
 __all__ = (
     "CSPMode",

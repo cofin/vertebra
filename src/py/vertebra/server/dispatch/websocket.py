@@ -8,8 +8,10 @@ from urllib.parse import urlsplit
 import msgspec
 
 from vertebra._vertebra import Request
-from vertebra.framework._exceptions import HTTPException, WebSocketException
-from vertebra.framework._router import (
+from vertebra.framework.app import Vertebra
+from vertebra.framework.exceptions import HTTPException, WebSocketException
+from vertebra.framework.middleware.builtin import _split_host_and_port
+from vertebra.framework.routing.router import (
     WEBSOCKET_METHOD,
     ParamSpec,
     Route,
@@ -19,16 +21,14 @@ from vertebra.framework._router import (
     handler_id,
     is_servable_websocket_handler,
 )
-from vertebra.framework._websocket import (
+from vertebra.framework.routing.websocket import (
     WEBSOCKET_AUTHORIZATION_STATE_KEY,
     WEBSOCKET_STATE_KEY,
     WebSocket,
     _truncate_close_reason,
 )
-from vertebra.framework.app import Vertebra
-from vertebra.framework.middleware._builtin import _split_host_and_port
-from vertebra.framework.security._plugin import _SECURITY_CONTEXT_STATE_KEY, SecurityPlugin
-from vertebra.framework.security._policy import SecurityRuntimePlan
+from vertebra.framework.security.plugin import _SECURITY_CONTEXT_STATE_KEY, SecurityPlugin
+from vertebra.framework.security.policy import SecurityRuntimePlan
 from vertebra.framework.security.websocket import (
     extract_websocket_handshake,
     security_context_from_connect_authorization,

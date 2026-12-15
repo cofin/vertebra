@@ -24,7 +24,6 @@ from vertebra.build.codegen.inertia import (
     render_inertia_dts,
     render_page_props_ts,
 )
-from vertebra.framework._router import Route
 from vertebra.framework.app import Vertebra
 from vertebra.framework.asyncapi import (
     AsyncAPIConfig,
@@ -32,7 +31,8 @@ from vertebra.framework.asyncapi import (
     AsyncChannelDef,
     AsyncServerDef,
 )
-from vertebra.framework.inertia import InertiaConfig, InertiaPlugin, InertiaResponse, InertiaTypeGenConfig
+from vertebra.framework.frontend.inertia import InertiaConfig, InertiaPlugin, InertiaResponse, InertiaTypeGenConfig
+from vertebra.framework.routing.router import Route
 from vertebra.utils.serializers import decode_json
 
 

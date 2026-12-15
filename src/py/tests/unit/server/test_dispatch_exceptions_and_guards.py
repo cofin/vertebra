@@ -12,12 +12,11 @@ import pytest
 
 from vertebra._vertebra import Request, Response, init_transport
 from vertebra._vertebra import TestResponseSink as NativeSink
-from vertebra.framework._exceptions import HTTPException, NotFoundException
-from vertebra.framework._router import Route, get, post
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import CaptiveDependencyError, Dependency, DependencyKey, DIContext, DIScopeError, Provider
-from vertebra.framework.htmx import HTMXResponse
-from vertebra.framework.inertia import InertiaConfig, InertiaPlugin, InertiaResponse, inertia
+from vertebra.framework.exceptions import HTTPException, NotFoundException
+from vertebra.framework.frontend.htmx import HTMXResponse
+from vertebra.framework.frontend.inertia import InertiaConfig, InertiaPlugin, InertiaResponse, inertia
 from vertebra.framework.params import (
     FromHeader,
     HeaderParameter,
@@ -26,6 +25,7 @@ from vertebra.framework.params import (
     QueryParameter,
 )
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsPlugin
+from vertebra.framework.routing.router import Route, get, post
 from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin
 from vertebra.server import responses
 from vertebra.server.dispatch import batch as _dispatch

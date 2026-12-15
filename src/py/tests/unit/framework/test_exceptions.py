@@ -10,7 +10,7 @@ import pytest
 import vertebra
 import vertebra.framework as framework_pkg
 from vertebra._vertebra import Request, Response
-from vertebra.framework._exceptions import (
+from vertebra.framework.exceptions import (
     BadGatewayException,
     BadRequestException,
     ClientException,

@@ -2,8 +2,8 @@
 
 from typing import ClassVar
 
-from vertebra.framework._router import Controller
-from vertebra.framework.security._policy import AuthenticationPolicy, public, required
+from vertebra.framework.routing.router import Controller
+from vertebra.framework.security.policy import AuthenticationPolicy, public, required
 
 __all__ = (
     "PublicController",

@@ -21,9 +21,9 @@ from vertebra._vertebra import (
     init_transport,
 )
 from vertebra._vertebra import TestResponseSink as NativeSink
-from vertebra.framework._router import Router, get
 from vertebra.framework.app import Vertebra
-from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
+from vertebra.framework.middleware.pipeline import MiddlewareCallable, NextHandler
+from vertebra.framework.routing.router import Router, get
 from vertebra.server import responses
 from vertebra.server import worker as worker_mod
 from vertebra.server.discovery import DiscoveryDocument

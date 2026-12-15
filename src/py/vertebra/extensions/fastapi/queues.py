@@ -11,7 +11,7 @@ from vertebra.framework.queues import (
     queue_lifespan,
     task,
 )
-from vertebra.framework.queues.backends import SharedQueueBackend
+from vertebra.framework.queues.backends.core import SharedQueueBackend
 
 __all__ = (
     "QueueBackendSettings",

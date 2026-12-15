@@ -8,7 +8,7 @@ import pytest
 from vertebra._vertebra import Request
 from vertebra.framework.app import Vertebra, _make_handler_id
 from vertebra.framework.di import TypeDependency
-from vertebra.framework.htmx import HTMXPlugin, HTMXRequest, HTMXResponse
+from vertebra.framework.frontend.htmx import HTMXPlugin, HTMXRequest, HTMXResponse
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.server.responses import _materialize_response
 

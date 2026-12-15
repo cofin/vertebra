@@ -1,7 +1,7 @@
 """Litestar 3.0 compatible dependency injection package for Vertebra."""
 
 from vertebra.framework.di._context import DIContext, PreparedDIContext
-from vertebra.framework.di._core import (
+from vertebra.framework.di.core import (
     DEFAULT_SCOPES,
     CaptiveDependencyError,
     CircularDependencyError,
@@ -32,7 +32,7 @@ from vertebra.framework.di._core import (
     inspect_callable_bindings,
     provide,
 )
-from vertebra.framework.di._registry import (
+from vertebra.framework.di.registry import (
     DIRegistry,
     ProviderPlan,
     ValueGraphDivergence,

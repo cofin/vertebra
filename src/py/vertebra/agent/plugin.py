@@ -40,11 +40,11 @@ from vertebra.extensions.litestar.mcp.plugin import (
     normalized_path,
     route_paths,
 )
-from vertebra.framework._config import AppConfig
-from vertebra.framework._plugins import InitPlugin, ReceiveRoutePlugin
-from vertebra.framework._router import Route
 from vertebra.framework.app import Vertebra
+from vertebra.framework.config import AppConfig
 from vertebra.framework.di import Provider
+from vertebra.framework.plugins import InitPlugin, ReceiveRoutePlugin
+from vertebra.framework.routing.router import Route
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:

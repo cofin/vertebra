@@ -12,9 +12,6 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkab
 
 import msgspec
 
-from vertebra.framework.security._config import TokenCookieConfig
-from vertebra.framework.security._policy import InvalidCredentials, VerificationUnavailable
-from vertebra.framework.security._principal import AssuranceTrait, AuthenticationEvidence, Principal
 from vertebra.framework.security._refresh_stores import (
     KVRefreshTokenStore,
     MemoryRefreshTokenStore,
@@ -26,7 +23,7 @@ from vertebra.framework.security._refresh_stores import (
     SQLSpecRefreshTokenStore,
     hash_refresh_token,
 )
-from vertebra.framework.security._surface import _find_cookie
+from vertebra.framework.security.config import TokenCookieConfig
 from vertebra.framework.security.events import SecurityEvent, SecurityEventSink, emit_security_event
 from vertebra.framework.security.operations import (
     REFRESH_ROTATE,
@@ -34,7 +31,10 @@ from vertebra.framework.security.operations import (
     RateLimited,
     RateLimitUnavailable,
 )
+from vertebra.framework.security.policy import InvalidCredentials, VerificationUnavailable
+from vertebra.framework.security.principal import AssuranceTrait, AuthenticationEvidence, Principal
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
+from vertebra.framework.security.surface import _find_cookie
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.validation import contains_control_or_whitespace
 

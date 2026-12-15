@@ -63,7 +63,7 @@ sources:
   resource: repo:src/py/vertebra/db/adapters/postgres/driver.py::SyncPostgreSQLDriver
   title: PostgreSQL drivers re-exported over native _sync and _async engines
 - id: pg-queue
-  resource: repo:src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend
+  resource: repo:src/py/vertebra/framework/queues/backends/postgres.py::PostgreSQLQueueBackend
   title: PostgreSQL queue backend native queue stores
 - id: pg-stub
   resource: repo:src/py/vertebra/_postgres.pyi
@@ -239,7 +239,7 @@ DuckDB release medians on arm64 macOS use 50 warmups and 500 iterations per case
 - [Database Drivers & Cloud Dialers](database-drivers-and-dialers.md)
 
 [^pg-driver]: `src/py/vertebra/db/adapters/postgres/driver.py::SyncPostgreSQLDriver` — Native PostgreSQL drivers over `vertebra._postgres`.
-[^pg-queue]: `src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend` — PostgreSQL queue backend native queue stores.
+[^pg-queue]: `src/py/vertebra/framework/queues/backends/postgres.py::PostgreSQLQueueBackend` — PostgreSQL queue backend native queue stores.
 [^pg-stub]: `src/py/vertebra/_postgres.pyi` — Native `vertebra._postgres` client, pool, COPY, Arrow, and listener stubs.
 [^duckdb-core]: `src/py/vertebra/db/adapters/duckdb/core.py::DuckDBCore` — `DuckDBCore` parameter normalization for Arrow row ingestion.
 [^duckdb-secret]: `src/py/vertebra/db/adapters/duckdb/config.py::DuckDBSecretConfig` — Cloud-agnostic DuckDB `CREATE SECRET` declaration.
