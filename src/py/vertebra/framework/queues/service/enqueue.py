@@ -7,8 +7,8 @@ import uuid
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from vertebra.framework.queues._identity import arguments_identity, task_identity
-from vertebra.framework.queues._sql import envelope_to_queue_entry
+from vertebra.framework.queues.backends.memory import MemoryQueueBackend
+from vertebra.framework.queues.backends.sql import envelope_to_queue_entry
 from vertebra.framework.queues.base import (
     QueueBackendSettings,
     QueueConfig,
@@ -17,7 +17,7 @@ from vertebra.framework.queues.base import (
     UniqueBy,
     UniqueUntil,
 )
-from vertebra.framework.queues.memory import MemoryQueueBackend
+from vertebra.framework.queues.identity import arguments_identity, task_identity
 from vertebra.framework.queues.service import identity
 from vertebra.framework.queues.task import extract_task_dependency_parameter_names
 from vertebra.telemetry.otel import TraceContext
@@ -31,23 +31,23 @@ if TYPE_CHECKING:
 __all__ = ("build_backend", "enqueue_sync_with_options", "enqueue_with_options", "prepare_envelope")
 
 _QUEUE_BACKEND_KIND_PATHS: Final[dict[str, str]] = {
-    "shm": "vertebra.framework.queues.backends.SharedQueueBackend",
-    "sqlite": "vertebra.framework.queues.sqlite.SQLiteQueueBackend",
-    "redis": "vertebra.framework.queues.redis.RedisQueueBackend",
-    "valkey": "vertebra.framework.queues.valkey.ValkeyQueueBackend",
-    "postgres": "vertebra.framework.queues.postgres.PostgreSQLQueueBackend",
-    "postgresql": "vertebra.framework.queues.postgres.PostgreSQLQueueBackend",
-    "oracle": "vertebra.framework.queues.oracle.OracleQueueBackend",
-    "spanner": "vertebra.framework.queues.spanner.SpannerQueueBackend",
-    "spanner+googlesql": "vertebra.framework.queues.spanner.SpannerQueueBackend",
-    "spangres": "vertebra.framework.queues.spanner.SpannerQueueBackend",
-    "spanner+spangres": "vertebra.framework.queues.spanner.SpannerQueueBackend",
+    "shm": "vertebra.framework.queues.backends.core.SharedQueueBackend",
+    "sqlite": "vertebra.framework.queues.backends.sqlite.SQLiteQueueBackend",
+    "redis": "vertebra.framework.queues.backends.redis.RedisQueueBackend",
+    "valkey": "vertebra.framework.queues.backends.valkey.ValkeyQueueBackend",
+    "postgres": "vertebra.framework.queues.backends.postgres.PostgreSQLQueueBackend",
+    "postgresql": "vertebra.framework.queues.backends.postgres.PostgreSQLQueueBackend",
+    "oracle": "vertebra.framework.queues.backends.oracle.OracleQueueBackend",
+    "spanner": "vertebra.framework.queues.backends.spanner.SpannerQueueBackend",
+    "spanner+googlesql": "vertebra.framework.queues.backends.spanner.SpannerQueueBackend",
+    "spangres": "vertebra.framework.queues.backends.spanner.SpannerQueueBackend",
+    "spanner+spangres": "vertebra.framework.queues.backends.spanner.SpannerQueueBackend",
 }
 
 _QUEUE_BACKEND_SCHEME_PATHS: Final[dict[str, str]] = {
     **_QUEUE_BACKEND_KIND_PATHS,
-    "rediss": "vertebra.framework.queues.redis.RedisQueueBackend",
-    "valkeys": "vertebra.framework.queues.valkey.ValkeyQueueBackend",
+    "rediss": "vertebra.framework.queues.backends.redis.RedisQueueBackend",
+    "valkeys": "vertebra.framework.queues.backends.valkey.ValkeyQueueBackend",
 }
 
 

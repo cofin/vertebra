@@ -64,3 +64,7 @@ Vertebra names classes, structs, and functions directly after their domain role 
 - [Advanced Alchemy & Cache Limitations](extensions/alchemy-limitations.md) — Process-local query caching, SHM cache key/value size bounds, missing invalidation rings, and Advanced Alchemy compatibility caveats.
 - [Oracle APEX, ORDS & 26ai Duality View Integration](extensions/oracle-apex.md) — APEX session auth handoff, reactive islands, offline HLC sync, federated queries, ORDS/Duality Views, and client integration.
 - [gRPC Services & Wire Framing](extensions/grpc.md) — Rust gRPC wire framing, service registration, status codes, and Protobuf schema generation.
+
+## Unreviewed Areas
+
+- [Unreviewed Areas and Limitation Tracking](unreviewed-limitations.md) — Subsystems without a dedicated limitation review yet, tracked by GitHub issues `#427`–`#430`.

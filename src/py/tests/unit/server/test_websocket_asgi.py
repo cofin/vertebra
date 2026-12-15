@@ -15,15 +15,16 @@ from vertebra._vertebra import (
     init_transport,
     submit_stream_frame,
 )
-from vertebra.framework._exceptions import WebSocketDisconnect as RouteWebSocketDisconnect
-from vertebra.framework._websocket import WebSocket
 from vertebra.framework.app import Vertebra
-from vertebra.server._asgi._websocket import (
+from vertebra.framework.exceptions import WebSocketDisconnect as RouteWebSocketDisconnect
+from vertebra.framework.routing.websocket import WebSocket
+from vertebra.server.dispatch.websocket import WebSocketRouter
+from vertebra.server.protocols.asgi._websocket import (
     WebSocketDisconnect,
     WebSocketHandshakeResult,
     run_asgi_websocket,
 )
-from vertebra.server._asgi._ws_bridge import (
+from vertebra.server.protocols.asgi.ws_bridge import (
     _SESSION_OWNERS,
     _SESSION_OWNERS_LOCK,
     CHUNK_FLAG_FINAL,
@@ -40,8 +41,7 @@ from vertebra.server._asgi._ws_bridge import (
     AsgiWebSocketRequest,
     AsgiWebSocketTarget,
 )
-from vertebra.server._rsgi import RsgiWebSocketApp
-from vertebra.server._websocket_routes import WebSocketRouter
+from vertebra.server.protocols.rsgi import RsgiWebSocketApp
 
 
 def test_websocket_disconnect_exception_attributes() -> None:

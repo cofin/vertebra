@@ -15,11 +15,11 @@ from unittest.mock import Mock, call
 import msgspec
 import pytest
 
-import vertebra.framework.channels as channels_mod
-import vertebra.framework.queues._resp as resp_queue_mod
-import vertebra.framework.queues._sql as sql_queue_mod
-import vertebra.framework.queues.redis as redis_queue_mod
-import vertebra.framework.queues.valkey as valkey_queue_mod
+import vertebra.framework.queues.backends.redis as redis_queue_mod
+import vertebra.framework.queues.backends.resp as resp_queue_mod
+import vertebra.framework.queues.backends.sql as sql_queue_mod
+import vertebra.framework.queues.backends.valkey as valkey_queue_mod
+import vertebra.framework.realtime.channels as channels_mod
 from tests.unit.framework._queue_doubles import (
     FakeRedisStreamClient,
     InMemoryAsyncNotificationSource,
@@ -39,8 +39,8 @@ from vertebra.db.adapters.redis.queue import (
     SyncRedisQueueStore as DirectSyncRedisQueueStore,
 )
 from vertebra.db.driver import AsyncQueueStore, QueueEntry, QueueReservation, SyncQueueStore
-from vertebra.db.driver._resp_queue import AsyncRESPQueueStore, SyncRESPQueueStore
 from vertebra.db.driver.capabilities import AsyncQueueReleaseCapable, SyncQueueReleaseCapable
+from vertebra.db.driver.resp_queue import AsyncRESPQueueStore, SyncRESPQueueStore
 from vertebra.extensions.litestar.queues.backend import StoreQueueBackend, StoreQueueBackendConfig
 from vertebra.extensions.litestar.queues.shm_backend import SharedQueueBackendConfig
 from vertebra.framework.queues import (
@@ -60,19 +60,19 @@ from vertebra.framework.queues import (
     ValkeyQueueBackend,
     task,
 )
-from vertebra.framework.queues._shm_ops import (
+from vertebra.framework.queues.backends.core import (
+    ValkeyQueueBackend as BackendsValkeyQueueBackend,
+)
+from vertebra.framework.queues.backends.shm import (
     cas_delete_fenced_record,
     cas_record_update,
     drain_ring_wakeups,
     emit_ring_wakeup,
 )
-from vertebra.framework.queues.backends import (
-    ValkeyQueueBackend as BackendsValkeyQueueBackend,
-)
-from vertebra.framework.queues.valkey import (
+from vertebra.framework.queues.backends.valkey import (
     AsyncRESPStreamClient as DirectValkeyStreamClient,
 )
-from vertebra.framework.queues.valkey import (
+from vertebra.framework.queues.backends.valkey import (
     ValkeyQueueBackend as DirectValkeyQueueBackend,
 )
 from vertebra.typing import (

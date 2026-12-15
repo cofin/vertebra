@@ -29,7 +29,7 @@ from vertebra.extensions.apex import (
 )
 from vertebra.extensions.apex import gateway as apex_gateway_mod
 from vertebra.extensions.apex.gateway import ConfirmationGate as GatewayConfirmationGate
-from vertebra.framework.live import LiveState
+from vertebra.framework.realtime.live import LiveState
 from vertebra.typing import UnsupportedBackendError
 
 

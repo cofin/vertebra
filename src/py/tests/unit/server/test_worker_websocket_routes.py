@@ -9,14 +9,14 @@ from typing import Any
 
 import pytest
 
-from vertebra.framework._router import Route
-from vertebra.framework._websocket import WebSocket
 from vertebra.framework.app import Vertebra
+from vertebra.framework.routing.router import Route
+from vertebra.framework.routing.websocket import WebSocket
 from vertebra.server import worker
-from vertebra.server._asgi._ws_bridge import OP_OPEN, OUT_TEXT, AsgiWebSocketRequest
-from vertebra.server._loops import EventLoopPool
-from vertebra.server._mounts import _instantiate_mount_runners
-from vertebra.server._protocol import detect_interface
+from vertebra.server.loops import EventLoopPool
+from vertebra.server.mounts.spec import _instantiate_mount_runners
+from vertebra.server.protocols.asgi.ws_bridge import OP_OPEN, OUT_TEXT, AsgiWebSocketRequest
+from vertebra.server.protocols.detect import detect_interface
 from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.typing import ImproperConfigurationError
 
@@ -227,7 +227,7 @@ def _connect(monkeypatch: pytest.MonkeyPatch, root: Vertebra, path: str) -> tupl
 
 _LAZY_WS_MODULE = """
 from vertebra.framework.app import Vertebra
-from vertebra.framework._websocket import WebSocket
+from vertebra.framework.routing.websocket import WebSocket
 
 lazy_app = Vertebra()
 

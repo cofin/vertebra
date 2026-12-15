@@ -10,16 +10,6 @@ from urllib.parse import parse_qsl
 import anyio.to_thread
 import msgspec
 
-from vertebra.extensions._web.fastpath_base import (
-    AsgiDirectRouteBase,
-    get_buffered_response_types,
-)
-from vertebra.extensions._web.fastpath_base import (
-    get_starlette_request_cls as _get_starlette_request_cls,
-)
-from vertebra.extensions._web.fastpath_base import (
-    preseed_request_body as _preseed_request_body,
-)
 from vertebra.extensions.fastapi.dependencies import (
     CompiledDependantPlan,
     RequestParamValidationError,
@@ -38,19 +28,29 @@ from vertebra.extensions.fastapi.router import (
     RouterTable,
     extract_routes,
 )
-from vertebra.server._fastpath import (
-    extract_scope_body_fast,
-    resolve_relative_path,
-    serialize_fastpath_special_result,
+from vertebra.extensions.web.fastpath_base import (
+    AsgiDirectRouteBase,
+    get_buffered_response_types,
 )
-from vertebra.server._fastpath_core import (
+from vertebra.extensions.web.fastpath_base import (
+    get_starlette_request_cls as _get_starlette_request_cls,
+)
+from vertebra.extensions.web.fastpath_base import (
+    preseed_request_body as _preseed_request_body,
+)
+from vertebra.server.routing.compiled import (
     UNSET_DEFAULT,
     CompiledRouteBase,
     has_custom_exception_handlers,
     serialize_buffered_response,
 )
+from vertebra.server.routing.direct import (
+    extract_scope_body_fast,
+    resolve_relative_path,
+    serialize_fastpath_special_result,
+)
 from vertebra.utils.serializers import decode_json, encode_json_bytes, get_default_json_serializer
-from vertebra.utils.serializers._pydantic import (
+from vertebra.utils.serializers.pydantic import (
     get_pydantic_serializer,
     get_pydantic_type_adapter,
     get_pydantic_validator,

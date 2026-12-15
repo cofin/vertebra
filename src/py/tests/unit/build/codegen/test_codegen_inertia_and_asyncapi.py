@@ -10,7 +10,6 @@ from typing import Any
 import msgspec
 import pytest
 
-from vertebra.build.codegen._metadata import RouteCollector
 from vertebra.build.codegen.asyncapi import (
     AsyncAPIGenerator,
     extract_ws_server_url,
@@ -24,7 +23,7 @@ from vertebra.build.codegen.inertia import (
     render_inertia_dts,
     render_page_props_ts,
 )
-from vertebra.framework._router import Route
+from vertebra.build.codegen.metadata import RouteCollector
 from vertebra.framework.app import Vertebra
 from vertebra.framework.asyncapi import (
     AsyncAPIConfig,
@@ -32,7 +31,8 @@ from vertebra.framework.asyncapi import (
     AsyncChannelDef,
     AsyncServerDef,
 )
-from vertebra.framework.inertia import InertiaConfig, InertiaPlugin, InertiaResponse, InertiaTypeGenConfig
+from vertebra.framework.frontend.inertia import InertiaConfig, InertiaPlugin, InertiaResponse, InertiaTypeGenConfig
+from vertebra.framework.routing.router import Route
 from vertebra.utils.serializers import decode_json
 
 

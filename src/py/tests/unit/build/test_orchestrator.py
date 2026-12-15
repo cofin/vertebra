@@ -23,7 +23,7 @@ from vertebra.build import (
     BundleResult,
     JsConfig,
 )
-from vertebra.build._import_map import ImportMapGenerator
+from vertebra.build.import_map import ImportMapGenerator
 from vertebra.build.spa import export_static_spa
 from vertebra.cli.build import build
 
@@ -698,7 +698,7 @@ def test_codegen_watcher_reloads_edited_app_from_source(tmp_path: Path, monkeypa
     import os
     import sys
 
-    from vertebra.build.codegen._watch import HmrNotifier
+    from vertebra.build.codegen.watch import HmrNotifier
 
     module = tmp_path / "watch_reload_app.py"
     source = 'from vertebra import Vertebra\napp = Vertebra()\n@app.get("/one")\ndef read() -> str:\n    return "ok"\n'
@@ -734,7 +734,7 @@ def test_codegen_watcher_reloads_edited_app_from_source(tmp_path: Path, monkeypa
 
 
 def test_dev_css_changes_use_browser_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from vertebra.build.codegen._watch import HmrNotifier
+    from vertebra.build.codegen.watch import HmrNotifier
 
     src = tmp_path / "src"
     src.mkdir()

@@ -12,12 +12,12 @@ import msgspec
 from vertebra._vertebra import Request, Response, Router
 from vertebra._vertebra import normalize_request_path as _normalize_request_path
 from vertebra.framework.app import Vertebra
-from vertebra.server._asgi._queues import AsgiReceive, AsgiSend
-from vertebra.server._asgi._runner import AsgiLifespan
-from vertebra.server._dispatch import split_mount_prefix_as_sent
-from vertebra.server._mounts import resolve_mount_target
-from vertebra.server._protocol import detect_interface
-from vertebra.server._wsgi._adapter import WsgiAdapter
+from vertebra.server.dispatch.batch import split_mount_prefix_as_sent
+from vertebra.server.mounts.spec import resolve_mount_target
+from vertebra.server.protocols.asgi.queues import AsgiReceive, AsgiSend
+from vertebra.server.protocols.asgi.runner import AsgiLifespan
+from vertebra.server.protocols.detect import detect_interface
+from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
 from vertebra.server.responses import _to_str_header_pairs
 
 __all__ = (

@@ -59,10 +59,10 @@ from vertebra.framework.auth.oauth_accounts import (
     UnlinkStatus,
 )
 from vertebra.framework.di import NamedDependency, Provider, TypeDependency
-from vertebra.framework.inertia import InertiaConfig, InertiaPlugin, InertiaResponse, inertia
-from vertebra.framework.live import LiveState, LiveStateRoom
+from vertebra.framework.frontend.inertia import InertiaConfig, InertiaPlugin, InertiaResponse, inertia
 from vertebra.framework.params import JSONBody
-from vertebra.framework.realtime_auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
+from vertebra.framework.realtime.auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
+from vertebra.framework.realtime.live import LiveState, LiveStateRoom
 from vertebra.framework.security import (
     AESGCMSecretProtector,
     AssuranceTrait,

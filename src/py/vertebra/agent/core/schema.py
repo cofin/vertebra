@@ -20,7 +20,6 @@ import anyio
 import anyio.to_thread
 import msgspec
 
-from vertebra.agent.core._validation import require_positive_finite, require_positive_int
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.guards import (
     BudgetExceededError,
@@ -28,6 +27,7 @@ from vertebra.agent.core.guards import (
     RateLimitExceededError,
 )
 from vertebra.agent.core.guards import authorize as authorize_guards
+from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.framework.di import Dependency, extract_dependency_marker
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import schema_components

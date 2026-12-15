@@ -8,7 +8,7 @@ import pytest
 
 import vertebra._vertebra as _native
 from vertebra._vertebra import LeaseBroker, init_transport
-from vertebra.server._channels import pubsub_publish
+from vertebra.server.channels import pubsub_publish
 
 _SHM_PUBSUB_CHANNEL = "__vtb_pubsub__"
 _CHAN_MAX_PAYLOAD_BYTES = 256

@@ -5,7 +5,9 @@ Covers:
 - framework extension cross-extension AST import ban
 - database adapters upward import ban against ``vertebra.agent``
 - Google embedder import boundary against ``vertebra.storage``
-- Valkey queue backend isolation from ``vertebra.framework.queues.redis``
+- Valkey queue backend isolation from ``vertebra.framework.queues.backends.redis``
+- directory-private underscore module and package isolation
+- top-level package layer ordering and neutral ``server`` boundary
 """
 
 import ast
@@ -17,7 +19,97 @@ from pathlib import Path
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
+_SRC_PY_ROOT = _REPO_ROOT / "src/py"
+_VERTEBRA_ROOT = _SRC_PY_ROOT / "vertebra"
 _EXTENSION_HOSTS: tuple[str, ...] = ("litestar", "starlette", "fastapi", "flask", "django")
+_RESERVED_INTERNAL_MODULES: frozenset[str] = frozenset({"_sync", "_async", "_common", "_typing"})
+_EXTENSION_STUBS: frozenset[str] = frozenset(
+    {
+        "_vertebra",
+        "_storage",
+        "_bundler",
+        "_bigquery",
+        "_databricks",
+        "_db2",
+        "_duckdb",
+        "_mongodb",
+        "_mssql",
+        "_mysql",
+        "_oracle",
+        "_postgres",
+        "_redis",
+        "_spanner",
+        "_sqlite",
+        "_sybase",
+        "_valkey",
+        "_vertebra_shmcache",
+    }
+)
+_PACKAGE_LAYER_RANK: dict[str, int] = {
+    **dict.fromkeys(_EXTENSION_STUBS, 0),
+    "typing": 0,
+    "_typing": 0,
+    "utils": 1,
+    "storage": 2,
+    "telemetry": 2,
+    "wasm": 2,
+    "db": 3,
+    "cache": 4,
+    "embeddings": 4,
+    "framework": 5,
+    "server": 5,
+    "agent": 6,
+    "build": 6,
+    "testing": 6,
+    "extensions": 7,
+    "cli": 8,
+    "supervisor": 8,
+}
+_NEUTRAL_SERVER_PREFIXES: tuple[str, ...] = (
+    "vertebra.server.protocols",
+    "vertebra.server.routing",
+    "vertebra.server.offload",
+    "vertebra.server.discovery",
+    "vertebra.server.channels",
+    "vertebra.server.loops",
+    "vertebra.server.gil_audit",
+)
+_UPWARD_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("vertebra.utils.sync_tools", "server"),
+        ("vertebra.typing", "utils"),
+        ("vertebra.telemetry.logger", "server"),
+        ("vertebra.telemetry.plugin", "framework"),
+        ("vertebra.embeddings._broker", "server"),
+        ("vertebra.embeddings._remote", "extensions"),
+        ("vertebra.framework.stores", "extensions"),
+        ("vertebra.framework.security.sessions", "extensions"),
+        ("vertebra.framework.security.revocation", "extensions"),
+        ("vertebra.framework.security._refresh_stores", "extensions"),
+        ("vertebra.framework.frontend.vite", "build"),
+        ("vertebra.framework.frontend.static", "build"),
+        ("vertebra.framework.frontend.fragments", "build"),
+        ("vertebra.framework.frontend.inertia", "build"),
+        ("vertebra.framework.frontend.ssr", "build"),
+        ("vertebra.framework.frontend.dev", "build"),
+        ("vertebra.framework.openapi", "build"),
+        ("vertebra.server.worker.lifespan", "extensions"),
+        ("vertebra.agent.a2a.grpc_routes", "extensions"),
+        ("vertebra.agent.plugin", "extensions"),
+        ("vertebra.extensions.alchemy.cli", "cli"),
+        ("vertebra.extensions.litestar.cli", "cli"),
+        ("vertebra.extensions.litestar.cli", "supervisor"),
+        ("vertebra.extensions.sqlspec.cli", "cli"),
+        ("vertebra.framework.openapi", "server"),
+        ("vertebra.framework.queues", "server"),
+        ("vertebra.framework.queues._asgi", "server"),
+        ("vertebra.framework.queues.plugin", "server"),
+        ("vertebra.framework.email.plugin", "server"),
+        ("vertebra.framework.exceptions", "server"),
+        ("vertebra.framework.problem_details", "server"),
+        ("vertebra.server.protocols.asgi.ws_bridge", "framework"),
+    }
+)
 
 
 @pytest.mark.parametrize("extension_name", _EXTENSION_HOSTS)
@@ -77,9 +169,136 @@ def test_google_embedder_does_not_import_storage() -> None:
 
 
 def test_valkey_queue_backend_does_not_import_redis() -> None:
-    """Verify vertebra.framework.queues.valkey avoids redis queue module and redis imports."""
-    source_path = _REPO_ROOT / "src/py/vertebra/framework/queues/valkey.py"
-    assert _find_forbidden_imports(source_path, ("vertebra.framework.queues.redis", "redis")) == []
+    """Verify vertebra.framework.queues.backends.valkey avoids redis queue module and redis imports."""
+    source_path = _REPO_ROOT / "src/py/vertebra/framework/queues/backends/valkey.py"
+    assert _find_forbidden_imports(source_path, ("vertebra.framework.queues.backends.redis", "redis")) == []
+
+
+def test_underscore_modules_private_to_directory() -> None:
+    """Single-underscore modules and packages remain private to their containing directory or package scope."""
+    py_files = sorted(_VERTEBRA_ROOT.rglob("*.py"))
+    assert py_files, f"Expected Python modules under {_VERTEBRA_ROOT}"
+    violations: list[str] = []
+    for py_file in py_files:
+        rel = py_file.relative_to(_REPO_ROOT)
+        for lineno, rendered, targets in _iter_imported_targets(py_file):
+            seen_targets: set[Path] = set()
+            for target in sorted(targets):
+                for target_file in _resolve_underscore_module_targets(target):
+                    if target_file in seen_targets:
+                        continue
+                    seen_targets.add(target_file)
+                    if not _is_allowed_underscore_import(py_file, target_file):
+                        target_rel = target_file.relative_to(_REPO_ROOT)
+                        violations.append(f"{rel}:{lineno}: {rendered} ({target} -> {target_rel})")
+    assert violations == []
+
+
+def test_top_level_packages_do_not_import_upward() -> None:
+    """Top-level packages under vertebra only import same-or-lower layers and respect neutral server boundaries."""
+    root_entrypoints = {_VERTEBRA_ROOT / "__init__.py", _VERTEBRA_ROOT / "__main__.py"}
+    py_files = [py_file for py_file in sorted(_VERTEBRA_ROOT.rglob("*.py")) if py_file not in root_entrypoints]
+    assert py_files, f"Expected Python modules under {_VERTEBRA_ROOT}"
+    violations: list[str] = []
+    matched: set[tuple[str, str]] = set()
+    for py_file in py_files:
+        rel = py_file.relative_to(_REPO_ROOT)
+        importer_mod = _module_name_for_path(py_file)
+        importer_parts = importer_mod.split(".")
+        importer_pkg = importer_parts[1]
+        if importer_pkg not in _PACKAGE_LAYER_RANK:
+            pytest.fail(f"Unmapped top-level package {importer_pkg!r} for {rel}")
+        importer_rank = _PACKAGE_LAYER_RANK[importer_pkg]
+        is_neutral_server = _is_neutral_server_target(importer_mod)
+        for lineno, rendered, targets in _iter_imported_targets(py_file):
+            for target in sorted(targets):
+                if not target.startswith("vertebra."):
+                    continue
+                target_parts = target.split(".")
+                if len(target_parts) < 2:
+                    continue
+                target_pkg = target_parts[1]
+                if target_pkg not in _PACKAGE_LAYER_RANK or target_pkg == importer_pkg:
+                    continue
+                target_rank = _PACKAGE_LAYER_RANK[target_pkg]
+                if (
+                    target_rank > importer_rank
+                    or (
+                        importer_pkg == "framework" and target_pkg == "server" and not _is_neutral_server_target(target)
+                    )
+                    or (is_neutral_server and target_pkg == "framework")
+                ):
+                    pair = (importer_mod, target_pkg)
+                    if pair in _UPWARD_IMPORT_ALLOWLIST:
+                        matched.add(pair)
+                        continue
+                    violations.append(f"{rel}:{lineno}: {rendered} ({importer_mod} -> {target})")
+    assert violations == []
+    assert _UPWARD_IMPORT_ALLOWLIST - matched == set()
+
+
+def _module_name_for_path(py_file: Path) -> str:
+    """Convert a Python source path under ``src/py`` into a dotted module name."""
+    parts = list(py_file.relative_to(_SRC_PY_ROOT).with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _resolve_underscore_module_targets(target: str) -> list[Path]:
+    """Return on-disk module or package files for single-underscore components in ``target``."""
+    if not target.startswith("vertebra."):
+        return []
+    parts = target.split(".")[1:]
+    if not parts or parts[0] in _EXTENSION_STUBS:
+        return []
+    resolved: list[Path] = []
+    cur = _VERTEBRA_ROOT
+    for part in parts:
+        cur = cur / part
+        is_single_underscore = part.startswith("_") and not (part.startswith("__") and part.endswith("__"))
+        mod_file = cur.with_suffix(".py")
+        if mod_file.is_file():
+            if is_single_underscore:
+                resolved.append(mod_file)
+            break
+        pkg_init = cur / "__init__.py"
+        if pkg_init.is_file():
+            if is_single_underscore:
+                resolved.append(pkg_init)
+            continue
+        break
+    return resolved
+
+
+def _underscore_scope_key(path: Path) -> tuple[str, ...]:
+    """Return the top-level package or extension scope tuple for ``path``."""
+    parts = path.relative_to(_VERTEBRA_ROOT).parts
+    if len(parts) >= 2 and parts[0] == "extensions":
+        return parts[:2]
+    return parts[:1]
+
+
+def _is_allowed_underscore_import(importer: Path, target_file: Path) -> bool:
+    """Return whether ``importer`` may import the private ``target_file``."""
+    if target_file == _VERTEBRA_ROOT / "_typing.py":
+        return importer == _VERTEBRA_ROOT / "typing.py"
+    if target_file.name == "__init__.py":
+        if importer.is_relative_to(target_file.parent):
+            return True
+        containing_dir = target_file.parent.parent
+    else:
+        containing_dir = target_file.parent
+    if importer.parent == containing_dir:
+        return True
+    if target_file.stem in _RESERVED_INTERNAL_MODULES:
+        return _underscore_scope_key(importer) == _underscore_scope_key(target_file)
+    return False
+
+
+def _is_neutral_server_target(target: str) -> bool:
+    """Return whether ``target`` belongs to the neutral ``vertebra.server`` layer."""
+    return any(target == prefix or target.startswith(f"{prefix}.") for prefix in _NEUTRAL_SERVER_PREFIXES)
 
 
 def _iter_imported_targets(py_file: Path) -> list[tuple[int, str, set[str]]]:
@@ -89,7 +308,7 @@ def _iter_imported_targets(py_file: Path) -> list[tuple[int, str, set[str]]]:
     imports (``node.level > 0``) and imported submodule attributes, to fully qualified
     names rooted at ``src/py``.
     """
-    package_parts = py_file.relative_to(_REPO_ROOT / "src/py").with_suffix("").parts[:-1]
+    package_parts = py_file.relative_to(_SRC_PY_ROOT).with_suffix("").parts[:-1]
     tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
     entries: list[tuple[int, str, set[str]]] = []
     for node in ast.walk(tree):

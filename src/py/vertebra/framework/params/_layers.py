@@ -4,8 +4,8 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
-from vertebra.framework.params._declaration import ParamDeclaration
-from vertebra.framework.params._markers import (
+from vertebra.framework.params.declaration import ParamDeclaration
+from vertebra.framework.params.markers import (
     _CONSTRAINT_FIELDS,
     _DOC_FIELDS,
     CookieParameter,
@@ -21,7 +21,7 @@ from vertebra.typing import Empty
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from vertebra.framework.params._markers import ParameterLocation, ParamKey
+    from vertebra.framework.params.markers import ParameterLocation, ParamKey
 
 __all__ = (
     "LayerParameters",

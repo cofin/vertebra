@@ -18,16 +18,16 @@ import pytest
 import vertebra._redis as native_redis
 import vertebra._valkey as native_valkey
 import vertebra.db.adapters.redis as redis_pkg
-import vertebra.db.adapters.redis._async as redis_async_mod
-import vertebra.db.adapters.redis._sync as redis_sync_mod
 import vertebra.db.adapters.redis.core as redis_core_mod
+import vertebra.db.adapters.redis.driver as redis_async_mod
 import vertebra.db.adapters.redis.driver as redis_driver_barrel
+import vertebra.db.adapters.redis.driver as redis_sync_mod
 import vertebra.db.adapters.redis.notify as redis_notify_mod
 import vertebra.db.adapters.valkey as valkey_pkg
-import vertebra.db.adapters.valkey._async as valkey_async_mod
-import vertebra.db.adapters.valkey._sync as valkey_sync_mod
 import vertebra.db.adapters.valkey.core as valkey_core_mod
+import vertebra.db.adapters.valkey.driver as valkey_async_mod
 import vertebra.db.adapters.valkey.driver as valkey_driver_mod
+import vertebra.db.adapters.valkey.driver as valkey_sync_mod
 from tests.unit.db._doubles import settle
 from vertebra.db import DatabaseError, DatabaseRegistry, ProgrammingError
 from vertebra.db.adapters.redis import (
@@ -46,13 +46,10 @@ from vertebra.db.adapters.valkey import (
     SyncValkeyDriver,
     ValkeyConfig,
 )
-from vertebra.db.driver import (
-    AZURE_REDIS_SCOPE,
-    AzureEntraTokenProvider,
-)
+from vertebra.db.cloud import AZURE_REDIS_SCOPE, AzureEntraTokenProvider
 from vertebra.db.driver import RESP3Error as DriverRESP3Error
-from vertebra.db.driver._resp import ClusterRedirect as SharedClusterRedirect
-from vertebra.db.driver._resp import RESP3Error as SharedRESP3Error
+from vertebra.db.driver.resp import ClusterRedirect as SharedClusterRedirect
+from vertebra.db.driver.resp import RESP3Error as SharedRESP3Error
 from vertebra.extensions.litestar.store import MemoryStore
 from vertebra.extensions.starlette.store import CacheStore
 from vertebra.framework.stores import KeyValueStore
@@ -1116,28 +1113,28 @@ def test_shared_resp3_error_subclass_and_offset() -> None:
             redis_pkg,
             redis_driver_barrel,
             "SyncRedisDriver",
-            "vertebra.db.adapters.redis._sync",
+            "vertebra.db.adapters.redis.driver",
             id="sync-redis-driver",
         ),
         pytest.param(
             redis_pkg,
             redis_driver_barrel,
             "AsyncRedisDriver",
-            "vertebra.db.adapters.redis._async",
+            "vertebra.db.adapters.redis.driver",
             id="async-redis-driver",
         ),
         pytest.param(
             valkey_pkg,
             valkey_driver_mod,
             "SyncValkeyDriver",
-            "vertebra.db.adapters.valkey._sync",
+            "vertebra.db.adapters.valkey.driver",
             id="sync-valkey-driver",
         ),
         pytest.param(
             valkey_pkg,
             valkey_driver_mod,
             "AsyncValkeyDriver",
-            "vertebra.db.adapters.valkey._async",
+            "vertebra.db.adapters.valkey.driver",
             id="async-valkey-driver",
         ),
     ],

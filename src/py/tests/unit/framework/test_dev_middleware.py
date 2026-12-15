@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from vertebra.framework import Vertebra, WelcomePageRenderer
-from vertebra.framework.dev import HMR_BOOT_PATH, DevMiddleware, TypeBridge
+from vertebra.framework.frontend.dev import _CLIENT_SRC, HMR_BOOT_PATH, DevMiddleware, TypeBridge
 
 
 @pytest.fixture()
@@ -221,7 +221,7 @@ async def test_html_injection_preserves_framing(
 
 @pytest.mark.anyio
 async def test_oversized_html_stream_flushes_once(type_bridge: TypeBridge, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("vertebra.framework.dev._MAX_HTML_BYTES", 6)
+    monkeypatch.setattr("vertebra.framework.frontend.dev._MAX_HTML_BYTES", 6)
     messages = [
         {"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/html")]},
         {"type": "http.response.body", "body": b"<body>", "more_body": True},
@@ -237,3 +237,10 @@ async def test_oversized_html_stream_flushes_once(type_bridge: TypeBridge, monke
 
     await DevMiddleware(app, type_bridge)({"type": "http", "path": "/"}, AsyncMock(), send)
     assert [call.args[0] for call in send.await_args_list] == messages
+
+
+def test_client_src_resolves_to_repo_ts_package_src() -> None:
+    """_CLIENT_SRC resolves to <repo_root>/src/ts/vertebra-client/src after moving dev.py into frontend/."""
+    expected = (Path(__file__).resolve().parents[5] / "src" / "ts" / "vertebra-client" / "src").resolve()
+    assert expected == _CLIENT_SRC
+    assert _CLIENT_SRC.is_dir()

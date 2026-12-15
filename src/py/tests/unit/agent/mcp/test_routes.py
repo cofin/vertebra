@@ -55,7 +55,7 @@ from vertebra.extensions.fastapi.mcp import mount_mcp_routes as mount_fastapi_mc
 from vertebra.extensions.starlette.mcp import mount_mcp_routes as mount_starlette_mcp
 from vertebra.framework import Vertebra
 from vertebra.framework.security import AuthenticatedPrincipal
-from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.utils.module_loader import MissingDependencyError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 

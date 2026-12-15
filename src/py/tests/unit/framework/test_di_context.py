@@ -12,7 +12,6 @@ from typing import Annotated, Any, cast
 import msgspec
 import pytest
 
-from vertebra.framework._plugins import MsgspecDIPlugin
 from vertebra.framework.di import (
     Dependency,
     DependencyKey,
@@ -30,6 +29,7 @@ from vertebra.framework.di import (
     TypeDependency,
 )
 from vertebra.framework.params import FromHeader, FromQuery, ParamKey
+from vertebra.framework.plugins import MsgspecDIPlugin
 from vertebra.typing import Empty
 
 _TENANT_CTX: contextvars.ContextVar[str] = contextvars.ContextVar("di_test_tenant_ctx", default="unset")

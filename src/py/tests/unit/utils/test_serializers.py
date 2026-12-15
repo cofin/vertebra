@@ -62,9 +62,9 @@ from vertebra.utils.serializers import (
     to_json_builtins,
 )
 from vertebra.utils.serializers import _json as _json_mod
-from vertebra.utils.serializers import _pydantic as _pydantic_mod
 from vertebra.utils.serializers import _schema as _schema_mod
 from vertebra.utils.serializers import _zero_copy as _zero_copy_mod
+from vertebra.utils.serializers import pydantic as _pydantic_mod
 
 
 class MyEnum(enum.Enum):

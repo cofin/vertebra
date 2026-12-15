@@ -11,7 +11,13 @@
     "sha_tracking": "strict",
     "chapter_gate": "targeted",
     "stop_check": "enforce",
-    "spec_branch": "flow-specs"
+    "spec_branch": "flow-specs",
+    "feedback_store_dir": "bb-feedback",
+    "slow_check_targets": [
+      "check",
+      "lint-all",
+      "ci"
+    ]
   },
-  "schema_version": "0.2"
+  "schema_version": "0.3"
 }

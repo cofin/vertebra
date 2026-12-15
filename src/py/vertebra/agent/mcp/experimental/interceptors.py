@@ -8,7 +8,7 @@ from typing import Any, Literal, TypeGuard
 import anyio
 import msgspec
 
-from vertebra.agent.core._async import maybe_await
+from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException

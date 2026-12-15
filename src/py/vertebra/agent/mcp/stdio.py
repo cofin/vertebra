@@ -15,9 +15,9 @@ import anyio
 import anyio.lowlevel
 import anyio.to_thread
 
-from vertebra.agent.core._async import aclose_quietly
+from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext
-from vertebra.agent.mcp._sse_text import sse_events
+from vertebra.agent.mcp.sse_text import sse_events
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:

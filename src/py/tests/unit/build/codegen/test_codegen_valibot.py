@@ -12,8 +12,8 @@ from typing import Annotated, Literal
 import msgspec
 import pytest
 
-from vertebra.build.codegen._metadata import RouteCollector
 from vertebra.build.codegen.markers import ParameterKwarg
+from vertebra.build.codegen.metadata import RouteCollector
 from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.framework.app import Vertebra
 from vertebra.utils.serializers import encode_json

@@ -5,17 +5,6 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
-from vertebra.extensions.sqlspec._adk import (
-    AdapterAsyncADKMemoryStore,
-    AdapterSyncADKMemoryStore,
-    StoredMemory,
-    adk_settings,
-    escape_like_pattern,
-    resolve_json_codecs,
-    returns_when_table_missing,
-    returns_when_table_missing_async,
-)
-from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
 from vertebra.extensions.sqlspec.adapters.oracle.adk._common import (
     ORACLE_ADK_DIALECT,
     ORACLE_ADK_EXTENSION_OPTIONS,
@@ -37,6 +26,17 @@ from vertebra.extensions.sqlspec.adapters.oracle.core import (
     oracle_table_ref,
     sanitize_oracle_text_query,
 )
+from vertebra.extensions.sqlspec.adk import (
+    AdapterAsyncADKMemoryStore,
+    AdapterSyncADKMemoryStore,
+    StoredMemory,
+    adk_settings,
+    escape_like_pattern,
+    resolve_json_codecs,
+    returns_when_table_missing,
+    returns_when_table_missing_async,
+)
+from vertebra.extensions.sqlspec.adk.memory import _ADKMemoryStoreCore
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:

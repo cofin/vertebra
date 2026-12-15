@@ -23,7 +23,7 @@ from vertebra.db.adapters.mssql import (
     MSSQLConfig,
     SyncMSSQLDriver,
 )
-from vertebra.db.driver import AzureEntraTokenProvider
+from vertebra.db.cloud import AzureEntraTokenProvider
 
 
 class TypedParameter:

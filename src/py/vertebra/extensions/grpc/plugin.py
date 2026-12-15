@@ -4,15 +4,15 @@ from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions.grpc.framing import _DEFAULT_MAX_MESSAGE_BYTES
 from vertebra.extensions.grpc.registry import GrpcServiceRegistry
-from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
+from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from vertebra.framework._config import AppConfig
     from vertebra.framework.app import Vertebra
+    from vertebra.framework.config import AppConfig
 
 __all__ = ("GrpcPlugin",)
 

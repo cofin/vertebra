@@ -13,7 +13,7 @@ depends_on_chapters:
   - ch01-http-ingress-and-pg-drivers
   - ch02-benchmark-endpoints-and-matrix
 replan_trigger: null
-current_task: "ch03:t01"
+current_task: ch03:t01
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 4

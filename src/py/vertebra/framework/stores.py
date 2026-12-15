@@ -7,10 +7,10 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
 
 from vertebra.cache import AsyncCacheStore
-from vertebra.cache._backends import ttl_seconds
-from vertebra.framework._plugins import InitPlugin
-from vertebra.framework._store_utils import register_with_litestar_store
+from vertebra.cache.backends import ttl_seconds
 from vertebra.framework.di import Provider
+from vertebra.framework.plugins import InitPlugin
+from vertebra.framework.store_utils import register_with_litestar_store
 from vertebra.utils.module_loader import ensure_module, lazy_exports
 from vertebra.utils.text import validate_identifier
 
@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from vertebra.db.adapters.valkey import AsyncValkeyDriver, ValkeyConfig
     from vertebra.extensions.sqlalchemy.store import SQLAlchemyStore
     from vertebra.extensions.sqlspec.store import SQLSpecStore
-    from vertebra.framework._config import AppConfig
+    from vertebra.framework.config import AppConfig
 
 __all__ = (
     "AtomicKeyValueStoreProtocol",

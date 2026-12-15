@@ -1,11 +1,12 @@
 """Spanner SQL embedding generation and vector similarity pushdown."""
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from vertebra._vertebra import VectorBatchView, VectorView
 from vertebra.db.driver import DataError
-from vertebra.db.driver._gcp import VERTEX_TASK_TYPES, extract_vector, select_rows
+from vertebra.db.driver._async import select_rows
+from vertebra.utils.serializers import decode_json
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
@@ -184,3 +185,56 @@ _DISTANCE_FUNCTIONS: dict[bool, dict[str, str]] = {
     },
     False: {"COSINE": "COSINE_DISTANCE", "EUCLIDEAN": "EUCLIDEAN_DISTANCE", "DOT_PRODUCT": "DOT_PRODUCT"},
 }
+
+VERTEX_TASK_TYPES: Final[dict[str, str]] = {
+    "query": "RETRIEVAL_QUERY",
+    "search_query": "RETRIEVAL_QUERY",
+    "retrieval_query": "RETRIEVAL_QUERY",
+    "document": "RETRIEVAL_DOCUMENT",
+    "search_document": "RETRIEVAL_DOCUMENT",
+    "retrieval_document": "RETRIEVAL_DOCUMENT",
+    "qa": "QUESTION_ANSWERING",
+    "question_answering": "QUESTION_ANSWERING",
+    "fact": "FACT_VERIFICATION",
+    "fact_verification": "FACT_VERIFICATION",
+    "classification": "CLASSIFICATION",
+    "clustering": "CLUSTERING",
+    "semantic_similarity": "SEMANTIC_SIMILARITY",
+    "code_retrieval": "CODE_RETRIEVAL_QUERY",
+}
+
+
+def extract_vector(row: Any, dimensions: int, *, engine: str) -> list[float]:
+    """Decode a vector cell and reject missing or malformed values.
+
+    Args:
+        row: Raw query row mapping or sequence containing the vector payload.
+        dimensions: Expected embedding vector length.
+        engine: Display engine name included in the `DataError` message.
+
+    Raises:
+        DataError: When the row does not contain a valid numeric vector of length `dimensions`.
+    """
+    candidate: Any = None
+    if isinstance(row, Mapping):
+        for key in ("embedding", "ml_generate_embedding_result", "values"):
+            if key in row:
+                candidate = row[key]
+                break
+    elif isinstance(row, (tuple, list)) and row:
+        candidate = row[0]
+    try:
+        if isinstance(candidate, Mapping):
+            candidate = candidate.get("values")
+        if isinstance(candidate, str):
+            candidate = decode_json(candidate)
+    except (TypeError, ValueError) as exc:
+        raise DataError(f"{engine} embedding row has no valid vector") from exc
+    if not isinstance(candidate, (list, tuple)) or len(candidate) != dimensions:
+        raise DataError(f"{engine} embedding row has no valid vector")
+    result: list[float] = []
+    for value in candidate:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise DataError(f"{engine} embedding row has no valid vector")
+        result.append(float(value))
+    return result

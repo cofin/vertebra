@@ -1,0 +1,1702 @@
+"""Handler dispatch specification compilation, invoker builders, and protocol wrappers."""
+
+import asyncio
+import contextvars
+import functools
+import inspect
+import logging
+import types
+from collections.abc import AsyncIterable, Callable, Iterator, Mapping, Sequence
+from datetime import timedelta
+from typing import Annotated, Any, AnyStr, Final, Literal, Union, cast, get_args, get_origin, get_type_hints
+
+import msgspec
+
+from vertebra._vertebra import GrpcResponseStream, Request, Response, TopicSubscription
+from vertebra.cache.backends import ttl_seconds
+from vertebra.framework.app import State
+from vertebra.framework.di import (
+    DependencyKey,
+    DIContext,
+    DIRegistry,
+    Provider,
+    inspect_callable_bindings,
+)
+from vertebra.framework.exceptions import HTTPException
+from vertebra.framework.middleware.pipeline import compile_middleware_chain
+from vertebra.framework.params import (
+    ParamDeclaration,
+    RequestParams,
+    apply_layer_parameters,
+    compile_request_params,
+)
+from vertebra.framework.routing.response_cache import (
+    CACHE_FOREVER,
+    CacheExpiration,
+    CompiledRouteCache,
+    ResponseCacheConfig,
+    _CachedResponseEnvelope,
+    decode_cached_response,
+    encode_cached_response,
+)
+from vertebra.framework.routing.router import (
+    WEBSOCKET_METHOD,
+    ParamSpec,
+    Route,
+    _compile_path_extractor,
+)
+from vertebra.framework.stores import BaseKeyValueStore, MemoryStore
+from vertebra.server.dispatch.arguments import (
+    _assemble_async_args,
+    _assemble_sync_args,
+    _assemble_sync_fast_args,
+    _bind_param_extractor,
+    _build_default_route_registry,
+    _build_no_di_flat_invoker,
+    _build_request_seeds,
+    _build_sync_arg_resolver,
+    _can_solve_subgraph_sync_fast,
+    _compile_handler_param_plans,
+    _name_invoker,
+    _ParamExtractor,
+    _ParamPlan,
+)
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, handle_exception_async
+from vertebra.server.dispatch.guards import (
+    _build_async_scoped_guarded,
+    _build_sync_fast_guarded,
+    _build_sync_scoped_guarded,
+    _compile_guard_plans,
+    _GuardPlan,
+)
+from vertebra.server.responses import (
+    _DEFAULT_CONTENT_TYPE,
+    _DEFAULT_EXCEPTION_CONTEXT,
+    _JSON_MEDIA_TYPE,
+    _RAW_BUFFER_TYPES,
+    _TEXT_MEDIA_TYPE,
+    ResponseContentType,
+    _apply_background_overrides,
+    _apply_content_type,
+    _build_response_content_type,
+    _build_route_exception_context,
+    _direct_submit_status,
+    _extract_unary_tuple_response,
+    _is_async_storage_response,
+    _is_background_response,
+    _make_special_middleware_sentinel,
+    _materialize_response,
+    _media_type_content_type,
+    _merge_special_response_headers,
+    _to_str_header_pairs,
+    get_worker_executor,
+)
+from vertebra.server.responses.media import TypeEncoders
+from vertebra.server.responses.streaming import _extract_streaming_response
+from vertebra.server.routing.direct import serialize_fastpath_special_result
+from vertebra.storage.streaming import StreamingStorageResponse
+from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import encode_json_bytes_with_encoders
+from vertebra.utils.type_guards import unwrap_type_alias
+
+__all__ = (
+    "HandlerSpec",
+    "compile_handler_spec",
+    "compile_handler_table",
+)
+
+
+class HandlerSpec(msgspec.Struct, frozen=True):
+    """Pre-compiled dispatch specification and invoker for a route handler."""
+
+    has_params: bool
+    """Whether the route handler declares one or more parameters."""
+    is_async: bool
+    """Whether execution requires awaiting a coroutine (async handler, async DI, or async guard)."""
+    param_names: tuple[str, ...]
+    """Ordered tuple of parameter names declared on the handler signature."""
+    invoker: Callable[..., Any]
+    """Pre-compiled single-argument callable `invoker(request)` executing guards, DI, and the handler."""
+    sync_to_thread: bool = False
+    """When True, offload synchronous handler execution onto the worker thread pool."""
+    status_code: int = 200
+    """Default HTTP response status code configured on the route."""
+    arg_resolver: Callable[[Any], tuple[Any, ...]] | None = None
+    """Optional pre-compiled callable resolving positional arguments from a `Request`."""
+    exception_context: ExceptionDispatchContext | None = None
+    """Optional route-scoped exception handling, hook, and debug context."""
+    error_method: str | None = None
+    """Static uppercase HTTP verb cached for lazy async error metadata."""
+    error_path: str | None = None
+    """Static literal route path cached for lazy async error metadata."""
+    content_type: ResponseContentType = _DEFAULT_CONTENT_TYPE
+    """Route ``content-type`` headers and body encoder for plain handler results."""
+
+
+def compile_handler_spec(
+    handler: Callable[..., Any],
+    *,
+    sync_to_thread: bool | None = None,
+    route: Route | None = None,
+    di_registry: DIRegistry | None = None,
+    app_di_context: DIContext | None = None,
+    exception_context: ExceptionDispatchContext | None = None,
+    raise_server_exceptions: bool = False,
+) -> HandlerSpec:
+    """Compile one-shot request parameters, DI v3 plans, guards, middleware, and invocation strategy for a handler."""
+    bound_app_ctx: DIContext | None = app_di_context or getattr(handler, "__vertebra_app_di_context__", None)
+    spec = _compile_handler_spec_core(
+        handler,
+        sync_to_thread=sync_to_thread,
+        route=route,
+        di_registry=di_registry,
+        app_di_context=app_di_context,
+    )
+    if bound_app_ctx is not None:
+        app_state = bound_app_ctx.seeds.get(State)
+        inertia_plugin = app_state.get("inertia_plugin") if isinstance(app_state, Mapping) else None
+        if inertia_plugin is not None:
+            spec = _wrap_inertia_handler_spec(spec, inertia_plugin, handler)
+    if exception_context is not None:
+        merged_ctx = (
+            exception_context
+            if spec.exception_context is None
+            else exception_context.merge_route(spec.exception_context)
+        )
+        spec = msgspec.structs.replace(spec, exception_context=merged_ctx)
+    bound_route = _resolve_bound_route(handler, route)
+    if bound_route is not None and bound_route.method != WEBSOCKET_METHOD:
+        spec = _attach_route_content_type(spec, bound_route)
+    if bound_route is not None and bound_route.method and bound_route.method != "ANY" and "{" not in bound_route.path:
+        spec = msgspec.structs.replace(
+            spec,
+            error_method=bound_route.method,
+            error_path=bound_route.path,
+        )
+    if bound_route is not None and bound_route.middleware:
+        spec = _wrap_route_middleware_spec(
+            spec,
+            bound_route.middleware,
+            raise_server_exceptions=raise_server_exceptions,
+        )
+    route_cache = _resolve_route_cache(handler, bound_route)
+    if route_cache is not None:
+        return _wrap_response_cache_spec(spec, route_cache)
+    return spec
+
+
+def compile_handler_table(
+    handlers: Mapping[int, Callable[..., Any] | HandlerSpec],
+    *,
+    exception_context: ExceptionDispatchContext | None = None,
+    raise_server_exceptions: bool = False,
+) -> dict[int, HandlerSpec]:
+    """Pre-compile dispatch specs for all registered handler callables, optionally pre-merging exception context."""
+    compiled: dict[int, HandlerSpec] = {}
+    for hid, fn in handlers.items():
+        if isinstance(fn, HandlerSpec):
+            if exception_context is None:
+                compiled[hid] = fn
+            else:
+                merged_ctx = (
+                    exception_context
+                    if fn.exception_context is None
+                    else exception_context.merge_route(fn.exception_context)
+                )
+                compiled[hid] = msgspec.structs.replace(fn, exception_context=merged_ctx)
+        else:
+            compiled[hid] = compile_handler_spec(
+                fn,
+                exception_context=exception_context,
+                raise_server_exceptions=raise_server_exceptions,
+            )
+    return compiled
+
+
+class _ResolvedHandlerContext(msgspec.Struct, frozen=True):
+    """Compile-time route, DI registry, and scope metadata resolved in step 1 of spec compilation."""
+
+    handler: Callable[..., Any]
+    bound_route: Route | None
+    route_registry: DIRegistry | None
+    bound_app_ctx: DIContext | None
+    req_scope_index: int | None
+    handler_scope_index: int | None
+    default_sync_to_thread: bool
+    guards: tuple[Callable[..., Any], ...]
+    segments: tuple[str | ParamSpec, ...]
+    status_code: int
+    path_param_names: frozenset[str]
+    handler_name: str
+    route_exception_context: ExceptionDispatchContext | None
+
+
+class _CompiledHandlerPlan(msgspec.Struct, frozen=True):
+    """Compile-time parameter, guard, and DI scope plan produced in step 2 of spec compilation."""
+
+    handler: Callable[..., Any]
+    params: tuple[str, ...]
+    has_params: bool
+    handler_is_async: bool
+    effective_is_async: bool
+    resolved_sync_to_thread: bool
+    status_code: int
+    route_exception_context: ExceptionDispatchContext | None
+    compiled_plans: tuple[_ParamPlan, ...]
+    guard_plans: tuple[_GuardPlan, ...]
+    route_registry: DIRegistry | None
+    bound_app_ctx: DIContext | None
+    req_scope_index: int | None
+    handler_scope_index: int | None
+    has_di_params: bool
+    has_di_context_param: bool
+    has_async_di: bool
+    has_gen_di: bool
+    can_use_sync_fast: bool
+    capture_response_status: bool
+    seed_request: bool
+    bound_route: Route | None
+    seed_route: bool
+    has_req_scope: bool
+    has_handler_scope: bool
+    compiled_params: RequestParams | None
+    guard_compiled_params: RequestParams | None
+    deferred_compiled_params: RequestParams | None
+    path_extractor: Callable[[Any], dict[str, Any]] | None
+    guard_path_extractor: Callable[[Any], dict[str, Any]] | None
+    deferred_path_extractor: Callable[[Any], dict[str, Any]] | None
+
+
+def _resolve_handler_context(
+    handler: Callable[..., Any],
+    *,
+    route: Route | None = None,
+    di_registry: DIRegistry | None = None,
+    app_di_context: DIContext | None = None,
+) -> _ResolvedHandlerContext:
+    """Resolve bound route metadata, frozen DI registry, and request/handler scope indices."""
+    registered_route: Route | None = getattr(handler, "__vertebra_bound_route__", None)
+    bound_route = route or registered_route
+    if bound_route is None:
+        attached_routes: Sequence[Route] = getattr(handler, "__vertebra_routes__", ())
+        if len(attached_routes) == 1:
+            bound_route = attached_routes[0]
+
+    attached_registry: DIRegistry | None = getattr(handler, "__vertebra_di_registry__", None)
+    attached_app_hooks: tuple[Any, Any, Any, Any] | None = getattr(handler, "__vertebra_app_hooks__", None)
+    bound_app_ctx: DIContext | None = app_di_context or getattr(handler, "__vertebra_app_di_context__", None)
+    attached_req_scope_index: int | None = getattr(handler, "__vertebra_request_scope_index__", None)
+    attached_handler_scope_index: int | None = getattr(handler, "__vertebra_handler_scope_index__", None)
+
+    route_registry: DIRegistry | None
+    if di_registry is not None:
+        route_registry = (
+            di_registry.merge(bound_route.dependencies).freeze()
+            if (bound_route is not None and bound_route.dependencies)
+            else (di_registry if di_registry.is_frozen else di_registry.freeze())
+        )
+    elif attached_registry is not None:
+        route_registry = attached_registry if attached_registry.is_frozen else attached_registry.freeze()
+    elif bound_app_ctx is not None:
+        base_reg = bound_app_ctx.registry
+        route_registry = (
+            base_reg.merge(bound_route.dependencies).freeze()
+            if (bound_route is not None and bound_route.dependencies)
+            else base_reg
+        )
+    elif bound_route is not None and bound_route.dependencies:
+        route_registry = _build_default_route_registry(bound_route.dependencies)
+    else:
+        route_registry = None
+
+    if registered_route is not None:
+        handler = registered_route.handler
+        default_sync_to_thread = (route or registered_route).sync_to_thread
+    else:
+        default_sync_to_thread = bool(getattr(handler, "__vertebra_sync_to_thread__", False))
+
+    guards: tuple[Callable[..., Any], ...] = bound_route.guards if bound_route is not None else ()
+    segments: tuple[str | ParamSpec, ...] = bound_route.segments if bound_route is not None else ()
+    status_code: int = bound_route.status_code if bound_route is not None else 200
+    path_param_names = frozenset(seg.name for seg in segments if isinstance(seg, ParamSpec))
+    handler_name = getattr(handler, "__qualname__", repr(handler))
+
+    req_scope_index: int | None = None
+    handler_scope_index: int | None = None
+    if route_registry is not None:
+        if "request" in route_registry.scopes:
+            if di_registry is None and attached_registry is route_registry and attached_req_scope_index is not None:
+                req_scope_index = attached_req_scope_index
+            else:
+                req_scope_index = route_registry.validate_scope(
+                    "request",
+                    parent_scope=bound_app_ctx.scope if bound_app_ctx is not None else None,
+                )
+        if "handler" in route_registry.scopes:
+            if di_registry is None and attached_registry is route_registry and attached_handler_scope_index is not None:
+                handler_scope_index = attached_handler_scope_index
+            else:
+                handler_parent = (
+                    "request"
+                    if "request" in route_registry.scopes
+                    else (bound_app_ctx.scope if bound_app_ctx is not None else None)
+                )
+                handler_scope_index = route_registry.validate_scope("handler", parent_scope=handler_parent)
+
+    return _ResolvedHandlerContext(
+        handler=handler,
+        bound_route=bound_route,
+        route_registry=route_registry,
+        bound_app_ctx=bound_app_ctx,
+        req_scope_index=req_scope_index,
+        handler_scope_index=handler_scope_index,
+        default_sync_to_thread=default_sync_to_thread,
+        guards=guards,
+        segments=segments,
+        status_code=status_code,
+        path_param_names=path_param_names,
+        handler_name=handler_name,
+        route_exception_context=_build_route_exception_context(bound_route, attached_app_hooks),
+    )
+
+
+def _route_captures_response_status(
+    app_ctx: DIContext | None,
+    registry: DIRegistry | None,
+    direct_keys: Sequence[DependencyKey],
+    *,
+    has_di_context: bool,
+) -> bool:
+    """Ask the SQLSpec plugin at startup whether this route needs a response status.
+
+    A provider accepting DIContext can resolve a session dynamically even when
+    its dependency graph contains no explicit session key.
+    """
+    if app_ctx is None:
+        return False
+    app_state = app_ctx.seeds.get(State)
+    plugin = app_state.get("sqlspec_plugin") if isinstance(app_state, Mapping) else None
+    requires = getattr(plugin, "route_requires_session_teardown", None)
+    if not callable(requires):
+        return False
+    if registry is not None and not has_di_context:
+        has_di_context = any(registry.get_plan(key).is_subgraph_context_aware for key in direct_keys)
+    return bool(requires(registry, direct_keys, has_di_context=has_di_context))
+
+
+def _plan_handler_compilation(
+    ctx: _ResolvedHandlerContext,
+    *,
+    sync_to_thread: bool | None = None,
+) -> _CompiledHandlerPlan:
+    """Compile parameter plans, guard plans, RequestParams extractors, and DI scope flags."""
+    route_registry = ctx.route_registry
+    bound_app_ctx = ctx.bound_app_ctx
+    req_scope_index = ctx.req_scope_index
+    handler_scope_index = ctx.handler_scope_index
+
+    bindings = (
+        route_registry.resolve_callable_bindings(ctx.handler)
+        if route_registry is not None
+        else inspect_callable_bindings(ctx.handler)
+    )
+    params = tuple(b.name for b in bindings)
+    has_params = bool(params)
+    handler_is_async = inspect.iscoroutinefunction(ctx.handler)
+    guard_plans, guard_param_decls, guard_di_keys = _compile_guard_plans(
+        ctx.guards,
+        bound_route=ctx.bound_route,
+        route_registry=route_registry,
+        path_param_names=ctx.path_param_names,
+    )
+    has_async_guards = any(gp.is_async for gp in guard_plans)
+    guards_need_di_context = any(arg.kind == "di_context" for gp in guard_plans for arg in gp.args)
+
+    (
+        param_plans,
+        handler_param_decls,
+        handler_di_keys,
+        has_di_params,
+        has_di_context_param,
+        has_async_di,
+        has_gen_di,
+    ) = _compile_handler_param_plans(
+        bindings,
+        handler_name=ctx.handler_name,
+        route_registry=route_registry,
+        path_param_names=ctx.path_param_names,
+        bound_route=ctx.bound_route,
+    )
+
+    if route_registry is None and (has_di_context_param or guards_need_di_context):
+        route_registry = _build_default_route_registry()
+        if "request" in route_registry.scopes:
+            req_scope_index = route_registry.validate_scope(
+                "request",
+                parent_scope=bound_app_ctx.scope if bound_app_ctx is not None else None,
+            )
+        if "handler" in route_registry.scopes:
+            handler_parent = (
+                "request"
+                if "request" in route_registry.scopes
+                else (bound_app_ctx.scope if bound_app_ctx is not None else None)
+            )
+            handler_scope_index = route_registry.validate_scope("handler", parent_scope=handler_parent)
+
+    app_scope_index = bound_app_ctx.scope_index if bound_app_ctx is not None else None
+    app_provider_keys = bound_app_ctx.registry.providers if bound_app_ctx is not None else None
+    has_guard_async_di = False
+    has_guard_gen_di = False
+    guard_has_non_app_di = False
+    if route_registry is not None:
+        for key in guard_di_keys:
+            plan = route_registry.get_plan(key)
+            is_app_only = _is_app_scoped_guard_key(
+                plan.scope_index,
+                plan.provider,
+                key,
+                app_scope_index=app_scope_index,
+                app_provider_keys=app_provider_keys,
+            )
+            has_guard_async_di = has_guard_async_di or plan.is_subgraph_async or plan.requires_thread
+            if not is_app_only:
+                guard_has_non_app_di = True
+                has_guard_gen_di = has_guard_gen_di or plan.is_subgraph_generator or plan.is_subgraph_context_aware
+    elif guard_di_keys:
+        guard_has_non_app_di = True
+
+    all_di_keys: list[DependencyKey] = [*handler_di_keys, *guard_di_keys]
+    provider_param_decls: tuple[ParamDeclaration, ...] = (
+        route_registry.collect_request_param_declarations(all_di_keys)
+        if (route_registry is not None and all_di_keys)
+        else ()
+    )
+    all_consumer_decls: list[ParamDeclaration] = [*handler_param_decls, *guard_param_decls, *provider_param_decls]
+    layer_parameters = ctx.bound_route.parameters if ctx.bound_route is not None else None
+    all_param_decls: tuple[ParamDeclaration, ...] = (
+        apply_layer_parameters(all_consumer_decls, layer_parameters) if layer_parameters else tuple(all_consumer_decls)
+    )
+    compiled_params: RequestParams | None = compile_request_params(all_param_decls) if all_param_decls else None
+    needs_path_params = compiled_params is not None and compiled_params.needs_path
+
+    guard_compiled_params: RequestParams | None = None
+    deferred_compiled_params: RequestParams | None = None
+    if ctx.guards and compiled_params is not None:
+        guard_provider_decls: tuple[ParamDeclaration, ...] = (
+            route_registry.collect_request_param_declarations(guard_di_keys)
+            if (route_registry is not None and guard_di_keys)
+            else ()
+        )
+        requested_guard_keys = {decl.param_key for decl in (*guard_param_decls, *guard_provider_decls)}
+        if requested_guard_keys:
+            guard_decls = tuple(
+                decl for decl in compiled_params.canonical_declarations if decl.param_key in requested_guard_keys
+            )
+            deferred_decls = tuple(
+                decl for decl in compiled_params.canonical_declarations if decl.param_key not in requested_guard_keys
+            )
+            guard_compiled_params = compile_request_params(guard_decls) if guard_decls else None
+            deferred_compiled_params = compile_request_params(deferred_decls) if deferred_decls else None
+        else:
+            deferred_compiled_params = compiled_params
+
+    effective_is_async = handler_is_async or has_async_di or has_async_guards or has_guard_async_di
+    resolved_sync_to_thread = (ctx.default_sync_to_thread if sync_to_thread is None else sync_to_thread) and (
+        not effective_is_async
+    )
+    compiled_plans = tuple(param_plans)
+    path_extractor = _compile_path_extractor(ctx.segments) if needs_path_params else None
+    guard_path_extractor = (
+        path_extractor if (guard_compiled_params is not None and guard_compiled_params.needs_path) else None
+    )
+    deferred_path_extractor = (
+        path_extractor if (deferred_compiled_params is not None and deferred_compiled_params.needs_path) else None
+    )
+    seed_request = (
+        route_registry is not None and Request in route_registry.providers and route_registry.providers[Request].is_seed
+    )
+    seed_route = (
+        ctx.bound_route is not None
+        and route_registry is not None
+        and Route in route_registry.providers
+        and route_registry.providers[Route].is_seed
+    )
+    guards_need_req_scope = (
+        guards_need_di_context
+        or guard_has_non_app_di
+        or any(
+            gp.is_security_guard
+            or gp.is_authorization_predicate
+            or any(
+                arg.kind in ("security_context", "principal", "authorization_snapshot", "di_context") for arg in gp.args
+            )
+            for gp in guard_plans
+        )
+    )
+    can_use_sync_fast = (
+        not has_async_di
+        and not has_gen_di
+        and not has_guard_async_di
+        and not has_guard_gen_di
+        and not guards_need_req_scope
+        and not has_di_context_param
+        and (
+            route_registry is None
+            or all(
+                _can_solve_subgraph_sync_fast(
+                    route_registry,
+                    key,
+                    req_scope_index=req_scope_index,
+                    handler_scope_index=handler_scope_index,
+                    app_scope_index=app_scope_index,
+                    app_providers=app_provider_keys,
+                )
+                for key in handler_di_keys
+            )
+        )
+    )
+    has_handler_scope = (
+        route_registry is not None
+        and handler_scope_index is not None
+        and (
+            has_di_context_param
+            or any(plan.kind == "di" and plan.scope_index == handler_scope_index for plan in compiled_plans)
+        )
+    )
+    has_req_scope = (
+        route_registry is not None
+        and req_scope_index is not None
+        and (has_di_context_param or guards_need_req_scope or has_di_params or has_handler_scope)
+    )
+
+    return _CompiledHandlerPlan(
+        handler=ctx.handler,
+        params=params,
+        has_params=has_params,
+        handler_is_async=handler_is_async,
+        effective_is_async=effective_is_async,
+        resolved_sync_to_thread=resolved_sync_to_thread,
+        status_code=ctx.status_code,
+        route_exception_context=ctx.route_exception_context,
+        compiled_plans=compiled_plans,
+        guard_plans=guard_plans,
+        route_registry=route_registry,
+        bound_app_ctx=bound_app_ctx,
+        req_scope_index=req_scope_index,
+        handler_scope_index=handler_scope_index,
+        has_di_params=has_di_params,
+        has_di_context_param=has_di_context_param,
+        has_async_di=has_async_di,
+        has_gen_di=has_gen_di,
+        can_use_sync_fast=can_use_sync_fast,
+        capture_response_status=_route_captures_response_status(
+            bound_app_ctx, route_registry, all_di_keys, has_di_context=has_di_context_param or guards_need_di_context
+        ),
+        seed_request=seed_request,
+        bound_route=ctx.bound_route,
+        seed_route=seed_route,
+        has_req_scope=has_req_scope,
+        has_handler_scope=has_handler_scope,
+        compiled_params=compiled_params,
+        guard_compiled_params=guard_compiled_params,
+        deferred_compiled_params=deferred_compiled_params,
+        path_extractor=path_extractor,
+        guard_path_extractor=guard_path_extractor,
+        deferred_path_extractor=deferred_path_extractor,
+    )
+
+
+def _is_app_scoped_guard_key(
+    scope_index: int,
+    provider: Provider,
+    key: DependencyKey,
+    *,
+    app_scope_index: int | None,
+    app_provider_keys: Mapping[DependencyKey, Provider] | None,
+) -> bool:
+    """Return True when a guard DI key resolves directly from the root app DIContext without a request scope."""
+    return (
+        app_scope_index is not None
+        and app_provider_keys is not None
+        and scope_index == app_scope_index
+        and app_provider_keys.get(key) is provider
+    )
+
+
+def _build_sync_fast_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
+    """Build an unguarded pure-sync fast-path invoker with compile-time bound extractors."""
+    registry = plan.route_registry
+    if not plan.has_di_params or registry is None:
+        return _build_no_di_flat_invoker(plan, "_invoke_sync_fast")
+
+    handler = plan.handler
+    compiled_plans = plan.compiled_plans
+    app_ctx = plan.bound_app_ctx
+    extract_validated = _bind_param_extractor(plan.compiled_params, plan.path_extractor)
+    req_idx = plan.req_scope_index
+    handler_idx = plan.handler_scope_index
+    seed_req = plan.seed_request
+    bound_route = plan.bound_route
+    seed_route = plan.seed_route
+
+    def _invoke_fast_di(
+        request: Request,
+        _h: Any = handler,
+        _plans: tuple[_ParamPlan, ...] = compiled_plans,
+        _extract: _ParamExtractor = extract_validated,
+        _reg: DIRegistry = registry,
+        _app_ctx: DIContext | None = app_ctx,
+        _req_idx: int | None = req_idx,
+        _h_idx: int | None = handler_idx,
+        _seed_req: bool = seed_req,
+        _bound_route: Route | None = bound_route,
+        _seed_route: bool = seed_route,
+    ) -> Any:
+        seeds = _build_request_seeds(
+            request,
+            seed_request=_seed_req,
+            bound_route=_bound_route,
+            seed_route=_seed_route,
+        )
+        call_args = _assemble_sync_fast_args(
+            _plans, request, _extract(request), _reg, _app_ctx, seeds, _req_idx, _h_idx
+        )
+        return _h(*call_args)
+
+    return _name_invoker(_invoke_fast_di, "_invoke_sync_fast")
+
+
+def _build_sync_fast_invoker(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
+    """Dispatch pure-sync fast-path invoker construction by guard presence."""
+    if plan.guard_plans:
+        return _build_sync_fast_guarded(plan)
+    return _build_sync_fast_unguarded(plan)
+
+
+def _build_sync_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
+    """Build a specialized unguarded scoped sync invoker by (has_req_scope, has_handler_scope)."""
+    handler = plan.handler
+    capture = plan.capture_response_status
+    default_status = plan.status_code
+    compiled_plans = plan.compiled_plans
+    app_ctx = plan.bound_app_ctx
+    registry = plan.route_registry
+    req_idx = plan.req_scope_index
+    handler_idx = plan.handler_scope_index
+    seed_req = plan.seed_request
+    bound_route = plan.bound_route
+    seed_route = plan.seed_route
+    extract = _bind_param_extractor(plan.compiled_params, plan.path_extractor)
+
+    if plan.has_req_scope and registry is not None and req_idx is not None:
+        if plan.has_handler_scope and handler_idx is not None:
+
+            def _invoke_req_handler(
+                request: Request,
+                _h: Any = handler,
+                _capture: bool = capture,
+                _status: int = default_status,
+                _plans: tuple[_ParamPlan, ...] = compiled_plans,
+                _extract: _ParamExtractor = extract,
+                _reg: DIRegistry = registry,
+                _app_ctx: DIContext | None = app_ctx,
+                _req_idx: int = req_idx,
+                _h_idx: int = handler_idx,
+                _seed_req: bool = seed_req,
+                _bound_route: Route | None = bound_route,
+                _seed_route: bool = seed_route,
+            ) -> Any:
+                validated = _extract(request)
+                seeds = _build_request_seeds(
+                    request,
+                    seed_request=_seed_req,
+                    bound_route=_bound_route,
+                    seed_route=_seed_route,
+                )
+                with (
+                    DIContext._create_fast(
+                        _reg,
+                        "request",
+                        _req_idx,
+                        parent=_app_ctx,
+                        seeds=seeds,
+                        request_params=validated,
+                    ) as req_ctx,
+                    DIContext._create_fast(_reg, "handler", _h_idx, parent=req_ctx) as handler_ctx,
+                ):
+                    result = _h(*_assemble_sync_args(_plans, request, validated, handler_ctx))
+                    if _capture:
+                        req_ctx.response_status = _direct_submit_status(result, _status)
+                    return result
+
+            return _name_invoker(_invoke_req_handler, "_invoke_sync_scoped")
+
+        def _invoke_req_only(
+            request: Request,
+            _h: Any = handler,
+            _capture: bool = capture,
+            _status: int = default_status,
+            _plans: tuple[_ParamPlan, ...] = compiled_plans,
+            _extract: _ParamExtractor = extract,
+            _reg: DIRegistry = registry,
+            _app_ctx: DIContext | None = app_ctx,
+            _req_idx: int = req_idx,
+            _seed_req: bool = seed_req,
+            _bound_route: Route | None = bound_route,
+            _seed_route: bool = seed_route,
+        ) -> Any:
+            validated = _extract(request)
+            seeds = _build_request_seeds(
+                request,
+                seed_request=_seed_req,
+                bound_route=_bound_route,
+                seed_route=_seed_route,
+            )
+            with DIContext._create_fast(
+                _reg,
+                "request",
+                _req_idx,
+                parent=_app_ctx,
+                seeds=seeds,
+                request_params=validated,
+            ) as req_ctx:
+                result = _h(*_assemble_sync_args(_plans, request, validated, req_ctx))
+                if _capture:
+                    req_ctx.response_status = _direct_submit_status(result, _status)
+                return result
+
+        return _name_invoker(_invoke_req_only, "_invoke_sync_scoped")
+
+    if plan.has_handler_scope and registry is not None and handler_idx is not None:
+
+        def _invoke_handler_only(
+            request: Request,
+            _h: Any = handler,
+            _plans: tuple[_ParamPlan, ...] = compiled_plans,
+            _extract: _ParamExtractor = extract,
+            _reg: DIRegistry = registry,
+            _app_ctx: DIContext | None = app_ctx,
+            _h_idx: int = handler_idx,
+        ) -> Any:
+            validated = _extract(request)
+            with DIContext._create_fast(
+                _reg, "handler", _h_idx, parent=_app_ctx, request_params=validated
+            ) as handler_ctx:
+                return _h(*_assemble_sync_args(_plans, request, validated, handler_ctx))
+
+        return _name_invoker(_invoke_handler_only, "_invoke_sync_scoped")
+
+    def _invoke_unscoped(
+        request: Request,
+        _h: Any = handler,
+        _plans: tuple[_ParamPlan, ...] = compiled_plans,
+        _extract: _ParamExtractor = extract,
+        _app_ctx: DIContext | None = app_ctx,
+    ) -> Any:
+        return _h(*_assemble_sync_args(_plans, request, _extract(request), _app_ctx))
+
+    return _name_invoker(_invoke_unscoped, "_invoke_sync_scoped")
+
+
+def _build_sync_scoped_invoker(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
+    """Dispatch scoped synchronous invoker construction by (has_guards, has_req_scope, has_handler_scope)."""
+    if plan.guard_plans:
+        return _build_sync_scoped_guarded(plan)
+    return _build_sync_scoped_unguarded(plan)
+
+
+def _build_async_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
+    """Build a specialized unguarded async invoker by (has_req_scope, has_handler_scope)."""
+    handler = plan.handler
+    capture = plan.capture_response_status
+    default_status = plan.status_code
+    handler_is_async = plan.handler_is_async
+    compiled_plans = plan.compiled_plans
+    app_ctx = plan.bound_app_ctx
+    registry = plan.route_registry
+    req_idx = plan.req_scope_index
+    handler_idx = plan.handler_scope_index
+    seed_req = plan.seed_request
+    bound_route = plan.bound_route
+    seed_route = plan.seed_route
+    extract = _bind_param_extractor(plan.compiled_params, plan.path_extractor)
+
+    if plan.has_req_scope and registry is not None and req_idx is not None:
+        if plan.has_handler_scope and handler_idx is not None:
+
+            async def _invoke_req_handler(
+                request: Request,
+                _h: Any = handler,
+                _capture: bool = capture,
+                _status: int = default_status,
+                _h_is_async: bool = handler_is_async,
+                _plans: tuple[_ParamPlan, ...] = compiled_plans,
+                _extract: _ParamExtractor = extract,
+                _reg: DIRegistry = registry,
+                _app_ctx: DIContext | None = app_ctx,
+                _req_idx: int = req_idx,
+                _h_idx: int = handler_idx,
+                _seed_req: bool = seed_req,
+                _bound_route: Route | None = bound_route,
+                _seed_route: bool = seed_route,
+            ) -> Any:
+                validated = _extract(request)
+                seeds = _build_request_seeds(
+                    request,
+                    seed_request=_seed_req,
+                    bound_route=_bound_route,
+                    seed_route=_seed_route,
+                )
+                async with (
+                    DIContext._create_fast(
+                        _reg,
+                        "request",
+                        _req_idx,
+                        parent=_app_ctx,
+                        seeds=seeds,
+                        request_params=validated,
+                    ) as req_ctx,
+                    DIContext._create_fast(_reg, "handler", _h_idx, parent=req_ctx) as handler_ctx,
+                ):
+                    result = _h(*(await _assemble_async_args(_plans, request, validated, handler_ctx)))
+                    if _h_is_async or inspect.isawaitable(result):
+                        result = await result
+                    if _capture:
+                        req_ctx.response_status = _direct_submit_status(result, _status)
+                    return result
+
+            return _name_invoker(_invoke_req_handler, "_invoke_compiled_async")
+
+        async def _invoke_req_only(
+            request: Request,
+            _h: Any = handler,
+            _capture: bool = capture,
+            _status: int = default_status,
+            _h_is_async: bool = handler_is_async,
+            _plans: tuple[_ParamPlan, ...] = compiled_plans,
+            _extract: _ParamExtractor = extract,
+            _reg: DIRegistry = registry,
+            _app_ctx: DIContext | None = app_ctx,
+            _req_idx: int = req_idx,
+            _seed_req: bool = seed_req,
+            _bound_route: Route | None = bound_route,
+            _seed_route: bool = seed_route,
+        ) -> Any:
+            validated = _extract(request)
+            seeds = _build_request_seeds(
+                request,
+                seed_request=_seed_req,
+                bound_route=_bound_route,
+                seed_route=_seed_route,
+            )
+            async with DIContext._create_fast(
+                _reg,
+                "request",
+                _req_idx,
+                parent=_app_ctx,
+                seeds=seeds,
+                request_params=validated,
+            ) as req_ctx:
+                result = _h(*(await _assemble_async_args(_plans, request, validated, req_ctx)))
+                if _h_is_async or inspect.isawaitable(result):
+                    result = await result
+                if _capture:
+                    req_ctx.response_status = _direct_submit_status(result, _status)
+                return result
+
+        return _name_invoker(_invoke_req_only, "_invoke_compiled_async")
+
+    if plan.has_handler_scope and registry is not None and handler_idx is not None:
+
+        async def _invoke_handler_only(
+            request: Request,
+            _h: Any = handler,
+            _h_is_async: bool = handler_is_async,
+            _plans: tuple[_ParamPlan, ...] = compiled_plans,
+            _extract: _ParamExtractor = extract,
+            _reg: DIRegistry = registry,
+            _app_ctx: DIContext | None = app_ctx,
+            _h_idx: int = handler_idx,
+        ) -> Any:
+            validated = _extract(request)
+            async with DIContext._create_fast(
+                _reg, "handler", _h_idx, parent=_app_ctx, request_params=validated
+            ) as handler_ctx:
+                result = _h(*(await _assemble_async_args(_plans, request, validated, handler_ctx)))
+                return await result if _h_is_async or inspect.isawaitable(result) else result
+
+        return _name_invoker(_invoke_handler_only, "_invoke_compiled_async")
+
+    use_async_assemble = plan.has_di_params and app_ctx is not None
+
+    async def _invoke_unscoped(
+        request: Request,
+        _h: Any = handler,
+        _h_is_async: bool = handler_is_async,
+        _plans: tuple[_ParamPlan, ...] = compiled_plans,
+        _extract: _ParamExtractor = extract,
+        _app_ctx: DIContext | None = app_ctx,
+        _use_async_di: bool = use_async_assemble,
+    ) -> Any:
+        validated = _extract(request)
+        call_args = (
+            await _assemble_async_args(_plans, request, validated, _app_ctx)
+            if _use_async_di
+            else _assemble_sync_args(_plans, request, validated, _app_ctx)
+        )
+        result = _h(*call_args)
+        return await result if _h_is_async or inspect.isawaitable(result) else result
+
+    return _name_invoker(_invoke_unscoped, "_invoke_compiled_async")
+
+
+def _build_compiled_async_invoker(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]:
+    """Dispatch compiled async invoker construction by (has_guards, has_req_scope, has_handler_scope)."""
+    if plan.guard_plans:
+        return _build_async_scoped_guarded(plan)
+    return _build_async_scoped_unguarded(plan)
+
+
+def _compile_handler_spec_core(
+    handler: Callable[..., Any],
+    *,
+    sync_to_thread: bool | None = None,
+    route: Route | None = None,
+    di_registry: DIRegistry | None = None,
+    app_di_context: DIContext | None = None,
+) -> HandlerSpec:
+    """Compile the core parameter, DI, and guard execution spec prior to optional protocol wrappers."""
+    resolved = _resolve_handler_context(
+        handler,
+        route=route,
+        di_registry=di_registry,
+        app_di_context=app_di_context,
+    )
+    plan = _plan_handler_compilation(resolved, sync_to_thread=sync_to_thread)
+
+    if not plan.has_params and not plan.guard_plans and plan.compiled_params is None:
+
+        def _invoke_no_args(_request: Any, _h: Any = plan.handler) -> Any:
+            return _h()
+
+        return HandlerSpec(
+            has_params=False,
+            is_async=plan.effective_is_async,
+            param_names=(),
+            invoker=_invoke_no_args,
+            sync_to_thread=plan.resolved_sync_to_thread,
+            status_code=plan.status_code,
+            exception_context=plan.route_exception_context,
+            arg_resolver=lambda _req: (),
+        )
+
+    if (
+        len(plan.compiled_plans) == 1
+        and plan.compiled_plans[0].kind == "request"
+        and not plan.guard_plans
+        and plan.compiled_params is None
+    ):
+        return HandlerSpec(
+            has_params=True,
+            is_async=plan.effective_is_async,
+            param_names=plan.params,
+            invoker=plan.handler,
+            sync_to_thread=plan.resolved_sync_to_thread,
+            status_code=plan.status_code,
+            exception_context=plan.route_exception_context,
+            arg_resolver=lambda req: (req,),
+        )
+
+    arg_resolver = _build_sync_arg_resolver(plan)
+
+    if plan.handler_is_async and not plan.has_di_params and not plan.has_di_context_param and not plan.guard_plans:
+        invoker = _build_no_di_flat_invoker(plan, "_invoke_async_no_di_flat")
+        is_async = True
+        use_sync_to_thread = False
+    elif not plan.effective_is_async and plan.can_use_sync_fast:
+        invoker = _build_sync_fast_invoker(plan)
+        is_async = False
+        use_sync_to_thread = plan.resolved_sync_to_thread
+    elif not plan.effective_is_async:
+        invoker = _build_sync_scoped_invoker(plan)
+        is_async = False
+        use_sync_to_thread = plan.resolved_sync_to_thread
+    else:
+        invoker = _build_compiled_async_invoker(plan)
+        is_async = True
+        use_sync_to_thread = False
+
+    return HandlerSpec(
+        has_params=plan.has_params,
+        is_async=is_async,
+        param_names=plan.params,
+        invoker=invoker,
+        sync_to_thread=use_sync_to_thread,
+        status_code=plan.status_code,
+        exception_context=plan.route_exception_context,
+        arg_resolver=arg_resolver,
+    )
+
+
+def _wrap_inertia_handler_spec(spec: HandlerSpec, inertia_plugin: Any, handler: Callable[..., Any]) -> HandlerSpec:
+    """Wrap a compiled HandlerSpec so InertiaResponse returns negotiate through InertiaPlugin middleware.
+
+    A handler whose return annotation rules out the plugin response type keeps its original spec. Under an
+    asynchronous SSR client a synchronous handler keeps its thread placement: a ``sync_to_thread`` handler
+    runs on the worker executor, any other handler runs inline, and only the SSR render is awaited on the loop.
+    """
+    response_cls: type = inertia_plugin.response_type
+    registered_route: Route | None = getattr(handler, "__vertebra_bound_route__", None)
+    if not _may_return_type(registered_route.handler if registered_route is not None else handler, response_cls):
+        return spec
+
+    base_invoker = spec.invoker
+    async_mw = inertia_plugin.async_middleware
+    sync_mw = inertia_plugin.sync_middleware
+
+    if spec.is_async or inertia_plugin.has_async_ssr:
+        base_is_async = spec.is_async
+        base_in_thread = spec.sync_to_thread
+
+        async def _invoke_inertia_async(request: Any) -> Any:
+            if base_is_async:
+                raw = await base_invoker(request)
+            elif base_in_thread:
+                raw = await asyncio.get_running_loop().run_in_executor(
+                    get_worker_executor(),
+                    functools.partial(contextvars.copy_context().run, base_invoker, request),
+                )
+            else:
+                raw = base_invoker(request)
+            if inspect.isawaitable(raw):
+                raw = await raw
+            if isinstance(raw, response_cls):
+                return await async_mw.process(request, raw)
+            return raw
+
+        return msgspec.structs.replace(
+            spec,
+            is_async=True,
+            sync_to_thread=False,
+            invoker=_invoke_inertia_async,
+        )
+
+    def _invoke_inertia_sync(request: Any) -> Any:
+        raw = base_invoker(request)
+        if isinstance(raw, response_cls):
+            return sync_mw.process(request, raw)
+        return raw
+
+    return msgspec.structs.replace(spec, invoker=_invoke_inertia_sync)
+
+
+def _may_return_type(handler: Callable[..., Any], target_cls: type) -> bool:
+    """Return False only when the handler return annotation rules out an instance of ``target_cls``.
+
+    A missing, ``Any``, or unresolvable annotation counts as able to return it.
+    """
+    try:
+        annotation = get_type_hints(handler, include_extras=True).get("return", Any)
+        return _annotation_admits_type(annotation, target_cls)
+    except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
+        return True
+
+
+def _annotation_admits_type(annotation: Any, target_cls: type) -> bool:
+    """Return True when a resolved annotation, union member, or ``Annotated`` base can hold ``target_cls``."""
+    annotation = unwrap_type_alias(annotation)
+    if annotation is Any:
+        return True
+    origin = get_origin(annotation)
+    if origin is None:
+        if isinstance(annotation, type):
+            return issubclass(annotation, target_cls) or issubclass(target_cls, annotation)
+        return True
+    if origin is Annotated:
+        return _annotation_admits_type(get_args(annotation)[0], target_cls)
+    if origin is Union or origin is types.UnionType:
+        return any(_annotation_admits_type(member, target_cls) for member in get_args(annotation))
+    if origin is Literal:
+        return any(isinstance(arg, target_cls) for arg in get_args(annotation))
+    if isinstance(origin, type):
+        return issubclass(target_cls, origin)
+    return True
+
+
+def _attach_route_content_type(spec: HandlerSpec, route: Route) -> HandlerSpec:
+    """Attach the route's content types and body encoder, decided once from ``media_type`` or the return annotation.
+
+    An explicit ``media_type`` wins; otherwise a ``str``, ``bytes``, ``AnyStr``, or all-``str``/``bytes``
+    ``Literal`` annotation (after unwrapping ``Annotated`` and PEP 695 ``TypeAliasType``) selects
+    ``text/plain``, and any other annotation except a ``Response`` selects ``application/json``.
+    An unannotated handler keeps sending no ``content-type`` for byte results. Both sync and async
+    dispatchers apply ``spec.content_type`` directly without wrapping ``spec.invoker``.
+    """
+    if route.media_type is not None:
+        content_type = _media_type_content_type(route.media_type)
+    else:
+        try:
+            annotation: Any = get_type_hints(route.handler, include_extras=True).get("return", inspect.Signature.empty)
+        except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
+            return spec
+        annotation = unwrap_type_alias(annotation)
+        if annotation is inspect.Signature.empty or _annotation_is_subclass(annotation, Response):
+            return spec
+        if annotation is AnyStr or _annotation_is_subclass(annotation, (str, bytes)):
+            content_type = _media_type_content_type(_TEXT_MEDIA_TYPE)
+        else:
+            content_type = _build_response_content_type(_JSON_MEDIA_TYPE)
+    return msgspec.structs.replace(spec, content_type=content_type)
+
+
+def _annotation_is_subclass(annotation: Any, target: type | tuple[type, ...]) -> bool:
+    """Return True when an annotation, its ``Annotated`` base, alias target, literal values, or union members match ``target``."""
+    annotation = unwrap_type_alias(annotation)
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        return _annotation_is_subclass(get_args(annotation)[0], target)
+    if origin is Union or origin is types.UnionType:
+        return all(_annotation_is_subclass(member, target) for member in get_args(annotation))
+    if origin is Literal:
+        args = get_args(annotation)
+        return bool(args) and all(isinstance(arg, target) for arg in args)
+    candidate = origin if origin is not None else annotation
+    return isinstance(candidate, type) and issubclass(candidate, target)
+
+
+def _resolve_bound_route(handler: Callable[..., Any], route: Route | None) -> Route | None:
+    registered_route: Route | None = getattr(handler, "__vertebra_bound_route__", None)
+    bound_route = route or registered_route
+    if bound_route is None:
+        attached_routes: Sequence[Route] = getattr(handler, "__vertebra_routes__", ())
+        if len(attached_routes) == 1:
+            bound_route = attached_routes[0]
+    return bound_route
+
+
+def _is_server_exception(exc: Exception) -> bool:
+    collapsed: BaseException = exc
+    while isinstance(collapsed, BaseExceptionGroup) and len(collapsed.exceptions) == 1:
+        collapsed = collapsed.exceptions[0]
+    return not isinstance(collapsed, (HTTPException, msgspec.ValidationError))
+
+
+_ROUTE_MW_BG_TASKS: contextvars.ContextVar[list[Any] | None] = contextvars.ContextVar(
+    "_vertebra_route_mw_bg_tasks",
+    default=None,
+)
+_ROUTE_MW_SPECIAL: contextvars.ContextVar[list[tuple[Response, Any, int]] | None] = contextvars.ContextVar(
+    "_vertebra_route_mw_special",
+    default=None,
+)
+
+
+_NON_AWAITABLE_TYPES = (dict, list, bytes, str, int, float, bool, type(None), Response)
+
+
+def _is_middleware_awaitable(raw: Any) -> bool:
+    """Preserve awaitable subclasses and metaclasses with custom equality."""
+    cls = type(raw)
+    return (type(cls) is not type or cls not in _NON_AWAITABLE_TYPES) and inspect.isawaitable(raw)
+
+
+def _needs_storage_resolution(raw: Any) -> bool:
+    """Only unloaded asynchronous storage requires a coroutine before middleware."""
+    return _is_async_storage_response(raw.content if _is_background_response(raw) else raw)
+
+
+async def _resolve_async_storage_for_middleware(
+    raw: Any,
+    request_id: int,
+    *,
+    background_tasks: list[Any] | None = None,
+) -> Any:
+    """Resolve an async StreamingStorageResponse (or BackgroundResponse wrapping one) into a Response."""
+    if _is_background_response(raw):
+        if not _is_async_storage_response(raw.content):
+            return raw
+        if background_tasks is not None:
+            background_tasks.extend(raw.iter_tasks())
+        sp_status, sp_headers, sp_body = await raw.content.to_async_fastpath_tuple()
+        sp_str_headers = _to_str_header_pairs(list(sp_headers)) if sp_headers else None
+        inner = (
+            Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
+            if isinstance(sp_body, memoryview)
+            else Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
+        )
+        return _apply_background_overrides(
+            inner,
+            status_code=raw.status_code,
+            headers=raw.headers,
+            request_id=request_id,
+        )
+    if _is_async_storage_response(raw):
+        sp_status, sp_headers, sp_body = await raw.to_async_fastpath_tuple()
+        sp_str_headers = _to_str_header_pairs(list(sp_headers)) if sp_headers else None
+        if isinstance(sp_body, memoryview):
+            return Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
+        return Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
+    return raw
+
+
+def _coerce_middleware_response(
+    raw: Any,
+    request_id: int,
+    *,
+    status_code: int = 200,
+    type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
+    background_tasks: list[Any] | None = None,
+) -> Response:
+    if _is_background_response(raw):
+        if background_tasks is not None:
+            background_tasks.extend(raw.iter_tasks())
+        effective_status = raw.status_code if raw.status_code is not None else status_code
+        inner = _coerce_middleware_response(
+            raw.content,
+            request_id,
+            status_code=effective_status,
+            type_encoders=type_encoders,
+            background_tasks=background_tasks,
+        )
+        return _apply_background_overrides(
+            inner,
+            status_code=raw.status_code,
+            headers=raw.headers,
+            request_id=request_id,
+        )
+    if isinstance(raw, Response):
+        if raw.request_id == 0:
+            raw.request_id = request_id
+        return raw
+    if isinstance(raw, bytes):
+        return Response(status=status_code, body=raw, request_id=request_id)
+    if isinstance(raw, _RAW_BUFFER_TYPES):
+        return Response.from_buffer(status_code, raw, None, request_id)
+    if isinstance(raw, str):
+        return Response(status=status_code, body=raw.encode("utf-8"), request_id=request_id)
+    if raw is None and status_code in {204, 304}:
+        return Response(status=status_code, body=b"", request_id=request_id)
+    unary_tuple = _extract_unary_tuple_response(raw)
+    if unary_tuple is not None:
+        tup_status, tup_headers, tup_body = unary_tuple
+        return Response(status=tup_status, body=tup_body, headers=tup_headers or None, request_id=request_id)
+    special = serialize_fastpath_special_result(raw, default_status=status_code)
+    if special is not None:
+        sp_status, sp_headers, sp_body = special
+        sp_str_headers = _to_str_header_pairs(list(sp_headers)) if sp_headers else None
+        if isinstance(sp_body, memoryview):
+            return Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
+        return Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
+    body = encode_json_bytes_with_encoders(raw, type_encoders)
+    return Response(
+        status=status_code,
+        body=body,
+        headers=[("content-type", "application/json")],
+        request_id=request_id,
+    )
+
+
+def _wrap_route_middleware_spec(
+    spec: HandlerSpec,
+    middlewares: tuple[Any, ...],
+    *,
+    raise_server_exceptions: bool = False,
+) -> HandlerSpec:
+    """Wrap a compiled HandlerSpec invoker with route, controller, and router middleware."""
+    base_invoker = spec.invoker
+    base_is_async = spec.is_async
+    base_in_thread = spec.sync_to_thread
+    status_code = spec.status_code
+    effective_ctx = spec.exception_context if spec.exception_context is not None else _DEFAULT_EXCEPTION_CONTEXT
+    type_encoders = effective_ctx.type_encoders
+    content_type = spec.content_type
+
+    async def _route_endpoint(request: Request) -> Response:
+        collected = _ROUTE_MW_BG_TASKS.get()
+        try:
+            if base_is_async:
+                raw = await base_invoker(request)
+            elif base_in_thread:
+                raw = await asyncio.get_running_loop().run_in_executor(
+                    get_worker_executor(),
+                    functools.partial(contextvars.copy_context().run, base_invoker, request),
+                )
+            else:
+                raw = base_invoker(request)
+            if _is_middleware_awaitable(raw):
+                raw = await raw
+            raw = _apply_content_type(raw, request.request_id, status_code, content_type, type_encoders)
+        except Exception as exc:
+            if raise_server_exceptions and _is_server_exception(exc):
+                raise
+            return cast(
+                "Response",
+                await handle_exception_async(
+                    exc,
+                    request,
+                    effective_ctx,
+                    coerce_response=functools.partial(
+                        _coerce_middleware_response,
+                        type_encoders=type_encoders,
+                        background_tasks=collected,
+                    ),
+                    run_before_send=False,
+                ),
+            )
+        if _needs_storage_resolution(raw):
+            raw = await _resolve_async_storage_for_middleware(raw, request.request_id, background_tasks=collected)
+        special_slot = _ROUTE_MW_SPECIAL.get()
+        if special_slot is not None:
+            candidate = raw
+            eff_status = status_code
+            bg_headers: Any = None
+            if _is_background_response(raw):
+                candidate = raw.content
+                if raw.status_code is not None:
+                    eff_status = raw.status_code
+                bg_headers = raw.headers
+            sentinel = _make_special_middleware_sentinel(candidate, request.request_id, status_code=eff_status)
+            if sentinel is not None:
+                if _is_background_response(raw) and collected is not None:
+                    collected.extend(raw.iter_tasks())
+                if bg_headers:
+                    sentinel = _apply_background_overrides(
+                        sentinel,
+                        status_code=eff_status,
+                        headers=bg_headers,
+                        request_id=request.request_id,
+                    )
+                special_slot.append((sentinel, candidate, eff_status))
+                return sentinel
+        return _coerce_middleware_response(
+            raw,
+            request.request_id,
+            status_code=status_code,
+            type_encoders=type_encoders,
+            background_tasks=collected,
+        )
+
+    compiled_chain = compile_middleware_chain(middlewares, _route_endpoint)
+
+    async def _invoke_route_middleware(request: Request) -> Any:
+        collected: list[Any] = []
+        special_slot: list[tuple[Response, Any, int]] = []
+        token = _ROUTE_MW_BG_TASKS.set(collected)
+        special_token = _ROUTE_MW_SPECIAL.set(special_slot)
+        try:
+            response: Any = await compiled_chain(request)
+            if special_slot and response is special_slot[-1][0]:
+                sentinel_resp, special_raw, _ = special_slot[-1]
+                response = _merge_special_response_headers(
+                    special_raw,
+                    status_code=sentinel_resp.status,
+                    extra_headers=list(sentinel_resp.headers),
+                )
+            elif _is_background_response(response):
+                response = _coerce_middleware_response(
+                    response,
+                    request.request_id,
+                    status_code=status_code,
+                    type_encoders=type_encoders,
+                    background_tasks=collected,
+                )
+        finally:
+            _ROUTE_MW_SPECIAL.reset(special_token)
+            _ROUTE_MW_BG_TASKS.reset(token)
+        if collected:
+            bg_cls = ensure_module("vertebra.framework.queues.background").BackgroundResponse
+            return bg_cls(content=response, background=tuple(collected))
+        return response
+
+    return msgspec.structs.replace(
+        spec,
+        is_async=True,
+        sync_to_thread=False,
+        invoker=_invoke_route_middleware,
+    )
+
+
+_CACHEABLE_FAST_TYPES: Final[tuple[type[Any], ...]] = (dict, list, str, bytes, int, float, bool)
+
+_UNCACHEABLE_RESPONSE_TYPE_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "ASGIFileResponse",
+        "ASGIStreamingResponse",
+        "ASGIStreamingSSEResponse",
+        "EventStream",
+        "FileResponse",
+        "PathSendResponse",
+        "SseResponse",
+        "StreamingResponse",
+        "StreamingStorageResponse",
+        "ZeroCopySendResponse",
+    }
+)
+
+
+def _resolve_route_cache(handler: Callable[..., Any], bound_route: Route | None) -> CompiledRouteCache | None:
+    """Resolve compiled route cache configuration from the handler or bound route."""
+    if bound_route is not None and bound_route.method == WEBSOCKET_METHOD:
+        return None
+    attached = getattr(handler, "__vertebra_response_cache__", None)
+    if isinstance(attached, CompiledRouteCache):
+        return attached
+    if bound_route is not None and bound_route.cache is not False:
+        config = ResponseCacheConfig()
+        return CompiledRouteCache(
+            config=config,
+            store=MemoryStore(),
+            expiration=bound_route.cache,
+            key_builder=bound_route.cache_key_builder or config.key_builder,
+        )
+    return None
+
+
+def _resolve_sync_memory_store(store: Any) -> tuple[Any, Any] | None:
+    """Return ``(backend, state)`` when ``store`` supports direct synchronous ``MemoryStore`` access."""
+    if not isinstance(store, MemoryStore) or store.driver is not None:
+        return None
+    store_type = type(store)
+    if (
+        store_type.get is not BaseKeyValueStore.get
+        or store_type.set is not BaseKeyValueStore.set
+        or store_type.delete is not BaseKeyValueStore.delete
+    ):
+        return None
+    instance_dict = getattr(store, "__dict__", None)
+    if instance_dict and ("get" in instance_dict or "set" in instance_dict or "delete" in instance_dict):
+        return None
+    cache = getattr(store, "_cache", None)
+    backend = getattr(cache, "_backend", None)
+    state = getattr(cache, "_state", None)
+    if backend is None or state is None or not hasattr(backend, "_get_sync"):
+        return None
+    return backend, state
+
+
+def _is_uncacheable_result(raw: Any, status_code: int) -> bool:
+    """Return True when ``raw`` is a stream, file, background, or offload return that must bypass caching."""
+    if raw is None or type(raw) in _CACHEABLE_FAST_TYPES or type(raw) is Response:
+        return False
+    if inspect.isgenerator(raw) or inspect.isasyncgen(raw) or isinstance(raw, AsyncIterable):
+        return True
+    if isinstance(raw, Iterator) and not isinstance(raw, (*_RAW_BUFFER_TYPES, str, Mapping, Sequence)):
+        return True
+    if isinstance(raw, (GrpcResponseStream, TopicSubscription, StreamingStorageResponse)):
+        return True
+    if isinstance(raw, tuple) and len(raw) == 3 and isinstance(raw[2], TopicSubscription):
+        return True
+    if _is_background_response(raw):
+        return True
+    if any(cls.__name__ in _UNCACHEABLE_RESPONSE_TYPE_NAMES for cls in type(raw).__mro__):
+        return True
+    return _extract_streaming_response(raw, default_status=status_code) is not None
+
+
+def _has_set_cookie_header(headers: Sequence[tuple[bytes, bytes]]) -> bool:
+    """Return True when any response header is ``set-cookie`` (case-insensitive)."""
+    return any(name.lower() == b"set-cookie" for name, _ in headers)
+
+
+def _resolve_cache_ttl(
+    expiration: CacheExpiration,
+    default_expiration: int,
+    request: Request,
+) -> int | timedelta | Literal[False] | None:
+    """Resolve effective TTL in seconds/timedelta, ``None`` for no expiry, or ``False`` to skip caching."""
+    if isinstance(expiration, bool):
+        return default_expiration if expiration else False
+    if expiration == CACHE_FOREVER:
+        return None
+    if isinstance(expiration, int):
+        return expiration
+    if callable(expiration):
+        resolved: Any = expiration(request)
+        if resolved is False:
+            return False
+        if resolved is True:
+            return default_expiration
+        if resolved is None or resolved == CACHE_FOREVER:
+            return None
+        if isinstance(resolved, (int, timedelta)):
+            return resolved
+    return False
+
+
+def _is_non_positive_ttl(ttl: int | timedelta) -> bool:
+    """Return True when ``ttl`` is zero or negative."""
+    if isinstance(ttl, timedelta):
+        return ttl.total_seconds() <= 0
+    return ttl <= 0
+
+
+def _decode_cached_envelope(raw_cached: Any) -> _CachedResponseEnvelope | None:
+    """Decode cached bytes into ``_CachedResponseEnvelope``, returning ``None`` on corrupt payloads."""
+    if not isinstance(raw_cached, (bytes, bytearray, memoryview)):
+        return None
+    try:
+        envelope = decode_cached_response(raw_cached)
+    except (msgspec.MsgspecError, TypeError, ValueError):
+        return None
+    if not (100 <= envelope.status <= 599):
+        return None
+    return envelope
+
+
+def _build_cached_hit_response(raw_cached: Any, request_id: int) -> Response | None:
+    """Reconstruct a native ``Response`` from valid cached bytes, or ``None`` when corrupt."""
+    envelope = _decode_cached_envelope(raw_cached)
+    if envelope is None:
+        return None
+    headers = list(envelope.headers) if envelope.headers else None
+    return Response(
+        status=envelope.status,
+        body=envelope.body,
+        headers=headers,
+        request_id=request_id,
+    )
+
+
+def _materialize_cached_response(
+    raw: Any,
+    request_id: int,
+    status_code: int,
+    content_type: ResponseContentType,
+    type_encoders: TypeEncoders,
+) -> Response:
+    """Materialize a cacheable handler result into a native ``Response`` with route content types."""
+    prepared = _apply_content_type(raw, request_id, status_code, content_type, type_encoders)
+    if prepared is None and status_code in {204, 304}:
+        return Response(status=status_code, body=b"", request_id=request_id)
+    return _materialize_response(prepared, request_id, status_code, type_encoders)
+
+
+def _prepare_cache_write(
+    raw: Any,
+    request: Request,
+    *,
+    status_code: int,
+    content_type: ResponseContentType,
+    type_encoders: TypeEncoders,
+    response_filter: Callable[[int], bool],
+    expiration: CacheExpiration,
+    default_expiration: int,
+) -> tuple[Any, bytes | None, int | timedelta | None]:
+    """Return ``(dispatch_value, encoded_payload, ttl)`` skipping uncacheable or filtered responses."""
+    if _is_uncacheable_result(raw, status_code):
+        return raw, None, None
+    response = _materialize_cached_response(
+        raw,
+        request.request_id,
+        status_code,
+        content_type,
+        type_encoders,
+    )
+    raw_headers = response.headers
+    if not response_filter(response.status) or _has_set_cookie_header(raw_headers):
+        return response, None, None
+    ttl = _resolve_cache_ttl(expiration, default_expiration, request)
+    if ttl is False or (ttl is not None and _is_non_positive_ttl(ttl)):
+        return response, None, None
+    str_headers = _to_str_header_pairs(raw_headers)
+    payload = encode_cached_response(response.status, str_headers, response.body)
+    return response, payload, ttl
+
+
+_CACHE_LOGGER = logging.getLogger(__name__)
+
+
+def _wrap_response_cache_spec(spec: HandlerSpec, route_cache: CompiledRouteCache) -> HandlerSpec:
+    """Wrap a compiled ``HandlerSpec`` invoker with sync-memory or async store response caching."""
+    base_invoker = spec.invoker
+    base_is_async = spec.is_async
+    base_in_thread = spec.sync_to_thread
+    status_code = spec.status_code
+    content_type = spec.content_type
+    type_encoders = spec.exception_context.type_encoders if spec.exception_context is not None else None
+    config = route_cache.config
+    store = route_cache.store
+    expiration = route_cache.expiration
+    key_builder = route_cache.key_builder
+    response_filter = config.cache_response_filter
+    default_expiration = config.default_expiration
+
+    sync_memory = None if base_is_async else _resolve_sync_memory_store(store)
+    if sync_memory is not None:
+        memory_backend, memory_state = sync_memory
+
+        def _invoke_cached_sync(request: Request) -> Any:
+            key = key_builder(request)
+            raw_cached = memory_backend._get_sync(key)
+            if raw_cached is not None:
+                cached_resp = _build_cached_hit_response(raw_cached, request.request_id)
+                if cached_resp is not None:
+                    return cached_resp
+                try:
+                    memory_state.delete(key)
+                except Exception:
+                    _CACHE_LOGGER.debug("Failed to delete malformed cached response for %r", key, exc_info=True)
+            raw = base_invoker(request)
+            result, payload, ttl = _prepare_cache_write(
+                raw,
+                request,
+                status_code=status_code,
+                content_type=content_type,
+                type_encoders=type_encoders,
+                response_filter=response_filter,
+                expiration=expiration,
+                default_expiration=default_expiration,
+            )
+            if payload is not None:
+                memory_state.set(key, payload, ttl_seconds(ttl) if ttl is not None else None)
+            return result
+
+        return msgspec.structs.replace(
+            spec,
+            invoker=_name_invoker(_invoke_cached_sync, "_invoke_cached_sync"),
+            arg_resolver=None,
+        )
+
+    async def _invoke_cached_async(request: Request) -> Any:
+        key = key_builder(request)
+        raw_cached = await store.get(key)
+        if raw_cached is not None:
+            cached_resp = _build_cached_hit_response(raw_cached, request.request_id)
+            if cached_resp is not None:
+                return cached_resp
+            try:
+                await store.delete(key)
+            except Exception:
+                _CACHE_LOGGER.debug("Failed to delete malformed cached response for %r", key, exc_info=True)
+        if base_is_async:
+            raw = await base_invoker(request)
+        elif base_in_thread:
+            raw = await asyncio.get_running_loop().run_in_executor(
+                get_worker_executor(),
+                functools.partial(contextvars.copy_context().run, base_invoker, request),
+            )
+        else:
+            raw = base_invoker(request)
+        if inspect.isawaitable(raw):
+            raw = await raw
+        result, payload, ttl = _prepare_cache_write(
+            raw,
+            request,
+            status_code=status_code,
+            content_type=content_type,
+            type_encoders=type_encoders,
+            response_filter=response_filter,
+            expiration=expiration,
+            default_expiration=default_expiration,
+        )
+        if payload is not None:
+            await store.set(key, payload, expires_in=ttl)
+        return result
+
+    return msgspec.structs.replace(
+        spec,
+        is_async=True,
+        sync_to_thread=False,
+        invoker=_name_invoker(_invoke_cached_async, "_invoke_cached_async"),
+        arg_resolver=None,
+    )

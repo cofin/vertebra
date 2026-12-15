@@ -12,7 +12,7 @@ from vertebra.framework.auth.oauth_accounts.models import (
     UnlinkOutcome,
 )
 from vertebra.framework.auth.oauth_accounts.tokens import StoredProviderTokens
-from vertebra.framework.security._crypto import ProtectedSecret
+from vertebra.framework.security.crypto import ProtectedSecret
 
 __all__ = ("OAuthAccountStore", "OAuthTokenClient")
 

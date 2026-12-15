@@ -16,8 +16,6 @@ import anyio
 import msgspec
 
 from vertebra.agent.confirmation import ConfirmationGate
-from vertebra.agent.core._stream_host import StreamHostMixin
-from vertebra.agent.core._validation import match_allowed_host, origin_allowed
 from vertebra.agent.core.context import (
     AgentContext,
     LoweredHeaders,
@@ -46,7 +44,8 @@ from vertebra.agent.core.schema import Tool, ToolArgumentError, ToolExposure, To
 from vertebra.agent.core.sse import SseEventIdSequence, SseStreamBroker
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
-from vertebra.agent.mcp._catalog_pages import CatalogPageCache
+from vertebra.agent.core.stream_host import StreamHostMixin
+from vertebra.agent.core.validation import match_allowed_host, origin_allowed
 from vertebra.agent.mcp._core.base import (
     CACHEABLE_METHODS,
     CONFIRMATION_CONTEXT_KEY,
@@ -68,6 +67,7 @@ from vertebra.agent.mcp._core.streams import PendingServerRequest, StreamHandler
 from vertebra.agent.mcp._core.subscriptions import ListenRegistration, SubscriptionHandlers
 from vertebra.agent.mcp._core.tasks import TaskHandlers
 from vertebra.agent.mcp._core.tools import ToolHandlers
+from vertebra.agent.mcp.catalog_pages import CatalogPageCache
 from vertebra.agent.mcp.controllers import coerce_prompt_messages
 from vertebra.agent.mcp.extensions import ExtensionBinding, MCPExtensionRegistry
 from vertebra.agent.mcp.models import (

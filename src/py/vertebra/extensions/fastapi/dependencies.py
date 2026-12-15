@@ -10,7 +10,7 @@ from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
 import anyio.to_thread
 import msgspec
 
-from vertebra.server._fastpath_core import UNSET_DEFAULT, resolve_scalar_query_converter
+from vertebra.server.routing.compiled import UNSET_DEFAULT, resolve_scalar_query_converter
 from vertebra.utils.type_guards import (
     is_async_generator_callable,
     is_coroutine_callable,

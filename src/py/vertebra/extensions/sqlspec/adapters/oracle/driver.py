@@ -15,8 +15,6 @@ from sqlspec.storage import StorageBridgeJob
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.oracle.core import OracleCore
 from vertebra.db.rls import TenantPredicate
-from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
-from vertebra.extensions.sqlspec._driver.projection import JsonMode, WireFormat, raw_result, validate_projection
 from vertebra.extensions.sqlspec.adapters.oracle._typing import (
     OracleAsyncSessionlessTransactionContext,
     OracleSyncSessionlessTransactionContext,
@@ -32,6 +30,8 @@ from vertebra.extensions.sqlspec.adapters.oracle.data_dictionary import (
     OracleAsyncDataDictionary,
     OracleSyncDataDictionary,
 )
+from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
+from vertebra.extensions.sqlspec.driver.projection import JsonMode, WireFormat, raw_result, validate_projection
 from vertebra.utils.module_loader import import_optional_attr
 
 if TYPE_CHECKING:

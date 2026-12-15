@@ -12,11 +12,10 @@ from anyio import Event, create_task_group
 from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
 from vertebra._sybase import AsyncSybaseClient, SyncSybaseClient
 from vertebra._vertebra import NotFoundError, NotSupportedError, OperationalError, PoolExhaustedError
-from vertebra.db.adapters.sybase._async import AsyncSybaseDriver
-from vertebra.db.adapters.sybase._base import _SybaseDriverBase
-from vertebra.db.adapters.sybase._sync import SyncSybaseDriver
+from vertebra.db.adapters.sybase import AsyncSybaseDriver, SyncSybaseDriver
 from vertebra.db.adapters.sybase.config import SYBASE_DIALECT_TAG, SybaseConfig
 from vertebra.db.adapters.sybase.core import SybaseCore
+from vertebra.db.adapters.sybase.driver import _SybaseDriverBase
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._sync import SyncDatabaseDriver

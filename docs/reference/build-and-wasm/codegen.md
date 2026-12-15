@@ -7,7 +7,7 @@ Generators that turn Python routes and schemas into TypeScript types, validators
       heading_level: 4
       members: false
 
-::: vertebra.build.codegen._typescript.TypeScriptGenerator
+::: vertebra.build.codegen.typescript.TypeScriptGenerator
     options:
       heading_level: 3
 

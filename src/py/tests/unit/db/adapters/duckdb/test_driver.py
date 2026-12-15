@@ -18,8 +18,8 @@ import pytest
 
 import vertebra._duckdb as native_duckdb_mod
 import vertebra._vertebra as native_core_mod
-import vertebra.db.adapters.duckdb._async as duckdb_async_mod
-import vertebra.db.adapters.duckdb._base as duckdb_base_mod
+import vertebra.db.adapters.duckdb.driver as duckdb_async_mod
+import vertebra.db.adapters.duckdb.driver as duckdb_base_mod
 from tests.unit.db._doubles import CountingClient, settle
 from vertebra._duckdb import AsyncDuckDBClient, SyncDuckDBClient
 from vertebra.db import (

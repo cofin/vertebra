@@ -26,7 +26,7 @@ from vertebra.db import (
     AsyncCloudSQLDialer,
     CloudSQLInstanceURI,
 )
-from vertebra.db.dialer import (
+from vertebra.db.cloud import (
     AsyncAWSAuroraDSQLDialer,
     AsyncAWSRDSDialer,
     AsyncAzureEntraDialer,
@@ -34,8 +34,14 @@ from vertebra.db.dialer import (
     SyncAWSRDSDialer,
     SyncAzureEntraDialer,
 )
-from vertebra.db.dialer.alloydb import AlloyDBAuthType, AlloyDBConfig, SyncAlloyDBDialer
-from vertebra.db.dialer.cloudsql import CloudSQLConfig, EphemeralCertBundle, SyncCloudSQLDialer
+from vertebra.db.cloud.gcp import (
+    AlloyDBAuthType,
+    AlloyDBConfig,
+    CloudSQLConfig,
+    EphemeralCertBundle,
+    SyncAlloyDBDialer,
+    SyncCloudSQLDialer,
+)
 from vertebra.storage import GcpTokenSnapshot
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -614,7 +620,7 @@ def test_vertebra_db_lazy_cloud_dialer_resolution_in_fresh_interpreter() -> None
     script = (
         "import sys\n"
         "import vertebra.db\n"
-        "for mod in ('vertebra.db.dialer', 'vertebra.db.dialer.aws', 'vertebra.db.dialer.azure'):\n"
+        "for mod in ('vertebra.db.cloud', 'vertebra.db.cloud.aws', 'vertebra.db.cloud.azure'):\n"
         "    assert mod not in sys.modules, f'{mod} loaded eagerly'\n"
         "from vertebra.db import (\n"
         "    SyncAWSRDSDialer,\n"
@@ -637,8 +643,8 @@ def test_vertebra_db_lazy_cloud_dialer_resolution_in_fresh_interpreter() -> None
         "for name, obj in expected.items():\n"
         "    assert name in vertebra.db.__all__\n"
         "    assert getattr(vertebra.db, name) is obj\n"
-        "assert 'vertebra.db.dialer.aws' in sys.modules\n"
-        "assert 'vertebra.db.dialer.azure' in sys.modules\n"
+        "assert 'vertebra.db.cloud.aws' in sys.modules\n"
+        "assert 'vertebra.db.cloud.azure' in sys.modules\n"
         "assert aws_rds_root_ca_pem().startswith('-----BEGIN CERTIFICATE-----')\n"
     )
     proc = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True, timeout=30)

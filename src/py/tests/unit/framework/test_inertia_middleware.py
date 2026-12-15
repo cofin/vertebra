@@ -11,7 +11,7 @@ import pytest
 from vertebra._vertebra import Request
 from vertebra.framework import Vertebra
 from vertebra.framework.di import TypeDependency
-from vertebra.framework.inertia import (
+from vertebra.framework.frontend.inertia import (
     AsyncInertiaMiddleware,
     DeepMergeProp,
     DeferredProp,
@@ -27,7 +27,7 @@ from vertebra.framework.inertia import (
     SyncInertiaMiddleware,
     inertia,
 )
-from vertebra.framework.ssr import (
+from vertebra.framework.frontend.ssr import (
     AsyncSSRClient,
     CircuitBreakerOpenError,
     CircuitState,
@@ -37,8 +37,8 @@ from vertebra.framework.ssr import (
     SSRResult,
     SyncSSRClient,
 )
-from vertebra.server._dispatch import shutdown_worker_executor
-from vertebra.server._handler_spec import HandlerSpec, compile_handler_spec
+from vertebra.server.dispatch.batch import shutdown_worker_executor
+from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_spec
 from vertebra.server.responses import _materialize_response
 from vertebra.utils.serializers import decode_json
 

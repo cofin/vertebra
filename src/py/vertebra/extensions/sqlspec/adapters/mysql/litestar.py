@@ -6,12 +6,12 @@ from typing import Any, ClassVar, NotRequired
 from sqlspec.config import LitestarConfig
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore
 
-from vertebra.extensions.sqlspec._litestar import AdapterLitestarStore
 from vertebra.extensions.sqlspec.adapters.mysql.core import (
     is_mysql_table_missing,
     mysql_index_options,
     mysql_table_options,
 )
+from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore
 
 __all__ = ("MySQLLitestarConfig", "MySQLLitestarStore")
 

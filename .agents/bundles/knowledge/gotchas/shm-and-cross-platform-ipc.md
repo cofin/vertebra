@@ -36,7 +36,7 @@ sources:
     resource: repo:src/rs/vertebra-py/src/router.rs::PyRouter
     title: Python binding to the shared Rust router
   - id: handler-id
-    resource: repo:src/py/vertebra/server/_routing.py::make_handler_id
+    resource: repo:src/py/vertebra/server/routing/paths.py::make_handler_id
     title: FNV-1a handler identity
   - id: src-vertebra-core-src-bridge-rs
     resource: repo:src/rs/vertebra-core/src/bridge/mod.rs
@@ -151,4 +151,4 @@ Provenance sources: [^src-vertebra-http-src-dispatcher-shm-rs].
 [^src-vertebra-http-src-routing-rs]: `src/rs/vertebra-http/src/routing.rs` — Rust implementation module (src/rs/vertebra-http/src/routing.rs).
 [^src-vertebra-http-src-dispatcher-shm-rs]: `src/rs/vertebra-http/src/dispatcher/shm.rs` — Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm.rs).
 [^py-router]: `src/rs/vertebra-py/src/router.rs::PyRouter` — Python binding to the shared Rust router.
-[^handler-id]: `src/py/vertebra/server/_routing.py::make_handler_id` — FNV-1a handler identity.
+[^handler-id]: `src/py/vertebra/server/routing/paths.py::make_handler_id` — FNV-1a handler identity.

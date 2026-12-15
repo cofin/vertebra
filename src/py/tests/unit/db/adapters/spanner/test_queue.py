@@ -43,7 +43,7 @@ from vertebra.framework.queues import (
     SpannerQueueBackend,
     TaskEnvelope,
 )
-from vertebra.framework.queues.backends import SpannerQueueBackend as ExportedSpannerQueueBackend
+from vertebra.framework.queues.backends.core import SpannerQueueBackend as ExportedSpannerQueueBackend
 from vertebra.typing import (
     ImproperConfigurationError,
     MissingDependencyError,

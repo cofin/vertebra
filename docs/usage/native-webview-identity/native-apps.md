@@ -17,7 +17,7 @@ authenticated HTTP route using `WebSocketConnectTokenService` or
 ```python
 from datetime import timedelta
 
-from vertebra.framework.realtime_auth import WebViewOriginPolicy
+from vertebra.framework.realtime.auth import WebViewOriginPolicy
 from vertebra.framework.security import (
     MemoryWebSocketConnectTokenStore,
     WebSocketConnectTokenIssuer,

@@ -19,10 +19,10 @@ sources:
     resource: repo:src/py/vertebra/db/adapters/redis/config.py::RedisConfig
     title: Redis URL validation, memory rejection, Azure Entra scope, and cluster/sentinel topologies
   - id: redis-sync-py
-    resource: repo:src/py/vertebra/db/adapters/redis/_sync.py::SyncRedisDriver
+    resource: repo:src/py/vertebra/db/adapters/redis/driver.py::SyncRedisDriver
     title: Sync/async Redis driver layout, slot_map, and Sentinel rediscovery
   - id: resp-py
-    resource: repo:src/py/vertebra/db/driver/_resp.py::ClusterRedirect
+    resource: repo:src/py/vertebra/db/driver/resp.py::ClusterRedirect
     title: Shared RESP3 cluster redirect, CRC16-XMODEM slot, and RESP3Error primitives
   - id: redis-client-core-rs
     resource: repo:src/rs/vertebra-resp/src/client.rs::RespEngine
@@ -31,14 +31,14 @@ sources:
     resource: repo:src/rs/vertebra-redis/src/pubsub.rs::AsyncRedisListener
     title: Dedicated socket pub/sub listener and multiplexed push streaming
   - id: redis-queue-py
-    resource: repo:src/py/vertebra/framework/queues/redis.py::RedisQueueBackend
+    resource: repo:src/py/vertebra/framework/queues/backends/redis.py::RedisQueueBackend
     title: Redis Streams consumer groups and sorted-set delayed task scheduling
 ---
 
 # Redis Native Driver Limitations
 
 <!-- truth: start -->
-- Adapter layout and shared RESP3 primitives: `SyncRedisDriver` (`_sync.py`) and `AsyncRedisDriver` (`_async.py`) sit behind `driver.py` as a barrel and share `ClusterRedirect`, `PubSubMessage`, `NON_KEY_COMMANDS`, `crc16_xmodem`, `hash_slot`, `parse_cluster_redirect`, and `RESP3Error` (subclassing `DatabaseError`) from `vertebra.db.driver._resp` [^redis-sync-py] [^resp-py].
+- Adapter layout and shared RESP3 primitives: `SyncRedisDriver` and `AsyncRedisDriver` live in `driver.py` and share `ClusterRedirect`, `PubSubMessage`, `NON_KEY_COMMANDS`, `crc16_xmodem`, `hash_slot`, `parse_cluster_redirect`, and `RESP3Error` (subclassing `DatabaseError`) from `vertebra.db.driver.resp` [^redis-sync-py] [^resp-py].
 - Cluster `slot_map` snapshot semantics: `SyncRedisDriver.slot_map` and `AsyncRedisDriver.slot_map` delegate to `SyncRedisClient.slot_map()` / `AsyncRedisClient.slot_map()`, returning `dict[int, tuple[str, int]]` from `slot_map.snapshot()` (`{}` under standalone mode or before cluster slot topology discovery completes) [^redis-sync-py].
 - Sentinel rediscovery settings preservation: `discover_sentinel_master` queries `sentinel_nodes` using `sentinel_cfg` (`rediss://` or `redis://`, `client_name`, `protocol`) and rebuilds the primary client preserving TLS (`uses_tls`), client tracking/caching, protocol, and `effective_database_token_provider` (`AzureEntraTokenProvider` normalized with `AZURE_REDIS_SCOPE` / `GcpTokenCache`), raising `ImproperConfigurationError` from the last exception when every Sentinel fails; Sentinel probe connections do not forward primary auth/token credentials when querying `SENTINEL get-master-addr-by-name`, and `SyncRedisDriver.discover_sentinel_master` constructs `new_client` from `client_config` before refreshing `_client_token` via `resolve_sync()` (whereas `AsyncRedisDriver` passes `resolved_password=` directly to `_create_client`) [^redis-sync-py] [^redis-config-py].
 - Dedicated pub/sub listener sockets: Pub/Sub connections cannot interleave ordinary key-value data commands (`GET`, `SET`, `DEL`); `SyncRedisListener` and `AsyncRedisListener` allocate dedicated TCP or Unix socket connections isolated from command connection pools [^redis-pubsub-rs].
@@ -57,8 +57,8 @@ sources:
 - **Script Caching Discipline**: Lua scripts execute via `EVALSHA` and fall back to `EVAL` upon encountering `NOSCRIPT`; ephemeral servers or flushed script caches incur a one-round-trip script upload penalty.
 
 [^redis-config-py]: `src/py/vertebra/db/adapters/redis/config.py::RedisConfig` — Redis URL validation, memory rejection, Azure Entra scope, and cluster/sentinel topologies.
-[^redis-sync-py]: `src/py/vertebra/db/adapters/redis/_sync.py::SyncRedisDriver` — Sync/async Redis driver layout, `slot_map`, and Sentinel rediscovery.
-[^resp-py]: `src/py/vertebra/db/driver/_resp.py::ClusterRedirect` — Shared RESP3 cluster redirect, CRC16-XMODEM slot, and `RESP3Error` primitives.
+[^redis-sync-py]: `src/py/vertebra/db/adapters/redis/driver.py::SyncRedisDriver` — Sync/async Redis driver layout, `slot_map`, and Sentinel rediscovery.
+[^resp-py]: `src/py/vertebra/db/driver/resp.py::ClusterRedirect` — Shared RESP3 cluster redirect, CRC16-XMODEM slot, and `RESP3Error` primitives.
 [^redis-client-core-rs]: `src/rs/vertebra-resp/src/client.rs::RespEngine` — Pure-Rust RESP3 client engine and EVALSHA-to-EVAL script fallback.
 [^redis-pubsub-rs]: `src/rs/vertebra-redis/src/pubsub.rs::AsyncRedisListener` — Dedicated socket pub/sub listener and multiplexed push streaming.
-[^redis-queue-py]: `src/py/vertebra/framework/queues/redis.py::RedisQueueBackend` — Redis Streams consumer groups and sorted-set delayed task scheduling.
+[^redis-queue-py]: `src/py/vertebra/framework/queues/backends/redis.py::RedisQueueBackend` — Redis Streams consumer groups and sorted-set delayed task scheduling.

@@ -1,4 +1,4 @@
-"""Tests for precompiled guard bindings and centralized exception handling in vertebra.server._dispatch."""
+"""Tests for precompiled guard bindings and centralized exception handling in vertebra.server.dispatch.batch."""
 
 import inspect
 import logging
@@ -12,12 +12,11 @@ import pytest
 
 from vertebra._vertebra import Request, Response, init_transport
 from vertebra._vertebra import TestResponseSink as NativeSink
-from vertebra.framework._exceptions import HTTPException, NotFoundException
-from vertebra.framework._router import Route, get, post
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import CaptiveDependencyError, Dependency, DependencyKey, DIContext, DIScopeError, Provider
-from vertebra.framework.htmx import HTMXResponse
-from vertebra.framework.inertia import InertiaConfig, InertiaPlugin, InertiaResponse, inertia
+from vertebra.framework.exceptions import HTTPException, NotFoundException
+from vertebra.framework.frontend.htmx import HTMXResponse
+from vertebra.framework.frontend.inertia import InertiaConfig, InertiaPlugin, InertiaResponse, inertia
 from vertebra.framework.params import (
     FromHeader,
     HeaderParameter,
@@ -26,12 +25,16 @@ from vertebra.framework.params import (
     QueryParameter,
 )
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsPlugin
+from vertebra.framework.routing.router import Route, get, post
 from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin
-from vertebra.server import _dispatch, _guards, _handler_spec, responses
-from vertebra.server._dispatch import BatchDispatchPlan, dispatch_batch
-from vertebra.server._exception_policy import ExceptionDispatchContext, handle_exception_sync
-from vertebra.server._handler_spec import HandlerSpec, compile_handler_spec
-from vertebra.server._loops import EventLoopPool
+from vertebra.server import responses
+from vertebra.server.dispatch import batch as _dispatch
+from vertebra.server.dispatch import guards as _guards
+from vertebra.server.dispatch import handlers as _handler_spec
+from vertebra.server.dispatch.batch import BatchDispatchPlan, dispatch_batch
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, handle_exception_sync
+from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_spec
+from vertebra.server.loops import EventLoopPool
 from vertebra.utils.serializers import decode_json
 
 EXCEPTION_LOGGER = "vertebra.server.exceptions"

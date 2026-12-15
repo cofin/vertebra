@@ -35,8 +35,7 @@ from vertebra._vertebra import (
     InterfaceError,
     NotSupportedError,
 )
-from vertebra.db.adapters.postgres._async import AsyncPostgreSQLDriver
-from vertebra.db.adapters.postgres._sync import SyncPostgreSQLDriver
+from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.postgres.pipeline import (
     AsyncPostgresPipeline,

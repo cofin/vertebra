@@ -7,13 +7,6 @@ from sqlspec.core import StatementConfig
 
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
-from vertebra.extensions.sqlspec._driver import (
-    AsyncAdapterConfig,
-    InitializedConnections,
-    LazyStoreAttr,
-    SyncAdapterConfig,
-    _AdapterLifecycleMixin,
-)
 from vertebra.extensions.sqlspec.adapters.mssql._typing import (
     MSSQLAsyncConnectionContext,
     MSSQLAsyncSessionContext,
@@ -25,6 +18,13 @@ from vertebra.extensions.sqlspec.adapters.mssql._typing import (
 )
 from vertebra.extensions.sqlspec.adapters.mssql.core import build_connection_config
 from vertebra.extensions.sqlspec.adapters.mssql.driver import MSSQLAsyncDriver, MSSQLSyncDriver
+from vertebra.extensions.sqlspec.driver import (
+    AsyncAdapterConfig,
+    InitializedConnections,
+    LazyStoreAttr,
+    SyncAdapterConfig,
+    _AdapterLifecycleMixin,
+)
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = ("MSSQLAsyncConfig", "MSSQLSyncConfig")

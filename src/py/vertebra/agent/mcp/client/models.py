@@ -8,16 +8,15 @@ from urllib.parse import urlsplit
 
 import msgspec
 
-from vertebra.agent.core._async import aclose_quietly, maybe_await
-from vertebra.agent.core._validation import (
+from vertebra.agent.core.awaitables import aclose_quietly, maybe_await
+from vertebra.agent.core.context import current_agent_context
+from vertebra.agent.core.jsonrpc import callable_shape
+from vertebra.agent.core.validation import (
     is_disallowed_ip,
     match_allowed_host,
     parse_literal_ip,
     validate_allowed_host_patterns,
 )
-from vertebra.agent.core.context import current_agent_context
-from vertebra.agent.core.jsonrpc import callable_shape
-from vertebra.agent.mcp._sse_text import sse_events
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, SESSION_PROTOCOL_VERSIONS
 from vertebra.agent.mcp.mrtr import MCPInputRequest, check_request, check_response
 from vertebra.agent.mcp.protocol import (
@@ -27,6 +26,7 @@ from vertebra.agent.mcp.protocol import (
     encode_mcp_header_value,
 )
 from vertebra.agent.mcp.protocol import MCP_NAME_FIELDS as CORE_NAME_FIELDS
+from vertebra.agent.mcp.sse_text import sse_events
 from vertebra.telemetry.genai import inject_w3c_trace_context
 from vertebra.utils.http_client import HttpResponseStream
 from vertebra.utils.serializers import decode_json

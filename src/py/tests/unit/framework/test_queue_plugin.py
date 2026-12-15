@@ -6,10 +6,8 @@ from typing import Any, cast
 import pytest
 
 from vertebra import Vertebra
-from vertebra.framework.channels import ChannelBus
 from vertebra.framework.di import DIContext, Provider, TypeDependency
 from vertebra.framework.email import EmailConfig, EmailMessage, EmailPlugin, EmailReceipt, EmailService
-from vertebra.framework.procedures import ProcedureRouter, mutation, query
 from vertebra.framework.queues import (
     CronSchedule,
     MemoryQueueBackend,
@@ -20,13 +18,15 @@ from vertebra.framework.queues import (
     TaskRetryPolicy,
     task,
 )
-from vertebra.framework.queues.backends import SharedQueueBackend
-from vertebra.framework.queues.oracle import OracleQueueBackend
-from vertebra.framework.queues.postgres import PostgreSQLQueueBackend
-from vertebra.framework.queues.redis import RedisQueueBackend
+from vertebra.framework.queues.backends.core import SharedQueueBackend
+from vertebra.framework.queues.backends.oracle import OracleQueueBackend
+from vertebra.framework.queues.backends.postgres import PostgreSQLQueueBackend
+from vertebra.framework.queues.backends.redis import RedisQueueBackend
+from vertebra.framework.queues.backends.spanner import SpannerQueueBackend
+from vertebra.framework.queues.backends.valkey import ValkeyQueueBackend
 from vertebra.framework.queues.service import enqueue
-from vertebra.framework.queues.spanner import SpannerQueueBackend
-from vertebra.framework.queues.valkey import ValkeyQueueBackend
+from vertebra.framework.realtime.channels import ChannelBus
+from vertebra.framework.routing.procedures import ProcedureRouter, mutation, query
 from vertebra.framework.stores import KeyValueStore, NamespacedStore
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
 from vertebra.typing import ImproperConfigurationError, UnsupportedBackendError

@@ -7,7 +7,7 @@ from vertebra._vertebra import discovery_publish, discovery_withdraw, normalize_
 
 if TYPE_CHECKING:
     from vertebra.framework.app.core import Vertebra
-    from vertebra.server._discovery import DiscoveryDocument
+    from vertebra.server.discovery import DiscoveryDocument
 
 __all__ = (
     "activate_discovery",

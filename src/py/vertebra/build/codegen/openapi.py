@@ -18,7 +18,7 @@ from vertebra.build.codegen._ir import (
     UnionType,
 )
 from vertebra.build.codegen._json_schema import resolve_parameter_node
-from vertebra.build.codegen._metadata import RouteMetadata
+from vertebra.build.codegen.metadata import RouteMetadata
 from vertebra.utils.humanize import titleize
 from vertebra.utils.serializers import encode_json
 

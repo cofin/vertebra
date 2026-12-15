@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from vertebra.build.codegen._watch import HmrEventRouter, classify_file
+from vertebra.build.codegen.watch import HmrEventRouter, classify_file
 from vertebra.utils.serializers import decode_json
 
 

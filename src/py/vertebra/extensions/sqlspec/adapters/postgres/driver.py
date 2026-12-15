@@ -9,7 +9,6 @@ from sqlspec.storage import StorageBridgeJob
 
 from vertebra.db.adapters.postgres.core import PostgreSQLCore
 from vertebra.db.rls import TenantPredicate
-from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.adapters.postgres.core import (
     build_postgres_statement_config,
     compile_postgres_numeric_transport,
@@ -19,6 +18,7 @@ from vertebra.extensions.sqlspec.adapters.postgres.data_dictionary import (
     PostgresAsyncDataDictionary,
     PostgresSyncDataDictionary,
 )
+from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 
 __all__ = ("PostgresAsyncDriver", "PostgresSyncDriver")
 

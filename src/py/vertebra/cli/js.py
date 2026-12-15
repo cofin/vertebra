@@ -14,12 +14,12 @@ from typing import Any, cast
 import click
 
 from vertebra.build import CODEGEN_SCHEMA_TARGETS, BuildConfig, BuildOrchestrator
-from vertebra.build._executor import build_exec_argv
-from vertebra.build._import_map import ImportMapGenerator
-from vertebra.build._npm import install_js_dependencies
-from vertebra.build._test_runner import JsTestRunnerKind, JsTestSuiteOutcome, run_js_test_suite
-from vertebra.build._typecheck import DEFAULT_TSGO_VERSION, TypecheckConfig, run_typecheck
+from vertebra.build.executor import build_exec_argv
+from vertebra.build.import_map import ImportMapGenerator
+from vertebra.build.npm import install_js_dependencies
 from vertebra.build.tauri import TauriConfig, export_tauri_spa
+from vertebra.build.testrunner import JsTestRunnerKind, JsTestSuiteOutcome, run_js_test_suite
+from vertebra.build.typecheck import DEFAULT_TSGO_VERSION, TypecheckConfig, run_typecheck
 from vertebra.cli.errors import CLIError
 from vertebra.cli.theme import console
 from vertebra.utils.serializers import encode_json

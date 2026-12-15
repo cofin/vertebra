@@ -48,17 +48,11 @@ from vertebra.db.adapters.spanner import (
     StalenessBound,
     SyncSpannerDriver,
 )
-from vertebra.db.adapters.spanner._farmhash import farm_fingerprint64
+from vertebra.db.adapters.spanner.farmhash import farm_fingerprint64
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.dbapi import connect
 from vertebra.db.driver import NotSupportedError
 from vertebra.db.rls import TenantPredicate
-from vertebra.extensions.sqlspec._driver import (
-    AsyncAdapterConfig,
-    BaseAsyncDriver,
-    BaseSyncDriver,
-    SyncAdapterConfig,
-)
 from vertebra.extensions.sqlspec.adapters.spanner import (
     SpangresAsyncConfig,
     SpangresSyncConfig,
@@ -90,6 +84,12 @@ from vertebra.extensions.sqlspec.adapters.spanner.core import (
     farm_fingerprint_shard,
     farmhash_fingerprint64,
     resolve_spanner_config,
+)
+from vertebra.extensions.sqlspec.driver import (
+    AsyncAdapterConfig,
+    BaseAsyncDriver,
+    BaseSyncDriver,
+    SyncAdapterConfig,
 )
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.storage import ArtifactReference

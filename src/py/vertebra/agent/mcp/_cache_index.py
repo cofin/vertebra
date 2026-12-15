@@ -8,7 +8,7 @@ import msgspec
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from vertebra.cache._async import AsyncCacheStore
+    from vertebra.cache import AsyncCacheStore
 
 __all__ = ["CLAIM_LEASE_S", "CLAIM_WRITE_WINDOW_S", "CacheSlotIndex", "SlotPosition", "claim_revision"]
 

@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 import msgspec
 
 from vertebra.agent.mcp.models import SUPPORTED_PROTOCOL_VERSIONS
-from vertebra.server._discovery import DiscoveryDocument
+from vertebra.server.discovery import DiscoveryDocument
 from vertebra.utils.serializers import encode_json_bytes
 
 __all__ = ["MCPServerCard"]

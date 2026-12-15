@@ -107,7 +107,6 @@ from vertebra.cli.plugin_registry import (
     discover_entry_point_commands,
     register_app_cli_plugins,
 )
-from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.extensions.alchemy import (
     AsyncBrokerTransport,
     AsyncSessionBroker,
@@ -139,6 +138,7 @@ from vertebra.extensions.sqlalchemy.dialects import (
     ALL_DIALECT_SCHEMES,
     DIALECT_DESCRIPTORS,
 )
+from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.storage import SyncObjectStore
 from vertebra.typing import MissingDependencyError
 
@@ -737,7 +737,7 @@ for mod_name in (
 
 import vertebra.extensions.alchemy as alchemy_pkg
 import vertebra.extensions.alchemy.broker as broker_mod
-from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
+from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.extensions.alchemy import (
     AsyncConnectionLease,
     AsyncSessionBroker,

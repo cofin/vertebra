@@ -68,7 +68,7 @@ from vertebra.framework.di import (
     DIRegistry,
     MissingProviderError,
 )
-from vertebra.framework.di._core import unwrap_optional_type
+from vertebra.framework.di.core import unwrap_optional_type
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted
 
 if TYPE_CHECKING:

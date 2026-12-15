@@ -13,7 +13,7 @@ from vertebra.extensions.apex.session import (
     OraclePoolLike,
     OracleSessionManager,
 )
-from vertebra.framework.live import HybridLogicalClock, LiveState
+from vertebra.framework.realtime.live import HybridLogicalClock, LiveState
 from vertebra.utils.serializers import encode_json
 
 __all__ = (

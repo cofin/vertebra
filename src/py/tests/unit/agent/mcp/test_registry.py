@@ -28,7 +28,7 @@ from vertebra.agent.mcp import (
     resource,
 )
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
-from vertebra.framework._router import Route, Router
+from vertebra.framework.routing.router import Route, Router
 
 
 @pytest.mark.anyio

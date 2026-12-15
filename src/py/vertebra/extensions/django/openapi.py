@@ -3,8 +3,8 @@
 from typing import Any
 
 from vertebra._vertebra import Response
-from vertebra.extensions._web.wsgi_shared import build_openapi_operation
 from vertebra.extensions.django.router import RouteCompiler
+from vertebra.extensions.web.wsgi_shared import build_openapi_operation
 from vertebra.framework.openapi import (
     AsyncAPIDocsConfig,
     DocsBackendType,

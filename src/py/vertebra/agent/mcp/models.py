@@ -10,14 +10,14 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
 
-from vertebra.agent.core._validation import (
+from vertebra.agent.core.schema import IconDescriptor
+from vertebra.agent.core.validation import (
     require_non_negative_int,
     require_positive_finite,
     require_positive_int,
     validate_allowed_host_patterns,
 )
-from vertebra.agent.core.schema import IconDescriptor
-from vertebra.cache._keys import parse_url_scheme
+from vertebra.cache.keys import parse_url_scheme
 from vertebra.typing import FrozenBaseStruct
 
 if TYPE_CHECKING:

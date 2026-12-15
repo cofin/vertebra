@@ -13,13 +13,13 @@ import time
 from collections.abc import Mapping
 
 from vertebra import Vertebra
-from vertebra.framework.live import (
+from vertebra.framework.realtime.live import (
     LiveState,
     LiveStateRoom,
     StateDeltaFrame,
     StateOpcode,
 )
-from vertebra.framework.realtime_auth import (
+from vertebra.framework.realtime.auth import (
     LiveStatePlugin,
     LiveStateTicketMount,
     MemoryRealtimeTicketStore,
@@ -132,13 +132,13 @@ import pytest
 
 from vertebra import Vertebra
 from vertebra.framework import WebSocketDisconnect
-from vertebra.framework.live import (
+from vertebra.framework.realtime.live import (
     LiveState,
     LiveStateRoom,
     StateDeltaFrame,
     StateOpcode,
 )
-from vertebra.framework.realtime_auth import (
+from vertebra.framework.realtime.auth import (
     LiveStatePlugin,
     LiveStateTicketMount,
     RealtimeSession,

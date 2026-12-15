@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from vertebra._vertebra import RsgiMountProtocol, WsgiFileWrapper, WsgiMountCapture
-from vertebra.server._wsgi._adapter import WsgiError
+from vertebra.server.protocols.wsgi.adapter import WsgiError
 
 pytestmark = pytest.mark.anyio
 

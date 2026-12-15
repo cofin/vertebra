@@ -24,5 +24,5 @@
 
 ## Native Wheel Distribution (`src/py/vertebra/server/_js/bundle/`)
 
-- `@vertebra/client` (v0.3.0) is distributed inside the `vertebra-core` Python wheel under `src/py/vertebra/server/_js/bundle/` and served over HTTP (`/__vertebra/client/*`) by `src/py/vertebra/framework/dev.py`.
+- `@vertebra/client` (v0.3.0) is distributed inside the `vertebra-core` Python wheel under `src/py/vertebra/server/_js/bundle/` and served over HTTP (`/__vertebra/client/*`) by `src/py/vertebra/framework/frontend/dev.py`.
 - `tsup.config.ts` `onSuccess` and `ImportMapGenerator.sync_wheel_client` sync all subpath entry points and `.d.ts` declaration files on build, and projects manage JS dependencies via `[tool.vertebra.js]` in `pyproject.toml` (`vtb js install` generating `.vertebra/import_map.json`).

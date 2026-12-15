@@ -7,7 +7,6 @@ import pytest
 
 from vertebra import Vertebra
 from vertebra.cli import theme
-from vertebra.cli._launch import ServerLaunchEnv, load_logging_pyproject_config
 from vertebra.cli.banner.logos import LOGO_COMPACT, LOGO_FULL, get_logo
 from vertebra.cli.banner.renderer import (
     StartupSummary,
@@ -16,6 +15,7 @@ from vertebra.cli.banner.renderer import (
     render_shutdown,
     render_startup_summary,
 )
+from vertebra.cli.launch import ServerLaunchEnv, load_logging_pyproject_config
 from vertebra.cli.theme import Console
 
 if TYPE_CHECKING:

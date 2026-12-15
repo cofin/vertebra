@@ -7,7 +7,7 @@ streaming chat controllers, and GenAI telemetry.
 
 from typing import TYPE_CHECKING
 
-from vertebra.agent._lazy import agent_lazy_exports
+from vertebra.agent.lazy import agent_lazy_exports
 
 if TYPE_CHECKING:
     from vertebra.agent import a2a, acp, bridges, live, mcp, tools, ui

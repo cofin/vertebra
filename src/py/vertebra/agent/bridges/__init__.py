@@ -6,7 +6,7 @@ exposed as A2A or ACP agents or MCP servers and remote agents/tools to be consum
 
 from typing import TYPE_CHECKING
 
-from vertebra.agent._lazy import agent_lazy_exports
+from vertebra.agent.lazy import agent_lazy_exports
 
 if TYPE_CHECKING:
     from vertebra.agent.bridges.a2a import A2AAgentBridge, agent_to_a2a, mcp_service_to_a2a

@@ -9,7 +9,7 @@ import msgspec
 
 from vertebra.framework.auth._common import aware_utc, is_strict_text, valid_security_epoch
 from vertebra.framework.auth.oauth import InvalidProviderGrantError
-from vertebra.framework.security._crypto import ProtectedSecret
+from vertebra.framework.security.crypto import ProtectedSecret
 
 __all__ = (
     "LINK_PURPOSES",

@@ -15,22 +15,22 @@ import pytest
 
 from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, A2AHttpHandler, A2AService
 from vertebra.agent.mcp import MCPConfig, MCPCore, MCPHttpHandler
-from vertebra.build._config import BuildConfig
 from vertebra.build._orchestrator import BuildOrchestrator
 from vertebra.build.codegen._ir import PrimitiveType
 from vertebra.build.codegen._manifest import ManifestGenerator
-from vertebra.build.codegen._metadata import RouteCollector, RouteMetadata
-from vertebra.build.codegen._typescript import TypeScriptGenerator, format_typescript, render_routes_ts
+from vertebra.build.codegen.metadata import RouteCollector, RouteMetadata
 from vertebra.build.codegen.openapi import OpenAPIGenerator
 from vertebra.build.codegen.protobuf import ProtobufGenerator, ProtobufParser
+from vertebra.build.codegen.typescript import TypeScriptGenerator, format_typescript, render_routes_ts
 from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.build.codegen.zod import ZodGenerator
-from vertebra.framework._exceptions import RouteNameCollisionError
-from vertebra.framework._router import Route
-from vertebra.framework._websocket import WebSocket
+from vertebra.build.config import BuildConfig
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Provider, TypeDependency
-from vertebra.framework.procedures import ProcedureRouter
+from vertebra.framework.exceptions import RouteNameCollisionError
+from vertebra.framework.routing.procedures import ProcedureRouter
+from vertebra.framework.routing.router import Route
+from vertebra.framework.routing.websocket import WebSocket
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
 from vertebra.utils.serializers import decode_grpc_frame, decode_json, encode_grpc_frame_into
 
@@ -231,7 +231,7 @@ def test_websocket_route_extraction_and_ws_url_codegen(tmp_path: Path, monkeypat
             """
             import msgspec
             from vertebra.framework.app import Vertebra
-            from vertebra.framework._router import Route
+            from vertebra.framework.routing.router import Route
 
             class User(msgspec.Struct):
                 id: int

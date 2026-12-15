@@ -12,7 +12,7 @@ planning_status: complete
 depends_on_chapters:
   - ch01-http-ingress-and-pg-drivers
 replan_trigger: null
-current_task: "ch02:t01"
+current_task: ch02:t01
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 4

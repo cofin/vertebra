@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 import msgspec
 
 from vertebra._vertebra import AsyncHttpClient, HttpConnectError, HttpResponse, HttpTimeoutError
-from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
+from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
 

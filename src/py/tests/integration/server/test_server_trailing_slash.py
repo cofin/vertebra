@@ -18,8 +18,8 @@ import os
 
 from vertebra import Route, Vertebra
 from vertebra._vertebra import Request
-from vertebra.framework.static import StaticFilesConfig, StaticFilesPlugin
-from vertebra.server._discovery import DiscoveryDocument
+from vertebra.framework.frontend.static import StaticFilesConfig, StaticFilesPlugin
+from vertebra.server.discovery import DiscoveryDocument
 
 
 def describe(name):

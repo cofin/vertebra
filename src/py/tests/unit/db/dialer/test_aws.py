@@ -12,26 +12,24 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-import vertebra.db.dialer as dialer_pkg
+import vertebra.db.cloud as dialer_pkg
 from vertebra._vertebra import (
     AWSAuroraDSQLDialer,
     AWSRDSDialer,
     AzureEntraDialer,
     aws_rds_root_ca_pem,
 )
-from vertebra.db.dialer import (
+from vertebra.db.cloud import (
     AsyncAWSAuroraDSQLDialer,
     AsyncAWSRDSDialer,
     AsyncAzureEntraDialer,
+    AWSAuroraDSQLIAMTokenProvider,
+    AWSRDSIAMTokenProvider,
     SyncAWSAuroraDSQLDialer,
     SyncAWSRDSDialer,
     SyncAzureEntraDialer,
 )
-from vertebra.db.driver import (
-    AWSAuroraDSQLIAMTokenProvider,
-    AWSRDSIAMTokenProvider,
-)
-from vertebra.db.driver._aws_auth import _sign_sigv4_presigned_token
+from vertebra.db.cloud.aws import _sign_sigv4_presigned_token
 from vertebra.typing import ImproperConfigurationError
 
 
@@ -722,7 +720,7 @@ async def test_aws_and_azure_dialers_pre_expiry_token_rotation(
 
 
 def test_aws_dialers_connection_kwargs_and_lazy_package_exports() -> None:
-    """Verify AWS RDS Postgres/MySQL and DSQL connection_kwargs plus vertebra.db.dialer lazy exports."""
+    """Verify AWS RDS Postgres/MySQL and DSQL connection_kwargs plus vertebra.db.cloud lazy exports."""
     rds_pg = SyncAWSRDSDialer(
         "orders.c9akciq32.us-east-1.rds.amazonaws.com",
         username="iam_pg",

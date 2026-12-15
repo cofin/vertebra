@@ -18,13 +18,21 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
     from vertebra.embeddings import Embedder, VectorBatchView, VectorView
-    from vertebra.framework._cache import (
-        CACHE_FOREVER,
-        ResponseCacheConfig,
-        default_cache_key_builder,
+    from vertebra.framework.app import HandlerInfo, State, Vertebra, _make_handler_id
+    from vertebra.framework.config import AppConfig, CrossOriginIsolationPolicy
+    from vertebra.framework.di import (
+        Dependency,
+        DIContext,
+        DIRegistry,
+        NamedDependency,
+        PreparedDIContext,
+        Provider,
+        ProviderKind,
+        ProviderPlan,
+        TypeDependency,
+        provide,
     )
-    from vertebra.framework._config import AppConfig, CrossOriginIsolationPolicy
-    from vertebra.framework._exceptions import (
+    from vertebra.framework.exceptions import (
         BadGatewayException,
         BadRequestException,
         ClientException,
@@ -52,48 +60,6 @@ if TYPE_CHECKING:
         ValidationException,
         WebSocketDisconnect,
         WebSocketException,
-    )
-    from vertebra.framework._plugins import (
-        CLIPlugin,
-        DIPlugin,
-        InitPlugin,
-        OpenAPISchemaPlugin,
-        PluginRegistry,
-        ReceiveRoutePlugin,
-        SerializationPlugin,
-    )
-    from vertebra.framework._router import (
-        Controller,
-        ResponseSpec,
-        Route,
-        Router,
-        WebSocketRouteOptions,
-        delete,
-        extract_path_params,
-        get,
-        handler_id,
-        head,
-        http_query,
-        options,
-        patch,
-        post,
-        put,
-        route,
-        websocket,
-    )
-    from vertebra.framework._websocket import WebSocket
-    from vertebra.framework.app import HandlerInfo, State, Vertebra, _make_handler_id
-    from vertebra.framework.di import (
-        Dependency,
-        DIContext,
-        DIRegistry,
-        NamedDependency,
-        PreparedDIContext,
-        Provider,
-        ProviderKind,
-        ProviderPlan,
-        TypeDependency,
-        provide,
     )
     from vertebra.framework.middleware import (
         AllowedHostsConfig,
@@ -126,18 +92,52 @@ if TYPE_CHECKING:
         SkipValidation,
         UploadFile,
     )
+    from vertebra.framework.plugins import (
+        CLIPlugin,
+        DIPlugin,
+        InitPlugin,
+        OpenAPISchemaPlugin,
+        PluginRegistry,
+        ReceiveRoutePlugin,
+        SerializationPlugin,
+    )
     from vertebra.framework.problem_details import (
         ProblemDetailsConfig,
         ProblemDetailsException,
         ProblemDetailsPlugin,
     )
-    from vertebra.framework.procedures import (
+    from vertebra.framework.routing.procedures import (
         Procedure,
         ProcedureRouter,
         mutation,
         query,
         subscription,
     )
+    from vertebra.framework.routing.response_cache import (
+        CACHE_FOREVER,
+        ResponseCacheConfig,
+        default_cache_key_builder,
+    )
+    from vertebra.framework.routing.router import (
+        Controller,
+        ResponseSpec,
+        Route,
+        Router,
+        WebSocketRouteOptions,
+        delete,
+        extract_path_params,
+        get,
+        handler_id,
+        head,
+        http_query,
+        options,
+        patch,
+        post,
+        put,
+        route,
+        websocket,
+    )
+    from vertebra.framework.routing.websocket import WebSocket
     from vertebra.framework.sessions import (
         ServerSideSessionConfig,
         Session,
@@ -435,21 +435,21 @@ def __getattr__(name: str) -> Any:
         globals()[name] = value
         return value
     if name in _CACHE_EXPORTS:
-        from vertebra.framework import _cache
+        from vertebra.framework.routing import response_cache
 
-        value = getattr(_cache, name)
+        value = getattr(response_cache, name)
         globals()[name] = value
         return value
     if name in _CONFIG_EXPORTS:
-        from vertebra.framework import _config
+        from vertebra.framework import config
 
-        value = getattr(_config, name)
+        value = getattr(config, name)
         globals()[name] = value
         return value
     if name in _EXCEPTION_EXPORTS:
-        from vertebra.framework import _exceptions
+        from vertebra.framework import exceptions
 
-        value = getattr(_exceptions, name)
+        value = getattr(exceptions, name)
         globals()[name] = value
         return value
     if name in _PROBLEM_DETAILS_EXPORTS:
@@ -459,21 +459,21 @@ def __getattr__(name: str) -> Any:
         globals()[name] = value
         return value
     if name in _PLUGIN_EXPORTS:
-        from vertebra.framework import _plugins
+        from vertebra.framework import plugins
 
-        value = getattr(_plugins, name)
+        value = getattr(plugins, name)
         globals()[name] = value
         return value
     if name in _ROUTER_EXPORTS:
-        from vertebra.framework import _router
+        from vertebra.framework.routing import router
 
-        value = getattr(_router, name)
+        value = getattr(router, name)
         globals()[name] = value
         return value
     if name in _WEBSOCKET_EXPORTS:
-        from vertebra.framework import _websocket
+        from vertebra.framework.routing import websocket
 
-        value = getattr(_websocket, name)
+        value = getattr(websocket, name)
         globals()[name] = value
         return value
     if name in _DI_EXPORTS:
@@ -489,7 +489,7 @@ def __getattr__(name: str) -> Any:
         globals()[name] = value
         return value
     if name in _PROCEDURE_EXPORTS:
-        from vertebra.framework import procedures
+        from vertebra.framework.routing import procedures
 
         value = getattr(procedures, name)
         globals()[name] = value

@@ -61,9 +61,9 @@ sources:
   title: Shipped DuckDB GCS OAuth2 bearer secret providers in vertebra.storage
 - id: pg-driver
   resource: repo:src/py/vertebra/db/adapters/postgres/driver.py::SyncPostgreSQLDriver
-  title: PostgreSQL drivers re-exported over native _sync and _async engines
+  title: PostgreSQL SyncPostgreSQLDriver and AsyncPostgreSQLDriver in driver.py over vertebra._postgres
 - id: pg-queue
-  resource: repo:src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend
+  resource: repo:src/py/vertebra/framework/queues/backends/postgres.py::PostgreSQLQueueBackend
   title: PostgreSQL queue backend native queue stores
 - id: pg-stub
   resource: repo:src/py/vertebra/_postgres.pyi
@@ -84,7 +84,7 @@ sources:
   resource: repo:src/py/vertebra/db/adapters/datafusion/core.py::DataFusionCore
   title: DataFusion session builder, source registration, and planner helpers
 - id: entra-auth
-  resource: repo:src/py/vertebra/db/driver/_entra_auth.py::AzureEntraTokenProvider
+  resource: repo:src/py/vertebra/db/cloud/azure.py::AzureEntraTokenProvider
   title: Azure Entra ID database token provider and PostgreSQL/MySQL default scope wiring
 - id: gcp-wif
   resource: repo:src/rs/vertebra-core/src/gcp_auth/source.rs::parse_external_account_json
@@ -111,10 +111,10 @@ sources:
   resource: repo:src/rs/vertebra-db/src/dialer.rs::AwsRdsDialer
   title: Native AWS RDS, Aurora DSQL, and Azure Entra endpoint dialer metadata and RDS Root CA bundle
 - id: aws-sigv4-auth
-  resource: repo:src/py/vertebra/db/driver/_aws_auth.py::AWSRDSIAMTokenProvider
+  resource: repo:src/py/vertebra/db/cloud/aws.py::AWSRDSIAMTokenProvider
   title: Ambient AWS RDS and Aurora DSQL SigV4 credential chains and temporary credential expiry clamping
 - id: py-aws-azure-dialers
-  resource: repo:src/py/vertebra/db/dialer/aws.py::SyncAWSRDSDialer
+  resource: repo:src/py/vertebra/db/cloud/aws.py::SyncAWSRDSDialer
   title: Python sync and async AWS RDS, Aurora DSQL, and Azure Entra TLS dialers
 - id: pg-mysql-cloud-tls
   resource: repo:src/py/vertebra/db/adapters/postgres/options.py::build_native_client_options
@@ -133,18 +133,27 @@ sources:
   title: Adapter benchmark comparator check and allow-list enforcement
 - id: driver-common
   resource: repo:src/py/vertebra/db/driver/_common.py::CommonDriverMixin
-  title: Shared driver base mixin, build_dialer_driver, and normalize_tls_profile helpers
-- id: gcp-driver-helpers
-  resource: repo:src/py/vertebra/db/driver/_gcp.py::hydrate_query_rows
-  title: Shared Google Cloud BigQuery and Spanner row hydration, Arrow capsule proxy, and tool helpers
+  title: Shared driver base mixin, build_dialer_driver, normalize_tls_profile, hydrate_query_rows, and SQL verb helpers
+- id: driver-async
+  resource: repo:src/py/vertebra/db/driver/_async.py::select_rows
+  title: Asynchronous base driver contracts and shared select_rows helper
+- id: db-arrow
+  resource: repo:src/py/vertebra/db/arrow.py::ArrowStreamView
+  title: Arrow IPC cursor and ArrowStreamView / ArrowArrayView capsule proxies
+- id: bigquery-embeddings
+  resource: repo:src/py/vertebra/db/adapters/bigquery/embeddings.py::extract_vector
+  title: BigQuery SQL embedding pushdown, VERTEX_TASK_TYPES, and extract_vector helper
+- id: spanner-embeddings
+  resource: repo:src/py/vertebra/db/adapters/spanner/embeddings.py::extract_vector
+  title: Spanner SQL embedding pushdown, VERTEX_TASK_TYPES, and extract_vector helper
 - id: resp-driver-base
-  resource: repo:src/py/vertebra/db/driver/_resp_driver.py::_RESPDriverBase
+  resource: repo:src/py/vertebra/db/driver/resp.py::_RESPDriverBase
   title: Shared synchronous and asynchronous RESP driver bases for Redis and Valkey
 - id: resp-notify-base
-  resource: repo:src/py/vertebra/db/driver/_resp_notify.py::_SyncRESPNotificationSource
+  resource: repo:src/py/vertebra/db/driver/resp_notify.py::_SyncRESPNotificationSource
   title: Shared RESP notification source bases and strict payload hydration
 - id: queue-rows
-  resource: repo:src/py/vertebra/db/driver/_queue_rows.py::row_to_reservation
+  resource: repo:src/py/vertebra/db/driver/sql_queue.py::row_to_reservation
   title: Shared SQL queue row decoding, header serialization, and table identifier helpers
 - id: oracle-core
   resource: repo:src/py/vertebra/db/adapters/oracle/core.py::OracleCore
@@ -162,7 +171,7 @@ sources:
 <!-- truth: start -->
 - **Companion Wheel Loading & Layout**: All ten optional database wheels load via `ensure_module` and raise `MissingDependencyError(install_package="vertebra-core[<extra>]")` when absent. Upstream PyPI `duckdb` has no free-threaded wheel and stays isolated in `[dependency-groups].bench` (`python_version < '3.14'`), while `vertebra._duckdb` builds for every supported Python ABI.
 - **PostgreSQL & Queue Stores**: PostgreSQL drivers run over `vertebra._postgres` (see [PostgreSQL Limitations](postgres-limitations.md)) [^pg-driver] [^pg-stub]. `PostgreSQLQueueBackend` and `OracleQueueBackend` probe their native extensions when no `store` or `driver` is passed, raising `ImproperConfigurationError` if no DSN is configured [^pg-queue]. `AsyncQueueStore` and `SyncQueueStore` (`db/driver/capabilities.py`) are `@runtime_checkable` protocols requiring the full reservation, heartbeat, and cleanup surface [^queue-store-protocol].
-- **Mandatory Native Codecs & Per-Engine Base Layout**: Adapter codecs and statement builders call `vertebra._vertebra` unconditionally without pure-Python fallbacks across `OracleCore` (TNS, TTC session attributes, 26ai `VECTOR`, `OSON`), `MSSQLCore.rewrite_placeholders`, `PostgreSQLCore.encode_jsonb` and `decode_pgcopy_rows`, `PostgreSQLConfig` / `MySQLConfig` GCP IAM token resolution, and `DuckDBConfig.bootstrap_statements`; only `PostgreSQLCore.encode_pgcopy_rows` retains Python encoding for non-zero `flags` or header extension bytes [^oracle-core] [^mssql-core] [^pg-core]. Each SQL and analytical engine (`postgres`, `mysql`, `mssql`, `oracle`, `bigquery`, `spanner`, `duckdb`, `sqlite`) stores shared no-I/O members in `<engine>/_base.py` (`_<Engine>DriverBase(CommonDriverMixin[<Engine>Config])` with `__slots__ = ()`), inherited first by `Sync*` and `Async*` drivers; shared cross-engine helpers live in `src/py/vertebra/db/driver/` (`_common.py`, `_gcp.py`, `_queue_rows.py`, `_resp_driver.py`, `_resp_notify.py`), keeping `src/py/vertebra/db/adapters/` strictly to the 11 engine packages [^driver-common] [^gcp-driver-helpers] [^resp-driver-base] [^resp-notify-base] [^queue-rows].
+- **Mandatory Native Codecs & Per-Engine Base Layout**: Adapter codecs and statement builders call `vertebra._vertebra` unconditionally without pure-Python fallbacks across `OracleCore` (TNS, TTC session attributes, 26ai `VECTOR`, `OSON`), `MSSQLCore.rewrite_placeholders`, `PostgreSQLCore.encode_jsonb` and `decode_pgcopy_rows`, `PostgreSQLConfig` / `MySQLConfig` GCP IAM token resolution, and `DuckDBConfig.bootstrap_statements`; only `PostgreSQLCore.encode_pgcopy_rows` retains Python encoding for non-zero `flags` or header extension bytes [^oracle-core] [^mssql-core] [^pg-core]. Each SQL and analytical engine (`postgres`, `mysql`, `mssql`, `oracle`, `bigquery`, `spanner`, `duckdb`, `sqlite`) stores shared no-I/O members in `<engine>/driver.py` (`_<Engine>DriverBase(CommonDriverMixin[<Engine>Config])` with `__slots__ = ()`), inherited first by `Sync*` and `Async*` drivers in the same module; shared cross-engine helpers live in `src/py/vertebra/db/driver/` (`_common.py`, `_async.py`, `sql_queue.py`, `resp.py`, `resp_notify.py`), with Arrow capsule proxies in `src/py/vertebra/db/arrow.py` and embedding helpers in `db/adapters/bigquery/embeddings.py` and `db/adapters/spanner/embeddings.py`, keeping `src/py/vertebra/db/adapters/` strictly to the 15 engine packages [^driver-common] [^driver-async] [^db-arrow] [^bigquery-embeddings] [^spanner-embeddings] [^resp-driver-base] [^resp-notify-base] [^queue-rows].
 - **Django & SQLAlchemy Dialect Gaps**: BigQuery, DuckDB, and SQL Server have no Vertebra Django backend; BigQuery and Spanner reject `autocommit=False` with `NotSupportedError`; `vertebra.extensions.django.db.backends.spanner.base.DatabaseWrapper` subclasses `BaseDatabaseWrapper` directly and probes `django_spanner.base` inside `__init__` because `django-google-spanner 5.0.0` fails on import under Django 6.1.x.
 - **DuckDB & DataFusion**: Plain `:memory:` DuckDB databases are isolated per config while `:memory:<name>` shares named catalogs; `httpfs` 401/403 secret rotation relies on exception-message regex matching and re-raises without retrying [^duckdb-core] [^duckdb-secret] [^gcs-secrets] [^duckdb-driver]. `DataFusionEngine` defers registration without the `datafusion` wheel and fails closed on execution [^datafusion-core].
 - **Cloud IAM & Dialer Boundaries**: AWS RDS/DSQL and Azure Entra token providers refresh single-flight per event loop, refuse redirects, and cap responses at 1 MiB. Remote AWS/Azure configs default to `verify-full` and reject weaker modes (`disable`, `allow`, `prefer`); `external_account` WIF rejects `executable` sources; `MSSQLConfig` updates tokens via `set_aad_token` for future reconnects [^entra-auth] [^aws-sigv4-auth] [^mssql-entra] [^gcp-wif] [^aws-azure-rs-dialers] [^py-aws-azure-dialers] [^pg-mysql-cloud-tls].
@@ -173,8 +182,8 @@ sources:
 
 ## Cloud IAM, Dialers & Test Coverage Caveats
 
-- **Azure Entra ID (`_entra_auth.py`)**: Supports explicit client credentials, ambient `AZURE_*` env vars, Workload Identity Federation (`AZURE_FEDERATED_TOKEN_FILE`), Managed Identity (`IDENTITY_ENDPOINT` + `IDENTITY_HEADER`), and VM IMDS (`169.254.169.254`). Adapter configs inject `AZURE_{POSTGRES,MYSQL,MSSQL,REDIS}_SCOPE`; direct unscoped calls raise `ImproperConfigurationError`. Loopback, link-local, and `IDENTITY_ENDPOINT` requests bypass HTTP proxies while remote HTTPS authorities honor them [^entra-auth].
-- **AWS RDS & Aurora DSQL (`_aws_auth.py`)**: `AWSRDSIAMTokenProvider` (`ttl <= 900s`) and `AWSAuroraDSQLIAMTokenProvider` (`ttl <= 604800s`) resolve explicit keys, `AWS_*` env vars, `~/.aws/{credentials,config}`, Web Identity STS, allowlisted container endpoints, and EC2 IMDSv2 off-loop. External `credential_process`, AWS SSO device flows, and chained `source_profile` `AssumeRole` profiles are not executed without an external helper [^aws-sigv4-auth].
+- **Azure Entra ID (`db/cloud/azure.py`)**: Supports explicit client credentials, ambient `AZURE_*` env vars, Workload Identity Federation (`AZURE_FEDERATED_TOKEN_FILE`), Managed Identity (`IDENTITY_ENDPOINT` + `IDENTITY_HEADER`), and VM IMDS (`169.254.169.254`). Adapter configs inject `AZURE_{POSTGRES,MYSQL,MSSQL,REDIS}_SCOPE`; direct unscoped calls raise `ImproperConfigurationError`. Loopback, link-local, and `IDENTITY_ENDPOINT` requests bypass HTTP proxies while remote HTTPS authorities honor them [^entra-auth].
+- **AWS RDS & Aurora DSQL (`db/cloud/aws.py`)**: `AWSRDSIAMTokenProvider` (`ttl <= 900s`) and `AWSAuroraDSQLIAMTokenProvider` (`ttl <= 604800s`) resolve explicit keys, `AWS_*` env vars, `~/.aws/{credentials,config}`, Web Identity STS, allowlisted container endpoints, and EC2 IMDSv2 off-loop. External `credential_process`, AWS SSO device flows, and chained `source_profile` `AssumeRole` profiles are not executed without an external helper [^aws-sigv4-auth].
 - **TLS Defaults & Scope Quirks**: `PostgreSQLConfig` and `MySQLConfig` attach `aws_rds_root_ca_pem()` for remote RDS hosts without custom CAs (note: an attached CA remains if `msgspec.structs.replace` changes the host; MySQL `verify-ca` also checks the hostname). `MSSQLConfig` with Entra rejects unencrypted/login-only modes and `trust_server_certificate=True` on remote hosts. `AzureEntraDialer` picks Azure Government/China authorities automatically, whereas standalone configs default to public cloud unless `scope=` is set. Loopback, Unix socket, and Cloud SQL targets keep local defaults [^aws-azure-rs-dialers] [^py-aws-azure-dialers] [^pg-mysql-cloud-tls].
 - **Offline Mock Verification**: STS, ECS, IMDSv2, Entra, MSSQL `FEDAUTH`, CockroachDB (`--cluster=<id>`, `RESET ALL`, `cockroach_restart`), AlloyDB `v1beta`/`v1alpha` fallback, Oracle queue stores (`:named` binds, `JSON_VALUE`, `MERGE`), and Spanner queue stores (`FOR UPDATE`, `LEFT JOIN`) are verified against loopback harnesses or fake drivers rather than live cloud services. `vertebra-mysql` gates `MySQLWireTestServer` (`loopback.rs`) behind the Cargo `test-server` feature so release wheels omit the test server while development builds and wire tests enable it [^crdb-alloydb] [^oracle-queue] [^spanner-queue].
 - **CI Gates**: Live DuckDB `httpfs` tests require `VERTEBRA_CONFORMANCE_DUCKDB_HTTPFS=1` (outbound network needed for `INSTALL httpfs`), and `conformance-oracle` in `.github/workflows/ci.yml` uses `continue-on-error: true` to isolate Oracle Free container startup variance [^ci-workflow].
@@ -201,7 +210,7 @@ DuckDB release medians on arm64 macOS use 50 warmups and 500 iterations per case
 - SQLite also compares live column names after stepping a statement. An external connection can rename a column without changing the column count [^sqlite-epoch].
 - **Sync Cursor (`cursor.rs::SyncDuckDBCursor`)**: `lastrowid` is always `None`. `TIMESTAMP` reads back as UTC-aware `datetime` and `UUID` as `str`. Empty `executemany` returns `rowcount == 0` without calling DuckDB or starting a lazy transaction.
 - Concurrent calls on the same async DuckDB cursor raise `InterfaceError`. Cancellation clears the previous result and signals the running statement. A late completion must leave any later execution intact.
-- **Driver & Secrets (`_sync.py`, `_async.py`)**: Drivers bind single-call methods on connect and swap to `_raise_closed` on close; `_client=` test doubles must implement `fetch_rows`, `fetch_dicts`, `fetch_value`, and `execute_dml`. Dynamic secrets refresh on open, lazily before query/DML/Arrow/transaction dispatch (`force=False` generation/interval check, failing loud when a required dynamic secret refresh fails rather than serving an expired token), on explicit `refresh_secrets()`, and on HTTP 401/403 (re-raising the original error with failed refresh attached as a note). `DuckDBSecretConfig.to_create_secret_sql()` emits `TEMPORARY SECRET` when `persistent=False`, permitted even on `read_only=True` connections. Native cursors are not context managers; close them in `try/finally`.
+- **Driver & Secrets (`driver.py`)**: Drivers bind single-call methods on connect and swap to `_raise_closed` on close; `_client=` test doubles must implement `fetch_rows`, `fetch_dicts`, `fetch_value`, and `execute_dml`. Dynamic secrets refresh on open, lazily before query/DML/Arrow/transaction dispatch (`force=False` generation/interval check, failing loud when a required dynamic secret refresh fails rather than serving an expired token), on explicit `refresh_secrets()`, and on HTTP 401/403 (re-raising the original error with failed refresh attached as a note). `DuckDBSecretConfig.to_create_secret_sql()` emits `TEMPORARY SECRET` when `persistent=False`, permitted even on `read_only=True` connections. Native cursors are not context managers; close them in `try/finally`.
 
 ## SQL Server, Spanner & BigQuery Cursor Paths
 
@@ -230,8 +239,8 @@ DuckDB release medians on arm64 macOS use 50 warmups and 500 iterations per case
 ## Mandatory Native Codecs & Shared Driver Bases
 
 - **Mandatory `vertebra._vertebra` Codecs & Builders**: Pure-Python fallbacks behind `_vertebra` attribute probes are absent across database adapters: [`OracleCore`](../../../../../src/py/vertebra/db/adapters/oracle/core.py)[^oracle-core] delegates TNS descriptor parsing, TTC session attribute encoding, 26ai `VECTOR` codecs, and `OSON` encoding/decoding directly to native functions; [`MSSQLCore.rewrite_placeholders`](../../../../../src/py/vertebra/db/adapters/mssql/core.py)[^mssql-core], [`PostgreSQLCore.encode_jsonb`](../../../../../src/py/vertebra/db/adapters/postgres/core.py)[^pg-core], `PostgreSQLCore.decode_pgcopy_rows`, `PostgreSQLConfig` / `MySQLConfig` GCP IAM token resolution, and `DuckDBConfig.bootstrap_statements` call `vertebra._vertebra` unconditionally. `PostgreSQLCore.encode_pgcopy_rows` keeps its Python encoder exclusively when `flags != 0` or header extension bytes are present.
-- **Per-Engine `_base.py` & `db/driver/` Shared Helpers**: Each engine with sync/async driver twins (`bigquery`, `duckdb`, `mssql`, `mysql`, `oracle`, `postgres`, `spanner`, `sqlite`) defines `_<Engine>DriverBase(CommonDriverMixin[<Engine>Config])` with `__slots__ = ()` in `<engine>/_base.py` and lists it first in both `Sync<Engine>Driver` and `Async<Engine>Driver` so MRO resolves no-I/O members without extra per-query call frames. Cross-engine shared helpers live under `src/py/vertebra/db/driver/`—[`_common.py`](../../../../../src/py/vertebra/db/driver/_common.py)[^driver-common] (`CommonDriverMixin`, `build_dialer_driver`, `normalize_tls_profile`), [`_gcp.py`](../../../../../src/py/vertebra/db/driver/_gcp.py)[^gcp-driver-helpers] (`hydrate_query_rows`, `ArrowStreamView`, `ArrowArrayView`, `select_rows`, `extract_vector`, `leading_verb`), [`_queue_rows.py`](../../../../../src/py/vertebra/db/driver/_queue_rows.py)[^queue-rows] (`parse_headers`, `serialize_headers`, `row_to_reservation`, `parse_table_identifier`), [`_resp_driver.py`](../../../../../src/py/vertebra/db/driver/_resp_driver.py)[^resp-driver-base] (`_RESPDriverBase`, `_SyncRESPDriverBase`, `_AsyncRESPDriverBase`), and [`_resp_notify.py`](../../../../../src/py/vertebra/db/driver/_resp_notify.py)[^resp-notify-base] (`_RESPNotifyConfig`, `_SyncRESPNotificationSource`, `_AsyncRESPNotificationSource`, `_hydrate_payload`)—leaving `src/py/vertebra/db/adapters/` strictly to the 11 engine packages.
-- **Strict Hydration & Canonical Public Names**: `db/driver/_gcp.py::hydrate_query_rows` and `db/driver/_resp_notify.py::_hydrate_payload` propagate schema validation, `ChangeFeed`, and `b64:` decode errors directly rather than falling back to raw bytes (plain notification payloads without a `ChangeFeed` or `b64:` prefix still return raw bytes unchanged). Public naming uses `hash_slot` on `RedisCore` and `ValkeyCore`, `MySQLConfig.parse_dsn_params_sync` / `parse_dsn_params_async`, `AsyncOracleDriver.exec_returning`, and `PostgreSQLConfig.pooler_mode` / `pgbouncer`.
+- **Per-Engine `driver.py` & `db/driver/` Shared Helpers**: Each engine with sync/async driver twins (`bigquery`, `duckdb`, `mssql`, `mysql`, `oracle`, `postgres`, `spanner`, `sqlite`) defines `_<Engine>DriverBase(CommonDriverMixin[<Engine>Config])` with `__slots__ = ()` in `<engine>/driver.py` and lists it first in both `Sync<Engine>Driver` and `Async<Engine>Driver` so MRO resolves no-I/O members without extra per-query call frames. Cross-engine shared helpers live under `src/py/vertebra/db/driver/`—[`_common.py`](../../../../../src/py/vertebra/db/driver/_common.py)[^driver-common] (`CommonDriverMixin`, `build_dialer_driver`, `normalize_tls_profile`, `hydrate_query_rows`, `MUTATING_VERBS`, `leading_verb`), [`_async.py`](../../../../../src/py/vertebra/db/driver/_async.py)[^driver-async] (`select_rows`), [`sql_queue.py`](../../../../../src/py/vertebra/db/driver/sql_queue.py)[^queue-rows] (`parse_headers`, `serialize_headers`, `row_to_reservation`, `parse_table_identifier`), [`resp.py`](../../../../../src/py/vertebra/db/driver/resp.py)[^resp-driver-base] (`_RESPDriverBase`, `_SyncRESPDriverBase`, `_AsyncRESPDriverBase`), and [`resp_notify.py`](../../../../../src/py/vertebra/db/driver/resp_notify.py)[^resp-notify-base] (`_RESPNotifyConfig`, `_SyncRESPNotificationSource`, `_AsyncRESPNotificationSource`, `_hydrate_payload`)—with Arrow capsule proxies in [`db/arrow.py`](../../../../../src/py/vertebra/db/arrow.py)[^db-arrow] (`ArrowStreamView`, `ArrowArrayView`) and embedding vector helpers in [`bigquery/embeddings.py`](../../../../../src/py/vertebra/db/adapters/bigquery/embeddings.py)[^bigquery-embeddings] and [`spanner/embeddings.py`](../../../../../src/py/vertebra/db/adapters/spanner/embeddings.py)[^spanner-embeddings] (`extract_vector`, `VERTEX_TASK_TYPES`), leaving `src/py/vertebra/db/adapters/` strictly to the 15 engine packages.
+- **Strict Hydration & Canonical Public Names**: `db/driver/_common.py::hydrate_query_rows` and `db/driver/resp_notify.py::_hydrate_payload` propagate schema validation, `ChangeFeed`, and `b64:` decode errors directly rather than falling back to raw bytes (plain notification payloads without a `ChangeFeed` or `b64:` prefix still return raw bytes unchanged). Public naming uses `hash_slot` on `RedisCore` and `ValkeyCore`, `MySQLConfig.parse_dsn_params_sync` / `parse_dsn_params_async`, `AsyncOracleDriver.exec_returning`, and `PostgreSQLConfig.pooler_mode` / `pgbouncer`.
 
 ## Related Context
 
@@ -239,7 +248,7 @@ DuckDB release medians on arm64 macOS use 50 warmups and 500 iterations per case
 - [Database Drivers & Cloud Dialers](database-drivers-and-dialers.md)
 
 [^pg-driver]: `src/py/vertebra/db/adapters/postgres/driver.py::SyncPostgreSQLDriver` — Native PostgreSQL drivers over `vertebra._postgres`.
-[^pg-queue]: `src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend` — PostgreSQL queue backend native queue stores.
+[^pg-queue]: `src/py/vertebra/framework/queues/backends/postgres.py::PostgreSQLQueueBackend` — PostgreSQL queue backend native queue stores.
 [^pg-stub]: `src/py/vertebra/_postgres.pyi` — Native `vertebra._postgres` client, pool, COPY, Arrow, and listener stubs.
 [^duckdb-core]: `src/py/vertebra/db/adapters/duckdb/core.py::DuckDBCore` — `DuckDBCore` parameter normalization for Arrow row ingestion.
 [^duckdb-secret]: `src/py/vertebra/db/adapters/duckdb/config.py::DuckDBSecretConfig` — Cloud-agnostic DuckDB `CREATE SECRET` declaration.
@@ -248,7 +257,7 @@ DuckDB release medians on arm64 macOS use 50 warmups and 500 iterations per case
 [^queue-store-protocol]: `src/py/vertebra/db/driver/capabilities.py::AsyncQueueStore` — Extended `AsyncQueueStore` and `SyncQueueStore` protocol methods and `QueueReservation` record.
 [^ci-workflow]: `.github/workflows/ci.yml` — Non-blocking `conformance-oracle` job and `test-db-conformance` matrix.
 [^datafusion-core]: `src/py/vertebra/db/adapters/datafusion/core.py::DataFusionCore` — DataFusion session builder, source registration, and planner helpers.
-[^entra-auth]: `src/py/vertebra/db/driver/_entra_auth.py::AzureEntraTokenProvider` — Azure Entra ID database token provider and PostgreSQL/MySQL/MSSQL/Redis/Valkey default scope wiring.
+[^entra-auth]: `src/py/vertebra/db/cloud/azure.py::AzureEntraTokenProvider` — Azure Entra ID database token provider and PostgreSQL/MySQL/MSSQL/Redis/Valkey default scope wiring.
 [^gcp-wif]: `src/rs/vertebra-core/src/gcp_auth/source.rs::parse_external_account_json` — Google Cloud `external_account` workload identity federation parser and restrictions.
 [^mssql-entra]: `src/py/vertebra/db/adapters/mssql/config.py::MSSQLConfig` — SQL Server `AZURE_MSSQL_SCOPE` normalization and `set_aad_token` reconnect override behavior.
 [^driver-stubs]: `src/py/vertebra/_bigquery.pyi::BigQueryQueryResult` — Stub-only `@type_check_only` `TypedDict` shapes in `_bigquery.pyi` and `_spanner.pyi`.
@@ -256,18 +265,21 @@ DuckDB release medians on arm64 macOS use 50 warmups and 500 iterations per case
 [^oracle-queue]: `src/py/vertebra/db/adapters/oracle/queue.py::AsyncOracleQueueStore` — Extended Oracle queue store methods, `JSON_VALUE` key lookups, and forever-safe `vertebra_queue_unique_keys` cleanup.
 [^spanner-queue]: `src/py/vertebra/db/adapters/spanner/queue.py::AsyncSpannerQueueStore` — Extended Spanner queue store methods across GoogleSQL and Spangres dialects with transactional `reserve_identity` and `cleanup_terminal`.
 [^aws-azure-rs-dialers]: `src/rs/vertebra-db/src/dialer.rs::AwsRdsDialer` — Native AWS RDS, Aurora DSQL, and Azure Entra dialer metadata, SigV4 token signing, and bundled AWS RDS Root CAs.
-[^aws-sigv4-auth]: `src/py/vertebra/db/driver/_aws_auth.py::AWSRDSIAMTokenProvider` — Ambient AWS SigV4 credential chains (`~/.aws`, Web Identity STS, ECS, IMDSv2) and temporary credential expiry clamping.
-[^py-aws-azure-dialers]: `src/py/vertebra/db/dialer/aws.py::SyncAWSRDSDialer` — Python sync/async AWS RDS, Aurora DSQL, and Azure Entra `verify-full` TLS dialers and `connection_kwargs()`.
+[^aws-sigv4-auth]: `src/py/vertebra/db/cloud/aws.py::AWSRDSIAMTokenProvider` — Ambient AWS SigV4 credential chains (`~/.aws`, Web Identity STS, ECS, IMDSv2) and temporary credential expiry clamping.
+[^py-aws-azure-dialers]: `src/py/vertebra/db/cloud/aws.py::SyncAWSRDSDialer` — Python sync/async AWS RDS, Aurora DSQL, and Azure Entra `verify-full` TLS dialers and `connection_kwargs()`.
 [^pg-mysql-cloud-tls]: `src/py/vertebra/db/adapters/postgres/options.py::build_native_client_options` — PostgreSQL and MySQL Azure Entra default scopes, bundled RDS Root CA attachment, and remote TLS enforcement.
 [^cargo-release-profile]: `src/rs/Cargo.toml` — Rust workspace `[profile.release]` `panic = "unwind"` policy.
 [^arrow-cursor-ipc]: `src/rs/vertebra-py/src/db/cursor.rs::ArrowCursor` — Single-pass `CompiledIpcLayout` validation, overflow guards, cached `validated` flag, and `to_pylist` signal and row-ceiling checks.
 [^bench-arrow-ipc]: `tools/benchmarks/micro.py::benchmark_arrow_ipc_stream` — Release Arrow IPC stream open and iteration microbenchmark.
 [^bench-sql-check]: `tools/benchmarks/adapters/sql/comparators.py::check_report_against_comparators` — Adapter benchmark comparator check and allow-list enforcement.
-[^driver-common]: `src/py/vertebra/db/driver/_common.py::CommonDriverMixin` — Shared driver base mixin, `build_dialer_driver`, and `normalize_tls_profile` helpers.
-[^gcp-driver-helpers]: `src/py/vertebra/db/driver/_gcp.py::hydrate_query_rows` — Shared Google Cloud BigQuery and Spanner row hydration, Arrow capsule proxy, and tool helpers.
-[^resp-driver-base]: `src/py/vertebra/db/driver/_resp_driver.py::_RESPDriverBase` — Shared synchronous and asynchronous RESP driver bases for Redis and Valkey.
-[^resp-notify-base]: `src/py/vertebra/db/driver/_resp_notify.py::_SyncRESPNotificationSource` — Shared RESP notification source bases and strict payload hydration.
-[^queue-rows]: `src/py/vertebra/db/driver/_queue_rows.py::row_to_reservation` — Shared SQL queue row decoding, header serialization, and table identifier helpers.
+[^driver-common]: `src/py/vertebra/db/driver/_common.py::CommonDriverMixin` — Shared driver base mixin, `build_dialer_driver`, `normalize_tls_profile`, `hydrate_query_rows`, and SQL verb helpers.
+[^driver-async]: `src/py/vertebra/db/driver/_async.py::select_rows` — Asynchronous base driver contracts and shared `select_rows` helper.
+[^db-arrow]: `src/py/vertebra/db/arrow.py::ArrowStreamView` — Arrow IPC cursor and `ArrowStreamView` / `ArrowArrayView` capsule proxies.
+[^bigquery-embeddings]: `src/py/vertebra/db/adapters/bigquery/embeddings.py::extract_vector` — BigQuery SQL embedding pushdown, `VERTEX_TASK_TYPES`, and `extract_vector` helper.
+[^spanner-embeddings]: `src/py/vertebra/db/adapters/spanner/embeddings.py::extract_vector` — Spanner SQL embedding pushdown, `VERTEX_TASK_TYPES`, and `extract_vector` helper.
+[^resp-driver-base]: `src/py/vertebra/db/driver/resp.py::_RESPDriverBase` — Shared synchronous and asynchronous RESP driver bases for Redis and Valkey.
+[^resp-notify-base]: `src/py/vertebra/db/driver/resp_notify.py::_SyncRESPNotificationSource` — Shared RESP notification source bases and strict payload hydration.
+[^queue-rows]: `src/py/vertebra/db/driver/sql_queue.py::row_to_reservation` — Shared SQL queue row decoding, header serialization, and table identifier helpers.
 [^oracle-core]: `src/py/vertebra/db/adapters/oracle/core.py::OracleCore` — Oracle native codec bindings (TNS, TTC session attributes, `VECTOR`, and `OSON`).
 [^mssql-core]: `src/py/vertebra/db/adapters/mssql/core.py::MSSQLCore` — MSSQL native placeholder rewriter binding.
 [^pg-core]: `src/py/vertebra/db/adapters/postgres/core.py::PostgreSQLCore` — PostgreSQL native JSONB and `PGCOPY` codec bindings.

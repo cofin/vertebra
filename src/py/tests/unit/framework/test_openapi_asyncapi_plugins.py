@@ -17,9 +17,6 @@ from vertebra import (
 )
 from vertebra._vertebra import Response
 from vertebra.framework import openapi as openapi_module
-from vertebra.framework._plugins import FieldDefinition
-from vertebra.framework._router import Controller, Route, Router, get, http_query, post, websocket
-from vertebra.framework._websocket import WebSocket
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.asyncapi import (
     AsyncAPIConfig,
@@ -29,9 +26,9 @@ from vertebra.framework.asyncapi import (
     AsyncOperationDef,
     AsyncServerDef,
 )
-from vertebra.framework.channels import ChannelBus
 from vertebra.framework.di import NamedDependency, TypeDependency
-from vertebra.framework.htmx import HTMXRequest, HTMXResponse
+from vertebra.framework.frontend.htmx import HTMXRequest, HTMXResponse
+from vertebra.framework.frontend.ssr import SSRFrame
 from vertebra.framework.openapi import (
     ElementsDocsConfig,
     OpenAPIConfig,
@@ -43,8 +40,11 @@ from vertebra.framework.openapi import (
     render_rapidoc_html,
 )
 from vertebra.framework.params import BodyKwarg, QueryParameter
+from vertebra.framework.plugins import FieldDefinition
+from vertebra.framework.realtime.channels import ChannelBus
+from vertebra.framework.routing.router import Controller, Route, Router, get, http_query, post, websocket
+from vertebra.framework.routing.websocket import WebSocket
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
-from vertebra.framework.ssr import SSRFrame
 from vertebra.utils.serializers import schema_components
 
 
@@ -1157,7 +1157,7 @@ def test_openapi_pydantic_mixed_batch_fallback_and_shared_cache() -> None:
     import pydantic_core
 
     from vertebra.framework._openapi_pydantic import build_pydantic_json_schemas
-    from vertebra.utils.serializers import _pydantic as serializers_pydantic
+    from vertebra.utils.serializers import pydantic as serializers_pydantic
 
     class ValidInput(pydantic.BaseModel):
         secret: str = pydantic.Field(exclude=True)
@@ -1208,7 +1208,7 @@ class ErrorDetail(msgspec.Struct, frozen=True):
 
 def test_openapi_route_responses_and_response_spec_export() -> None:
     """ResponseSpec re-export and Route.responses emit OpenAPI responses for codes, ranges, defaults, and overrides."""
-    from vertebra.framework._router import ResponseSpec as RouterResponseSpec
+    from vertebra.framework.routing.router import ResponseSpec as RouterResponseSpec
 
     assert ResponseSpec is RouterResponseSpec
     assert "ResponseSpec" in openapi_module.__all__

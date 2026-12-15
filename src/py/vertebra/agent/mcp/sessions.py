@@ -17,7 +17,7 @@ from typing import Any
 import anyio
 import msgspec
 
-from vertebra.agent.core._validation import require_non_negative_int, require_positive_finite
+from vertebra.agent.core.validation import require_non_negative_int, require_positive_finite
 from vertebra.agent.mcp._cache_index import (
     CLAIM_LEASE_S,
     CLAIM_WRITE_WINDOW_S,
@@ -27,7 +27,7 @@ from vertebra.agent.mcp._cache_index import (
 )
 from vertebra.agent.mcp.models import MCPLogLevel
 from vertebra.cache import AsyncCacheStore
-from vertebra.cache._prefix import resolve_relative_key_prefix
+from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.typing import VertebraError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 

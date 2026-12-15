@@ -30,7 +30,7 @@ Shared checklist with stable IDs across all 8 review domains. Every rule require
 - **HTTP-07**: Secrets: token comparisons are constant-time (`profile.rs`); access logs never emit authorization headers, cookies, or query secrets. Verify: `access_log.rs`.
 - **HTTP-08**: CORS regex origins are anchored; preflight validates method and requested headers; responses set `Vary: Origin`. Verify: `cors.rs`.
 - **HTTP-09**: Compression skips already-compressed types, tiny bodies, `q=0` encodings, and SSE unless flushed per event. Verify: `compression.rs`.
-- **HTTP-10**: Route normalization and FNV-1a handler ids stay identical between `vertebra-http/src/routing.rs` and `vertebra/framework/_router.py`; matchit 0.9 `{name}`/`{*rest}` syntax via `normalize_typed_path`. Verify: paired tests on both sides.
+- **HTTP-10**: Route normalization and FNV-1a handler ids stay identical between `vertebra-http/src/routing.rs` and `vertebra/framework/routing/router.py`; matchit 0.9 `{name}`/`{*rest}` syntax via `normalize_typed_path`. Verify: paired tests on both sides.
 - **HTTP-11**: SSE/WebSocket/pubsub: per-subscriber buffers bounded, slow consumers evicted or dropped by policy, heartbeats configured, graceful shutdown drains. Verify: `sse.rs`, `ws_mount.rs`, and `pubsub.rs`.
 - **HTTP-12**: Feature-gated modules compile alone and together (`tls`, `compression`, `http3`). Verify: `cargo check --manifest-path src/rs/Cargo.toml -p vertebra-http --no-default-features --features <f>`.
 

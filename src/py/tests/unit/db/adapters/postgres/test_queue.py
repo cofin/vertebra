@@ -18,7 +18,7 @@ from vertebra.db.driver.capabilities import (
     SyncQueueReleaseCapable,
     SyncQueueStore,
 )
-from vertebra.framework.queues.postgres import PostgreSQLQueueBackend
+from vertebra.framework.queues.backends.postgres import PostgreSQLQueueBackend
 
 
 class _FakeSyncPostgresDriver:

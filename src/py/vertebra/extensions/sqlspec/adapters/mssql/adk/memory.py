@@ -2,15 +2,6 @@
 
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
-from vertebra.extensions.sqlspec._adk import (
-    AdapterAsyncADKMemoryStore,
-    AdapterSyncADKMemoryStore,
-    StoredMemory,
-    adk_settings,
-    returns_when_table_missing,
-    returns_when_table_missing_async,
-)
-from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
 from vertebra.extensions.sqlspec.adapters.mssql.adk._common import (
     JSON_FALLBACK_TYPE,
     MSSQL_ADK_DIALECT,
@@ -37,6 +28,15 @@ from vertebra.extensions.sqlspec.adapters.mssql.core import (
     quote_bracket_identifier,
     split_schema_and_table,
 )
+from vertebra.extensions.sqlspec.adk import (
+    AdapterAsyncADKMemoryStore,
+    AdapterSyncADKMemoryStore,
+    StoredMemory,
+    adk_settings,
+    returns_when_table_missing,
+    returns_when_table_missing_async,
+)
+from vertebra.extensions.sqlspec.adk.memory import _ADKMemoryStoreCore
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json

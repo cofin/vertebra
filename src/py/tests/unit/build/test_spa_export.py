@@ -19,9 +19,9 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from click.testing import CliRunner
 
-from vertebra.build._assets import AssetManifest, is_fingerprinted_asset
-from vertebra.build._config import BuildConfig, BuildEntryConfig
-from vertebra.build._import_map import ImportMapGenerator
+from vertebra.build.assets import AssetManifest, is_fingerprinted_asset
+from vertebra.build.config import BuildConfig, BuildEntryConfig
+from vertebra.build.import_map import ImportMapGenerator
 from vertebra.build.spa import (
     _OWNERSHIP_FILE,
     _CompiledWorker,
@@ -31,7 +31,7 @@ from vertebra.build.spa import (
     export_static_spa,
 )
 from vertebra.cli.js import js
-from vertebra.framework._config import CrossOriginIsolationPolicy
+from vertebra.framework.config import CrossOriginIsolationPolicy
 from vertebra.utils.serializers import decode_json, encode_json
 
 

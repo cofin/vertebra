@@ -34,7 +34,7 @@ import anyio
 import msgspec
 from msgspec.inspect import is_struct_type
 
-from vertebra.agent.core._async import maybe_await
+from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, current_agent_context
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.typing import ImproperConfigurationError

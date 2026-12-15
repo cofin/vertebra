@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from vertebra.build.codegen._watch import CodegenWatcher, HmrNotifier
+from vertebra.build.codegen.watch import CodegenWatcher, HmrNotifier
 from vertebra.utils.serializers import decode_json
 
 

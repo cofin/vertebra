@@ -7,14 +7,14 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from vertebra._vertebra import Request
-from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
-from vertebra.server._discovery import DiscoveryDocument
+from vertebra.framework.plugins import InitPlugin
+from vertebra.server.discovery import DiscoveryDocument
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
     from vertebra.framework import Vertebra
-    from vertebra.framework._config import AppConfig
+    from vertebra.framework.config import AppConfig
 
 __all__ = (
     "AndroidAppAssociation",

@@ -8,7 +8,7 @@ Construct a store from a URI or configuration with `SyncObjectStore(target, *, o
 
 `AsyncObjectStore` mirrors `SyncObjectStore` with matching constructors, properties, and signatures. I/O methods are awaited, except `get_stream`, `iter_arrow_batches`, `iter_parquet_batches`, `open_reader`, and `open_writer`, which return async iterators or file handles directly. `staged_download` is an async context manager, `verify_presigned_url` stays synchronous, and `to_sync()` returns a `SyncObjectStore` sharing the same Rust handle.
 
-::: vertebra.storage._store.SyncObjectStore
+::: vertebra.storage.SyncObjectStore
     options:
       heading_level: 3
       show_bases: false
@@ -32,7 +32,7 @@ Construct a store from a URI or configuration with `SyncObjectStore(target, *, o
         - sign
         - verify_presigned_url
 
-::: vertebra.storage._store.AsyncObjectStore
+::: vertebra.storage.AsyncObjectStore
     options:
       heading_level: 3
       members: false
@@ -56,49 +56,49 @@ Construct a store from a URI or configuration with `SyncObjectStore(target, *, o
 
 All configurations are frozen `msgspec.Struct` types. `GCSConfig.sync_token_cache()` and `GCSConfig.async_token_cache()` build a shared token cache for the configured identity.
 
-::: vertebra.storage._store.S3Config
+::: vertebra.storage.S3Config
     options:
       heading_level: 4
       show_bases: false
       members: false
 
-::: vertebra.storage._store.GCSConfig
+::: vertebra.storage.GCSConfig
     options:
       heading_level: 4
       show_bases: false
       members: false
 
-::: vertebra.storage._store.AzureConfig
+::: vertebra.storage.AzureConfig
     options:
       heading_level: 4
       show_bases: false
       members: false
 
-::: vertebra.storage._store.R2Config
+::: vertebra.storage.R2Config
     options:
       heading_level: 4
       show_bases: false
       members: false
 
-::: vertebra.storage._store.OCIConfig
+::: vertebra.storage.OCIConfig
     options:
       heading_level: 4
       show_bases: false
       members: false
 
-::: vertebra.storage._store.LocalConfig
+::: vertebra.storage.LocalConfig
     options:
       heading_level: 4
       show_bases: false
       members: false
 
-::: vertebra.storage._store.MemoryConfig
+::: vertebra.storage.MemoryConfig
     options:
       heading_level: 4
       show_bases: false
       members: false
 
-::: vertebra.storage._store.HTTPConfig
+::: vertebra.storage.HTTPConfig
     options:
       heading_level: 4
       show_bases: false

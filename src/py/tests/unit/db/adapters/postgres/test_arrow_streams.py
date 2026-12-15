@@ -51,8 +51,7 @@ from vertebra._postgres import (
 )
 from vertebra._vertebra import ArrowCursor as NativeArrowCursor
 from vertebra.db import arrow as arrow_module
-from vertebra.db.adapters.postgres._async import AsyncPostgreSQLDriver
-from vertebra.db.adapters.postgres._sync import SyncPostgreSQLDriver
+from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.postgres.types import PostgresArrowResult
 from vertebra.db.arrow import ArrowCursor, read_arrow_shm

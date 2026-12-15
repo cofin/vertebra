@@ -16,7 +16,8 @@ from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
 from vertebra.db.adapters.valkey import AsyncValkeyDriver
 from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteSyncConfig
 from vertebra.extensions.sqlspec.store import SQLSpecStore
-from vertebra.framework._cache import (
+from vertebra.framework.app import Vertebra
+from vertebra.framework.routing.response_cache import (
     CACHE_FOREVER,
     ResponseCacheConfig,
     _CachedResponseEnvelope,
@@ -25,7 +26,6 @@ from vertebra.framework._cache import (
     default_cache_response_filter,
     encode_cached_response,
 )
-from vertebra.framework.app import Vertebra
 from vertebra.framework.storage import MemoryConfig, StoragePlugin
 from vertebra.framework.stores import (
     AtomicKeyValueStoreProtocol,
@@ -37,7 +37,7 @@ from vertebra.framework.stores import (
     StoresPlugin,
     ValkeyStore,
 )
-from vertebra.server._offload import OffloadPlan, StaticMountOffloadSpec
+from vertebra.server.offload import OffloadPlan, StaticMountOffloadSpec
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_msgpack
@@ -204,9 +204,9 @@ def test_vertebra_app_import_defers_optional_stores_and_server_mounts() -> None:
         "litestar",
         "vertebra.db.adapters.redis",
         "vertebra.db.adapters.valkey",
-        "vertebra.server._mounts",
-        "vertebra.server._offload",
-        "vertebra.server._discovery",
+        "vertebra.server.mounts.spec",
+        "vertebra.server.offload",
+        "vertebra.server.discovery",
         "vertebra.framework._welcome",
     )
     script = (

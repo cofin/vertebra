@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
-from vertebra.server._fastpath_core import coerce_path_param
-from vertebra.server._routing import make_handler_id
+from vertebra.server.routing.compiled import coerce_path_param
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:

@@ -47,8 +47,7 @@ from vertebra._postgres import (
     SyncPostgresPool,
 )
 from vertebra.db import CDCConfig, ChangeFeed, ConnectionFailure, DatabaseError, InterfaceError, OperationalError
-from vertebra.db.adapters.postgres._async import AsyncPostgreSQLDriver
-from vertebra.db.adapters.postgres._sync import SyncPostgreSQLDriver
+from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.change_stream import MemoryPostgresCheckpointStore, PostgresChangeConfig
 from vertebra.db.adapters.postgres.config import PoolerMode, PostgreSQLConfig
 from vertebra.db.adapters.postgres.events import (

@@ -4,15 +4,15 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
+from vertebra.framework.plugins import InitPlugin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from vertebra.db.driver._common import BaseDatabaseConfig
+    from vertebra.db.driver import BaseDatabaseConfig
     from vertebra.db.registry import AnyDatabaseConfig, AnyDatabaseDriver, AnySyncDatabaseDriver
-    from vertebra.framework._config import AppConfig
+    from vertebra.framework.config import AppConfig
 
 __all__ = ("DatabasePlugin",)
 

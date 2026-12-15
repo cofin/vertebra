@@ -44,8 +44,8 @@ from vertebra.embeddings import (
     RemoteEmbedder,
     VertexEmbedder,
     create_embedding_grpc_service,
+    get_model_spec,
 )
-from vertebra.embeddings._models import get_model_spec
 from vertebra.embeddings._remote import RemoteEmbedResponse
 from vertebra.extensions.grpc import encode_lpm_frame
 from vertebra.typing import ImproperConfigurationError

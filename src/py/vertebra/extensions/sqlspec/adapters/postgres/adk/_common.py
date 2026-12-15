@@ -2,7 +2,7 @@
 
 from typing import Final
 
-from vertebra.extensions.sqlspec._adk._exec import ADKSQLDialect
+from vertebra.extensions.sqlspec.adk._common import ADKSQLDialect
 
 __all__ = (
     "POSTGRES_ADK_DIALECT",

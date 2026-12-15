@@ -2,11 +2,11 @@
 
 from typing import Any
 
-from vertebra.extensions._web.offload import (
+from vertebra.extensions.web.offload import (
     has_non_offloadable_asgi_middleware,
     offload_asgi_middlewares,
 )
-from vertebra.server._offload import (
+from vertebra.server.offload import (
     CompressionOffloadSpec,
     CorsOffloadSpec,
     OffloadPlan,

@@ -8,14 +8,14 @@ from typing import Any, ClassVar, Final, Protocol, Self, cast, get_type_hints, o
 import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron, WsgiInput
-from vertebra.extensions._web.wsgi_fastpath import WsgiDirectRouteBase, http_status_line
 from vertebra.extensions.django.router import RouteCompiler
-from vertebra.server._fastpath import serialize_fastpath_special_result
-from vertebra.server._fastpath_core import (
+from vertebra.extensions.web.wsgi_fastpath import WsgiDirectRouteBase, http_status_line
+from vertebra.server.routing.compiled import (
     CompiledRouteBase,
     coerce_path_param,
     step_coro_sync,
 )
+from vertebra.server.routing.direct import serialize_fastpath_special_result
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.type_guards import (

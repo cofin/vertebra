@@ -4,17 +4,17 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from vertebra.extensions.sqlspec._adk import (
-    AdapterAsyncADKArtifactStore,
-    AdapterSyncADKArtifactStore,
-    StoredArtifact,
-    ensure_utc,
-)
 from vertebra.extensions.sqlspec.adapters.duckdb.adk._common import DUCKDB_ADK_EXTENSION_OPTIONS
 from vertebra.extensions.sqlspec.adapters.duckdb.core import (
     duckdb_json_dict,
     format_duckdb_identifier,
     is_duckdb_table_missing,
+)
+from vertebra.extensions.sqlspec.adk import (
+    AdapterAsyncADKArtifactStore,
+    AdapterSyncADKArtifactStore,
+    StoredArtifact,
+    ensure_utc,
 )
 from vertebra.storage import ArtifactReference
 from vertebra.utils.module_loader import ensure_module

@@ -6,8 +6,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 import msgspec
 
 from vertebra._vertebra import STREAM_FLAG_ERROR, STREAM_FLAG_HEADERS_SENT, Request, Response
-from vertebra.server._exception_policy import ExceptionDispatchContext
-from vertebra.server._handler_spec import HandlerSpec
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
+from vertebra.server.dispatch.handlers import HandlerSpec
 from vertebra.server.responses import _apply_content_type, _to_str_header_pairs
 from vertebra.testing._ingress import SOCKET_QUEUE_DEPTH, IngressRealtimeApp
 

@@ -27,9 +27,11 @@ from vertebra.storage import (
     S3Config,
     SyncObjectStore,
     SyncWritableFile,
-    _arrow,
 )
-from vertebra.storage._arrow import (
+from vertebra.storage import (
+    arrow as _arrow,
+)
+from vertebra.storage.arrow import (
     iter_batches_async,
     read_table_async,
     read_table_sync,

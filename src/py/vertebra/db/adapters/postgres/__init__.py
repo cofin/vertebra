@@ -5,8 +5,6 @@ from typing import TYPE_CHECKING
 from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
-    from vertebra.db.adapters.postgres._async import AsyncPostgreSQLDriver
-    from vertebra.db.adapters.postgres._sync import SyncPostgreSQLDriver
     from vertebra.db.adapters.postgres.binds import (
         PG_JSONB_TEXT,
         CompiledPostgresBinds,
@@ -29,6 +27,7 @@ if TYPE_CHECKING:
         PGCOPY_BINARY_SIGNATURE,
         PostgreSQLCore,
     )
+    from vertebra.db.adapters.postgres.driver import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
     from vertebra.db.adapters.postgres.embeddings import PostgresEmbeddingPushdown
     from vertebra.db.adapters.postgres.events import (
         AsyncPostgresNotificationDriver,
@@ -163,8 +162,7 @@ __all__ = (
 )
 
 __lazy_modules__ = [
-    "vertebra.db.adapters.postgres._async",
-    "vertebra.db.adapters.postgres._sync",
+    "vertebra.db.adapters.postgres.driver",
     "vertebra.db.adapters.postgres.binds",
     "vertebra.db.adapters.postgres.change_stream",
     "vertebra.db.adapters.postgres.config",
@@ -196,7 +194,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
         "AsyncPostgresPipelineClientProtocol",
     ),
     "AsyncPostgresQueueStore": ("vertebra.db.adapters.postgres.queue", "AsyncPostgresQueueStore"),
-    "AsyncPostgreSQLDriver": ("vertebra.db.adapters.postgres._async", "AsyncPostgreSQLDriver"),
+    "AsyncPostgreSQLDriver": ("vertebra.db.adapters.postgres.driver", "AsyncPostgreSQLDriver"),
     "CompiledPostgresBinds": ("vertebra.db.adapters.postgres.binds", "CompiledPostgresBinds"),
     "EventSessionRegistry": ("vertebra.db.adapters.postgres.events", "EventSessionRegistry"),
     "MemoryPostgresCheckpointStore": ("vertebra.db.adapters.postgres.change_stream", "MemoryPostgresCheckpointStore"),
@@ -253,7 +251,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
         "SyncPostgresPipelineClientProtocol",
     ),
     "SyncPostgresQueueStore": ("vertebra.db.adapters.postgres.queue", "SyncPostgresQueueStore"),
-    "SyncPostgreSQLDriver": ("vertebra.db.adapters.postgres._sync", "SyncPostgreSQLDriver"),
+    "SyncPostgreSQLDriver": ("vertebra.db.adapters.postgres.driver", "SyncPostgreSQLDriver"),
     "TemporalKind": ("vertebra.db.adapters.postgres.types", "TemporalKind"),
     "TemporalSpecial": ("vertebra.db.adapters.postgres.types", "TemporalSpecial"),
     "build_native_client_options": ("vertebra.db.adapters.postgres.options", "build_native_client_options"),

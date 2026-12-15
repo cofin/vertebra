@@ -13,7 +13,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from vertebra.server._loops import create_event_loop
+from vertebra.server.loops import create_event_loop
 from vertebra.utils.portal import PortalProvider
 
 if TYPE_CHECKING:

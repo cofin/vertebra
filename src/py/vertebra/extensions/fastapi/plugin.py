@@ -6,14 +6,6 @@ from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 
-from vertebra.extensions._web.asgi_headers import (
-    append_missing_byte_headers,
-    append_missing_str_headers,
-    encode_str_headers,
-    set_content_length,
-)
-from vertebra.extensions._web.docs import mount_starlette_health_endpoint
-from vertebra.extensions._web.state import ensure_app_state, get_state_item, set_state_item
 from vertebra.extensions.fastapi import responses as fastapi_responses
 from vertebra.extensions.fastapi.config import VertebraConfig
 from vertebra.extensions.fastapi.fastpath import (
@@ -33,8 +25,16 @@ from vertebra.extensions.fastapi.offload import (
 from vertebra.extensions.fastapi.openapi import mount_docs_routes
 from vertebra.extensions.fastapi.router import RouterTable, extract_routes
 from vertebra.extensions.fastapi.vite import ViteExtension
-from vertebra.server._fastpath import resolve_relative_path, send_asgi_direct
-from vertebra.server._fastpath_core import set_attached_fastpath
+from vertebra.extensions.web.asgi_headers import (
+    append_missing_byte_headers,
+    append_missing_str_headers,
+    encode_str_headers,
+    set_content_length,
+)
+from vertebra.extensions.web.docs import mount_starlette_health_endpoint
+from vertebra.extensions.web.state import ensure_app_state, get_state_item, set_state_item
+from vertebra.server.routing.compiled import set_attached_fastpath
+from vertebra.server.routing.direct import resolve_relative_path, send_asgi_direct
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator

@@ -19,12 +19,15 @@ from vertebra.db.adapters.postgres._dsn import (
     parse_postgres_dsn,
     parse_query_pairs_strict,
 )
-from vertebra.db.dialer import aws_rds_root_ca_pem
-from vertebra.db.driver._auth_http import is_loopback_host
-from vertebra.db.driver._aws_auth import AWSAuroraDSQLIAMTokenProvider, AWSRDSIAMTokenProvider
-from vertebra.db.driver._cloud_auth import AZURE_POSTGRES_SCOPE
+from vertebra.db.cloud import (
+    AZURE_POSTGRES_SCOPE,
+    AWSAuroraDSQLIAMTokenProvider,
+    AWSRDSIAMTokenProvider,
+    AzureEntraTokenProvider,
+    aws_rds_root_ca_pem,
+)
+from vertebra.db.cloud._common import is_loopback_host
 from vertebra.db.driver._common import normalize_tls_profile
-from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:

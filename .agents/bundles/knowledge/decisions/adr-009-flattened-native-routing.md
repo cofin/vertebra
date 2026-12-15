@@ -45,7 +45,7 @@ sources:
   resource: repo:src/rs/vertebra-http/src/server.rs::ServerState
   title: Native WebSocket mount table
 - id: ws-owner
-  resource: repo:src/py/vertebra/server/_asgi/_ws_bridge.py
+  resource: repo:src/py/vertebra/server/protocols/asgi/ws_bridge.py
   title: Ownership of ASGI WebSocket sessions
 ---
 
@@ -86,4 +86,4 @@ Workers and test clients can resolve routes with the same native router. Withdra
 [^wire-events]: `src/rs/vertebra-core/src/bridge/mod.rs::BatchBridge` — Embedded sinks and SHM discovery events.
 [^client-cert]: `src/rs/vertebra-http/src/tls.rs` — Peer certificates and trusted forwarding.
 [^ws-state]: `src/rs/vertebra-http/src/server.rs::ServerState` — Native WebSocket mount table.
-[^ws-owner]: `src/py/vertebra/server/_asgi/_ws_bridge.py` — Ownership of ASGI WebSocket sessions.
+[^ws-owner]: `src/py/vertebra/server/protocols/asgi/ws_bridge.py` — Ownership of ASGI WebSocket sessions.

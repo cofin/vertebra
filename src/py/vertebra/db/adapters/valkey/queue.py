@@ -2,11 +2,10 @@
 
 from typing import TYPE_CHECKING
 
-from vertebra.db.driver._resp_queue import AsyncRESPQueueStore, SyncRESPQueueStore
+from vertebra.db.driver.resp_queue import AsyncRESPQueueStore, SyncRESPQueueStore
 
 if TYPE_CHECKING:
-    from vertebra.db.adapters.valkey._async import AsyncValkeyDriver
-    from vertebra.db.adapters.valkey._sync import SyncValkeyDriver
+    from vertebra.db.adapters.valkey.driver import AsyncValkeyDriver, SyncValkeyDriver
     from vertebra.db.adapters.valkey.notify import (
         AsyncValkeyNotificationSource,
         SyncValkeyNotificationSource,

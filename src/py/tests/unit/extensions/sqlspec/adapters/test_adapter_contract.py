@@ -1269,10 +1269,10 @@ def test_gcp_adapter_signature_namespace_and_zero_shim_aliases(
 @pytest.mark.parametrize(
     ("module_path", "canonical_name", "retired_prefix", "suffix"),
     [
-        ("vertebra.extensions.sqlspec._driver.contexts", "_DriverSyncCursorContext", "_Native", "SyncCursorContext"),
-        ("vertebra.extensions.sqlspec._driver.contexts", "_DriverAsyncCursorContext", "_Native", "AsyncCursorContext"),
-        ("vertebra.extensions.sqlspec._driver.base", "_DriverSyncRowSource", "_Vertebra", "SyncRowSource"),
-        ("vertebra.extensions.sqlspec._driver.base", "_DriverAsyncRowSource", "_Vertebra", "AsyncRowSource"),
+        ("vertebra.extensions.sqlspec.driver.contexts", "_DriverSyncCursorContext", "_Native", "SyncCursorContext"),
+        ("vertebra.extensions.sqlspec.driver.contexts", "_DriverAsyncCursorContext", "_Native", "AsyncCursorContext"),
+        ("vertebra.extensions.sqlspec.driver.base", "_DriverSyncRowSource", "_Vertebra", "SyncRowSource"),
+        ("vertebra.extensions.sqlspec.driver.base", "_DriverAsyncRowSource", "_Vertebra", "AsyncRowSource"),
     ],
 )
 def test_driver_internal_cursor_and_row_source_names_have_zero_aliases(
@@ -1282,7 +1282,7 @@ def test_driver_internal_cursor_and_row_source_names_have_zero_aliases(
     suffix: str,
 ) -> None:
     """Verify renamed SQLSpec driver cursor-context and row-source internals expose canonical names only."""
-    driver_pkg = import_module("vertebra.extensions.sqlspec._driver")
+    driver_pkg = import_module("vertebra.extensions.sqlspec.driver")
     defining_mod = import_module(module_path)
     retired_name = f"{retired_prefix}{suffix}"
 

@@ -1,14 +1,7 @@
 ---
 okf_version: "0.3"
-bundle: "vertebra"
-title: "Vertebra OKF Knowledge Bundle"
-description: "Root index for Vertebra's Open Knowledge Format (OKF v0.3) product
-  definition, nested engineering knowledge base, and bundle activity log."
-tags:
-  - okf
-  - index
-  - vertebra
-tracking_mode: shared
+title: "vertebra Knowledge Bundle"
+description: "Open Knowledge Format (OKF v0.3) bundle for vertebra."
 ---
 
 # Vertebra OKF Bundle (`v0.3`)
@@ -39,6 +32,7 @@ Root index for **Vertebra** — a Rust-backed Python and TypeScript web runtime 
   - `frontend/`: [Frontend Bundler, Codegen & Client SDK Domain](knowledge/domains/frontend/bundler-and-client-sdk.md), [Standalone & Onefile Packaging and PGO Tooling](knowledge/domains/frontend/packaging-and-pgo.md), [WASM Plugin Host & Browser Bridge](knowledge/domains/frontend/wasm.md), [Client, Bundler, WASM, and Packaging Limitations](knowledge/domains/frontend/client-and-packaging-limitations.md)
   - `storage/`, `data/` & `telemetry/`: [Object Storage, Streaming & Presigning](knowledge/domains/storage/object-storage.md), [Object Storage Implementation Limitations](knowledge/domains/storage/object-storage-limitations.md), [Shared-Memory Connection Broker & Statement Cache](knowledge/domains/data/broker-and-shm-leases.md), [Shared-Memory Broker & Cross-Process Limitations](knowledge/domains/data/shm-broker-limitations.md), [Database Drivers & Cloud Dialers](knowledge/domains/data/database-drivers-and-dialers.md), [PostgreSQL Native Extension](knowledge/domains/data/postgres-native-driver.md), [PostgreSQL Native Driver Limitations](knowledge/domains/data/postgres-limitations.md), [SQLite Native Driver Limitations](knowledge/domains/data/sqlite-limitations.md), [Redis Native Driver Limitations](knowledge/domains/data/redis-limitations.md), [Valkey Native Driver Limitations](knowledge/domains/data/valkey-limitations.md), [Database Driver Limitations](knowledge/domains/data/database-driver-limitations.md), [Google Cloud BigQuery & Spanner Native Drivers](knowledge/domains/data/gcp-bigquery-and-spanner-drivers.md), [Native Pipelines, Change Feeds, Tenant Predicates & DataFusion](knowledge/domains/data/query-pipeline-cdc-and-tenancy.md), [Logging, Trace Context, SQL Trace Propagation & GenAI Metrics](knowledge/domains/telemetry/logging-tracing-and-genai.md), [Logging Formatter and Telemetry Handler Limitations](knowledge/domains/telemetry/logging-limitations.md)
   - `extensions/`: [Framework Extensions: Litestar, Starlette, FastAPI, Flask, and Django](knowledge/domains/extensions/litestar.md), [SQLSpec, Advanced Alchemy & SQLAlchemy Dialect Extensions](knowledge/domains/extensions/sqlspec-alchemy-and-dialects.md), [SQLSpec Adapter, Proxy & Store Limitations](knowledge/domains/extensions/sqlspec-limitations.md), [SQLAlchemy Dialects, DB-API & Alembic Limitations](knowledge/domains/extensions/sqlalchemy-limitations.md), [Advanced Alchemy & Cache Limitations](knowledge/domains/extensions/alchemy-limitations.md), [Oracle APEX, ORDS & 26ai Duality View Integration](knowledge/domains/extensions/oracle-apex.md), [gRPC Services & Wire Framing](knowledge/domains/extensions/grpc.md)
+  - Unreviewed areas: [Unreviewed Limitations](knowledge/domains/unreviewed-limitations.md)
 - **[Patterns](knowledge/patterns/index.md)**:
   - `python/`: [Python Module Structure, Class Layout & PEP 695 Typing](knowledge/patterns/python/module-and-class-layout.md), [Hot-Path Caching & Single-Wake Async Dispatch](knowledge/patterns/python/hot-path-and-async-dispatch.md), [Serialization & Python Utility Conventions](knowledge/patterns/python/serialization-and-utils.md)
   - `rust/`: [PyO3 0.30.1 FFI & GIL Discipline](knowledge/patterns/rust/ffi-and-gil-discipline.md), [Lock-Free Shared Memory & Sharded Concurrency](knowledge/patterns/rust/lock-free-shm-and-sharding.md)

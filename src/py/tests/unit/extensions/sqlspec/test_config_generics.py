@@ -21,7 +21,7 @@ from litestar.testing import TestClient
 from sqlspec.extensions.litestar import SQLSpecPlugin as LitestarSQLSpecPlugin
 
 import vertebra.extensions.sqlspec as sqlspec_ext
-import vertebra.extensions.sqlspec._driver.config as sqlspec_driver_config
+import vertebra.extensions.sqlspec.driver.config as sqlspec_driver_config
 from vertebra.db.adapters.bigquery import AsyncBigQueryDriver, BigQueryConfig, SyncBigQueryDriver
 from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
@@ -37,10 +37,13 @@ from vertebra.db.adapters.oracle import (
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig, SyncPostgreSQLDriver
 from vertebra.db.adapters.spanner import AsyncSpannerDriver, SpannerConfig, SyncSpannerDriver
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
-from vertebra.db.dialer import aws_rds_root_ca_pem
-from vertebra.db.driver._aws_auth import AWSRDSIAMTokenProvider
-from vertebra.db.driver._cloud_auth import AZURE_MYSQL_SCOPE, DatabaseTokenProvider
-from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
+from vertebra.db.cloud import (
+    AZURE_MYSQL_SCOPE,
+    AWSRDSIAMTokenProvider,
+    AzureEntraTokenProvider,
+    DatabaseTokenProvider,
+    aws_rds_root_ca_pem,
+)
 from vertebra.extensions.sqlspec import (
     AsyncAdapterConfig,
     BigQueryAsyncConfig,

@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from vertebra.db.driver import InterfaceError
-from vertebra.framework.channels import create_channels_backend
-from vertebra.server._channels import ChannelBus
+from vertebra.framework.realtime.channels import create_channels_backend
+from vertebra.server.channels import ChannelBus
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
 

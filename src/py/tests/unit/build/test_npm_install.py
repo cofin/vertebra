@@ -1,4 +1,4 @@
-"""Tests for native npm dependency installation orchestration in vertebra.build._npm."""
+"""Tests for native npm dependency installation orchestration in vertebra.build.npm."""
 
 import base64
 import hashlib

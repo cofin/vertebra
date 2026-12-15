@@ -4,17 +4,6 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
-from vertebra.extensions.sqlspec._adk import (
-    AdapterAsyncADKMemoryStore,
-    AdapterSyncADKMemoryStore,
-    StoredMemory,
-    adk_settings,
-    decode_json_dict,
-    escape_like_pattern,
-    returns_when_table_missing,
-    returns_when_table_missing_async,
-)
-from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
 from vertebra.extensions.sqlspec.adapters.spanner.adk._common import (
     SPANNER_ADK_DIALECT,
     SPANNER_ADK_EXTENSION_OPTIONS,
@@ -30,6 +19,17 @@ from vertebra.extensions.sqlspec.adapters.spanner.core import (
     parse_utc_timestamp,
     validate_spanner_identifier,
 )
+from vertebra.extensions.sqlspec.adk import (
+    AdapterAsyncADKMemoryStore,
+    AdapterSyncADKMemoryStore,
+    StoredMemory,
+    adk_settings,
+    decode_json_dict,
+    escape_like_pattern,
+    returns_when_table_missing,
+    returns_when_table_missing_async,
+)
+from vertebra.extensions.sqlspec.adk.memory import _ADKMemoryStoreCore
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json
 

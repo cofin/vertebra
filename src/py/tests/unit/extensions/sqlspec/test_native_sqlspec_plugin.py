@@ -31,12 +31,12 @@ from vertebra.extensions.sqlspec.adapters.sqlite import (
 from vertebra.extensions.sqlspec.cli import get_sqlspec_plugin, register_sqlspec_cli, sqlspec_group
 from vertebra.extensions.sqlspec.native import SQLSpecPlugin
 from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig, create_sqlspec_plugin
-from vertebra.framework._config import AppConfig
-from vertebra.framework._plugins import CLIPluginProtocol, InitPluginProtocol
 from vertebra.framework.app import Vertebra
+from vertebra.framework.config import AppConfig
 from vertebra.framework.di import Dependency, DIContext, DIContextClosedError, NamedDependency, Provider, TypeDependency
+from vertebra.framework.plugins import CLIPluginProtocol, InitPluginProtocol
 from vertebra.framework.queues.background import BackgroundResponse
-from vertebra.storage._streaming import StreamingStorageResponse
+from vertebra.storage.streaming import StreamingStorageResponse
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 

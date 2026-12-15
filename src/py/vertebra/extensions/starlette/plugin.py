@@ -6,15 +6,6 @@ import hashlib
 import inspect
 from typing import TYPE_CHECKING, Any
 
-from vertebra.extensions._web.asgi_headers import (
-    append_missing_headers,
-    encode_str_headers,
-    get_header_value,
-    merge_vary_header,
-    set_content_length,
-)
-from vertebra.extensions._web.docs import mount_starlette_health_endpoint
-from vertebra.extensions._web.state import ensure_app_state, get_state_item, set_state_item
 from vertebra.extensions.starlette.config import VertebraConfig
 from vertebra.extensions.starlette.fastpath import (
     CompiledRoute,
@@ -33,7 +24,16 @@ from vertebra.extensions.starlette.offload import (
 )
 from vertebra.extensions.starlette.openapi import mount_docs_routes
 from vertebra.extensions.starlette.router import RouterTable, extract_routes
-from vertebra.server._fastpath_core import set_attached_fastpath
+from vertebra.extensions.web.asgi_headers import (
+    append_missing_headers,
+    encode_str_headers,
+    get_header_value,
+    merge_vary_header,
+    set_content_length,
+)
+from vertebra.extensions.web.docs import mount_starlette_health_endpoint
+from vertebra.extensions.web.state import ensure_app_state, get_state_item, set_state_item
+from vertebra.server.routing.compiled import set_attached_fastpath
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:

@@ -9,7 +9,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
 from vertebra.framework.app import Vertebra, _make_handler_id
-from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.server.dispatch.handlers import compile_handler_spec
 
 _JWT_SECRET = "super-secret-hmac-key-32-bytes-minimum"
 _JWT_FORGING_SECRET = "wrong-secret-hmac-key-32-bytes-minimum"

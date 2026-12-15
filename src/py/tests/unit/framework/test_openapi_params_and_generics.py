@@ -13,8 +13,6 @@ from advanced_alchemy.service import CursorPagination, OffsetPagination
 from vertebra import AppConfig, InitPlugin, RawJsonResponse, RawMsgPackResponse, Vertebra
 from vertebra._vertebra import Request, Response
 from vertebra.framework import openapi as openapi_module
-from vertebra.framework._plugins import FieldDefinition
-from vertebra.framework._router import Controller, Route, Router, get, post
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import DIRegistry, NamedDependency, Provider, TypeDependency
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPIPlugin, OpenAPISpecBuilder
@@ -32,6 +30,8 @@ from vertebra.framework.params import (
     PathParameter,
     QueryParameter,
 )
+from vertebra.framework.plugins import FieldDefinition
+from vertebra.framework.routing.router import Controller, Route, Router, get, post
 from vertebra.utils.serializers import schema_components
 
 

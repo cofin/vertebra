@@ -13,7 +13,7 @@ import pytest
 
 from vertebra._vertebra import SharedCache
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
-from vertebra.cache._keys import _ENVELOPE_MAGIC, _decode_envelope, _encode_envelope
+from vertebra.cache.keys import _ENVELOPE_MAGIC, _decode_envelope, _encode_envelope
 from vertebra.typing import MissingDependencyError, reset_dependency_cache
 from vertebra.utils.serializers import encode_msgpack_bytes
 

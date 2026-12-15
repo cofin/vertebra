@@ -63,7 +63,7 @@ def test_dev_help_shows_options(runner: CliRunner, option: str) -> None:
 def test_run_sets_topology_env(runner: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify ``vtb run`` sets ``VERTEBRA_TOPOLOGY`` and resolves workers."""
     run_module = importlib.import_module("vertebra.cli.run")
-    launch_module = importlib.import_module("vertebra.cli._launch")
+    launch_module = importlib.import_module("vertebra.cli.launch")
     captured: dict[str, Any] = {}
 
     def fake_build_server_command() -> list[str]:

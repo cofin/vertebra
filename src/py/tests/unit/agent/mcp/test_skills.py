@@ -66,7 +66,7 @@ from vertebra.agent.mcp.task_binding import MCP_TASKS_EXTENSION, TasksBinding
 from vertebra.agent.mcp.tasks import CacheMCPTaskStore
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
-from vertebra.cache._prefix import resolve_relative_key_prefix
+from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.extensions.django.cache import CacheBackend as DjangoCacheBackend
 from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mcp
 from vertebra.extensions.django.mcp import dispatch_mcp_request as dispatch_django_mcp

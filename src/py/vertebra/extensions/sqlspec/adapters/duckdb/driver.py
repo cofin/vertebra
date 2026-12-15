@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 from sqlspec.core import ParameterStyle, StatementConfig
 from sqlspec.driver import validate_savepoint_name
 
-from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.adapters.duckdb.core import (
     build_duckdb_copy_sql,
     default_statement_config,
@@ -19,6 +18,7 @@ from vertebra.extensions.sqlspec.adapters.duckdb.data_dictionary import (
     DuckDBAsyncDataDictionary,
     DuckDBSyncDataDictionary,
 )
+from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.duckdb._typing import DuckDBDriverFeatures

@@ -27,11 +27,11 @@ from vertebra._vertebra import (
 )
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.cli import cli
-from vertebra.server._dispatch import _MOUNT_HANDLER_MASK, BatchDispatchPlan, dispatch_batch
-from vertebra.server._loops import EventLoopPool
-from vertebra.server._mounts import _instantiate_mount_runners
-from vertebra.server._protocol import detect_interface
-from vertebra.server._rsgi import RsgiAdapter, is_rsgi_app
+from vertebra.server.dispatch.batch import _MOUNT_HANDLER_MASK, BatchDispatchPlan, dispatch_batch
+from vertebra.server.loops import EventLoopPool
+from vertebra.server.mounts.spec import _instantiate_mount_runners
+from vertebra.server.protocols.detect import detect_interface
+from vertebra.server.protocols.rsgi import RsgiAdapter, is_rsgi_app
 
 
 class RsgiWebsocketMockTransport:

@@ -8,8 +8,8 @@ import click
 import msgspec
 from rich.table import Table
 
-from vertebra.build._config import BuildConfig
-from vertebra.build._executor import LOCKFILE_PRIORITY, PackageManager
+from vertebra.build.config import BuildConfig
+from vertebra.build.executor import LOCKFILE_PRIORITY, PackageManager
 from vertebra.build.tauri import TauriConfig, resolve_tauri_target
 from vertebra.cli.errors import EXIT_USER_ERROR
 from vertebra.cli.theme import console

@@ -4,18 +4,6 @@ import logging
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
-from vertebra.extensions.sqlspec._adk import (
-    AdapterAsyncADKMemoryStore,
-    AdapterSyncADKMemoryStore,
-    StoredMemory,
-    adk_settings,
-    ensure_utc,
-    escape_like_pattern,
-    item_embedding,
-    returns_when_table_missing,
-    returns_when_table_missing_async,
-)
-from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
 from vertebra.extensions.sqlspec.adapters.mysql.adk._common import (
     MYSQL_ADK_DIALECT,
     MYSQL_ADK_EXTENSION_OPTIONS,
@@ -34,6 +22,18 @@ from vertebra.extensions.sqlspec.adapters.mysql.core import (
     mysql_table_options,
     parse_mysql_vector,
 )
+from vertebra.extensions.sqlspec.adk import (
+    AdapterAsyncADKMemoryStore,
+    AdapterSyncADKMemoryStore,
+    StoredMemory,
+    adk_settings,
+    ensure_utc,
+    escape_like_pattern,
+    item_embedding,
+    returns_when_table_missing,
+    returns_when_table_missing_async,
+)
+from vertebra.extensions.sqlspec.adk.memory import _ADKMemoryStoreCore
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json
 

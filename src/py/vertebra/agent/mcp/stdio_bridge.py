@@ -18,9 +18,8 @@ import msgspec
 
 from vertebra import __version__
 from vertebra._vertebra import AsyncGcpIdTokenCache
-from vertebra.agent.core._async import maybe_await
-from vertebra.agent.core._validation import require_positive_finite, require_positive_int
-from vertebra.agent.mcp._sse_text import sse_events
+from vertebra.agent.core.awaitables import maybe_await
+from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCP_SESSION_PROTOCOL_VERSION, SESSION_PROTOCOL_VERSIONS
 from vertebra.agent.mcp.protocol import (
@@ -30,6 +29,7 @@ from vertebra.agent.mcp.protocol import (
     mcp_parameter_headers,
     stateless_request_meta,
 )
+from vertebra.agent.mcp.sse_text import sse_events
 from vertebra.utils.http_client import AsyncHttpClient, HttpClientError, HttpResponseStream
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 

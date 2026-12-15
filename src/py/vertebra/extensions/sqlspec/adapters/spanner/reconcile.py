@@ -6,11 +6,11 @@ from typing import Any, Final, cast
 
 from sqlspec.migrations.schema import DropStatement, SchemaTarget
 
-from vertebra.extensions.sqlspec._reconcile import AdapterReconcilerSpec, make_adapter_reconciler
 from vertebra.extensions.sqlspec.adapters.spanner.core import (
     normalize_spanner_dialect,
     validate_spanner_identifier,
 )
+from vertebra.extensions.sqlspec.reconcile import AdapterReconcilerSpec, make_adapter_reconciler
 from vertebra.utils.module_loader import import_optional
 
 __all__ = ("down", "downgrade", "reconcile")

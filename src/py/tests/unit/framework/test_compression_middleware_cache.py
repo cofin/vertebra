@@ -6,8 +6,8 @@ from typing import Any
 import pytest
 
 from vertebra._vertebra import Request, Response
-from vertebra.framework.middleware import _builtin
-from vertebra.framework.middleware._config import CompressionConfig
+from vertebra.framework.middleware import builtin as _builtin
+from vertebra.framework.middleware.config import CompressionConfig
 
 
 @pytest.mark.anyio

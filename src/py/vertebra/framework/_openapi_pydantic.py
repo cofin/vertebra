@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal, TypeAliasType
 
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import get_pydantic_type_adapter
-from vertebra.utils.serializers._pydantic import is_pydantic_schema_type
+from vertebra.utils.serializers.pydantic import is_pydantic_schema_type
 from vertebra.utils.type_guards import unwrap_type_alias
 
 __all__ = (

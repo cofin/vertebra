@@ -1,0 +1,71 @@
+"""Middleware protocol, type aliases, and outer-to-inner chain compiler."""
+
+import inspect
+from collections.abc import Awaitable, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+
+from vertebra.utils.type_guards import is_coroutine_callable
+
+if TYPE_CHECKING:
+    from vertebra._vertebra import Request, Response
+
+__all__ = (
+    "MiddlewareCallable",
+    "MiddlewareInput",
+    "MiddlewareProtocol",
+    "NextHandler",
+    "compile_middleware_chain",
+)
+
+type NextHandler = Callable[[Request], Awaitable[Response]]
+
+
+@runtime_checkable
+class MiddlewareProtocol(Protocol):
+    """Protocol implemented by callable middleware objects wrapping a request pipeline."""
+
+    def __call__(self, request: "Request", call_next: NextHandler) -> "Response | Awaitable[Response]":
+        """Process ``request`` and optionally delegate to ``call_next``."""
+        ...
+
+
+type MiddlewareCallable = Callable[[Request, NextHandler], Response | Awaitable[Response]] | MiddlewareProtocol
+type MiddlewareInput = Sequence[MiddlewareCallable] | None
+
+
+def compile_middleware_chain(
+    middlewares: Sequence[MiddlewareCallable],
+    endpoint: NextHandler,
+) -> NextHandler:
+    """Compose ``middlewares`` outer-to-inner around ``endpoint``, returning ``endpoint`` directly when empty."""
+    if not middlewares:
+        return endpoint
+    chain: NextHandler = endpoint
+    for middleware in reversed(middlewares):
+        chain = _wrap_middleware(middleware, chain)
+    return chain
+
+
+def _wrap_middleware(middleware: MiddlewareCallable, call_next: NextHandler) -> NextHandler:
+    if is_coroutine_callable(middleware):
+
+        async def _invoke_async(
+            request: "Request",
+            _mw: Any = middleware,
+            _next: NextHandler = call_next,
+        ) -> "Response":
+            return cast("Response", await _mw(request, _next))
+
+        return _invoke_async
+
+    async def _invoke_sync_or_async(
+        request: "Request",
+        _mw: Any = middleware,
+        _next: NextHandler = call_next,
+    ) -> "Response":
+        result = _mw(request, _next)
+        if inspect.isawaitable(result):
+            return cast("Response", await result)
+        return cast("Response", result)
+
+    return _invoke_sync_or_async

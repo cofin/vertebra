@@ -8,14 +8,14 @@ from typing import Any, ClassVar
 from sqlspec.config import NoPoolSyncConfig, SyncDatabaseConfig
 from sqlspec.driver import SyncDriverAdapterBase
 
-from vertebra.extensions.sqlspec._driver.projection import SyncProjection
-from vertebra.extensions.sqlspec._leases import (
+from vertebra.extensions.sqlspec.driver.projection import SyncProjection
+from vertebra.extensions.sqlspec.leases import (
     acquire_lease,
     extract_lease_coords,
     quarantine_lease,
     release_lease,
 )
-from vertebra.extensions.sqlspec.provider._base import SyncSQLSpecUpstream, _BaseSQLSpecProvider
+from vertebra.extensions.sqlspec.provider._common import SyncSQLSpecUpstream, _BaseSQLSpecProvider
 from vertebra.extensions.sqlspec.provider.arrow import (
     _consume_sync_iterator_chunk,
     _ProviderStream,

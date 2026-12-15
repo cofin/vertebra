@@ -5,7 +5,7 @@ import math
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
-from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
+from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.framework.security import JWKSVerifier, JWTAuthGuard
 from vertebra.utils.module_loader import ensure_module
 

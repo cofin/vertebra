@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast, overload
 from urllib.parse import unquote, urlparse
 
-from vertebra.extensions._storage_common import normalize_storage_uri, resolve_object_store_pair
+from vertebra.extensions.storage_common import normalize_storage_uri, resolve_object_store_pair
 from vertebra.storage import (
     AsyncGcpTokenCache,
     AsyncObjectStore,
@@ -21,7 +21,7 @@ from vertebra.storage import (
     SyncObjectStore,
     SyncReadableFile,
 )
-from vertebra.storage._arrow import (
+from vertebra.storage.arrow import (
     iter_batches_async,
     iter_batches_sync,
     normalize_arrow_format,

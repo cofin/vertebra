@@ -25,8 +25,8 @@ from vertebra.agent.acp.models import (
     ACPPermissionRequest,
     ACPSessionUpdate,
 )
-from vertebra.agent.core._async import maybe_await
-from vertebra.agent.core._validation import require_positive_int
+from vertebra.agent.core.awaitables import maybe_await
+from vertebra.agent.core.validation import require_positive_int
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import to_json_builtins
 

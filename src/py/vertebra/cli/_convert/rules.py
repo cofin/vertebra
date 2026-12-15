@@ -91,11 +91,11 @@ _VERTEBRA_TESTING_SYMBOLS: Final[frozenset[str]] = frozenset(
 _ECOSYSTEM_PACKAGE_MAP: Final[dict[str, str]] = {
     "litestar_autowire": "vertebra.framework.autowire",
     "litestar_email": "vertebra.framework.email",
-    "litestar_htmx": "vertebra.framework.htmx",
+    "litestar_htmx": "vertebra.framework.frontend.htmx",
     "litestar_mcp": "vertebra.agent.mcp",
     "litestar_queues": "vertebra.framework.queues",
     "litestar_security": "vertebra.framework.security",
-    "litestar_vite": "vertebra.framework.vite",
+    "litestar_vite": "vertebra.framework.frontend.vite",
 }
 
 _PARAM_LOCATION_TO_CLASS: Final[dict[str, str]] = {
@@ -220,7 +220,7 @@ _KW_DIAGNOSTICS: Final[dict[str, _DiagSpec]] = {
         code="VTB204",
         severity="warning",
         message="Litestar `static_files_config=` requires manual migration in Vertebra.",
-        suggestion="Serve static assets via Vertebra static mounts or `VitePlugin` (`vertebra.framework.vite`).",
+        suggestion="Serve static assets via Vertebra static mounts or `VitePlugin` (`vertebra.framework.frontend.vite`).",
     ),
     "template_config": _DiagSpec(
         code="VTB302",
@@ -360,7 +360,7 @@ _WARNING_MODULE_PREFIXES: Final[tuple[tuple[str, _DiagSpec], ...]] = (
             code="VTB211",
             severity="warning",
             message="Litestar channel backends (`MemoryChannelsBackend`/`RedisChannelsBackend`) require manual migration.",
-            suggestion="Use `ChannelsBackend.from_url(...)` or `create_channels_backend(...)` from `vertebra.framework.channels`.",
+            suggestion="Use `ChannelsBackend.from_url(...)` or `create_channels_backend(...)` from `vertebra.framework.realtime.channels`.",
         ),
     ),
 )
@@ -401,7 +401,7 @@ def _classify_import_symbol(module: str, name: str) -> tuple[_ImportRule | None,
     root = module.split(".")[0]
     if root in _ECOSYSTEM_PACKAGE_MAP:
         if module == "litestar_vite.inertia" or module.startswith("litestar_vite.inertia."):
-            return _ImportRule(module="vertebra.framework.inertia"), None
+            return _ImportRule(module="vertebra.framework.frontend.inertia"), None
         return _ImportRule(module=_ECOSYSTEM_PACKAGE_MAP[root]), None
 
     if module == "advanced_alchemy.extensions.litestar" or module.startswith("advanced_alchemy.extensions.litestar."):
@@ -416,13 +416,13 @@ def _classify_import_symbol(module: str, name: str) -> tuple[_ImportRule | None,
 
     if module == "litestar.channels" or module.startswith("litestar.channels."):
         if name == "ChannelsPlugin":
-            return _ImportRule(module="vertebra.framework.channels"), None
+            return _ImportRule(module="vertebra.framework.realtime.channels"), None
         if name in _CHANNEL_BACKEND_SYMBOLS or module.startswith("litestar.channels.backends"):
             return None, _DiagSpec(
                 code="VTB211",
                 severity="warning",
                 message=f"Litestar channel backend `{name}` requires manual migration.",
-                suggestion="Use `ChannelsBackend.from_url(...)` or `create_channels_backend(...)` from `vertebra.framework.channels`.",
+                suggestion="Use `ChannelsBackend.from_url(...)` or `create_channels_backend(...)` from `vertebra.framework.realtime.channels`.",
             )
 
     module_diag = _match_module_diagnostic(module)
@@ -474,7 +474,7 @@ def _classify_import_symbol(module: str, name: str) -> tuple[_ImportRule | None,
             code="VTB204",
             severity="warning",
             message=f"Litestar `{name}` requires manual migration.",
-            suggestion="Serve static files via Vertebra static mounts or `VitePlugin` (`vertebra.framework.vite`).",
+            suggestion="Serve static files via Vertebra static mounts or `VitePlugin` (`vertebra.framework.frontend.vite`).",
         )
 
     if (module == "litestar.response" or module.startswith("litestar.response.")) and name in _SPECIAL_RESPONSE_SYMBOLS:

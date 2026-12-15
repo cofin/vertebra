@@ -18,7 +18,7 @@ verified:
   commit: 3521f1f7
 sources:
 - id: plan-status
-  resource: repo:src/py/vertebra/server/_handler_spec.py::_route_captures_response_status
+  resource: repo:src/py/vertebra/server/dispatch/handlers.py::_route_captures_response_status
   title: Route status capture at compilation
 - id: scope-lifecycle
   resource: repo:src/py/vertebra/framework/di/_context.py::DIContext
@@ -59,7 +59,7 @@ An app-wide `before_send` hook and locked session map would impose lookup and co
 
 Concurrent requests close independently, including on free-threaded builds. A standalone scope with no response status commits on clean exit unless the binding selects manual mode. A checkout racing with scope close must release the manager if it cannot register its callback [^sql-native][^session-tests].
 
-[^plan-status]: `src/py/vertebra/server/_handler_spec.py::_route_captures_response_status` — Route status capture at compilation.
+[^plan-status]: `src/py/vertebra/server/dispatch/handlers.py::_route_captures_response_status` — Route status capture at compilation.
 [^scope-lifecycle]: `src/py/vertebra/framework/di/_context.py::DIContext` — Request-scoped cleanup and error handling.
 [^sql-native]: `src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin` — Session acquisition, commit policy and teardown.
 [^session-tests]: `src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py` — Guard, transaction, cancellation and cleanup coverage.

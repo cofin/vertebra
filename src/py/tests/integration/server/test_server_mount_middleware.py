@@ -18,7 +18,7 @@ from pathlib import Path
 
 from vertebra import CORSConfig, NextHandler, Vertebra, get
 from vertebra._vertebra import Request, Response
-from vertebra.framework.static import StaticFilesConfig, StaticFilesPlugin
+from vertebra.framework.frontend.static import StaticFilesConfig, StaticFilesPlugin
 
 _CHUNKS = (b"one", b"two", b"three")
 

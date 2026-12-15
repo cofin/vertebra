@@ -14,7 +14,7 @@ depends_on_chapters:
   - ch02-benchmark-endpoints-and-matrix
   - ch03-external-submission-packages
 replan_trigger: null
-current_task: "ch04:t01"
+current_task: ch04:t01
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 4

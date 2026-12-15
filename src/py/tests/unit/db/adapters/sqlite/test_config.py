@@ -7,10 +7,10 @@ import pytest
 
 from vertebra.db.adapters import sqlite as sqlite_pkg
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
-from vertebra.db.adapters.sqlite import _async as sqlite_async_mod
-from vertebra.db.adapters.sqlite import _sync as sqlite_sync_mod
+from vertebra.db.adapters.sqlite import driver as sqlite_async_mod
 from vertebra.db.adapters.sqlite import driver as sqlite_driver_mod
-from vertebra.db.adapters.sqlite._base import _SQLiteDriverBase
+from vertebra.db.adapters.sqlite import driver as sqlite_sync_mod
+from vertebra.db.adapters.sqlite.driver import _SQLiteDriverBase
 
 
 def test_sqlite_driver_module_split_import_parity() -> None:

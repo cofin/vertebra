@@ -20,7 +20,6 @@ from tests.unit.extensions.sqlspec._doubles import TrackingStream
 from tests.unit.extensions.sqlspec.adapters._doubles import ADKExecResult
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig, SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.types import PostgresQueryResult
-from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.adapters import (
     PostgresAsyncConfig,
     PostgresSyncConfig,
@@ -49,6 +48,7 @@ from vertebra.extensions.sqlspec.adapters.postgres import (
     PostgresSyncADKStore,
 )
 from vertebra.extensions.sqlspec.adapters.postgres.adk import PostgresADKConfig
+from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 
 
 @pytest.mark.anyio

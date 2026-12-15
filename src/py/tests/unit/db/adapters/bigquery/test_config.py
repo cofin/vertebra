@@ -165,12 +165,12 @@ def test_bigquery_core_arrow_ipc_coercion_preserves_bytes_casts_dictionaries_and
 @pytest.mark.parametrize(
     ("symbol_name", "target_module", "expected_module"),
     [
-        ("SyncBigQueryDriver", "vertebra.db.adapters.bigquery", "vertebra.db.adapters.bigquery._sync"),
-        ("SyncBigQueryDriver", "vertebra.db.adapters.bigquery.driver", "vertebra.db.adapters.bigquery._sync"),
-        ("SyncBigQueryDriver", "vertebra.db.adapters.bigquery._sync", "vertebra.db.adapters.bigquery._sync"),
-        ("AsyncBigQueryDriver", "vertebra.db.adapters.bigquery", "vertebra.db.adapters.bigquery._async"),
-        ("AsyncBigQueryDriver", "vertebra.db.adapters.bigquery.driver", "vertebra.db.adapters.bigquery._async"),
-        ("AsyncBigQueryDriver", "vertebra.db.adapters.bigquery._async", "vertebra.db.adapters.bigquery._async"),
+        ("SyncBigQueryDriver", "vertebra.db.adapters.bigquery", "vertebra.db.adapters.bigquery.driver"),
+        ("SyncBigQueryDriver", "vertebra.db.adapters.bigquery.driver", "vertebra.db.adapters.bigquery.driver"),
+        ("SyncBigQueryDriver", "vertebra.db.adapters.bigquery.driver", "vertebra.db.adapters.bigquery.driver"),
+        ("AsyncBigQueryDriver", "vertebra.db.adapters.bigquery", "vertebra.db.adapters.bigquery.driver"),
+        ("AsyncBigQueryDriver", "vertebra.db.adapters.bigquery.driver", "vertebra.db.adapters.bigquery.driver"),
+        ("AsyncBigQueryDriver", "vertebra.db.adapters.bigquery.driver", "vertebra.db.adapters.bigquery.driver"),
         ("BigQueryCore", "vertebra.db.adapters.bigquery", "vertebra.db.adapters.bigquery.core"),
         ("BigQueryTableIdentifier", "vertebra.db.adapters.bigquery.core", "vertebra.db.adapters.bigquery.core"),
         ("ObjectRef", "vertebra.db.adapters.bigquery", "vertebra.db.adapters.bigquery.object_tables"),

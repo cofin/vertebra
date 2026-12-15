@@ -21,8 +21,8 @@ from typing import Any
 import msgspec
 
 from vertebra.framework.app import Vertebra
-from vertebra.framework.realtime_auth import LiveStateTicketMount
-from vertebra.server._realtime import (
+from vertebra.framework.realtime.auth import LiveStateTicketMount
+from vertebra.server.realtime.sessions import (
     RealtimeConnections,
     RealtimeRequest,
     collect_realtime_mounts,

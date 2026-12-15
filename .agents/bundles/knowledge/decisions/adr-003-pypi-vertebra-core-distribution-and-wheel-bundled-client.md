@@ -40,11 +40,11 @@ sources:
     resource: repo:src/ts/vertebra-client/scripts/sync-bundle.mjs
     title: "Client bundle sync script (src/ts/vertebra-client/scripts/sync-bundle.mjs)"
   - id: src-build-import-map-py
-    resource: repo:src/py/vertebra/build/_import_map.py
-    title: "Python implementation module (src/py/vertebra/build/_import_map.py)"
+    resource: repo:src/py/vertebra/build/import_map.py
+    title: "Python implementation module (src/py/vertebra/build/import_map.py)"
   - id: src-framework-dev-py
-    resource: repo:src/py/vertebra/framework/dev.py
-    title: "Python implementation module (src/py/vertebra/framework/dev.py)"
+    resource: repo:src/py/vertebra/framework/frontend/dev.py
+    title: "Python implementation module (src/py/vertebra/framework/frontend/dev.py)"
 ---
 
 # ADR-003: PyPI `vertebra-core` Distribution and Wheel-Bundled TypeScript Client
@@ -77,5 +77,5 @@ Provenance sources: [^src-pyproject-toml], [^src-package-json], [^src-tsup-confi
 [^src-package-json]: `src/ts/vertebra-client/package.json` — TypeScript package manifest (src/ts/vertebra-client/package.json).
 [^src-tsup-config-ts]: `src/ts/vertebra-client/tsup.config.ts` — TypeScript client module (src/ts/vertebra-client/tsup.config.ts).
 [^src-sync-bundle-mjs]: `src/ts/vertebra-client/scripts/sync-bundle.mjs` — Client bundle sync script copying `dist/` into `src/py/vertebra/server/_js/bundle/`.
-[^src-build-import-map-py]: `src/py/vertebra/build/_import_map.py` — Python implementation module (src/py/vertebra/build/_import_map.py).
-[^src-framework-dev-py]: `src/py/vertebra/framework/dev.py` — Python implementation module (src/py/vertebra/framework/dev.py).
+[^src-build-import-map-py]: `src/py/vertebra/build/import_map.py` — Python implementation module (src/py/vertebra/build/import_map.py).
+[^src-framework-dev-py]: `src/py/vertebra/framework/frontend/dev.py` — Python implementation module (src/py/vertebra/framework/frontend/dev.py).

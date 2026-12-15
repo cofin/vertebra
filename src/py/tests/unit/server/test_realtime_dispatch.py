@@ -8,12 +8,12 @@ from typing import Any
 
 import pytest
 
-from vertebra.framework import realtime_auth
 from vertebra.framework.app import Vertebra
-from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
-from vertebra.framework.realtime_auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
+from vertebra.framework.realtime import auth as realtime_auth
+from vertebra.framework.realtime.auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
+from vertebra.framework.realtime.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
 from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext
-from vertebra.server._realtime import (
+from vertebra.server.realtime.sessions import (
     RealtimeConnections,
     RealtimeRequest,
     collect_realtime_mounts,
@@ -857,7 +857,7 @@ async def test_other_group_projector_failure_keeps_caller_socket_open(
     await _open(connections, 2, _session(subject="bob", roles=frozenset({"member"})))
     await _open(connections, 3, _session(subject="carol", roles=frozenset({"broken"})))
 
-    with caplog.at_level("ERROR", logger="vertebra.framework.live"):
+    with caplog.at_level("ERROR", logger="vertebra.framework.realtime.live"):
         status, body = await connections.handle(_request(_op(2, 1, _field_set(state, "Renamed"))))
     assert (status, _records(body)) == (200, [])
 

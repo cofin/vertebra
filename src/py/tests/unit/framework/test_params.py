@@ -44,9 +44,9 @@ from vertebra.framework.params import (
     compile_request_params,
     extract_param_declaration,
 )
-from vertebra.framework.params._declaration import _attach_merged_meta
 from vertebra.framework.params._multipart import decode_multipart_body
-from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.framework.params.declaration import _attach_merged_meta
+from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import Empty, EmptyType, VertebraError
 
@@ -666,7 +666,7 @@ def test_handler_with_two_header_parameters_reads_native_request_headers() -> No
         "from vertebra import JSONBody",
         "import vertebra.framework.params",
         "import vertebra.framework.di",
-        "from vertebra.framework.di._registry import DIRegistry",
+        "from vertebra.framework.di.registry import DIRegistry",
     ],
 )
 def test_parameter_markers_import_first_in_a_fresh_interpreter(statement: str) -> None:
@@ -884,7 +884,7 @@ def test_param_validation_errors_emit_litestar_extra_across_locations(
 
 def test_generic_param_validation_fallback_omits_source_and_key() -> None:
     """Generic fallback when no synthetic field matches omits both source and key."""
-    from vertebra.framework.params._request import _build_param_validation_error
+    from vertebra.framework.params.request import _build_param_validation_error
 
     err = _build_param_validation_error(msgspec.ValidationError("Expected `object`, got `int`"), {})
     assert err.status_code == 400
@@ -1178,7 +1178,7 @@ def test_compiled_request_params_struct_enables_gc() -> None:
 def test_query_parser_matches_url_decoding(qs: str) -> None:
     from urllib.parse import parse_qsl
 
-    from vertebra.framework.params._request import _parse_query_dict, _parse_query_multi_dict
+    from vertebra.framework.params.request import _parse_query_dict, _parse_query_multi_dict
 
     pairs = parse_qsl(qs.lstrip("?"), keep_blank_values=True)
     expected: dict[str, list[str]] = {}
@@ -1584,7 +1584,7 @@ def test_custom_pydantic_core_schema_lax_param_decoding_and_positional_parity(
     pytest.importorskip("pydantic")
     from pydantic_core import core_schema
 
-    from vertebra.utils.serializers import _pydantic as pydantic_cache_mod
+    from vertebra.utils.serializers import pydantic as pydantic_cache_mod
 
     class CustomId:
         def __init__(self, value: int) -> None:

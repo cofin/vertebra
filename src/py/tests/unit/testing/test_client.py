@@ -47,20 +47,20 @@ from vertebra import (
     route,
 )
 from vertebra._vertebra import HttpStatusError, Request, Response
-from vertebra.build._assets import AssetManifest, ManifestEntry
-from vertebra.framework._exceptions import WebSocketDisconnect
-from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode
-from vertebra.framework.realtime_auth import (
+from vertebra.build.assets import AssetManifest, ManifestEntry
+from vertebra.framework.exceptions import WebSocketDisconnect
+from vertebra.framework.frontend.static import SPAConfig, SPAPlugin
+from vertebra.framework.realtime.auth import (
     LiveStatePlugin,
     LiveStateTicketMount,
     MemoryRealtimeTicketStore,
     RealtimeSession,
     WebViewOriginPolicy,
 )
+from vertebra.framework.realtime.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security.websocket import WebSocketCloseCodes
-from vertebra.framework.static import SPAConfig, SPAPlugin
-from vertebra.server._discovery import DiscoveryDocument
+from vertebra.server.discovery import DiscoveryDocument
 from vertebra.testing import (
     AsyncTestClient,
     AsyncWebSocketTestSession,

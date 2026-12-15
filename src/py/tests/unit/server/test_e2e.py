@@ -7,18 +7,18 @@ import pytest
 
 from vertebra._vertebra import Request, Response, WsgiEnviron
 from vertebra._vertebra import TestResponseSink as NativeSink
-from vertebra.server._asgi._queues import AsgiResponse
-from vertebra.server._asgi._runner import AsgiRunner
-from vertebra.server._dispatch import (
+from vertebra.server.dispatch.batch import (
     _MOUNT_HANDLER_MASK,
     dispatch_batch,
     partition_batch,
 )
-from vertebra.server._handler_spec import compile_handler_table
-from vertebra.server._loops import EventLoopPool
-from vertebra.server._mounts import _instantiate_mount_runners
-from vertebra.server._protocol import detect_interface
-from vertebra.server._wsgi._adapter import WsgiAdapter
+from vertebra.server.dispatch.handlers import compile_handler_table
+from vertebra.server.loops import EventLoopPool
+from vertebra.server.mounts.spec import _instantiate_mount_runners
+from vertebra.server.protocols.asgi.queues import AsgiResponse
+from vertebra.server.protocols.asgi.runner import AsgiRunner
+from vertebra.server.protocols.detect import detect_interface
+from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
 
 
 def test_asgi_response_request_id_default_request_id_is_zero() -> None:

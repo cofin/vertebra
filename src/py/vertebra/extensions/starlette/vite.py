@@ -2,10 +2,10 @@
 
 from typing import Any
 
-from vertebra.extensions._web.vite import BaseViteExtension
-from vertebra.framework.inertia import InertiaConfig, InertiaHttpResponse
-from vertebra.framework.ssr import render_page_shell
-from vertebra.framework.vite import (
+from vertebra.extensions.web.vite import BaseViteExtension
+from vertebra.framework.frontend.inertia import InertiaConfig, InertiaHttpResponse
+from vertebra.framework.frontend.ssr import render_page_shell
+from vertebra.framework.frontend.vite import (
     AssetManifest,
     EarlyHintsSpec,
     ViteBridge,

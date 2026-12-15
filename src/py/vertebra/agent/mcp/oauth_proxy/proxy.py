@@ -58,7 +58,7 @@ from vertebra.agent.mcp.oauth_proxy.models import (
     generate_pkce_verifier,
     verify_pkce_s256,
 )
-from vertebra.framework._router import Route
+from vertebra.framework.routing.router import Route
 from vertebra.framework.security import AuthenticatedPrincipal
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 

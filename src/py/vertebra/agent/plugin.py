@@ -17,10 +17,10 @@ from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.routes import A2AHttpHandler
 from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.controller import AgentChatController
-from vertebra.agent.core._async import aclose_quietly
-from vertebra.agent.core._validation import match_allowed_host, origin_allowed
+from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext, LoweredHeaders
 from vertebra.agent.core.schema import Tool
+from vertebra.agent.core.validation import match_allowed_host, origin_allowed
 from vertebra.agent.mcp.controllers import PromptController, SkillController
 from vertebra.agent.mcp.models import MCPConfig, PromptEntry, ResourceEntry, ResourceTemplateEntry
 from vertebra.agent.mcp.registry import ToolRegistry
@@ -40,11 +40,11 @@ from vertebra.extensions.litestar.mcp.plugin import (
     normalized_path,
     route_paths,
 )
-from vertebra.framework._config import AppConfig
-from vertebra.framework._plugins import InitPlugin, ReceiveRoutePlugin
-from vertebra.framework._router import Route
 from vertebra.framework.app import Vertebra
+from vertebra.framework.config import AppConfig
 from vertebra.framework.di import Provider
+from vertebra.framework.plugins import InitPlugin, ReceiveRoutePlugin
+from vertebra.framework.routing.router import Route
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
@@ -58,7 +58,7 @@ if TYPE_CHECKING:
     from vertebra.agent.core.identity import IdentitySource
     from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.agent.live.gemini import GeminiLiveBridge, GeminiLiveConfig
-    from vertebra.server._discovery import DiscoveryDocument
+    from vertebra.server.discovery import DiscoveryDocument
 
 __all__ = [
     "AgentPlugin",

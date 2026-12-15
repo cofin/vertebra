@@ -23,7 +23,7 @@ from vertebra.build.codegen._ir import (
     UnionType,
     UnknownType,
 )
-from vertebra.build.codegen._metadata import (
+from vertebra.build.codegen.metadata import (
     RouteCollector,
     RouteMetadata,
     _extract_opt_component,
@@ -31,7 +31,7 @@ from vertebra.build.codegen._metadata import (
     _is_type_gen_disabled,
     _matches_route_patterns,
 )
-from vertebra.framework.inertia import InertiaConfig, InertiaPlugin, InertiaResponse
+from vertebra.framework.frontend.inertia import InertiaConfig, InertiaPlugin, InertiaResponse
 from vertebra.utils.serializers import encode_json
 
 __all__ = (

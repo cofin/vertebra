@@ -3,13 +3,6 @@
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
-from vertebra.extensions.sqlspec._adk import (
-    AdapterAsyncADKMemoryStore,
-    AdapterSyncADKMemoryStore,
-    StoredMemory,
-    escape_like_pattern,
-)
-from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
 from vertebra.extensions.sqlspec.adapters.postgres.adk._common import (
     POSTGRES_ADK_DIALECT,
     POSTGRES_ADK_EXTENSION_OPTIONS,
@@ -25,6 +18,13 @@ from vertebra.extensions.sqlspec.adapters.postgres.core import (
     pg_table_ref,
     pg_vector_literal,
 )
+from vertebra.extensions.sqlspec.adk import (
+    AdapterAsyncADKMemoryStore,
+    AdapterSyncADKMemoryStore,
+    StoredMemory,
+    escape_like_pattern,
+)
+from vertebra.extensions.sqlspec.adk.memory import _ADKMemoryStoreCore
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 

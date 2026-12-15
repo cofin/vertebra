@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import IO
 
-from vertebra.build._executor import PackageManager, build_vite_argv
+from vertebra.build.executor import PackageManager, build_vite_argv
 
 __all__ = ("DevServerProcess", "run_vite_build")
 

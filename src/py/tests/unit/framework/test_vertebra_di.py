@@ -9,8 +9,6 @@ import pytest
 
 import vertebra
 from vertebra._vertebra import Request
-from vertebra.framework._plugins import InitPlugin
-from vertebra.framework._router import Controller, Router, get
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import (
     DIContext,
@@ -25,11 +23,13 @@ from vertebra.framework.di import (
     provide,
 )
 from vertebra.framework.params import HeaderParameter, QueryParameter
-from vertebra.framework.procedures import query
+from vertebra.framework.plugins import InitPlugin
+from vertebra.framework.routing.procedures import query
+from vertebra.framework.routing.router import Controller, Router, get
 from vertebra.framework.security import Principal, SecurityContext
 
 if TYPE_CHECKING:
-    from vertebra.framework._config import AppConfig
+    from vertebra.framework.config import AppConfig
 
 
 class _AppResource:

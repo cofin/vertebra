@@ -21,9 +21,9 @@ import anyio
 import anyio.to_thread
 import msgspec
 
-from vertebra.agent.core._validation import require_positive_int
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.jsonrpc import CallableShape, callable_shape
+from vertebra.agent.core.validation import require_positive_int
 from vertebra.agent.mcp.models import MCPIcon, ResourceEntry, coerce_mcp_icons
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.typing import ImproperConfigurationError, VertebraError

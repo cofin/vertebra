@@ -17,7 +17,7 @@ import msgspec
 import pytest
 
 import vertebra.cli as _vtb_cli
-from vertebra.supervisor._supervisor import EmbeddedPythonRuntime, find_server_binary
+from vertebra.supervisor import EmbeddedPythonRuntime, find_server_binary
 
 __all__ = (
     "HttpExchange",
@@ -44,7 +44,7 @@ _STREAMING_FIXTURE_MODULE = textwrap.dedent(
 
     from vertebra._vertebra import RsgiHttpProtocol, RsgiScope
     from vertebra.framework.app import Vertebra
-    from vertebra.server._asgi._sse import SseEvent, SseResponse
+    from vertebra.server.protocols.asgi._sse import SseEvent, SseResponse
 
 
     class _CrossThreadGate:

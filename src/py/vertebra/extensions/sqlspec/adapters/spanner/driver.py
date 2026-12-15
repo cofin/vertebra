@@ -16,11 +16,6 @@ from vertebra.db.adapters.spanner import (
 )
 from vertebra.db.adapters.spanner.core import SpannerCore
 from vertebra.db.driver import NotSupportedError
-from vertebra.extensions.sqlspec._driver import (
-    BaseAsyncDriver,
-    BaseSyncDriver,
-    _arrow_cursor_to_pyarrow,
-)
 from vertebra.extensions.sqlspec.adapters.spanner.core import (
     compile_spanner_statement,
     default_statement_config,
@@ -32,6 +27,11 @@ from vertebra.extensions.sqlspec.adapters.spanner.core import (
 from vertebra.extensions.sqlspec.adapters.spanner.data_dictionary import (
     SpannerAsyncDataDictionary,
     SpannerSyncDataDictionary,
+)
+from vertebra.extensions.sqlspec.driver import (
+    BaseAsyncDriver,
+    BaseSyncDriver,
+    _arrow_cursor_to_pyarrow,
 )
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.typing import ImproperConfigurationError

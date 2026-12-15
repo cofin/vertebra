@@ -135,7 +135,7 @@ Python fallback with the same rules.
 
 ```python
 from vertebra import Vertebra
-from vertebra.framework.static import StaticFilesConfig, StaticFilesPlugin
+from vertebra.framework.frontend.static import StaticFilesConfig, StaticFilesPlugin
 
 app = Vertebra(
     plugins=[
@@ -158,7 +158,7 @@ from vertebra.framework.problem_details import (
     ProblemDetailsConfig,
     ProblemDetailsPlugin,
 )
-from vertebra.framework.static import SPAConfig, SPAPlugin
+from vertebra.framework.frontend.static import SPAConfig, SPAPlugin
 
 
 @get("/api/health")
@@ -213,7 +213,7 @@ from vertebra.framework.security import (
     SecurityHeadersConfig,
     SecurityPlugin,
 )
-from vertebra.framework.static import SPAConfig, SPAPlugin
+from vertebra.framework.frontend.static import SPAConfig, SPAPlugin
 
 csp = ContentSecurityPolicy(
     directives={"default-src": ("'self'",), "script-src": ("'self'",)},
@@ -565,7 +565,7 @@ asset version redirects automatically.
 
 ```python
 from vertebra import Vertebra, get
-from vertebra.framework.inertia import (
+from vertebra.framework.frontend.inertia import (
     DeferredProp,
     InertiaConfig,
     InertiaPlugin,
@@ -614,7 +614,7 @@ handoffs when server sessions are disabled:
 ```python
 from vertebra import post
 from vertebra._vertebra import Request
-from vertebra.framework.inertia import (
+from vertebra.framework.frontend.inertia import (
     InertiaBack,
     InertiaRedirect,
     clear_history,
@@ -650,8 +650,8 @@ worker pool (or a Node.js or Bun subprocess that Vertebra starts on
 
 ```python
 from vertebra import TypeDependency, Vertebra, get
-from vertebra.framework.inertia import InertiaConfig, InertiaPlugin
-from vertebra.framework.ssr import AsyncSSRClient, SSRConfig, SSRPlugin
+from vertebra.framework.frontend.inertia import InertiaConfig, InertiaPlugin
+from vertebra.framework.frontend.ssr import AsyncSSRClient, SSRConfig, SSRPlugin
 
 
 @get("/preview")
@@ -689,12 +689,12 @@ workers over newline-delimited JSON (NDJSON) stdio via `StdioIPCTransport`, and 
 HTML islands with `FragmentEngine`, `ComponentResponse`, and `vite_fragment`:
 
 ```python
-from vertebra.framework.fragments import (
+from vertebra.framework.frontend.fragments import (
     ComponentResponse,
     FragmentEngine,
     vite_fragment,
 )
-from vertebra.framework.ssr import SSRCircuitBreaker, StdioIPCTransport
+from vertebra.framework.frontend.ssr import SSRCircuitBreaker, StdioIPCTransport
 
 breaker = SSRCircuitBreaker(failure_threshold=3, reset_timeout=30.0)
 transport = StdioIPCTransport(["node", "static/ssr/worker.mjs"])
@@ -710,8 +710,8 @@ Register `HTMXPlugin` to inject `TypeDependency[HTMXRequest]` and return
 
 ```python
 from vertebra import TypeDependency, Vertebra, get, post
-from vertebra.framework.htmx import HTMXPlugin, HTMXRequest, HTMXResponse
-from vertebra.framework.vite import ViteBridge, ViteConfig, VitePlugin
+from vertebra.framework.frontend.htmx import HTMXPlugin, HTMXRequest, HTMXResponse
+from vertebra.framework.frontend.vite import ViteBridge, ViteConfig, VitePlugin
 
 
 @post("/items")

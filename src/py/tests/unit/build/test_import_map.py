@@ -7,7 +7,7 @@ import pytest
 
 from vertebra import __version__ as vertebra_version
 from vertebra.build import JsConfig
-from vertebra.build._import_map import (
+from vertebra.build.import_map import (
     _CLIENT_SUBPATHS,
     _FALLBACK_CLIENT_SUBPATHS,
     ImportMapGenerator,
@@ -157,7 +157,7 @@ def test_resolve_client_version_fallback_when_package_json_absent(
 ) -> None:
     """_resolve_client_version falls back to installed distribution metadata or vertebra.__version__."""
     missing = (tmp_path / "missing_a" / "package.json", tmp_path / "missing_b" / "package.json")
-    monkeypatch.setattr("vertebra.build._import_map._client_package_json_candidates", lambda: missing)
+    monkeypatch.setattr("vertebra.build.import_map._client_package_json_candidates", lambda: missing)
     monkeypatch.setattr("importlib.metadata.version", lambda _dist: "9.8.7")
     assert _resolve_client_version() == "9.8.7"
 

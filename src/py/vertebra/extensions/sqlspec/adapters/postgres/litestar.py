@@ -6,7 +6,6 @@ from typing import Any, ClassVar
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore, CompanionIndex
 from sqlspec.migrations.schema import SchemaTarget
 
-from vertebra.extensions.sqlspec._litestar import AdapterLitestarStore
 from vertebra.extensions.sqlspec.adapters.postgres.core import (
     is_pg_table_missing,
     pg_ensure_utc,
@@ -16,6 +15,7 @@ from vertebra.extensions.sqlspec.adapters.postgres.core import (
     postgres_storage_params_sql,
     validate_pg_table_name,
 )
+from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore
 
 __all__ = ("PostgresLitestarStore",)
 

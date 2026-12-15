@@ -16,7 +16,7 @@ chapters:
   - ch03-external-submission-packages
   - ch04-makefile-docs-and-okf-sync
 current_chapter: ch01-http-ingress-and-pg-drivers
-current_task: "ch01:t01"
+current_task: ch01:t01
 plan_revision: 4
 plan_commit: 5a018240
 state_revision: 1

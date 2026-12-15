@@ -45,7 +45,6 @@ from vertebra.framework.auth.accounts.tokens import (
     PurposeTokenProof,
     _approved_return_url,
 )
-from vertebra.framework.security._policy import InvalidCredentials, VerificationUnavailable
 from vertebra.framework.security.events import (
     NoOpSecurityEventSink,
     SecurityEvent,
@@ -62,6 +61,7 @@ from vertebra.framework.security.operations import (
     RateLimited,
     RateLimitUnavailable,
 )
+from vertebra.framework.security.policy import InvalidCredentials, VerificationUnavailable
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = ("PasswordChangeService", "RecoveryTokenService", "RegistrationService", "VerificationTokenService")

@@ -5,24 +5,24 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from vertebra._vertebra import SharedCache
-from vertebra.cache import _keys
-from vertebra.cache._backends import (
+from vertebra.cache import keys as _keys
+from vertebra.cache._memory import _MemoryState
+from vertebra.cache.backends import (
     _SyncCacheBackend,
     _SyncMemoryBackend,
     _SyncObjectBackend,
     _SyncRespBackend,
     _SyncSharedBackend,
 )
-from vertebra.cache._memory import _MemoryState
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from vertebra.cache._types import CacheStats
-    from vertebra.db.adapters.redis._sync import SyncRedisDriver
-    from vertebra.db.adapters.valkey._sync import SyncValkeyDriver
-    from vertebra.storage._store import SyncObjectStore
+    from vertebra.db.adapters.redis import SyncRedisDriver
+    from vertebra.db.adapters.valkey import SyncValkeyDriver
+    from vertebra.storage import SyncObjectStore
 
 __all__ = ("SyncCacheStore",)
 

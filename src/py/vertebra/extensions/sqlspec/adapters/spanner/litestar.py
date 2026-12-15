@@ -7,7 +7,6 @@ from sqlspec.config import LitestarConfig
 from sqlspec.extensions.litestar.store import CompanionIndex
 from sqlspec.migrations.schema import SchemaTarget
 
-from vertebra.extensions.sqlspec._litestar import AdapterLitestarStore
 from vertebra.extensions.sqlspec.adapters.spanner.core import (
     farm_fingerprint_shard,
     is_spanner_table_missing,
@@ -15,6 +14,7 @@ from vertebra.extensions.sqlspec.adapters.spanner.core import (
     parse_utc_timestamp,
     validate_spanner_identifier,
 )
+from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore
 
 __all__ = (
     "SpannerLitestarConfig",

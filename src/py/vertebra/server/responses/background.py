@@ -16,14 +16,14 @@ from vertebra._vertebra import (
     Request,
     Response,
 )
-from vertebra.server._exception_policy import ExceptionDispatchContext
-from vertebra.server._loops import spawn_loop_task
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
+from vertebra.server.loops import spawn_loop_task
 from vertebra.server.responses.media import _to_str_header_pairs
 from vertebra.typing import UnsupportedBackendError
 
 if TYPE_CHECKING:
     from vertebra.framework.queues.background import QueuedBackgroundTask
-    from vertebra.server._loops import EventLoopPool
+    from vertebra.server.loops import EventLoopPool
 
 __all__ = (
     "_AsyncErrorStub",

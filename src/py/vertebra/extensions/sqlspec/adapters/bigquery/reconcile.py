@@ -4,8 +4,8 @@ from typing import Any, cast
 
 from sqlspec.migrations.schema import DropStatement, SchemaTarget
 
-from vertebra.extensions.sqlspec._reconcile import AdapterReconcilerSpec, make_adapter_reconciler
 from vertebra.extensions.sqlspec.adapters.bigquery.core import qualify_store_table
+from vertebra.extensions.sqlspec.reconcile import AdapterReconcilerSpec, make_adapter_reconciler
 from vertebra.utils.module_loader import import_optional
 
 __all__ = ("down", "downgrade", "reconcile")

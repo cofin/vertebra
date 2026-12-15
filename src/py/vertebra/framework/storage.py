@@ -3,8 +3,8 @@
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
-from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
+from vertebra.framework.plugins import InitPlugin
 from vertebra.storage import (
     AsyncObjectStore,
     AzureConfig,
@@ -20,7 +20,7 @@ from vertebra.storage import (
 )
 
 if TYPE_CHECKING:
-    from vertebra.framework._config import AppConfig
+    from vertebra.framework.config import AppConfig
 
 __all__ = (
     "AsyncObjectStore",

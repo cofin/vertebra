@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Final
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from vertebra.framework.security._config import CsrfConfig
+    from vertebra.framework.security.config import CsrfConfig
 
 __all__ = ("CsrfMiddleware",)
 

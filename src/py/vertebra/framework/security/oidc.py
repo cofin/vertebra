@@ -4,10 +4,10 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from vertebra._vertebra import Request
-from vertebra.framework._exceptions import NotAuthorizedException
-from vertebra.framework.security._config import JWKSConfig
-from vertebra.framework.security._principal import JWKSUnavailableError, PermissionDeniedError, Principal
+from vertebra.framework.exceptions import NotAuthorizedException
+from vertebra.framework.security.config import JWKSConfig
 from vertebra.framework.security.jwt import JWKSVerifier
+from vertebra.framework.security.principal import JWKSUnavailableError, PermissionDeniedError, Principal
 from vertebra.utils.validation import contains_control_or_whitespace, validate_strict_audiences
 
 if TYPE_CHECKING:

@@ -21,8 +21,8 @@ from typing import (
 import msgspec
 
 from vertebra._vertebra import parse_multipart_body
-from vertebra.framework._exceptions import PayloadTooLargeException
-from vertebra.framework.params._markers import (
+from vertebra.framework.exceptions import PayloadTooLargeException
+from vertebra.framework.params.markers import (
     ParamValidationError,
     _extract_pydantic_validation_entries,
     _parse_msgspec_error,
@@ -30,7 +30,7 @@ from vertebra.framework.params._markers import (
 )
 from vertebra.utils.module_loader import import_module
 from vertebra.utils.serializers import get_pydantic_type_adapter
-from vertebra.utils.serializers._pydantic import get_pydantic_validator, is_pydantic_schema_type
+from vertebra.utils.serializers.pydantic import get_pydantic_validator, is_pydantic_schema_type
 
 __all__ = (
     "UploadFile",

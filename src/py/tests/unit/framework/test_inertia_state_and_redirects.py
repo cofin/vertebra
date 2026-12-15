@@ -6,7 +6,7 @@ import pytest
 
 from vertebra._vertebra import Request, Response
 from vertebra.framework import Vertebra
-from vertebra.framework.inertia import (
+from vertebra.framework.frontend.inertia import (
     MAX_SESSION_FLASH_MESSAGES,
     InertiaBack,
     InertiaConfig,

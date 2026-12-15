@@ -6,7 +6,7 @@ progressive skills catalog, durable tasks, and controllers.
 
 from typing import TYPE_CHECKING
 
-from vertebra.agent._lazy import agent_lazy_exports
+from vertebra.agent.lazy import agent_lazy_exports
 from vertebra.agent.mcp.client import (
     CallToolResult,
     MCPClient,

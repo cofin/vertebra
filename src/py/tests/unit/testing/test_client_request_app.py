@@ -4,7 +4,7 @@ import pytest
 
 from vertebra import NextHandler, Vertebra, get
 from vertebra._vertebra import Request, Response
-from vertebra.framework._websocket import WebSocket
+from vertebra.framework.routing.websocket import WebSocket
 from vertebra.testing import AsyncTestClient, SyncTestClient
 
 

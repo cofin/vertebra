@@ -7,14 +7,12 @@ import pytest
 from vertebra._vertebra import (
     AzureEntraDialer,
 )
-from vertebra.db.dialer import (
-    SyncAzureEntraDialer,
-)
-from vertebra.db.driver import (
+from vertebra.db.cloud import (
     AZURE_MSSQL_SCOPE,
     AZURE_MYSQL_SCOPE,
     AZURE_POSTGRES_SCOPE,
     AzureEntraTokenProvider,
+    SyncAzureEntraDialer,
 )
 
 

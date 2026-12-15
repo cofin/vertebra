@@ -24,7 +24,6 @@ from sqlspec.extensions.events import (
 from sqlspec.migrations.schema import DropStatement, SchemaTarget, metadata_has_index
 
 from vertebra.db.adapters.oracle.notify import AsyncOracleNotificationSource, SyncOracleNotificationSource
-from vertebra.extensions.sqlspec._driver import _build_companion_index
 from vertebra.extensions.sqlspec.adapters.oracle.core import (
     escape_oracle_literal,
     is_oracle_table_missing,
@@ -40,6 +39,7 @@ from vertebra.extensions.sqlspec.adapters.oracle.core import (
     oracle_table_ref,
     validate_oracle_table_name,
 )
+from vertebra.extensions.sqlspec.driver import _build_companion_index
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 

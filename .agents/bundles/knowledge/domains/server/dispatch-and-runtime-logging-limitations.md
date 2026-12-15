@@ -15,13 +15,13 @@ tags:
 - limitations
 sources:
 - id: vtb-dispatch
-  resource: repo:src/py/vertebra/server/_dispatch.py::dispatch_batch
+  resource: repo:src/py/vertebra/server/dispatch/batch.py::dispatch_batch
   title: Native batch dispatch and exception policy routing
 - id: vtb-handler-spec
-  resource: repo:src/py/vertebra/server/_handler_spec.py::compile_handler_table
+  resource: repo:src/py/vertebra/server/dispatch/handlers.py::compile_handler_table
   title: Handler spec compilation and pre-merged route exception contexts
 - id: vtb-guards
-  resource: repo:src/py/vertebra/server/_guards.py::_GuardPlan
+  resource: repo:src/py/vertebra/server/dispatch/guards.py::_GuardPlan
   title: Precompiled guard plans and security context resolution
 - id: vtb-responses
   resource: repo:src/py/vertebra/server/responses/coercion.py::_await_async_item
@@ -45,7 +45,7 @@ sources:
   resource: repo:src/rs/vertebra-py/src/response.rs
   title: RFC 9110 tchar and CTL-free header validation in set_header and append_header
 - id: vtb-middleware-builtin
-  resource: repo:src/py/vertebra/framework/middleware/_builtin.py
+  resource: repo:src/py/vertebra/framework/middleware/builtin.py
   title: Python Forwarded trust boundary, AllowedHostsMiddleware port matching, and RequestLoggingMiddleware
 ---
 
@@ -61,7 +61,7 @@ sources:
 - A generator provider that swallows the handler exception hides it only from providers entered earlier in the same scope, which then see a clean exit. The request still fails with the original exception.
 - A worker `error_handler` is called once as `(request, exc)`. A handler written as `(exc, request)` receives its arguments in the wrong positions.
 - Guards that declare explicit parameter markers run after request parameter validation, so a request failing both returns 400.
-- The error path still calls `inspect.signature` once per error response inside `_exception_policy._coerce_with_callback`. The success path has none.
+- The error path still calls `inspect.signature` once per error response inside `dispatch.exceptions._coerce_with_callback`. The success path has none.
 - Routes with exception handlers, `after_exception`, `before_send`, `debug=True`, or a worker `error_handler` never use `drive_native_batch`. They go through `_await_async_item` with the real request [^vtb-responses].
 - Native dispatch passes handler coroutines directly to Rust. Static route metadata supplies the method and path on error.
 - Unmatched 404s use app-level exception handlers and hooks only when the caller passes `exception_context` to `dispatch_batch`.
@@ -105,7 +105,7 @@ sources:
 - `supervisor._worker.main` configures logging after the app import. Records that Vertebra or user code emit during import go through whatever the root logger has at that moment, so `INFO` records from that window are dropped unless the app configures logging itself.
 - When the app installs a root handler at import time, `VERTEBRA_LOG_LEVEL` and `VERTEBRA_LOG_FORMAT` are ignored in that worker, and the `starting, app=` line appears only if the app's own level allows `INFO`.
 - A `WorkerStartupError` raised by `Worker.run` is no longer logged inside `server/worker/runner.py`. A caller of `run_worker` other than `supervisor._worker.main` must log `__cause__` itself. The embedded Rust worker path logs it in `vertebra-http` `main.rs`.
-- The worker now imports `vertebra.cli._logging`, which imports `rich`. The added worker import time is not measured.
+- The worker now imports `vertebra.cli.logging_setup`, which imports `rich`. The added worker import time is not measured.
 - The tests call `main()` in-process with `import_app`, `resolve_worker_targets`, and `run_worker` replaced. A real forked SHM worker exiting `78` under the Rust supervisor is not exercised by this task.
 
 ## Rust `vertebra-server` tracing, embedded logging, and exit `78` (`vertebra-http/src/main.rs`)
@@ -121,15 +121,15 @@ sources:
 
 ## Proxy headers, streaming middleware, and header validation
 
-- RFC 7239 `Forwarded` trust-boundary walks isolate client-supplied values outside trusted CIDRs in both [`tls.rs`](../../../../../src/rs/vertebra-http/src/tls.rs)[^vtb-http-tls] and [`_builtin.py`](../../../../../src/py/vertebra/framework/middleware/_builtin.py)[^vtb-middleware-builtin]. `CompiledProxyHeaders.identity_trusted` is configured separately from forwarding `trusted_hosts` so proxy identity headers are accepted only from explicitly trusted identity proxies [^vtb-http-tls] [^vtb-http-config].
+- RFC 7239 `Forwarded` trust-boundary walks isolate client-supplied values outside trusted CIDRs in both [`tls.rs`](../../../../../src/rs/vertebra-http/src/tls.rs)[^vtb-http-tls] and [`builtin.py`](../../../../../src/py/vertebra/framework/middleware/builtin.py)[^vtb-middleware-builtin]. `CompiledProxyHeaders.identity_trusted` is configured separately from forwarding `trusted_hosts` so proxy identity headers are accepted only from explicitly trusted identity proxies [^vtb-http-tls] [^vtb-http-config].
 - `CompiledAllowedHosts` and `AllowedHostsMiddleware` accept optional `:port` suffixes on configured host patterns [^vtb-http-config] [^vtb-middleware-builtin].
 - Default `obfuscate_cookies` redaction covers `vtb_csrf`, `__host-vtb-session-binding`, and `inertia_flash` in both Rust access logging and Python `RequestLoggingConfig` [^vtb-http-access-log].
 - Streaming responses, `TopicSubscription`, `GrpcResponseStream`, and async `StreamingStorageResponse` pass through app and route middleware (including `BackgroundResponse` unwrapping) without collapsing into unary buffers [^vtb-responses] [^vtb-handler-spec] [^vtb-dispatch].
 - `Response.set_header` and `Response.append_header` validate header names against RFC 9110 `tchar` and reject control characters in header values via shared `validate_header_pair` [^vtb-py-response].
 
-[^vtb-dispatch]: `src/py/vertebra/server/_dispatch.py::dispatch_batch` — Native batch dispatch and exception policy routing.
-[^vtb-handler-spec]: `src/py/vertebra/server/_handler_spec.py::compile_handler_table` — Handler spec compilation and pre-merged route exception contexts.
-[^vtb-guards]: `src/py/vertebra/server/_guards.py::_GuardPlan` — Precompiled guard plans and security context resolution.
+[^vtb-dispatch]: `src/py/vertebra/server/dispatch/batch.py::dispatch_batch` — Native batch dispatch and exception policy routing.
+[^vtb-handler-spec]: `src/py/vertebra/server/dispatch/handlers.py::compile_handler_table` — Handler spec compilation and pre-merged route exception contexts.
+[^vtb-guards]: `src/py/vertebra/server/dispatch/guards.py::_GuardPlan` — Precompiled guard plans and security context resolution.
 [^vtb-responses]: `src/py/vertebra/server/responses/coercion.py::_await_async_item` — Async response completion and `before_send` predicate.
 [^vtb-worker]: `src/py/vertebra/server/worker/runner.py::Worker._process_native_batch` — Worker native batch loop and exception context wiring.
 [^vtb-dispatch-tests]: `src/py/tests/unit/server/test_dispatch_exceptions_and_guards.py` — Guard binding and dispatch exception handling tests.
@@ -137,4 +137,4 @@ sources:
 [^vtb-http-config]: `src/rs/vertebra-http/src/config/mod.rs` — `CompiledAllowedHosts` optional port matching and proxy header configuration.
 [^vtb-http-access-log]: `src/rs/vertebra-http/src/access_log.rs` — Default `obfuscate_cookies` set including `vtb_csrf`, `__host-vtb-session-binding`, and `inertia_flash`.
 [^vtb-py-response]: `src/rs/vertebra-py/src/response.rs` — RFC 9110 `tchar` and CTL-free header validation in `set_header` and `append_header`.
-[^vtb-middleware-builtin]: `src/py/vertebra/framework/middleware/_builtin.py` — Python `Forwarded` trust boundary, `AllowedHostsMiddleware` port matching, and `RequestLoggingMiddleware`.
+[^vtb-middleware-builtin]: `src/py/vertebra/framework/middleware/builtin.py` — Python `Forwarded` trust boundary, `AllowedHostsMiddleware` port matching, and `RequestLoggingMiddleware`.

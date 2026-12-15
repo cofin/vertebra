@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 import msgspec
 
-from vertebra.build._config import BuildConfig
+from vertebra.build.config import BuildConfig
 from vertebra.build.spa import export_static_spa
 from vertebra.utils.config_tools import read_pyproject_section
 from vertebra.utils.serializers import decode_json, encode_json

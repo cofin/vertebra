@@ -8,18 +8,18 @@ from uuid import UUID
 
 import msgspec
 
-from vertebra.extensions._web.state import join_mount_path
-from vertebra.server._fastpath_core import has_custom_exception_handlers
-from vertebra.server._routing import (
+from vertebra.extensions.web.state import join_mount_path
+from vertebra.server.routing.compiled import has_custom_exception_handlers
+from vertebra.server.routing.paths import (
     RouterTable as CoreRouterTable,
 )
-from vertebra.server._routing import (
+from vertebra.server.routing.paths import (
     _compile_match_regex,
     convert_path_params,
     make_handler_id,
     normalize_path_for_matchit,
 )
-from vertebra.server._routing import (
+from vertebra.server.routing.paths import (
     _extract_param_types_from_path as _extract_core_param_types,
 )
 

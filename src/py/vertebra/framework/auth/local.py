@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import anyio
 import msgspec
 
-from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.auth._common import (
     ASCII_CONTROL_LIMIT,
     ASCII_DELETE,
@@ -52,9 +51,8 @@ from vertebra.framework.auth.accounts import (
     normalize_identifier,
 )
 from vertebra.framework.di import Provider
-from vertebra.framework.security._crypto import KeyRing
-from vertebra.framework.security._policy import Authenticated, InvalidCredentials, VerificationUnavailable
-from vertebra.framework.security._principal import AssuranceTrait, AuthenticationEvidence, Principal
+from vertebra.framework.plugins import InitPlugin
+from vertebra.framework.security.crypto import KeyRing
 from vertebra.framework.security.events import (
     NoOpSecurityEventSink,
     SecurityEvent,
@@ -70,6 +68,8 @@ from vertebra.framework.security.operations import (
     RateLimited,
     RateLimitUnavailable,
 )
+from vertebra.framework.security.policy import Authenticated, InvalidCredentials, VerificationUnavailable
+from vertebra.framework.security.principal import AssuranceTrait, AuthenticationEvidence, Principal
 from vertebra.framework.security.revocation import (
     AccessTokenRevocationStore,
     RevocationUnavailable,
@@ -80,7 +80,7 @@ from vertebra.utils.module_loader import import_string
 from vertebra.utils.serializers import decode_json, encode_json_sorted
 
 if TYPE_CHECKING:
-    from vertebra.framework._config import AppConfig
+    from vertebra.framework.config import AppConfig
 
 __all__ = (
     "Argon2PasswordHasher",

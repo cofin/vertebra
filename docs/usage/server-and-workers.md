@@ -122,8 +122,8 @@ Alongside native `Vertebra` routes and streaming iterables, the server runs stan
 <!-- /logos:frameworks -->
 
 ```python
-from vertebra.server._asgi import AsgiLifespan, AsgiRunner
-from vertebra.server._wsgi import WsgiAdapter
+from vertebra.server.protocols.asgi import AsgiLifespan, AsgiRunner
+from vertebra.server.protocols.wsgi import WsgiAdapter
 
 asgi_runner = AsgiRunner(app=my_asgi_app)
 wsgi_adapter = WsgiAdapter(app=my_wsgi_app)
@@ -363,7 +363,7 @@ Pick the event-loop backend with `--loop` or `VERTEBRA_LOOP` (auto, uvloop, winl
 Register an `EventLoopPool` with `ZPagesRegistry` to list active tasks on `/taskz`:
 
 ```python
-from vertebra.server._loops import EventLoopPool
+from vertebra.server.loops import EventLoopPool
 from vertebra.server.platform import ZPagesRegistry
 
 pool = EventLoopPool(size=2)
@@ -388,7 +388,7 @@ On free-threaded Python builds, `--topology embedded` runs multiple worker threa
 Use `GilAuditReport` or set `VERTEBRA_STRICT_FREE_THREADING=1` to verify that imported C extensions do not re-enable the GIL at runtime:
 
 ```python
-from vertebra.server._gil_audit import GilAuditReport, is_free_threaded
+from vertebra.server.gil_audit import GilAuditReport, is_free_threaded
 
 report = GilAuditReport.capture()
 print(f"Free-threaded interpreter: {is_free_threaded()}")

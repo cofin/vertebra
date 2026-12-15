@@ -49,7 +49,7 @@ from vertebra._vertebra import (
     LazyLoadError as NativeLazyLoadError,
 )
 from vertebra.db.arrow import ArrowCursor
-from vertebra.server._fastpath import (
+from vertebra.server.routing.direct import (
     ARROW_STREAM_MEDIA_TYPE,
     serialize_fastpath_special_result,
 )

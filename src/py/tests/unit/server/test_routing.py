@@ -10,8 +10,9 @@ import pytest
 
 from vertebra._vertebra import Response as NativeResponse
 from vertebra.db.arrow import ArrowCursor
-from vertebra.framework._exceptions import NotFoundException
-from vertebra.framework._router import (
+from vertebra.framework.app import _make_handler_id
+from vertebra.framework.exceptions import NotFoundException
+from vertebra.framework.routing.router import (
     ParamSpec,
     Router,
     _compile_path_extractor,
@@ -23,12 +24,7 @@ from vertebra.framework._router import (
     post,
     put,
 )
-from vertebra.framework.app import _make_handler_id
-from vertebra.server._fastpath_core import (
-    serialize_buffered_response,
-    serialize_fastpath_special_result,
-)
-from vertebra.server._offload import (
+from vertebra.server.offload import (
     CompressionOffloadSpec,
     CorsOffloadSpec,
     OffloadPlan,
@@ -39,7 +35,11 @@ from vertebra.server._offload import (
     evaluate_openapi_cache_request,
     is_rust_offload_active,
 )
-from vertebra.server._routing import (
+from vertebra.server.routing.compiled import (
+    serialize_buffered_response,
+    serialize_fastpath_special_result,
+)
+from vertebra.server.routing.paths import (
     BaseRouteCompiler,
     make_handler_id,
 )
@@ -416,7 +416,7 @@ def test_fastpath_core_serializers() -> None:
 def test_server_neutral_modules_import_without_host_frameworks() -> None:
     script = (
         "import sys; "
-        "import vertebra.server._offload, vertebra.server._routing, vertebra.server._fastpath_core; "
+        "import vertebra.server.offload, vertebra.server.routing.paths, vertebra.server.routing.compiled; "
         "blocked = {'litestar', 'starlette', 'fastapi', 'flask', 'django'}; "
         "loaded = blocked.intersection(sys.modules); "
         "assert not loaded, f'Unexpected framework imports: {loaded}'"
@@ -473,7 +473,7 @@ def _typed_route_app(seen: list[tuple[Any, ...]]) -> Any:
 def test_router_path_params_bind_like_the_python_split(template: str, path: str, params: dict[str, str]) -> None:
     """Handlers receive the same converted values from `Request.path_params` as from splitting `path`."""
     from vertebra._vertebra import Request
-    from vertebra.server._handler_spec import compile_handler_spec
+    from vertebra.server.dispatch.handlers import compile_handler_spec
 
     seen: list[tuple[Any, ...]] = []
     app = _typed_route_app(seen)
@@ -488,7 +488,7 @@ def test_router_path_params_raise_the_same_conversion_error() -> None:
     """A value the converter rejects raises 404 NotFoundException whether it came from the router or the path."""
     from vertebra._vertebra import Request
     from vertebra.framework import Vertebra
-    from vertebra.server._handler_spec import compile_handler_spec
+    from vertebra.server.dispatch.handlers import compile_handler_spec
 
     app = Vertebra()
 
@@ -634,7 +634,7 @@ def test_fastpath_core_delete_body_quart_exclusion_converters_and_http_exception
 
     from starlette.exceptions import HTTPException as StarletteHTTPException
 
-    from vertebra.server._fastpath_core import (
+    from vertebra.server.routing.compiled import (
         BODYLESS_HTTP_METHODS,
         resolve_fastpath_provider,
         resolve_scalar_query_converter,

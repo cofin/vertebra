@@ -29,7 +29,7 @@ from vertebra.framework import (
 )
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import Provider, TypeDependency
-from vertebra.framework.inertia import InertiaConfig, SyncInertiaMiddleware, inertia
+from vertebra.framework.frontend.inertia import InertiaConfig, SyncInertiaMiddleware, inertia
 from vertebra.framework.security import (
     RUNTIME_PLAN_OPT_KEY,
     AuthenticationMechanism,
@@ -78,7 +78,7 @@ from vertebra.framework.security import (
 )
 from vertebra.framework.sessions import ServerSideSessionConfig, Session, SessionPlugin
 from vertebra.framework.stores import MemoryStore, StoresPlugin
-from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes

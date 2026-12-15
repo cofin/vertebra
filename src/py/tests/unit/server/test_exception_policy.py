@@ -9,8 +9,8 @@ import pytest
 
 from vertebra._vertebra import Request, Response
 from vertebra.framework import di as _framework_di
-from vertebra.framework._config import AppConfig
-from vertebra.framework._exceptions import (
+from vertebra.framework.config import AppConfig
+from vertebra.framework.exceptions import (
     HTTPException,
     NotFoundException,
     ServerException,
@@ -27,7 +27,7 @@ from vertebra.framework.problem_details import (
     ProblemDetailsPlugin,
 )
 from vertebra.framework.security import PermissionDeniedError
-from vertebra.server._exception_policy import (
+from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
     ExceptionLogMode,
     _collapse_exception_group,

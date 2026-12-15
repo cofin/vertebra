@@ -4,8 +4,8 @@ import contextvars
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
-from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
+from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.queues.base import QueueConfig, TaskDef
 from vertebra.framework.queues.service import QueueService
 from vertebra.framework.queues.task import (
@@ -18,8 +18,8 @@ from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
-    from vertebra.framework._config import AppConfig
     from vertebra.framework.app import Vertebra
+    from vertebra.framework.config import AppConfig
     from vertebra.framework.di import DIRegistry
     from vertebra.framework.queues.base import QueueBackendSettings
 

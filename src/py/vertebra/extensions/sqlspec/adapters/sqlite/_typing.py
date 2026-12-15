@@ -8,18 +8,18 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
 from anyio import CancelScope
 
-from vertebra.extensions.sqlspec._driver import (
+from vertebra.extensions.sqlspec.adapters.sqlite.core import (
+    apply_pragmas_async,
+    apply_pragmas_sync,
+    render_pragmas,
+)
+from vertebra.extensions.sqlspec.driver import (
     _AdapterAsyncConnectionContext,
     _AdapterAsyncSessionContext,
     _AdapterSyncConnectionContext,
     _AdapterSyncSessionContext,
     _is_unopened_native_driver,
     _record_exit_exception,
-)
-from vertebra.extensions.sqlspec.adapters.sqlite.core import (
-    apply_pragmas_async,
-    apply_pragmas_sync,
-    render_pragmas,
 )
 
 if TYPE_CHECKING:

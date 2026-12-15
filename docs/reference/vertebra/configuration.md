@@ -12,42 +12,42 @@ through the `vertebra.cli` entry-point group. Built-in plugins include
 `SSRPlugin`, `HTMXPlugin`, `VitePlugin`, `ZPagesPlugin`, `TelemetryPlugin`,
 `GrpcPlugin`, `AgentPlugin`, `CodegenPlugin`, and `BrokerPlugin`.
 
-::: vertebra.framework._config.AppConfig
+::: vertebra.framework.config.AppConfig
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework._plugins.PluginRegistry
+::: vertebra.framework.plugins.PluginRegistry
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework._plugins.InitPlugin
+::: vertebra.framework.plugins.InitPlugin
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework._plugins.CLIPlugin
+::: vertebra.framework.plugins.CLIPlugin
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework._plugins.ReceiveRoutePlugin
+::: vertebra.framework.plugins.ReceiveRoutePlugin
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework._plugins.SerializationPlugin
+::: vertebra.framework.plugins.SerializationPlugin
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework._plugins.DIPlugin
+::: vertebra.framework.plugins.DIPlugin
     options:
       heading_level: 4
       members: false
 
-::: vertebra.framework._plugins.OpenAPISchemaPlugin
+::: vertebra.framework.plugins.OpenAPISchemaPlugin
     options:
       heading_level: 4
       members: false

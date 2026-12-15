@@ -28,14 +28,14 @@ from vertebra.agent.agents import (
     AgentMessage,
     ProviderReplay,
 )
-from vertebra.agent.core._validation import (
-    require_non_negative_finite,
-    require_positive_int,
-)
 from vertebra.agent.core.context import AgentContext, CancellationToken
 from vertebra.agent.core.guards import TurnBudget
 from vertebra.agent.core.schema import Tool, ToolCall, ToolResult, execute_tool_calls
 from vertebra.agent.core.sse import SseFrame
+from vertebra.agent.core.validation import (
+    require_non_negative_finite,
+    require_positive_int,
+)
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import encode_json

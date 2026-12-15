@@ -8,11 +8,11 @@ from collections.abc import Callable
 
 import msgspec
 
-from vertebra.server._realtime import _OP_CLOSE, _OP_FRAME, _OP_OPEN, _OP_RECHECK
-from vertebra.server._realtime import _REPLY_EXPIRY as REPLY_EXPIRY
-from vertebra.server._realtime import _REPLY_PUBLISH as REPLY_PUBLISH
-from vertebra.server._realtime import _REPLY_SEND as REPLY_SEND
-from vertebra.server._realtime import _REPLY_TOPIC as REPLY_TOPIC
+from vertebra.server.realtime.sessions import _OP_CLOSE, _OP_FRAME, _OP_OPEN, _OP_RECHECK
+from vertebra.server.realtime.sessions import _REPLY_EXPIRY as REPLY_EXPIRY
+from vertebra.server.realtime.sessions import _REPLY_PUBLISH as REPLY_PUBLISH
+from vertebra.server.realtime.sessions import _REPLY_SEND as REPLY_SEND
+from vertebra.server.realtime.sessions import _REPLY_TOPIC as REPLY_TOPIC
 
 __all__ = (
     "REPLY_EXPIRY",

@@ -26,7 +26,7 @@ from tools.benchmarks.targets import ALL_TARGETS, VERTEBRA_TARGETS, _ft_run
 
 from vertebra._vertebra import drive_native_batch, submit_batch_raw
 from vertebra.extensions.starlette.fastpath import DirectRouteDispatcher as StarletteDirectRouteDispatcher
-from vertebra.server import _dispatch
+from vertebra.server.dispatch import batch as _dispatch
 
 
 @pytest.mark.parametrize(("name", "port", "scheme"), [("vtb-h2c", 8023, "http"), ("vtb-h2-tls", 8024, "https")])

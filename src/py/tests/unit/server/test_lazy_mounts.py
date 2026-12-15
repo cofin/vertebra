@@ -16,13 +16,15 @@ from vertebra import get
 from vertebra._vertebra import Request
 from vertebra.cli import plugin_registry
 from vertebra.cli import run as cli_run_mod
-from vertebra.cli._launch import ServerLaunchEnv
+from vertebra.cli.launch import ServerLaunchEnv
 from vertebra.cli.plugin_registry import ensure_vertebra_integration, enter_app_server_lifespan
 from vertebra.framework.app import Vertebra
 from vertebra.framework.middleware import CORSConfig
 from vertebra.server import worker as worker_module
-from vertebra.server._dispatch import _MOUNT_HANDLER_MASK, partition_batch
-from vertebra.server._mounts import (
+from vertebra.server.dispatch.batch import _MOUNT_HANDLER_MASK, partition_batch
+from vertebra.server.mounts import runners as mount_runners_module
+from vertebra.server.mounts.nested import MountedAppRunner
+from vertebra.server.mounts.spec import (
     MOUNT_ENTRYPOINT_APP_PATH,
     MountSpec,
     _instantiate_mount_runners,
@@ -34,7 +36,6 @@ from vertebra.server._mounts import (
     resolve_mount_target,
     serialize_mount_specs,
 )
-from vertebra.server._vertebra_mount import MountedAppRunner
 from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.utils.module_loader import import_app
 
@@ -219,7 +220,7 @@ def test_build_mounted_app_from_env_and_module_entrypoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify vertebra.server._mounts:app constructs a lazy composite Vertebra from VERTEBRA_MOUNTS."""
+    """Verify vertebra.server.mounts.spec:app constructs a lazy composite Vertebra from VERTEBRA_MOUNTS."""
     monkeypatch.syspath_prepend(str(tmp_path))
     base_mod = _write_temp_mount_module(
         tmp_path,
@@ -722,7 +723,7 @@ def test_worker_joins_prefixes_per_mount_path_for_a_reused_app(
 def test_worker_runs_mounted_app_cors_in_python(monkeypatch: pytest.MonkeyPatch, offload_active: bool) -> None:
     """A mounted app's CORS policy runs in Python even when Rust offloads the root app's built-ins."""
     monkeypatch.setattr(worker_module.runtime, "get_request_notify_fd", lambda: -1)
-    monkeypatch.setattr(worker_module.mounts, "is_rust_offload_active", lambda: offload_active)
+    monkeypatch.setattr(mount_runners_module, "is_rust_offload_active", lambda: offload_active)
 
     @get("/ping")
     async def ping() -> dict[str, str]:

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, cast
 from vertebra.db.adapters.bigquery.core import BigQueryTableIdentifier
 from vertebra.db.adapters.bigquery.object_tables import ObjectTableConfig
 from vertebra.db.driver import AsyncDatabaseDriver
-from vertebra.db.driver._gcp import MUTATING_VERBS, leading_verb
+from vertebra.db.driver._common import MUTATING_VERBS, leading_verb
 from vertebra.db.registry import DatabaseRegistry, provide_driver
 from vertebra.typing import ToolPolicyError, ToolProvider
 from vertebra.utils.text import validate_identifier

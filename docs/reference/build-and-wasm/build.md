@@ -4,12 +4,12 @@
 
 ## Build Configuration & Orchestration
 
-::: vertebra.build._config.JsConfig
+::: vertebra.build.config.JsConfig
     options:
       heading_level: 4
       members: false
 
-::: vertebra.build._config.BuildConfig
+::: vertebra.build.config.BuildConfig
     options:
       heading_level: 4
       members: false

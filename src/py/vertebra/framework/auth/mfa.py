@@ -24,9 +24,7 @@ from vertebra.framework.auth.accounts import (
     RevokeLoginMethodOutcome,
     RevokeLoginMethodStatus,
 )
-from vertebra.framework.security._crypto import ProtectedSecret, SecretProtector
-from vertebra.framework.security._policy import InvalidCredentials, VerificationUnavailable
-from vertebra.framework.security._principal import AssuranceTrait, AuthenticationEvidence
+from vertebra.framework.security.crypto import ProtectedSecret, SecretProtector
 from vertebra.framework.security.events import (
     NoOpSecurityEventSink,
     SecurityEvent,
@@ -41,6 +39,8 @@ from vertebra.framework.security.operations import (
     MFA_TOTP_REMOVE,
     MFA_TOTP_VERIFY,
 )
+from vertebra.framework.security.policy import InvalidCredentials, VerificationUnavailable
+from vertebra.framework.security.principal import AssuranceTrait, AuthenticationEvidence
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (

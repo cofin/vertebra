@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING
 
-from vertebra.agent._lazy import agent_lazy_exports
+from vertebra.agent.lazy import agent_lazy_exports
 
 if TYPE_CHECKING:
     from vertebra.agent.mcp.client import MCPTransport, validate_mcp_server_url

@@ -2,14 +2,14 @@
 
 from typing import TYPE_CHECKING
 
-from vertebra.framework.params._declaration import ParamDeclaration, extract_param_declaration
 from vertebra.framework.params._layers import (
     LayerParameters,
     apply_layer_parameters,
     coerce_layer_parameters,
     merge_parameter_kwargs,
 )
-from vertebra.framework.params._markers import (
+from vertebra.framework.params.declaration import ParamDeclaration, extract_param_declaration
+from vertebra.framework.params.markers import (
     Body,
     BodyKwarg,
     CookieParameter,
@@ -34,7 +34,7 @@ from vertebra.framework.params._markers import (
     SkipValidation,
     URLEncodedBody,
 )
-from vertebra.framework.params._request import RequestParams, compile_request_params
+from vertebra.framework.params.request import RequestParams, compile_request_params
 from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:

@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions.litestar.plugin import enter_litestar_server_lifespan
 from vertebra.framework.app import Vertebra
-from vertebra.server._asgi._runner import AsgiLifespan
-from vertebra.server._loops import EventLoopPool
+from vertebra.server.loops import EventLoopPool
+from vertebra.server.protocols.asgi.runner import AsgiLifespan
 from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:

@@ -28,20 +28,20 @@ from vertebra import (
 from vertebra._vertebra import STREAM_FLAG_FINAL, Request, Response
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.cli.plugin_registry import _extract_offload_config_json
+from vertebra.framework.frontend.static import StaticFilesConfig, StaticFilesPlugin
 from vertebra.framework.middleware import (
     CORSMiddleware,
     MiddlewareProtocol,
     build_builtin_middlewares,
 )
-from vertebra.framework.static import StaticFilesConfig, StaticFilesPlugin
 from vertebra.server import responses
-from vertebra.server._dispatch import (
+from vertebra.server.dispatch.batch import (
     _compile_worker_middleware_pipeline,
     dispatch_batch,
     partition_batch,
 )
-from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
-from vertebra.server._loops import EventLoopPool
+from vertebra.server.dispatch.handlers import compile_handler_spec, compile_handler_table
+from vertebra.server.loops import EventLoopPool
 from vertebra.server.worker import Worker, _resolve_app_middlewares
 from vertebra.telemetry import TelemetryConfig, TelemetryPlugin, TraceContext
 from vertebra.testing import AsyncTestClient, SyncTestClient

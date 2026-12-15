@@ -9,7 +9,6 @@ from sqlspec.config import LitestarConfig
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore, CompanionIndex
 from sqlspec.migrations.schema import SchemaTarget
 
-from vertebra.extensions.sqlspec._litestar import AdapterLitestarStore
 from vertebra.extensions.sqlspec.adapters.bigquery.core import (
     bigquery_partition_clauses,
     is_bigquery_table_missing,
@@ -18,6 +17,7 @@ from vertebra.extensions.sqlspec.adapters.bigquery.core import (
     qualify_store_table,
     quote_bigquery_table,
 )
+from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore
 
 __all__ = (
     "BigQueryLitestarConfig",

@@ -23,26 +23,26 @@ import vertebra.framework as vertebra_framework
 from vertebra._vertebra import AsgiScope, Request, Response, drive_native_batch, init_transport
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework.di import DIRegistrationError
-from vertebra.framework.htmx import HTMXResponse
-from vertebra.framework.inertia import InertiaHttpResponse
+from vertebra.framework.frontend.htmx import HTMXResponse
+from vertebra.framework.frontend.inertia import InertiaHttpResponse
 from vertebra.framework.params import FromHeader, RequestBody
 from vertebra.framework.queues.background import BackgroundResponse
-from vertebra.server import _dispatch
-from vertebra.server._asgi._queues import AsgiSend
-from vertebra.server._asgi._runner import AsgiRunner
-from vertebra.server._dispatch import dispatch_batch, partition_batch
-from vertebra.server._fastpath import (
+from vertebra.server.dispatch import batch as _dispatch
+from vertebra.server.dispatch.batch import dispatch_batch, partition_batch
+from vertebra.server.dispatch.handlers import compile_handler_spec, compile_handler_table
+from vertebra.server.gil_audit import GilAuditReport
+from vertebra.server.loops import EventLoopPool
+from vertebra.server.mounts.spec import _AsgiMountRunner, _instantiate_mount_runners
+from vertebra.server.platform import SHMAllocationPolicy
+from vertebra.server.protocols.asgi.queues import AsgiSend
+from vertebra.server.protocols.asgi.runner import AsgiRunner
+from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
+from vertebra.server.responses import _is_background_response
+from vertebra.server.routing.direct import (
     PayloadTooLargeError,
     extract_scope_body_fast,
     wrap_asgi_fastpath,
 )
-from vertebra.server._gil_audit import GilAuditReport
-from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
-from vertebra.server._loops import EventLoopPool
-from vertebra.server._mounts import _AsgiMountRunner, _instantiate_mount_runners
-from vertebra.server._rsgi._adapter import RsgiAdapter
-from vertebra.server.platform import SHMAllocationPolicy
-from vertebra.server.responses import _is_background_response
 from vertebra.server.worker import Worker
 from vertebra.storage import AsyncObjectStore
 from vertebra.utils.module_loader import import_optional
@@ -1010,8 +1010,8 @@ async def test_wrap_asgi_fastpath_replay_delegates_disconnect_and_respects_unlim
     """_replay_receive delegates to upstream receive() after buffered replay and skips 10 MiB cap when unlimited."""
     from types import SimpleNamespace
 
-    from vertebra.server._asgi._runner import AsgiRunner
-    from vertebra.server._rsgi._adapter import RsgiAdapter
+    from vertebra.server.protocols.asgi.runner import AsgiRunner
+    from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
 
     disconnect_calls = 0
     messages = [{"type": "http.request", "body": b"hello", "more_body": False}]
@@ -1099,7 +1099,7 @@ async def test_asgi_runner_uses_dispatch_async_and_starlette_state_and_shared_li
 
     from starlette.datastructures import State
 
-    from vertebra.server._asgi._runner import AsgiRunner
+    from vertebra.server.protocols.asgi.runner import AsgiRunner
     from vertebra.server.worker.lifespan import _enter_shared_lifespan
 
     finalized: list[Any] = []
@@ -1222,7 +1222,7 @@ def test_dispatch_batch_async_mode_rsgi_mount_uses_spawn_batch() -> None:
     """Verify RSGI mount async dispatch submits the response on the selected event loop."""
     import threading
 
-    from vertebra.server._dispatch import _MOUNT_HANDLER_MASK, dispatch_batch, partition_batch
+    from vertebra.server.dispatch.batch import _MOUNT_HANDLER_MASK, dispatch_batch, partition_batch
 
     init_transport()
     rsgi_paths: list[str] = []
@@ -1262,7 +1262,7 @@ def test_per_loop_stream_task_tracking_across_sharded_pool_and_external_loop() -
     import threading
     from collections.abc import AsyncIterator
 
-    from vertebra.server._loops import get_loop_task_set
+    from vertebra.server.loops import get_loop_task_set
     from vertebra.server.responses import _submit_coerced
 
     assert not hasattr(_dispatch, "_BACKGROUND_STREAM_TASKS")
@@ -1353,9 +1353,9 @@ def test_per_loop_stream_task_tracking_across_sharded_pool_and_external_loop() -
 def test_premerged_route_exception_context_skips_per_request_merge(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Worker.run pre-merges route exception contexts once with zero per-request merges."""
     import vertebra.server.worker as worker_mod
-    from vertebra.framework._router import get
     from vertebra.framework.app import Vertebra
-    from vertebra.server._exception_policy import ExceptionDispatchContext
+    from vertebra.framework.routing.router import get
+    from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
 
     class _CustomBoom(Exception):
         pass
@@ -1422,9 +1422,9 @@ def test_specialized_scoped_invokers_enforce_guards_and_close_scopes() -> None:
     from collections.abc import AsyncIterator, Iterator
     from typing import Annotated
 
-    from vertebra.framework._router import get
     from vertebra.framework.app import Vertebra
     from vertebra.framework.di import Dependency, Provider
+    from vertebra.framework.routing.router import get
     from vertebra.framework.security import PermissionDeniedError
 
     events: list[str] = []

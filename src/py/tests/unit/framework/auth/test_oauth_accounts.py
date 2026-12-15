@@ -40,7 +40,7 @@ from vertebra.framework.auth.oauth_accounts import (
     decode_provider_tokens,
     encode_provider_tokens,
 )
-from vertebra.framework.security._crypto import AESGCMSecretProtector, SecretProtectorKey
+from vertebra.framework.security.crypto import AESGCMSecretProtector, SecretProtectorKey
 from vertebra.framework.security.events import MemorySecurityEventSink
 from vertebra.framework.security.revocation import MemorySecurityEpochStore
 from vertebra.utils.serializers import decode_json, encode_json_bytes

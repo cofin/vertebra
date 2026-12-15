@@ -1,7 +1,22 @@
 # Bundle Activity Log
 
+## 2026-12-15
+
+- 2026-12-15 `archive`: python-module-layout (Python Package Layout Reorganization) — 20 task(s) closed; removed from specs/
+- 2026-12-15 `review`: Completed 5-angle review on feat/dunder-stuff (conformance, merges-and-roots, tests-and-boundaries, docs-okf-changelog, simplify); resolved stale knowledge paths and driver/test cleanups in 2a841519.
+- 2026-12-15 `sync`: Closed 0 task(s), recorded 0 commit(s), freed 0 claim(s), updated 1 file(s).
+- 2026-12-15 `sync`: Closed 0 task(s), recorded 4 commit(s), freed 0 claim(s), updated 2 file(s).
+- 2026-12-15 `sync`: Closed 0 task(s), recorded 2 commit(s), freed 0 claim(s), updated 2 file(s).
+- 2026-12-15 `sync`: Closed 0 task(s), recorded 2 commit(s), freed 0 claim(s), updated 2 file(s).
+- 2026-12-15 `sync`: Closed 0 task(s), recorded 4 commit(s), freed 0 claim(s), updated 2 file(s).
+- 2026-12-15 `sync`: Closed 0 task(s), recorded 4 commit(s), freed 0 claim(s), updated 2 file(s).
+- 2026-12-15 `sync`: Closed 0 task(s), recorded 4 commit(s), freed 0 claim(s), updated 2 file(s).
+- 2026-12-15 `spec`: Created python-module-layout (Python package layout).
+- 2026-12-15 `setup`: Aligned OKF v0.3 bundle (normalized_setup_state, updated_bundle_index).
+
 ## 2026-12-14
 
+- 2026-12-14 `sync`: Closed 0 task(s), recorded 0 commit(s), freed 0 claim(s), updated 5 file(s).
 - 2026-12-14 `archive`: issues-360-375-parity (Issues 360-375 Parity, sqlspec 0.76.1, and Native Performance Overhaul) — 45 task(s) closed; removed from specs/
 - 2026-12-14 `sync`: Closed 0 task(s), recorded 42 commit(s), freed 0 claim(s), updated 6 file(s).
 

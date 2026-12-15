@@ -6,7 +6,7 @@ import msgspec
 
 from vertebra.framework.auth._common import aware_utc, is_strict_text
 from vertebra.framework.auth.oauth import ProviderTokenSet
-from vertebra.framework.security._crypto import ProtectedSecret, SecretProtector
+from vertebra.framework.security.crypto import ProtectedSecret, SecretProtector
 from vertebra.utils.serializers import decode_json, encode_json_sorted
 
 __all__ = (

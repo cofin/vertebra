@@ -28,7 +28,7 @@ from vertebra.db.adapters.databricks._cli import (
     parse_cli_output,
     run_cli_token_command,
 )
-from vertebra.db.driver._auth_http import is_loopback_host
+from vertebra.db.cloud._common import is_loopback_host
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json
 

@@ -2,11 +2,6 @@
 
 from typing import TYPE_CHECKING, Any, cast
 
-from vertebra.extensions.sqlspec._adk import (
-    AdapterAsyncADKArtifactStore,
-    AdapterSyncADKArtifactStore,
-    StoredArtifact,
-)
 from vertebra.extensions.sqlspec.adapters.postgres.core import (
     POSTGRES_JSON_FALLBACK,
     is_pg_table_missing,
@@ -15,6 +10,11 @@ from vertebra.extensions.sqlspec.adapters.postgres.core import (
     pg_json_loads,
     pg_row_value,
     pg_table_ref,
+)
+from vertebra.extensions.sqlspec.adk import (
+    AdapterAsyncADKArtifactStore,
+    AdapterSyncADKArtifactStore,
+    StoredArtifact,
 )
 from vertebra.storage import ArtifactReference
 from vertebra.utils.module_loader import ensure_module

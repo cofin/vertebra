@@ -16,34 +16,21 @@ from vertebra._vertebra import (
     shutdown_wsgi_executor,
 )
 from vertebra.framework.app import Vertebra
-from vertebra.server._asgi._runner import AsgiRunner
-from vertebra.server._dispatch import (
+from vertebra.server.dispatch.batch import (
     _compile_worker_middleware_pipeline,
     compile_flattened_mount_spec,
     shutdown_worker_executor,
 )
-from vertebra.server._gil_audit import GilAuditReport
-from vertebra.server._handler_spec import HandlerSpec, compile_handler_table
-from vertebra.server._loops import (
+from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_table
+from vertebra.server.gil_audit import GilAuditReport
+from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, WorkerRunner
+from vertebra.server.loops import (
     EventLoopPool,
     configure_worker_affinity,
     resolve_loop_shards,
 )
-from vertebra.server._mount_pipeline import wrap_mount_runners
-from vertebra.server._mounts import (
-    WorkerStartupError,
-    _resolve_configured_interface,
-)
-from vertebra.server._realtime import (
-    ingress_realtime_prefixes,
-    served_realtime_mounts,
-    shared_connections,
-)
-from vertebra.server._rsgi._adapter import RsgiAdapter
-from vertebra.server._wsgi._adapter import WsgiAdapter
-from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, WorkerRunner
-from vertebra.server.worker.lifespan import _enter_shared_lifespan
-from vertebra.server.worker.mounts import (
+from vertebra.server.mounts.middleware import wrap_mount_runners
+from vertebra.server.mounts.runners import (
     _build_exception_context,
     _collect_mount_tree,
     _resolve_app_middlewares,
@@ -51,11 +38,24 @@ from vertebra.server.worker.mounts import (
     enter_mount_lifespans,
     lifespan_loop,
 )
+from vertebra.server.mounts.spec import (
+    WorkerStartupError,
+    _resolve_configured_interface,
+)
+from vertebra.server.protocols.asgi.runner import AsgiRunner
+from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
+from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
+from vertebra.server.realtime.sessions import (
+    ingress_realtime_prefixes,
+    served_realtime_mounts,
+    shared_connections,
+)
+from vertebra.server.worker.lifespan import _enter_shared_lifespan
 from vertebra.telemetry.otel import EventLoopRecorder
 from vertebra.utils.module_loader import ensure_module, import_app, import_optional
 
 if TYPE_CHECKING:
-    from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
+    from vertebra.framework.middleware.pipeline import MiddlewareCallable, NextHandler
     from vertebra.framework.queues.service import QueueService
     from vertebra.server.worker.runner import Worker
 

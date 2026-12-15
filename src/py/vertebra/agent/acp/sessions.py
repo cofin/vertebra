@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 import anyio
 import msgspec
 
-from vertebra.agent.core._validation import require_positive_int
+from vertebra.agent.core.validation import require_positive_int
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.text import validate_identifier
 

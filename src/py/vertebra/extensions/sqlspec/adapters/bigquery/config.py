@@ -14,13 +14,6 @@ from vertebra.db.adapters.bigquery import (
 )
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.driver import NotSupportedError
-from vertebra.extensions.sqlspec._driver import (
-    AsyncAdapterConfig,
-    InitializedConnections,
-    LazyStoreAttr,
-    SyncAdapterConfig,
-    _AdapterLifecycleMixin,
-)
 from vertebra.extensions.sqlspec.adapters.bigquery._typing import (
     BigQueryAsyncConnectionContext,
     BigQueryAsyncSessionContext,
@@ -39,6 +32,13 @@ from vertebra.extensions.sqlspec.adapters.bigquery.core import (
 from vertebra.extensions.sqlspec.adapters.bigquery.driver import (
     BigQueryAsyncDriver,
     BigQuerySyncDriver,
+)
+from vertebra.extensions.sqlspec.driver import (
+    AsyncAdapterConfig,
+    InitializedConnections,
+    LazyStoreAttr,
+    SyncAdapterConfig,
+    _AdapterLifecycleMixin,
 )
 from vertebra.typing import ImproperConfigurationError
 

@@ -2,31 +2,31 @@
 
 `LiveState` syncs server state to connected clients over pub/sub rooms, and `ProcedureRouter` exposes typed RPC procedures.
 
-::: vertebra.framework.live.LiveState
+::: vertebra.framework.realtime.live.LiveState
     options:
       heading_level: 3
 
-::: vertebra.framework.live.LiveStateRoom
+::: vertebra.framework.realtime.live.LiveStateRoom
     options:
       heading_level: 4
       members: false
       summary: false
       show_bases: false
 
-::: vertebra.framework.realtime_auth.LiveStateTicketMount
+::: vertebra.framework.realtime.auth.LiveStateTicketMount
     options:
       heading_level: 4
       members: false
       summary: false
       show_bases: false
 
-::: vertebra.framework.realtime_auth.LiveStatePlugin
+::: vertebra.framework.realtime.auth.LiveStatePlugin
     options:
       heading_level: 4
       members: false
       summary: false
       show_bases: false
 
-::: vertebra.framework.procedures.ProcedureRouter
+::: vertebra.framework.routing.procedures.ProcedureRouter
     options:
       heading_level: 3

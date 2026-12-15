@@ -9,13 +9,6 @@ from sqlspec.core import StatementConfig
 
 from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
-from vertebra.extensions.sqlspec._driver import (
-    AsyncAdapterConfig,
-    InitializedConnections,
-    LazyStoreAttr,
-    SyncAdapterConfig,
-    _AdapterLifecycleMixin,
-)
 from vertebra.extensions.sqlspec.adapters.duckdb._typing import (
     DuckDBAsyncConnectionContext,
     DuckDBAsyncSessionContext,
@@ -27,6 +20,13 @@ from vertebra.extensions.sqlspec.adapters.duckdb._typing import (
 )
 from vertebra.extensions.sqlspec.adapters.duckdb.core import build_connection_config, build_statement_config
 from vertebra.extensions.sqlspec.adapters.duckdb.driver import DuckDBAsyncDriver, DuckDBSyncDriver
+from vertebra.extensions.sqlspec.driver import (
+    AsyncAdapterConfig,
+    InitializedConnections,
+    LazyStoreAttr,
+    SyncAdapterConfig,
+    _AdapterLifecycleMixin,
+)
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = ("DuckDBAsyncConfig", "DuckDBSyncConfig")

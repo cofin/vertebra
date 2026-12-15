@@ -112,7 +112,7 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
         module_name="vertebra._storage",
         stub_entry="vertebra/_storage.pyi",
         binary_prefix="vertebra/_storage",
-        core_sentinel="vertebra/storage/_store/__init__.py",
+        core_sentinel="vertebra/storage/_sync.py",
         install_target="vertebra-core[storage]",
         exports=("SyncObjectStore", "AsyncObjectStore", "FREE_THREADED", "GIL_USED"),
         leaked_core_attr="SyncObjectStore",
@@ -381,11 +381,6 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
         stub_entry="vertebra/_postgres.pyi",
         binary_prefix="vertebra/_postgres",
         core_sentinel="vertebra/db/adapters/postgres/driver.py",
-        required_entries=(
-            "vertebra/db/adapters/postgres/driver.py",
-            "vertebra/db/adapters/postgres/_sync.py",
-            "vertebra/db/adapters/postgres/_async.py",
-        ),
         install_target="vertebra-core[postgres]",
         exports=POSTGRES_EXPORTED_CLASSES,
         leaked_core_attr="SyncPostgresClient",
@@ -394,7 +389,7 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
             "import asyncio\n"
             "import vertebra.db.adapters.postgres as pg_pkg\n"
             "from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver\n"
-            "from vertebra.framework.queues.postgres import PostgreSQLQueueBackend\n"
+            "from vertebra.framework.queues.backends.postgres import PostgreSQLQueueBackend\n"
             "assert pathlib.Path(pg_pkg.__file__).resolve().is_relative_to(venv_root), pg_pkg.__file__\n"
             "def _expect_missing(label, probe):\n"
             "    try:\n"

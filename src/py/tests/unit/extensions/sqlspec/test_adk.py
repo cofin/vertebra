@@ -10,18 +10,6 @@ import msgspec
 import pytest
 from sqlspec.exceptions import ImproperConfigurationError
 
-from vertebra.extensions.sqlspec._adk import _exec
-from vertebra.extensions.sqlspec._adk._exec import (
-    ADKSQLDialect,
-    ReturningStatement,
-    WriteStatement,
-    WriteThenSelectStatements,
-    adk_settings,
-    build_memory_scope_where,
-    decode_json_dict,
-)
-from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
-from vertebra.extensions.sqlspec._adk.session import _ADKSessionStoreCore
 from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQuerySyncADKMemoryStore,
     BigQuerySyncADKStore,
@@ -54,6 +42,18 @@ from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteSyncADKStore,
     SQLiteSyncConfig,
 )
+from vertebra.extensions.sqlspec.adk import _common as _exec
+from vertebra.extensions.sqlspec.adk._common import (
+    ADKSQLDialect,
+    ReturningStatement,
+    WriteStatement,
+    WriteThenSelectStatements,
+    adk_settings,
+    build_memory_scope_where,
+    decode_json_dict,
+)
+from vertebra.extensions.sqlspec.adk.memory import _ADKMemoryStoreCore
+from vertebra.extensions.sqlspec.adk.session import _ADKSessionStoreCore
 from vertebra.utils.serializers import decode_json
 
 

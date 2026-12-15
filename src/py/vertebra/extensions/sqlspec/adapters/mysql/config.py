@@ -8,13 +8,6 @@ from sqlspec.core import StatementConfig
 
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, MySQLConfig, SyncMySQLDriver
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
-from vertebra.extensions.sqlspec._driver import (
-    AsyncAdapterConfig,
-    InitializedConnections,
-    LazyStoreAttr,
-    SyncAdapterConfig,
-    _AdapterLifecycleMixin,
-)
 from vertebra.extensions.sqlspec.adapters.mysql._typing import (
     MySQLAsyncConnectionContext,
     MySQLAsyncSessionContext,
@@ -26,10 +19,17 @@ from vertebra.extensions.sqlspec.adapters.mysql._typing import (
 )
 from vertebra.extensions.sqlspec.adapters.mysql.core import build_connection_config
 from vertebra.extensions.sqlspec.adapters.mysql.driver import MySQLAsyncDriver, MySQLSyncDriver
+from vertebra.extensions.sqlspec.driver import (
+    AsyncAdapterConfig,
+    InitializedConnections,
+    LazyStoreAttr,
+    SyncAdapterConfig,
+    _AdapterLifecycleMixin,
+)
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
-    from vertebra.db.driver._cloud_auth import DatabaseTokenProvider
+    from vertebra.db.cloud import DatabaseTokenProvider
 
 __all__ = ("MySQLAsyncConfig", "MySQLSyncConfig")
 

@@ -11,7 +11,10 @@ import msgspec
 import vertebra
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.cli.plugin_registry import app_options
-from vertebra.framework._plugins import (
+from vertebra.framework.app import Vertebra
+from vertebra.framework.asyncapi import AsyncAPIPlugin, AsyncAPISpecBuilder
+from vertebra.framework.openapi import OpenAPIConfig, OpenAPIPlugin, OpenAPISpecBuilder
+from vertebra.framework.plugins import (
     CLIPluginProtocol,
     DIPlugin,
     InitPluginProtocol,
@@ -20,10 +23,7 @@ from vertebra.framework._plugins import (
     ReceiveRoutePlugin,
     SerializationPlugin,
 )
-from vertebra.framework._router import Route
-from vertebra.framework.app import Vertebra
-from vertebra.framework.asyncapi import AsyncAPIPlugin, AsyncAPISpecBuilder
-from vertebra.framework.openapi import OpenAPIConfig, OpenAPIPlugin, OpenAPISpecBuilder
+from vertebra.framework.routing.router import Route
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import format_json
 

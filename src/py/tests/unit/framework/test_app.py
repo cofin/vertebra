@@ -36,10 +36,20 @@ from vertebra import (
 )
 from vertebra._vertebra import HttpResponse, Request, Response
 from vertebra._vertebra import TestResponseSink as NativeSink
-from vertebra.build.codegen._metadata import RouteCollector
+from vertebra.build.codegen.metadata import RouteCollector
 from vertebra.framework import MsgspecDIPlugin, NoRouteMatchFoundException, RouteNameCollisionError
-from vertebra.framework._cache import CompiledRouteCache
-from vertebra.framework._router import (
+from vertebra.framework.app import HandlerInfo, State, _make_handler_id
+from vertebra.framework.autowire import AutowireConfig, AutowireLoader
+from vertebra.framework.di import (
+    NamedDependency,
+    Provider,
+    TypeDependency,
+)
+from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
+from vertebra.framework.params import Body, FromHeader, FromQuery, JSONBody, RequestBody
+from vertebra.framework.routing.procedures import mutation, query
+from vertebra.framework.routing.response_cache import CompiledRouteCache
+from vertebra.framework.routing.router import (
     Controller,
     ResponseSpec,
     Route,
@@ -56,17 +66,7 @@ from vertebra.framework._router import (
     route,
     websocket,
 )
-from vertebra.framework._websocket import WebSocket
-from vertebra.framework.app import HandlerInfo, State, _make_handler_id
-from vertebra.framework.autowire import AutowireConfig, AutowireLoader
-from vertebra.framework.di import (
-    NamedDependency,
-    Provider,
-    TypeDependency,
-)
-from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
-from vertebra.framework.params import Body, FromHeader, FromQuery, JSONBody, RequestBody
-from vertebra.framework.procedures import mutation, query
+from vertebra.framework.routing.websocket import WebSocket
 from vertebra.framework.security import (
     AuthenticatedPrincipal,
     JWKSConfig,
@@ -78,9 +78,9 @@ from vertebra.framework.security import (
     SecurityContext,
 )
 from vertebra.framework.stores import MemoryStore
-from vertebra.server._discovery import DiscoveryDocument
-from vertebra.server._dispatch import dispatch_batch, partition_batch
-from vertebra.server._handler_spec import compile_handler_table
+from vertebra.server.discovery import DiscoveryDocument
+from vertebra.server.dispatch.batch import dispatch_batch, partition_batch
+from vertebra.server.dispatch.handlers import compile_handler_table
 from vertebra.testing import SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_grpc_frame, encode_grpc_frame_into, encode_json_bytes
@@ -1550,12 +1550,25 @@ async def test_mounted_rpc_http_handler_supports_json_and_grpc_native_requests()
     )
 
 
-@pytest.mark.parametrize("submodule_name", ["auth", "database", "realtime_auth", "storage", "vite"])
-def test_framework_package_lazy_submodule_exports(submodule_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """vertebra.framework resolves each lazy submodule name to that submodule through its module __getattr__."""
+@pytest.mark.parametrize(
+    ("submodule_name", "target_module"),
+    [
+        ("auth", "vertebra.framework.auth"),
+        ("database", "vertebra.framework.database"),
+        ("realtime_auth", "vertebra.framework.realtime.auth"),
+        ("storage", "vertebra.framework.storage"),
+        ("vite", "vertebra.framework.frontend.vite"),
+    ],
+)
+def test_framework_package_lazy_submodule_exports(
+    submodule_name: str,
+    target_module: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """vertebra.framework resolves each lazy submodule name to its target module through __getattr__."""
     monkeypatch.delitem(vars(framework_pkg), submodule_name, raising=False)
     assert submodule_name in framework_pkg.__all__
-    assert getattr(framework_pkg, submodule_name) is importlib.import_module(f"vertebra.framework.{submodule_name}")
+    assert getattr(framework_pkg, submodule_name) is importlib.import_module(target_module)
 
 
 def test_app_route_name_collision_leaves_zero_partial_state_mutation() -> None:

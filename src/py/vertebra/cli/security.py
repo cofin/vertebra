@@ -7,9 +7,9 @@ import click
 import msgspec
 
 from vertebra.cli.plugin_registry import VertebraEnv, VertebraGroup, app_options
-from vertebra.framework._router import Route
-from vertebra.framework.security._policy import RUNTIME_PLAN_OPT_KEY, SecurityRuntimePlan
-from vertebra.framework.security._principal import AuthorizationPredicate
+from vertebra.framework.routing.router import Route
+from vertebra.framework.security.policy import RUNTIME_PLAN_OPT_KEY, SecurityRuntimePlan
+from vertebra.framework.security.principal import AuthorizationPredicate
 from vertebra.utils.serializers import format_json
 
 __all__ = ("register_security_cli", "routes", "security")

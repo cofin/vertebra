@@ -2,9 +2,9 @@
 
 from typing import TYPE_CHECKING, Any
 
-from vertebra.extensions._web.offload import mount_has_wrapped_middleware
-from vertebra.extensions._web.state import join_mount_path
-from vertebra.server._routing import (
+from vertebra.extensions.web.offload import mount_has_wrapped_middleware
+from vertebra.extensions.web.state import join_mount_path
+from vertebra.server.routing.paths import (
     PARAM_CONVERTERS,
     BaseRouteCompiler,
     _compile_match_regex,
@@ -13,8 +13,8 @@ from vertebra.server._routing import (
     make_handler_id,
     normalize_path_for_matchit,
 )
-from vertebra.server._routing import ExtractedRoute as BaseExtractedRoute
-from vertebra.server._routing import RouterTable as BaseRouterTable
+from vertebra.server.routing.paths import ExtractedRoute as BaseExtractedRoute
+from vertebra.server.routing.paths import RouterTable as BaseRouterTable
 
 if TYPE_CHECKING:
     import re

@@ -16,13 +16,13 @@ from starlette.applications import Starlette
 from vertebra._vertebra import DISCOVERY_HANDLER_ID, Request, Response, Router, discovery_publish, discovery_withdraw
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework import Vertebra
-from vertebra.framework._exceptions import NotFoundException
-from vertebra.framework._websocket import WebSocket
 from vertebra.framework.app import FlattenedMountRoute, HandlerInfo, MountAncestor
 from vertebra.framework.app import discovery as app_discovery
-from vertebra.server._discovery import DiscoveryDocument
-from vertebra.server._dispatch import _MOUNT_HANDLER_MASK
-from vertebra.server._offload import StaticMountOffloadSpec
+from vertebra.framework.exceptions import NotFoundException
+from vertebra.framework.routing.websocket import WebSocket
+from vertebra.server.discovery import DiscoveryDocument
+from vertebra.server.dispatch.batch import _MOUNT_HANDLER_MASK
+from vertebra.server.offload import StaticMountOffloadSpec
 from vertebra.server.worker import Worker, runner
 from vertebra.server.worker import runtime as worker_runtime
 from vertebra.supervisor._worker import resolve_worker_targets

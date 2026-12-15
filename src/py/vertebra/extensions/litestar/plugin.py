@@ -22,8 +22,8 @@ from vertebra.extensions.litestar.offload import (
 from vertebra.extensions.litestar.router import _claim_autowire_plugins, extract_routes
 from vertebra.extensions.litestar.store import swap_response_cache_store
 from vertebra.framework import stores as framework_stores
-from vertebra.server._fastpath_core import FASTPATH_ATTR, get_attached_fastpath, set_attached_fastpath
-from vertebra.server._offload import is_rust_offload_active
+from vertebra.server.offload import is_rust_offload_active
+from vertebra.server.routing.compiled import FASTPATH_ATTR, get_attached_fastpath, set_attached_fastpath
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, import_optional
 

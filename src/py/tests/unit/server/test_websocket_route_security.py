@@ -8,22 +8,22 @@ import msgspec
 import pytest
 
 from tests.unit.server._server_doubles import AsgiWebSocketPeer
-from vertebra.framework._exceptions import PermissionDeniedException
-from vertebra.framework._plugins import InitPlugin
-from vertebra.framework._websocket import WebSocket
 from vertebra.framework.app import Vertebra
+from vertebra.framework.exceptions import PermissionDeniedException
+from vertebra.framework.plugins import InitPlugin
+from vertebra.framework.routing.websocket import WebSocket
 from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin, requires_capability, requires_role
-from vertebra.framework.security._config import SecurityConfig
-from vertebra.framework.security._policy import RUNTIME_PLAN_OPT_KEY, public
-from vertebra.framework.security._principal import AuthorizationSnapshot, CredentialRestrictions
+from vertebra.framework.security.config import SecurityConfig
 from vertebra.framework.security.jwt import JWTAuthGuard
+from vertebra.framework.security.policy import RUNTIME_PLAN_OPT_KEY, public
+from vertebra.framework.security.principal import AuthorizationSnapshot, CredentialRestrictions
 from vertebra.framework.security.websocket import (
     MemoryWebSocketConnectTokenStore,
     WebSocketConnectAuthorization,
     WebSocketConnectTokenIssuer,
     WebSocketSecurityConfig,
 )
-from vertebra.server._websocket_routes import WebSocketRouteApp, WebSocketRouter
+from vertebra.server.dispatch.websocket import WebSocketRouteApp, WebSocketRouter
 from vertebra.typing import ImproperConfigurationError
 
 pytestmark = pytest.mark.anyio

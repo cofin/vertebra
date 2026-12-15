@@ -9,7 +9,7 @@ import msgspec
 import pytest
 
 from vertebra.framework.di import DIContext, DIScopeError
-from vertebra.framework.di._core import (
+from vertebra.framework.di.core import (
     DEFAULT_SCOPES,
     CaptiveDependencyError,
     CircularDependencyError,
@@ -25,7 +25,7 @@ from vertebra.framework.di._core import (
     TypeDependency,
     provide,
 )
-from vertebra.framework.di._registry import (
+from vertebra.framework.di.registry import (
     DIRegistry,
     ProviderPlan,
     ValueGraphDivergence,
@@ -33,7 +33,7 @@ from vertebra.framework.di._registry import (
     coerce_dependencies,
 )
 from vertebra.framework.params import Body, FromCookie, FromHeader, FromQuery, HeaderParameter, RequestBody
-from vertebra.server._args import _can_solve_subgraph_sync_fast
+from vertebra.server.dispatch.arguments import _can_solve_subgraph_sync_fast
 
 
 class FakeRequest:

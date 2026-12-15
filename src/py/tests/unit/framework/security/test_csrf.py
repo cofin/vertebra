@@ -18,7 +18,7 @@ from vertebra.framework.security import (
     exclude,
     public,
 )
-from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.testing import SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 

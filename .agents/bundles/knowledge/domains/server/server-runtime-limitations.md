@@ -71,7 +71,7 @@ sources:
   resource: repo:src/py/vertebra/framework/queues/base.py::QueueBackendSettings
   title: Platform-aware queue backend default (memory on win32, shm on POSIX)
 - id: shm-queue-py
-  resource: repo:src/py/vertebra/framework/queues/backends.py::SharedQueueBackend
+  resource: repo:src/py/vertebra/framework/queues/backends/core.py::SharedQueueBackend
   title: Multi-process POSIX SharedQueue queue backend
 - id: queue-ring-rs
   resource: repo:src/rs/vertebra-py/src/queue_ring.rs::SharedQueue
@@ -80,7 +80,7 @@ sources:
   resource: repo:src/rs/vertebra-py/src/transport/mod.rs::init_transport
   title: Unix-only SHM transport and Windows notify-FD fallback
 - id: channel-bus-py
-  resource: repo:src/py/vertebra/server/_channels.py::ChannelBus
+  resource: repo:src/py/vertebra/server/channels.py::ChannelBus
   title: Bounded subscriber backpressure and notification bridge
 - id: pg-notify-py
   resource: repo:src/py/vertebra/db/adapters/postgres/notify.py::AsyncPostgresNotificationSource
@@ -101,13 +101,13 @@ sources:
   resource: repo:src/rs/vertebra-http/src/profile.rs::ProfileEndpoint
   title: Diagnostic /debug/pprof/* authorization and 404 guards
 - id: server-loops-py
-  resource: repo:src/py/vertebra/server/_loops.py::EventLoopPool
+  resource: repo:src/py/vertebra/server/loops.py::EventLoopPool
   title: Inline EventLoopPool exit hook and fast-loop eager task factory
 - id: server-platform-py
   resource: repo:src/py/vertebra/server/platform.py::ZPagesRegistry
   title: Diagnostic /taskz cross-shard call-graph timeout and fallback boundaries
 - id: rsgi-websocket-py
-  resource: repo:src/py/vertebra/server/_rsgi/_websocket.py::RsgiWebSocketProtocol
+  resource: repo:src/py/vertebra/server/protocols/rsgi/websocket.py::RsgiWebSocketProtocol
   title: RSGI 1.6 WebSocket protocol without subprotocol negotiation
 - id: http-zpages-rs
   resource: repo:src/rs/vertebra-http/src/zpages.rs::ZPagesEndpoint
@@ -116,7 +116,7 @@ sources:
   resource: repo:src/py/vertebra/server/worker/runner.py::Worker
   title: WebSocket registry built before mount wrapping, root WebSocket targets, and the single-root discovery check
 - id: vertebra-mount-py
-  resource: repo:src/py/vertebra/server/_vertebra_mount.py::MountedAppRunner
+  resource: repo:src/py/vertebra/server/mounts/nested.py::MountedAppRunner
   title: Buffered protocol children and fresh request state in mounted Vertebra apps
 - id: openapi-py
   resource: repo:src/py/vertebra/framework/openapi.py::OpenAPISpecBuilder
@@ -131,7 +131,7 @@ sources:
   resource: repo:src/rs/vertebra-http/src/discovery.rs::WellKnownDiscoveryCache
   title: Ingress discovery cache and conditional withdrawal
 - id: dispatch-mw-py
-  resource: repo:src/py/vertebra/server/_dispatch.py::_run_worker_middleware_request
+  resource: repo:src/py/vertebra/server/dispatch/batch.py::_run_worker_middleware_request
   title: Streamed placeholder recognized by identity
 - id: app-ingress-table-py
   resource: repo:src/py/vertebra/framework/app/core.py::Vertebra.ingress_route_table
@@ -140,7 +140,7 @@ sources:
   resource: repo:src/rs/vertebra-http/src/main.rs
   title: Ingress router registration of flattened routes and fallback mounts
 - id: dispatch-partition-py
-  resource: repo:src/py/vertebra/server/_dispatch.py::partition_batch
+  resource: repo:src/py/vertebra/server/dispatch/batch.py::partition_batch
   title: Root discovery documents answered ahead of mounts
 - id: http3-rs
   resource: repo:src/rs/vertebra-http/src/http3.rs
@@ -161,7 +161,7 @@ sources:
 - `BatchBridge::submit_stream_frame` detects client closure via `StreamDelivery::Closed` (`ConnectionResetError` in Python), whereas SHM worker streams learn of closed receivers asynchronously when dispatcher sweeps fire `notify_disconnect` or reader shutdown cancels delivery [^streams-http-rs] [^shm-reader-rs].
 - ID generation in `vertebra-core` requires a functioning OS entropy source (`getrandom::fill`) and panics on failure rather than falling back to time-seeded PRNG state; Unix worker forks automatically advance `FORK_GENERATION` via `pthread_atfork` to reseed child entropy pools [^core-id-rs].
 - Packaged POSIX `vertebra-server` wheels use `$ORIGIN`/`@loader_path` relative rpaths and require a dynamically linked shared `libpython` runtime (`ENABLE_SHARED=1`, checked by `EmbeddedPythonRuntime.require_shared_library` unless `VERTEBRA_SERVER_BINARY` is set) [^supervisor-py].
-- `SharedQueueBackend` (`vertebra.framework.queues.backends` and `vertebra.extensions.litestar.queues.shm_backend`) persists tasks and CAS records across single-host Unix processes via Rust `SharedQueue` with futex and ulock wakeups (fixed ring capacity `4096`, `slot_bytes` `8192`, `256`-byte record keys, 22-byte `/vtbq_<16-hex>` POSIX `shm_open` names). On Windows (`win32`), `SharedQueue` raises `NotImplementedError`, `QueueBackendSettings` defaults to `"memory"` (`_default_queue_backend_kind`), `init_transport(mode="shm")` raises `RuntimeError`, and `get_request_notify_fd()` returns `-1` (using `get_batch` polling). `ChannelBus` stays single-host in memory; cross-host queue wakeups and channels require Valkey, Redis, PostgreSQL (`NOTIFY` capped at `8,000` bytes with `ChangeFeed` spill envelopes), or Oracle (`TxEventQ` / `DBMS_AQ` with adaptive polling fallback) [^queue-base-py] [^shm-queue-py] [^queue-ring-rs] [^transport-py-rs] [^channel-bus-py] [^pg-notify-py] [^ora-notify-py].
+- `SharedQueueBackend` (`vertebra.framework.queues.backends.core` and `vertebra.extensions.litestar.queues.shm_backend`) persists tasks and CAS records across single-host Unix processes via Rust `SharedQueue` with futex and ulock wakeups (fixed ring capacity `4096`, `slot_bytes` `8192`, `256`-byte record keys, 22-byte `/vtbq_<16-hex>` POSIX `shm_open` names). On Windows (`win32`), `SharedQueue` raises `NotImplementedError`, `QueueBackendSettings` defaults to `"memory"` (`_default_queue_backend_kind`), `init_transport(mode="shm")` raises `RuntimeError`, and `get_request_notify_fd()` returns `-1` (using `get_batch` polling). `ChannelBus` stays single-host in memory; cross-host queue wakeups and channels require Valkey, Redis, PostgreSQL (`NOTIFY` capped at `8,000` bytes with `ChangeFeed` spill envelopes), or Oracle (`TxEventQ` / `DBMS_AQ` with adaptive polling fallback) [^queue-base-py] [^shm-queue-py] [^queue-ring-rs] [^transport-py-rs] [^channel-bus-py] [^pg-notify-py] [^ora-notify-py].
 - HTTP/3 WebTransport (`WebTransportSession`, `WebTransportStream`, `register_webtransport_handler`) runs only in single-process `Topology::Embedded` over `BatchBridge`; `Topology::Shm` and unattached embedded endpoints log a warning and reject extended `CONNECT` with `501 Not Implemented`, and session dispatch forwards bidirectional streams and datagrams only (no unidirectional stream forwarding) [^wt-bridge-py].
 - SHM worker `pubsub_publish` frames `[topic_len][key_len][topic][key][payload]` into `ShmLeaseTable` channel `__vtb_pubsub__` and raises `ValueError` whenever the framed payload exceeds `CHAN_MAX_PAYLOAD_BYTES` (`256` bytes); payloads above `256` bytes are accepted only in `Topology::Embedded` via `BatchBridge::publish_pubsub` [^broker-py] [^core-bridge-rs].
 - `ProfileEndpoint` (`/debug/pprof/*`) returns `404 Not Found` (`{"error":"heap profiling not supported"}`) for `/debug/pprof/heap` even when enabled and bearer-authorized, returns `404 Not Found` (`{"error":"profiling feature disabled"}`) for `/debug/pprof/profile` unless built with `all(unix, feature = "profiling")`, and clamps CPU capture duration to `10 ms..5000 ms` (default `1000 ms`) [^http-profile-rs].
@@ -194,28 +194,28 @@ Current server architecture and streaming transport details live in [ASGI, RSGI 
 [^core-id-rs]: `src/rs/vertebra-core/src/id.rs` — Fail-loud OS entropy pool and Unix `pthread_atfork` reseed hook.
 [^supervisor-py]: `src/py/vertebra/supervisor/_supervisor.py::EmbeddedPythonRuntime` — Shared `libpython` validation for packaged `vertebra-server`.
 [^queue-base-py]: `src/py/vertebra/framework/queues/base.py::QueueBackendSettings` — Platform-aware queue backend default (`memory` on `win32`, `shm` on POSIX).
-[^shm-queue-py]: `src/py/vertebra/framework/queues/backends.py::SharedQueueBackend` — Multi-process POSIX `SharedQueue` queue backend.
+[^shm-queue-py]: `src/py/vertebra/framework/queues/backends/core.py::SharedQueueBackend` — Multi-process POSIX `SharedQueue` queue backend.
 [^queue-ring-rs]: `src/rs/vertebra-py/src/queue_ring.rs::SharedQueue` — Rust `SharedQueue` fixed-capacity POSIX SHM ring and CAS store.
 [^transport-py-rs]: `src/rs/vertebra-py/src/transport/mod.rs::init_transport` — Unix-only SHM transport and Windows notify-FD fallback.
-[^channel-bus-py]: `src/py/vertebra/server/_channels.py::ChannelBus` — Bounded subscriber backpressure and notification bridge.
+[^channel-bus-py]: `src/py/vertebra/server/channels.py::ChannelBus` — Bounded subscriber backpressure and notification bridge.
 [^pg-notify-py]: `src/py/vertebra/db/adapters/postgres/notify.py::AsyncPostgresNotificationSource` — PostgreSQL `NOTIFY` 8000-byte frame limit and spill envelopes.
 [^ora-notify-py]: `src/py/vertebra/db/adapters/oracle/notify.py::AsyncOracleNotificationSource` — Oracle `TxEventQ` and `DBMS_AQ` notification transport.
 [^wt-bridge-py]: `src/rs/vertebra-py/src/webtransport.rs::register_webtransport_handler` — Embedded-only WebTransport `BatchBridge` session dispatch and `Shm` `501` guard.
 [^broker-py]: `src/rs/vertebra-py/src/broker.rs::pubsub_publish` — Worker `pubsub_publish` Embedded and SHM bridge routing.
 [^core-bridge-rs]: `src/rs/vertebra-core/src/ipc.rs::encode_pubsub_message` — Pub/sub message encoding bounded by the caller's limit; the SHM broker channel passes the 256-byte `CHAN_MAX_PAYLOAD_BYTES`.
 [^http-profile-rs]: `src/rs/vertebra-http/src/profile.rs::ProfileEndpoint` — Diagnostic `/debug/pprof/*` authorization and `404` guards.
-[^server-loops-py]: `src/py/vertebra/server/_loops.py::EventLoopPool` — Inline `EventLoopPool` exit hook and fast-loop eager task factory.
+[^server-loops-py]: `src/py/vertebra/server/loops.py::EventLoopPool` — Inline `EventLoopPool` exit hook and fast-loop eager task factory.
 [^server-platform-py]: `src/py/vertebra/server/platform.py::ZPagesRegistry` — Diagnostic `/taskz` cross-shard call-graph timeout and fallback boundaries.
-[^rsgi-websocket-py]: `src/py/vertebra/server/_rsgi/_websocket.py::RsgiWebSocketProtocol` — RSGI 1.6 WebSocket protocol without subprotocol negotiation.
+[^rsgi-websocket-py]: `src/py/vertebra/server/protocols/rsgi/websocket.py::RsgiWebSocketProtocol` — RSGI 1.6 WebSocket protocol without subprotocol negotiation.
 [^http-zpages-rs]: `src/rs/vertebra-http/src/zpages.rs::ZPagesEndpoint` — Opt-in HTTP Z-Pages authorization, `2.0 s` diagnostic timeout, and SHM fan-out aggregation.
 [^server-worker-py]: `src/py/vertebra/server/worker/runner.py::Worker` — WebSocket registry built before mount wrapping, root WebSocket targets, and the single-root discovery check.
-[^vertebra-mount-py]: `src/py/vertebra/server/_vertebra_mount.py::MountedAppRunner` — Buffered protocol children and fresh request state in mounted `Vertebra` apps.
+[^vertebra-mount-py]: `src/py/vertebra/server/mounts/nested.py::MountedAppRunner` — Buffered protocol children and fresh request state in mounted `Vertebra` apps.
 [^openapi-py]: `src/py/vertebra/framework/openapi.py::OpenAPISpecBuilder` — OpenAPI built from the app's own routes only.
 [^app-discovery-py]: `src/py/vertebra/framework/app/core.py::Vertebra` — Discovery publication and worker fallback.
 [^discovery-publish-rs]: `src/rs/vertebra-py/src/discovery.rs::discovery_publish` — Shared-memory publication of inline and overflow documents.
 [^discovery-cache-rs]: `src/rs/vertebra-http/src/discovery.rs::WellKnownDiscoveryCache` — Ingress discovery cache and conditional withdrawal.
-[^dispatch-mw-py]: `src/py/vertebra/server/_dispatch.py::_run_worker_middleware_request` — Streamed placeholder recognized by identity.
-[^dispatch-partition-py]: `src/py/vertebra/server/_dispatch.py::partition_batch` — Root discovery documents answered ahead of mounts.
+[^dispatch-mw-py]: `src/py/vertebra/server/dispatch/batch.py::_run_worker_middleware_request` — Streamed placeholder recognized by identity.
+[^dispatch-partition-py]: `src/py/vertebra/server/dispatch/batch.py::partition_batch` — Root discovery documents answered ahead of mounts.
 [^http3-rs]: `src/rs/vertebra-http/src/http3.rs` — HTTP/3 response trailers sent with `send_trailers`.
 [^plain-server-rs]: `src/rs/vertebra-http/src/server.rs` — Cleartext connections served as HTTP/1.1 unless h2c prior knowledge is enabled.
 [^server-guide]: `docs/usage/server-and-workers.md` — Trailer delivery by protocol and streamed compression.

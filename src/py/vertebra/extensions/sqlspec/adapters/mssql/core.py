@@ -35,7 +35,7 @@ from sqlspec.utils.type_converters import build_uuid_coercions
 
 from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.db.adapters.mssql.core import MSSQLCore
-from vertebra.extensions.sqlspec._statement import build_cached_statement_config
+from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 

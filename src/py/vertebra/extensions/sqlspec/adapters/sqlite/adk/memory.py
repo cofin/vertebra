@@ -7,15 +7,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from sqlspec.exceptions import SQLParsingError
 
-from vertebra.extensions.sqlspec._adk import (
-    AdapterAsyncADKMemoryStore,
-    AdapterSyncADKMemoryStore,
-    StoredMemory,
-    adk_settings,
-    escape_like_pattern,
-    item_embedding,
-)
-from vertebra.extensions.sqlspec._adk.memory import _ADKMemoryStoreCore
 from vertebra.extensions.sqlspec.adapters.sqlite.adk._common import (
     SQLITE_ADK_DIALECT,
     SQLITE_ADK_EXTENSION_OPTIONS,
@@ -32,6 +23,15 @@ from vertebra.extensions.sqlspec.adapters.sqlite.core import (
     unpack_embedding,
     validate_fts_options,
 )
+from vertebra.extensions.sqlspec.adk import (
+    AdapterAsyncADKMemoryStore,
+    AdapterSyncADKMemoryStore,
+    StoredMemory,
+    adk_settings,
+    escape_like_pattern,
+    item_embedding,
+)
+from vertebra.extensions.sqlspec.adk.memory import _ADKMemoryStoreCore
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json
 

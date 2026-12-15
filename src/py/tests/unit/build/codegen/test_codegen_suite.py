@@ -44,11 +44,11 @@ from vertebra.build.codegen import (
     render_page_props_ts,
 )
 from vertebra.build.codegen._ir import ObjectType, PrimitiveType
-from vertebra.build.codegen._metadata import RouteCollector
-from vertebra.framework._exceptions import RouteNameCollisionError
-from vertebra.framework._router import Route
+from vertebra.build.codegen.metadata import RouteCollector
 from vertebra.framework.asyncapi import AsyncAPIConfig, AsyncAPIPlugin, AsyncServerDef
-from vertebra.framework.inertia import InertiaConfig, InertiaPlugin, InertiaTypeGenConfig
+from vertebra.framework.exceptions import RouteNameCollisionError
+from vertebra.framework.frontend.inertia import InertiaConfig, InertiaPlugin, InertiaTypeGenConfig
+from vertebra.framework.routing.router import Route
 from vertebra.framework.security import CsrfConfig, SecurityConfig, SecurityPlugin
 from vertebra.utils.serializers import decode_json
 

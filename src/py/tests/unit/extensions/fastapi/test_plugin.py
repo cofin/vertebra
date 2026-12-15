@@ -123,14 +123,14 @@ from vertebra.extensions.litestar.router import RouterTable as LitestarRouterTab
 from vertebra.extensions.starlette import VertebraPlugin as StarletteVertebraPlugin
 from vertebra.extensions.starlette.fastpath import serialize_buffered_response
 from vertebra.framework.app import Vertebra
+from vertebra.framework.frontend.vite import clear_vite_bridges
 from vertebra.framework.queues import MemoryQueueBackend, task
-from vertebra.framework.vite import clear_vite_bridges
-from vertebra.server._fastpath import attach_framework_fastpath
-from vertebra.server._fastpath_core import get_attached_fastpath, resolve_fastpath_provider
-from vertebra.server._mounts import _instantiate_mount_runners
-from vertebra.utils.serializers import _pydantic as _pydantic_mod
+from vertebra.server.mounts.spec import _instantiate_mount_runners
+from vertebra.server.routing.compiled import get_attached_fastpath, resolve_fastpath_provider
+from vertebra.server.routing.direct import attach_framework_fastpath
 from vertebra.utils.serializers import decode_json, encode_json_bytes
-from vertebra.utils.serializers._pydantic import get_pydantic_type_adapter
+from vertebra.utils.serializers import pydantic as _pydantic_mod
+from vertebra.utils.serializers.pydantic import get_pydantic_type_adapter
 
 
 class _OrderInput(msgspec.Struct, frozen=True, gc=False):
@@ -1008,12 +1008,12 @@ def test_fastapi_subprocess_import_isolation_and_missing_dependency(submodule: s
         "pkg = importlib.import_module('vertebra.extensions.fastapi')\n"
         f"sub = importlib.import_module('vertebra.extensions.fastapi.{submodule}')\n"
         "assert sub is not None\n"
-        "fastpath_base = importlib.import_module('vertebra.extensions._web.fastpath_base')\n"
+        "fastpath_base = importlib.import_module('vertebra.extensions.web.fastpath_base')\n"
         "assert isinstance(fastpath_base.BUFFERED_RESPONSE_TYPES, frozenset)\n"
         "assert hasattr(pkg, 'SharedQueueBackend')\n"
         "cross = [m for m in sys.modules if m.startswith(('vertebra.extensions.starlette', 'vertebra.extensions.litestar')) and sys.modules[m] is not None]\n"
         "assert not cross, f'Unexpected cross-imports: {cross}'\n"
-        "docs_mod = importlib.import_module('vertebra.extensions._web.docs')\n"
+        "docs_mod = importlib.import_module('vertebra.extensions.web.docs')\n"
         "for fn in (\n"
         "    lambda: pkg.mount_mcp_routes(SimpleNamespace()),\n"
         "    lambda: getattr(pkg, 'JSONResponse'),\n"
@@ -1660,7 +1660,7 @@ def test_fastapi_fastpath_import_does_not_load_starlette_extension_and_registers
         "json_cls = responses_mod.JSONResponse\n"
         "resp = json_cls({'fast': True}, status_code=201)\n"
         "assert json_cls in fastpath_mod.BUFFERED_RESPONSE_TYPES\n"
-        "fastpath_base = importlib.import_module('vertebra.extensions._web.fastpath_base')\n"
+        "fastpath_base = importlib.import_module('vertebra.extensions.web.fastpath_base')\n"
         "serialized = fastpath_base.serialize_buffered_response(resp, default_status=200)\n"
         "assert serialized is not None\n"
         "assert serialized[0] == 201\n"

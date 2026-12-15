@@ -41,9 +41,9 @@ from vertebra.typing import UNSET, CamelizedBaseStruct, Empty, MissingDependency
 from vertebra.utils import schema as schema_mod
 from vertebra.utils.dispatch import TypeDispatcher
 from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema, to_value_type, transform_dict_keys
-from vertebra.utils.serializers import _pydantic as pydantic_mod
+from vertebra.utils.serializers import pydantic as pydantic_mod
 from vertebra.utils.serializers import schema_components
-from vertebra.utils.serializers._pydantic import (
+from vertebra.utils.serializers.pydantic import (
     get_pydantic_list_adapter,
     get_pydantic_serializer,
     get_pydantic_type_adapter,

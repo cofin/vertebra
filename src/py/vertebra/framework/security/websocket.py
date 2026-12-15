@@ -16,7 +16,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import msgspec
 
-from vertebra.framework.security._principal import (
+from vertebra.framework.security.principal import (
     AuthenticatedPrincipal,
     CredentialRestrictions,
     Principal,

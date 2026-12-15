@@ -12,9 +12,9 @@ import anyio
 import msgspec
 
 from vertebra import __version__
-from vertebra.agent.core._async import aclose_quietly, maybe_await
-from vertebra.agent.core._validation import require_positive_finite
+from vertebra.agent.core.awaitables import aclose_quietly, maybe_await
 from vertebra.agent.core.context import AgentContext, ProgressReporter
+from vertebra.agent.core.validation import require_positive_finite
 from vertebra.agent.mcp.client import (
     MCPClientError,
     RootsSpec,

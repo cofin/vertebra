@@ -6,7 +6,7 @@ import msgspec
 
 from vertebra.db.adapters.valkey.core import ClusterRedirect, PubSubMessage
 from vertebra.db.driver._common import VALKEY_DIALECT_TAG
-from vertebra.db.driver._resp import BaseRESPConfig, is_resp_auth_rejection
+from vertebra.db.driver.resp import BaseRESPConfig, is_resp_auth_rejection
 
 __all__ = (
     "ClusterRedirect",

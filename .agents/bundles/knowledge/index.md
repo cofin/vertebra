@@ -82,6 +82,8 @@ Curated current-state engineering documentation for Vertebra (`src/py/vertebra/`
   - [Advanced Alchemy & Cache Limitations](domains/extensions/alchemy-limitations.md)
   - [Oracle APEX, ORDS & 26ai Duality View Integration](domains/extensions/oracle-apex.md)
   - [gRPC Services & Wire Framing](domains/extensions/grpc.md)
+- **Unreviewed Areas**:
+  - [Unreviewed Limitations](domains/unreviewed-limitations.md)
 
 ## Patterns & Conventions (`patterns/`)
 

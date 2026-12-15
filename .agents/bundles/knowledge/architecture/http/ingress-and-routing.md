@@ -117,8 +117,8 @@ sources:
     resource: repo:src/rs/vertebra-core/src/router.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/router.rs)"
   - id: src-framework-router-py
-    resource: repo:src/py/vertebra/framework/_router.py
-    title: "Python implementation module (src/py/vertebra/framework/_router.py)"
+    resource: repo:src/py/vertebra/framework/routing/router.py
+    title: "Python implementation module (src/py/vertebra/framework/routing/router.py)"
   - id: src-vertebra-http-src-ws-mount-rs
     resource: repo:src/rs/vertebra-http/src/ws_mount.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/ws_mount.rs)"
@@ -182,12 +182,12 @@ The `vertebra-server` binary ([`main.rs`](../../../../../src/rs/vertebra-http/sr
 10. **Admission**: Acquires a `BackpressureController` permit (`503`/`429` with `retry-after: 1` on rejection).
 11. **Route Lookup**: `Router::lookup_method` returns `HandlerId`, `404`, or `405` with `allow`.
 12. **Body Validation & Batching**: Fast-paths empty bodies; collects bounded bodies and decompresses `gzip`/`deflate`/`br`/`zstd` (`413` on overflow), validates multipart limits (`413`/`400`) and `max_grpc_message_size`, compact-encodes headers, and enqueues on a `RequestBatcher` shard.
-13. **Response Offloads & Logging**: Applies CORS headers and RFC 9110 `Accept-Encoding` response compression (`negotiate_accept_encoding` / `rank_accepted_encodings` in `compression.rs` and `assets/index.rs`, mirrored in Python by `vertebra.framework._negotiation::{accepts_encoding,negotiate_encoding,rank_accepted_encodings}`) with `Vary`, updates the circuit breaker, writes `AccessLogEntry` via `AsyncLogCore`, and attaches `Alt-Svc` only if `http3_port` is live.
+13. **Response Offloads & Logging**: Applies CORS headers and RFC 9110 `Accept-Encoding` response compression (`negotiate_accept_encoding` / `rank_accepted_encodings` in `compression.rs` and `assets/index.rs`, mirrored in Python by `vertebra.framework.routing.negotiation::{accepts_encoding,negotiate_encoding,rank_accepted_encodings}`) with `Vary`, updates the circuit breaker, writes `AccessLogEntry` via `AsyncLogCore`, and attaches `Alt-Svc` only if `http3_port` is live.
 
 ## Native Routing (`routing.rs`)
 
 - [`RouteTable`](../../../../../src/rs/vertebra-http/src/routing.rs) builds static startup route entries (dev reload restarts the server rather than hot-swapping `Router`), and `Router` indexes `STANDARD_METHODS` (`0..=9`, including RFC 9110 safe method `QUERY` at tag `9`, aligned with PyO3 `intern_http_method`, Python `@http_query` and `CsrfConfig.safe_methods`, and `@vertebra/client`'s `CSRF_SAFE_METHODS`).
-- `routing::handler_id` hashes uppercased method + `' '` + path with FNV-1a, matching [`_router.py`](../../../../../src/py/vertebra/framework/_router.py)[^src-framework-router-py] byte-for-byte.
+- `routing::handler_id` hashes uppercased method + `' '` + path with FNV-1a, matching [`routing/router.py`](../../../../../src/py/vertebra/framework/routing/router.py)[^src-framework-router-py] byte-for-byte.
 - `Router::from_table` compiles per-method matchit trees and parses static and typed mount prefixes. Mounts sort by static segment count, depth, static prefix preference, static byte length and registration order [^router-core].
 - Mount prefixes are not matchit catch-alls. A mount covers its prefix and every path below it at a segment boundary, for every HTTP method. A parent route without a catch-all wins; a parent catch-all wins only when its fixed part has more segments than the mount prefix. A request target without a leading slash, such as an authority-form `CONNECT` or `OPTIONS *`, reaches no mount. An app without mounts never scans the mount list.
 
@@ -231,7 +231,7 @@ Provenance sources: [^src-vertebra-http-src-cors-rs], [^src-vertebra-http-src-co
 [^src-vertebra-http-src-profile-rs]: `src/rs/vertebra-http/src/profile.rs` — Rust implementation module (src/rs/vertebra-http/src/profile.rs).
 [^src-vertebra-http-src-discovery-rs]: `src/rs/vertebra-http/src/discovery.rs` — Rust implementation module (src/rs/vertebra-http/src/discovery.rs).
 [^src-vertebra-core-src-router-rs]: `src/rs/vertebra-core/src/router.rs` — Rust implementation module (src/rs/vertebra-core/src/router.rs).
-[^src-framework-router-py]: `src/py/vertebra/framework/_router.py` — Python implementation module (src/py/vertebra/framework/_router.py).
+[^src-framework-router-py]: `src/py/vertebra/framework/routing/router.py` — Python implementation module (src/py/vertebra/framework/routing/router.py).
 [^src-vertebra-http-src-ws-mount-rs]: `src/rs/vertebra-http/src/ws_mount.rs` — Rust implementation module (src/rs/vertebra-http/src/ws_mount.rs).
 [^src-vertebra-http-src-pubsub-rs]: `src/rs/vertebra-http/src/pubsub.rs` — Rust implementation module (src/rs/vertebra-http/src/pubsub.rs).
 [^src-vertebra-http-src-webtransport-rs]: `src/rs/vertebra-http/src/webtransport.rs` — Rust implementation module (src/rs/vertebra-http/src/webtransport.rs).

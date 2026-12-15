@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 from anyio import CancelScope
 
 from vertebra.db.adapters.duckdb.config import DuckDBSecretConfig
-from vertebra.extensions.sqlspec._driver import (
+from vertebra.extensions.sqlspec.driver import (
     _AdapterAsyncConnectionContext,
     _AdapterAsyncSessionContext,
     _AdapterSyncConnectionContext,

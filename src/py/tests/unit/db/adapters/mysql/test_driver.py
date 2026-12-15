@@ -58,12 +58,8 @@ from vertebra.db.adapters.mysql import (
     SyncMySQLPipeline,
     map_mysql_exception,
 )
+from vertebra.db.cloud import AZURE_MYSQL_SCOPE, AWSRDSIAMTokenProvider, AzureEntraTokenProvider
 from vertebra.db.dbapi import AsyncDBAPIConnection, SyncDBAPIConnection
-from vertebra.db.driver import (
-    AZURE_MYSQL_SCOPE,
-    AWSRDSIAMTokenProvider,
-    AzureEntraTokenProvider,
-)
 from vertebra.extensions.sqlalchemy import (
     AsyncMySQLDialect,
     SyncMySQLDialect,

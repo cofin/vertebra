@@ -15,11 +15,11 @@ import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron
 from vertebra.agent.a2a.routes import ResolvedIdentitySource
-from vertebra.agent.core._async import aclose_quietly
-from vertebra.agent.core._validation import cors_allow_origin, match_allowed_host, origin_allowed
+from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext, LoweredHeaders, enter_request_task
 from vertebra.agent.core.identity import resolve_caller_identity
 from vertebra.agent.core.schema import Tool, ToolExposure, ToolSpec
+from vertebra.agent.core.validation import cors_allow_origin, match_allowed_host, origin_allowed
 from vertebra.agent.mcp.auth import (
     extract_missing_scopes,
     format_bearer_challenge,
@@ -37,8 +37,8 @@ from vertebra.agent.mcp.server_card import (
 )
 from vertebra.agent.mcp.service import CACHEABLE_METHODS, PERMISSION_DENIED, MCPCore
 from vertebra.agent.mcp.webmcp import build_webmcp_manifest
-from vertebra.framework._router import Route
-from vertebra.server._discovery import DiscoveryDocument
+from vertebra.framework.routing.router import Route
+from vertebra.server.discovery import DiscoveryDocument
 from vertebra.utils.module_loader import MissingDependencyError, import_optional
 from vertebra.utils.portal import Portal, PortalProvider
 from vertebra.utils.serializers import decode_json, encode_json_bytes

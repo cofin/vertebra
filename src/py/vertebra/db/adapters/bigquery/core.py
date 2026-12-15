@@ -11,8 +11,14 @@ from vertebra.db.adapters.bigquery.config import (
     BigQueryConfig,
     BigQueryDryRunResult,
 )
-from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, write_arrow_shm
-from vertebra.db.driver._gcp import ArrowArrayView, ArrowStreamView, hydrate_query_rows
+from vertebra.db.arrow import (
+    ARROW_SHM_THRESHOLD_ROWS,
+    ArrowArrayView,
+    ArrowCursor,
+    ArrowStreamView,
+    write_arrow_shm,
+)
+from vertebra.db.driver._common import hydrate_query_rows
 from vertebra.telemetry.db_propagation import SqlTracePropagator
 from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import ImproperConfigurationError

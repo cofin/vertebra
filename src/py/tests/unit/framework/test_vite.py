@@ -11,21 +11,13 @@ from unittest.mock import patch
 
 import pytest
 
-from vertebra.build._assets import AssetManifest, ManifestEntry
+import vertebra
+import vertebra.framework.frontend.vite as vite_module
 from vertebra.build._vite import DevServerProcess, run_vite_build
+from vertebra.build.assets import AssetManifest, ManifestEntry
 from vertebra.framework import Vertebra
-from vertebra.framework.channels import ChannelBus, ChannelMessage
 from vertebra.framework.di import TypeDependency
-from vertebra.framework.queues import (
-    MemoryQueueBackend,
-    QueueConfig,
-    QueueService,
-    attach_queue_service,
-    get_queue_service,
-    queue_lifespan,
-)
-from vertebra.framework.storage import AsyncStorageRegistry, MemoryConfig, SyncStorageRegistry
-from vertebra.framework.vite import (
+from vertebra.framework.frontend.vite import (
     ComponentResponse,
     FragmentEngine,
     ViteBridge,
@@ -40,6 +32,16 @@ from vertebra.framework.vite import (
     vite_fragment,
     vite_hmr_client,
 )
+from vertebra.framework.queues import (
+    MemoryQueueBackend,
+    QueueConfig,
+    QueueService,
+    attach_queue_service,
+    get_queue_service,
+    queue_lifespan,
+)
+from vertebra.framework.realtime.channels import ChannelBus, ChannelMessage
+from vertebra.framework.storage import AsyncStorageRegistry, MemoryConfig, SyncStorageRegistry
 from vertebra.server.lanes import LaneConfig
 
 
@@ -112,9 +114,9 @@ def test_run_vite_build_raises_when_vite_missing() -> None:
 @pytest.mark.parametrize(
     "module_name",
     [
-        "vertebra.framework.vite",
+        "vertebra.framework.frontend.vite",
         "vertebra.framework.storage",
-        "vertebra.framework.channels",
+        "vertebra.framework.realtime.channels",
         "vertebra.framework.queues._asgi",
     ],
 )
@@ -370,3 +372,27 @@ def test_vite_plugin_wires_fragment_engine_and_reexports_vite_fragment() -> None
         assert resp.to_headers()["Content-Type"] == "text/html; charset=utf-8"
     finally:
         clear_vite_bridges()
+
+
+def test_get_vertebra_client_path_bundled_fallback_outside_repo_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """get_vertebra_client_path resolves bundled vertebra/client when cwd is outside a source checkout."""
+    assert vertebra.__file__ is not None
+    assert vite_module.__file__ is not None
+    site_packages = tmp_path / "site-packages"
+    bundled_client = site_packages / "vertebra" / "client"
+    bundled_client.mkdir(parents=True)
+    vertebra_root = Path(vertebra.__file__).resolve().parent
+    rel_from_vertebra = Path(vite_module.__file__).resolve().relative_to(vertebra_root)
+    fake_vite = site_packages / "vertebra" / rel_from_vertebra
+    fake_vite.parent.mkdir(parents=True)
+    fake_vite.touch()
+
+    out_of_repo = tmp_path / "outside"
+    out_of_repo.mkdir()
+    monkeypatch.chdir(out_of_repo)
+    monkeypatch.setattr(vite_module, "__file__", str(fake_vite))
+
+    assert get_vertebra_client_path() == bundled_client.resolve()

@@ -6,9 +6,17 @@ from typing import TYPE_CHECKING, Any, cast
 import msgspec
 
 from vertebra._vertebra import Request
-from vertebra.framework._config import AppConfig, CrossOriginIsolationPolicy
-from vertebra.framework._exceptions import ExceptionHandler
-from vertebra.framework._plugins import (
+from vertebra.framework.app import core, routing
+from vertebra.framework.config import AppConfig, CrossOriginIsolationPolicy
+from vertebra.framework.di import (
+    DependencyKey,
+    DIRegistry,
+    Provider,
+    check_divergence,
+)
+from vertebra.framework.exceptions import ExceptionHandler
+from vertebra.framework.params import coerce_layer_parameters
+from vertebra.framework.plugins import (
     CLIPluginProtocol,
     DIPlugin,
     InitPluginProtocol,
@@ -17,19 +25,11 @@ from vertebra.framework._plugins import (
     ReceiveRoutePlugin,
     SerializationPlugin,
 )
-from vertebra.framework._router import Route
-from vertebra.framework._websocket import WebSocket
-from vertebra.framework.app import core, routing
-from vertebra.framework.di import (
-    DependencyKey,
-    DIRegistry,
-    Provider,
-    check_divergence,
-)
-from vertebra.framework.params import coerce_layer_parameters
+from vertebra.framework.routing.router import Route
+from vertebra.framework.routing.websocket import WebSocket
 from vertebra.framework.security import Principal, SecurityContext
-from vertebra.framework.security._policy import RUNTIME_PLAN_OPT_KEY
-from vertebra.framework.security._principal import AuthorizationSnapshot
+from vertebra.framework.security.policy import RUNTIME_PLAN_OPT_KEY
+from vertebra.framework.security.principal import AuthorizationSnapshot
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
 
 if TYPE_CHECKING:

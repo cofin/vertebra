@@ -34,7 +34,7 @@ from sqlspec.utils.text import quote_identifier, split_qualified_identifier
 from sqlspec.utils.type_converters import build_decimal_converter, build_uuid_coercions, time_iso_convert
 
 from vertebra.db.adapters.duckdb.config import DuckDBConfig
-from vertebra.extensions.sqlspec._statement import build_cached_statement_config
+from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json
 

@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING, Any
 
-from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
+from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.framework.security import (
     AuthenticatedPrincipal,
     CsrfConfig,

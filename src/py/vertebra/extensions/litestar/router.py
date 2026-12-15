@@ -4,7 +4,7 @@ import contextlib
 import weakref
 from typing import TYPE_CHECKING, Any
 
-from vertebra.server._routing import (
+from vertebra.server.routing.paths import (
     BaseRouteCompiler,
     RouterTable,
     _compile_match_regex,
@@ -13,7 +13,7 @@ from vertebra.server._routing import (
     make_handler_id,
     normalize_path_for_matchit,
 )
-from vertebra.server._routing import (
+from vertebra.server.routing.paths import (
     ExtractedRoute as _BaseExtractedRoute,
 )
 

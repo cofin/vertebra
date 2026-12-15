@@ -24,7 +24,7 @@ from vertebra.agent.a2a.models import (
 from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.a2a.tasks import A2ATaskStore
 from vertebra.agent.agents import Agent, AgentGroup
-from vertebra.agent.core._async import maybe_await
+from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.skills import Skill

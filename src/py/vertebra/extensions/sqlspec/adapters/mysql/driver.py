@@ -4,7 +4,6 @@ from typing import TYPE_CHECKING, Any, cast
 
 from sqlspec.core import ParameterStyle, StatementConfig
 
-from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.adapters.mysql.core import (
     default_statement_config,
     map_mysql_exception,
@@ -13,6 +12,7 @@ from vertebra.extensions.sqlspec.adapters.mysql.data_dictionary import (
     MySQLAsyncDataDictionary,
     MySQLSyncDataDictionary,
 )
+from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.mysql._typing import MySQLDriverFeatures

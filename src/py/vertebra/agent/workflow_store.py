@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 import anyio
 import msgspec
 
-from vertebra.agent.core._validation import require_positive_int
+from vertebra.agent.core.validation import require_positive_int
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:

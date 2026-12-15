@@ -26,9 +26,9 @@ from vertebra.db.driver.capabilities import (
     NotificationEvent,
 )
 from vertebra.framework.app import Vertebra
-from vertebra.framework.channels import ChannelBus, ChannelsBackend, ChannelsPlugin
 from vertebra.framework.di import Provider
-from vertebra.server._channels import ChannelBus as ServerChannelBus
+from vertebra.framework.realtime.channels import ChannelBus, ChannelsBackend, ChannelsPlugin
+from vertebra.server.channels import ChannelBus as ServerChannelBus
 from vertebra.utils.serializers import (
     decode_json,
     encode_json_bytes,

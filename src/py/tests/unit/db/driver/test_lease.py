@@ -14,10 +14,8 @@ from tests.unit.db.adapters.postgres._doubles.ports import (
 )
 from vertebra._vertebra import InterfaceError, LeaseBroker, PoolExhaustedError
 from vertebra.db.adapters.postgres import PostgreSQLConfig, SyncPostgreSQLDriver
-from vertebra.db.driver._common import (
-    BaseDatabaseConfig,
-    CommonDriverMixin,
-)
+from vertebra.db.driver import BaseDatabaseConfig
+from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.extensions.broker import (
     AsyncBrokerLeaseSource,
     AsyncBrokerTransport,

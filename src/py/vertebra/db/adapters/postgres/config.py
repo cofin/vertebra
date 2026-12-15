@@ -15,7 +15,13 @@ from vertebra.db.adapters.postgres.options import (
     parse_postgres_dsn,
     validate_cockroach_cluster,
 )
-from vertebra.db.dialer._base import (
+from vertebra.db.cloud import (
+    AZURE_POSTGRES_SCOPE,
+    AWSAuroraDSQLIAMTokenProvider,
+    AWSRDSIAMTokenProvider,
+    AzureEntraTokenProvider,
+)
+from vertebra.db.cloud._common import (
     DEFAULT_CONNECTOR_RETRY_COUNT,
     DEFAULT_CONNECTOR_RETRY_DELAY,
     DEFAULT_CONNECTOR_RETRY_MAX_DELAY,
@@ -23,12 +29,8 @@ from vertebra.db.dialer._base import (
     parse_connector_retry_delay,
     validate_connector_retry_config,
 )
-from vertebra.db.dialer.alloydb import AlloyDBConfig
-from vertebra.db.dialer.cloudsql import CloudSQLConfig
-from vertebra.db.driver._aws_auth import AWSAuroraDSQLIAMTokenProvider, AWSRDSIAMTokenProvider
-from vertebra.db.driver._cloud_auth import AZURE_POSTGRES_SCOPE
+from vertebra.db.cloud.gcp import AlloyDBConfig, CloudSQLConfig
 from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, BaseDatabaseConfig, build_dialer_driver
-from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (

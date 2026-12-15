@@ -22,12 +22,12 @@ from vertebra.db.adapters.postgres import (
     SyncPostgreSQLDriver,
 )
 from vertebra.db.adapters.postgres.options import PostgresClientOptions, build_native_client_options
-from vertebra.db.dialer import aws_rds_root_ca_pem
-from vertebra.db.driver import (
+from vertebra.db.cloud import (
     AZURE_POSTGRES_SCOPE,
     AWSAuroraDSQLIAMTokenProvider,
     AWSRDSIAMTokenProvider,
     AzureEntraTokenProvider,
+    aws_rds_root_ca_pem,
 )
 from vertebra.typing import ImproperConfigurationError
 

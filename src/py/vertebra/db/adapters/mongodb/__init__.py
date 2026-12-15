@@ -5,8 +5,6 @@ from typing import TYPE_CHECKING
 from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
-    from vertebra.db.adapters.mongodb._async import AsyncMongoDBDriver
-    from vertebra.db.adapters.mongodb._sync import SyncMongoDBDriver
     from vertebra.db.adapters.mongodb.config import (
         MongoDBConfig,
         is_documentdb_host,
@@ -19,6 +17,7 @@ if TYPE_CHECKING:
         encode_bson,
         is_mongodb_auth_error,
     )
+    from vertebra.db.adapters.mongodb.driver import AsyncMongoDBDriver, SyncMongoDBDriver
 
 __all__ = (
     "AsyncMongoDBDriver",
@@ -34,16 +33,15 @@ __all__ = (
 )
 
 __lazy_modules__ = [
-    "vertebra.db.adapters.mongodb._async",
-    "vertebra.db.adapters.mongodb._sync",
     "vertebra.db.adapters.mongodb.config",
     "vertebra.db.adapters.mongodb.core",
+    "vertebra.db.adapters.mongodb.driver",
 ]
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
-    "AsyncMongoDBDriver": ("vertebra.db.adapters.mongodb._async", "AsyncMongoDBDriver"),
+    "AsyncMongoDBDriver": ("vertebra.db.adapters.mongodb.driver", "AsyncMongoDBDriver"),
     "MongoDBConfig": ("vertebra.db.adapters.mongodb.config", "MongoDBConfig"),
-    "SyncMongoDBDriver": ("vertebra.db.adapters.mongodb._sync", "SyncMongoDBDriver"),
+    "SyncMongoDBDriver": ("vertebra.db.adapters.mongodb.driver", "SyncMongoDBDriver"),
     "bson_size": ("vertebra.db.adapters.mongodb.core", "bson_size"),
     "bson_type_name": ("vertebra.db.adapters.mongodb.core", "bson_type_name"),
     "decode_bson": ("vertebra.db.adapters.mongodb.core", "decode_bson"),

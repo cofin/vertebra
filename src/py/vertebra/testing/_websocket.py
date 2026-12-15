@@ -8,9 +8,9 @@ from typing import Any, ClassVar, Literal
 import msgspec
 
 from vertebra._vertebra import Router
-from vertebra.framework._exceptions import WebSocketDisconnect
-from vertebra.framework._router import ParamSpec, _coerce_param
-from vertebra.server._websocket_routes import WebSocketRouteMatch, WebSocketRouter
+from vertebra.framework.exceptions import WebSocketDisconnect
+from vertebra.framework.routing.router import ParamSpec, _coerce_param
+from vertebra.server.dispatch.websocket import WebSocketRouteMatch, WebSocketRouter
 from vertebra.testing._mounts import (
     CompiledTestMount,
     _normalize_request_path,

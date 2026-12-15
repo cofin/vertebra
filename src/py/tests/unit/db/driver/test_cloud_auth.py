@@ -22,7 +22,7 @@ from vertebra._vertebra import (
 )
 from vertebra.db.adapters.mysql import MySQLConfig, SyncMySQLDriver
 from vertebra.db.adapters.postgres import PostgreSQLConfig, SyncPostgreSQLDriver
-from vertebra.db.driver import (
+from vertebra.db.cloud import (
     AZURE_MSSQL_SCOPE,
     AZURE_MYSQL_SCOPE,
     AZURE_POSTGRES_SCOPE,
@@ -32,7 +32,7 @@ from vertebra.db.driver import (
     AzureEntraTokenProvider,
     DatabaseTokenProvider,
 )
-from vertebra.db.driver._auth_http import is_loopback_host
+from vertebra.db.cloud._common import is_loopback_host
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes
 

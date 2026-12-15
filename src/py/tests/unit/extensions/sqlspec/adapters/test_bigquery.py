@@ -42,13 +42,6 @@ from vertebra.db.adapters.bigquery import SyncBigQueryDriver as CoreSyncBigQuery
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.dbapi import connect
 from vertebra.db.rls import TenantPredicate
-from vertebra.extensions.sqlspec._driver import (
-    AsyncAdapterConfig,
-    BaseAsyncDriver,
-    BaseSyncDriver,
-    SyncAdapterConfig,
-    native_statement_config,
-)
 from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQueryAsyncConfig,
     BigQueryAsyncDataDictionary,
@@ -72,6 +65,13 @@ from vertebra.extensions.sqlspec.adapters.bigquery.core import (
     is_compound_googlesql_script,
     object_ref_to_artifact_reference,
     resolve_bigquery_config,
+)
+from vertebra.extensions.sqlspec.driver import (
+    AsyncAdapterConfig,
+    BaseAsyncDriver,
+    BaseSyncDriver,
+    SyncAdapterConfig,
+    native_statement_config,
 )
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.storage import ArtifactReference

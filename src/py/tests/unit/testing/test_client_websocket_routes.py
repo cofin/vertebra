@@ -8,11 +8,11 @@ from typing import Any
 
 import pytest
 
-from vertebra.framework._exceptions import PermissionDeniedException, WebSocketDisconnect
-from vertebra.framework._websocket import WebSocket
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Provider, TypeDependency
-from vertebra.framework.middleware._config import ProxyHeadersConfig
+from vertebra.framework.exceptions import PermissionDeniedException, WebSocketDisconnect
+from vertebra.framework.middleware.config import ProxyHeadersConfig
+from vertebra.framework.routing.websocket import WebSocket
 from vertebra.testing import AsyncTestClient, SyncTestClient, WebSocketDenialError
 from vertebra.typing import ImproperConfigurationError
 
@@ -249,7 +249,7 @@ def test_client_applies_trusted_proxy_headers_like_the_ingress(
 
 _LAZY_MODULE_SOURCE = """
 from vertebra.framework.app import Vertebra
-from vertebra.framework._websocket import WebSocket
+from vertebra.framework.routing.websocket import WebSocket
 
 
 def make_app() -> Vertebra:

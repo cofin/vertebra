@@ -14,28 +14,11 @@ import msgspec
 from msgspec.inspect import is_struct_type, type_info
 
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
-from vertebra.build._assets import escape_html_json
+from vertebra.build.assets import escape_html_json
 from vertebra.framework._openapi_pydantic import (
     SchemaMode,
     build_pydantic_json_schemas,
     is_pydantic_schema_type,
-)
-from vertebra.framework._plugins import (
-    DIPlugin,
-    FieldDefinition,
-    InitPlugin,
-    MsgspecDIPlugin,
-    OpenAPISchemaPlugin,
-    ReceiveRoutePlugin,
-)
-from vertebra.framework._router import (
-    WEBSOCKET_METHOD,
-    Controller,
-    ParamSpec,
-    ResponseSpec,
-    Route,
-    Router,
-    normalize_path,
 )
 from vertebra.framework.app import State, Vertebra, _make_handler_id
 from vertebra.framework.di import (
@@ -57,20 +40,37 @@ from vertebra.framework.params import (
     extract_param_declaration,
     merge_parameter_kwargs,
 )
-from vertebra.framework.params._declaration import _attach_merged_meta
+from vertebra.framework.params.declaration import _attach_merged_meta
+from vertebra.framework.plugins import (
+    DIPlugin,
+    FieldDefinition,
+    InitPlugin,
+    MsgspecDIPlugin,
+    OpenAPISchemaPlugin,
+    ReceiveRoutePlugin,
+)
+from vertebra.framework.routing.router import (
+    WEBSOCKET_METHOD,
+    Controller,
+    ParamSpec,
+    ResponseSpec,
+    Route,
+    Router,
+    normalize_path,
+)
 from vertebra.framework.security import AuthorizationSnapshot, Principal, SecurityContext
-from vertebra.framework.security._policy import (
+from vertebra.framework.security.policy import (
     RUNTIME_PLAN_OPT_KEY,
     AuthenticationMechanism,
     SecurityRuntimePlan,
 )
-from vertebra.server._guards import _compile_guard_plans
+from vertebra.server.dispatch.guards import _compile_guard_plans
 from vertebra.typing import Empty
 from vertebra.utils.serializers import encode_json, format_json, schema_components
 from vertebra.utils.type_guards import unwrap_type_alias
 
 if TYPE_CHECKING:
-    from vertebra.framework._config import AppConfig
+    from vertebra.framework.config import AppConfig
     from vertebra.framework.params import ParamKey
 
 __all__ = (

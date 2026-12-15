@@ -1,4 +1,4 @@
-"""Tests for JS/TS test discovery and runner dispatch in vertebra.build._test_runner."""
+"""Tests for JS/TS test discovery and runner dispatch in vertebra.build.testrunner."""
 
 import sys
 from pathlib import Path

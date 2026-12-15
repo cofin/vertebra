@@ -46,8 +46,7 @@ from vertebra.db.adapters.spanner.config import SpannerConfig
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
 from vertebra.db.adapters.sybase.config import SybaseConfig
 from vertebra.db.adapters.valkey.config import ValkeyConfig
-from vertebra.db.driver._common import BaseDatabaseConfig
-from vertebra.db.driver._resp import BaseRESPConfig
+from vertebra.db.driver import BaseDatabaseConfig
 from vertebra.db.driver.capabilities import (
     AsyncChangeSource,
     AsyncNotificationSource,
@@ -65,6 +64,7 @@ from vertebra.db.driver.capabilities import (
     SyncPipelineCapable,
     SyncQueueStore,
 )
+from vertebra.db.driver.resp import BaseRESPConfig
 from vertebra.db.rls import TenantPredicate
 from vertebra.utils.serializers import (
     decode_json,

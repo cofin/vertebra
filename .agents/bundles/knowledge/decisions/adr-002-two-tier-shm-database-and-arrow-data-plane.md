@@ -67,7 +67,7 @@ sources:
   resource: repo:src/py/vertebra/db/adapters/spanner/tools.py
   title: Adapter-owned Spanner operations and execution policy
 - id: src-channel-bus
-  resource: repo:src/py/vertebra/server/_channels.py
+  resource: repo:src/py/vertebra/server/channels.py
   title: Engine-neutral channel fan-out and capability bridges
 - id: src-vertebra-core-src-broker-rs
   resource: repo:src/rs/vertebra-core/src/broker/mod.rs
@@ -106,7 +106,7 @@ Multi-worker Python servers traditionally maintain isolated connection pools per
 
 The registry's declarative config registration and annotation-only driver imports are composition metadata. They do not authorize concrete driver imports or engine-class dispatch inside generic modules; construction still delegates polymorphically to the owning config. Broker dialect integers likewise identify protocol/cache domains; keep their numeric identities rather than treating every engine name as executable coupling.[^src-db-registry][^src-db-contracts][^src-db-boundary-tests][^src-db-registry-tests]
 
-`server/_channels.py::ChannelBus` supplies engine-neutral fan-out and replay to framework and extension consumers. Its optional notification/change-source bridges consume DB capability protocols; SQL, transport setup, and engine-specific configuration live on adapters. This preserves a downward dependency from application integration to DB contracts.[^src-channel-bus]
+`server/channels.py::ChannelBus` supplies engine-neutral fan-out and replay to framework and extension consumers. Its optional notification/change-source bridges consume DB capability protocols; SQL, transport setup, and engine-specific configuration live on adapters. This preserves a downward dependency from application integration to DB contracts.[^src-channel-bus]
 
 ## Alternatives Considered
 
@@ -141,5 +141,5 @@ Provenance sources: [^src-vertebra-core-src-broker-rs], [^src-vertebra-db-src-li
 [^src-tool-typing-facade]: `src/py/vertebra/typing.py` — Public neutral provider contract exports.
 [^src-bigquery-provider]: `src/py/vertebra/db/adapters/bigquery/tools.py` — Adapter-owned BigQuery operations and execution policy.
 [^src-spanner-provider]: `src/py/vertebra/db/adapters/spanner/tools.py` — Adapter-owned Spanner operations and execution policy.
-[^src-channel-bus]: `src/py/vertebra/server/_channels.py` — Engine-neutral channel fan-out and capability bridges.
+[^src-channel-bus]: `src/py/vertebra/server/channels.py` — Engine-neutral channel fan-out and capability bridges.
 [^extension-builds]: `Makefile` — Companion extension inventory, build commands and wheel checks.

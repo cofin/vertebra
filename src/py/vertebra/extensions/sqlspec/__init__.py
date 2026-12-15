@@ -7,15 +7,8 @@ from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
     from vertebra.db.arrow import ArrowCursor
-    from vertebra.db.dialer.alloydb import AsyncAlloyDBDialer, SyncAlloyDBDialer
-    from vertebra.db.dialer.cloudsql import AsyncCloudSQLDialer, SyncCloudSQLDialer
+    from vertebra.db.cloud.gcp import AsyncAlloyDBDialer, AsyncCloudSQLDialer, SyncAlloyDBDialer, SyncCloudSQLDialer
     from vertebra.db.rls import TenantPredicate
-    from vertebra.extensions.sqlspec._driver import (
-        AsyncAdapterConfig,
-        BaseAsyncDriver,
-        BaseSyncDriver,
-        SyncAdapterConfig,
-    )
     from vertebra.extensions.sqlspec.adapters.bigquery import (
         BigQueryADKConfig,
         BigQueryAsyncADKArtifactStore,
@@ -226,6 +219,12 @@ if TYPE_CHECKING:
         SQLiteSyncDataDictionary,
         SQLiteSyncDriver,
         SQLiteSyncSessionContext,
+    )
+    from vertebra.extensions.sqlspec.driver import (
+        AsyncAdapterConfig,
+        BaseAsyncDriver,
+        BaseSyncDriver,
+        SyncAdapterConfig,
     )
     from vertebra.extensions.sqlspec.events import (
         ChangeFeedAsyncEventsBackend,

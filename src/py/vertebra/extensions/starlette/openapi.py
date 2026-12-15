@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from vertebra.extensions._web.docs import mount_starlette_docs_routes
+from vertebra.extensions.web.docs import mount_starlette_docs_routes
 from vertebra.framework.openapi import (
     AsyncAPIDocsConfig,
     DocsBackendType,

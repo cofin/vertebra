@@ -11,18 +11,20 @@ if TYPE_CHECKING:
         get_queue_service,
         queue_lifespan,
     )
-    from vertebra.framework.queues._identity import (
-        DEFAULT_MAX_IDENTITY_BYTES,
-        arguments_identity,
-        task_identity,
+    from vertebra.framework.queues.backends.core import (
+        SharedQueueBackend,
     )
-    from vertebra.framework.queues._resp import (
+    from vertebra.framework.queues.backends.memory import MemoryQueueBackend
+    from vertebra.framework.queues.backends.oracle import OracleQueueBackend
+    from vertebra.framework.queues.backends.postgres import PostgreSQLQueueBackend
+    from vertebra.framework.queues.backends.redis import RedisQueueBackend
+    from vertebra.framework.queues.backends.resp import (
         AsyncRESPStreamClient,
         SyncRESPStreamClient,
     )
-    from vertebra.framework.queues.backends import (
-        SharedQueueBackend,
-    )
+    from vertebra.framework.queues.backends.spanner import SpannerQueueBackend
+    from vertebra.framework.queues.backends.sqlite import SQLiteQueueBackend
+    from vertebra.framework.queues.backends.valkey import ValkeyQueueBackend
     from vertebra.framework.queues.background import (
         BackgroundResponse,
         QueuedBackgroundTask,
@@ -72,19 +74,18 @@ if TYPE_CHECKING:
         publish_task_progress,
         require_current_task_context,
     )
-    from vertebra.framework.queues.memory import MemoryQueueBackend
-    from vertebra.framework.queues.oracle import OracleQueueBackend
+    from vertebra.framework.queues.identity import (
+        DEFAULT_MAX_IDENTITY_BYTES,
+        arguments_identity,
+        task_identity,
+    )
     from vertebra.framework.queues.plugin import QueuePlugin
-    from vertebra.framework.queues.postgres import PostgreSQLQueueBackend
-    from vertebra.framework.queues.redis import RedisQueueBackend
     from vertebra.framework.queues.scheduler import (
         CRON_ALIASES,
         CronExpression,
         CronScheduler,
     )
     from vertebra.framework.queues.service import QueueService
-    from vertebra.framework.queues.spanner import SpannerQueueBackend
-    from vertebra.framework.queues.sqlite import SQLiteQueueBackend
     from vertebra.framework.queues.task import (
         ScheduleConfig,
         Task,
@@ -98,7 +99,6 @@ if TYPE_CHECKING:
         reset_default_queue_service,
         set_default_queue_service,
     )
-    from vertebra.framework.queues.valkey import ValkeyQueueBackend
     from vertebra.server.lanes import (
         LaneConfig,
         LaneMetrics,
@@ -193,10 +193,10 @@ __all__ = (
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "CRON_ALIASES": ("vertebra.framework.queues.scheduler", "CRON_ALIASES"),
-    "DEFAULT_MAX_IDENTITY_BYTES": ("vertebra.framework.queues._identity", "DEFAULT_MAX_IDENTITY_BYTES"),
+    "DEFAULT_MAX_IDENTITY_BYTES": ("vertebra.framework.queues.identity", "DEFAULT_MAX_IDENTITY_BYTES"),
     "TASK_RELEASED": ("vertebra.framework.queues.base", "TASK_RELEASED"),
     "TERMINAL_STATUSES": ("vertebra.framework.queues.base", "TERMINAL_STATUSES"),
-    "AsyncRESPStreamClient": ("vertebra.framework.queues._resp", "AsyncRESPStreamClient"),
+    "AsyncRESPStreamClient": ("vertebra.framework.queues.backends.resp", "AsyncRESPStreamClient"),
     "BackgroundResponse": ("vertebra.framework.queues.background", "BackgroundResponse"),
     "CronExpression": ("vertebra.framework.queues.scheduler", "CronExpression"),
     "CronLease": ("vertebra.framework.queues.base", "CronLease"),
@@ -207,10 +207,10 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "JobCancelledError": ("vertebra.framework.queues.base", "JobCancelledError"),
     "LaneConfig": ("vertebra.server.lanes", "LaneConfig"),
     "LaneMetrics": ("vertebra.server.lanes", "LaneMetrics"),
-    "MemoryQueueBackend": ("vertebra.framework.queues.memory", "MemoryQueueBackend"),
+    "MemoryQueueBackend": ("vertebra.framework.queues.backends.memory", "MemoryQueueBackend"),
     "NonRetryableError": ("vertebra.framework.queues.base", "NonRetryableError"),
-    "OracleQueueBackend": ("vertebra.framework.queues.oracle", "OracleQueueBackend"),
-    "PostgreSQLQueueBackend": ("vertebra.framework.queues.postgres", "PostgreSQLQueueBackend"),
+    "OracleQueueBackend": ("vertebra.framework.queues.backends.oracle", "OracleQueueBackend"),
+    "PostgreSQLQueueBackend": ("vertebra.framework.queues.backends.postgres", "PostgreSQLQueueBackend"),
     "QueueBackend": ("vertebra.framework.queues.base", "QueueBackend"),
     "QueueBackendSettings": ("vertebra.framework.queues.base", "QueueBackendSettings"),
     "QueueConfig": ("vertebra.framework.queues.base", "QueueConfig"),
@@ -225,12 +225,12 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "QueueService": ("vertebra.framework.queues.service", "QueueService"),
     "QueueStatistics": ("vertebra.framework.queues.base", "QueueStatistics"),
     "QueuedBackgroundTask": ("vertebra.framework.queues.background", "QueuedBackgroundTask"),
-    "RedisQueueBackend": ("vertebra.framework.queues.redis", "RedisQueueBackend"),
-    "SQLiteQueueBackend": ("vertebra.framework.queues.sqlite", "SQLiteQueueBackend"),
+    "RedisQueueBackend": ("vertebra.framework.queues.backends.redis", "RedisQueueBackend"),
+    "SQLiteQueueBackend": ("vertebra.framework.queues.backends.sqlite", "SQLiteQueueBackend"),
     "ScheduleConfig": ("vertebra.framework.queues.task", "ScheduleConfig"),
-    "SharedQueueBackend": ("vertebra.framework.queues.backends", "SharedQueueBackend"),
-    "SpannerQueueBackend": ("vertebra.framework.queues.spanner", "SpannerQueueBackend"),
-    "SyncRESPStreamClient": ("vertebra.framework.queues._resp", "SyncRESPStreamClient"),
+    "SharedQueueBackend": ("vertebra.framework.queues.backends.core", "SharedQueueBackend"),
+    "SpannerQueueBackend": ("vertebra.framework.queues.backends.spanner", "SpannerQueueBackend"),
+    "SyncRESPStreamClient": ("vertebra.framework.queues.backends.resp", "SyncRESPStreamClient"),
     "Task": ("vertebra.framework.queues.task", "Task"),
     "TaskDef": ("vertebra.framework.queues.base", "TaskDef"),
     "TaskEnvelope": ("vertebra.framework.queues.base", "TaskEnvelope"),
@@ -245,9 +245,9 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "TaskResultRecord": ("vertebra.framework.queues.base", "TaskResultRecord"),
     "TaskRetryPolicy": ("vertebra.framework.queues.base", "TaskRetryPolicy"),
     "TaskStatus": ("vertebra.framework.queues.base", "TaskStatus"),
-    "ValkeyQueueBackend": ("vertebra.framework.queues.valkey", "ValkeyQueueBackend"),
+    "ValkeyQueueBackend": ("vertebra.framework.queues.backends.valkey", "ValkeyQueueBackend"),
     "WorkerRunner": ("vertebra.server.lanes", "WorkerRunner"),
-    "arguments_identity": ("vertebra.framework.queues._identity", "arguments_identity"),
+    "arguments_identity": ("vertebra.framework.queues.identity", "arguments_identity"),
     "attach_queue_service": ("vertebra.framework.queues._asgi", "attach_queue_service"),
     "beat": ("vertebra.framework.queues.events", "beat"),
     "bind_task_context": ("vertebra.framework.queues.events", "bind_task_context"),
@@ -271,7 +271,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "reset_default_queue_service": ("vertebra.framework.queues.task", "reset_default_queue_service"),
     "run_oneshot": ("vertebra.server.lanes", "run_oneshot"),
     "set_default_queue_service": ("vertebra.framework.queues.task", "set_default_queue_service"),
-    "task_identity": ("vertebra.framework.queues._identity", "task_identity"),
+    "task_identity": ("vertebra.framework.queues.identity", "task_identity"),
 }
 
 __getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)

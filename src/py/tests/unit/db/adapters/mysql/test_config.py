@@ -22,13 +22,8 @@ from vertebra.db.adapters.mysql import (
     build_mysql_connect_kwargs,
 )
 from vertebra.db.adapters.mysql.config import build_mysql_client_kwargs
-from vertebra.db.dialer import aws_rds_root_ca_pem
-from vertebra.db.dialer.cloudsql import AsyncCloudSQLDialer, CloudSQLConfig, SyncCloudSQLDialer
-from vertebra.db.driver import (
-    AZURE_MYSQL_SCOPE,
-    AWSRDSIAMTokenProvider,
-    AzureEntraTokenProvider,
-)
+from vertebra.db.cloud import AZURE_MYSQL_SCOPE, AWSRDSIAMTokenProvider, AzureEntraTokenProvider, aws_rds_root_ca_pem
+from vertebra.db.cloud.gcp import AsyncCloudSQLDialer, CloudSQLConfig, SyncCloudSQLDialer
 from vertebra.typing import ImproperConfigurationError
 
 

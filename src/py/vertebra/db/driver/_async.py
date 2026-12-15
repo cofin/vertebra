@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Protocol, Self
 
 from anyio import CancelScope
 
@@ -21,6 +21,8 @@ from vertebra.utils.text import quote_dialect_identifier, validate_identifier
 __all__ = (
     "AsyncDatabaseDriver",
     "DelegatedAsyncDatabaseDriver",
+    "_SyncSelectPort",
+    "select_rows",
 )
 
 
@@ -468,3 +470,22 @@ class DelegatedAsyncDatabaseDriver[
             columns=columns,
             **kwargs,
         )
+
+
+async def select_rows(
+    driver: "AsyncDatabaseDriver[Any] | _SyncSelectPort",
+    sql: str,
+    params: Mapping[str, Any] | Sequence[Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Execute a SQL select query against a sync or async driver."""
+    if isinstance(driver, AsyncDatabaseDriver):
+        return list(await driver.select(sql, params))
+    return list(await asyncio.to_thread(driver.select, sql, params))
+
+
+class _SyncSelectPort(Protocol):
+    """Structural synchronous SQL selection port accepted by `select_rows`."""
+
+    def select(self, sql: str, parameters: Any = None, /) -> Sequence[Any]:
+        """Execute `sql` and return row records."""
+        ...

@@ -10,7 +10,6 @@ import anyio
 import pytest
 
 from vertebra._vertebra import Request
-from vertebra.framework._config import AppConfig
 from vertebra.framework.auth.accounts import (
     InvalidInvitation,
     LifecycleAccepted,
@@ -73,20 +72,9 @@ from vertebra.framework.auth.mfa import (
     provisioning_uri,
     totp_code,
 )
+from vertebra.framework.config import AppConfig
 from vertebra.framework.email.base import EmailConfig, EmailService
-from vertebra.framework.security._crypto import AESGCMSecretProtector, KeyRing, SecretProtectorKey
-from vertebra.framework.security._policy import (
-    Authenticated,
-    InvalidCredentials,
-    VerificationUnavailable,
-)
-from vertebra.framework.security._principal import (
-    AssuranceTrait,
-    AuthenticationEvidence,
-    CredentialRestrictions,
-    NoCredentials,
-    Principal,
-)
+from vertebra.framework.security.crypto import AESGCMSecretProtector, KeyRing, SecretProtectorKey
 from vertebra.framework.security.events import MemorySecurityEventSink, SecurityEvent
 from vertebra.framework.security.jwt import JWTAuthGuard
 from vertebra.framework.security.operations import (
@@ -96,6 +84,18 @@ from vertebra.framework.security.operations import (
     OperationRateLimitGuard,
     RateLimited,
     RateLimitPolicy,
+)
+from vertebra.framework.security.policy import (
+    Authenticated,
+    InvalidCredentials,
+    VerificationUnavailable,
+)
+from vertebra.framework.security.principal import (
+    AssuranceTrait,
+    AuthenticationEvidence,
+    CredentialRestrictions,
+    NoCredentials,
+    Principal,
 )
 from vertebra.framework.security.revocation import (
     MemoryAccessTokenRevocationStore,

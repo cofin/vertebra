@@ -18,7 +18,7 @@ import anyio
 import msgspec
 
 from vertebra.agent.agents import AgentMessage
-from vertebra.agent.core._validation import require_positive_finite, require_positive_int
+from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.text import validate_identifier

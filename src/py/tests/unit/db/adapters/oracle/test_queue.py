@@ -30,7 +30,7 @@ from vertebra.db.driver.capabilities import (
     SyncQueueReleaseCapable,
     SyncQueueStore,
 )
-from vertebra.framework.queues.oracle import OracleQueueBackend
+from vertebra.framework.queues.backends.oracle import OracleQueueBackend
 
 
 @pytest.mark.anyio

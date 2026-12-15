@@ -24,10 +24,10 @@ from vertebra.build.packaging.standalone import StandaloneBuilder
 from vertebra.build.packaging.targets import BuildTarget
 from vertebra.cli import cli
 from vertebra.cli import run as cli_run_mod
-from vertebra.cli._launch import ServerLaunchEnv
 from vertebra.cli.banner.renderer import render_banner
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
 from vertebra.cli.init import init as init_command
+from vertebra.cli.launch import ServerLaunchEnv
 from vertebra.cli.plugin_registry import (
     CLIPlugin,
     CLIPluginProtocol,
@@ -39,11 +39,11 @@ from vertebra.cli.plugin_registry import (
 )
 from vertebra.cli.theme import Console
 from vertebra.extensions.litestar.plugin import VertebraPlugin
-from vertebra.framework._plugins import CLIPlugin as FrameworkCLIPlugin
-from vertebra.framework._plugins import CLIPluginProtocol as FrameworkCLIPluginProtocol
 from vertebra.framework.app import _make_handler_id
-from vertebra.server._handler_spec import compile_handler_table
-from vertebra.server._mounts import resolve_mount_target
+from vertebra.framework.plugins import CLIPlugin as FrameworkCLIPlugin
+from vertebra.framework.plugins import CLIPluginProtocol as FrameworkCLIPluginProtocol
+from vertebra.server.dispatch.handlers import compile_handler_table
+from vertebra.server.mounts.spec import resolve_mount_target
 from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.supervisor import _supervisor as supervisor_mod
 from vertebra.supervisor import _worker as supervisor_worker
@@ -187,7 +187,7 @@ def test_vtb_run_preserves_env_workers_topology_and_threads(monkeypatch: pytest.
     assert captured["env"]["VERTEBRA_TOPOLOGY"] == "shm"
     assert captured["env"]["VERTEBRA_THREADS"] == "2"
 
-    monkeypatch.setattr("vertebra.cli._launch.is_free_threaded_runtime", lambda: False)
+    monkeypatch.setattr("vertebra.cli.launch.is_free_threaded_runtime", lambda: False)
     auto_result = runner.invoke(cli, ["run", "demo:app", "--topology", "auto", "--workers", "4", "--no-banner"])
     assert auto_result.exit_code == 0, auto_result.output
     assert captured["env"]["VERTEBRA_TOPOLOGY"] == "shm"

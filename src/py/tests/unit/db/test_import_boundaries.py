@@ -25,16 +25,13 @@ import pytest
 
 import vertebra
 import vertebra.db as vertebra_db
-import vertebra.db.adapters.duckdb._async as duckdb_async_mod
-import vertebra.db.adapters.duckdb._base as duckdb_base_mod
-import vertebra.db.adapters.duckdb._sync as duckdb_sync_mod
 import vertebra.db.adapters.duckdb.config as duckdb_config_mod
 import vertebra.db.adapters.duckdb.core as duckdb_core_mod
 import vertebra.db.adapters.duckdb.driver as duckdb_driver_mod
 import vertebra.db.adapters.duckdb.pipeline as duckdb_pipeline_mod
 import vertebra.db.driver as vertebra_db_driver
 from vertebra.db import arrow as arrow_module
-from vertebra.db.adapters.postgres import _async as async_pg_mod
+from vertebra.db.adapters.postgres import driver as pg_driver_mod
 
 _CAPABILITY_EXPORT_NAMES: tuple[str, ...] = (
     "AsyncChangeSource",
@@ -418,8 +415,8 @@ def test_arrow_count_keeps_arrow_module_engine_agnostic() -> None:
 
 
 def test_async_driver_has_zero_thread_offload() -> None:
-    """``_async.py`` must execute natively with zero ``asyncio.to_thread`` wrappers."""
-    source = inspect.getsource(async_pg_mod)
+    """``AsyncPostgreSQLDriver`` must execute natively with zero ``asyncio.to_thread`` wrappers."""
+    source = inspect.getsource(pg_driver_mod.AsyncPostgreSQLDriver)
     assert "to_thread" not in source
 
 
@@ -464,11 +461,8 @@ def test_cursor_out_bind_no_dbapi_import_in_crate() -> None:
         duckdb_core_mod,
         duckdb_driver_mod,
         duckdb_pipeline_mod,
-        duckdb_base_mod,
-        duckdb_sync_mod,
-        duckdb_async_mod,
     ],
-    ids=["config", "core", "driver", "pipeline", "base", "sync", "async"],
+    ids=["config", "core", "driver", "pipeline"],
 )
 def test_duckdb_adapter_modules_have_no_thread_offload_or_legacy_imports(
     module_obj: Any,

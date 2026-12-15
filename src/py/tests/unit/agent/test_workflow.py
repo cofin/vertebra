@@ -27,7 +27,7 @@ from vertebra.agent import (
     WorkflowStepResult,
 )
 from vertebra.agent.workflow_store import MemoryWorkflowCheckpointStore
-from vertebra.framework.live import LiveStateRoom
+from vertebra.framework.realtime.live import LiveStateRoom
 
 
 @pytest.mark.anyio

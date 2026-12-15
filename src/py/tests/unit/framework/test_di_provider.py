@@ -9,8 +9,6 @@ from typing import Annotated, Any
 import msgspec
 import pytest
 
-from vertebra.framework._plugins import FieldDefinition, MsgspecDIPlugin
-from vertebra.framework._router import Route
 from vertebra.framework.app.offload import _RouteLayers
 from vertebra.framework.auth.accounts import LocalAccountState, PasswordPolicy
 from vertebra.framework.auth.accounts.models import _LocalAccountStateBase
@@ -48,18 +46,20 @@ from vertebra.framework.di import (
     provide,
 )
 from vertebra.framework.di._context import _TeardownEntry
-from vertebra.framework.di._registry import ProviderPlan, ValueGraphDivergence, coerce_dependencies
+from vertebra.framework.di.registry import ProviderPlan, ValueGraphDivergence, coerce_dependencies
 from vertebra.framework.email.base import EmailMessage, EmailReceipt, WebhookEvent
 from vertebra.framework.email.providers import HttpResponseData
-from vertebra.framework.htmx import HTMXResponse
-from vertebra.framework.live import StateDeltaFrame
+from vertebra.framework.frontend.htmx import HTMXResponse
 from vertebra.framework.params import FromQuery, SkipValidation
-from vertebra.framework.params._markers import _SkipValidation
+from vertebra.framework.params.markers import _SkipValidation
+from vertebra.framework.plugins import FieldDefinition, MsgspecDIPlugin
 from vertebra.framework.problem_details import ProblemDetailsConfig
-from vertebra.framework.procedures import Procedure, ProcedureRouter, _ProcGuardArg, _ProcGuardPlan
-from vertebra.framework.realtime_auth import RealtimeSession, RealtimeTicket, RoomSocket, _UpgradeHeaders
-from vertebra.framework.security._config import RateLimitConfig
-from vertebra.framework.security._policy import Authenticated, PresentedCredential
+from vertebra.framework.realtime.auth import RealtimeSession, RealtimeTicket, RoomSocket, _UpgradeHeaders
+from vertebra.framework.realtime.live import StateDeltaFrame
+from vertebra.framework.routing.procedures import Procedure, ProcedureRouter, _ProcGuardArg, _ProcGuardPlan
+from vertebra.framework.routing.router import Route
+from vertebra.framework.security.config import RateLimitConfig
+from vertebra.framework.security.policy import Authenticated, PresentedCredential
 from vertebra.framework.security.websocket import IssuedWebSocketConnectToken, WebSocketHandshakeResult
 from vertebra.framework.sessions import ServerSideSessionConfig
 from vertebra.typing import VertebraError

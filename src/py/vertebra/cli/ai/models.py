@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 import click
 import msgspec
 
-from vertebra.embeddings._models import ModelSpec, get_model_spec, list_model_specs
+from vertebra.embeddings import ModelSpec, get_model_spec, list_model_specs
 from vertebra.storage import SyncObjectStore
 from vertebra.utils.serializers import decode_json, encode_json_bytes, format_json
 

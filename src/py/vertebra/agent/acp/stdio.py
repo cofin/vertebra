@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 import anyio.to_thread
 
-from vertebra.agent.core._validation import require_positive_int
 from vertebra.agent.core.context import AgentContext
+from vertebra.agent.core.validation import require_positive_int
 
 if TYPE_CHECKING:
     from vertebra.agent.acp.service import ACPService

@@ -2,11 +2,10 @@
 
 from typing import TYPE_CHECKING
 
-from vertebra.db.driver._resp_queue import AsyncRESPQueueStore, SyncRESPQueueStore
+from vertebra.db.driver.resp_queue import AsyncRESPQueueStore, SyncRESPQueueStore
 
 if TYPE_CHECKING:
-    from vertebra.db.adapters.redis._async import AsyncRedisDriver
-    from vertebra.db.adapters.redis._sync import SyncRedisDriver
+    from vertebra.db.adapters.redis.driver import AsyncRedisDriver, SyncRedisDriver
     from vertebra.db.adapters.redis.notify import (
         AsyncRedisNotificationSource,
         SyncRedisNotificationSource,

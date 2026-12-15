@@ -12,7 +12,7 @@ from typing import Any, Literal, cast
 import msgspec
 from msgspec.inspect import is_struct
 
-from vertebra.agent.core._validation import require_positive_finite, require_positive_int
+from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.typing import VertebraError
 from vertebra.utils.serializers import to_json_builtins
 

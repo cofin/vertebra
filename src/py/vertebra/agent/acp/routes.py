@@ -13,10 +13,10 @@ import msgspec
 from vertebra.agent.acp.connection import ACPConnection, ACPProtocolError
 from vertebra.agent.acp.models import ACP_RESOURCE_NOT_FOUND
 from vertebra.agent.acp.service import ACPService
-from vertebra.agent.core._async import aclose_quietly
-from vertebra.agent.core._validation import match_allowed_host, origin_allowed
+from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
 from vertebra.agent.core.sse import SseEventIdSequence, SseFrame, SseStreamBroker, StreamLimitExceededError
+from vertebra.agent.core.validation import match_allowed_host, origin_allowed
 from vertebra.framework.security.websocket import (
     WebSocketSecurityConfig,
     extract_websocket_handshake,

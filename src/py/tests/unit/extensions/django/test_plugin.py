@@ -79,14 +79,14 @@ from vertebra.extensions.django.mail import EmailConfig
 from vertebra.extensions.django.mcp import ToolRegistry, dispatch_mcp_request
 from vertebra.extensions.django.templatetags.vertebra_vite import vite_asset, vite_hmr_client
 from vertebra.extensions.django.vite import clear_vite_bridges
+from vertebra.framework.frontend.vite import ViteBridge as NeutralViteBridge
+from vertebra.framework.frontend.vite import ViteConfig as NeutralViteConfig
+from vertebra.framework.frontend.vite import get_active_vite_bridge, register_vite_bridge
 from vertebra.framework.security import AuthenticatedPrincipal, JWKSUnavailableError
 from vertebra.framework.security import JWKSVerifier as NeutralJWKSVerifier
 from vertebra.framework.storage import AsyncStorageRegistry as NeutralAsyncStorageRegistry
 from vertebra.framework.storage import SyncStorageRegistry as NeutralSyncStorageRegistry
-from vertebra.framework.vite import ViteBridge as NeutralViteBridge
-from vertebra.framework.vite import ViteConfig as NeutralViteConfig
-from vertebra.framework.vite import get_active_vite_bridge, register_vite_bridge
-from vertebra.server._channels import ChannelBus
+from vertebra.server.channels import ChannelBus
 from vertebra.storage import AsyncObjectStore, MemoryConfig, SyncObjectStore
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
