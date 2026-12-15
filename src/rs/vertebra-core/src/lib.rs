@@ -42,6 +42,7 @@ pub mod tls;
 pub mod transport;
 pub mod util;
 pub mod vector;
+pub mod webtransport_ipc;
 
 // Re-exports for ergonomics
 pub use bridge::{

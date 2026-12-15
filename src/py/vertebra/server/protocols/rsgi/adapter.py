@@ -27,7 +27,18 @@ _logger = logging.getLogger(__name__)
 class RsgiAdapter:
     """Adapter that drives an RSGI v1.6 application callable `(scope, protocol)`."""
 
-    __slots__ = ("_app", "_client", "_is_async", "_mount_prefix", "_scheme", "_server", "_target")
+    __slots__ = (
+        "_app",
+        "_client",
+        "_inherit_before_send",
+        "_inherit_state",
+        "_is_async",
+        "_mount_prefix",
+        "_scheme",
+        "_server",
+        "_target",
+        "_ws_middlewares",
+    )
 
     def __init__(
         self,
@@ -44,6 +55,9 @@ class RsgiAdapter:
         self._server = server
         self._client = client
         self._scheme = scheme
+        self._inherit_before_send = True
+        self._inherit_state = True
+        self._ws_middlewares: tuple[Any, ...] = ()
         call_attr = type(app).__dict__.get("__call__")
         self._is_async = (
             inspect.iscoroutinefunction(self._target)

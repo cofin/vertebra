@@ -12,12 +12,20 @@ use pyo3::types::{PyBytes, PyList, PyWeakref, PyWeakrefMethods, PyWeakrefReferen
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 
 use vertebra_core::bridge::{
-    BatchBridge, WebTransportBridgeError, WebTransportFuture, WebTransportSessionHandle,
-    WebTransportSessionOps, WebTransportStreamHandle, WebTransportStreamOps,
+    BatchBridge, WebTransportBridgeError, WebTransportFuture, WebTransportRecvStreamHandle,
+    WebTransportRecvStreamOps, WebTransportSendStreamHandle, WebTransportSendStreamOps,
+    WebTransportSessionHandle, WebTransportSessionOps, WebTransportSink, WebTransportStreamHandle,
+    WebTransportStreamOps,
 };
 use vertebra_core::py_async::spawn_rust_task_with_attr;
 
 use crate::async_bridge::{CORE_COMPLETION_DRAINER_ATTR, TaskAwaitable};
+use crate::request::Request;
+use crate::transport::shm_transport_initialized;
+use crate::webtransport_shm::{
+    clear_shm_webtransport_sink, close_all_shm_sessions, handle_webtransport_request,
+    has_shm_webtransport_sink, set_shm_webtransport_sink,
+};
 
 fn map_wt_err(_py: Python<'_>, err: WebTransportBridgeError) -> PyErr {
     match err {
@@ -121,6 +129,103 @@ impl WebTransportStream {
     }
 }
 
+/// Incoming client-initiated unidirectional WebTransport stream exposed to Python `asyncio` handlers.
+#[pyclass(
+    name = "WebTransportRecvStream",
+    module = "vertebra._vertebra",
+    frozen,
+    immutable_type
+)]
+pub struct WebTransportRecvStream {
+    inner: WebTransportRecvStreamHandle,
+}
+
+#[pymethods]
+impl WebTransportRecvStream {
+    #[getter]
+    fn stream_id(&self) -> u64 {
+        self.inner.stream_id()
+    }
+
+    #[pyo3(signature = (max_bytes=65536))]
+    fn recv<'py>(&self, py: Python<'py>, max_bytes: usize) -> PyResult<TaskAwaitable> {
+        let stream = Arc::clone(&self.inner);
+        spawn_rust_task_with_attr(
+            py,
+            async move { stream.recv(max_bytes).await },
+            |py, bytes| Ok(PyBytes::new(py, &bytes).into_any().unbind()),
+            map_wt_err,
+            CORE_COMPLETION_DRAINER_ATTR,
+        )
+    }
+
+    #[pyo3(signature = (error_code=0))]
+    fn stop_sending<'py>(&self, py: Python<'py>, error_code: u64) -> PyResult<TaskAwaitable> {
+        let stream = Arc::clone(&self.inner);
+        spawn_rust_task_with_attr(
+            py,
+            async move { stream.stop_sending(error_code).await },
+            |py, ()| Ok(py.None()),
+            map_wt_err,
+            CORE_COMPLETION_DRAINER_ATTR,
+        )
+    }
+}
+
+/// Outgoing server-initiated unidirectional WebTransport stream exposed to Python `asyncio` handlers.
+#[pyclass(
+    name = "WebTransportSendStream",
+    module = "vertebra._vertebra",
+    frozen,
+    immutable_type
+)]
+pub struct WebTransportSendStream {
+    inner: WebTransportSendStreamHandle,
+}
+
+#[pymethods]
+impl WebTransportSendStream {
+    #[getter]
+    fn stream_id(&self) -> u64 {
+        self.inner.stream_id()
+    }
+
+    fn send<'py>(&self, py: Python<'py>, data: &Bound<'_, PyAny>) -> PyResult<TaskAwaitable> {
+        let payload = extract_buffer_bytes(py, data)?;
+        let stream = Arc::clone(&self.inner);
+        spawn_rust_task_with_attr(
+            py,
+            async move { stream.send(payload).await },
+            |py, ()| Ok(py.None()),
+            map_wt_err,
+            CORE_COMPLETION_DRAINER_ATTR,
+        )
+    }
+
+    fn finish<'py>(&self, py: Python<'py>) -> PyResult<TaskAwaitable> {
+        let stream = Arc::clone(&self.inner);
+        spawn_rust_task_with_attr(
+            py,
+            async move { stream.finish().await },
+            |py, ()| Ok(py.None()),
+            map_wt_err,
+            CORE_COMPLETION_DRAINER_ATTR,
+        )
+    }
+
+    #[pyo3(signature = (error_code=0))]
+    fn reset<'py>(&self, py: Python<'py>, error_code: u64) -> PyResult<TaskAwaitable> {
+        let stream = Arc::clone(&self.inner);
+        spawn_rust_task_with_attr(
+            py,
+            async move { stream.reset(error_code).await },
+            |py, ()| Ok(py.None()),
+            map_wt_err,
+            CORE_COMPLETION_DRAINER_ATTR,
+        )
+    }
+}
+
 /// Accepted HTTP/3 WebTransport session exposed to Python `asyncio` handlers.
 #[pyclass(
     name = "WebTransportSession",
@@ -176,6 +281,34 @@ impl WebTransportSession {
             async move { session.open_bi().await },
             |py, stream| {
                 let obj = Py::new(py, WebTransportStream { inner: stream })?;
+                Ok(obj.into_any())
+            },
+            map_wt_err,
+            CORE_COMPLETION_DRAINER_ATTR,
+        )
+    }
+
+    fn accept_uni<'py>(&self, py: Python<'py>) -> PyResult<TaskAwaitable> {
+        let session = Arc::clone(&self.inner);
+        spawn_rust_task_with_attr(
+            py,
+            async move { session.accept_uni().await },
+            |py, stream| {
+                let obj = Py::new(py, WebTransportRecvStream { inner: stream })?;
+                Ok(obj.into_any())
+            },
+            map_wt_err,
+            CORE_COMPLETION_DRAINER_ATTR,
+        )
+    }
+
+    fn open_uni<'py>(&self, py: Python<'py>) -> PyResult<TaskAwaitable> {
+        let session = Arc::clone(&self.inner);
+        spawn_rust_task_with_attr(
+            py,
+            async move { session.open_uni().await },
+            |py, stream| {
+                let obj = Py::new(py, WebTransportSendStream { inner: stream })?;
                 Ok(obj.into_any())
             },
             map_wt_err,
@@ -256,7 +389,7 @@ impl WebTransportSessionTrampoline {
     }
 }
 
-/// Register or clear the embedded Python WebTransport session handler on `BatchBridge`.
+/// Register or clear the Python WebTransport session handler for `BatchBridge` or SHM workers.
 #[pyfunction]
 #[pyo3(name = "register_webtransport_handler", signature = (handler=None, r#loop=None))]
 pub fn register_webtransport_handler(
@@ -264,11 +397,20 @@ pub fn register_webtransport_handler(
     handler: Option<Py<PyAny>>,
     r#loop: Option<Bound<'_, PyAny>>,
 ) -> PyResult<()> {
-    let bridge = BatchBridge::get().ok_or_else(|| {
-        PyRuntimeError::new_err("transport not initialized; call init_transport() first")
-    })?;
+    let is_shm = shm_transport_initialized();
+    let bridge = if is_shm { None } else { BatchBridge::get() };
+    if !is_shm && bridge.is_none() {
+        return Err(PyRuntimeError::new_err(
+            "transport not initialized; call init_transport() first",
+        ));
+    }
     let Some(handler_cb) = handler else {
-        bridge.clear_webtransport_sink();
+        if is_shm {
+            clear_shm_webtransport_sink();
+        }
+        if let Some(bridge) = bridge {
+            bridge.clear_webtransport_sink();
+        }
         return Ok(());
     };
     if !handler_cb.bind(py).is_callable() {
@@ -286,43 +428,69 @@ pub fn register_webtransport_handler(
         .cast_into::<PyWeakref>()?
         .unbind();
 
-    bridge.set_webtransport_sink(Arc::new(
-        move |session_handle: WebTransportSessionHandle| {
-            let _ = Python::try_attach(|py| {
-                let Some(loop_bound) = weak_loop.bind(py).upgrade() else {
-                    return;
-                };
-                let is_closed = loop_bound
-                    .call_method0("is_closed")
-                    .and_then(|v| v.extract::<bool>())
-                    .unwrap_or(true);
-                if is_closed {
-                    return;
-                }
-                let Ok(py_session) = Py::new(
-                    py,
-                    WebTransportSession {
-                        inner: session_handle,
-                    },
-                ) else {
-                    return;
-                };
-                let Ok(trampoline) = Py::new(
-                    py,
-                    WebTransportSessionTrampoline {
-                        handler: handler_cb.clone_ref(py),
-                        session: py_session,
-                        weak_loop: weak_loop.clone_ref(py),
-                    },
-                ) else {
-                    return;
-                };
-                let _ = loop_bound.call_method1("call_soon_threadsafe", (trampoline,));
-            });
-        },
-    ));
+    let sink: WebTransportSink = Arc::new(move |session_handle: WebTransportSessionHandle| {
+        let _ = Python::try_attach(|py| {
+            let Some(loop_bound) = weak_loop.bind(py).upgrade() else {
+                return;
+            };
+            let is_closed = loop_bound
+                .call_method0("is_closed")
+                .and_then(|v| v.extract::<bool>())
+                .unwrap_or(true);
+            if is_closed {
+                return;
+            }
+            let Ok(py_session) = Py::new(
+                py,
+                WebTransportSession {
+                    inner: session_handle,
+                },
+            ) else {
+                return;
+            };
+            let Ok(trampoline) = Py::new(
+                py,
+                WebTransportSessionTrampoline {
+                    handler: handler_cb.clone_ref(py),
+                    session: py_session,
+                    weak_loop: weak_loop.clone_ref(py),
+                },
+            ) else {
+                return;
+            };
+            let _ = loop_bound.call_method1("call_soon_threadsafe", (trampoline,));
+        });
+    });
+
+    if is_shm {
+        set_shm_webtransport_sink(sink);
+    } else if let Some(bridge) = bridge {
+        bridge.set_webtransport_sink(sink);
+    }
 
     Ok(())
+}
+
+#[pyfunction]
+#[pyo3(name = "_has_webtransport_handler")]
+fn has_webtransport_handler_py() -> bool {
+    if shm_transport_initialized() {
+        return has_shm_webtransport_sink();
+    }
+    has_shm_webtransport_sink()
+        || BatchBridge::get().is_some_and(BatchBridge::has_webtransport_sink)
+}
+
+#[pyfunction]
+#[pyo3(name = "_handle_webtransport_request")]
+fn handle_webtransport_request_py(py: Python<'_>, req: &Bound<'_, Request>) -> PyResult<()> {
+    handle_webtransport_request(py, req)
+}
+
+#[pyfunction]
+#[pyo3(name = "_close_webtransport_sessions")]
+fn close_webtransport_sessions_py(py: Python<'_>) {
+    py.detach(close_all_shm_sessions);
 }
 
 struct SyntheticStreamState {
@@ -332,6 +500,8 @@ struct SyntheticStreamState {
     inbound_notify: Notify,
     outbound: StdMutex<Vec<u8>>,
     outbound_finished: AtomicBool,
+    stop_error: StdMutex<Option<u64>>,
+    reset_error: StdMutex<Option<u64>>,
     session_closed: Arc<AtomicBool>,
 }
 
@@ -344,8 +514,61 @@ impl SyntheticStreamState {
             inbound_notify: Notify::new(),
             outbound: StdMutex::new(Vec::new()),
             outbound_finished: AtomicBool::new(false),
+            stop_error: StdMutex::new(None),
+            reset_error: StdMutex::new(None),
             session_closed,
         }
+    }
+}
+
+impl WebTransportRecvStreamOps for SyntheticStreamState {
+    fn stream_id(&self) -> u64 {
+        self.stream_id
+    }
+
+    fn recv(
+        self: Arc<Self>,
+        max_bytes: usize,
+    ) -> WebTransportFuture<Result<Bytes, WebTransportBridgeError>> {
+        <Self as WebTransportStreamOps>::recv(self, max_bytes)
+    }
+
+    fn stop_sending(
+        self: Arc<Self>,
+        error_code: u64,
+    ) -> WebTransportFuture<Result<(), WebTransportBridgeError>> {
+        Box::pin(async move {
+            *self.stop_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error_code);
+            Ok(())
+        })
+    }
+}
+
+impl WebTransportSendStreamOps for SyntheticStreamState {
+    fn stream_id(&self) -> u64 {
+        self.stream_id
+    }
+
+    fn send(
+        self: Arc<Self>,
+        data: Bytes,
+    ) -> WebTransportFuture<Result<(), WebTransportBridgeError>> {
+        <Self as WebTransportStreamOps>::send(self, data)
+    }
+
+    fn finish(self: Arc<Self>) -> WebTransportFuture<Result<(), WebTransportBridgeError>> {
+        <Self as WebTransportStreamOps>::finish(self)
+    }
+
+    fn reset(
+        self: Arc<Self>,
+        error_code: u64,
+    ) -> WebTransportFuture<Result<(), WebTransportBridgeError>> {
+        Box::pin(async move {
+            self.outbound_finished.store(true, Ordering::Release);
+            *self.reset_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error_code);
+            Ok(())
+        })
     }
 }
 
@@ -428,10 +651,15 @@ struct SyntheticSessionState {
     bidi_in_rx: AsyncMutex<mpsc::UnboundedReceiver<WebTransportStreamHandle>>,
     bidi_out_tx: StdMutex<Option<mpsc::UnboundedSender<Arc<SyntheticStreamState>>>>,
     bidi_out_rx: StdMutex<mpsc::UnboundedReceiver<Arc<SyntheticStreamState>>>,
+    uni_in_tx: StdMutex<Option<mpsc::UnboundedSender<WebTransportRecvStreamHandle>>>,
+    uni_in_rx: AsyncMutex<mpsc::UnboundedReceiver<WebTransportRecvStreamHandle>>,
+    uni_out_tx: StdMutex<Option<mpsc::UnboundedSender<Arc<SyntheticStreamState>>>>,
+    uni_out_rx: StdMutex<mpsc::UnboundedReceiver<Arc<SyntheticStreamState>>>,
     dgram_in_tx: StdMutex<Option<mpsc::UnboundedSender<Bytes>>>,
     dgram_in_rx: AsyncMutex<mpsc::UnboundedReceiver<Bytes>>,
     dgram_out: StdMutex<VecDeque<Bytes>>,
     next_server_stream_id: AtomicU64,
+    next_server_uni_stream_id: AtomicU64,
     streams: StdMutex<Vec<Arc<SyntheticStreamState>>>,
 }
 
@@ -439,6 +667,8 @@ impl SyntheticSessionState {
     fn new(session_id: u64, path: String, headers: Vec<(Vec<u8>, Vec<u8>)>) -> Arc<Self> {
         let (bidi_in_tx, bidi_in_rx) = mpsc::unbounded_channel();
         let (bidi_out_tx, bidi_out_rx) = mpsc::unbounded_channel();
+        let (uni_in_tx, uni_in_rx) = mpsc::unbounded_channel();
+        let (uni_out_tx, uni_out_rx) = mpsc::unbounded_channel();
         let (dgram_in_tx, dgram_in_rx) = mpsc::unbounded_channel();
         Arc::new(Self {
             session_id,
@@ -450,10 +680,15 @@ impl SyntheticSessionState {
             bidi_in_rx: AsyncMutex::new(bidi_in_rx),
             bidi_out_tx: StdMutex::new(Some(bidi_out_tx)),
             bidi_out_rx: StdMutex::new(bidi_out_rx),
+            uni_in_tx: StdMutex::new(Some(uni_in_tx)),
+            uni_in_rx: AsyncMutex::new(uni_in_rx),
+            uni_out_tx: StdMutex::new(Some(uni_out_tx)),
+            uni_out_rx: StdMutex::new(uni_out_rx),
             dgram_in_tx: StdMutex::new(Some(dgram_in_tx)),
             dgram_in_rx: AsyncMutex::new(dgram_in_rx),
             dgram_out: StdMutex::new(VecDeque::new()),
             next_server_stream_id: AtomicU64::new(1),
+            next_server_uni_stream_id: AtomicU64::new(3),
             streams: StdMutex::new(Vec::new()),
         })
     }
@@ -468,6 +703,18 @@ impl SyntheticSessionState {
         );
         drop(
             self.bidi_out_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
+        drop(
+            self.uni_in_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
+        drop(
+            self.uni_out_tx
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take(),
@@ -536,6 +783,49 @@ impl WebTransportSessionOps for SyntheticSessionState {
                 return Err(WebTransportBridgeError::SessionClosed(self.session_id));
             }
             Ok(stream as WebTransportStreamHandle)
+        })
+    }
+
+    fn accept_uni(
+        self: Arc<Self>,
+    ) -> WebTransportFuture<Result<WebTransportRecvStreamHandle, WebTransportBridgeError>> {
+        Box::pin(async move {
+            let mut guard = self.uni_in_rx.lock().await;
+            guard
+                .recv()
+                .await
+                .ok_or(WebTransportBridgeError::SessionClosed(self.session_id))
+        })
+    }
+
+    fn open_uni(
+        self: Arc<Self>,
+    ) -> WebTransportFuture<Result<WebTransportSendStreamHandle, WebTransportBridgeError>> {
+        Box::pin(async move {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(WebTransportBridgeError::SessionClosed(self.session_id));
+            }
+            let stream_id = self
+                .next_server_uni_stream_id
+                .fetch_add(4, Ordering::Relaxed);
+            let stream = Arc::new(SyntheticStreamState::new(
+                stream_id,
+                Arc::clone(&self.closed),
+            ));
+            self.streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Arc::clone(&stream));
+            let sent = {
+                let guard = self.uni_out_tx.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_ref()
+                    .is_some_and(|tx| tx.send(Arc::clone(&stream)).is_ok())
+            };
+            if !sent {
+                return Err(WebTransportBridgeError::SessionClosed(self.session_id));
+            }
+            Ok(stream as WebTransportSendStreamHandle)
         })
     }
 
@@ -624,6 +914,22 @@ impl SyntheticWebTransportStreamPeer {
     fn is_finished(&self) -> bool {
         self.inner.outbound_finished.load(Ordering::Acquire)
     }
+
+    fn stop_error(&self) -> Option<u64> {
+        *self
+            .inner
+            .stop_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn reset_error(&self) -> Option<u64> {
+        *self
+            .inner
+            .reset_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 #[pyclass(
@@ -672,6 +978,48 @@ impl SyntheticWebTransportPeer {
         let mut guard = self
             .inner
             .bidi_out_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .try_recv()
+            .ok()
+            .map(|inner| SyntheticWebTransportStreamPeer { inner })
+    }
+
+    #[pyo3(signature = (stream_id=10))]
+    fn push_client_uni_stream(&self, stream_id: u64) -> PyResult<SyntheticWebTransportStreamPeer> {
+        let stream = Arc::new(SyntheticStreamState::new(
+            stream_id,
+            Arc::clone(&self.inner.closed),
+        ));
+        self.inner
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(&stream));
+        let sent = {
+            let guard = self
+                .inner
+                .uni_in_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().is_some_and(|tx| {
+                tx.send(Arc::clone(&stream) as WebTransportRecvStreamHandle)
+                    .is_ok()
+            })
+        };
+        if !sent {
+            return Err(PyConnectionResetError::new_err(
+                "synthetic WebTransport session is closed",
+            ));
+        }
+        Ok(SyntheticWebTransportStreamPeer { inner: stream })
+    }
+
+    fn pop_server_uni_stream(&self) -> Option<SyntheticWebTransportStreamPeer> {
+        let mut guard = self
+            .inner
+            .uni_out_rx
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard
@@ -763,10 +1111,15 @@ fn synthetic_webtransport_pair(
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<WebTransportStream>()?;
+    m.add_class::<WebTransportRecvStream>()?;
+    m.add_class::<WebTransportSendStream>()?;
     m.add_class::<WebTransportSession>()?;
     m.add_class::<SyntheticWebTransportPeer>()?;
     m.add_class::<SyntheticWebTransportStreamPeer>()?;
     m.add_function(wrap_pyfunction!(register_webtransport_handler, m)?)?;
+    m.add_function(wrap_pyfunction!(has_webtransport_handler_py, m)?)?;
+    m.add_function(wrap_pyfunction!(handle_webtransport_request_py, m)?)?;
+    m.add_function(wrap_pyfunction!(close_webtransport_sessions_py, m)?)?;
     m.add_function(wrap_pyfunction!(synthetic_webtransport_pair, m)?)?;
     Ok(())
 }

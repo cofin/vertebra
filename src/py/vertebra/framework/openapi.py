@@ -20,6 +20,7 @@ from vertebra.framework._openapi_pydantic import (
     is_pydantic_schema_type,
 )
 from vertebra.framework.app import State, Vertebra, _make_handler_id
+from vertebra.framework.app.routing import _join_mount_prefix, _join_route_path, _normalize_mount_prefix
 from vertebra.framework.di import (
     DEFAULT_SCOPES,
     DependencyKey,
@@ -56,6 +57,7 @@ from vertebra.framework.routing.router import (
     ResponseSpec,
     Route,
     Router,
+    _compile_path_template,
     normalize_path,
 )
 from vertebra.framework.security import AuthorizationSnapshot, Principal, SecurityContext
@@ -66,6 +68,7 @@ from vertebra.framework.security.policy import (
     SecurityRuntimePlan,
 )
 from vertebra.typing import Empty
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json, format_json, schema_components
 from vertebra.utils.type_guards import unwrap_type_alias
 
@@ -542,6 +545,7 @@ class OpenAPISpecBuilder:
     """Constructs OpenAPI 3.1/3.2 documents from route metadata, Pydantic models, and msgspec.Struct types."""
 
     __slots__ = (
+        "_app",
         "_config",
         "_paths",
         "_pydantic_dirty",
@@ -553,6 +557,7 @@ class OpenAPISpecBuilder:
 
     def __init__(self, config: OpenAPIConfig | None = None) -> None:
         """Initialize builder with OpenAPI configuration."""
+        self._app: Vertebra | None = None
         self._config = config or OpenAPIConfig()
         self._paths: dict[str, dict[str, Any]] = {}
         self._schemas: dict[str, dict[str, Any]] = {}
@@ -566,26 +571,59 @@ class OpenAPISpecBuilder:
         """Active OpenAPI 3.1/3.2 document and portal configuration."""
         return self._config
 
+    def _bind_app(self, app: Vertebra) -> None:
+        """Bind the live ``Vertebra`` instance so schema builds inspect current mounts."""
+        self._app = app
+
     @classmethod
     def from_app(cls, app: Vertebra, config: OpenAPIConfig | None = None) -> "OpenAPISpecBuilder":
         """Build an OpenAPISpecBuilder by inspecting routes on a Vertebra instance."""
         cfg = config or OpenAPIConfig()
         builder = cls(config=cfg)
+        builder._app = app
         excluded_paths = _excluded_paths_for_config(cfg)
         schema_plugins = app.plugins.openapi
         di_plugins = app.plugins.di
         scheme_names = _register_security_schemes(builder, app.state.get("security_plugin"))
+        builder._collect_app_routes(
+            app,
+            excluded_paths=excluded_paths,
+            schema_plugins=schema_plugins,
+            di_plugins=di_plugins,
+            security_scheme_names=scheme_names,
+        )
+        return builder
+
+    def _collect_app_routes(
+        self,
+        app: Vertebra,
+        *,
+        excluded_paths: frozenset[str],
+        schema_plugins: Sequence[OpenAPISchemaPlugin],
+        di_plugins: Sequence[DIPlugin],
+        security_scheme_names: Mapping[str, str],
+        path_prefix: str = "",
+        prefix_segments: tuple[str | ParamSpec, ...] = (),
+        extra_tags: tuple[str, ...] = (),
+        skip_websocket: bool = False,
+    ) -> None:
+        """Inspect and register all HTTP routes from ``app`` under an optional mount prefix."""
         pending_specs: list[_PendingRouteSpec] = []
         schema_targets: list[Any] = []
         for route in app.routes:
+            if skip_websocket and route.method == WEBSOCKET_METHOD:
+                continue
             route_registry = _resolve_app_route_registry(app, route)
-            spec = builder._inspect_route(
+            spec = self._inspect_route(
                 route,
                 excluded_paths=excluded_paths,
                 schema_plugins=schema_plugins,
                 di_plugins=di_plugins,
                 di_registry=route_registry,
-                security_scheme_names=scheme_names,
+                security_scheme_names=security_scheme_names,
+                path_prefix=path_prefix,
+                prefix_segments=prefix_segments,
+                extra_tags=extra_tags,
             )
             if spec is None:
                 continue
@@ -604,11 +642,10 @@ class OpenAPISpecBuilder:
                 for resp_spec in spec.responses.values()
                 if resp_spec.data_container is not None
             )
-            schema_targets.extend(builder._parameter_schema_target(decl) for decl in spec.param_decls)
-        builder._prewarm_schemas(schema_targets, schema_plugins=schema_plugins)
+            schema_targets.extend(self._parameter_schema_target(decl) for decl in spec.param_decls)
+        self._prewarm_schemas(schema_targets, schema_plugins=schema_plugins)
         for spec in pending_specs:
-            builder._register_route_spec(spec, schema_plugins=schema_plugins)
-        return builder
+            self._register_route_spec(spec, schema_plugins=schema_plugins)
 
     def add_security_scheme(self, name: str, scheme: dict[str, Any]) -> None:
         """Register an OpenAPI Security Scheme Object under ``components.securitySchemes``."""
@@ -646,14 +683,18 @@ class OpenAPISpecBuilder:
         di_plugins: Sequence[DIPlugin] = (),
         di_registry: DIRegistry | None = None,
         security_scheme_names: Mapping[str, str] | None = None,
+        path_prefix: str = "",
+        prefix_segments: tuple[str | ParamSpec, ...] = (),
+        extra_tags: tuple[str, ...] = (),
     ) -> _PendingRouteSpec | None:
         """Inspect a single Route into pending operation metadata without resolving schemas yet."""
         if not route.include_in_schema or route.opt.get("exclude_from_schema"):
             return None
         if route.method.upper() == "QUERY" and _openapi_version_tuple(self._config.openapi_version) < (3, 2):
             return None
+        effective_path = _join_route_path(path_prefix, route.path) if path_prefix else route.path
         effective_excluded = _excluded_paths_for_config(self._config) if excluded_paths is None else excluded_paths
-        if normalize_path(route.path) in effective_excluded:
+        if normalize_path(effective_path) in effective_excluded:
             return None
 
         handler = route.handler
@@ -670,7 +711,8 @@ class OpenAPISpecBuilder:
             resp_schema = None
 
         effective_registry = self._resolve_effective_di_registry(route, di_registry=di_registry, di_plugins=di_plugins)
-        path_spec_types = {seg.name: seg.param_type for seg in route.segments if isinstance(seg, ParamSpec)}
+        combined_segments = (*prefix_segments, *route.segments)
+        path_spec_types = {seg.name: seg.param_type for seg in combined_segments if isinstance(seg, ParamSpec)}
         path_param_names = frozenset(path_spec_types)
         custom_schema_plugins = tuple(p for p in schema_plugins if not isinstance(p, MsgspecDIPlugin))
         request_body_schema: Any = None
@@ -775,6 +817,7 @@ class OpenAPISpecBuilder:
             route,
             handler_param_decls,
             provider_param_decls,
+            prefix_segments=prefix_segments,
         )
         visible_decls = tuple(
             decl
@@ -792,9 +835,10 @@ class OpenAPISpecBuilder:
             raw_plan if isinstance(raw_plan, SecurityRuntimePlan) else None,
             effective_scheme_names,
         )
+        merged_tags = tuple(dict.fromkeys((*extra_tags, *route.tags)))
 
         return _PendingRouteSpec(
-            path=route.path,
+            path=effective_path,
             method=route.method,
             summary=inspect.getdoc(handler) or "",
             operation_id=route.name or getattr(handler, "__name__", None),
@@ -802,7 +846,7 @@ class OpenAPISpecBuilder:
             status_code=route.status_code,
             request_body_schema=request_body_schema,
             param_decls=visible_decls,
-            tags=route.tags,
+            tags=merged_tags,
             security=security,
             request_body_kwarg=request_body_kwarg,
             request_body_required=request_body_required,
@@ -918,6 +962,11 @@ class OpenAPISpecBuilder:
     def build(self) -> dict[str, Any]:
         """Build and return the complete OpenAPI specification dictionary."""
         self._finalize_pydantic_schemas()
+        paths: dict[str, dict[str, Any]] = {path: dict(methods) for path, methods in self._paths.items()}
+        schemas: dict[str, dict[str, Any]] = dict(self._schemas)
+        security_schemes: dict[str, dict[str, Any]] = dict(self._security_schemes)
+        if self._app is not None and self._app.mounts:
+            self._merge_mounted_apps(paths, schemas, security_schemes)
         doc: dict[str, Any] = {
             "openapi": self._config.openapi_version,
             "info": {
@@ -925,7 +974,7 @@ class OpenAPISpecBuilder:
                 "version": self._config.version,
                 "description": self._config.description,
             },
-            "paths": dict(self._paths),
+            "paths": paths,
         }
         if self._config.servers:
             doc["servers"] = [
@@ -934,13 +983,112 @@ class OpenAPISpecBuilder:
         elif self._config.root_path:
             doc["servers"] = [{"url": self._config.root_path}]
         components: dict[str, Any] = {}
-        if self._schemas:
-            components["schemas"] = dict(self._schemas)
-        if self._security_schemes:
-            components["securitySchemes"] = dict(self._security_schemes)
+        if schemas:
+            components["schemas"] = schemas
+        if security_schemes:
+            components["securitySchemes"] = security_schemes
         if components:
             doc["components"] = components
         return doc
+
+    def _merge_mounted_apps(
+        self,
+        paths: dict[str, dict[str, Any]],
+        schemas: dict[str, dict[str, Any]],
+        security_schemes: dict[str, dict[str, Any]],
+    ) -> None:
+        """Merge OpenAPI paths, schemas, and security schemes from enabled mounted ``Vertebra`` sub-apps."""
+        app = self._app
+        if app is None:
+            return
+        excluded_paths = _excluded_paths_for_config(self._config)
+        used_operation_ids: set[str] = {
+            op_id
+            for methods in paths.values()
+            for op in methods.values()
+            if isinstance(op, Mapping) and isinstance((op_id := op.get("operationId")), str)
+        }
+        overlay = OpenAPISpecBuilder(config=OpenAPIConfig(openapi_version=self._config.openapi_version))
+        self._collect_mounted_apps(
+            app,
+            overlay=overlay,
+            excluded_paths=excluded_paths,
+            prefix="",
+            prefix_segments=(),
+            tags=(),
+            ancestor_ids=frozenset({id(app)}),
+        )
+        overlay._finalize_pydantic_schemas()
+        for mount_path, mount_methods in overlay._paths.items():
+            target_methods = paths.setdefault(mount_path, {})
+            for method_lower, raw_op in mount_methods.items():
+                if method_lower in target_methods:
+                    continue
+                op = dict(raw_op)
+                op_id = op.get("operationId")
+                if isinstance(op_id, str) and op_id in used_operation_ids:
+                    base_id = f"{method_lower}_{mount_path.strip('/').replace('/', '_') or 'root'}"
+                    candidate_id = base_id
+                    suffix = 2
+                    while candidate_id in used_operation_ids:
+                        candidate_id = f"{base_id}_{suffix}"
+                        suffix += 1
+                    op["operationId"] = candidate_id
+                    op_id = candidate_id
+                if isinstance(op_id, str):
+                    used_operation_ids.add(op_id)
+                target_methods[method_lower] = op
+        for name, schema_obj in overlay._schemas.items():
+            schemas.setdefault(name, dict(schema_obj))
+        for name, scheme_obj in overlay._security_schemes.items():
+            security_schemes.setdefault(name, dict(scheme_obj))
+
+    @classmethod
+    def _collect_mounted_apps(
+        cls,
+        parent: Vertebra,
+        *,
+        overlay: "OpenAPISpecBuilder",
+        excluded_paths: frozenset[str],
+        prefix: str,
+        prefix_segments: tuple[str | ParamSpec, ...],
+        tags: tuple[str, ...],
+        ancestor_ids: frozenset[int],
+    ) -> None:
+        """Recursively collect routes from mounted ``Vertebra`` sub-apps under their joined prefix."""
+        for index, (raw_prefix, target, _kind) in enumerate(parent.mounts):
+            mount_opts = parent.mount_options_at(index)
+            if not mount_opts.include_in_schema:
+                continue
+            sub_app = _resolve_mounted_vertebra(target)
+            if sub_app is None or id(sub_app) in ancestor_ids:
+                continue
+            normalized_rel = _normalize_mount_prefix(raw_prefix)
+            joined_prefix = _join_mount_prefix(prefix, normalized_rel)
+            rel_segments = _compile_path_template(normalized_rel) if normalized_rel else ()
+            joined_segments = (*prefix_segments, *rel_segments)
+            joined_tags = tuple(dict.fromkeys((*tags, *mount_opts.tags)))
+            scheme_names = _register_security_schemes(overlay, sub_app.state.get("security_plugin"))
+            overlay._collect_app_routes(
+                sub_app,
+                excluded_paths=excluded_paths,
+                schema_plugins=sub_app.plugins.openapi,
+                di_plugins=sub_app.plugins.di,
+                security_scheme_names=scheme_names,
+                path_prefix=joined_prefix,
+                prefix_segments=joined_segments,
+                extra_tags=joined_tags,
+                skip_websocket=True,
+            )
+            cls._collect_mounted_apps(
+                sub_app,
+                overlay=overlay,
+                excluded_paths=excluded_paths,
+                prefix=joined_prefix,
+                prefix_segments=joined_segments,
+                tags=joined_tags,
+                ancestor_ids=ancestor_ids | {id(sub_app)},
+            )
 
     def to_json(self) -> str:
         """Serialize the complete OpenAPI specification dictionary to formatted JSON."""
@@ -1407,6 +1555,8 @@ class OpenAPISpecBuilder:
         route: Route,
         handler_param_decls: Sequence[ParamDeclaration],
         provider_param_decls: Sequence[ParamDeclaration],
+        *,
+        prefix_segments: tuple[str | ParamSpec, ...] = (),
     ) -> tuple[ParamDeclaration, ...]:
         """Deduplicate consumer params, synthesize missing path template params, and overlay layer params."""
         deduped: dict[ParamKey, ParamDeclaration] = {}
@@ -1420,7 +1570,7 @@ class OpenAPISpecBuilder:
             else:
                 deduped[key] = cls._merge_duplicate_declaration(existing, decl)
 
-        for seg in route.segments:
+        for seg in (*prefix_segments, *route.segments):
             if not isinstance(seg, ParamSpec):
                 continue
             path_key: ParamKey = ("path", seg.name)
@@ -1723,6 +1873,7 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
     def _bind_app(self, app: Vertebra) -> None:
         """Retain the live ``Vertebra`` instance once initialization completes."""
         self._app = app
+        self._builder._bind_app(app)
         self._sync_security_schemes()
         self._sync_pending_security()
 
@@ -1947,6 +2098,20 @@ def _build_seed_di_registry(
     if dependencies:
         registry.register_many(dependencies)
     return registry.freeze()
+
+
+def _resolve_mounted_vertebra(target: Any) -> Vertebra | None:
+    """Resolve a live or lazy string mount target to a ``Vertebra`` instance if applicable."""
+    if isinstance(target, Vertebra):
+        return target
+    if not isinstance(target, str):
+        return None
+    try:
+        spec_mod = ensure_module("vertebra.server.mounts.spec")
+        resolved = spec_mod.resolve_mount_target(target)
+    except (ImportError, AttributeError, TypeError, ValueError, RuntimeError):
+        return None
+    return resolved if isinstance(resolved, Vertebra) else None
 
 
 def _resolve_app_route_registry(app: Vertebra, route: Route) -> DIRegistry:

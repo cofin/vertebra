@@ -219,7 +219,7 @@ impl Default for ServerConfig {
             h2_max_header_list_size: Some(65_536),
             header_read_timeout: Duration::from_secs(10),
             drain_timeout: Duration::from_secs(15),
-            stream_queue_depth: 64,
+            stream_queue_depth: crate::dispatcher::DEFAULT_STREAM_QUEUE_DEPTH,
             enable_h2c_prior_knowledge: false,
             trusted_proxies: TrustedProxyConfig::default(),
             proxy_headers: None,
@@ -335,6 +335,14 @@ impl ServerConfig {
             )
         }
         #[cfg(feature = "http3")]
+        Ok(())
+    }
+
+    /// Validate that `stream_queue_depth` is at least 1 frame.
+    pub fn validate_stream_queue_depth(&self) -> Result<(), String> {
+        if self.stream_queue_depth == 0 {
+            return Err("stream_queue_depth must be >= 1".to_string());
+        }
         Ok(())
     }
 
@@ -655,6 +663,7 @@ impl ServerConfig {
         config.apply_trusted_proxies_env(|key| std::env::var(key).ok());
         config.apply_ws_env(|key| std::env::var(key).ok());
         config.apply_jwks_env(|key| std::env::var(key).ok());
+        config.validate_stream_queue_depth()?;
         Ok(config)
     }
 

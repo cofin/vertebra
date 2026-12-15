@@ -1041,3 +1041,183 @@ async fn shm_dispatcher_reports_closed_stream_to_its_worker_ring() {
     assert_eq!(closed, vec![id]);
     assert_eq!(shm.closed_stream_backlog(), 0);
 }
+
+#[tokio::test]
+async fn shm_dispatcher_propagates_custom_stream_queue_depth_and_returns_credits() {
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+    use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
+    use vertebra_http::dispatcher::shm_reader::spawn_response_readers;
+    use vertebra_http::dispatcher::{Dispatcher, ShmDispatcher};
+
+    let mut config = RingPairConfig::compact();
+    config.response_tiers.xlarge.slot_size = 4096;
+    config.response_tiers.xlarge.slot_count = 64;
+    let pair = Arc::new(RingPair::create(config).unwrap());
+    let depth = 3usize;
+    let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 128, depth);
+    assert_eq!(shm.stream_queue_depth(), depth);
+    assert_eq!(pair.stream_queue_depth(), depth);
+
+    let dispatcher = Arc::new(Dispatcher::from_shm(Arc::clone(&shm)));
+    let shutdown = CancellationToken::new();
+    let reader = spawn_response_readers(vec![Arc::clone(&pair)], dispatcher, shutdown.clone());
+    let (id, response) = register_shm_stream(&shm);
+
+    // Send 3 chunks matching depth=3
+    pair.send_stream_frame(id, 200, FLAG_STREAMING | FLAG_HEADERS_SENT, b"", b"c00|")
+        .unwrap();
+    pair.send_stream_frame(id, 200, FLAG_STREAMING, b"", b"c01|")
+        .unwrap();
+    pair.send_stream_frame(id, 200, FLAG_STREAMING, b"", b"c02|")
+        .unwrap();
+    pair.response_notifier.notify().unwrap();
+
+    let pending = tokio::time::timeout(std::time::Duration::from_secs(2), response)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut body_rx = pending.stream_rx.unwrap().into_inner();
+
+    // Wait until StreamPump fills all `depth` slots in the channel; no credits yet
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while body_rx.len() < depth {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let mut credits = Vec::new();
+    pair.drain_stream_credits(&mut credits);
+    assert!(
+        credits.is_empty(),
+        "no credits should be issued while channel is at full capacity ({credits:?})"
+    );
+
+    // Consume 1 frame and confirm credit grant wakes the worker promptly
+    assert!(pair.prepare_control_sleep());
+    let mut collected = Vec::new();
+    let first = body_rx.recv().await.unwrap().unwrap().into_data().unwrap();
+    collected.extend_from_slice(&first);
+
+    tokio::time::timeout(std::time::Duration::from_millis(200), async {
+        while credits.is_empty() {
+            pair.drain_stream_credits(&mut credits);
+            if credits.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        }
+    })
+    .await
+    .expect("consuming a frame must grant stream credit promptly");
+    pair.cancel_control_sleep();
+    let _ = pair.control_notifier.clear();
+    let total_granted: u64 = credits
+        .iter()
+        .map(|&(rid, c)| {
+            assert_eq!(rid, id);
+            c
+        })
+        .sum();
+    assert_eq!(total_granted, 1);
+
+    // Stream 17 more chunks paced strictly by returned credits (> depth total = 20 frames, no 500)
+    let mut remaining_credit = total_granted;
+    for idx in 3..20 {
+        while remaining_credit == 0 {
+            let next = body_rx.recv().await.unwrap().unwrap().into_data().unwrap();
+            collected.extend_from_slice(&next);
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    credits.clear();
+                    pair.drain_stream_credits(&mut credits);
+                    let got: u64 = credits.iter().map(|&(_, c)| c).sum();
+                    if got > 0 {
+                        remaining_credit += got;
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("credit replenishment");
+        }
+        remaining_credit -= 1;
+        let payload = format!("c{idx:02}|");
+        let flags = if idx == 19 {
+            FLAG_STREAMING | FLAG_FINAL
+        } else {
+            FLAG_STREAMING
+        };
+        pair.send_stream_frame(id, 200, flags, b"", payload.as_bytes())
+            .unwrap();
+        pair.response_notifier.notify().unwrap();
+    }
+
+    while let Some(frame) = body_rx.recv().await {
+        collected.extend_from_slice(&frame.unwrap().into_data().unwrap());
+    }
+    let expected: String = (0..20).map(|i| format!("c{i:02}|")).collect();
+    assert_eq!(collected, expected.as_bytes());
+
+    shutdown.cancel();
+    reader.await.unwrap();
+    assert_eq!(shm.active_streams(), 0);
+}
+
+#[tokio::test]
+async fn shm_dispatcher_immediate_disconnect_wakes_worker_without_sweep() {
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+    use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
+    use vertebra_http::dispatcher::shm_reader::spawn_response_readers;
+    use vertebra_http::dispatcher::{Dispatcher, ShmDispatcher};
+
+    for unwrap_response_body in [false, true] {
+        let pair = Arc::new(RingPair::create(RingPairConfig::compact()).unwrap());
+        let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 128, 4);
+        let dispatcher = Arc::new(Dispatcher::from_shm(Arc::clone(&shm)));
+        let shutdown = CancellationToken::new();
+        let reader = spawn_response_readers(vec![Arc::clone(&pair)], dispatcher, shutdown.clone());
+        let (id, response) = register_shm_stream(&shm);
+
+        pair.send_stream_frame(id, 200, FLAG_STREAMING | FLAG_HEADERS_SENT, b"", b"head")
+            .unwrap();
+        pair.response_notifier.notify().unwrap();
+
+        let pending = tokio::time::timeout(std::time::Duration::from_secs(2), response)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(pair.prepare_control_sleep());
+        if unwrap_response_body {
+            // Simulates encode.rs calling stream_rx.into_inner() and Hyper dropping ResponseBody
+            let body = build_response(pending);
+            drop(body);
+        } else {
+            drop(pending);
+        }
+
+        // Closed stream notice must arrive in < 100ms without calling sweep_expired
+        let mut closed = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_millis(100), async {
+            while closed.is_empty() {
+                pair.drain_closed_streams(&mut closed);
+                if closed.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+            }
+        })
+        .await
+        .expect("client body drop must wake and notify worker immediately without sweep");
+        pair.cancel_control_sleep();
+        let _ = pair.control_notifier.clear();
+        assert_eq!(closed, vec![id]);
+        assert_eq!(shm.active_streams(), 0);
+
+        shutdown.cancel();
+        reader.await.unwrap();
+    }
+}

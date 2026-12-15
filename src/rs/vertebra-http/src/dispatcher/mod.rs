@@ -23,7 +23,9 @@ pub use self::bridge::BridgeCorrelation;
 pub use self::correlation::{CorrelationId, InFlightRequests};
 pub(crate) use self::shm::ShmDispatchScratch;
 pub use self::shm::{ShmDispatcher, ShmTargetError};
-pub use self::streams::{DEFAULT_STREAM_QUEUE_DEPTH, ResponseStreamRegistry};
+pub use self::streams::{
+    DEFAULT_STREAM_QUEUE_DEPTH, ResponseStreamRegistry, StreamCloseSink, StreamCreditSink,
+};
 
 use std::sync::Arc;
 
@@ -139,6 +141,15 @@ impl Dispatcher {
         match &self.backend {
             DispatchBackend::Shm(shm) => Some(shm),
             _ => None,
+        }
+    }
+
+    /// Return the configured per-stream staging queue depth for the active backend.
+    pub fn stream_queue_depth(&self) -> usize {
+        match &self.backend {
+            DispatchBackend::Direct(_) => DEFAULT_STREAM_QUEUE_DEPTH,
+            DispatchBackend::Bridge(bridge) => bridge.stream_registry().capacity(),
+            DispatchBackend::Shm(shm) => shm.stream_queue_depth(),
         }
     }
 

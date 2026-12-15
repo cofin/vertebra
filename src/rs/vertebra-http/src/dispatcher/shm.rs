@@ -38,6 +38,7 @@ const SHM_CORRELATION_MASK: usize = SHM_CORRELATION_SHARDS - 1;
 pub(crate) const CLOSED_STREAM_PENDING_LIMIT: usize = 4096;
 
 type ClosedStreamBacklog = Arc<Mutex<VecDeque<(u32, u64)>>>;
+type StreamCreditBacklog = Arc<Mutex<VecDeque<(u32, u64, u64)>>>;
 
 fn push_closed_stream(
     rings: &[Arc<RingPair>],
@@ -55,6 +56,28 @@ fn push_closed_stream(
         backlog.pop_front();
     }
     backlog.push_back((worker, request_id));
+}
+
+fn push_stream_credit(
+    rings: &[Arc<RingPair>],
+    backlog: &mut VecDeque<(u32, u64, u64)>,
+    worker: u32,
+    request_id: u64,
+    credits: u64,
+) {
+    if credits == 0 {
+        return;
+    }
+    let Some(ring_pair) = rings.get(worker as usize) else {
+        return;
+    };
+    if ring_pair.push_stream_credit(request_id, credits) {
+        return;
+    }
+    if backlog.len() >= CLOSED_STREAM_PENDING_LIMIT {
+        backlog.pop_front();
+    }
+    backlog.push_back((worker, request_id, credits));
 }
 
 /// Failure reason when dispatching a targeted single request to a specific SHM worker.
@@ -139,6 +162,7 @@ pub struct ShmDispatcher {
     correlation_shards: [LayoutCacheLine<Mutex<InFlightRequests>>; SHM_CORRELATION_SHARDS],
     streams: ResponseStreamRegistry,
     closed_backlog: ClosedStreamBacklog,
+    credit_backlog: StreamCreditBacklog,
     lease_table: Mutex<Option<Arc<vertebra_core::broker::ShmLeaseTable>>>,
     pubsub_sink: RwLock<Option<PubSubMessageSink>>,
 }
@@ -150,6 +174,10 @@ impl ShmDispatcher {
         max_inflight: usize,
         stream_queue_depth: usize,
     ) -> Arc<Self> {
+        let queue_depth = stream_queue_depth.max(1);
+        for rp in &ring_pairs {
+            rp.set_stream_queue_depth(queue_depth);
+        }
         let workers: Vec<WorkerState> = ring_pairs
             .into_iter()
             .map(|rp| WorkerState {
@@ -159,16 +187,26 @@ impl ShmDispatcher {
             })
             .collect();
 
-        let streams = ResponseStreamRegistry::with_capacity(stream_queue_depth);
+        let streams = ResponseStreamRegistry::with_capacity(queue_depth);
         let closed_backlog: ClosedStreamBacklog = Arc::new(Mutex::new(VecDeque::new()));
+        let credit_backlog: StreamCreditBacklog = Arc::new(Mutex::new(VecDeque::new()));
         let rings: Vec<Arc<RingPair>> = workers
             .iter()
             .map(|worker| Arc::clone(&worker.ring_pair))
             .collect();
+        let close_rings = Arc::new(rings);
+        let close_rings_cb = Arc::clone(&close_rings);
         let backlog = Arc::clone(&closed_backlog);
         streams.set_close_sink(Arc::new(move |worker, request_id| {
             if let Ok(mut backlog) = backlog.lock() {
-                push_closed_stream(&rings, &mut backlog, worker, request_id);
+                push_closed_stream(&close_rings_cb, &mut backlog, worker, request_id);
+            }
+        }));
+        let credit_rings_cb = Arc::clone(&close_rings);
+        let c_backlog = Arc::clone(&credit_backlog);
+        streams.set_credit_sink(Arc::new(move |worker, request_id, credits| {
+            if let Ok(mut backlog) = c_backlog.lock() {
+                push_stream_credit(&credit_rings_cb, &mut backlog, worker, request_id, credits);
             }
         }));
 
@@ -186,6 +224,7 @@ impl ShmDispatcher {
             correlation_shards,
             streams,
             closed_backlog,
+            credit_backlog,
             lease_table: Mutex::new(None),
             pubsub_sink: RwLock::new(None),
         })
@@ -901,6 +940,7 @@ impl ShmDispatcher {
     pub fn sweep_expired(&self, timeout: Duration) -> usize {
         self.streams.sweep_closed();
         self.retry_closed_streams();
+        self.retry_stream_credits();
         let mut total = 0;
         for shard in &self.correlation_shards {
             let expired = {
@@ -941,6 +981,18 @@ impl ShmDispatcher {
         self.closed_backlog
             .lock()
             .map_or(0, |backlog| backlog.len())
+    }
+
+    /// Retry credit grants that found their worker's credit ring full.
+    fn retry_stream_credits(&self) {
+        let Ok(mut backlog) = self.credit_backlog.lock() else {
+            return;
+        };
+        backlog.retain(|&(worker, request_id, credits)| {
+            self.workers
+                .get(worker as usize)
+                .is_some_and(|state| !state.ring_pair.push_stream_credit(request_id, credits))
+        });
     }
 
     /// Sweep for entries targeting a specific dead worker, sending `502` outside shard locks.
@@ -1116,6 +1168,26 @@ impl ShmDispatcher {
 
     pub fn active_streams(&self) -> usize {
         self.streams.active_streams()
+    }
+
+    /// Return the configured per-stream staging queue depth.
+    pub fn stream_queue_depth(&self) -> usize {
+        self.streams.capacity()
+    }
+
+    /// Access the underlying `ResponseStreamRegistry`.
+    pub fn stream_registry(&self) -> &ResponseStreamRegistry {
+        &self.streams
+    }
+
+    /// Immediately close `request_id` on client disconnect and notify its owning worker.
+    pub fn close_stream_on_disconnect(&self, request_id: u64) -> bool {
+        self.streams.close_stream_on_disconnect(request_id)
+    }
+
+    /// Grant `credits` additional stream frames for `request_id` to its owning worker.
+    pub fn return_stream_credit(&self, request_id: u64, credits: u64) {
+        self.streams.return_credit(request_id, credits);
     }
 
     /// Route SSE hub control frames from worker response rings to `hub`.

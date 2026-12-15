@@ -32,6 +32,7 @@ pub mod text;
 pub mod transport;
 pub mod vector;
 pub mod webtransport;
+pub mod webtransport_shm;
 pub mod wsgi;
 
 pub use agent::{SchemaDigestCache, classify_jsonrpc_frame};
@@ -65,7 +66,10 @@ pub use rsgi::{RsgiHttpProtocol, RsgiScope, RsgiTransport, drive_rsgi_batch};
 pub use telemetry::{
     JWTGuard, LogSink, RateLimiter, format_traceparent, parse_traceparent, sanitize_sql,
 };
-pub use webtransport::{WebTransportSession, WebTransportStream, register_webtransport_handler};
+pub use webtransport::{
+    WebTransportRecvStream, WebTransportSendStream, WebTransportSession, WebTransportStream,
+    register_webtransport_handler,
+};
 pub use wsgi::{
     WsgiEnviron, WsgiEnvironIterator, WsgiFileWrapper, WsgiInput, WsgiStartResponse,
     drive_wsgi_batch, run_wsgi_callable, shutdown_wsgi_executor,
@@ -173,6 +177,11 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(transport::max_stream_frame_payload, m)?)?;
     m.add_function(wrap_pyfunction!(transport::submit_stream_frame, m)?)?;
     m.add_function(wrap_pyfunction!(transport::set_stream_sink_py, m)?)?;
+    m.add_function(wrap_pyfunction!(transport::is_shm_transport, m)?)?;
+    m.add_function(wrap_pyfunction!(transport::stream_register_async, m)?)?;
+    m.add_function(wrap_pyfunction!(transport::stream_wait_credit, m)?)?;
+    m.add_function(wrap_pyfunction!(transport::stream_unregister, m)?)?;
+    m.add_function(wrap_pyfunction!(transport::stream_is_closed, m)?)?;
 
     // SHM async helpers
     m.add_function(wrap_pyfunction!(transport::get_request_notify_fd, m)?)?;

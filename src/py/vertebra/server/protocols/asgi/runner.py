@@ -50,6 +50,7 @@ __all__ = (
 )
 
 logger = logging.getLogger(__name__)
+_EXCLUDED_STATE_KEYS = frozenset({"_vertebra_mount_matched", "root_path"})
 
 FLAG_STREAMING: int = STREAM_FLAG_STREAMING
 FLAG_FINAL: int = STREAM_FLAG_FINAL
@@ -287,6 +288,8 @@ class AsgiRunner:
         "_app",
         "_dispatch_app",
         "_fastpath",
+        "_inherit_before_send",
+        "_inherit_state",
         "_lifespan_state",
         "_loop",
         "_mount_prefix",
@@ -294,6 +297,7 @@ class AsgiRunner:
         "_owned_pool",
         "_owns_loop",
         "_param_mount_segments",
+        "_ws_middlewares",
     )
 
     def __init__(
@@ -334,6 +338,9 @@ class AsgiRunner:
         self._owned_pool: EventLoopPool | None = None
         self._lifespan_state: dict[str, Any] = lifespan_state if lifespan_state is not None else {}
         self._on_chunk = on_chunk
+        self._inherit_before_send = True
+        self._inherit_state = True
+        self._ws_middlewares: tuple[Any, ...] = ()
 
     @property
     def __vertebra_fastpath_attached__(self) -> bool:
@@ -536,10 +543,16 @@ class AsgiRunner:
         return "/" + "/".join(path_segments[:prefix_count])
 
     def _build_scope(self, request: Request) -> AsgiScope:
-        """Build a native ``AsgiScope`` from ``request`` and apply lifespan state."""
+        """Build a native ``AsgiScope`` from ``request`` and apply lifespan and inherited request state."""
         scope = request.asgi_scope(self._resolve_root_path(request))
-        if self._lifespan_state:
-            scope["state"] = self._lifespan_state.copy()
+        inherited: dict[str, Any] = {}
+        if self._inherit_state and request.state:
+            inherited = {key: value for key, value in request.state.items() if key not in _EXCLUDED_STATE_KEYS}
+        if self._lifespan_state or inherited:
+            merged = self._lifespan_state.copy() if self._lifespan_state else {}
+            if inherited:
+                merged.update(inherited)
+            scope["state"] = merged
         return scope
 
     @staticmethod

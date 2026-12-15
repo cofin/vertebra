@@ -159,6 +159,12 @@ pub enum WebTransportBridgeError {
 /// Shared handle to a transport-agnostic WebTransport bidirectional stream.
 pub type WebTransportStreamHandle = Arc<dyn WebTransportStreamOps>;
 
+/// Shared handle to a transport-agnostic WebTransport unidirectional receive stream.
+pub type WebTransportRecvStreamHandle = Arc<dyn WebTransportRecvStreamOps>;
+
+/// Shared handle to a transport-agnostic WebTransport unidirectional send stream.
+pub type WebTransportSendStreamHandle = Arc<dyn WebTransportSendStreamOps>;
+
 /// Shared handle to a transport-agnostic WebTransport session.
 pub type WebTransportSessionHandle = Arc<dyn WebTransportSessionOps>;
 
@@ -179,6 +185,33 @@ pub trait WebTransportStreamOps: Send + Sync {
     fn finish(self: Arc<Self>) -> WebTransportFuture<Result<(), WebTransportBridgeError>>;
 }
 
+/// Transport-agnostic incoming unidirectional WebTransport stream operations.
+pub trait WebTransportRecvStreamOps: Send + Sync {
+    fn stream_id(&self) -> u64;
+    fn recv(
+        self: Arc<Self>,
+        max_bytes: usize,
+    ) -> WebTransportFuture<Result<bytes::Bytes, WebTransportBridgeError>>;
+    fn stop_sending(
+        self: Arc<Self>,
+        error_code: u64,
+    ) -> WebTransportFuture<Result<(), WebTransportBridgeError>>;
+}
+
+/// Transport-agnostic outgoing unidirectional WebTransport stream operations.
+pub trait WebTransportSendStreamOps: Send + Sync {
+    fn stream_id(&self) -> u64;
+    fn send(
+        self: Arc<Self>,
+        data: bytes::Bytes,
+    ) -> WebTransportFuture<Result<(), WebTransportBridgeError>>;
+    fn finish(self: Arc<Self>) -> WebTransportFuture<Result<(), WebTransportBridgeError>>;
+    fn reset(
+        self: Arc<Self>,
+        error_code: u64,
+    ) -> WebTransportFuture<Result<(), WebTransportBridgeError>>;
+}
+
 /// Transport-agnostic WebTransport session operations.
 pub trait WebTransportSessionOps: Send + Sync {
     fn session_id(&self) -> u64;
@@ -190,6 +223,12 @@ pub trait WebTransportSessionOps: Send + Sync {
     fn open_bi(
         self: Arc<Self>,
     ) -> WebTransportFuture<Result<WebTransportStreamHandle, WebTransportBridgeError>>;
+    fn accept_uni(
+        self: Arc<Self>,
+    ) -> WebTransportFuture<Result<WebTransportRecvStreamHandle, WebTransportBridgeError>>;
+    fn open_uni(
+        self: Arc<Self>,
+    ) -> WebTransportFuture<Result<WebTransportSendStreamHandle, WebTransportBridgeError>>;
     fn recv_datagram(
         self: Arc<Self>,
     ) -> WebTransportFuture<Result<bytes::Bytes, WebTransportBridgeError>>;

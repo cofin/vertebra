@@ -39,7 +39,8 @@ use tracing::{debug, warn};
 
 #[cfg(feature = "http3")]
 use crate::webtransport::{
-    CloseCommand, WebTransportError, WebTransportRegistry, WebTransportSession, WebTransportStream,
+    CloseCommand, WebTransportError, WebTransportRecvStream, WebTransportRegistry,
+    WebTransportSendStream, WebTransportSession, WebTransportStream,
 };
 
 #[cfg(feature = "http3")]
@@ -99,6 +100,82 @@ impl vertebra_core::bridge::WebTransportStreamOps for WebTransportStream {
 }
 
 #[cfg(feature = "http3")]
+impl vertebra_core::bridge::WebTransportRecvStreamOps for WebTransportRecvStream {
+    fn stream_id(&self) -> u64 {
+        WebTransportRecvStream::stream_id(self)
+    }
+
+    fn recv(
+        self: Arc<Self>,
+        max_bytes: usize,
+    ) -> vertebra_core::bridge::WebTransportFuture<
+        Result<Bytes, vertebra_core::bridge::WebTransportBridgeError>,
+    > {
+        Box::pin(async move {
+            WebTransportRecvStream::recv(&self, max_bytes)
+                .await
+                .map_err(map_wt_error)
+        })
+    }
+
+    fn stop_sending(
+        self: Arc<Self>,
+        error_code: u64,
+    ) -> vertebra_core::bridge::WebTransportFuture<
+        Result<(), vertebra_core::bridge::WebTransportBridgeError>,
+    > {
+        Box::pin(async move {
+            WebTransportRecvStream::stop_sending(&self, error_code).await;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(feature = "http3")]
+impl vertebra_core::bridge::WebTransportSendStreamOps for WebTransportSendStream {
+    fn stream_id(&self) -> u64 {
+        WebTransportSendStream::stream_id(self)
+    }
+
+    fn send(
+        self: Arc<Self>,
+        data: Bytes,
+    ) -> vertebra_core::bridge::WebTransportFuture<
+        Result<(), vertebra_core::bridge::WebTransportBridgeError>,
+    > {
+        Box::pin(async move {
+            WebTransportSendStream::send(&self, &data)
+                .await
+                .map_err(map_wt_error)
+        })
+    }
+
+    fn finish(
+        self: Arc<Self>,
+    ) -> vertebra_core::bridge::WebTransportFuture<
+        Result<(), vertebra_core::bridge::WebTransportBridgeError>,
+    > {
+        Box::pin(async move {
+            WebTransportSendStream::finish(&self)
+                .await
+                .map_err(map_wt_error)
+        })
+    }
+
+    fn reset(
+        self: Arc<Self>,
+        error_code: u64,
+    ) -> vertebra_core::bridge::WebTransportFuture<
+        Result<(), vertebra_core::bridge::WebTransportBridgeError>,
+    > {
+        Box::pin(async move {
+            WebTransportSendStream::reset(&self, error_code).await;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(feature = "http3")]
 impl vertebra_core::bridge::WebTransportSessionOps for WebTransportSession {
     fn session_id(&self) -> u64 {
         WebTransportSession::session_id(self)
@@ -144,6 +221,42 @@ impl vertebra_core::bridge::WebTransportSessionOps for WebTransportSession {
         })
     }
 
+    fn accept_uni(
+        self: Arc<Self>,
+    ) -> vertebra_core::bridge::WebTransportFuture<
+        Result<
+            vertebra_core::bridge::WebTransportRecvStreamHandle,
+            vertebra_core::bridge::WebTransportBridgeError,
+        >,
+    > {
+        Box::pin(async move {
+            WebTransportSession::accept_uni(&self)
+                .await
+                .map(|stream| {
+                    Arc::new(stream) as vertebra_core::bridge::WebTransportRecvStreamHandle
+                })
+                .map_err(map_wt_error)
+        })
+    }
+
+    fn open_uni(
+        self: Arc<Self>,
+    ) -> vertebra_core::bridge::WebTransportFuture<
+        Result<
+            vertebra_core::bridge::WebTransportSendStreamHandle,
+            vertebra_core::bridge::WebTransportBridgeError,
+        >,
+    > {
+        Box::pin(async move {
+            WebTransportSession::open_uni(&self)
+                .await
+                .map(|stream| {
+                    Arc::new(stream) as vertebra_core::bridge::WebTransportSendStreamHandle
+                })
+                .map_err(map_wt_error)
+        })
+    }
+
     fn recv_datagram(
         self: Arc<Self>,
     ) -> vertebra_core::bridge::WebTransportFuture<
@@ -179,17 +292,30 @@ impl vertebra_core::bridge::WebTransportSessionOps for WebTransportSession {
 }
 
 #[cfg(feature = "http3")]
-struct WebTransportDispatch<W: ?Sized> {
-    is_ready: Arc<dyn Fn() -> bool + Send + Sync>,
-    on_session: Arc<W>,
+enum WebTransportDispatch<W: ?Sized> {
+    Embedded {
+        is_ready: Arc<dyn Fn() -> bool + Send + Sync>,
+        on_session: Arc<W>,
+    },
+    Shm {
+        shm: Arc<crate::dispatcher::ShmDispatcher>,
+    },
 }
 
 #[cfg(feature = "http3")]
 impl<W: ?Sized> Clone for WebTransportDispatch<W> {
     fn clone(&self) -> Self {
-        Self {
-            is_ready: Arc::clone(&self.is_ready),
-            on_session: Arc::clone(&self.on_session),
+        match self {
+            Self::Embedded {
+                is_ready,
+                on_session,
+            } => Self::Embedded {
+                is_ready: Arc::clone(is_ready),
+                on_session: Arc::clone(on_session),
+            },
+            Self::Shm { shm } => Self::Shm {
+                shm: Arc::clone(shm),
+            },
         }
     }
 }
@@ -329,15 +455,20 @@ where
 }
 
 /// Run the HTTP/3 over QUIC accept loop bridging WebTransport sessions through `BatchBridge`
-/// when `embedded_topology` is `true` (responding `501 Not Implemented` otherwise or when
-/// no embedded sink is attached).
+/// in `Topology::Embedded` or `ShmDispatcher` in `Topology::Shm` (responding `501 Not Implemented`
+/// when no handler or worker is available).
 #[cfg(feature = "http3")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "HTTP/3 bridge entrypoint binds QUIC endpoint, config, dispatcher, and shutdown watch"
+)]
 pub async fn serve_http3_with_bridge<F, Fut, B>(
     endpoint: quinn::Endpoint,
     alt_svc_port: u16,
     cfg: Http3Config,
     max_body_size: usize,
     handler: Arc<F>,
+    dispatcher: Arc<crate::dispatcher::Dispatcher>,
     embedded_topology: bool,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Http3Error>
@@ -346,17 +477,26 @@ where
     Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
     B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
 {
-    let wt_dispatch = embedded_topology.then(|| WebTransportDispatch {
-        is_ready: Arc::new(|| {
-            vertebra_core::bridge::BatchBridge::get()
-                .is_some_and(vertebra_core::bridge::BatchBridge::has_webtransport_sink)
-        }),
-        on_session: Arc::new(|session: WebTransportSession| {
-            if let Some(bridge) = vertebra_core::bridge::BatchBridge::get() {
-                let _ = bridge.submit_webtransport_session(Arc::new(session));
-            }
-        }),
-    });
+    let wt_dispatch: Option<WebTransportDispatch<dyn Fn(WebTransportSession) + Send + Sync>> =
+        if embedded_topology {
+            Some(WebTransportDispatch::Embedded {
+                is_ready: Arc::new(|| {
+                    vertebra_core::bridge::BatchBridge::get()
+                        .is_some_and(vertebra_core::bridge::BatchBridge::has_webtransport_sink)
+                }),
+                on_session: Arc::new(|session: WebTransportSession| {
+                    if let Some(bridge) = vertebra_core::bridge::BatchBridge::get() {
+                        let _ = bridge.submit_webtransport_session(Arc::new(session));
+                    }
+                }),
+            })
+        } else {
+            dispatcher
+                .shm_dispatcher()
+                .map(|shm| WebTransportDispatch::Shm {
+                    shm: Arc::clone(shm),
+                })
+        };
     serve_http3_inner(
         endpoint,
         alt_svc_port,
@@ -383,10 +523,10 @@ where
     F: Fn(Request<Bytes>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
     B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
-    W: Fn(WebTransportSession) + Send + Sync + 'static,
+    W: Fn(WebTransportSession) + Send + Sync + 'static + ?Sized,
 {
     let alt_svc_port = endpoint.local_addr().map(|a| a.port()).unwrap_or(0);
-    let wt_dispatch = wt_handler.map(|on_session| WebTransportDispatch {
+    let wt_dispatch = wt_handler.map(|on_session| WebTransportDispatch::Embedded {
         is_ready: Arc::new(|| true),
         on_session,
     });
@@ -420,7 +560,7 @@ where
     F: Fn(Request<Bytes>, SocketAddr) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
     B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
-    W: Fn(WebTransportSession) + Send + Sync + 'static,
+    W: Fn(WebTransportSession) + Send + Sync + 'static + ?Sized,
 {
     let mut conn_tasks = tokio::task::JoinSet::new();
     if !*shutdown_rx.borrow_and_update() {
@@ -491,6 +631,99 @@ where
 }
 
 #[cfg(feature = "http3")]
+enum H3AcceptPoll {
+    UniOnly,
+    Bidi(Box<h3_quinn::BidiStream<Bytes>>),
+    Closed,
+}
+
+#[cfg(feature = "http3")]
+enum H3AcceptEvent {
+    UniOnly,
+    Request(Box<h3::server::RequestResolver<h3_quinn::Connection, Bytes>>),
+    Closed,
+}
+
+#[cfg(feature = "http3")]
+fn drain_and_dispatch_wt_uni_streams(
+    h3_conn: &mut h3::server::Connection<h3_quinn::Connection, Bytes>,
+    wt_registry: Option<&Arc<WebTransportRegistry>>,
+) {
+    let uni_streams = &mut h3_conn.inner.accepted_streams_mut().wt_uni_streams;
+    if uni_streams.is_empty() {
+        return;
+    }
+    for (wt_sid, mut stream) in uni_streams.drain(..) {
+        let session_id = StreamId::from(wt_sid).into_inner();
+        if let Some(registry) = wt_registry {
+            if !registry.dispatch_uni_stream(session_id, stream) {
+                debug!(session_id, "dropped WebTransport uni stream");
+            }
+        } else {
+            H3RecvStream::stop_sending(&mut stream, h3::error::Code::H3_FRAME_UNEXPECTED.value());
+        }
+    }
+}
+
+#[cfg(feature = "http3")]
+async fn accept_next_h3_event(
+    h3_conn: &mut h3::server::Connection<h3_quinn::Connection, Bytes>,
+) -> Result<H3AcceptEvent, h3::error::ConnectionError> {
+    if !h3_conn
+        .inner
+        .accepted_streams_mut()
+        .wt_uni_streams
+        .is_empty()
+    {
+        return Ok(H3AcceptEvent::UniOnly);
+    }
+    let polled = std::future::poll_fn(|cx| {
+        if !h3_conn
+            .inner
+            .accepted_streams_mut()
+            .wt_uni_streams
+            .is_empty()
+        {
+            return std::task::Poll::Ready(Ok(H3AcceptPoll::UniOnly));
+        }
+        match h3_conn.poll_accept_request_stream(cx) {
+            std::task::Poll::Ready(Ok(Some(s))) => {
+                std::task::Poll::Ready(Ok(H3AcceptPoll::Bidi(Box::new(s))))
+            }
+            std::task::Poll::Ready(Ok(None)) => std::task::Poll::Ready(Ok(H3AcceptPoll::Closed)),
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Pending => {
+                if !h3_conn
+                    .inner
+                    .accepted_streams_mut()
+                    .wt_uni_streams
+                    .is_empty()
+                {
+                    std::task::Poll::Ready(Ok(H3AcceptPoll::UniOnly))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+        }
+    })
+    .await?;
+
+    match polled {
+        H3AcceptPoll::UniOnly => Ok(H3AcceptEvent::UniOnly),
+        H3AcceptPoll::Bidi(stream) => {
+            let frame_stream = h3::frame::FrameStream::new(h3::stream::BufRecvStream::new(*stream));
+            let resolver = h3_conn.create_resolver(frame_stream);
+            h3_conn.inner.send_grease_frame = false;
+            Ok(H3AcceptEvent::Request(Box::new(resolver)))
+        }
+        H3AcceptPoll::Closed => {
+            let _ = h3_conn.shutdown(0).await;
+            Ok(H3AcceptEvent::Closed)
+        }
+    }
+}
+
+#[cfg(feature = "http3")]
 async fn serve_h3_connection<F, Fut, B, W>(
     quic_conn: quinn::Connection,
     alt_svc_port: u16,
@@ -505,6 +738,7 @@ where
     Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
     B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
     W: Fn(WebTransportSession) + Send + Sync + 'static,
+    W: ?Sized,
 {
     let peer_addr = quic_conn.remote_address();
     let raw_quic_conn = quic_conn.clone();
@@ -536,10 +770,12 @@ where
         let _ = h3_conn.shutdown(0).await;
     } else {
         loop {
+            drain_and_dispatch_wt_uni_streams(&mut h3_conn, wt_registry.as_ref());
             tokio::select! {
-                accept_res = h3_conn.accept() => {
+                accept_res = accept_next_h3_event(&mut h3_conn) => {
+                    drain_and_dispatch_wt_uni_streams(&mut h3_conn, wt_registry.as_ref());
                     match accept_res {
-                        Ok(Some(mut resolver)) => {
+                        Ok(H3AcceptEvent::Request(resolver)) => {
                             let handler = Arc::clone(&handler);
                             let wt_dispatch = wt_dispatch.clone();
                             let wt_registry = wt_registry.as_ref().map(Arc::clone);
@@ -549,6 +785,7 @@ where
                             let alt_svc_max_age = cfg.alt_svc_max_age;
                             let wt_enabled = cfg.enable_webtransport;
                             stream_tasks.spawn(async move {
+                                let mut resolver = *resolver;
                                 let first_frame = std::future::poll_fn(|cx| {
                                     resolver.frame_stream.poll_next(cx)
                                 })
@@ -595,6 +832,7 @@ where
                                                 wt_dispatch,
                                                 wt_registry,
                                                 raw_quic_conn,
+                                                peer_addr,
                                                 opener,
                                                 conn_close_rx,
                                             )
@@ -610,6 +848,7 @@ where
                                             alt_svc_max_age,
                                             max_body_size,
                                             handler,
+                                            raw_quic_conn,
                                         )
                                         .await
                                         {
@@ -622,7 +861,8 @@ where
                                 }
                             });
                         }
-                        Ok(None) => break,
+                        Ok(H3AcceptEvent::UniOnly) => continue,
+                        Ok(H3AcceptEvent::Closed) => break,
                         Err(e) => {
                             debug!(error = %e, "HTTP/3 accept loop terminated");
                             break;
@@ -670,6 +910,33 @@ where
 }
 
 #[cfg(feature = "http3")]
+async fn send_wt_error_response(
+    stream: &mut h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    status: StatusCode,
+    alt_svc_port: u16,
+    alt_svc_max_age: u64,
+) -> Result<(), Http3Error> {
+    let mut resp = Response::builder()
+        .status(status)
+        .body(())
+        .map_err(|e| Http3Error::H3(e.to_string()))?;
+    inject_alt_svc_header(resp.headers_mut(), alt_svc_port, alt_svc_max_age);
+    stream
+        .send_response(resp)
+        .await
+        .map_err(|e| Http3Error::H3(e.to_string()))?;
+    stream
+        .finish()
+        .await
+        .map_err(|e| Http3Error::H3(e.to_string()))?;
+    Ok(())
+}
+
+#[cfg(feature = "http3")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "CONNECT handler wires HTTP/3 stream, registry, dispatcher, and peer socket coordinates"
+)]
 async fn handle_webtransport_connect<W>(
     req: Request<()>,
     mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
@@ -679,90 +946,190 @@ async fn handle_webtransport_connect<W>(
     wt_dispatch: Option<WebTransportDispatch<W>>,
     wt_registry: Option<Arc<WebTransportRegistry>>,
     quic_conn: quinn::Connection,
+    peer_addr: SocketAddr,
     opener: h3_quinn::OpenStreams,
     mut conn_close_rx: watch::Receiver<bool>,
 ) -> Result<(), Http3Error>
 where
     W: Fn(WebTransportSession) + Send + Sync + 'static,
+    W: ?Sized,
 {
-    let (Some(dispatch), Some(registry)) = (
-        wt_enabled
-            .then_some(wt_dispatch)
-            .flatten()
-            .filter(|d| (d.is_ready)()),
-        wt_registry,
-    ) else {
+    let (Some(dispatch), Some(registry)) =
+        (wt_enabled.then_some(wt_dispatch).flatten(), wt_registry)
+    else {
         warn!(
             session_id = stream.id().into_inner(),
             wt_enabled,
-            "WebTransport CONNECT rejected with 501 Not Implemented: disabled, Shm topology, or no embedded sink attached"
+            "WebTransport CONNECT rejected with 501 Not Implemented: WebTransport disabled or unconfigured"
         );
-        let mut resp = Response::builder()
-            .status(StatusCode::NOT_IMPLEMENTED)
-            .body(())
-            .map_err(|e| Http3Error::H3(e.to_string()))?;
-        inject_alt_svc_header(resp.headers_mut(), alt_svc_port, alt_svc_max_age);
-        stream
-            .send_response(resp)
-            .await
-            .map_err(|e| Http3Error::H3(e.to_string()))?;
-        stream
-            .finish()
-            .await
-            .map_err(|e| Http3Error::H3(e.to_string()))?;
-        return Ok(());
+        return send_wt_error_response(
+            &mut stream,
+            StatusCode::NOT_IMPLEMENTED,
+            alt_svc_port,
+            alt_svc_max_age,
+        )
+        .await;
     };
+
+    if let WebTransportDispatch::Embedded { ref is_ready, .. } = dispatch
+        && !is_ready()
+    {
+        warn!(
+            session_id = stream.id().into_inner(),
+            "WebTransport CONNECT rejected with 501 Not Implemented: no embedded sink attached"
+        );
+        return send_wt_error_response(
+            &mut stream,
+            StatusCode::NOT_IMPLEMENTED,
+            alt_svc_port,
+            alt_svc_max_age,
+        )
+        .await;
+    }
 
     let session_id = stream.id().into_inner();
     let Some(registration) = registry.register(session_id) else {
-        let mut resp = Response::builder()
-            .status(StatusCode::SERVICE_UNAVAILABLE)
-            .body(())
-            .map_err(|e| Http3Error::H3(e.to_string()))?;
-        inject_alt_svc_header(resp.headers_mut(), alt_svc_port, alt_svc_max_age);
-        stream
-            .send_response(resp)
-            .await
-            .map_err(|e| Http3Error::H3(e.to_string()))?;
-        stream
-            .finish()
-            .await
-            .map_err(|e| Http3Error::H3(e.to_string()))?;
-        return Ok(());
+        return send_wt_error_response(
+            &mut stream,
+            StatusCode::SERVICE_UNAVAILABLE,
+            alt_svc_port,
+            alt_svc_max_age,
+        )
+        .await;
     };
 
     let closed_flag = Arc::clone(&registration.closed);
-    let resp = Response::builder()
-        .status(StatusCode::OK)
-        .body(())
-        .map_err(|e| Http3Error::H3(e.to_string()))?;
-    if let Err(e) = stream.send_response(resp).await {
-        registry.deregister(session_id);
-        return Err(Http3Error::H3(e.to_string()));
-    }
-
-    let path = req
+    let path_and_query = req
         .uri()
         .path_and_query()
-        .map(|pq| pq.as_str().to_string())
-        .unwrap_or_else(|| "/".to_string());
-    let headers = req
+        .cloned()
+        .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/"));
+    let path = path_and_query.as_str().to_string();
+    let headers: Vec<(Vec<u8>, Vec<u8>)> = req
         .headers()
         .iter()
         .map(|(k, v)| (k.as_str().as_bytes().to_vec(), v.as_bytes().to_vec()))
         .collect();
+
     let (close_tx, mut close_rx) = oneshot::channel::<CloseCommand>();
-    let session = WebTransportSession::new(
-        session_id,
-        path,
-        headers,
-        registration,
-        quic_conn,
-        opener,
-        Arc::clone(&registry),
-        close_tx,
-    );
-    (dispatch.on_session)(session);
+    let mut shm_bridge_handle: Option<tokio::task::JoinHandle<()>> = None;
+
+    match dispatch {
+        WebTransportDispatch::Embedded { on_session, .. } => {
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .body(())
+                .map_err(|e| Http3Error::H3(e.to_string()))?;
+            if let Err(e) = stream.send_response(resp).await {
+                registry.deregister(session_id);
+                return Err(Http3Error::H3(e.to_string()));
+            }
+            let session = WebTransportSession::new(
+                session_id,
+                path,
+                headers,
+                registration,
+                quic_conn,
+                opener,
+                Arc::clone(&registry),
+                close_tx,
+            );
+            (on_session)(session);
+        }
+        WebTransportDispatch::Shm { shm } => {
+            let Some(home_worker) = crate::wt_shm::select_wt_home_worker(&shm) else {
+                registry.deregister(session_id);
+                return send_wt_error_response(
+                    &mut stream,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    alt_svc_port,
+                    alt_svc_max_age,
+                )
+                .await;
+            };
+            let open_res = crate::wt_shm::dispatch_wt_open(
+                &shm,
+                home_worker,
+                &path_and_query,
+                &headers,
+                session_id,
+                peer_addr,
+            )
+            .await;
+            let (wt_conn_id, open_resp) = match open_res {
+                Ok(pair) => pair,
+                Err(crate::wt_shm::WtDispatchErr::Unavailable) => {
+                    registry.deregister(session_id);
+                    return send_wt_error_response(
+                        &mut stream,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        alt_svc_port,
+                        alt_svc_max_age,
+                    )
+                    .await;
+                }
+                Err(crate::wt_shm::WtDispatchErr::Timeout) => {
+                    registry.deregister(session_id);
+                    return send_wt_error_response(
+                        &mut stream,
+                        StatusCode::GATEWAY_TIMEOUT,
+                        alt_svc_port,
+                        alt_svc_max_age,
+                    )
+                    .await;
+                }
+            };
+            if open_resp.status != StatusCode::OK.as_u16() {
+                registry.deregister(session_id);
+                let reject_status =
+                    StatusCode::from_u16(open_resp.status).unwrap_or(StatusCode::NOT_IMPLEMENTED);
+                return send_wt_error_response(
+                    &mut stream,
+                    reject_status,
+                    alt_svc_port,
+                    alt_svc_max_age,
+                )
+                .await;
+            }
+            let Some(frame_receiver) = open_resp.stream_rx else {
+                registry.deregister(session_id);
+                return send_wt_error_response(
+                    &mut stream,
+                    StatusCode::BAD_GATEWAY,
+                    alt_svc_port,
+                    alt_svc_max_age,
+                )
+                .await;
+            };
+
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .body(())
+                .map_err(|e| Http3Error::H3(e.to_string()))?;
+            if let Err(e) = stream.send_response(resp).await {
+                registry.deregister(session_id);
+                return Err(Http3Error::H3(e.to_string()));
+            }
+            let session = Arc::new(WebTransportSession::new(
+                session_id,
+                path,
+                headers,
+                registration,
+                quic_conn,
+                opener,
+                Arc::clone(&registry),
+                close_tx,
+            ));
+            shm_bridge_handle = Some(tokio::spawn(crate::wt_shm::run_shm_webtransport_session(
+                session,
+                wt_conn_id,
+                home_worker,
+                path_and_query,
+                shm,
+                frame_receiver,
+            )));
+        }
+    }
 
     if !*conn_close_rx.borrow_and_update() {
         loop {
@@ -801,6 +1168,9 @@ where
     registry.deregister(session_id);
     closed_flag.store(true, Ordering::Release);
     let _ = stream.finish().await;
+    if let Some(handle) = shm_bridge_handle {
+        let _ = handle.await;
+    }
     Ok(())
 }
 
@@ -836,6 +1206,10 @@ async fn send_payload_too_large(
 }
 
 #[cfg(feature = "http3")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "per-stream HTTP/3 handler receives connection close monitors directly"
+)]
 async fn handle_h3_request_with_peer<F, Fut, B>(
     req: Request<()>,
     mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
@@ -844,6 +1218,7 @@ async fn handle_h3_request_with_peer<F, Fut, B>(
     alt_svc_max_age: u64,
     max_body_size: usize,
     handler: Arc<F>,
+    quic_conn: quinn::Connection,
 ) -> Result<(), Http3Error>
 where
     F: Fn(Request<Bytes>, SocketAddr) -> Fut + Send + Sync + 'static,
@@ -875,7 +1250,11 @@ where
     }
 
     let full_req = Request::from_parts(parts, body_buf.freeze());
-    let resp = handler(full_req, peer_addr).await;
+    let resp = tokio::select! {
+        biased;
+        _ = quic_conn.closed() => return Ok(()),
+        resp = handler(full_req, peer_addr) => resp,
+    };
     let (mut resp_parts, resp_body) = resp.into_parts();
     strip_hop_by_hop_headers(&mut resp_parts.headers);
     inject_alt_svc_header(&mut resp_parts.headers, alt_svc_port, alt_svc_max_age);
@@ -899,30 +1278,36 @@ where
                 }
             }
         }
-        Either::Right(mut streaming) => {
-            while let Some(Ok(frame)) = streaming.frame().await {
-                match frame.into_data() {
-                    Ok(data) => {
-                        if !data.is_empty() {
-                            stream
-                                .send_data(data)
-                                .await
-                                .map_err(|e| Http3Error::H3(e.to_string()))?;
-                        }
+        Either::Right(mut streaming) => loop {
+            let next_frame = tokio::select! {
+                biased;
+                _ = quic_conn.closed() => return Ok(()),
+                maybe_frame = streaming.frame() => maybe_frame,
+            };
+            let Some(Ok(frame)) = next_frame else {
+                break;
+            };
+            match frame.into_data() {
+                Ok(data) => {
+                    if !data.is_empty() {
+                        stream
+                            .send_data(data)
+                            .await
+                            .map_err(|e| Http3Error::H3(e.to_string()))?;
                     }
-                    Err(frame) => {
-                        if let Ok(trailers) = frame.into_trailers()
-                            && !trailers.is_empty()
-                        {
-                            stream
-                                .send_trailers(trailers)
-                                .await
-                                .map_err(|e| Http3Error::H3(e.to_string()))?;
-                        }
+                }
+                Err(frame) => {
+                    if let Ok(trailers) = frame.into_trailers()
+                        && !trailers.is_empty()
+                    {
+                        stream
+                            .send_trailers(trailers)
+                            .await
+                            .map_err(|e| Http3Error::H3(e.to_string()))?;
                     }
                 }
             }
-        }
+        },
     }
 
     stream

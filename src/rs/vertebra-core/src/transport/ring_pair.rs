@@ -15,7 +15,7 @@
 //! ```
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[cfg(unix)]
 use std::os::fd::RawFd;
@@ -850,9 +850,9 @@ const fn closed_stream_offset(request_layout_size: usize) -> usize {
     request_layout_size.next_multiple_of(CLOSED_STREAM_HEADER_BYTES)
 }
 
-/// Total request-region size: the request ring layout followed by the closed-stream ring.
+/// Total request-region size: the request ring layout, closed-stream ring, and stream-credit ring.
 const fn request_region_size(request_layout_size: usize) -> usize {
-    closed_stream_offset(request_layout_size) + CLOSED_STREAM_RING_BYTES
+    stream_credit_offset(request_layout_size) + STREAM_CREDIT_RING_BYTES
 }
 
 /// Single-producer single-consumer ring of closed response-stream request ids.
@@ -937,6 +937,153 @@ impl ClosedStreamRing {
     }
 }
 
+/// Capacity of the per-worker stream-credit ring, in `(request_id, credits)` grants.
+pub const STREAM_CREDIT_RING_CAPACITY: usize = 2048;
+
+const STREAM_CREDIT_HEADER_BYTES: usize = 384;
+const STREAM_CREDIT_TAIL_OFFSET: usize = 128;
+const STREAM_CREDIT_SLEEPING_OFFSET: usize = 256;
+const STREAM_CREDIT_QUEUE_DEPTH_OFFSET: usize = 320;
+const STREAM_CREDIT_SLOT_BYTES: usize = 2 * std::mem::size_of::<u64>();
+const STREAM_CREDIT_RING_BYTES: usize =
+    STREAM_CREDIT_HEADER_BYTES + STREAM_CREDIT_RING_CAPACITY * STREAM_CREDIT_SLOT_BYTES;
+
+/// Byte offset of the stream-credit ring inside the request ring's shared region.
+const fn stream_credit_offset(request_layout_size: usize) -> usize {
+    (closed_stream_offset(request_layout_size) + CLOSED_STREAM_RING_BYTES).next_multiple_of(128)
+}
+
+/// Single-producer single-consumer ring of per-stream flow-control credit grants
+/// plus shared control-plane state (`control_sleeping` and configured `stream_queue_depth`).
+///
+/// The supervisor pushes `(request_id, credits)` grants as HTTP clients drain buffered
+/// response frames; the worker's control watcher drains them and wakes paused stream
+/// producers. Lives after `ClosedStreamRing` inside `req_region`.
+pub struct StreamCreditRing {
+    region: Arc<ShmRegion>,
+    offset: usize,
+}
+
+impl StreamCreditRing {
+    fn new(region: Arc<ShmRegion>, request_layout_size: usize) -> Result<Self, RingPairError> {
+        let offset = stream_credit_offset(request_layout_size);
+        if region.len() < offset + STREAM_CREDIT_RING_BYTES {
+            return Err(RingPairError::Channel(ChannelError::InvalidLayout));
+        }
+        Ok(Self { region, offset })
+    }
+
+    #[inline]
+    fn counter64(&self, at: usize) -> &AtomicU64 {
+        // SAFETY: `new` verified the region covers `offset + STREAM_CREDIT_RING_BYTES`;
+        // `offset` and `at` are multiples of 8, so the pointer is aligned for `AtomicU64`,
+        // and the mapping outlives `self` through the held `Arc<ShmRegion>`.
+        unsafe { &*(self.region.as_ptr().add(self.offset + at) as *const AtomicU64) }
+    }
+
+    #[inline]
+    fn counter32(&self, at: usize) -> &AtomicU32 {
+        // SAFETY: `new` verified the region covers `offset + STREAM_CREDIT_RING_BYTES`;
+        // `offset` and `at` are multiples of 64, so the pointer is aligned for `AtomicU32`,
+        // and the mapping outlives `self` through the held `Arc<ShmRegion>`.
+        unsafe { &*(self.region.as_ptr().add(self.offset + at) as *const AtomicU32) }
+    }
+
+    #[inline]
+    fn slot(&self, index: u64) -> (&AtomicU64, &AtomicU64) {
+        let slot = (index as usize) % STREAM_CREDIT_RING_CAPACITY;
+        let base = STREAM_CREDIT_HEADER_BYTES + slot * STREAM_CREDIT_SLOT_BYTES;
+        (
+            self.counter64(base),
+            self.counter64(base + std::mem::size_of::<u64>()),
+        )
+    }
+
+    /// Append `(request_id, credits)`; returns `false` when the ring is full. One producer at a time.
+    pub fn push(&self, request_id: u64, credits: u64) -> bool {
+        if credits == 0 {
+            return true;
+        }
+        let tail = self
+            .counter64(STREAM_CREDIT_TAIL_OFFSET)
+            .load(Ordering::Relaxed);
+        let head = self.counter64(0).load(Ordering::Acquire);
+        if tail.wrapping_sub(head) >= STREAM_CREDIT_RING_CAPACITY as u64 {
+            return false;
+        }
+        let (id_slot, credit_slot) = self.slot(tail);
+        id_slot.store(request_id, Ordering::Relaxed);
+        credit_slot.store(credits, Ordering::Relaxed);
+        self.counter64(STREAM_CREDIT_TAIL_OFFSET)
+            .store(tail.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    /// Move every queued `(request_id, credits)` pair into `into`, oldest first. One consumer at a time.
+    pub fn drain(&self, into: &mut Vec<(u64, u64)>) {
+        let head = self.counter64(0).load(Ordering::Relaxed);
+        let tail = self
+            .counter64(STREAM_CREDIT_TAIL_OFFSET)
+            .load(Ordering::Acquire);
+        if head == tail {
+            return;
+        }
+        let mut index = head;
+        while index != tail {
+            let (id_slot, credit_slot) = self.slot(index);
+            into.push((
+                id_slot.load(Ordering::Relaxed),
+                credit_slot.load(Ordering::Relaxed),
+            ));
+            index = index.wrapping_add(1);
+        }
+        self.counter64(0).store(tail, Ordering::Release);
+    }
+
+    /// Return `true` when no credit grant is queued.
+    pub fn is_empty(&self) -> bool {
+        self.counter64(0).load(Ordering::Acquire)
+            == self
+                .counter64(STREAM_CREDIT_TAIL_OFFSET)
+                .load(Ordering::Acquire)
+    }
+
+    /// Configure the per-stream staging queue depth communicated to the worker.
+    pub fn set_stream_queue_depth(&self, depth: usize) {
+        let clamped = u32::try_from(depth.max(1)).unwrap_or(u32::MAX);
+        self.counter32(STREAM_CREDIT_QUEUE_DEPTH_OFFSET)
+            .store(clamped, Ordering::Release);
+    }
+
+    /// Read the configured per-stream staging queue depth (defaults to 64 if unset).
+    pub fn stream_queue_depth(&self) -> usize {
+        let val = self
+            .counter32(STREAM_CREDIT_QUEUE_DEPTH_OFFSET)
+            .load(Ordering::Acquire);
+        if val == 0 { 64 } else { val as usize }
+    }
+
+    #[inline]
+    fn set_sleeping(&self, sleeping: bool) {
+        self.counter32(STREAM_CREDIT_SLEEPING_OFFSET)
+            .store(u32::from(sleeping), Ordering::Release);
+    }
+
+    #[inline]
+    fn is_sleeping(&self) -> bool {
+        self.counter32(STREAM_CREDIT_SLEEPING_OFFSET)
+            .load(Ordering::Acquire)
+            != 0
+    }
+
+    fn reset(&self) {
+        self.counter64(0).store(0, Ordering::Release);
+        self.counter64(STREAM_CREDIT_TAIL_OFFSET)
+            .store(0, Ordering::Release);
+        self.set_sleeping(false);
+    }
+}
+
 /// Extract the SHM handle from a SpscRing's underlying region.
 #[cfg(unix)]
 fn shm_handle_from_ring(ring: &Arc<SpscRing>) -> Option<RawFd> {
@@ -956,8 +1103,12 @@ pub struct RingPair {
     pub request_notifier: Notifier,
     /// Notifier for response rings (worker signals supervisor).
     pub response_notifier: Notifier,
+    /// Notifier for control events (closed streams and stream credits; supervisor signals worker).
+    pub control_notifier: Notifier,
     /// Closed response-stream ids (supervisor writes, worker reads).
     pub closed_streams: ClosedStreamRing,
+    /// Per-stream credit grants and shared flow-control metadata (supervisor writes, worker reads).
+    pub stream_credits: StreamCreditRing,
     /// Configuration used to create this pair.
     pub config: RingPairConfig,
 }
@@ -974,6 +1125,8 @@ impl RingPair {
             req_layout.total_size,
         ))?);
         let closed_streams = ClosedStreamRing::new(Arc::clone(&req_region), req_layout.total_size)?;
+        let stream_credits = StreamCreditRing::new(Arc::clone(&req_region), req_layout.total_size)?;
+        stream_credits.set_stream_queue_depth(64);
         let pid = std::process::id();
         let epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -986,13 +1139,16 @@ impl RingPair {
         let response_rings = TieredRingSet::create(&config.response_tiers)?;
         let request_notifier = Notifier::new().map_err(RingPairError::Io)?;
         let response_notifier = Notifier::new().map_err(RingPairError::Io)?;
+        let control_notifier = Notifier::new().map_err(RingPairError::Io)?;
 
         Ok(Self {
             request_ring,
             response_rings,
             request_notifier,
             response_notifier,
+            control_notifier,
             closed_streams,
+            stream_credits,
             config,
         })
     }
@@ -1004,6 +1160,10 @@ impl RingPair {
     /// All passed file descriptors must be valid, open shared-memory or eventfd
     /// descriptors initialized with layouts matching `config`.
     #[cfg(unix)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each OS file descriptor for the worker SHM ring pair is passed explicitly"
+    )]
     pub unsafe fn from_inherited(
         config: RingPairConfig,
         req_ring_fd: RawFd,
@@ -1013,8 +1173,10 @@ impl RingPair {
         resp_xlarge_fd: RawFd,
         req_notify_fd: RawFd,
         resp_notify_fd: RawFd,
+        ctrl_notify_fd: RawFd,
         #[cfg(not(target_os = "linux"))] req_notify_write_fd: RawFd,
         #[cfg(not(target_os = "linux"))] resp_notify_write_fd: RawFd,
+        #[cfg(not(target_os = "linux"))] ctrl_notify_write_fd: RawFd,
     ) -> Result<Self, RingPairError> {
         let req_layout = RingLayout::new(
             config.request_slot_size,
@@ -1026,6 +1188,7 @@ impl RingPair {
             ShmRegion::map(req_ring_fd, request_region_size(req_layout.total_size))?
         });
         let closed_streams = ClosedStreamRing::new(Arc::clone(&req_region), req_layout.total_size)?;
+        let stream_credits = StreamCreditRing::new(Arc::clone(&req_region), req_layout.total_size)?;
         // SAFETY: `req_region` was mapped with `req_layout.total_size` and initialized with `req_layout`.
         let request_ring = Arc::new(unsafe { MpmcRing::attach(req_region, req_layout)? });
 
@@ -1046,6 +1209,9 @@ impl RingPair {
         // SAFETY: caller guarantees `resp_notify_fd` is a valid inherited eventfd descriptor.
         #[cfg(target_os = "linux")]
         let response_notifier = unsafe { Notifier::from_raw_fd(resp_notify_fd) };
+        // SAFETY: caller guarantees `ctrl_notify_fd` is a valid inherited eventfd descriptor.
+        #[cfg(target_os = "linux")]
+        let control_notifier = unsafe { Notifier::from_raw_fd(ctrl_notify_fd) };
 
         // SAFETY: caller guarantees `req_notify_fd` and `req_notify_write_fd` are valid inherited pipe FDs.
         #[cfg(not(target_os = "linux"))]
@@ -1055,13 +1221,19 @@ impl RingPair {
         #[cfg(not(target_os = "linux"))]
         let response_notifier =
             unsafe { Notifier::from_raw_fds(resp_notify_fd, resp_notify_write_fd) };
+        // SAFETY: caller guarantees `ctrl_notify_fd` and `ctrl_notify_write_fd` are valid inherited pipe FDs.
+        #[cfg(not(target_os = "linux"))]
+        let control_notifier =
+            unsafe { Notifier::from_raw_fds(ctrl_notify_fd, ctrl_notify_write_fd) };
 
         Ok(Self {
             request_ring,
             response_rings,
             request_notifier,
             response_notifier,
+            control_notifier,
             closed_streams,
+            stream_credits,
             config,
         })
     }
@@ -1082,8 +1254,10 @@ impl RingPair {
             self.response_rings.xlarge.reset();
         }
         self.closed_streams.reset();
+        self.stream_credits.reset();
         let _ = self.request_notifier.clear();
         let _ = self.response_notifier.clear();
+        let _ = self.control_notifier.clear();
     }
 
     #[cfg(unix)]
@@ -1132,10 +1306,13 @@ impl RingPair {
             .total_size,
             req_notify_fd: self.request_notifier.as_raw_fd(),
             resp_notify_fd: self.response_notifier.as_raw_fd(),
+            ctrl_notify_fd: self.control_notifier.as_raw_fd(),
             #[cfg(not(target_os = "linux"))]
             req_notify_write_fd: self.request_notifier.write_fd(),
             #[cfg(not(target_os = "linux"))]
             resp_notify_write_fd: self.response_notifier.write_fd(),
+            #[cfg(not(target_os = "linux"))]
+            ctrl_notify_write_fd: self.control_notifier.write_fd(),
         }
     }
 
@@ -1201,10 +1378,13 @@ impl RingPair {
         let resp_xlarge_fd: RawFd = env_parse("VERTEBRA_RESP_RING_XLARGE_FD")?;
         let req_notify_fd: RawFd = env_parse("VERTEBRA_REQ_NOTIFY_FD")?;
         let resp_notify_fd: RawFd = env_parse("VERTEBRA_RESP_NOTIFY_FD")?;
+        let ctrl_notify_fd: RawFd = env_parse("VERTEBRA_CTRL_NOTIFY_FD")?;
         #[cfg(not(target_os = "linux"))]
         let req_notify_write_fd: RawFd = env_parse("VERTEBRA_REQ_NOTIFY_WRITE_FD")?;
         #[cfg(not(target_os = "linux"))]
         let resp_notify_write_fd: RawFd = env_parse("VERTEBRA_RESP_NOTIFY_WRITE_FD")?;
+        #[cfg(not(target_os = "linux"))]
+        let ctrl_notify_write_fd: RawFd = env_parse("VERTEBRA_CTRL_NOTIFY_WRITE_FD")?;
 
         // SAFETY: child process inherited open ring and notifier FDs configured by the parent supervisor.
         unsafe {
@@ -1217,10 +1397,13 @@ impl RingPair {
                 resp_xlarge_fd,
                 req_notify_fd,
                 resp_notify_fd,
+                ctrl_notify_fd,
                 #[cfg(not(target_os = "linux"))]
                 req_notify_write_fd,
                 #[cfg(not(target_os = "linux"))]
                 resp_notify_write_fd,
+                #[cfg(not(target_os = "linux"))]
+                ctrl_notify_write_fd,
             )
         }
     }
@@ -1270,12 +1453,74 @@ impl RingPair {
     /// Returns `false` when the closed-stream ring is full; the caller keeps the id and
     /// retries. Callers serialize pushes, since the ring has a single producer.
     pub fn push_closed_stream(&self, request_id: u64) -> bool {
-        self.closed_streams.push(request_id)
+        let pushed = self.closed_streams.push(request_id);
+        if pushed {
+            let _ = self.notify_control_if_sleeping();
+        }
+        pushed
     }
 
     /// Move every closed response-stream id the supervisor reported into `into`.
     pub fn drain_closed_streams(&self, into: &mut Vec<u64>) {
         self.closed_streams.drain(into);
+    }
+
+    /// Grant `credits` additional response stream frames for `request_id`.
+    ///
+    /// Returns `false` when the stream-credit ring is full; the caller keeps the grant
+    /// and retries. Callers serialize pushes, since the ring has a single producer.
+    pub fn push_stream_credit(&self, request_id: u64, credits: u64) -> bool {
+        let pushed = self.stream_credits.push(request_id, credits);
+        if pushed {
+            let _ = self.notify_control_if_sleeping();
+        }
+        pushed
+    }
+
+    /// Move every queued `(request_id, credits)` grant into `into`.
+    pub fn drain_stream_credits(&self, into: &mut Vec<(u64, u64)>) {
+        self.stream_credits.drain(into);
+    }
+
+    /// Configure the per-stream staging queue depth shared with the worker.
+    pub fn set_stream_queue_depth(&self, depth: usize) {
+        self.stream_credits.set_stream_queue_depth(depth);
+    }
+
+    /// Return the configured per-stream staging queue depth (defaults to 64).
+    pub fn stream_queue_depth(&self) -> usize {
+        self.stream_credits.stream_queue_depth()
+    }
+
+    /// Arm Dekker sleep on the control rings (`true` when both closed-stream and credit rings are empty).
+    #[inline]
+    pub fn prepare_control_sleep(&self) -> bool {
+        self.stream_credits.set_sleeping(true);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.closed_streams.is_empty() && self.stream_credits.is_empty() {
+            true
+        } else {
+            self.stream_credits.set_sleeping(false);
+            false
+        }
+    }
+
+    /// Cancel Dekker sleep on the control rings.
+    #[inline]
+    pub fn cancel_control_sleep(&self) {
+        self.stream_credits.set_sleeping(false);
+    }
+
+    /// Notify `control_notifier` only if the worker control watcher is sleeping.
+    #[inline]
+    pub fn notify_control_if_sleeping(&self) -> std::io::Result<bool> {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.stream_credits.is_sleeping() {
+            self.control_notifier.notify()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn drain_frames_with<F: FnMut(ResponseFrameView<'_>)>(
@@ -1380,10 +1625,13 @@ pub struct RingPairFds {
     pub resp_xlarge_size: usize,
     pub req_notify_fd: RawFd,
     pub resp_notify_fd: RawFd,
+    pub ctrl_notify_fd: RawFd,
     #[cfg(not(target_os = "linux"))]
     pub req_notify_write_fd: RawFd,
     #[cfg(not(target_os = "linux"))]
     pub resp_notify_write_fd: RawFd,
+    #[cfg(not(target_os = "linux"))]
+    pub ctrl_notify_write_fd: RawFd,
 }
 
 #[cfg(unix)]
@@ -1441,6 +1689,10 @@ impl RingPairFds {
                 "VERTEBRA_RESP_NOTIFY_FD".into(),
                 self.resp_notify_fd.to_string(),
             ),
+            (
+                "VERTEBRA_CTRL_NOTIFY_FD".into(),
+                self.ctrl_notify_fd.to_string(),
+            ),
         ];
         #[cfg(not(target_os = "linux"))]
         {
@@ -1451,6 +1703,10 @@ impl RingPairFds {
             vars.push((
                 "VERTEBRA_RESP_NOTIFY_WRITE_FD".into(),
                 self.resp_notify_write_fd.to_string(),
+            ));
+            vars.push((
+                "VERTEBRA_CTRL_NOTIFY_WRITE_FD".into(),
+                self.ctrl_notify_write_fd.to_string(),
             ));
         }
         vars
@@ -1469,11 +1725,13 @@ impl RingPairFds {
             self.resp_xlarge_fd,
             self.req_notify_fd,
             self.resp_notify_fd,
+            self.ctrl_notify_fd,
         ];
         #[cfg(not(target_os = "linux"))]
         {
             fds.push(self.req_notify_write_fd);
             fds.push(self.resp_notify_write_fd);
+            fds.push(self.ctrl_notify_write_fd);
         }
         fds
     }
@@ -1728,10 +1986,12 @@ mod tests {
         assert!(fds.resp_xlarge_fd >= 0);
         assert!(fds.req_notify_fd >= 0);
         assert!(fds.resp_notify_fd >= 0);
+        assert!(fds.ctrl_notify_fd >= 0);
         #[cfg(not(target_os = "linux"))]
         {
             assert!(fds.req_notify_write_fd >= 0);
             assert!(fds.resp_notify_write_fd >= 0);
+            assert!(fds.ctrl_notify_write_fd >= 0);
         }
         assert!(fds.req_ring_size > 0);
         assert!(fds.resp_small_size > 0);
@@ -1756,10 +2016,12 @@ mod tests {
         assert!(keys.contains(&"VERTEBRA_RESP_RING_XLARGE_FD"));
         assert!(keys.contains(&"VERTEBRA_REQ_NOTIFY_FD"));
         assert!(keys.contains(&"VERTEBRA_RESP_NOTIFY_FD"));
+        assert!(keys.contains(&"VERTEBRA_CTRL_NOTIFY_FD"));
         #[cfg(not(target_os = "linux"))]
         {
             assert!(keys.contains(&"VERTEBRA_REQ_NOTIFY_WRITE_FD"));
             assert!(keys.contains(&"VERTEBRA_RESP_NOTIFY_WRITE_FD"));
+            assert!(keys.contains(&"VERTEBRA_CTRL_NOTIFY_WRITE_FD"));
         }
 
         // Worker ID should be 3
@@ -1783,9 +2045,9 @@ mod tests {
         let pair = RingPair::create(RingPairConfig::default()).expect("create");
         let fds = pair.all_fds();
         #[cfg(target_os = "linux")]
-        assert_eq!(fds.len(), 7); // req_ring + 4 resp tiers + 2 notifiers
+        assert_eq!(fds.len(), 8); // req_ring + 4 resp tiers + 3 notifiers
         #[cfg(not(target_os = "linux"))]
-        assert_eq!(fds.len(), 9); // req_ring + 4 resp tiers + 2 pipe pairs (read + write)
+        assert_eq!(fds.len(), 11); // req_ring + 4 resp tiers + 3 pipe pairs (read + write)
         for fd in &fds {
             assert!(*fd >= 0, "all FDs should be valid");
         }

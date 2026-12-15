@@ -445,8 +445,17 @@ def build_ingress_route_table(
             if not isinstance(target, core.Vertebra) or not _mount_is_isolated(child_app, index, prefix):
                 needs_fallback = True
                 continue
+            opts = child_app.mount_options_at(index)
             nested_prefix = _join_mount_prefix(joined_prefix, prefix)
-            nested_ancestors = (*ancestors, core.MountAncestor(app=target, relative_prefix=prefix))
+            nested_ancestors = (
+                *ancestors,
+                core.MountAncestor(
+                    app=target,
+                    relative_prefix=prefix,
+                    inherit_state=opts.inherit_state,
+                    inherit_before_send=opts.inherit_before_send,
+                ),
+            )
             if _flatten_vertebra(target, nested_prefix, nested_ancestors):
                 needs_fallback = True
 
@@ -454,7 +463,15 @@ def build_ingress_route_table(
 
     for index, (prefix, target, _) in enumerate(app._mounts):
         if isinstance(target, core.Vertebra) and _mount_is_isolated(app, index, prefix):
-            ancestors = (core.MountAncestor(app=target, relative_prefix=prefix),)
+            opts = app.mount_options_at(index)
+            ancestors = (
+                core.MountAncestor(
+                    app=target,
+                    relative_prefix=prefix,
+                    inherit_state=opts.inherit_state,
+                    inherit_before_send=opts.inherit_before_send,
+                ),
+            )
             if not _flatten_vertebra(target, prefix, ancestors):
                 continue
         mounts.append((prefix, index))
@@ -704,6 +721,12 @@ def mount_subapp(
     *,
     protocol: str = "auto",
     lazy: bool = True,
+    include_in_schema: bool = True,
+    inherit_state: bool = True,
+    inherit_before_send: bool = True,
+    inherit_websocket_middleware: bool = True,
+    websocket_middleware: Sequence[Any] = (),
+    tags: Sequence[str] = (),
 ) -> None:
     """Mount a Vertebra, WSGI, ASGI, or RSGI sub-application under a path prefix."""
     norm_prefix = _normalize_mount_prefix(prefix)
@@ -718,7 +741,19 @@ def mount_subapp(
         app._handlers.pop(welcome_id, None)
         app._route_layers.pop(welcome_id, None)
         app._welcome_route_active = False
+    while len(app._mount_options) < len(app._mounts):
+        app._mount_options.append(core.MountOptions())
     app._mounts.append((norm_prefix, resolved_sub_app, protocol))
+    app._mount_options.append(
+        core.MountOptions(
+            include_in_schema=bool(include_in_schema),
+            inherit_state=bool(inherit_state),
+            inherit_before_send=bool(inherit_before_send),
+            inherit_websocket_middleware=bool(inherit_websocket_middleware),
+            websocket_middleware=tuple(websocket_middleware),
+            tags=tuple(tags),
+        )
+    )
 
 
 def register_procedure_and_mount(app: "Vertebra", proc: Procedure, *, prefix: str) -> None:

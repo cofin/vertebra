@@ -44,6 +44,7 @@ def dev(
     log_format: str | None,
     access_log: bool | None,
     access_log_format: str | None,
+    stream_queue_depth: int | None,
     no_reload: bool,
     asgi: bool,
     interface: str,
@@ -95,22 +96,26 @@ def dev(
     ):
         effective_access_log_format = "tty"
 
-    launch_env = ServerLaunchEnv(
-        app_path=resolved_app,
-        host=host,
-        port=port,
-        workers=1,
-        log_level=effective_log_level,
-        log_format=effective_log_format,
-        access_log=effective_access_log,
-        access_log_format=effective_access_log_format,
-        dev=True,
-        native=not asgi,
-        loop=loop,
-        with_workers=effective_with_workers,
-        worker_queues=effective_queues or ("default",),
-        worker_lane_concurrency=effective_lanes,
-    )
+    try:
+        launch_env = ServerLaunchEnv(
+            app_path=resolved_app,
+            host=host,
+            port=port,
+            workers=1,
+            log_level=effective_log_level,
+            log_format=effective_log_format,
+            access_log=effective_access_log,
+            access_log_format=effective_access_log_format,
+            dev=True,
+            native=not asgi,
+            loop=loop,
+            with_workers=effective_with_workers,
+            worker_queues=effective_queues or ("default",),
+            worker_lane_concurrency=effective_lanes,
+            stream_queue_depth=stream_queue_depth,
+        )
+    except ValueError as exc:
+        raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
     env = launch_env.to_environ()
     env["VERTEBRA_DEV_CLIENT_DIR"] = str(Path(__file__).resolve().parents[1] / "server" / "_js" / "bundle")
     resolved_interface = "asgi" if asgi and interface.lower() == "auto" else interface.lower()

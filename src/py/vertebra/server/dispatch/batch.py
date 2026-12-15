@@ -97,11 +97,13 @@ __all__ = (
 _DISCOVERY_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 _REBIND_PARAM_NAMES: frozenset[str] = frozenset({"request", "app", "state"})
 _REBIND_ANNOTATION_TYPES: tuple[type, ...] = (Request, Vertebra, State)
+_EXCLUDED_MOUNT_STATE_KEYS: frozenset[str] = frozenset({"_vertebra_mount_matched", "root_path"})
 _MOUNT_HANDLER_MASK = 0xFFFF_0000_0000_0000
 _MOUNT_INDEX_MASK = 0xFFFF
 _ZPAGES_HANDLER_ID: int = 0xFFFE_0000_0000_0001
 _REALTIME_HANDLER_ID: int = 0xFFFE_0000_0000_0002
 _WEBSOCKET_HANDLER_ID: int = 0xFFFE_0000_0000_0003
+_WEBTRANSPORT_HANDLER_ID: int = 0xFFFE_0000_0000_0005
 _WORKER_MW_SPECIAL: contextvars.ContextVar[list[tuple[Response, Any, int]] | None] = contextvars.ContextVar(
     "_vertebra_worker_mw_special",
     default=None,
@@ -806,6 +808,7 @@ def strip_mount_prefix(
     *,
     handler_id: int | None = None,
     prior_root_path: str = "",
+    inherit_state: bool = True,
 ) -> tuple[Request, str]:
     """Strip a mounted ``Vertebra`` prefix from ``request`` and rebind it to ``child_app``.
 
@@ -819,6 +822,7 @@ def strip_mount_prefix(
         child_app: Mounted ``Vertebra`` application to bind onto the rebuilt request.
         handler_id: Optional handler ID override for the rebuilt request.
         prior_root_path: Concrete root path already stripped by outer mount ancestors.
+        inherit_state: Whether parent ``request.state`` entries propagate into ``child``.
 
     Returns:
         Tuple of ``(child_request, cumulative_root_path)``.
@@ -839,6 +843,10 @@ def strip_mount_prefix(
         client=request.client,
         http_version=request.http_version,
     )
+    if inherit_state and request.state:
+        for key, value in request.state.items():
+            if key not in _EXCLUDED_MOUNT_STATE_KEYS:
+                child.state[key] = value
     cumulative_root = f"{prior_root_path}{concrete}"
     if cumulative_root:
         child.state["root_path"] = cumulative_root
@@ -926,6 +934,14 @@ def compile_flattened_mount_spec(
         bool(mws) or ctx.has_custom_pipeline for _ancestor, mws, ctx in ancestor_configs
     ) or _leaf_needs_request_rebinding(entry.child_callable, leaf_spec)
     if not needs_rebinding:
+        if not entry.ancestors[0].inherit_before_send:
+            return msgspec.structs.replace(leaf_spec, exception_context=ExceptionDispatchContext())
+        if (
+            leaf_spec.exception_context is not None
+            and not leaf_spec.exception_context.has_custom_pipeline
+            and not leaf_spec.exception_context.type_encoders
+        ):
+            return msgspec.structs.replace(leaf_spec, exception_context=None)
         return leaf_spec
 
     leaf_endpoint = _compile_worker_middleware_pipeline((), {entry.handler_id: leaf_spec}, leaf_ctx, executor)
@@ -935,12 +951,14 @@ def compile_flattened_mount_spec(
         ancestor, ancestor_mws, ancestor_ctx = ancestor_configs[idx]
         level_pipeline: NextHandler = compile_middleware_chain(ancestor_mws, next_level) if ancestor_mws else next_level
         is_leaf = idx == last_idx
+        child_inherits_before_send = False if is_leaf else ancestor_configs[idx + 1][0].inherit_before_send
 
         def _make_ancestor_step(
             bound_ancestor: MountAncestor,
             bound_pipeline: "NextHandler",
             bound_ctx: ExceptionDispatchContext,
             bound_is_leaf: bool,
+            bound_child_before_send: bool,
         ) -> "NextHandler":
             async def _ancestor_step(req: Request) -> Response:
                 raw_prior = req.state.get("root_path", "")
@@ -951,6 +969,7 @@ def compile_flattened_mount_spec(
                     bound_ancestor.app,
                     handler_id=entry.handler_id,
                     prior_root_path=prior_root,
+                    inherit_state=bound_ancestor.inherit_state,
                 )
                 try:
                     response = await bound_pipeline(child_req)
@@ -972,7 +991,7 @@ def compile_flattened_mount_spec(
                         "Response",
                         await handle_exception_async(exc, child_req, bound_ctx, coerce_response=coercer),
                     )
-                if not bound_is_leaf and bound_ctx.before_send:
+                if not bound_is_leaf and bound_child_before_send and bound_ctx.before_send:
                     response = cast(
                         "Response",
                         await apply_before_send_async(response, child_req, bound_ctx.before_send),
@@ -981,7 +1000,13 @@ def compile_flattened_mount_spec(
 
             return _ancestor_step
 
-        next_level = _make_ancestor_step(ancestor, level_pipeline, ancestor_ctx, is_leaf)
+        next_level = _make_ancestor_step(
+            ancestor,
+            level_pipeline,
+            ancestor_ctx,
+            is_leaf,
+            child_inherits_before_send,
+        )
 
     outer_chain = next_level
 
@@ -1025,5 +1050,5 @@ def compile_flattened_mount_spec(
         sync_to_thread=False,
         status_code=leaf_spec.status_code,
         content_type=_DEFAULT_CONTENT_TYPE,
-        exception_context=None,
+        exception_context=None if entry.ancestors[0].inherit_before_send else ExceptionDispatchContext(),
     )

@@ -1,5 +1,5 @@
 use super::stream::{
-    StreamFramePart, closed_streams, default_max_stream_frame_payload, for_each_stream_chunk,
+    StreamFramePart, default_max_stream_frame_payload, for_each_stream_chunk,
     max_stream_frame_payload, submit_shm_stream_frames, validate_stream_headers,
 };
 use super::{INLINE_SUBMIT_THRESHOLD, SHM_RESPONSE_LOCK, SHM_TRANSPORT, capture};
@@ -310,11 +310,7 @@ impl ResponseSubmitter {
             return Ok(StreamDelivery::Accepted);
         }
         if let Some(transport) = SHM_TRANSPORT.get() {
-            if closed_streams::reported_closed(request_id) {
-                return Ok(StreamDelivery::Closed);
-            }
-            submit_shm_stream_frames(py, transport, request_id, status, frames)?;
-            return Ok(StreamDelivery::Accepted);
+            return submit_shm_stream_frames(py, transport, request_id, status, frames);
         }
 
         let bridge = BatchBridge::get().ok_or_else(|| {

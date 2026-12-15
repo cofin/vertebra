@@ -26,8 +26,9 @@ use vertebra_http::payload::PayloadLimits;
 use vertebra_http::routing::{RouteTable, Router};
 use vertebra_http::server;
 use vertebra_http::webtransport::{
-    WEBTRANSPORT_BI_STREAM_TYPE, WebTransportSession, decode_quarter_stream_datagram,
-    decode_varint, encode_bidi_stream_header, encode_quarter_stream_datagram,
+    WEBTRANSPORT_BI_STREAM_TYPE, WEBTRANSPORT_UNI_STREAM_TYPE, WebTransportSession,
+    decode_quarter_stream_datagram, decode_varint, encode_bidi_stream_header,
+    encode_quarter_stream_datagram, encode_uni_stream_header,
 };
 
 async fn connect_h3_client(
@@ -1365,4 +1366,746 @@ async fn test_server_webtransport_connect_guards_shm_and_bridges_embedded_sink()
         .expect("server must shut down cleanly")
         .unwrap();
     let _ = driver_task.await;
+}
+
+#[tokio::test]
+async fn http3_disconnect_drops_streaming_response_body_promptly() {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let cert_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    let key_pair = rcgen::KeyPair::generate().unwrap();
+    let cert = cert_params.self_signed(&key_pair).unwrap();
+    let cert_der = rustls::pki_types::CertificateDer::from(cert.der().to_vec());
+    let key_der = rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap();
+
+    let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .unwrap();
+    tls_config.alpn_protocols = vec![b"h3".to_vec()];
+
+    let h3_cfg = Http3Config {
+        enabled: true,
+        alt_svc_max_age: 86_400,
+        max_concurrent_bidi_streams: 128,
+        keep_alive_interval_ms: 5_000,
+        ..Default::default()
+    };
+
+    let quic_server_config = build_quic_server_config(tls_config, &h3_cfg).unwrap();
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let endpoint = quinn::Endpoint::server(quic_server_config, bind_addr).unwrap();
+    let local_addr = endpoint.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+    let dropped_tx = Arc::new(std::sync::Mutex::new(Some(dropped_tx)));
+    let handler = Arc::new(move |_req: Request<Bytes>| {
+        let dropped_tx = Arc::clone(&dropped_tx);
+        async move {
+            let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Ok(Frame::data(Bytes::from_static(b"first-chunk"))))
+                    .await;
+                tx.closed().await;
+                if let Some(signal) = dropped_tx.lock().unwrap().take() {
+                    let _ = signal.send(());
+                }
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/plain")
+                .body(Either::Right(FrameReceiver::new(rx)))
+                .unwrap()
+        }
+    });
+
+    let server_task = tokio::spawn(async move {
+        serve_http3_endpoint(
+            endpoint,
+            local_addr.port(),
+            h3_cfg,
+            16,
+            handler,
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
+    });
+
+    let (client_endpoint, mut send_req, driver_task) =
+        connect_h3_client(local_addr, cert_der.as_ref()).await;
+    let req = Request::builder()
+        .method("GET")
+        .uri("https://localhost/slow-stream")
+        .body(())
+        .unwrap();
+    let mut h3_stream = send_req.send_request(req).await.unwrap();
+    h3_stream.finish().await.unwrap();
+
+    let resp = h3_stream.recv_response().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let first = h3_stream.recv_data().await.unwrap().unwrap();
+    use bytes::Buf as _;
+    let mut first_buf = first;
+    assert_eq!(
+        first_buf.copy_to_bytes(first_buf.remaining()).as_ref(),
+        b"first-chunk"
+    );
+
+    drop(h3_stream);
+    drop(send_req);
+    client_endpoint.close(0u32.into(), b"client-disconnect");
+
+    tokio::time::timeout(Duration::from_millis(250), dropped_rx)
+        .await
+        .expect("HTTP/3 QUIC disconnect must drop streaming FrameReceiver promptly")
+        .unwrap();
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+    let _ = driver_task.await;
+}
+
+async fn accept_wt_uni_stream(
+    conn: &quinn::Connection,
+    session_id: u64,
+    retained_ctrl_streams: &mut Vec<quinn::RecvStream>,
+) -> quinn::RecvStream {
+    async fn read_quic_varint(recv: &mut quinn::RecvStream) -> u64 {
+        let mut first = [0u8; 1];
+        recv.read_exact(&mut first).await.unwrap();
+        let len = 1usize << (first[0] >> 6);
+        let mut raw = [0u8; 8];
+        raw[8 - len] = first[0] & 0x3f;
+        if len > 1 {
+            recv.read_exact(&mut raw[(8 - len + 1)..]).await.unwrap();
+        }
+        u64::from_be_bytes(raw)
+    }
+
+    loop {
+        let mut stream = tokio::time::timeout(Duration::from_secs(3), conn.accept_uni())
+            .await
+            .expect("uni stream accept timed out")
+            .unwrap();
+        let stream_type = read_quic_varint(&mut stream).await;
+        if stream_type == WEBTRANSPORT_UNI_STREAM_TYPE {
+            let decoded_sid = read_quic_varint(&mut stream).await;
+            assert_eq!(decoded_sid, session_id);
+            return stream;
+        }
+        retained_ctrl_streams.push(stream);
+    }
+}
+
+async fn connect_webtransport_h3_client_raw_uni(
+    addr: SocketAddr,
+    cert_der: &[u8],
+) -> (
+    quinn::Endpoint,
+    quinn::Connection,
+    h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(cert_der.to_vec()))
+        .unwrap();
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    client_tls.alpn_protocols = vec![b"h3".to_vec()];
+
+    let quic_client_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
+    let mut transport = quinn::TransportConfig::default();
+    transport.datagram_receive_buffer_size(Some(65_536));
+    transport.datagram_send_buffer_size(65_536);
+
+    let mut quinn_client_cfg = quinn::ClientConfig::new(Arc::new(quic_client_cfg));
+    quinn_client_cfg.transport_config(Arc::new(transport));
+
+    let mut client_endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    client_endpoint.set_default_client_config(quinn_client_cfg);
+
+    let conn = client_endpoint
+        .connect(addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let (driver, send_req) = h3::client::builder()
+        .enable_extended_connect(true)
+        .enable_datagram(true)
+        .build(h3_quinn::Connection::new(conn.clone()))
+        .await
+        .unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let driver_task = tokio::spawn(async move {
+        let _keep_alive = driver;
+        let _ = stop_rx.await;
+    });
+    (client_endpoint, conn, send_req, stop_tx, driver_task)
+}
+
+#[tokio::test]
+async fn test_webtransport_unidirectional_streams_roundtrip_and_controls() {
+    let (tls_config, cert_der) = build_test_tls_server_config();
+    let h3_cfg = Http3Config {
+        enabled: true,
+        enable_webtransport: true,
+        max_webtransport_sessions: 16,
+        ..Default::default()
+    };
+    let quic_server_config = build_quic_server_config(tls_config, &h3_cfg).unwrap();
+    let endpoint =
+        quinn::Endpoint::server(quic_server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let local_addr = endpoint.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let stop_tx = Arc::new(std::sync::Mutex::new(Some(stop_tx)));
+    let (reset_go_tx, reset_go_rx) = oneshot::channel::<()>();
+    let reset_go_rx = Arc::new(tokio::sync::Mutex::new(Some(reset_go_rx)));
+
+    let http_handler = Arc::new(|_req: Request<Bytes>| async move {
+        Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Either::<Full<Bytes>, FrameReceiver>::Left(Full::new(
+                Bytes::new(),
+            )))
+            .unwrap()
+    });
+
+    let wt_handler = Arc::new(move |session: WebTransportSession| {
+        let stop_tx = Arc::clone(&stop_tx);
+        let reset_go_rx = Arc::clone(&reset_go_rx);
+        tokio::spawn(async move {
+            let client_uni = session.accept_uni().await.unwrap();
+            let first = client_uni.recv(1024).await.unwrap();
+            let eof = client_uni.recv(1024).await.unwrap();
+            assert!(eof.is_empty());
+
+            let server_uni = session.open_uni().await.unwrap();
+            let mut reply = b"uni-echo:".to_vec();
+            reply.extend_from_slice(&first);
+            server_uni.send(&reply).await.unwrap();
+            server_uni.finish().await.unwrap();
+
+            let stopped_uni = session.accept_uni().await.unwrap();
+            let partial = stopped_uni.recv(1024).await.unwrap();
+            assert_eq!(partial.as_ref(), b"partial");
+            stopped_uni.stop_sending(0x2a).await;
+            if let Some(tx) = stop_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+
+            let reset_uni = session.open_uni().await.unwrap();
+            reset_uni.send(b"before-reset").await.unwrap();
+            if let Some(rx) = reset_go_rx.lock().await.take() {
+                let _ = rx.await;
+            }
+            reset_uni.reset(0x3b).await;
+
+            let _ = session.accept_uni().await;
+        });
+    });
+
+    let server_task = tokio::spawn(async move {
+        serve_http3_with_webtransport(
+            endpoint,
+            h3_cfg,
+            4096,
+            http_handler,
+            Some(wt_handler),
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
+    });
+
+    let (client_endpoint, conn, mut send_req, driver_stop_tx, driver_task) =
+        connect_webtransport_h3_client_raw_uni(local_addr, cert_der.as_ref()).await;
+
+    let mut connect_req = Request::builder()
+        .method(http::Method::CONNECT)
+        .uri("https://localhost/wt-uni")
+        .body(())
+        .unwrap();
+    connect_req
+        .extensions_mut()
+        .insert(h3::ext::Protocol::WEB_TRANSPORT);
+    let mut connect_stream = send_req.send_request(connect_req).await.unwrap();
+    let resp = connect_stream.recv_response().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let session_id = connect_stream.id().into_inner();
+
+    let mut client_uni = conn.open_uni().await.unwrap();
+    let hdr = encode_uni_stream_header(session_id).unwrap();
+    client_uni.write_all(&hdr).await.unwrap();
+    client_uni.write_all(b"hello-uni").await.unwrap();
+    client_uni.finish().unwrap();
+
+    let mut retained_ctrl_streams = Vec::new();
+    let mut srv_uni = accept_wt_uni_stream(&conn, session_id, &mut retained_ctrl_streams).await;
+    let srv_raw = tokio::time::timeout(Duration::from_secs(3), srv_uni.read_to_end(1024))
+        .await
+        .expect("server uni read_to_end must complete")
+        .unwrap();
+    assert_eq!(srv_raw.as_slice(), b"uni-echo:hello-uni");
+
+    let mut client_uni_stop = conn.open_uni().await.unwrap();
+    client_uni_stop.write_all(&hdr[..2]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    client_uni_stop.write_all(&hdr[2..]).await.unwrap();
+    client_uni_stop.write_all(b"partial").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), stop_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let stop_res = tokio::time::timeout(Duration::from_secs(3), client_uni_stop.stopped())
+        .await
+        .expect("client must observe stop_sending")
+        .unwrap();
+    assert!(stop_res.is_some());
+
+    let mut srv_uni_reset =
+        accept_wt_uni_stream(&conn, session_id, &mut retained_ctrl_streams).await;
+    let mut prefix_buf = [0u8; 12];
+    srv_uni_reset.read_exact(&mut prefix_buf).await.unwrap();
+    assert_eq!(&prefix_buf, b"before-reset");
+    let _ = reset_go_tx.send(());
+    let reset_err = tokio::time::timeout(Duration::from_secs(3), srv_uni_reset.read_to_end(1024))
+        .await
+        .expect("reset server uni read_to_end must complete")
+        .expect_err("reset server uni stream must yield ReadError::Reset");
+    assert_eq!(
+        reset_err,
+        quinn::ReadToEndError::Read(quinn::ReadError::Reset(0x3bu32.into()))
+    );
+
+    drop(connect_stream);
+    drop(send_req);
+    let _ = driver_stop_tx.send(());
+    let _ = shutdown_tx.send(true);
+    client_endpoint.close(0u32.into(), b"done");
+    tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server must shut down cleanly")
+        .unwrap();
+    let _ = driver_task.await;
+}
+
+#[tokio::test]
+async fn test_server_webtransport_shm_multiworker_streams_and_datagrams() {
+    use std::collections::{HashMap, HashSet};
+    use tokio_util::sync::CancellationToken;
+    use vertebra_core::ipc::{FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING};
+    use vertebra_core::router::WEBTRANSPORT_HANDLER_ID;
+    use vertebra_core::transport::Transport;
+    use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
+    use vertebra_core::webtransport_ipc::{
+        WT_OUT_OPEN_BI, WT_OUT_OPEN_UNI, WtInboundOp, decode_wt_in_op, encode_wt_out_close,
+        encode_wt_out_datagram, encode_wt_out_open_stream, encode_wt_out_stream_data,
+    };
+    use vertebra_http::dispatcher::ShmDispatcher;
+    use vertebra_http::dispatcher::shm_reader::ResponseReaderRegistry;
+
+    struct WorkerSession {
+        open_request_id: u64,
+        bidi_streams: HashSet<u64>,
+        uni_buffers: HashMap<u64, Vec<u8>>,
+        pending_uni_reply: Option<Vec<u8>>,
+    }
+
+    fn spawn_mock_wt_shm_worker(
+        pair: Arc<RingPair>,
+        worker_idx: usize,
+        handled_by: Arc<std::sync::Mutex<Vec<(usize, String)>>>,
+        shutdown: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::task::spawn_blocking(move || {
+            let transport = Transport::new_shared_memory(pair);
+            let mut sessions: HashMap<u64, WorkerSession> = HashMap::new();
+            let mut uni_seq: u64 = 1;
+            let mut bi_seq: u64 = 1;
+            let mut uni_req_to_conn: HashMap<u64, u64> = HashMap::new();
+            let mut bi_req_to_conn: HashMap<u64, u64> = HashMap::new();
+
+            while !shutdown.is_cancelled() {
+                let Some(batch) = transport.poll_batch(Duration::from_millis(20)) else {
+                    continue;
+                };
+                for idx in 0..batch.len() {
+                    let node = batch.node(idx);
+                    if node.handler_id != WEBTRANSPORT_HANDLER_ID {
+                        let _ =
+                            transport.send_response_blocking(node.correlation_id, 404, b"", b"");
+                        let _ = transport.notify_response();
+                        continue;
+                    }
+                    let req_id = node.correlation_id;
+                    let path = batch.path(idx).to_string();
+                    let body = batch.body(idx);
+                    match decode_wt_in_op(body) {
+                        Some(WtInboundOp::Open { wt_conn_id, .. }) => {
+                            handled_by.lock().unwrap().push((worker_idx, path.clone()));
+                            if path == "/wt-reject" {
+                                let _ = transport.send_response_blocking(
+                                    req_id,
+                                    501,
+                                    b"",
+                                    b"Not Implemented",
+                                );
+                                let _ = transport.notify_response();
+                                continue;
+                            }
+                            let _ = transport.send_stream_frame_blocking(
+                                req_id,
+                                200,
+                                FLAG_STREAMING | FLAG_HEADERS_SENT,
+                                b"",
+                                b"",
+                            );
+                            let _ = transport.notify_response();
+                            sessions.insert(
+                                wt_conn_id,
+                                WorkerSession {
+                                    open_request_id: req_id,
+                                    bidi_streams: HashSet::new(),
+                                    uni_buffers: HashMap::new(),
+                                    pending_uni_reply: None,
+                                },
+                            );
+                            bi_seq += 1;
+                            bi_req_to_conn.insert(bi_seq, wt_conn_id);
+                            let open_bi = encode_wt_out_open_stream(WT_OUT_OPEN_BI, bi_seq);
+                            let _ = transport.send_stream_frame_blocking(
+                                req_id,
+                                200,
+                                FLAG_STREAMING,
+                                b"",
+                                &open_bi,
+                            );
+                            let _ = transport.notify_response();
+                        }
+                        Some(WtInboundOp::BiOpen {
+                            wt_conn_id,
+                            stream_id,
+                        }) => {
+                            if let Some(sess) = sessions.get_mut(&wt_conn_id) {
+                                sess.bidi_streams.insert(stream_id);
+                            }
+                            let _ = transport.send_response_blocking(req_id, 204, b"", b"");
+                        }
+                        Some(WtInboundOp::UniOpen {
+                            wt_conn_id,
+                            stream_id,
+                        }) => {
+                            if let Some(sess) = sessions.get_mut(&wt_conn_id) {
+                                sess.uni_buffers.insert(stream_id, Vec::new());
+                            }
+                            let _ = transport.send_response_blocking(req_id, 204, b"", b"");
+                        }
+                        Some(WtInboundOp::StreamData {
+                            wt_conn_id,
+                            stream_id,
+                            fin,
+                            data,
+                        }) => {
+                            if let Some(sess) = sessions.get_mut(&wt_conn_id) {
+                                if sess.bidi_streams.contains(&stream_id) {
+                                    let payload = if data.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        let mut p = b"shm-bi:".to_vec();
+                                        p.extend_from_slice(data);
+                                        p
+                                    };
+                                    let frame = encode_wt_out_stream_data(stream_id, fin, &payload);
+                                    let _ = transport.send_stream_frame_blocking(
+                                        sess.open_request_id,
+                                        200,
+                                        FLAG_STREAMING,
+                                        b"",
+                                        &frame,
+                                    );
+                                    let _ = transport.notify_response();
+                                } else if let Some(buf) = sess.uni_buffers.get_mut(&stream_id) {
+                                    buf.extend_from_slice(data);
+                                    if fin {
+                                        let collected =
+                                            sess.uni_buffers.remove(&stream_id).unwrap_or_default();
+                                        let mut reply = b"shm-uni:".to_vec();
+                                        reply.extend_from_slice(&collected);
+                                        sess.pending_uni_reply = Some(reply);
+                                        uni_seq += 1;
+                                        uni_req_to_conn.insert(uni_seq, wt_conn_id);
+                                        let open_uni =
+                                            encode_wt_out_open_stream(WT_OUT_OPEN_UNI, uni_seq);
+                                        let _ = transport.send_stream_frame_blocking(
+                                            sess.open_request_id,
+                                            200,
+                                            FLAG_STREAMING,
+                                            b"",
+                                            &open_uni,
+                                        );
+                                        let _ = transport.notify_response();
+                                    }
+                                }
+                            }
+                            let _ = transport.send_response_blocking(req_id, 204, b"", b"");
+                        }
+                        Some(WtInboundOp::ServerBiOpened {
+                            wt_conn_id,
+                            req_seq_id,
+                            stream_id,
+                            ok,
+                            ..
+                        }) => {
+                            if ok
+                                && bi_req_to_conn.remove(&req_seq_id) == Some(wt_conn_id)
+                                && let Some(sess) = sessions.get(&wt_conn_id)
+                            {
+                                let frame =
+                                    encode_wt_out_stream_data(stream_id, true, b"shm-srv-bi");
+                                let _ = transport.send_stream_frame_blocking(
+                                    sess.open_request_id,
+                                    200,
+                                    FLAG_STREAMING,
+                                    b"",
+                                    &frame,
+                                );
+                                let _ = transport.notify_response();
+                            }
+                            let _ = transport.send_response_blocking(req_id, 204, b"", b"");
+                        }
+                        Some(WtInboundOp::ServerUniOpened {
+                            wt_conn_id,
+                            req_seq_id,
+                            stream_id,
+                            ok,
+                            ..
+                        }) => {
+                            if ok
+                                && uni_req_to_conn.remove(&req_seq_id) == Some(wt_conn_id)
+                                && let Some(sess) = sessions.get_mut(&wt_conn_id)
+                            {
+                                let data = sess.pending_uni_reply.take().unwrap_or_default();
+                                let frame = encode_wt_out_stream_data(stream_id, true, &data);
+                                let _ = transport.send_stream_frame_blocking(
+                                    sess.open_request_id,
+                                    200,
+                                    FLAG_STREAMING,
+                                    b"",
+                                    &frame,
+                                );
+                                let _ = transport.notify_response();
+                            }
+                            let _ = transport.send_response_blocking(req_id, 204, b"", b"");
+                        }
+                        Some(WtInboundOp::Datagram {
+                            wt_conn_id,
+                            payload,
+                        }) => {
+                            if let Some(sess) = sessions.get(&wt_conn_id) {
+                                let mut reply = b"shm-dg:".to_vec();
+                                reply.extend_from_slice(payload);
+                                let frame = encode_wt_out_datagram(&reply);
+                                let _ = transport.send_stream_frame_blocking(
+                                    sess.open_request_id,
+                                    200,
+                                    FLAG_STREAMING,
+                                    b"",
+                                    &frame,
+                                );
+                                let _ = transport.notify_response();
+                            }
+                            let _ = transport.send_response_blocking(req_id, 204, b"", b"");
+                        }
+                        Some(WtInboundOp::Close { wt_conn_id, .. }) => {
+                            if let Some(sess) = sessions.remove(&wt_conn_id) {
+                                let close = encode_wt_out_close(0, "");
+                                let _ = transport.send_stream_frame_blocking(
+                                    sess.open_request_id,
+                                    200,
+                                    FLAG_STREAMING | FLAG_FINAL,
+                                    b"",
+                                    &close,
+                                );
+                                let _ = transport.notify_response();
+                            }
+                            let _ = transport.send_response_blocking(req_id, 204, b"", b"");
+                        }
+                        Some(WtInboundOp::StreamReset { .. }) | None => {
+                            let _ = transport.send_response_blocking(req_id, 204, b"", b"");
+                        }
+                    }
+                    let _ = transport.notify_response();
+                }
+            }
+        })
+    }
+
+    let pair0 = Arc::new(RingPair::create(RingPairConfig::compact()).unwrap());
+    let pair1 = Arc::new(RingPair::create(RingPairConfig::compact()).unwrap());
+    let shm = ShmDispatcher::new(
+        vec![Arc::clone(&pair0), Arc::clone(&pair1)],
+        64,
+        DEFAULT_STREAM_QUEUE_DEPTH,
+    );
+    let dispatcher = Arc::new(Dispatcher::from_shm(Arc::clone(&shm)));
+    let shm_shutdown = CancellationToken::new();
+    let _shm_drop_guard = shm_shutdown.clone().drop_guard();
+    let readers = ResponseReaderRegistry::spawn_all(
+        vec![Arc::clone(&pair0), Arc::clone(&pair1)],
+        Arc::clone(&dispatcher),
+        shm_shutdown.clone(),
+    );
+    let handled_by = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let w0 = spawn_mock_wt_shm_worker(pair0, 0, Arc::clone(&handled_by), shm_shutdown.clone());
+    let w1 = spawn_mock_wt_shm_worker(pair1, 1, Arc::clone(&handled_by), shm_shutdown.clone());
+
+    let (cert_file, key_file, cert_der) = generate_test_tls_files();
+    let router = Arc::new(Router::from_table(RouteTable::new()).unwrap());
+    let listener = bind_tcp_with_free_udp_twin().await;
+    let addr = listener.local_addr().unwrap();
+    let config = Arc::new(ServerConfig {
+        bind: addr,
+        topology: Topology::Shm,
+        tls: Some(TlsConfig {
+            cert_path: cert_file.path().to_path_buf(),
+            key_path: key_file.path().to_path_buf(),
+            ..Default::default()
+        }),
+        http3: Http3Config {
+            enabled: true,
+            enable_webtransport: true,
+            ..Default::default()
+        },
+        ..ServerConfig::default()
+    });
+
+    let (server_shutdown_tx, server_shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        server::run_with_listener(
+            listener,
+            config,
+            router,
+            dispatcher,
+            Vec::new(),
+            async move {
+                let _ = server_shutdown_rx.await;
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    let (client_endpoint, conn, mut send_req, driver_stop_tx, driver_task) =
+        connect_webtransport_h3_client_raw_uni(addr, cert_der.as_ref()).await;
+
+    let mut reject_req = Request::builder()
+        .method(http::Method::CONNECT)
+        .uri("https://localhost/wt-reject")
+        .body(())
+        .unwrap();
+    reject_req
+        .extensions_mut()
+        .insert(h3::ext::Protocol::WEB_TRANSPORT);
+    let mut reject_stream = send_req.send_request(reject_req).await.unwrap();
+    let reject_resp = reject_stream.recv_response().await.unwrap();
+    assert_eq!(reject_resp.status(), StatusCode::NOT_IMPLEMENTED);
+    drop(reject_stream);
+
+    let mut connect_req = Request::builder()
+        .method(http::Method::CONNECT)
+        .uri("https://localhost/wt-shm")
+        .body(())
+        .unwrap();
+    connect_req
+        .extensions_mut()
+        .insert(h3::ext::Protocol::WEB_TRANSPORT);
+    let mut connect_stream = send_req.send_request(connect_req).await.unwrap();
+    let resp = connect_stream.recv_response().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let session_id = connect_stream.id().into_inner();
+
+    let (_srv_bi_send, mut srv_bi_recv) =
+        tokio::time::timeout(Duration::from_secs(5), conn.accept_bi())
+            .await
+            .expect("SHM server bidi stream must arrive")
+            .unwrap();
+    let srv_bi_raw = srv_bi_recv.read_to_end(1024).await.unwrap();
+    let mut srv_bi_buf = Bytes::from(srv_bi_raw);
+    assert_eq!(
+        decode_varint(&mut srv_bi_buf).unwrap(),
+        WEBTRANSPORT_BI_STREAM_TYPE
+    );
+    assert_eq!(decode_varint(&mut srv_bi_buf).unwrap(), session_id);
+    assert_eq!(srv_bi_buf.as_ref(), b"shm-srv-bi");
+
+    let (mut client_send, mut client_recv) = conn.open_bi().await.unwrap();
+    let bi_hdr = encode_bidi_stream_header(session_id).unwrap();
+    client_send.write_all(&bi_hdr).await.unwrap();
+    client_send.write_all(b"ping").await.unwrap();
+    client_send.finish().unwrap();
+    let bi_echoed = client_recv.read_to_end(1024).await.unwrap();
+    assert_eq!(bi_echoed, b"shm-bi:ping");
+
+    let mut client_uni = conn.open_uni().await.unwrap();
+    let uni_hdr = encode_uni_stream_header(session_id).unwrap();
+    client_uni.write_all(&uni_hdr).await.unwrap();
+    client_uni.write_all(b"hello").await.unwrap();
+    client_uni.finish().unwrap();
+
+    let mut retained_ctrl_streams = Vec::new();
+    let mut srv_uni_recv =
+        accept_wt_uni_stream(&conn, session_id, &mut retained_ctrl_streams).await;
+    let srv_uni_raw = tokio::time::timeout(Duration::from_secs(3), srv_uni_recv.read_to_end(1024))
+        .await
+        .expect("SHM server uni read_to_end must complete")
+        .unwrap();
+    assert_eq!(srv_uni_raw.as_slice(), b"shm-uni:hello");
+
+    let dgram = encode_quarter_stream_datagram(session_id, b"dg").unwrap();
+    conn.send_datagram(dgram).unwrap();
+    let echoed_dgram = tokio::time::timeout(Duration::from_secs(5), conn.read_datagram())
+        .await
+        .expect("SHM datagram echo must arrive")
+        .unwrap();
+    let (echoed_sid, echoed_payload) = decode_quarter_stream_datagram(echoed_dgram).unwrap();
+    assert_eq!(echoed_sid, session_id);
+    assert_eq!(echoed_payload.as_ref(), b"shm-dg:dg");
+
+    let distinct_workers: HashSet<usize> =
+        handled_by.lock().unwrap().iter().map(|(w, _)| *w).collect();
+    assert_eq!(
+        distinct_workers.len(),
+        2,
+        "2 WebTransport sessions should pin across both SHM workers: {:?}",
+        *handled_by.lock().unwrap()
+    );
+
+    drop(connect_stream);
+    drop(send_req);
+    let _ = driver_stop_tx.send(());
+    let _ = server_shutdown_tx.send(());
+    client_endpoint.close(0u32.into(), b"done");
+    tokio::time::timeout(Duration::from_secs(5), server_handle)
+        .await
+        .expect("server must shut down cleanly")
+        .unwrap();
+    let _ = driver_task.await;
+    shm_shutdown.cancel();
+    readers.stop_and_join_all().await;
+    let _ = w0.await;
+    let _ = w1.await;
 }

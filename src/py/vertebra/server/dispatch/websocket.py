@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 import msgspec
 
-from vertebra._vertebra import Request
+from vertebra._vertebra import Request, Response
 from vertebra.framework.app import Vertebra
 from vertebra.framework.exceptions import HTTPException, WebSocketException
 from vertebra.framework.middleware.builtin import _split_host_and_port
@@ -41,6 +41,7 @@ __all__ = (
     "WebSocketRouteApp",
     "WebSocketRouteMatch",
     "WebSocketRouter",
+    "wrap_websocket_app",
 )
 
 type AsgiReceive = Callable[[], Awaitable[dict[str, Any]]]
@@ -58,6 +59,15 @@ _CLOSE_FORBIDDEN: Final = 4403
 _STATUS_FORBIDDEN: Final = 403
 _DEFAULT_PORTS: Final = {"http": "80", "https": "443", "ws": "80", "wss": "443"}
 _SCHEME_FOR_WEBSOCKET: Final = {"ws": "http", "wss": "https"}
+_EXCLUDED_WS_STATE_KEYS: Final = frozenset(
+    {
+        "_vertebra_mount_matched",
+        "root_path",
+        WEBSOCKET_STATE_KEY,
+        WEBSOCKET_AUTHORIZATION_STATE_KEY,
+        _SECURITY_CONTEXT_STATE_KEY,
+    }
+)
 
 
 class WebSocketRouteMatch(msgspec.Struct, frozen=True):
@@ -116,7 +126,7 @@ class WebSocketRouter:
         )
         entries: list[_RouteEntry] = []
         seen: set[str] = set()
-        for root_path, owner in _walk_apps(app, "", resolve_lazy):
+        for root_path, owner, ws_middlewares in _walk_apps(app, "", resolve_lazy, app.websocket_middleware):
             for route in owner.websocket_routes:
                 if not is_servable_websocket_handler(route.handler):
                     continue
@@ -149,6 +159,7 @@ class WebSocketRouter:
                         full_path=full_path,
                         security_plugin=plugin,
                         security_plan=plugin._runtime_plan(owner, route_id) if plugin is not None else None,
+                        ws_middlewares=ws_middlewares,
                     )
                 )
         entries.sort(key=lambda entry: (-entry.static_count, -len(entry.segments)))
@@ -189,7 +200,7 @@ class WebSocketRouteApp:
     denial or a close code; other exceptions propagate to the caller.
     """
 
-    __slots__ = ("_match",)
+    __slots__ = ("_app", "_match")
 
     def __init__(self, match: WebSocketRouteMatch) -> None:
         """Bind the adapter to a matched route.
@@ -198,15 +209,17 @@ class WebSocketRouteApp:
             match: Route match from `WebSocketRouter.match`.
         """
         self._match = match
+        ws_middlewares = match.entry.ws_middlewares
+        self._app = (
+            wrap_websocket_app(ws_middlewares, self._handle_connection) if ws_middlewares else self._handle_connection
+        )
 
     async def __call__(self, scope: dict[str, Any], receive: AsgiReceive, send: AsgiSend) -> None:
-        """Serve one ASGI WebSocket session.
+        """Serve one ASGI WebSocket session, running any configured WebSocket middleware."""
+        await self._app(scope, receive, send)
 
-        Args:
-            scope: ASGI WebSocket scope with the mount-relative `path` and mount `root_path`.
-            receive: ASGI receive callable.
-            send: ASGI send callable.
-        """
+    async def _handle_connection(self, scope: dict[str, Any], receive: AsgiReceive, send: AsgiSend) -> None:
+        """Run admission checks and invoke the native WebSocket handler."""
         message = await receive()
         if message.get("type") != "websocket.connect":
             return
@@ -257,7 +270,7 @@ class WebSocketRouteApp:
         path = f"{scope.get('root_path') or ''}{scope['path']}"
         query = bytes(scope.get("query_string") or b"").decode("latin-1")
         client = scope.get("client")
-        return Request.from_parts(
+        request = Request.from_parts(
             "GET",
             f"{path}?{query}" if query else path,
             headers=[(bytes(name), bytes(value)) for name, value in scope.get("headers") or ()],
@@ -267,6 +280,12 @@ class WebSocketRouteApp:
             app=match.entry.app,
             client=(str(client[0]), int(client[1])) if client else None,
         )
+        scope_state = scope.get("state")
+        if isinstance(scope_state, Mapping) and scope_state:
+            for key, value in scope_state.items():
+                if key not in _EXCLUDED_WS_STATE_KEYS:
+                    request.state[key] = value
+        return request
 
     async def _admit(self, scope: Mapping[str, Any], send: AsgiSend, request: Request) -> bool:
         entry = self._match.entry
@@ -342,6 +361,7 @@ class _RouteEntry:
         "segments",
         "spec",
         "static_count",
+        "ws_middlewares",
     )
 
     def __init__(
@@ -356,6 +376,7 @@ class _RouteEntry:
         full_path: str,
         security_plugin: SecurityPlugin | None,
         security_plan: SecurityRuntimePlan | None,
+        ws_middlewares: tuple[Any, ...] = (),
     ) -> None:
         self.app = app
         self.segments = segments
@@ -367,6 +388,7 @@ class _RouteEntry:
         self.security_plugin = security_plugin
         self.security_plan = security_plan
         self.static_count = sum(1 for segment in segments if isinstance(segment, str))
+        self.ws_middlewares = ws_middlewares
 
     def match(self, parts: list[str]) -> tuple[dict[str, str], dict[str, Any]] | None:
         """Return the raw and converted path parameters when ``parts`` fits the template, else ``None``."""
@@ -398,15 +420,138 @@ class _RouteEntry:
         return (raw, typed) if index == count else None
 
 
-def _walk_apps(app: Vertebra, root_path: str, resolve_lazy: LazyMountResolver | None) -> Iterator[tuple[str, Vertebra]]:
-    yield root_path, app
-    for prefix, declared, _protocol in app.mounts:
+def _walk_apps(
+    app: Vertebra,
+    root_path: str,
+    resolve_lazy: LazyMountResolver | None,
+    ws_middlewares: tuple[Any, ...] = (),
+) -> Iterator[tuple[str, Vertebra, tuple[Any, ...]]]:
+    yield root_path, app, ws_middlewares
+    for index, (prefix, declared, _protocol) in enumerate(app.mounts):
         target = declared
         if isinstance(declared, str):
             target = resolve_lazy(app, prefix, declared) if resolve_lazy is not None else None
         if isinstance(target, Vertebra):
+            opts = app.mount_options_at(index)
+            base_ws = ws_middlewares if opts.inherit_websocket_middleware else ()
+            child_ws = (*base_ws, *opts.websocket_middleware, *target.websocket_middleware)
             joined = _join_prefix(root_path, prefix)
-            yield from _walk_apps(target, "" if joined == "/" else joined, resolve_lazy)
+            yield from _walk_apps(target, "" if joined == "/" else joined, resolve_lazy, child_ws)
+
+
+def wrap_websocket_app(middlewares: Any, app: Any) -> Any:
+    """Wrap an ASGI WebSocket callable with ``middlewares`` outer-to-inner."""
+    if not middlewares:
+        return app
+    wrapped = app
+    for mw in reversed(middlewares):
+        wrapped = _apply_ws_middleware(mw, wrapped)
+    return wrapped
+
+
+def _apply_ws_middleware(middleware: Any, next_app: Any) -> Any:
+    """Wrap ``next_app`` in a single ASGI factory, 4-arg ASGI middleware, or 2-arg handshake middleware."""
+    if inspect.isclass(middleware):
+        cls_factory: Any = middleware
+        return cls_factory(next_app)
+    arity = _positional_arity(middleware)
+    if arity == 4:
+
+        async def _asgi_step(scope: dict[str, Any], receive: AsgiReceive, send: AsgiSend) -> None:
+            result = middleware(scope, receive, send, next_app)
+            if inspect.isawaitable(result):
+                await result
+
+        return _asgi_step
+    if arity == 2:
+        return _wrap_handshake_middleware(middleware, next_app)
+    return middleware(next_app)
+
+
+def _positional_arity(fn: Any) -> int:
+    """Return the count of required positional parameters on ``fn``."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return 1
+    return sum(
+        1
+        for param in sig.parameters.values()
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        and param.default is inspect.Parameter.empty
+    )
+
+
+def _wrap_handshake_middleware(middleware: Any, next_app: Any) -> Any:
+    """Adapt a 2-arg ``(request, call_next)`` middleware to wrap an ASGI WebSocket handshake."""
+
+    async def _handshake_wrapper(scope: dict[str, Any], receive: AsgiReceive, send: AsgiSend) -> None:
+        path = f"{scope.get('root_path') or ''}{scope.get('path') or '/'}"
+        query = bytes(scope.get("query_string") or b"").decode("latin-1")
+        client = scope.get("client")
+        request = Request.from_parts(
+            "GET",
+            f"{path}?{query}" if query else path,
+            headers=[(bytes(name), bytes(value)) for name, value in scope.get("headers") or ()],
+            tls=scope.get("scheme") == "wss",
+            path_params=scope.get("path_params") or None,
+            client=(str(client[0]), int(client[1])) if client else None,
+        )
+        scope_state = scope.get("state")
+        if isinstance(scope_state, Mapping) and scope_state:
+            for key, value in scope_state.items():
+                if key not in _EXCLUDED_WS_STATE_KEYS:
+                    request.state[key] = value
+        called_next = False
+
+        async def _call_next(req: Request | None = None) -> Response:
+            nonlocal called_next
+            effective_req = request if req is None else req
+            called_next = True
+            if effective_req.state:
+                target_state = scope.setdefault("state", {})
+                if isinstance(target_state, dict):
+                    for key, value in effective_req.state.items():
+                        if key not in _EXCLUDED_WS_STATE_KEYS:
+                            target_state[key] = value
+            return Response(101, b"", None, effective_req.request_id)
+
+        result = middleware(request, _call_next)
+        if inspect.isawaitable(result):
+            result = await result
+        if not called_next:
+            status = int(getattr(result, "status", _STATUS_FORBIDDEN))
+            raw_hdrs = [
+                (
+                    k if isinstance(k, bytes) else str(k).encode("latin-1"),
+                    v if isinstance(v, bytes) else str(v).encode("latin-1"),
+                )
+                for k, v in getattr(result, "headers", ())
+            ]
+            body = bytes(getattr(result, "body", b""))
+            if _HTTP_RESPONSE_EXTENSION in (scope.get("extensions") or {}):
+                await send({"type": "websocket.http.response.start", "status": status, "headers": raw_hdrs})
+                await send({"type": "websocket.http.response.body", "body": body, "more_body": False})
+            else:
+                await send({"type": "websocket.close", "code": _close_code_for_status(status), "reason": ""})
+            return
+
+        extra_headers: list[tuple[bytes, bytes]] = []
+        if isinstance(result, Response):
+            extra_headers = [(k, v) for k, v in result.headers]
+        if not extra_headers:
+            await next_app(scope, receive, send)
+            return
+
+        async def _wrapped_send(message: dict[str, Any]) -> None:
+            if message.get("type") in {"websocket.accept", "websocket.http.response.start"}:
+                existing = list(message.get("headers") or ())
+                message = {**message, "headers": [*existing, *extra_headers]}
+            await send(message)
+
+        await next_app(scope, receive, _wrapped_send)
+
+    return _handshake_wrapper
 
 
 async def _accept_and_close(send: AsgiSend, code: int, reason: str) -> None:

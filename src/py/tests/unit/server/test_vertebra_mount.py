@@ -1,5 +1,7 @@
 """Unit tests for the runner that serves a mounted ``Vertebra`` app under the worker."""
 
+import asyncio
+import threading
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
@@ -13,7 +15,9 @@ from vertebra.server import responses
 from vertebra.server.discovery import DiscoveryDocument
 from vertebra.server.dispatch.batch import _MOUNT_HANDLER_MASK, dispatch_batch, partition_batch
 from vertebra.server.loops import EventLoopPool
+from vertebra.server.mounts.middleware import wrap_mount_runners
 from vertebra.server.mounts.nested import MountedAppRunner
+from vertebra.server.mounts.spec import _instantiate_mount_runners
 from vertebra.server.protocols.asgi.runner import AsgiRunner
 from vertebra.server.protocols.detect import detect_interface
 from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
@@ -32,6 +36,9 @@ def _runner(
     joined_prefix: str | None = None,
     children: tuple[tuple[str, str, Any, str], ...] = (),
     parent: Vertebra | None = None,
+    inherit_state: bool = True,
+    inherit_before_send: bool = True,
+    child_options: tuple[Any, ...] = (),
 ) -> MountedAppRunner:
     """Build a runner for ``app`` the way the worker resolves a mounted app."""
     parent_app = parent if parent is not None else Vertebra()
@@ -44,6 +51,9 @@ def _runner(
         children=children,
         parent_middlewares=_resolve_app_middlewares(parent_app),
         parent_context=_build_exception_context(parent_app, None),
+        inherit_state=inherit_state,
+        inherit_before_send=inherit_before_send,
+        child_options=child_options,
     )
 
 
@@ -248,12 +258,17 @@ async def test_rebuilt_request_keeps_http_version(version: str) -> None:
     assert (status, body) == (200, f'{{"version":"{version}"}}'.encode())
 
 
-async def test_rebuilt_request_drops_parent_state() -> None:
-    """A key set on the source request's state is absent from the mounted request."""
+@pytest.mark.parametrize(
+    ("inherit_state", "expected_body"),
+    [(True, b'{"leaked":true}'), (False, b'{"leaked":false}')],
+    ids=["inherit-default", "inherit-disabled"],
+)
+async def test_rebuilt_request_state_inheritance(inherit_state: bool, expected_body: bytes) -> None:
+    """Mounted requests inherit parent ``request.state`` by default and can opt out."""
     source = Request.from_parts("GET", "/sub/state")
     source.state["parent_key"] = True
-    status, body = await _status_and_body(_runner(_build_core_sub()), source)
-    assert (status, body) == (200, b'{"leaked":false}')
+    status, body = await _status_and_body(_runner(_build_core_sub(), inherit_state=inherit_state), source)
+    assert (status, body) == (200, expected_body)
 
 
 async def test_rebuilt_request_keeps_request_id_and_marks_source() -> None:
@@ -285,23 +300,48 @@ def _normalize_prefix(raw_prefix: str) -> str:
     return f"/{stripped}" if stripped else ""
 
 
-def _build_tree(app: Vertebra, prefix: str, joined_prefix: str, parent: Vertebra) -> MountedAppRunner:
+def _build_tree(
+    app: Vertebra,
+    prefix: str,
+    joined_prefix: str,
+    parent: Vertebra,
+    *,
+    mount_index: int = 0,
+) -> MountedAppRunner:
     """Build a runner for ``app`` with a runner for every mount declared inside it."""
     children: list[tuple[str, str, Any, str]] = []
-    for raw_prefix, target, declared in app.mounts:
+    child_opts: list[Any] = []
+    for idx, (raw_prefix, target, declared) in enumerate(app.mounts):
+        opts = app.mount_options_at(idx)
+        child_opts.append(opts)
         relative = _normalize_prefix(raw_prefix)
         child_joined = f"{joined_prefix}{relative}"
         if isinstance(target, Vertebra):
-            children.append((relative, child_joined, _build_tree(target, relative, child_joined, app), "vertebra"))
+            children.append(
+                (relative, child_joined, _build_tree(target, relative, child_joined, app, mount_index=idx), "vertebra")
+            )
             continue
         protocol = detect_interface(target) if declared == "auto" else declared
         if protocol == "asgi":
-            children.append((relative, child_joined, AsgiRunner(target, mount_prefix=child_joined), "asgi"))
+            child_runner: Any = AsgiRunner(target, mount_prefix=child_joined)
         elif protocol == "rsgi":
-            children.append((relative, child_joined, RsgiAdapter(target, mount_prefix=child_joined), "rsgi"))
+            child_runner = RsgiAdapter(target, mount_prefix=child_joined)
         else:
-            children.append((relative, child_joined, WsgiAdapter(target, mount_prefix=child_joined), "wsgi"))
-    return _runner(app, prefix, joined_prefix=joined_prefix, children=tuple(children), parent=parent)
+            child_runner = WsgiAdapter(target, mount_prefix=child_joined)
+        child_runner._inherit_state = opts.inherit_state
+        child_runner._inherit_before_send = opts.inherit_before_send
+        children.append((relative, child_joined, child_runner, protocol))
+    parent_opts = parent.mount_options_at(mount_index)
+    return _runner(
+        app,
+        prefix,
+        joined_prefix=joined_prefix,
+        children=tuple(children),
+        parent=parent,
+        inherit_state=parent_opts.inherit_state,
+        inherit_before_send=parent_opts.inherit_before_send,
+        child_options=tuple(child_opts),
+    )
 
 
 def _root_runner(root: Vertebra) -> MountedAppRunner:
@@ -601,18 +641,29 @@ async def test_run_wraps_mounted_app_in_root_middleware() -> None:
     assert _header(response, "x-mounted-path") == reference.headers["x-mounted-path"] == "/ping"
 
 
-async def test_run_skips_root_before_send_on_mounted_response() -> None:
-    """Root ``before_send`` does not run on a mounted response, as in the test client."""
+@pytest.mark.parametrize(
+    ("inherit_before_send", "expected_header"),
+    [(True, "ran"), (False, None)],
+    ids=["inherit-default", "inherit-disabled"],
+)
+async def test_run_root_before_send_on_mounted_response(
+    inherit_before_send: bool,
+    expected_header: str | None,
+) -> None:
+    """Root ``before_send`` hooks run on mounted responses by default and skip when disabled."""
 
     def mark(response: Response, request: Request) -> None:
         response.append_header("x-root-hook", "ran")
 
-    root = _build_wrapped_root(before_send=(mark,))
-    async with AsyncTestClient(root) as client:
-        reference = await client.get("/sub/ping")
+    @get("/ping")
+    def ping() -> str:
+        return "pong"
+
+    sub = Vertebra(route_handlers=[ping], middleware=[_path_recorder("x-mounted-path")])
+    root = Vertebra(before_send=(mark,))
+    root.mount("/sub", sub, inherit_before_send=inherit_before_send)
     submitted = await _run(_root_runner(root), Request.from_parts("GET", "/sub/ping"))
-    assert _header(submitted[0], "x-root-hook") is None
-    assert "x-root-hook" not in reference.headers
+    assert _header(submitted[0], "x-root-hook") == expected_header
 
 
 async def test_run_root_short_circuit_keeps_mounted_app_from_running() -> None:
@@ -847,3 +898,197 @@ async def test_nested_mount_forwards_concrete_prefix_and_path_params(protocol: s
         assert payload == ["/tenants/42/projects/9", "//tasks/", {"tenant_id": "42", "project_id": "9"}]
     else:
         assert payload == {"kind": "wsgi", "script_name": "/tenants/42/projects/9", "path_info": "//tasks/"}
+
+
+@pytest.mark.parametrize("protocol", ["vertebra", "asgi", "rsgi", "wsgi"])
+async def test_nested_mount_streams_progressively(
+    monkeypatch: pytest.MonkeyPatch,
+    protocol: str,
+) -> None:
+    """Streaming responses from nested sub-apps submit frames chunk-by-chunk without full buffering."""
+    first_chunk_submitted_async = asyncio.Event()
+    first_chunk_submitted_thread = threading.Event()
+    frames: list[tuple[int, int, int, bytes]] = []
+
+    def record_frame(req_id: int, status: int, flags: int, _headers: Any, chunk: bytes | memoryview) -> None:
+        raw = bytes(chunk)
+        frames.append((req_id, status, flags, raw))
+        if raw == b"chunk-1":
+            first_chunk_submitted_async.set()
+            first_chunk_submitted_thread.set()
+
+    monkeypatch.setattr(responses.streaming, "submit_stream_frame", record_frame)
+
+    @get("/stream")
+    async def vertebra_stream() -> tuple[int, list[tuple[str, str]], AsyncIterator[bytes]]:
+        async def gen() -> AsyncIterator[bytes]:
+            yield b"chunk-1"
+            await asyncio.wait_for(first_chunk_submitted_async.wait(), timeout=2.0)
+            yield b"chunk-2"
+
+        return 200, [("content-type", "text/plain")], gen()
+
+    async def asgi_stream(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        await receive()
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/plain")]})
+        await send({"type": "http.response.body", "body": b"chunk-1", "more_body": True})
+        await asyncio.wait_for(first_chunk_submitted_async.wait(), timeout=2.0)
+        await send({"type": "http.response.body", "body": b"chunk-2", "more_body": False})
+
+    class _RsgiStream:
+        async def __rsgi__(self, scope: Any, proto: Any) -> None:
+            await proto()
+            transport = proto.response_stream(200, [("content-type", "text/plain")])
+            await transport.send_bytes(b"chunk-1")
+            await asyncio.wait_for(first_chunk_submitted_async.wait(), timeout=2.0)
+            await transport.send_bytes(b"chunk-2")
+
+    def wsgi_stream(environ: dict[str, Any], start_response: Any) -> Iterator[bytes]:
+        start_response("200 OK", [("Content-Type", "text/plain")])
+
+        def gen() -> Iterator[bytes]:
+            yield b"chunk-1"
+            assert first_chunk_submitted_thread.wait(timeout=2.0)
+            yield b"chunk-2"
+
+        return gen()
+
+    sub = Vertebra()
+    if protocol == "vertebra":
+        grandchild = Vertebra(route_handlers=[vertebra_stream])
+        sub.mount("/child", grandchild)
+        target_path = "/sub/child/stream"
+    elif protocol == "asgi":
+        sub.mount("/child", asgi_stream, protocol="asgi")
+        target_path = "/sub/child/data"
+    elif protocol == "rsgi":
+        sub.mount("/child", _RsgiStream(), protocol="rsgi")
+        target_path = "/sub/child/data"
+    else:
+        sub.mount("/child", wsgi_stream, protocol="wsgi")
+        target_path = "/sub/child/data"
+
+    root = _mounted(sub)
+    submitted = await _run(_root_runner(root), Request.from_parts("GET", target_path, request_id=77))
+    assert submitted == []
+    req_frames = [frame for frame in frames if frame[0] == 77]
+    assert [chunk for _, _, _, chunk in req_frames if chunk] == [b"chunk-1", b"chunk-2"]
+    assert req_frames[-1][2] & STREAM_FLAG_FINAL
+
+
+@pytest.mark.parametrize("protocol", ["vertebra", "asgi", "rsgi", "wsgi"])
+@pytest.mark.parametrize("inherit_state", [True, False], ids=["inherit", "isolated"])
+async def test_nested_mount_shares_root_state_and_runs_before_send_once(
+    protocol: str,
+    inherit_state: bool,
+) -> None:
+    """Nested sub-apps inherit root ``request.state`` and execute ``before_send`` child-then-root once."""
+
+    async def inject_user(request: Request, call_next: NextHandler) -> Response:
+        request.state["user"] = "alice"
+        return await call_next(request)
+
+    def hook(header_name: str, marker: str) -> Any:
+        def _apply(response: Response, _request: Request) -> None:
+            response.append_header(header_name, marker)
+
+        return _apply
+
+    @get("/who")
+    def vertebra_who(request: Request) -> dict[str, Any]:
+        return {"user": request.state.get("user")}
+
+    async def asgi_who(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        await receive()
+        user = scope.get("state", {}).get("user")
+        body = encode_json_bytes({"user": user})
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]})
+        await send({"type": "http.response.body", "body": body})
+
+    class _RsgiWho:
+        async def __rsgi__(self, scope: Any, proto: Any) -> None:
+            await proto()
+            state = getattr(scope, "state", {})
+            proto.response_bytes(
+                200, [("content-type", "application/json")], encode_json_bytes({"user": state.get("user")})
+            )
+
+    def wsgi_who(environ: dict[str, Any], start_response: Any) -> list[bytes]:
+        state = environ.get("vertebra.state") or {}
+        start_response("200 OK", [("Content-Type", "application/json")])
+        return [encode_json_bytes({"user": state.get("user")})]
+
+    sub = Vertebra(before_send=[hook("x-hook-order", "parent")])
+    if protocol == "vertebra":
+        grandchild = Vertebra(route_handlers=[vertebra_who], before_send=[hook("x-hook-order", "child")])
+        sub.mount("/child", grandchild, inherit_state=inherit_state)
+        path = "/sub/child/who"
+        expected_hooks = ["child", "parent", "root"]
+    elif protocol == "asgi":
+        sub.mount("/child", asgi_who, protocol="asgi", inherit_state=inherit_state)
+        path = "/sub/child/who"
+        expected_hooks = ["parent", "root"]
+    elif protocol == "rsgi":
+        sub.mount("/child", _RsgiWho(), protocol="rsgi", inherit_state=inherit_state)
+        path = "/sub/child/who"
+        expected_hooks = ["parent", "root"]
+    else:
+        sub.mount("/child", wsgi_who, protocol="wsgi", inherit_state=inherit_state)
+        path = "/sub/child/who"
+        expected_hooks = ["parent", "root"]
+
+    root = Vertebra(middleware=[inject_user], before_send=[hook("x-hook-order", "root")])
+    root.mount("/sub", sub)
+    submitted = await _run(_root_runner(root), Request.from_parts("GET", path, request_id=88))
+    assert len(submitted) == 1
+    assert decode_json(bytes(submitted[0].body)) == {"user": "alice" if inherit_state else None}
+    assert [v.decode("latin-1") for k, v in submitted[0].headers if k.lower() == b"x-hook-order"] == expected_hooks
+
+
+@pytest.mark.parametrize("protocol", ["asgi", "rsgi", "wsgi"])
+async def test_top_level_protocol_mount_without_middleware_runs_root_before_send(protocol: str) -> None:
+    """Top-level protocol mounts run root ``before_send`` hooks even when no HTTP middleware is registered."""
+
+    def add_root_hook(response: Response, _request: Request) -> None:
+        response.append_header("x-root-before-send", "yes")
+
+    async def asgi_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        await receive()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    class _RsgiApp:
+        async def __rsgi__(self, scope: Any, proto: Any) -> None:
+            await proto()
+            proto.response_bytes(200, [], b"ok")
+
+    def wsgi_app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
+        start_response("200 OK", [])
+        return [b"ok"]
+
+    root = Vertebra(before_send=[add_root_hook])
+    if protocol == "asgi":
+        root.mount("/proto", asgi_app, protocol="asgi")
+    elif protocol == "rsgi":
+        root.mount("/proto", _RsgiApp(), protocol="rsgi")
+    else:
+        root.mount("/proto", wsgi_app, protocol="wsgi")
+
+    pool = EventLoopPool(size=1)
+    try:
+        instantiated = _instantiate_mount_runners(root.mounts, pool)
+        wrapped = wrap_mount_runners(
+            instantiated,
+            middlewares=_resolve_app_middlewares(root),
+            context=_build_exception_context(root, None),
+            scheduler=pool,
+        )
+        batch = [Request.from_parts("GET", "/proto/ping", request_id=91, handler_id=_MOUNT_HANDLER_MASK | 0)]
+        with NativeSink() as collector:
+            dispatch_batch(partition_batch(batch, {}, wrapped), wrapped, pool)
+            submitted = collector.wait_for(1)
+    finally:
+        pool.stop()
+    assert len(submitted) == 1
+    assert (submitted[0].status, bytes(submitted[0].body)) == (200, b"ok")
+    assert _header(submitted[0], "x-root-before-send") == "yes"

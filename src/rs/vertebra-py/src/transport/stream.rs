@@ -1,19 +1,21 @@
 use super::submit::{
     ResponseSubmitter, flush_shm_response_notification, map_shm_submit_err, with_buffer_slice,
 };
-use super::{SHM_RESPONSE_LOCK, SHM_TRANSPORT};
+use super::{SHM_RESPONSE_LOCK, SHM_TRANSPORT, shm_transport_initialized};
 use crate::asgi::encode_py_headers_into;
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyConnectionResetError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyList};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use vertebra_core::bridge::{BatchBridge, ResponseStreamFrame, StreamDelivery};
 use vertebra_core::buffer::{ChannelMode, RingLayout};
 use vertebra_core::ipc::{
-    FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING, FLAG_TRAILERS,
+    FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_SSE_ATTACH, FLAG_SSE_PUBLISH, FLAG_STREAMING,
+    FLAG_TRAILERS, PUBSUB_STREAM_ID,
 };
 use vertebra_core::tiered_ring::TieredRingConfig;
-use vertebra_core::transport::ring_pair::RESPONSE_HEADER_SIZE;
+use vertebra_core::transport::ring_pair::{RESPONSE_HEADER_SIZE, RingPair};
 use vertebra_core::transport::{Backend, Transport, TransportError};
 
 pub(super) fn validate_stream_headers(
@@ -41,90 +43,455 @@ pub(crate) struct StreamFramePart<'a> {
     pub body: &'a [u8],
 }
 
-/// Worker-side view of response streams whose clients went away.
+/// Worker-side control state for SHM response streams (backpressure credits and prompt disconnects).
 ///
-/// Producers opt in with [`closed_streams::register_stream`]. When no streams are tracked,
-/// [`closed_streams::reported_closed`] reads one atomic counter and skips the lock.
+/// A background watcher thread (`vertebra-shm-ctrl`) blocks on `RingPair::control_notifier`
+/// and updates active streams immediately without holding the GIL while asleep.
 pub(crate) mod closed_streams {
-    use std::collections::HashSet;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{LazyLock, Mutex};
+    use super::*;
 
-    use vertebra_core::bridge::{BatchBridge, ResponseStreamFrame, StreamDelivery};
-    use vertebra_core::ipc::FLAG_STREAMING;
-    use vertebra_core::transport::Backend;
+    const EARLY_CLOSED_LIMIT: usize = 4096;
 
-    use super::SHM_TRANSPORT;
-
-    struct Tracked {
-        live: HashSet<u64>,
-        closed: HashSet<u64>,
-        drained: Vec<u64>,
+    struct AsyncWaiter {
+        loop_obj: Py<PyAny>,
+        future: Py<PyAny>,
     }
 
-    static TRACKED: LazyLock<Mutex<Tracked>> = LazyLock::new(|| {
-        Mutex::new(Tracked {
-            live: HashSet::new(),
-            closed: HashSet::new(),
-            drained: Vec::new(),
+    struct DisconnectCallback {
+        loop_obj: Py<PyAny>,
+        target: Py<PyAny>,
+        cancel_task: bool,
+    }
+
+    struct FlowEntry {
+        credits: u64,
+        closed: bool,
+        waiters: Vec<AsyncWaiter>,
+        disconnect_cbs: Vec<DisconnectCallback>,
+    }
+
+    struct ControlState {
+        entries: HashMap<u64, FlowEntry>,
+        early_closed: HashSet<u64>,
+        early_closed_order: VecDeque<u64>,
+    }
+
+    impl ControlState {
+        fn record_early_closed(&mut self, request_id: u64) {
+            if !self.early_closed.insert(request_id) {
+                return;
+            }
+            if self.early_closed_order.len() >= EARLY_CLOSED_LIMIT
+                && let Some(evicted) = self.early_closed_order.pop_front()
+            {
+                self.early_closed.remove(&evicted);
+            }
+            self.early_closed_order.push_back(request_id);
+        }
+    }
+
+    #[pyclass(frozen, immutable_type)]
+    struct StreamCreditWakeCallback {
+        future: Py<PyAny>,
+        closed: bool,
+    }
+
+    #[pymethods]
+    impl StreamCreditWakeCallback {
+        fn __call__(&self, py: Python<'_>) -> PyResult<()> {
+            let fut = self.future.bind(py);
+            let done = fut.call_method0(pyo3::intern!(py, "done"))?.is_truthy()?;
+            if done {
+                return Ok(());
+            }
+            if self.closed {
+                let exc = PyConnectionResetError::new_err("stream closed by peer");
+                let _ = fut.call_method1(pyo3::intern!(py, "set_exception"), (exc,));
+            } else {
+                let _ = fut.call_method1(pyo3::intern!(py, "set_result"), (py.None(),));
+            }
+            Ok(())
+        }
+    }
+
+    #[pyclass(frozen, immutable_type)]
+    struct StreamDisconnectCallback {
+        target: Py<PyAny>,
+        cancel_task: bool,
+    }
+
+    #[pymethods]
+    impl StreamDisconnectCallback {
+        fn __call__(&self, py: Python<'_>) -> PyResult<()> {
+            let target = self.target.bind(py);
+            if self.cancel_task {
+                let done = target
+                    .call_method0(pyo3::intern!(py, "done"))?
+                    .is_truthy()?;
+                if !done {
+                    let _ = target.call_method0(pyo3::intern!(py, "cancel"));
+                }
+            } else {
+                let _ = target.call0();
+            }
+            Ok(())
+        }
+    }
+
+    static CONTROL: LazyLock<Mutex<ControlState>> = LazyLock::new(|| {
+        Mutex::new(ControlState {
+            entries: HashMap::new(),
+            early_closed: HashSet::new(),
+            early_closed_order: VecDeque::new(),
         })
     });
-    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    static CREDIT_CV: LazyLock<Condvar> = LazyLock::new(Condvar::new);
 
-    fn tracked() -> std::sync::MutexGuard<'static, Tracked> {
-        TRACKED
+    fn state_lock() -> std::sync::MutexGuard<'static, ControlState> {
+        CONTROL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    #[inline]
+    fn initial_stream_credit() -> u64 {
+        if let Some(transport) = SHM_TRANSPORT.get()
+            && let Backend::SharedMemory(rp) = transport.backend()
+        {
+            return (rp.stream_queue_depth() as u64).max(1);
+        }
+        64
+    }
+
+    fn schedule_credit_waiters(py: Python<'_>, waiters: Vec<AsyncWaiter>, closed: bool) {
+        for waiter in waiters {
+            if let Ok(cb) = Py::new(
+                py,
+                StreamCreditWakeCallback {
+                    future: waiter.future,
+                    closed,
+                },
+            ) {
+                let _ = waiter
+                    .loop_obj
+                    .bind(py)
+                    .call_method1(pyo3::intern!(py, "call_soon_threadsafe"), (cb,));
+            }
+        }
+    }
+
+    fn schedule_disconnect_callbacks(py: Python<'_>, cbs: Vec<DisconnectCallback>) {
+        for item in cbs {
+            if let Ok(cb) = Py::new(
+                py,
+                StreamDisconnectCallback {
+                    target: item.target,
+                    cancel_task: item.cancel_task,
+                },
+            ) {
+                let _ = item
+                    .loop_obj
+                    .bind(py)
+                    .call_method1(pyo3::intern!(py, "call_soon_threadsafe"), (cb,));
+            }
+        }
+    }
+
+    /// Spawn the single worker-side control watcher thread monitoring closed streams & credits.
+    pub(crate) fn start_shm_control_watcher(ring_pair: Arc<RingPair>) {
+        static WATCHER_STARTED: OnceLock<()> = OnceLock::new();
+        WATCHER_STARTED.get_or_init(|| {
+            let _ = std::thread::Builder::new()
+                .name("vertebra-shm-ctrl".to_string())
+                .spawn(move || {
+                    let mut closed_ids = Vec::with_capacity(64);
+                    let mut credit_grants = Vec::with_capacity(128);
+                    loop {
+                        closed_ids.clear();
+                        credit_grants.clear();
+                        ring_pair.drain_closed_streams(&mut closed_ids);
+                        ring_pair.drain_stream_credits(&mut credit_grants);
+                        if !closed_ids.is_empty() || !credit_grants.is_empty() {
+                            apply_control_events(&closed_ids, &credit_grants);
+                        }
+                        if ring_pair.prepare_control_sleep() {
+                            let _ = ring_pair.control_notifier.wait(-1);
+                            let _ = ring_pair.control_notifier.clear();
+                            ring_pair.cancel_control_sleep();
+                        }
+                    }
+                });
+        });
+    }
+
+    pub(crate) fn apply_control_events(closed_ids: &[u64], credit_grants: &[(u64, u64)]) {
+        let mut wake_ok: Vec<AsyncWaiter> = Vec::new();
+        let mut wake_closed: Vec<AsyncWaiter> = Vec::new();
+        let mut cancel_cbs: Vec<DisconnectCallback> = Vec::new();
+        let mut notify_cv = false;
+        {
+            let mut st = state_lock();
+            for &(request_id, grant) in credit_grants {
+                if grant == 0 {
+                    continue;
+                }
+                if let Some(entry) = st.entries.get_mut(&request_id)
+                    && !entry.closed
+                {
+                    entry.credits = entry.credits.saturating_add(grant);
+                    notify_cv = true;
+                    if !entry.waiters.is_empty() {
+                        wake_ok.append(&mut entry.waiters);
+                    }
+                }
+            }
+            for &request_id in closed_ids {
+                notify_cv = true;
+                if let Some(entry) = st.entries.get_mut(&request_id) {
+                    entry.closed = true;
+                    wake_closed.append(&mut entry.waiters);
+                    cancel_cbs.append(&mut entry.disconnect_cbs);
+                } else {
+                    st.record_early_closed(request_id);
+                }
+            }
+        }
+        if notify_cv {
+            CREDIT_CV.notify_all();
+        }
+        if !wake_ok.is_empty() || !wake_closed.is_empty() || !cancel_cbs.is_empty() {
+            Python::attach(|py| {
+                schedule_credit_waiters(py, wake_ok, false);
+                schedule_credit_waiters(py, wake_closed, true);
+                schedule_disconnect_callbacks(py, cancel_cbs);
+            });
+        }
+    }
+
+    fn drain_ring_control_now() {
+        let Some(transport) = SHM_TRANSPORT.get() else {
+            return;
+        };
+        let Backend::SharedMemory(rp) = transport.backend() else {
+            return;
+        };
+        let mut closed_ids = Vec::new();
+        let mut credits = Vec::new();
+        rp.drain_closed_streams(&mut closed_ids);
+        rp.drain_stream_credits(&mut credits);
+        if !closed_ids.is_empty() || !credits.is_empty() {
+            apply_control_events(&closed_ids, &credits);
+        }
+    }
+
+    /// Ensure an active flow-control entry exists for `request_id` (returns `false` if already closed).
+    pub(crate) fn ensure_stream_entry(request_id: u64) -> bool {
+        if SHM_TRANSPORT.get().is_none() {
+            return true;
+        }
+        let initial = initial_stream_credit();
+        let mut st = state_lock();
+        if st.early_closed.contains(&request_id) {
+            return false;
+        }
+        if let Some(entry) = st.entries.get(&request_id) {
+            return !entry.closed;
+        }
+        st.entries.insert(
+            request_id,
+            FlowEntry {
+                credits: initial,
+                closed: false,
+                waiters: Vec::new(),
+                disconnect_cbs: Vec::new(),
+            },
+        );
+        true
+    }
+
     /// Start tracking client close for `request_id` (SHM mode only).
     pub(crate) fn register_stream(request_id: u64) {
+        let _ = ensure_stream_entry(request_id);
+    }
+
+    /// Register an async task for credit backpressure and immediate disconnect cancellation.
+    pub(crate) fn register_async_stream(
+        _py: Python<'_>,
+        request_id: u64,
+        loop_obj: &Bound<'_, PyAny>,
+        task_obj: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
         if SHM_TRANSPORT.get().is_none() {
-            return;
+            return Ok(());
         }
-        if tracked().live.insert(request_id) {
-            LIVE.fetch_add(1, Ordering::AcqRel);
+        drain_ring_control_now();
+        let initial = initial_stream_credit();
+        let mut st = state_lock();
+        if st.early_closed.contains(&request_id)
+            || st.entries.get(&request_id).is_some_and(|e| e.closed)
+        {
+            return Err(PyConnectionResetError::new_err("stream closed by peer"));
+        }
+        let entry = st.entries.entry(request_id).or_insert_with(|| FlowEntry {
+            credits: initial,
+            closed: false,
+            waiters: Vec::new(),
+            disconnect_cbs: Vec::new(),
+        });
+        if let Some(task) = task_obj
+            && !entry.disconnect_cbs.iter().any(|cb| cb.cancel_task)
+        {
+            entry.disconnect_cbs.push(DisconnectCallback {
+                loop_obj: loop_obj.clone().unbind(),
+                target: task.clone().unbind(),
+                cancel_task: true,
+            });
+        }
+        Ok(())
+    }
+
+    /// Register an async protocol disconnect callback (`target()` called on client disconnect).
+    pub(crate) fn register_disconnect_callback(
+        py: Python<'_>,
+        request_id: u64,
+        loop_obj: &Bound<'_, PyAny>,
+        callback: Py<PyAny>,
+    ) -> PyResult<()> {
+        if SHM_TRANSPORT.get().is_none() {
+            return Ok(());
+        }
+        drain_ring_control_now();
+        let initial = initial_stream_credit();
+        let mut st = state_lock();
+        if st.early_closed.contains(&request_id)
+            || st.entries.get(&request_id).is_some_and(|e| e.closed)
+        {
+            drop(st);
+            let _ = callback.bind(py).call0();
+            return Err(PyConnectionResetError::new_err("stream closed by peer"));
+        }
+        let entry = st.entries.entry(request_id).or_insert_with(|| FlowEntry {
+            credits: initial,
+            closed: false,
+            waiters: Vec::new(),
+            disconnect_cbs: Vec::new(),
+        });
+        if entry.disconnect_cbs.is_empty() {
+            entry.disconnect_cbs.push(DisconnectCallback {
+                loop_obj: loop_obj.clone().unbind(),
+                target: callback,
+                cancel_task: false,
+            });
+        } else {
+            drop(callback);
+        }
+        Ok(())
+    }
+
+    /// Return `None` immediately when stream credit is available, or an `asyncio.Future` when paused.
+    pub(crate) fn wait_credit_future(
+        py: Python<'_>,
+        request_id: u64,
+        loop_obj: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        if SHM_TRANSPORT.get().is_none() {
+            return Ok(None);
+        }
+        drain_ring_control_now();
+        let initial = initial_stream_credit();
+        let mut st = state_lock();
+        if st.early_closed.contains(&request_id) {
+            return Err(PyConnectionResetError::new_err("stream closed by peer"));
+        }
+        let entry = st.entries.entry(request_id).or_insert_with(|| FlowEntry {
+            credits: initial,
+            closed: false,
+            waiters: Vec::new(),
+            disconnect_cbs: Vec::new(),
+        });
+        if entry.closed {
+            return Err(PyConnectionResetError::new_err("stream closed by peer"));
+        }
+        if entry.credits > 0 {
+            return Ok(None);
+        }
+        let fut = loop_obj
+            .call_method0(pyo3::intern!(py, "create_future"))?
+            .unbind();
+        entry.waiters.push(AsyncWaiter {
+            loop_obj: loop_obj.clone().unbind(),
+            future: fut.clone_ref(py),
+        });
+        Ok(Some(fut))
+    }
+
+    /// Block a detached thread until one stream frame credit is available (or closed).
+    pub(crate) fn consume_credit_blocking(request_id: u64) -> bool {
+        if SHM_TRANSPORT.get().is_none() {
+            return true;
+        }
+        let mut st = state_lock();
+        loop {
+            if st.early_closed.contains(&request_id) {
+                return false;
+            }
+            let Some(entry) = st.entries.get_mut(&request_id) else {
+                return true;
+            };
+            if entry.closed {
+                return false;
+            }
+            if entry.credits > 0 {
+                entry.credits -= 1;
+                return true;
+            }
+            st = CREDIT_CV
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 
-    /// Stop tracking `request_id` and drop any close notice recorded for it.
+    /// Stop tracking `request_id` and drop any stored waiters/callbacks safely under the GIL if needed.
     pub(crate) fn forget_stream(request_id: u64) {
-        if LIVE.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        let mut tracked = tracked();
-        tracked.closed.remove(&request_id);
-        if tracked.live.remove(&request_id) {
-            LIVE.fetch_sub(1, Ordering::AcqRel);
+        let removed = {
+            let mut st = state_lock();
+            st.early_closed.remove(&request_id);
+            st.entries.remove(&request_id)
+        };
+        if let Some(entry) = removed
+            && (!entry.waiters.is_empty() || !entry.disconnect_cbs.is_empty())
+        {
+            Python::attach(|_| {
+                drop(entry);
+            });
         }
     }
 
-    /// Whether a close notice for a tracked `request_id` was already drained (SHM mode).
+    /// Stop tracking `request_id` while already holding `py`.
+    pub(crate) fn forget_stream_with_py(_py: Python<'_>, request_id: u64) {
+        let removed = {
+            let mut st = state_lock();
+            st.early_closed.remove(&request_id);
+            st.entries.remove(&request_id)
+        };
+        drop(removed);
+    }
+
+    /// Whether a close notice for `request_id` has been received (SHM mode).
     pub(crate) fn reported_closed(request_id: u64) -> bool {
-        LIVE.load(Ordering::Acquire) != 0 && tracked().closed.contains(&request_id)
+        if SHM_TRANSPORT.get().is_none() {
+            return false;
+        }
+        let st = state_lock();
+        st.early_closed.contains(&request_id)
+            || st.entries.get(&request_id).is_some_and(|e| e.closed)
     }
 
     /// Whether the client of response stream `request_id` went away.
-    ///
-    /// SHM mode drains the supervisor's closed-stream ring into the tracked set and tests
-    /// membership; ids no producer tracks are discarded. Embedded mode submits a
-    /// zero-body continuation frame, which the ingress answers with `Closed` once the
-    /// response body receiver is gone and otherwise ignores.
     pub(crate) fn stream_closed(request_id: u64) -> bool {
-        if let Some(transport) = SHM_TRANSPORT.get() {
-            let Backend::SharedMemory(ring_pair) = transport.backend() else {
-                return false;
-            };
-            let mut guard = tracked();
-            let tracked = &mut *guard;
-            tracked.drained.clear();
-            ring_pair.drain_closed_streams(&mut tracked.drained);
-            for id in tracked.drained.drain(..) {
-                if tracked.live.contains(&id) {
-                    tracked.closed.insert(id);
-                }
-            }
-            return tracked.closed.contains(&request_id);
+        if SHM_TRANSPORT.get().is_some() {
+            drain_ring_control_now();
+            return reported_closed(request_id);
         }
         let Some(bridge) = BatchBridge::get() else {
             return false;
@@ -141,6 +508,50 @@ pub(crate) mod closed_streams {
             Ok(StreamDelivery::Closed) | Err(_)
         )
     }
+}
+
+/// Return `True` when this worker initialized the SHM transport backend.
+#[pyfunction]
+#[pyo3(name = "_is_shm_transport")]
+pub fn is_shm_transport() -> bool {
+    shm_transport_initialized()
+}
+
+/// Register an async streaming task for SHM flow-control credits and disconnect cancellation.
+#[pyfunction]
+#[pyo3(name = "_stream_register_async", signature = (request_id, loop_obj, task_obj=None))]
+pub fn stream_register_async(
+    py: Python<'_>,
+    request_id: u64,
+    loop_obj: &Bound<'_, PyAny>,
+    task_obj: Option<&Bound<'_, PyAny>>,
+) -> PyResult<()> {
+    closed_streams::register_async_stream(py, request_id, loop_obj, task_obj)
+}
+
+/// Return `None` if stream credit is ready, or an `asyncio.Future` that resolves on credit grant.
+#[pyfunction]
+#[pyo3(name = "_stream_wait_credit")]
+pub fn stream_wait_credit(
+    py: Python<'_>,
+    request_id: u64,
+    loop_obj: &Bound<'_, PyAny>,
+) -> PyResult<Option<Py<PyAny>>> {
+    closed_streams::wait_credit_future(py, request_id, loop_obj)
+}
+
+/// Unregister a completed or cancelled stream entry from SHM flow-control state.
+#[pyfunction]
+#[pyo3(name = "_stream_unregister")]
+pub fn stream_unregister(py: Python<'_>, request_id: u64) {
+    closed_streams::forget_stream_with_py(py, request_id);
+}
+
+/// Return `True` if the supervisor has reported client disconnect for `request_id`.
+#[pyfunction]
+#[pyo3(name = "_stream_is_closed")]
+pub fn stream_is_closed(request_id: u64) -> bool {
+    closed_streams::stream_closed(request_id)
 }
 
 #[inline]
@@ -324,13 +735,90 @@ fn send_shm_stream_frame_detached(
     }
 }
 
+pub(crate) fn submit_shm_stream_frames_detached(
+    request_id: u64,
+    status: u16,
+    frames: &[StreamFramePart<'_>],
+) -> Result<StreamDelivery, (bool, TransportError)> {
+    let Some(transport) = SHM_TRANSPORT.get() else {
+        return Err((false, TransportError::Disconnected));
+    };
+    let max_payload = transport_max_stream_frame_payload(transport);
+    if max_payload == 0
+        || frames
+            .iter()
+            .any(|frame| frame.headers_raw.len() > max_payload)
+    {
+        return Err((false, TransportError::Disconnected));
+    }
+    let is_control_channel = request_id == PUBSUB_STREAM_ID
+        || frames
+            .iter()
+            .all(|frame| (frame.flags & (FLAG_SSE_PUBLISH | FLAG_SSE_ATTACH)) != 0);
+    if !is_control_channel && !closed_streams::ensure_stream_entry(request_id) {
+        return Ok(StreamDelivery::Closed);
+    }
+    let mut aborted_closed = false;
+    let mut terminal_sent = false;
+    for frame in frames {
+        if aborted_closed {
+            break;
+        }
+        let frame_is_control = request_id == PUBSUB_STREAM_ID
+            || (frame.flags & (FLAG_SSE_PUBLISH | FLAG_SSE_ATTACH)) != 0;
+        for_each_stream_chunk(
+            frame.flags,
+            frame.headers_raw,
+            frame.body,
+            max_payload,
+            |chunk_flags, chunk_headers, chunk_body| -> Result<(), (bool, TransportError)> {
+                if aborted_closed {
+                    return Ok(());
+                }
+                if !frame_is_control
+                    && !chunk_body.is_empty()
+                    && !closed_streams::consume_credit_blocking(request_id)
+                {
+                    closed_streams::forget_stream(request_id);
+                    aborted_closed = true;
+                    return Ok(());
+                }
+                let _shm_guard = SHM_RESPONSE_LOCK.acquire_detached();
+                let mut pending = false;
+                send_shm_stream_frame_detached(
+                    transport,
+                    &mut pending,
+                    request_id,
+                    status,
+                    chunk_flags,
+                    chunk_headers,
+                    chunk_body,
+                )
+                .map_err(|e| (false, e))?;
+                flush_shm_response_notification(transport, &mut pending).map_err(|e| (true, e))?;
+                if !frame_is_control && (chunk_flags & (FLAG_FINAL | FLAG_ERROR)) != 0 {
+                    terminal_sent = true;
+                }
+                Ok(())
+            },
+        )?;
+    }
+    if aborted_closed {
+        return Ok(StreamDelivery::Closed);
+    }
+    if !is_control_channel && terminal_sent {
+        closed_streams::forget_stream(request_id);
+    }
+    Ok(StreamDelivery::Accepted)
+}
+
 pub(super) fn submit_shm_stream_frames(
     py: Python<'_>,
     transport: &Transport,
     request_id: u64,
     status: u16,
     frames: &[StreamFramePart<'_>],
-) -> PyResult<()> {
+) -> PyResult<StreamDelivery> {
     let max_payload = transport_max_stream_frame_payload(transport);
     if max_payload == 0
         || frames
@@ -341,31 +829,13 @@ pub(super) fn submit_shm_stream_frames(
             "stream frame headers exceed max_stream_frame_payload",
         ));
     }
-    py.detach(|| -> Result<(), (bool, TransportError)> {
-        let _shm_guard = SHM_RESPONSE_LOCK.acquire_detached();
-        let mut pending = false;
-        for frame in frames {
-            for_each_stream_chunk(
-                frame.flags,
-                frame.headers_raw,
-                frame.body,
-                max_payload,
-                |chunk_flags, chunk_headers, chunk_body| {
-                    send_shm_stream_frame_detached(
-                        transport,
-                        &mut pending,
-                        request_id,
-                        status,
-                        chunk_flags,
-                        chunk_headers,
-                        chunk_body,
-                    )
-                    .map_err(|e| (false, e))
-                },
-            )?;
-        }
-        flush_shm_response_notification(transport, &mut pending).map_err(|e| (true, e))?;
-        Ok(())
-    })
-    .map_err(map_shm_submit_err)
+    let is_control_channel = request_id == PUBSUB_STREAM_ID
+        || frames
+            .iter()
+            .all(|frame| (frame.flags & (FLAG_SSE_PUBLISH | FLAG_SSE_ATTACH)) != 0);
+    if !is_control_channel && closed_streams::reported_closed(request_id) {
+        return Ok(StreamDelivery::Closed);
+    }
+    py.detach(|| submit_shm_stream_frames_detached(request_id, status, frames))
+        .map_err(map_shm_submit_err)
 }

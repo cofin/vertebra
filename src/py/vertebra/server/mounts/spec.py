@@ -72,6 +72,9 @@ class MountSpec(msgspec.Struct, frozen=True, gc=False):
     prefix: str
     target: str
     protocol: str = "auto"
+    include_in_schema: bool = True
+    inherit_state: bool = True
+    inherit_before_send: bool = True
 
 
 def validate_mount_target_spec(target: str, *, prefix: str = "") -> str:
@@ -190,7 +193,16 @@ def deserialize_mount_specs(raw: str) -> tuple[MountSpec, ...]:
             allowed = ", ".join(sorted(VALID_MOUNT_PROTOCOLS))
             msg = f"Invalid mount protocol {protocol!r} for prefix {prefix or '/'!r}; expected one of: {allowed}"
             raise ValueError(msg)
-        specs.append(MountSpec(prefix=prefix, target=target, protocol=protocol))
+        specs.append(
+            MountSpec(
+                prefix=prefix,
+                target=target,
+                protocol=protocol,
+                include_in_schema=bool(item.get("include_in_schema", True)),
+                inherit_state=bool(item.get("inherit_state", True)),
+                inherit_before_send=bool(item.get("inherit_before_send", True)),
+            )
+        )
     return tuple(specs)
 
 
@@ -243,7 +255,16 @@ def load_mounts_pyproject_config(project_dir: Path | None = None) -> tuple[Mount
                 msg = f"Invalid mount protocol {protocol!r} for prefix {prefix_str!r}; expected one of: {allowed}"
                 raise ValueError(msg)
             target = validate_mount_target_spec(raw_target, prefix=prefix or "/")
-            specs.append(MountSpec(prefix=prefix, target=target, protocol=protocol))
+            specs.append(
+                MountSpec(
+                    prefix=prefix,
+                    target=target,
+                    protocol=protocol,
+                    include_in_schema=bool(entry.get("include_in_schema", True)),
+                    inherit_state=bool(entry.get("inherit_state", True)),
+                    inherit_before_send=bool(entry.get("inherit_before_send", True)),
+                )
+            )
         else:
             msg = f"Unsupported [tool.vertebra.mounts] value for {prefix_str!r}: {type(entry).__name__}"
             raise ValueError(msg)
@@ -277,7 +298,15 @@ def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> "Ver
             return loaded_base
         root_app = vertebra_cls()
         for spec in mount_specs:
-            root_app.mount(spec.prefix or "/", spec.target, protocol=spec.protocol, lazy=True)
+            root_app.mount(
+                spec.prefix or "/",
+                spec.target,
+                protocol=spec.protocol,
+                lazy=True,
+                include_in_schema=spec.include_in_schema,
+                inherit_state=spec.inherit_state,
+                inherit_before_send=spec.inherit_before_send,
+            )
         has_root = any(spec.prefix == "" for spec in mount_specs)
         if not has_root:
             base_proto = env.get("VERTEBRA_INTERFACE", "auto").strip().lower() or "auto"
@@ -286,7 +315,15 @@ def build_mounted_app_from_env(environ: Mapping[str, str] | None = None) -> "Ver
 
     root_app = vertebra_cls()
     for spec in mount_specs:
-        root_app.mount(spec.prefix or "/", spec.target, protocol=spec.protocol, lazy=True)
+        root_app.mount(
+            spec.prefix or "/",
+            spec.target,
+            protocol=spec.protocol,
+            lazy=True,
+            include_in_schema=spec.include_in_schema,
+            inherit_state=spec.inherit_state,
+            inherit_before_send=spec.inherit_before_send,
+        )
     return root_app
 
 
@@ -301,16 +338,31 @@ def _apply_mount_overrides(app: "Vertebra", mount_specs: Sequence[MountSpec]) ->
         mount_specs: CLI and ``pyproject.toml`` mount specs.
     """
     entries = app._mounts
+    options = app._mount_options
     for spec in mount_specs:
-        app.mount(spec.prefix or "/", spec.target, protocol=spec.protocol, lazy=True)
+        app.mount(
+            spec.prefix or "/",
+            spec.target,
+            protocol=spec.protocol,
+            lazy=True,
+            include_in_schema=spec.include_in_schema,
+            inherit_state=spec.inherit_state,
+            inherit_before_send=spec.inherit_before_send,
+        )
         override = entries.pop()
+        override_opts = options.pop()
         matches = [index for index, entry in enumerate(entries) if _normalize_mount_prefix(entry[0]) == spec.prefix]
         if not matches:
             entries.append(override)
+            options.append(override_opts)
             continue
         entries[matches[0]] = override
+        if matches[0] < len(options):
+            options[matches[0]] = override_opts
         for index in reversed(matches[1:]):
             del entries[index]
+            if index < len(options):
+                del options[index]
 
 
 def _normalize_mount_prefix(prefix: str) -> str:
@@ -385,7 +437,7 @@ async def _drain_loop_tick() -> None:
 class _AsgiMountRunner:
     """Sharded ASGI mount runner dispatching across an ``EventLoopPool``."""
 
-    __slots__ = ("_batch_timeout", "_pool", "_runner")
+    __slots__ = ("_batch_timeout", "_inherit_before_send", "_inherit_state", "_pool", "_runner", "_ws_middlewares")
 
     def __init__(
         self,
@@ -408,6 +460,9 @@ class _AsgiMountRunner:
         """
         self._pool = pool
         self._batch_timeout = batch_timeout
+        self._inherit_before_send = True
+        self._inherit_state = True
+        self._ws_middlewares: tuple[Any, ...] = ()
         self._runner = AsgiRunner(
             app,
             loop=pool.primary_loop,

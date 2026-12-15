@@ -130,6 +130,12 @@ def server_options[F: Callable[..., Any]](func: F) -> F:
             help="Log output format (auto, plain, json, or rich)",
         ),
         click.option("--log-level", default=None, help="Log level (default: info)"),
+        click.option(
+            "--stream-queue-depth",
+            type=int,
+            default=None,
+            help="Bounded per-stream response frame queue depth (minimum 1, default 64)",
+        ),
         click.option("--port", type=int, default=8000, help="Port to bind to"),
         click.option("--host", default="127.0.0.1", help="Host to bind to"),
     )
@@ -251,6 +257,13 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True):
     log_format: str | None = None
     access_log: bool | None = None
     access_log_format: str | None = None
+    stream_queue_depth: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate server launch settings."""
+        if self.stream_queue_depth is not None and self.stream_queue_depth < 1:
+            msg = "stream_queue_depth must be >= 1"
+            raise ValueError(msg)
 
     def to_environ(self, base: Mapping[str, str] | None = None) -> dict[str, str]:
         """Assemble environment variables dictionary while preserving omitted runtime overrides."""
@@ -353,5 +366,7 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True):
             env["VERTEBRA_MOUNTS"] = serialize_mount_specs(self.mounts)
         if self.base_app_path:
             env["VERTEBRA_BASE_APP"] = self.base_app_path
+        if self.stream_queue_depth is not None:
+            env["VERTEBRA_STREAM_QUEUE_DEPTH"] = str(self.stream_queue_depth)
 
         return env

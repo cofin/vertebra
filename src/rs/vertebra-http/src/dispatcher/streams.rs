@@ -23,7 +23,7 @@ const SSE_DEFAULT_HEADERS: [(&[u8], &[u8]); 3] = [
     (b"x-accel-buffering", b"no"),
 ];
 
-type FrameSender = mpsc::Sender<Result<Frame<Bytes>, Infallible>>;
+pub(crate) type FrameSender = mpsc::Sender<Result<Frame<Bytes>, Infallible>>;
 
 #[derive(Clone)]
 struct StreamEntry {
@@ -35,15 +35,53 @@ struct StreamEntry {
 /// Receiver of `(worker, request_id)` for a worker-owned stream whose client went away.
 pub type StreamCloseSink = Arc<dyn Fn(u32, u64) + Send + Sync>;
 
+/// Receiver of `(worker, request_id, credits)` granting additional per-stream frames to a worker.
+pub type StreamCreditSink = Arc<dyn Fn(u32, u64, u64) + Send + Sync>;
+
 /// Default bounded per-stream frame queue capacity.
 pub const DEFAULT_STREAM_QUEUE_DEPTH: usize = 64;
 
-/// Per-response bounded channels with producer backpressure and disconnect reporting.
-pub struct ResponseStreamRegistry {
+struct RegistryInner {
     streams: DashMap<u64, StreamEntry>,
     capacity: usize,
     close_sink: RwLock<Option<StreamCloseSink>>,
+    credit_sink: RwLock<Option<StreamCreditSink>>,
     hub: OnceLock<Arc<SseHub>>,
+}
+
+impl RegistryInner {
+    fn notify_closed(&self, request_id: u64, entry: &StreamEntry) {
+        let Some(worker) = entry.worker else {
+            return;
+        };
+        if let Ok(sink) = self.close_sink.read()
+            && let Some(sink) = sink.as_ref()
+        {
+            sink(worker, request_id);
+        }
+    }
+
+    fn remove(&self, request_id: u64) -> Option<StreamEntry> {
+        let entry = self.streams.remove(&request_id).map(|(_, entry)| entry);
+        if let Some(entry) = &entry {
+            entry.cancelled.cancel();
+        }
+        entry
+    }
+
+    fn close_stream_on_disconnect(&self, request_id: u64) -> bool {
+        let Some(entry) = self.remove(request_id) else {
+            return false;
+        };
+        self.notify_closed(request_id, &entry);
+        true
+    }
+}
+
+/// Per-response bounded channels with producer backpressure and disconnect reporting.
+#[derive(Clone)]
+pub struct ResponseStreamRegistry {
+    inner: Arc<RegistryInner>,
 }
 
 impl Default for ResponseStreamRegistry {
@@ -56,16 +94,19 @@ impl ResponseStreamRegistry {
     /// Limit buffered frames per stream, with a minimum capacity of one.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            streams: DashMap::new(),
-            capacity: capacity.max(1),
-            close_sink: RwLock::new(None),
-            hub: OnceLock::new(),
+            inner: Arc::new(RegistryInner {
+                streams: DashMap::new(),
+                capacity: capacity.max(1),
+                close_sink: RwLock::new(None),
+                credit_sink: RwLock::new(None),
+                hub: OnceLock::new(),
+            }),
         }
     }
 
     /// Route SSE hub control frames to `hub`. Returns `false` when a hub is already bound.
     pub fn bind_hub(&self, hub: Arc<SseHub>) -> bool {
-        self.hub.set(hub).is_ok()
+        self.inner.hub.set(hub).is_ok()
     }
 
     /// Apply a hub publish frame, or complete an attach frame with a hub subscription.
@@ -74,7 +115,7 @@ impl ResponseStreamRegistry {
         frame: ResponseStreamFrame,
         complete: impl FnOnce(u64, PendingResponse) -> bool,
     ) -> StreamDelivery {
-        let hub = self.hub.get();
+        let hub = self.inner.hub.get();
         if frame.is_sse_publish() {
             let Some(hub) = hub else {
                 debug!("SSE hub publish dropped: no hub bound");
@@ -138,39 +179,99 @@ impl ResponseStreamRegistry {
 
     /// Report each worker-owned stream removed because its client went away.
     ///
-    /// The sink runs for a dropped receiver found on delivery, a failed delivery, and
-    /// the periodic sweep. It does not run for `close_worker` or a terminal frame.
+    /// The sink runs immediately on receiver drop (`close_stream_on_disconnect`),
+    /// a failed delivery, and the periodic sweep. It does not run for `close_worker`
+    /// or a terminal frame.
     pub fn set_close_sink(&self, sink: StreamCloseSink) {
-        if let Ok(mut registered) = self.close_sink.write() {
+        if let Ok(mut registered) = self.inner.close_sink.write() {
             *registered = Some(sink);
         }
     }
 
-    fn notify_closed(&self, request_id: u64, entry: &StreamEntry) {
-        let Some(worker) = entry.worker else {
-            return;
-        };
-        if let Ok(sink) = self.close_sink.read()
-            && let Some(sink) = sink.as_ref()
-        {
-            sink(worker, request_id);
+    /// Register a sink invoked when a worker stream regains staging capacity credits.
+    pub fn set_credit_sink(&self, sink: StreamCreditSink) {
+        if let Ok(mut registered) = self.inner.credit_sink.write() {
+            *registered = Some(sink);
         }
     }
 
-    fn remove_closed(&self, request_id: u64) {
-        if let Some(entry) = self.remove(request_id) {
-            self.notify_closed(request_id, &entry);
+    /// Notify the worker owning `request_id` that `credits` additional stream frames may be sent.
+    pub fn return_credit(&self, request_id: u64, credits: u64) {
+        if credits == 0 {
+            return;
         }
+        let Some(worker) = self
+            .inner
+            .streams
+            .get(&request_id)
+            .and_then(|entry| entry.worker)
+        else {
+            return;
+        };
+        if let Ok(sink) = self.inner.credit_sink.read()
+            && let Some(sink) = sink.as_ref()
+        {
+            sink(worker, request_id, credits);
+        }
+    }
+
+    /// Immediately close `request_id` on client disconnect and invoke `close_sink` once.
+    pub fn close_stream_on_disconnect(&self, request_id: u64) -> bool {
+        self.inner.close_stream_on_disconnect(request_id)
+    }
+
+    fn remove_closed(&self, request_id: u64) {
+        let _ = self.inner.close_stream_on_disconnect(request_id);
     }
 
     /// Return the configured per-stream bounded frame capacity.
     pub fn capacity(&self) -> usize {
-        self.capacity
+        self.inner.capacity
     }
 
     /// Close and cancel a single stream if still active.
     pub fn close(&self, request_id: u64) -> bool {
-        self.remove(request_id).is_some()
+        self.inner.remove(request_id).is_some()
+    }
+
+    /// Return the underlying frame channel sender and cancellation token for an active stream.
+    pub(crate) fn stream_handles(
+        &self,
+        request_id: u64,
+    ) -> Option<(FrameSender, CancellationToken)> {
+        self.inner
+            .streams
+            .get(&request_id)
+            .map(|entry| (entry.sender.clone(), entry.cancelled.clone()))
+    }
+
+    /// Decode HTTP trailers carried by a stream frame.
+    pub(crate) fn decode_trailers(frame: &ResponseStreamFrame) -> HeaderMap {
+        Self::trailers(frame)
+    }
+
+    /// Finalize stream state after sending a continuation frame (`terminal` / `!delivered`).
+    pub(crate) fn complete_continuation(
+        &self,
+        request_id: u64,
+        terminal: bool,
+        delivered: bool,
+    ) -> StreamDelivery {
+        self.finish(request_id, terminal, delivered)
+    }
+
+    /// Remove stream when an error frame terminates it from the worker side.
+    pub(crate) fn handle_error_frame(&self, frame: &ResponseStreamFrame) -> StreamDelivery {
+        let sender = self.inner.remove(frame.request_id);
+        if sender.is_some() {
+            warn!(
+                id = frame.request_id,
+                "worker terminated response stream with an error"
+            );
+            StreamDelivery::Accepted
+        } else {
+            StreamDelivery::Closed
+        }
     }
 
     /// Deliver on a detached producer thread, blocking while the client applies backpressure.
@@ -259,7 +360,7 @@ impl ResponseStreamRegistry {
 
     /// Associate a stream with its worker before releasing the correlation shard lock.
     pub fn set_worker(&self, request_id: u64, worker: u32) {
-        if let Some(mut entry) = self.streams.get_mut(&request_id) {
+        if let Some(mut entry) = self.inner.streams.get_mut(&request_id) {
             entry.worker = Some(worker);
         }
     }
@@ -267,7 +368,7 @@ impl ResponseStreamRegistry {
     /// Close streams owned by a terminated worker, waking backpressured async deliveries.
     pub fn close_worker(&self, worker: u32) -> usize {
         let mut closed = 0;
-        self.streams.retain(|_, entry| {
+        self.inner.streams.retain(|_, entry| {
             if entry.worker == Some(worker) {
                 entry.cancelled.cancel();
                 closed += 1;
@@ -282,7 +383,7 @@ impl ResponseStreamRegistry {
     /// Reclaim dropped receivers during the dispatcher's existing periodic sweep.
     pub fn sweep_closed(&self) {
         let mut closed = Vec::new();
-        self.streams.retain(|request_id, entry| {
+        self.inner.streams.retain(|request_id, entry| {
             if entry.sender.is_closed() {
                 entry.cancelled.cancel();
                 if let Some(worker) = entry.worker {
@@ -296,7 +397,7 @@ impl ResponseStreamRegistry {
         if closed.is_empty() {
             return;
         }
-        if let Ok(sink) = self.close_sink.read()
+        if let Ok(sink) = self.inner.close_sink.read()
             && let Some(sink) = sink.as_ref()
         {
             for (worker, request_id) in closed {
@@ -305,17 +406,9 @@ impl ResponseStreamRegistry {
         }
     }
 
-    fn remove(&self, request_id: u64) -> Option<StreamEntry> {
-        let entry = self.streams.remove(&request_id).map(|(_, entry)| entry);
-        if let Some(entry) = &entry {
-            entry.cancelled.cancel();
-        }
-        entry
-    }
-
     /// Count responses whose producers still own an active stream channel.
     pub fn active_streams(&self) -> usize {
-        self.streams.len()
+        self.inner.streams.len()
     }
 
     fn route_first(
@@ -338,7 +431,7 @@ impl ResponseStreamRegistry {
                 StreamDelivery::Closed
             };
         }
-        let (sender, receiver) = mpsc::channel(self.capacity);
+        let (sender, receiver) = mpsc::channel(self.inner.capacity);
         if !frame.body.is_empty() {
             sender
                 .try_send(Ok(Frame::data(frame.body)))
@@ -349,14 +442,24 @@ impl ResponseStreamRegistry {
             worker: None,
             cancelled: CancellationToken::new(),
         };
-        self.streams.insert(frame.request_id, entry.clone());
-        if !complete(
-            frame.request_id,
-            PendingResponse::streaming(frame.status, headers_mp, receiver),
-        ) || entry.sender.is_closed()
+        self.inner.streams.insert(frame.request_id, entry.clone());
+        let weak_inner = Arc::downgrade(&self.inner);
+        let req_id = frame.request_id;
+        let response = PendingResponse::streaming_with_drop_guard(
+            frame.status,
+            headers_mp,
+            receiver,
+            move || {
+                if let Some(inner) = weak_inner.upgrade() {
+                    inner.close_stream_on_disconnect(req_id);
+                }
+            },
+        );
+        if !complete(frame.request_id, response)
+            || entry.sender.is_closed()
             || entry.cancelled.is_cancelled()
         {
-            self.remove(frame.request_id);
+            self.inner.remove(frame.request_id);
             return StreamDelivery::Closed;
         }
         StreamDelivery::Accepted
@@ -364,7 +467,7 @@ impl ResponseStreamRegistry {
 
     fn take_sender(&self, frame: &ResponseStreamFrame) -> Option<StreamEntry> {
         if frame.is_error() {
-            let sender = self.remove(frame.request_id);
+            let sender = self.inner.remove(frame.request_id);
             if sender.is_some() {
                 warn!(
                     id = frame.request_id,
@@ -374,6 +477,7 @@ impl ResponseStreamRegistry {
             return sender;
         }
         let sender = self
+            .inner
             .streams
             .get(&frame.request_id)
             .map(|entry| entry.value().clone());
@@ -402,7 +506,7 @@ impl ResponseStreamRegistry {
         if !delivered {
             self.remove_closed(request_id);
         } else if terminal {
-            self.remove(request_id);
+            self.inner.remove(request_id);
         }
         if delivered {
             StreamDelivery::Accepted

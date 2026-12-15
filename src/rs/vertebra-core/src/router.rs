@@ -57,6 +57,9 @@ pub const WEBSOCKET_HANDLER_ID: HandlerId = 0xFFFE_0000_0000_0003;
 /// Reserved internal handler ID for discovery endpoints.
 pub const DISCOVERY_HANDLER_ID: HandlerId = 0xFFFE_0000_0000_0004;
 
+/// Reserved internal handler ID for HTTP/3 WebTransport SHM worker operations.
+pub const WEBTRANSPORT_HANDLER_ID: HandlerId = 0xFFFE_0000_0000_0005;
+
 /// Encode a 0-based mount index into a reserved `HandlerId`.
 #[inline]
 pub const fn mount_handler_id(mount_index: usize) -> HandlerId {
@@ -1292,11 +1295,13 @@ mod tests {
     #[test]
     fn reserved_handler_ids_are_distinct_from_mount_range() {
         assert_eq!(DISCOVERY_HANDLER_ID, 0xFFFE_0000_0000_0004);
+        assert_eq!(WEBTRANSPORT_HANDLER_ID, 0xFFFE_0000_0000_0005);
         let ids = [
             ZPAGES_HANDLER_ID,
             REALTIME_HANDLER_ID,
             WEBSOCKET_HANDLER_ID,
             DISCOVERY_HANDLER_ID,
+            WEBTRANSPORT_HANDLER_ID,
         ];
         for (i, &id) in ids.iter().enumerate() {
             assert_ne!(id, MOUNT_HANDLER_BASE);

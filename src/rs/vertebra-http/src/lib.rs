@@ -39,6 +39,8 @@ pub mod tls;
 pub mod webtransport;
 pub mod workers;
 pub mod ws_mount;
+#[cfg(feature = "http3")]
+pub(crate) mod wt_shm;
 pub mod zpages;
 
 pub use access_log::RequestLoggingOffloadConfig;
