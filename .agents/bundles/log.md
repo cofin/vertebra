@@ -2,6 +2,7 @@
 
 ## 2026-12-15
 
+- 2026-12-15 `spec`: Created python-module-layout (Python package layout).
 - 2026-12-15 `setup`: Aligned OKF v0.3 bundle (normalized_setup_state, updated_bundle_index).
 
 ## 2026-12-14
