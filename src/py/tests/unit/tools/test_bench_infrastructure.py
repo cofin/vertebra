@@ -293,6 +293,19 @@ def test_ci_jobs_behind_build_native_state_their_own_status_check(job: str, requ
 
 
 @pytest.mark.parametrize(
+    "guard",
+    [
+        "!contains(needs.*.result, 'failure')",
+        "!contains(needs.*.result, 'cancelled')",
+    ],
+)
+def test_ci_cleanup_artifacts_skips_failed_or_cancelled_runs(guard: str) -> None:
+    """Keep ephemeral wheel artifacts when a job fails so failed jobs can be rerun."""
+    condition = str(_ci_jobs()["cleanup-artifacts"]["if"])
+    assert guard in condition
+
+
+@pytest.mark.parametrize(
     ("producer", "consumer"),
     [
         ("build-native-canary", "canary-python"),

@@ -1027,7 +1027,9 @@ jobs:
       - test-db-conformance
       - conformance-oracle
     if: >-
-      always() &&
+      !cancelled() &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
       (needs.build-ts.result == 'success' || needs.build-native-canary.result == 'success' || needs.build-native-matrix.result == 'success')
     steps:
       - name: Remove ephemeral intra-run wheel and bundle artifacts
