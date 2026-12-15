@@ -220,6 +220,21 @@ class WebSocketSecurityConfig(msgspec.Struct, frozen=True, kw_only=True):
         """Combined set of allowed browser and native custom-scheme origins."""
         return frozenset((*self.allowed_origins, *self.allowed_native_origins))
 
+    async def verify_handshake(
+        self,
+        headers: Any,
+        raw_query: bytes,
+        *,
+        route_name: str,
+    ) -> WebSocketHandshakeResult:
+        """Validate WebSocket origin, query parameters, and single-use connect token."""
+        return await extract_websocket_handshake(
+            headers,
+            raw_query,
+            self,
+            route_name=route_name,
+        )
+
 
 class MemoryWebSocketConnectTokenStore:
     """Thread-safe in-memory digest-only store with atomic single-use consumption and TTL pruning."""

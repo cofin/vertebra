@@ -82,6 +82,20 @@ vtb = "vertebra.cli:cli"
 "spangres.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.spanner:AsyncSpangresDialect"
 "spangres.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.spanner:AsyncSpangresDialect"
 
+[project.entry-points."vertebra.agent.host_adapters"]
+litestar = "vertebra.extensions.litestar.agent:on_litestar_app_init"
+
+[project.entry-points."vertebra.cli.litestar"]
+run = "vertebra.cli.litestar:build_litestar_run_command"
+
+[project.entry-points."vertebra.cli.plugins"]
+alchemy = "vertebra.cli.alchemy:register_alchemy_cli"
+sqlspec = "vertebra.cli.sqlspec:register_sqlspec_cli"
+
+[project.entry-points."vertebra.server.lifespan_hooks"]
+fastapi = "vertebra.extensions.fastapi.plugin:enter_fastapi_server_lifespan"
+litestar = "vertebra.extensions.litestar.plugin:enter_litestar_server_lifespan"
+
 [project.optional-dependencies]
 arrow = [
     "pyarrow>=18.0.0",

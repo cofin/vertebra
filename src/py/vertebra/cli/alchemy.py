@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 __all__ = (
     "db_group",
     "get_alchemy_plugin",
+    "register_alchemy_cli",
 )
 
 
@@ -135,6 +136,11 @@ def _configure_db_group(group: click.Group) -> None:
         ]
     )
     add_migration_commands(group)
+
+
+def register_alchemy_cli(cli: click.Group) -> None:
+    """Mount ``db_group`` on ``cli`` as ``db``."""
+    cli.add_command(db_group, name="db")
 
 
 _configure_db_group(cast("click.Group", db_group))

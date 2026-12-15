@@ -24,9 +24,9 @@ from vertebra._vertebra import Request
 from vertebra.agent.a2a.sdk import AGENT_CONTEXT_LOADER, TRANSPORT, A2ARequestHandler, WireEvent
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.identity import IdentitySource, resolve_caller_identity
-from vertebra.extensions.grpc import GrpcError, GrpcStatus
-from vertebra.extensions.grpc.routes import grpc_stream_route, grpc_unary_route
+from vertebra.framework.routing.grpc import grpc_stream_route, grpc_unary_route
 from vertebra.framework.routing.router import Route
+from vertebra.utils.grpc import GrpcError, GrpcStatus
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:

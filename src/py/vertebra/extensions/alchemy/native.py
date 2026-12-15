@@ -19,7 +19,7 @@ from vertebra.extensions.alchemy.exceptions import create_repository_exception_h
 from vertebra.framework.di import Dependency, Provider
 from vertebra.framework.plugins import CLIPlugin, FieldDefinition, InitPlugin, OpenAPISchemaPlugin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
-from vertebra.utils.module_loader import ensure_module, import_string
+from vertebra.utils.module_loader import import_string
 from vertebra.utils.serializers import resolve_uuid_utils_type
 
 try:
@@ -44,8 +44,6 @@ except ImportError as exc:
     ) from exc
 
 if TYPE_CHECKING:
-    import click
-
     from vertebra.framework.app import Vertebra
     from vertebra.framework.config import AppConfig
     from vertebra.server.responses import _AsyncErrorStub
@@ -176,10 +174,6 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
             )
 
         return app_config
-
-    def on_cli_init(self, cli: "click.Group") -> None:
-        """Mount the ``vtb db`` Advanced Alchemy command group on the root CLI."""
-        cli.add_command(ensure_module("vertebra.extensions.alchemy.cli").db_group)
 
     def is_plugin_supported_field(self, field_definition: Any) -> bool:
         """Return True when ``field_definition`` resolves to ``FileObject``."""

@@ -33,6 +33,7 @@ from litestar.testing import AsyncTestClient
 
 from vertebra._vertebra import Request as NativeRequest
 from vertebra.build import BuildOrchestrator
+from vertebra.cli import litestar as litestar_cli_mod
 from vertebra.extensions.litestar import (
     MemoryStore,
     ObjectKVStore,
@@ -42,7 +43,6 @@ from vertebra.extensions.litestar import (
     VertebraPlugin,
     enter_litestar_server_lifespan,
 )
-from vertebra.extensions.litestar import cli as litestar_cli_mod
 from vertebra.extensions.litestar.channels import ChannelsBackend, create_channels_plugin
 from vertebra.extensions.litestar.store import RedisStore, ValkeyStore
 from vertebra.server.channels import ChannelBus

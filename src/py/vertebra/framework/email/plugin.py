@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING
 from vertebra.framework.di import Provider
 from vertebra.framework.email.base import EmailService
 from vertebra.framework.plugins import InitPlugin
+from vertebra.framework.queues.base import QUEUE_SERVICE_STATE_KEY
 from vertebra.framework.queues.service import QueueService
-from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
 
 if TYPE_CHECKING:
     from vertebra.framework.config import AppConfig

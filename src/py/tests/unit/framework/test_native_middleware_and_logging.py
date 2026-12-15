@@ -34,6 +34,7 @@ from vertebra.framework.middleware import (
     MiddlewareProtocol,
     build_builtin_middlewares,
 )
+from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
 from vertebra.server import responses
 from vertebra.server.dispatch.batch import (
     _compile_worker_middleware_pipeline,
@@ -43,7 +44,7 @@ from vertebra.server.dispatch.batch import (
 from vertebra.server.dispatch.handlers import compile_handler_spec, compile_handler_table
 from vertebra.server.loops import EventLoopPool
 from vertebra.server.worker import Worker, _resolve_app_middlewares
-from vertebra.telemetry import TelemetryConfig, TelemetryPlugin, TraceContext
+from vertebra.telemetry import TraceContext
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.utils.serializers import decode_json
 

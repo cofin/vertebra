@@ -143,6 +143,11 @@ if TYPE_CHECKING:
         Session,
         SessionPlugin,
     )
+    from vertebra.framework.telemetry import (
+        OpenSpanInfo,
+        TelemetryConfig,
+        TelemetryPlugin,
+    )
     from vertebra.telemetry.logger import RequestLoggingConfig
 
 __all__ = (
@@ -193,6 +198,7 @@ __all__ = (
     "NotFoundException",
     "NotImplementedException",
     "OpenAPISchemaPlugin",
+    "OpenSpanInfo",
     "ParameterKwarg",
     "PathParameter",
     "PayloadTooLargeException",
@@ -229,6 +235,8 @@ __all__ = (
     "SessionPlugin",
     "SkipValidation",
     "State",
+    "TelemetryConfig",
+    "TelemetryPlugin",
     "TooManyRequestsException",
     "TypeDependency",
     "UnprocessableEntityException",
@@ -416,6 +424,7 @@ _MIDDLEWARE_EXPORTS = frozenset(
     }
 )
 _SESSION_EXPORTS = frozenset({"ServerSideSessionConfig", "Session", "SessionPlugin"})
+_FRAMEWORK_TELEMETRY_EXPORTS = frozenset({"OpenSpanInfo", "TelemetryConfig", "TelemetryPlugin"})
 _TELEMETRY_EXPORTS = frozenset({"RequestLoggingConfig"})
 _EMBEDDING_EXPORTS = frozenset({"Embedder", "VectorBatchView", "VectorView"})
 
@@ -504,6 +513,12 @@ def __getattr__(name: str) -> Any:
         from vertebra.framework import sessions
 
         value = getattr(sessions, name)
+        globals()[name] = value
+        return value
+    if name in _FRAMEWORK_TELEMETRY_EXPORTS:
+        from vertebra.framework import telemetry as framework_telemetry
+
+        value = getattr(framework_telemetry, name)
         globals()[name] = value
         return value
     if name in _TELEMETRY_EXPORTS:

@@ -1,9 +1,13 @@
 """Serve development assets and inject the native hot reload client into HTML."""
 
 import hashlib
+import http.client
+import logging
 import pkgutil
 import re
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, ClassVar, Final, Protocol
@@ -11,9 +15,11 @@ from typing import Any, ClassVar, Final, Protocol
 import anyio
 import msgspec
 
-from vertebra.build.codegen.watch import HmrNotifier
+from vertebra.utils.serializers import encode_json_bytes
 
-__all__ = ("HMR_BOOT_PATH", "ASGIApp", "DevMiddleware", "TypeAssets", "TypeBridge")
+__all__ = ("HMR_BOOT_PATH", "ASGIApp", "DevMiddleware", "HmrNotifier", "TypeAssets", "TypeBridge")
+
+logger = logging.getLogger(__name__)
 
 HMR_BOOT_PATH: Final = "/__vertebra/hmr-boot.js"
 _HMR_BOOT_SCRIPT: Final = b'import { initHotReload } from "/__vertebra/client/hmr/index.js";\ninitHotReload();\n'
@@ -153,6 +159,59 @@ class TypeBridge:
         self._cache = None
         if self._on_invalidate is not None:
             self._on_invalidate(self.get_assets())
+
+
+class HmrNotifier:
+    """Notify the Rust HMR endpoint after code generation completes."""
+
+    def __init__(self, base_url: str = "http://127.0.0.1:8000") -> None:
+        self._url = f"{base_url.rstrip('/')}/__vertebra/hmr/signal"
+
+    def notify(self) -> None:
+        """Notify the browser that generated types changed."""
+        self.notify_types_update()
+
+    def notify_types_update(self, version: str = "") -> None:
+        """Send the new schema version when available."""
+        event = {"type": "types-update"}
+        if version:
+            event["version"] = version
+        self._post_event(event)
+
+    def notify_reload(self, reason: str = "") -> None:
+        """Request a page reload after a successful build."""
+        event = {"type": "full-reload"}
+        if reason:
+            event.update(reason=reason, path=reason)
+        self._post_event(event)
+
+    def notify_css_update(self, path: str) -> None:
+        """Refresh a stylesheet in place."""
+        self._post_event({"type": "css-update", "path": path})
+
+    def notify_update(self, paths: Sequence[str]) -> None:
+        """Send individual stylesheet changes or one mixed module update."""
+        if not paths:
+            return
+        if all(path.lower().endswith(".css") for path in paths):
+            for path in paths:
+                self.notify_css_update(path)
+        else:
+            self._post_event({"type": "update", "path": paths[0], "updates": list(paths)})
+
+    def _post_event(self, payload: dict[str, Any]) -> None:
+        try:
+            request = urllib.request.Request(
+                self._url, data=encode_json_bytes(payload), headers={"Content-Type": "application/json"}, method="POST"
+            )
+            with urllib.request.urlopen(request, timeout=1):
+                return
+        except (urllib.error.URLError, OSError, http.client.HTTPException):
+            logger.debug(
+                "HMR signal to %s failed (is the server running?)",
+                self._url,
+                exc_info=True,
+            )
 
 
 class DevMiddleware:

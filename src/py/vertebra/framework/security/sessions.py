@@ -36,9 +36,8 @@ from vertebra.utils.validation import FrozenDict
 
 if TYPE_CHECKING:
     from vertebra._vertebra import Request, Response
-    from vertebra.extensions.sqlspec.store import SQLSpecStore
     from vertebra.framework.security.revocation import SecurityEpochStore
-    from vertebra.framework.stores import KeyValueStoreProtocol
+    from vertebra.framework.stores import KeyValueStoreProtocol, TableBackedStoreProtocol
 
 __all__ = (
     "AuthSession",
@@ -748,7 +747,7 @@ class SQLSpecSessionStore(KVSessionStore):
     """``SessionStore`` backed by a SQLSpec database table via lazy ``SQLSpecStore`` resolution."""
 
     __slots__ = ()
-    _store: "SQLSpecStore"
+    _store: "TableBackedStoreProtocol"
 
     def __init__(
         self,
@@ -759,8 +758,12 @@ class SQLSpecSessionStore(KVSessionStore):
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         """Initialize a SQLSpec-backed session store for a sync or async SQLSpec config."""
-        sqlspec_store_cls: Any = import_string("vertebra.extensions.sqlspec.store.SQLSpecStore")
-        backing_store: SQLSpecStore = sqlspec_store_cls(config, table_name=table_name)
+        resolve_factory = import_string("vertebra.framework.stores.resolve_store_factory")
+        try:
+            store_factory: Any = resolve_factory("sqlspec")
+        except LookupError:
+            store_factory = import_string("vertebra.extensions.sqlspec.store.SQLSpecStore")
+        backing_store: TableBackedStoreProtocol = store_factory(config, table_name=table_name)
         super().__init__(backing_store, key_prefix=key_prefix, clock=clock)
 
     async def create_table(self) -> None:

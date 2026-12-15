@@ -19,6 +19,7 @@ import vertebra
 import vertebra.telemetry as telemetry_pkg
 import vertebra.telemetry.otel as otel_module
 from vertebra.build.codegen._ir import ObjectType
+from vertebra.framework.telemetry import TelemetryConfig
 from vertebra.server.platform import CgroupQuota, LameDuckController, ZPagesRegistry
 from vertebra.telemetry import (
     EventLoopMetricSample,
@@ -31,7 +32,6 @@ from vertebra.telemetry import (
     TraceContext,
 )
 from vertebra.telemetry.otel import DbPoolMetricSample, DbPoolRecorder
-from vertebra.telemetry.plugin import TelemetryConfig
 from vertebra.testing._capture import _CapturedDirectResult
 from vertebra.utils.module_loader import reset_dependency_cache
 from vertebra.utils.serializers import decode_json, encode_json_bytes

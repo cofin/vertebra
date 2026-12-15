@@ -14,7 +14,6 @@ import msgspec
 from msgspec.inspect import is_struct_type, type_info
 
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
-from vertebra.build.assets import escape_html_json
 from vertebra.framework._openapi_pydantic import (
     SchemaMode,
     build_pydantic_json_schemas,
@@ -31,6 +30,7 @@ from vertebra.framework.di import (
     coerce_dependencies,
     inspect_callable_bindings,
 )
+from vertebra.framework.frontend.assets import escape_html_json
 from vertebra.framework.params import (
     BodyKwarg,
     ParamDeclaration,
@@ -59,12 +59,12 @@ from vertebra.framework.routing.router import (
     normalize_path,
 )
 from vertebra.framework.security import AuthorizationSnapshot, Principal, SecurityContext
+from vertebra.framework.security.guards import _compile_guard_plans
 from vertebra.framework.security.policy import (
     RUNTIME_PLAN_OPT_KEY,
     AuthenticationMechanism,
     SecurityRuntimePlan,
 )
-from vertebra.server.dispatch.guards import _compile_guard_plans
 from vertebra.typing import Empty
 from vertebra.utils.serializers import encode_json, format_json, schema_components
 from vertebra.utils.type_guards import unwrap_type_alias

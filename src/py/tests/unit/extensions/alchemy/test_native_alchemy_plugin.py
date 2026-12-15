@@ -41,6 +41,7 @@ from sqlalchemy.pool import StaticPool
 import vertebra.extensions.alchemy as alchemy_pkg
 from vertebra._vertebra import Response
 from vertebra.cli import cli as root_cli
+from vertebra.cli.alchemy import db_group
 from vertebra.cli.plugin_registry import VertebraExtensionGroup
 from vertebra.extensions.alchemy import (
     AlchemyConfig,
@@ -57,7 +58,6 @@ from vertebra.extensions.alchemy import (
     create_sync_alchemy_config,
     normalize_alchemy_url,
 )
-from vertebra.extensions.alchemy.cli import db_group
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Dependency, DIContext, NamedDependency, TypeDependency
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder

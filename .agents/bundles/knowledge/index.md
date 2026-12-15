@@ -45,6 +45,7 @@ Curated current-state engineering documentation for Vertebra (`src/py/vertebra/`
   - [MCP Implementation Limitations](domains/agent/mcp-limitations.md)
   - [Shared-Memory Vector Slabs, Cloud & SQL Embeddings, and Local Broker](domains/agent/embeddings-and-vectors.md)
   - [Embeddings Limitations](domains/agent/embeddings-limitations.md)
+  - [Agent Providers, UI, and Workflow Limitations](domains/agent/providers-ui-and-workflow-limitations.md)
 - **Server & Worker Runtime (`domains/server/`)**:
   - [Python Server, Worker Loop & Protocol Adapters Domain](domains/server/worker-and-protocols.md)
   - [Mounted Vertebra Apps in the Worker](domains/server/mounted-vertebra-apps.md)
@@ -59,6 +60,7 @@ Curated current-state engineering documentation for Vertebra (`src/py/vertebra/`
   - [Standalone & Onefile Packaging and PGO Tooling](domains/frontend/packaging-and-pgo.md)
   - [WASM Plugin Host & Browser Bridge](domains/frontend/wasm.md)
   - [Client, Bundler, WASM, and Packaging Limitations](domains/frontend/client-and-packaging-limitations.md)
+  - [TypeScript Client SDK Limitations](domains/frontend/typescript-client-limitations.md)
 - **Storage, Data, Telemetry & Extensions (`domains/storage/`, `domains/data/`, `domains/telemetry/`, `domains/extensions/`)**:
   - [Object Storage, Streaming & Presigning](domains/storage/object-storage.md)
   - [Object Storage Implementation Limitations](domains/storage/object-storage-limitations.md)
@@ -71,6 +73,7 @@ Curated current-state engineering documentation for Vertebra (`src/py/vertebra/`
   - [Redis Native Driver Limitations](domains/data/redis-limitations.md)
   - [Valkey Native Driver Limitations](domains/data/valkey-limitations.md)
   - [Database Driver Limitations](domains/data/database-driver-limitations.md)
+  - [Rust Database Driver Crate Limitations](domains/data/rust-driver-crate-limitations.md)
   - [Google Cloud BigQuery & Spanner Native Drivers](domains/data/gcp-bigquery-and-spanner-drivers.md)
   - [Native Pipelines, Change Feeds, Tenant Predicates & DataFusion](domains/data/query-pipeline-cdc-and-tenancy.md)
   - [Logging, Trace Context, SQL Trace Propagation & GenAI Metrics](domains/telemetry/logging-tracing-and-genai.md)
@@ -82,7 +85,8 @@ Curated current-state engineering documentation for Vertebra (`src/py/vertebra/`
   - [Advanced Alchemy & Cache Limitations](domains/extensions/alchemy-limitations.md)
   - [Oracle APEX, ORDS & 26ai Duality View Integration](domains/extensions/oracle-apex.md)
   - [gRPC Services & Wire Framing](domains/extensions/grpc.md)
-- **Unreviewed Areas**:
+  - [Codegen, gRPC, Oracle APEX, and Broker Limitations](domains/extensions/codegen-grpc-apex-broker-limitations.md)
+- **Audit Coverage**:
   - [Unreviewed Limitations](domains/unreviewed-limitations.md)
 
 ## Patterns & Conventions (`patterns/`)

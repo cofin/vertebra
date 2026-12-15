@@ -1,8 +1,8 @@
 """Response encoding, native submission and worker task scheduling."""
 
+from vertebra.framework.exceptions import _AsyncErrorStub
 from vertebra.server.responses.background import (
     _apply_background_overrides,
-    _AsyncErrorStub,
     _notify_direct_submit,
     _notify_direct_submit_async,
     _run_background_tasks_async,

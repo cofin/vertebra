@@ -623,7 +623,7 @@ Pass built-in plugins directly to `Vertebra(plugins=[...])`:
 | `HTMXPlugin` | `vertebra.framework.frontend.htmx` | Provides request-scoped `HTMXRequest` injection alongside native `HTMXResponse` routes. |
 | `VitePlugin` | `vertebra.framework.frontend.vite` | Registers `ViteBridge` manifest resolution and HMR tag helpers in DI. |
 | `ZPagesPlugin` | `vertebra.server.platform` | Configures `ZPagesRegistry` (`/taskz`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`) and `LameDuckController`. |
-| `TelemetryPlugin` | `vertebra.telemetry` | Configures structured logging, request `TraceContext` spans, `SpanExporter`, and `GenAiRecorder`. |
+| `TelemetryPlugin` | `vertebra.framework.telemetry` | Configures structured logging, request `TraceContext` spans, `SpanExporter`, and `GenAiRecorder`. |
 | `GrpcPlugin` | `vertebra.extensions.grpc` | Registers `@grpc_method` handlers, native protobuf routes, and optional ASGI mounts. |
 | `AgentPlugin` | `vertebra.agent.plugin` | Mounts MCP, A2A, and SSE agent chat routes, tools, and discovery manifests. |
 | `CodegenPlugin` | `vertebra.build.codegen` | Integrates TypeScript, Zod, Valibot, OpenAPI, and Protobuf codegen with app routes. |

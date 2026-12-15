@@ -35,6 +35,7 @@ from vertebra.extensions.web.docs import mount_starlette_health_endpoint
 from vertebra.extensions.web.state import ensure_app_state, get_state_item, set_state_item
 from vertebra.server.routing.compiled import set_attached_fastpath
 from vertebra.server.routing.direct import resolve_relative_path, send_asgi_direct
+from vertebra.server.worker.lifespan import register_server_lifespan_hook
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator
@@ -330,6 +331,9 @@ def enter_fastapi_server_lifespan(app: Any) -> "Generator[None]":
             yield
         return
     yield
+
+
+register_server_lifespan_hook("fastapi", enter_fastapi_server_lifespan)
 
 
 def _routes_signature(app: Any) -> tuple[int, ...]:

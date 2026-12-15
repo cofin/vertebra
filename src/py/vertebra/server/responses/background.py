@@ -10,12 +10,11 @@ from collections.abc import Callable, Coroutine, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, TypeGuard
 
-import msgspec
-
 from vertebra._vertebra import (
     Request,
     Response,
 )
+from vertebra.framework.exceptions import _AsyncErrorStub
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
 from vertebra.server.loops import spawn_loop_task
 from vertebra.server.responses.media import _to_str_header_pairs
@@ -68,14 +67,6 @@ def shutdown_worker_executor(wait: bool = True) -> None:
         _WORKER_EXECUTOR = None
     if pool is not None:
         pool.shutdown(wait=wait)
-
-
-class _AsyncErrorStub(msgspec.Struct, frozen=True, gc=False):
-    """Lightweight request metadata carrier avoiding BatchSnapshot retention across await."""
-
-    request_id: int
-    method: str = "-"
-    path: str = "-"
 
 
 def _schedule_coros(scheduler: "EventLoopPool", coros: list[Coroutine[Any, Any, Any]]) -> None:

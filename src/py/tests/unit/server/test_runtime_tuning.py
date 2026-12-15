@@ -18,10 +18,10 @@ from click.testing import CliRunner
 
 from vertebra.cli import cli
 from vertebra.cli import dev as cli_dev_mod
+from vertebra.cli import litestar as litestar_cli_mod
 from vertebra.cli import run as cli_run_mod
 from vertebra.cli.launch import ServerLaunchEnv
 from vertebra.extensions.litestar import VertebraPlugin
-from vertebra.extensions.litestar import cli as litestar_cli_mod
 from vertebra.framework.queues import MemoryQueueBackend, QueueService, task
 from vertebra.server import loops as loops_mod
 from vertebra.server.gil_audit import GilAuditReport, is_free_threaded
@@ -41,6 +41,7 @@ from vertebra.server.loops import (
 from vertebra.server.platform import CgroupQuota
 from vertebra.server.protocols.detect import detect_interface, is_rsgi_app
 from vertebra.telemetry.otel import EventLoopMetricSample, EventLoopRecorder
+from vertebra.utils import loops as utils_loops_mod
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -386,7 +387,7 @@ def test_resolve_loop_backend_scopes_quarantine_to_candidate_modules(
     monkeypatch.delenv("VERTEBRA_QUARANTINED_LOOPS", raising=False)
     monkeypatch.setattr("vertebra.server.loops.sys.platform", platform_name)
     monkeypatch.setattr(
-        "vertebra.server.loops.import_optional",
+        "vertebra.utils.loops.import_optional",
         lambda name: object() if name in available_modules else None,
     )
 
@@ -404,7 +405,7 @@ def test_create_event_loop_zuvloop(
         fake_zuvloop = SimpleNamespace(new_event_loop=lambda: sentinel_loop)
         monkeypatch.setattr("vertebra.server.loops.sys.platform", "linux")
         monkeypatch.setattr(
-            "vertebra.server.loops.import_optional",
+            "vertebra.utils.loops.import_optional",
             lambda name: fake_zuvloop if name == "zuvloop" else None,
         )
         assert create_event_loop(backend_arg) is sentinel_loop
@@ -552,7 +553,7 @@ def test_create_event_loop_attaches_eager_task_factory_across_backends(
     if backend_name not in {"asyncio", "uvloop"} or not use_real_uvloop:
         fake_mod = SimpleNamespace(new_event_loop=asyncio.new_event_loop)
         monkeypatch.setattr(
-            "vertebra.server.loops.import_optional",
+            "vertebra.utils.loops.import_optional",
             lambda name: fake_mod if name == backend_name else None,
         )
 
@@ -647,7 +648,7 @@ def test_create_event_loop_tolerates_unsupported_set_task_factory(
 
     fake_mod = SimpleNamespace(new_event_loop=lambda: fake_loop)
     monkeypatch.setattr(
-        "vertebra.server.loops.import_optional",
+        "vertebra.utils.loops.import_optional",
         lambda name: fake_mod if name == "zuvloop" else None,
     )
 
@@ -1179,7 +1180,7 @@ def test_event_loop_pool_attach_recorder_rejects_invalid_use(scenario: str, expe
 def test_event_loop_pool_recorder_configures_zuvloop_on_each_shard_thread(monkeypatch: pytest.MonkeyPatch) -> None:
     """For the zuvloop backend each shard calls recorder.configure_zuvloop on its own loop thread."""
     fake_zuvloop = SimpleNamespace(new_event_loop=_TimerTrackingLoop)
-    monkeypatch.setattr(loops_mod, "import_optional", lambda name: fake_zuvloop if name == "zuvloop" else None)
+    monkeypatch.setattr(utils_loops_mod, "import_optional", lambda name: fake_zuvloop if name == "zuvloop" else None)
     recorder = _SignalingRecorder(expected_shards=2)
     pool = EventLoopPool(size=2, loop_backend="zuvloop", recorder=recorder, recorder_interval_seconds=0.005)
     try:

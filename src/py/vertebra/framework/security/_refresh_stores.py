@@ -6,7 +6,7 @@ import threading
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
+from typing import Any, Final, Protocol, runtime_checkable
 
 import anyio
 import msgspec
@@ -16,13 +16,12 @@ from vertebra.framework.stores import (
     ExpirableStoreProtocol,
     KeyValueStoreProtocol,
     NamespacedStore,
+    TableBackedStoreProtocol,
+    resolve_store_factory,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_string
 from vertebra.utils.serializers import decode_json, encode_json_bytes
-
-if TYPE_CHECKING:
-    from vertebra.extensions.sqlspec.store import SQLSpecStore
 
 __all__ = (
     "KVRefreshTokenStore",
@@ -862,7 +861,7 @@ class SQLSpecRefreshTokenStore(KVRefreshTokenStore):
     """``RefreshTokenStore`` backed by a SQLSpec database table via lazy ``SQLSpecStore`` resolution."""
 
     __slots__ = ()
-    _store: "SQLSpecStore"
+    _store: TableBackedStoreProtocol
 
     def __init__(
         self,
@@ -882,8 +881,11 @@ class SQLSpecRefreshTokenStore(KVRefreshTokenStore):
             default_ttl: Fallback TTL applied when no positive expiry window is available.
             clock: Callable returning timezone-aware UTC ``datetime``.
         """
-        sqlspec_store_cls: Any = import_string("vertebra.extensions.sqlspec.store.SQLSpecStore")
-        backing_store: SQLSpecStore = sqlspec_store_cls(config, table_name=table_name)
+        try:
+            store_factory = resolve_store_factory("sqlspec")
+        except LookupError:
+            store_factory = import_string("vertebra.extensions.sqlspec.store.SQLSpecStore")
+        backing_store = store_factory(config, table_name=table_name)
         super().__init__(
             backing_store,
             key_prefix=key_prefix,

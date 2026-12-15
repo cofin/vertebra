@@ -1,21 +1,83 @@
 """Share application lifespans across worker threads."""
 
 import asyncio
+import importlib.metadata
+import logging
 import threading
-from collections.abc import Coroutine, Generator
-from contextlib import ExitStack, contextmanager
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Coroutine, Generator
+from contextlib import AbstractContextManager, ExitStack, contextmanager
+from typing import Any, cast
 
-from vertebra.extensions.litestar.plugin import enter_litestar_server_lifespan
 from vertebra.framework.app import Vertebra
 from vertebra.server.loops import EventLoopPool
 from vertebra.server.protocols.asgi.runner import AsgiLifespan
-from vertebra.utils.module_loader import import_optional
 
-if TYPE_CHECKING:
-    pass
+__all__ = (
+    "_enter_shared_lifespan",
+    "iter_server_lifespan_hooks",
+    "register_server_lifespan_hook",
+    "unregister_server_lifespan_hook",
+)
 
-__all__ = ("_enter_shared_lifespan",)
+type ServerLifespanHook = Callable[[Any], AbstractContextManager[Any]]
+
+logger = logging.getLogger(__name__)
+
+_SERVER_LIFESPAN_HOOKS_GROUP = "vertebra.server.lifespan_hooks"
+_SERVER_LIFESPAN_HOOKS_LOCK = threading.Lock()
+_SERVER_LIFESPAN_HOOKS: dict[str, ServerLifespanHook] = {}
+_UNREGISTERED_SERVER_LIFESPAN_HOOKS: set[str] = set()
+_SERVER_LIFESPAN_EPS_LOCK = threading.Lock()
+_SERVER_LIFESPAN_LOADED_GROUPS: set[str] = set()
+
+
+def register_server_lifespan_hook(name: str, hook: ServerLifespanHook) -> None:
+    """Register or replace a named server lifespan hook context manager factory."""
+    with _SERVER_LIFESPAN_HOOKS_LOCK:
+        _UNREGISTERED_SERVER_LIFESPAN_HOOKS.discard(name)
+        _SERVER_LIFESPAN_HOOKS[name] = hook
+
+
+def unregister_server_lifespan_hook(name: str) -> bool:
+    """Remove a registered server lifespan hook by ``name``, returning True if present."""
+    with _SERVER_LIFESPAN_HOOKS_LOCK:
+        _UNREGISTERED_SERVER_LIFESPAN_HOOKS.add(name)
+        return _SERVER_LIFESPAN_HOOKS.pop(name, None) is not None
+
+
+def _ensure_entry_point_hooks_loaded() -> None:
+    """Lazily load entry-point server lifespan hooks once per process."""
+    if _SERVER_LIFESPAN_HOOKS_GROUP in _SERVER_LIFESPAN_LOADED_GROUPS:
+        return
+    with _SERVER_LIFESPAN_EPS_LOCK:
+        if _SERVER_LIFESPAN_HOOKS_GROUP in _SERVER_LIFESPAN_LOADED_GROUPS:
+            return
+        try:
+            eps = importlib.metadata.entry_points(group=_SERVER_LIFESPAN_HOOKS_GROUP)
+        except ImportError:
+            _SERVER_LIFESPAN_LOADED_GROUPS.add(_SERVER_LIFESPAN_HOOKS_GROUP)
+            return
+        loaded_hooks: list[tuple[str, ServerLifespanHook]] = []
+        for ep in eps:
+            try:
+                candidate = ep.load()
+            except ImportError:
+                logger.debug("Skipping unavailable server lifespan hook %r", ep.name, exc_info=True)
+                continue
+            if callable(candidate):
+                loaded_hooks.append((ep.name, cast("ServerLifespanHook", candidate)))
+        with _SERVER_LIFESPAN_HOOKS_LOCK:
+            for name, hook in loaded_hooks:
+                if name not in _UNREGISTERED_SERVER_LIFESPAN_HOOKS and name not in _SERVER_LIFESPAN_HOOKS:
+                    _SERVER_LIFESPAN_HOOKS[name] = hook
+        _SERVER_LIFESPAN_LOADED_GROUPS.add(_SERVER_LIFESPAN_HOOKS_GROUP)
+
+
+def iter_server_lifespan_hooks() -> tuple[ServerLifespanHook, ...]:
+    """Return an immutable snapshot of registered server lifespan hooks."""
+    _ensure_entry_point_hooks_loaded()
+    with _SERVER_LIFESPAN_HOOKS_LOCK:
+        return tuple(_SERVER_LIFESPAN_HOOKS.values())
 
 
 class _SharedLifespanLoop:
@@ -162,11 +224,7 @@ def _enter_shared_lifespan(app_obj: Any, *, loop: asyncio.AbstractEventLoop | No
 
 
 def _enter_asgi_lifespans(stack: ExitStack, app_obj: Any, *, loop: asyncio.AbstractEventLoop) -> dict[str, Any]:
-    """Enter Litestar, FastAPI, and ASGI lifespans for ``app_obj`` on ``stack`` and return the ASGI state."""
-    stack.enter_context(enter_litestar_server_lifespan(app_obj))
-    fastapi_plugin_mod = import_optional("vertebra.extensions.fastapi.plugin")
-    enter_fastapi: Any = getattr(fastapi_plugin_mod, "enter_fastapi_server_lifespan", None)
-    if callable(enter_fastapi):
-        fastapi_cm: Any = enter_fastapi(app_obj)
-        stack.enter_context(fastapi_cm)
+    """Enter registered server lifespan hooks and ASGI lifespan for ``app_obj`` on ``stack``."""
+    for hook in iter_server_lifespan_hooks():
+        stack.enter_context(hook(app_obj))
     return stack.enter_context(AsgiLifespan(app_obj, loop=loop))

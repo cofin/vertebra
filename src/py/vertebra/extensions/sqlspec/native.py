@@ -11,7 +11,6 @@ import msgspec
 from vertebra.framework.di import Dependency, DependencyKey, DIContext, DIRegistry, Provider
 from vertebra.framework.plugins import CLIPlugin, InitPlugin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
-from vertebra.utils.module_loader import ensure_module
 
 try:
     from sqlspec import SQLSpec
@@ -30,8 +29,6 @@ except ImportError as exc:
 
 if TYPE_CHECKING:
     from types import TracebackType
-
-    import click
 
     from vertebra.framework.app import Vertebra
     from vertebra.framework.config import AppConfig
@@ -356,10 +353,6 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
                 return True
             pending.extend(dep_key for _, dep_key in plan.dep_params)
         return False
-
-    def on_cli_init(self, cli: "click.Group") -> None:
-        """Register SQLSpec CLI commands on the root Click command group."""
-        ensure_module("vertebra.extensions.sqlspec.cli").register_sqlspec_cli(cli)
 
     def _bind_app(self, app: "Vertebra") -> None:
         """Retain the live ``Vertebra`` instance once application initialization completes."""

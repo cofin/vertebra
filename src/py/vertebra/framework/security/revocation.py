@@ -14,8 +14,7 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_string
 
 if TYPE_CHECKING:
-    from vertebra.extensions.sqlspec.store import SQLSpecStore
-    from vertebra.framework.stores import KeyValueStoreProtocol
+    from vertebra.framework.stores import KeyValueStoreProtocol, TableBackedStoreProtocol
 
 __all__ = (
     "AccessTokenRevocationStore",
@@ -244,7 +243,7 @@ class SQLSpecAccessTokenRevocationStore(KVAccessTokenRevocationStore):
     """Fail-closed access-token revocation store backed by a SQLSpec database table."""
 
     __slots__ = ()
-    _store: "SQLSpecStore"
+    _store: "TableBackedStoreProtocol"
 
     def __init__(
         self,
@@ -264,8 +263,12 @@ class SQLSpecAccessTokenRevocationStore(KVAccessTokenRevocationStore):
             default_ttl: Fallback TTL applied when ``revoke`` omits ``expires_at``.
             clock: Callable returning timezone-aware UTC ``datetime``.
         """
-        sqlspec_store_cls: Any = import_string("vertebra.extensions.sqlspec.store.SQLSpecStore")
-        backing_store: SQLSpecStore = sqlspec_store_cls(config, table_name=table_name)
+        resolve_factory = import_string("vertebra.framework.stores.resolve_store_factory")
+        try:
+            store_factory: Any = resolve_factory("sqlspec")
+        except LookupError:
+            store_factory = import_string("vertebra.extensions.sqlspec.store.SQLSpecStore")
+        backing_store: TableBackedStoreProtocol = store_factory(config, table_name=table_name)
         super().__init__(
             backing_store,
             key_prefix=key_prefix,

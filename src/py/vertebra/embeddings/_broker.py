@@ -15,10 +15,10 @@ from typing import Any, cast
 import msgspec
 
 from vertebra._vertebra import VectorBatchView, VectorView
-from vertebra.server.gil_audit import is_free_threaded
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json, encode_json
+from vertebra.utils.sync_tools import is_free_threaded
 
 __all__ = (
     "BackendFactory",

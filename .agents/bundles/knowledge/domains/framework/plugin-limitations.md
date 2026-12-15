@@ -33,7 +33,7 @@ sources:
     resource: repo:src/py/vertebra/framework/security/plugin/core.py
     title: SecurityPlugin guards, RateLimitGuard, CsrfMiddleware, JWTAuthGuard, and JWKSVerifier
   - id: src-telemetry-plugin-py
-    resource: repo:src/py/vertebra/telemetry/plugin.py
+    resource: repo:src/py/vertebra/framework/telemetry.py
     title: TelemetryPlugin request span guard, before_send hook, and logging lifecycle
   - id: src-server-platform-py
     resource: repo:src/py/vertebra/server/platform.py
@@ -116,7 +116,7 @@ sources:
 
 - `trusted_proxy_hops` counts from the right, starting at one. The standalone `forwarded_client_key` extractor requires `trusted_proxies` when given a hop count. A hop count by itself in `RateLimitConfig` does not verify the network peer [^src-security-rate-limit-py][^limit-options].
 - **Audience is always checked**: `JWTAuthGuard` and `JWKSVerifier` take the expected issuer and audience from their own configuration or from the verify call. `SecurityPlugin` passes `SecurityConfig.jwt_issuer` and `jwt_audience` where the guard or verifier has none. Callers that hold a verifier directly (the gRPC registry, agent identity sources, the Litestar and Starlette backends) set `JWKSConfig.audience`.
-- **Spans follow `before_send`**: the [`TelemetryPlugin`](../../../../../src/py/vertebra/telemetry/plugin.py)[^src-telemetry-plugin-py] guard opens a span for each matched route and the `before_send` hook closes it. A response that never reaches the hook leaves its entry in the open-span map until it is evicted, and a request rejected before guards run is matched to an open span only when its request id agrees.
+- **Spans follow `before_send`**: the [`TelemetryPlugin`](../../../../../src/py/vertebra/framework/telemetry.py)[^src-telemetry-plugin-py] guard opens a span for each matched route and the `before_send` hook closes it. A response that never reaches the hook leaves its entry in the open-span map until it is evicted, and a request rejected before guards run is matched to an open span only when its request id agrees.
 - Give each application its own stateful plugin instances when their middleware, limiters or shutdown handlers own resources. A store registered with multiple applications may be closed by each one.
 - **Store ownership**: [`StoresPlugin`](../../../../../src/py/vertebra/framework/stores.py)[^src-framework-stores-py] hands its stores to the application, which closes them at shutdown. `PasskeyPlugin` never closes a store, and `OAuthPlugin`, `SSRPlugin`, `GrpcPlugin`, and `SecurityPlugin` close only the clients they built.
 - **Security platform boundaries**: [`enforce_csrf`](../../../../../src/py/vertebra/framework/security/plugin/core.py)[^src-framework-security-plugin-py] applies `exclude_prefixes` only when a route carries no explicit plan (`plan is None`), preserving opted-in `csrf_required=True` under excluded prefixes while bypassing safe HTTP methods. [`rate_limit.py`](../../../../../src/py/vertebra/framework/security/rate_limit.py)[^src-security-rate-limit-py] rejects `trusted_proxy_hops` when `trusted_proxies` is empty; cross-worker atomic rate-limit increments require a shared store rather than per-process limiters. [`sessions.py`](../../../../../src/py/vertebra/framework/security/sessions.py)[^src-security-sessions-py] leaves `KVSessionStore` / `SQLSpecSessionStore` account index maintenance non-atomic across concurrent multi-key mutations, [`AsgiWebSocketRegistry`](../../../../../src/py/vertebra/server/protocols/asgi/ws_bridge.py)[^src-asgi-ws-bridge-py] checks ticket/epoch validity at connect without a background periodic watcher, and [`oauth_accounts/services.py`](../../../../../src/py/vertebra/framework/auth/oauth_accounts/services.py)[^src-auth-oauth-accounts-py] relies on a configured protector to encrypt persisted `ProviderTokenSet` payloads.
@@ -127,7 +127,7 @@ sources:
 Current plugin capabilities live in [Framework Subdomains](subdomains.md).
 
 [^src-framework-security-plugin-py]: `src/py/vertebra/framework/security/plugin/core.py` — `SecurityPlugin` guards, `RateLimitGuard`, `CsrfMiddleware`, `JWTAuthGuard`, and `JWKSVerifier`.
-[^src-telemetry-plugin-py]: `src/py/vertebra/telemetry/plugin.py` — `TelemetryPlugin` request span guard, `before_send` hook, and logging lifecycle.
+[^src-telemetry-plugin-py]: `src/py/vertebra/framework/telemetry.py` — `TelemetryPlugin` request span guard, `before_send` hook, and logging lifecycle.
 [^src-server-platform-py]: `src/py/vertebra/server/platform.py` — `ZPagesPlugin` RPC tracker and adapter discovery.
 [^src-server-responses-py]: `src/py/vertebra/server/responses/coercion.py` — Native dispatch `before_send` predicate (`_runs_before_send`).
 [^src-server-handler-spec-py]: `src/py/vertebra/server/dispatch/handlers.py` — Inertia handler wrapping in `compile_handler_spec`.

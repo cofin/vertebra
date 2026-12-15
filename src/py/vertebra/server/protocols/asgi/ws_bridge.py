@@ -6,12 +6,11 @@ import struct
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import unquote
 
 import msgspec
 
-from vertebra.framework.security.websocket import WebSocketSecurityConfig, extract_websocket_handshake
 from vertebra.server.dispatch.websocket import WebSocketRouteApp, WebSocketRouter
 from vertebra.server.protocols.asgi._websocket import WebSocketHandshakeResult, run_asgi_websocket
 
@@ -30,6 +29,9 @@ __all__ = (
     "AsgiWebSocketRegistry",
     "AsgiWebSocketRequest",
     "AsgiWebSocketTarget",
+    "WebSocketCloseCodePolicy",
+    "WebSocketHandshakeOutcome",
+    "WebSocketSecurityPolicy",
 )
 
 logger = logging.getLogger(__name__)
@@ -64,13 +66,65 @@ _SESSION_OWNERS: dict[int, tuple["AsgiWebSocketRegistry", asyncio.AbstractEventL
 _SESSION_OWNERS_LOCK = threading.Lock()
 
 
+class WebSocketCloseCodePolicy(Protocol):
+    """Structural contract for WebSocket security close codes."""
+
+    @property
+    def unauthenticated(self) -> int:
+        """Close code used when a WebSocket handshake lacks valid authentication."""
+        ...
+
+
+class WebSocketHandshakeOutcome(Protocol):
+    """Structural contract for the outcome of a WebSocket handshake verification."""
+
+    @property
+    def authorized(self) -> bool:
+        """Whether the WebSocket handshake was authorized."""
+        ...
+
+    @property
+    def authorization(self) -> Any:
+        """Resolved authorization metadata when the handshake succeeded."""
+        ...
+
+    @property
+    def close_code(self) -> int | None:
+        """Optional WebSocket close code when the handshake was rejected."""
+        ...
+
+    @property
+    def reason(self) -> str | None:
+        """Optional human-readable rejection reason."""
+        ...
+
+
+class WebSocketSecurityPolicy(Protocol):
+    """Structural contract for WebSocket handshake security verification."""
+
+    @property
+    def close_codes(self) -> WebSocketCloseCodePolicy:
+        """Configured WebSocket close codes for security rejections."""
+        ...
+
+    async def verify_handshake(
+        self,
+        headers: Any,
+        raw_query: bytes,
+        *,
+        route_name: str,
+    ) -> WebSocketHandshakeOutcome:
+        """Validate WebSocket origin, query parameters, and connect token."""
+        ...
+
+
 class AsgiWebSocketTarget(msgspec.Struct, frozen=True):
     """Resolved ASGI 3.0 application entry capable of serving WebSocket connections."""
 
     app: Any
     root_path: str = ""
     lifespan_state: Mapping[str, Any] | None = None
-    ws_security_config: WebSocketSecurityConfig | None = None
+    ws_security_config: WebSocketSecurityPolicy | None = None
     ws_route_name: str | None = None
 
 
@@ -130,7 +184,7 @@ class AsgiWebSocketRegistry:
         submit_rejection: SubmitRejectionFn,
         submit_stream: SubmitStreamFn,
         max_message_bytes: int = _MAX_PENDING_CLIENT_BYTES,
-        ws_security_config: WebSocketSecurityConfig | None = None,
+        ws_security_config: WebSocketSecurityPolicy | None = None,
         ws_route_name: str | None = None,
         websocket_router: WebSocketRouter | None = None,
     ) -> None:
@@ -296,10 +350,9 @@ class AsgiWebSocketRegistry:
         authorization = None
         if security_config is not None:
             route_name = target.ws_route_name or self._ws_route_name or decoded_path
-            handshake = await extract_websocket_handshake(
+            handshake = await security_config.verify_handshake(
                 req.headers,
                 req.raw_query,
-                security_config,
                 route_name=route_name,
             )
             if not handshake.authorized:

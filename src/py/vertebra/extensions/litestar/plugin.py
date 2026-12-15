@@ -1,12 +1,13 @@
 """Litestar plugin activating Vertebra Rust accelerations and CLI server lifespan hooks."""
 
 import contextlib
+import importlib.metadata
 import os
 from typing import TYPE_CHECKING, Any, cast
 
-from vertebra.agent.plugin import AgentPlugin
+from vertebra.agent.plugin import AgentPlugin, register_host_adapter
 from vertebra.extensions.litestar import channels as litestar_channels
-from vertebra.extensions.litestar.cli import build_litestar_run_command
+from vertebra.extensions.litestar.agent import on_litestar_app_init
 from vertebra.extensions.litestar.config import VertebraConfig
 from vertebra.extensions.litestar.fastpath import (
     CompiledRoute,
@@ -24,6 +25,7 @@ from vertebra.extensions.litestar.store import swap_response_cache_store
 from vertebra.framework import stores as framework_stores
 from vertebra.server.offload import is_rust_offload_active
 from vertebra.server.routing.compiled import FASTPATH_ATTR, get_attached_fastpath, set_attached_fastpath
+from vertebra.server.worker.lifespan import register_server_lifespan_hook
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, import_optional
 
@@ -33,7 +35,37 @@ if TYPE_CHECKING:
 __all__ = (
     "VertebraPlugin",
     "enter_litestar_server_lifespan",
+    "register_litestar_cli_builder",
 )
+
+type LitestarCliBuilder = "Callable[[VertebraPlugin, Callable[..., contextlib.AbstractContextManager[None]]], Any]"
+
+_LITESTAR_CLI_BUILDER_GROUP = "vertebra.cli.litestar"
+_LITESTAR_CLI_BUILDER: LitestarCliBuilder | None = None
+
+
+def register_litestar_cli_builder(builder: LitestarCliBuilder) -> None:
+    """Register the CLI builder used by ``VertebraPlugin.on_cli_init``."""
+    global _LITESTAR_CLI_BUILDER
+    _LITESTAR_CLI_BUILDER = builder
+
+
+def _resolve_litestar_cli_builder() -> "LitestarCliBuilder | None":
+    if _LITESTAR_CLI_BUILDER is not None:
+        return _LITESTAR_CLI_BUILDER
+    try:
+        eps = importlib.metadata.entry_points(group=_LITESTAR_CLI_BUILDER_GROUP)
+    except ImportError:
+        return None
+    for ep in eps:
+        try:
+            candidate = ep.load()
+        except ImportError:
+            continue
+        if callable(candidate):
+            register_litestar_cli_builder(cast("LitestarCliBuilder", candidate))
+            return _LITESTAR_CLI_BUILDER
+    return None
 
 
 class VertebraPlugin:
@@ -184,7 +216,9 @@ class VertebraPlugin:
             return
         add_cmd = getattr(cli, "add_command", None)
         if callable(add_cmd):
-            add_cmd(build_litestar_run_command(self, enter_litestar_server_lifespan), name="run")
+            builder = _resolve_litestar_cli_builder()
+            if builder is not None:
+                add_cmd(builder(self, enter_litestar_server_lifespan), name="run")
 
     @contextlib.contextmanager
     def server_lifespan(self, app: Any) -> "Generator[None]":
@@ -310,3 +344,7 @@ def _load_litestar_get() -> "Callable[..., Callable[[Callable[..., Any]], Any]]"
     mod = ensure_module("litestar", package="litestar")
     get_fn: Callable[..., Callable[[Callable[..., Any]], Any]] = mod.get
     return get_fn
+
+
+register_host_adapter("litestar", on_litestar_app_init)
+register_server_lifespan_hook("litestar", enter_litestar_server_lifespan)

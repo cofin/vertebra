@@ -17,6 +17,7 @@ from vertebra.cli.launch import (
     load_workers_pyproject_config,
     parse_lane_concurrency_map,
 )
+from vertebra.extensions.litestar.plugin import register_litestar_cli_builder
 from vertebra.server.loops import LOOP_BACKEND_CHOICES
 from vertebra.supervisor import build_server_command, resolve_shutdown_timeout_ms, run_supervisor
 
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
 
     from vertebra.extensions.litestar.plugin import VertebraPlugin
 
-__all__: tuple[str, ...] = ()
+__all__ = ("build_litestar_run_command",)
 
 
 def build_litestar_run_command(
@@ -310,3 +311,6 @@ def build_litestar_run_command(
             sys.exit(exit_code)
 
     return run_command
+
+
+register_litestar_cli_builder(build_litestar_run_command)

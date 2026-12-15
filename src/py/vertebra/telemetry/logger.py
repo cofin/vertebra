@@ -11,7 +11,6 @@ from typing import Any, Literal, cast
 import msgspec
 
 from vertebra._vertebra import LogSink as _CoreLogSink
-from vertebra.server.offload import RequestLoggingOffloadSpec
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -21,9 +20,23 @@ __all__ = (
     "LogSink",
     "LoggingConfig",
     "RequestLoggingConfig",
+    "RequestLoggingOffloadSpec",
 )
 
 type LogOverflowPolicy = Literal["drop_oldest", "drop_newest", "block"]
+
+
+class RequestLoggingOffloadSpec(msgspec.Struct, frozen=True, gc=False):
+    """Framework-neutral structured request/response logging specification for Rust vertebra-http."""
+
+    enabled: bool = True
+    request_fields: tuple[str, ...] = ()
+    response_fields: tuple[str, ...] = ()
+    obfuscate_headers: tuple[str, ...] = ()
+    obfuscate_cookies: tuple[str, ...] = ()
+    redacted_value: str = "***"
+    exclude_paths: tuple[str, ...] = ()
+    format: str | None = None
 
 
 class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):

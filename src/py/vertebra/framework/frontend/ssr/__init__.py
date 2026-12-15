@@ -22,8 +22,8 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import msgspec
 
-from vertebra.build.assets import ResolvedAssetTags, escape_html_json
 from vertebra.framework.di import Provider
+from vertebra.framework.frontend.assets import ResolvedAssetTags, escape_html_json
 from vertebra.framework.frontend.ssr._circuit_breaker import (
     CircuitBreakerOpenError,
     CircuitState,
