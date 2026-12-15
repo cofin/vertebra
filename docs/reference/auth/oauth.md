@@ -22,6 +22,12 @@
       members: false
       summary: false
 
+::: vertebra.framework.auth.oauth.OAuthCallback
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
 ::: vertebra.framework.auth.oauth.OAuthPlugin
     options:
       heading_level: 4
@@ -34,9 +40,33 @@
         - begin
         - complete
         - exchange_handoff
+        - exchange_native_apple_identity
+        - verify_apple_notification
         - refresh_token
         - revoke_token
         - aclose
+
+## Sign in with Apple Helpers
+
+`apple_client_secret` builds a rotating `ES256` client assertion from an Apple `.p8` private key, `OAuthProvider.apple` supports both Services ID web callbacks and native iOS Bundle ID `trusted_audiences`, `OAuthCallback.parse` captures first-login `form_post` `user` name and email payloads, and `verify_apple_notification` verifies signed Apple Server-to-Server notification JWTs.
+
+::: vertebra.framework.auth.oauth.apple_client_secret
+    options:
+      heading_level: 4
+
+::: vertebra.framework.auth.oauth.AppleNotificationEvent
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.auth.oauth.verify_apple_notification
+    options:
+      heading_level: 4
+
+::: vertebra.framework.auth.oauth.verify_apple_notification_sync
+    options:
+      heading_level: 4
 
 ## Apple & Android App Associations
 

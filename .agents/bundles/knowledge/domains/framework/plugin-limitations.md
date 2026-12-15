@@ -77,6 +77,9 @@ sources:
   - id: src-auth-oauth-accounts-py
     resource: repo:src/py/vertebra/framework/auth/oauth_accounts/services.py
     title: OAuthAccountService account ID generation and ProviderTokenSet storage
+  - id: src-auth-passkeys-py
+    resource: repo:src/py/vertebra/framework/auth/passkeys.py::PasskeyConfig
+    title: PasskeyConfig policy defaults and supported WebAuthn attestation statement formats
   - id: src-pyproject-toml
     resource: repo:pyproject.toml
     title: Optional cryptography dependency extra declaration
@@ -110,6 +113,7 @@ sources:
 - `cryptography>=42.0` is an optional extra (`vertebra-core[cryptography]`) rather than a core dependency; `KVSessionStore`/`SQLSpecSessionStore` multi-key account index and `rebind` updates are non-transactional across independent KV writes, `AsgiWebSocketRegistry` runs no background periodic recheck watcher, and OAuth handoff `ProviderTokenSet` encryption depends on a caller-configured secret protector [^src-pyproject-toml] [^src-security-sessions-py] [^src-asgi-ws-bridge-py] [^src-auth-oauth-accounts-py].
 - The `StaticFilesPlugin` and `SPAPlugin` Python fallback reads whole files and ignores `Range`, and under a plugin mounted at `/` protected names shadow native routes in both runtimes [^src-framework-static-py].
 - `CompressionMiddleware` delegates `Accept-Encoding` negotiation to `vertebra.framework.routing.negotiation.accepts_encoding`, while runtime Brotli compression requires optional `brotli` or `brotlicffi` (absent in the default test `.venv`, causing `test_compression_middleware_cache.py` Brotli cases to skip) [^src-framework-negotiation-py] [^src-middleware-builtin-py].
+- `PasskeyConfig` defaults to `resident_key="required"`, `user_verification="required"`, `attestation="none"`, and `allow_self_attestation=True`. Non-`"none"` attestation (`"indirect"`, `"direct"`, `"enterprise"`) verifies `packed`, `fido-u2f`, and `apple` statements (rejecting `none`, `tpm`, `android-key`, `android-safetynet`, and ECDAA) and checks `x5c` chains against `trusted_attestation_roots_pem` only when caller-supplied roots are configured without bundling FIDO MDS roots [^src-auth-passkeys-py].
 <!-- truth: end -->
 
 ## Operational Boundaries
@@ -146,4 +150,5 @@ Current plugin capabilities live in [Framework Subdomains](subdomains.md).
 [^src-framework-static-py]: `src/py/vertebra/framework/frontend/static.py` — `StaticFilesPlugin` and `SPAPlugin` Python fallback middleware.
 [^src-framework-negotiation-py]: `src/py/vertebra/framework/routing/negotiation.py` — Pure-stdlib RFC 9110 `Accept` and `Accept-Encoding` negotiation helpers.
 [^src-middleware-builtin-py]: `src/py/vertebra/framework/middleware/builtin.py` — Python fallback `CompressionMiddleware` optional Brotli and Zstd codecs.
+[^src-auth-passkeys-py]: `src/py/vertebra/framework/auth/passkeys.py::PasskeyConfig` — Passkey policy defaults and supported WebAuthn attestation statement formats (`packed`, `fido-u2f`, `apple`, `none`).
 [^limit-options]: `src/py/vertebra/framework/security/config.py::RateLimitConfig` — Rate-limit key defaults and store policy.

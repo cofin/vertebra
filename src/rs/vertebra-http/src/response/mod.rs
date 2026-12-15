@@ -374,7 +374,7 @@ async fn dispatch_routed_request(
 }
 
 async fn dispatch_request_inner(
-    parts: http::request::Parts,
+    mut parts: http::request::Parts,
     body: RequestBodySource,
     on_upgrade: Option<OnUpgrade>,
     peer_addr: SocketAddr,
@@ -382,6 +382,9 @@ async fn dispatch_request_inner(
     secure: bool,
     state: &Arc<ServerState>,
 ) -> HttpResponse {
+    if let Some(ref jwks) = state.jwks {
+        jwks.strip_identity_headers(&mut parts.headers);
+    }
     let req_path = parts.uri.path();
     if let Some(ref allowed_hosts) = state.allowed_hosts {
         let raw_host = parts
@@ -396,6 +399,37 @@ async fn dispatch_request_inner(
             }
             AllowedHostDecision::Reject => {
                 return error_response(StatusCode::BAD_REQUEST, "Invalid host header");
+            }
+        }
+    }
+    if let Some(ref jwks) = state.jwks {
+        let is_cors_preflight = parts.method == Method::OPTIONS
+            && state.cors.is_some()
+            && parts
+                .headers
+                .get(header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .is_some()
+            && parts
+                .headers
+                .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+                .and_then(|v| v.to_str().ok())
+                .is_some();
+        if !is_cors_preflight && jwks.should_verify_path(req_path) {
+            match jwks.verify_headers(&parts.headers).await {
+                Ok(Some(verified)) => {
+                    jwks.inject_identity_headers(&mut parts.headers, &verified);
+                }
+                Ok(None) => {
+                    if jwks.is_required() {
+                        return unauthorized_jwks_response(&parts, state, "Missing bearer token");
+                    }
+                }
+                Err(err) => {
+                    if jwks.is_required() {
+                        return unauthorized_jwks_response(&parts, state, err.client_message());
+                    }
+                }
             }
         }
     }
@@ -516,6 +550,33 @@ async fn dispatch_request_inner(
         secure,
     };
     dispatch_routed_request(parts, body, routed, bp, state).await
+}
+
+fn unauthorized_jwks_response(
+    parts: &http::request::Parts,
+    state: &ServerState,
+    detail: &str,
+) -> HttpResponse {
+    let body = serde_json::json!({
+        "error": "invalid_token",
+        "detail": detail,
+    })
+    .to_string();
+    let mut resp = Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::WWW_AUTHENTICATE, "Bearer error=\"invalid_token\"")
+        .body(full_body(Bytes::from(body)))
+        .unwrap();
+    if let Some(ref cors) = state.cors
+        && let Some(origin) = parts
+            .headers
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+    {
+        cors.apply_response_headers(origin, resp.headers_mut());
+    }
+    resp
 }
 
 #[cfg(test)]

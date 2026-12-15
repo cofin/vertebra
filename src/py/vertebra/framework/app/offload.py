@@ -37,12 +37,14 @@ def build_offload_plan(app: "Vertebra") -> "OffloadPlan | None":
         if app._request_logging_config is not None and app._request_logging_config.can_offload_to_rust
         else None
     )
+    jwks_spec = app._jwks_config
     if (
         cors_spec is None
         and compression_spec is None
         and proxy_spec is None
         and hosts_spec is None
         and logging_spec is None
+        and jwks_spec is None
         and not app._static_mounts
     ):
         return None
@@ -57,6 +59,7 @@ def build_offload_plan(app: "Vertebra") -> "OffloadPlan | None":
             proxy_headers=proxy_spec,
             allowed_hosts=hosts_spec,
             request_logging=logging_spec,
+            jwks=jwks_spec,
         ),
     )
 

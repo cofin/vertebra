@@ -1078,3 +1078,100 @@ fn apply_offload_json_parses_ws_mounts_and_mtls_while_accepting_minimal_payloads
     assert!(plaintext.tls.is_none());
     assert_eq!(plaintext.ws_mounts.len(), 1);
 }
+
+#[test]
+fn apply_offload_json_and_env_parse_jwks_config() {
+    let mut default_cfg = ServerConfig::default();
+    assert!(default_cfg.jwks.is_none());
+    default_cfg.apply_jwks_env(|_| None);
+    assert!(default_cfg.jwks.is_none());
+
+    let offload_payload = r#"{
+        "jwks": {
+            "jwks_uri": "https://auth.example.com/.well-known/jwks.json",
+            "issuers": ["https://auth.example.com"],
+            "audiences": ["https://api.example.com"],
+            "algorithms": ["RS256", "ES256"],
+            "cache_ttl_secs": 120,
+            "refresh_cooldown_secs": 5,
+            "leeway_secs": 30,
+            "protected_prefixes": ["/api"],
+            "exclude_paths": ["/healthz", "/metrics"],
+            "claims_header": "x-jwt-claims",
+            "subject_header": "x-jwt-sub",
+            "required": true
+        }
+    }"#;
+    let mut json_cfg = ServerConfig::default();
+    json_cfg
+        .apply_offload_json(offload_payload)
+        .expect("valid jwks offload json");
+    let jwks = json_cfg.jwks.expect("jwks populated");
+    assert_eq!(
+        jwks.jwks_uri.as_deref(),
+        Some("https://auth.example.com/.well-known/jwks.json")
+    );
+    assert_eq!(jwks.issuers, vec!["https://auth.example.com".to_string()]);
+    assert_eq!(jwks.audiences, vec!["https://api.example.com".to_string()]);
+    assert_eq!(
+        jwks.algorithms,
+        vec!["RS256".to_string(), "ES256".to_string()]
+    );
+    assert_eq!(jwks.cache_ttl_secs, 120);
+    assert_eq!(jwks.refresh_cooldown_secs, 5);
+    assert_eq!(jwks.leeway_secs, 30);
+    assert_eq!(jwks.protected_prefixes, vec!["/api".to_string()]);
+    assert_eq!(
+        jwks.exclude_paths,
+        vec!["/healthz".to_string(), "/metrics".to_string()]
+    );
+    assert_eq!(jwks.claims_header, "x-jwt-claims");
+    assert_eq!(jwks.subject_header, "x-jwt-sub");
+    assert!(jwks.required);
+
+    let mut env_cfg = ServerConfig::default();
+    env_cfg.apply_jwks_env(|key| match key {
+        "VERTEBRA_JWKS_URI" => Some("https://idp.test/jwks".to_string()),
+        "VERTEBRA_JWKS_ISSUER" => Some("https://idp.test, https://idp2.test".to_string()),
+        "VERTEBRA_JWKS_AUDIENCE" => Some("svc-a, svc-b".to_string()),
+        "VERTEBRA_JWKS_ALGORITHMS" => Some("ES256, EdDSA".to_string()),
+        "VERTEBRA_JWKS_CACHE_TTL_SECS" => Some("600".to_string()),
+        "VERTEBRA_JWKS_REFRESH_COOLDOWN_SECS" => Some("15".to_string()),
+        "VERTEBRA_JWKS_LEEWAY_SECS" => Some("45".to_string()),
+        "VERTEBRA_JWKS_EXCLUDE_PATHS" => Some("/healthz, /public/*".to_string()),
+        "VERTEBRA_JWKS_PROTECTED_PREFIXES" => Some("/v1, /v2".to_string()),
+        "VERTEBRA_JWKS_CLAIMS_HEADER" => Some("X-Custom-Claims".to_string()),
+        "VERTEBRA_JWKS_STATIC_JSON" => Some(r#"{"keys":[]}"#.to_string()),
+        _ => None,
+    });
+    let env_jwks = env_cfg.jwks.expect("env jwks populated");
+    assert_eq!(env_jwks.jwks_uri.as_deref(), Some("https://idp.test/jwks"));
+    assert_eq!(
+        env_jwks.issuers,
+        vec![
+            "https://idp.test".to_string(),
+            "https://idp2.test".to_string()
+        ]
+    );
+    assert_eq!(
+        env_jwks.audiences,
+        vec!["svc-a".to_string(), "svc-b".to_string()]
+    );
+    assert_eq!(
+        env_jwks.algorithms,
+        vec!["ES256".to_string(), "EdDSA".to_string()]
+    );
+    assert_eq!(env_jwks.cache_ttl_secs, 600);
+    assert_eq!(env_jwks.refresh_cooldown_secs, 15);
+    assert_eq!(env_jwks.leeway_secs, 45);
+    assert_eq!(
+        env_jwks.exclude_paths,
+        vec!["/healthz".to_string(), "/public/*".to_string()]
+    );
+    assert_eq!(
+        env_jwks.protected_prefixes,
+        vec!["/v1".to_string(), "/v2".to_string()]
+    );
+    assert_eq!(env_jwks.claims_header, "x-custom-claims");
+    assert_eq!(env_jwks.static_jwks_json.as_deref(), Some(r#"{"keys":[]}"#));
+}

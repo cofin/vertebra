@@ -107,6 +107,8 @@ if TYPE_CHECKING:
         totp_code,
     )
     from vertebra.framework.auth.oauth import (
+        AppleNotificationEvent,
+        AppleNotificationEventType,
         InvalidProviderGrantError,
         MemoryOAuthTransactionStore,
         OAuthAuthorization,
@@ -124,6 +126,9 @@ if TYPE_CHECKING:
         OAuthTransactionBinding,
         OAuthTransactionStore,
         ProviderTokenSet,
+        apple_client_secret,
+        verify_apple_notification,
+        verify_apple_notification_sync,
     )
     from vertebra.framework.auth.oauth_accounts import (
         LINK_PURPOSES,
@@ -183,6 +188,8 @@ __all__ = (
     "AppAssociations",
     "AppAssociationsPlugin",
     "AppleAppAssociation",
+    "AppleNotificationEvent",
+    "AppleNotificationEventType",
     "Argon2PasswordHasher",
     "BufferedAPIKeyUsage",
     "InvalidInvitation",
@@ -298,6 +305,7 @@ __all__ = (
     "VerificationStatus",
     "VerificationTokenService",
     "VerificationTokenStore",
+    "apple_client_secret",
     "create_api_key_mechanism",
     "decode_provider_tokens",
     "encode_provider_tokens",
@@ -305,6 +313,8 @@ __all__ = (
     "normalize_identifier",
     "provisioning_uri",
     "totp_code",
+    "verify_apple_notification",
+    "verify_apple_notification_sync",
 )
 
 __lazy_modules__ = [
@@ -334,6 +344,8 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "AppAssociations": ("vertebra.framework.auth.associations", "AppAssociations"),
     "AppAssociationsPlugin": ("vertebra.framework.auth.associations", "AppAssociationsPlugin"),
     "AppleAppAssociation": ("vertebra.framework.auth.associations", "AppleAppAssociation"),
+    "AppleNotificationEvent": ("vertebra.framework.auth.oauth", "AppleNotificationEvent"),
+    "AppleNotificationEventType": ("vertebra.framework.auth.oauth", "AppleNotificationEventType"),
     "Argon2PasswordHasher": ("vertebra.framework.auth.local", "Argon2PasswordHasher"),
     "BufferedAPIKeyUsage": ("vertebra.framework.auth.api_keys", "BufferedAPIKeyUsage"),
     "DEFAULT_REAUTHENTICATION_TTL": ("vertebra.framework.auth.accounts", "DEFAULT_REAUTHENTICATION_TTL"),
@@ -453,6 +465,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "VerificationStatus": ("vertebra.framework.auth.accounts", "VerificationStatus"),
     "VerificationTokenService": ("vertebra.framework.auth.accounts", "VerificationTokenService"),
     "VerificationTokenStore": ("vertebra.framework.auth.accounts", "VerificationTokenStore"),
+    "apple_client_secret": ("vertebra.framework.auth.oauth", "apple_client_secret"),
     "create_api_key_mechanism": ("vertebra.framework.auth.api_keys", "create_api_key_mechanism"),
     "decode_provider_tokens": ("vertebra.framework.auth.oauth_accounts", "decode_provider_tokens"),
     "encode_provider_tokens": ("vertebra.framework.auth.oauth_accounts", "encode_provider_tokens"),
@@ -460,6 +473,8 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "normalize_identifier": ("vertebra.framework.auth.accounts", "normalize_identifier"),
     "provisioning_uri": ("vertebra.framework.auth.mfa", "provisioning_uri"),
     "totp_code": ("vertebra.framework.auth.mfa", "totp_code"),
+    "verify_apple_notification": ("vertebra.framework.auth.oauth", "verify_apple_notification"),
+    "verify_apple_notification_sync": ("vertebra.framework.auth.oauth", "verify_apple_notification_sync"),
 }
 
 __getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)

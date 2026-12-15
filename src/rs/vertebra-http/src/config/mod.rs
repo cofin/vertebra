@@ -16,6 +16,7 @@ use crate::dev_proxy::DevAssetProxy;
 use crate::discovery::DiscoveryDocumentConfig;
 use crate::grpc::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use crate::http3::Http3Config;
+use crate::jwks::JwksConfig;
 use crate::multipart::MultipartLimits;
 use crate::payload::PayloadLimits;
 use crate::profile::ProfileConfig;
@@ -125,6 +126,8 @@ pub struct ServerConfig {
     pub ws_supported_subprotocols: Vec<String>,
     /// Startup-configured WebSocket mount definitions.
     pub ws_mounts: Vec<WsMountConfig>,
+    /// Optional Rust inbound Bearer JWKS verification offload configuration.
+    pub jwks: Option<JwksConfig>,
 }
 
 /// Runtime topology for Vertebra.
@@ -243,6 +246,7 @@ impl Default for ServerConfig {
             ws_allowed_origins: Vec::new(),
             ws_supported_subprotocols: Vec::new(),
             ws_mounts: Vec::new(),
+            jwks: None,
         }
     }
 }
@@ -300,6 +304,9 @@ impl ServerConfig {
             && let Some(ref mut tls) = self.tls
         {
             tls.mtls = mtls;
+        }
+        if let Some(jwks) = parsed.jwks {
+            self.jwks = Some(jwks);
         }
         Ok(())
     }
@@ -647,6 +654,7 @@ impl ServerConfig {
         config.apply_zpages_env(|key| std::env::var(key).ok());
         config.apply_trusted_proxies_env(|key| std::env::var(key).ok());
         config.apply_ws_env(|key| std::env::var(key).ok());
+        config.apply_jwks_env(|key| std::env::var(key).ok());
         Ok(config)
     }
 
@@ -750,6 +758,94 @@ impl ServerConfig {
         }
         if let Some(raw) = get_env("VERTEBRA_WS_SUPPORTED_SUBPROTOCOLS") {
             self.ws_supported_subprotocols = parse_csv_env_list(&raw);
+        }
+    }
+
+    fn apply_jwks_env<F>(&mut self, get_env: F)
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let jwks_keys = [
+            "VERTEBRA_JWKS_URI",
+            "VERTEBRA_JWKS_STATIC_JSON",
+            "VERTEBRA_JWKS_ISSUER",
+            "VERTEBRA_JWKS_AUDIENCE",
+            "VERTEBRA_JWKS_ALGORITHMS",
+            "VERTEBRA_JWKS_CACHE_TTL_SECS",
+            "VERTEBRA_JWKS_REFRESH_COOLDOWN_SECS",
+            "VERTEBRA_JWKS_LEEWAY_SECS",
+            "VERTEBRA_JWKS_EXCLUDE_PATHS",
+            "VERTEBRA_JWKS_PROTECTED_PREFIXES",
+            "VERTEBRA_JWKS_CLAIMS_HEADER",
+            "VERTEBRA_JWKS_SUBJECT_HEADER",
+            "VERTEBRA_JWKS_REQUIRED",
+        ];
+        let has_any = jwks_keys
+            .iter()
+            .any(|key| get_env(key).is_some_and(|raw| !raw.trim().is_empty()));
+        if !has_any && self.jwks.is_none() {
+            return;
+        }
+        let cfg = self.jwks.get_or_insert_with(JwksConfig::default);
+        if let Some(raw) = get_env("VERTEBRA_JWKS_URI") {
+            let trimmed = raw.trim();
+            cfg.jwks_uri = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(raw) = get_env("VERTEBRA_JWKS_STATIC_JSON") {
+            let trimmed = raw.trim();
+            cfg.static_jwks_json = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(raw) = get_env("VERTEBRA_JWKS_ISSUER") {
+            cfg.issuers = parse_csv_env_list(&raw);
+        }
+        if let Some(raw) = get_env("VERTEBRA_JWKS_AUDIENCE") {
+            cfg.audiences = parse_csv_env_list(&raw);
+        }
+        if let Some(raw) = get_env("VERTEBRA_JWKS_ALGORITHMS") {
+            let algs = parse_csv_env_list(&raw);
+            if !algs.is_empty() {
+                cfg.algorithms = algs;
+            }
+        }
+        if let Some(raw) = get_env("VERTEBRA_JWKS_CACHE_TTL_SECS")
+            && let Ok(n) = raw.trim().parse::<u64>()
+        {
+            cfg.cache_ttl_secs = n;
+        }
+        if let Some(raw) = get_env("VERTEBRA_JWKS_REFRESH_COOLDOWN_SECS")
+            && let Ok(n) = raw.trim().parse::<u64>()
+        {
+            cfg.refresh_cooldown_secs = n;
+        }
+        if let Some(raw) = get_env("VERTEBRA_JWKS_LEEWAY_SECS")
+            && let Ok(n) = raw.trim().parse::<u64>()
+        {
+            cfg.leeway_secs = n;
+        }
+        if let Some(raw) = get_env("VERTEBRA_JWKS_EXCLUDE_PATHS") {
+            cfg.exclude_paths = parse_csv_env_list(&raw);
+        }
+        if let Some(raw) = get_env("VERTEBRA_JWKS_PROTECTED_PREFIXES") {
+            cfg.protected_prefixes = parse_csv_env_list(&raw);
+        }
+        if let Some(raw) = get_env("VERTEBRA_JWKS_CLAIMS_HEADER") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                cfg.claims_header = trimmed.to_ascii_lowercase();
+            }
+        }
+        if let Some(raw) = get_env("VERTEBRA_JWKS_SUBJECT_HEADER") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                cfg.subject_header = trimmed.to_ascii_lowercase();
+            }
+        }
+        if let Some(raw) = get_env("VERTEBRA_JWKS_REQUIRED") {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "0" | "false" | "off" | "no" => cfg.required = false,
+                "1" | "true" | "on" | "yes" => cfg.required = true,
+                _ => {}
+            }
         }
     }
 

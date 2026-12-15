@@ -41,6 +41,7 @@ use crate::dispatcher::Dispatcher;
 use crate::h2c::{CleartextProtocol, detect_cleartext_protocol};
 use crate::health::HealthEndpoint;
 use crate::hmr::HmrState;
+use crate::jwks::JwksVerifier;
 use crate::profile::ProfileEndpoint;
 use crate::pubsub::PubSubBroker;
 use crate::realtime::RealtimeIngress;
@@ -290,6 +291,8 @@ pub struct ServerState {
     pub ws_mounts: Vec<WsMount>,
     /// Authorized realtime mounts and their grant store (`None` without a realtime mount).
     pub realtime: Option<Arc<RealtimeIngress>>,
+    /// Optional Rust inbound Bearer JWKS token verifier (`None` when disabled).
+    pub jwks: Option<Arc<JwksVerifier>>,
     /// Bound UDP port of the active HTTP/3 QUIC listener (`None` when inactive).
     pub http3_port: Option<u16>,
 }
@@ -439,6 +442,11 @@ impl ServerState {
             })
             .collect();
         ws_mounts.sort_by_key(|mount| std::cmp::Reverse(mount.path_prefix.len()));
+        let jwks = config
+            .jwks
+            .as_ref()
+            .filter(|cfg| cfg.is_configured())
+            .map(|cfg| Arc::new(JwksVerifier::from_config_or_fail_closed(cfg.clone())));
 
         Self {
             router,
@@ -468,6 +476,7 @@ impl ServerState {
             ws_supported_subprotocols,
             ws_mounts,
             realtime: None,
+            jwks,
             http3_port: None,
         }
     }
@@ -475,6 +484,12 @@ impl ServerState {
     /// Serve authorized realtime upgrades for the mounts in `realtime`.
     pub fn with_realtime(mut self, realtime: Arc<RealtimeIngress>) -> Self {
         self.realtime = Some(realtime);
+        self
+    }
+
+    /// Install an explicit [`JwksVerifier`] for inbound Bearer token verification.
+    pub fn with_jwks(mut self, jwks: Arc<JwksVerifier>) -> Self {
+        self.jwks = Some(jwks);
         self
     }
 

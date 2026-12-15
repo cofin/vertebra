@@ -13,6 +13,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from datetime import UTC, datetime
 from functools import partial, wraps
 from typing import TYPE_CHECKING, Annotated, Any, Concatenate, Literal, Protocol
 from urllib.parse import urlsplit
@@ -28,6 +29,8 @@ from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
+    from cryptography import x509
+
     from vertebra.framework.config import AppConfig
 
 __all__ = (
@@ -54,22 +57,40 @@ class PasskeyError(ValueError):
 
 
 class PasskeyConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Configure a relying party, exact browser or Android origins, and challenge lifetime."""
+    """Configure a relying party, origins, challenge lifetime, and WebAuthn ceremony policies."""
 
     rp_id: str
     rp_name: str
     origins: tuple[str, ...]
     challenge_ttl_seconds: int = 300
     signup_drain_timeout_seconds: float = 10.0
+    resident_key: "_ResidentKeyPolicy" = "required"
+    user_verification: "_UserVerificationPolicy" = "required"
+    attestation: "_AttestationPolicy" = "none"
+    allowed_attestation_formats: tuple[str, ...] = ()
+    trusted_attestation_roots_pem: tuple[bytes | str, ...] = ()
+    allow_self_attestation: bool = True
 
     def __post_init__(self) -> None:
-        """Reject an invalid relying party, origin, or drain timeout before serving ceremonies."""
+        """Reject an invalid relying party, origin, drain timeout, or ceremony policy."""
         if not self.rp_name.strip() or len(self.rp_id) > 253 or not _RP_ID.fullmatch(self.rp_id):
             raise ValueError("Passkeys require a relying party name and canonical domain")
         if self.challenge_ttl_seconds <= 0 or not self.origins or len(set(self.origins)) != len(self.origins):
             raise ValueError("Passkeys require a positive challenge lifetime and unique origins")
         if not math.isfinite(self.signup_drain_timeout_seconds) or self.signup_drain_timeout_seconds <= 0:
             raise ValueError("Passkey signup drain timeout must be a positive number of seconds")
+        if self.resident_key not in _RESIDENT_KEY_POLICIES:
+            raise ValueError("Passkey resident_key policy is invalid")
+        if self.user_verification not in _USER_VERIFICATION_POLICIES:
+            raise ValueError("Passkey user_verification policy is invalid")
+        if self.attestation not in _ATTESTATION_POLICIES:
+            raise ValueError("Passkey attestation policy is invalid")
+        for fmt in self.allowed_attestation_formats:
+            if not fmt or fmt.strip() != fmt:
+                raise ValueError("Passkey allowed attestation formats must be non-empty format names")
+        for pem in self.trusted_attestation_roots_pem:
+            if not pem.strip():
+                raise ValueError("Passkey trusted attestation root PEM entries must be non-empty")
         for origin in self.origins:
             if _ANDROID_ORIGIN.fullmatch(origin):
                 continue
@@ -164,6 +185,8 @@ class PasskeyCredential(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     device_type: str
     backed_up: bool
     revision: int = 0
+    attestation_format: str = "none"
+    attestation_type: str = "none"
 
 
 class PasskeySignupResult(msgspec.Struct, frozen=True, kw_only=True):
@@ -422,9 +445,41 @@ class PasskeyService:
         self._invalid_proof: type[Exception] = ensure_module(
             "webauthn.helpers.exceptions", extra="passkeys", install_package="webauthn"
         ).WebAuthnException
+        self._cbor2 = ensure_module("cbor2", extra="passkeys", install_package="webauthn")
+        self._x509 = ensure_module("cryptography.x509", extra="passkeys", install_package="webauthn")
+        self._crypto_exceptions = ensure_module("cryptography.exceptions", extra="passkeys", install_package="webauthn")
+        self._hashes = ensure_module(
+            "cryptography.hazmat.primitives.hashes", extra="passkeys", install_package="webauthn"
+        )
+        self._serialization = ensure_module(
+            "cryptography.hazmat.primitives.serialization", extra="passkeys", install_package="webauthn"
+        )
+        self._ec = ensure_module(
+            "cryptography.hazmat.primitives.asymmetric.ec", extra="passkeys", install_package="webauthn"
+        )
+        self._ed25519 = ensure_module(
+            "cryptography.hazmat.primitives.asymmetric.ed25519", extra="passkeys", install_package="webauthn"
+        )
+        self._rsa = ensure_module(
+            "cryptography.hazmat.primitives.asymmetric.rsa", extra="passkeys", install_package="webauthn"
+        )
+        self._padding = ensure_module(
+            "cryptography.hazmat.primitives.asymmetric.padding", extra="passkeys", install_package="webauthn"
+        )
         self._config = config
         self._store = store
         self._clock = clock
+        roots: list[x509.Certificate] = []
+        for pem in config.trusted_attestation_roots_pem:
+            pem_bytes = pem.encode("utf-8") if isinstance(pem, str) else pem
+            try:
+                loaded = self._x509.load_pem_x509_certificates(pem_bytes)
+            except (ValueError, TypeError) as exc:
+                raise ValueError("Passkey trusted attestation root certificates must be valid PEM") from exc
+            if not loaded:
+                raise ValueError("Passkey trusted attestation root certificates must be valid PEM")
+            roots.extend(loaded)
+        self._trusted_roots: tuple[x509.Certificate, ...] = tuple(roots)
         self._signup_tasks: set[asyncio.Task[PasskeyCredential]] = set()
         self._signup_tasks_lock = threading.Lock()
         metrics = import_optional("opentelemetry.metrics")
@@ -473,7 +528,8 @@ class PasskeyService:
         grant = await self._consume(challenge_id, "registration", binding, principal.tenant_id, principal.subject)
         if grant.user_handle is None:
             raise PasskeyError("Passkey challenge is invalid or expired")
-        verified = await self._verify_registration_proof(grant, credential)
+        outcome = await self._verify_registration_proof(grant, credential)
+        verified = outcome.verified
         saved = PasskeyCredential(
             id=verified.credential_id,
             rp_id=grant.rp_id,
@@ -484,6 +540,8 @@ class PasskeyService:
             sign_count=verified.sign_count,
             device_type=verified.credential_device_type.value,
             backed_up=verified.credential_backed_up,
+            attestation_format=outcome.attestation_format,
+            attestation_type=outcome.attestation_type,
         )
         if not await self._store.add_credential(saved):
             raise PasskeyError("Passkey registration proof is invalid")
@@ -560,7 +618,8 @@ class PasskeyService:
         grant = await self._consume(challenge_id, "signup", binding, tenant_id, None)
         if grant.user_handle is None:
             raise PasskeyError("Passkey challenge is invalid or expired")
-        verified = await self._verify_registration_proof(grant, credential)
+        outcome = await self._verify_registration_proof(grant, credential)
+        verified = outcome.verified
         if await self._store.get_credential(grant.rp_id, verified.credential_id) is not None:
             raise PasskeyError("Passkey registration proof is invalid")
         provisional = PasskeyCredential(
@@ -573,6 +632,8 @@ class PasskeyService:
             sign_count=verified.sign_count,
             device_type=verified.credential_device_type.value,
             backed_up=verified.credential_backed_up,
+            attestation_format=outcome.attestation_format,
+            attestation_type=outcome.attestation_type,
         )
         created = create_account(grant.user_handle, provisional)
         principal = await created if inspect.isawaitable(created) else created
@@ -589,9 +650,9 @@ class PasskeyService:
             rp_id=grant.rp_id,
             challenge=grant.challenge,
             timeout=self._config.challenge_ttl_seconds * 1000,
-            user_verification=self._webauthn_types.UserVerificationRequirement.REQUIRED,
+            user_verification=self._webauthn_types.UserVerificationRequirement(self._config.user_verification),
         )
-        result = self._request_options(options)
+        result = self._request_options(options, self._config)
         await self._store.put_challenge(grant, now=self._clock())
         return PasskeyAuthenticationStart(grant.challenge_id, result)
 
@@ -631,7 +692,7 @@ class PasskeyService:
                     expected_origin=grant.origin,
                     credential_public_key=saved.public_key,
                     credential_current_sign_count=saved.sign_count,
-                    require_user_verification=True,
+                    require_user_verification=self._config.user_verification == "required",
                 )
             )
         except (self._invalid_proof, ValueError, TypeError):
@@ -784,35 +845,436 @@ class PasskeyService:
             user_id=user_handle,
             challenge=grant.challenge,
             timeout=self._config.challenge_ttl_seconds * 1000,
+            attestation=self._webauthn_types.AttestationConveyancePreference(self._config.attestation),
             authenticator_selection=self._webauthn_types.AuthenticatorSelectionCriteria(
-                resident_key=self._webauthn_types.ResidentKeyRequirement.REQUIRED,
-                require_resident_key=True,
-                user_verification=self._webauthn_types.UserVerificationRequirement.REQUIRED,
+                resident_key=self._webauthn_types.ResidentKeyRequirement(self._config.resident_key),
+                require_resident_key=self._config.resident_key == "required",
+                user_verification=self._webauthn_types.UserVerificationRequirement(self._config.user_verification),
             ),
         )
-        return self._creation_options(options)
+        return self._creation_options(options, self._config)
 
     async def _verify_registration_proof(
         self, grant: PasskeyChallenge, credential: PasskeyRegistrationCredential
-    ) -> Any:
+    ) -> "_VerifiedRegistration":
         try:
             self._validate_client_data(credential.response.client_data_json)
             credential_id = self._decode_base64url(credential.raw_id, max_length=1364)
+            client_data_bytes = self._decode_base64url(credential.response.client_data_json, max_length=8192)
+            attestation_bytes = self._decode_base64url(credential.response.attestation_object, max_length=131072)
+            attestation_obj = self._cbor2.loads(attestation_bytes)
+        except (ValueError, TypeError, self._cbor2.CBORError):
+            raise PasskeyError("Passkey registration proof is invalid") from None
+        if not isinstance(attestation_obj, dict):
+            raise PasskeyError("Passkey registration proof is invalid")
+        fmt = attestation_obj.get("fmt")
+        att_stmt = attestation_obj.get("attStmt")
+        auth_data_bytes = attestation_obj.get("authData")
+        if (
+            not isinstance(fmt, str)
+            or not fmt
+            or not isinstance(att_stmt, dict)
+            or any(not isinstance(key, str) for key in att_stmt)
+            or not isinstance(auth_data_bytes, bytes)
+            or not auth_data_bytes
+        ):
+            raise PasskeyError("Passkey registration proof is invalid")
+        if fmt == "none" and att_stmt:
+            raise PasskeyError("Passkey registration proof is invalid")
+        if self._config.allowed_attestation_formats and fmt not in self._config.allowed_attestation_formats:
+            raise PasskeyError(f"Passkey attestation format {fmt!r} is not allowed")
+        if self._config.attestation != "none":
+            if fmt == "none":
+                raise PasskeyError("Passkey attestation is required by relying party policy")
+            if fmt not in _SUPPORTED_ATTESTATION_FORMATS:
+                raise PasskeyError(f"Unsupported passkey attestation format {fmt!r}")
+        payload = msgspec.to_builtins(credential)
+        if fmt != "none":
+            sanitized_cbor = self._cbor2.dumps({"fmt": "none", "attStmt": {}, "authData": auth_data_bytes})
+            payload["response"]["attestationObject"] = self._encode_base64url(sanitized_cbor)
+        try:
             verified = await to_thread.run_sync(
                 partial(
                     self._webauthn.verify_registration_response,
-                    credential=msgspec.to_builtins(credential),
+                    credential=payload,
                     expected_challenge=grant.challenge,
                     expected_rp_id=grant.rp_id,
                     expected_origin=grant.origin,
-                    require_user_verification=True,
+                    require_user_verification=self._config.user_verification == "required",
                 )
             )
         except (self._invalid_proof, ValueError, TypeError):
             raise PasskeyError("Passkey registration proof is invalid") from None
         if verified.credential_id != credential_id:
             raise PasskeyError("Passkey registration proof is invalid")
-        return verified
+        if self._config.attestation == "none":
+            return _VerifiedRegistration(verified=verified, attestation_format="none", attestation_type="none")
+        att_format, att_type = await to_thread.run_sync(
+            partial(
+                self._verify_attestation_statement,
+                fmt=fmt,
+                att_stmt=att_stmt,
+                auth_data_bytes=auth_data_bytes,
+                client_data_bytes=client_data_bytes,
+                credential_id=verified.credential_id,
+                credential_public_key=verified.credential_public_key,
+            )
+        )
+        return _VerifiedRegistration(verified=verified, attestation_format=att_format, attestation_type=att_type)
+
+    def _verify_attestation_statement(
+        self,
+        *,
+        fmt: str,
+        att_stmt: dict[str, Any],
+        auth_data_bytes: bytes,
+        client_data_bytes: bytes,
+        credential_id: bytes,
+        credential_public_key: bytes,
+    ) -> tuple[str, str]:
+        now = datetime.fromtimestamp(self._clock(), tz=UTC)
+        client_data_hash = hashlib.sha256(client_data_bytes).digest()
+        if fmt == "packed":
+            return self._verify_packed_attestation(
+                att_stmt=att_stmt,
+                auth_data_bytes=auth_data_bytes,
+                client_data_hash=client_data_hash,
+                credential_public_key=credential_public_key,
+                now=now,
+            )
+        if fmt == "fido-u2f":
+            return self._verify_fido_u2f_attestation(
+                att_stmt=att_stmt,
+                auth_data_bytes=auth_data_bytes,
+                client_data_hash=client_data_hash,
+                credential_id=credential_id,
+                credential_public_key=credential_public_key,
+                now=now,
+            )
+        if fmt == "apple":
+            return self._verify_apple_attestation(
+                att_stmt=att_stmt,
+                auth_data_bytes=auth_data_bytes,
+                client_data_hash=client_data_hash,
+                credential_public_key=credential_public_key,
+                now=now,
+            )
+        raise PasskeyError(f"Unsupported passkey attestation format {fmt!r}")
+
+    def _verify_packed_attestation(
+        self,
+        *,
+        att_stmt: dict[str, Any],
+        auth_data_bytes: bytes,
+        client_data_hash: bytes,
+        credential_public_key: bytes,
+        now: datetime,
+    ) -> tuple[str, str]:
+        if "ecdaaKeyId" in att_stmt:
+            raise PasskeyError("ECDAA passkey attestation is not supported")
+        alg = att_stmt.get("alg")
+        sig = att_stmt.get("sig")
+        if not isinstance(alg, int) or isinstance(alg, bool) or not isinstance(sig, bytes) or not sig:
+            raise PasskeyError("Passkey packed attestation statement is malformed")
+        verification_data = auth_data_bytes + client_data_hash
+        if "x5c" in att_stmt:
+            certs = self._verify_x5c_chain(att_stmt["x5c"], now=now)
+            self._verify_cose_signature(certs[0].public_key(), alg, sig, verification_data)
+            return ("packed", "basic")
+        if not self._config.allow_self_attestation:
+            raise PasskeyError("Passkey self-attestation is not allowed")
+        cred_cose = self._decode_cose_key_map(credential_public_key)
+        cred_alg = cred_cose.get(3)
+        if not isinstance(cred_alg, int) or isinstance(cred_alg, bool) or cred_alg != alg:
+            raise PasskeyError("Passkey self-attestation algorithm mismatch")
+        cred_pub_key = self._cose_to_public_key(cred_cose)
+        self._verify_cose_signature(cred_pub_key, alg, sig, verification_data)
+        return ("packed", "self")
+
+    def _verify_fido_u2f_attestation(
+        self,
+        *,
+        att_stmt: dict[str, Any],
+        auth_data_bytes: bytes,
+        client_data_hash: bytes,
+        credential_id: bytes,
+        credential_public_key: bytes,
+        now: datetime,
+    ) -> tuple[str, str]:
+        sig = att_stmt.get("sig")
+        raw_x5c = att_stmt.get("x5c")
+        if not isinstance(sig, bytes) or not sig or not isinstance(raw_x5c, list) or len(raw_x5c) != 1:
+            raise PasskeyError("Passkey FIDO-U2F attestation statement is malformed")
+        certs = self._verify_x5c_chain(raw_x5c, now=now)
+        leaf_pub_key = certs[0].public_key()
+        if not isinstance(leaf_pub_key, self._ec.EllipticCurvePublicKey):
+            raise PasskeyError("Passkey FIDO-U2F attestation certificate must use P-256")
+        leaf_curve = getattr(leaf_pub_key, "curve", None)
+        if not isinstance(leaf_curve, self._ec.SECP256R1):
+            raise PasskeyError("Passkey FIDO-U2F attestation certificate must use P-256")
+        cred_cose = self._decode_cose_key_map(credential_public_key)
+        x_coord = cred_cose.get(-2)
+        y_coord = cred_cose.get(-3)
+        if (
+            cred_cose.get(1) != 2
+            or cred_cose.get(-1) != 1
+            or not isinstance(x_coord, bytes)
+            or not isinstance(y_coord, bytes)
+            or len(x_coord) != 32
+            or len(y_coord) != 32
+        ):
+            raise PasskeyError("Passkey FIDO-U2F credential key must use P-256 EC2")
+        verification_data = (
+            b"\x00" + auth_data_bytes[:32] + client_data_hash + credential_id + b"\x04" + x_coord + y_coord
+        )
+        self._verify_cose_signature(leaf_pub_key, -7, sig, verification_data)
+        return ("fido-u2f", "basic")
+
+    def _verify_apple_attestation(
+        self,
+        *,
+        att_stmt: dict[str, Any],
+        auth_data_bytes: bytes,
+        client_data_hash: bytes,
+        credential_public_key: bytes,
+        now: datetime,
+    ) -> tuple[str, str]:
+        if "x5c" not in att_stmt:
+            raise PasskeyError("Passkey Apple attestation statement is missing x5c")
+        certs = self._verify_x5c_chain(att_stmt["x5c"], now=now)
+        expected_nonce = hashlib.sha256(auth_data_bytes + client_data_hash).digest()
+        try:
+            ext = certs[0].extensions.get_extension_for_oid(self._x509.ObjectIdentifier(_APPLE_ATTESTATION_OID))
+        except self._x509.ExtensionNotFound:
+            raise PasskeyError("Passkey Apple attestation certificate is missing nonce extension") from None
+        raw_ext_value = getattr(ext.value, "value", None)
+        if not isinstance(raw_ext_value, bytes):
+            raise PasskeyError("Passkey Apple attestation extension is malformed")
+        try:
+            extracted_nonce = self._extract_apple_nonce(raw_ext_value)
+        except ValueError:
+            raise PasskeyError("Passkey Apple attestation extension is malformed") from None
+        if not hmac.compare_digest(extracted_nonce, expected_nonce):
+            raise PasskeyError("Passkey Apple attestation nonce mismatch")
+        cert_spki = (
+            certs[0]
+            .public_key()
+            .public_bytes(self._serialization.Encoding.DER, self._serialization.PublicFormat.SubjectPublicKeyInfo)
+        )
+        cred_pub_key = self._cose_to_public_key(self._decode_cose_key_map(credential_public_key))
+        cred_spki = cred_pub_key.public_bytes(
+            self._serialization.Encoding.DER, self._serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        if not hmac.compare_digest(cert_spki, cred_spki):
+            raise PasskeyError("Passkey Apple attestation certificate public key mismatch")
+        return ("apple", "anonca")
+
+    def _verify_x5c_chain(self, raw_certs: Any, *, now: datetime) -> list["x509.Certificate"]:
+        if (
+            not isinstance(raw_certs, list)
+            or not raw_certs
+            or any(not isinstance(item, bytes) or not item for item in raw_certs)
+        ):
+            raise PasskeyError("Passkey attestation x5c certificate list is malformed")
+        certs: list[x509.Certificate] = []
+        for raw_cert in raw_certs:
+            try:
+                cert = self._x509.load_der_x509_certificate(raw_cert)
+            except (ValueError, TypeError):
+                raise PasskeyError("Passkey attestation certificate is malformed") from None
+            if cert.not_valid_before_utc > now or cert.not_valid_after_utc < now:
+                raise PasskeyError("Passkey attestation certificate is expired or not yet valid")
+            certs.append(cert)
+        for idx in range(len(certs) - 1):
+            issuer = certs[idx + 1]
+            self._check_ca_constraints(issuer, intermediates_below=idx)
+            try:
+                certs[idx].verify_directly_issued_by(issuer)
+            except (
+                ValueError,
+                TypeError,
+                self._crypto_exceptions.InvalidSignature,
+                self._crypto_exceptions.UnsupportedAlgorithm,
+            ):
+                raise PasskeyError("Passkey attestation certificate chain is invalid") from None
+        if self._trusted_roots:
+            tail = certs[-1]
+            tail_der = tail.public_bytes(self._serialization.Encoding.DER)
+            intermediates_below = len(certs) - 1
+            trusted = False
+            for root in self._trusted_roots:
+                if root.not_valid_before_utc > now or root.not_valid_after_utc < now:
+                    continue
+                if hmac.compare_digest(tail_der, root.public_bytes(self._serialization.Encoding.DER)):
+                    trusted = True
+                    break
+                if not self._is_valid_ca_for_depth(root, intermediates_below=intermediates_below):
+                    continue
+                try:
+                    tail.verify_directly_issued_by(root)
+                except (
+                    ValueError,
+                    TypeError,
+                    self._crypto_exceptions.InvalidSignature,
+                    self._crypto_exceptions.UnsupportedAlgorithm,
+                ):
+                    continue
+                trusted = True
+                break
+            if not trusted:
+                raise PasskeyError("Passkey attestation certificate chain is not trusted")
+        return certs
+
+    def _check_ca_constraints(self, issuer: "x509.Certificate", *, intermediates_below: int) -> None:
+        if not self._is_valid_ca_for_depth(issuer, intermediates_below=intermediates_below):
+            raise PasskeyError("Passkey attestation CA certificate constraints are invalid")
+
+    def _is_valid_ca_for_depth(self, issuer: "x509.Certificate", *, intermediates_below: int) -> bool:
+        try:
+            bc = issuer.extensions.get_extension_for_class(self._x509.BasicConstraints).value
+        except self._x509.ExtensionNotFound:
+            return True
+        if not bc.ca:
+            return False
+        return bc.path_length is None or intermediates_below <= bc.path_length
+
+    def _decode_cose_key_map(self, credential_public_key: bytes) -> dict[int, Any]:
+        try:
+            decoded = self._cbor2.loads(credential_public_key)
+        except (ValueError, TypeError, self._cbor2.CBORError):
+            raise PasskeyError("Passkey credential public key is malformed") from None
+        if not isinstance(decoded, dict) or any(not isinstance(k, int) or isinstance(k, bool) for k in decoded):
+            raise PasskeyError("Passkey credential public key is malformed")
+        return decoded
+
+    def _cose_to_public_key(self, cose: dict[int, Any]) -> Any:
+        kty = cose.get(1)
+        try:
+            if kty == 2:
+                crv = cose.get(-1)
+                x_bytes = cose.get(-2)
+                y_bytes = cose.get(-3)
+                if not isinstance(x_bytes, bytes) or not isinstance(y_bytes, bytes):
+                    raise PasskeyError("Passkey EC2 public key is malformed")
+                if crv == 1:
+                    curve = self._ec.SECP256R1()
+                    coord_len = 32
+                elif crv == 2:
+                    curve = self._ec.SECP384R1()
+                    coord_len = 48
+                elif crv == 3:
+                    curve = self._ec.SECP521R1()
+                    coord_len = 66
+                else:
+                    raise PasskeyError("Unsupported passkey EC2 curve")
+                if len(x_bytes) != coord_len or len(y_bytes) != coord_len:
+                    raise PasskeyError("Passkey EC2 public key coordinate length is invalid")
+                return self._ec.EllipticCurvePublicNumbers(
+                    int.from_bytes(x_bytes, "big"),
+                    int.from_bytes(y_bytes, "big"),
+                    curve,
+                ).public_key()
+            if kty == 1:
+                if cose.get(-1) != 6 or not isinstance(cose.get(-2), bytes):
+                    raise PasskeyError("Unsupported passkey OKP public key")
+                return self._ed25519.Ed25519PublicKey.from_public_bytes(cose[-2])
+            if kty == 3:
+                modulus = cose.get(-1)
+                exponent = cose.get(-2)
+                if not isinstance(modulus, bytes) or not isinstance(exponent, bytes) or not modulus or not exponent:
+                    raise PasskeyError("Passkey RSA public key is malformed")
+                return self._rsa.RSAPublicNumbers(
+                    int.from_bytes(exponent, "big"),
+                    int.from_bytes(modulus, "big"),
+                ).public_key()
+        except (ValueError, TypeError):
+            raise PasskeyError("Passkey credential public key is malformed") from None
+        raise PasskeyError("Unsupported passkey credential public key type")
+
+    def _verify_cose_signature(self, public_key: Any, alg: int, signature: bytes, data: bytes) -> None:
+        try:
+            if isinstance(public_key, self._ec.EllipticCurvePublicKey):
+                hash_alg = {
+                    -7: self._hashes.SHA256,
+                    -35: self._hashes.SHA384,
+                    -36: self._hashes.SHA512,
+                }.get(alg)
+                if hash_alg is None:
+                    raise PasskeyError(f"Unsupported passkey ECDSA signature algorithm {alg}")
+                public_key.verify(signature, data, self._ec.ECDSA(hash_alg()))
+                return
+            if isinstance(public_key, self._ed25519.Ed25519PublicKey):
+                if alg != -8:
+                    raise PasskeyError(f"Unsupported passkey EdDSA signature algorithm {alg}")
+                public_key.verify(signature, data)
+                return
+            if isinstance(public_key, self._rsa.RSAPublicKey):
+                pkcs_hashes = {
+                    -257: self._hashes.SHA256,
+                    -258: self._hashes.SHA384,
+                    -259: self._hashes.SHA512,
+                }
+                pss_hashes = {
+                    -37: self._hashes.SHA256,
+                    -38: self._hashes.SHA384,
+                    -39: self._hashes.SHA512,
+                }
+                if alg in pkcs_hashes:
+                    public_key.verify(signature, data, self._padding.PKCS1v15(), pkcs_hashes[alg]())
+                    return
+                if alg in pss_hashes:
+                    rsa_hash = pss_hashes[alg]()
+                    public_key.verify(
+                        signature,
+                        data,
+                        self._padding.PSS(mgf=self._padding.MGF1(rsa_hash), salt_length=self._padding.PSS.MAX_LENGTH),
+                        rsa_hash,
+                    )
+                    return
+                raise PasskeyError(f"Unsupported passkey RSA signature algorithm {alg}")
+        except (self._crypto_exceptions.InvalidSignature, ValueError, TypeError):
+            raise PasskeyError("Passkey attestation signature is invalid") from None
+        raise PasskeyError("Unsupported passkey attestation public key")
+
+    @staticmethod
+    def _parse_der_tlv(data: bytes, offset: int = 0) -> tuple[int, bytes, int]:
+        if offset >= len(data):
+            raise ValueError("Truncated DER element")
+        tag = data[offset]
+        offset += 1
+        if offset >= len(data):
+            raise ValueError("Truncated DER length")
+        length_byte = data[offset]
+        offset += 1
+        if length_byte < 0x80:
+            length = length_byte
+        else:
+            num_octets = length_byte & 0x7F
+            if num_octets == 0 or offset + num_octets > len(data):
+                raise ValueError("Invalid DER length")
+            length = int.from_bytes(data[offset : offset + num_octets], "big")
+            offset += num_octets
+        end = offset + length
+        if end > len(data):
+            raise ValueError("Truncated DER value")
+        return tag, data[offset:end], end
+
+    @staticmethod
+    def _extract_apple_nonce(ext_bytes: bytes) -> bytes:
+        tag, inner, end = PasskeyService._parse_der_tlv(ext_bytes)
+        if end != len(ext_bytes):
+            raise ValueError("Trailing bytes in Apple attestation extension")
+        if tag == 0x30:
+            ctx_tag, ctx_inner, ctx_end = PasskeyService._parse_der_tlv(inner)
+            if ctx_tag != 0xA1 or ctx_end != len(inner):
+                raise ValueError("Invalid Apple attestation SEQUENCE structure")
+            octet_tag, octet_val, octet_end = PasskeyService._parse_der_tlv(ctx_inner)
+            if octet_tag != 0x04 or octet_end != len(ctx_inner):
+                raise ValueError("Invalid Apple attestation OCTET STRING")
+            return octet_val
+        if tag == 0x04:
+            return inner
+        raise ValueError("Unsupported Apple attestation extension encoding")
 
     def _count(self, ceremony: str, outcome: str) -> None:
         if self._counter is not None:
@@ -872,29 +1334,31 @@ class PasskeyService:
         return data
 
     @staticmethod
-    def _creation_options(options: Any) -> "_CreationOptions":
+    def _creation_options(options: Any, config: PasskeyConfig) -> "_CreationOptions":
         """Build browser creation options from the WebAuthn library's registration options.
 
         Args:
             options: Object returned by ``webauthn.generate_registration_options``.
+            config: Relying party policy configuration governing resident key, user verification, and attestation.
 
         Returns:
             Creation options with byte fields encoded as unpadded URL-safe base64.
 
         Raises:
-            PasskeyError: If a field holds a value outside the discoverable, user-verified ceremony.
+            PasskeyError: If a field holds a value outside the configured ceremony policies.
         """
         selection = options.authenticator_selection
         parameters = options.pub_key_cred_params
+        expected_require_rk = config.resident_key == "required"
         if (
             selection is None
             or selection.resident_key is None
-            or selection.resident_key.value != "required"
-            or selection.require_resident_key is not True
+            or selection.resident_key.value != config.resident_key
+            or selection.require_resident_key is not expected_require_rk
             or selection.user_verification is None
-            or selection.user_verification.value != "required"
+            or selection.user_verification.value != config.user_verification
             or options.attestation is None
-            or options.attestation.value != "none"
+            or options.attestation.value != config.attestation
             or any(parameter.type != "public-key" for parameter in parameters)
         ):
             raise PasskeyError("Passkey options are unsupported")
@@ -904,30 +1368,31 @@ class PasskeyService:
             challenge=PasskeyService._encode_base64url(options.challenge),
             pub_key_cred_params=tuple(_Algorithm("public-key", int(parameter.alg)) for parameter in parameters),
             timeout=options.timeout,
-            authenticator_selection=_Selection("required", True, "required"),
-            attestation="none",
+            authenticator_selection=_Selection(config.resident_key, expected_require_rk, config.user_verification),
+            attestation=config.attestation,
         )
 
     @staticmethod
-    def _request_options(options: Any) -> "_RequestOptions":
+    def _request_options(options: Any, config: PasskeyConfig) -> "_RequestOptions":
         """Build browser assertion options from the WebAuthn library's authentication options.
 
         Args:
             options: Object returned by ``webauthn.generate_authentication_options``.
+            config: Relying party policy configuration governing user verification.
 
         Returns:
             Assertion options with the challenge encoded as unpadded URL-safe base64.
 
         Raises:
-            PasskeyError: If the options do not require user verification.
+            PasskeyError: If the options do not match the configured user verification policy.
         """
-        if options.user_verification is None or options.user_verification.value != "required":
+        if options.user_verification is None or options.user_verification.value != config.user_verification:
             raise PasskeyError("Passkey options are unsupported")
         return _RequestOptions(
             challenge=PasskeyService._encode_base64url(options.challenge),
             timeout=options.timeout,
             rp_id=options.rp_id,
-            user_verification="required",
+            user_verification=config.user_verification,
         )
 
     @staticmethod
@@ -942,10 +1407,24 @@ _SIGNUP_DRAIN_GRACE_SECONDS = 1.0
 _RP_ID = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _ANDROID_ORIGIN = re.compile(r"android:apk-key-hash:[A-Za-z0-9_-]{43}")
 _BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
+_RESIDENT_KEY_POLICIES: frozenset[str] = frozenset({"required", "preferred", "discouraged"})
+_USER_VERIFICATION_POLICIES: frozenset[str] = frozenset({"required", "preferred", "discouraged"})
+_ATTESTATION_POLICIES: frozenset[str] = frozenset({"none", "indirect", "direct", "enterprise"})
+_SUPPORTED_ATTESTATION_FORMATS: frozenset[str] = frozenset({"packed", "fido-u2f", "apple"})
+_APPLE_ATTESTATION_OID = "1.2.840.113635.100.8.2"
 
 type _Operation = Literal["registration", "authentication", "signup"]
+type _ResidentKeyPolicy = Literal["required", "preferred", "discouraged"]
+type _UserVerificationPolicy = Literal["required", "preferred", "discouraged"]
+type _AttestationPolicy = Literal["none", "indirect", "direct", "enterprise"]
 _ClientData = Annotated[str, msgspec.Meta(min_length=2, max_length=8192)]
 _CredentialID = Annotated[str, msgspec.Meta(min_length=2, max_length=1364)]
+
+
+class _VerifiedRegistration(msgspec.Struct, frozen=True, kw_only=True):
+    verified: Any
+    attestation_format: str
+    attestation_type: str
 
 
 class _RelyingParty(msgspec.Struct, frozen=True, gc=False):
@@ -965,9 +1444,9 @@ class _Algorithm(msgspec.Struct, frozen=True, gc=False):
 
 
 class _Selection(msgspec.Struct, frozen=True, gc=False, rename="camel"):
-    resident_key: Literal["required"]
-    require_resident_key: Literal[True]
-    user_verification: Literal["required"]
+    resident_key: _ResidentKeyPolicy
+    require_resident_key: bool
+    user_verification: _UserVerificationPolicy
 
 
 class _CreationOptions(msgspec.Struct, frozen=True, gc=False, rename="camel", kw_only=True):
@@ -977,11 +1456,11 @@ class _CreationOptions(msgspec.Struct, frozen=True, gc=False, rename="camel", kw
     pub_key_cred_params: tuple[_Algorithm, ...]
     timeout: int
     authenticator_selection: _Selection
-    attestation: Literal["none"]
+    attestation: _AttestationPolicy
 
 
 class _RequestOptions(msgspec.Struct, frozen=True, gc=False, rename="camel", kw_only=True):
     challenge: str
     timeout: int
     rp_id: str
-    user_verification: Literal["required"]
+    user_verification: _UserVerificationPolicy
