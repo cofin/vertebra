@@ -18,7 +18,7 @@ planning_degraded_reason: null
 plan_revision: 2
 plan_commit: "85a6ab7"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 430941d5
 created_at: "2026-12-15T01:43:09Z"
 tags:
   - python-layout
@@ -133,10 +133,10 @@ No knowledge chapters or changelog pages are edited directly inside Chapter 03; 
 
 ## 5. Implementation Plan
 
-- [x] `ch03:t01` — Consolidate `db/driver/` RESP and queue modules, split `_gcp.py`, merge `_rows.py` into `arrow.py`, rename `staging.py`, and promote `apply_dialect_metadata` and `cached_pid` (`tasks/t01-driver-consolidation-and-symbols.md`)
-- [x] `ch03:t02` — Merge `db/dialer/` and cloud auth modules into `db/cloud/`, relocate token provider exports to `vertebra.db.cloud`, and switch `extensions/sqlspec` callers (`tasks/t02-db-cloud-consolidation.md`)
-- [x] `ch03:t03` — Merge `_base.py`, `_sync.py`, and `_async.py` into `driver.py` across `bigquery`, `databricks`, `mongodb`, `mssql`, `mysql`, `oracle`, `sqlite`, and `sybase` (`tasks/t03-adapter-driver-merges-batch-a.md`)
-- [x] `ch03:t04` — Merge remaining 6 adapter drivers (`postgres`, `db2`, `duckdb`, `spanner`, `redis`, `valkey`), rename `spanner/farmhash.py`, switch outside callers to package roots, and verify `db/` (`tasks/t04-adapter-driver-merges-batch-b-and-callers.md`)
+- [x] [430941d] `ch03:t01` — Consolidate `db/driver/` RESP and queue modules, split `_gcp.py`, merge `_rows.py` into `arrow.py`, rename `staging.py`, and promote `apply_dialect_metadata` and `cached_pid` (`tasks/t01-driver-consolidation-and-symbols.md`)
+- [x] [430941d] `ch03:t02` — Merge `db/dialer/` and cloud auth modules into `db/cloud/`, relocate token provider exports to `vertebra.db.cloud`, and switch `extensions/sqlspec` callers (`tasks/t02-db-cloud-consolidation.md`)
+- [x] [430941d] `ch03:t03` — Merge `_base.py`, `_sync.py`, and `_async.py` into `driver.py` across `bigquery`, `databricks`, `mongodb`, `mssql`, `mysql`, `oracle`, `sqlite`, and `sybase` (`tasks/t03-adapter-driver-merges-batch-a.md`)
+- [x] [430941d] `ch03:t04` — Merge remaining 6 adapter drivers (`postgres`, `db2`, `duckdb`, `spanner`, `redis`, `valkey`), rename `spanner/farmhash.py`, switch outside callers to package roots, and verify `db/` (`tasks/t04-adapter-driver-merges-batch-b-and-callers.md`)
 
 ### Chapter Check
 
