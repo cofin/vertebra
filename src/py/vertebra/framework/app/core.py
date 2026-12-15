@@ -58,7 +58,7 @@ if TYPE_CHECKING:
     from vertebra.framework.middleware.pipeline import MiddlewareCallable, MiddlewareInput
     from vertebra.framework.security.policy import AuthenticationPolicy
     from vertebra.server.discovery import DiscoveryDocument
-    from vertebra.server.offload import OffloadPlan, StaticMountOffloadSpec
+    from vertebra.server.offload import JwksOffloadSpec, OffloadPlan, StaticMountOffloadSpec
     from vertebra.telemetry.logger import RequestLoggingConfig
 
 __all__ = ("FlattenedMountRoute", "HandlerInfo", "MountAncestor", "State", "Vertebra")
@@ -127,6 +127,7 @@ class Vertebra:
         "_guards",
         "_handler_index",
         "_handlers",
+        "_jwks_config",
         "_middleware",
         "_mount_paths",
         "_mounts",
@@ -171,6 +172,7 @@ class Vertebra:
         proxy_headers_config: "ProxyHeadersConfig | None" = None,
         allowed_hosts_config: "AllowedHostsConfig | None" = None,
         request_logging_config: "RequestLoggingConfig | None" = None,
+        jwks_config: "JwksOffloadSpec | None" = None,
         response_cache_config: ResponseCacheConfig | None = None,
         exception_handlers: Mapping[int | type[Exception], Callable[..., Any]] | None = None,
         after_exception: Sequence[Callable[..., Any]] = (),
@@ -209,6 +211,7 @@ class Vertebra:
             proxy_headers_config=proxy_headers_config,
             allowed_hosts_config=allowed_hosts_config,
             request_logging_config=request_logging_config,
+            jwks_config=jwks_config,
             response_cache_config=response_cache_config,
             exception_handlers=dict(exception_handlers) if exception_handlers else {},
             after_exception=list(after_exception),
@@ -314,6 +317,7 @@ class Vertebra:
         self._proxy_headers_config: ProxyHeadersConfig | None = app_config.proxy_headers_config
         self._allowed_hosts_config: AllowedHostsConfig | None = app_config.allowed_hosts_config
         self._request_logging_config: RequestLoggingConfig | None = app_config.request_logging_config
+        self._jwks_config: JwksOffloadSpec | None = app_config.jwks_config
         self._response_cache_config: ResponseCacheConfig | None = app_config.response_cache_config
         if self._response_cache_config is not None and self._response_cache_config.store not in self._stores:
             self._stores[self._response_cache_config.store] = MemoryStore()
@@ -464,6 +468,11 @@ class Vertebra:
     def request_logging_config(self) -> "RequestLoggingConfig | None":
         """Configured structured HTTP request/response logging policy, or None when disabled."""
         return self._request_logging_config
+
+    @property
+    def jwks_config(self) -> "JwksOffloadSpec | None":
+        """Configured native Rust ingress JWKS Bearer verification policy, or None when disabled."""
+        return self._jwks_config
 
     @property
     def response_cache_config(self) -> ResponseCacheConfig | None:

@@ -1,5 +1,6 @@
 """Framework-neutral offload specs, CORS/OpenAPI evaluators, and worker offload detection."""
 
+import base64
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -8,17 +9,19 @@ from typing import Any
 import msgspec
 
 from vertebra.telemetry.logger import RequestLoggingOffloadSpec
-from vertebra.utils.serializers import encode_json
+from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
     "AllowedHostsOffloadSpec",
     "CompressionOffloadSpec",
     "CorsOffloadSpec",
+    "JwksOffloadSpec",
     "OffloadPlan",
     "OpenApiOffloadSpec",
     "ProxyHeadersOffloadSpec",
     "RequestLoggingOffloadSpec",
     "StaticMountOffloadSpec",
+    "decode_ingress_jwt_claims",
     "evaluate_cors_preflight",
     "evaluate_cors_response_headers",
     "evaluate_openapi_cache_request",
@@ -27,6 +30,17 @@ __all__ = (
 
 _TRUTHY_FLAGS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _FALSY_FLAGS: frozenset[str] = frozenset({"0", "false", "no", "off"})
+_DEFAULT_JWKS_ALGORITHMS: tuple[str, ...] = ("RS256", "ES256", "EdDSA")
+_DEFAULT_JWKS_EXCLUDE_PATHS: tuple[str, ...] = (
+    "/healthz",
+    "/readyz",
+    "/livez",
+    "/statusz",
+    "/varz",
+    "/rpcz",
+    "/taskz",
+    "/brokerz",
+)
 
 
 class CompressionOffloadSpec(msgspec.Struct, frozen=True, gc=False):
@@ -96,6 +110,24 @@ class AllowedHostsOffloadSpec(msgspec.Struct, frozen=True, gc=False):
     redirect_domains: tuple[str, ...] = ()
 
 
+class JwksOffloadSpec(msgspec.Struct, frozen=True, gc=False):
+    """Framework-neutral inbound Bearer JWKS verification specification for Rust vertebra-http."""
+
+    jwks_uri: str | None = None
+    static_jwks_json: str | None = None
+    issuers: tuple[str, ...] = ()
+    audiences: tuple[str, ...] = ()
+    algorithms: tuple[str, ...] = _DEFAULT_JWKS_ALGORITHMS
+    cache_ttl_secs: int = 300
+    refresh_cooldown_secs: int = 10
+    leeway_secs: int = 60
+    protected_prefixes: tuple[str, ...] = ()
+    exclude_paths: tuple[str, ...] = _DEFAULT_JWKS_EXCLUDE_PATHS
+    claims_header: str = "x-vertebra-jwt-claims"
+    subject_header: str = "x-vertebra-jwt-sub"
+    required: bool = True
+
+
 class OffloadPlan(msgspec.Struct, frozen=True):
     """Complete startup offload plan extracted from a host web application."""
 
@@ -106,6 +138,7 @@ class OffloadPlan(msgspec.Struct, frozen=True):
     proxy_headers: ProxyHeadersOffloadSpec | None = None
     allowed_hosts: AllowedHostsOffloadSpec | None = None
     request_logging: RequestLoggingOffloadSpec | None = None
+    jwks: JwksOffloadSpec | None = None
 
     def to_server_config(self) -> dict[str, Any]:
         """Serialize this offload plan into the dictionary schema consumed by vertebra-http ServerConfig."""
@@ -189,6 +222,24 @@ class OffloadPlan(msgspec.Struct, frozen=True):
                 "content_type": self.openapi.content_type,
             }
 
+        jwks_payload: dict[str, Any] | None = None
+        if self.jwks is not None:
+            jwks_payload = {
+                "jwks_uri": self.jwks.jwks_uri,
+                "static_jwks_json": self.jwks.static_jwks_json,
+                "issuers": list(self.jwks.issuers),
+                "audiences": list(self.jwks.audiences),
+                "algorithms": list(self.jwks.algorithms),
+                "cache_ttl_secs": self.jwks.cache_ttl_secs,
+                "refresh_cooldown_secs": self.jwks.refresh_cooldown_secs,
+                "leeway_secs": self.jwks.leeway_secs,
+                "protected_prefixes": list(self.jwks.protected_prefixes),
+                "exclude_paths": list(self.jwks.exclude_paths),
+                "claims_header": self.jwks.claims_header,
+                "subject_header": self.jwks.subject_header,
+                "required": self.jwks.required,
+            }
+
         return {
             "compression": compression_payload,
             "cors": cors_payload,
@@ -197,11 +248,33 @@ class OffloadPlan(msgspec.Struct, frozen=True):
             "request_logging": request_logging_payload,
             "static_mounts": mounts_payload,
             "openapi": openapi_payload,
+            "jwks": jwks_payload,
         }
 
     def to_server_config_json(self) -> str:
         """Encode this offload plan as a JSON string for VERTEBRA_OFFLOAD_CONFIG."""
         return encode_json(self.to_server_config())
+
+
+def decode_ingress_jwt_claims(
+    headers: Mapping[str, str] | Sequence[tuple[bytes, bytes]] | Sequence[tuple[str, str]],
+    *,
+    header_name: str = "x-vertebra-jwt-claims",
+) -> dict[str, Any] | None:
+    """Decode base64url-encoded JWT claims injected by the Rust ingress, or return None."""
+    target = header_name.strip().lower()
+    if not target:
+        return None
+    raw_value = _normalize_headers(headers).get(target)
+    if not raw_value:
+        return None
+    padded = raw_value + "=" * (-len(raw_value) % 4)
+    try:
+        decoded_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+        claims = decode_json(decoded_bytes)
+    except (UnicodeEncodeError, ValueError, msgspec.DecodeError):
+        return None
+    return claims if isinstance(claims, dict) else None
 
 
 def is_rust_offload_active(worker_state: Any = None) -> bool:
@@ -336,7 +409,13 @@ def _decode_header_part(value: str | bytes) -> str:
 
 
 def _normalize_headers(
-    headers: Sequence[tuple[str | bytes, str | bytes]] | Mapping[str | bytes, str | bytes] | None,
+    headers: Sequence[tuple[str, str]]
+    | Sequence[tuple[bytes, bytes]]
+    | Sequence[tuple[str | bytes, str | bytes]]
+    | Mapping[str, str]
+    | Mapping[bytes, bytes]
+    | Mapping[str | bytes, str | bytes]
+    | None,
 ) -> dict[str, str]:
     if headers is None:
         return {}

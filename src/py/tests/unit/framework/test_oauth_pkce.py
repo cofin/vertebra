@@ -14,14 +14,16 @@ import anyio
 import jwt
 import msgspec
 import pytest
-from cryptography.hazmat.primitives.asymmetric import rsa
-from jwt.algorithms import RSAAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 
 from vertebra._vertebra import HttpResponse, Request
 from vertebra.framework import Vertebra
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.auth import OAuthPlugin, oauth
 from vertebra.framework.auth.oauth import (
+    AppleNotificationEvent,
     MemoryOAuthTransactionStore,
     OAuthCallback,
     OAuthClient,
@@ -33,10 +35,13 @@ from vertebra.framework.auth.oauth import (
     OAuthProvider,
     OAuthTransaction,
     OAuthTransactionBinding,
+    apple_client_secret,
+    verify_apple_notification,
+    verify_apple_notification_sync,
 )
 from vertebra.framework.di import TypeDependency
 from vertebra.server.dispatch.handlers import compile_handler_spec
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Buffer, Sequence
@@ -831,3 +836,569 @@ async def test_memory_oauth_transaction_store_defaults_to_bounded_capacity() -> 
     assert await small_store.put("k1", record, now=10.0) is True
     assert await small_store.put("k2", record, now=10.0) is True
     assert await small_store.put("k3", record, now=10.0) is False
+
+
+class _AppleECFixture:
+    """In-process Apple JWKS and token fixture backed by an ephemeral ECDSA P-256 keypair."""
+
+    def __init__(self) -> None:
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        self.jwk = dict(
+            decode_json(ECAlgorithm.to_jwk(self.key.public_key())), kid="apple-ec-1", use="sig", alg="ES256"
+        )
+        self.exchanges: list[dict[str, str]] = []
+        self.jwks_requests = 0
+        self.token_status = 200
+        self.token_response_overrides: dict[str, Any] = {}
+        self.code_id_token_overrides: dict[str, Any] = {}
+
+    def pem_text(self) -> str:
+        return self.key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("ascii")
+
+    def pem_bytes(self) -> bytes:
+        return self.key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+
+    def sign_identity_token(
+        self,
+        *,
+        key: ec.EllipticCurvePrivateKey | None = None,
+        kid: str = "apple-ec-1",
+        **claims_overrides: Any,
+    ) -> str:
+        now = int(time.time())
+        claims: dict[str, Any] = {
+            "iss": "https://appleid.apple.com",
+            "aud": "com.example.ios",
+            "sub": "001234.apple-subject.0001",
+            "iat": now,
+            "exp": now + 300,
+        }
+        claims.update(claims_overrides)
+        return jwt.encode(claims, key or self.key, algorithm="ES256", headers={"kid": kid})
+
+    def sign_notification(
+        self,
+        *,
+        events: dict[str, Any] | str,
+        encode_events_as_json: bool = True,
+        key: ec.EllipticCurvePrivateKey | None = None,
+        kid: str = "apple-ec-1",
+        **claims_overrides: Any,
+    ) -> str:
+        claims: dict[str, Any] = {
+            "iss": "https://appleid.apple.com",
+            "aud": "com.example.web",
+            "iat": int(time.time()),
+            "jti": "apple-evt-jti-1",
+            "events": encode_json(events) if encode_events_as_json and isinstance(events, dict) else events,
+        }
+        claims.update(claims_overrides)
+        return jwt.encode(claims, key or self.key, algorithm="ES256", headers={"kid": kid})
+
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: "Mapping[str, str] | Sequence[tuple[str, str]] | None" = None,
+        body: "Buffer | None" = None,
+        timeout_s: float | None = None,
+    ) -> HttpResponse:
+        _ = (headers, timeout_s)
+        parts = urlsplit(url)
+        if parts.path == "/auth/keys":
+            assert method == "GET"
+            self.jwks_requests += 1
+            return _json_response(200, {"keys": [self.jwk]})
+        if parts.path == "/auth/token":
+            assert method == "POST"
+            raw = bytes(body) if body is not None else b""
+            form = {name: values[0] for name, values in parse_qs(raw.decode("utf-8")).items()}
+            self.exchanges.append(form)
+            if self.token_status != 200:
+                return _json_response(self.token_status, {"error": "invalid_grant"})
+            code_token = self.sign_identity_token(**self.code_id_token_overrides)
+            payload: dict[str, Any] = {
+                "access_token": "test-token-placeholder",
+                "refresh_token": "test-token-placeholder",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "id_token": code_token,
+            }
+            payload.update(self.token_response_overrides)
+            return _json_response(200, payload)
+        return _json_response(404, {"error": "not_found"})
+
+
+class _AppleSyncHTTPStub:
+    """In-process SyncHttpRequester stub serving an Apple JWKS document."""
+
+    def __init__(self, fixture: _AppleECFixture) -> None:
+        self.fixture = fixture
+        self.calls = 0
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: "Mapping[str, str] | Sequence[tuple[str, str]] | None" = None,
+        body: "Buffer | None" = None,
+        timeout_s: float | None = None,
+    ) -> HttpResponse:
+        _ = (method, headers, body, timeout_s)
+        if urlsplit(url).path == "/auth/keys":
+            self.calls += 1
+            return _json_response(200, {"keys": [self.fixture.jwk]})
+        return _json_response(404, {"error": "not_found"})
+
+
+async def test_native_apple_identity_exchange_verifies_bundle_and_services_audiences() -> None:
+    """Native Apple exchange accepts Bundle ID or Services ID audiences, checks fallbacks, and enforces native-only."""
+    fixture = _AppleECFixture()
+    secret_factory = apple_client_secret(
+        "TEAM123456",
+        "com.example.web",
+        "KEY1234567",
+        fixture.pem_text(),
+    )
+    provider = OAuthProvider.apple(
+        "com.example.web",
+        trusted_audiences=("com.example.ios",),
+        client_secret=secret_factory,
+    )
+
+    async def issue(identity: OAuthIdentity, context: OAuthContext) -> str:
+        _ = (identity, context)
+        return "session-1"
+
+    async with OAuthClient(
+        {"apple": provider},
+        MemoryOAuthTransactionStore(),
+        issue,
+        client=fixture,
+    ) as client:
+        with pytest.raises(OAuthError):
+            await client.begin("apple", _CONTEXT, redirect_uri=_REDIRECT)
+
+        bundle_token = fixture.sign_identity_token(
+            aud="com.example.ios",
+            email="relay@privaterelay.appleid.com",
+            email_verified="true",
+        )
+        identity = await client.exchange_native_apple_identity(
+            identity_token=bundle_token,
+            display_name="  Ada Lovelace  ",
+            email="fallback@example.org",
+        )
+        assert identity.issuer == "https://appleid.apple.com"
+        assert identity.subject == "001234.apple-subject.0001"
+        assert identity.display_name == "Ada Lovelace"
+        assert identity.email == "relay@privaterelay.appleid.com"
+        assert identity.email_verified is True
+        assert identity.tokens is None
+
+        services_token = fixture.sign_identity_token(aud="com.example.web")
+        fallback_identity = await client.exchange_native_apple_identity(
+            identity_token=services_token,
+            email="unverified-fallback@example.org",
+            display_name="Grace Hopper",
+        )
+        assert fallback_identity.email == "unverified-fallback@example.org"
+        assert fallback_identity.email_verified is False
+        assert fallback_identity.display_name == "Grace Hopper"
+
+        fixture.code_id_token_overrides = {"aud": "com.example.ios"}
+        exchanged = await client.exchange_native_apple_identity(
+            identity_token=bundle_token,
+            authorization_code="apple-auth-code-1",
+            display_name="Ada Lovelace",
+        )
+        assert exchanged.tokens is not None
+        assert exchanged.tokens.access_token == "test-token-placeholder"
+        assert len(fixture.exchanges) == 1
+        assert fixture.exchanges[0]["grant_type"] == "authorization_code"
+        assert fixture.exchanges[0]["code"] == "apple-auth-code-1"
+        assert fixture.exchanges[0]["client_id"] == "com.example.web"
+        assert "redirect_uri" not in fixture.exchanges[0]
+        client_assertion = jwt.decode(
+            fixture.exchanges[0]["client_secret"],
+            fixture.key.public_key(),
+            algorithms=["ES256"],
+            issuer="TEAM123456",
+            audience="https://appleid.apple.com",
+        )
+        assert client_assertion["sub"] == "com.example.web"
+
+
+@pytest.mark.parametrize(
+    "bad_claims",
+    [
+        {"aud": "com.evil.untrusted"},
+        {"aud": ["com.example.ios", "com.evil.untrusted"], "azp": "com.example.ios"},
+        {"iss": "https://evil.example"},
+        {"exp": 1},
+        {"sub": ""},
+    ],
+)
+async def test_native_apple_identity_exchange_rejects_untrusted_claims(bad_claims: dict[str, Any]) -> None:
+    """Native Apple exchange rejects untrusted audiences, wrong issuer, expired tokens, and missing sub."""
+    fixture = _AppleECFixture()
+    provider = OAuthProvider.apple("com.example.ios", trusted_audiences=("com.example.web",))
+
+    async def issue(identity: OAuthIdentity, context: OAuthContext) -> str:
+        _ = (identity, context)
+        return "session-1"
+
+    async with OAuthClient({"apple": provider}, MemoryOAuthTransactionStore(), issue, client=fixture) as client:
+        bad_token = fixture.sign_identity_token(**bad_claims)
+        with pytest.raises(OAuthError):
+            await client.exchange_native_apple_identity(identity_token=bad_token)
+
+        wrong_key = ec.generate_private_key(ec.SECP256R1())
+        forged_token = fixture.sign_identity_token(key=wrong_key)
+        with pytest.raises(OAuthError):
+            await client.exchange_native_apple_identity(identity_token=forged_token)
+
+        with pytest.raises(OAuthError):
+            await client.exchange_native_apple_identity(
+                identity_token=fixture.sign_identity_token(),
+                authorization_code="code-without-secret",
+            )
+
+
+@pytest.mark.parametrize(
+    ("supplied_nonce", "token_nonce", "should_succeed"),
+    [
+        ("raw-nonce-value", "raw-nonce-value", True),
+        ("raw-nonce-value", hashlib.sha256(b"raw-nonce-value").hexdigest(), True),
+        ("raw-nonce-value", hashlib.sha256(b"raw-nonce-value").hexdigest().upper(), True),
+        ("raw-nonce-value", "wrong-nonce", False),
+        ("raw-nonce-value", None, False),
+    ],
+)
+async def test_native_apple_identity_exchange_nonce_validation(
+    supplied_nonce: str,
+    token_nonce: str | None,
+    should_succeed: bool,
+) -> None:
+    """Native Apple exchange accepts raw or SHA-256 hex digest nonce and rejects mismatches or missing nonce."""
+    fixture = _AppleECFixture()
+    provider = OAuthProvider.apple("com.example.ios")
+
+    async def issue(identity: OAuthIdentity, context: OAuthContext) -> str:
+        _ = (identity, context)
+        return "session-1"
+
+    overrides: dict[str, Any] = {}
+    if token_nonce is not None:
+        overrides["nonce"] = token_nonce
+    token = fixture.sign_identity_token(**overrides)
+
+    async with OAuthClient({"apple": provider}, MemoryOAuthTransactionStore(), issue, client=fixture) as client:
+        if should_succeed:
+            identity = await client.exchange_native_apple_identity(identity_token=token, nonce=supplied_nonce)
+            assert identity.subject == "001234.apple-subject.0001"
+        else:
+            with pytest.raises(OAuthError):
+                await client.exchange_native_apple_identity(identity_token=token, nonce=supplied_nonce)
+
+
+@pytest.mark.parametrize(
+    ("user_payload", "token_email", "expected_name", "expected_email", "expected_verified"),
+    [
+        (
+            '{"name":{"firstName":"  Ada ","lastName":" Lovelace "},"email":"ada@example.org"}',
+            None,
+            "Ada Lovelace",
+            "ada@example.org",
+            False,
+        ),
+        (
+            '{"name":{"firstName":"Cher"},"email":"cher@example.org"}',
+            "verified@privaterelay.appleid.com",
+            "Cher",
+            "verified@privaterelay.appleid.com",
+            True,
+        ),
+        (
+            "not-valid-json",
+            "verified@privaterelay.appleid.com",
+            None,
+            "verified@privaterelay.appleid.com",
+            True,
+        ),
+        (
+            '{"name":{"firstName":123},"email":"bad email with space"}',
+            None,
+            None,
+            None,
+            False,
+        ),
+    ],
+)
+async def test_apple_form_post_user_payload_extraction(
+    user_payload: str,
+    token_email: str | None,
+    expected_name: str | None,
+    expected_email: str | None,
+    expected_verified: bool,
+) -> None:
+    """Apple form_post user JSON populates display_name and fallback email while ignoring malformed payloads."""
+    fixture = _IssuerFixture("https://appleid.apple.com")
+    apple = OAuthProvider.apple(
+        "app",
+        (_REDIRECT,),
+        client_secret="test-token-placeholder",
+        native_redirect_uris=(_NATIVE,),
+    )
+    if token_email is not None:
+        fixture.token_overrides = {"email": token_email, "email_verified": "true"}
+
+    async with fixture.client(apple) as client:
+        native = OAuthNativeRequest(redirect_uri=_NATIVE, code_challenge=_s256(_VERIFIER))
+        start = await client.begin("test", _CONTEXT, redirect_uri=_REDIRECT, native=native)
+        query = _params(start.authorization_url)
+        fixture.nonce = query["nonce"]
+        callback = OAuthCallback.parse(
+            _REDIRECT,
+            form=urlencode({"code": "code", "state": query["state"], "user": user_payload}).encode("ascii"),
+        )
+        completion = await client.complete("test", callback, _CONTEXT)
+        assert completion.handoff_redirect is not None
+        handoff_code = _params(completion.handoff_redirect)["code"]
+        assert (
+            await client.exchange_handoff("test", handoff_code, _VERIFIER, _CONTEXT, redirect_uri=_NATIVE)
+            == "app-session"
+        )
+
+    identity = fixture.sessions[0]
+    assert identity.display_name == expected_name
+    assert identity.email == expected_email
+    assert identity.email_verified is expected_verified
+
+
+def test_apple_client_secret_generates_caches_rotates_and_validates() -> None:
+    """apple_client_secret signs ES256 JWTs from .p8 keys, caches safely, rotates on margin, and validates inputs."""
+    fixture = _AppleECFixture()
+    now = [1000.0]
+    factory = apple_client_secret(
+        "TEAM123456",
+        "com.example.web",
+        "KEY1234567",
+        fixture.pem_bytes(),
+        ttl_seconds=600,
+        refresh_margin_seconds=120,
+        clock=lambda: now[0],
+    )
+
+    first = factory()
+    header = jwt.get_unverified_header(first)
+    assert header["alg"] == "ES256"
+    assert header["kid"] == "KEY1234567"
+    decoded_first = jwt.decode(
+        first,
+        fixture.key.public_key(),
+        algorithms=["ES256"],
+        issuer="TEAM123456",
+        audience="https://appleid.apple.com",
+        options={"verify_exp": False},
+    )
+    assert decoded_first["sub"] == "com.example.web"
+    assert decoded_first["iat"] == 1000
+    assert decoded_first["exp"] == 1600
+
+    now[0] = 1479.0
+    assert factory() == first
+
+    now[0] = 1480.0
+    rotated = factory()
+    assert rotated != first
+    decoded_rotated = jwt.decode(
+        rotated,
+        fixture.key.public_key(),
+        algorithms=["ES256"],
+        issuer="TEAM123456",
+        audience="https://appleid.apple.com",
+        options={"verify_exp": False},
+    )
+    assert decoded_rotated["iat"] == 1480
+    assert decoded_rotated["exp"] == 2080
+
+    rsa_pem = _KEY.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    for bad_ttl, bad_margin in (
+        (0, 0),
+        (15_777_001, 300),
+        (600, -1),
+        (600, 600),
+    ):
+        with pytest.raises(ValueError):
+            apple_client_secret(
+                "TEAM123456",
+                "com.example.web",
+                "KEY1234567",
+                fixture.pem_text(),
+                ttl_seconds=bad_ttl,
+                refresh_margin_seconds=bad_margin,
+            )
+
+    def _concurrent_call() -> str:
+        return factory()
+
+    with threading.Lock():
+        results: list[str] = []
+        threads = [threading.Thread(target=lambda: results.append(_concurrent_call())) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert len(results) == 8
+        assert len(set(results)) == 1
+    with pytest.raises(ValueError):
+        apple_client_secret("TEAM123456", "com.example.web", "KEY1234567", rsa_pem)
+    with pytest.raises(ValueError):
+        apple_client_secret("TEAM123456", "com.example.web", "KEY1234567", "not-a-pem")
+    with pytest.raises(ValueError):
+        apple_client_secret("", "com.example.web", "KEY1234567", fixture.pem_text())
+
+
+@pytest.mark.parametrize(
+    ("event_payload", "encode_as_json", "expected_type", "expected_email", "expected_private"),
+    [
+        (
+            {"type": "consent-revoked", "sub": "001.user.revoked", "event_time": 1700000000000},
+            True,
+            "consent-revoked",
+            None,
+            None,
+        ),
+        (
+            {"type": "account-delete", "sub": "001.user.deleted", "event_time": 1700000001000},
+            True,
+            "account-delete",
+            None,
+            None,
+        ),
+        (
+            {
+                "type": "email-disabled",
+                "sub": "001.user.email",
+                "email": "relay@privaterelay.appleid.com",
+                "is_private_email": "true",
+                "event_time": 1700000002000,
+            },
+            True,
+            "email-disabled",
+            "relay@privaterelay.appleid.com",
+            True,
+        ),
+        (
+            {
+                "type": "email-enabled",
+                "sub": "001.user.email",
+                "email": "user@example.com",
+                "is_private_email": False,
+                "event_time": 1700000003000,
+            },
+            False,
+            "email-enabled",
+            "user@example.com",
+            False,
+        ),
+    ],
+)
+async def test_verify_apple_notification_parses_events_and_verifies_jwks(
+    event_payload: dict[str, Any],
+    encode_as_json: bool,
+    expected_type: str,
+    expected_email: str | None,
+    expected_private: bool | None,
+) -> None:
+    """verify_apple_notification verifies ES256 S2S JWTs via inline JWKS, HTTP JWKS, sync, and OAuthClient."""
+    fixture = _AppleECFixture()
+    token = fixture.sign_notification(events=event_payload, encode_events_as_json=encode_as_json)
+
+    event = await verify_apple_notification(
+        {"payload": token},
+        audience="com.example.web",
+        jwks_keys={"keys": [fixture.jwk]},
+    )
+    assert isinstance(event, AppleNotificationEvent)
+    assert event.event_type == expected_type
+    assert event.sub == event_payload["sub"]
+    assert event.email == expected_email
+    assert event.is_private_email is expected_private
+    assert event.event_time == event_payload["event_time"]
+    assert event.jti == "apple-evt-jti-1"
+    assert event.iss == "https://appleid.apple.com"
+    assert event.aud == "com.example.web"
+
+    sync_stub = _AppleSyncHTTPStub(fixture)
+    sync_event = verify_apple_notification_sync(
+        token,
+        audience=("com.example.ios", "com.example.web"),
+        http_client=sync_stub,
+    )
+    assert sync_event == event
+    assert sync_stub.calls == 1
+
+    provider = OAuthProvider.apple("com.example.web", trusted_audiences=("com.example.ios",))
+
+    async def issue(identity: OAuthIdentity, context: OAuthContext) -> str:
+        _ = (identity, context)
+        return "session-1"
+
+    async with OAuthClient({"apple": provider}, MemoryOAuthTransactionStore(), issue, client=fixture) as client:
+        client_event = await client.verify_apple_notification(encode_json({"payload": token}))
+        assert client_event == event
+
+
+@pytest.mark.parametrize(
+    ("claims_override", "events_override"),
+    [
+        ({"iss": "https://evil.example"}, None),
+        ({"aud": "com.evil.app"}, None),
+        ({"exp": 1}, None),
+        ({"jti": ""}, None),
+        (None, '{"type":"unknown-event","sub":"u1","event_time":1700000000000}'),
+        (None, "not-json"),
+    ],
+)
+async def test_verify_apple_notification_rejects_invalid_tokens_and_claims(
+    claims_override: dict[str, Any] | None,
+    events_override: Any,
+) -> None:
+    """verify_apple_notification rejects bad issuer, untrusted audience, expired tokens, and malformed events."""
+    fixture = _AppleECFixture()
+    events: Any = (
+        events_override
+        if events_override is not None
+        else {"type": "consent-revoked", "sub": "001.user", "event_time": 1700000000000}
+    )
+    bad_token = fixture.sign_notification(
+        events=events,
+        encode_events_as_json=events_override is None,
+        **(claims_override or {}),
+    )
+    with pytest.raises(OAuthError):
+        await verify_apple_notification(bad_token, audience="com.example.web", jwks_keys=fixture.jwk)
+
+    wrong_key = ec.generate_private_key(ec.SECP256R1())
+    forged = fixture.sign_notification(
+        events={"type": "account-delete", "sub": "001.user", "event_time": 1700000000000},
+        key=wrong_key,
+    )
+    with pytest.raises(OAuthError):
+        await verify_apple_notification(forged, audience="com.example.web", jwks_keys=[fixture.jwk])

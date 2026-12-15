@@ -1,5 +1,6 @@
 """Tests for vertebra.server.dispatch.handlers compilation, argument resolution, DI, and guards."""
 
+import base64
 import gc
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
@@ -65,10 +66,12 @@ from vertebra.server.offload import (
     AllowedHostsOffloadSpec,
     CompressionOffloadSpec,
     CorsOffloadSpec,
+    JwksOffloadSpec,
     OffloadPlan,
     OpenApiOffloadSpec,
     ProxyHeadersOffloadSpec,
     RequestLoggingOffloadSpec,
+    decode_ingress_jwt_claims,
 )
 from vertebra.server.protocols.asgi._websocket import WebSocketHandshakeResult
 from vertebra.server.protocols.asgi.queues import AsgiResponse
@@ -1627,3 +1630,52 @@ async def test_compiled_response_cache_corrupt_bytes_fail_open_async(corrupt_pay
     assert first.json() == {"fresh": 1}
     assert second.json() == {"fresh": 1}
     assert calls == 1
+
+
+def test_jwks_offload_spec_serialization_and_decode_ingress_jwt_claims() -> None:
+    """Verify JwksOffloadSpec offload JSON schema and base64url ingress claims header decoding."""
+    spec = JwksOffloadSpec(
+        jwks_uri="https://issuer.example/.well-known/jwks.json",
+        issuers=("https://issuer.example",),
+        audiences=("vertebra-api",),
+        algorithms=("RS256", "ES256"),
+        cache_ttl_secs=120,
+        refresh_cooldown_secs=5,
+        leeway_secs=30,
+        protected_prefixes=("/api",),
+        exclude_paths=("/healthz", "/readyz"),
+        claims_header="x-vertebra-jwt-claims",
+        subject_header="x-vertebra-jwt-sub",
+        required=True,
+    )
+    plan = OffloadPlan(jwks=spec)
+    decoded_plan = decode_json(plan.to_server_config_json())
+    assert decoded_plan["jwks"] == {
+        "jwks_uri": "https://issuer.example/.well-known/jwks.json",
+        "static_jwks_json": None,
+        "issuers": ["https://issuer.example"],
+        "audiences": ["vertebra-api"],
+        "algorithms": ["RS256", "ES256"],
+        "cache_ttl_secs": 120,
+        "refresh_cooldown_secs": 5,
+        "leeway_secs": 30,
+        "protected_prefixes": ["/api"],
+        "exclude_paths": ["/healthz", "/readyz"],
+        "claims_header": "x-vertebra-jwt-claims",
+        "subject_header": "x-vertebra-jwt-sub",
+        "required": True,
+    }
+
+    claims_payload = {"sub": "user-99", "iss": "https://issuer.example", "roles": ["admin"]}
+    encoded = base64.urlsafe_b64encode(encode_json_bytes(claims_payload)).rstrip(b"=").decode("ascii")
+
+    assert decode_ingress_jwt_claims({"X-Vertebra-Jwt-Claims": encoded}) == claims_payload
+    assert decode_ingress_jwt_claims([(b"x-vertebra-jwt-claims", encoded.encode("ascii"))]) == claims_payload
+    assert (
+        decode_ingress_jwt_claims([(b"x-custom-claims", encoded.encode("ascii"))], header_name="X-Custom-Claims")
+        == claims_payload
+    )
+    assert decode_ingress_jwt_claims({}) is None
+    assert decode_ingress_jwt_claims({"x-vertebra-jwt-claims": "not-valid-b64!!!"}) is None
+    non_dict = base64.urlsafe_b64encode(b"[1,2,3]").rstrip(b"=").decode("ascii")
+    assert decode_ingress_jwt_claims({"x-vertebra-jwt-claims": non_dict}) is None

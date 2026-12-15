@@ -7,7 +7,9 @@ import hashlib
 import logging
 import threading
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from functools import partial
+from typing import Any, Literal
 
 import anyio
 import cbor2
@@ -15,8 +17,10 @@ import msgspec
 import opentelemetry.metrics
 import pytest
 import webauthn
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.x509.oid import NameOID
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
 from webauthn.helpers.structs import (
@@ -1167,3 +1171,579 @@ async def test_signup_telemetry_and_lazy_export(monkeypatch: pytest.MonkeyPatch)
         }
     finally:
         provider.shutdown()
+
+
+def _cose_ec2_key(key: ec.EllipticCurvePrivateKey) -> bytes:
+    coordinates = key.public_key().public_numbers()
+    return cbor2.dumps(
+        {1: 2, 3: -7, -1: 1, -2: coordinates.x.to_bytes(32, "big"), -3: coordinates.y.to_bytes(32, "big")}
+    )
+
+
+def _build_auth_data(
+    credential_id: bytes,
+    public_key_cbor: bytes,
+    *,
+    verified: bool = True,
+    aaguid: bytes = b"\x00" * 16,
+) -> bytes:
+    return (
+        hashlib.sha256(RP_ID.encode()).digest()
+        + bytes([0x45 if verified else 0x41])
+        + bytes(4)
+        + aaguid
+        + len(credential_id).to_bytes(2, "big")
+        + credential_id
+        + public_key_cbor
+    )
+
+
+def _registration_from_attestation(
+    challenge: str,
+    attestation_obj: dict[str, Any],
+    *,
+    credential_id: bytes = CREDENTIAL,
+    origin: str = ORIGIN,
+) -> PasskeyRegistrationCredential:
+    client_data = _client_data(challenge, "webauthn.create", origin)
+    return PasskeyRegistrationCredential(
+        id=_b64(credential_id),
+        raw_id=_b64(credential_id),
+        response=PasskeyRegistrationResponse(
+            client_data_json=_b64(client_data),
+            attestation_object=_b64(cbor2.dumps(attestation_obj)),
+            transports=("internal",),
+        ),
+    )
+
+
+def _issue_cert(
+    subject_cn: str,
+    subject_public_key: Any,
+    issuer_name: x509.Name,
+    issuer_key: Any,
+    *,
+    now: datetime,
+    valid_from_offset: timedelta = timedelta(days=-1),
+    valid_to_offset: timedelta = timedelta(days=30),
+    is_ca: bool = False,
+    extensions: tuple[tuple[x509.ExtensionType, bool], ...] = (),
+) -> x509.Certificate:
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject_cn)]))
+        .issuer_name(issuer_name)
+        .public_key(subject_public_key)
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now + valid_from_offset)
+        .not_valid_after(now + valid_to_offset)
+        .add_extension(x509.BasicConstraints(ca=is_ca, path_length=None), critical=True)
+    )
+    for ext, critical in extensions:
+        builder = builder.add_extension(ext, critical=critical)
+    return builder.sign(issuer_key, hashes.SHA256())
+
+
+def _apple_nonce_extension(auth_data: bytes, client_data_bytes: bytes) -> x509.UnrecognizedExtension:
+    nonce = hashlib.sha256(auth_data + hashlib.sha256(client_data_bytes).digest()).digest()
+    der_value = b"\x30\x24\xa1\x22\x04\x20" + nonce
+    return x509.UnrecognizedExtension(x509.ObjectIdentifier("1.2.840.113635.100.8.2"), der_value)
+
+
+def _generate_ca_pair(
+    now: datetime,
+) -> tuple[ec.EllipticCurvePrivateKey, x509.Certificate, bytes]:
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Vertebra Test Root CA")])
+    ca_cert = _issue_cert("Vertebra Test Root CA", ca_key.public_key(), ca_name, ca_key, now=now, is_ca=True)
+    return ca_key, ca_cert, ca_cert.public_bytes(serialization.Encoding.PEM)
+
+
+def test_passkey_config_defaults_and_validation() -> None:
+    """PasskeyConfig preserves strict defaults and rejects malformed policy inputs."""
+    default_cfg = PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,))
+    assert default_cfg.resident_key == "required"
+    assert default_cfg.user_verification == "required"
+    assert default_cfg.attestation == "none"
+    assert default_cfg.allowed_attestation_formats == ()
+    assert default_cfg.trusted_attestation_roots_pem == ()
+    assert default_cfg.allow_self_attestation is True
+
+    default_cred = _stored_credential(CREDENTIAL, "alice", b"handle")
+    assert default_cred.attestation_format == "none"
+    assert default_cred.attestation_type == "none"
+
+    invalid_cases: tuple[dict[str, Any], ...] = (
+        {"resident_key": "always"},
+        {"user_verification": "always"},
+        {"attestation": "strict"},
+        {"allowed_attestation_formats": ("",)},
+        {"allowed_attestation_formats": (" packed",)},
+        {"trusted_attestation_roots_pem": ("   ",)},
+    )
+    for invalid_kwargs in invalid_cases:
+        with pytest.raises(ValueError):
+            PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,), **invalid_kwargs)
+
+    with pytest.raises(ValueError, match="valid PEM"):
+        PasskeyService(
+            PasskeyConfig(
+                rp_id=RP_ID,
+                rp_name="Inventory",
+                origins=(ORIGIN,),
+                trusted_attestation_roots_pem=(b"not-a-pem-cert",),
+            ),
+            MemoryPasskeyStore(),
+        )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("resident_key", ["required", "preferred", "discouraged"])
+@pytest.mark.parametrize("user_verification", ["required", "preferred", "discouraged"])
+@pytest.mark.parametrize("attestation", ["none", "indirect", "direct", "enterprise"])
+async def test_passkey_policy_option_generation(
+    resident_key: Literal["required", "preferred", "discouraged"],
+    user_verification: Literal["required", "preferred", "discouraged"],
+    attestation: Literal["none", "indirect", "direct", "enterprise"],
+) -> None:
+    """begin_registration, begin_signup, and begin_authentication emit configured policies."""
+    config = PasskeyConfig(
+        rp_id=RP_ID,
+        rp_name="Inventory",
+        origins=(ORIGIN,),
+        resident_key=resident_key,
+        user_verification=user_verification,
+        attestation=attestation,
+    )
+    service = PasskeyService(config, MemoryPasskeyStore())
+
+    reg = await service.begin_registration(PRINCIPAL, ORIGIN, binding="reg", user_name="alice")
+    signup = await service.begin_signup(ORIGIN, binding="signup", user_name="bob")
+    auth = await service.begin_authentication(ORIGIN, binding="auth")
+
+    for creation in (reg, signup):
+        sel = creation.public_key.authenticator_selection
+        assert sel.resident_key == resident_key
+        assert sel.require_resident_key is (resident_key == "required")
+        assert sel.user_verification == user_verification
+        assert creation.public_key.attestation == attestation
+    assert auth.public_key.user_verification == user_verification
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("user_verification", ["required", "preferred", "discouraged"])
+async def test_user_verification_policy_enforcement(
+    user_verification: Literal["required", "preferred", "discouraged"],
+) -> None:
+    """Registration and assertion allow uv=False only when user_verification is not required."""
+    config = PasskeyConfig(
+        rp_id=RP_ID,
+        rp_name="Inventory",
+        origins=(ORIGIN,),
+        user_verification=user_verification,
+    )
+    service = PasskeyService(config, MemoryPasskeyStore())
+    key = ec.generate_private_key(ec.SECP256R1())
+    reg = await service.begin_registration(PRINCIPAL, ORIGIN, binding="reg", user_name="alice")
+    proof = _registration(key, reg.public_key.challenge, verified=False)
+
+    if user_verification == "required":
+        with pytest.raises(PasskeyError):
+            await service.finish_registration(reg.challenge_id, proof, PRINCIPAL, binding="reg")
+        return
+
+    saved = await service.finish_registration(reg.challenge_id, proof, PRINCIPAL, binding="reg")
+    assert saved.attestation_format == "none"
+    auth = await service.begin_authentication(ORIGIN, binding="auth", tenant_id="company")
+    principal = await service.finish_authentication(
+        auth.challenge_id,
+        _assertion(key, auth.public_key.challenge, reg.public_key.user.id, 1, verified=False),
+        binding="auth",
+        tenant_id="company",
+    )
+    assert principal == PRINCIPAL
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("attestation_policy", ["indirect", "direct", "enterprise"])
+async def test_non_none_attestation_rejects_none_format(
+    attestation_policy: Literal["indirect", "direct", "enterprise"],
+) -> None:
+    """Indirect, direct, and enterprise attestation policies reject fmt='none' registrations."""
+    service = PasskeyService(
+        PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,), attestation=attestation_policy),
+        MemoryPasskeyStore(),
+    )
+    key = ec.generate_private_key(ec.SECP256R1())
+
+    reg = await service.begin_registration(PRINCIPAL, ORIGIN, binding="reg", user_name="alice")
+    with pytest.raises(PasskeyError, match="attestation is required"):
+        await service.finish_registration(
+            reg.challenge_id,
+            _registration(key, reg.public_key.challenge),
+            PRINCIPAL,
+            binding="reg",
+        )
+
+    signup = await service.begin_signup(ORIGIN, binding="signup", user_name="bob")
+    calls = 0
+
+    def create_account(_handle: bytes, _cred: PasskeyCredential) -> Principal:
+        nonlocal calls
+        calls += 1
+        return PRINCIPAL
+
+    with pytest.raises(PasskeyError, match="attestation is required"):
+        await service.finish_signup(
+            signup.challenge_id,
+            _registration(key, signup.public_key.challenge),
+            binding="signup",
+            create_account=create_account,
+        )
+    assert calls == 0
+
+
+@pytest.mark.anyio
+async def test_none_attestation_accepts_allowed_non_none_and_enforces_allowlist() -> None:
+    """Policy attestation='none' ignores non-none statements unless excluded by allowed_attestation_formats."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    auth_data = _build_auth_data(CREDENTIAL, _cose_ec2_key(key))
+    packed_obj = {"fmt": "packed", "attStmt": {"alg": -7, "sig": b"unverified"}, "authData": auth_data}
+
+    permissive = PasskeyService(
+        PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,), attestation="none"),
+        MemoryPasskeyStore(),
+    )
+    reg = await permissive.begin_registration(PRINCIPAL, ORIGIN, binding="reg", user_name="alice")
+    saved = await permissive.finish_registration(
+        reg.challenge_id,
+        _registration_from_attestation(reg.public_key.challenge, packed_obj),
+        PRINCIPAL,
+        binding="reg",
+    )
+    assert saved.attestation_format == "none"
+    assert saved.attestation_type == "none"
+
+    strict = PasskeyService(
+        PasskeyConfig(
+            rp_id=RP_ID,
+            rp_name="Inventory",
+            origins=(ORIGIN,),
+            attestation="none",
+            allowed_attestation_formats=("none",),
+        ),
+        MemoryPasskeyStore(),
+    )
+    reg_strict = await strict.begin_registration(PRINCIPAL, ORIGIN, binding="reg", user_name="alice")
+    with pytest.raises(PasskeyError, match="not allowed"):
+        await strict.finish_registration(
+            reg_strict.challenge_id,
+            _registration_from_attestation(reg_strict.public_key.challenge, packed_obj),
+            PRINCIPAL,
+            binding="reg",
+        )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tamper_mode", ["valid", "bad_sig", "wrong_alg", "disallowed_self", "ecdaa"])
+async def test_packed_self_attestation(tamper_mode: str) -> None:
+    """Packed self-attestation verifies signatures, COSE algorithm parity, and allow_self_attestation."""
+    config = PasskeyConfig(
+        rp_id=RP_ID,
+        rp_name="Inventory",
+        origins=(ORIGIN,),
+        attestation="direct",
+        allow_self_attestation=tamper_mode != "disallowed_self",
+    )
+    service = PasskeyService(config, MemoryPasskeyStore())
+    key = ec.generate_private_key(ec.SECP256R1())
+    reg = await service.begin_registration(PRINCIPAL, ORIGIN, binding="reg", user_name="alice")
+    auth_data = _build_auth_data(CREDENTIAL, _cose_ec2_key(key))
+    client_data = _client_data(reg.public_key.challenge, "webauthn.create")
+    sig_input = auth_data + hashlib.sha256(client_data).digest()
+    sig = key.sign(sig_input, ec.ECDSA(hashes.SHA256()))
+    if tamper_mode == "bad_sig":
+        sig = bytes([sig[0] ^ 0xFF]) + sig[1:]
+    att_stmt: dict[str, Any] = {"alg": -35 if tamper_mode == "wrong_alg" else -7, "sig": sig}
+    if tamper_mode == "ecdaa":
+        att_stmt["ecdaaKeyId"] = b"ecdaa-key"
+    cred = _registration_from_attestation(
+        reg.public_key.challenge,
+        {"fmt": "packed", "attStmt": att_stmt, "authData": auth_data},
+    )
+
+    if tamper_mode != "valid":
+        with pytest.raises(PasskeyError):
+            await service.finish_registration(reg.challenge_id, cred, PRINCIPAL, binding="reg")
+        return
+
+    saved = await service.finish_registration(reg.challenge_id, cred, PRINCIPAL, binding="reg")
+    assert saved.attestation_format == "packed"
+    assert saved.attestation_type == "self"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["valid", "tampered_sig", "untrusted_ca", "expired_cert", "bad_intermediate"])
+async def test_packed_x5c_attestation_and_root_chain(mode: str) -> None:
+    """Packed x5c attestation validates signatures, certificate validity windows, and root chains."""
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+    ca_key, ca_cert, ca_pem = _generate_ca_pair(now)
+    other_key, other_cert, _ = _generate_ca_pair(now)
+    inter_key = ec.generate_private_key(ec.SECP256R1())
+    inter_cert = _issue_cert(
+        "Vertebra Intermediate",
+        inter_key.public_key(),
+        ca_cert.subject,
+        ca_key,
+        now=now,
+        is_ca=mode != "bad_intermediate",
+    )
+    att_key = ec.generate_private_key(ec.SECP256R1())
+    att_cert = _issue_cert(
+        "Authenticator Leaf",
+        att_key.public_key(),
+        other_cert.subject if mode == "untrusted_ca" else inter_cert.subject,
+        other_key if mode == "untrusted_ca" else inter_key,
+        now=now,
+        valid_to_offset=timedelta(hours=-1) if mode == "expired_cert" else timedelta(days=30),
+    )
+
+    config = PasskeyConfig(
+        rp_id=RP_ID,
+        rp_name="Inventory",
+        origins=(ORIGIN,),
+        attestation="enterprise",
+        allowed_attestation_formats=("packed",),
+        trusted_attestation_roots_pem=(ca_pem,),
+    )
+    service = PasskeyService(config, MemoryPasskeyStore(), clock=now.timestamp)
+    cred_key = ec.generate_private_key(ec.SECP256R1())
+    signup = await service.begin_signup(ORIGIN, binding="signup", user_name="alice", tenant_id="company")
+    auth_data = _build_auth_data(CREDENTIAL, _cose_ec2_key(cred_key))
+    client_data = _client_data(signup.public_key.challenge, "webauthn.create")
+    sig = att_key.sign(auth_data + hashlib.sha256(client_data).digest(), ec.ECDSA(hashes.SHA256()))
+    if mode == "tampered_sig":
+        sig = sig[:-1] + bytes([sig[-1] ^ 0xFF])
+    x5c = (
+        [att_cert.public_bytes(serialization.Encoding.DER)]
+        if mode == "untrusted_ca"
+        else [att_cert.public_bytes(serialization.Encoding.DER), inter_cert.public_bytes(serialization.Encoding.DER)]
+    )
+    cred = _registration_from_attestation(
+        signup.public_key.challenge,
+        {"fmt": "packed", "attStmt": {"alg": -7, "sig": sig, "x5c": x5c}, "authData": auth_data},
+    )
+
+    if mode != "valid":
+        with pytest.raises(PasskeyError):
+            await service.finish_signup(
+                signup.challenge_id,
+                cred,
+                binding="signup",
+                create_account=lambda _handle, _c: PRINCIPAL,
+                tenant_id="company",
+            )
+        return
+
+    result = await service.finish_signup(
+        signup.challenge_id,
+        cred,
+        binding="signup",
+        create_account=lambda _handle, _c: PRINCIPAL,
+        tenant_id="company",
+    )
+    assert result.credential.attestation_format == "packed"
+    assert result.credential.attestation_type == "basic"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["valid", "tampered_sig", "untrusted_ca", "extra_cert", "non_p256_cert"])
+async def test_fido_u2f_attestation(mode: str) -> None:
+    """FIDO-U2F attestation checks single P-256 certificate, signature base, and root trust."""
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+    ca_key, ca_cert, ca_pem = _generate_ca_pair(now)
+    other_key, other_cert, _ = _generate_ca_pair(now)
+    if mode == "non_p256_cert":
+        att_key: Any = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    else:
+        att_key = ec.generate_private_key(ec.SECP256R1())
+    att_cert = _issue_cert(
+        "U2F Leaf",
+        att_key.public_key(),
+        other_cert.subject if mode == "untrusted_ca" else ca_cert.subject,
+        other_key if mode == "untrusted_ca" else ca_key,
+        now=now,
+    )
+
+    config = PasskeyConfig(
+        rp_id=RP_ID,
+        rp_name="Inventory",
+        origins=(ORIGIN,),
+        attestation="direct",
+        trusted_attestation_roots_pem=(ca_pem,),
+    )
+    service = PasskeyService(config, MemoryPasskeyStore(), clock=now.timestamp)
+    cred_key = ec.generate_private_key(ec.SECP256R1())
+    reg = await service.begin_registration(PRINCIPAL, ORIGIN, binding="reg", user_name="alice")
+    auth_data = _build_auth_data(CREDENTIAL, _cose_ec2_key(cred_key))
+    client_data = _client_data(reg.public_key.challenge, "webauthn.create")
+    coords = cred_key.public_key().public_numbers()
+    u2f_pub = b"\x04" + coords.x.to_bytes(32, "big") + coords.y.to_bytes(32, "big")
+    sig_base = b"\x00" + auth_data[:32] + hashlib.sha256(client_data).digest() + CREDENTIAL + u2f_pub
+    sig = b"not-ecdsa-sig" if mode == "non_p256_cert" else att_key.sign(sig_base, ec.ECDSA(hashes.SHA256()))
+    if mode == "tampered_sig":
+        sig = sig[:-1] + bytes([sig[-1] ^ 0xFF])
+    x5c = [att_cert.public_bytes(serialization.Encoding.DER)]
+    if mode == "extra_cert":
+        x5c.append(ca_cert.public_bytes(serialization.Encoding.DER))
+    cred = _registration_from_attestation(
+        reg.public_key.challenge,
+        {"fmt": "fido-u2f", "attStmt": {"sig": sig, "x5c": x5c}, "authData": auth_data},
+    )
+
+    if mode != "valid":
+        with pytest.raises(PasskeyError):
+            await service.finish_registration(reg.challenge_id, cred, PRINCIPAL, binding="reg")
+        return
+
+    saved = await service.finish_registration(reg.challenge_id, cred, PRINCIPAL, binding="reg")
+    assert saved.attestation_format == "fido-u2f"
+    assert saved.attestation_type == "basic"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["valid", "tampered_nonce", "missing_oid", "pubkey_mismatch", "untrusted_ca"])
+async def test_apple_anonymous_attestation(mode: str) -> None:
+    """Apple attestation validates OID 1.2.840.113635.100.8.2 nonce, key equality, and root trust."""
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+    ca_key, ca_cert, ca_pem = _generate_ca_pair(now)
+    other_key, other_cert, _ = _generate_ca_pair(now)
+    cred_key = ec.generate_private_key(ec.SECP256R1())
+    cert_pub_key = (
+        ec.generate_private_key(ec.SECP256R1()).public_key() if mode == "pubkey_mismatch" else cred_key.public_key()
+    )
+
+    config = PasskeyConfig(
+        rp_id=RP_ID,
+        rp_name="Inventory",
+        origins=(ORIGIN,),
+        attestation="indirect",
+        trusted_attestation_roots_pem=(ca_pem,),
+    )
+    service = PasskeyService(config, MemoryPasskeyStore(), clock=now.timestamp)
+    reg = await service.begin_registration(PRINCIPAL, ORIGIN, binding="reg", user_name="alice")
+    auth_data = _build_auth_data(CREDENTIAL, _cose_ec2_key(cred_key))
+    client_data = _client_data(reg.public_key.challenge, "webauthn.create")
+    ext_list: tuple[tuple[x509.ExtensionType, bool], ...] = ()
+    if mode != "missing_oid":
+        nonce_client_data = b"tampered" if mode == "tampered_nonce" else client_data
+        ext_list = ((_apple_nonce_extension(auth_data, nonce_client_data), False),)
+
+    leaf_cert = _issue_cert(
+        "Apple Anonymous Leaf",
+        cert_pub_key,
+        other_cert.subject if mode == "untrusted_ca" else ca_cert.subject,
+        other_key if mode == "untrusted_ca" else ca_key,
+        now=now,
+        extensions=ext_list,
+    )
+    cred = _registration_from_attestation(
+        reg.public_key.challenge,
+        {
+            "fmt": "apple",
+            "attStmt": {"x5c": [leaf_cert.public_bytes(serialization.Encoding.DER)]},
+            "authData": auth_data,
+        },
+    )
+
+    if mode != "valid":
+        with pytest.raises(PasskeyError):
+            await service.finish_registration(reg.challenge_id, cred, PRINCIPAL, binding="reg")
+        return
+
+    saved = await service.finish_registration(reg.challenge_id, cred, PRINCIPAL, binding="reg")
+    assert saved.attestation_format == "apple"
+    assert saved.attestation_type == "anonca"
+
+
+@pytest.mark.anyio
+async def test_allowed_attestation_formats_and_unsupported_format_rejection() -> None:
+    """Registration rejects unsupported formats and formats omitted from allowed_attestation_formats."""
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+    ca_key, ca_cert, _ = _generate_ca_pair(now)
+    cred_key = ec.generate_private_key(ec.SECP256R1())
+    auth_data = _build_auth_data(CREDENTIAL, _cose_ec2_key(cred_key))
+
+    service = PasskeyService(
+        PasskeyConfig(
+            rp_id=RP_ID,
+            rp_name="Inventory",
+            origins=(ORIGIN,),
+            attestation="direct",
+            allowed_attestation_formats=("packed", "tpm"),
+        ),
+        MemoryPasskeyStore(),
+        clock=now.timestamp,
+    )
+
+    reg_u2f = await service.begin_registration(PRINCIPAL, ORIGIN, binding="reg", user_name="alice")
+    u2f_cert = _issue_cert(
+        "U2F", ec.generate_private_key(ec.SECP256R1()).public_key(), ca_cert.subject, ca_key, now=now
+    )
+    with pytest.raises(PasskeyError, match="not allowed"):
+        await service.finish_registration(
+            reg_u2f.challenge_id,
+            _registration_from_attestation(
+                reg_u2f.public_key.challenge,
+                {
+                    "fmt": "fido-u2f",
+                    "attStmt": {"sig": b"sig", "x5c": [u2f_cert.public_bytes(serialization.Encoding.DER)]},
+                    "authData": auth_data,
+                },
+            ),
+            PRINCIPAL,
+            binding="reg",
+        )
+
+    reg_tpm = await service.begin_registration(PRINCIPAL, ORIGIN, binding="reg", user_name="alice")
+    with pytest.raises(PasskeyError, match="Unsupported passkey attestation format"):
+        await service.finish_registration(
+            reg_tpm.challenge_id,
+            _registration_from_attestation(
+                reg_tpm.public_key.challenge,
+                {"fmt": "tpm", "attStmt": {"ver": "2.0"}, "authData": auth_data},
+            ),
+            PRINCIPAL,
+            binding="reg",
+        )
+
+    apple_no_roots = PasskeyService(
+        PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,), attestation="direct"),
+        MemoryPasskeyStore(),
+        clock=now.timestamp,
+    )
+    reg_apple = await apple_no_roots.begin_registration(PRINCIPAL, ORIGIN, binding="reg", user_name="alice")
+    apple_client_data = _client_data(reg_apple.public_key.challenge, "webauthn.create")
+    apple_leaf = _issue_cert(
+        "Apple Leaf No Root",
+        cred_key.public_key(),
+        ca_cert.subject,
+        ca_key,
+        now=now,
+        extensions=((_apple_nonce_extension(auth_data, apple_client_data), False),),
+    )
+    saved_apple = await apple_no_roots.finish_registration(
+        reg_apple.challenge_id,
+        _registration_from_attestation(
+            reg_apple.public_key.challenge,
+            {
+                "fmt": "apple",
+                "attStmt": {"x5c": [apple_leaf.public_bytes(serialization.Encoding.DER)]},
+                "authData": auth_data,
+            },
+        ),
+        PRINCIPAL,
+        binding="reg",
+    )
+    assert saved_apple.attestation_format == "apple"
+    assert saved_apple.attestation_type == "anonca"

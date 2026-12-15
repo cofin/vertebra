@@ -4,6 +4,7 @@ use crate::assets::CrossOriginIsolationPolicy;
 use crate::compression::CompressionOffloadConfig;
 use crate::cors::CorsOffloadConfig;
 use crate::discovery::DiscoveryDocumentConfig;
+use crate::jwks::JwksConfig;
 use crate::payload::PayloadLimits;
 use crate::tls::{MtlsConfig, ProxyHeadersOffloadConfig};
 use serde::{Deserialize, Serialize};
@@ -209,4 +210,5 @@ pub(super) struct OffloadPlanPayload {
     pub(super) ws_supported_subprotocols: Vec<String>,
     pub(super) ws_mounts: Vec<WsMountConfig>,
     pub(super) mtls: Option<MtlsConfig>,
+    pub(super) jwks: Option<JwksConfig>,
 }

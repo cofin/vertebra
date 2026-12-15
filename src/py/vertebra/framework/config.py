@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     )
     from vertebra.framework.middleware.pipeline import MiddlewareCallable
     from vertebra.framework.routing.response_cache import ResponseCacheConfig
-    from vertebra.server.offload import StaticMountOffloadSpec
+    from vertebra.server.offload import JwksOffloadSpec, StaticMountOffloadSpec
     from vertebra.telemetry.logger import RequestLoggingConfig
 
 __all__ = (
@@ -82,6 +82,7 @@ class AppConfig(msgspec.Struct, kw_only=True):
     proxy_headers_config: "ProxyHeadersConfig | None" = None
     allowed_hosts_config: "AllowedHostsConfig | None" = None
     request_logging_config: "RequestLoggingConfig | None" = None
+    jwks_config: "JwksOffloadSpec | None" = None
     response_cache_config: "ResponseCacheConfig | None" = None
     exception_handlers: dict[int | type[Exception], Callable[..., Any]] = msgspec.field(default_factory=dict)
     after_exception: list[Callable[..., Any]] = msgspec.field(default_factory=list)
