@@ -18,7 +18,7 @@ planning_degraded_reason: null
 plan_revision: 2
 plan_commit: "85a6ab7"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 3af315fb
 created_at: "2026-12-15T01:50:01Z"
 tags:
   - python-layout
@@ -153,8 +153,8 @@ Directory-private modules (`storage/_secrets.py`, `cache/_types.py`, `cache/_mem
 
 ## 5. Implementation Plan
 
-- [x] `ch04:t01` — Append Chapter 04 move-map rows, run AST rewrite, delete `storage/_store/__init__.py`, update `storage/{__init__,_sync,_async,signing,streaming}.py`, and update `tools/scripts/verify_wheels.py` sentinel (`tasks/t01-move-map-and-storage-root.md`)
-- [x] `ch04:t02` — Merge `cache/keys.py`, update `utils/serializers/__init__.py` exports, update `msgspec_bridge.rs`, rebuild with `make dev`, switch single outside callers to package roots, verify zero old paths, and pass Chapter 04 checks (`tasks/t02-cache-serializers-callers-and-verify.md`)
+- [x] [3af315f] `ch04:t01` — Append Chapter 04 move-map rows, run AST rewrite, delete `storage/_store/__init__.py`, update `storage/{__init__,_sync,_async,signing,streaming}.py`, and update `tools/scripts/verify_wheels.py` sentinel (`tasks/t01-move-map-and-storage-root.md`)
+- [x] [3af315f] `ch04:t02` — Merge `cache/keys.py`, update `utils/serializers/__init__.py` exports, update `msgspec_bridge.rs`, rebuild with `make dev`, switch single outside callers to package roots, verify zero old paths, and pass Chapter 04 checks (`tasks/t02-cache-serializers-callers-and-verify.md`)
 
 ### Chapter Verification
 

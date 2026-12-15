@@ -34,7 +34,7 @@ plan_commit: "85a6ab7"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 3af315fb
 sources:
   - id: ch04-spec
     resource: "repo:.agents/bundles/specs/python-module-layout/chapters/ch04-support/spec.md"
