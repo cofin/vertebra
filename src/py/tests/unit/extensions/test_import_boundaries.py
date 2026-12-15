@@ -23,6 +23,8 @@ import pytest
 
 from vertebra.extensions.sqlspec.provider import SQLSpecSyncProvider
 
+pytestmark = pytest.mark.repo_meta
+
 _SRC_PY_ROOT = Path(__file__).resolve().parents[3]
 _SQLSPEC_PACKAGE_ROOT = _SRC_PY_ROOT / "vertebra" / "extensions" / "sqlspec"
 _SQLSPEC_ADAPTERS_ROOT = _SQLSPEC_PACKAGE_ROOT / "adapters"

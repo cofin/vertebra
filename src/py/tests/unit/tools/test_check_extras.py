@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 from tools.scripts import check_extras as check_extras_mod
 
+pytestmark = pytest.mark.repo_meta
+
 _REPO_ROOT = Path(__file__).resolve().parents[5]
 _DEPENDENCY_CALLEES: frozenset[str] = frozenset({"ensure_module", "MissingDependencyError"})
 _BRACKETED_DISTRIBUTION = re.compile(r"^(?P<dist>[A-Za-z0-9_.-]+)\[[^\]]+\]$")

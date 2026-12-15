@@ -1,3 +1,22 @@
+---
+type: Concept
+title: "Planner Notes: ch01 HTTP Ingress and PostgreSQL Drivers"
+description: "Task summary and file inventory for external-benchmarks-suite chapter 1."
+status: draft
+tags:
+  - benchmarks
+  - planner-notes
+generated:
+  by: black-belt/0.3
+  at: "2026-12-13T22:25:00Z"
+sources:
+  - id: ch01-spec
+    resource: repo:.agents/bundles/specs/external-benchmarks-suite/chapters/ch01-http-ingress-and-pg-drivers/spec.md
+    title: "Chapter 1 specification"
+---
+
+# Planner Notes: ch01 HTTP Ingress and PostgreSQL Drivers
+
 ## Files Written
 
 - `chapters/ch01-http-ingress-and-pg-drivers/spec.md`

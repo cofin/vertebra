@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.repo_meta
+
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _SRC_PY_ROOT = _REPO_ROOT / "src/py"
 _VERTEBRA_ROOT = _SRC_PY_ROOT / "vertebra"

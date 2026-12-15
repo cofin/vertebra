@@ -120,7 +120,7 @@ app = Vertebra(
 
 ## Key-Value Stores & Server-Side Sessions
 
-`KeyValueStoreProtocol` and `ExpirableStoreProtocol` (in `vertebra.framework.stores`) define `@runtime_checkable` async store contracts (`get`, `set`, `delete`, `delete_all`, `exists`, `expires_in`, and `delete_expired`). Built-in implementations include `MemoryStore`, `KeyValueStore`, `RedisStore`, `ValkeyStore`, `NamespacedStore`, standalone `SQLSpecStore` (zero `litestar` import), and standalone `SQLAlchemyStore` (zero `advanced_alchemy` or `litestar` import). See [Framework Extensions](extensions.md) for SQL-backed store setup.
+`KeyValueStoreProtocol` and `ExpirableStoreProtocol` (in `vertebra.framework.stores`) define `@runtime_checkable` async store contracts (`get`, `set`, `delete`, `delete_all`, `exists`, `expires_in`, and `delete_expired`). Built-in implementations include `MemoryStore`, `KeyValueStore`, `RedisStore`, `ValkeyStore`, and `NamespacedStore`, while SQL-backed `SQLSpecStore` (`vertebra.extensions.sqlspec`, zero `litestar` import) and `SQLAlchemyStore` (`vertebra.extensions.sqlalchemy`, zero `advanced_alchemy` or `litestar` import) live in their respective extensions. See [Framework Extensions](extensions.md) for SQL-backed store setup.
 
 Register `SessionPlugin(ServerSideSessionConfig(...))` alongside `StoresPlugin` to manage server-side HTTP sessions backed by any `KeyValueStoreProtocol`:
 

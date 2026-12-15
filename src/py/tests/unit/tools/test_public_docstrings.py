@@ -18,6 +18,8 @@ __all__ = (
     "test_vertebra_public_docstrings_have_zero_leaks_and_zero_overload_docs",
 )
 
+pytestmark = pytest.mark.repo_meta
+
 
 def test_scan_public_docstring_leaks_detects_compiler_and_layout_leaks(tmp_path: Path) -> None:
     """Verify scan_public_docstring_leaks catches compiler and layout leaks in public symbols."""

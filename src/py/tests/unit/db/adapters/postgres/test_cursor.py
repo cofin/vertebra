@@ -483,7 +483,7 @@ def test_sync_cursor_timeout_matches_client_query() -> None:
             release.wait(timeout=5.0)
 
         port, thread, _errors, _ = run_loopback_pg(_serve)
-        client = make_sync_client(port)
+        client = make_sync_client(port, connect_timeout=0.1)
         client.connect()
         try:
             if use_cursor:

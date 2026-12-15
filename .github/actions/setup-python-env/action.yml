@@ -40,3 +40,8 @@ runs:
         prune-cache: ${{ inputs.prune-cache }}
         cache-python: ${{ inputs.cache-python }}
         cache-suffix: ${{ inputs.cache-suffix }}
+    - name: Ensure managed Python toolchain is installed
+      shell: bash
+      env:
+        TARGET_PYTHON: ${{ inputs.python-version }}
+      run: uv python install "$TARGET_PYTHON"

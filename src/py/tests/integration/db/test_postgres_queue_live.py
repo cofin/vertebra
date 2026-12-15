@@ -25,7 +25,11 @@ def queue_config(request: pytest.FixtureRequest) -> PostgreSQLConfig:
     if dsn:
         return PostgreSQLConfig.from_url(dsn)
     if os.getenv("VERTEBRA_CONFORMANCE_DOCKER") == "1":
-        config: PostgreSQLConfig = request.getfixturevalue("vtb_postgres_config")
+        version = os.getenv("VERTEBRA_CONFORMANCE_POSTGRES_VERSION", "").strip()
+        fixture = (
+            f"vtb_postgres_{version}_config" if version in {"14", "15", "16", "17", "18"} else "vtb_postgres_config"
+        )
+        config: PostgreSQLConfig = request.getfixturevalue(fixture)
         return config
     pytest.skip("Set VERTEBRA_CONFORMANCE_POSTGRES_DSN or VERTEBRA_CONFORMANCE_DOCKER=1")
 

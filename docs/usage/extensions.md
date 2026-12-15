@@ -332,7 +332,7 @@ vtb --app app:app db make-migrations -m "add orders"
 vtb --app app:app db shell
 ```
 
-`SQLAlchemyStore` (from `vertebra.extensions.sqlalchemy` or `vertebra.framework.stores`) provides a standalone `KeyValueStoreProtocol` and `ExpirableStoreProtocol` store over any sync or async SQLAlchemy engine or sessionmaker with Alembic `MetaData` integration and zero `advanced_alchemy` or `litestar` import:
+`SQLAlchemyStore` (from `vertebra.extensions.sqlalchemy`) provides a standalone `KeyValueStoreProtocol` and `ExpirableStoreProtocol` store over any sync or async SQLAlchemy engine or sessionmaker with Alembic `MetaData` integration and zero `advanced_alchemy` or `litestar` import:
 
 ```python
 from sqlalchemy import create_engine

@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from pytest_databases.docker.redis import RedisService
     from pytest_databases.docker.sybase import SybaseService
     from pytest_databases.docker.valkey import ValkeyService
-    from pytest_databases.types import ServiceContainer
+    from pytest_databases.types import PostgresServiceProtocol, PostgresXdistIsolationLevel, ServiceContainer
 
 _ZERO_SKIP_ENV = "VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS"
 _INTEGRATION_ROOT = Path(__file__).resolve().parent
@@ -94,7 +94,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
-def _postgres_config_from_service(service: "PostgresService") -> PostgreSQLConfig:
+def _postgres_config_from_service(service: "PostgresServiceProtocol") -> PostgreSQLConfig:
     """Build a ``PostgreSQLConfig`` from a ``pytest-databases`` PostgreSQL service."""
     dsn = f"postgresql://{service.user}:{service.password}@{service.host}:{service.port}/{service.database}"
     return PostgreSQLConfig(dsn=dsn)
@@ -111,6 +111,7 @@ def is_postgres_conformance_nodeid(nodeid: str) -> bool:
         "test_postgres_replication_live.py" in lowered
         or "test_postgres_native_features_live.py" in lowered
         or "test_postgres_command_deadlines.py" in lowered
+        or "test_postgres_queue_live.py" in lowered
     )
 
 
@@ -177,6 +178,34 @@ def pytest_terminal_summary(terminalreporter: Any, exitstatus: int, config: pyte
     session = getattr(terminalreporter, "_session", None)
     if session is not None:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+@pytest.fixture(scope="session")
+def postgres_command() -> list[str]:
+    """Run ephemeral test PostgreSQL containers with non-durable settings for faster DDL and inserts."""
+    return [
+        "postgres",
+        "-c",
+        "fsync=off",
+        "-c",
+        "synchronous_commit=off",
+        "-c",
+        "full_page_writes=off",
+        "-c",
+        "checkpoint_timeout=1h",
+    ]
+
+
+@pytest.fixture(scope="session")
+def xdist_postgres_isolation_level() -> "PostgresXdistIsolationLevel":
+    """Isolate pytest-xdist workers by template database rather than separate containers."""
+    return "template"
+
+
+@pytest.fixture
+def vtb_postgres_any_config(postgres_any_service: "PostgresServiceProtocol") -> PostgreSQLConfig:
+    """Return a PostgreSQLConfig wired to the Docker or embedded PostgreSQL service."""
+    return _postgres_config_from_service(postgres_any_service)
 
 
 @pytest.fixture
@@ -268,6 +297,14 @@ def vtb_postgres_logical_config(
             "max_replication_slots=8",
             "-c",
             "max_wal_senders=8",
+            "-c",
+            "fsync=off",
+            "-c",
+            "synchronous_commit=off",
+            "-c",
+            "full_page_writes=off",
+            "-c",
+            "checkpoint_timeout=1h",
         ],
         env={
             "POSTGRES_USER": postgres_user,
@@ -365,7 +402,7 @@ def _run_pgbouncer_service(
         )
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def vtb_pgbouncer_transaction_config(
     docker_service: "DockerService",
     postgres_18_service: "PostgresService",
@@ -374,7 +411,7 @@ def vtb_pgbouncer_transaction_config(
     yield from _run_pgbouncer_service("transaction", docker_service, postgres_18_service)
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def vtb_pgbouncer_statement_config(
     docker_service: "DockerService",
     postgres_18_service: "PostgresService",

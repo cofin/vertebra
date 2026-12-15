@@ -80,6 +80,9 @@ sources:
   - id: src-ci-yml
     resource: repo:.github/workflows/ci.yml
     title: "GitHub Actions workflow (ci.yml)"
+  - id: src-ci-full-yml
+    resource: repo:.github/workflows/ci-full.yml
+    title: "GitHub Actions full matrix workflow (ci-full.yml)"
   - id: src-security-yml
     resource: repo:.github/workflows/security.yml
     title: "GitHub Actions security analysis workflow (security.yml)"
@@ -295,32 +298,33 @@ After changing the PostgreSQL extension, run `make dev-ext EXT=postgres` before 
 | `make docs` | `scan_public_docstrings` (`.pyi`-only `--check-overloads`) + `render_diagrams --check` + `generate_cli_docs --check` + `zensical build --clean` + `postbuild` + `verify_docs_artifacts` | Docstring/CLI parity, Zensical build, `llms.txt`, and `<= 120 KB` / `<= 14` TOC HTML bounds. |
 | `make check` | `dev` + `lint` + `rs-test` + `ts-test` + `coverage` | Full release verification gate (single `stubtest` and single `pytest` run). |
 
-## 3. CI Matrix (`.github/workflows/ci.yml` & `security.yml`)
+## 3. CI Matrix (`.github/workflows/ci.yml`, `ci-full.yml` & `security.yml`)
 
-[`.github/workflows/ci.yml`](../../../../.github/workflows/ci.yml)[^src-ci-yml] runs on `main` pushes, pull requests, a nightly schedule, and `workflow_dispatch`. `changes` (`dorny/paths-filter`) classifies diffs into `python` (`src/py/**`, `tools/**`, `pyproject.toml`, `README.md`, `uv.lock`), `db_code` (database packages, SQL extensions, DB integration tests, the database crates, `uv.lock`), `rust` and `rust_macos` (`src/rs/**`), `typescript` (`src/ts/**`, `biome.json`), `packaging` (`src/rs/vertebra-*/**`, wheel and server-binary scripts, `pyproject.toml`, `README.md`, `Makefile`), `docs`, and `ci` (`Makefile`, `biome.json`, `.github/actions/**`, `.github/workflows/ci.yml`). `run_full` is set by `workflow_dispatch` and by the nightly run when `main` has a commit from the last 24 hours. [`.github/workflows/security.yml`](../../../../.github/workflows/security.yml)[^src-security-yml] scopes `zizmor` push/PR runs to `.github/**` (plus weekly schedule and `workflow_dispatch`).
+[`.github/workflows/ci.yml`](../../../../.github/workflows/ci.yml)[^src-ci-yml] runs on `main` pushes, pull requests, and `workflow_dispatch`. `changes` (`dorny/paths-filter`) classifies diffs into `python`, `rust`, `typescript`, `packaging`, `docs`, `ci`, `db_core`, and per-engine keys (`db_postgres`, `db_duckdb`, `db_sqlite`, `db_mysql`, `db_mssql`, `db_oracle`, `db_redis`, `db_valkey`, `db_mongodb`, `db_db2`, `db_sybase`). [`.github/workflows/ci-full.yml`](../../../../.github/workflows/ci-full.yml)[^src-ci-full-yml] holds the full Python `3.12`–`3.15t`, PostgreSQL `14`–`18`, 21-row database conformance, and `test-rust-macos` matrix triggered on demand (`workflow_dispatch` or `full-ci`/`macos` PR labels). [`.github/workflows/security.yml`](../../../../.github/workflows/security.yml)[^src-security-yml] scopes `zizmor` push/PR runs to `.github/**` (plus weekly schedule and `workflow_dispatch`).
 
 | Job | Runs When | Command | Matrix |
 |---|---|---|---|
-| `lint-ts` | `typescript`, `ci`, or `run_full` | `bun install --frozen-lockfile`, `make lint-ts` (`biome check .`, `tsc --noEmit`, `tsc -p tsconfig.test.json`) | `ubuntu-slim` |
-| `build-ts` | `typescript`, `python`, `rust`, `packaging`, `ci`, or `run_full` | `bun run build`, uploaded as the `ts-bundle` artifact | `ubuntu-latest` |
-| `lint-python` | `python`, `rust`, `ci`, or `run_full` | `uv sync --frozen --no-install-local --all-extras --group test --group lint --group build --group polars`, then `make lint-py` (`ruff check`, `ruff format --check`, `mypy`, bare `pyright`, `check_extras.py`, `check_package_metadata.py`) | `ubuntu-slim` |
-| `lint-rust` | `rust`, `ci`, or `run_full` | `make lint-rs` (`cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings`) | `ubuntu-latest` |
-| `test-typescript` | `typescript`, `ci`, or `run_full`, after `build-ts` | `bun run test` against the downloaded `ts-bundle` | `ubuntu-slim` |
-| `build-docs` | `docs`, `ci`, or `run_full` | `uv sync --frozen --no-install-project --only-group doc`, `make docs` | `ubuntu-slim` |
-| `build-native` | `python`, `rust`, `packaging`, `ci`, or `run_full`, after `build-ts` and the lint jobs that ran | `build_ci_wheels.py build --profile dev --with-server` (sdists on `3.12`), wheel install, 17-extension `mypy.stubtest`, uploaded as `ci-wheels-<python>` | Python `3.12`, `3.14t`, `3.15t` on pull requests; plus `3.13`, `3.14`, `3.15` on the full matrix |
-| `test-python` | `python`, `rust`, `ci`, or `run_full`, after `build-native` | `uv sync --frozen --no-install-local --group test`, wheel install, `pytest -n auto --dist loadscope src/py/tests/unit`, `pytest src/py/tests/integration`; coverage (`coverage.xml`) on `3.12` | Same Python matrix as `build-native` |
-| `verify-wheels` | `packaging`, `python`, `rust`, `ci`, or `run_full`, after `build-native` | `build_ci_wheels.py verify --wheel-dir dist/wheels --sdist-dir dist/sdist` | `ubuntu-latest` |
-| `test-rust` | `rust`, `ci`, or `run_full`, after `lint-rust` | Windows `cargo check` (`x86_64-pc-windows-msvc`) + `make rs-test` (`tls,http3,compression,gcp,vertebra-mysql/test-server`) | `ubuntu-latest` |
-| `test-rust-macos` | (`rust_macos`, `ci`, or `run_full`) and (full matrix, `full-ci` label, or `macos` label) | `cargo test --workspace --features tls,http3,compression,gcp` | `macos-latest` |
-| `postgres-conformance` | `db_code`, `ci`, or `run_full`, after `build-native` | `test_driver_conformance.py -v` filtered by `VERTEBRA_CONFORMANCE_ENGINES=postgres`, `VERTEBRA_CONFORMANCE_POSTGRES_VERSION=<pg_version>`, and `VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS=1`, plus live replication/feature/deadline suites on PG `18` | PG `14` and `18` on pull requests; `14`–`18` on the full matrix |
-| `test-db-conformance` | `db_code`, `ci`, or `run_full`, after `build-native` | `make db-conformance ENGINE=<engine> VERSION=<version>` (`test_driver_conformance.py` + `test_{duckdb,mysql,mssql}_native.py`) with the zero-skip `ConformanceGate` (`VERTEBRA_CONFORMANCE_ENGINES`) and `ServiceVersionMatrix` | Pull requests: one `3.12` row each for `duckdb`, `sqlite`, `mysql` `8.4`, `mariadb` `11.8`, `mssql` `2025`, `redis`, `valkey`. Full matrix: 16 rows adding `3.14t` rows for `duckdb`, `sqlite`, `redis`, `valkey`, `mysql` `8.4`, plus `mysql` `8.0`/`9.7`, `mariadb` `11.4`, `mssql` `2022` |
-| `conformance-oracle` | `db_code`, `ci`, or `run_full`, after `build-native` | `make db-conformance ENGINE=oracle VERSION=23ai` (`test_driver_conformance.py` + `test_oracle_native.py` with `VERTEBRA_CONFORMANCE_ENGINES=oracle` and `VERTEBRA_CONFORMANCE_ORACLE_VERSION=23ai`) | `gvenzl/oracle-free:23-slim-faststart` (blocking, `ubuntu-latest`) |
-| `cleanup-artifacts` | Always, after the jobs that read the artifacts | Deletes `ts-bundle`, `ci-wheels-*`, and `ci-sdists-*` for the run | `ubuntu-slim` |
+| `lint-ts` | `typescript` or `ci` | `bun install --frozen-lockfile`, `make lint-ts` (`biome check .`, `tsc --noEmit`, `tsc -p tsconfig.test.json`) | `ubuntu-slim` |
+| `build-ts` | `typescript`, `python`, `rust`, `packaging`, or `ci` | `bun run build`, uploaded as `ts-bundle` | `ubuntu-slim` |
+| `lint-python` | `python`, `rust`, or `ci` | `uv sync --frozen --no-install-local --all-extras --group test --group lint --group build --group polars`, `make lint-py` | `ubuntu-slim` |
+| `lint-rust` | `rust` or `ci` | `make lint-rs` (`cargo fmt --all -- --check`, workspace Clippy with `-D warnings`) | `ubuntu-latest` |
+| `test-typescript` | `typescript` or `ci`, after `build-ts` | `bun run test` against `ts-bundle` | `ubuntu-slim` |
+| `build-docs` | `docs` or `ci` | `uv sync --frozen --no-install-project --only-group doc`, `make docs` | `ubuntu-slim` |
+| `build-native-canary` | `python`, `rust`, `packaging`, or `ci`, after `build-ts` and lint | Restores cached `dev-wheels-Linux-py3.14-<rust_hash>` when available, or builds via `build_ci_wheels.py build --profile dev --with-server --sdists`, runs 17-extension `mypy.stubtest`, uploads `ci-wheels-3.14` | Python `3.14` (`ubuntu-latest`) |
+| `canary-python` | `python`, `rust`, or `ci`, after `build-native-canary` | `pytest -n auto --dist loadscope src/py/tests/unit --cov=src/py/vertebra` (uses PEP 669 `sys.monitoring` on `3.14`, includes `@pytest.mark.repo_meta`) plus `src/py/tests/integration` | Python `3.14` (`ubuntu-latest`) |
+| `build-native-matrix` | `python`, `rust`, `packaging`, or `ci`, after `canary-python` | Restores cached `dev-wheels-Linux-py<ver>-<rust_hash>` or builds `build_ci_wheels.py build --profile dev --with-server`, runs `stubtest`, uploads `ci-wheels-<ver>` | Python `3.12`, `3.14t` (`ubuntu-latest`) |
+| `test-python-matrix` | `python`, `rust`, or `ci`, after `build-native-matrix` | `pytest -n auto --dist loadscope src/py/tests/unit -m "not repo_meta"` plus `src/py/tests/integration` | Python `3.12`, `3.14t` (`ubuntu-latest`) |
+| `verify-wheels` | `packaging`, `rust`, or `ci`, after `build-native-canary` | `build_ci_wheels.py verify --wheel-dir dist/wheels --sdist-dir dist/sdist` | `ubuntu-latest` |
+| `test-rust` | `rust` or `ci`, after `lint-rust` | Windows `cargo check` (`x86_64-pc-windows-msvc`), `cargo nextest run --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server`, doc tests, and non-`http3` check | `ubuntu-latest` |
+| `postgres-conformance` | `db_core`, `db_postgres`, or `ci`, after `canary-python` | `test_driver_conformance.py`, live replication/feature/deadline suites, and `test_postgres_queue_live.py` with `VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS=1` | PG `18` on `3.14` (`ubuntu-latest`; `14`–`18` in `ci-full.yml`) |
+| `test-db-conformance` | `db_core`, matching `db_<engine>`, or `ci`, after `canary-python` | `make db-conformance ENGINE=<engine> VERSION=<version>` with zero-skip `ConformanceGate` and `ServiceVersionMatrix` | Per-engine PR rows (`duckdb`, `sqlite`, `mysql` `8.4`, `mariadb` `11.8`, `mssql` `2025`, `redis`, `valkey`, `mongodb`) on `3.14`; Oracle, Db2, Sybase, and multi-version/3.14t matrix in `ci-full.yml` |
+| `ci-required` | Always, after all check jobs | Single summary check aggregating lint, canary, matrix, Rust, docs, wheel verification, and DB conformance | `ubuntu-slim` |
+| `cleanup-artifacts` | Always, after jobs reading artifacts | Deletes `ts-bundle`, `ci-wheels-*`, and `ci-sdists-*` for the run | `ubuntu-slim` |
 
-Two rules keep the jobs behind `build-native` running and fast:
+Three rules keep CI predictable and fast:
 
-- **Status check on dependent jobs**: `build-native` tolerates a skipped `lint-ts` or `lint-python`. GitHub skips any job without a status function when a job anywhere up its `needs` chain was skipped, so `test-python`, `verify-wheels`, `postgres-conformance`, `test-db-conformance`, and `conformance-oracle` each state `!cancelled() && needs.build-native.result == 'success'` ahead of their path conditions. Without it a Python-only change skips the whole Python suite.
-- **Matching uv cache inputs**: the `astral-sh/setup-uv` cache key includes `prune-cache` and `cache-python` along with the Python version and the `uv.lock` hash, and the action restores exact keys only. `build-native` saves the free-threaded caches unpruned with the toolchain, so `test-python` and `test-db-conformance` pass the same two inputs with `save-cache: false`. A job with different inputs misses the cache and rebuilds every dependency that ships no free-threaded wheel (`grpcio` takes 13 to 20 minutes), which exceeds the `test-python` timeout on `3.15t`. A `uv.lock` change still costs one cold `build-native` per free-threaded version.
+- **Status check on dependent jobs**: Stage 1 and Stage 2 jobs tolerate skipped upstream lint or build jobs by writing `!cancelled() && needs.<upstream>.result == 'success'` (or `in ('success', 'skipped')`) ahead of their path conditions.
+- **Dev wheel cache and `.venv` cache**: `build-native-canary` and `build-native-matrix` key prebuilt dev wheels on `dev-wheels-<os>-py<ver>-<hash(src/rs/**, pyproject.toml, uv.lock)>` so pure-Python PRs reuse compiled Rust wheels without rebuilding Cargo. Python jobs cache `.venv` by OS, Python version, and `uv.lock` hash instead of duplicating `setup-uv` package caches. Static AST, docstring, import-boundary, and metadata tests carry `@pytest.mark.repo_meta` so they run once on the `3.14` canary and skip on `3.12` and `3.14t`.
 - **Keep-alive assertions**: the outbound HTTP client returns a connection to its pool from a background task after the response body ends. On a busy runner, a request sent right after the previous one can open a second connection. Keep-alive tests send several sequential requests and assert that fewer connections than requests were opened; they never assert an exact connection count for more than one request.
 
 ## 4. Python Unit Test Layout
@@ -383,6 +387,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-tests-conftest-py]: `src/py/tests/conftest.py` — Python implementation module (src/py/tests/conftest.py).
 [^src-package-json]: `src/ts/vertebra-client/package.json` — TypeScript package manifest (src/ts/vertebra-client/package.json).
 [^src-ci-yml]: `.github/workflows/ci.yml` — GitHub Actions workflow (ci.yml).
+[^src-ci-full-yml]: `.github/workflows/ci-full.yml` — GitHub Actions full matrix workflow (ci-full.yml).
 [^src-security-yml]: `.github/workflows/security.yml` — GitHub Actions security analysis workflow (security.yml).
 [^src-db-conformance]: `src/py/tests/integration/db/test_driver_conformance.py` — Parameterized database contract and environment readiness gates.
 [^src-storage-core-tests]: `src/py/tests/unit/storage/test_storage_core_and_ranges.py` — Native storage core CRUD, ranges, conditions, and atomic rename tests.

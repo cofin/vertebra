@@ -1,3 +1,22 @@
+---
+type: Concept
+title: "Planner Notes: ch03 External Submission Packages"
+description: "Task summary and file inventory for external-benchmarks-suite chapter 3."
+status: draft
+tags:
+  - benchmarks
+  - planner-notes
+generated:
+  by: black-belt/0.3
+  at: "2026-12-13T22:25:00Z"
+sources:
+  - id: ch03-spec
+    resource: repo:.agents/bundles/specs/external-benchmarks-suite/chapters/ch03-external-submission-packages/spec.md
+    title: "Chapter 3 specification"
+---
+
+# Planner Notes: ch03 External Submission Packages
+
 ## Files Written
 
 - `chapters/ch03-external-submission-packages/spec.md`

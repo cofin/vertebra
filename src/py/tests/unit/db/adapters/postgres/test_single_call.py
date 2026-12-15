@@ -296,7 +296,7 @@ async def test_single_call_timeout_and_server_error(mode: Literal["sync", "async
             release.wait(timeout=5.0)
 
         t_port, t_thread, _t_errors, _ = run_loopback_pg(_serve_delay)
-        t_client = CLIENT_FACTORIES[mode](t_port)
+        t_client = CLIENT_FACTORIES[mode](t_port, connect_timeout=0.1)
         await settle(mode, t_client.connect())
         try:
             if use_single_call:

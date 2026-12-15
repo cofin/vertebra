@@ -1,0 +1,395 @@
+name: CI Full Matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_macos:
+        description: Run macOS Rust workspace tests
+        type: boolean
+        default: true
+      run_db_matrix:
+        description: Run full multi-version database conformance matrix (PG 14-18, MySQL/MariaDB/MSSQL/Db2/Sybase/Oracle)
+        type: boolean
+        default: true
+      run_freethreaded:
+        description: Include Python 3.13, 3.15, and 3.15t builds and tests
+        type: boolean
+        default: true
+  pull_request:
+    types: [labeled, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ci-full-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  gate:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+      run_macos: ${{ steps.check.outputs.run_macos }}
+      run_db_matrix: ${{ steps.check.outputs.run_db_matrix }}
+      python_matrix: ${{ steps.check.outputs.python_matrix }}
+    steps:
+      - id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HAS_FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+          HAS_MACOS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'macos') }}
+          IN_MACOS: ${{ inputs.run_macos }}
+          IN_DB: ${{ inputs.run_db_matrix }}
+          IN_FT: ${{ inputs.run_freethreaded }}
+        run: |
+          should_run="false"
+          run_macos="false"
+          run_db_matrix="false"
+          python_matrix='["3.12","3.13","3.14","3.14t","3.15","3.15t"]'
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            should_run="true"
+            run_macos="${IN_MACOS:-true}"
+            run_db_matrix="${IN_DB:-true}"
+            if [ "${IN_FT:-true}" != "true" ]; then
+              python_matrix='["3.12","3.14","3.14t"]'
+            fi
+          elif [ "$HAS_FULL_LABEL" = "true" ]; then
+            should_run="true"
+            run_macos="true"
+            run_db_matrix="true"
+          elif [ "$HAS_MACOS_LABEL" = "true" ]; then
+            should_run="true"
+            run_macos="true"
+            run_db_matrix="false"
+            python_matrix='[]'
+          fi
+
+          {
+            echo "should_run=${should_run}"
+            echo "run_macos=${run_macos}"
+            echo "run_db_matrix=${run_db_matrix}"
+            echo "python_matrix=${python_matrix}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-ts:
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    needs: [gate]
+    if: needs.gate.outputs.should_run == 'true' && needs.gate.outputs.python_matrix != '[]'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('src/ts/vertebra-client/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
+      - name: Build TypeScript client bundle
+        working-directory: src/ts/vertebra-client
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: full-ts-bundle
+          path: |
+            src/py/vertebra/server/_js/bundle/
+            src/ts/vertebra-client/dist/
+          retention-days: 1
+          compression-level: 6
+          if-no-files-found: error
+
+  build-native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    needs: [gate, build-ts]
+    if: needs.gate.outputs.should_run == 'true' && needs.gate.outputs.python_matrix != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        python-version: ${{ fromJSON(needs.gate.outputs.python_matrix) }}
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-rust-build
+        with:
+          shared-key: "vertebra-dev"
+          save-cache: false
+          sccache-backend: ${{ vars.SCCACHE_BACKEND }}
+          sccache-bucket: ${{ vars.SCCACHE_BUCKET }}
+          sccache-endpoint: ${{ vars.SCCACHE_ENDPOINT }}
+          sccache-region: ${{ vars.SCCACHE_REGION || 'auto' }}
+      - uses: $/.github/actions/setup-python-env
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: false
+          cache-python: ${{ matrix.python-version == '3.14t' || matrix.python-version == '3.15t' }}
+          save-cache: false
+      - name: Restore Python ${{ matrix.python-version }} environment
+        id: py-venv
+        uses: actions/cache@v6
+        with:
+          path: .venv
+          key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: full-ts-bundle
+          path: src
+      - name: Install dependencies if cache missed
+        if: steps.py-venv.outputs.cache-hit != 'true'
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          if [[ "$PYTHON_VERSION" == *t ]]; then
+            CXXFLAGS="$(uv run --no-project --python "$PYTHON_VERSION" python -c 'import sysconfig; print(sysconfig.get_config_var("CFLAGS") or "")') -include x86gprintrin.h"
+            export CXXFLAGS
+          fi
+          uv sync --frozen --no-install-local --group build --group lint --group test
+      - name: Build native wheels and server binary for Python ${{ matrix.python-version }}
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py build \
+            --wheel-dir dist/wheels \
+            --profile dev \
+            --with-server
+          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
+          make stubtest
+      - uses: actions/upload-artifact@v7
+        with:
+          name: full-wheels-${{ matrix.python-version }}
+          path: dist/wheels/*.whl
+          retention-days: 1
+          compression-level: 6
+          if-no-files-found: error
+
+  test-python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: [gate, build-native]
+    if: needs.gate.outputs.should_run == 'true' && needs.gate.outputs.python_matrix != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        python-version: ${{ fromJSON(needs.gate.outputs.python_matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-python-env
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: false
+          cache-python: ${{ matrix.python-version == '3.14t' || matrix.python-version == '3.15t' }}
+          save-cache: false
+      - name: Restore Python ${{ matrix.python-version }} environment
+        id: py-venv
+        uses: actions/cache@v6
+        with:
+          path: .venv
+          key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: full-wheels-${{ matrix.python-version }}
+          path: dist/wheels
+      - uses: actions/download-artifact@v8
+        with:
+          name: full-ts-bundle
+          path: src
+      - name: Install dependencies if cache missed
+        if: steps.py-venv.outputs.cache-hit != 'true'
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          if [[ "$PYTHON_VERSION" == *t ]]; then
+            CXXFLAGS="$(uv run --no-project --python "$PYTHON_VERSION" python -c 'import sysconfig; print(sysconfig.get_config_var("CFLAGS") or "")') -include x86gprintrin.h"
+            export CXXFLAGS
+          fi
+          uv sync --frozen --no-install-local --group test
+      - name: Install wheels and run full Python suite
+        run: |
+          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
+          uv run --no-sync pytest -n auto --dist loadscope -m "not repo_meta" src/py/tests/unit -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework -q
+          uv run --no-sync pytest src/py/tests/integration/db src/py/tests/integration/extensions -q
+
+  test-rust-macos:
+    runs-on: macos-latest
+    timeout-minutes: 35
+    needs: [gate]
+    if: needs.gate.outputs.should_run == 'true' && needs.gate.outputs.run_macos == 'true'
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-rust-build
+        with:
+          shared-key: "vertebra-macos"
+          enable-fast-linker: "false"
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: ${{ github.ref == 'refs/heads/main' }}
+          sccache-backend: ${{ vars.SCCACHE_BACKEND }}
+          sccache-bucket: ${{ vars.SCCACHE_BUCKET }}
+          sccache-endpoint: ${{ vars.SCCACHE_ENDPOINT }}
+          sccache-region: ${{ vars.SCCACHE_REGION || 'auto' }}
+      - uses: $/.github/actions/setup-python-env
+        with:
+          python-version: "3.12"
+          enable-cache: false
+          save-cache: false
+      - name: Provision Python runtime for embedded PyO3 tests
+        run: uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python "msgspec>=0.23.0" "anyio>=4.0" "pydantic>=2.9.0" "attrs>=24.0.0" "sqlalchemy>=2.1.0" "django>=6.0"
+      - name: Test with macOS feature flags
+        working-directory: src/rs
+        run: |
+          PY_BIN="$(realpath "$GITHUB_WORKSPACE/.venv/bin/python")"
+          PY_PREFIX="$("$PY_BIN" -c 'import sys; print(sys.base_prefix)')"
+          PY_LIBDIR="$("$PY_BIN" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          PY_SITE="$("$GITHUB_WORKSPACE/.venv/bin/python" -c 'import os, site; print(os.pathsep.join(site.getsitepackages()))')"
+          PYTHONPATH="$GITHUB_WORKSPACE/src/py:$PY_SITE" PYTHONHOME="$PY_PREFIX" DYLD_FALLBACK_LIBRARY_PATH="$PY_LIBDIR" PYO3_PYTHON="$PY_BIN" cargo test --workspace --features tls,http3,compression,gcp
+
+  postgres-conformance-full:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: [gate, build-native]
+    if: needs.gate.outputs.should_run == 'true' && needs.gate.outputs.run_db_matrix == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        pg_version: ["14", "15", "16", "17", "18"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-python-env
+        with:
+          python-version: "3.12"
+          enable-cache: false
+          save-cache: false
+      - name: Restore Python 3.12 environment
+        id: py-venv
+        uses: actions/cache@v6
+        with:
+          path: .venv
+          key: venv-ci-${{ runner.os }}-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: full-wheels-3.12
+          path: dist/wheels
+      - name: Install missing test dependencies and postgres wheels
+        env:
+          CACHE_HIT: ${{ steps.py-venv.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" != "true" ]; then
+            uv sync --frozen --no-install-local --group test
+          fi
+          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages core,postgres,duckdb
+      - name: Run zero-skip PostgreSQL ${{ matrix.pg_version }} conformance
+        env:
+          VERTEBRA_CONFORMANCE_DOCKER: "1"
+          VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS: "1"
+          VERTEBRA_CONFORMANCE_ENGINES: postgres
+          VERTEBRA_CONFORMANCE_POSTGRES_VERSION: ${{ matrix.pg_version }}
+        run: uv run --no-sync pytest src/py/tests/integration/db/test_driver_conformance.py -v
+      - name: Run live replication, feature, deadline, queue, and pool-sharing suites (PG18)
+        if: matrix.pg_version == '18'
+        env:
+          VERTEBRA_CONFORMANCE_DOCKER: "1"
+          VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS: "1"
+          VERTEBRA_CONFORMANCE_ENGINES: postgres
+          VERTEBRA_CONFORMANCE_POSTGRES_VERSION: "18"
+        run: uv run --no-sync pytest src/py/tests/integration/db/test_postgres_replication_live.py src/py/tests/integration/db/test_postgres_native_features_live.py src/py/tests/integration/db/test_postgres_command_deadlines.py src/py/tests/integration/db/test_postgres_queue_live.py src/py/tests/integration/extensions/test_multiprocess_pool_sharing.py -k "postgres or not docker" -v
+
+  db-conformance-full:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [gate, build-native]
+    if: needs.gate.outputs.should_run == 'true' && needs.gate.outputs.run_db_matrix == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        include:
+          - { engine: duckdb, package: duckdb, version: "", python-version: "3.12" }
+          - { engine: duckdb, package: duckdb, version: "", python-version: "3.14t" }
+          - { engine: sqlite, package: sqlite, version: "", python-version: "3.12" }
+          - { engine: sqlite, package: sqlite, version: "", python-version: "3.14t" }
+          - { engine: mysql, package: mysql, version: "8.0", python-version: "3.12" }
+          - { engine: mysql, package: mysql, version: "8.4", python-version: "3.12" }
+          - { engine: mysql, package: mysql, version: "9.7", python-version: "3.12" }
+          - { engine: mysql, package: mysql, version: "8.4", python-version: "3.14t" }
+          - { engine: mariadb, package: mysql, version: "11.4", python-version: "3.12" }
+          - { engine: mariadb, package: mysql, version: "11.8", python-version: "3.12" }
+          - { engine: mssql, package: mssql, version: "2022", python-version: "3.12" }
+          - { engine: mssql, package: mssql, version: "2025", python-version: "3.12" }
+          - { engine: redis, package: redis, version: "", python-version: "3.12" }
+          - { engine: redis, package: redis, version: "", python-version: "3.14t" }
+          - { engine: valkey, package: valkey, version: "", python-version: "3.12" }
+          - { engine: valkey, package: valkey, version: "", python-version: "3.14t" }
+          - { engine: mongodb, package: mongodb, version: "", python-version: "3.12" }
+          - { engine: mongodb, package: mongodb, version: "", python-version: "3.14t" }
+          - { engine: sybase, package: sybase, version: "", python-version: "3.12" }
+          - { engine: oracle, package: oracle, version: "23ai", python-version: "3.12" }
+          - { engine: db2, package: db2, version: "12.1", python-version: "3.12" }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-python-env
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: false
+          cache-python: ${{ matrix.python-version == '3.14t' }}
+          save-cache: false
+      - name: Restore Python ${{ matrix.python-version }} environment
+        id: py-venv
+        uses: actions/cache@v6
+        with:
+          path: .venv
+          key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: full-wheels-${{ matrix.python-version }}
+          path: dist/wheels
+      - name: Install missing test dependencies and engine wheel
+        env:
+          WHEEL_PACKAGE: ${{ matrix.package }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          CACHE_HIT: ${{ steps.py-venv.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" != "true" ]; then
+            if [[ "$PYTHON_VERSION" == *t ]]; then
+              CXXFLAGS="$(uv run --no-project --python "$PYTHON_VERSION" python -c 'import sysconfig; print(sysconfig.get_config_var("CFLAGS") or "")') -include x86gprintrin.h"
+              export CXXFLAGS
+            fi
+            uv sync --frozen --no-install-local --group test
+          fi
+          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages "core,${WHEEL_PACKAGE}"
+      - name: Run zero-skip ${{ matrix.engine }} ${{ matrix.version }} conformance
+        env:
+          TARGET_ENGINE: ${{ matrix.engine }}
+          TARGET_VERSION: ${{ matrix.version }}
+          SYBASE_STARTUP_TIMEOUT: "300"
+        run: make db-conformance ENGINE="$TARGET_ENGINE" VERSION="$TARGET_VERSION"

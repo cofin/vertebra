@@ -33,6 +33,8 @@ import vertebra.db.driver as vertebra_db_driver
 from vertebra.db import arrow as arrow_module
 from vertebra.db.adapters.postgres import driver as pg_driver_mod
 
+pytestmark = pytest.mark.repo_meta
+
 _CAPABILITY_EXPORT_NAMES: tuple[str, ...] = (
     "AsyncChangeSource",
     "AsyncNotificationSource",

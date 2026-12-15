@@ -19,6 +19,8 @@ from tools.docs.verify_docs_artifacts import (
 )
 from tools.docs.verify_docs_artifacts import main as verify_main
 
+pytestmark = pytest.mark.repo_meta
+
 __all__ = (
     "test_build_postbuild_artifacts_and_cli_main",
     "test_compact_site_html_preserves_pre_and_textarea_indentation",

@@ -4,6 +4,11 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      include_macos_x86_64:
+        description: Also build macOS x86_64 (Intel) standalone binary alongside arm64
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -43,6 +48,7 @@ jobs:
     name: Build ${{ matrix.target }}
     needs: [build_ts]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -59,10 +65,6 @@ jobs:
             os: macos-latest
             bin_src: target/release/vertebra-server
             bin_name: vertebra-server-darwin-arm64
-          - target: darwin-x64
-            os: macos-15-intel
-            bin_src: target/release/vertebra-server
-            bin_name: vertebra-server-darwin-x64
           - target: windows-x64
             os: windows-latest
             bin_src: target/release/vertebra-server.exe
@@ -85,9 +87,9 @@ jobs:
       - name: Setup Rust and cache
         uses: $/.github/actions/setup-rust-build
         with:
-          shared-key: "vertebra-release-bin-${{ matrix.target }}"
+          shared-key: "vertebra-release-registry"
           cache-targets: "false"
-          save-cache: "true"
+          save-cache: "false"
           enable-fast-linker: ${{ runner.os == 'Linux' }}
           sccache-backend: ${{ vars.SCCACHE_BACKEND }}
           sccache-bucket: ${{ vars.SCCACHE_BUCKET }}
@@ -123,10 +125,68 @@ jobs:
           path: dist/${{ matrix.bin_name }}
           retention-days: 7
 
+  build_darwin_x64:
+    name: Build darwin-x64
+    needs: [build_ts]
+    if: github.event_name == 'workflow_dispatch' && inputs.include_macos_x86_64
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download prebuilt TypeScript client bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: release-bin-ts-bundle
+          path: src
+
+      - name: Setup Rust and cache
+        uses: $/.github/actions/setup-rust-build
+        with:
+          shared-key: "vertebra-release-registry"
+          cache-targets: "false"
+          save-cache: "false"
+          enable-fast-linker: "false"
+          sccache-backend: ${{ vars.SCCACHE_BACKEND }}
+          sccache-bucket: ${{ vars.SCCACHE_BUCKET }}
+          sccache-endpoint: ${{ vars.SCCACHE_ENDPOINT }}
+          sccache-region: ${{ vars.SCCACHE_REGION || 'auto' }}
+
+      - name: Install uv
+        uses: $/.github/actions/setup-python-env
+        with:
+          python-version: "3.12"
+          save-cache: false
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          uv venv --clear --python 3.12
+          PY_BIN="$(uv python find 3.12)"
+          CARGO_TARGET_DIR="target" PYO3_PYTHON="$PY_BIN" cargo build \
+            --manifest-path src/rs/Cargo.toml \
+            --bin vertebra-server \
+            --release \
+            --features vertebra-http/python,vertebra-http/tls,vertebra-http/compression,vertebra-http/http3
+          mkdir -p dist
+          cp "target/release/vertebra-server" "dist/vertebra-server-darwin-x64"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vertebra-darwin-x64
+          path: dist/vertebra-server-darwin-x64
+          retention-days: 7
+
   upload_release:
     name: Upload binaries to GitHub Release
-    needs: [build]
-    if: github.event_name == 'release'
+    needs: [build, build_darwin_x64]
+    if: ${{ !cancelled() && github.event_name == 'release' && needs.build.result == 'success' && (needs.build_darwin_x64.result == 'success' || needs.build_darwin_x64.result == 'skipped') }}
     runs-on: ubuntu-slim
     timeout-minutes: 20
     environment: release

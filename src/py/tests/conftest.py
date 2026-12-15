@@ -19,6 +19,7 @@ _BROAD_SHM_PATTERNS: Final[tuple[str, ...]] = ("test-*", "vtb-*", "*vertebra*")
 
 _CANDIDATE_DB_PLUGINS = (
     "pytest_databases.docker.postgres",
+    "pytest_databases.embedded.postgres",
     "pytest_databases.docker.mysql",
     "pytest_databases.docker.mariadb",
     "pytest_databases.docker.oracle",
