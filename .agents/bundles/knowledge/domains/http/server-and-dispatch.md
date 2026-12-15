@@ -153,7 +153,7 @@ sources:
 
 First frames complete their correlation as `PendingResponse::streaming`, removing the pending-request timeout entry. Final or error frames close the channel; periodic dispatcher sweeps reclaim dropped receivers. `set_worker`, `close_worker`, and `sweep_closed` own SHM worker stream cleanup and cancel blocked async delivery when the worker exits. The reader batches unary `VRE2` completions, including frames referenced by `VROV` descriptors [^src-vertebra-http-src-dispatcher-streams-rs] [^src-vertebra-http-src-dispatcher-shm-reader-rs].
 
-Python workers emit `ResponseStreamFrame` chunks through `submit_stream_frame` / `max_stream_frame_payload`, flushing mounted ASGI (`AsgiProtocol`, `AsgiSend`), RSGI (`RsgiHttpProtocol`), and native `App` (`_dispatch.py`, `StreamingStorageResponse`, `ArrowCursor`) responses progressively across both embedded `BatchBridge` and `Shm` topologies.
+Python workers emit `ResponseStreamFrame` chunks through `submit_stream_frame` / `max_stream_frame_payload`, flushing mounted ASGI (`AsgiProtocol`, `AsgiSend`), RSGI (`RsgiHttpProtocol`), and native `App` (`server/dispatch/batch.py`, `StreamingStorageResponse`, `ArrowCursor`) responses progressively across both embedded `BatchBridge` and `Shm` topologies.
 
 ## Admission and worker processes
 

@@ -25,7 +25,6 @@ __all__ = (
     "SyncDatabricksClientProtocol",
     "SyncDatabricksCursorProtocol",
     "SyncDatabricksDriver",
-    "_DatabricksDriverBase",
 )
 
 

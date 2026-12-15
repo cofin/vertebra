@@ -93,7 +93,7 @@ sources:
 
 Vertebra's Live Event State protocol synchronizes reactive state objects between Python (`vertebra.framework.realtime.live`) and TypeScript (`@vertebra/client/live`) using compact MessagePack array frames and 64-bit Hybrid Logical Clock (HLC) Last-Write-Wins (LWW) conflict resolution. `vertebra_core::protocol` holds the IPC control-plane flags, not LiveState types.
 
-## 1. Wire Protocol (`framework/live.py`, `live/index.ts`)
+## 1. Wire Protocol (`framework/realtime/live.py`, `live/index.ts`)
 
 | Concept | Python (`vertebra.framework.realtime.live`) | TypeScript (`@vertebra/client/live`) |
 |---|---|---|
@@ -102,7 +102,7 @@ Vertebra's Live Event State protocol synchronizes reactive state objects between
 | State & Field Hashing | `LiveState.compute_state_id` (FNV-1a 64), `LiveState.compute_field_id` (FNV-1a 32) | `fnv1aStateId` (`bigint`), `fnv1aFieldId` (`number`) |
 | Delta Frame / Register | [`StateDeltaFrame`](../../../../../src/py/vertebra/framework/realtime/live.py) (`array_like=True`, `_OPCODE_ARITY` checked on `decode`) | `StateDeltaMessage<T>`, `OfflineDeltaQueue` |
 
-## 2. Python `LiveState` & `LiveStateRoom` (`framework/live.py`)
+## 2. Python `LiveState` & `LiveStateRoom` (`framework/realtime/live.py`)
 
 - **[`LiveState`](../../../../../src/py/vertebra/framework/realtime/live.py)**: `__init_subclass__` computes `__vertebra_state_id__` (FNV-1a 64 of class name) and walks `reversed(cls.__mro__)` (skipping `LiveState` and non-subclasses) to accumulate inherited and subclass `__vertebra_field_map__` (FNV-1a 32 of public annotated attributes) and `__vertebra_actions__` (`@live_action` methods). Setting or deleting a public attribute advances `_hlc.tick()` and appends a `FIELD_SET` or `FIELD_DELETE` `StateDeltaFrame` to `_pending_deltas`.
 - **Wire Arity & LWW Resolution**: `StateDeltaFrame.decode(data)` validates MessagePack decoding, checks exact per-`StateOpcode` element counts against `_OPCODE_ARITY`, and enforces integer types via `_require_wire_int`, raising `ValueError` on truncated or mismatched frames. `apply_delta(frame)` compares `frame.timestamp_ns` against `_field_timestamps[field_id]`, rejecting stale updates (`frame.timestamp_ns < current_ts`) and merging newer timestamps via `_hlc.receive()`. For `BATCH_PATCH` (`0x08`), `apply_delta(frame)` merges `frame.timestamp_ns` into `_hlc`, skips private `_`-prefixed keys, and applies each non-stale field in the mapping, returning `True` when at least one field is accepted. `dispatch_action(frame)` executes `@live_action` methods (sync or async) for `ACTION_CALL` (`0x06`) and returns an `ACTION_RESULT` (`0x07`) frame.

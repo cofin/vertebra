@@ -200,6 +200,7 @@ def test_top_level_packages_do_not_import_upward() -> None:
     py_files = [py_file for py_file in sorted(_VERTEBRA_ROOT.rglob("*.py")) if py_file not in root_entrypoints]
     assert py_files, f"Expected Python modules under {_VERTEBRA_ROOT}"
     violations: list[str] = []
+    matched: set[tuple[str, str]] = set()
     for py_file in py_files:
         rel = py_file.relative_to(_REPO_ROOT)
         importer_mod = _module_name_for_path(py_file)
@@ -220,8 +221,6 @@ def test_top_level_packages_do_not_import_upward() -> None:
                 if target_pkg not in _PACKAGE_LAYER_RANK or target_pkg == importer_pkg:
                     continue
                 target_rank = _PACKAGE_LAYER_RANK[target_pkg]
-                if (importer_mod, target_pkg) in _UPWARD_IMPORT_ALLOWLIST:
-                    continue
                 if (
                     target_rank > importer_rank
                     or (
@@ -229,8 +228,13 @@ def test_top_level_packages_do_not_import_upward() -> None:
                     )
                     or (is_neutral_server and target_pkg == "framework")
                 ):
+                    pair = (importer_mod, target_pkg)
+                    if pair in _UPWARD_IMPORT_ALLOWLIST:
+                        matched.add(pair)
+                        continue
                     violations.append(f"{rel}:{lineno}: {rendered} ({importer_mod} -> {target})")
     assert violations == []
+    assert _UPWARD_IMPORT_ALLOWLIST - matched == set()
 
 
 def _module_name_for_path(py_file: Path) -> str:

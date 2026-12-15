@@ -187,7 +187,7 @@ The `vertebra-server` binary ([`main.rs`](../../../../../src/rs/vertebra-http/sr
 ## Native Routing (`routing.rs`)
 
 - [`RouteTable`](../../../../../src/rs/vertebra-http/src/routing.rs) builds static startup route entries (dev reload restarts the server rather than hot-swapping `Router`), and `Router` indexes `STANDARD_METHODS` (`0..=9`, including RFC 9110 safe method `QUERY` at tag `9`, aligned with PyO3 `intern_http_method`, Python `@http_query` and `CsrfConfig.safe_methods`, and `@vertebra/client`'s `CSRF_SAFE_METHODS`).
-- `routing::handler_id` hashes uppercased method + `' '` + path with FNV-1a, matching [`_router.py`](../../../../../src/py/vertebra/framework/routing/router.py)[^src-framework-router-py] byte-for-byte.
+- `routing::handler_id` hashes uppercased method + `' '` + path with FNV-1a, matching [`routing/router.py`](../../../../../src/py/vertebra/framework/routing/router.py)[^src-framework-router-py] byte-for-byte.
 - `Router::from_table` compiles per-method matchit trees and parses static and typed mount prefixes. Mounts sort by static segment count, depth, static prefix preference, static byte length and registration order [^router-core].
 - Mount prefixes are not matchit catch-alls. A mount covers its prefix and every path below it at a segment boundary, for every HTTP method. A parent route without a catch-all wins; a parent catch-all wins only when its fixed part has more segments than the mount prefix. A request target without a leading slash, such as an authority-form `CONNECT` or `OPTIONS *`, reaches no mount. An app without mounts never scans the mount list.
 

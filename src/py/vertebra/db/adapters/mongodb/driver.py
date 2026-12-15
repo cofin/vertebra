@@ -32,7 +32,6 @@ if TYPE_CHECKING:
 __all__ = (
     "AsyncMongoDBDriver",
     "SyncMongoDBDriver",
-    "_MongoDBDriverBase",
 )
 
 
@@ -52,11 +51,6 @@ class _MongoDBDriverBase(CommonDriverMixin[MongoDBConfig]):
     ) -> None:
         """Initialize shared MongoDB driver state without opening network connections."""
         super().__init__(config if config is not None else MongoDBConfig(), broker=broker)
-
-    @property
-    def closed(self) -> bool:
-        """Return ``True`` when the driver has been closed."""
-        return self._closed
 
     def encode_bson(self, document: "Mapping[str, Any]") -> bytes:
         """Encode ``document`` to BSON wire bytes."""

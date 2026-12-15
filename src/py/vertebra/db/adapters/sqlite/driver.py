@@ -36,8 +36,6 @@ if TYPE_CHECKING:
 __all__ = (
     "AsyncSQLiteDriver",
     "SyncSQLiteDriver",
-    "_SQLiteDriverBase",
-    "_raise_closed",
 )
 
 
@@ -97,11 +95,6 @@ class _SQLiteDriverBase[ClientT: _SQLiteClientShape](CommonDriverMixin[SQLiteCon
         """Return the last captured SQLite INSERT rowid on this driver."""
         client = self._client
         return client.last_statement_rowid if client is not None else None
-
-    @property
-    def _config(self) -> SQLiteConfig:
-        """Return the active SQLiteConfig."""
-        return self.config
 
     def _bind_client(self, client: ClientT | None) -> None:
         """Bind native client methods onto the driver instance."""

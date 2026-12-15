@@ -79,19 +79,32 @@ class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
             self._run_dml = self._run_many = _raise_closed
             self._select_to_arrow = self._stream_arrow_batches = self._load_from_arrow = _raise_closed
             return
-        bind = wrap if self._dynamic_secrets else _direct_call
-        self._fetch_dicts = bind(client.fetch_dicts)
-        self._fetch_rows = bind(client.fetch_rows)
-        self._fetch_value = bind(client.fetch_value)
-        self._fetch_structs = bind(client.fetch_structs)
-        self._fetch_json_bytes = bind(client.fetch_json_bytes)
-        self._fetch_msgpack_bytes = bind(client.fetch_msgpack_bytes)
-        self._fetch_raw_json_value = bind(client.fetch_raw_json_value)
-        self._run_dml = bind(client.execute_dml)
-        self._run_many = bind(client.execute_many)
-        self._select_to_arrow = bind(client.select_to_arrow)
-        self._stream_arrow_batches = bind(client.stream_arrow_batches)
-        self._load_from_arrow = bind(client.load_from_arrow)
+        if not self._dynamic_secrets:
+            self._fetch_dicts = client.fetch_dicts
+            self._fetch_rows = client.fetch_rows
+            self._fetch_value = client.fetch_value
+            self._fetch_structs = client.fetch_structs
+            self._fetch_json_bytes = client.fetch_json_bytes
+            self._fetch_msgpack_bytes = client.fetch_msgpack_bytes
+            self._fetch_raw_json_value = client.fetch_raw_json_value
+            self._run_dml = client.execute_dml
+            self._run_many = client.execute_many
+            self._select_to_arrow = client.select_to_arrow
+            self._stream_arrow_batches = client.stream_arrow_batches
+            self._load_from_arrow = client.load_from_arrow
+            return
+        self._fetch_dicts = wrap(client.fetch_dicts)
+        self._fetch_rows = wrap(client.fetch_rows)
+        self._fetch_value = wrap(client.fetch_value)
+        self._fetch_structs = wrap(client.fetch_structs)
+        self._fetch_json_bytes = wrap(client.fetch_json_bytes)
+        self._fetch_msgpack_bytes = wrap(client.fetch_msgpack_bytes)
+        self._fetch_raw_json_value = wrap(client.fetch_raw_json_value)
+        self._run_dml = wrap(client.execute_dml)
+        self._run_many = wrap(client.execute_many)
+        self._select_to_arrow = wrap(client.select_to_arrow)
+        self._stream_arrow_batches = wrap(client.stream_arrow_batches)
+        self._load_from_arrow = wrap(client.load_from_arrow)
 
     @property
     def executed_bootstrap_statements(self) -> tuple[str, ...]:
@@ -245,10 +258,6 @@ class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
             release_fn = getattr(remaining, "release", None)
             if callable(release_fn):
                 release_fn()
-
-
-def _direct_call(method: Callable[..., Any]) -> Callable[..., Any]:
-    return method
 
 
 def _raise_closed(*args: Any, **kwargs: Any) -> NoReturn:

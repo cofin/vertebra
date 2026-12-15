@@ -51,7 +51,7 @@ sources:
     title: Sync/async SQLite adapter layout, autocommit execute_tuples, and native-cursor query path
   - id: sqlite-driver
     resource: repo:src/py/vertebra/db/adapters/sqlite/driver.py
-    title: Python SQLite driver barrel exporting SyncSQLiteDriver and AsyncSQLiteDriver
+    title: Python SQLite driver module defining SyncSQLiteDriver and AsyncSQLiteDriver
   - id: sqlite-queue
     resource: repo:src/py/vertebra/db/adapters/sqlite/queue.py
     title: SQLiteQueueStore schema-qualified index DDL and 5-attempt reserve_identity retry loop
@@ -66,7 +66,7 @@ sources:
 # SQLite Native Driver Limitations
 
 <!-- truth: start -->
-- **Adapter Layout & Single-Call Path**: `SyncSQLiteDriver` (`_sync.py`) and `AsyncSQLiteDriver` (`_async.py`) sit behind `driver.py` and bind the native client's single-call methods (`fetch_dicts`, `fetch_rows`, `fetch_value`, `execute_dml`) onto driver slots at connect (`_raise_closed` on close). `cursor()` and `execute_many` stay on the native cursor path, queries take no broker lease or SHM statement cache entry, and `execute_tuples` / `execute_with_description` run in autocommit mode outside an explicit transaction [^sqlite-sync] [^sqlite-driver] [^sqlite-py-cursor].
+- **Adapter Layout & Single-Call Path**: `SyncSQLiteDriver` and `AsyncSQLiteDriver` live in `driver.py` and bind the native client's single-call methods (`fetch_dicts`, `fetch_rows`, `fetch_value`, `execute_dml`) onto driver slots at connect (`_raise_closed` on close). `cursor()` and `execute_many` stay on the native cursor path, queries take no broker lease or SHM statement cache entry, and `execute_tuples` / `execute_with_description` run in autocommit mode outside an explicit transaction [^sqlite-sync] [^sqlite-driver] [^sqlite-py-cursor].
 - **Single-Writer WAL Serialization**: WAL mode permits concurrent readers, but write transactions serialize strictly; writers exceeding `busy_timeout_ms` raise `OperationalError` (`SQLITE_BUSY`, sqlstate `55P03`) [^sqlite-worker] [^sqlite-py-client].
 - **In-Memory Worker Affinity**: Plain `:memory:` pins all queries to one worker connection; multi-reader in-memory concurrency requires `file:...?mode=memory&cache=shared` [^sqlite-worker] [^sqlite-sync].
 - **Dynamic Arrow Schema Inference**: Expression columns without declared table affinity infer their `VTBARROW` type from the first non-null row, defaulting all-NULL columns to `DataType::Utf8` [^sqlite-arrow].
@@ -103,7 +103,7 @@ SQLite can store a number in a declared JSON column as `INTEGER` or `REAL`. A ra
 [^sqlite-py-cursor]: `src/rs/vertebra-sqlite/src/cursor.rs::SyncSQLiteCursor` — Native `SyncSQLiteCursor` and `AsyncSQLiteCursor` execution, classification, and result-set description.
 [^sqlite-arrow]: `src/rs/vertebra-sqlite/src/arrow_bridge.rs::execute_select_to_arrow` — SQLite `ArrowCursor` streaming and dynamic schema inference.
 [^sqlite-sync]: `src/py/vertebra/db/adapters/sqlite/driver.py::SyncSQLiteDriver` — Sync/async SQLite adapter layout, autocommit `execute_tuples`, and native-cursor query path.
-[^sqlite-driver]: `src/py/vertebra/db/adapters/sqlite/driver.py` — Python SQLite driver barrel exporting `SyncSQLiteDriver` and `AsyncSQLiteDriver`.
+[^sqlite-driver]: `src/py/vertebra/db/adapters/sqlite/driver.py` — Python SQLite driver module defining `SyncSQLiteDriver` and `AsyncSQLiteDriver`.
 [^sqlite-queue]: `src/py/vertebra/db/adapters/sqlite/queue.py` — `SQLiteQueueStore` schema-qualified index DDL and `5`-attempt `reserve_identity` retry loop.
 [^queue-service]: `src/py/vertebra/framework/queues/service/core.py` — `QueueService` reservation rollback, cross-process dedup lookup, and DI arg binding.
 [^terminal]: `src/py/vertebra/framework/queues/service/identity.py::release_terminal_identity` — Terminal identity release policy.

@@ -87,7 +87,7 @@ sources:
 - `partition_batch` identifies mount requests by the reserved handler tag. For isolated eager mounts, `build_ingress_route_table` can flatten child routes and retain their mount context [^dispatch][^flat-routing].
 - `wrap_mount_runners` returns the list unchanged when the root has no Python middleware, so protocol mounts keep their native batch drivers. Otherwise it wraps each ASGI, RSGI, and WSGI runner in `MiddlewareMountRunner`. `"vertebra"` runners already run root middleware [^pipeline].
 - The worker builds the WebSocket registry before it wraps runners, so root middleware never wraps WebSocket upgrades [^worker].
-- `server/_mount_pipeline.py` coordinates Python middleware, stream handoff and cleanup. `AsgiStreamChannel` bounds outstanding ASGI data. `WsgiMountCapture` collects WSGI output and `RsgiMountProtocol` handles RSGI response calls [^asgi-mount][^wsgi-mount][^rsgi-mount].
+- `server/mounts/middleware.py` coordinates Python middleware, stream handoff and cleanup. `AsgiStreamChannel` bounds outstanding ASGI data. `WsgiMountCapture` collects WSGI output and `RsgiMountProtocol` handles RSGI response calls [^asgi-mount][^wsgi-mount][^rsgi-mount].
 <!-- truth: end -->
 
 ## Discovery Documents
@@ -102,7 +102,7 @@ Withdrawing a document keeps worker fallback by default. For the visibility wind
 - **Blocked prefixes**: Each WSGI prefix and each non-empty `Vertebra` prefix is blocked, so an upgrade there that no native route or longer ASGI or RSGI prefix claims gets `404` [^worker] [^ws-bridge].
 - **Root targets**: The root target is the mount at joined prefix `""`. With two top-level root targets, the last one serves, as for HTTP. A root target from inside a mounted `Vertebra` app beside another root target raises `WorkerStartupError("/", "websocket")`, naming both apps [^worker].
 - **Event loop**: Native WebSocket routes count toward `needs_event_loop`, so a root with only sync handlers still starts the worker loop. Bridge sessions run on the primary loop [^worker].
-- `_asgi/_ws_bridge.py` forwards cross-thread frames to the owning loop. Cleanup pops the session owner only if the registry and event loop still match. Cancellation cannot release another worker’s ownership [^ws-bridge].
+- `protocols/asgi/ws_bridge.py` forwards cross-thread frames to the owning loop. Cleanup pops the session owner only if the registry and event loop still match. Cancellation cannot release another worker’s ownership [^ws-bridge].
 - **Close frames**: An ASGI `websocket.close`, a handshake security rejection, and the end of an app that returns without closing submit their last frame with `FLAG_STREAMING | FLAG_FINAL` [^ws-bridge].
 
 ## Launch-Time Mount Overrides

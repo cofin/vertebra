@@ -181,7 +181,7 @@ sources:
 - `_attach_route_content_type` compiles the response header and encoder. Explicit `media_type` wins. A return annotation of `str`, `bytes`, `AnyStr` or a `Literal` made entirely of strings or bytes selects `text/plain; charset=utf-8` [^src-server-handler-spec-content-type].
 - `WebSocket` and `WebSocketConnectAuthorization` are framework seed types, served by request-scoped app-registry providers that read `request.state`; providers reach them through `TypeDependency[...]`, and HTTP routes that use either fail at handler compile time.
 - `WelcomePageRenderer` loads externalized `src/py/vertebra/framework/assets/welcome.html` and `welcome.css` via `importlib.resources` and binds unclaimed `GET /` only in debug or `VERTEBRA_DEV=1` mode without mutating `app.routes`.
-- `vertebra/__init__.py` and `vertebra/framework/__init__.py` enforce PEP 810 `__lazy_modules__` + PEP 562 `__getattr__` lazy imports (including `di`, `params`, `auth`, `database`, `realtime_auth`, `storage`, and `vite`), and all JSON and MessagePack serialization routes through `JSONSerializer` and `MsgPackSerializer` in `vertebra.utils.serializers`.
+- `vertebra/__init__.py` and `vertebra/framework/__init__.py` enforce PEP 810 `__lazy_modules__` + PEP 562 `__getattr__` lazy imports (including `di`, `params`, `auth`, `database`, `realtime_auth` (`vertebra.framework.realtime.auth`), `storage`, and `vite`), and all JSON and MessagePack serialization routes through `JSONSerializer` and `MsgPackSerializer` in `vertebra.utils.serializers`.
 - `framework/app/routing.py` builds the ingress route table and flattens eligible eager mounts. Parameterized mounts capture their prefix parameters. Matching folds repeated and trailing slashes while preserving `raw_path` [^flat-routing][^router-core].
 - Each app tracks its own active prefixes and discovery documents. Rust serves static mount assets through `vertebra-http/src/assets/` [^publish-documents][^mount-assets].
 - `_DIRECT_SUBMIT_TYPES` includes `RawJsonResponse` and `RawMsgPackResponse`. These immutable buffers already carry the encoded payload and media type. Submit them directly to avoid double encoding [^raw-types][^raw-response].
@@ -191,7 +191,7 @@ sources:
 
 [`vertebra`](../../../../../src/py/vertebra/__init__.py)[^src-init-py], [`vertebra.framework`](../../../../../src/py/vertebra/framework/__init__.py)[^src-framework-init-py], and [`vertebra.utils`](../../../../../src/py/vertebra/utils/__init__.py) define the Python-facing application container, pre-freeze configuration and plugin protocols, declarative router, PEP 810 `__lazy_modules__` exports, Inertia.js v3 protocol middleware, and JSON/MessagePack serialization primitives.
 
-## 1. Application Container, Configuration, Plugins & Routing (`app/core.py`, `_config.py`, `_plugins.py`, `_router.py`, `_welcome.py`)
+## 1. Application Container, Configuration, Plugins & Routing (`app/core.py`, `config.py`, `plugins.py`, `routing/router.py`, `_welcome.py`)
 
 Guards can declare keyword-only parameters such as `x_key: FromHeader[int]` and `limit: NamedDependency[int]`. Use explicit markers for request parameters and named dependencies. An unsupported typed argument raises `DIRegistrationError` during compilation. The guard and handler share request-scoped providers. A guard cannot depend on a handler-scoped provider [^guard-inputs][^guard-sharing].
 
@@ -215,7 +215,7 @@ At a mounted prefix, check the request method before returning 405. For example,
 | [`WebSocket`](../../../../../src/py/vertebra/framework/routing/websocket.py)[^src-framework-websocket-py] / [`WebSocketRouteOptions`](../../../../../src/py/vertebra/framework/routing/router.py) / [`websocket`](../../../../../src/py/vertebra/framework/routing/router.py) | `vertebra.framework.routing.websocket`, `vertebra.framework.routing.router` | `WebSocket` wraps an ASGI `websocket` scope with the handshake `Request`, typed `path_params`, `query_params`, `headers`, `cookies`, offered `subprotocols` (connect-token forms removed), `accept(subprotocol, headers)` choosing by the route's preference order, `receive_*`/`iter_*`/`send_*` helpers (`1003` on a frame-kind mismatch, `1007` on invalid JSON, `WebSocketDisconnect` on client close), and idempotent `close` (reason truncated to 123 bytes). `websocket(path, ...)` takes the HTTP route keywords plus the `WebSocketRouteOptions` fields and raises `TypeError` for handlers it cannot serve. |
 | [`HandlerInfo`](../../../../../src/py/vertebra/framework/app/core.py) | `vertebra.framework.app` | Frozen `msgspec.Struct(gc=False, cache_hash=True)` storing per-handler index metadata (`handler_id`, `method`, `path`, `handler_name`, `sync_to_thread`) in `Vertebra.handler_index`. |
 | [`Request`](../../../../../src/rs/vertebra-py/src/request.rs)[^src-vertebra-py-src-request-rs] | `vertebra._vertebra` | Lazy PyO3 proxy (`frozen, immutable_type`, conditional `freelist = 128`) over `Arc<BatchSnapshot>` + index implementing PEP 688 `__buffer__` (`memoryview(req)` and anchored zero-copy `body_view`), direct `batch.body(index)` slicing in `body`, `OnceLock`-cached `headers`, `method`, `path`, `raw_path`, `query`, `raw_query: bytes`, `handler_id`, `flags`, `request_id`, `asgi_scope()`, `wsgi_environ()`, `rsgi_scope()`, and `rsgi_protocol()`. |
-| [`Response`](../../../../../src/rs/vertebra-py/src/response.rs)[^src-vertebra-py-src-response-rs] | `vertebra._vertebra` | PyO3 HTTP response (`immutable_type`, conditional `freelist = 128`, `status`, `headers: Vec<(Vec<u8>, Vec<u8>)>`, `body: Bytes`, `request_id`, `Response.from_buffer`, `PyBytes::new_with` `to_bytes`). Pure-Python fallback `Headers`/`Request`/`Response` structs live in [`_router.py`](../../../../../src/py/vertebra/framework/routing/router.py). |
+| [`Response`](../../../../../src/rs/vertebra-py/src/response.rs)[^src-vertebra-py-src-response-rs] | `vertebra._vertebra` | PyO3 HTTP response (`immutable_type`, conditional `freelist = 128`, `status`, `headers: Vec<(Vec<u8>, Vec<u8>)>`, `body: Bytes`, `request_id`, `Response.from_buffer`, `PyBytes::new_with` `to_bytes`). Pure-Python fallback `Headers`/`Request`/`Response` structs live in [`routing/router.py`](../../../../../src/py/vertebra/framework/routing/router.py). |
 
 ### Response Content Types
 
@@ -223,7 +223,7 @@ At a mounted prefix, check the request method before returning 405. For example,
 
 A string result is UTF-8 encoded and byte results pass through unchanged. For other values, the MessagePack and JSON renderers apply request `type_encoders`. An unsupported value raises `_UnrenderableMediaTypeError`. The default non-debug 500 response has a JSON body and retains only `text/plain`, `application/json` or a `+json` content type. Other types fall back to `application/json` [^raw-types][^media-error].
 
-## 2. Static Files & SPA Serving (`framework/static.py`)
+## 2. Static Files & SPA Serving (`framework/frontend/static.py`)
 
 [`vertebra.framework.frontend.static`](../../../../../src/py/vertebra/framework/frontend/static.py)[^src-framework-static-py] provides first-party static asset and Single Page Application plugins that offload asset delivery to Rust `vertebra-http` while pairing with Python middleware for in-process `SyncTestClient`/`AsyncTestClient` and non-offloaded execution:
 
@@ -268,7 +268,7 @@ Python `_MIME_TYPES` and Rust `mime_for_path` carry this table. Unlisted extensi
 | `.mp3` | `audio/mpeg` |
 | `.pdf` | `application/pdf` |
 
-## 3. Inertia.js v3 Protocol (`inertia/__init__.py`)
+## 3. Inertia.js v3 Protocol (`frontend/inertia/__init__.py`)
 
 | Symbol | Source | Responsibility |
 |---|---|---|

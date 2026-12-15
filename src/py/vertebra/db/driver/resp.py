@@ -615,11 +615,6 @@ class _RESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _RESPClientShape](Common
         """Register an invalidation callback for client-side caching invalidation notifications."""
         self._invalidation_listeners.append(listener)
 
-    @property
-    def _config(self) -> ConfigT:
-        """Return the active RESP configuration."""
-        return self.config
-
     @staticmethod
     def _validate_url(url: str) -> None:
         """Validate that the configured URL uses a scheme supported by this engine."""

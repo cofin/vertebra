@@ -77,8 +77,6 @@ if TYPE_CHECKING:
 __all__ = (
     "AsyncPostgreSQLDriver",
     "SyncPostgreSQLDriver",
-    "_PostgresDriverBase",
-    "_maybe_await",
 )
 
 _logger = logging.getLogger(__name__)
@@ -202,11 +200,6 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
         self._ensure_open()
         PostgreSQLCore.validate_direct_session_config(self.config, feature="logical replication")
         return AsyncPostgresChangeStreamSource(self, config, checkpoint_store, feed=feed)
-
-    @property
-    def _config(self) -> PostgreSQLConfig:
-        """Return the active ``PostgreSQLConfig``."""
-        return self.config
 
     def _publish_fast_pool(self) -> None:
         """Record the pool as the direct single-call target when no token check or lease is needed."""

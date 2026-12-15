@@ -106,7 +106,7 @@ Multi-worker Python servers traditionally maintain isolated connection pools per
 
 The registry's declarative config registration and annotation-only driver imports are composition metadata. They do not authorize concrete driver imports or engine-class dispatch inside generic modules; construction still delegates polymorphically to the owning config. Broker dialect integers likewise identify protocol/cache domains; keep their numeric identities rather than treating every engine name as executable coupling.[^src-db-registry][^src-db-contracts][^src-db-boundary-tests][^src-db-registry-tests]
 
-`server/_channels.py::ChannelBus` supplies engine-neutral fan-out and replay to framework and extension consumers. Its optional notification/change-source bridges consume DB capability protocols; SQL, transport setup, and engine-specific configuration live on adapters. This preserves a downward dependency from application integration to DB contracts.[^src-channel-bus]
+`server/channels.py::ChannelBus` supplies engine-neutral fan-out and replay to framework and extension consumers. Its optional notification/change-source bridges consume DB capability protocols; SQL, transport setup, and engine-specific configuration live on adapters. This preserves a downward dependency from application integration to DB contracts.[^src-channel-bus]
 
 ## Alternatives Considered
 

@@ -40,6 +40,19 @@ def _extract_imported_modules(source: str) -> list[str]:
     return imports + from_imports
 
 
+def _is_forbidden_adapter_core_import(target: str, adapter_name: str) -> bool:
+    """Return whether ``target`` violates the isolated adapter core import boundary."""
+    if target == "vertebra.extensions.sqlspec.driver" or target.startswith("vertebra.extensions.sqlspec.driver."):
+        return True
+    if target.startswith("vertebra.extensions.sqlspec.adapters."):
+        target_adapter = target.removeprefix("vertebra.extensions.sqlspec.adapters.").split(".")[0]
+        if target_adapter != adapter_name:
+            return True
+    return adapter_name == "spanner" and (
+        target.startswith(("google.", "sqlspec.adapters.")) or target == "google" or "bigquery" in target
+    )
+
+
 @pytest.mark.parametrize(
     "adapter_name",
     ["postgres", "oracle", "sqlite", "mysql", "mssql", "duckdb", "spanner", "bigquery"],
@@ -47,42 +60,29 @@ def _extract_imported_modules(source: str) -> list[str]:
 def test_isolated_adapter_core_has_no_driver_or_sibling_imports(adapter_name: str) -> None:
     """Adapter core modules import neither vertebra.extensions.sqlspec.driver nor sibling adapters."""
     core_path = _SQLSPEC_ADAPTERS_ROOT / adapter_name / "core.py"
+    package_parts = core_path.relative_to(_SRC_PY_ROOT).with_suffix("").parts[:-1]
     tree = ast.parse(core_path.read_text(encoding="utf-8"), filename=str(core_path))
 
     forbidden_modules: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            if mod == "vertebra.extensions.sqlspec.driver" or mod.startswith("vertebra.extensions.sqlspec.driver."):
-                forbidden_modules.append(mod)
-            if mod.startswith("vertebra.extensions.sqlspec.adapters."):
-                target_adapter = mod.removeprefix("vertebra.extensions.sqlspec.adapters.").split(".")[0]
-                if target_adapter != adapter_name:
-                    forbidden_modules.append(mod)
-            if adapter_name == "spanner" and (
-                mod.startswith(("google.", "sqlspec.adapters.")) or mod == "google" or "bigquery" in mod
-            ):
-                forbidden_modules.append(mod)
-            if node.level > 1 and mod:
-                forbidden_modules.append(f"{'.' * node.level}{mod}")
+            if node.level > 0:
+                up = node.level - 1
+                anchor = package_parts if up == 0 else (package_parts[:-up] if up <= len(package_parts) else ())
+                base = ".".join((*anchor, node.module)) if node.module else ".".join(anchor)
+            else:
+                base = node.module or ""
+            targets = [base] if base else []
+            targets.extend(f"{base}.{alias.name}" if base else alias.name for alias in node.names if alias.name != "*")
+            forbidden_modules.extend(
+                target for target in targets if _is_forbidden_adapter_core_import(target, adapter_name)
+            )
+            if node.level > 1 and not base.startswith("vertebra."):
+                forbidden_modules.append(f"{'.' * node.level}{node.module or ''}")
         elif isinstance(node, ast.Import):
-            for alias in node.names:
-                if (
-                    alias.name == "vertebra.extensions.sqlspec.driver"
-                    or alias.name.startswith("vertebra.extensions.sqlspec.driver.")
-                    or (
-                        alias.name.startswith("vertebra.extensions.sqlspec.adapters.")
-                        and alias.name.removeprefix("vertebra.extensions.sqlspec.adapters.").split(".")[0]
-                        != adapter_name
-                    )
-                ):
-                    forbidden_modules.append(alias.name)
-                if adapter_name == "spanner" and (
-                    alias.name.startswith(("google.", "sqlspec.adapters."))
-                    or alias.name == "google"
-                    or "bigquery" in alias.name
-                ):
-                    forbidden_modules.append(alias.name)
+            forbidden_modules.extend(
+                alias.name for alias in node.names if _is_forbidden_adapter_core_import(alias.name, adapter_name)
+            )
 
     assert forbidden_modules == []
 

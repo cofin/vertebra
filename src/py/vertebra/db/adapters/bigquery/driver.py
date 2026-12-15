@@ -48,7 +48,6 @@ __all__ = (
     "SyncBigQueryClientProtocol",
     "SyncBigQueryCursorProtocol",
     "SyncBigQueryDriver",
-    "_BigQueryDriverBase",
 )
 
 
