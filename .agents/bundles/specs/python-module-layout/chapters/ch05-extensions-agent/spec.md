@@ -18,7 +18,7 @@ planning_degraded_reason: null
 plan_revision: 2
 plan_commit: "85a6ab7"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 9db98521
 created_at: "2026-12-15T01:50:16Z"
 tags:
   - python-layout
@@ -153,8 +153,8 @@ Moving whole files via `git mv` with the Chapter 01 AST rewrite script keeps all
 
 ## 5. Implementation Plan
 
-- [x] `ch05:t01` — Append all 35 Chapter 05 per-file rows (including `_adk/_exec.py` -> `adk/_common.py`) to `move-map.json`, run `rewrite_layout.py --chapter ch05-extensions-agent --apply`, clean empty old directories, and run `ruff check --fix` (`tasks/t01-move-map-and-ast-rewrite.md`)
-- [x] `ch05:t02` — Verify and finalize `extensions/sqlspec` and `agent/` package roots, update `tests/unit/extensions/test_import_boundaries.py` to match `vertebra.extensions.sqlspec.driver`, verify dynamic test string sites, confirm zero leftover old paths and underscore leaks, and pass Chapter 05 verification (`tasks/t02-extensions-package-roots-and-sqlspec-adapters.md`)
+- [x] [9db9852] `ch05:t01` — Append all 35 Chapter 05 per-file rows (including `_adk/_exec.py` -> `adk/_common.py`) to `move-map.json`, run `rewrite_layout.py --chapter ch05-extensions-agent --apply`, clean empty old directories, and run `ruff check --fix` (`tasks/t01-move-map-and-ast-rewrite.md`)
+- [x] [9db9852] `ch05:t02` — Verify and finalize `extensions/sqlspec` and `agent/` package roots, update `tests/unit/extensions/test_import_boundaries.py` to match `vertebra.extensions.sqlspec.driver`, verify dynamic test string sites, confirm zero leftover old paths and underscore leaks, and pass Chapter 05 verification (`tasks/t02-extensions-package-roots-and-sqlspec-adapters.md`)
 
 ### Chapter Check
 

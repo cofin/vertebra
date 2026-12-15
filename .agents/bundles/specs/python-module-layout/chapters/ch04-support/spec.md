@@ -18,7 +18,7 @@ planning_degraded_reason: null
 plan_revision: 2
 plan_commit: "85a6ab7"
 state_revision: 1
-last_reviewed_commit: 3af315fb
+last_reviewed_commit: 9db98521
 created_at: "2026-12-15T01:50:01Z"
 tags:
   - python-layout
