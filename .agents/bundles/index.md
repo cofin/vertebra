@@ -1,14 +1,7 @@
 ---
 okf_version: "0.3"
-bundle: "vertebra"
-title: "Vertebra OKF Knowledge Bundle"
-description: "Root index for Vertebra's Open Knowledge Format (OKF v0.3) product
-  definition, nested engineering knowledge base, and bundle activity log."
-tags:
-  - okf
-  - index
-  - vertebra
-tracking_mode: shared
+title: "vertebra Knowledge Bundle"
+description: "Open Knowledge Format (OKF v0.3) bundle for vertebra."
 ---
 
 # Vertebra OKF Bundle (`v0.3`)

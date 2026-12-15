@@ -1,5 +1,9 @@
 # Bundle Activity Log
 
+## 2026-12-15
+
+- 2026-12-15 `setup`: Aligned OKF v0.3 bundle (normalized_setup_state, updated_bundle_index).
+
 ## 2026-12-14
 
 - 2026-12-14 `sync`: Closed 0 task(s), recorded 0 commit(s), freed 0 claim(s), updated 5 file(s).
