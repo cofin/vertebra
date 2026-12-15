@@ -19,6 +19,8 @@ from tools.scripts.verify_wheels import (
     verify_companion_sdist_contents,
     verify_companion_wheel_contents,
     verify_core_wheel_excludes_companion,
+    verify_server_wheel,
+    verify_slim_core_wheel,
     verify_standalone_package,
 )
 from tools.scripts.verify_wheels import (
@@ -590,3 +592,153 @@ def test_root_pyproject_isolates_postgres_bench_comparators() -> None:
     ]
     assert offending_groups == []
     assert _has_pg_comparator_dep({"include-group": "postgres-bench"}) is True
+
+
+def test_bundler_companion_spec_targets_server_ownership() -> None:
+    """Bundler companion checks server ownership while DB/storage companions check core ownership."""
+    assert COMPANION_SPECS["bundler"].python_owner == "server"
+    assert COMPANION_SPECS["bundler"].core_sentinel == "vertebra/build/_orchestrator.py"
+    for name, spec in COMPANION_SPECS.items():
+        if name != "bundler":
+            assert spec.python_owner == "core"
+
+
+@pytest.mark.parametrize(
+    ("leaked_entry", "extra_requires", "expected_match"),
+    [
+        ("vertebra/framework/app.py", (), "leaked server/framework entries"),
+        ("vertebra/server/app.py", (), "leaked server/framework entries"),
+        ("vertebra/cli/run.py", (), "leaked server/framework entries"),
+        ("vertebra/__main__.py", (), "leaked server/framework entries"),
+        ("vertebra/server/_js/bundle/index.js", (), "leaked server/framework entries"),
+        (None, ("pyyaml>=6.0",), "must require only anyio and msgspec"),
+    ],
+)
+def test_verify_slim_core_wheel_accepts_lean_core_and_rejects_leaks(
+    tmp_path: Path,
+    leaked_entry: str | None,
+    extra_requires: tuple[str, ...],
+    expected_match: str,
+) -> None:
+    """verify_slim_core_wheel accepts lean core metadata and rejects leaked server trees or non-extra deps."""
+    clean_meta = (
+        b"Metadata-Version: 2.4\n"
+        b"Name: vertebra-core\n"
+        b"Version: 0.12.0\n"
+        b"Requires-Dist: anyio>=4.0\n"
+        b"Requires-Dist: msgspec>=0.23.0\n"
+        b"Requires-Dist: pyyaml>=6.0 ; extra == 'cli'\n"
+    )
+    clean_core = _write_wheel_archive(
+        tmp_path / "vertebra_core-0.12.0-cp312-cp312-linux_x86_64.whl",
+        {
+            "vertebra/__init__.py": b"",
+            "vertebra/_vertebra.pyi": b"",
+            "vertebra/_vertebra.cpython-312-x86_64-linux-gnu.so": b"\x7fELF",
+            "vertebra_core-0.12.0.dist-info/METADATA": clean_meta,
+        },
+    )
+    verify_slim_core_wheel(clean_core)
+
+    bad_meta = (
+        "Metadata-Version: 2.4\n"
+        "Name: vertebra-core\n"
+        "Version: 0.12.0\n"
+        "Requires-Dist: anyio>=4.0\n"
+        "Requires-Dist: msgspec>=0.23.0\n" + "".join(f"Requires-Dist: {dep}\n" for dep in extra_requires)
+    ).encode("utf-8")
+    bad_entries: dict[str, bytes] = {
+        "vertebra/__init__.py": b"",
+        "vertebra_core-0.12.0.dist-info/METADATA": bad_meta,
+    }
+    if leaked_entry is not None:
+        bad_entries[leaked_entry] = b""
+    bad_core = _write_wheel_archive(tmp_path / "vertebra_core-bad.whl", bad_entries)
+    with pytest.raises(RuntimeError, match=expected_match):
+        verify_slim_core_wheel(bad_core)
+
+
+def _base_server_wheel_entries(*, requires: tuple[str, ...], include_binary: bool = True) -> dict[str, bytes]:
+    entries: dict[str, bytes] = {
+        "vertebra/__main__.py": b"",
+        "vertebra/framework/app.py": b"",
+        "vertebra/server/app.py": b"",
+        "vertebra/server/_js/bundle/index.js": b"",
+        "vertebra/cli/run.py": b"",
+        "vertebra/supervisor/_supervisor.py": b"",
+        "vertebra/agent/__init__.py": b"",
+        "vertebra/build/_orchestrator.py": b"",
+        "vertebra/testing/__init__.py": b"",
+        "vertebra/extensions/__init__.py": b"",
+        "vertebra_server-0.12.0.dist-info/METADATA": (
+            "Metadata-Version: 2.4\n"
+            "Name: vertebra-server\n"
+            "Version: 0.12.0\n" + "".join(f"Requires-Dist: {dep}\n" for dep in requires)
+        ).encode("utf-8"),
+    }
+    if include_binary:
+        entries["vertebra_server-0.12.0.data/scripts/vertebra-server"] = b"\x7fELF"
+    return entries
+
+
+@pytest.mark.parametrize(
+    ("extra_entries", "requires", "include_binary", "expected_match"),
+    [
+        (
+            {"vertebra/__init__.py": b""},
+            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            True,
+            "Overlapping vertebra/ entries",
+        ),
+        (
+            {},
+            ("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            False,
+            "missing the vertebra-server binary",
+        ),
+        (
+            {},
+            ("pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7"),
+            True,
+            "must require 'vertebra-core==0.12.0'",
+        ),
+        (
+            {},
+            ("vertebra-core==0.12.0", "rich>=13.0", "rich-click>=1.7"),
+            True,
+            "missing required CLI dependencies",
+        ),
+    ],
+)
+def test_verify_server_wheel_accepts_disjoint_server_and_rejects_defects(
+    tmp_path: Path,
+    extra_entries: dict[str, bytes],
+    requires: tuple[str, ...],
+    include_binary: bool,
+    expected_match: str,
+) -> None:
+    """verify_server_wheel accepts disjoint server archives and rejects overlap, missing binary, or missing deps."""
+    core_whl = _write_wheel_archive(
+        tmp_path / "vertebra_core-0.12.0-cp312-cp312-linux_x86_64.whl",
+        {
+            "vertebra/__init__.py": b"",
+            "vertebra_core-0.12.0.dist-info/METADATA": (
+                b"Metadata-Version: 2.4\n"
+                b"Name: vertebra-core\n"
+                b"Version: 0.12.0\n"
+                b"Requires-Dist: anyio>=4.0\n"
+                b"Requires-Dist: msgspec>=0.23.0\n"
+            ),
+        },
+    )
+    server_ok = _write_wheel_archive(
+        tmp_path / "vertebra_server-0.12.0-cp312-cp312-linux_x86_64.whl",
+        _base_server_wheel_entries(requires=("vertebra-core==0.12.0", "pyyaml>=6.0", "rich>=13.0", "rich-click>=1.7")),
+    )
+    verify_server_wheel(server_ok, core_whl)
+
+    bad_entries = _base_server_wheel_entries(requires=requires, include_binary=include_binary)
+    bad_entries.update(extra_entries)
+    server_bad = _write_wheel_archive(tmp_path / "vertebra_server-bad.whl", bad_entries)
+    with pytest.raises(RuntimeError, match=expected_match):
+        verify_server_wheel(server_bad, core_whl)

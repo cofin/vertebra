@@ -54,7 +54,7 @@ make db2-test    # Run vertebra-db2 Rust tests, stubtest, and Python unit tests 
 make sybase-test # Run vertebra-sybase Rust tests, stubtest, and Python unit/conformance suites (make sybase-wheel-check verifies wheel payload isolation)
 make db-conformance # Run live database conformance suite (ENGINE=<duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey|mongodb|db2|sybase> [VERSION=<v>] required)
 make postgres-bench-check # Run Criterion postgres_native test mode and comparator unit suite
-make core-wheel-check # Build relocatable vertebra-server + vertebra-core wheel and smoke test vtb run (plus make <pkg>-wheel-check via verify_wheels.py for all 16 companion crates, 17 total wheel checks)
+make core-wheel-check # Build slim vertebra-core wheel (plus make server-wheel-check for vertebra-server + vtb run smoke test, and make <pkg>-wheel-check via verify_wheels.py for all 16 companion crates, 18 total wheel checks)
 make ts-test     # Run the TypeScript Vitest suite with isolated localstorage
 make test        # Run all Rust, Python, and TypeScript test suites
 make coverage    # Run pytest with coverage (coverage.xml, htmlcov/)

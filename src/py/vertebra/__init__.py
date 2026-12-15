@@ -13,6 +13,7 @@ Example::
     app = Vertebra(route_handlers=[hello])
 """
 
+import sys
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -260,6 +261,7 @@ __all__ = (
     "handler_id",
     "head",
     "http_query",
+    "main_cli",
     "mutation",
     "options",
     "patch",
@@ -535,6 +537,19 @@ def __getattr__(name: str) -> Any:
         return value
     msg = f"module {__name__!r} has no attribute {name!r}"
     raise AttributeError(msg)
+
+
+def main_cli() -> None:
+    """Invoke the ``vtb`` CLI or fail loudly when ``vertebra-server`` is not installed."""
+    try:
+        from vertebra.cli import cli
+    except ModuleNotFoundError as exc:
+        missing_root = exc.name.split(".", 1)[0] if exc.name else None
+        if missing_root in {None, "vertebra", "click", "rich_click", "rich", "yaml"}:
+            sys.stderr.write("The 'vtb' CLI requires 'vertebra-server'. Install it with: pip install vertebra-server\n")
+            raise SystemExit(1) from exc
+        raise
+    cli()
 
 
 def __dir__() -> list[str]:

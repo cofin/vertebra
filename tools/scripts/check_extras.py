@@ -27,6 +27,8 @@ _MODULE_TO_EXTRA: tuple[tuple[str, str], ...] = (
 
 _MODULE_TO_DIST = {"yaml": "pyyaml"}
 
+_COMPANION_SPLIT_EXTRAS: frozenset[str] = frozenset({"cli", "server"})
+
 _APP_PROVIDED_MODULES: tuple[str, ...] = (
     "advanced_alchemy",
     "alembic",
@@ -126,7 +128,11 @@ def find_extras_mismatches(repo_root: Path) -> list[str]:
         return [f"Missing source directory at {source_root}"]
 
     mismatches: list[str] = []
-    used_extras: set[str] = set()
+    used_extras: set[str] = {
+        extra_name
+        for extra_name, pkg_set in declared_extras.items()
+        if extra_name in _COMPANION_SPLIT_EXTRAS and "vertebra-server" in pkg_set
+    }
 
     for py_path in sorted(source_root.rglob("*.py")):
         rel_path = py_path.relative_to(repo_root).as_posix()

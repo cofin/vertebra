@@ -12,9 +12,6 @@ license = { text = "MIT" }
 dependencies = [
     "anyio>=4.0",
     "msgspec>=0.23.0",
-    "pyyaml>=6.0",
-    "rich>=13.0",
-    "rich-click>=1.7",
 ]
 classifiers = [
     "Framework :: AsyncIO",
@@ -42,7 +39,7 @@ Issues = "https://github.com/cofin/vertebra/issues"
 Changelog = "https://cofin.github.io/vertebra/changelog/"
 
 [project.scripts]
-vtb = "vertebra.cli:cli"
+vtb = "vertebra:main_cli"
 
 [project.entry-points."sqlalchemy.dialects"]
 "postgresql.vertebra" = "vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect"
@@ -146,6 +143,15 @@ brotli = [
 zstandard = [
     "zstandard>=0.23",
 ]
+cli = [
+    "vertebra-server==0.12.0",
+    "pyyaml>=6.0",
+    "rich>=13.0",
+    "rich-click>=1.7",
+]
+server = [
+    "vertebra-server==0.12.0",
+]
 bigquery = [
     "vertebra-bigquery==0.12.0",
 ]
@@ -212,6 +218,9 @@ dev = [
     { include-group = "test" },
     { include-group = "lint" },
     { include-group = "build" },
+    "pyyaml>=6.0",
+    "rich>=13.0",
+    "rich-click>=1.7",
 ]
 doc = [
     "anyio>=4.0",
@@ -325,6 +334,7 @@ vertebra-mysql = { path = "src/rs/vertebra-mysql", editable = true }
 vertebra-oracle = { path = "src/rs/vertebra-oracle", editable = true }
 vertebra-postgres = { path = "src/rs/vertebra-postgres", editable = true }
 vertebra-redis = { path = "src/rs/vertebra-redis", editable = true }
+vertebra-server = { path = "src/rs/vertebra-http", editable = true }
 vertebra-spanner = { path = "src/rs/vertebra-spanner", editable = true }
 vertebra-sqlite = { path = "src/rs/vertebra-sqlite", editable = true }
 vertebra-storage = { path = "src/rs/vertebra-storage", editable = true }
@@ -341,14 +351,23 @@ include = [
     { path = "src/rs/Cargo.toml", format = "sdist" },
     { path = "src/rs/Cargo.lock", format = "sdist" },
     { path = "src/rs/vertebra-*/**/*", format = "sdist" },
-    { path = "src/py/vertebra/server/_js/bundle/**/*", format = ["sdist", "wheel"] },
-    { path = "src/py/vertebra/framework/assets/*", format = ["sdist", "wheel"] },
-    { path = "src/py/vertebra/bin/*", format = "wheel" },
+    { path = "src/py/vertebra/server/_js/bundle/**/*", format = "sdist" },
+    { path = "src/py/vertebra/framework/assets/*", format = "sdist" },
 ]
 exclude = [
     { path = "src/py/vertebra/*.so", format = ["sdist", "wheel"] },
     { path = "src/py/vertebra/*.pyd", format = ["sdist", "wheel"] },
     { path = "src/py/vertebra/*.dylib", format = ["sdist", "wheel"] },
+    { path = "src/py/vertebra/__main__.py", format = "wheel" },
+    { path = "src/py/vertebra/framework/**/*", format = "wheel" },
+    { path = "src/py/vertebra/server/**/*", format = "wheel" },
+    { path = "src/py/vertebra/cli/**/*", format = "wheel" },
+    { path = "src/py/vertebra/supervisor/**/*", format = "wheel" },
+    { path = "src/py/vertebra/agent/**/*", format = "wheel" },
+    { path = "src/py/vertebra/build/**/*", format = "wheel" },
+    { path = "src/py/vertebra/testing/**/*", format = "wheel" },
+    { path = "src/py/vertebra/extensions/**/*", format = "wheel" },
+    { path = "src/py/vertebra/bin/**/*", format = "wheel" },
     { path = "src/py/vertebra/_bigquery.pyi", format = "wheel" },
     { path = "src/py/vertebra/_bundler.pyi", format = "wheel" },
     { path = "src/py/vertebra/_databricks.pyi", format = "wheel" },
@@ -645,6 +664,21 @@ replace = 'vertebra-sybase=={new_version}'
 filename = "pyproject.toml"
 search = 'vertebra-valkey=={current_version}'
 replace = 'vertebra-valkey=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "pyproject.toml"
+search = 'vertebra-server=={current_version}'
+replace = 'vertebra-server=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'version = "{current_version}"'
+replace = 'version = "{new_version}"'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-http/pyproject.toml"
+search = 'vertebra-core=={current_version}'
+replace = 'vertebra-core=={new_version}'
 
 [[tool.bumpversion.files]]
 filename = "src/py/vertebra/__init__.py"

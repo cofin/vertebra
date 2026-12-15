@@ -48,7 +48,7 @@ COMPANION_PACKAGES: tuple[str, ...] = (
     "mongodb",
     "sybase",
 )
-ALL_PACKAGES: tuple[str, ...] = ("core", *COMPANION_PACKAGES)
+ALL_PACKAGES: tuple[str, ...] = ("core", "server", *COMPANION_PACKAGES)
 SDIST_VERIFIED_PACKAGES: tuple[str, ...] = (
     "bigquery",
     "bundler",
@@ -112,7 +112,7 @@ def build_ci_distributions(
         env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
     env.setdefault("CARGO_INCREMENTAL", "0")
 
-    if with_server and "core" in packages:
+    if with_server and "core" in packages and "server" not in packages:
         target = ServerBinaryTarget.from_host()
         builder = ServerBinaryBuilder(repo_root=resolved_root, target=target)
         builder.build(
@@ -149,7 +149,8 @@ def build_ci_distributions(
         for pkg in packages:
             if pkg not in SDIST_VERIFIED_PACKAGES:
                 continue
-            crate_dir = resolved_root / "src" / "rs" / f"vertebra-{pkg}"
+            crate_dir_name = "vertebra-http" if pkg == "server" else f"vertebra-{pkg}"
+            crate_dir = resolved_root / "src" / "rs" / crate_dir_name
             pkg_sdist_out = sdist_dir / pkg
             sdist_path = build_dist(resolved_root, crate_dir, pkg_sdist_out, kind="sdist")
             dest = sdist_dir / sdist_path.name
@@ -169,16 +170,23 @@ def stage_wheel_binaries(
     for wheel_path in wheel_paths:
         with zipfile.ZipFile(wheel_path) as archive:
             for member in archive.namelist():
-                if not member.startswith("vertebra/"):
+                if member.endswith("/"):
                     continue
-                relative = member.removeprefix("vertebra/")
-                if not relative or relative.endswith("/"):
+                destination: Path | None = None
+                if member.startswith("vertebra/"):
+                    relative = member.removeprefix("vertebra/")
+                    if not relative:
+                        continue
+                    is_native = "/" not in relative and relative.endswith(NATIVE_SUFFIXES)
+                    is_server_bin = relative in {"bin/vertebra-server", "bin/vertebra-server.exe"}
+                    if is_native or is_server_bin:
+                        destination = package_dir / relative
+                elif ".data/scripts/" in member:
+                    script_name = Path(member).name
+                    if script_name in {"vertebra-server", "vertebra-server.exe"}:
+                        destination = package_dir / "bin" / script_name
+                if destination is None:
                     continue
-                is_native = "/" not in relative and relative.endswith(NATIVE_SUFFIXES)
-                is_server_bin = relative in {"bin/vertebra-server", "bin/vertebra-server.exe"}
-                if not (is_native or is_server_bin):
-                    continue
-                destination = package_dir / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(member) as src, destination.open("wb") as dst:
                     shutil.copyfileobj(src, dst)
@@ -246,11 +254,17 @@ def verify_prebuilt_wheels(
     """Run archive, linkage, isolation, and ``vtb run`` smoke verification against prebuilt distributions."""
     resolved_root = repo_root.resolve()
     core_wheel = _find_single_archive(wheel_dir, "vertebra_core-*.whl")
+    server_wheel = _find_single_archive(wheel_dir, "vertebra_server-*.whl")
+    verify_wheels.verify_slim_core_wheel(core_wheel)
+    verify_wheels.verify_server_wheel(server_wheel, core_wheel)
+    sys.stdout.write("Verified slim vertebra-core and vertebra-server wheel split.\n")
+
     for companion_pkg in verify_wheels.COMPANION_SPECS:
         verify_wheels.verify_companion_package(
             companion_pkg,
             repo_root=resolved_root,
             core_wheel=core_wheel,
+            server_wheel=server_wheel,
             wheel_dir=wheel_dir,
             sdist_dir=sdist_dir,
         )
@@ -267,7 +281,7 @@ def verify_prebuilt_wheels(
         sys.stdout.write(f"Verified standalone vertebra-{standalone_pkg} wheel layout.\n")
 
     if smoke_vtb:
-        _run_vtb_smoke(resolved_root, core_wheel, wheel_dir)
+        _run_vtb_smoke(resolved_root, core_wheel, server_wheel)
 
 
 def main(argv: "Sequence[str] | None" = None) -> int:
@@ -354,7 +368,8 @@ def _maturin_build_command(
     if skip_auditwheel and sys.platform.startswith("linux"):
         cmd.extend(["--auditwheel", "skip"])
     if package != "core":
-        manifest = repo_root / "src" / "rs" / f"vertebra-{package}" / "Cargo.toml"
+        crate_dir_name = "vertebra-http" if package == "server" else f"vertebra-{package}"
+        manifest = repo_root / "src" / "rs" / crate_dir_name / "Cargo.toml"
         cmd.extend(["--manifest-path", str(manifest)])
     if package == "mysql" and profile == "dev":
         cmd.extend(["--features", "test-server"])
@@ -369,7 +384,7 @@ def _find_single_archive(directory: Path, pattern: str) -> Path:
     return matches[-1]
 
 
-def _run_vtb_smoke(repo_root: Path, core_wheel: Path, wheel_dir: Path) -> None:
+def _run_vtb_smoke(repo_root: Path, core_wheel: Path, server_wheel: Path) -> None:
     uv_bin = shutil.which("uv")
     if uv_bin is None:
         msg = "`uv` executable not found on PATH for vtb smoke verification"
@@ -382,7 +397,7 @@ def _run_vtb_smoke(repo_root: Path, core_wheel: Path, wheel_dir: Path) -> None:
         py_bin = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         vtb_bin = venv_dir / ("Scripts/vtb.exe" if os.name == "nt" else "bin/vtb")
         subprocess.run(
-            [uv_bin, "pip", "install", "--python", str(py_bin), str(core_wheel)],
+            [uv_bin, "pip", "install", "--python", str(py_bin), str(core_wheel), str(server_wheel)],
             cwd=repo_root,
             check=True,
         )
@@ -392,8 +407,6 @@ def _run_vtb_smoke(repo_root: Path, core_wheel: Path, wheel_dir: Path) -> None:
                 str(repo_root / "tools" / "scripts" / "smoke_vtb_run.py"),
                 "--vtb",
                 str(vtb_bin),
-                "--wheel-dir",
-                str(wheel_dir),
                 "--workdir",
                 str(workdir),
             ],
@@ -425,7 +438,7 @@ def _parse_args(argv: "Sequence[str] | None" = None) -> argparse.Namespace:
     install_parser.add_argument("--python", type=Path, default=None)
     install_parser.add_argument("--no-stage-editable", action="store_true")
 
-    verify_parser = subparsers.add_parser("verify", help="Verify all 17 prebuilt wheels and isolation contracts.")
+    verify_parser = subparsers.add_parser("verify", help="Verify all 18 prebuilt wheels and isolation contracts.")
     verify_parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     verify_parser.add_argument("--wheel-dir", type=Path, required=True)
     verify_parser.add_argument("--sdist-dir", type=Path, required=True)

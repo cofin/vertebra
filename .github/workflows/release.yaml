@@ -129,7 +129,7 @@ jobs:
           if-no-files-found: error
 
   build_core_canary:
-    name: Build core canary on ${{ matrix.platform.os }} (${{ matrix.platform.arch }})
+    name: Build core and server canary on ${{ matrix.platform.os }} (${{ matrix.platform.arch }})
     needs: [validate_release_manifest, build_ts]
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 90
@@ -148,6 +148,15 @@ jobs:
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
+      CIBW_BUILD: "cp312-* cp313-* cp314-* cp314t-* cp315-* cp315t-*"
+      CIBW_SKIP: "*-musllinux_*"
+      CIBW_ARCHS_MACOS: ${{ inputs.include_macos_x86_64 && 'x86_64 arm64' || 'arm64' }}
+      CIBW_ARCHS_LINUX: ${{ matrix.platform.arch }}
+      CIBW_ARCHS_WINDOWS: ${{ matrix.platform.arch }}
+      CIBW_CONTAINER_ENGINE_LINUX: "docker; create_args: -v ${{ runner.temp }}/cibw-cargo/registry:/root/.cargo/registry -v ${{ runner.temp }}/cibw-cargo/git:/root/.cargo/git -v ${{ runner.temp }}/cibw-cargo/bin:/root/.cargo/bin -v ${{ runner.temp }}/cibw-rustup:/root/.rustup -v ${{ runner.temp }}/cibw-target:/tmp/cibw-target -v ${{ runner.temp }}/cibw-bin:/tmp/cibw-bin"
+      CIBW_BEFORE_ALL_LINUX: "([ -x /root/.cargo/bin/cargo ] || curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable)"
+      CIBW_ENVIRONMENT_LINUX: 'PATH="/tmp/cibw-bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="/tmp/cibw-target" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0"'
+      CIBW_ENVIRONMENT_PASS_LINUX: "RUSTC_WRAPPER AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_KEY_PREFIX SCCACHE_GCS_BUCKET SCCACHE_GCS_KEY_PREFIX SCCACHE_GCS_RW_MODE"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -215,37 +224,36 @@ jobs:
           python-version: "3.12"
           save-cache: false
 
-      - name: Build core wheels
+      - name: Build slim core wheels
         uses: pypa/cibuildwheel@v4.3.5
         with:
           package-dir: .
           output-dir: wheelhouse
         env:
-          CIBW_BUILD: "cp312-* cp313-* cp314-* cp314t-* cp315-* cp315t-*"
-          CIBW_SKIP: "*-musllinux_*"
-          CIBW_ARCHS_MACOS: ${{ inputs.include_macos_x86_64 && 'x86_64 arm64' || 'arm64' }}
-          CIBW_ARCHS_LINUX: ${{ matrix.platform.arch }}
-          CIBW_ARCHS_WINDOWS: ${{ matrix.platform.arch }}
-          CIBW_CONTAINER_ENGINE_LINUX: "docker; create_args: -v ${{ runner.temp }}/cibw-cargo/registry:/root/.cargo/registry -v ${{ runner.temp }}/cibw-cargo/git:/root/.cargo/git -v ${{ runner.temp }}/cibw-cargo/bin:/root/.cargo/bin -v ${{ runner.temp }}/cibw-rustup:/root/.rustup -v ${{ runner.temp }}/cibw-target:/tmp/cibw-target -v ${{ runner.temp }}/cibw-bin:/tmp/cibw-bin"
-          CIBW_BEFORE_ALL_LINUX: >-
-            ([ -x /root/.cargo/bin/cargo ] || curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable)
-            && (command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh)
-            && uv python install 3.12 3.13 3.14 3.14t 3.15 3.15t
-          CIBW_ENVIRONMENT_LINUX: 'PATH="/tmp/cibw-bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="/tmp/cibw-target" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0"'
-          CIBW_ENVIRONMENT_PASS_LINUX: "RUSTC_WRAPPER AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_KEY_PREFIX SCCACHE_GCS_BUCKET SCCACHE_GCS_KEY_PREFIX SCCACHE_GCS_RW_MODE"
-          CIBW_BEFORE_BUILD: "python {package}/tools/scripts/build_server_binary.py build --repo-root {package}"
-          CIBW_BEFORE_BUILD_LINUX: "python {package}/tools/scripts/build_server_binary.py build --repo-root {package} --no-target-triple"
-          CIBW_BEFORE_BUILD_WINDOWS: "python {package}/tools/scripts/build_server_binary.py build --repo-root {package} --no-target-triple"
-          CIBW_REPAIR_WHEEL_COMMAND_LINUX: "python {package}/tools/scripts/build_server_binary.py repair --repo-root {package} -w {dest_dir} {wheel}"
-          CIBW_REPAIR_WHEEL_COMMAND_MACOS: "python {package}/tools/scripts/build_server_binary.py repair --repo-root {package} -w {dest_dir} {wheel}"
+          CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: "delvewheel repair --namespace-pkg vertebra -w {dest_dir} -v {wheel}"
+          CIBW_TEST_ENVIRONMENT: "PIP_NO_DEPS=1"
           CIBW_TEST_COMMAND: >-
             python -I -c "import importlib; module = importlib.import_module('vertebra._vertebra');
             assert all(hasattr(module, name) for name in 'ArrowCursor DatabaseError'.split());
             print(module.__file__)"
 
+      - name: Build server wheels
+        uses: pypa/cibuildwheel@v4.3.5
+        with:
+          package-dir: src/rs/vertebra-http
+          output-dir: wheelhouse
+        env:
+          CIBW_REPAIR_WHEEL_COMMAND_LINUX: "auditwheel repair -w {dest_dir} --exclude 'libpython*.so*' {wheel}"
+          CIBW_REPAIR_WHEEL_COMMAND_MACOS: "delocate-wheel --require-archs {delocate_archs} -w {dest_dir} -v --exclude libpython --ignore-missing-dependencies {wheel}"
+          CIBW_TEST_ENVIRONMENT: "PIP_NO_DEPS=1"
+          CIBW_TEST_COMMAND: >-
+            python -I -c "import pathlib, shutil, sysconfig;
+            assert shutil.which('vertebra-server') or (pathlib.Path(sysconfig.get_path('scripts')) / 'vertebra-server').exists() or (pathlib.Path(sysconfig.get_path('scripts')) / 'vertebra-server.exe').exists();
+            print('server ok')"
+
       - uses: actions/upload-artifact@v7
         with:
-          name: cibw-wheels-${{ matrix.platform.os }}-core
+          name: cibw-wheels-${{ matrix.platform.os }}-core-server
           path: ./wheelhouse/*.whl
           retention-days: 7
           if-no-files-found: error
@@ -513,6 +521,7 @@ jobs:
       - name: Build source distributions
         run: |
           uv build --sdist --out-dir dist
+          uv build "src/rs/vertebra-http" --sdist --out-dir dist
           for package in bigquery bundler databricks db2 duckdb mongodb mssql mysql oracle postgres redis spanner sqlite storage sybase valkey; do
             uv build "src/rs/vertebra-$package" --sdist --out-dir dist
           done
@@ -524,7 +533,7 @@ jobs:
           if-no-files-found: error
 
   test_wheels:
-    name: Smoke test core and optional wheels on ${{ matrix.os }}
+    name: Smoke test core, server, and optional wheels on ${{ matrix.os }}
     needs: [build_core_canary, build_wheels, build_sdist]
     runs-on: ${{ matrix.os }}
     strategy:
@@ -548,19 +557,20 @@ jobs:
         with:
           python-version: "3.12"
           save-cache: false
-      - name: Install core and optional wheels
+      - name: Install core, server, and optional wheels
         shell: bash
         run: |
           version=$(uv run --no-project --python 3.12 python -c "from pathlib import Path; print(next(Path('dist').glob('vertebra_core-*.whl')).name.split('-')[1])")
           uv venv --managed-python --python 3.12 "$RUNNER_TEMP/wheel-smoke"
           py_bin="$RUNNER_TEMP/wheel-smoke/${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}"
-          uv pip install --python "$py_bin" --no-index --no-deps --find-links "$GITHUB_WORKSPACE/dist" vertebra-core vertebra-bigquery vertebra-bundler vertebra-databricks vertebra-db2 vertebra-duckdb vertebra-mongodb vertebra-mssql vertebra-mysql vertebra-oracle vertebra-postgres vertebra-redis vertebra-spanner vertebra-sqlite vertebra-storage vertebra-sybase vertebra-valkey
-          uv pip install --python "$py_bin" --only-binary :all: --find-links "$GITHUB_WORKSPACE/dist" "vertebra-core[bigquery,bundler,databricks,db2,duckdb,mongodb,mssql,mysql,oracle,postgres,redis,spanner,sqlite,storage,sybase,valkey]==$version"
-      - name: Smoke test wheel-installed vtb run
+          uv pip install --python "$py_bin" --no-index --no-deps --find-links "$GITHUB_WORKSPACE/dist" vertebra-core vertebra-server vertebra-bigquery vertebra-bundler vertebra-databricks vertebra-db2 vertebra-duckdb vertebra-mongodb vertebra-mssql vertebra-mysql vertebra-oracle vertebra-postgres vertebra-redis vertebra-spanner vertebra-sqlite vertebra-storage vertebra-sybase vertebra-valkey
+          uv pip install --python "$py_bin" --only-binary :all: --find-links "$GITHUB_WORKSPACE/dist" "vertebra-core[bigquery,bundler,databricks,db2,duckdb,mongodb,mssql,mysql,oracle,postgres,redis,server,spanner,sqlite,storage,sybase,valkey]==$version"
+      - name: Verify core/server wheel split and smoke test vtb run
         shell: bash
         run: |
           vtb_bin="$RUNNER_TEMP/wheel-smoke/${{ runner.os == 'Windows' && 'Scripts/vtb.exe' || 'bin/vtb' }}"
-          uv run --no-project --python 3.12 --with "msgspec>=0.23.0" python tools/scripts/smoke_vtb_run.py --vtb "$vtb_bin" --wheel-dir dist --workdir "$RUNNER_TEMP/vtb-smoke-app"
+          PYTHONPATH="src/py:." uv run --no-project --python 3.12 --with "msgspec>=0.23.0" python tools/scripts/verify_wheels.py --package server --wheel-dir dist
+          uv run --no-project --python 3.12 --with "msgspec>=0.23.0" python tools/scripts/smoke_vtb_run.py --vtb "$vtb_bin" --workdir "$RUNNER_TEMP/vtb-smoke-app"
       - name: Check installed namespace and native exports
         if: matrix.os == 'ubuntu-latest'
         shell: bash
@@ -573,7 +583,11 @@ jobs:
           import sys
 
           import vertebra
+          import vertebra.cli
+          import vertebra.framework
+          import vertebra.server
           from vertebra import _vertebra
+          assert importlib.metadata.version("vertebra-server") == vertebra.__version__
 
           for name, exports in {
               "bigquery": ("SyncBigQueryClient", "AsyncBigQueryClient"),
@@ -799,6 +813,7 @@ jobs:
       matrix:
         package:
           - core
+          - server
           - bigquery
           - bundler
           - databricks

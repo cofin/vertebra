@@ -6,6 +6,7 @@ Manages the lifecycle of the Rust HTTP server binary.
 import contextlib
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -67,15 +68,24 @@ def resolve_shutdown_timeout_ms(
 
 
 def is_packaged_server_binary(binary: str | Path) -> bool:
-    """Return True when ``binary`` resolves inside ``<vertebra>/bin`` without explicit env override."""
+    """Return True when ``binary`` resolves inside ``<vertebra>/bin`` or Python ``scripts`` without env override."""
     if os.getenv("VERTEBRA_SERVER_BINARY"):
         return False
-    pkg_bin_dir = (Path(__file__).resolve().parent.parent / "bin").resolve()
     try:
         resolved = Path(binary).resolve()
     except OSError:
         return False
-    return resolved.is_relative_to(pkg_bin_dir)
+    pkg_bin_dir = (Path(__file__).resolve().parent.parent / "bin").resolve()
+    if resolved.is_relative_to(pkg_bin_dir):
+        return True
+    scripts_dir = sysconfig.get_path("scripts")
+    if scripts_dir:
+        try:
+            resolved_scripts = Path(scripts_dir).resolve()
+        except OSError:
+            return False
+        return resolved.is_relative_to(resolved_scripts)
+    return False
 
 
 class EmbeddedPythonRuntime(msgspec.Struct, frozen=True, gc=False):
@@ -304,11 +314,25 @@ def find_server_binary() -> str:
 
     for profile in ("release", "debug"):
         existing = [
-            candidate for target_dir in target_dirs if (candidate := target_dir / profile / "vertebra-server").exists()
+            candidate
+            for target_dir in target_dirs
+            for name in ("vertebra-server", "vertebra-server.exe")
+            if (candidate := target_dir / profile / name).exists()
         ]
         if existing:
             newest = max(existing, key=lambda candidate: candidate.stat().st_mtime_ns)
             return str(newest)
+
+    scripts_dir = sysconfig.get_path("scripts")
+    if scripts_dir:
+        for name in ("vertebra-server", "vertebra-server.exe"):
+            scripts_bin = Path(scripts_dir) / name
+            if scripts_bin.is_file():
+                return str(scripts_bin)
+
+    which_bin = shutil.which("vertebra-server")
+    if which_bin:
+        return which_bin
 
     msg = "Unable to locate vertebra-server binary. Please set VERTEBRA_SERVER_BINARY."
     raise SystemExit(msg)

@@ -46,6 +46,12 @@ sources:
   - id: pyproject-toml
     resource: repo:pyproject.toml
     title: "Root pyproject.toml [tool.uv.sources] and [zstandard] extra"
+  - id: server-pyproject-toml
+    resource: repo:src/rs/vertebra-http/pyproject.toml
+    title: "vertebra-server maturin bin manifest and server package ownership"
+  - id: vertebra-init-py
+    resource: repo:src/py/vertebra/__init__.py
+    title: "main_cli vtb fail-loud guard when vertebra-server is not installed"
   - id: bundler-npm-rs
     resource: repo:src/rs/vertebra-bundler/src/npm.rs
     title: "Native npm tarball bounds, atomic staging extraction, and verify_lockfile_satisfies"
@@ -87,6 +93,7 @@ sources:
 - Oxc transform diagnostics are checked through `transform_result.diagnostics` in both `bundler.rs` and `test_runner.rs`; `test_runner.rs` propagates bail on file-read, transpile, or init errors and recreates the QuickJS runtime and context on timeout, unsettled promises, or pending jobs [^bundler-rs] [^bundler-test-runner-rs].
 - `StdioIPCTransport` copies outgoing payloads before assigning integer `id`, rejects non-`int` response IDs (`type(req_id) is not int`), bounds write-lock acquisition and `stdin.drain()` by deadline, reads `stderr` in `4096`-byte chunks, and synchronizes post-spawn `self._closed` with `close()` [^ssr-ipc-py].
 - Inertia redirect headers percent-encode non-ASCII locations, and TypeScript `toRoute()` codegen ranks static routes ahead of parameterized routes ahead of catch-all routes [^inertia-redirects-py] [^codegen-ts-py].
+- Installing `vertebra-core` alone omits `framework`, `server`, `cli`, `supervisor`, `agent`, `build`, `testing`, `extensions`, and the `vertebra-server` binary; invoking `vtb` prints a `vertebra-server` install hint to stderr and exits `1` unless `vertebra-server` (or `vertebra-core[server]` / `vertebra-core[cli]`) is installed [^pyproject-toml] [^server-pyproject-toml] [^vertebra-init-py].
 <!-- truth: end -->
 
 ## Operational Boundaries
@@ -101,6 +108,7 @@ sources:
 - **`exports` Mode `env_vars` Rejection**: [`_validate_policy_support`](../../../../../src/py/vertebra/wasm/__init__.py)[^wasm-init-py] rejects `WASMSandboxPolicy(env_vars=...)` when a module is registered with Python `exports`, because those callables share the host process environment and have no WASI environment to scope. Wasmtime guests receive the variables through the `WasiConfig.env` setter and see none of the host environment.
 - **WebMCP Headless Confirmation Gate**: [`registerWebMCPTools`](../../../../../src/ts/vertebra-client/src/webmcp.ts)[^webmcp-ts] gates tools with `requiresConfirmation: true` through `resolveConfirmation`. Without an explicit `onConfirm: WebMCPConfirmationHandler` or a browser `globalThis.confirm` function, execution fails closed with `WebMCPConfirmationDeclinedError`, an `Error` subclass whose message is `WebMCP tool call '<name>' cancelled: user confirmation declined`.
 - **Release Git-Pin Check**: [`release.yaml`](../../../../../.github/workflows/release.yaml)[^release-yaml] runs `validate_release_manifest` before wheel and sdist builds, rejecting any `[tool.uv.sources]` git pin in [`pyproject.toml`](../../../../../pyproject.toml)[^pyproject-toml]. Both `sqlspec` (`>=0.75.0`) and `advanced-alchemy` (`>=1.13.0b5`) resolve from published PyPI specifiers with zero upstream git pins.
+- **Slim Core CLI & Server Split Boundary**: [`pyproject.toml`](../../../../../pyproject.toml)[^pyproject-toml] ships only `anyio` and `msgspec` with `vertebra-core` and excludes `framework/`, `server/`, `cli/`, `supervisor/`, `agent/`, `build/`, `testing/`, `extensions/`, and `bin/`. Because [`src/rs/vertebra-http/pyproject.toml`](../../../../../src/rs/vertebra-http/pyproject.toml)[^server-pyproject-toml] uses `maturin` `bindings = "bin"` (which forbids `[project.scripts]`), `vtb` routes through [`main_cli`](../../../../../src/py/vertebra/__init__.py)[^vertebra-init-py] and exits `1` with `"The 'vtb' CLI requires 'vertebra-server'. Install it with: pip install vertebra-server"` until `vertebra-server` is installed. Likewise, `vertebra-bundler` verifies its Python orchestrator (`vertebra/build/`) against `vertebra-server` rather than slim `vertebra-core`.
 - **`NODE_PATH` Scope Outside `frontend_root`**: [`export_static_spa`](../../../../../src/py/vertebra/build/spa.py)[^build-spa-py] prepends `<frontend_root>/node_modules` to `NODE_PATH` for its Bun subprocesses, so static and Tauri builds resolve frontend packages for sources outside `frontend_root`. The native `--target assets` bundler, `vtb js typecheck`, and `vtb js test` do not add that directory, so sources outside `frontend_root` resolve packages only from their own ancestor `node_modules/` directories there.
 - **Native npm, `tsgo`, QuickJS & SSR Bounds**: [`npm.rs`](../../../../../src/rs/vertebra-bundler/src/npm.rs)[^bundler-npm-rs] rejects invalid package name characters, non-`http`/`https` tarball URLs, downloads over `128 MiB`, and tarballs exceeding `50,000` entries; offline lockfile checks via `verify_lockfile_satisfies` do not refresh non-`latest` dist-tags. [`_typecheck.py`](../../../../../src/py/vertebra/build/typecheck.py)[^build-typecheck-py] leaves `TSGO_CHECKSUMS = {}` so managed downloads require caller-supplied SHA-256 digests. [`test_runner.rs`](../../../../../src/rs/vertebra-bundler/src/test_runner.rs)[^bundler-test-runner-rs] recreates the QuickJS runtime and context after timeouts or unsettled jobs, and [`_ipc.py`](../../../../../src/py/vertebra/framework/frontend/ssr/_ipc.py)[^ssr-ipc-py] closes newly spawned child processes if `close()` races with startup.
 
@@ -114,6 +122,8 @@ Related domain capabilities live in [Frontend Bundler, Codegen & Client SDK Doma
 [^webmcp-ts]: `src/ts/vertebra-client/src/webmcp.ts` — WebMCP fail-closed `requiresConfirmation` execution gate.
 [^release-yaml]: `.github/workflows/release.yaml` — Release workflow `validate_release_manifest` git-pin blocker.
 [^pyproject-toml]: `pyproject.toml` — Root `pyproject.toml` `[tool.uv.sources]` and `[zstandard]` extra.
+[^server-pyproject-toml]: `src/rs/vertebra-http/pyproject.toml` — `vertebra-server` maturin `bin` manifest and server package ownership.
+[^vertebra-init-py]: `src/py/vertebra/__init__.py` — `main_cli` `vtb` fail-loud guard when `vertebra-server` is not installed.
 [^bundler-npm-rs]: `src/rs/vertebra-bundler/src/npm.rs` — Native npm tarball bounds, atomic staging extraction, and `verify_lockfile_satisfies`.
 [^bundler-test-runner-rs]: `src/rs/vertebra-bundler/src/test_runner.rs` — Embedded Oxc transform diagnostics and QuickJS runtime/context reset.
 [^build-typecheck-py]: `src/py/vertebra/build/typecheck.py` — Managed `tsgo` checksum table defaulting empty (fail-closed).

@@ -365,15 +365,29 @@ sybase-test:                                        ## Run vertebra-sybase Rust 
 	@echo "${OK} Sybase tests passed"
 
 .PHONY: core-wheel-check
-core-wheel-check:                                   ## Build relocatable vertebra-server + vertebra-core wheel and smoke test vtb run
+core-wheel-check:                                   ## Build lean vertebra-core wheel and verify slim core isolation
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@rm -rf /tmp/vtb-core-wheel /tmp/vtb-core-smoke-venv /tmp/vtb-core-smoke-app
-	@uv run --no-sync python tools/scripts/build_server_binary.py build
-	@uv build --wheel --out-dir /tmp/vtb-core-wheel
+	@rm -rf /tmp/vtb-core-wheel /tmp/vtb-core-smoke-venv
+	@uv build . --wheel --no-build-isolation --out-dir /tmp/vtb-core-wheel
+	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/verify_wheels.py --package core --wheel-dir /tmp/vtb-core-wheel
 	@uv venv --python 3.12 /tmp/vtb-core-smoke-venv
 	@uv pip install --python /tmp/vtb-core-smoke-venv/bin/python /tmp/vtb-core-wheel/vertebra_core-*.whl
-	@uv run --no-sync python tools/scripts/smoke_vtb_run.py --vtb /tmp/vtb-core-smoke-venv/bin/vtb --wheel-dir /tmp/vtb-core-wheel --workdir /tmp/vtb-core-smoke-app
-	@echo "${OK} Core wheel and vtb run smoke verified"
+	@if /tmp/vtb-core-smoke-venv/bin/vtb --help >/dev/null 2>&1; then echo "${ERROR} Expected vtb to fail without vertebra-server"; exit 1; fi
+	@rm -rf /tmp/vtb-core-wheel /tmp/vtb-core-smoke-venv
+	@echo "${OK} Core wheel isolation verified"
+
+.PHONY: server-wheel-check
+server-wheel-check:                                 ## Build vertebra-core + vertebra-server wheels and smoke test vtb run
+	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
+	@rm -rf /tmp/vtb-server-wheel /tmp/vtb-server-smoke-venv /tmp/vtb-server-smoke-app
+	@uv build . --wheel --no-build-isolation --out-dir /tmp/vtb-server-wheel
+	@uv build src/rs/vertebra-http --wheel --no-build-isolation --out-dir /tmp/vtb-server-wheel
+	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/verify_wheels.py --package server --wheel-dir /tmp/vtb-server-wheel
+	@uv venv --python 3.12 /tmp/vtb-server-smoke-venv
+	@uv pip install --python /tmp/vtb-server-smoke-venv/bin/python /tmp/vtb-server-wheel/vertebra_core-*.whl /tmp/vtb-server-wheel/vertebra_server-*.whl
+	@uv run --no-sync python tools/scripts/smoke_vtb_run.py --vtb /tmp/vtb-server-smoke-venv/bin/vtb --workdir /tmp/vtb-server-smoke-app
+	@rm -rf /tmp/vtb-server-wheel /tmp/vtb-server-smoke-venv /tmp/vtb-server-smoke-app
+	@echo "${OK} Server wheel and vtb run smoke verified"
 
 .PHONY: $(addsuffix -wheel-check,$(EXTENSIONS))
 $(addsuffix -wheel-check,$(EXTENSIONS)): %-wheel-check: ## Build and verify one companion wheel (PKG-wheel-check)
@@ -727,4 +741,4 @@ _release-finish:
 	@echo "  2. Commit: git commit -S -am 'chore(release): bump to v$$version'"
 	@echo "  3. Push the branch and open a pull request"
 	@echo "  4. After it merges, publish: gh release create v$$version --target main --generate-notes$$prerelease --title v$$version"
-	@echo "     The Release workflow builds every wheel and publishes all 16 packages to PyPI"
+	@echo "     The Release workflow builds every wheel and publishes all 18 packages to PyPI"

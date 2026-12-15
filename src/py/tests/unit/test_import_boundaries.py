@@ -204,6 +204,53 @@ def test_top_level_packages_do_not_import_upward() -> None:
     assert _UPWARD_IMPORT_ALLOWLIST - matched == set()
 
 
+def test_postgres_driver_imports_clear_of_framework_server_and_cli_deps() -> None:
+    """Importing ``vertebra.db.adapters.postgres.driver`` loads no server/framework/CLI packages or deps."""
+    forbidden_prefixes = (
+        "vertebra.framework",
+        "vertebra.server",
+        "vertebra.cli",
+        "vertebra.supervisor",
+        "vertebra.extensions",
+        "vertebra.agent",
+        "vertebra.build",
+        "yaml",
+        "rich",
+        "rich_click",
+    )
+    code = (
+        "import importlib, sys\n"
+        f"forbidden = {forbidden_prefixes!r}\n"
+        "importlib.import_module('vertebra.db.adapters.postgres.driver')\n"
+        "loaded = sorted(\n"
+        "    name for name, mod in sys.modules.items()\n"
+        "    if mod is not None and any(name == p or name.startswith(f'{p}.') for p in forbidden)\n"
+        ")\n"
+        "assert not loaded, f'Unexpected modules loaded by postgres driver: {loaded}'\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+
+
+def test_broker_extension_imports_clear_of_framework_and_server() -> None:
+    """Importing ``vertebra.extensions.broker`` avoids framework/server while ``BrokerPlugin`` resolves lazily."""
+    forbidden_prefixes = ("vertebra.framework", "vertebra.server")
+    code = (
+        "import importlib, sys\n"
+        f"forbidden = {forbidden_prefixes!r}\n"
+        "broker = importlib.import_module('vertebra.extensions.broker')\n"
+        "loaded = sorted(\n"
+        "    name for name, mod in sys.modules.items()\n"
+        "    if mod is not None and any(name == p or name.startswith(f'{p}.') for p in forbidden)\n"
+        ")\n"
+        "assert not loaded, f'Unexpected framework/server modules loaded by broker: {loaded}'\n"
+        "plugin_cls = broker.BrokerPlugin\n"
+        "assert plugin_cls.__name__ == 'BrokerPlugin'\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+
+
 def _module_name_for_path(py_file: Path) -> str:
     """Convert a Python source path under ``src/py`` into a dotted module name."""
     parts = list(py_file.relative_to(_SRC_PY_ROOT).with_suffix("").parts)
