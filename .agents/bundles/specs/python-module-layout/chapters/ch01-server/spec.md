@@ -17,7 +17,7 @@ planning_degraded_reason: null
 plan_revision: 2
 plan_commit: "85a6ab7"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: b5fe7c22
 created_at: "2026-12-15T01:45:14Z"
 tags:
   - python-layout
@@ -181,10 +181,10 @@ Two existing `__pycache__` artifacts in `src/py/vertebra/server/` (`_responses` 
 
 ## 5. Implementation Plan
 
-- [x] `ch01:t01` — Create `move-map.json` with all 36 `ch01-server` rows and build `.agents/scratch/rewrite_layout.py` (tasks/t01-move-map-and-rewrite-script.md)
-- [x] `ch01:t02` — Execute `rewrite_layout.py --chapter ch01-server --apply`, create docstring-only subpackage `__init__.py` files, and update `server` package roots (tasks/t02-move-server-cli-and-init-exports.md)
-- [x] `ch01:t03` — Switch external `vertebra.supervisor._supervisor` importers to `vertebra.supervisor` while keeping `supervisor/_worker.py` intact (tasks/t03-switch-supervisor-external-callers.md)
-- [x] `ch01:t04` — Finalize Rust module strings and `pyproject.toml` ignores, rebuild with `make dev`, verify zero old paths, and pass Chapter 01 checks (tasks/t04-rust-strings-pyproject-and-verify.md)
+- [x] [b5fe7c2] `ch01:t01` — Create `move-map.json` with all 36 `ch01-server` rows and build `.agents/scratch/rewrite_layout.py` (tasks/t01-move-map-and-rewrite-script.md)
+- [x] [b5fe7c2] `ch01:t02` — Execute `rewrite_layout.py --chapter ch01-server --apply`, create docstring-only subpackage `__init__.py` files, and update `server` package roots (tasks/t02-move-server-cli-and-init-exports.md)
+- [x] [b5fe7c2] `ch01:t03` — Switch external `vertebra.supervisor._supervisor` importers to `vertebra.supervisor` while keeping `supervisor/_worker.py` intact (tasks/t03-switch-supervisor-external-callers.md)
+- [x] [b5fe7c2] `ch01:t04` — Finalize Rust module strings and `pyproject.toml` ignores, rebuild with `make dev`, verify zero old paths, and pass Chapter 01 checks (tasks/t04-rust-strings-pyproject-and-verify.md)
 
 ### Chapter Check
 

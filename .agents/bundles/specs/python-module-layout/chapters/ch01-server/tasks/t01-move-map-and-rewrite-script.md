@@ -23,7 +23,7 @@ plan_commit: "85a6ab7"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b5fe7c22
 sources:
   - id: ch01-spec
     resource: "repo:.agents/bundles/specs/python-module-layout/chapters/ch01-server/spec.md"
