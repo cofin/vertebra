@@ -1,7 +1,8 @@
-"""Shared zero-sidecar GCP mTLS dialer primitives for Cloud SQL and AlloyDB."""
+"""Shared cloud database token auth, HTTP validation, retry, and TLS dialer primitives."""
 
 import asyncio
 import inspect
+import ipaddress
 import logging
 import math
 import os
@@ -10,14 +11,20 @@ import socket
 import ssl
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
+import weakref
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, ClassVar, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 import anyio
+import msgspec
+from anyio.lowlevel import RunVar
 
 import vertebra._vertebra as _native_vertebra
 from vertebra._vertebra import (
@@ -33,19 +40,45 @@ from vertebra._vertebra import (
 )
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, MissingDependencyError
 
+if TYPE_CHECKING:
+    from http.client import HTTPMessage
+    from typing import IO
+
 __all__ = (
+    "AZURE_MSSQL_SCOPE",
+    "AZURE_MYSQL_SCOPE",
+    "AZURE_POSTGRES_SCOPE",
+    "AZURE_REDIS_SCOPE",
     "DEFAULT_CONNECTOR_RETRY_COUNT",
     "DEFAULT_CONNECTOR_RETRY_DELAY",
     "DEFAULT_CONNECTOR_RETRY_MAX_DELAY",
     "VALID_GCP_IP_TYPES",
+    "_AWS_IPV6_METADATA_NETWORK",
+    "DatabaseTokenProvider",
     "EphemeralCertBundle",
+    "TokenSnapshot",
     "_AsyncTokenDialerMixin",
     "_BaseGCPDialer",
+    "_BaseTokenDialerMixin",
+    "_CredentialResponseRejectedError",
     "_SyncTokenDialerMixin",
+    "_TokenCacheSlot",
+    "_normalize_host",
+    "_parse_iso8601_timestamp",
+    "_read_credential_response",
+    "_read_secret_token_file",
+    "_reject_awaitable",
+    "_require_https_unless_loopback",
+    "_resolve_snapshot_async",
+    "_resolve_snapshot_sync",
+    "_should_bypass_proxy",
+    "_strip_url_scheme",
+    "_validate_http_url",
     "build_verify_full_tls_context",
     "calculate_connector_backoff_seconds",
     "format_dialer_url_host",
     "generate_ephemeral_keypair",
+    "is_loopback_host",
     "is_transient_connector_error",
     "parse_connector_retry_count",
     "parse_connector_retry_delay",
@@ -54,10 +87,416 @@ __all__ = (
     "validate_dialer_port",
 )
 
+AZURE_POSTGRES_SCOPE: Final[str] = "https://ossrdbms-aad.database.windows.net/.default"
+AZURE_MYSQL_SCOPE: Final[str] = "https://ossrdbms-aad.database.windows.net/.default"
+AZURE_MSSQL_SCOPE: Final[str] = "https://database.windows.net/.default"
+AZURE_REDIS_SCOPE: Final[str] = "https://redis.azure.com/.default"
+
 VALID_GCP_IP_TYPES: Final[frozenset[str]] = frozenset({"PUBLIC", "PRIVATE", "PSC"})
 DEFAULT_CONNECTOR_RETRY_COUNT: Final[int] = 3
 DEFAULT_CONNECTOR_RETRY_DELAY: Final[float] = 0.5
 DEFAULT_CONNECTOR_RETRY_MAX_DELAY: Final[float] = 5.0
+
+logger = logging.getLogger("vertebra.db.cloud")
+
+_MAX_CREDENTIAL_RESPONSE_BYTES: Final[int] = 1024 * 1024
+_AWS_IPV6_METADATA_NETWORK: Final[ipaddress.IPv6Network] = ipaddress.IPv6Network("fd00:ec2::/32")
+
+_SYSTEM_RANDOM: Final[secrets.SystemRandom] = secrets.SystemRandom()
+_MAX_CONNECTOR_ERROR_DEPTH: Final[int] = 8
+_TRANSIENT_HTTP_STATUS_CODES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
+_TRANSIENT_GAI_ERRNOS: Final[frozenset[int]] = frozenset(
+    code for name in ("EAI_AGAIN",) if isinstance((code := getattr(socket, name, None)), int)
+)
+_TRANSIENT_GRPC_STATUS_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "ABORTED",
+        "DEADLINE_EXCEEDED",
+        "RESOURCE_EXHAUSTED",
+        "UNAVAILABLE",
+    }
+)
+_PERMANENT_GRPC_STATUS_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "ALREADY_EXISTS",
+        "CANCELLED",
+        "DATA_LOSS",
+        "FAILED_PRECONDITION",
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "OUT_OF_RANGE",
+        "PERMISSION_DENIED",
+        "UNAUTHENTICATED",
+        "UNIMPLEMENTED",
+    }
+)
+_PERMANENT_API_CORE_ERROR_NAMES: Final[tuple[str, ...]] = (
+    "AlreadyExists",
+    "BadRequest",
+    "Cancelled",
+    "Conflict",
+    "DataLoss",
+    "DuplicateCredentialArgs",
+    "FailedPrecondition",
+    "Forbidden",
+    "InvalidArgument",
+    "MethodNotAllowed",
+    "MethodNotImplemented",
+    "NotFound",
+    "OutOfRange",
+    "PermissionDenied",
+    "PreconditionFailed",
+    "Unauthenticated",
+    "Unauthorized",
+)
+_TRANSIENT_API_CORE_ERROR_NAMES: Final[tuple[str, ...]] = (
+    "Aborted",
+    "BadGateway",
+    "DeadlineExceeded",
+    "GatewayTimeout",
+    "InternalServerError",
+    "ResourceExhausted",
+    "ServiceUnavailable",
+    "TooManyRequests",
+)
+_PERMANENT_CLOUD_SQL_ERROR_NAMES: Final[tuple[str, ...]] = (
+    "AutoIAMAuthNotSupported",
+    "CacheClosedError",
+    "ClosedConnectorError",
+    "CloudSQLIPTypeError",
+    "ConnectorLoopError",
+    "DnsLoopError",
+    "IncompatibleDriverError",
+    "PlatformNotSupportedError",
+    "TLSVersionError",
+)
+_PERMANENT_ALLOYDB_ERROR_NAMES: Final[tuple[str, ...]] = (
+    "ClosedConnectorError",
+    "IPTypeNotFoundError",
+)
+_PERMANENT_NATIVE_ERROR_TYPES: Final[tuple[type[BaseException], ...]] = (
+    DataError,
+    GoogleCloudAuthError,
+    IntegrityError,
+    InterfaceError,
+    InternalError,
+    NotFoundError,
+    NotSupportedError,
+    ProgrammingError,
+)
+
+
+class TokenSnapshot(msgspec.Struct, frozen=True, gc=False):
+    """Cached cloud database authentication token and its expiration epoch timestamp."""
+
+    token: str
+    expires_at: float
+
+    def __repr__(self) -> str:
+        """Return a redacted representation that omits the cached token secret."""
+        return f"TokenSnapshot(token='<redacted>', expires_at={self.expires_at!r})"
+
+
+@runtime_checkable
+class DatabaseTokenProvider(Protocol):
+    """Protocol implemented by short-lived cloud database authentication token providers."""
+
+    def resolve_sync(self, *, force_refresh: bool = False) -> str:
+        """Synchronously return a valid token, refreshing if missing, forced, or within margin."""
+        ...
+
+    async def resolve_async(self, *, force_refresh: bool = False) -> str:
+        """Asynchronously return a valid token, refreshing if missing, forced, or within margin."""
+        ...
+
+    def invalidate(self) -> None:
+        """Clear any cached token snapshot so the next resolution mints a fresh token."""
+        ...
+
+
+class _TokenCacheSlot:
+    """Cached token snapshot plus refresh serialization shared by one frozen token provider.
+
+    `state_lock` guards only the cached-snapshot read and write and is never held across I/O or an
+    await, so taking it on an event-loop thread cannot stall the loop. `sync_refresh_lock` keeps one
+    `resolve_sync` refresh in flight and is held across network I/O, so only blocking callers take it.
+    Async refreshes are serialized per running event loop through `async_refresh_lock()`, because an
+    async lock cannot be shared between event loops.
+    """
+
+    __slots__ = ("__weakref__", "snapshot", "state_lock", "sync_refresh_lock")
+
+    def __init__(self) -> None:
+        self.state_lock = threading.Lock()
+        self.sync_refresh_lock = threading.Lock()
+        self.snapshot: TokenSnapshot | None = None
+
+    def fresh_token(self, now: float, refresh_margin_seconds: float) -> str | None:
+        """Return the cached token when it stays valid beyond the refresh margin."""
+        with self.state_lock:
+            snap = self.snapshot
+        if snap is not None and now + refresh_margin_seconds < snap.expires_at:
+            return snap.token
+        return None
+
+    def store(self, snapshot: TokenSnapshot) -> None:
+        """Replace the cached token snapshot."""
+        with self.state_lock:
+            self.snapshot = snapshot
+
+    def clear(self) -> None:
+        """Discard any cached token snapshot."""
+        with self.state_lock:
+            self.snapshot = None
+
+    def async_refresh_lock(self) -> anyio.Lock:
+        """Return the refresh lock owned by the running event loop, creating it on first use."""
+        try:
+            loop_locks = _LOOP_REFRESH_LOCKS.get()
+        except LookupError:
+            loop_locks = weakref.WeakKeyDictionary()
+            _LOOP_REFRESH_LOCKS.set(loop_locks)
+        lock = loop_locks.get(self)
+        if lock is None:
+            lock = anyio.Lock()
+            loop_locks[self] = lock
+        return lock
+
+
+_LOOP_REFRESH_LOCKS: Final[RunVar[weakref.WeakKeyDictionary[_TokenCacheSlot, anyio.Lock]]] = RunVar(
+    "vertebra_db_token_refresh_locks"
+)
+
+
+def _reject_awaitable(raw: object, msg: str) -> None:
+    """Close a rejected coroutine and raise `ImproperConfigurationError` when `raw` is awaitable."""
+    if not inspect.isawaitable(raw):
+        return
+    close_coro = getattr(raw, "close", None)
+    if callable(close_coro):
+        close_coro()
+    raise ImproperConfigurationError(msg)
+
+
+def _resolve_snapshot_sync(
+    slot: _TokenCacheSlot,
+    clock: Callable[[], float] | None,
+    refresh_margin_seconds: float,
+    fetch_fn: Callable[[float], TokenSnapshot],
+    *,
+    force_refresh: bool,
+) -> str:
+    """Resolve or synchronously mint and cache a `TokenSnapshot` with one sync refresh in flight."""
+    now_fn = clock or time.time
+    if not force_refresh:
+        cached = slot.fresh_token(float(now_fn()), refresh_margin_seconds)
+        if cached is not None:
+            return cached
+    with slot.sync_refresh_lock:
+        now = float(now_fn())
+        if force_refresh:
+            slot.clear()
+        else:
+            cached = slot.fresh_token(now, refresh_margin_seconds)
+            if cached is not None:
+                return cached
+        snapshot = fetch_fn(now)
+        slot.store(snapshot)
+        return snapshot.token
+
+
+async def _resolve_snapshot_async(
+    slot: _TokenCacheSlot,
+    clock: Callable[[], float] | None,
+    refresh_margin_seconds: float,
+    fetch_fn: Callable[[float], Awaitable[TokenSnapshot]],
+    *,
+    force_refresh: bool,
+) -> str:
+    """Resolve or asynchronously mint and cache a `TokenSnapshot` with one refresh in flight per event loop."""
+    now_fn = clock or time.time
+    if not force_refresh:
+        cached = slot.fresh_token(float(now_fn()), refresh_margin_seconds)
+        if cached is not None:
+            return cached
+    async with slot.async_refresh_lock():
+        now = float(now_fn())
+        if force_refresh:
+            slot.clear()
+        else:
+            cached = slot.fresh_token(now, refresh_margin_seconds)
+            if cached is not None:
+                return cached
+        snapshot = await fetch_fn(now)
+        slot.store(snapshot)
+        return snapshot.token
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True when `host` is syntactically `localhost` or an IPv4/IPv6 loopback literal.
+
+    A `%zone` suffix is accepted only on an IPv6 literal, so a hostname containing `%` is never loopback.
+    """
+    cleaned = host.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if cleaned in {"localhost", "localhost."}:
+        return True
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    return isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None and addr.ipv4_mapped.is_loopback
+
+
+class _CredentialResponseRejectedError(ImproperConfigurationError):
+    """Raised when a credential endpoint answers with a redirect or an oversized body."""
+
+
+class _RefuseRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that fails closed so credential headers and bodies never reach a second host."""
+
+    def __init__(self, endpoint_label: str) -> None:
+        self._endpoint_label = endpoint_label
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: "IO[bytes]",
+        code: int,
+        msg: str,
+        headers: "HTTPMessage",
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        """Refuse every redirect without contacting or naming the redirect target."""
+        fp.close()
+        error_msg = (
+            f"{self._endpoint_label} answered with an HTTP {code} redirect; credential requests never follow redirects"
+        )
+        raise _CredentialResponseRejectedError(error_msg)
+
+
+def _strip_url_scheme(raw: str) -> str:
+    """Strip an `https://` or `http://` scheme prefix without modifying the remainder."""
+    stripped = raw.strip()
+    lowered = stripped.lower()
+    if lowered.startswith("https://"):
+        return stripped[8:]
+    if lowered.startswith("http://"):
+        return stripped[7:]
+    return stripped
+
+
+def _normalize_host(raw: str, *, field_name: str) -> str:
+    """Normalize a hostname by stripping URL scheme prefixes and trailing slashes."""
+    host = _strip_url_scheme(raw).rstrip("/")
+    if not host or "/" in host:
+        msg = f"{field_name} must be a non-empty hostname without path segments"
+        raise ImproperConfigurationError(msg)
+    return host
+
+
+def _should_bypass_proxy(host: str) -> bool:
+    """Return True when `host` is a loopback, link-local, or EC2 IPv6 metadata address."""
+    if is_loopback_host(host):
+        return True
+    cleaned = host.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    if ip.is_link_local:
+        return True
+    return isinstance(ip, ipaddress.IPv6Address) and ip in _AWS_IPV6_METADATA_NETWORK
+
+
+def _validate_http_url(raw: str, *, field_name: str) -> str:
+    """Validate and normalize an HTTP or HTTPS endpoint URL."""
+    normalized = raw.strip()
+    parsed = urlsplit(normalized)
+    if not normalized or parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+        msg = f"{field_name} must be a valid HTTP or HTTPS URL"
+        raise ImproperConfigurationError(msg)
+    return normalized
+
+
+def _require_https_unless_loopback(normalized: str, *, field_name: str) -> str:
+    """Reject a plain-HTTP URL whose host is not a local loopback endpoint."""
+    parsed = urlsplit(normalized)
+    if parsed.scheme.lower() == "http" and not is_loopback_host((parsed.hostname or "").lower()):
+        msg = f"{field_name} must use HTTPS unless targeting a local loopback endpoint"
+        raise ImproperConfigurationError(msg)
+    return normalized
+
+
+def _read_secret_token_file(file_path: str, *, label: str) -> str:
+    """Read a non-empty bearer or federated assertion token from disk without caching or leaking contents."""
+    try:
+        raw = Path(file_path).expanduser().read_text(encoding="utf-8")
+    except OSError as exc:
+        msg = f"Failed to read {label}"
+        raise ImproperConfigurationError(msg) from exc
+    cleaned = raw.strip()
+    if not cleaned:
+        msg = f"{label} cannot be empty"
+        raise ImproperConfigurationError(msg)
+    return cleaned
+
+
+def _parse_iso8601_timestamp(raw: Any, *, field_name: str) -> float:
+    """Parse an ISO-8601 UTC timestamp string or positive epoch number into a finite UTC epoch float."""
+    if isinstance(raw, bool):
+        msg = f"Credential response field '{field_name}' must be a valid timestamp"
+        raise ImproperConfigurationError(msg)
+    if isinstance(raw, int | float):
+        ts = float(raw)
+        if not math.isfinite(ts) or ts <= 0:
+            msg = f"Credential response field '{field_name}' must be finite and positive"
+            raise ImproperConfigurationError(msg)
+        return ts
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            msg = f"Credential response field '{field_name}' cannot be empty"
+            raise ImproperConfigurationError(msg)
+        try:
+            dt = datetime.fromisoformat(stripped)
+        except ValueError as exc:
+            msg = f"Credential response field '{field_name}' must be a valid ISO-8601 timestamp"
+            raise ImproperConfigurationError(msg) from exc
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        ts = dt.timestamp()
+        if not math.isfinite(ts) or ts <= 0:
+            msg = f"Credential response field '{field_name}' must be finite and positive"
+            raise ImproperConfigurationError(msg)
+        return ts
+    msg = f"Credential response field '{field_name}' must be a valid timestamp"
+    raise ImproperConfigurationError(msg)
+
+
+def _read_credential_response(
+    req: urllib.request.Request,
+    *,
+    timeout: float,
+    bypass_proxy: bool,
+    endpoint_label: str,
+) -> bytes:
+    """Send one credential HTTP request that refuses redirects and reads at most the response size cap."""
+    handlers: list[urllib.request.BaseHandler] = [_RefuseRedirectHandler(endpoint_label)]
+    if bypass_proxy:
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+    with opener.open(req, timeout=timeout) as resp:
+        raw_bytes = bytes(resp.read(_MAX_CREDENTIAL_RESPONSE_BYTES + 1))
+    if len(raw_bytes) > _MAX_CREDENTIAL_RESPONSE_BYTES:
+        msg = f"{endpoint_label} response exceeds the {_MAX_CREDENTIAL_RESPONSE_BYTES}-byte limit"
+        raise _CredentialResponseRejectedError(msg)
+    return raw_bytes
 
 
 def validate_connector_retry_config(
@@ -257,92 +696,6 @@ class EphemeralCertBundle(FrozenBaseStruct, frozen=True, gc=False, kw_only=True)
 def generate_ephemeral_keypair() -> tuple[str, str]:
     """Generate an ephemeral ECDSA P-384 client certificate and private key PEM pair."""
     return CloudSQLDialer("p:r:i").generate_ephemeral_keypair()
-
-
-logger = logging.getLogger("vertebra.db.dialer")
-
-_SYSTEM_RANDOM: Final[secrets.SystemRandom] = secrets.SystemRandom()
-_MAX_CONNECTOR_ERROR_DEPTH: Final[int] = 8
-_TRANSIENT_HTTP_STATUS_CODES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
-_TRANSIENT_GAI_ERRNOS: Final[frozenset[int]] = frozenset(
-    code for name in ("EAI_AGAIN",) if isinstance((code := getattr(socket, name, None)), int)
-)
-_TRANSIENT_GRPC_STATUS_NAMES: Final[frozenset[str]] = frozenset(
-    {
-        "ABORTED",
-        "DEADLINE_EXCEEDED",
-        "RESOURCE_EXHAUSTED",
-        "UNAVAILABLE",
-    }
-)
-_PERMANENT_GRPC_STATUS_NAMES: Final[frozenset[str]] = frozenset(
-    {
-        "ALREADY_EXISTS",
-        "CANCELLED",
-        "DATA_LOSS",
-        "FAILED_PRECONDITION",
-        "INVALID_ARGUMENT",
-        "NOT_FOUND",
-        "OUT_OF_RANGE",
-        "PERMISSION_DENIED",
-        "UNAUTHENTICATED",
-        "UNIMPLEMENTED",
-    }
-)
-_PERMANENT_API_CORE_ERROR_NAMES: Final[tuple[str, ...]] = (
-    "AlreadyExists",
-    "BadRequest",
-    "Cancelled",
-    "Conflict",
-    "DataLoss",
-    "DuplicateCredentialArgs",
-    "FailedPrecondition",
-    "Forbidden",
-    "InvalidArgument",
-    "MethodNotAllowed",
-    "MethodNotImplemented",
-    "NotFound",
-    "OutOfRange",
-    "PermissionDenied",
-    "PreconditionFailed",
-    "Unauthenticated",
-    "Unauthorized",
-)
-_TRANSIENT_API_CORE_ERROR_NAMES: Final[tuple[str, ...]] = (
-    "Aborted",
-    "BadGateway",
-    "DeadlineExceeded",
-    "GatewayTimeout",
-    "InternalServerError",
-    "ResourceExhausted",
-    "ServiceUnavailable",
-    "TooManyRequests",
-)
-_PERMANENT_CLOUD_SQL_ERROR_NAMES: Final[tuple[str, ...]] = (
-    "AutoIAMAuthNotSupported",
-    "CacheClosedError",
-    "ClosedConnectorError",
-    "CloudSQLIPTypeError",
-    "ConnectorLoopError",
-    "DnsLoopError",
-    "IncompatibleDriverError",
-    "PlatformNotSupportedError",
-    "TLSVersionError",
-)
-_PERMANENT_ALLOYDB_ERROR_NAMES: Final[tuple[str, ...]] = (
-    "ClosedConnectorError",
-    "IPTypeNotFoundError",
-)
-_PERMANENT_NATIVE_ERROR_TYPES: Final[tuple[type[BaseException], ...]] = (
-    DataError,
-    GoogleCloudAuthError,
-    IntegrityError,
-    InterfaceError,
-    InternalError,
-    NotFoundError,
-    NotSupportedError,
-    ProgrammingError,
-)
 
 
 class _BaseGCPDialer:

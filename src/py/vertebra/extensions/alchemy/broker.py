@@ -5,8 +5,7 @@ import threading
 from collections.abc import AsyncGenerator, Awaitable, Generator
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast, runtime_checkable
 
-from vertebra.db.driver import InterfaceError
-from vertebra.db.driver._common import _cached_pid
+from vertebra.db.driver import InterfaceError, cached_pid
 from vertebra.extensions.broker import (
     AsyncBrokerTransport,
     AsyncConnectionLease,
@@ -130,7 +129,7 @@ class _BaseSessionBroker:
         """SQLAlchemy PoolEvents.checkout hook acquiring a lease."""
         _ = (connection_record, connection_proxy)
         conn_id = id(dbapi_connection)
-        lease = self._acquire_transport_sync(pool_name=self.bind_key, worker_pid=_cached_pid())
+        lease = self._acquire_transport_sync(pool_name=self.bind_key, worker_pid=cached_pid())
         key = self._lease_key(lease)
         with self._lock:
             self._active_leases[key] = lease
@@ -209,7 +208,7 @@ class _BaseSessionBroker:
     ) -> Any:
         """Acquire a connection lease from the underlying transport synchronously."""
         eff_pool = pool_name or self.bind_key
-        pid = worker_pid if worker_pid is not None else _cached_pid()
+        pid = worker_pid if worker_pid is not None else cached_pid()
         lease = self._acquire_transport_sync(
             pool_name=eff_pool,
             worker_pid=pid,
@@ -269,7 +268,7 @@ class SyncSessionBroker(_BaseSessionBroker):
         try:
             lease = self._acquire_transport_sync(
                 pool_name=self.bind_key,
-                worker_pid=_cached_pid(),
+                worker_pid=cached_pid(),
                 timeout=timeout,
             )
         except TimeoutError:
@@ -394,7 +393,7 @@ class AsyncSessionBroker(_BaseSessionBroker):
         try:
             lease = await self._acquire_transport_async(
                 pool_name=self.bind_key,
-                worker_pid=_cached_pid(),
+                worker_pid=cached_pid(),
                 timeout=timeout,
             )
         except TimeoutError:
@@ -427,7 +426,7 @@ class AsyncSessionBroker(_BaseSessionBroker):
     ) -> Any:
         """Acquire a connection lease from the underlying transport asynchronously."""
         eff_pool = pool_name or self.bind_key
-        pid = worker_pid if worker_pid is not None else _cached_pid()
+        pid = worker_pid if worker_pid is not None else cached_pid()
         lease = await self._acquire_transport_async(
             pool_name=eff_pool,
             worker_pid=pid,

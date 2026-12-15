@@ -6,7 +6,7 @@ title: "Consolidate db/driver RESP and queue modules, split _gcp.py, and promote
 description: "Merge db/driver RESP and SQL queue files, move engine-specific RESP helpers to redis/core.py and valkey/core.py, split _gcp.py across db layers, merge _rows.py into arrow.py, rename staging.py, and promote apply_dialect_metadata and cached_pid."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -93,6 +93,8 @@ tags:
   - python-layout
   - resp
   - sql-queue
+completed_at: 2026-12-15T04:33:45Z
+blocked_reason: null
 ---
 
 # `ch03:t01` — Consolidate `db/driver/` RESP and queue modules, split `_gcp.py`, and promote symbols

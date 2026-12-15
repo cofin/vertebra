@@ -11,8 +11,7 @@ from vertebra.db.arrow import _hydrate_rows_with_schema
 from vertebra.db.driver import InterfaceError
 
 if TYPE_CHECKING:
-    from vertebra.db.adapters.oracle._async import AsyncOracleDriver
-    from vertebra.db.adapters.oracle._sync import SyncOracleDriver
+    from vertebra.db.adapters.oracle.driver import AsyncOracleDriver, SyncOracleDriver
 
 __all__ = (
     "AsyncOraclePipeline",

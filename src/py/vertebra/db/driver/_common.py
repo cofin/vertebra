@@ -4,18 +4,20 @@ import asyncio
 import contextlib
 import functools
 import os
+import re
 import sys
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, Self, cast
 
-from vertebra._vertebra import InterfaceError, LeaseBroker, PoolExhaustedError
+from vertebra._vertebra import InterfaceError, LeaseBroker, PoolExhaustedError, hydrate_rows_vectorcall
 from vertebra.db.arrow import (
     _hydrate_rows_with_schema,
     write_arrow_shm,
 )
 from vertebra.telemetry.otel import TraceContext
-from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
+from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, ToolPolicyError
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema
 from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
@@ -29,6 +31,7 @@ __all__ = (
     "DUCKDB_DIALECT_TAG",
     "MONGODB_DIALECT_TAG",
     "MSSQL_DIALECT_TAG",
+    "MUTATING_VERBS",
     "MYSQL_DIALECT_TAG",
     "ORACLE_DIALECT_TAG",
     "POSTGRES_DIALECT_TAG",
@@ -41,9 +44,30 @@ __all__ = (
     "BaseDatabaseConfig",
     "CommonDriverMixin",
     "DriverBroker",
-    "_cached_pid",
     "build_dialer_driver",
+    "cached_pid",
+    "hydrate_query_rows",
+    "leading_verb",
     "normalize_tls_profile",
+)
+
+MUTATING_VERBS: Final[frozenset[str]] = frozenset(
+    {
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "CREATE",
+        "ALTER",
+        "DROP",
+        "TRUNCATE",
+        "EXECUTE",
+        "CALL",
+        "GRANT",
+        "REVOKE",
+        "EXPORT",
+        "LOAD",
+    }
 )
 
 type DriverBroker = LeaseBroker | _SyncTransportShape | _AsyncTransportShape | _BrokerLeaseSourceShape
@@ -403,6 +427,46 @@ def normalize_tls_profile(value: object, *, strict_unsupported_by: str | None = 
     return normalized
 
 
+def hydrate_query_rows(
+    columns: Sequence[str],
+    rows: Sequence[Sequence[Any]],
+    *,
+    schema_type: type[Any] | None = None,
+    normalize_nested: bool = True,
+) -> list[Any]:
+    """Hydrate query rows into dictionaries or `schema_type` instances via C-API vectorcall or `to_schema`."""
+    if not rows:
+        return []
+    col_tuple = tuple(columns)
+    if schema_type is None or schema_type is dict:
+        return [dict(zip(col_tuple, row, strict=False)) for row in rows]
+    if can_vectorcall_hydrate_schema(schema_type):
+        return hydrate_rows_vectorcall(schema_type, list(rows), col_tuple)
+    dicts = [dict(zip(col_tuple, row, strict=False)) for row in rows]
+    return list(to_schema(dicts, schema_type=schema_type, normalize_nested=normalize_nested))
+
+
+def leading_verb(sql: str) -> str:
+    """Return the uppercased leading SQL verb while rejecting multi-statement SQL.
+
+    Raises:
+        ToolPolicyError: When `sql` contains more than one statement separated by `;`.
+    """
+    body = sql.rstrip().rstrip(";").rstrip()
+    if ";" in body:
+        raise ToolPolicyError(
+            "Multi-statement SQL is not allowed; submit one statement per call and pass values "
+            "containing ';' as query parameters"
+        )
+    cleaned = _LEADING_COMMENT_RE.sub("", body).lstrip(" (;\t\r\n")
+    return cleaned.split(None, 1)[0].rstrip(";(,").upper() if cleaned else ""
+
+
+_LEADING_COMMENT_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:--[^\n]*(?:\n|$)\s*|#[^\n]*(?:\n|$)\s*|/\*.*?\*/\s*)+",
+    re.DOTALL,
+)
+
 _VALID_TLS_PROFILES: Final[frozenset[str]] = frozenset({"compatible", "strict"})
 
 _DEFAULT_LEASE_TIMEOUT_S: Final[float] = 30.0
@@ -418,7 +482,7 @@ _BROKER_ASYNC_SOURCE: Final[int] = 5
 _CACHED_PID: int = os.getpid()
 
 
-def _cached_pid() -> int:
+def cached_pid() -> int:
     """Return the process PID cached across calls and refreshed after ``os.fork()``."""
     return _CACHED_PID
 

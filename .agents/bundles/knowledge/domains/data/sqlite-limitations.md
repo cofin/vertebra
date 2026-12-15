@@ -47,7 +47,7 @@ sources:
     resource: repo:src/rs/vertebra-sqlite/src/arrow_bridge.rs::execute_select_to_arrow
     title: SQLite ArrowCursor streaming and dynamic schema inference
   - id: sqlite-sync
-    resource: repo:src/py/vertebra/db/adapters/sqlite/_sync.py::SyncSQLiteDriver
+    resource: repo:src/py/vertebra/db/adapters/sqlite/driver.py::SyncSQLiteDriver
     title: Sync/async SQLite adapter layout, autocommit execute_tuples, and native-cursor query path
   - id: sqlite-driver
     resource: repo:src/py/vertebra/db/adapters/sqlite/driver.py
@@ -102,7 +102,7 @@ SQLite can store a number in a declared JSON column as `INTEGER` or `REAL`. A ra
 [^sqlite-py-client]: `src/rs/vertebra-sqlite/src/client.rs::SyncSQLiteClient` — Native `SyncSQLiteClient` and `AsyncSQLiteClient` wrappers.
 [^sqlite-py-cursor]: `src/rs/vertebra-sqlite/src/cursor.rs::SyncSQLiteCursor` — Native `SyncSQLiteCursor` and `AsyncSQLiteCursor` execution, classification, and result-set description.
 [^sqlite-arrow]: `src/rs/vertebra-sqlite/src/arrow_bridge.rs::execute_select_to_arrow` — SQLite `ArrowCursor` streaming and dynamic schema inference.
-[^sqlite-sync]: `src/py/vertebra/db/adapters/sqlite/_sync.py::SyncSQLiteDriver` — Sync/async SQLite adapter layout, autocommit `execute_tuples`, and native-cursor query path.
+[^sqlite-sync]: `src/py/vertebra/db/adapters/sqlite/driver.py::SyncSQLiteDriver` — Sync/async SQLite adapter layout, autocommit `execute_tuples`, and native-cursor query path.
 [^sqlite-driver]: `src/py/vertebra/db/adapters/sqlite/driver.py` — Python SQLite driver barrel exporting `SyncSQLiteDriver` and `AsyncSQLiteDriver`.
 [^sqlite-queue]: `src/py/vertebra/db/adapters/sqlite/queue.py` — `SQLiteQueueStore` schema-qualified index DDL and `5`-attempt `reserve_identity` retry loop.
 [^queue-service]: `src/py/vertebra/framework/queues/service/core.py` — `QueueService` reservation rollback, cross-process dedup lookup, and DI arg binding.

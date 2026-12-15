@@ -21,11 +21,10 @@ from tests.unit.db.adapters.postgres._doubles.ports import (
     FakeSyncPostgresPool,
 )
 from vertebra._vertebra import IntegrityError, InterfaceError, NotFoundError, OperationalError, PoolExhaustedError
-from vertebra.db.adapters.postgres._async import _FETCH_VALUE, AsyncPostgreSQLDriver
-from vertebra.db.adapters.postgres._base import _PostgresDriverBase
-from vertebra.db.adapters.postgres._sync import SyncPostgreSQLDriver
+from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.postgres.core import PostgreSQLCore
+from vertebra.db.adapters.postgres.driver import _FETCH_VALUE, _PostgresDriverBase
 from vertebra.db.adapters.postgres.types import PgJSON
 from vertebra.db.rls import AsyncTenantConnectionScope, SyncTenantConnectionScope, TenantScopeConfig
 from vertebra.telemetry.otel import TraceContext

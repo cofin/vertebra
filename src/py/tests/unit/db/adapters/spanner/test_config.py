@@ -133,12 +133,12 @@ def test_google_cloud_error_hierarchy_derives_from_vertebra_error(
 @pytest.mark.parametrize(
     ("symbol_name", "target_module", "expected_module"),
     [
-        ("SyncSpannerDriver", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner._sync"),
-        ("SyncSpannerDriver", "vertebra.db.adapters.spanner.driver", "vertebra.db.adapters.spanner._sync"),
-        ("SyncSpannerDriver", "vertebra.db.adapters.spanner._sync", "vertebra.db.adapters.spanner._sync"),
-        ("AsyncSpannerDriver", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner._async"),
-        ("AsyncSpannerDriver", "vertebra.db.adapters.spanner.driver", "vertebra.db.adapters.spanner._async"),
-        ("AsyncSpannerDriver", "vertebra.db.adapters.spanner._async", "vertebra.db.adapters.spanner._async"),
+        ("SyncSpannerDriver", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.driver"),
+        ("SyncSpannerDriver", "vertebra.db.adapters.spanner.driver", "vertebra.db.adapters.spanner.driver"),
+        ("SyncSpannerDriver", "vertebra.db.adapters.spanner.driver", "vertebra.db.adapters.spanner.driver"),
+        ("AsyncSpannerDriver", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.driver"),
+        ("AsyncSpannerDriver", "vertebra.db.adapters.spanner.driver", "vertebra.db.adapters.spanner.driver"),
+        ("AsyncSpannerDriver", "vertebra.db.adapters.spanner.driver", "vertebra.db.adapters.spanner.driver"),
         ("Mutation", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.mutations"),
         ("MutationGroup", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.mutations"),
         ("StalenessBound", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.mutations"),

@@ -1,40 +1,50 @@
-"""AWS RDS and Aurora DSQL SigV4 IAM database token providers and credential resolvers."""
+"""AWS RDS, Aurora, and Aurora DSQL IAM token providers and zero-sidecar TLS dialers."""
 
+import configparser
 import hashlib
 import hmac
 import inspect
+import ipaddress
+import math
 import os
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Final
 from urllib.parse import quote, urlencode, urlsplit
 
 import anyio
 import msgspec
 
-from vertebra.db.driver._auth_http import (
+from vertebra._vertebra import AWSAuroraDSQLDialer, AWSRDSDialer, aws_rds_root_ca_pem
+from vertebra.db.cloud._common import (
+    _AWS_IPV6_METADATA_NETWORK,
+    DatabaseTokenProvider,
+    TokenSnapshot,
+    _AsyncTokenDialerMixin,
+    _BaseTokenDialerMixin,
     _CredentialResponseRejectedError,
-    _load_aws_profile_settings,
     _normalize_host,
     _parse_iso8601_timestamp,
     _read_credential_response,
     _read_secret_token_file,
-    _should_bypass_proxy,
-    _strip_url_scheme,
-    _validate_aws_imds_base_url,
-    _validate_aws_sts_url,
-    _validate_ecs_credentials_url,
-    _validate_timing_bounds,
-)
-from vertebra.db.driver._cloud_auth import (
-    TokenSnapshot,
     _reject_awaitable,
+    _require_https_unless_loopback,
     _resolve_snapshot_async,
     _resolve_snapshot_sync,
+    _should_bypass_proxy,
+    _strip_url_scheme,
+    _SyncTokenDialerMixin,
     _TokenCacheSlot,
+    _validate_http_url,
+    build_verify_full_tls_context,
+    format_dialer_url_host,
+    is_loopback_host,
+    validate_dialer_non_empty,
+    validate_dialer_port,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json
@@ -42,9 +52,154 @@ from vertebra.utils.serializers import decode_json
 __all__ = (
     "AWSAuroraDSQLIAMTokenProvider",
     "AWSRDSIAMTokenProvider",
+    "AsyncAWSAuroraDSQLDialer",
+    "AsyncAWSRDSDialer",
+    "SyncAWSAuroraDSQLDialer",
+    "SyncAWSRDSDialer",
+    "aws_rds_root_ca_pem",
 )
 
 _MAX_RDS_IAM_TTL_SECONDS: Final[int] = 900
+_MAX_DSQL_IAM_TTL_SECONDS: Final[int] = 604_800
+_DEFAULT_AWS_HTTP_TIMEOUT_SECONDS: Final[float] = 5.0
+_DEFAULT_AWS_IMDS_TIMEOUT_SECONDS: Final[float] = 1.0
+_DEFAULT_AWS_ECS_ENDPOINT: Final[str] = "http://169.254.170.2"
+_DEFAULT_AWS_IMDS_IPV4_ENDPOINT: Final[str] = "http://169.254.169.254"
+_DEFAULT_AWS_IMDS_IPV6_ENDPOINT: Final[str] = "http://[fd00:ec2::254]"
+_AWS_ECS_LINK_LOCAL_HOSTS: Final[frozenset[str]] = frozenset({"169.254.170.2", "169.254.170.23"})
+_AWS_IMDS_LINK_LOCAL_HOSTS: Final[frozenset[str]] = frozenset({"169.254.169.254"})
+_POSTGRES_ENGINE_ALIASES: Final[frozenset[str]] = frozenset({"postgres", "postgresql", "pg"})
+_MYSQL_ENGINE_ALIASES: Final[frozenset[str]] = frozenset({"mysql", "mariadb"})
+
+
+def _validate_aws_sts_url(raw: str, *, field_name: str) -> str:
+    """Validate an AWS STS endpoint URL, requiring HTTPS for non-loopback hosts."""
+    return _require_https_unless_loopback(_validate_http_url(raw, field_name=field_name), field_name=field_name)
+
+
+def _validate_ecs_credentials_url(raw_url: str) -> tuple[str, bool]:
+    """Validate an AWS ECS / Pod Identity credentials URL against the host and HTTPS allowlist."""
+    normalized = _validate_http_url(raw_url, field_name="AWS_CONTAINER_CREDENTIALS_URI")
+    parsed = urlsplit(normalized)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    bypass_proxy = _should_bypass_proxy(host)
+    if scheme == "https":
+        return normalized, bypass_proxy
+    if is_loopback_host(host) or host in _AWS_ECS_LINK_LOCAL_HOSTS:
+        return normalized, True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if isinstance(ip, ipaddress.IPv6Address) and ip in _AWS_IPV6_METADATA_NETWORK:
+        return normalized, True
+    msg = (
+        f"ECS container credentials HTTP host {host!r} is not allowlisted; "
+        "require HTTPS, loopback, 169.254.170.2, or fd00:ec2::/32"
+    )
+    raise ImproperConfigurationError(msg)
+
+
+def _validate_aws_imds_base_url(raw_url: str, *, field_name: str) -> str:
+    """Validate an EC2 IMDSv2 base URL against loopback, link-local IMDS, IPv6 metadata, or HTTPS."""
+    normalized = _validate_http_url(raw_url, field_name=field_name).rstrip("/")
+    parsed = urlsplit(normalized)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https" or is_loopback_host(host) or host in _AWS_IMDS_LINK_LOCAL_HOSTS:
+        return normalized
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if isinstance(ip, ipaddress.IPv6Address) and ip in _AWS_IPV6_METADATA_NETWORK:
+        return normalized
+    msg = f"{field_name} HTTP host {host!r} is not allowlisted for EC2 IMDSv2"
+    raise ImproperConfigurationError(msg)
+
+
+def _read_ini_section(path: Path, section_candidates: tuple[str, ...]) -> dict[str, str]:
+    """Read key-value settings from the first matching INI section in an AWS config or credentials file."""
+    if not path.is_file():
+        return {}
+    parser = configparser.RawConfigParser()
+    try:
+        content = path.read_text(encoding="utf-8")
+        parser.read_string(content, source=str(path))
+    except (OSError, configparser.Error) as exc:
+        msg = f"Failed to read AWS configuration file '{path}'"
+        raise ImproperConfigurationError(msg) from exc
+    for section in section_candidates:
+        if parser.has_section(section):
+            return {k.strip().lower(): v.strip() for k, v in parser.items(section) if v.strip()}
+    return {}
+
+
+def _load_aws_profile_settings() -> tuple[str, dict[str, str], bool]:
+    """Load merged `~/.aws/config` and `~/.aws/credentials` settings for the active profile."""
+    explicit_profile = os.environ.get("AWS_PROFILE") or os.environ.get("AWS_DEFAULT_PROFILE")
+    profile = (explicit_profile or "default").strip() or "default"
+    config_path = Path(os.environ.get("AWS_CONFIG_FILE") or "~/.aws/config").expanduser()
+    creds_path = Path(os.environ.get("AWS_SHARED_CREDENTIALS_FILE") or "~/.aws/credentials").expanduser()
+    config_candidates = ("default", "profile default") if profile == "default" else (f"profile {profile}", profile)
+    config_vals = _read_ini_section(config_path, config_candidates)
+    creds_vals = _read_ini_section(creds_path, (profile,))
+    merged = dict(config_vals)
+    merged.update(creds_vals)
+    found_any_section = bool(config_vals or creds_vals)
+    return profile, merged, found_any_section
+
+
+def _resolve_ambient_aws_region() -> str:
+    """Resolve an omitted AWS region from `AWS_REGION`, `AWS_DEFAULT_REGION`, or active `~/.aws` profile."""
+    env_region = (os.environ.get("AWS_REGION") or "").strip() or (os.environ.get("AWS_DEFAULT_REGION") or "").strip()
+    if env_region:
+        return env_region
+    _, profile_vals, _ = _load_aws_profile_settings()
+    profile_region = profile_vals.get("region", "").strip()
+    if profile_region:
+        return profile_region
+    msg = "AWS region must be provided via 'region', AWS_REGION, AWS_DEFAULT_REGION, or ~/.aws/config"
+    raise ImproperConfigurationError(msg)
+
+
+def _validate_timing_bounds(
+    region: str | None,
+    token_ttl_seconds: object,
+    refresh_margin_seconds: object,
+    *,
+    max_ttl_seconds: int,
+) -> str:
+    """Validate AWS region (or resolve ambient fallback), bounded TTL ceiling, and pre-expiry margin."""
+    if region is None:
+        normalized_region = _resolve_ambient_aws_region()
+    else:
+        normalized_region = region.strip()
+        if not normalized_region:
+            msg = "AWS region must be a non-empty string"
+            raise ImproperConfigurationError(msg)
+    if (
+        isinstance(token_ttl_seconds, bool)
+        or not isinstance(token_ttl_seconds, int)
+        or token_ttl_seconds <= 0
+        or token_ttl_seconds > max_ttl_seconds
+    ):
+        msg = f"token_ttl_seconds must be an integer between 1 and {max_ttl_seconds}, got {token_ttl_seconds!r}"
+        raise ImproperConfigurationError(msg)
+    if (
+        isinstance(refresh_margin_seconds, bool)
+        or not isinstance(refresh_margin_seconds, int | float)
+        or not math.isfinite(refresh_margin_seconds)
+        or refresh_margin_seconds < 0
+        or refresh_margin_seconds >= token_ttl_seconds
+    ):
+        msg = (
+            f"refresh_margin_seconds must be finite, non-negative, and less than token_ttl_seconds "
+            f"({token_ttl_seconds}), got {refresh_margin_seconds!r}"
+        )
+        raise ImproperConfigurationError(msg)
+    return normalized_region
 
 
 class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=True):
@@ -259,14 +414,6 @@ class AWSAuroraDSQLIAMTokenProvider(_BaseAWSSigV4TokenProvider, frozen=True, kw_
 
     def _sigv4_params(self) -> tuple[str, str, str, str | None]:
         return self.hostname, "dsql", "DbConnectAdmin" if self.admin else "DbConnect", None
-
-
-_MAX_DSQL_IAM_TTL_SECONDS: Final[int] = 604_800
-_DEFAULT_AWS_HTTP_TIMEOUT_SECONDS: Final[float] = 5.0
-_DEFAULT_AWS_IMDS_TIMEOUT_SECONDS: Final[float] = 1.0
-_DEFAULT_AWS_ECS_ENDPOINT: Final[str] = "http://169.254.170.2"
-_DEFAULT_AWS_IMDS_IPV4_ENDPOINT: Final[str] = "http://169.254.169.254"
-_DEFAULT_AWS_IMDS_IPV6_ENDPOINT: Final[str] = "http://[fd00:ec2::254]"
 
 
 class _ResolvedAWSCredentials(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -736,3 +883,481 @@ def _normalize_signed_token(raw_token: Any) -> str:
         msg = "Signed IAM token cannot be empty"
         raise ImproperConfigurationError(msg)
     return cleaned
+
+
+def _ambient_aws_region() -> str | None:
+    """Return `AWS_REGION` or `AWS_DEFAULT_REGION` when set in the process environment."""
+    raw = (os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "").strip()
+    return raw or None
+
+
+class _BaseAWSRDSDialer(_BaseTokenDialerMixin):
+    """Shared metadata, RDS Root CA `verify-full` TLS context, and SigV4 IAM token provider wrapper."""
+
+    __slots__ = (
+        "_ca_pem",
+        "_database",
+        "_engine",
+        "_native",
+        "_ssl_context",
+        "_token_provider",
+    )
+
+    _native: AWSRDSDialer
+    _ca_pem: str | None
+    _token_provider: DatabaseTokenProvider
+
+    def __init__(
+        self,
+        endpoint_host: str | AWSRDSDialer,
+        *,
+        port: int | None = None,
+        region: str | None = None,
+        username: str | None = None,
+        database: str | None = None,
+        engine: str | None = None,
+        token_provider: AWSRDSIAMTokenProvider | DatabaseTokenProvider | None = None,
+        ca_pem: str | None = None,
+        access_key_id: str | None = None,
+        secret_access_key: str | None = None,
+        session_token: str | None = None,
+        sts_endpoint: str | None = None,
+        ecs_endpoint: str | None = None,
+        imds_endpoint: str | None = None,
+        refresh_margin_seconds: float = 60.0,
+        token_ttl_seconds: int = 900,
+        clock: Callable[[], float] | None = None,
+        signer: Callable[..., Any] | None = None,
+    ) -> None:
+        if port is not None:
+            validate_dialer_port(port)
+        raw_provider: Any = token_provider
+        if raw_provider is not None and not isinstance(raw_provider, DatabaseTokenProvider):
+            msg = "token_provider must implement DatabaseTokenProvider"
+            raise ImproperConfigurationError(msg)
+
+        provisional_engine = self._normalize_rds_engine(engine, default_from_port=port) if engine is not None else None
+        provider_user = getattr(token_provider, "username", None) if token_provider is not None else None
+        provider_region = getattr(token_provider, "region", None) if token_provider is not None else None
+
+        if isinstance(endpoint_host, AWSRDSDialer):
+            if port is None and region is None and username is None:
+                native = endpoint_host
+            else:
+                resolved_user = (
+                    username
+                    if username is not None
+                    else (str(provider_user) if provider_user else endpoint_host.username)
+                )
+                try:
+                    native = AWSRDSDialer(
+                        endpoint_host.endpoint_host,
+                        port=port if port is not None else endpoint_host.port,
+                        region=region if region is not None else endpoint_host.region,
+                        username=resolved_user,
+                    )
+                except ValueError as exc:
+                    raise ImproperConfigurationError(str(exc)) from exc
+        else:
+            target_engine = (
+                provisional_engine
+                if provisional_engine is not None
+                else self._normalize_rds_engine(
+                    None,
+                    default_from_port=port if port is not None else self._embedded_port(endpoint_host),
+                )
+            )
+            effective_port = port
+            if effective_port is None and target_engine == "mysql" and not self._has_embedded_port(endpoint_host):
+                effective_port = 3306
+            effective_user = (
+                username
+                if username is not None
+                else (str(provider_user) if provider_user else ("admin" if target_engine == "mysql" else "postgres"))
+            )
+            effective_region = region if region is not None else (str(provider_region) if provider_region else None)
+            lower_host = endpoint_host.lower()
+            if (
+                effective_region is None
+                and not lower_host.endswith((".rds.amazonaws.com", ".rds.amazonaws.com.cn"))
+                and lower_host not in {"rds.amazonaws.com", "rds.amazonaws.com.cn"}
+            ):
+                effective_region = _ambient_aws_region()
+            try:
+                native = AWSRDSDialer(
+                    endpoint_host,
+                    port=effective_port,
+                    region=effective_region,
+                    username=effective_user,
+                )
+            except ValueError as exc:
+                raise ImproperConfigurationError(str(exc)) from exc
+
+        resolved_engine = (
+            provisional_engine
+            if provisional_engine is not None
+            else self._normalize_rds_engine(None, default_from_port=native.port)
+        )
+        resolved_db = (
+            validate_dialer_non_empty(database, field_name="database")
+            if database is not None
+            else ("mysql" if resolved_engine == "mysql" else "postgres")
+        )
+        effective_ca_pem = aws_rds_root_ca_pem() if ca_pem is None else ca_pem
+        ssl_ctx = build_verify_full_tls_context(effective_ca_pem)
+
+        resolved_provider: DatabaseTokenProvider = (
+            token_provider
+            if token_provider is not None
+            else AWSRDSIAMTokenProvider(
+                endpoint_host=native.endpoint_host,
+                port=native.port,
+                region=native.region,
+                username=native.username,
+                access_key_id=access_key_id,
+                secret_access_key=secret_access_key,
+                session_token=session_token,
+                sts_endpoint=sts_endpoint,
+                ecs_endpoint=ecs_endpoint,
+                imds_endpoint=imds_endpoint,
+                refresh_margin_seconds=refresh_margin_seconds,
+                token_ttl_seconds=token_ttl_seconds,
+                clock=clock,
+                signer=signer,
+            )
+        )
+
+        self._native = native
+        self._engine = resolved_engine
+        self._database = resolved_db
+        self._ca_pem = effective_ca_pem
+        self._ssl_context = ssl_ctx
+        self._token_provider = resolved_provider
+
+    def __repr__(self) -> str:
+        """Return a redacted representation omitting IAM credentials and cached tokens."""
+        return (
+            f"{type(self).__name__}(endpoint_host={self.endpoint_host!r}, port={self.port!r}, "
+            f"region={self.region!r}, username={self.username!r}, engine={self._engine!r})"
+        )
+
+    @property
+    def native_dialer(self) -> AWSRDSDialer:
+        """Return the underlying Rust `AWSRDSDialer` metadata instance."""
+        return self._native
+
+    @property
+    def region(self) -> str:
+        """Return the resolved AWS signing region."""
+        return self._native.region
+
+    @property
+    def username(self) -> str:
+        """Return the IAM database username."""
+        return self._native.username
+
+    @property
+    def engine(self) -> str:
+        """Return the normalized database engine (`'postgres'` or `'mysql'`)."""
+        return self._engine
+
+    @property
+    def is_cluster_endpoint(self) -> bool:
+        """Return True when the endpoint is an Aurora cluster writer or reader endpoint."""
+        return self._native.is_cluster_endpoint
+
+    @property
+    def is_proxy_endpoint(self) -> bool:
+        """Return True when the endpoint is an Amazon RDS Proxy endpoint."""
+        return self._native.is_proxy_endpoint
+
+    @property
+    def ca_pem(self) -> str:
+        """Return the active Root CA PEM bundle (`aws_rds_root_ca_pem()` by default)."""
+        assert self._ca_pem is not None
+        return self._ca_pem
+
+    @property
+    def token_provider(self) -> DatabaseTokenProvider:
+        """Return the `DatabaseTokenProvider` minting short-lived RDS IAM tokens."""
+        return self._token_provider
+
+    def connection_kwargs(self, *, database: str | None = None, **overrides: Any) -> dict[str, Any]:
+        """Return driver-ready `PostgreSQLConfig` or `MySQLConfig` keyword arguments."""
+        db_name = validate_dialer_non_empty(database, field_name="database") if database is not None else self._database
+        url_host = format_dialer_url_host(self.endpoint_host)
+        escaped_user = quote(self.username, safe="")
+        escaped_db = quote(db_name, safe="")
+        if self._engine == "mysql":
+            kwargs: dict[str, Any] = {
+                "dsn": f"mysql://{escaped_user}@{url_host}:{self.port}/{escaped_db}?ssl_mode=verify-full",
+                "host": self.endpoint_host,
+                "port": self.port,
+                "user": self.username,
+                "database": db_name,
+                "ssl_mode": "verify-full",
+                "ssl_ca": self._ca_pem,
+                "token_provider": self._token_provider,
+            }
+        else:
+            kwargs = {
+                "dsn": f"postgresql://{escaped_user}@{url_host}:{self.port}/{escaped_db}?sslmode=verify-full",
+                "token_provider": self._token_provider,
+                "ca_pem": self._ca_pem,
+            }
+        kwargs.update(overrides)
+        return kwargs
+
+    @staticmethod
+    def _normalize_rds_engine(engine: str | None, *, default_from_port: int | None = None) -> str:
+        """Normalize an AWS RDS engine identifier to `'postgres'` or `'mysql'`."""
+        if engine is None:
+            return "mysql" if default_from_port == 3306 else "postgres"
+        lowered = validate_dialer_non_empty(engine, field_name="engine").lower()
+        if lowered in _POSTGRES_ENGINE_ALIASES:
+            return "postgres"
+        if lowered in _MYSQL_ENGINE_ALIASES:
+            return "mysql"
+        msg = f"Unsupported AWS RDS engine {engine!r}; expected 'postgres' or 'mysql'"
+        raise ImproperConfigurationError(msg)
+
+    @staticmethod
+    def _has_embedded_port(endpoint_host: str) -> bool:
+        """Return True when an endpoint string explicitly embeds a `:port` suffix."""
+        if endpoint_host.startswith("["):
+            return "]:" in endpoint_host
+        return endpoint_host.count(":") == 1
+
+    @classmethod
+    def _embedded_port(cls, endpoint_host: str) -> int | None:
+        """Return the numeric `:port` suffix embedded in an endpoint string, or `None` when absent."""
+        if not cls._has_embedded_port(endpoint_host):
+            return None
+        raw_port = endpoint_host.rpartition(":")[2]
+        return int(raw_port) if raw_port.isascii() and raw_port.isdigit() else None
+
+
+class SyncAWSRDSDialer(_SyncTokenDialerMixin, _BaseAWSRDSDialer):
+    """Synchronous AWS RDS, Aurora, and RDS Proxy `verify-full` TLS and SigV4 IAM dialer."""
+
+    __slots__ = ()
+
+
+class AsyncAWSRDSDialer(_AsyncTokenDialerMixin, _BaseAWSRDSDialer):
+    """Asynchronous AWS RDS, Aurora, and RDS Proxy `verify-full` TLS and SigV4 IAM dialer."""
+
+    __slots__ = ()
+
+
+class _BaseAWSAuroraDSQLDialer(_BaseTokenDialerMixin):
+    """Shared metadata, WebPKI `verify-full` TLS context, and SigV4 `dsql` token provider wrapper."""
+
+    __slots__ = (
+        "_ca_pem",
+        "_database",
+        "_native",
+        "_ssl_context",
+        "_token_provider",
+        "_username",
+    )
+
+    _native: AWSAuroraDSQLDialer
+    _token_provider: DatabaseTokenProvider
+
+    def __init__(
+        self,
+        endpoint_host: str | AWSAuroraDSQLDialer,
+        *,
+        port: int | None = None,
+        region: str | None = None,
+        admin: bool | None = None,
+        username: str | None = None,
+        database: str = "postgres",
+        token_provider: AWSAuroraDSQLIAMTokenProvider | DatabaseTokenProvider | None = None,
+        ca_pem: str | None = None,
+        access_key_id: str | None = None,
+        secret_access_key: str | None = None,
+        session_token: str | None = None,
+        sts_endpoint: str | None = None,
+        ecs_endpoint: str | None = None,
+        imds_endpoint: str | None = None,
+        refresh_margin_seconds: float = 60.0,
+        token_ttl_seconds: int = 900,
+        clock: Callable[[], float] | None = None,
+        signer: Callable[..., Any] | None = None,
+    ) -> None:
+        if port is not None:
+            validate_dialer_port(port)
+        raw_provider: Any = token_provider
+        if raw_provider is not None and not isinstance(raw_provider, DatabaseTokenProvider):
+            msg = "token_provider must implement DatabaseTokenProvider"
+            raise ImproperConfigurationError(msg)
+
+        provider_region = getattr(token_provider, "region", None) if token_provider is not None else None
+        effective_admin = self._resolve_admin(admin, endpoint_host, token_provider)
+
+        if isinstance(endpoint_host, AWSAuroraDSQLDialer):
+            if port is None and region is None:
+                native = endpoint_host
+            else:
+                try:
+                    native = AWSAuroraDSQLDialer(
+                        endpoint_host.endpoint_host,
+                        port=port if port is not None else endpoint_host.port,
+                        region=region if region is not None else endpoint_host.region,
+                        admin=effective_admin,
+                    )
+                except ValueError as exc:
+                    raise ImproperConfigurationError(str(exc)) from exc
+        else:
+            effective_region = region if region is not None else (str(provider_region) if provider_region else None)
+            lower_host = endpoint_host.lower()
+            if effective_region is None and not lower_host.endswith(".on.aws") and lower_host != "on.aws":
+                effective_region = _ambient_aws_region()
+            try:
+                native = AWSAuroraDSQLDialer(
+                    endpoint_host,
+                    port=port,
+                    region=effective_region,
+                    admin=effective_admin,
+                )
+            except ValueError as exc:
+                raise ImproperConfigurationError(str(exc)) from exc
+
+        resolved_user = (
+            validate_dialer_non_empty(username, field_name="username")
+            if username is not None
+            else ("admin" if native.admin else "postgres")
+        )
+        resolved_db = validate_dialer_non_empty(database, field_name="database")
+        ssl_ctx = build_verify_full_tls_context(ca_pem)
+
+        resolved_provider: DatabaseTokenProvider = (
+            token_provider
+            if token_provider is not None
+            else AWSAuroraDSQLIAMTokenProvider(
+                hostname=native.hostname,
+                region=native.region,
+                admin=native.admin,
+                access_key_id=access_key_id,
+                secret_access_key=secret_access_key,
+                session_token=session_token,
+                sts_endpoint=sts_endpoint,
+                ecs_endpoint=ecs_endpoint,
+                imds_endpoint=imds_endpoint,
+                refresh_margin_seconds=refresh_margin_seconds,
+                token_ttl_seconds=token_ttl_seconds,
+                clock=clock,
+                signer=signer,
+            )
+        )
+
+        self._native = native
+        self._username = resolved_user
+        self._database = resolved_db
+        self._ca_pem = ca_pem
+        self._ssl_context = ssl_ctx
+        self._token_provider = resolved_provider
+
+    def __repr__(self) -> str:
+        """Return a redacted representation omitting IAM credentials and cached tokens."""
+        return (
+            f"{type(self).__name__}(endpoint_host={self.endpoint_host!r}, port={self.port!r}, "
+            f"region={self.region!r}, admin={self.admin!r})"
+        )
+
+    @property
+    def native_dialer(self) -> AWSAuroraDSQLDialer:
+        """Return the underlying Rust `AWSAuroraDSQLDialer` metadata instance."""
+        return self._native
+
+    @property
+    def hostname(self) -> str:
+        """Alias for `endpoint_host` matching `AWSAuroraDSQLIAMTokenProvider`."""
+        return self._native.hostname
+
+    @property
+    def region(self) -> str:
+        """Return the resolved AWS signing region."""
+        return self._native.region
+
+    @property
+    def cluster_id(self) -> str | None:
+        """Return the parsed Aurora DSQL cluster identifier when inferred from `.on.aws`."""
+        return self._native.cluster_id
+
+    @property
+    def admin(self) -> bool:
+        """Return True when minting `DbConnectAdmin` tokens."""
+        return self._native.admin
+
+    @property
+    def action(self) -> str:
+        """Return the SigV4 `dsql` action (`'DbConnect'` or `'DbConnectAdmin'`)."""
+        return self._native.action
+
+    @property
+    def username(self) -> str:
+        """Return the PostgreSQL role name used in `connection_kwargs()`."""
+        return self._username
+
+    @property
+    def ca_pem(self) -> str | None:
+        """Return the custom Root CA PEM override, or `None` when using system WebPKI roots."""
+        return self._ca_pem
+
+    @property
+    def token_provider(self) -> DatabaseTokenProvider:
+        """Return the `DatabaseTokenProvider` minting Aurora DSQL IAM tokens."""
+        return self._token_provider
+
+    def connection_kwargs(self, *, database: str | None = None, **overrides: Any) -> dict[str, Any]:
+        """Return driver-ready `PostgreSQLConfig` keyword arguments for Aurora DSQL."""
+        db_name = validate_dialer_non_empty(database, field_name="database") if database is not None else self._database
+        url_host = format_dialer_url_host(self.endpoint_host)
+        escaped_user = quote(self._username, safe="")
+        escaped_db = quote(db_name, safe="")
+        kwargs: dict[str, Any] = {
+            "dsn": f"postgresql://{escaped_user}@{url_host}:{self.port}/{escaped_db}?sslmode=verify-full",
+            "token_provider": self._token_provider,
+        }
+        if self._ca_pem is not None:
+            kwargs["ca_pem"] = self._ca_pem
+        kwargs.update(overrides)
+        return kwargs
+
+    @staticmethod
+    def _resolve_admin(
+        admin: bool | None,
+        endpoint_host: str | AWSAuroraDSQLDialer,
+        token_provider: DatabaseTokenProvider | None,
+    ) -> bool:
+        """Return the `admin` flag agreed by the argument, a wrapped native dialer, and a DSQL token provider.
+
+        An omitted `admin` follows the wrapped dialer, then the token provider, then `False`. Sources that
+        disagree raise instead of letting one silently win, because the flag selects the signed action.
+        """
+        declared: dict[str, bool] = {}
+        if admin is not None:
+            declared["admin argument"] = admin
+        if isinstance(endpoint_host, AWSAuroraDSQLDialer):
+            declared["wrapped AWSAuroraDSQLDialer"] = endpoint_host.admin
+        if isinstance(token_provider, AWSAuroraDSQLIAMTokenProvider):
+            declared["token_provider"] = token_provider.admin
+        if len(set(declared.values())) > 1:
+            detail = ", ".join(f"{source} admin={value}" for source, value in declared.items())
+            msg = f"Conflicting Aurora DSQL admin settings: {detail}"
+            raise ImproperConfigurationError(msg)
+        return next(iter(declared.values()), False)
+
+
+class SyncAWSAuroraDSQLDialer(_SyncTokenDialerMixin, _BaseAWSAuroraDSQLDialer):
+    """Synchronous AWS Aurora DSQL `verify-full` TLS and SigV4 IAM dialer."""
+
+    __slots__ = ()
+
+
+class AsyncAWSAuroraDSQLDialer(_AsyncTokenDialerMixin, _BaseAWSAuroraDSQLDialer):
+    """Asynchronous AWS Aurora DSQL `verify-full` TLS and SigV4 IAM dialer."""
+
+    __slots__ = ()

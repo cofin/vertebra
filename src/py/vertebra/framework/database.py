@@ -10,7 +10,7 @@ from vertebra.framework.plugins import InitPlugin
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from vertebra.db.driver._common import BaseDatabaseConfig
+    from vertebra.db.driver import BaseDatabaseConfig
     from vertebra.db.registry import AnyDatabaseConfig, AnyDatabaseDriver, AnySyncDatabaseDriver
     from vertebra.framework.config import AppConfig
 

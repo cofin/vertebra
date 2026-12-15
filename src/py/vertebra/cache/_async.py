@@ -18,8 +18,8 @@ if TYPE_CHECKING:
 
     from vertebra.cache._memory import _MemoryState
     from vertebra.cache._types import CacheStats
-    from vertebra.db.adapters.redis._async import AsyncRedisDriver
-    from vertebra.db.adapters.valkey._async import AsyncValkeyDriver
+    from vertebra.db.adapters.redis import AsyncRedisDriver
+    from vertebra.db.adapters.valkey import AsyncValkeyDriver
     from vertebra.storage._store import AsyncObjectStore
 
 __all__ = ("AsyncCacheStore",)

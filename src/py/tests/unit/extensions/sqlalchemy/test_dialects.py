@@ -55,6 +55,7 @@ from vertebra.db.adapters.sqlite import (
     SQLiteConfig,
     SyncSQLiteDriver,
 )
+from vertebra.db.cloud import DatabaseTokenProvider, aws_rds_root_ca_pem
 from vertebra.db.dbapi import (
     NUMBER,
     AsyncDBAPIConnection,
@@ -63,8 +64,6 @@ from vertebra.db.dbapi import (
     ProgrammingError,
     SyncDBAPIConnection,
 )
-from vertebra.db.dialer import aws_rds_root_ca_pem
-from vertebra.db.driver._cloud_auth import DatabaseTokenProvider
 from vertebra.extensions.alchemy import (
     ObjectStoreBackend,
     create_alchemy_plugin,

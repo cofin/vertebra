@@ -5,29 +5,26 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from vertebra.db.driver import NotSupportedError
-from vertebra.db.driver._queue_rows import (
-    parse_table_identifier,
-    row_to_queue_entry,
-    serialize_headers,
-    validate_positive_limit,
-)
-from vertebra.db.driver._sql_queue import (
-    BaseAsyncSqlQueueStore,
-    BaseSyncSqlQueueStore,
-    SqlQueueDialect,
-    _BaseSqlQueueStore,
-)
 from vertebra.db.driver.capabilities import (
     QueueEntry,
     QueueExtraColumn,
     QueueHeartbeatResult,
     QueueReservation,
 )
+from vertebra.db.driver.sql_queue import (
+    BaseAsyncSqlQueueStore,
+    BaseSyncSqlQueueStore,
+    SqlQueueDialect,
+    _BaseSqlQueueStore,
+    parse_table_identifier,
+    row_to_queue_entry,
+    serialize_headers,
+    validate_positive_limit,
+)
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
-    from vertebra.db.adapters.oracle._async import AsyncOracleDriver
-    from vertebra.db.adapters.oracle._sync import SyncOracleDriver
+    from vertebra.db.adapters.oracle.driver import AsyncOracleDriver, SyncOracleDriver
     from vertebra.db.adapters.oracle.notify import (
         AsyncOracleNotificationSource,
         SyncOracleNotificationSource,

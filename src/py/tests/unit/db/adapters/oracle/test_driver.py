@@ -715,8 +715,8 @@ def test_oracle_driver_defers_native_extension_import() -> None:
         for name in list(sys.modules)
         if name == "vertebra._oracle"
         or name == "vertebra.db.adapters.oracle.driver"
-        or name == "vertebra.db.adapters.oracle._sync"
-        or name == "vertebra.db.adapters.oracle._async"
+        or name == "vertebra.db.adapters.oracle.driver"
+        or name == "vertebra.db.adapters.oracle.driver"
     }
     try:
         drv_mod = importlib.import_module("vertebra.db.adapters.oracle.driver")

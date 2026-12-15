@@ -9,14 +9,16 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from tests.unit.db._doubles import settle
-from vertebra.db.driver._queue_rows import normalize_job_ids, resolve_companion_table, row_to_queue_entry
-from vertebra.db.driver._sql_queue import (
+from vertebra.db.driver.capabilities import QueueEntry, QueueExtraColumn
+from vertebra.db.driver.sql_queue import (
     BaseAsyncSqlQueueStore,
     BaseSyncSqlQueueStore,
     SqlQueueDialect,
     _BaseSqlQueueStore,
+    normalize_job_ids,
+    resolve_companion_table,
+    row_to_queue_entry,
 )
-from vertebra.db.driver.capabilities import QueueEntry, QueueExtraColumn
 
 
 def test_dialect_binds_and_limits() -> None:

@@ -33,7 +33,7 @@ from vertebra.db.adapters.mssql import (
     SyncMSSQLDriver,
     rewrite_mssql_placeholders,
 )
-from vertebra.db.driver import AZURE_MSSQL_SCOPE, AzureEntraTokenProvider
+from vertebra.db.cloud import AZURE_MSSQL_SCOPE, AzureEntraTokenProvider
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import reset_dependency_cache
 

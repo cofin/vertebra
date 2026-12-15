@@ -31,7 +31,6 @@ from vertebra.db import (
     ArrowCursor,
 )
 from vertebra.db import arrow as arrow_module
-from vertebra.db._rows import _hydrate_rows_with_schema, _rows_to_dicts
 from vertebra.db.adapters.duckdb import (
     AsyncDuckDBDriver,
     SyncDuckDBDriver,
@@ -40,7 +39,7 @@ from vertebra.db.adapters.mssql import (
     AsyncMSSQLDriver,
     SyncMSSQLDriver,
 )
-from vertebra.db.arrow import read_arrow_shm, write_arrow_shm
+from vertebra.db.arrow import _hydrate_rows_with_schema, _rows_to_dicts, read_arrow_shm, write_arrow_shm
 from vertebra.db.driver import DataError
 from vertebra.typing import (
     MissingDependencyError,

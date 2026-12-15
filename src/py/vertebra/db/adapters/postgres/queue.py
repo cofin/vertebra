@@ -4,23 +4,20 @@ import uuid
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
-from vertebra.db.driver._queue_rows import (
-    parse_table_identifier,
-    serialize_headers,
-    validate_positive_limit,
-)
-from vertebra.db.driver._sql_queue import (
+from vertebra.db.driver.capabilities import QueueEntry, QueueReservation
+from vertebra.db.driver.sql_queue import (
     BaseAsyncSqlQueueStore,
     BaseSyncSqlQueueStore,
     SqlQueueDialect,
     SqlStatement,
     _BaseSqlQueueStore,
+    parse_table_identifier,
+    serialize_headers,
+    validate_positive_limit,
 )
-from vertebra.db.driver.capabilities import QueueEntry, QueueReservation
 
 if TYPE_CHECKING:
-    from vertebra.db.adapters.postgres._async import AsyncPostgreSQLDriver
-    from vertebra.db.adapters.postgres._sync import SyncPostgreSQLDriver
+    from vertebra.db.adapters.postgres.driver import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
     from vertebra.db.adapters.postgres.notify import (
         AsyncPostgresNotificationSource,
         SyncPostgresNotificationSource,

@@ -1,7 +1,6 @@
 """Oracle Database task queue backend using FOR UPDATE SKIP LOCKED and DLQ persistence."""
 
-from vertebra.db.adapters.oracle._async import AsyncOracleDriver
-from vertebra.db.adapters.oracle._sync import SyncOracleDriver
+from vertebra.db.adapters.oracle import AsyncOracleDriver, SyncOracleDriver
 from vertebra.db.adapters.oracle.config import OracleConfig
 from vertebra.db.adapters.oracle.notify import (
     AsyncOracleNotificationSource,

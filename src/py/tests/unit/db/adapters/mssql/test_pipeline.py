@@ -140,12 +140,12 @@ async def test_async_mssql_pipeline_commit_rollback_and_savepoint_nesting() -> N
 @pytest.mark.parametrize(
     ("symbol_name", "target_module", "expected_module"),
     [
-        ("SyncMSSQLDriver", "vertebra.db.adapters.mssql", "vertebra.db.adapters.mssql._sync"),
-        ("SyncMSSQLDriver", "vertebra.db.adapters.mssql.driver", "vertebra.db.adapters.mssql._sync"),
-        ("SyncMSSQLDriver", "vertebra.db.adapters.mssql._sync", "vertebra.db.adapters.mssql._sync"),
-        ("AsyncMSSQLDriver", "vertebra.db.adapters.mssql", "vertebra.db.adapters.mssql._async"),
-        ("AsyncMSSQLDriver", "vertebra.db.adapters.mssql.driver", "vertebra.db.adapters.mssql._async"),
-        ("AsyncMSSQLDriver", "vertebra.db.adapters.mssql._async", "vertebra.db.adapters.mssql._async"),
+        ("SyncMSSQLDriver", "vertebra.db.adapters.mssql", "vertebra.db.adapters.mssql.driver"),
+        ("SyncMSSQLDriver", "vertebra.db.adapters.mssql.driver", "vertebra.db.adapters.mssql.driver"),
+        ("SyncMSSQLDriver", "vertebra.db.adapters.mssql.driver", "vertebra.db.adapters.mssql.driver"),
+        ("AsyncMSSQLDriver", "vertebra.db.adapters.mssql", "vertebra.db.adapters.mssql.driver"),
+        ("AsyncMSSQLDriver", "vertebra.db.adapters.mssql.driver", "vertebra.db.adapters.mssql.driver"),
+        ("AsyncMSSQLDriver", "vertebra.db.adapters.mssql.driver", "vertebra.db.adapters.mssql.driver"),
         ("SyncMSSQLPipeline", "vertebra.db.adapters.mssql", "vertebra.db.adapters.mssql.pipeline"),
         ("SyncMSSQLPipeline", "vertebra.db.adapters.mssql.pipeline", "vertebra.db.adapters.mssql.pipeline"),
         ("AsyncMSSQLPipeline", "vertebra.db.adapters.mssql", "vertebra.db.adapters.mssql.pipeline"),

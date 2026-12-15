@@ -58,6 +58,7 @@ __all__ = (
     "TimestampFromTicks",
     "Warning",
     "apilevel",
+    "apply_dialect_metadata",
     "connect",
     "paramstyle",
     "threadsafety",
@@ -654,7 +655,7 @@ class _BaseDBAPIModule:
         """Initialize PEP 249 DBAPI module with target parameter style and optional dialect."""
         self.paramstyle = paramstyle
         self.dialect = dialect
-        _apply_dialect_metadata(self, dialect)
+        apply_dialect_metadata(self, dialect)
 
     @staticmethod
     def _extract_connect_url(args: tuple[Any, ...], kwargs: dict[str, Any]) -> str | BaseDatabaseConfig | None:
@@ -1029,7 +1030,7 @@ def _resolve_dbapi_config(
     return resolved_url, parsed_config
 
 
-def _apply_dialect_metadata(module_obj: Any, dialect: str | None) -> None:
+def apply_dialect_metadata(module_obj: Any, dialect: str | None) -> None:
     """Attach engine-specific PEP 249 attributes onto a DBAPI module instance."""
     if dialect is None:
         return

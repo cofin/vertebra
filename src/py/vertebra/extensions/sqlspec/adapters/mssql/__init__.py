@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Final
 from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
-    from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
+    from vertebra.db.cloud import AzureEntraTokenProvider
     from vertebra.extensions.sqlspec.adapters.mssql._typing import (
         MSSQLAsyncConnectionContext,
         MSSQLAsyncSessionContext,
@@ -74,7 +74,7 @@ __all__ = (
 )
 
 _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    "AzureEntraTokenProvider": ("vertebra.db.driver._entra_auth", "AzureEntraTokenProvider"),
+    "AzureEntraTokenProvider": ("vertebra.db.cloud", "AzureEntraTokenProvider"),
     "MSSQLADKConfig": ("vertebra.extensions.sqlspec.adapters.mssql.adk", "MSSQLADKConfig"),
     "MSSQLAsyncADKArtifactStore": ("vertebra.extensions.sqlspec.adapters.mssql.adk", "MSSQLAsyncADKArtifactStore"),
     "MSSQLAsyncADKMemoryStore": ("vertebra.extensions.sqlspec.adapters.mssql.adk", "MSSQLAsyncADKMemoryStore"),

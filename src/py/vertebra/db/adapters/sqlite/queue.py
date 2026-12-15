@@ -4,7 +4,21 @@ import uuid
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
-from vertebra.db.driver._queue_rows import (
+from vertebra.db.driver.capabilities import (
+    AsyncQueueCancelRequestCapable,
+    AsyncQueueReleaseCapable,
+    QueueEntry,
+    QueueHeartbeatResult,
+    QueueReservation,
+    SyncQueueCancelRequestCapable,
+    SyncQueueReleaseCapable,
+)
+from vertebra.db.driver.sql_queue import (
+    BaseAsyncSqlQueueStore,
+    BaseSyncSqlQueueStore,
+    SqlQueueDialect,
+    SqlStatement,
+    _BaseSqlQueueStore,
     normalize_job_ids,
     parse_headers,
     parse_table_identifier,
@@ -15,27 +29,10 @@ from vertebra.db.driver._queue_rows import (
     to_optional_int,
     validate_positive_limit,
 )
-from vertebra.db.driver._sql_queue import (
-    BaseAsyncSqlQueueStore,
-    BaseSyncSqlQueueStore,
-    SqlQueueDialect,
-    SqlStatement,
-    _BaseSqlQueueStore,
-)
-from vertebra.db.driver.capabilities import (
-    AsyncQueueCancelRequestCapable,
-    AsyncQueueReleaseCapable,
-    QueueEntry,
-    QueueHeartbeatResult,
-    QueueReservation,
-    SyncQueueCancelRequestCapable,
-    SyncQueueReleaseCapable,
-)
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
-    from vertebra.db.adapters.sqlite._async import AsyncSQLiteDriver
-    from vertebra.db.adapters.sqlite._sync import SyncSQLiteDriver
+    from vertebra.db.adapters.sqlite.driver import AsyncSQLiteDriver, SyncSQLiteDriver
 
 __all__ = (
     "AsyncSQLiteQueueStore",

@@ -20,8 +20,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from vertebra.cache._types import CacheStats
-    from vertebra.db.adapters.redis._sync import SyncRedisDriver
-    from vertebra.db.adapters.valkey._sync import SyncValkeyDriver
+    from vertebra.db.adapters.redis import SyncRedisDriver
+    from vertebra.db.adapters.valkey import SyncValkeyDriver
     from vertebra.storage._store import SyncObjectStore
 
 __all__ = ("SyncCacheStore",)

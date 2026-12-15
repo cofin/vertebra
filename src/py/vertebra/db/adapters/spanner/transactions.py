@@ -12,12 +12,10 @@ from vertebra.utils.schema import to_value_type
 from vertebra.utils.serializers import encode_json
 
 if TYPE_CHECKING:
-    from vertebra.db.adapters.spanner._async import (
+    from vertebra.db.adapters.spanner.driver import (
         AsyncSpannerCursorProtocol,
         AsyncSpannerDriver,
         AsyncSpannerReadWriteTxProtocol,
-    )
-    from vertebra.db.adapters.spanner._sync import (
         SyncSpannerCursorProtocol,
         SyncSpannerDriver,
         SyncSpannerReadWriteTxProtocol,

@@ -5,8 +5,6 @@ from typing import TYPE_CHECKING
 from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
-    from vertebra.db.adapters.valkey._async import AsyncValkeyDriver
-    from vertebra.db.adapters.valkey._sync import SyncValkeyDriver
     from vertebra.db.adapters.valkey.config import ValkeyConfig
     from vertebra.db.adapters.valkey.core import (
         ClusterRedirect,
@@ -19,6 +17,10 @@ if TYPE_CHECKING:
         encode_resp_command,
         hash_slot,
         parse_cluster_redirect,
+    )
+    from vertebra.db.adapters.valkey.driver import (
+        AsyncValkeyDriver,
+        SyncValkeyDriver,
     )
     from vertebra.db.adapters.valkey.notify import (
         AsyncValkeyNotificationSource,
@@ -52,23 +54,22 @@ __all__ = (
 )
 
 __lazy_modules__ = [
-    "vertebra.db.adapters.valkey._async",
-    "vertebra.db.adapters.valkey._sync",
     "vertebra.db.adapters.valkey.config",
     "vertebra.db.adapters.valkey.core",
+    "vertebra.db.adapters.valkey.driver",
     "vertebra.db.adapters.valkey.notify",
     "vertebra.db.adapters.valkey.queue",
 ]
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
-    "AsyncValkeyDriver": ("vertebra.db.adapters.valkey._async", "AsyncValkeyDriver"),
+    "AsyncValkeyDriver": ("vertebra.db.adapters.valkey.driver", "AsyncValkeyDriver"),
     "AsyncValkeyNotificationSource": ("vertebra.db.adapters.valkey.notify", "AsyncValkeyNotificationSource"),
     "AsyncValkeyQueueStore": ("vertebra.db.adapters.valkey.queue", "AsyncValkeyQueueStore"),
     "ClusterRedirect": ("vertebra.db.adapters.valkey.core", "ClusterRedirect"),
     "PubSubMessage": ("vertebra.db.adapters.valkey.core", "PubSubMessage"),
     "RESP3Error": ("vertebra.db.adapters.valkey.core", "RESP3Error"),
     "RESP3Parser": ("vertebra.db.adapters.valkey.core", "RESP3Parser"),
-    "SyncValkeyDriver": ("vertebra.db.adapters.valkey._sync", "SyncValkeyDriver"),
+    "SyncValkeyDriver": ("vertebra.db.adapters.valkey.driver", "SyncValkeyDriver"),
     "SyncValkeyNotificationSource": ("vertebra.db.adapters.valkey.notify", "SyncValkeyNotificationSource"),
     "SyncValkeyQueueStore": ("vertebra.db.adapters.valkey.queue", "SyncValkeyQueueStore"),
     "ValkeyConfig": ("vertebra.db.adapters.valkey.config", "ValkeyConfig"),

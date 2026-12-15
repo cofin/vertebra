@@ -1,7 +1,6 @@
 """PostgreSQL queue backend with SKIP LOCKED, zero-poll LISTEN/NOTIFY, and DLQ persistence."""
 
-from vertebra.db.adapters.postgres._async import AsyncPostgreSQLDriver
-from vertebra.db.adapters.postgres._sync import SyncPostgreSQLDriver
+from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.postgres.notify import (
     AsyncPostgresNotificationSource,

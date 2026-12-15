@@ -1,29 +1,425 @@
-"""Shared synchronous and asynchronous RESP driver bases for Redis and Valkey."""
+"""Shared RESP3 cluster structs, exception types, CRC16-XMODEM hash slots, redirect parsers, and driver bases."""
 
 import collections
 import contextlib
 import logging
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, Self, cast
 from urllib.parse import urlparse
 
 import msgspec
 
+from vertebra._vertebra import DatabaseError
+from vertebra.db.cloud import AZURE_REDIS_SCOPE, AzureEntraTokenProvider, DatabaseTokenProvider
 from vertebra.db.driver import CommonDriverMixin, OperationalError
-from vertebra.db.driver._resp import BaseRESPConfig, PubSubMessage, is_resp_auth_rejection
-from vertebra.typing import ImproperConfigurationError
+from vertebra.db.driver._common import BaseDatabaseConfig
+from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, MissingDependencyError
+from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Sequence
 
 __all__ = (
+    "HASH_SLOT_COUNT",
+    "NON_KEY_COMMANDS",
+    "BaseRESPConfig",
+    "ClusterRedirect",
+    "PubSubMessage",
+    "RESP3Error",
     "_AsyncRESPDriverBase",
     "_RESPDriverBase",
     "_SyncRESPDriverBase",
-    "_build_valkey_client_config",
-    "_decode_pubsub_item",
-    "_reject_memory_url",
-    "_reject_valkey_url",
+    "crc16_xmodem",
+    "hash_slot",
+    "is_resp_auth_rejection",
+    "parse_cluster_redirect",
 )
+
+HASH_SLOT_COUNT: Final[int] = 16384
+NON_KEY_COMMANDS: Final[frozenset[str]] = frozenset(
+    {
+        "ASKING",
+        "AUTH",
+        "CLIENT",
+        "CLUSTER",
+        "COMMAND",
+        "ECHO",
+        "EXEC",
+        "FLUSHALL",
+        "FLUSHDB",
+        "HELLO",
+        "INFO",
+        "MULTI",
+        "PING",
+        "PSUBSCRIBE",
+        "PUNSUBSCRIBE",
+        "QUIT",
+        "READONLY",
+        "READWRITE",
+        "ROLE",
+        "SELECT",
+        "SENTINEL",
+        "SSUBSCRIBE",
+        "SUBSCRIBE",
+        "SUNSUBSCRIBE",
+        "UNSUBSCRIBE",
+    }
+)
+
+
+class ClusterRedirect(FrozenBaseStruct, frozen=True, gc=False):
+    """Parsed RESP Cluster MOVED or ASK redirection directive."""
+
+    kind: Literal["MOVED", "ASK"]
+    slot: int
+    host: str
+    port: int
+
+    @classmethod
+    def parse(cls, error_message: str | bytes) -> "ClusterRedirect | None":
+        """Parse a MOVED or ASK error string into a ClusterRedirect struct."""
+        return parse_cluster_redirect(error_message)
+
+
+class PubSubMessage(FrozenBaseStruct, frozen=True, gc=False):
+    """RESP3 multiplexed Pub/Sub push message."""
+
+    kind: str
+    channel: str
+    payload: bytes
+    pattern: str | None = None
+
+
+class RESP3Error(DatabaseError):
+    """Exception raised when a RESP3 server returns an error frame."""
+
+    def __init__(self, message: str, *, next_offset: int = 0) -> None:
+        super().__init__(message)
+        self.next_offset = next_offset
+
+
+def crc16_xmodem(
+    data: bytes | bytearray | memoryview | str,
+    *,
+    native_module: Literal["vertebra._redis", "vertebra._valkey"] | None = None,
+) -> int:
+    """Compute the CRC16-XMODEM checksum for RESP cluster keys via the native RESP companion extension."""
+    raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+    _, native = _resolve_resp_native(native_module)
+    return int(native.crc16_xmodem(raw))
+
+
+def hash_slot(
+    key: str | bytes,
+    *,
+    native_module: Literal["vertebra._redis", "vertebra._valkey"] | None = None,
+) -> int:
+    """Compute the RESP cluster hash slot (0..16383) for a key string or bytes."""
+    raw = key if isinstance(key, bytes) else key.encode("utf-8")
+    resolved_name, native = _resolve_resp_native(native_module)
+    if resolved_name == "vertebra._valkey":
+        return int(native.valkey_hash_slot(raw))
+    return int(native.hash_slot(raw))
+
+
+def parse_cluster_redirect(
+    error_message: str | bytes,
+    *,
+    native_module: Literal["vertebra._redis", "vertebra._valkey"] | None = None,
+) -> ClusterRedirect | None:
+    """Parse a RESP Cluster MOVED or ASK redirection error."""
+    msg_str = (
+        error_message.decode("utf-8", errors="replace") if isinstance(error_message, bytes) else str(error_message)
+    )
+    _, native = _resolve_resp_native(native_module)
+    parsed = native.parse_cluster_redirect(msg_str)
+    if parsed is None:
+        return None
+    parsed_kind, slot, host, port = parsed
+    return ClusterRedirect(
+        kind="MOVED" if parsed_kind == "MOVED" else "ASK",
+        slot=slot,
+        host=host,
+        port=port,
+    )
+
+
+def is_resp_auth_rejection(exc: BaseException) -> bool:
+    """Return True when ``exc`` represents a RESP authentication rejection."""
+    detail = str(exc).upper()
+    return any(
+        token in detail
+        for token in (
+            "WRONGPASS",
+            "NOAUTH",
+            "UNAUTH",
+            "ERRAUTH",
+            "AUTHENTICATIONFAILED",
+            "AUTHENTICATION FAILED",
+            "INVALID USERNAME-PASSWORD PAIR",
+            "AUTH FAILED",
+        )
+    )
+
+
+class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
+    """Shared frozen configuration base for Redis and Valkey RESP3 adapters."""
+
+    dialect: ClassVar[str] = "resp"
+    url: str = "redis://localhost:6379/0"
+    username: str | None = None
+    password: str | None = None
+    client_name: str = "vertebra"
+    protocol: Literal[2, 3] = 3
+    topology: Literal["standalone", "sentinel", "cluster"] = "standalone"
+    sentinel_service_name: str | None = None
+    sentinel_master_name: str | None = None
+    sentinel_nodes: tuple[tuple[str, int] | str, ...] = ()
+    cluster_enabled: bool = False
+    cluster_nodes: tuple[tuple[str, int] | str, ...] = ()
+    max_redirections: int = 5
+    enable_client_side_caching: bool = False
+    enable_client_tracking: bool = False
+    client_tracking_prefixes: tuple[str, ...] = ()
+    client_cache_capacity: int = 4096
+    max_cached_keys: int = 4096
+    client_cache_ttl_seconds: float | None = None
+    enable_gcp_iam_auth: bool = False
+    iam_auth_enabled: bool = False
+    token_provider: Any = None
+    iam_token_provider: Any = None
+    max_connections: int = 32
+    tls_profile: Literal["compatible", "strict"] = "compatible"
+    """TLS profile for TLS connections; `strict` allows only TLS 1.3 with `X25519MLKEM768` or `SECP384R1` key exchange and needs a `rediss://` or `valkeys://` URL."""
+    broker: Any = None
+
+    def __post_init__(self) -> None:
+        cls_name = type(self).__name__
+        raw_profile: Any = self.tls_profile
+        normalized_profile = raw_profile.strip().lower() if isinstance(raw_profile, str) else ""
+        if normalized_profile not in {"compatible", "strict"}:
+            raise ImproperConfigurationError(
+                f"invalid TLS profile {self.tls_profile!r}: expected `compatible` or `strict`"
+            )
+        if normalized_profile == "strict" and not self.url.strip().lower().startswith(("rediss://", "valkeys://")):
+            raise ImproperConfigurationError(
+                f"{cls_name}.tls_profile='strict' requires a TLS connection; use a `rediss://` or `valkeys://` URL"
+            )
+        msgspec.structs.force_setattr(self, "tls_profile", normalized_profile)
+        if (
+            self.token_provider is not None
+            and self.iam_token_provider is not None
+            and self.token_provider is not self.iam_token_provider
+        ):
+            raise ImproperConfigurationError(
+                f"Cannot configure both token_provider and iam_token_provider on {cls_name}"
+            )
+        provider = self.token_provider if self.token_provider is not None else self.iam_token_provider
+        gcp_iam_flag = bool(
+            getattr(self, "enable_gcp_memorystore_iam", False) or self.iam_auth_enabled or self.enable_gcp_iam_auth
+        )
+        if gcp_iam_flag and isinstance(provider, DatabaseTokenProvider):
+            raise ImproperConfigurationError(
+                f"Cannot combine GCP IAM authentication (enable_gcp_iam_auth=True) with a "
+                f"DatabaseTokenProvider on {cls_name}; configure one credential mechanism"
+            )
+        if isinstance(self.token_provider, AzureEntraTokenProvider):
+            msgspec.structs.force_setattr(
+                self, "token_provider", self.token_provider.with_default_scope(AZURE_REDIS_SCOPE)
+            )
+        if isinstance(self.iam_token_provider, AzureEntraTokenProvider):
+            msgspec.structs.force_setattr(
+                self, "iam_token_provider", self.iam_token_provider.with_default_scope(AZURE_REDIS_SCOPE)
+            )
+
+    @property
+    def effective_cache_capacity(self) -> int:
+        """Return the configured LRU client cache capacity."""
+        if self.client_cache_capacity != 4096:
+            return self.client_cache_capacity
+        if self.max_cached_keys != 4096:
+            return self.max_cached_keys
+        return self.client_cache_capacity
+
+    @property
+    def effective_iam_enabled(self) -> bool:
+        """Return True when GCP Memorystore IAM authentication is enabled."""
+        return bool(
+            self.iam_auth_enabled
+            or self.enable_gcp_iam_auth
+            or getattr(self, "enable_gcp_memorystore_iam", False)
+            or (self.token_provider is not None)
+            or (self.iam_token_provider is not None)
+        )
+
+    @property
+    def effective_token_provider(self) -> Callable[[], Any] | None:
+        """Return the configured IAM token provider callable."""
+        provider = self.token_provider if self.token_provider is not None else self.iam_token_provider
+        return provider if callable(provider) else None
+
+    @property
+    def effective_database_token_provider(self) -> DatabaseTokenProvider | None:
+        """Return the configured `DatabaseTokenProvider` instance when present."""
+        provider = self.token_provider if self.token_provider is not None else self.iam_token_provider
+        return provider if isinstance(provider, DatabaseTokenProvider) else None
+
+    @property
+    def effective_tracking_enabled(self) -> bool:
+        """Return True when RESP3 client-side tracking/caching is enabled."""
+        return bool(self.enable_client_tracking or self.enable_client_side_caching)
+
+    @property
+    def effective_sentinel_master_name(self) -> str | None:
+        """Return the configured Sentinel master service name."""
+        return self.sentinel_master_name or self.sentinel_service_name
+
+    @property
+    def effective_cluster_enabled(self) -> bool:
+        """Return True when Cluster topology routing is active."""
+        return bool(self.cluster_enabled or self.topology == "cluster" or self.cluster_nodes)
+
+    @property
+    def effective_sentinel_enabled(self) -> bool:
+        """Return True when Sentinel master discovery is active."""
+        return bool(self.topology == "sentinel" or (self.sentinel_nodes and self.effective_sentinel_master_name))
+
+    def build_handshake_commands(self, *, iam_token: str | None = None) -> list[bytes]:
+        """Build the initial RESP3 HELLO 3 and optional CLIENT TRACKING wire commands."""
+        effective_user, effective_password = self._handshake_credentials(iam_token)
+        parts = ["HELLO", "3"]
+        if effective_password is not None:
+            parts.extend(["AUTH", effective_user or "default", effective_password])
+        if self.client_name:
+            parts.extend(["SETNAME", self.client_name])
+        cmds = [_encode_resp_array(parts)]
+        if self.effective_tracking_enabled:
+            track_parts = ["CLIENT", "TRACKING", "ON"]
+            for prefix in self.client_tracking_prefixes:
+                track_parts.extend(["PREFIX", prefix])
+            track_parts.append("BCAST")
+            cmds.append(_encode_resp_array(track_parts))
+        return cmds
+
+    @classmethod
+    def from_url(cls, url: str, **overrides: Any) -> Self:
+        """Construct a config instance from a RESP URI."""
+        return cls(url=url, **overrides)
+
+    def pool_key(self) -> tuple[Any, ...]:
+        """Return the canonical shared-pool fingerprint tuple."""
+        memorystore_id = getattr(self, "memorystore_instance_id", None) or ""
+        default_tracking = self.dialect == "valkey"
+        db_provider = self.effective_database_token_provider
+        if (
+            not self.username
+            and self.protocol == 3
+            and self.topology == "standalone"
+            and not self.effective_sentinel_master_name
+            and not self.sentinel_nodes
+            and not self.effective_cluster_enabled
+            and not self.cluster_nodes
+            and self.effective_tracking_enabled is default_tracking
+            and not self.client_tracking_prefixes
+            and not self.effective_iam_enabled
+            and not memorystore_id
+            and db_provider is None
+        ):
+            return (self.dialect, self.url)
+        base_key = (
+            self.dialect,
+            self.url,
+            self.username or "",
+            self.protocol,
+            self.topology,
+            self.effective_sentinel_master_name or "",
+            self.sentinel_nodes,
+            self.effective_cluster_enabled,
+            self.cluster_nodes,
+            self.effective_tracking_enabled,
+            self.client_tracking_prefixes,
+            self.effective_iam_enabled,
+            memorystore_id,
+        )
+        if db_provider is None:
+            return base_key
+        try:
+            provider_key: Any = hash(db_provider)
+        except TypeError:
+            provider_key = id(db_provider)
+        return (*base_key, type(db_provider).__qualname__, provider_key)
+
+    @staticmethod
+    def _redact_url(url: str) -> str:
+        """Return a URL representation with embedded userinfo passwords masked."""
+        if "://" in url:
+            scheme, rest = url.split("://", 1)
+            if "@" in rest:
+                userinfo, tail = rest.split("@", 1)
+                if ":" in userinfo:
+                    user, _ = userinfo.split(":", 1)
+                    return f"{scheme}://{user}:***@{tail}"
+        return url
+
+    def _handshake_credentials(self, iam_token: str | None) -> tuple[str | None, str | None]:
+        parsed = urlparse(self.url)
+        iam_active = self.effective_iam_enabled
+        effective_password = (
+            iam_token
+            if (iam_active and iam_token is not None)
+            else (self.password if self.password is not None else parsed.password)
+        )
+        effective_user = (
+            (self.username or parsed.username or "default")
+            if iam_active
+            else (self.username if self.username is not None else parsed.username)
+        )
+        return effective_user, effective_password
+
+
+type _RespNativeModuleName = Literal["vertebra._redis", "vertebra._valkey"]
+
+_RESP_NATIVE_MODULES: Final[tuple[_RespNativeModuleName, ...]] = ("vertebra._valkey", "vertebra._redis")
+
+
+def _resolve_resp_native(native_module: str | None) -> tuple[_RespNativeModuleName, Any]:
+    """Return `(module_name, module)` for the requested or installed RESP companion extension."""
+    if native_module is not None:
+        resolved_module: _RespNativeModuleName
+        if native_module == "vertebra._redis":
+            resolved_module = "vertebra._redis"
+            extra = "redis"
+        elif native_module == "vertebra._valkey":
+            resolved_module = "vertebra._valkey"
+            extra = "valkey"
+        else:
+            msg = f"Unsupported RESP native module {native_module!r}; expected 'vertebra._redis' or 'vertebra._valkey'"
+            raise ValueError(msg)
+        native = import_optional(resolved_module)
+        if native is None:
+            raise MissingDependencyError(
+                f"vertebra-core[{extra}]",
+                install_package=f"vertebra-core[{extra}]",
+                extra=extra,
+            )
+        return resolved_module, native
+
+    for candidate in _RESP_NATIVE_MODULES:
+        native = import_optional(candidate)
+        if native is not None:
+            return candidate, native
+    raise MissingDependencyError(
+        "vertebra-core[valkey]",
+        install_package="vertebra-core[valkey]",
+        extra="valkey",
+    )
+
+
+def _encode_resp_array(parts: list[str]) -> bytes:
+    encoded = [p.encode("utf-8") for p in parts]
+    header = f"*{len(encoded)}\r\n".encode("ascii")
+    return header + b"".join(f"${len(item)}\r\n".encode("ascii") + item + b"\r\n" for item in encoded)
+
 
 _logger = logging.getLogger(__name__)
 
@@ -666,73 +1062,3 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
         """Close an asynchronous native client handle."""
         msg = f"{cls.__name__} must implement _close_client()"
         raise NotImplementedError(msg)
-
-
-def _reject_memory_url(url: str) -> None:
-    """Validate that the given URL is a supported Redis scheme."""
-    if url.startswith("memory://"):
-        msg = "Redis driver does not support memory:// URLs"
-        raise ImproperConfigurationError(msg)
-    if url.startswith(("valkey://", "valkeys://")):
-        msg = "valkey:// URLs are not supported by the Redis driver; use vertebra.db.adapters.valkey instead."
-        raise ImproperConfigurationError(msg)
-
-
-def _reject_valkey_url(url: str) -> None:
-    """Validate that the given URL is a supported Valkey scheme.
-
-    Args:
-        url: URL string to inspect.
-
-    Raises:
-        ImproperConfigurationError: When the URL begins with an unsupported scheme.
-    """
-    lower = url.lower()
-    if lower.startswith("memory://"):
-        msg = "Valkey driver does not support memory:// URLs"
-        raise ImproperConfigurationError(msg)
-    if lower.startswith(("redis://", "rediss://")):
-        msg = "redis:// URLs are not supported by the Valkey driver; use vertebra.db.adapters.redis instead."
-        raise ImproperConfigurationError(msg)
-
-
-def _build_valkey_client_config(mod: Any, config: Any) -> Any:
-    """Construct a native ValkeyClientConfig from a ValkeyConfig instance."""
-    sentinel_nodes_list = [
-        f"{node[0]}:{node[1]}" if isinstance(node, (tuple, list)) else str(node) for node in config.sentinel_nodes
-    ]
-    cluster_nodes_list = [
-        f"{node[0]}:{node[1]}" if isinstance(node, (tuple, list)) else str(node) for node in config.cluster_nodes
-    ]
-    return mod.ValkeyClientConfig(
-        url=config.url,
-        username=config.username,
-        password=config.password,
-        client_name=config.client_name,
-        max_redirections=config.max_redirections,
-        client_tracking_enabled=(config.enable_client_side_caching or config.enable_client_tracking),
-        client_tracking_prefixes=list(config.client_tracking_prefixes),
-        client_tracking_capacity=config.effective_cache_capacity,
-        client_tracking_ttl_ms=int(config.client_cache_ttl_seconds * 1000) if config.client_cache_ttl_seconds else None,
-        enable_gcp_memorystore_iam=config.effective_iam_enabled,
-        token_provider=config.token_provider or config.iam_token_provider,
-        cluster_enabled=(config.topology == "cluster" or config.cluster_enabled),
-        cluster_nodes=cluster_nodes_list or None,
-        sentinel_service_name=config.effective_sentinel_master_name,
-        sentinel_nodes=sentinel_nodes_list or None,
-        pool_max_size=config.max_connections,
-        tls_profile=config.tls_profile,
-        protocol_resp3=(config.protocol == 3),
-        enable_capa_redirect=(config.topology == "cluster" or config.cluster_enabled),
-    )
-
-
-def _decode_pubsub_item(item: dict[str, Any]) -> PubSubMessage:
-    """Convert a native listener message dictionary into a PubSubMessage struct."""
-    kind = str(item.get("type", "message"))
-    ch = str(item.get("channel", ""))
-    raw_payload = item.get("data", b"")
-    payload = raw_payload if isinstance(raw_payload, bytes) else str(raw_payload).encode("utf-8")
-    pat = item.get("pattern")
-    pat_str = str(pat) if pat is not None else None
-    return PubSubMessage(kind=kind, channel=ch, payload=payload, pattern=pat_str)

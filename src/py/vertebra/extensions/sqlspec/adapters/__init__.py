@@ -6,8 +6,7 @@ from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
     from vertebra.db.arrow import ArrowCursor
-    from vertebra.db.dialer.alloydb import AsyncAlloyDBDialer, SyncAlloyDBDialer
-    from vertebra.db.dialer.cloudsql import AsyncCloudSQLDialer, SyncCloudSQLDialer
+    from vertebra.db.cloud.gcp import AsyncAlloyDBDialer, AsyncCloudSQLDialer, SyncAlloyDBDialer, SyncCloudSQLDialer
     from vertebra.db.rls import TenantPredicate
     from vertebra.extensions.sqlspec._driver import (
         AsyncAdapterConfig,
@@ -517,16 +516,16 @@ _EXPLICIT_EXPORTS: Final[dict[str, str]] = {
     "ARROW_MIN_ROWS": "vertebra.extensions.sqlspec.adapters.duckdb",
     "ArrowCursor": "vertebra.db.arrow",
     "AsyncAdapterConfig": "vertebra.extensions.sqlspec._driver",
-    "AsyncAlloyDBDialer": "vertebra.db.dialer.alloydb",
-    "AsyncCloudSQLDialer": "vertebra.db.dialer.cloudsql",
+    "AsyncAlloyDBDialer": "vertebra.db.cloud.gcp",
+    "AsyncCloudSQLDialer": "vertebra.db.cloud.gcp",
     "BIGQUERY_STATEMENT_CONFIG": "vertebra.extensions.sqlspec.adapters.bigquery",
     "BaseAsyncDriver": "vertebra.extensions.sqlspec._driver",
     "BaseSyncDriver": "vertebra.extensions.sqlspec._driver",
     "DEFAULT_SPANNER_SCOPES": "vertebra.extensions.sqlspec.adapters.spanner",
     "DUCKDB_COPY_FILENAME_FOLLOWS_QUERY": "vertebra.extensions.sqlspec.adapters.duckdb",
     "SyncAdapterConfig": "vertebra.extensions.sqlspec._driver",
-    "SyncAlloyDBDialer": "vertebra.db.dialer.alloydb",
-    "SyncCloudSQLDialer": "vertebra.db.dialer.cloudsql",
+    "SyncAlloyDBDialer": "vertebra.db.cloud.gcp",
+    "SyncCloudSQLDialer": "vertebra.db.cloud.gcp",
     "TenantPredicate": "vertebra.db.rls",
     "build_duality_etag_update_sql": "vertebra.extensions.sqlspec.adapters.oracle",
     "build_duckdb_copy_sql": "vertebra.extensions.sqlspec.adapters.duckdb",

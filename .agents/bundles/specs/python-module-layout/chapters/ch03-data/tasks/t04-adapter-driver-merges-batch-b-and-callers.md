@@ -6,7 +6,7 @@ title: "Merge remaining six adapter drivers, rename spanner/farmhash.py, switch 
 description: "Merge driver.py for postgres, db2, duckdb, spanner, redis, and valkey with symbol collision cleanup, rename spanner/_farmhash.py to farmhash.py, switch outside callers to package roots, update test_import_boundaries.py, and verify db."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
@@ -62,6 +62,8 @@ tags:
   - db-adapters
   - python-layout
   - import-boundaries
+completed_at: 2026-12-15T04:33:45Z
+blocked_reason: null
 ---
 
 # `ch03:t04` — Merge remaining six adapter drivers, rename `spanner/farmhash.py`, switch root callers, and verify `db`

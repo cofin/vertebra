@@ -18,7 +18,7 @@ import vertebra._redis as native_redis
 import vertebra._valkey as native_valkey
 import vertebra.db.adapters.redis.core as redis_core_mod
 import vertebra.db.adapters.valkey.core as valkey_core_mod
-import vertebra.db.driver._resp as shared_resp_mod
+import vertebra.db.driver.resp as shared_resp_mod
 from tests.unit.db._doubles import RecordingBroker, settle
 from vertebra.db.adapters.redis import (
     AsyncRedisDriver,
@@ -47,7 +47,7 @@ from vertebra.db.adapters.valkey import (
 )
 from vertebra.db.cdc import ChangeFeed
 from vertebra.db.driver import AsyncNotificationSource, NotificationEvent, SyncNotificationSource
-from vertebra.db.driver._resp_notify import _hydrate_payload
+from vertebra.db.driver.resp_notify import _hydrate_payload
 from vertebra.extensions.litestar import ChannelsBackend, MemoryStore
 from vertebra.server.channels import ChannelBus
 from vertebra.typing import MissingDependencyError

@@ -25,12 +25,12 @@ from vertebra.db.adapters.mysql import (
 @pytest.mark.parametrize(
     ("symbol_name", "target_module", "expected_module"),
     [
-        ("SyncMySQLDriver", "vertebra.db.adapters.mysql", "vertebra.db.adapters.mysql._sync"),
-        ("SyncMySQLDriver", "vertebra.db.adapters.mysql.driver", "vertebra.db.adapters.mysql._sync"),
-        ("SyncMySQLDriver", "vertebra.db.adapters.mysql._sync", "vertebra.db.adapters.mysql._sync"),
-        ("AsyncMySQLDriver", "vertebra.db.adapters.mysql", "vertebra.db.adapters.mysql._async"),
-        ("AsyncMySQLDriver", "vertebra.db.adapters.mysql.driver", "vertebra.db.adapters.mysql._async"),
-        ("AsyncMySQLDriver", "vertebra.db.adapters.mysql._async", "vertebra.db.adapters.mysql._async"),
+        ("SyncMySQLDriver", "vertebra.db.adapters.mysql", "vertebra.db.adapters.mysql.driver"),
+        ("SyncMySQLDriver", "vertebra.db.adapters.mysql.driver", "vertebra.db.adapters.mysql.driver"),
+        ("SyncMySQLDriver", "vertebra.db.adapters.mysql.driver", "vertebra.db.adapters.mysql.driver"),
+        ("AsyncMySQLDriver", "vertebra.db.adapters.mysql", "vertebra.db.adapters.mysql.driver"),
+        ("AsyncMySQLDriver", "vertebra.db.adapters.mysql.driver", "vertebra.db.adapters.mysql.driver"),
+        ("AsyncMySQLDriver", "vertebra.db.adapters.mysql.driver", "vertebra.db.adapters.mysql.driver"),
         ("SyncMySQLPipeline", "vertebra.db.adapters.mysql", "vertebra.db.adapters.mysql.pipeline"),
         ("SyncMySQLPipeline", "vertebra.db.adapters.mysql.driver", "vertebra.db.adapters.mysql.pipeline"),
         ("SyncMySQLPipeline", "vertebra.db.adapters.mysql.pipeline", "vertebra.db.adapters.mysql.pipeline"),

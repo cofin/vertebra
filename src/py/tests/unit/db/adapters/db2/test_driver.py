@@ -12,10 +12,9 @@ import pytest
 from anyio import Event, create_task_group
 
 from vertebra._vertebra import InterfaceError, LeaseBroker, NotSupportedError
-from vertebra.db.adapters.db2._async import AsyncDB2Driver, AsyncDB2Pool
-from vertebra.db.adapters.db2._base import _DB2DriverBase
-from vertebra.db.adapters.db2._sync import SyncDB2Driver, SyncDB2Pool
+from vertebra.db.adapters.db2 import AsyncDB2Driver, SyncDB2Driver
 from vertebra.db.adapters.db2.config import DB2Config
+from vertebra.db.adapters.db2.driver import AsyncDB2Pool, SyncDB2Pool, _DB2DriverBase
 from vertebra.db.arrow import ArrowCursor
 
 type _Mode = Literal["sync", "async"]

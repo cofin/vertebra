@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Any, Final
 
 from vertebra._vertebra import SpannerError
 from vertebra.db.adapters.spanner.config import SpannerConfig
-from vertebra.db.arrow import ArrowCursor, write_arrow_shm
-from vertebra.db.driver._gcp import ArrowArrayView, ArrowStreamView, hydrate_query_rows
+from vertebra.db.arrow import ArrowArrayView, ArrowCursor, ArrowStreamView, write_arrow_shm
+from vertebra.db.driver._common import hydrate_query_rows
 from vertebra.telemetry.db_propagation import SqlTracePropagator
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.module_loader import ensure_module, import_optional

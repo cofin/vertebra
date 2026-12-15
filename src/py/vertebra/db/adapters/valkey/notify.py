@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from vertebra.db.driver._resp_notify import (
+from vertebra.db.driver.resp_notify import (
     _AsyncRESPNotificationSource,
     _RESPNotifyConfig,
     _SubOpName,

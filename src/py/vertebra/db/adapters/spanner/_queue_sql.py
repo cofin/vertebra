@@ -6,8 +6,8 @@ from collections.abc import Mapping
 from functools import lru_cache
 from typing import Any, Final
 
-from vertebra.db.driver._queue_rows import parse_headers
 from vertebra.db.driver.capabilities import QueueEntry
+from vertebra.db.driver.sql_queue import parse_headers
 
 __all__ = (
     "_build_ack_dml",

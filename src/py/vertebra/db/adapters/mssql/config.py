@@ -11,19 +11,18 @@ from vertebra.db.adapters.mssql.core import (
     MSSQL_DIALECT_TAG,
     MSSQLCore,
 )
-from vertebra.db.dialer._base import (
+from vertebra.db.cloud import AZURE_MSSQL_SCOPE, AzureEntraTokenProvider
+from vertebra.db.cloud._common import (
     DEFAULT_CONNECTOR_RETRY_COUNT,
     DEFAULT_CONNECTOR_RETRY_DELAY,
     DEFAULT_CONNECTOR_RETRY_MAX_DELAY,
+    is_loopback_host,
     parse_connector_retry_count,
     parse_connector_retry_delay,
     validate_connector_retry_config,
 )
-from vertebra.db.dialer.cloudsql import CloudSQLConfig
-from vertebra.db.driver._auth_http import is_loopback_host
-from vertebra.db.driver._cloud_auth import AZURE_MSSQL_SCOPE
+from vertebra.db.cloud.gcp import CloudSQLConfig
 from vertebra.db.driver._common import BaseDatabaseConfig, build_dialer_driver
-from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = ("MSSQLConfig",)

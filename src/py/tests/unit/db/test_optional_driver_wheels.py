@@ -520,8 +520,6 @@ def test_postgres_core_wheel_verifier_rejects_native_leaks(
     """verify_core_wheel_excludes_companion fails when core ships `_postgres` or sibling binaries."""
     entries: dict[str, bytes] = {
         "vertebra/db/adapters/postgres/driver.py": b"",
-        "vertebra/db/adapters/postgres/_sync.py": b"",
-        "vertebra/db/adapters/postgres/_async.py": b"",
         **extra_entries,
     }
     bad_core = _write_wheel_archive(tmp_path / "core-bad.whl", entries)

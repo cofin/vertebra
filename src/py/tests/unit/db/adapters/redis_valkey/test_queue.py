@@ -8,8 +8,8 @@ from typing import Any, Literal, cast
 
 import pytest
 
-import vertebra.db.driver._resp_queue as resp_store_mod
-import vertebra.db.driver._resp_queue_scripts as resp_scripts_mod
+import vertebra.db.driver.resp_queue as resp_scripts_mod
+import vertebra.db.driver.resp_queue as resp_store_mod
 import vertebra.framework.queues.backends.resp as resp_queue_mod
 from tests.unit.db._doubles import settle
 from vertebra.db.adapters.valkey import (

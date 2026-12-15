@@ -1,8 +1,9 @@
-"""Azure Entra ID database token provider and response parsers."""
+"""Microsoft Azure Entra ID database token providers and zero-sidecar TLS dialers."""
 
 import inspect
 import math
 import os
+import re
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -12,27 +13,36 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 import anyio
 import msgspec
 
-from vertebra.db.driver._auth_http import (
+from vertebra._vertebra import AzureEntraDialer
+from vertebra.db.cloud._common import (
+    DatabaseTokenProvider,
+    TokenSnapshot,
+    _AsyncTokenDialerMixin,
+    _BaseTokenDialerMixin,
     _parse_iso8601_timestamp,
     _read_credential_response,
     _read_secret_token_file,
-    _require_https_unless_loopback,
-    _should_bypass_proxy,
-    _validate_azure_authority_host,
-    _validate_http_url,
-    _validate_tenant_id,
-)
-from vertebra.db.driver._cloud_auth import (
-    TokenSnapshot,
     _reject_awaitable,
+    _require_https_unless_loopback,
     _resolve_snapshot_async,
     _resolve_snapshot_sync,
+    _should_bypass_proxy,
+    _SyncTokenDialerMixin,
     _TokenCacheSlot,
+    _validate_http_url,
+    build_verify_full_tls_context,
+    format_dialer_url_host,
+    validate_dialer_non_empty,
+    validate_dialer_port,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json
 
-__all__ = ("AzureEntraTokenProvider",)
+__all__ = (
+    "AsyncAzureEntraDialer",
+    "AzureEntraTokenProvider",
+    "SyncAzureEntraDialer",
+)
 
 _DEFAULT_ENTRA_AUTHORITY_HOST: Final[str] = "https://login.microsoftonline.com"
 _DEFAULT_ENTRA_IMDS_ENDPOINT: Final[str] = "http://169.254.169.254/metadata/identity/oauth2/token"
@@ -40,6 +50,38 @@ _DEFAULT_ENTRA_API_VERSION: Final[str] = "2019-08-01"
 _DEFAULT_ENTRA_HTTP_TIMEOUT_SECONDS: Final[float] = 10.0
 _DEFAULT_ENTRA_FALLBACK_TTL_SECONDS: Final[float] = 3600.0
 _JWT_BEARER_ASSERTION_TYPE: Final[str] = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+_VALID_TENANT_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]+$")
+
+_ENGINE_DEFAULT_DATABASES: Final[dict[str, str]] = {
+    "postgres": "postgres",
+    "mysql": "mysql",
+    "mssql": "master",
+}
+_ENGINE_DEFAULT_USERS: Final[dict[str, str]] = {
+    "postgres": "postgres",
+    "mysql": "root",
+    "mssql": "",
+}
+
+
+def _validate_azure_authority_host(raw: str, *, field_name: str) -> str:
+    """Validate an Azure authority base URL, requiring HTTPS for non-loopback hosts."""
+    normalized = _validate_http_url(raw, field_name=field_name).rstrip("/")
+    return _require_https_unless_loopback(normalized, field_name=field_name)
+
+
+def _validate_tenant_id(tenant_id: str) -> str:
+    """Validate an Azure Entra tenant identifier (GUID or domain) against path injection."""
+    normalized = tenant_id.strip()
+    if (
+        not normalized
+        or normalized in {".", ".."}
+        or ".." in normalized
+        or not _VALID_TENANT_ID_RE.fullmatch(normalized)
+    ):
+        msg = "tenant_id must be a valid Azure Entra tenant GUID or domain name"
+        raise ImproperConfigurationError(msg)
+    return normalized
 
 
 class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=True):
@@ -579,3 +621,223 @@ def _execute_entra_token_request(
         msg = f"Azure Entra token request failed: {type(exc).__name__}"
         raise ImproperConfigurationError(msg) from exc
     return _parse_entra_token_bytes(raw_bytes, now_ts=now_ts)
+
+
+class _BaseAzureEntraDialer(_BaseTokenDialerMixin):
+    """Shared Azure database endpoint metadata, `verify-full` TLS context, and Entra token provider wrapper."""
+
+    __slots__ = (
+        "_ca_pem",
+        "_database",
+        "_native",
+        "_scope",
+        "_ssl_context",
+        "_token_provider",
+        "_username",
+    )
+
+    _native: AzureEntraDialer
+    _token_provider: DatabaseTokenProvider
+
+    def __init__(
+        self,
+        endpoint_host: str | AzureEntraDialer,
+        *,
+        port: int | None = None,
+        engine: str | None = None,
+        username: str | None = None,
+        database: str | None = None,
+        token_provider: AzureEntraTokenProvider | DatabaseTokenProvider | None = None,
+        ca_pem: str | None = None,
+        tenant_id: str | None = None,
+        client_id: str | None = None,
+        client_secret: str | None = None,
+        federated_token_file: str | None = None,
+        authority_host: str | None = None,
+        scope: str | None = None,
+        token_endpoint: str | None = None,
+        imds_endpoint: str | None = None,
+        api_version: str = "2019-08-01",
+        refresh_margin_seconds: float = 120.0,
+        clock: Callable[[], float] | None = None,
+        fetcher: Callable[..., Any] | None = None,
+    ) -> None:
+        if port is not None:
+            validate_dialer_port(port)
+        raw_provider: Any = token_provider
+        if raw_provider is not None and not isinstance(raw_provider, DatabaseTokenProvider):
+            msg = "token_provider must implement DatabaseTokenProvider"
+            raise ImproperConfigurationError(msg)
+
+        if isinstance(endpoint_host, AzureEntraDialer):
+            if port is None and engine is None:
+                native = endpoint_host
+            else:
+                try:
+                    native = AzureEntraDialer(
+                        endpoint_host.endpoint_host,
+                        port=port if port is not None else endpoint_host.port,
+                        engine=engine if engine is not None else endpoint_host.engine,
+                    )
+                except ValueError as exc:
+                    raise ImproperConfigurationError(str(exc)) from exc
+        else:
+            try:
+                native = AzureEntraDialer(endpoint_host, port=port, engine=engine)
+            except ValueError as exc:
+                raise ImproperConfigurationError(str(exc)) from exc
+
+        default_scope = native.scope
+        explicit_scope = validate_dialer_non_empty(scope, field_name="scope") if scope is not None else None
+        resolved_authority_host = authority_host
+        if resolved_authority_host is None and native.cloud != "public":
+            resolved_authority_host = os.environ.get("AZURE_AUTHORITY_HOST", "").strip() or native.authority_host
+
+        if token_provider is not None:
+            if isinstance(token_provider, AzureEntraTokenProvider):
+                scoped_provider = token_provider.with_default_scope(explicit_scope or default_scope)
+                resolved_scope = scoped_provider.scope or default_scope
+                resolved_provider: DatabaseTokenProvider = scoped_provider
+            else:
+                resolved_scope = explicit_scope or default_scope
+                resolved_provider = token_provider
+        else:
+            resolved_scope = explicit_scope or default_scope
+            provider_kwargs: dict[str, Any] = {
+                "tenant_id": tenant_id,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "federated_token_file": federated_token_file,
+                "authority_host": resolved_authority_host,
+                "scope": resolved_scope,
+                "token_endpoint": token_endpoint,
+                "api_version": api_version,
+                "refresh_margin_seconds": refresh_margin_seconds,
+                "clock": clock,
+                "fetcher": fetcher,
+            }
+            if imds_endpoint is not None:
+                provider_kwargs["imds_endpoint"] = imds_endpoint
+            resolved_provider = AzureEntraTokenProvider(**provider_kwargs)
+
+        if username is not None:
+            resolved_user = validate_dialer_non_empty(username, field_name="username")
+        else:
+            resolved_user = _ENGINE_DEFAULT_USERS[native.engine]
+
+        resolved_db = (
+            validate_dialer_non_empty(database, field_name="database")
+            if database is not None
+            else _ENGINE_DEFAULT_DATABASES[native.engine]
+        )
+        ssl_ctx = build_verify_full_tls_context(ca_pem)
+
+        self._native = native
+        self._scope = resolved_scope
+        self._username = resolved_user
+        self._database = resolved_db
+        self._ca_pem = ca_pem
+        self._ssl_context = ssl_ctx
+        self._token_provider = resolved_provider
+
+    def __repr__(self) -> str:
+        """Return a redacted representation omitting client secrets and cached tokens."""
+        return (
+            f"{type(self).__name__}(endpoint_host={self.endpoint_host!r}, port={self.port!r}, "
+            f"engine={self.engine!r}, scope={self._scope!r})"
+        )
+
+    @property
+    def native_dialer(self) -> AzureEntraDialer:
+        """Return the underlying Rust `AzureEntraDialer` metadata instance."""
+        return self._native
+
+    @property
+    def engine(self) -> str:
+        """Return the canonical Azure database engine (`'postgres'`, `'mysql'`, or `'mssql'`)."""
+        return self._native.engine
+
+    @property
+    def scope(self) -> str:
+        """Return the active Microsoft Entra ID OAuth2 token scope."""
+        return self._scope
+
+    @property
+    def server_name(self) -> str | None:
+        """Return the Azure server resource prefix when parsed from a canonical Azure hostname."""
+        return self._native.server_name
+
+    @property
+    def username(self) -> str:
+        """Return the database login username used by `connection_kwargs()`."""
+        return self._username
+
+    @property
+    def ca_pem(self) -> str | None:
+        """Return the custom Root CA PEM override, or `None` when using system WebPKI roots."""
+        return self._ca_pem
+
+    @property
+    def token_provider(self) -> DatabaseTokenProvider:
+        """Return the `DatabaseTokenProvider` acquiring Microsoft Entra ID database tokens."""
+        return self._token_provider
+
+    def connection_kwargs(self, *, database: str | None = None, **overrides: Any) -> dict[str, Any]:
+        """Return driver-ready `PostgreSQLConfig`, `MySQLConfig`, or `MSSQLConfig` keyword arguments."""
+        db_name = validate_dialer_non_empty(database, field_name="database") if database is not None else self._database
+        url_host = format_dialer_url_host(self.endpoint_host)
+        escaped_db = quote(db_name, safe="")
+
+        if self.engine == "mysql":
+            user_val = self._username or "root"
+            escaped_user = quote(user_val, safe="")
+            kwargs: dict[str, Any] = {
+                "dsn": f"mysql://{escaped_user}@{url_host}:{self.port}/{escaped_db}?ssl_mode=verify-full",
+                "host": self.endpoint_host,
+                "port": self.port,
+                "user": user_val,
+                "database": db_name,
+                "ssl_mode": "verify-full",
+                "token_provider": self._token_provider,
+            }
+            if self._ca_pem is not None:
+                kwargs["ssl_ca"] = self._ca_pem
+        elif self.engine == "mssql":
+            user_prefix = f"{quote(self._username, safe='')}@" if self._username else ""
+            kwargs = {
+                "dsn": f"mssql://{user_prefix}{url_host}:{self.port}/{escaped_db}",
+                "host": self.endpoint_host,
+                "port": self.port,
+                "database": db_name,
+                "encryption": "required",
+                "trust_server_certificate": False,
+                "token_provider": self._token_provider,
+            }
+            if self._username:
+                kwargs["user"] = self._username
+            if self._ca_pem is not None:
+                kwargs["ca_pem"] = self._ca_pem.encode("utf-8")
+        else:
+            user_val = self._username or "postgres"
+            escaped_user = quote(user_val, safe="")
+            kwargs = {
+                "dsn": f"postgresql://{escaped_user}@{url_host}:{self.port}/{escaped_db}?sslmode=verify-full",
+                "token_provider": self._token_provider,
+            }
+            if self._ca_pem is not None:
+                kwargs["ca_pem"] = self._ca_pem
+
+        kwargs.update(overrides)
+        return kwargs
+
+
+class SyncAzureEntraDialer(_SyncTokenDialerMixin, _BaseAzureEntraDialer):
+    """Synchronous Microsoft Azure Entra ID `verify-full` TLS and OAuth2 database dialer."""
+
+    __slots__ = ()
+
+
+class AsyncAzureEntraDialer(_AsyncTokenDialerMixin, _BaseAzureEntraDialer):
+    """Asynchronous Microsoft Azure Entra ID `verify-full` TLS and OAuth2 database dialer."""
+
+    __slots__ = ()

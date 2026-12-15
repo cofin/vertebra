@@ -6,7 +6,7 @@ title: "Merge _base, _sync, and _async into driver.py for eight zero-collision a
 description: "Merge _base.py, _sync.py, and _async.py into driver.py for bigquery, databricks, mongodb, mssql, mysql, oracle, sqlite, and sybase, preserving extra barrel exports and updating adapter __init__.py maps."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
@@ -42,6 +42,8 @@ sources:
 tags:
   - db-adapters
   - python-layout
+completed_at: 2026-12-15T04:33:45Z
+blocked_reason: null
 ---
 
 # `ch03:t03` — Merge `_base`, `_sync`, and `_async` into `driver.py` for eight zero-collision adapters

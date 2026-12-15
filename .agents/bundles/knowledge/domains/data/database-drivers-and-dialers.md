@@ -60,7 +60,7 @@ sources:
     resource: repo:src/rs/vertebra-core/src/py_async.rs::spawn_blocking_completion
     title: Blocking tasks and loop completion
   - id: queue-dialect
-    resource: repo:src/py/vertebra/db/driver/_sql_queue.py::SqlQueueDialect
+    resource: repo:src/py/vertebra/db/driver/sql_queue.py::SqlQueueDialect
     title: SQL queue dialects
   - id: pg-uuid
     resource: repo:src/rs/vertebra-postgres/src/python_values.rs
@@ -99,13 +99,13 @@ sources:
     resource: repo:src/rs/vertebra-db/src/dialer.rs
     title: Zero-sidecar Cloud SQL, AlloyDB, AWS RDS, Aurora DSQL, and Azure Entra dialers plus AWS RDS Root CAs
   - id: src-dialer-base-py
-    resource: repo:src/py/vertebra/db/dialer/_base.py
+    resource: repo:src/py/vertebra/db/cloud/_common.py
     title: Shared _BaseGCPDialer, EphemeralCertBundle, and VALID_GCP_IP_TYPES primitives
   - id: src-dialer-aws-py
-    resource: repo:src/py/vertebra/db/dialer/aws.py
+    resource: repo:src/py/vertebra/db/cloud/aws.py
     title: Python SyncAWSRDSDialer, AsyncAWSRDSDialer, SyncAWSAuroraDSQLDialer, and AsyncAWSAuroraDSQLDialer
   - id: src-dialer-azure-py
-    resource: repo:src/py/vertebra/db/dialer/azure.py
+    resource: repo:src/py/vertebra/db/cloud/azure.py
     title: Python SyncAzureEntraDialer and AsyncAzureEntraDialer TLS and token dialers
   - id: src-vertebra-postgres-src-lib-rs
     resource: repo:src/rs/vertebra-postgres/src/lib.rs
@@ -174,22 +174,22 @@ sources:
     resource: repo:src/py/vertebra/db/driver/_common.py
     title: CommonDriverMixin shared checkout broker lease, trace annotation, and row hydration helpers
   - id: src-db-driver-resp-py
-    resource: repo:src/py/vertebra/db/driver/_resp.py
+    resource: repo:src/py/vertebra/db/driver/resp.py
     title: Shared RESP3 ClusterRedirect, PubSubMessage, CRC16-XMODEM, and RESP3Error helpers
   - id: src-db-driver-resp-queue-scripts-py
-    resource: repo:src/py/vertebra/db/driver/_resp_queue_scripts.py
+    resource: repo:src/py/vertebra/db/driver/resp_queue.py
     title: Shared Redis and Valkey Lua scripts for RESP queue stores
   - id: src-db-driver-cloud-auth-py
-    resource: repo:src/py/vertebra/db/driver/_cloud_auth.py
+    resource: repo:src/py/vertebra/db/cloud/_common.py
     title: DatabaseTokenProvider, TokenSnapshot, and Azure scope constants
   - id: src-db-driver-auth-http-py
-    resource: repo:src/py/vertebra/db/driver/_auth_http.py
+    resource: repo:src/py/vertebra/db/cloud/_common.py
     title: Cloud credential HTTP validation, redirect refusal, and AWS profile helpers
   - id: src-db-driver-aws-auth-py
-    resource: repo:src/py/vertebra/db/driver/_aws_auth.py
+    resource: repo:src/py/vertebra/db/cloud/aws.py
     title: AWSRDSIAMTokenProvider and AWSAuroraDSQLIAMTokenProvider
   - id: src-db-driver-entra-auth-py
-    resource: repo:src/py/vertebra/db/driver/_entra_auth.py
+    resource: repo:src/py/vertebra/db/cloud/azure.py
     title: AzureEntraTokenProvider OAuth2, WIF, Managed Identity, and IMDS provider
   - id: src-db-driver-capabilities-py
     resource: repo:src/py/vertebra/db/driver/capabilities.py
@@ -211,7 +211,7 @@ sources:
 - **Per-Adapter Layout (`src/py/vertebra/db/adapters/<engine>/`)**: All ten client/embedded adapters (`postgres`, `mysql`, `sqlite`, `oracle`, `mssql`, `duckdb`, `bigquery`, `spanner`, `redis`, `valkey`) split sync and async drivers into `_sync.py` and `_async.py` behind a `driver.py` barrel, alongside `config.py`, `core.py`, and engine-specific modules (`pipeline.py`, `object_tables.py`, `mutations.py`, `notify.py`). Embedded `datafusion` uses `DataFusionCore` (`mode="in_process"`), and `vertebra.db` lazily exports only engine-agnostic bases, dialers, `ArrowCursor`, `DatabaseRegistry`, CDC, and RLS primitives [^src-db-init-py] [^src-datafusion-core-py].
 - **Cursor Surface, Single-Call Methods & Shared Driver Mixins (`db/driver/`)**: Every SQL driver exposes `cursor()` returning the extension's PEP 249-shaped cursor. SQLite, DuckDB, PostgreSQL, and Oracle call `fetch_rows`, `fetch_dicts`, `fetch_value`, or `execute_dml` directly for query methods; MySQL, MSSQL, Spanner, and BigQuery run queries on the cursor. `CommonDriverMixin` (`_common.py`) attaches per-connection checkout broker leases for network pools (embedded SQLite and DuckDB take none). `_resp.py` delegates RESP3 CRC16/slot/redirect helpers to native `_valkey` or `_redis` extensions, `_resp_queue_scripts.py` holds RESP queue Lua scripts, and `_cloud_auth.py` / `_auth_http.py` / `_aws_auth.py` / `_entra_auth.py` implement AWS RDS, Aurora DSQL, and Azure Entra token providers [^src-db-driver-common-py] [^src-db-driver-resp-py] [^src-db-driver-resp-queue-scripts-py] [^src-db-driver-cloud-auth-py] [^src-db-driver-auth-http-py] [^src-db-driver-aws-auth-py] [^src-db-driver-entra-auth-py].
 - **Companion Wheels & Shared Rust Helpers**: Optional driver wheels (`vertebra._postgres`, `_mysql`, `_oracle`, `_mssql`, `_duckdb`, `_sqlite`, `_bigquery`, `_spanner`, `_redis`, `_valkey`) load through `ensure_module` (raising `MissingDependencyError` with `vertebra-core[<extra>]`). `vertebra-db` centralizes stream transport (`connection.rs`), per-extension completion drainers (`py_async.rs`), `ShmCapsule` `ArrowCursor` handoff (`arrow_shm.rs`), Arrow FFI/IPC decoding (`arrow_ffi.rs::decode_arrow_ipc_or_vtbarrow`), buffer extraction (`py_bytes.rs`), cursor guards and tuple builders (`py_cursor.rs`), civil date conversion (`civil.rs`), and SQL comment stripping (`sql_text.rs`), while `vertebra-resp::py_commands` shares RESP command bindings across `_redis` and `_valkey`; `postgres`, `mysql`, `redis`, and `valkey` reject `memory://` [^src-module-loader] [^src-vertebra-db-src-connection-rs] [^src-vertebra-db-src-py-async-rs] [^src-vertebra-db-src-arrow-ffi-rs] [^src-vertebra-db-src-py-bytes-rs] [^src-vertebra-db-src-py-cursor-rs] [^src-vertebra-resp-src-py-commands-rs].
-- **Cloud Wire Extensions & Dialers**: `vertebra-postgres` handles CockroachDB (`--cluster=<id>`, `RESET ALL`, `SAVEPOINT cockroach_restart`) and AlloyDB (`v1beta`/`v1alpha` fallback, PSC DNS precedence, `MetadataExchangeResponse`). [`dialer.rs`](../../../../../src/rs/vertebra-db/src/dialer.rs)[^src-vertebra-db-src-dialer-rs] and `vertebra.db.dialer` bundle 114 AWS RDS Root CAs alongside Cloud SQL, AlloyDB, AWS RDS/Aurora DSQL, and Azure Entra dialers.
+- **Cloud Wire Extensions & Dialers**: `vertebra-postgres` handles CockroachDB (`--cluster=<id>`, `RESET ALL`, `SAVEPOINT cockroach_restart`) and AlloyDB (`v1beta`/`v1alpha` fallback, PSC DNS precedence, `MetadataExchangeResponse`). [`dialer.rs`](../../../../../src/rs/vertebra-db/src/dialer.rs)[^src-vertebra-db-src-dialer-rs] and `vertebra.db.cloud` bundle 114 AWS RDS Root CAs alongside Cloud SQL, AlloyDB, AWS RDS/Aurora DSQL, and Azure Entra dialers.
 - `vertebra_db::RowWireEncoder` streams native rows into JSON or MessagePack. PostgreSQL projects UUIDs directly from their binary representation [^db-wire][^pg-uuid].
 - DuckDB uses `Connection::prepare_cached` for eligible statements. `statement_cache_size` defaults to 256 per connection and zero disables reuse. Plain `:memory:` connections start without loading `parquet` or `httpfs` [^duck-reuse][^duck-options].
 - `SqlitePool.schema_epoch` shares an `Arc<AtomicU64>` across workers. A changed epoch invalidates cached columns without a per-query `PRAGMA`. Row builders reserve capacity and `PlanLruCache` provides constant-time lookup and promotion [^sqlite-epoch][^plan-cache].
@@ -228,9 +228,9 @@ Related chapters: [PostgreSQL Native Extension](postgres-native-driver.md), [Goo
 - **URL Dispatch & Pool Deduplication**: [`DatabaseRegistry`](../../../../../src/py/vertebra/db/registry.py)[^src-db-registry-py] builds `SCHEME_REGISTRY` from `REGISTERED_CONFIG_TYPES` (`BaseDatabaseConfig.url_schemes`). `parse_url` resolves all ten engine schemes plus `datafusion`, `cloudsql`, and `alloydb`. `get_shared_driver` and `get_shared_sync_driver` deduplicate by `config.pool_key()` (`None` isolates `:memory:` SQLite/DuckDB), while `provide_driver` rejects `CloudSQLConfig` / `AlloyDBConfig` with `TypeError` (use `get_dialer`).
 - **Standard Driver Methods**: [`vertebra.db.driver`](../../../../../src/py/vertebra/db/driver/__init__.py)[^src-db-driver-init-py] standardizes `cursor()`, `execute`, `execute_dml`, `execute_many`, `execute_tuples`, `execute_with_description`, `select`, `select_one` (`NotFoundError`), `select_one_or_none`, `select_value`, `select_to_arrow`, `stream_arrow_batches`, `load_from_arrow`, `transaction()`, `cancel()`, and `close()`. [`capabilities.py`](../../../../../src/py/vertebra/db/driver/capabilities.py)[^src-db-driver-capabilities-py] defines runtime-checkable protocols for pipelines, notifications, change streams, queue stores, and embedding pushdown.
 - **Checkout Broker Leases**: [`CommonDriverMixin`](../../../../../src/py/vertebra/db/driver/_common.py)[^src-db-driver-common-py] classifies broker inputs against `LeaseBroker`, `*BrokerTransport`, and `*BrokerLeaseSource` (`TypeError` on non-conforming inputs) and manages per-connection checkout leases (`_attach_checkout_lease`, `_acquire_broker_lease`) for network adapters (`postgres`, `mysql`, `mssql`, `oracle`). Embedded engines (`sqlite`, `duckdb`) take no broker lease.
-- **AWS & Azure IAM Token Providers**: [`_cloud_auth.py`](../../../../../src/py/vertebra/db/driver/_cloud_auth.py)[^src-db-driver-cloud-auth-py] defines `DatabaseTokenProvider`, `TokenSnapshot`, and Azure scope constants with pre-expiry refresh margins and temporary credential expiry clamping, backed by shared redirect-refusing HTTP and URL validation helpers in [`_auth_http.py`](../../../../../src/py/vertebra/db/driver/_auth_http.py)[^src-db-driver-auth-http-py]:
-  - [`_aws_auth.py`](../../../../../src/py/vertebra/db/driver/_aws_auth.py)[^src-db-driver-aws-auth-py] provides `AWSRDSIAMTokenProvider` (`ttl <= 900s`) and `AWSAuroraDSQLIAMTokenProvider` (`ttl <= 604800s`), resolving `AWS_*` env vars, `~/.aws/{credentials,config}`, Web Identity STS XML, allowlisted container credential endpoints, and EC2 IMDSv2 off-loop via `anyio.to_thread.run_sync`.
-  - [`_entra_auth.py`](../../../../../src/py/vertebra/db/driver/_entra_auth.py)[^src-db-driver-entra-auth-py] provides `AzureEntraTokenProvider` (`AZURE_{POSTGRES,MYSQL,MSSQL,REDIS}_SCOPE`), supporting client secrets, ambient `AZURE_*` env vars, `AZURE_FEDERATED_TOKEN_FILE`, App Service `IDENTITY_ENDPOINT`, and VM IMDS.
+- **AWS & Azure IAM Token Providers**: [`_cloud_auth.py`](../../../../../src/py/vertebra/db/cloud/_common.py)[^src-db-driver-cloud-auth-py] defines `DatabaseTokenProvider`, `TokenSnapshot`, and Azure scope constants with pre-expiry refresh margins and temporary credential expiry clamping, backed by shared redirect-refusing HTTP and URL validation helpers in [`_auth_http.py`](../../../../../src/py/vertebra/db/cloud/_common.py)[^src-db-driver-auth-http-py]:
+  - [`_aws_auth.py`](../../../../../src/py/vertebra/db/cloud/aws.py)[^src-db-driver-aws-auth-py] provides `AWSRDSIAMTokenProvider` (`ttl <= 900s`) and `AWSAuroraDSQLIAMTokenProvider` (`ttl <= 604800s`), resolving `AWS_*` env vars, `~/.aws/{credentials,config}`, Web Identity STS XML, allowlisted container credential endpoints, and EC2 IMDSv2 off-loop via `anyio.to_thread.run_sync`.
+  - [`_entra_auth.py`](../../../../../src/py/vertebra/db/cloud/azure.py)[^src-db-driver-entra-auth-py] provides `AzureEntraTokenProvider` (`AZURE_{POSTGRES,MYSQL,MSSQL,REDIS}_SCOPE`), supporting client secrets, ambient `AZURE_*` env vars, `AZURE_FEDERATED_TOKEN_FILE`, App Service `IDENTITY_ENDPOINT`, and VM IMDS.
 
 ### Single-Call Native Methods
 
@@ -256,7 +256,7 @@ Pool methods check a connection out, execute the statement, and return the conne
 | [`adapters/mssql/`](../../../../../src/py/vertebra/db/adapters/mssql/driver.py)[^src-mssql-driver-py] / [`vertebra-mssql`](../../../../../src/rs/vertebra-mssql/src/lib.rs) | `config.py`, `core.py`, `_sync.py`/`_async.py`, `pipeline.py` | TDS 7.4 (`tiberius` + `rustls`), named instances (`MSSQLConfig.instance_name`, `host\instance`, `port: int \| None`) via GIL-released SQL Server Browser `[MC-SQLR]` UDP `1434` (`CLNT_UCAST_INST` in `browser.rs`, 256-entry / 300s cache with connect-failure invalidation), Azure Entra `FEDAUTH` (`set_aad_token`), `sp_executesql` RPC with `@P1` rewriter, `BulkLoad`, `ATTENTION` cancel, `VTBARROW`, and Cloud SQL `:3307` mTLS. |
 | [`adapters/sybase/`](../../../../../src/py/vertebra/db/adapters/sybase/driver.py) / [`vertebra-sybase`](../../../../../src/rs/vertebra-sybase/src/lib.rs) | `config.py`, `core.py`, `_sync.py`/`_async.py`, `pipeline.py` | TDS 5.0 wire protocol, opt-in `SybaseConfig.enable_lowercase_column_names: bool = False` across cursor metadata and dict row projection, statement cache (`128`), packet sizing, and broker lease integration. |
 | [`adapters/duckdb/`](../../../../../src/py/vertebra/db/adapters/duckdb/driver.py)[^src-duckdb-driver-py] / [`vertebra-duckdb`](../../../../../src/rs/vertebra-duckdb/src/client.rs)[^src-vertebra-duckdb-src-client-rs] | `config.py`, `core.py`, `_sync.py`/`_async.py`, `pipeline.py` | Bundled DuckDB 2.0, lazy-scaling single-writer/multi-reader pool (`DuckDBConfig.pool_recycle_seconds` and opportunistic idle shrink on checkout/return without background reaper threads), `TxJournal` savepoints, pipelines, `VTBARROW`, `Appender` bulk load, `InterruptHandle`, and GCS `CREATE SECRET` rotation with 401/403 refresh. |
-| [`adapters/redis/`](../../../../../src/py/vertebra/db/adapters/redis/driver.py)[^src-redis-driver-py] & [`valkey/`](../../../../../src/py/vertebra/db/adapters/valkey/driver.py)[^src-valkey-driver-py] | `config.py`, `core.py`, `_sync.py`/`_async.py`, `notify.py`, [`_resp.py`](../../../../../src/py/vertebra/db/driver/_resp.py)[^src-db-driver-resp-py] | Standalone `_redis` and `_valkey` wheels over `vertebra-resp` (`py_commands.rs`[^src-vertebra-resp-src-py-commands-rs]): RESP2/RESP3, Azure Entra & Valkey IAM, `slot_map()` Cluster routing, Sentinel failover preserving TLS/tracking/IAM; reject `memory://`. |
+| [`adapters/redis/`](../../../../../src/py/vertebra/db/adapters/redis/driver.py)[^src-redis-driver-py] & [`valkey/`](../../../../../src/py/vertebra/db/adapters/valkey/driver.py)[^src-valkey-driver-py] | `config.py`, `core.py`, `_sync.py`/`_async.py`, `notify.py`, [`_resp.py`](../../../../../src/py/vertebra/db/driver/resp.py)[^src-db-driver-resp-py] | Standalone `_redis` and `_valkey` wheels over `vertebra-resp` (`py_commands.rs`[^src-vertebra-resp-src-py-commands-rs]): RESP2/RESP3, Azure Entra & Valkey IAM, `slot_map()` Cluster routing, Sentinel failover preserving TLS/tracking/IAM; reject `memory://`. |
 | [`adapters/datafusion/`](../../../../../src/py/vertebra/db/adapters/datafusion/__init__.py) | `config.py`, [`core.py`](../../../../../src/py/vertebra/db/adapters/datafusion/core.py)[^src-datafusion-core-py], [`driver.py`](../../../../../src/py/vertebra/db/adapters/datafusion/driver.py)[^src-datafusion-driver-py] | Embedded `SessionContext` with `target_partitions` and `memory_limit_mb`, registering Parquet, CSV, NDJSON, object-store Parquet, and `ArrowCursor`/PyArrow tables, with planner-backed `explain_plan`. |
 
 BigQuery ([`object_tables.py`](../../../../../src/py/vertebra/db/adapters/bigquery/object_tables.py)[^src-bigquery-object-tables-py]) and Spanner ([`mutations.py`](../../../../../src/py/vertebra/db/adapters/spanner/mutations.py)[^src-spanner-mutations-py]) are covered in [Google Cloud BigQuery & Spanner Native Drivers](gcp-bigquery-and-spanner-drivers.md).
@@ -267,7 +267,7 @@ BigQuery ([`object_tables.py`](../../../../../src/py/vertebra/db/adapters/bigque
 - **Completion Drainers, Arrow SHM & Shared Arrow FFI**: [`py_async.rs`](../../../../../src/rs/vertebra-db/src/py_async.rs)[^src-vertebra-db-src-py-async-rs] attaches per-extension `AsyncCompletionQueue` drainers, maps worker panics to `TaskPanicError`, ties Python future cancellation to Tokio `AbortHandle` or cancel hooks, and wraps [`ShmRegion`](../../../../../src/rs/vertebra-core/src/shm.rs)[^src-vertebra-core-src-shm-rs] ownership in `vertebra.ShmCapsule`. [`arrow_shm.rs`](../../../../../src/rs/vertebra-db/src/arrow_shm.rs)[^src-vertebra-db-src-arrow-shm-rs] writes `VTBARROW` IPC frames; `ArrowCursor.release()`, `close()`, `__exit__()`, and `Drop` unlink the segment. [`arrow_ffi.rs`](../../../../../src/rs/vertebra-db/src/arrow_ffi.rs)[^src-vertebra-db-src-arrow-ffi-rs] centralizes `ArrowFfiInput`, `vertebra_db::arrow_ffi::decode_arrow_ipc`, `vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow`, `record_batch_logical_memory_size`, `resolve_column_indices`, `project_record_batch`, `unpack_dictionary_batch`, and `try_extract_arrow_ffi` (paired with `is_arrow_bulk_input` in `vertebra.db.arrow`), enabling direct Arrow C Data Interface streaming (`__arrow_c_stream__`, `__arrow_c_array__`, `PyCapsule`) and once-per-batch columnar ingestion across PostgreSQL, Oracle (`BindParameters::Arrow` + chunked `execute_batch`), DuckDB (streaming `Appender::append_record_batch` + `Arc<Vec<RecordBatch>>` savepoint journal), MySQL (reused prepared statement + 65,535-placeholder chunk clamp), MSSQL (native TDS binary `Numeric` `Decimal128`), SQLite (optional `columns`, `sqlite_temp_master`, nested `SAVEPOINT`), BigQuery, and Spanner.
 - **Shared PyO3 Driver Helpers (`vertebra-db`, `vertebra-resp`)**: [`vertebra_db::py_bytes`](../../../../../src/rs/vertebra-db/src/py_bytes.rs)[^src-vertebra-db-src-py-bytes-rs] provides `copy_bytes_like` (with critical-section `bytearray` locking for free-threaded Python) and `copy_contiguous_buffer`. [`vertebra_db::py_cursor`](../../../../../src/rs/vertebra-db/src/py_cursor.rs)[^src-vertebra-db-src-py-cursor-rs] provides `BufferedCursorState`, `PlanLruCache`, `build_description_7tuple`, `vertebra_db::py_cursor::{BufferedExecutingGuard, CursorResultState, lock_state, rows_to_tuples}`, paired with `vertebra_db::civil::civil_from_days` and `vertebra_db::sql_text::strip_leading_sql_comments`. [`vertebra_resp::py_commands`](../../../../../src/rs/vertebra-resp/src/py_commands.rs)[^src-vertebra-resp-src-py-commands-rs] centralizes PyO3 RESP command builders, executors, and reply converters shared by `vertebra-redis` and `vertebra-valkey`.
 - **Missing Dependency Guards**: [`ensure_module`](../../../../../src/py/vertebra/utils/module_loader.py)[^src-module-loader] raises `MissingDependencyError` with `install_package="vertebra-core[<extra>]"`, verified by AST scanning in [`test_check_extras.py`](../../../../../src/py/tests/unit/tools/test_check_extras.py)[^src-packaging-extras-gate].
-- **Cloud Dialers**: [`dialer/_base.py`](../../../../../src/py/vertebra/db/dialer/_base.py)[^src-dialer-base-py] (`_BaseGCPDialer`, `EphemeralCertBundle`) shares ephemeral certificate refresh, native ECDSA P-384 keygen, verified TLS 1.3 mTLS, IAM propagation, and jittered exponential retries (`connector_retry_count=3`, `0.5s`–`5.0s`) across Cloud SQL, AlloyDB, and SQL configs. [`aws.py`](../../../../../src/py/vertebra/db/dialer/aws.py)[^src-dialer-aws-py] and [`azure.py`](../../../../../src/py/vertebra/db/dialer/azure.py)[^src-dialer-azure-py] provide `verify-full` TLS contexts (defaulting AWS RDS to the bundled 114-cert `aws_rds_root_ca_pem()`) and `connection_kwargs()`.
+- **Cloud Dialers**: [`dialer/_base.py`](../../../../../src/py/vertebra/db/cloud/_common.py)[^src-dialer-base-py] (`_BaseGCPDialer`, `EphemeralCertBundle`) shares ephemeral certificate refresh, native ECDSA P-384 keygen, verified TLS 1.3 mTLS, IAM propagation, and jittered exponential retries (`connector_retry_count=3`, `0.5s`–`5.0s`) across Cloud SQL, AlloyDB, and SQL configs. [`aws.py`](../../../../../src/py/vertebra/db/cloud/aws.py)[^src-dialer-aws-py] and [`azure.py`](../../../../../src/py/vertebra/db/cloud/azure.py)[^src-dialer-azure-py] provide `verify-full` TLS contexts (defaulting AWS RDS to the bundled 114-cert `aws_rds_root_ca_pem()`) and `connection_kwargs()`.
 
 ## Conformance Testing
 
@@ -286,9 +286,9 @@ Cross-engine parity is enforced by [`test_driver_conformance.py`](../../../../..
 [^src-vertebra-db-src-py-cursor-rs]: `src/rs/vertebra-db/src/py_cursor.rs` — Shared PEP 249 buffered cursor state, execution guards, lock recovery, and tuple converters.
 [^src-vertebra-resp-src-py-commands-rs]: `src/rs/vertebra-resp/src/py_commands.rs` — Shared PyO3 RESP command builders, executors, and reply converters for Redis and Valkey.
 [^src-vertebra-db-src-dialer-rs]: `src/rs/vertebra-db/src/dialer.rs` — Cloud SQL, AlloyDB, AWS RDS, Aurora DSQL, and Azure Entra dialers plus AWS RDS Root CAs.
-[^src-dialer-base-py]: `src/py/vertebra/db/dialer/_base.py` — Shared `_BaseGCPDialer`, `EphemeralCertBundle`, and `VALID_GCP_IP_TYPES` primitives.
-[^src-dialer-aws-py]: `src/py/vertebra/db/dialer/aws.py` — Python `SyncAWSRDSDialer`, `AsyncAWSRDSDialer`, `SyncAWSAuroraDSQLDialer`, and `AsyncAWSAuroraDSQLDialer`.
-[^src-dialer-azure-py]: `src/py/vertebra/db/dialer/azure.py` — Python `SyncAzureEntraDialer` and `AsyncAzureEntraDialer` TLS and token dialers.
+[^src-dialer-base-py]: `src/py/vertebra/db/cloud/_common.py` — Shared `_BaseGCPDialer`, `EphemeralCertBundle`, and `VALID_GCP_IP_TYPES` primitives.
+[^src-dialer-aws-py]: `src/py/vertebra/db/cloud/aws.py` — Python `SyncAWSRDSDialer`, `AsyncAWSRDSDialer`, `SyncAWSAuroraDSQLDialer`, and `AsyncAWSAuroraDSQLDialer`.
+[^src-dialer-azure-py]: `src/py/vertebra/db/cloud/azure.py` — Python `SyncAzureEntraDialer` and `AsyncAzureEntraDialer` TLS and token dialers.
 [^src-vertebra-postgres-src-lib-rs]: `src/rs/vertebra-postgres/src/lib.rs` — Standalone `vertebra._postgres` extension exports.
 [^src-postgres-driver-py]: `src/py/vertebra/db/adapters/postgres/driver.py` — PostgreSQL `SyncPostgreSQLDriver` and `AsyncPostgreSQLDriver` re-exports.
 [^src-vertebra-mysql-src-lib-rs]: `src/rs/vertebra-mysql/src/lib.rs` — Native MySQL and MariaDB binary wire extension crate.
@@ -311,12 +311,12 @@ Cross-engine parity is enforced by [`test_driver_conformance.py`](../../../../..
 [^src-db-registry-py]: `src/py/vertebra/db/registry.py` — Declarative `DatabaseRegistry` URL parsing and pool deduplication.
 [^src-db-driver-init-py]: `src/py/vertebra/db/driver/__init__.py` — `SyncDatabaseDriver` and `AsyncDatabaseDriver` base hierarchy.
 [^src-db-driver-common-py]: `src/py/vertebra/db/driver/_common.py` — `CommonDriverMixin` shared checkout broker lease, trace annotation, and row hydration helpers.
-[^src-db-driver-resp-py]: `src/py/vertebra/db/driver/_resp.py` — Shared RESP3 `ClusterRedirect`, `PubSubMessage`, CRC16-XMODEM, and `RESP3Error` helpers.
-[^src-db-driver-resp-queue-scripts-py]: `src/py/vertebra/db/driver/_resp_queue_scripts.py` — Shared Redis and Valkey Lua scripts for RESP queue stores.
-[^src-db-driver-cloud-auth-py]: `src/py/vertebra/db/driver/_cloud_auth.py` — `DatabaseTokenProvider`, `TokenSnapshot`, and Azure scope constants.
-[^src-db-driver-auth-http-py]: `src/py/vertebra/db/driver/_auth_http.py` — Cloud credential HTTP validation, redirect refusal, and AWS profile helpers.
-[^src-db-driver-aws-auth-py]: `src/py/vertebra/db/driver/_aws_auth.py` — `AWSRDSIAMTokenProvider` and `AWSAuroraDSQLIAMTokenProvider`.
-[^src-db-driver-entra-auth-py]: `src/py/vertebra/db/driver/_entra_auth.py` — `AzureEntraTokenProvider` OAuth2, WIF, Managed Identity, and IMDS provider.
+[^src-db-driver-resp-py]: `src/py/vertebra/db/driver/resp.py` — Shared RESP3 `ClusterRedirect`, `PubSubMessage`, CRC16-XMODEM, and `RESP3Error` helpers.
+[^src-db-driver-resp-queue-scripts-py]: `src/py/vertebra/db/driver/resp_queue.py` — Shared Redis and Valkey Lua scripts for RESP queue stores.
+[^src-db-driver-cloud-auth-py]: `src/py/vertebra/db/cloud/_common.py` — `DatabaseTokenProvider`, `TokenSnapshot`, and Azure scope constants.
+[^src-db-driver-auth-http-py]: `src/py/vertebra/db/cloud/_common.py` — Cloud credential HTTP validation, redirect refusal, and AWS profile helpers.
+[^src-db-driver-aws-auth-py]: `src/py/vertebra/db/cloud/aws.py` — `AWSRDSIAMTokenProvider` and `AWSAuroraDSQLIAMTokenProvider`.
+[^src-db-driver-entra-auth-py]: `src/py/vertebra/db/cloud/azure.py` — `AzureEntraTokenProvider` OAuth2, WIF, Managed Identity, and IMDS provider.
 [^src-db-driver-capabilities-py]: `src/py/vertebra/db/driver/capabilities.py` — Runtime-checkable driver capability protocols.
 [^src-tests-integration-db-conformance-py]: `src/py/tests/integration/db/test_driver_conformance.py` — Cross-driver acceptance and conformance suite.
 [^src-module-loader]: `src/py/vertebra/utils/module_loader.py::ensure_module` — Dynamic optional dependency loader.
@@ -327,5 +327,5 @@ Cross-engine parity is enforced by [`test_driver_conformance.py`](../../../../..
 [^sqlite-epoch]: `src/rs/vertebra-sqlite/src/worker.rs::schema_epoch` — SQLite schema invalidation.
 [^plan-cache]: `src/rs/vertebra-db/src/py_cursor.rs::PlanLruCache` — Bounded query plans.
 [^blocking-db]: `src/rs/vertebra-core/src/py_async.rs::spawn_blocking_completion` — Blocking tasks and loop completion.
-[^queue-dialect]: `src/py/vertebra/db/driver/_sql_queue.py::SqlQueueDialect` — SQL queue dialects.
+[^queue-dialect]: `src/py/vertebra/db/driver/sql_queue.py::SqlQueueDialect` — SQL queue dialects.
 [^pg-uuid]: `src/rs/vertebra-postgres/src/python_values.rs` — PostgreSQL value projection.

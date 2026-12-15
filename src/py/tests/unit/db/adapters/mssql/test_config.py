@@ -25,7 +25,7 @@ from vertebra.db.adapters.mssql import (
 from vertebra.db.adapters.mssql import (
     AzureEntraTokenProvider as MSSQLAzureEntraTokenProvider,
 )
-from vertebra.db.driver import AZURE_MSSQL_SCOPE, AzureEntraTokenProvider
+from vertebra.db.cloud import AZURE_MSSQL_SCOPE, AzureEntraTokenProvider
 from vertebra.typing import ImproperConfigurationError
 
 

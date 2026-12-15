@@ -383,8 +383,8 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
         core_sentinel="vertebra/db/adapters/postgres/driver.py",
         required_entries=(
             "vertebra/db/adapters/postgres/driver.py",
-            "vertebra/db/adapters/postgres/_sync.py",
-            "vertebra/db/adapters/postgres/_async.py",
+            "vertebra/db/adapters/postgres/driver.py",
+            "vertebra/db/adapters/postgres/driver.py",
         ),
         install_target="vertebra-core[postgres]",
         exports=POSTGRES_EXPORTED_CLASSES,

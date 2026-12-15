@@ -7,14 +7,14 @@ from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 import msgspec
 
 from vertebra._vertebra import NotSupportedError
-from vertebra.db.dialer import aws_rds_root_ca_pem
+from vertebra.db.cloud import aws_rds_root_ca_pem
 from vertebra.db.driver._common import MONGODB_DIALECT_TAG, BaseDatabaseConfig, normalize_tls_profile
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from vertebra.db.driver._cloud_auth import DatabaseTokenProvider
+    from vertebra.db.cloud import DatabaseTokenProvider
     from vertebra.db.driver._common import DriverBroker
 
 __all__ = (

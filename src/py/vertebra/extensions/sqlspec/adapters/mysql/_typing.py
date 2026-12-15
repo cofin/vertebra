@@ -16,7 +16,7 @@ from vertebra.extensions.sqlspec._driver import (
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.mysql import AsyncMySQLDriver, SyncMySQLDriver
-    from vertebra.db.driver._cloud_auth import DatabaseTokenProvider
+    from vertebra.db.cloud import DatabaseTokenProvider
     from vertebra.extensions.sqlspec.adapters.mysql.driver import MySQLAsyncDriver, MySQLSyncDriver
 
     _SyncConnectionBase = _AdapterSyncConnectionContext[SyncMySQLDriver]

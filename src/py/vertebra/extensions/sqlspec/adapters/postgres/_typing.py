@@ -16,7 +16,7 @@ from vertebra.extensions.sqlspec._driver import (
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
-    from vertebra.db.driver._cloud_auth import DatabaseTokenProvider
+    from vertebra.db.cloud import DatabaseTokenProvider
     from vertebra.extensions.sqlspec.adapters.postgres.driver import PostgresAsyncDriver, PostgresSyncDriver
 
     _SyncConnectionBase = _AdapterSyncConnectionContext[SyncPostgreSQLDriver]

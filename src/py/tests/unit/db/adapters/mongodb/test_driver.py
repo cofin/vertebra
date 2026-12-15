@@ -9,10 +9,9 @@ from typing import TYPE_CHECKING, Any, Literal, assert_type, cast
 import pytest
 
 from vertebra._vertebra import DataError, InterfaceError
-from vertebra.db.adapters.mongodb._async import AsyncMongoDBDriver
-from vertebra.db.adapters.mongodb._base import _MongoDBDriverBase
-from vertebra.db.adapters.mongodb._sync import SyncMongoDBDriver
+from vertebra.db.adapters.mongodb import AsyncMongoDBDriver, SyncMongoDBDriver
 from vertebra.db.adapters.mongodb.config import MongoDBConfig
+from vertebra.db.adapters.mongodb.driver import _MongoDBDriverBase
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import AsyncDatabaseDriver, SyncDatabaseDriver
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError, reset_dependency_cache

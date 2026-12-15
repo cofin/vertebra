@@ -9,8 +9,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
 from anyio import CancelScope
 
-from vertebra.db.adapters.oracle._async import AsyncOraclePool
-from vertebra.db.adapters.oracle._sync import SyncOraclePool
+from vertebra.db.adapters.oracle import AsyncOraclePool, SyncOraclePool
 from vertebra.extensions.sqlspec._driver import (
     InitializedConnections,
     _AdapterAsyncConnectionContext,

@@ -6,8 +6,7 @@ from typing import TYPE_CHECKING, Any, Final, Self, cast
 
 import msgspec
 
-from vertebra.db.adapters.sqlite._async import AsyncSQLiteDriver
-from vertebra.db.adapters.sqlite._sync import SyncSQLiteDriver
+from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
 from vertebra.db.adapters.sqlite.queue import (
     AsyncSQLiteQueueStore,

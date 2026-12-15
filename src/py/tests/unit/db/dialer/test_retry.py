@@ -16,7 +16,7 @@ from typing import Any, cast
 import anyio
 import pytest
 
-import vertebra.db.dialer as dialer_pkg
+import vertebra.db.cloud as dialer_pkg
 from tests.unit.db._doubles import FakeReader, FakeWriter
 from vertebra._vertebra import (
     GoogleCloudAuthError,
@@ -24,7 +24,7 @@ from vertebra._vertebra import (
 from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.db.adapters.mysql.config import MySQLConfig
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
-from vertebra.db.dialer import (
+from vertebra.db.cloud import (
     DEFAULT_CONNECTOR_RETRY_COUNT,
     DEFAULT_CONNECTOR_RETRY_DELAY,
     DEFAULT_CONNECTOR_RETRY_MAX_DELAY,
@@ -32,14 +32,12 @@ from vertebra.db.dialer import (
     is_transient_connector_error,
     validate_connector_retry_config,
 )
-from vertebra.db.dialer.alloydb import (
+from vertebra.db.cloud.gcp import (
     AlloyDBConfig,
     AsyncAlloyDBDialer,
-    SyncAlloyDBDialer,
-)
-from vertebra.db.dialer.cloudsql import (
     AsyncCloudSQLDialer,
     CloudSQLConfig,
+    SyncAlloyDBDialer,
     SyncCloudSQLDialer,
 )
 from vertebra.db.registry import DatabaseRegistry
@@ -367,7 +365,7 @@ def test_sync_dialer_admin_http_retry_recovery_and_log_redaction(
             return encode_json_bytes({"ephemeralCert": {"cert": "CERT"}, "serverCaCert": {"cert": "CA"}})
         return encode_json_bytes({"caCert": "CA", "clientCert": "CERT"})
 
-    with caplog.at_level(logging.WARNING, logger="vertebra.db.dialer"):
+    with caplog.at_level(logging.WARNING, logger="vertebra.db.cloud"):
         if dialer_kind == "cloudsql":
             csql_cfg = CloudSQLConfig(
                 instance_connection_name="my-proj:us-central1:my-pg",

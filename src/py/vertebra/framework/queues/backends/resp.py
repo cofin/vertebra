@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast, runtime_checkab
 import msgspec
 
 from vertebra._vertebra import DatabaseError
-from vertebra.db.driver._resp_queue import (
+from vertebra.db.driver.resp_queue import (
     AsyncRESPQueueStore,
     RESPQueueStoreBase,
     SyncRESPQueueStore,

@@ -28,14 +28,12 @@ from vertebra.db.adapters.spanner.config import SpannerConfig
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
 from vertebra.db.adapters.sybase.config import SybaseConfig
 from vertebra.db.adapters.valkey.config import ValkeyConfig
-from vertebra.db.dialer.alloydb import (
+from vertebra.db.cloud.gcp import (
     AlloyDBConfig,
     AsyncAlloyDBDialer,
-    SyncAlloyDBDialer,
-)
-from vertebra.db.dialer.cloudsql import (
     AsyncCloudSQLDialer,
     CloudSQLConfig,
+    SyncAlloyDBDialer,
     SyncCloudSQLDialer,
 )
 from vertebra.db.driver._common import BaseDatabaseConfig

@@ -4,7 +4,6 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
-from vertebra.db.adapters.spanner._farmhash import farm_fingerprint64
 from vertebra.db.adapters.spanner._queue_schema import (
     SPANNER_QUEUE_STORE_DDL_GOOGLESQL,
     SPANNER_QUEUE_STORE_DDL_SPANGRES,
@@ -58,24 +57,22 @@ from vertebra.db.adapters.spanner._queue_sql import (
 from vertebra.db.adapters.spanner._queue_sql import (
     _build_reschedule_job as _build_reschedule_job,
 )
-from vertebra.db.driver._queue_rows import (
-    row_to_reservation,
-    serialize_headers,
-    validate_positive_limit,
-)
-from vertebra.db.driver._sql_queue import (
+from vertebra.db.adapters.spanner.farmhash import farm_fingerprint64
+from vertebra.db.driver.capabilities import QueueEntry, QueueReservation
+from vertebra.db.driver.sql_queue import (
     BaseAsyncSqlQueueStore,
     BaseSyncSqlQueueStore,
     SqlQueueDialect,
     SqlStatement,
     _BaseSqlQueueStore,
+    row_to_reservation,
+    serialize_headers,
+    validate_positive_limit,
 )
-from vertebra.db.driver.capabilities import QueueEntry, QueueReservation
 from vertebra.utils.uuids import uuid4
 
 if TYPE_CHECKING:
-    from vertebra.db.adapters.spanner._async import AsyncSpannerDriver
-    from vertebra.db.adapters.spanner._sync import SyncSpannerDriver
+    from vertebra.db.adapters.spanner.driver import AsyncSpannerDriver, SyncSpannerDriver
     from vertebra.db.adapters.spanner.transactions import (
         AsyncSpannerTransaction,
         SyncSpannerTransaction,

@@ -15,9 +15,8 @@ from sqlalchemy.connectors.asyncio import (
 from sqlalchemy.util import EMPTY_DICT
 from sqlalchemy.util.concurrency import await_, in_greenlet
 
-import vertebra.db.dbapi._sync as dbapi_sync
-from vertebra.db.dbapi._async import AsyncDBAPIModule
-from vertebra.db.dbapi._sync import (
+import vertebra.db.dbapi as dbapi_root
+from vertebra.db.dbapi import (
     BFILE,
     BINARY,
     BLOB,
@@ -28,6 +27,7 @@ from vertebra.db.dbapi._sync import (
     NUMBER,
     ROWID,
     STRING,
+    AsyncDBAPIModule,
     Binary,
     DatabaseError,
     DataError,
@@ -45,7 +45,7 @@ from vertebra.db.dbapi._sync import (
     Timestamp,
     TimestampFromTicks,
     Warning,
-    _apply_dialect_metadata,
+    apply_dialect_metadata,
 )
 
 __all__ = (
@@ -337,10 +337,10 @@ class AsyncSQLAlchemyDBAPI(AsyncAdapt_dbapi_module):
     def __init__(self, *, paramstyle: str = "qmark", dialect: str | None = None) -> None:
         """Initialize the asyncio DBAPI module with engine-specific paramstyle and metadata."""
         self._module = AsyncDBAPIModule(paramstyle=paramstyle, dialect=dialect)
-        super().__init__(cast("Any", self._module), dbapi_module=dbapi_sync)
+        super().__init__(cast("Any", self._module), dbapi_module=dbapi_root)
         self.paramstyle = paramstyle
         self.dialect = dialect
-        _apply_dialect_metadata(self, dialect)
+        apply_dialect_metadata(self, dialect)
 
     def connect(self, *args: Any, **kwargs: Any) -> SQLAlchemyAsyncConnection:
         """Establish an asynchronous connection wrapped in ``SQLAlchemyAsyncConnection``."""

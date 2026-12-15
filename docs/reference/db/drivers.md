@@ -79,13 +79,13 @@ Per-engine configs for relational, cloud, analytical, and key-value databases, D
 
 ## Cloud Dialers, CDC & Row-Level Security
 
-::: vertebra.db.dialer.alloydb.AlloyDBConfig
+::: vertebra.db.cloud.gcp.AlloyDBConfig
     options:
       heading_level: 4
       members: false
       summary: false
 
-::: vertebra.db.dialer.cloudsql.CloudSQLConfig
+::: vertebra.db.cloud.gcp.CloudSQLConfig
     options:
       heading_level: 4
       members: false

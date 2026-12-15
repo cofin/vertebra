@@ -29,7 +29,7 @@ from vertebra.extensions.sqlspec.adapters.mysql.driver import MySQLAsyncDriver, 
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
-    from vertebra.db.driver._cloud_auth import DatabaseTokenProvider
+    from vertebra.db.cloud import DatabaseTokenProvider
 
 __all__ = ("MySQLAsyncConfig", "MySQLSyncConfig")
 

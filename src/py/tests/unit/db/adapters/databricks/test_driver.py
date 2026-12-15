@@ -10,11 +10,10 @@ import pytest
 
 from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
 from vertebra._vertebra import InterfaceError
-from vertebra.db.adapters.databricks._async import AsyncDatabricksDriver
-from vertebra.db.adapters.databricks._base import _DatabricksDriverBase
-from vertebra.db.adapters.databricks._sync import SyncDatabricksDriver
+from vertebra.db.adapters.databricks import AsyncDatabricksDriver, SyncDatabricksDriver
 from vertebra.db.adapters.databricks.config import DatabricksConfig
 from vertebra.db.adapters.databricks.core import DatabricksCore
+from vertebra.db.adapters.databricks.driver import _DatabricksDriverBase
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._sync import SyncDatabaseDriver

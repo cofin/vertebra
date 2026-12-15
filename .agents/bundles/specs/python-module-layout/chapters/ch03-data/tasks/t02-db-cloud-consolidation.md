@@ -6,7 +6,7 @@ title: "Merge db/dialer and cloud auth modules into db/cloud and relocate root e
 description: "Consolidate db/dialer/ and db/driver/{_cloud_auth,_auth_http,_aws_auth,_entra_auth}.py into db/cloud/{_common,aws,azure,gcp}.py, export token providers and scopes from vertebra.db.cloud, update all callers via symbol entries, and switch extensions/sqlspec callers."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
@@ -74,6 +74,8 @@ tags:
   - db-cloud
   - python-layout
   - cloud-auth
+completed_at: 2026-12-15T04:33:45Z
+blocked_reason: null
 ---
 
 # `ch03:t02` — Merge `db/dialer/` and cloud auth modules into `db/cloud/` and relocate root exports

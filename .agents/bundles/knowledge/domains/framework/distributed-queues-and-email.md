@@ -28,7 +28,7 @@ verified:
     commit: 067fa901
 sources:
   - id: queue-dialect
-    resource: repo:src/py/vertebra/db/driver/_sql_queue.py::SqlQueueDialect
+    resource: repo:src/py/vertebra/db/driver/sql_queue.py::SqlQueueDialect
     title: SQL queue dialects
   - id: shm-queues
     resource: repo:src/py/vertebra/framework/queues/backends/shm.py
@@ -132,7 +132,7 @@ sources:
 
 Vertebra provides pluggable distributed background task queues, multi-process cron scheduling, worker execution lanes, distributed channels, RESP3 key-value stores, and transactional email dispatch through [`vertebra.framework.queues`](../../../../../src/py/vertebra/framework/queues/__init__.py)[^src-framework-queues-init-py], [`vertebra.server.lanes`](../../../../../src/py/vertebra/server/lanes.py)[^src-server-lanes-py], [`vertebra.framework.realtime.channels`](../../../../../src/py/vertebra/framework/realtime/channels.py)[^src-framework-channels-py], [`vertebra.framework.stores`](../../../../../src/py/vertebra/framework/stores.py)[^src-framework-stores-py], and [`vertebra.framework.email`](../../../../../src/py/vertebra/framework/email/__init__.py)[^src-framework-email-init-py]. See [Framework Extension Limitations](framework-extension-limitations.md) for `SharedQueue` capacity and host extra boundaries.
 
-The PostgreSQL, Oracle, SQLite and Spanner stores share statement binding and row conversion in [the SQL queue base](../../../../../src/py/vertebra/db/driver/_sql_queue.py). Each engine owns its atomic claim and enqueue transactions. The framework and Litestar queue backends use the same [ring wakeups and ownership checks](../../../../../src/py/vertebra/framework/queues/backends/shm.py).
+The PostgreSQL, Oracle, SQLite and Spanner stores share statement binding and row conversion in [the SQL queue base](../../../../../src/py/vertebra/db/driver/sql_queue.py). Each engine owns its atomic claim and enqueue transactions. The framework and Litestar queue backends use the same [ring wakeups and ownership checks](../../../../../src/py/vertebra/framework/queues/backends/shm.py).
 
 ## 1. Distributed Queue Backends (`framework/queues/` & `db/adapters/*/queue.py`)
 
@@ -195,7 +195,7 @@ Provenance sources: [^src-vertebra-storage-src-lib-rs], [^src-tests-unit-framewo
 [^src-framework-queues-spanner-py]: `src/py/vertebra/framework/queues/backends/spanner.py::SpannerQueueBackend` — Spanner queue backend.
 [^src-framework-stores-py]: `src/py/vertebra/framework/stores.py` — `ValkeyStore`, `RedisStore`, `MemoryStore`, and `KeyValueStore`.
 [^src-framework-channels-py]: `src/py/vertebra/framework/realtime/channels.py` — `ChannelsBackend` and `create_channels_backend` across 5 backends.
-[^queue-dialect]: `src/py/vertebra/db/driver/_sql_queue.py::SqlQueueDialect` — SQL queue dialects.
+[^queue-dialect]: `src/py/vertebra/db/driver/sql_queue.py::SqlQueueDialect` — SQL queue dialects.
 [^shm-queues]: `src/py/vertebra/framework/queues/backends/shm.py` — Ring notifications and fencing.
 [^queue-kv]: `src/py/vertebra/cache/_async.py::AsyncCacheStore` — Asynchronous KV store.
 [^queue-kv-backends]: `src/py/vertebra/cache/_backends.py` — Backend dispatch.

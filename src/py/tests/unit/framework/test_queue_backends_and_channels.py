@@ -39,8 +39,8 @@ from vertebra.db.adapters.redis.queue import (
     SyncRedisQueueStore as DirectSyncRedisQueueStore,
 )
 from vertebra.db.driver import AsyncQueueStore, QueueEntry, QueueReservation, SyncQueueStore
-from vertebra.db.driver._resp_queue import AsyncRESPQueueStore, SyncRESPQueueStore
 from vertebra.db.driver.capabilities import AsyncQueueReleaseCapable, SyncQueueReleaseCapable
+from vertebra.db.driver.resp_queue import AsyncRESPQueueStore, SyncRESPQueueStore
 from vertebra.extensions.litestar.queues.backend import StoreQueueBackend, StoreQueueBackendConfig
 from vertebra.extensions.litestar.queues.shm_backend import SharedQueueBackendConfig
 from vertebra.framework.queues import (

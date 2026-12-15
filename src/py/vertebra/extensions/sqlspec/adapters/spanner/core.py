@@ -55,8 +55,8 @@ from vertebra.db.adapters.spanner import (
     SyncSpannerDriver,
     SyncSpannerSnapshot,
 )
-from vertebra.db.adapters.spanner._farmhash import farm_fingerprint64 as farmhash_fingerprint64
 from vertebra.db.adapters.spanner.core import SpannerCore
+from vertebra.db.adapters.spanner.farmhash import farm_fingerprint64 as farmhash_fingerprint64
 from vertebra.extensions.sqlspec._statement import native_statement_config
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.storage import ArtifactReference

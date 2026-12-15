@@ -6,8 +6,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 import msgspec
 
-from vertebra.db.adapters.spanner._async import AsyncSpannerDriver
-from vertebra.db.adapters.spanner._sync import SyncSpannerDriver
+from vertebra.db.adapters.spanner import AsyncSpannerDriver, SyncSpannerDriver
 from vertebra.db.adapters.spanner.config import SpannerConfig
 from vertebra.db.adapters.spanner.queue import (
     SPANNER_QUEUE_STORE_DDL_GOOGLESQL,

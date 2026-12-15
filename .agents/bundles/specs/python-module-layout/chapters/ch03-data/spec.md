@@ -7,12 +7,12 @@ chapter_id: ch03-data
 title: "Chapter 03: db/ Driver Consolidation, Adapter Merges & db/cloud/"
 description: "Consolidate db/driver/ RESP, queue, and _gcp helpers, merge db/dialer/ and cloud auth modules into db/cloud/, merge 14 db/adapters/<engine>/ driver modules, promote apply_dialect_metadata and cached_pid, and switch outside callers to package roots."
 status: draft
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch02-framework
 replan_trigger: null
-current_task: ch03:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
@@ -133,10 +133,10 @@ No knowledge chapters or changelog pages are edited directly inside Chapter 03; 
 
 ## 5. Implementation Plan
 
-- [ ] `ch03:t01` — Consolidate `db/driver/` RESP and queue modules, split `_gcp.py`, merge `_rows.py` into `arrow.py`, rename `staging.py`, and promote `apply_dialect_metadata` and `cached_pid` (`tasks/t01-driver-consolidation-and-symbols.md`)
-- [ ] `ch03:t02` — Merge `db/dialer/` and cloud auth modules into `db/cloud/`, relocate token provider exports to `vertebra.db.cloud`, and switch `extensions/sqlspec` callers (`tasks/t02-db-cloud-consolidation.md`)
-- [ ] `ch03:t03` — Merge `_base.py`, `_sync.py`, and `_async.py` into `driver.py` across `bigquery`, `databricks`, `mongodb`, `mssql`, `mysql`, `oracle`, `sqlite`, and `sybase` (`tasks/t03-adapter-driver-merges-batch-a.md`)
-- [ ] `ch03:t04` — Merge remaining 6 adapter drivers (`postgres`, `db2`, `duckdb`, `spanner`, `redis`, `valkey`), rename `spanner/farmhash.py`, switch outside callers to package roots, and verify `db/` (`tasks/t04-adapter-driver-merges-batch-b-and-callers.md`)
+- [x] `ch03:t01` — Consolidate `db/driver/` RESP and queue modules, split `_gcp.py`, merge `_rows.py` into `arrow.py`, rename `staging.py`, and promote `apply_dialect_metadata` and `cached_pid` (`tasks/t01-driver-consolidation-and-symbols.md`)
+- [x] `ch03:t02` — Merge `db/dialer/` and cloud auth modules into `db/cloud/`, relocate token provider exports to `vertebra.db.cloud`, and switch `extensions/sqlspec` callers (`tasks/t02-db-cloud-consolidation.md`)
+- [x] `ch03:t03` — Merge `_base.py`, `_sync.py`, and `_async.py` into `driver.py` across `bigquery`, `databricks`, `mongodb`, `mssql`, `mysql`, `oracle`, `sqlite`, and `sybase` (`tasks/t03-adapter-driver-merges-batch-a.md`)
+- [x] `ch03:t04` — Merge remaining 6 adapter drivers (`postgres`, `db2`, `duckdb`, `spanner`, `redis`, `valkey`), rename `spanner/farmhash.py`, switch outside callers to package roots, and verify `db/` (`tasks/t04-adapter-driver-merges-batch-b-and-callers.md`)
 
 ### Chapter Check
 

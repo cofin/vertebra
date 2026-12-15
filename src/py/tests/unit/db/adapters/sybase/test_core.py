@@ -6,9 +6,9 @@ from typing import Any, Literal
 
 import pytest
 
-from vertebra.db.adapters.sybase._base import _SybaseDriverBase
 from vertebra.db.adapters.sybase.config import SYBASE_DIALECT_TAG, SybaseConfig
 from vertebra.db.adapters.sybase.core import SybaseCore, rewrite_sybase_placeholders
+from vertebra.db.adapters.sybase.driver import _SybaseDriverBase
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError, reset_dependency_cache
 

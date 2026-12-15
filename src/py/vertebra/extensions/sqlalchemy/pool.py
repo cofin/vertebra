@@ -16,8 +16,7 @@ from sqlalchemy.util.concurrency import in_greenlet
 
 from vertebra._vertebra import LeaseBroker
 from vertebra.db.dbapi import SyncDBAPIConnection
-from vertebra.db.driver import InterfaceError
-from vertebra.db.driver._common import _cached_pid
+from vertebra.db.driver import InterfaceError, cached_pid
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.alchemy.broker import _BaseSessionBroker
 from vertebra.extensions.broker import (
@@ -362,7 +361,7 @@ class SyncBrokerPool(Pool):
         target = self._target
         self._ensure_partition_registered(target)
 
-        worker = self._worker_id if self._worker_id is not None else _cached_pid()
+        worker = self._worker_id if self._worker_id is not None else cached_pid()
         if isinstance(target, AsyncBrokerTransport):
             if self._is_asyncio or in_greenlet():
                 if not in_greenlet():

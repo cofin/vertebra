@@ -13,10 +13,8 @@ if TYPE_CHECKING:
 
     from vertebra._vertebra import SharedCache
     from vertebra.cache._memory import _MemoryState
-    from vertebra.db.adapters.redis._async import AsyncRedisDriver
-    from vertebra.db.adapters.redis._sync import SyncRedisDriver
-    from vertebra.db.adapters.valkey._async import AsyncValkeyDriver
-    from vertebra.db.adapters.valkey._sync import SyncValkeyDriver
+    from vertebra.db.adapters.redis import AsyncRedisDriver, SyncRedisDriver
+    from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver
     from vertebra.storage._store import AsyncObjectStore, SyncObjectStore
 
 __all__ = (

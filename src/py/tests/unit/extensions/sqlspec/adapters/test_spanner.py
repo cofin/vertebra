@@ -48,7 +48,7 @@ from vertebra.db.adapters.spanner import (
     StalenessBound,
     SyncSpannerDriver,
 )
-from vertebra.db.adapters.spanner._farmhash import farm_fingerprint64
+from vertebra.db.adapters.spanner.farmhash import farm_fingerprint64
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.dbapi import connect
 from vertebra.db.driver import NotSupportedError

@@ -250,12 +250,12 @@ async def test_duckdb_secret_escaping_notfound_and_pipeline_schema() -> None:
 @pytest.mark.parametrize(
     ("symbol_name", "target_module", "expected_module"),
     [
-        ("SyncDuckDBDriver", "vertebra.db.adapters.duckdb", "vertebra.db.adapters.duckdb._sync"),
-        ("SyncDuckDBDriver", "vertebra.db.adapters.duckdb.driver", "vertebra.db.adapters.duckdb._sync"),
-        ("SyncDuckDBDriver", "vertebra.db.adapters.duckdb._sync", "vertebra.db.adapters.duckdb._sync"),
-        ("AsyncDuckDBDriver", "vertebra.db.adapters.duckdb", "vertebra.db.adapters.duckdb._async"),
-        ("AsyncDuckDBDriver", "vertebra.db.adapters.duckdb.driver", "vertebra.db.adapters.duckdb._async"),
-        ("AsyncDuckDBDriver", "vertebra.db.adapters.duckdb._async", "vertebra.db.adapters.duckdb._async"),
+        ("SyncDuckDBDriver", "vertebra.db.adapters.duckdb", "vertebra.db.adapters.duckdb.driver"),
+        ("SyncDuckDBDriver", "vertebra.db.adapters.duckdb.driver", "vertebra.db.adapters.duckdb.driver"),
+        ("SyncDuckDBDriver", "vertebra.db.adapters.duckdb.driver", "vertebra.db.adapters.duckdb.driver"),
+        ("AsyncDuckDBDriver", "vertebra.db.adapters.duckdb", "vertebra.db.adapters.duckdb.driver"),
+        ("AsyncDuckDBDriver", "vertebra.db.adapters.duckdb.driver", "vertebra.db.adapters.duckdb.driver"),
+        ("AsyncDuckDBDriver", "vertebra.db.adapters.duckdb.driver", "vertebra.db.adapters.duckdb.driver"),
         ("SyncDuckDBPipeline", "vertebra.db.adapters.duckdb", "vertebra.db.adapters.duckdb.pipeline"),
         ("SyncDuckDBPipeline", "vertebra.db.adapters.duckdb.pipeline", "vertebra.db.adapters.duckdb.pipeline"),
         ("AsyncDuckDBPipeline", "vertebra.db.adapters.duckdb", "vertebra.db.adapters.duckdb.pipeline"),

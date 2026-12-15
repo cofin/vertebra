@@ -728,7 +728,1020 @@
       "new": "vertebra.framework.queues.identity",
       "old_file": "src/py/vertebra/framework/queues/_identity.py",
       "new_file": "src/py/vertebra/framework/queues/identity.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "move",
+      "old": "vertebra.db._staging",
+      "new": "vertebra.db.staging",
+      "old_file": "src/py/vertebra/db/_staging.py",
+      "new_file": "src/py/vertebra/db/staging.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "move",
+      "old": "vertebra.db.driver._resp_notify",
+      "new": "vertebra.db.driver.resp_notify",
+      "old_file": "src/py/vertebra/db/driver/_resp_notify.py",
+      "new_file": "src/py/vertebra/db/driver/resp_notify.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "move",
+      "old": "vertebra.db.adapters.spanner._farmhash",
+      "new": "vertebra.db.adapters.spanner.farmhash",
+      "old_file": "src/py/vertebra/db/adapters/spanner/_farmhash.py",
+      "new_file": "src/py/vertebra/db/adapters/spanner/farmhash.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.driver._resp",
+      "new": "vertebra.db.driver.resp",
+      "old_file": "src/py/vertebra/db/driver/_resp.py",
+      "new_file": "src/py/vertebra/db/driver/resp.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.driver._resp_driver",
+      "new": "vertebra.db.driver.resp",
+      "old_file": "src/py/vertebra/db/driver/_resp_driver.py",
+      "new_file": "src/py/vertebra/db/driver/resp.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.driver._resp_queue",
+      "new": "vertebra.db.driver.resp_queue",
+      "old_file": "src/py/vertebra/db/driver/_resp_queue.py",
+      "new_file": "src/py/vertebra/db/driver/resp_queue.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.driver._resp_queue_scripts",
+      "new": "vertebra.db.driver.resp_queue",
+      "old_file": "src/py/vertebra/db/driver/_resp_queue_scripts.py",
+      "new_file": "src/py/vertebra/db/driver/resp_queue.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.driver._sql_queue",
+      "new": "vertebra.db.driver.sql_queue",
+      "old_file": "src/py/vertebra/db/driver/_sql_queue.py",
+      "new_file": "src/py/vertebra/db/driver/sql_queue.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.driver._queue_rows",
+      "new": "vertebra.db.driver.sql_queue",
+      "old_file": "src/py/vertebra/db/driver/_queue_rows.py",
+      "new_file": "src/py/vertebra/db/driver/sql_queue.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db._rows",
+      "new": "vertebra.db.arrow",
+      "old_file": "src/py/vertebra/db/_rows.py",
+      "new_file": "src/py/vertebra/db/arrow.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.dialer",
+      "new": "vertebra.db.cloud",
+      "old_file": "src/py/vertebra/db/dialer/__init__.py",
+      "new_file": "src/py/vertebra/db/cloud/__init__.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.dialer._base",
+      "new": "vertebra.db.cloud._common",
+      "old_file": "src/py/vertebra/db/dialer/_base.py",
+      "new_file": "src/py/vertebra/db/cloud/_common.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.driver._cloud_auth",
+      "new": "vertebra.db.cloud._common",
+      "old_file": "src/py/vertebra/db/driver/_cloud_auth.py",
+      "new_file": "src/py/vertebra/db/cloud/_common.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.driver._auth_http",
+      "new": "vertebra.db.cloud._common",
+      "old_file": "src/py/vertebra/db/driver/_auth_http.py",
+      "new_file": "src/py/vertebra/db/cloud/_common.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.dialer.aws",
+      "new": "vertebra.db.cloud.aws",
+      "old_file": "src/py/vertebra/db/dialer/aws.py",
+      "new_file": "src/py/vertebra/db/cloud/aws.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.driver._aws_auth",
+      "new": "vertebra.db.cloud.aws",
+      "old_file": "src/py/vertebra/db/driver/_aws_auth.py",
+      "new_file": "src/py/vertebra/db/cloud/aws.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.dialer.azure",
+      "new": "vertebra.db.cloud.azure",
+      "old_file": "src/py/vertebra/db/dialer/azure.py",
+      "new_file": "src/py/vertebra/db/cloud/azure.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.driver._entra_auth",
+      "new": "vertebra.db.cloud.azure",
+      "old_file": "src/py/vertebra/db/driver/_entra_auth.py",
+      "new_file": "src/py/vertebra/db/cloud/azure.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.dialer.alloydb",
+      "new": "vertebra.db.cloud.gcp",
+      "old_file": "src/py/vertebra/db/dialer/alloydb.py",
+      "new_file": "src/py/vertebra/db/cloud/gcp.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.dialer.cloudsql",
+      "new": "vertebra.db.cloud.gcp",
+      "old_file": "src/py/vertebra/db/dialer/cloudsql.py",
+      "new_file": "src/py/vertebra/db/cloud/gcp.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.bigquery._base",
+      "new": "vertebra.db.adapters.bigquery.driver",
+      "old_file": "src/py/vertebra/db/adapters/bigquery/_base.py",
+      "new_file": "src/py/vertebra/db/adapters/bigquery/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.bigquery._sync",
+      "new": "vertebra.db.adapters.bigquery.driver",
+      "old_file": "src/py/vertebra/db/adapters/bigquery/_sync.py",
+      "new_file": "src/py/vertebra/db/adapters/bigquery/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.bigquery._async",
+      "new": "vertebra.db.adapters.bigquery.driver",
+      "old_file": "src/py/vertebra/db/adapters/bigquery/_async.py",
+      "new_file": "src/py/vertebra/db/adapters/bigquery/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.databricks._base",
+      "new": "vertebra.db.adapters.databricks.driver",
+      "old_file": "src/py/vertebra/db/adapters/databricks/_base.py",
+      "new_file": "src/py/vertebra/db/adapters/databricks/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.databricks._sync",
+      "new": "vertebra.db.adapters.databricks.driver",
+      "old_file": "src/py/vertebra/db/adapters/databricks/_sync.py",
+      "new_file": "src/py/vertebra/db/adapters/databricks/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.databricks._async",
+      "new": "vertebra.db.adapters.databricks.driver",
+      "old_file": "src/py/vertebra/db/adapters/databricks/_async.py",
+      "new_file": "src/py/vertebra/db/adapters/databricks/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.db2._base",
+      "new": "vertebra.db.adapters.db2.driver",
+      "old_file": "src/py/vertebra/db/adapters/db2/_base.py",
+      "new_file": "src/py/vertebra/db/adapters/db2/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.db2._sync",
+      "new": "vertebra.db.adapters.db2.driver",
+      "old_file": "src/py/vertebra/db/adapters/db2/_sync.py",
+      "new_file": "src/py/vertebra/db/adapters/db2/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.db2._async",
+      "new": "vertebra.db.adapters.db2.driver",
+      "old_file": "src/py/vertebra/db/adapters/db2/_async.py",
+      "new_file": "src/py/vertebra/db/adapters/db2/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.duckdb._base",
+      "new": "vertebra.db.adapters.duckdb.driver",
+      "old_file": "src/py/vertebra/db/adapters/duckdb/_base.py",
+      "new_file": "src/py/vertebra/db/adapters/duckdb/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.duckdb._sync",
+      "new": "vertebra.db.adapters.duckdb.driver",
+      "old_file": "src/py/vertebra/db/adapters/duckdb/_sync.py",
+      "new_file": "src/py/vertebra/db/adapters/duckdb/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.duckdb._async",
+      "new": "vertebra.db.adapters.duckdb.driver",
+      "old_file": "src/py/vertebra/db/adapters/duckdb/_async.py",
+      "new_file": "src/py/vertebra/db/adapters/duckdb/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.mongodb._base",
+      "new": "vertebra.db.adapters.mongodb.driver",
+      "old_file": "src/py/vertebra/db/adapters/mongodb/_base.py",
+      "new_file": "src/py/vertebra/db/adapters/mongodb/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.mongodb._sync",
+      "new": "vertebra.db.adapters.mongodb.driver",
+      "old_file": "src/py/vertebra/db/adapters/mongodb/_sync.py",
+      "new_file": "src/py/vertebra/db/adapters/mongodb/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.mongodb._async",
+      "new": "vertebra.db.adapters.mongodb.driver",
+      "old_file": "src/py/vertebra/db/adapters/mongodb/_async.py",
+      "new_file": "src/py/vertebra/db/adapters/mongodb/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.mssql._base",
+      "new": "vertebra.db.adapters.mssql.driver",
+      "old_file": "src/py/vertebra/db/adapters/mssql/_base.py",
+      "new_file": "src/py/vertebra/db/adapters/mssql/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.mssql._sync",
+      "new": "vertebra.db.adapters.mssql.driver",
+      "old_file": "src/py/vertebra/db/adapters/mssql/_sync.py",
+      "new_file": "src/py/vertebra/db/adapters/mssql/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.mssql._async",
+      "new": "vertebra.db.adapters.mssql.driver",
+      "old_file": "src/py/vertebra/db/adapters/mssql/_async.py",
+      "new_file": "src/py/vertebra/db/adapters/mssql/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.mysql._base",
+      "new": "vertebra.db.adapters.mysql.driver",
+      "old_file": "src/py/vertebra/db/adapters/mysql/_base.py",
+      "new_file": "src/py/vertebra/db/adapters/mysql/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.mysql._sync",
+      "new": "vertebra.db.adapters.mysql.driver",
+      "old_file": "src/py/vertebra/db/adapters/mysql/_sync.py",
+      "new_file": "src/py/vertebra/db/adapters/mysql/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.mysql._async",
+      "new": "vertebra.db.adapters.mysql.driver",
+      "old_file": "src/py/vertebra/db/adapters/mysql/_async.py",
+      "new_file": "src/py/vertebra/db/adapters/mysql/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.oracle._base",
+      "new": "vertebra.db.adapters.oracle.driver",
+      "old_file": "src/py/vertebra/db/adapters/oracle/_base.py",
+      "new_file": "src/py/vertebra/db/adapters/oracle/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.oracle._sync",
+      "new": "vertebra.db.adapters.oracle.driver",
+      "old_file": "src/py/vertebra/db/adapters/oracle/_sync.py",
+      "new_file": "src/py/vertebra/db/adapters/oracle/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.oracle._async",
+      "new": "vertebra.db.adapters.oracle.driver",
+      "old_file": "src/py/vertebra/db/adapters/oracle/_async.py",
+      "new_file": "src/py/vertebra/db/adapters/oracle/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.postgres._base",
+      "new": "vertebra.db.adapters.postgres.driver",
+      "old_file": "src/py/vertebra/db/adapters/postgres/_base.py",
+      "new_file": "src/py/vertebra/db/adapters/postgres/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.postgres._sync",
+      "new": "vertebra.db.adapters.postgres.driver",
+      "old_file": "src/py/vertebra/db/adapters/postgres/_sync.py",
+      "new_file": "src/py/vertebra/db/adapters/postgres/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.postgres._async",
+      "new": "vertebra.db.adapters.postgres.driver",
+      "old_file": "src/py/vertebra/db/adapters/postgres/_async.py",
+      "new_file": "src/py/vertebra/db/adapters/postgres/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.redis._sync",
+      "new": "vertebra.db.adapters.redis.driver",
+      "old_file": "src/py/vertebra/db/adapters/redis/_sync.py",
+      "new_file": "src/py/vertebra/db/adapters/redis/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.redis._async",
+      "new": "vertebra.db.adapters.redis.driver",
+      "old_file": "src/py/vertebra/db/adapters/redis/_async.py",
+      "new_file": "src/py/vertebra/db/adapters/redis/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.spanner._base",
+      "new": "vertebra.db.adapters.spanner.driver",
+      "old_file": "src/py/vertebra/db/adapters/spanner/_base.py",
+      "new_file": "src/py/vertebra/db/adapters/spanner/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.spanner._sync",
+      "new": "vertebra.db.adapters.spanner.driver",
+      "old_file": "src/py/vertebra/db/adapters/spanner/_sync.py",
+      "new_file": "src/py/vertebra/db/adapters/spanner/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.spanner._async",
+      "new": "vertebra.db.adapters.spanner.driver",
+      "old_file": "src/py/vertebra/db/adapters/spanner/_async.py",
+      "new_file": "src/py/vertebra/db/adapters/spanner/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.sqlite._base",
+      "new": "vertebra.db.adapters.sqlite.driver",
+      "old_file": "src/py/vertebra/db/adapters/sqlite/_base.py",
+      "new_file": "src/py/vertebra/db/adapters/sqlite/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.sqlite._sync",
+      "new": "vertebra.db.adapters.sqlite.driver",
+      "old_file": "src/py/vertebra/db/adapters/sqlite/_sync.py",
+      "new_file": "src/py/vertebra/db/adapters/sqlite/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.sqlite._async",
+      "new": "vertebra.db.adapters.sqlite.driver",
+      "old_file": "src/py/vertebra/db/adapters/sqlite/_async.py",
+      "new_file": "src/py/vertebra/db/adapters/sqlite/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.sybase._base",
+      "new": "vertebra.db.adapters.sybase.driver",
+      "old_file": "src/py/vertebra/db/adapters/sybase/_base.py",
+      "new_file": "src/py/vertebra/db/adapters/sybase/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.sybase._sync",
+      "new": "vertebra.db.adapters.sybase.driver",
+      "old_file": "src/py/vertebra/db/adapters/sybase/_sync.py",
+      "new_file": "src/py/vertebra/db/adapters/sybase/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.sybase._async",
+      "new": "vertebra.db.adapters.sybase.driver",
+      "old_file": "src/py/vertebra/db/adapters/sybase/_async.py",
+      "new_file": "src/py/vertebra/db/adapters/sybase/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.valkey._sync",
+      "new": "vertebra.db.adapters.valkey.driver",
+      "old_file": "src/py/vertebra/db/adapters/valkey/_sync.py",
+      "new_file": "src/py/vertebra/db/adapters/valkey/driver.py"
+    },
+    {
+      "chapter": "ch03-data",
+      "kind": "merge",
+      "old": "vertebra.db.adapters.valkey._async",
+      "new": "vertebra.db.adapters.valkey.driver",
+      "old_file": "src/py/vertebra/db/adapters/valkey/_async.py",
+      "new_file": "src/py/vertebra/db/adapters/valkey/driver.py"
     }
   ],
-  "symbol_entries": []
+  "symbol_entries": [
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver",
+      "old_name": "AWSRDSIAMTokenProvider",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "AWSRDSIAMTokenProvider"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver",
+      "old_name": "AWSAuroraDSQLIAMTokenProvider",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "AWSAuroraDSQLIAMTokenProvider"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver",
+      "old_name": "AzureEntraTokenProvider",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "AzureEntraTokenProvider"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver",
+      "old_name": "DatabaseTokenProvider",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "DatabaseTokenProvider"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver",
+      "old_name": "AZURE_MSSQL_SCOPE",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "AZURE_MSSQL_SCOPE"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver",
+      "old_name": "AZURE_MYSQL_SCOPE",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "AZURE_MYSQL_SCOPE"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver",
+      "old_name": "AZURE_POSTGRES_SCOPE",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "AZURE_POSTGRES_SCOPE"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver",
+      "old_name": "AZURE_REDIS_SCOPE",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "AZURE_REDIS_SCOPE"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._aws_auth",
+      "old_name": "AWSRDSIAMTokenProvider",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "AWSRDSIAMTokenProvider",
+      "importer_scope": "outside:vertebra.db.cloud"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._aws_auth",
+      "old_name": "AWSAuroraDSQLIAMTokenProvider",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "AWSAuroraDSQLIAMTokenProvider",
+      "importer_scope": "outside:vertebra.db.cloud"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._entra_auth",
+      "old_name": "AzureEntraTokenProvider",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "AzureEntraTokenProvider",
+      "importer_scope": "outside:vertebra.db.cloud"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._cloud_auth",
+      "old_name": "DatabaseTokenProvider",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "DatabaseTokenProvider",
+      "importer_scope": "outside:vertebra.db.cloud"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._cloud_auth",
+      "old_name": "AZURE_MSSQL_SCOPE",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "AZURE_MSSQL_SCOPE",
+      "importer_scope": "outside:vertebra.db.cloud"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._cloud_auth",
+      "old_name": "AZURE_MYSQL_SCOPE",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "AZURE_MYSQL_SCOPE",
+      "importer_scope": "outside:vertebra.db.cloud"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._cloud_auth",
+      "old_name": "AZURE_POSTGRES_SCOPE",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "AZURE_POSTGRES_SCOPE",
+      "importer_scope": "outside:vertebra.db.cloud"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._cloud_auth",
+      "old_name": "AZURE_REDIS_SCOPE",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "AZURE_REDIS_SCOPE",
+      "importer_scope": "outside:vertebra.db.cloud"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.dialer._base",
+      "old_name": "DEFAULT_CONNECTOR_RETRY_COUNT",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "DEFAULT_CONNECTOR_RETRY_COUNT",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.dialer._base",
+      "old_name": "DEFAULT_CONNECTOR_RETRY_DELAY",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "DEFAULT_CONNECTOR_RETRY_DELAY",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.dialer._base",
+      "old_name": "DEFAULT_CONNECTOR_RETRY_MAX_DELAY",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "DEFAULT_CONNECTOR_RETRY_MAX_DELAY",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.dialer._base",
+      "old_name": "validate_connector_retry_config",
+      "new_module": "vertebra.db.cloud",
+      "new_name": "validate_connector_retry_config",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._common",
+      "old_name": "BaseDatabaseConfig",
+      "new_module": "vertebra.db.driver",
+      "new_name": "BaseDatabaseConfig",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._common",
+      "old_name": "_cached_pid",
+      "new_module": "vertebra.db.driver",
+      "new_name": "cached_pid",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.dbapi._sync",
+      "old_name": "_apply_dialect_metadata",
+      "new_module": "vertebra.db.dbapi",
+      "new_name": "apply_dialect_metadata",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.bigquery._sync",
+      "old_name": "SyncBigQueryDriver",
+      "new_module": "vertebra.db.adapters.bigquery",
+      "new_name": "SyncBigQueryDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.bigquery._async",
+      "old_name": "AsyncBigQueryDriver",
+      "new_module": "vertebra.db.adapters.bigquery",
+      "new_name": "AsyncBigQueryDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.databricks._sync",
+      "old_name": "SyncDatabricksDriver",
+      "new_module": "vertebra.db.adapters.databricks",
+      "new_name": "SyncDatabricksDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.databricks._async",
+      "old_name": "AsyncDatabricksDriver",
+      "new_module": "vertebra.db.adapters.databricks",
+      "new_name": "AsyncDatabricksDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.db2._sync",
+      "old_name": "SyncDB2Driver",
+      "new_module": "vertebra.db.adapters.db2",
+      "new_name": "SyncDB2Driver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.db2._async",
+      "old_name": "AsyncDB2Driver",
+      "new_module": "vertebra.db.adapters.db2",
+      "new_name": "AsyncDB2Driver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.duckdb._sync",
+      "old_name": "SyncDuckDBDriver",
+      "new_module": "vertebra.db.adapters.duckdb",
+      "new_name": "SyncDuckDBDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.duckdb._async",
+      "old_name": "AsyncDuckDBDriver",
+      "new_module": "vertebra.db.adapters.duckdb",
+      "new_name": "AsyncDuckDBDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.mongodb._sync",
+      "old_name": "SyncMongoDBDriver",
+      "new_module": "vertebra.db.adapters.mongodb",
+      "new_name": "SyncMongoDBDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.mongodb._async",
+      "old_name": "AsyncMongoDBDriver",
+      "new_module": "vertebra.db.adapters.mongodb",
+      "new_name": "AsyncMongoDBDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.mssql._sync",
+      "old_name": "SyncMSSQLDriver",
+      "new_module": "vertebra.db.adapters.mssql",
+      "new_name": "SyncMSSQLDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.mssql._async",
+      "old_name": "AsyncMSSQLDriver",
+      "new_module": "vertebra.db.adapters.mssql",
+      "new_name": "AsyncMSSQLDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.mysql._sync",
+      "old_name": "SyncMySQLDriver",
+      "new_module": "vertebra.db.adapters.mysql",
+      "new_name": "SyncMySQLDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.mysql._async",
+      "old_name": "AsyncMySQLDriver",
+      "new_module": "vertebra.db.adapters.mysql",
+      "new_name": "AsyncMySQLDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.oracle._sync",
+      "old_name": "SyncOracleDriver",
+      "new_module": "vertebra.db.adapters.oracle",
+      "new_name": "SyncOracleDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.oracle._async",
+      "old_name": "AsyncOracleDriver",
+      "new_module": "vertebra.db.adapters.oracle",
+      "new_name": "AsyncOracleDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.oracle._sync",
+      "old_name": "SyncOraclePool",
+      "new_module": "vertebra.db.adapters.oracle",
+      "new_name": "SyncOraclePool",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.oracle._async",
+      "old_name": "AsyncOraclePool",
+      "new_module": "vertebra.db.adapters.oracle",
+      "new_name": "AsyncOraclePool",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.postgres._sync",
+      "old_name": "SyncPostgreSQLDriver",
+      "new_module": "vertebra.db.adapters.postgres",
+      "new_name": "SyncPostgreSQLDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.postgres._async",
+      "old_name": "AsyncPostgreSQLDriver",
+      "new_module": "vertebra.db.adapters.postgres",
+      "new_name": "AsyncPostgreSQLDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.redis._sync",
+      "old_name": "SyncRedisDriver",
+      "new_module": "vertebra.db.adapters.redis",
+      "new_name": "SyncRedisDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.redis._async",
+      "old_name": "AsyncRedisDriver",
+      "new_module": "vertebra.db.adapters.redis",
+      "new_name": "AsyncRedisDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.spanner._sync",
+      "old_name": "SyncSpannerDriver",
+      "new_module": "vertebra.db.adapters.spanner",
+      "new_name": "SyncSpannerDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.spanner._async",
+      "old_name": "AsyncSpannerDriver",
+      "new_module": "vertebra.db.adapters.spanner",
+      "new_name": "AsyncSpannerDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.sqlite._sync",
+      "old_name": "SyncSQLiteDriver",
+      "new_module": "vertebra.db.adapters.sqlite",
+      "new_name": "SyncSQLiteDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.sqlite._async",
+      "old_name": "AsyncSQLiteDriver",
+      "new_module": "vertebra.db.adapters.sqlite",
+      "new_name": "AsyncSQLiteDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.sybase._sync",
+      "old_name": "SyncSybaseDriver",
+      "new_module": "vertebra.db.adapters.sybase",
+      "new_name": "SyncSybaseDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.sybase._async",
+      "old_name": "AsyncSybaseDriver",
+      "new_module": "vertebra.db.adapters.sybase",
+      "new_name": "AsyncSybaseDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.valkey._sync",
+      "old_name": "SyncValkeyDriver",
+      "new_module": "vertebra.db.adapters.valkey",
+      "new_name": "SyncValkeyDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.adapters.valkey._async",
+      "old_name": "AsyncValkeyDriver",
+      "new_module": "vertebra.db.adapters.valkey",
+      "new_name": "AsyncValkeyDriver",
+      "importer_scope": "outside:vertebra.db"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._gcp",
+      "old_name": "MUTATING_VERBS",
+      "new_module": "vertebra.db.driver._common",
+      "new_name": "MUTATING_VERBS"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._gcp",
+      "old_name": "hydrate_query_rows",
+      "new_module": "vertebra.db.driver._common",
+      "new_name": "hydrate_query_rows"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._gcp",
+      "old_name": "leading_verb",
+      "new_module": "vertebra.db.driver._common",
+      "new_name": "leading_verb"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._gcp",
+      "old_name": "_LEADING_COMMENT_RE",
+      "new_module": "vertebra.db.driver._common",
+      "new_name": "_LEADING_COMMENT_RE"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._gcp",
+      "old_name": "select_rows",
+      "new_module": "vertebra.db.driver._async",
+      "new_name": "select_rows"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._gcp",
+      "old_name": "_SyncSelectPort",
+      "new_module": "vertebra.db.driver._async",
+      "new_name": "_SyncSelectPort"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._gcp",
+      "old_name": "ArrowStreamView",
+      "new_module": "vertebra.db.arrow",
+      "new_name": "ArrowStreamView"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._gcp",
+      "old_name": "ArrowArrayView",
+      "new_module": "vertebra.db.arrow",
+      "new_name": "ArrowArrayView"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._gcp",
+      "old_name": "VERTEX_TASK_TYPES",
+      "new_module": "vertebra.db.adapters.bigquery.embeddings",
+      "new_name": "VERTEX_TASK_TYPES",
+      "importer_scope": "inside:vertebra.db.adapters.bigquery"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._gcp",
+      "old_name": "extract_vector",
+      "new_module": "vertebra.db.adapters.bigquery.embeddings",
+      "new_name": "extract_vector",
+      "importer_scope": "inside:vertebra.db.adapters.bigquery"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._gcp",
+      "old_name": "VERTEX_TASK_TYPES",
+      "new_module": "vertebra.db.adapters.spanner.embeddings",
+      "new_name": "VERTEX_TASK_TYPES",
+      "importer_scope": "inside:vertebra.db.adapters.spanner"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._gcp",
+      "old_name": "extract_vector",
+      "new_module": "vertebra.db.adapters.spanner.embeddings",
+      "new_name": "extract_vector",
+      "importer_scope": "inside:vertebra.db.adapters.spanner"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._resp_driver",
+      "old_name": "_reject_memory_url",
+      "new_module": "vertebra.db.adapters.redis.core",
+      "new_name": "_reject_memory_url"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._resp_driver",
+      "old_name": "_reject_valkey_url",
+      "new_module": "vertebra.db.adapters.valkey.core",
+      "new_name": "_reject_valkey_url"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._resp_driver",
+      "old_name": "_build_valkey_client_config",
+      "new_module": "vertebra.db.adapters.valkey.core",
+      "new_name": "_build_valkey_client_config"
+    },
+    {
+      "chapter": "ch03-data",
+      "old_module": "vertebra.db.driver._resp_driver",
+      "old_name": "_decode_pubsub_item",
+      "new_module": "vertebra.db.adapters.valkey.core",
+      "new_name": "_decode_pubsub_item"
+    }
+  ]
 }

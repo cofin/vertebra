@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Final
 import msgspec
 
 from vertebra._vertebra import AlloyDBDialer, CloudSQLDialer, LeaseBroker, LeaseGrant
-from vertebra.db.driver._common import BaseDatabaseConfig
+from vertebra.db.driver import BaseDatabaseConfig
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.django.db.backends._cursor import (
     _FormatCursorWrapper as _FormatCursorWrapper,

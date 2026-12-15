@@ -4,9 +4,9 @@ import sys
 
 import pytest
 
-from vertebra.db.adapters.db2._base import _DB2DriverBase
 from vertebra.db.adapters.db2.config import DB2Config
 from vertebra.db.adapters.db2.core import DB2_DIALECT_TAG, DB2Core
+from vertebra.db.adapters.db2.driver import _DB2DriverBase
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError, reset_dependency_cache
 
 

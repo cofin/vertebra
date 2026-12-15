@@ -4,7 +4,7 @@ from typing import ClassVar
 
 from vertebra.db.adapters.redis.core import ClusterRedirect, PubSubMessage
 from vertebra.db.driver._common import REDIS_DIALECT_TAG
-from vertebra.db.driver._resp import BaseRESPConfig
+from vertebra.db.driver.resp import BaseRESPConfig
 
 __all__ = (
     "ClusterRedirect",

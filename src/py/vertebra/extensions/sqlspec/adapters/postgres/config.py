@@ -11,7 +11,7 @@ from sqlspec.core.routing import ReplicaSpec
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig, SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.options import parse_postgres_dsn
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
-from vertebra.db.dialer._base import (
+from vertebra.db.cloud import (
     DEFAULT_CONNECTOR_RETRY_COUNT,
     DEFAULT_CONNECTOR_RETRY_DELAY,
     DEFAULT_CONNECTOR_RETRY_MAX_DELAY,
@@ -43,7 +43,7 @@ from vertebra.extensions.sqlspec.adapters.postgres.events import (
 if TYPE_CHECKING:
     from sqlspec.core import StatementConfig
 
-    from vertebra.db.driver._cloud_auth import DatabaseTokenProvider
+    from vertebra.db.cloud import DatabaseTokenProvider
 
 __all__ = ("PostgresAsyncConfig", "PostgresSyncConfig")
 
