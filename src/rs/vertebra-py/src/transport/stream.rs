@@ -735,14 +735,12 @@ fn send_shm_stream_frame_detached(
     }
 }
 
-pub(crate) fn submit_shm_stream_frames_detached(
+fn submit_shm_stream_frames_on_transport(
+    transport: &Transport,
     request_id: u64,
     status: u16,
     frames: &[StreamFramePart<'_>],
 ) -> Result<StreamDelivery, (bool, TransportError)> {
-    let Some(transport) = SHM_TRANSPORT.get() else {
-        return Err((false, TransportError::Disconnected));
-    };
     let max_payload = transport_max_stream_frame_payload(transport);
     if max_payload == 0
         || frames
@@ -812,6 +810,17 @@ pub(crate) fn submit_shm_stream_frames_detached(
     Ok(StreamDelivery::Accepted)
 }
 
+pub(crate) fn submit_shm_stream_frames_detached(
+    request_id: u64,
+    status: u16,
+    frames: &[StreamFramePart<'_>],
+) -> Result<StreamDelivery, (bool, TransportError)> {
+    let Some(transport) = SHM_TRANSPORT.get() else {
+        return Err((false, TransportError::Disconnected));
+    };
+    submit_shm_stream_frames_on_transport(transport, request_id, status, frames)
+}
+
 pub(super) fn submit_shm_stream_frames(
     py: Python<'_>,
     transport: &Transport,
@@ -836,6 +845,6 @@ pub(super) fn submit_shm_stream_frames(
     if !is_control_channel && closed_streams::reported_closed(request_id) {
         return Ok(StreamDelivery::Closed);
     }
-    py.detach(|| submit_shm_stream_frames_detached(request_id, status, frames))
+    py.detach(|| submit_shm_stream_frames_on_transport(transport, request_id, status, frames))
         .map_err(map_shm_submit_err)
 }
