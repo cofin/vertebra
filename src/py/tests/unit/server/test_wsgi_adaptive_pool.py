@@ -15,7 +15,7 @@ from vertebra._vertebra import (
     shutdown_wsgi_executor,
 )
 from vertebra.server import worker as worker_mod
-from vertebra.server._wsgi._adapter import WsgiAdapter
+from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
 from vertebra.server.worker import Worker
 
 

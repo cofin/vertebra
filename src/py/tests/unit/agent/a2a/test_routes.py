@@ -179,7 +179,7 @@ class _NativeTestDispatcher:
 
     def __init__(self) -> None:
         from vertebra.agent.core.identity import IdentityRequest
-        from vertebra.server._routing import RouterTable
+        from vertebra.server.routing.paths import RouterTable
 
         class TestIdentitySource:
             def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
@@ -212,7 +212,7 @@ class _NativeTestDispatcher:
 
     async def dispatch(self, method: str, path: str, principal: str, body: bytes = b"") -> tuple[int, dict[str, Any]]:
         from vertebra._vertebra import Request
-        from vertebra.server._handler_spec import compile_handler_spec
+        from vertebra.server.dispatch.handlers import compile_handler_spec
 
         matched = self._table.match_with_params(method, path)
         assert matched is not None
@@ -323,7 +323,7 @@ async def test_native_primed_stream_closes_if_client_disconnects_before_first_fr
 async def test_native_plugin_defaults_to_official_jsonrpc_with_explicit_v03_selection(v03_only: bool) -> None:
     """Expose the advertised JSON-RPC endpoint with either conventional URL spelling."""
     from vertebra._vertebra import Request
-    from vertebra.server._handler_spec import compile_handler_spec
+    from vertebra.server.dispatch.handlers import compile_handler_spec
 
     guard_paths: list[str] = []
 
@@ -459,7 +459,7 @@ class _EndpointCapture:
     """App double that routes requests to the endpoints `A2AHttpHandler.mount` registers."""
 
     def __init__(self) -> None:
-        from vertebra.server._routing import RouterTable
+        from vertebra.server.routing.paths import RouterTable
 
         self.table = RouterTable()
 

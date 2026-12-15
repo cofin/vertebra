@@ -37,8 +37,8 @@ from vertebra.framework.ssr import (
     SSRResult,
     SyncSSRClient,
 )
-from vertebra.server._dispatch import shutdown_worker_executor
-from vertebra.server._handler_spec import HandlerSpec, compile_handler_spec
+from vertebra.server.dispatch.batch import shutdown_worker_executor
+from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_spec
 from vertebra.server.responses import _materialize_response
 from vertebra.utils.serializers import decode_json
 

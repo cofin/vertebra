@@ -54,7 +54,7 @@ sources:
     resource: https://github.com/litestar-org/sqlspec/issues/1020
     title: SQLSpec runtime parameter unions
   - id: plan-status
-    resource: repo:src/py/vertebra/server/_handler_spec.py::_route_captures_response_status
+    resource: repo:src/py/vertebra/server/dispatch/handlers.py::_route_captures_response_status
     title: Route status capture at compilation
   - id: sql-native
     resource: repo:src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin
@@ -230,7 +230,7 @@ SQLSpec 0.76.1 allocates its stream registry on first use. Open streams with `se
 [^src-spanner-events]: `src/py/vertebra/extensions/sqlspec/adapters/spanner/events.py` — `SpannerEventQueueStore` DDL `OPTIONS` normalization across GoogleSQL and `spangres`.
 [^src-sqlspec-native-plugin]: `src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin` — Native `SQLSpecPlugin` replica and routing session keys without routing middleware.
 [^src-sqlspec-proxy-config]: `src/py/vertebra/extensions/sqlspec/plugin.py::ProxyAsyncConfig` — Brokered proxy config forwarding the wrapped config's `driver_type`.
-[^plan-status]: `src/py/vertebra/server/_handler_spec.py::_route_captures_response_status` — Route status capture at compilation.
+[^plan-status]: `src/py/vertebra/server/dispatch/handlers.py::_route_captures_response_status` — Route status capture at compilation.
 [^sql-native]: `src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin` — Session acquisition, commit policy and teardown.
 [^scope-lifecycle]: `src/py/vertebra/framework/di/_context.py::DIContext` — Request-scoped cleanup and error handling.
 [^duck-reuse]: `src/rs/vertebra-duckdb/src/exec.rs::prepare_cached` — DuckDB cached statements.

@@ -23,7 +23,7 @@ from vertebra.framework.security.websocket import (
     WebSocketConnectTokenIssuer,
     WebSocketSecurityConfig,
 )
-from vertebra.server._websocket_routes import WebSocketRouteApp, WebSocketRouter
+from vertebra.server.dispatch.websocket import WebSocketRouteApp, WebSocketRouter
 from vertebra.typing import ImproperConfigurationError
 
 pytestmark = pytest.mark.anyio

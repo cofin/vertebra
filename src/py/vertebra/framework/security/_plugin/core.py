@@ -84,8 +84,8 @@ from vertebra.framework.security.jwt import JWKSVerifier, JWTAuthGuard
 from vertebra.framework.security.rate_limit import RateLimitGuard, RateLimitStore
 from vertebra.framework.security.revocation import AccessTokenRevocationStore, SecurityEpochStore
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
-from vertebra.server._routing import make_handler_id as _make_handler_id
-from vertebra.server._routing import normalize_path
+from vertebra.server.routing.paths import make_handler_id as _make_handler_id
+from vertebra.server.routing.paths import normalize_path
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 

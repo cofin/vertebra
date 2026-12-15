@@ -78,9 +78,9 @@ from vertebra.framework.security import (
     SecurityContext,
 )
 from vertebra.framework.stores import MemoryStore
-from vertebra.server._discovery import DiscoveryDocument
-from vertebra.server._dispatch import dispatch_batch, partition_batch
-from vertebra.server._handler_spec import compile_handler_table
+from vertebra.server.discovery import DiscoveryDocument
+from vertebra.server.dispatch.batch import dispatch_batch, partition_batch
+from vertebra.server.dispatch.handlers import compile_handler_table
 from vertebra.testing import SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_grpc_frame, encode_grpc_frame_into, encode_json_bytes

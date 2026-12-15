@@ -86,7 +86,7 @@ from vertebra.framework.storage import SyncStorageRegistry as NeutralSyncStorage
 from vertebra.framework.vite import ViteBridge as NeutralViteBridge
 from vertebra.framework.vite import ViteConfig as NeutralViteConfig
 from vertebra.framework.vite import get_active_vite_bridge, register_vite_bridge
-from vertebra.server._channels import ChannelBus
+from vertebra.server.channels import ChannelBus
 from vertebra.storage import AsyncObjectStore, MemoryConfig, SyncObjectStore
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes

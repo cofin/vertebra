@@ -37,7 +37,7 @@ from vertebra.framework.stores import (
     StoresPlugin,
     ValkeyStore,
 )
-from vertebra.server._offload import OffloadPlan, StaticMountOffloadSpec
+from vertebra.server.offload import OffloadPlan, StaticMountOffloadSpec
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_msgpack
@@ -204,9 +204,9 @@ def test_vertebra_app_import_defers_optional_stores_and_server_mounts() -> None:
         "litestar",
         "vertebra.db.adapters.redis",
         "vertebra.db.adapters.valkey",
-        "vertebra.server._mounts",
-        "vertebra.server._offload",
-        "vertebra.server._discovery",
+        "vertebra.server.mounts.spec",
+        "vertebra.server.offload",
+        "vertebra.server.discovery",
         "vertebra.framework._welcome",
     )
     script = (

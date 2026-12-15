@@ -20,7 +20,7 @@ from vertebra.build._vite import DevServerProcess
 from vertebra.build.spa import export_static_spa
 from vertebra.framework._config import AppConfig
 from vertebra.framework.dev import DevMiddleware, TypeBridge
-from vertebra.server._offload import OffloadPlan, StaticMountOffloadSpec
+from vertebra.server.offload import OffloadPlan, StaticMountOffloadSpec
 from vertebra.utils.serializers import decode_json
 
 _WASM = b"\x00asm\x01\x00\x00\x00"

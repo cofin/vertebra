@@ -11,7 +11,7 @@ from typing import Any, Literal, cast
 import msgspec
 
 from vertebra._vertebra import LogSink as _CoreLogSink
-from vertebra.server._offload import RequestLoggingOffloadSpec
+from vertebra.server.offload import RequestLoggingOffloadSpec
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import encode_json_bytes
 

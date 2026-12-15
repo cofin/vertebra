@@ -5,12 +5,12 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from vertebra._vertebra import Request, Response
-from vertebra.server._fastpath import (
+from vertebra.server.routing.compiled import CompiledRouteBase, resolve_wsgi_relative_path
+from vertebra.server.routing.direct import (
     extract_scope_body_fast,
     resolve_relative_path,
     wrap_asgi_fastpath,
 )
-from vertebra.server._fastpath_core import CompiledRouteBase, resolve_wsgi_relative_path
 
 if TYPE_CHECKING:
     from vertebra._vertebra import WsgiEnviron

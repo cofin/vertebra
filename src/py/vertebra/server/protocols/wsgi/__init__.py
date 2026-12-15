@@ -1,8 +1,7 @@
 """WSGI 1.0 (PEP 3333) server adapter for Vertebra."""
 
 from vertebra._vertebra import WsgiEnviron, WsgiFileWrapper, WsgiInput, run_wsgi_callable
-from vertebra.server._wsgi._adapter import WsgiAdapter, WsgiError
-from vertebra.server._wsgi._frameworks import (
+from vertebra.server.protocols.wsgi._frameworks import (
     DjangoWsgiApp,
     FlaskWsgiApp,
     LargeBodyBypass,
@@ -10,6 +9,7 @@ from vertebra.server._wsgi._frameworks import (
     resolve_wsgi_file_wrapper,
     wrap_with_error_handler,
 )
+from vertebra.server.protocols.wsgi.adapter import WsgiAdapter, WsgiError
 
 __all__ = (
     "DjangoWsgiApp",

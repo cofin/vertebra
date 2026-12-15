@@ -179,7 +179,7 @@ def _get_version() -> str:
 def _detect_rust_server() -> bool:
     """Check if the Rust server binary is available."""
     try:
-        sup_mod = import_optional("vertebra.supervisor._supervisor")
+        sup_mod = import_optional("vertebra.supervisor")
         if sup_mod is None:
             return False
         sup_mod.find_server_binary()

@@ -23,8 +23,8 @@ import pytest
 
 import vertebra.server.platform as platform_module
 from vertebra.framework import Vertebra
-from vertebra.server._dispatch import _MOUNT_HANDLER_MASK, _ZPAGES_HANDLER_ID
-from vertebra.server._loops import EventLoopPool, LoopBackend
+from vertebra.server.dispatch.batch import _MOUNT_HANDLER_MASK, _ZPAGES_HANDLER_ID
+from vertebra.server.loops import EventLoopPool, LoopBackend
 from vertebra.server.platform import (
     CgroupQuota,
     HealthProbeServer,

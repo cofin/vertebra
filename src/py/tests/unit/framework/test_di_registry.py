@@ -33,7 +33,7 @@ from vertebra.framework.di._registry import (
     coerce_dependencies,
 )
 from vertebra.framework.params import Body, FromCookie, FromHeader, FromQuery, HeaderParameter, RequestBody
-from vertebra.server._args import _can_solve_subgraph_sync_fast
+from vertebra.server.dispatch.arguments import _can_solve_subgraph_sync_fast
 
 
 class FakeRequest:

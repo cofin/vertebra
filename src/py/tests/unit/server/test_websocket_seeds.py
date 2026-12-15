@@ -17,7 +17,7 @@ from vertebra.framework.security._plugin import _SECURITY_CONTEXT_STATE_KEY
 from vertebra.framework.security._principal import AuthorizationSnapshot
 from vertebra.framework.security.jwt import JWTAuthGuard
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
-from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.testing import SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 

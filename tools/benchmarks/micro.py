@@ -26,10 +26,10 @@ from vertebra.framework.di import Dependency, Provider
 from vertebra.framework.live import LiveState, LiveStateRoom
 from vertebra.framework.params import HeaderParameter, PathParameter, QueryParameter
 from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin
-from vertebra.server._asgi._runner import AsgiRunner
-from vertebra.server._dispatch import dispatch_batch, partition_batch
-from vertebra.server._handler_spec import compile_handler_table
-from vertebra.server._loops import EventLoopPool
+from vertebra.server.dispatch.batch import dispatch_batch, partition_batch
+from vertebra.server.dispatch.handlers import compile_handler_table
+from vertebra.server.loops import EventLoopPool
+from vertebra.server.protocols.asgi.runner import AsgiRunner
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes, format_json
 

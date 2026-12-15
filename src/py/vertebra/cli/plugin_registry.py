@@ -17,8 +17,8 @@ import msgspec
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.framework._plugins import CLIPlugin, CLIPluginProtocol
 from vertebra.framework.app import Vertebra
-from vertebra.server._fastpath_core import _is_loaded_instance
-from vertebra.server._realtime import collect_realtime_mounts, ingress_eligible_mounts
+from vertebra.server.realtime.sessions import collect_realtime_mounts, ingress_eligible_mounts
+from vertebra.server.routing.compiled import _is_loaded_instance
 from vertebra.utils.module_loader import import_optional, resolve_app
 from vertebra.utils.serializers import decode_json, encode_json
 from vertebra.utils.type_guards import is_coroutine_callable

@@ -18,15 +18,15 @@ from vertebra.extensions.starlette.router import (
     RouterTable,
     extract_routes,
 )
-from vertebra.server._fastpath import (
-    extract_scope_body_fast,
-    resolve_relative_path,
-    serialize_fastpath_special_result,
-)
-from vertebra.server._fastpath_core import (
+from vertebra.server.routing.compiled import (
     CompiledRouteBase,
     has_custom_exception_handlers,
     serialize_starlette_http_exception,
+)
+from vertebra.server.routing.direct import (
+    extract_scope_body_fast,
+    resolve_relative_path,
+    serialize_fastpath_special_result,
 )
 from vertebra.utils.serializers import encode_json_bytes
 from vertebra.utils.type_guards import is_coroutine_callable

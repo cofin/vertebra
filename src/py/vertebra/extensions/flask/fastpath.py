@@ -7,8 +7,8 @@ from typing import Any, Self, cast, get_type_hints
 from vertebra._vertebra import Request, Response, WsgiEnviron, WsgiInput
 from vertebra.extensions._web.wsgi_fastpath import WsgiDirectRouteBase
 from vertebra.extensions.flask.router import RouteCompiler
-from vertebra.server._fastpath import serialize_fastpath_special_result
-from vertebra.server._fastpath_core import CompiledRouteBase, coerce_path_param
+from vertebra.server.routing.compiled import CompiledRouteBase, coerce_path_param
+from vertebra.server.routing.direct import serialize_fastpath_special_result
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.type_guards import (
     is_coroutine_callable,

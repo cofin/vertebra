@@ -78,7 +78,7 @@ from vertebra.framework.security import (
 )
 from vertebra.framework.sessions import ServerSideSessionConfig, Session, SessionPlugin
 from vertebra.framework.stores import MemoryStore, StoresPlugin
-from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes

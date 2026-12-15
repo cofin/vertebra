@@ -30,8 +30,8 @@ from vertebra.framework.security.websocket import (
     extract_websocket_handshake,
     validate_websocket_origin,
 )
-from vertebra.server._asgi import run_asgi_websocket
-from vertebra.server._asgi._ws_bridge import (
+from vertebra.server.protocols.asgi import run_asgi_websocket
+from vertebra.server.protocols.asgi.ws_bridge import (
     CHUNK_FLAG_FINAL,
     FLAG_FINAL,
     FLAG_HEADERS_SENT,

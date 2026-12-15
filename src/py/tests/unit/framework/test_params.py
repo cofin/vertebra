@@ -46,7 +46,7 @@ from vertebra.framework.params import (
 )
 from vertebra.framework.params._declaration import _attach_merged_meta
 from vertebra.framework.params._multipart import decode_multipart_body
-from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import Empty, EmptyType, VertebraError
 

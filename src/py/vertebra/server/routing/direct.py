@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Buffer, Callable, Sequence
 from contextlib import suppress
 from typing import Any, Protocol, cast
 
-from vertebra.server._fastpath_core import (
+from vertebra.server.routing.compiled import (
     BODYLESS_HTTP_METHODS,
     get_attached_fastpath,
     resolve_fastpath_provider,

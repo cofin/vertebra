@@ -60,7 +60,7 @@ from vertebra.framework.realtime_auth import (
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security.websocket import WebSocketCloseCodes
 from vertebra.framework.static import SPAConfig, SPAPlugin
-from vertebra.server._discovery import DiscoveryDocument
+from vertebra.server.discovery import DiscoveryDocument
 from vertebra.testing import (
     AsyncTestClient,
     AsyncWebSocketTestSession,

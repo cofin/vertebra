@@ -42,7 +42,7 @@ sources:
     resource: repo:src/py/vertebra/server/responses/coercion.py
     title: Native dispatch before_send predicate (_runs_before_send)
   - id: src-server-handler-spec-py
-    resource: repo:src/py/vertebra/server/_handler_spec.py
+    resource: repo:src/py/vertebra/server/dispatch/handlers.py
     title: Inertia handler wrapping in compile_handler_spec
   - id: src-framework-inertia-init-py
     resource: repo:src/py/vertebra/framework/inertia/__init__.py
@@ -69,10 +69,10 @@ sources:
     resource: repo:src/py/vertebra/framework/security/sessions.py
     title: KVSessionStore and SQLSpecSessionStore account index and rebind semantics
   - id: src-server-guards-py
-    resource: repo:src/py/vertebra/server/_guards.py
+    resource: repo:src/py/vertebra/server/dispatch/guards.py
     title: Guard AuthorizationSnapshot DI override restriction intersection
   - id: src-asgi-ws-bridge-py
-    resource: repo:src/py/vertebra/server/_asgi/_ws_bridge.py
+    resource: repo:src/py/vertebra/server/protocols/asgi/ws_bridge.py
     title: AsgiWebSocketRegistry session tracking without periodic background recheck
   - id: src-auth-oauth-accounts-py
     resource: repo:src/py/vertebra/framework/auth/oauth_accounts/services.py
@@ -119,7 +119,7 @@ sources:
 - **Spans follow `before_send`**: the [`TelemetryPlugin`](../../../../../src/py/vertebra/telemetry/plugin.py)[^src-telemetry-plugin-py] guard opens a span for each matched route and the `before_send` hook closes it. A response that never reaches the hook leaves its entry in the open-span map until it is evicted, and a request rejected before guards run is matched to an open span only when its request id agrees.
 - Give each application its own stateful plugin instances when their middleware, limiters or shutdown handlers own resources. A store registered with multiple applications may be closed by each one.
 - **Store ownership**: [`StoresPlugin`](../../../../../src/py/vertebra/framework/stores.py)[^src-framework-stores-py] hands its stores to the application, which closes them at shutdown. `PasskeyPlugin` never closes a store, and `OAuthPlugin`, `SSRPlugin`, `GrpcPlugin`, and `SecurityPlugin` close only the clients they built.
-- **Security platform boundaries**: [`enforce_csrf`](../../../../../src/py/vertebra/framework/security/_plugin/core.py)[^src-framework-security-plugin-py] applies `exclude_prefixes` only when a route carries no explicit plan (`plan is None`), preserving opted-in `csrf_required=True` under excluded prefixes while bypassing safe HTTP methods. [`rate_limit.py`](../../../../../src/py/vertebra/framework/security/rate_limit.py)[^src-security-rate-limit-py] rejects `trusted_proxy_hops` when `trusted_proxies` is empty; cross-worker atomic rate-limit increments require a shared store rather than per-process limiters. [`sessions.py`](../../../../../src/py/vertebra/framework/security/sessions.py)[^src-security-sessions-py] leaves `KVSessionStore` / `SQLSpecSessionStore` account index maintenance non-atomic across concurrent multi-key mutations, [`AsgiWebSocketRegistry`](../../../../../src/py/vertebra/server/_asgi/_ws_bridge.py)[^src-asgi-ws-bridge-py] checks ticket/epoch validity at connect without a background periodic watcher, and [`oauth_accounts/services.py`](../../../../../src/py/vertebra/framework/auth/oauth_accounts/services.py)[^src-auth-oauth-accounts-py] relies on a configured protector to encrypt persisted `ProviderTokenSet` payloads.
+- **Security platform boundaries**: [`enforce_csrf`](../../../../../src/py/vertebra/framework/security/_plugin/core.py)[^src-framework-security-plugin-py] applies `exclude_prefixes` only when a route carries no explicit plan (`plan is None`), preserving opted-in `csrf_required=True` under excluded prefixes while bypassing safe HTTP methods. [`rate_limit.py`](../../../../../src/py/vertebra/framework/security/rate_limit.py)[^src-security-rate-limit-py] rejects `trusted_proxy_hops` when `trusted_proxies` is empty; cross-worker atomic rate-limit increments require a shared store rather than per-process limiters. [`sessions.py`](../../../../../src/py/vertebra/framework/security/sessions.py)[^src-security-sessions-py] leaves `KVSessionStore` / `SQLSpecSessionStore` account index maintenance non-atomic across concurrent multi-key mutations, [`AsgiWebSocketRegistry`](../../../../../src/py/vertebra/server/protocols/asgi/ws_bridge.py)[^src-asgi-ws-bridge-py] checks ticket/epoch validity at connect without a background periodic watcher, and [`oauth_accounts/services.py`](../../../../../src/py/vertebra/framework/auth/oauth_accounts/services.py)[^src-auth-oauth-accounts-py] relies on a configured protector to encrypt persisted `ProviderTokenSet` payloads.
 
 - **Static fallback scope**: the [`StaticFilesPlugin` and `SPAPlugin`](../../../../../src/py/vertebra/framework/static.py)[^src-framework-static-py] Python fallback, which in-process test clients and apps without Rust offload use, reads each file whole and answers a `Range` request with `200` and the full body. Rust serves ranges in production. Python sends HTML as `text/html; charset=utf-8` and Rust as `text/html`, because cross-origin isolation compares the MIME string exactly. Extensions outside the [static extension table](routing-and-app.md#static-extension-table) are `application/octet-stream` in both runtimes, including `.csv` and `.zip`.
 - **Root-mount route shadowing**: protected names (build metadata files, `.vertebra/`, and Windows device names such as `lpt1` or `aux`, with any extension) return `404` before routing in both runtimes. Under a static or SPA plugin mounted at `/`, a native route with such a segment, such as `/api/printers/lpt1`, never runs. List route prefixes such as `/api` in `exclude_prefixes`.
@@ -130,7 +130,7 @@ Current plugin capabilities live in [Framework Subdomains](subdomains.md).
 [^src-telemetry-plugin-py]: `src/py/vertebra/telemetry/plugin.py` — `TelemetryPlugin` request span guard, `before_send` hook, and logging lifecycle.
 [^src-server-platform-py]: `src/py/vertebra/server/platform.py` — `ZPagesPlugin` RPC tracker and adapter discovery.
 [^src-server-responses-py]: `src/py/vertebra/server/responses/coercion.py` — Native dispatch `before_send` predicate (`_runs_before_send`).
-[^src-server-handler-spec-py]: `src/py/vertebra/server/_handler_spec.py` — Inertia handler wrapping in `compile_handler_spec`.
+[^src-server-handler-spec-py]: `src/py/vertebra/server/dispatch/handlers.py` — Inertia handler wrapping in `compile_handler_spec`.
 [^src-framework-inertia-init-py]: `src/py/vertebra/framework/inertia/__init__.py` — `InertiaPlugin` middleware pair and SSR client adoption.
 [^src-framework-queues-plugin-py]: `src/py/vertebra/framework/queues/plugin.py` — `QueuePlugin` application binding.
 [^src-framework-stores-py]: `src/py/vertebra/framework/stores.py` — `StoresPlugin` store registration.
@@ -139,8 +139,8 @@ Current plugin capabilities live in [Framework Subdomains](subdomains.md).
 [^src-security-principal-py]: `src/py/vertebra/framework/security/_principal.py` — Evidence trait matching and `CredentialRestrictions` resolution.
 [^src-security-step-up-py]: `src/py/vertebra/framework/security/step_up.py` — `StepUpGrantState.evidence_traits()` `purpose:<x>` contract.
 [^src-security-sessions-py]: `src/py/vertebra/framework/security/sessions.py` — `KVSessionStore` and `SQLSpecSessionStore` account index and `rebind` semantics.
-[^src-server-guards-py]: `src/py/vertebra/server/_guards.py` — Guard `AuthorizationSnapshot` DI override restriction intersection.
-[^src-asgi-ws-bridge-py]: `src/py/vertebra/server/_asgi/_ws_bridge.py` — `AsgiWebSocketRegistry` session tracking without periodic background recheck.
+[^src-server-guards-py]: `src/py/vertebra/server/dispatch/guards.py` — Guard `AuthorizationSnapshot` DI override restriction intersection.
+[^src-asgi-ws-bridge-py]: `src/py/vertebra/server/protocols/asgi/ws_bridge.py` — `AsgiWebSocketRegistry` session tracking without periodic background recheck.
 [^src-auth-oauth-accounts-py]: `src/py/vertebra/framework/auth/oauth_accounts/services.py` — `OAuthAccountService` account ID generation and `ProviderTokenSet` storage.
 [^src-pyproject-toml]: `pyproject.toml` — Optional `cryptography` dependency extra declaration.
 [^src-framework-static-py]: `src/py/vertebra/framework/static.py` — `StaticFilesPlugin` and `SPAPlugin` Python fallback middleware.

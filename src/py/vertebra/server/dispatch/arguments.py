@@ -32,7 +32,7 @@ from vertebra.framework.security._principal import AuthorizationSnapshot
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
 
 if TYPE_CHECKING:
-    from vertebra.server._handler_spec import _CompiledHandlerPlan
+    from vertebra.server.dispatch.handlers import _CompiledHandlerPlan
 
 __all__ = (
     "_assemble_async_args",

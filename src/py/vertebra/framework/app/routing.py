@@ -709,7 +709,7 @@ def mount_subapp(
     norm_prefix = _normalize_mount_prefix(prefix)
     resolved_sub_app = sub_app
     if isinstance(sub_app, str):
-        mounts_mod = import_module("vertebra.server._mounts")
+        mounts_mod = import_module("vertebra.server.mounts.spec")
         validated = mounts_mod.validate_mount_target_spec(sub_app, prefix=norm_prefix or "/")
         resolved_sub_app = validated if lazy else mounts_mod.resolve_mount_target(validated, prefix=norm_prefix or "/")
     if norm_prefix in {"", "/"} and app._welcome_route_active:

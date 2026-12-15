@@ -23,13 +23,13 @@ from vertebra._vertebra import (
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework.app import FlattenedMountRoute, MountAncestor, State, Vertebra
 from vertebra.framework.middleware._pipeline import compile_middleware_chain
-from vertebra.server._discovery import DiscoveryDocument, find_document
-from vertebra.server._exception_policy import (
+from vertebra.server.discovery import DiscoveryDocument, find_document
+from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
     apply_before_send_async,
     handle_exception_async,
 )
-from vertebra.server._handler_spec import (
+from vertebra.server.dispatch.handlers import (
     HandlerSpec,
     _coerce_middleware_response,
     _is_middleware_awaitable,
@@ -78,7 +78,7 @@ from vertebra.utils.type_guards import unwrap_type_alias
 
 if TYPE_CHECKING:
     from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
-    from vertebra.server._loops import EventLoopPool
+    from vertebra.server.loops import EventLoopPool
 
 __all__ = (
     "BatchDispatchPlan",

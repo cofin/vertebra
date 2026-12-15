@@ -25,7 +25,8 @@ from vertebra._vertebra import (
 from vertebra._vertebra import (
     submit_stream_frame as _native_submit_stream_frame,
 )
-from vertebra.server._asgi._queues import (
+from vertebra.server.loops import EventLoopPool
+from vertebra.server.protocols.asgi.queues import (
     DEFAULT_STREAM_HIGH_WATERMARK,
     DEFAULT_STREAM_LOW_WATERMARK,
     DEFAULT_STREAM_QUEUE_MAXSIZE,
@@ -35,10 +36,9 @@ from vertebra.server._asgi._queues import (
     ChunkCallback,
     StreamSubmitter,
 )
-from vertebra.server._fastpath import PayloadTooLargeError, attach_framework_fastpath
-from vertebra.server._fastpath_core import get_attached_fastpath
-from vertebra.server._loops import EventLoopPool
 from vertebra.server.responses import submit_response as _native_submit_response
+from vertebra.server.routing.compiled import get_attached_fastpath
+from vertebra.server.routing.direct import PayloadTooLargeError, attach_framework_fastpath
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (

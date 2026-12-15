@@ -15,7 +15,7 @@ from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Provider, TypeDependency
 from vertebra.framework.realtime_auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
 from vertebra.framework.security import SecurityContext
-from vertebra.server._websocket_routes import WebSocketRouter
+from vertebra.server.dispatch.websocket import WebSocketRouter
 from vertebra.typing import ImproperConfigurationError
 
 

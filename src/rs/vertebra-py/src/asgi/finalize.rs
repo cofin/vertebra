@@ -186,7 +186,7 @@ fn try_submit_native_special_checked<'py>(
     let dispatch_mod = DISPATCH_MODULE
         .get_or_try_init(py, || -> PyResult<Py<PyModule>> {
             Ok(py
-                .import(pyo3::intern!(py, "vertebra.server._dispatch"))?
+                .import(pyo3::intern!(py, "vertebra.server.dispatch.batch"))?
                 .unbind())
         })
         .map_err(SpecialSubmitError::BeforeSubmit)?
@@ -1005,7 +1005,7 @@ def raise_base():
                 c_str!(
                     r#"
 import msgspec
-import vertebra.server._dispatch as _dispatch
+import vertebra.server.dispatch.batch as _dispatch
 import vertebra.server.responses.streaming as _responses
 from vertebra._vertebra import STREAM_FLAG_HEADERS_SENT, STREAM_FLAG_STREAMING
 from vertebra.framework.queues.background import BackgroundResponse

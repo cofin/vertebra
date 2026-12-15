@@ -9,7 +9,7 @@ from vertebra.db.driver import (
 )
 from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
-from vertebra.server._channels import ChannelBus, ChannelEnvelope, ChannelMessage
+from vertebra.server.channels import ChannelBus, ChannelEnvelope, ChannelMessage
 from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:

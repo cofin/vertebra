@@ -51,8 +51,8 @@ sources:
     resource: repo:src/py/vertebra/supervisor/_worker.py
     title: "Python implementation module (src/py/vertebra/supervisor/_worker.py)"
   - id: src-cli-launch-py
-    resource: repo:src/py/vertebra/cli/_launch.py
-    title: "Python implementation module (src/py/vertebra/cli/_launch.py)"
+    resource: repo:src/py/vertebra/cli/launch.py
+    title: "Python implementation module (src/py/vertebra/cli/launch.py)"
   - id: src-cli-run-py
     resource: repo:src/py/vertebra/cli/run.py
     title: "Python implementation module (src/py/vertebra/cli/run.py)"
@@ -79,7 +79,7 @@ flowchart TD
 
 ## Topology Selection
 
-- `vtb run` ([`run.py`](../../../../../src/py/vertebra/cli/run.py)[^src-cli-run-py]) and `ServerLaunchEnv.to_environ()` ([`_launch.py`](../../../../../src/py/vertebra/cli/_launch.py)[^src-cli-launch-py]) preserve inherited `VERTEBRA_TOPOLOGY`, `VERTEBRA_WORKERS`, `VERTEBRA_THREADS`, and `VERTEBRA_JIT` environment variables whenever the corresponding CLI options (`--topology auto|embedded|shm`, `--workers`, `--threads`, `--jit/--no-jit`) are omitted, automatically resolving `auto`/omitted topology to `"shm"` when `workers > 1` on POSIX standard GIL builds (`not is_free_threaded_runtime()`) and `"embedded"` otherwise before launching the binary through `run_supervisor` (see [Platform & Lifecycle](platform-and-lifecycle.md)).
+- `vtb run` ([`run.py`](../../../../../src/py/vertebra/cli/run.py)[^src-cli-run-py]) and `ServerLaunchEnv.to_environ()` ([`_launch.py`](../../../../../src/py/vertebra/cli/launch.py)[^src-cli-launch-py]) preserve inherited `VERTEBRA_TOPOLOGY`, `VERTEBRA_WORKERS`, `VERTEBRA_THREADS`, and `VERTEBRA_JIT` environment variables whenever the corresponding CLI options (`--topology auto|embedded|shm`, `--workers`, `--threads`, `--jit/--no-jit`) are omitted, automatically resolving `auto`/omitted topology to `"shm"` when `workers > 1` on POSIX standard GIL builds (`not is_free_threaded_runtime()`) and `"embedded"` otherwise before launching the binary through `run_supervisor` (see [Platform & Lifecycle](platform-and-lifecycle.md)).
 - In single-worker GIL `Topology::Embedded`, `ServerConfig::apply_runtime_thread_env` ([`config.rs`](../../../../../src/rs/vertebra-http/src/config/mod.rs)[^src-vertebra-http-src-config-rs]) defaults `worker_threads` to `available_cpus.clamp(1, 2)` when `VERTEBRA_TOKIO_THREADS` is unset, keeping Tokio I/O responsive without starving the single Python worker thread.
 - When `Topology::Embedded` runs with `config.workers.count > 1` (either on free-threaded Python or via explicit `--topology embedded`) and `VERTEBRA_EMBEDDED_WORKER` is unset, `EmbeddedSupervisor` pre-initializes shared SHM broker FDs (`ShmLeaseTable` / `ShmStatementCache`) and spawns `W` child `vertebra-server` worker processes (`VERTEBRA_EMBEDDED_WORKER=1`) binding the same port via `SO_REUSEPORT`, computing per-worker `(tokio_threads, py_threads)` via `compute_embedded_worker_budgets` (`tokio_threads = (cpus / (2 * workers)).max(1)`, `py_threads <= (cpus / workers).max(1)`) against `num_cpus()` (cgroup v2 `cpu.max` and `std::thread::available_parallelism()`) to prevent core oversubscription.
 - `Topology::Shm` (`VERTEBRA_TOPOLOGY=shm`, selected automatically for `workers > 1` on standard GIL Unix or explicitly via `--topology shm`) runs one central Rust HTTP ingress process dispatching across shared-memory `RingPair`s to `W` Python worker subprocesses, sizing `config.worker_threads` (`available_cpus.saturating_sub(W).clamp(1, 4)`) when `VERTEBRA_TOKIO_THREADS` is unset so the central ingress and `W` Python workers share the CPU budget without oversubscription. On non-Unix targets `Shm` falls back to the in-process bridge dispatcher.
@@ -134,5 +134,5 @@ Provenance sources: [^src-vertebra-http-src-server-rs], [^src-vertebra-http-src-
 [^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport/mod.rs` — Rust implementation module (src/rs/vertebra-py/src/transport/mod.rs).
 [^src-server-worker-py]: `src/py/vertebra/server/worker/runner.py` — Python implementation module (src/py/vertebra/server/worker/runner.py).
 [^src-supervisor-worker-py]: `src/py/vertebra/supervisor/_worker.py` — Python implementation module (src/py/vertebra/supervisor/_worker.py).
-[^src-cli-launch-py]: `src/py/vertebra/cli/_launch.py` — Python implementation module (src/py/vertebra/cli/_launch.py).
+[^src-cli-launch-py]: `src/py/vertebra/cli/launch.py` — Python implementation module (src/py/vertebra/cli/launch.py).
 [^src-cli-run-py]: `src/py/vertebra/cli/run.py` — Python implementation module (src/py/vertebra/cli/run.py).

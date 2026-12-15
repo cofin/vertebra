@@ -1,4 +1,4 @@
-"""Tests for vertebra.server._dispatch batch partitioning, execution, and Request lifecycle."""
+"""Tests for vertebra.server.dispatch.batch batch partitioning, execution, and Request lifecycle."""
 
 import asyncio
 import gc
@@ -24,10 +24,11 @@ from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework._router import Router, get
 from vertebra.framework.app import Vertebra
 from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
-from vertebra.server import _dispatch, responses
+from vertebra.server import responses
 from vertebra.server import worker as worker_mod
-from vertebra.server._discovery import DiscoveryDocument
-from vertebra.server._dispatch import (
+from vertebra.server.discovery import DiscoveryDocument
+from vertebra.server.dispatch import batch as _dispatch
+from vertebra.server.dispatch.batch import (
     _MOUNT_HANDLER_MASK,
     _WORKER_MW_BG_TASKS,
     _WORKER_MW_SPECIAL,
@@ -39,10 +40,10 @@ from vertebra.server._dispatch import (
     shutdown_worker_executor,
     strip_mount_prefix,
 )
-from vertebra.server._exception_policy import ExceptionDispatchContext
-from vertebra.server._handler_spec import compile_handler_table
-from vertebra.server._loops import EventLoopPool
-from vertebra.server._wsgi._adapter import WsgiAdapter
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
+from vertebra.server.dispatch.handlers import compile_handler_table
+from vertebra.server.loops import EventLoopPool
+from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
 from vertebra.server.worker import Worker
 
 
@@ -1385,7 +1386,7 @@ def test_data_tuple_does_not_override_route_status(data: tuple[Any, ...]) -> Non
 
 @pytest.mark.anyio
 async def test_middleware_awaits_mapping_subclasses_and_skips_plain_containers(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vertebra.server import _handler_spec
+    from vertebra.server.dispatch import handlers as _handler_spec
 
     class Deferred(dict[str, str]):
         def __await__(self) -> Any:

@@ -8,21 +8,21 @@ import msgspec
 
 from vertebra.framework.app import Vertebra
 from vertebra.framework.middleware._builtin import build_builtin_middlewares
-from vertebra.server._asgi._runner import AsgiRunner
-from vertebra.server._asgi._ws_bridge import AsgiWebSocketTarget
-from vertebra.server._exception_policy import ExceptionDispatchContext
-from vertebra.server._mounts import (
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
+from vertebra.server.mounts.nested import MountedAppRunner
+from vertebra.server.mounts.spec import (
     WorkerStartupError,
     _AsgiMountRunner,
     _instantiate_mount_runners,
     _normalize_mount_prefix,
     resolve_mount_target,
 )
-from vertebra.server._offload import is_rust_offload_active
-from vertebra.server._protocol import InterfaceMode, detect_interface
-from vertebra.server._rsgi._adapter import RsgiAdapter
-from vertebra.server._rsgi._websocket import RsgiWebSocketApp
-from vertebra.server._vertebra_mount import MountedAppRunner
+from vertebra.server.offload import is_rust_offload_active
+from vertebra.server.protocols.asgi.runner import AsgiRunner
+from vertebra.server.protocols.asgi.ws_bridge import AsgiWebSocketTarget
+from vertebra.server.protocols.detect import InterfaceMode, detect_interface
+from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
+from vertebra.server.protocols.rsgi.websocket import RsgiWebSocketApp
 from vertebra.server.worker.lifespan import _enter_shared_lifespan
 from vertebra.utils.module_loader import ensure_module
 

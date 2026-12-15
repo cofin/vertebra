@@ -38,7 +38,7 @@ from vertebra.agent.mcp.server_card import (
 from vertebra.agent.mcp.service import CACHEABLE_METHODS, PERMISSION_DENIED, MCPCore
 from vertebra.agent.mcp.webmcp import build_webmcp_manifest
 from vertebra.framework._router import Route
-from vertebra.server._discovery import DiscoveryDocument
+from vertebra.server.discovery import DiscoveryDocument
 from vertebra.utils.module_loader import MissingDependencyError, import_optional
 from vertebra.utils.portal import Portal, PortalProvider
 from vertebra.utils.serializers import decode_json, encode_json_bytes

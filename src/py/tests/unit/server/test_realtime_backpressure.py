@@ -9,11 +9,11 @@ from vertebra._vertebra import AsgiStreamChannel
 from vertebra.db.driver import NotificationEvent
 from vertebra.extensions.django.channels import ChannelLayer
 from vertebra.framework.channels import create_channels_backend
-from vertebra.server._asgi._queues import (
+from vertebra.server.channels import ChannelBus
+from vertebra.server.protocols.asgi.queues import (
     DEFAULT_STREAM_QUEUE_MAXSIZE,
 )
-from vertebra.server._asgi._runner import AsgiRunner
-from vertebra.server._channels import ChannelBus
+from vertebra.server.protocols.asgi.runner import AsgiRunner
 
 
 def test_default_stream_queue_maxsize_is_256() -> None:

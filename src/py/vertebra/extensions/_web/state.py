@@ -13,7 +13,7 @@ from vertebra.framework.storage import (
     SyncObjectStore,
     SyncStorageRegistry,
 )
-from vertebra.server._channels import ChannelBus
+from vertebra.server.channels import ChannelBus
 
 __all__ = (
     "attach_state_channels",

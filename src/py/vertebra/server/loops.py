@@ -16,7 +16,7 @@ from typing import Any, Literal, cast
 
 import msgspec
 
-from vertebra.server._gil_audit import GilAuditReport
+from vertebra.server.gil_audit import GilAuditReport
 from vertebra.server.platform import CgroupQuota
 from vertebra.telemetry.otel import EventLoopMetricSample, EventLoopRecorder
 from vertebra.utils.module_loader import import_optional

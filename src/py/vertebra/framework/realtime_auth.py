@@ -26,8 +26,8 @@ from vertebra.framework.security.websocket import (
     WebSocketSecurityConfig,
     validate_websocket_origin,
 )
-from vertebra.server._channels import pubsub_publish
-from vertebra.server._offload import CorsOffloadSpec, evaluate_cors_preflight, evaluate_cors_response_headers
+from vertebra.server.channels import pubsub_publish
+from vertebra.server.offload import CorsOffloadSpec, evaluate_cors_preflight, evaluate_cors_response_headers
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, decode_msgpack, encode_json_bytes, encode_msgpack_bytes
 

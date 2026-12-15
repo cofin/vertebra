@@ -6,7 +6,7 @@ parent_prd: null
 title: "Python Package Layout Reorganization"
 description: "Reorganize src/py/vertebra on branch feat/dunder-stuff into directory-scoped private modules, domain subpackages, and SQLSpec-aligned database adapters without behavior changes or compatibility aliases."
 status: draft
-state: planned
+state: active
 has_chapters: true
 chapters:
   - ch01-server
@@ -15,8 +15,8 @@ chapters:
   - ch04-support
   - ch05-extensions-agent
   - ch06-checks-docs
-current_chapter: ch01-server
-current_task: ch01:t01
+current_chapter: ch02-framework
+current_task: ch02:t01
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
@@ -210,7 +210,7 @@ One worker executes the six chapters sequentially on `feat/dunder-stuff` because
 
 ### Chapters
 
-- [ ] `ch01-server` — Create move map and AST rewrite script, move `server/`, `cli/`, and `supervisor/` callers, update `finalize.rs`, `mount.rs`, `main.rs`, and `pyproject.toml`, and rebuild with `make dev` ([`chapters/ch01-server/spec.md`](chapters/ch01-server/spec.md))
+- [x] `ch01-server` — Create move map and AST rewrite script, move `server/`, `cli/`, and `supervisor/` callers, update `finalize.rs`, `mount.rs`, `main.rs`, and `pyproject.toml`, and rebuild with `make dev` ([`chapters/ch01-server/spec.md`](chapters/ch01-server/spec.md))
 - [ ] `ch02-framework` — Reorganize `framework/` into `routing/`, `frontend/`, `realtime/`, and `queues/backends/`, remove leak underscores, merge `middleware/pipeline.py`, and update `__file__`-relative depths in `vite.py` and `dev.py` ([`chapters/ch02-framework/spec.md`](chapters/ch02-framework/spec.md))
 - [ ] `ch03-data` — Consolidate `db/driver/` (`resp*`, `sql_queue.py`, split `_gcp.py`), create `db/cloud/` with token providers, merge 14 `db/adapters/<engine>/driver.py` files, and expose `apply_dialect_metadata` and `cached_pid` ([`chapters/ch03-data/spec.md`](chapters/ch03-data/spec.md))
 - [ ] `ch04-support` — Consolidate `storage/` (`_sync`, `_async`, `_common`), `cache/` (`keys.py` merge), `testing/_common.py`, `embeddings/`, `utils/serializers/pydantic.py` (with `msgspec_bridge.rs` + `make dev`), and `build/` ([`chapters/ch04-support/spec.md`](chapters/ch04-support/spec.md))

@@ -56,7 +56,7 @@ print(json.dumps({
 _EMBEDDED_SERVER_ENV = (
     "    srv_env = os.environ.copy()\n"
     "    try:\n"
-    "        from vertebra.supervisor._supervisor import EmbeddedPythonRuntime\n\n"
+    "        from vertebra.supervisor import EmbeddedPythonRuntime\n\n"
     "        EmbeddedPythonRuntime.detect().apply(srv_env)\n"
     "    except ImportError:\n"
     "        pass\n"
@@ -587,7 +587,7 @@ class StandaloneBuilder:
             '    server_bin = os.environ.get("VERTEBRA_SERVER_BINARY", "")\n'
             "    if not server_bin:\n"
             "        try:\n"
-            "            from vertebra.supervisor._supervisor import find_server_binary\n\n"
+            "            from vertebra.supervisor import find_server_binary\n\n"
             "            server_bin = find_server_binary()\n"
             "        except (ImportError, SystemExit):\n"
             '            server_bin = ""\n'

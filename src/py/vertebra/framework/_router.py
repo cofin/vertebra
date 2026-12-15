@@ -31,8 +31,8 @@ from vertebra.framework.di import (
 from vertebra.framework.di._core import unwrap_optional_type
 from vertebra.framework.params import LayerParameters, ParameterKwarg, coerce_layer_parameters
 from vertebra.framework.procedures import Procedure
-from vertebra.server._routing import PARAM_CONVERTERS, normalize_path
-from vertebra.server._routing import make_handler_id as _make_handler_id
+from vertebra.server.routing.paths import PARAM_CONVERTERS, normalize_path
+from vertebra.server.routing.paths import make_handler_id as _make_handler_id
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:

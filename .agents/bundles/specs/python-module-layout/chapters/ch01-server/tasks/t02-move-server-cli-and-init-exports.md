@@ -6,7 +6,7 @@ title: "Move server/ and cli/ modules, add docstring-only __init__.py files, and
 description: "Run rewrite_layout.py --chapter ch01-server --apply to move the 34 server/ and 2 cli/ modules via git mv, create the 5 docstring-only subpackage __init__.py files, update server/__init__.py and server/worker/__init__.py, and fix split imports with ruff."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on:
@@ -47,6 +47,8 @@ tags:
   - python-layout
   - server
   - cli
+completed_at: 2026-12-15T03:45:16Z
+blocked_reason: null
 ---
 
 # `ch01:t02` — Move `server/` and `cli/` modules, add docstring-only `__init__.py` files, and run AST rewrite

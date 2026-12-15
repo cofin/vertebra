@@ -22,7 +22,7 @@ from websockets.typing import Origin, Subprotocol
 import vertebra.cli as _vtb_cli
 from tests.integration.server.conftest import _reserve_ephemeral_port, _wait_until_healthy
 from vertebra.framework.live import LiveState, StateDeltaFrame, StateOpcode
-from vertebra.supervisor._supervisor import EmbeddedPythonRuntime, find_server_binary
+from vertebra.supervisor import EmbeddedPythonRuntime, find_server_binary
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 ORIGIN = "http://localhost:5173"

@@ -35,13 +35,13 @@ from vertebra.framework.middleware import (
 )
 from vertebra.framework.static import StaticFilesConfig, StaticFilesPlugin
 from vertebra.server import responses
-from vertebra.server._dispatch import (
+from vertebra.server.dispatch.batch import (
     _compile_worker_middleware_pipeline,
     dispatch_batch,
     partition_batch,
 )
-from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
-from vertebra.server._loops import EventLoopPool
+from vertebra.server.dispatch.handlers import compile_handler_spec, compile_handler_table
+from vertebra.server.loops import EventLoopPool
 from vertebra.server.worker import Worker, _resolve_app_middlewares
 from vertebra.telemetry import TelemetryConfig, TelemetryPlugin, TraceContext
 from vertebra.testing import AsyncTestClient, SyncTestClient

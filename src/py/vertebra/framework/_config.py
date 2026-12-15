@@ -22,7 +22,7 @@ if TYPE_CHECKING:
         ProxyHeadersConfig,
     )
     from vertebra.framework.middleware._types import MiddlewareCallable
-    from vertebra.server._offload import StaticMountOffloadSpec
+    from vertebra.server.offload import StaticMountOffloadSpec
     from vertebra.telemetry.logger import RequestLoggingConfig
 
 __all__ = (

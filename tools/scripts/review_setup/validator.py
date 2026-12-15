@@ -454,7 +454,7 @@ class ReviewSetupValidator:
         Explicitly allowlists ``SHMAllocationPolicy`` (OS ``/dev/shm`` and
         ``memfd_create`` policy in ``vertebra.server.platform``) and
         ``ZeroCopySendResponse`` (ASGI 3.0 ``http.response.zerocopysend`` wire
-        extension in ``vertebra.server._asgi._wire``).
+        extension in ``vertebra.server.protocols.asgi._wire``).
         """
         issues: list[ReviewIssue] = []
         pkg_root = self.repo_root / "src/py/vertebra"

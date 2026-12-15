@@ -24,8 +24,8 @@ from vertebra.framework.realtime_auth import (
     WebViewOriginPolicy,
 )
 from vertebra.framework.security import Principal, SecurityContext
-from vertebra.server._asgi import run_asgi_websocket
-from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.server.protocols.asgi import run_asgi_websocket
 from vertebra.utils.serializers import decode_msgpack
 
 ORIGIN = "tauri://localhost"

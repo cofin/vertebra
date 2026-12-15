@@ -18,16 +18,16 @@ from vertebra.extensions.litestar._responses import (
     ensure_content_length_header,
     serialize_litestar_response,
 )
-from vertebra.server._fastpath import (
-    PayloadTooLargeError,
-    extract_scope_body_fast,
-    serialize_fastpath_special_result,
-)
-from vertebra.server._fastpath_core import (
+from vertebra.server.routing.compiled import (
     UNSET_DEFAULT,
     CompiledHandlerPlan,
     QueryParamSpec,
     resolve_scalar_query_converter,
+)
+from vertebra.server.routing.direct import (
+    PayloadTooLargeError,
+    extract_scope_body_fast,
+    serialize_fastpath_special_result,
 )
 from vertebra.typing import Empty
 from vertebra.utils.serializers import decode_json, encode_json_bytes

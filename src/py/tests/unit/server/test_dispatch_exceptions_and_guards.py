@@ -1,4 +1,4 @@
-"""Tests for precompiled guard bindings and centralized exception handling in vertebra.server._dispatch."""
+"""Tests for precompiled guard bindings and centralized exception handling in vertebra.server.dispatch.batch."""
 
 import inspect
 import logging
@@ -27,11 +27,14 @@ from vertebra.framework.params import (
 )
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsPlugin
 from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin
-from vertebra.server import _dispatch, _guards, _handler_spec, responses
-from vertebra.server._dispatch import BatchDispatchPlan, dispatch_batch
-from vertebra.server._exception_policy import ExceptionDispatchContext, handle_exception_sync
-from vertebra.server._handler_spec import HandlerSpec, compile_handler_spec
-from vertebra.server._loops import EventLoopPool
+from vertebra.server import responses
+from vertebra.server.dispatch import batch as _dispatch
+from vertebra.server.dispatch import guards as _guards
+from vertebra.server.dispatch import handlers as _handler_spec
+from vertebra.server.dispatch.batch import BatchDispatchPlan, dispatch_batch
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, handle_exception_sync
+from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_spec
+from vertebra.server.loops import EventLoopPool
 from vertebra.utils.serializers import decode_json
 
 EXCEPTION_LOGGER = "vertebra.server.exceptions"

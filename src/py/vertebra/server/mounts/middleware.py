@@ -16,22 +16,22 @@ from vertebra._vertebra import (
     encode_sse_message,
 )
 from vertebra.framework.middleware._pipeline import compile_middleware_chain
-from vertebra.server._asgi._queues import (
+from vertebra.server.dispatch.batch import _WORKER_MW_SPECIAL, _run_worker_middleware_request
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
+from vertebra.server.loops import get_loop_task_set, spawn_loop_task
+from vertebra.server.mounts.spec import _AsgiMountRunner
+from vertebra.server.protocols.asgi.queues import (
     DEFAULT_STREAM_HIGH_WATERMARK,
     AsgiProtocolError,
 )
-from vertebra.server._asgi._runner import AsgiRunner
-from vertebra.server._dispatch import _WORKER_MW_SPECIAL, _run_worker_middleware_request
-from vertebra.server._exception_policy import ExceptionDispatchContext
-from vertebra.server._loops import get_loop_task_set, spawn_loop_task
-from vertebra.server._mounts import _AsgiMountRunner
-from vertebra.server._rsgi._adapter import RsgiAdapter
-from vertebra.server._wsgi._adapter import WsgiAdapter
+from vertebra.server.protocols.asgi.runner import AsgiRunner
+from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
+from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
 from vertebra.server.responses import get_worker_executor, submit_response
 
 if TYPE_CHECKING:
     from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
-    from vertebra.server._loops import EventLoopPool
+    from vertebra.server.loops import EventLoopPool
 
 __all__ = ("MiddlewareMountRunner", "wrap_mount_runners")
 

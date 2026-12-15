@@ -33,14 +33,14 @@ from vertebra.extensions.litestar.offload import (
     _supports_v2_layer_resolution,
 )
 from vertebra.extensions.litestar.router import RouterTable, extract_routes
-from vertebra.server._fastpath import resolve_relative_path
-from vertebra.server._fastpath_core import (
+from vertebra.server.offload import is_rust_offload_active
+from vertebra.server.routing.compiled import (
     CompiledHandlerPlan,
     CompiledRouteBase,
     has_custom_exception_handlers,
     serialize_litestar_http_exception,
 )
-from vertebra.server._offload import is_rust_offload_active
+from vertebra.server.routing.direct import resolve_relative_path
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:

@@ -6,7 +6,7 @@ title: "Update Rust import strings, pyproject.toml ignores, rebuild with make de
 description: "Verify and update Python import strings in finalize.rs, mount.rs, and main.rs alongside pyproject.toml per-file ignores, rebuild native extensions with make dev, confirm zero remaining old paths, and pass the Chapter 01 verification suite."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
@@ -52,6 +52,8 @@ tags:
   - pyo3-strings
   - rust
   - verification
+completed_at: 2026-12-15T03:52:26Z
+blocked_reason: null
 ---
 
 # `ch01:t04` — Update Rust import strings, `pyproject.toml` ignores, rebuild with `make dev`, and pass Chapter 01 checks

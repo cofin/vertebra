@@ -13,7 +13,7 @@ from vertebra.framework.app import Vertebra
 from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
 from vertebra.framework.realtime_auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
 from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext
-from vertebra.server._realtime import (
+from vertebra.server.realtime.sessions import (
     RealtimeConnections,
     RealtimeRequest,
     collect_realtime_mounts,

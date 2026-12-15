@@ -8,7 +8,7 @@ import pytest
 from vertebra.framework.live import LiveState, LiveStateRoom
 from vertebra.framework.realtime_auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
 from vertebra.framework.security import Principal, SecurityContext
-from vertebra.server._realtime import RealtimeConnections, RealtimeRequest, encode_reply
+from vertebra.server.realtime.sessions import RealtimeConnections, RealtimeRequest, encode_reply
 from vertebra.testing._ingress_ops import (
     REPLY_EXPIRY,
     REPLY_PUBLISH,

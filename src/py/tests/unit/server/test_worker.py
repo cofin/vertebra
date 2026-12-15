@@ -1,4 +1,4 @@
-"""Tests for vertebra.server.worker, vertebra.server._loops, and vertebra.server._mounts."""
+"""Tests for vertebra.server.worker, vertebra.server.loops, and vertebra.server.mounts.spec."""
 
 import asyncio
 import contextlib
@@ -27,17 +27,17 @@ from vertebra.framework.middleware import CORSConfig, NextHandler
 from vertebra.framework.static import StaticFilesConfig, StaticFilesPlugin
 from vertebra.server import responses, worker
 from vertebra.server import worker as server_worker_module
-from vertebra.server._asgi._ws_bridge import OP_OPEN, OUT_TEXT, AsgiWebSocketRegistry, AsgiWebSocketRequest
-from vertebra.server._dispatch import (
+from vertebra.server.dispatch.batch import (
     _WEBSOCKET_HANDLER_ID,
     _ZPAGES_HANDLER_ID,
     get_worker_executor,
     shutdown_worker_executor,
 )
-from vertebra.server._loops import _TASKZ_PROBE_TASK_NAME, EventLoopPool
-from vertebra.server._mount_pipeline import MiddlewareMountRunner
-from vertebra.server._mounts import _AsgiMountRunner, _instantiate_mount_runners
+from vertebra.server.loops import _TASKZ_PROBE_TASK_NAME, EventLoopPool
+from vertebra.server.mounts.middleware import MiddlewareMountRunner
+from vertebra.server.mounts.spec import _AsgiMountRunner, _instantiate_mount_runners
 from vertebra.server.platform import ZPagesRegistry
+from vertebra.server.protocols.asgi.ws_bridge import OP_OPEN, OUT_TEXT, AsgiWebSocketRegistry, AsgiWebSocketRequest
 from vertebra.server.responses import _JSON_CONTENT_TYPE_COMPACT
 from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.supervisor import _worker as worker_module
@@ -190,7 +190,7 @@ def test_event_loop_pool_stop_drains_tasks_and_async_generators() -> None:
 
 def test_event_loop_pool_raises_when_shard_does_not_start(monkeypatch: pytest.MonkeyPatch) -> None:
     """A shard thread that never signals readiness makes the constructor raise."""
-    monkeypatch.setattr("vertebra.server._loops._SHARD_START_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr("vertebra.server.loops._SHARD_START_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(EventLoopPool, "_run_loop_shard", staticmethod(lambda loop, ready: None))
     with pytest.raises(RuntimeError, match="did not start"):
         EventLoopPool(size=2)

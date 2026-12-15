@@ -71,9 +71,9 @@ from vertebra.framework.security._principal import (
     resolve_authorization,
 )
 from vertebra.framework.security.controllers import PublicController, SecureController
-from vertebra.server import _guards
-from vertebra.server._dispatch import BatchDispatchPlan, dispatch_batch
-from vertebra.server._handler_spec import HandlerSpec, compile_handler_spec
+from vertebra.server.dispatch import guards as _guards
+from vertebra.server.dispatch.batch import BatchDispatchPlan, dispatch_batch
+from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_spec
 from vertebra.testing import SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes

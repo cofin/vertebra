@@ -46,7 +46,7 @@ from vertebra.framework.params import (
     compile_request_params,
 )
 from vertebra.framework.stores import BaseKeyValueStore, MemoryStore
-from vertebra.server._args import (
+from vertebra.server.dispatch.arguments import (
     _assemble_async_args,
     _assemble_sync_args,
     _assemble_sync_fast_args,
@@ -61,9 +61,8 @@ from vertebra.server._args import (
     _ParamExtractor,
     _ParamPlan,
 )
-from vertebra.server._exception_policy import ExceptionDispatchContext, handle_exception_async
-from vertebra.server._fastpath import serialize_fastpath_special_result
-from vertebra.server._guards import (
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, handle_exception_async
+from vertebra.server.dispatch.guards import (
     _build_async_scoped_guarded,
     _build_sync_fast_guarded,
     _build_sync_scoped_guarded,
@@ -94,6 +93,7 @@ from vertebra.server.responses import (
 )
 from vertebra.server.responses.media import TypeEncoders
 from vertebra.server.responses.streaming import _extract_streaming_response
+from vertebra.server.routing.direct import serialize_fastpath_special_result
 from vertebra.storage._streaming import StreamingStorageResponse
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes_with_encoders

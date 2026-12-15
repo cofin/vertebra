@@ -11,17 +11,17 @@ import click
 import msgspec
 
 from vertebra.build import BuildConfig, BuildOrchestrator
-from vertebra.cli._launch import (
+from vertebra.cli.banner.renderer import render_banner
+from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
+from vertebra.cli.launch import (
     ServerLaunchEnv,
     resolve_worker_lanes,
     server_options,
 )
-from vertebra.cli._logging import configure_logging
-from vertebra.cli.banner.renderer import render_banner
-from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
+from vertebra.cli.logging_setup import configure_logging
 from vertebra.cli.plugin_registry import enter_app_server_lifespan, resolve_cli_app_path
 from vertebra.cli.run import build_startup_summary, preflight_colocated_workers, resolve_logging_options
-from vertebra.supervisor._supervisor import build_server_command, run_supervisor
+from vertebra.supervisor import build_server_command, run_supervisor
 from vertebra.utils.serializers import decode_json
 
 __all__ = ("dev",)

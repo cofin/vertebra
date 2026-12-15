@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 
 from vertebra import Vertebra, WebSocket
-from vertebra.server._discovery import DiscoveryDocument
+from vertebra.server.discovery import DiscoveryDocument
 
 MARKER = Path(os.environ["NESTED_MARKER_FILE"])
 DATA_FILE = os.environ["NESTED_DATA_FILE"]

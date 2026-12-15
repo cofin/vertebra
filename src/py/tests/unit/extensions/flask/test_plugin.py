@@ -98,8 +98,8 @@ from vertebra.framework.queues import (
     QueueBackend as QueueBackendProtocol,
 )
 from vertebra.framework.queues import TaskEnvelope as CoreTaskEnvelope
-from vertebra.server._channels import ChannelEnvelope
-from vertebra.server._fastpath_core import get_attached_fastpath
+from vertebra.server.channels import ChannelEnvelope
+from vertebra.server.routing.compiled import get_attached_fastpath
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
 
 if TYPE_CHECKING:

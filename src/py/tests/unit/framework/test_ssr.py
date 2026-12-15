@@ -35,7 +35,7 @@ from vertebra.framework.ssr import (
     create_sync_ssr_client,
     render_page_shell,
 )
-from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.server.dispatch.handlers import compile_handler_spec
 
 
 def test_ssr_result_basic() -> None:

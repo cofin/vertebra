@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
-from vertebra.server._routing import make_handler_id
+from vertebra.server.routing.paths import make_handler_id
 
 if TYPE_CHECKING:
     from collections.abc import Callable

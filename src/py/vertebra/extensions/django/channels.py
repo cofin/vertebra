@@ -8,7 +8,7 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from vertebra.framework.channels import create_channels_backend
-from vertebra.server._channels import ChannelBus
+from vertebra.server.channels import ChannelBus
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 

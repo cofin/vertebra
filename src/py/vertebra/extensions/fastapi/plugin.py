@@ -33,8 +33,8 @@ from vertebra.extensions.fastapi.offload import (
 from vertebra.extensions.fastapi.openapi import mount_docs_routes
 from vertebra.extensions.fastapi.router import RouterTable, extract_routes
 from vertebra.extensions.fastapi.vite import ViteExtension
-from vertebra.server._fastpath import resolve_relative_path, send_asgi_direct
-from vertebra.server._fastpath_core import set_attached_fastpath
+from vertebra.server.routing.compiled import set_attached_fastpath
+from vertebra.server.routing.direct import resolve_relative_path, send_asgi_direct
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator

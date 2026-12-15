@@ -33,8 +33,8 @@ from vertebra.framework.security.websocket import (
     extract_websocket_handshake,
     security_context_from_connect_authorization,
 )
-from vertebra.server._handler_spec import HandlerSpec, compile_handler_spec
-from vertebra.server._realtime import _join_prefix, collect_realtime_mounts, ingress_eligible_mounts
+from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_spec
+from vertebra.server.realtime.sessions import _join_prefix, collect_realtime_mounts, ingress_eligible_mounts
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (

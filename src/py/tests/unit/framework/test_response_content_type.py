@@ -15,12 +15,14 @@ import vertebra
 from vertebra._vertebra import Request, Response, init_transport
 from vertebra.framework._exceptions import _UnrenderableMediaTypeError, create_exception_response
 from vertebra.framework.openapi import OpenAPISpecBuilder
-from vertebra.server import _dispatch, _handler_spec, responses
+from vertebra.server import responses
 from vertebra.server import worker as worker_mod
-from vertebra.server._dispatch import dispatch_batch, partition_batch
-from vertebra.server._exception_policy import ExceptionDispatchContext, handle_exception_sync
-from vertebra.server._handler_spec import compile_handler_table
-from vertebra.server._loops import EventLoopPool
+from vertebra.server.dispatch import batch as _dispatch
+from vertebra.server.dispatch import handlers as _handler_spec
+from vertebra.server.dispatch.batch import dispatch_batch, partition_batch
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, handle_exception_sync
+from vertebra.server.dispatch.handlers import compile_handler_table
+from vertebra.server.loops import EventLoopPool
 from vertebra.server.responses import (
     ResponseContentType,
     _await_async_item,

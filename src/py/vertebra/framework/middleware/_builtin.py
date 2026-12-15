@@ -19,7 +19,7 @@ from vertebra.framework.middleware._config import (
     ProxyHeadersConfig,
 )
 from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
-from vertebra.server._offload import (
+from vertebra.server.offload import (
     evaluate_cors_preflight,
     evaluate_cors_response_headers,
     is_rust_offload_active,

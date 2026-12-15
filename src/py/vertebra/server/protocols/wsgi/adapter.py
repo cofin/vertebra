@@ -11,8 +11,8 @@ from vertebra._vertebra import (
     drive_wsgi_batch,
     run_wsgi_callable,
 )
-from vertebra.server._dispatch import split_mount_prefix_as_sent
-from vertebra.server._fastpath import attach_framework_fastpath
+from vertebra.server.dispatch.batch import split_mount_prefix_as_sent
+from vertebra.server.routing.direct import attach_framework_fastpath
 
 __all__ = (
     "WsgiAdapter",

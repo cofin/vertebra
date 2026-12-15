@@ -10,14 +10,14 @@ from vertebra._vertebra import STREAM_FLAG_FINAL, Request, Response
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework.middleware import NextHandler
 from vertebra.server import responses
-from vertebra.server._asgi._runner import AsgiRunner
-from vertebra.server._discovery import DiscoveryDocument
-from vertebra.server._dispatch import _MOUNT_HANDLER_MASK, dispatch_batch, partition_batch
-from vertebra.server._loops import EventLoopPool
-from vertebra.server._protocol import detect_interface
-from vertebra.server._rsgi._adapter import RsgiAdapter
-from vertebra.server._vertebra_mount import MountedAppRunner
-from vertebra.server._wsgi._adapter import WsgiAdapter
+from vertebra.server.discovery import DiscoveryDocument
+from vertebra.server.dispatch.batch import _MOUNT_HANDLER_MASK, dispatch_batch, partition_batch
+from vertebra.server.loops import EventLoopPool
+from vertebra.server.mounts.nested import MountedAppRunner
+from vertebra.server.protocols.asgi.runner import AsgiRunner
+from vertebra.server.protocols.detect import detect_interface
+from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
+from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
 from vertebra.server.worker import _build_exception_context, _resolve_app_middlewares
 from vertebra.testing import AsyncTestClient
 from vertebra.utils.serializers import decode_json, encode_json_bytes

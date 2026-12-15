@@ -10,12 +10,12 @@ The request path inside a worker process: the poll loop and batch dispatch, exec
     options:
       heading_level: 3
 
-::: vertebra.server._handler_spec.HandlerSpec
+::: vertebra.server.dispatch.handlers.HandlerSpec
     options:
       heading_level: 4
       members: false
 
-::: vertebra.server._dispatch.BatchDispatchPlan
+::: vertebra.server.dispatch.batch.BatchDispatchPlan
     options:
       heading_level: 4
       members: false
@@ -32,45 +32,45 @@ The request path inside a worker process: the poll loop and batch dispatch, exec
       heading_level: 4
       members: false
 
-::: vertebra.server._loops.EventLoopPool
+::: vertebra.server.loops.EventLoopPool
     options:
       heading_level: 3
 
 ## Protocol Runners
 
-::: vertebra.server._asgi._runner.AsgiRunner
+::: vertebra.server.protocols.asgi.runner.AsgiRunner
     options:
       heading_level: 3
 
-::: vertebra.server._asgi.AsgiLifespan
+::: vertebra.server.protocols.asgi.AsgiLifespan
     options:
       heading_level: 4
       members: false
 
-::: vertebra.server._asgi.SseResponse
+::: vertebra.server.protocols.asgi.SseResponse
     options:
       heading_level: 4
       members: false
 
-::: vertebra.server._asgi.WebSocketSession
+::: vertebra.server.protocols.asgi.WebSocketSession
     options:
       heading_level: 4
       members: false
 
-::: vertebra.server._rsgi._adapter.RsgiAdapter
+::: vertebra.server.protocols.rsgi.adapter.RsgiAdapter
     options:
       heading_level: 3
 
-::: vertebra.server._wsgi._adapter.WsgiAdapter
+::: vertebra.server.protocols.wsgi.adapter.WsgiAdapter
     options:
       heading_level: 3
 
-::: vertebra.server._wsgi.FlaskWsgiApp
+::: vertebra.server.protocols.wsgi.FlaskWsgiApp
     options:
       heading_level: 4
       members: false
 
-::: vertebra.server._wsgi.DjangoWsgiApp
+::: vertebra.server.protocols.wsgi.DjangoWsgiApp
     options:
       heading_level: 4
       members: false

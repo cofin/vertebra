@@ -10,7 +10,7 @@ import pytest
 
 from vertebra._vertebra import Response
 from vertebra.server import responses
-from vertebra.server._exception_policy import ExceptionDispatchContext
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
 from vertebra.utils.serializers import encode_json_bytes
 
 

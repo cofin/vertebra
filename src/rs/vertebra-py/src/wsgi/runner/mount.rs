@@ -41,7 +41,7 @@ struct Queue {
 
 fn wsgi_error(py: Python<'_>, message: &str) -> PyErr {
     let error = py
-        .import(pyo3::intern!(py, "vertebra.server._wsgi._adapter"))
+        .import(pyo3::intern!(py, "vertebra.server.protocols.wsgi.adapter"))
         .and_then(|module| module.getattr(pyo3::intern!(py, "WsgiError")))
         .and_then(|class| class.call1((message,)));
     match error {

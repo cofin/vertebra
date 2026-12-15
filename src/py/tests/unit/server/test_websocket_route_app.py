@@ -12,7 +12,7 @@ from vertebra.framework._exceptions import HTTPException, NotAuthorizedException
 from vertebra.framework._websocket import WebSocket
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Provider, TypeDependency
-from vertebra.server._websocket_routes import WebSocketRouteApp, WebSocketRouter
+from vertebra.server.dispatch.websocket import WebSocketRouteApp, WebSocketRouter
 
 pytestmark = pytest.mark.anyio
 

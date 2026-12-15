@@ -29,13 +29,8 @@ from vertebra._vertebra import (
 from vertebra._vertebra import normalize_request_path as _normalize_request_path
 from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework.app import Vertebra
-from vertebra.server._asgi._runner import AsgiRunner
-from vertebra.server._asgi._ws_bridge import (
-    AsgiWebSocketRegistry,
-    AsgiWebSocketRequest,
-)
-from vertebra.server._discovery import find_document
-from vertebra.server._dispatch import (
+from vertebra.server.discovery import find_document
+from vertebra.server.dispatch.batch import (
     _REALTIME_HANDLER_ID,
     _WEBSOCKET_HANDLER_ID,
     _ZPAGES_HANDLER_ID,
@@ -44,25 +39,31 @@ from vertebra.server._dispatch import (
     dispatch_batch,
     partition_batch,
 )
-from vertebra.server._exception_policy import ExceptionDispatchContext
-from vertebra.server._gil_audit import GilAuditReport
-from vertebra.server._handler_spec import HandlerSpec
-from vertebra.server._loops import (
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
+from vertebra.server.dispatch.handlers import HandlerSpec
+from vertebra.server.dispatch.websocket import WebSocketRouter
+from vertebra.server.gil_audit import GilAuditReport
+from vertebra.server.loops import (
     _TASKZ_PROBE_TASK_NAME,
     EventLoopPool,
 )
-from vertebra.server._mounts import WorkerStartupError
-from vertebra.server._realtime import (
-    RealtimeConnections,
-    RealtimeRequest,
-)
-from vertebra.server._rsgi._adapter import RsgiAdapter
-from vertebra.server._websocket_routes import WebSocketRouter
-from vertebra.server._wsgi._adapter import WsgiAdapter
+from vertebra.server.mounts.runners import _build_exception_context, _collect_websocket_targets, _WebSocketMountTarget
+from vertebra.server.mounts.spec import WorkerStartupError
 from vertebra.server.platform import (
     LameDuckController,
     SHMAllocationPolicy,
     ZPagesRegistry,
+)
+from vertebra.server.protocols.asgi.runner import AsgiRunner
+from vertebra.server.protocols.asgi.ws_bridge import (
+    AsgiWebSocketRegistry,
+    AsgiWebSocketRequest,
+)
+from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
+from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
+from vertebra.server.realtime.sessions import (
+    RealtimeConnections,
+    RealtimeRequest,
 )
 from vertebra.server.responses import (
     _JSON_CONTENT_TYPE_COMPACT,
@@ -83,7 +84,6 @@ from vertebra.server.responses import (
     submit_response_raw,
 )
 from vertebra.server.worker import runtime as worker_runtime
-from vertebra.server.worker.mounts import _build_exception_context, _collect_websocket_targets, _WebSocketMountTarget
 from vertebra.server.worker.runtime import (
     _log_ws_future_error,
     _WorkerRuntime,
@@ -99,7 +99,7 @@ from vertebra.utils.serializers import encode_json_bytes
 if TYPE_CHECKING:
     from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
     from vertebra.framework.queues.service import QueueService
-    from vertebra.server._discovery import DiscoveryDocument
+    from vertebra.server.discovery import DiscoveryDocument
     from vertebra.server.responses import ResponseContentType
 
 __all__ = ("Worker", "WorkerStartupError", "run_worker")

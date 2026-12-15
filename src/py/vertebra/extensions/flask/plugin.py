@@ -14,7 +14,7 @@ from vertebra.extensions.flask.offload import offload_middlewares
 from vertebra.extensions.flask.openapi import attach_openapi_docs
 from vertebra.extensions.flask.router import RouteCompiler
 from vertebra.extensions.flask.vite import ViteAssetBridge, attach_vite
-from vertebra.server._fastpath_core import set_attached_fastpath
+from vertebra.server.routing.compiled import set_attached_fastpath
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:

@@ -12,7 +12,7 @@ from vertebra._vertebra import (
     Response,
     drive_rsgi_batch,
 )
-from vertebra.server._protocol import InterfaceMode, detect_interface, is_rsgi_app
+from vertebra.server.protocols.detect import InterfaceMode, detect_interface, is_rsgi_app
 
 __all__ = (
     "InterfaceMode",

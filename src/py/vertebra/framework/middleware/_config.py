@@ -4,7 +4,7 @@ from typing import Any, Literal
 
 import msgspec
 
-from vertebra.server._offload import (
+from vertebra.server.offload import (
     AllowedHostsOffloadSpec,
     CompressionOffloadSpec,
     CorsOffloadSpec,

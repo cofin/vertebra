@@ -27,8 +27,8 @@ from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
     from vertebra.framework._config import AppConfig
-    from vertebra.server._loops import EventLoopPool, LoopTaskSnapshot
     from vertebra.server.lanes import LaneConfig, LaneMetrics, WorkerRunner
+    from vertebra.server.loops import EventLoopPool, LoopTaskSnapshot
     from vertebra.telemetry.otel import EventLoopRecorder
 
     class _WorkerRunnerMetrics(Protocol):
@@ -417,7 +417,7 @@ class ZPagesRegistry:
 
     def get_tasks_payload(self) -> dict[str, Any]:
         """Collect synchronous /taskz diagnostic snapshots across active registered event loops."""
-        loops_mod = ensure_module("vertebra.server._loops")
+        loops_mod = ensure_module("vertebra.server.loops")
         capture_local = loops_mod.capture_loop_task_snapshots
         capture_remote = loops_mod._capture_loop_task_snapshots_remote
         probe_name: str = loops_mod._TASKZ_PROBE_TASK_NAME
@@ -465,7 +465,7 @@ class ZPagesRegistry:
 
     async def get_tasks_payload_async(self) -> dict[str, Any]:
         """Collect non-blocking async /taskz snapshots across inline and background shard loops."""
-        loops_mod = ensure_module("vertebra.server._loops")
+        loops_mod = ensure_module("vertebra.server.loops")
         capture_local = loops_mod.capture_loop_task_snapshots
         capture_remote = loops_mod._capture_loop_task_snapshots_remote
         probe_name: str = loops_mod._TASKZ_PROBE_TASK_NAME

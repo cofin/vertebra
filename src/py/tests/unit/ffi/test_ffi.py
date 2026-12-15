@@ -52,12 +52,12 @@ from vertebra._vertebra import (
     submit_batch_raw,
     submit_stream_frame,
 )
-from vertebra.server._dispatch import (
+from vertebra.server.dispatch.batch import (
     BatchDispatchPlan,
     dispatch_batch,
 )
-from vertebra.server._handler_spec import compile_handler_spec
-from vertebra.server._loops import EventLoopPool
+from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.server.loops import EventLoopPool
 
 
 def test_native_bridge_exports() -> None:

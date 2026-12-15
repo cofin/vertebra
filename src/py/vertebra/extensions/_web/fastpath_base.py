@@ -3,7 +3,7 @@
 import threading
 from typing import TYPE_CHECKING, Any, ClassVar, Self
 
-from vertebra.server._fastpath import wrap_asgi_fastpath
+from vertebra.server.routing.direct import wrap_asgi_fastpath
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:

@@ -26,8 +26,8 @@ from vertebra._vertebra import (
 )
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra.db.arrow import ArrowCursor
-from vertebra.server._fastpath import serialize_fastpath_special_result
 from vertebra.server.responses.media import _is_valid_response_headers, _normalize_header_pairs, _to_str_header_pairs
+from vertebra.server.routing.direct import serialize_fastpath_special_result
 from vertebra.storage._streaming import StreamingStorageResponse
 
 if TYPE_CHECKING:

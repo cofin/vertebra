@@ -28,7 +28,7 @@ from websockets.asyncio.client import connect
 from vertebra.framework.live import LiveState, LiveStateRoom
 from vertebra.framework.realtime_auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
 from vertebra.framework.security import SecurityContext
-from vertebra.supervisor._supervisor import EmbeddedPythonRuntime, find_server_binary
+from vertebra.supervisor import EmbeddedPythonRuntime, find_server_binary
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = ("main",)

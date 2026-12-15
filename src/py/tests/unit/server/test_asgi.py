@@ -1,4 +1,4 @@
-"""Tests for vertebra.server._asgi — scope, queues, runner, and wire helpers."""
+"""Tests for vertebra.server.protocols.asgi — scope, queues, runner, and wire helpers."""
 
 import asyncio
 import gc
@@ -37,31 +37,31 @@ from vertebra.framework._router import get
 from vertebra.framework.params import ParamValidationError
 from vertebra.framework.queues.background import BackgroundResponse
 from vertebra.framework.security import PermissionDeniedError
-from vertebra.server._asgi._queues import (
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, handle_exception_sync
+from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.server.loops import EventLoopPool
+from vertebra.server.mounts.spec import _AsgiMountRunner
+from vertebra.server.protocols.asgi._wire import (
+    HeaderFilter,
+    compile_guard_pattern,
+    is_static_route,
+)
+from vertebra.server.protocols.asgi.queues import (
     AsgiProtocolError,
     AsgiReceive,
     AsgiResponse,
     AsgiSend,
 )
-from vertebra.server._asgi._runner import AsgiLifespan, AsgiRunner
-from vertebra.server._asgi._wire import (
-    HeaderFilter,
-    compile_guard_pattern,
-    is_static_route,
-)
-from vertebra.server._exception_policy import ExceptionDispatchContext, handle_exception_sync
-from vertebra.server._fastpath_core import (
+from vertebra.server.protocols.asgi.runner import AsgiLifespan, AsgiRunner
+from vertebra.server.responses import _await_async_item
+from vertebra.server.responses import coercion as _responses_mod
+from vertebra.server.routing.compiled import (
     FASTPATH_ATTR,
     CompiledRouteBase,
     get_attached_fastpath,
     has_custom_exception_handlers,
     set_attached_fastpath,
 )
-from vertebra.server._handler_spec import compile_handler_spec
-from vertebra.server._loops import EventLoopPool
-from vertebra.server._mounts import _AsgiMountRunner
-from vertebra.server.responses import _await_async_item
-from vertebra.server.responses import coercion as _responses_mod
 
 
 async def _noop_app(scope: Any, receive: Any, send: Any) -> None:
@@ -1168,10 +1168,10 @@ async def test_python_asgi_execute_and_submit_streaming_and_errors(
         if outcome == "disconnect":
             raise ConnectionResetError("peer closed")
 
-    monkeypatch.setattr("vertebra.server._asgi._runner._native_submit_stream_frame", fake_stream_submit)
-    monkeypatch.setattr("vertebra.server._asgi._runner._native_submit_response", unary_calls.append)
-    monkeypatch.setattr("vertebra.server._mounts.submit_stream_frame", fake_stream_submit)
-    monkeypatch.setattr("vertebra.server._mounts.submit_response", unary_calls.append)
+    monkeypatch.setattr("vertebra.server.protocols.asgi.runner._native_submit_stream_frame", fake_stream_submit)
+    monkeypatch.setattr("vertebra.server.protocols.asgi.runner._native_submit_response", unary_calls.append)
+    monkeypatch.setattr("vertebra.server.mounts.spec.submit_stream_frame", fake_stream_submit)
+    monkeypatch.setattr("vertebra.server.mounts.spec.submit_response", unary_calls.append)
 
     async def app(scope: Any, receive: Any, send: Any) -> None:
         del scope

@@ -88,10 +88,10 @@ sources:
     resource: repo:src/rs/vertebra-py/src/wsgi/pool.rs
     title: "WsgiExecutor GilSafePyObject drop safety and GIL-detached shutdown"
   - id: src-server-gil-audit-py
-    resource: repo:src/py/vertebra/server/_gil_audit.py
+    resource: repo:src/py/vertebra/server/gil_audit.py
     title: "Free-threaded extension GIL audit enforcement"
   - id: src-server-asgi-runner-py
-    resource: repo:src/py/vertebra/server/_asgi/_runner.py
+    resource: repo:src/py/vertebra/server/protocols/asgi/runner.py
     title: "Task-free ASGI batch stepping and task promotion"
   - id: src-server-responses-py
     resource: repo:src/py/vertebra/server/responses/coercion.py
@@ -139,7 +139,7 @@ sources:
     resource: repo:src/py/vertebra/extensions/sqlspec/_driver/base.py
     title: "Prepared SQLSpec result metadata and native bind placeholders"
   - id: src-channel-implementation
-    resource: repo:src/py/vertebra/server/_channels.py
+    resource: repo:src/py/vertebra/server/channels.py
     title: "Non-null shared-feed identity and independent output channels"
   - id: src-core-py-async
     resource: repo:src/rs/vertebra-core/src/py_async.rs
@@ -188,7 +188,7 @@ sources:
 
 ## 2. Coroutine Stepping, PEP 3333 State, Buffer Refcounts, Executor Lifecycle & Stubs
 
-- **Task-Free `drive_asgi_batch` vs `asyncio.current_task()`**: `drive_asgi_batch` steps each coroutine's synchronous prefix via `PyIter_Send` before allocating an `asyncio.Task` ([`_asgi/_runner.py`](../../../../src/py/vertebra/server/_asgi/_runner.py)[^src-server-asgi-runner-py]), so middleware observes `asyncio.current_task() is None` until the first suspension point. [`Worker._process_batch`](../../../../src/py/vertebra/server/worker/runner.py)[^src-server-worker-py] routes single-root `"/"` ASGI, RSGI, and WSGI mounts directly through `drive_asgi_batch`, `drive_rsgi_batch`, and `drive_wsgi_batch(single_root_wsgi.app, batch, root_path="")` rather than `partition_batch`.
+- **Task-Free `drive_asgi_batch` vs `asyncio.current_task()`**: `drive_asgi_batch` steps each coroutine's synchronous prefix via `PyIter_Send` before allocating an `asyncio.Task` ([`_asgi/_runner.py`](../../../../src/py/vertebra/server/protocols/asgi/runner.py)[^src-server-asgi-runner-py]), so middleware observes `asyncio.current_task() is None` until the first suspension point. [`Worker._process_batch`](../../../../src/py/vertebra/server/worker/runner.py)[^src-server-worker-py] routes single-root `"/"` ASGI, RSGI, and WSGI mounts directly through `drive_asgi_batch`, `drive_rsgi_batch`, and `drive_wsgi_batch(single_root_wsgi.app, batch, root_path="")` rather than `partition_batch`.
 - **Worker-Scoped `ThreadPoolExecutor` & Rust `WsgiExecutor` Lifecycle**: Never allocate a fresh `ThreadPoolExecutor` per batch; [`responses/coercion.py`](../../../../src/py/vertebra/server/responses/coercion.py)[^src-server-responses-py] caches one lazily initialized worker-scoped pool (`get_worker_executor(min_workers=32)`, `"vertebra-worker"` threads) under `_EXECUTOR_LOCK`. On worker exit, [`Worker.run()`](../../../../src/py/vertebra/server/worker/runner.py)[^src-server-worker-py] shuts down any per-worker sync `executor`, calls `shutdown_worker_executor(wait=True)`, and calls `shutdown_wsgi_executor()` before `loop_pool.stop()`. In [`wsgi/pool.rs`](../../../../src/rs/vertebra-py/src/wsgi/pool.rs)[^src-vertebra-py-src-wsgi-pool-rs], `shutdown_wsgi_executor()` detaches the GIL (`py.detach(|| exec.shutdown())`) before joining watchdog/worker threads to avoid GIL deadlock, `GilSafePyObject` ensures background threads never decref `Py<PyAny>` without `Python::attach`, and `ShmResponseLock` in [`transport/mod.rs`](../../../../src/rs/vertebra-py/src/transport/mod.rs)[^src-vertebra-py-src-transport-rs] serializes concurrent SHM response ring writes (detaching the GIL on lock contention).
 - **PEP 3333 `_WsgiStartResponse` `called` vs `headers_sent`**: [`_WsgiStartResponse`](../../../../src/rs/vertebra-py/src/wsgi/runner.rs)[^src-vertebra-py-src-wsgi-runner-rs] tracks `called` and `headers_sent` separately (setting `headers_sent = true` only on non-empty `write()` or body yield) so error middleware can replace headers before body output and re-raise `exc_info[1]` once `headers_sent` is `true`.
 - Pass a borrowed `slf.as_ptr()` to `PyBuffer_FillInfo`. It increments the exporter reference itself. Copy mutable and strided inputs before releasing the GIL [^wire-submit].
@@ -213,7 +213,7 @@ Each registered route freezes its own route-local `DIRegistry` (`self._di_regist
 
 - **Owned Tool Snapshots & Type-Sensitive Bind Approval**: [`build_tools`](../../../../src/py/vertebra/agent/tools/__init__.py)[^src-provider-bridge] materializes defaults, deep-copies bound arguments into independent invocation and ticket snapshots, maps `ToolPolicyError` only at the agent bridge, and compares converted scalar types as well as values recursively (`True == 1 == 1.0` maps to distinct `BOOL`/`INT64`/`FLOAT64` binds).
 - **Early Tenant Rejection, Prepared SQLSpec Results & Converter Evidence**: BigQuery and Spanner config/driver constructors reject non-null tenant enforcement at construction before base/broker setup. [`sqlspec/_driver/base.py`](../../../../src/py/vertebra/extensions/sqlspec/_driver/base.py)[^src-stack-implementation] uses the prepared statement's `returns_rows()`, `SQLResult`/`StackResult` factories, wrapper-owned placeholder styles, and `is_many=True` batch preparation rather than leading-keyword heuristics; treat `pytest.importorskip` converter skips as distinct from converter-enabled runs.
-- **Non-Null Shared-Feed Identity**: [`_channels.py`](../../../../src/py/vertebra/server/_channels.py)[^src-channel-implementation] suppresses duplicate local delivery only for non-null shared feed object identity (`None is None` never suppresses delivery).
+- **Non-Null Shared-Feed Identity**: [`_channels.py`](../../../../src/py/vertebra/server/channels.py)[^src-channel-implementation] suppresses duplicate local delivery only for non-null shared feed object identity (`None is None` never suppresses delivery).
 
 ## Cross-extension Arrow capsules and release
 
@@ -234,8 +234,8 @@ A target-built executable embeds a digest-verified Python runtime and wheel set.
 [^src-vertebra-py-src-rsgi-http-rs]: `src/rs/vertebra-py/src/rsgi/http.rs` — Frozen RsgiReadyAwaitable singleton and PyIter_Send stepping.
 [^src-vertebra-py-src-wsgi-runner-rs]: `src/rs/vertebra-py/src/wsgi/runner.rs` — PEP 3333 _WsgiStartResponse called vs headers_sent state machine.
 [^src-vertebra-py-src-wsgi-pool-rs]: `src/rs/vertebra-py/src/wsgi/pool.rs` — WsgiExecutor GilSafePyObject drop safety and GIL-detached shutdown.
-[^src-server-gil-audit-py]: `src/py/vertebra/server/_gil_audit.py` — Free-threaded extension GIL audit enforcement.
-[^src-server-asgi-runner-py]: `src/py/vertebra/server/_asgi/_runner.py` — Task-free ASGI batch stepping and task promotion.
+[^src-server-gil-audit-py]: `src/py/vertebra/server/gil_audit.py` — Free-threaded extension GIL audit enforcement.
+[^src-server-asgi-runner-py]: `src/py/vertebra/server/protocols/asgi/runner.py` — Task-free ASGI batch stepping and task promotion.
 [^src-server-responses-py]: `src/py/vertebra/server/responses/coercion.py` — Worker-scoped ThreadPoolExecutor lifecycle and shutdown.
 [^src-server-worker-py]: `src/py/vertebra/server/worker/runner.py` — Single-root ASGI, RSGI, and WSGI batch routing and executor teardown in Worker.
 [^src-vertebra-pyi]: `src/py/vertebra/_vertebra.pyi` — Native _vertebra type stub rules for Buffer and non-instantiable classes.
@@ -251,7 +251,7 @@ A target-built executable embeds a digest-verified Python runtime and wheel set.
 [^src-pyproject-toml]: `pyproject.toml` — Root maturin, coverage, and optional dependency configuration.
 [^src-provider-bridge]: `src/py/vertebra/agent/tools/__init__.py` — Owned tool invocation snapshots and recursive type-sensitive approval.
 [^src-stack-implementation]: `src/py/vertebra/extensions/sqlspec/_driver/base.py` — Prepared SQLSpec result metadata and native bind placeholders.
-[^src-channel-implementation]: `src/py/vertebra/server/_channels.py` — Non-null shared-feed identity and independent output channels.
+[^src-channel-implementation]: `src/py/vertebra/server/channels.py` — Non-null shared-feed identity and independent output channels.
 [^src-core-py-async]: `src/rs/vertebra-core/src/py_async.rs` — Shared PyO3 Tokio completion bridge with per-extension drainer_attr.
 [^src-db-arrow-shm]: `src/rs/vertebra-db/src/arrow_shm.rs` — Unregistered Arrow SHM writers for cross-extension transfer.
 [^src-db-py-async]: `src/rs/vertebra-db/src/py_async.rs` — Per-extension completion drainers and capsule destructors.

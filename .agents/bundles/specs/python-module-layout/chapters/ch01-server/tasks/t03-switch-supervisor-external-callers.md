@@ -6,7 +6,7 @@ title: "Switch external supervisor._supervisor importers to vertebra.supervisor"
 description: "Update cli/dev.py, cli/run.py, extensions/litestar/cli.py, and remaining non-test callers of vertebra.supervisor._supervisor to import from the vertebra.supervisor package root while keeping supervisor/_worker.py intact."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -57,6 +57,8 @@ tags:
   - python-layout
   - supervisor
   - cli
+completed_at: 2026-12-15T03:45:39Z
+blocked_reason: null
 ---
 
 # `ch01:t03` — Switch external `supervisor._supervisor` importers to `vertebra.supervisor`

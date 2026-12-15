@@ -17,9 +17,9 @@ from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework import HTTPException, Vertebra
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import Dependency, TypeDependency
-from vertebra.server._dispatch import BatchDispatchPlan, dispatch_batch, partition_batch
-from vertebra.server._exception_policy import apply_before_send_sync
-from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.server.dispatch.batch import BatchDispatchPlan, dispatch_batch, partition_batch
+from vertebra.server.dispatch.exceptions import apply_before_send_sync
+from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.server.platform import LameDuckController, ZPagesConfig, ZPagesPlugin, ZPagesRegistry
 from vertebra.server.responses import _await_async_item, _materialize_response, _run_before_send_sync
 from vertebra.server.worker import Worker

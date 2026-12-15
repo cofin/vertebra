@@ -11,8 +11,8 @@ import click
 import msgspec
 
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
-from vertebra.server._loops import LOOP_BACKEND_CHOICES
-from vertebra.server._mounts import MountSpec, serialize_mount_specs
+from vertebra.server.loops import LOOP_BACKEND_CHOICES
+from vertebra.server.mounts.spec import MountSpec, serialize_mount_specs
 from vertebra.server.platform import CgroupQuota
 from vertebra.utils.config_tools import read_pyproject_section
 

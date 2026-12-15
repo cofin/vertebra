@@ -49,7 +49,7 @@ from vertebra.db.cdc import ChangeFeed
 from vertebra.db.driver import AsyncNotificationSource, NotificationEvent, SyncNotificationSource
 from vertebra.db.driver._resp_notify import _hydrate_payload
 from vertebra.extensions.litestar import ChannelsBackend, MemoryStore
-from vertebra.server._channels import ChannelBus
+from vertebra.server.channels import ChannelBus
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import reset_dependency_cache
 

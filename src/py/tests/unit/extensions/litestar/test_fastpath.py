@@ -39,8 +39,7 @@ from vertebra.extensions.litestar.store import (
     MemoryStore,
     swap_response_cache_store,
 )
-from vertebra.server._fastpath import attach_framework_fastpath, wrap_asgi_fastpath
-from vertebra.server._fastpath_core import (
+from vertebra.server.routing.compiled import (
     CompiledHandlerPlan,
     CompiledRouteBase,
     QueryParamSpec,
@@ -54,6 +53,7 @@ from vertebra.server._fastpath_core import (
     step_coro_sync,
     unregister_fastpath_provider,
 )
+from vertebra.server.routing.direct import attach_framework_fastpath, wrap_asgi_fastpath
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import _pydantic as _pydantic_mod
 from vertebra.utils.serializers import decode_json, encode_json_bytes

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from vertebra.server._loops import create_event_loop
+from vertebra.server.loops import create_event_loop
 from vertebra.utils import sync_tools as sync_tools_mod
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.portal import PortalProvider

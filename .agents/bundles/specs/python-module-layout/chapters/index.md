@@ -4,7 +4,7 @@ Chapter catalog for [`python-module-layout`](../spec.md). Organizes the single-P
 
 | Chapter | Title | Depends on | Planning | State |
 | --- | --- | --- | --- | --- |
-| [`ch01-server`](ch01-server/spec.md) | Move Map, AST Rewrite Script, `server/`, `cli/`, `supervisor/` & Rust Strings | — | complete | planned |
+| [`ch01-server`](ch01-server/spec.md) | Move Map, AST Rewrite Script, `server/`, `cli/`, `supervisor/` & Rust Strings | — | complete | completed |
 | [`ch02-framework`](ch02-framework/spec.md) | `framework/` Domain Subpackages & Leak Cleanup | `ch01-server` | complete | planned |
 | [`ch03-data`](ch03-data/spec.md) | `db/` Driver Consolidation, Adapter Merges & `db/cloud/` | `ch02-framework` | complete | planned |
 | [`ch04-support`](ch04-support/spec.md) | `storage/`, `cache/`, `testing/`, `embeddings/`, `utils/` & `build/` | `ch03-data` | complete | planned |

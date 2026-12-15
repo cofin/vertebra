@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, Any, cast
 from vertebra._vertebra import Request, Response, Router, normalize_request_path
 from vertebra.framework._exceptions import MethodNotAllowedException
 from vertebra.framework.middleware._pipeline import compile_middleware_chain
-from vertebra.server._discovery import find_document
-from vertebra.server._dispatch import (
+from vertebra.server.discovery import find_document
+from vertebra.server.dispatch.batch import (
     _WORKER_MW_BG_TASKS,
     _WORKER_MW_SPECIAL,
     _compile_worker_middleware_pipeline,
@@ -19,19 +19,19 @@ from vertebra.server._dispatch import (
     _run_worker_middleware_request,
     split_mount_prefix_as_sent,
 )
-from vertebra.server._exception_policy import (
+from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
     apply_before_send_async,
     handle_exception_async,
 )
-from vertebra.server._handler_spec import _coerce_middleware_response, compile_handler_table
+from vertebra.server.dispatch.handlers import _coerce_middleware_response, compile_handler_table
 from vertebra.server.responses import get_worker_executor
 
 if TYPE_CHECKING:
     from vertebra.framework.app import Vertebra
     from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
-    from vertebra.server._asgi._queues import AsgiResponse
-    from vertebra.server._discovery import DiscoveryDocument
+    from vertebra.server.discovery import DiscoveryDocument
+    from vertebra.server.protocols.asgi.queues import AsgiResponse
 
 __all__ = ("MountedAppRunner",)
 

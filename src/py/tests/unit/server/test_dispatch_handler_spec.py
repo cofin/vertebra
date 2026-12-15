@@ -1,4 +1,4 @@
-"""Tests for vertebra.server._handler_spec compilation, argument resolution, DI, and guards."""
+"""Tests for vertebra.server.dispatch.handlers compilation, argument resolution, DI, and guards."""
 
 import gc
 import weakref
@@ -49,27 +49,19 @@ from vertebra.framework.params import (
 )
 from vertebra.framework.queues.background import BackgroundResponse
 from vertebra.framework.security import Principal, SecurityContext, requires_role
-from vertebra.server._args import _ParamPlan
-from vertebra.server._asgi._queues import AsgiResponse
-from vertebra.server._asgi._websocket import WebSocketHandshakeResult
-from vertebra.server._dispatch import BatchDispatchPlan, partition_batch
-from vertebra.server._exception_policy import ExceptionDispatchContext, _PreparedExceptionDispatch
-from vertebra.server._fastpath_core import (
-    CompiledHandlerPlan,
-    CompiledRoute,
-    CompiledRouteBase,
-    QueryParamSpec,
-    serialize_fastpath_special_result,
-)
-from vertebra.server._guards import _GuardArg, _GuardPlan
-from vertebra.server._handler_spec import (
+from vertebra.server.dispatch.arguments import _ParamPlan
+from vertebra.server.dispatch.batch import BatchDispatchPlan, partition_batch
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, _PreparedExceptionDispatch
+from vertebra.server.dispatch.guards import _GuardArg, _GuardPlan
+from vertebra.server.dispatch.handlers import (
     HandlerSpec,
     _CompiledHandlerPlan,
     _ResolvedHandlerContext,
     compile_handler_spec,
     compile_handler_table,
 )
-from vertebra.server._offload import (
+from vertebra.server.dispatch.websocket import WebSocketRouteMatch
+from vertebra.server.offload import (
     AllowedHostsOffloadSpec,
     CompressionOffloadSpec,
     CorsOffloadSpec,
@@ -78,10 +70,18 @@ from vertebra.server._offload import (
     ProxyHeadersOffloadSpec,
     RequestLoggingOffloadSpec,
 )
-from vertebra.server._realtime import RealtimeRequest, _Entry
-from vertebra.server._routing import ExtractedRoute
-from vertebra.server._websocket_routes import WebSocketRouteMatch
+from vertebra.server.protocols.asgi._websocket import WebSocketHandshakeResult
+from vertebra.server.protocols.asgi.queues import AsgiResponse
+from vertebra.server.realtime.sessions import RealtimeRequest, _Entry
 from vertebra.server.responses import ResponseContentType, _AsyncErrorStub
+from vertebra.server.routing.compiled import (
+    CompiledHandlerPlan,
+    CompiledRoute,
+    CompiledRouteBase,
+    QueryParamSpec,
+    serialize_fastpath_special_result,
+)
+from vertebra.server.routing.paths import ExtractedRoute
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
 

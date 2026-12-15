@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra.extensions.litestar.router import _unpack_route_handler_map_entry
-from vertebra.server._offload import (
+from vertebra.server.offload import (
     CompressionOffloadSpec,
     CorsOffloadSpec,
     OffloadPlan,
@@ -15,7 +15,7 @@ from vertebra.server._offload import (
     evaluate_openapi_cache_request,
     is_rust_offload_active,
 )
-from vertebra.server._offload import (
+from vertebra.server.offload import (
     evaluate_cors_preflight as _server_evaluate_cors_preflight,
 )
 from vertebra.utils.module_loader import import_optional

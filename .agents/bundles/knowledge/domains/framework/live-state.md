@@ -60,7 +60,7 @@ sources:
     resource: repo:src/py/vertebra/framework/realtime_auth.py
     title: "LiveStateTicketMount ticket route, ingress methods, and ASGI socket"
   - id: live-worker
-    resource: repo:src/py/vertebra/server/_realtime.py
+    resource: repo:src/py/vertebra/server/realtime/sessions.py
     title: "Worker registry for realtime operations"
   - id: live-ingress
     resource: repo:src/rs/vertebra-http/src/realtime.rs
@@ -139,7 +139,7 @@ Provenance sources: [^src-tests-live-test-ts].
 Apple arm64 WKWebView uses the `tauri://localhost` origin. The native smoke verifies exact CORS preflights, coalesced bearer refresh, distinct one-use tickets and binary room snapshots before and after reconnect. [Authenticated room integration](../../../../../docs/usage/queues-and-realtime.md#authenticated-livestate-for-a-native-webview)
 
 [^live-auth]: `src/py/vertebra/framework/realtime_auth.py` and `src/py/tests/unit/framework/test_realtime_auth.py`.
-[^live-worker]: `src/py/vertebra/server/_realtime.py` and `src/py/tests/unit/server/test_realtime_dispatch.py`.
+[^live-worker]: `src/py/vertebra/server/realtime/sessions.py` and `src/py/tests/unit/server/test_realtime_dispatch.py`.
 [^live-ingress]: `src/rs/vertebra-http/src/realtime.rs`, `src/rs/vertebra-http/tests/it/realtime.rs`, and `src/py/tests/integration/server/test_realtime_ingress.py`.
 [^live-grants]: `src/rs/vertebra-core/src/realtime.rs` and `src/rs/vertebra-py/src/realtime.rs`.
 [^live-client]: `src/ts/vertebra-client/src/live/index.ts`, `src/ts/vertebra-client/src/websocket.ts`, and `src/ts/vertebra-client/tests/live.test.ts`.

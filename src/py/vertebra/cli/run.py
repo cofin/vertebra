@@ -18,7 +18,9 @@ import msgspec
 from vertebra.agent.stdio import run_agent_stdio
 from vertebra.build import BuildConfig
 from vertebra.cli import workers as cli_workers_mod
-from vertebra.cli._launch import (
+from vertebra.cli.banner import StartupSummary, inspect_app_summary, render_banner
+from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
+from vertebra.cli.launch import (
     TLS_PROFILE_CHOICES,
     ServerLaunchEnv,
     export_tls_profile,
@@ -27,11 +29,10 @@ from vertebra.cli._launch import (
     resolve_worker_lanes,
     server_options,
 )
-from vertebra.cli._logging import configure_logging
-from vertebra.cli.banner import StartupSummary, inspect_app_summary, render_banner
-from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
+from vertebra.cli.logging_setup import configure_logging
 from vertebra.cli.plugin_registry import enter_app_server_lifespan, resolve_cli_app_path
-from vertebra.server._mounts import (
+from vertebra.server.lanes import WorkerRunner
+from vertebra.server.mounts.spec import (
     MOUNT_ENTRYPOINT_APP_PATH,
     MountSpec,
     load_mounts_pyproject_config,
@@ -39,8 +40,7 @@ from vertebra.server._mounts import (
     parse_mount_spec,
     resolve_mount_target,
 )
-from vertebra.server.lanes import WorkerRunner
-from vertebra.supervisor._supervisor import build_server_command, resolve_shutdown_timeout_ms, run_supervisor
+from vertebra.supervisor import build_server_command, resolve_shutdown_timeout_ms, run_supervisor
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.config_tools import get_env
 from vertebra.utils.serializers import decode_json

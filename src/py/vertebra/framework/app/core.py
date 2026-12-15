@@ -57,8 +57,8 @@ if TYPE_CHECKING:
     )
     from vertebra.framework.middleware._types import MiddlewareCallable, MiddlewareInput
     from vertebra.framework.security._policy import AuthenticationPolicy
-    from vertebra.server._discovery import DiscoveryDocument
-    from vertebra.server._offload import OffloadPlan, StaticMountOffloadSpec
+    from vertebra.server.discovery import DiscoveryDocument
+    from vertebra.server.offload import OffloadPlan, StaticMountOffloadSpec
     from vertebra.telemetry.logger import RequestLoggingConfig
 
 __all__ = ("FlattenedMountRoute", "HandlerInfo", "MountAncestor", "State", "Vertebra")

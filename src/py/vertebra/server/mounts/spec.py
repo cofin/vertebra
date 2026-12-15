@@ -19,14 +19,14 @@ from vertebra._vertebra import (
     drive_asgi_batch,
     submit_stream_frame,
 )
-from vertebra.server._asgi._queues import AsgiResponse
-from vertebra.server._asgi._runner import AsgiRunner
-from vertebra.server._fastpath import attach_framework_fastpath
-from vertebra.server._loops import EventLoopPool
-from vertebra.server._protocol import InterfaceMode, detect_interface
-from vertebra.server._rsgi._adapter import RsgiAdapter
-from vertebra.server._wsgi._adapter import WsgiAdapter
+from vertebra.server.loops import EventLoopPool
+from vertebra.server.protocols.asgi.queues import AsgiResponse
+from vertebra.server.protocols.asgi.runner import AsgiRunner
+from vertebra.server.protocols.detect import InterfaceMode, detect_interface
+from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
+from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
 from vertebra.server.responses import submit_response
+from vertebra.server.routing.direct import attach_framework_fastpath
 from vertebra.typing import ImproperConfigurationError, VertebraError
 from vertebra.utils.config_tools import read_pyproject_section
 from vertebra.utils.module_loader import ensure_module, import_app
@@ -52,7 +52,7 @@ __all__ = (
 )
 
 logger = logging.getLogger(__name__)
-MOUNT_ENTRYPOINT_APP_PATH: str = "vertebra.server._mounts:app"
+MOUNT_ENTRYPOINT_APP_PATH: str = "vertebra.server.mounts.spec:app"
 VALID_MOUNT_PROTOCOLS: frozenset[str] = frozenset({"auto", "asgi", "wsgi", "rsgi"})
 _DEFAULT_ASGI_BATCH_TIMEOUT_SECONDS: float = 30.0
 
@@ -596,7 +596,7 @@ def _instantiate_mount_runners(
 
 
 def __getattr__(name: str) -> Any:
-    """Resolve ``vertebra.server._mounts:app`` lazily from environment mount specs."""
+    """Resolve ``vertebra.server.mounts.spec:app`` lazily from environment mount specs."""
     if name == "app":
         return build_mounted_app_from_env()
     msg = f"module {__name__!r} has no attribute {name!r}"

@@ -17,14 +17,13 @@ from vertebra._vertebra import (
     submit_batch_raw,
 )
 from vertebra.framework._exceptions import NotFoundException, get_exception_handler
-from vertebra.server._exception_policy import (
+from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
     apply_before_send_async,
     apply_before_send_sync,
     handle_exception_async,
     handle_exception_sync,
 )
-from vertebra.server._fastpath import serialize_fastpath_special_result
 from vertebra.server.responses.background import (
     _apply_background_overrides,
     _AsyncErrorStub,
@@ -66,13 +65,14 @@ from vertebra.server.responses.streaming import (
     _make_special_middleware_sentinel,
     _merge_special_response_headers,
 )
+from vertebra.server.routing.direct import serialize_fastpath_special_result
 from vertebra.storage._streaming import StreamingStorageResponse
 from vertebra.utils.serializers import encode_json_bytes_with_encoders
 
 if TYPE_CHECKING:
     from vertebra.framework._router import Route
     from vertebra.framework.queues.background import BackgroundResponse
-    from vertebra.server._loops import EventLoopPool
+    from vertebra.server.loops import EventLoopPool
 
 __all__ = (
     "_DEFAULT_EXCEPTION_CONTEXT",

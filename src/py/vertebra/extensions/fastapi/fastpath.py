@@ -38,16 +38,16 @@ from vertebra.extensions.fastapi.router import (
     RouterTable,
     extract_routes,
 )
-from vertebra.server._fastpath import (
-    extract_scope_body_fast,
-    resolve_relative_path,
-    serialize_fastpath_special_result,
-)
-from vertebra.server._fastpath_core import (
+from vertebra.server.routing.compiled import (
     UNSET_DEFAULT,
     CompiledRouteBase,
     has_custom_exception_handlers,
     serialize_buffered_response,
+)
+from vertebra.server.routing.direct import (
+    extract_scope_body_fast,
+    resolve_relative_path,
+    serialize_fastpath_special_result,
 )
 from vertebra.utils.serializers import decode_json, encode_json_bytes, get_default_json_serializer
 from vertebra.utils.serializers._pydantic import (

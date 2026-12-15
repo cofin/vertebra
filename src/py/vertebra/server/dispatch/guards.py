@@ -36,7 +36,7 @@ from vertebra.framework.security._principal import (
     AuthorizationSnapshot,
     resolve_authorization,
 )
-from vertebra.server._args import (
+from vertebra.server.dispatch.arguments import (
     _EMPTY_VALIDATED_PARAMS,
     _assemble_async_args,
     _assemble_sync_args,
@@ -52,7 +52,7 @@ from vertebra.server._args import (
 from vertebra.server.responses import _direct_submit_status
 
 if TYPE_CHECKING:
-    from vertebra.server._handler_spec import _CompiledHandlerPlan
+    from vertebra.server.dispatch.handlers import _CompiledHandlerPlan
 
 __all__ = (
     "_build_async_scoped_guarded",

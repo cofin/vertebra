@@ -25,7 +25,7 @@ verified:
     commit: e3b2529c
 sources:
   - id: worker-tree
-    resource: repo:src/py/vertebra/server/worker/mounts.py::build_mount_runners
+    resource: repo:src/py/vertebra/server/mounts/runners.py::build_mount_runners
     title: Worker mount tree and lifespans
   - id: flat-routing
     resource: repo:src/py/vertebra/framework/app/routing.py::build_ingress_route_table
@@ -49,25 +49,25 @@ sources:
     resource: repo:src/py/vertebra/server/worker/runner.py
     title: "Mount tree walk, parent-first lifespans, mount runner builds, and WebSocket registry (src/py/vertebra/server/worker/runner.py)"
   - id: vertebra-mount
-    resource: repo:src/py/vertebra/server/_vertebra_mount.py::MountedAppRunner
+    resource: repo:src/py/vertebra/server/mounts/nested.py::MountedAppRunner
     title: "Runner serving a mounted Vertebra app and its protocol children"
   - id: matcher
     resource: repo:src/rs/vertebra-py/src/router.rs::PyRouter
     title: "PyO3 Router over vertebra-core's matchit router, shared by the worker and the test client"
   - id: dispatch
-    resource: repo:src/py/vertebra/server/_dispatch.py::partition_batch
+    resource: repo:src/py/vertebra/server/dispatch/batch.py::partition_batch
     title: "Batch partitioning with root discovery documents ahead of mounts"
   - id: pipeline
-    resource: repo:src/py/vertebra/server/_mount_pipeline.py::wrap_mount_runners
+    resource: repo:src/py/vertebra/server/mounts/middleware.py::wrap_mount_runners
     title: "Root Python middleware wrapper for ASGI, RSGI, and WSGI mounts"
   - id: mounts
-    resource: repo:src/py/vertebra/server/_mounts.py
-    title: "Mount target resolution and launch-time mount overrides (src/py/vertebra/server/_mounts.py)"
+    resource: repo:src/py/vertebra/server/mounts/spec.py
+    title: "Mount target resolution and launch-time mount overrides (src/py/vertebra/server/mounts/spec.py)"
   - id: app
     resource: repo:src/py/vertebra/framework/app/core.py::Vertebra
     title: "App-local discovery documents and active mount paths"
   - id: ws-bridge
-    resource: repo:src/py/vertebra/server/_asgi/_ws_bridge.py::AsgiWebSocketRegistry
+    resource: repo:src/py/vertebra/server/protocols/asgi/ws_bridge.py::AsgiWebSocketRegistry
     title: "WebSocket target resolution, session ownership, and close frames"
   - id: asgi-ws
     resource: repo:src/rs/vertebra-http/src/asgi_ws.rs
@@ -112,15 +112,15 @@ Withdrawing a document keeps worker fallback by default. For the visibility wind
 Mount lifecycle, worker dispatch, and protocol adapters are covered in [Python Server, Worker Loop & Protocol Adapters Domain](worker-and-protocols.md) and [ASGI, RSGI & WSGI Runners](../../architecture/worker/asgi-and-wsgi-runners.md).
 
 [^worker]: `src/py/vertebra/server/worker/runner.py` — Mount tree walk, parent-first lifespans, mount runner builds, and WebSocket registry.
-[^vertebra-mount]: `src/py/vertebra/server/_vertebra_mount.py::MountedAppRunner` — Runner serving a mounted `Vertebra` app and its protocol children.
+[^vertebra-mount]: `src/py/vertebra/server/mounts/nested.py::MountedAppRunner` — Runner serving a mounted `Vertebra` app and its protocol children.
 [^matcher]: `src/rs/vertebra-py/src/router.rs::PyRouter` — PyO3 Router over `vertebra-core`'s matchit router, shared by the ingress, the worker, and the test client.
-[^dispatch]: `src/py/vertebra/server/_dispatch.py::partition_batch` — Batch partitioning with root discovery documents ahead of mounts.
-[^pipeline]: `src/py/vertebra/server/_mount_pipeline.py::wrap_mount_runners` — Root Python middleware wrapper for ASGI, RSGI, and WSGI mounts.
-[^mounts]: `src/py/vertebra/server/_mounts.py` — Mount target resolution and launch-time mount overrides.
+[^dispatch]: `src/py/vertebra/server/dispatch/batch.py::partition_batch` — Batch partitioning with root discovery documents ahead of mounts.
+[^pipeline]: `src/py/vertebra/server/mounts/middleware.py::wrap_mount_runners` — Root Python middleware wrapper for ASGI, RSGI, and WSGI mounts.
+[^mounts]: `src/py/vertebra/server/mounts/spec.py` — Mount target resolution and launch-time mount overrides.
 [^app]: `src/py/vertebra/framework/app/core.py::Vertebra` — App-local discovery documents and active mount paths.
-[^ws-bridge]: `src/py/vertebra/server/_asgi/_ws_bridge.py::AsgiWebSocketRegistry` — WebSocket target resolution, session ownership, and close frames.
+[^ws-bridge]: `src/py/vertebra/server/protocols/asgi/ws_bridge.py::AsgiWebSocketRegistry` — WebSocket target resolution, session ownership, and close frames.
 [^asgi-ws]: `src/rs/vertebra-http/src/asgi_ws.rs` — Ingress WebSocket bridge pinning each connection to its home worker.
-[^worker-tree]: `src/py/vertebra/server/worker/mounts.py::build_mount_runners` — Worker mount tree and lifespans.
+[^worker-tree]: `src/py/vertebra/server/mounts/runners.py::build_mount_runners` — Worker mount tree and lifespans.
 [^flat-routing]: `src/py/vertebra/framework/app/routing.py::build_ingress_route_table` — Flattened routes and fallback mounts.
 [^publish-documents]: `src/py/vertebra/framework/app/discovery.py::publish_discovery_document` — Per-app discovery ownership.
 [^cache-discovery]: `src/rs/vertebra-http/src/discovery.rs::WellKnownDiscoveryCache` — Ingress discovery cache.

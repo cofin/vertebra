@@ -249,8 +249,8 @@ sources:
     resource: repo:src/py/vertebra/testing/_mounts.py
     title: In-process mounted sub-app compilation, longest-prefix resolution, and LIFO lifespan manager
   - id: src-server-rsgi-websocket-py
-    resource: repo:src/py/vertebra/server/_rsgi/_websocket.py
-    title: "RSGI 1.6 WebSocket protocol served through the ASGI WebSocket session (src/py/vertebra/server/_rsgi/_websocket.py)"
+    resource: repo:src/py/vertebra/server/protocols/rsgi/websocket.py
+    title: "RSGI 1.6 WebSocket protocol served through the ASGI WebSocket session (src/py/vertebra/server/protocols/rsgi/websocket.py)"
   - id: src-testing-websocket-py
     resource: repo:src/py/vertebra/testing/_websocket.py
     title: In-process SyncWebSocketTestSession, AsyncWebSocketTestSession, and WebSocketDenialError
@@ -439,7 +439,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-testing-client-py]: `src/py/vertebra/testing/_base.py` — In-process `SyncTestClient` and `AsyncTestClient` HTTP, mount, and WebSocket test harness.
 [^src-integration-server-conftest]: `src/py/tests/integration/server/conftest.py` — Shared `vtb run` launch and raw HTTP helpers for server integration tests.
 [^src-testing-mounts-py]: `src/py/vertebra/testing/_mounts.py` — In-process mounted sub-app compilation, longest-prefix resolution, and LIFO lifespan manager.
-[^src-server-rsgi-websocket-py]: `src/py/vertebra/server/_rsgi/_websocket.py` — RSGI 1.6 WebSocket protocol served through the ASGI WebSocket session (src/py/vertebra/server/_rsgi/_websocket.py).
+[^src-server-rsgi-websocket-py]: `src/py/vertebra/server/protocols/rsgi/websocket.py` — RSGI 1.6 WebSocket protocol served through the ASGI WebSocket session (src/py/vertebra/server/protocols/rsgi/websocket.py).
 [^src-testing-websocket-py]: `src/py/vertebra/testing/_websocket.py` — In-process `SyncWebSocketTestSession`, `AsyncWebSocketTestSession`, and `WebSocketDenialError`.
 [^src-live-state-plugin]: `src/py/vertebra/framework/realtime_auth.py::LiveStatePlugin` — Init plugin mounting `LiveStateTicketMount` at app construction.
 [^src-testing-ingress-py]: `src/py/vertebra/testing/_ingress.py`, `_ingress_admission.py`, and `_ingress_ops.py` — In-process ingress harness, admission port, grant table, and operation codec; tests in `src/py/tests/unit/testing/test_ingress_*.py` and `test_client_realtime_ingress.py`.

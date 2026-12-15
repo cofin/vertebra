@@ -132,25 +132,25 @@ sources:
   resource: repo:src/py/vertebra/server/worker/runner.py
   title: Python implementation module (src/py/vertebra/server/worker/runner.py)
 - id: src-server-dispatch-py
-  resource: repo:src/py/vertebra/server/_dispatch.py
+  resource: repo:src/py/vertebra/server/dispatch/batch.py
   title: BatchDispatchPlan, partition_batch, and dispatch_batch
 - id: src-server-handler-spec-py
-  resource: repo:src/py/vertebra/server/_handler_spec.py
+  resource: repo:src/py/vertebra/server/dispatch/handlers.py
   title: HandlerSpec and compile_handler_table compilation
 - id: src-server-responses-py
   resource: repo:src/py/vertebra/server/responses/coercion.py
   title: Response coercion and progressive stream submission
 - id: src-server-mounts-py
-  resource: repo:src/py/vertebra/server/_mounts.py
-  title: Lazy import-string mount resolution (src/py/vertebra/server/_mounts.py)
+  resource: repo:src/py/vertebra/server/mounts/spec.py
+  title: Lazy import-string mount resolution (src/py/vertebra/server/mounts/spec.py)
 - id: src-server-loops-py
-  resource: repo:src/py/vertebra/server/_loops.py
-  title: Python implementation module (src/py/vertebra/server/_loops.py)
+  resource: repo:src/py/vertebra/server/loops.py
+  title: Python implementation module (src/py/vertebra/server/loops.py)
 - id: src-server-fastpath-py
-  resource: repo:src/py/vertebra/server/_fastpath.py
-  title: Python implementation module (src/py/vertebra/server/_fastpath.py)
+  resource: repo:src/py/vertebra/server/routing/direct.py
+  title: Python implementation module (src/py/vertebra/server/routing/direct.py)
 - id: src-server-fastpath-core-py
-  resource: repo:src/py/vertebra/server/_fastpath_core.py
+  resource: repo:src/py/vertebra/server/routing/compiled.py
   title: RouteDispatchProvider protocol and CompiledHandlerPlan route bypass contracts
 - id: src-utils-zero-copy-py
   resource: repo:src/py/vertebra/utils/serializers/_zero_copy.py
@@ -209,10 +209,10 @@ The native `Router` exposes the same route matcher used at ingress [^router-ffi]
 
 ## Startup compilation & batch execution (`worker/runner.py`, `_handler_spec.py`, `_dispatch.py`, `responses/coercion.py`, `_mounts.py`, `_loops.py`)
 
-- [`compile_handler_table`](../../../../../src/py/vertebra/server/_handler_spec.py)[^src-server-handler-spec-py] compiles routes into frozen `HandlerSpec` entries (pre-merging per-route `ExceptionDispatchContext`, with `sync_to_thread=False` default running inline and flushing via `submit_batch_raw`). [`_submit_coerced` / `_coerce_response`](../../../../../src/py/vertebra/server/responses/coercion.py)[^src-server-responses-py] accept `_RAW_BUFFER_TYPES` copy-free; returning `(status, headers, AsyncIterable | Iterable)` streams non-empty chunks progressively over `submit_stream_frame` / `max_stream_frame_payload` with per-loop stream-task tracking.
-- `Worker._process_batch` delegates pure-sync (`all_sync_native`) and mixed sync/async (`native_only`) batches to `Worker._process_native_batch` in a single pass (flushing sync completions via `submit_batch_raw` and stepping `async def` handlers in C via `drive_native_batch`, zero `asyncio.Task` allocations on `PYGEN_RETURN`), and routes mixed mount or threaded batches through [`partition_batch` / `dispatch_batch`](../../../../../src/py/vertebra/server/_dispatch.py)[^src-server-dispatch-py].
-- [`_mounts.py`](../../../../../src/py/vertebra/server/_mounts.py)[^src-server-mounts-py] validates and lazily resolves `module:attr` / `module:factory()` mount targets at worker startup and hosts `_AsgiMountRunner` and `_instantiate_mount_runners`; [`_fastpath_core.py`](../../../../../src/py/vertebra/server/_fastpath_core.py)[^src-server-fastpath-core-py] defines `CompiledRouteBase`, canonical `__vertebra_fastpath__` attachment helpers (`get_attached_fastpath` / `set_attached_fastpath`), `RouteDispatchProvider`, and `CompiledHandlerPlan`; [`attach_framework_fastpath`](../../../../../src/py/vertebra/server/_fastpath.py)[^src-server-fastpath-py] wraps mounted Litestar, FastAPI, Starlette, Flask, and Django apps resolved strictly in `O(1)` via `MOUNT_HANDLER_BASE | mount_idx`.
-- [`_loops.py`](../../../../../src/py/vertebra/server/_loops.py)[^src-server-loops-py] resolves `LoopBackend` (`uvloop`, `winloop`, `rloop`, `zuvloop`, `asyncio`) via `create_event_loop`; single-loop workers register `_on_notify_readable` on `loop.add_reader(notify_fd, ...)` and delegate draining to `_drain_batches` with Dekker guards.
+- [`compile_handler_table`](../../../../../src/py/vertebra/server/dispatch/handlers.py)[^src-server-handler-spec-py] compiles routes into frozen `HandlerSpec` entries (pre-merging per-route `ExceptionDispatchContext`, with `sync_to_thread=False` default running inline and flushing via `submit_batch_raw`). [`_submit_coerced` / `_coerce_response`](../../../../../src/py/vertebra/server/responses/coercion.py)[^src-server-responses-py] accept `_RAW_BUFFER_TYPES` copy-free; returning `(status, headers, AsyncIterable | Iterable)` streams non-empty chunks progressively over `submit_stream_frame` / `max_stream_frame_payload` with per-loop stream-task tracking.
+- `Worker._process_batch` delegates pure-sync (`all_sync_native`) and mixed sync/async (`native_only`) batches to `Worker._process_native_batch` in a single pass (flushing sync completions via `submit_batch_raw` and stepping `async def` handlers in C via `drive_native_batch`, zero `asyncio.Task` allocations on `PYGEN_RETURN`), and routes mixed mount or threaded batches through [`partition_batch` / `dispatch_batch`](../../../../../src/py/vertebra/server/dispatch/batch.py)[^src-server-dispatch-py].
+- [`_mounts.py`](../../../../../src/py/vertebra/server/mounts/spec.py)[^src-server-mounts-py] validates and lazily resolves `module:attr` / `module:factory()` mount targets at worker startup and hosts `_AsgiMountRunner` and `_instantiate_mount_runners`; [`_fastpath_core.py`](../../../../../src/py/vertebra/server/routing/compiled.py)[^src-server-fastpath-core-py] defines `CompiledRouteBase`, canonical `__vertebra_fastpath__` attachment helpers (`get_attached_fastpath` / `set_attached_fastpath`), `RouteDispatchProvider`, and `CompiledHandlerPlan`; [`attach_framework_fastpath`](../../../../../src/py/vertebra/server/routing/direct.py)[^src-server-fastpath-py] wraps mounted Litestar, FastAPI, Starlette, Flask, and Django apps resolved strictly in `O(1)` via `MOUNT_HANDLER_BASE | mount_idx`.
+- [`_loops.py`](../../../../../src/py/vertebra/server/loops.py)[^src-server-loops-py] resolves `LoopBackend` (`uvloop`, `winloop`, `rloop`, `zuvloop`, `asyncio`) via `create_event_loop`; single-loop workers register `_on_notify_readable` on `loop.add_reader(notify_fd, ...)` and delegate draining to `_drain_batches` with Dekker guards.
 
 ## Database & storage extension boundaries
 
@@ -244,13 +244,13 @@ Provenance sources: [^src-vertebra-py-src-transport-rs].
 [^src-vertebra-postgres-src-lib-rs]: `src/rs/vertebra-postgres/src/lib.rs` — PostgreSQL extension exports & `gil_used = false`.
 [^src-vertebra-postgres-src-replication-mod-rs]: `src/rs/vertebra-postgres/src/replication/mod.rs` — `AsyncPostgresReplication` cancel-safe delivery bridge.
 [^src-server-worker-py]: `src/py/vertebra/server/worker/runner.py` — Worker batch loop & lifespan runner.
-[^src-server-dispatch-py]: `src/py/vertebra/server/_dispatch.py` — `BatchDispatchPlan`, `partition_batch`, and `dispatch_batch`.
-[^src-server-handler-spec-py]: `src/py/vertebra/server/_handler_spec.py` — `HandlerSpec` and `compile_handler_table` compilation.
+[^src-server-dispatch-py]: `src/py/vertebra/server/dispatch/batch.py` — `BatchDispatchPlan`, `partition_batch`, and `dispatch_batch`.
+[^src-server-handler-spec-py]: `src/py/vertebra/server/dispatch/handlers.py` — `HandlerSpec` and `compile_handler_table` compilation.
 [^src-server-responses-py]: `src/py/vertebra/server/responses/coercion.py` — Response coercion and progressive stream submission.
-[^src-server-mounts-py]: `src/py/vertebra/server/_mounts.py` — Lazy import-string mount resolution.
-[^src-server-loops-py]: `src/py/vertebra/server/_loops.py` — Unified event loop backend resolution.
-[^src-server-fastpath-py]: `src/py/vertebra/server/_fastpath.py` — Framework DirectRouteDispatcher attachment.
-[^src-server-fastpath-core-py]: `src/py/vertebra/server/_fastpath_core.py` — `CompiledRouteBase`, `__vertebra_fastpath__` helpers, `CompiledHandlerPlan`.
+[^src-server-mounts-py]: `src/py/vertebra/server/mounts/spec.py` — Lazy import-string mount resolution.
+[^src-server-loops-py]: `src/py/vertebra/server/loops.py` — Unified event loop backend resolution.
+[^src-server-fastpath-py]: `src/py/vertebra/server/routing/direct.py` — Framework DirectRouteDispatcher attachment.
+[^src-server-fastpath-core-py]: `src/py/vertebra/server/routing/compiled.py` — `CompiledRouteBase`, `__vertebra_fastpath__` helpers, `CompiledHandlerPlan`.
 [^src-utils-zero-copy-py]: `src/py/vertebra/utils/serializers/_zero_copy.py` — Direct `vertebra._vertebra` vectorcall/LPM bindings.
 [^src-db-py-async]: `src/rs/vertebra-db/src/py_async.rs` — Per-extension completion queues & SHM capsule construction.
 [^src-core-shm-capsule]: `src/rs/vertebra-core/src/shm.rs` — C ABI capsule & shared-memory mapping ownership.

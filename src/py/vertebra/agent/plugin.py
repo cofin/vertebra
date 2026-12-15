@@ -58,7 +58,7 @@ if TYPE_CHECKING:
     from vertebra.agent.core.identity import IdentitySource
     from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.agent.live.gemini import GeminiLiveBridge, GeminiLiveConfig
-    from vertebra.server._discovery import DiscoveryDocument
+    from vertebra.server.discovery import DiscoveryDocument
 
 __all__ = [
     "AgentPlugin",

@@ -42,9 +42,9 @@ from vertebra.extensions.sqlspec.storage import (
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend as SQLSpecObjectStoreBackend
 from vertebra.extensions.starlette.fastpath import CompiledRoute as StarletteCompiledRoute
 from vertebra.extensions.starlette.fastpath import dispatch_handler_direct as dispatch_starlette_direct
-from vertebra.server._fastpath import ARROW_STREAM_MEDIA_TYPE, serialize_fastpath_special_result
-from vertebra.server._fastpath_core import CompiledHandlerPlan
 from vertebra.server.responses import _coerce_response
+from vertebra.server.routing.compiled import CompiledHandlerPlan
+from vertebra.server.routing.direct import ARROW_STREAM_MEDIA_TYPE, serialize_fastpath_special_result
 from vertebra.storage import (
     AsyncGcpTokenCache,
     AsyncObjectStore,

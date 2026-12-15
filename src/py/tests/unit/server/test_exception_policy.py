@@ -27,7 +27,7 @@ from vertebra.framework.problem_details import (
     ProblemDetailsPlugin,
 )
 from vertebra.framework.security import PermissionDeniedError
-from vertebra.server._exception_policy import (
+from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
     ExceptionLogMode,
     _collapse_exception_group,

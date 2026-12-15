@@ -67,7 +67,7 @@ sources:
   resource: repo:src/py/vertebra/db/adapters/spanner/tools.py
   title: Adapter-owned Spanner operations and execution policy
 - id: src-channel-bus
-  resource: repo:src/py/vertebra/server/_channels.py
+  resource: repo:src/py/vertebra/server/channels.py
   title: Engine-neutral channel fan-out and capability bridges
 - id: src-vertebra-core-src-broker-rs
   resource: repo:src/rs/vertebra-core/src/broker/mod.rs
@@ -141,5 +141,5 @@ Provenance sources: [^src-vertebra-core-src-broker-rs], [^src-vertebra-db-src-li
 [^src-tool-typing-facade]: `src/py/vertebra/typing.py` — Public neutral provider contract exports.
 [^src-bigquery-provider]: `src/py/vertebra/db/adapters/bigquery/tools.py` — Adapter-owned BigQuery operations and execution policy.
 [^src-spanner-provider]: `src/py/vertebra/db/adapters/spanner/tools.py` — Adapter-owned Spanner operations and execution policy.
-[^src-channel-bus]: `src/py/vertebra/server/_channels.py` — Engine-neutral channel fan-out and capability bridges.
+[^src-channel-bus]: `src/py/vertebra/server/channels.py` — Engine-neutral channel fan-out and capability bridges.
 [^extension-builds]: `Makefile` — Companion extension inventory, build commands and wheel checks.

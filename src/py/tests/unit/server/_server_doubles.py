@@ -7,9 +7,9 @@ from typing import Any
 
 from vertebra._vertebra import Request, Response
 from vertebra._vertebra import TestResponseSink as NativeSink
-from vertebra.server._dispatch import BatchDispatchPlan, dispatch_batch
-from vertebra.server._exception_policy import ExceptionDispatchContext
-from vertebra.server._loops import EventLoopPool
+from vertebra.server.dispatch.batch import BatchDispatchPlan, dispatch_batch
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
+from vertebra.server.loops import EventLoopPool
 
 
 def _make_request(

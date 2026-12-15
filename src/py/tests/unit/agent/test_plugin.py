@@ -67,7 +67,7 @@ from vertebra.framework import Vertebra, get
 from vertebra.framework._plugins import InitPlugin, ReceiveRoutePlugin
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import DIContext, Provider, TypeDependency
-from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.testing import AsyncTestClient
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes

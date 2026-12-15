@@ -12,13 +12,13 @@ from typing import Any, cast
 import pytest
 
 from vertebra._vertebra import Request, WsgiEnviron, WsgiInput, drive_wsgi_batch, init_transport
-from vertebra.server._wsgi._adapter import WsgiAdapter, WsgiError
-from vertebra.server._wsgi._frameworks import (
+from vertebra.server.protocols.wsgi._frameworks import (
     FlaskWsgiApp,
     LargeBodyBypass,
     resolve_wsgi_file_wrapper,
     wrap_with_error_handler,
 )
+from vertebra.server.protocols.wsgi.adapter import WsgiAdapter, WsgiError
 
 
 def test_wsgi_input_read_all() -> None:

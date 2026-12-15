@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from rich.logging import RichHandler
 
-from vertebra.cli._logging import (
+from vertebra.cli.logging_setup import (
     JsonFormatter,
     StructuredFormatter,
     configure_logging,

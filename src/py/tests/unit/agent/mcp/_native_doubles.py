@@ -7,8 +7,8 @@ from tests.unit.agent.mcp._doubles import _stateless_request
 from vertebra._vertebra import Request
 from vertebra.agent.plugin import AgentPlugin
 from vertebra.framework import Vertebra
-from vertebra.server._handler_spec import compile_handler_spec
-from vertebra.server._routing import RouterTable
+from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.server.routing.paths import RouterTable
 from vertebra.utils.serializers import encode_json_bytes
 
 

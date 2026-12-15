@@ -15,20 +15,19 @@ from vertebra.framework._exceptions import HTTPException, MethodNotAllowedExcept
 from vertebra.framework._router import _make_handler_id
 from vertebra.framework.middleware._builtin import ProxyHeadersMiddleware
 from vertebra.framework.middleware._pipeline import compile_middleware_chain
-from vertebra.server._discovery import DiscoveryDocument, find_document
-from vertebra.server._dispatch import split_mount_prefix_as_sent
-from vertebra.server._exception_policy import (
+from vertebra.server.discovery import DiscoveryDocument, find_document
+from vertebra.server.dispatch.batch import split_mount_prefix_as_sent
+from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
     apply_before_send_async,
     apply_before_send_sync,
     handle_exception_async,
     handle_exception_sync,
 )
-from vertebra.server._fastpath import serialize_fastpath_special_result
-from vertebra.server._handler_spec import HandlerSpec, compile_handler_table
-from vertebra.server._offload import is_rust_offload_active
-from vertebra.server._rsgi._websocket import RsgiWebSocketApp
-from vertebra.server._websocket_routes import WebSocketRouteApp, WebSocketRouter
+from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_table
+from vertebra.server.dispatch.websocket import WebSocketRouteApp, WebSocketRouter
+from vertebra.server.offload import is_rust_offload_active
+from vertebra.server.protocols.rsgi.websocket import RsgiWebSocketApp
 from vertebra.server.responses import (
     _RAW_BUFFER_TYPES,
     _apply_background_overrides,
@@ -45,6 +44,7 @@ from vertebra.server.responses import (
     _stream_sync_iterable,
     _to_str_header_pairs,
 )
+from vertebra.server.routing.direct import serialize_fastpath_special_result
 from vertebra.server.worker import _build_exception_context, _resolve_app_middlewares
 from vertebra.testing._capture import _apply_route_content_type, _CapturedDirectResult, _CoroRunner, _ResponseCapture
 from vertebra.testing._ingress import IngressRealtimeHarness

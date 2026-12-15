@@ -27,8 +27,8 @@ from vertebra.db.cdc import ChangeFeed
 from vertebra.db.driver import EmbeddingPushdown
 from vertebra.embeddings import DatabaseEmbedder
 from vertebra.framework.security import PermissionDeniedError
-from vertebra.server._exception_policy import ExceptionDispatchContext, handle_exception_sync
-from vertebra.server._handler_spec import compile_handler_table
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, handle_exception_sync
+from vertebra.server.dispatch.handlers import compile_handler_table
 from vertebra.server.responses import _coerce_response
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.serializers import decode_json, encode_json_bytes

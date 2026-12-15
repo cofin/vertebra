@@ -11,7 +11,7 @@ from vertebra.utils.module_loader import import_module
 
 if TYPE_CHECKING:
     from vertebra.framework.app.core import Vertebra
-    from vertebra.server._offload import OffloadPlan
+    from vertebra.server.offload import OffloadPlan
 
 __all__ = ("_RouteLayers", "build_offload_plan", "serialize_offload_config_json")
 
@@ -46,7 +46,7 @@ def build_offload_plan(app: "Vertebra") -> "OffloadPlan | None":
         and not app._static_mounts
     ):
         return None
-    offload_mod = import_module("vertebra.server._offload")
+    offload_mod = import_module("vertebra.server.offload")
     return cast(
         "OffloadPlan",
         offload_mod.OffloadPlan(

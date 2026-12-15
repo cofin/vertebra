@@ -7,11 +7,11 @@ chapter_id: ch01-server
 title: "Chapter 01: Move Map, AST Rewrite Script, server/, cli/, supervisor/ & Rust Strings"
 description: "Create the move map data file and local AST rewrite script, reorganize server/ and cli/ modules into domain subpackages, switch external supervisor._supervisor callers to vertebra.supervisor, update Rust module strings and pyproject.toml ignores, and rebuild native extensions with make dev."
 status: draft
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
-current_task: ch01:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
@@ -181,10 +181,10 @@ Two existing `__pycache__` artifacts in `src/py/vertebra/server/` (`_responses` 
 
 ## 5. Implementation Plan
 
-- [ ] `ch01:t01` — Create `move-map.json` with all 36 `ch01-server` rows and build `.agents/scratch/rewrite_layout.py` (tasks/t01-move-map-and-rewrite-script.md)
-- [ ] `ch01:t02` — Execute `rewrite_layout.py --chapter ch01-server --apply`, create docstring-only subpackage `__init__.py` files, and update `server` package roots (tasks/t02-move-server-cli-and-init-exports.md)
-- [ ] `ch01:t03` — Switch external `vertebra.supervisor._supervisor` importers to `vertebra.supervisor` while keeping `supervisor/_worker.py` intact (tasks/t03-switch-supervisor-external-callers.md)
-- [ ] `ch01:t04` — Finalize Rust module strings and `pyproject.toml` ignores, rebuild with `make dev`, verify zero old paths, and pass Chapter 01 checks (tasks/t04-rust-strings-pyproject-and-verify.md)
+- [x] `ch01:t01` — Create `move-map.json` with all 36 `ch01-server` rows and build `.agents/scratch/rewrite_layout.py` (tasks/t01-move-map-and-rewrite-script.md)
+- [x] `ch01:t02` — Execute `rewrite_layout.py --chapter ch01-server --apply`, create docstring-only subpackage `__init__.py` files, and update `server` package roots (tasks/t02-move-server-cli-and-init-exports.md)
+- [x] `ch01:t03` — Switch external `vertebra.supervisor._supervisor` importers to `vertebra.supervisor` while keeping `supervisor/_worker.py` intact (tasks/t03-switch-supervisor-external-callers.md)
+- [x] `ch01:t04` — Finalize Rust module strings and `pyproject.toml` ignores, rebuild with `make dev`, verify zero old paths, and pass Chapter 01 checks (tasks/t04-rust-strings-pyproject-and-verify.md)
 
 ### Chapter Check
 

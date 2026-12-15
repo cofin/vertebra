@@ -112,7 +112,7 @@ fn init_tracing() {
 /// Configure Python root logging from `VERTEBRA_LOG_*` while keeping handlers the app installed.
 #[cfg(feature = "python")]
 fn configure_embedded_python_logging(py: Python<'_>) {
-    let Ok(module) = py.import("vertebra.cli._logging") else {
+    let Ok(module) = py.import("vertebra.cli.logging_setup") else {
         return;
     };
     let configured = (|| -> PyResult<()> {

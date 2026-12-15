@@ -24,14 +24,15 @@ from vertebra._vertebra import (
     Response,
 )
 from vertebra.framework.middleware import NextHandler
-from vertebra.server import _mount_pipeline, responses
-from vertebra.server._asgi._queues import DEFAULT_STREAM_HIGH_WATERMARK
-from vertebra.server._asgi._runner import AsgiRunner
-from vertebra.server._exception_policy import ExceptionDispatchContext
-from vertebra.server._loops import EventLoopPool
-from vertebra.server._mount_pipeline import MiddlewareMountRunner, _StreamHolder
-from vertebra.server._mounts import _AsgiMountRunner
-from vertebra.server._wsgi._adapter import WsgiAdapter
+from vertebra.server import responses
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
+from vertebra.server.loops import EventLoopPool
+from vertebra.server.mounts import middleware as _mount_pipeline
+from vertebra.server.mounts.middleware import MiddlewareMountRunner, _StreamHolder
+from vertebra.server.mounts.spec import _AsgiMountRunner
+from vertebra.server.protocols.asgi.queues import DEFAULT_STREAM_HIGH_WATERMARK
+from vertebra.server.protocols.asgi.runner import AsgiRunner
+from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
 
 pytestmark = pytest.mark.anyio
 

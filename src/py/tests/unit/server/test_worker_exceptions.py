@@ -15,9 +15,9 @@ from vertebra.framework._router import get
 from vertebra.framework.app import Vertebra
 from vertebra.framework.htmx import HTMXResponse
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsException, ProblemDetailsPlugin
-from vertebra.server._exception_policy import handle_exception_sync
-from vertebra.server._handler_spec import HandlerSpec, compile_handler_table
-from vertebra.server._loops import EventLoopPool
+from vertebra.server.dispatch.exceptions import handle_exception_sync
+from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_table
+from vertebra.server.loops import EventLoopPool
 from vertebra.server.responses import _format_default_native_error
 from vertebra.server.responses import coercion as responses_mod
 from vertebra.server.worker import Worker

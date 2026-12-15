@@ -64,7 +64,7 @@ from vertebra.framework.security._policy import (
     AuthenticationMechanism,
     SecurityRuntimePlan,
 )
-from vertebra.server._guards import _compile_guard_plans
+from vertebra.server.dispatch.guards import _compile_guard_plans
 from vertebra.typing import Empty
 from vertebra.utils.serializers import encode_json, format_json, schema_components
 from vertebra.utils.type_guards import unwrap_type_alias

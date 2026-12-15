@@ -84,7 +84,7 @@ sources:
   resource: repo:src/rs/vertebra-py/src/response.rs::RawJsonResponse
   title: Immutable JSON and MessagePack response buffers
 - id: plan-status
-  resource: repo:src/py/vertebra/server/_handler_spec.py::_route_captures_response_status
+  resource: repo:src/py/vertebra/server/dispatch/handlers.py::_route_captures_response_status
   title: Route status capture at compilation
 - id: sql-native
   resource: repo:src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin
@@ -347,6 +347,6 @@ Provenance sources: [^src-extensions-sqlspec-init-py], [^src-extensions-sqlspec-
 [^alchemy-cache]: `src/py/vertebra/extensions/alchemy/cache.py` — Tagged cache values.
 [^driver-wire]: `src/py/vertebra/extensions/sqlspec/_driver/base.py::BaseSyncDriver` — Sync and async SQLSpec projections.
 [^raw-response]: `src/rs/vertebra-py/src/response.rs::RawJsonResponse` — Immutable JSON and MessagePack response buffers.
-[^plan-status]: `src/py/vertebra/server/_handler_spec.py::_route_captures_response_status` — Route status capture at compilation.
+[^plan-status]: `src/py/vertebra/server/dispatch/handlers.py::_route_captures_response_status` — Route status capture at compilation.
 [^sql-native]: `src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin` — Session acquisition, commit policy and teardown.
 [^scope-lifecycle]: `src/py/vertebra/framework/di/_context.py::DIContext` — Request-scoped cleanup and error handling.

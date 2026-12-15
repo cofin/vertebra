@@ -12,8 +12,8 @@ from urllib.parse import unquote
 import msgspec
 
 from vertebra.framework.security.websocket import WebSocketSecurityConfig, extract_websocket_handshake
-from vertebra.server._asgi._websocket import WebSocketHandshakeResult, run_asgi_websocket
-from vertebra.server._websocket_routes import WebSocketRouteApp, WebSocketRouter
+from vertebra.server.dispatch.websocket import WebSocketRouteApp, WebSocketRouter
+from vertebra.server.protocols.asgi._websocket import WebSocketHandshakeResult, run_asgi_websocket
 
 __all__ = (
     "CHUNK_FLAG_FINAL",

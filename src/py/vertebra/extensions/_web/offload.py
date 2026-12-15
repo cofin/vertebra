@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from vertebra.extensions._web.state import join_mount_path
-from vertebra.server._offload import (
+from vertebra.server.offload import (
     CompressionOffloadSpec,
     CorsOffloadSpec,
     OffloadPlan,

@@ -86,9 +86,9 @@ from vertebra.extensions.starlette.queues import (
 )
 from vertebra.framework.queues import MemoryQueueBackend, task
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
-from vertebra.server._channels import ChannelBus
-from vertebra.server._fastpath import attach_framework_fastpath
-from vertebra.server._fastpath_core import get_attached_fastpath
+from vertebra.server.channels import ChannelBus
+from vertebra.server.routing.compiled import get_attached_fastpath
+from vertebra.server.routing.direct import attach_framework_fastpath
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:

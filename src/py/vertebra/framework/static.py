@@ -20,7 +20,7 @@ from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework._negotiation import rank_accepted_encodings
 from vertebra.framework._plugins import InitPlugin
 from vertebra.framework._router import Route
-from vertebra.server._offload import StaticMountOffloadSpec
+from vertebra.server.offload import StaticMountOffloadSpec
 
 if TYPE_CHECKING:
     from vertebra.framework._config import AppConfig

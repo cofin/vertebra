@@ -6,7 +6,7 @@ title: "Create move-map.json and uncommitted AST/path rewrite script"
 description: "Author .agents/bundles/specs/python-module-layout/move-map.json with all 36 Chapter 01 module moves and implement the local git-ignored rewrite script in .agents/scratch/rewrite_layout.py."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on: []
@@ -38,6 +38,8 @@ tags:
   - python-layout
   - tooling
   - ast-rewrite
+completed_at: 2026-12-15T03:12:54Z
+blocked_reason: null
 ---
 
 # `ch01:t01` — Create `move-map.json` and uncommitted AST/path rewrite script
@@ -107,3 +109,5 @@ uv run --no-sync ruff check .agents/scratch/rewrite_layout.py
 ## Notes & Discoveries
 
 - `src/py/vertebra/server/` contains stale `__pycache__` files (`_responses.*.pyc`, `_route_matcher.*.pyc`) with no source `.py` files; only tracked `.py` source files appear in `move-map.json`.
+- `.agents/scratch/rewrite_layout.py` expects `SymbolEntry.importer_scope` values as `"outside:<pkg>"`, `"outside_package"`, `"inside:<pkg>"`, or `"<pkg>"` (outside `<pkg>`).
+- In `--dry-run` on the unmodified tree, `rewrite_layout.py` verified all 36 `ch01-server` source files exist and identified 218 files with pending rewrites across 2633 scanned files.

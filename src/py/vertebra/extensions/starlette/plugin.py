@@ -33,7 +33,7 @@ from vertebra.extensions.starlette.offload import (
 )
 from vertebra.extensions.starlette.openapi import mount_docs_routes
 from vertebra.extensions.starlette.router import RouterTable, extract_routes
-from vertebra.server._fastpath_core import set_attached_fastpath
+from vertebra.server.routing.compiled import set_attached_fastpath
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:

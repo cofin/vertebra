@@ -5,8 +5,8 @@ from pathlib import Path
 from typing import Any
 
 from vertebra._vertebra import WsgiEnviron, WsgiFileWrapper, WsgiInput, run_wsgi_callable
-from vertebra.server._wsgi._adapter import WsgiAdapter
-from vertebra.server._wsgi._frameworks import resolve_wsgi_file_wrapper
+from vertebra.server.protocols.wsgi._frameworks import resolve_wsgi_file_wrapper
+from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
 
 
 def test_wsgi_input_read_readline_readlines_and_iter() -> None:

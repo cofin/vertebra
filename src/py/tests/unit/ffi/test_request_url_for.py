@@ -9,8 +9,8 @@ import pytest
 from vertebra import Vertebra
 from vertebra._vertebra import Request, RequestBatch
 from vertebra.server import worker as worker_mod
-from vertebra.server._handler_spec import compile_handler_table
-from vertebra.server._loops import EventLoopPool
+from vertebra.server.dispatch.handlers import compile_handler_table
+from vertebra.server.loops import EventLoopPool
 from vertebra.server.worker import Worker
 
 
