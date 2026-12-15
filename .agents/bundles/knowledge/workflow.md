@@ -140,6 +140,8 @@ make core-wheel-check
 make db-conformance
 # Criterion postgres_native test mode + comparator tests (make postgres-bench for live run)
 make postgres-bench-check
+# Per-entry mypy over tools/benchmarks/external/ and offline external driver and submission contract tests
+make bench-external-check
 # Scan public docstrings (.pyi-only --check-overloads), check diagrams and CLI docs, build Zensical site, run postbuild, and verify artifacts
 make docs
 # make docs + live zensical serve HTTP 200 check (make docs-serve, make docs-clean, make docs-rust)
@@ -168,6 +170,8 @@ make build
 make bench-tools
 # make build + bench-run (also bench-run, bench-all, bench-all-run, bench-ft, rs-bench, bench-micro, bench-baseline [NAME=pre-refactor], bench-check [BASELINE=pre-refactor], bench-report)
 make bench
+# Run PostgreSQL SHM ablation benchmarks (pg-ablation targets, http_arena_db scenarios; BENCH_ARGS= to customize)
+make bench-pg-ablation
 # Run the core, HTTP (including static_serving) and PostgreSQL Criterion suites
 make rs-bench
 ```

@@ -128,6 +128,10 @@ pub struct ServerConfig {
     pub ws_mounts: Vec<WsMountConfig>,
     /// Optional Rust inbound Bearer JWKS verification offload configuration.
     pub jwks: Option<JwksConfig>,
+    /// Optional `Server` response header injected when handlers omit one.
+    pub server_header: Option<http::HeaderValue>,
+    /// Enable HTTP/1.1 `pipeline_flush` for pipelined response batching.
+    pub h1_pipeline_flush: bool,
 }
 
 /// Runtime topology for Vertebra.
@@ -247,6 +251,8 @@ impl Default for ServerConfig {
             ws_supported_subprotocols: Vec::new(),
             ws_mounts: Vec::new(),
             jwks: None,
+            server_header: None,
+            h1_pipeline_flush: false,
         }
     }
 }
@@ -663,6 +669,7 @@ impl ServerConfig {
         config.apply_trusted_proxies_env(|key| std::env::var(key).ok());
         config.apply_ws_env(|key| std::env::var(key).ok());
         config.apply_jwks_env(|key| std::env::var(key).ok());
+        config.apply_ingress_env(|key| std::env::var(key).ok());
         config.validate_stream_queue_depth()?;
         Ok(config)
     }
@@ -767,6 +774,32 @@ impl ServerConfig {
         }
         if let Some(raw) = get_env("VERTEBRA_WS_SUPPORTED_SUBPROTOCOLS") {
             self.ws_supported_subprotocols = parse_csv_env_list(&raw);
+        }
+    }
+
+    fn apply_ingress_env<F>(&mut self, get_env: F)
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(raw) = get_env("VERTEBRA_SERVER_HEADER") {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                self.server_header = None;
+            } else {
+                match http::HeaderValue::from_str(trimmed) {
+                    Ok(value) => self.server_header = Some(value),
+                    Err(_) => {
+                        eprintln!(
+                            "[vertebra] warning: ignoring invalid VERTEBRA_SERVER_HEADER value {trimmed:?}"
+                        );
+                        self.server_header = None;
+                    }
+                }
+            }
+        }
+        if let Some(raw) = get_env("VERTEBRA_H1_PIPELINE_FLUSH") {
+            self.h1_pipeline_flush =
+                matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true");
         }
     }
 

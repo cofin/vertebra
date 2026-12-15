@@ -220,6 +220,7 @@ def _shm_broker_env(
     total_budget: int = 40,
     *,
     extra_env: dict[str, str] | None = None,
+    append_dsn_param: bool = True,
 ) -> Callable[[], dict[str, str]]:
     """Build a lazy environment factory for SHM broker targets with DSN parity."""
 
@@ -234,7 +235,7 @@ def _shm_broker_env(
             env.update(extra_env)
         dsn = os.environ.get("VTB_BENCH_DB_DSN", "").strip()
         if dsn:
-            env["VTB_BENCH_DB_DSN"] = apply_shm_broker_dsn(dsn, broker_mode="shm_broker")
+            env["VTB_BENCH_DB_DSN"] = apply_shm_broker_dsn(dsn, broker_mode="shm_broker") if append_dsn_param else dsn
         return env
 
     return _factory
@@ -327,6 +328,7 @@ def _vtb_data(
     transport: str = "native",
     topology: Topology = Topology.EMBEDDED,
     broker: bool = False,
+    append_dsn_param: bool = True,
     category: str = "data",
     adapter: str = "none",
     extra_env: dict[str, str] | None = None,
@@ -337,7 +339,12 @@ def _vtb_data(
     )
     env: dict[str, str] | Callable[[], dict[str, str]]
     if broker:
-        env = _shm_broker_env(workers=4, total_budget=40, extra_env=extra_env)
+        env = _shm_broker_env(
+            workers=4,
+            total_budget=40,
+            extra_env=extra_env,
+            append_dsn_param=append_dsn_param,
+        )
     else:
         env = {**_VTB_DATA_4W_ENV, **(extra_env or {})}
     return _vtb(
@@ -1107,6 +1114,60 @@ ALL_TARGETS: dict[str, Target] = dict(
             adapter="advanced_alchemy-vanilla",
             extra_env={"VTB_BENCH_DB_ADAPTER": "advanced_alchemy", "VTB_BENCH_DB_ADAPTER_FLAVOR": "upstream"},
         ),
+        _vtb_data(
+            "vtb-data-shm-asyncpg-4w",
+            _DATA_NATIVE,
+            8171,
+            "Vertebra SHM data, upstream asyncpg driver, 4 workers per-worker pool",
+            topology=Topology.SHM,
+            category="pg-ablation",
+            adapter="asyncpg",
+            extra_env={"VTB_BENCH_DB_ADAPTER": "asyncpg", "VTB_BENCH_DB_ADAPTER_FLAVOR": "upstream"},
+        ),
+        _vtb_data(
+            "vtb-data-shm-psycopg-4w",
+            _DATA_NATIVE,
+            8172,
+            "Vertebra SHM data, upstream psycopg driver, 4 workers per-worker pool",
+            topology=Topology.SHM,
+            category="pg-ablation",
+            adapter="psycopg",
+            extra_env={"VTB_BENCH_DB_ADAPTER": "psycopg", "VTB_BENCH_DB_ADAPTER_FLAVOR": "upstream"},
+        ),
+        _vtb_data(
+            "vtb-data-sqlspec-asyncpg-4w",
+            _DATA_NATIVE,
+            8173,
+            "Vertebra SHM data, upstream SQLSpec AsyncpgConfig, 4 workers per-worker pool",
+            topology=Topology.SHM,
+            category="pg-ablation",
+            adapter="sqlspec-upstream",
+            extra_env={"VTB_BENCH_DB_ADAPTER": "sqlspec", "VTB_BENCH_DB_ADAPTER_FLAVOR": "upstream_asyncpg"},
+        ),
+        _vtb_data(
+            "vtb-data-sqlspec-asyncpg-shm-broker-4w",
+            _DATA_NATIVE,
+            8174,
+            "Vertebra SHM data, SQLSpec ProxyAsyncConfig (asyncpg), 4 workers SHM broker pool",
+            topology=Topology.SHM,
+            broker=True,
+            append_dsn_param=False,
+            category="pg-ablation",
+            adapter="sqlspec-asyncpg-shm",
+            extra_env={"VTB_BENCH_DB_ADAPTER": "sqlspec", "VTB_BENCH_DB_ADAPTER_FLAVOR": "upstream_asyncpg"},
+        ),
+        _vtb_data(
+            "vtb-data-sqlspec-psycopg-shm-broker-4w",
+            _DATA_NATIVE,
+            8175,
+            "Vertebra SHM data, SQLSpec ProxyAsyncConfig (psycopg), 4 workers SHM broker pool",
+            topology=Topology.SHM,
+            broker=True,
+            append_dsn_param=False,
+            category="pg-ablation",
+            adapter="sqlspec-psycopg-shm",
+            extra_env={"VTB_BENCH_DB_ADAPTER": "sqlspec", "VTB_BENCH_DB_ADAPTER_FLAVOR": "upstream_psycopg"},
+        ),
     ]
 )
 
@@ -1118,3 +1179,19 @@ DATA_BASELINE_TARGETS: list[str] = [name for name, t in ALL_TARGETS.items() if t
 DATA_FREETHREADED_TARGETS: list[str] = [name for name, t in ALL_TARGETS.items() if t.category == "data-freethreaded"]
 FRAMEWORK_TARGETS: list[str] = [name for name, t in ALL_TARGETS.items() if t.category == "framework-baseline"]
 GRPC_TARGETS: list[str] = [name for name, t in ALL_TARGETS.items() if t.category == "grpc"]
+PG_ABLATION_TARGETS: list[str] = [
+    "vtb-data-shm-native-4w",
+    "vtb-data-shm-native-4w-broker",
+    "vtb-data-shm-asyncpg-4w",
+    "vtb-data-shm-psycopg-4w",
+    "vtb-data-sqlspec-native-4w",
+    "vtb-data-sqlspec-shm-4w-broker",
+    "vtb-data-sqlspec-asyncpg-4w",
+    "vtb-data-sqlspec-asyncpg-shm-broker-4w",
+    "vtb-data-sqlspec-psycopg-shm-broker-4w",
+    "vtb-data-aa-native-4w",
+    "vtb-data-aa-shm-4w-broker",
+    "granian-asgi-data-stdlib",
+    "granian-asgi-data-sqlspec",
+    "granian-asgi-data-aa",
+]

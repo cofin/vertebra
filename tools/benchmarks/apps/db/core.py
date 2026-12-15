@@ -6,9 +6,15 @@ import threading
 import weakref
 from collections.abc import Mapping, Sequence
 from typing import Any, Final, Protocol, cast
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from tools.benchmarks.apps._data_backend import DataBackendConfig, WorldRow
+from tools.benchmarks.apps._data_backend import (
+    AsyncDbItem,
+    AsyncDbRating,
+    DataBackendConfig,
+    FortuneRow,
+    WorldRow,
+)
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.broker import (
     AsyncBrokerTransport,
@@ -16,6 +22,7 @@ from vertebra.extensions.broker import (
     SyncBrokerTransport,
 )
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import decode_json
 
 __all__ = (
     "POSTGRES_BENCH_INSTALL_HINT",
@@ -24,6 +31,8 @@ __all__ = (
     "build_world_driver",
     "ensure_task_context",
     "is_postgres_dsn",
+    "mapping_to_fortune_row",
+    "mapping_to_item_row",
     "mapping_to_world_row",
     "normalize_sqlite_target",
     "require_postgres_dsn",
@@ -31,6 +40,9 @@ __all__ = (
     "resolve_benchmark_broker",
     "resolve_broker_transports",
     "resolve_sync_broker_transport",
+    "strip_shm_broker_dsn",
+    "tuple_to_fortune_row",
+    "tuple_to_item_row",
     "tuple_to_world_row",
 )
 
@@ -53,6 +65,14 @@ class WorldDriver(Protocol):
         """Synchronously read and update multiple World rows."""
         ...
 
+    def fetch_fortunes_sync(self) -> list[FortuneRow]:
+        """Synchronously read all Fortune rows."""
+        ...
+
+    def query_items_sync(self, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
+        """Synchronously query up to ``limit`` items within ``[min_price, max_price]``."""
+        ...
+
     async def fetch_world_async(self, row_id: int) -> WorldRow:
         """Asynchronously read a single World row by primary key."""
         ...
@@ -63,6 +83,14 @@ class WorldDriver(Protocol):
 
     async def update_worlds_async(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
         """Asynchronously read and update multiple World rows."""
+        ...
+
+    async def fetch_fortunes_async(self) -> list[FortuneRow]:
+        """Asynchronously read all Fortune rows."""
+        ...
+
+    async def query_items_async(self, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
+        """Asynchronously query up to ``limit`` items within ``[min_price, max_price]``."""
         ...
 
     def close(self) -> None:
@@ -101,6 +129,24 @@ def require_postgres_dsn(dsn: str) -> str:
         )
         raise ValueError(msg)
     return cleaned
+
+
+def strip_shm_broker_dsn(dsn: str) -> str:
+    """Remove ``shm_broker`` query parameters from a DSN while preserving other query parameters."""
+    cleaned = dsn.strip()
+    if not cleaned or "?" not in cleaned:
+        return cleaned
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return cleaned
+    if not parsed.query:
+        return cleaned
+    pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    filtered = [(key, value) for key, value in pairs if key.lower() != "shm_broker"]
+    if len(filtered) == len(pairs):
+        return cleaned
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(filtered), parsed.fragment))
 
 
 def normalize_sqlite_target(raw_dsn: str) -> str:
@@ -154,6 +200,69 @@ def tuple_to_world_row(record: Sequence[int] | None, fallback_id: int) -> WorldR
     if record is None:
         return WorldRow(id=fallback_id, randomNumber=1)
     return WorldRow(id=int(record[0]), randomNumber=int(record[1]))
+
+
+def _parse_item_tags(raw_tags: Any) -> list[str]:
+    """Normalize a JSONB/JSON text payload or sequence of tags into ``list[str]``."""
+    if raw_tags is None:
+        return []
+    if isinstance(raw_tags, (bytes, bytearray, memoryview)):
+        raw_tags = bytes(raw_tags).decode("utf-8")
+    if isinstance(raw_tags, str):
+        stripped = raw_tags.strip()
+        if not stripped:
+            return []
+        decoded = decode_json(stripped)
+        if isinstance(decoded, list):
+            return [str(tag) for tag in decoded]
+        return [str(decoded)]
+    if isinstance(raw_tags, Sequence):
+        return [str(tag) for tag in raw_tags]
+    return [str(raw_tags)]
+
+
+def mapping_to_fortune_row(record: Mapping[str, Any]) -> FortuneRow:
+    """Convert a mapping row (``{"id": ..., "message": ...}``) to ``FortuneRow``."""
+    return FortuneRow(id=int(record["id"]), message=str(record["message"]))
+
+
+def tuple_to_fortune_row(record: Sequence[Any]) -> FortuneRow:
+    """Convert a positional ``(id, message)`` row sequence to ``FortuneRow``."""
+    return FortuneRow(id=int(record[0]), message=str(record[1]))
+
+
+def mapping_to_item_row(record: Mapping[str, Any]) -> AsyncDbItem:
+    """Convert a mapping row from the 9-column ``items`` table into ``AsyncDbItem``."""
+    return AsyncDbItem(
+        id=int(record["id"]),
+        name=str(record["name"]),
+        category=str(record["category"]),
+        price=int(record["price"]),
+        quantity=int(record["quantity"]),
+        active=bool(record["active"]),
+        tags=_parse_item_tags(record["tags"]),
+        rating=AsyncDbRating(
+            score=float(record["rating_score"]),
+            count=int(record["rating_count"]),
+        ),
+    )
+
+
+def tuple_to_item_row(record: Sequence[Any]) -> AsyncDbItem:
+    """Convert a 9-column positional ``items`` row sequence into ``AsyncDbItem``."""
+    return AsyncDbItem(
+        id=int(record[0]),
+        name=str(record[1]),
+        category=str(record[2]),
+        price=int(record[3]),
+        quantity=int(record[4]),
+        active=bool(record[5]),
+        tags=_parse_item_tags(record[6]),
+        rating=AsyncDbRating(
+            score=float(record[7]),
+            count=int(record[8]),
+        ),
+    )
 
 
 def _worker_broker_config(shm_name: str, *, pool_size: int) -> BrokerConfig:
@@ -257,6 +366,12 @@ def build_world_driver(config: DataBackendConfig, *, pool_size: int) -> WorldDri
         if adapter == "native":
             postgres_mod = ensure_module("tools.benchmarks.apps.db.postgres")
             return cast("WorldDriver", postgres_mod.PostgresWorldDriver(config, pool_size=pool_size))
+        if adapter == "asyncpg":
+            postgres_mod = ensure_module("tools.benchmarks.apps.db.postgres")
+            return cast("WorldDriver", postgres_mod.AsyncpgWorldDriver(config, pool_size=pool_size))
+        if adapter == "psycopg":
+            postgres_mod = ensure_module("tools.benchmarks.apps.db.postgres")
+            return cast("WorldDriver", postgres_mod.PsycopgAsyncWorldDriver(config, pool_size=pool_size))
         if adapter == "stdlib":
             postgres_mod = ensure_module("tools.benchmarks.apps.db.postgres")
             return cast("WorldDriver", postgres_mod.PsycopgWorldDriver(config, pool_size=pool_size))

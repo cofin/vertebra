@@ -6,12 +6,13 @@ memory and SQLite backends, real PostgreSQL and ORM/SQLSpec drivers, and
 free-threaded GIL enforcement.
 """
 
+import html
 import os
 import random
 import sys
 import tempfile
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
@@ -30,6 +31,7 @@ from vertebra.storage import (
     SyncObjectStore,
 )
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
     from tools.benchmarks.apps.db.core import WorldDriver
@@ -41,13 +43,20 @@ __all__ = (
     "VALID_DB_ADAPTER_FLAVORS",
     "VALID_DB_BACKENDS",
     "WORLD_ROW_COUNT",
+    "AsyncDbItem",
+    "AsyncDbRating",
+    "AsyncDbResponse",
     "DataBackend",
     "DataBackendConfig",
+    "FortuneRow",
+    "HelloMessage",
     "WorldRow",
     "assert_free_threaded_runtime",
     "clamp_query_count",
+    "encode_json_hello",
     "get_default_backend",
     "load_backend_config",
+    "render_fortunes_html",
     "resolve_pool_budget",
 )
 
@@ -55,10 +64,19 @@ WORLD_ROW_COUNT: Final[int] = 10_000
 JSON_HELLO_PAYLOAD: Final[bytes] = b'{"message":"Hello, World!"}'
 FORBIDDEN_STORAGE_BACKENDS: Final[frozenset[str]] = frozenset({"minio"})
 VALID_DB_BACKENDS: Final[frozenset[str]] = frozenset({"memory", "sqlite", "postgres"})
-VALID_DB_ADAPTERS: Final[frozenset[str]] = frozenset({"native", "sqlspec", "advanced_alchemy", "stdlib"})
-VALID_DB_ADAPTER_FLAVORS: Final[frozenset[str]] = frozenset({"vertebra", "upstream"})
+VALID_DB_ADAPTERS: Final[frozenset[str]] = frozenset(
+    {"native", "asyncpg", "psycopg", "sqlspec", "advanced_alchemy", "stdlib"}
+)
+VALID_DB_ADAPTER_FLAVORS: Final[frozenset[str]] = frozenset(
+    {"vertebra", "upstream", "upstream_asyncpg", "upstream_psycopg"}
+)
 _FORBIDDEN_STORAGE_ERROR: Final[str] = "MinIO is forbidden; use rustfs, floci_s3, floci_gcs, azurite, local, or memory"
 _TRUTHY_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+_RUNTIME_FORTUNE_MESSAGE: Final[str] = "Additional fortune added at request time."
+_FORTUNES_HTML_HEAD: Final[str] = (
+    "<!DOCTYPE html><html><head><title>Fortunes</title></head><body><table><tr><th>id</th><th>message</th></tr>"
+)
+_FORTUNES_HTML_TAIL: Final[str] = "</table></body></html>"
 
 
 class WorldRow(msgspec.Struct, frozen=True, gc=False):
@@ -66,6 +84,46 @@ class WorldRow(msgspec.Struct, frozen=True, gc=False):
 
     id: int
     randomNumber: int
+
+
+class HelloMessage(msgspec.Struct, frozen=True, gc=False):
+    """Immutable TechEmpower JSON hello payload."""
+
+    message: str = "Hello, World!"
+
+
+class FortuneRow(msgspec.Struct, frozen=True, gc=False):
+    """Immutable TechEmpower / HttpArena Fortune table row."""
+
+    id: int
+    message: str
+
+
+class AsyncDbRating(msgspec.Struct, frozen=True, gc=False):
+    """Nested item rating summary for ``/async-db`` benchmark responses."""
+
+    score: float
+    count: int
+
+
+class AsyncDbItem(msgspec.Struct, frozen=True):
+    """Immutable 9-column HttpArena ``items`` row with nested rating."""
+
+    id: int
+    name: str
+    category: str
+    price: int
+    quantity: int
+    active: bool
+    tags: list[str]
+    rating: AsyncDbRating
+
+
+class AsyncDbResponse(msgspec.Struct, frozen=True):
+    """Response envelope for the HttpArena ``/async-db`` benchmark route."""
+
+    items: list[AsyncDbItem]
+    count: int
 
 
 class DataBackendConfig(msgspec.Struct, frozen=True, gc=False):
@@ -85,6 +143,7 @@ class DataBackendConfig(msgspec.Struct, frozen=True, gc=False):
     broker_mode: str = "none"
     total_pool_budget: int = 40
     strict_free_threading: bool = False
+    server_header: str = ""
 
 
 def _parse_bool(raw: str | None) -> bool:
@@ -167,7 +226,23 @@ def load_backend_config(env: Mapping[str, str] | None = None) -> DataBackendConf
         broker_mode=broker_mode,
         total_pool_budget=_parse_positive_int(source.get("VTB_BENCH_TOTAL_POOL_BUDGET"), 40),
         strict_free_threading=_parse_bool(source.get("VERTEBRA_STRICT_FREE_THREADING")),
+        server_header=source.get("VTB_BENCH_SERVER_HEADER", "").strip(),
     )
+
+
+def encode_json_hello() -> bytes:
+    """Serialize a fresh ``HelloMessage`` payload per request for benchmark compliance."""
+    return encode_json_bytes(HelloMessage())
+
+
+def render_fortunes_html(rows: Sequence[FortuneRow]) -> bytes:
+    """Append the runtime fortune, sort ordinally by message, escape HTML, and encode UTF-8."""
+    all_rows = [*rows, FortuneRow(id=0, message=_RUNTIME_FORTUNE_MESSAGE)]
+    all_rows.sort(key=lambda row: row.message)
+    rendered_rows = "".join(
+        f"<tr><td>{row.id}</td><td>{html.escape(row.message, quote=True)}</td></tr>" for row in all_rows
+    )
+    return f"{_FORTUNES_HTML_HEAD}{rendered_rows}{_FORTUNES_HTML_TAIL}".encode()
 
 
 def resolve_pool_budget(workers: int, broker_mode: str, total_budget: int = 40) -> int:
@@ -250,6 +325,8 @@ class DataBackend:
         "_cache_lock",
         "_db_lock",
         "_driver",
+        "_memory_fortunes",
+        "_memory_items",
         "_memory_rows",
         "_rng_local",
         "_store_lock",
@@ -271,18 +348,26 @@ class DataBackend:
         self._rng_local = threading.local()
         self._cache: dict[int, WorldRow] = {}
         self._memory_rows: list[int] = []
+        self._memory_fortunes: list[FortuneRow] = []
+        self._memory_items: list[AsyncDbItem] = []
         self._driver: WorldDriver | None = None
         self._sync_store: SyncObjectStore | None = None
         self._async_store: AsyncObjectStore | None = None
         self._init_database()
 
     def _init_database(self) -> None:
-        """Initialize the configured database store with 10,000 World rows."""
+        """Initialize the configured database store with ``world``, ``fortune``, and ``items`` data."""
         backend = self.config.db_backend.strip().lower() or "memory"
         if backend == "memory":
             self._memory_rows = [
                 ((idx * 1_103_515_245 + 12_345) % WORLD_ROW_COUNT) + 1 for idx in range(WORLD_ROW_COUNT)
             ]
+            seed_mod = ensure_module("tools.benchmarks.apps.db.seed")
+            core_mod = ensure_module("tools.benchmarks.apps.db.core")
+            self._memory_fortunes = [
+                FortuneRow(id=row_id, message=message) for row_id, message in seed_mod.fortune_seed_rows(12)
+            ]
+            self._memory_items = [core_mod.tuple_to_item_row(row) for row in seed_mod.item_seed_rows(100)]
             return
         db_core = ensure_module("tools.benchmarks.apps.db.core")
         self._driver = db_core.build_world_driver(self.config, pool_size=self.pool_size)
@@ -449,6 +534,23 @@ class DataBackend:
             results.append(fetched)
         return results
 
+    def get_fortunes_sync(self) -> list[FortuneRow]:
+        """Synchronously fetch all Fortune rows."""
+        if self._driver is not None:
+            return self._driver.fetch_fortunes_sync()
+        with self._db_lock:
+            return list(self._memory_fortunes)
+
+    def query_items_sync(self, min_price: int = 0, max_price: int = 10_000, limit: int = 50) -> list[AsyncDbItem]:
+        """Synchronously query up to ``limit`` items within ``[min_price, max_price]``."""
+        resolved_limit = clamp_query_count(limit, default=50, maximum=50)
+        if min_price > max_price:
+            return []
+        if self._driver is not None:
+            return self._driver.query_items_sync(min_price, max_price, resolved_limit)
+        with self._db_lock:
+            return [item for item in self._memory_items if min_price <= item.price <= max_price][:resolved_limit]
+
     def get_object_sync(self, key: str) -> bytes | None:
         """Synchronously read an object payload by key, returning None when absent."""
         sync_store, _ = self._ensure_stores()
@@ -513,6 +615,21 @@ class DataBackend:
                 self._cache[row_id] = fetched
             results.append(fetched)
         return results
+
+    async def get_fortunes(self) -> list[FortuneRow]:
+        """Asynchronously fetch all Fortune rows."""
+        if self._driver is not None:
+            return await self._driver.fetch_fortunes_async()
+        return self.get_fortunes_sync()
+
+    async def query_items(self, min_price: int = 0, max_price: int = 10_000, limit: int = 50) -> list[AsyncDbItem]:
+        """Asynchronously query up to ``limit`` items within ``[min_price, max_price]``."""
+        resolved_limit = clamp_query_count(limit, default=50, maximum=50)
+        if min_price > max_price:
+            return []
+        if self._driver is not None:
+            return await self._driver.query_items_async(min_price, max_price, resolved_limit)
+        return self.query_items_sync(min_price, max_price, resolved_limit)
 
     async def get_object(self, key: str) -> bytes | None:
         """Asynchronously read an object payload by key, returning None when absent."""

@@ -5,11 +5,13 @@ native ``Vertebra`` router backed by the shared ``DataBackend``.
 """
 
 from tools.benchmarks.apps._data_backend import (
-    JSON_HELLO_PAYLOAD,
+    AsyncDbResponse,
     DataBackend,
     assert_free_threaded_runtime,
     clamp_query_count,
+    encode_json_hello,
     get_default_backend,
+    render_fortunes_html,
 )
 from vertebra._vertebra import Response
 from vertebra.framework.app import Vertebra
@@ -18,9 +20,24 @@ from vertebra.utils.serializers import encode_json_bytes
 
 __all__ = ("create_native_data_app", "native_data_app")
 
-_JSON_HEADERS: list[tuple[str, str]] = [("content-type", "application/json")]
-_TEXT_HEADERS: list[tuple[str, str]] = [("content-type", "text/plain")]
-_BINARY_HEADERS: list[tuple[str, str]] = [("content-type", "application/octet-stream")]
+
+def _build_headers(content_type: str, server_header: str) -> list[tuple[str, str]]:
+    """Build response header pairs with an optional ``Server`` header."""
+    headers: list[tuple[str, str]] = [("content-type", content_type)]
+    if server_header:
+        headers.append(("server", server_header))
+    return headers
+
+
+def _parse_int_param(primary: str | None, fallback: str | None, default: int) -> int:
+    """Parse an integer query parameter with fallback key and default."""
+    raw = primary if primary is not None and primary.strip() != "" else fallback
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
 
 
 def create_native_data_app(backend: DataBackend | None = None) -> Vertebra:
@@ -35,6 +52,11 @@ def create_native_data_app(backend: DataBackend | None = None) -> Vertebra:
         health endpoints plus a free-threading startup check.
     """
     resolved_backend = get_default_backend() if backend is None else backend
+    server_header = resolved_backend.config.server_header.strip()
+    json_headers = _build_headers("application/json", server_header)
+    text_headers = _build_headers("text/plain", server_header)
+    html_headers = _build_headers("text/html; charset=utf-8", server_header)
+    binary_headers = _build_headers("application/octet-stream", server_header)
     app = Vertebra()
 
     @app.on_startup
@@ -45,53 +67,79 @@ def create_native_data_app(backend: DataBackend | None = None) -> Vertebra:
     @app.get("/json")
     def json_endpoint() -> Response:
         """Return the TechEmpower JSON hello payload."""
-        return Response(200, JSON_HELLO_PAYLOAD, _JSON_HEADERS)
+        return Response(200, encode_json_hello(), json_headers)
+
+    @app.get("/plaintext")
+    def plaintext_endpoint() -> Response:
+        """Return the TechEmpower plaintext payload."""
+        return Response(200, b"Hello, World!", text_headers)
 
     @app.get("/db")
     async def db_endpoint() -> Response:
         """Return a single randomly selected World row as JSON."""
         row = await resolved_backend.get_world()
-        return Response(200, encode_json_bytes(row), _JSON_HEADERS)
+        return Response(200, encode_json_bytes(row), json_headers)
 
     @app.get("/queries")
     async def queries_endpoint(queries: str | None = None) -> Response:
         """Return ``queries`` randomly selected World rows as JSON."""
         count = clamp_query_count(queries)
         rows = await resolved_backend.get_worlds(count)
-        return Response(200, encode_json_bytes(rows), _JSON_HEADERS)
+        return Response(200, encode_json_bytes(rows), json_headers)
 
     @app.get("/updates")
     async def updates_endpoint(queries: str | None = None) -> Response:
         """Read and update ``queries`` random World rows and return them as JSON."""
         count = clamp_query_count(queries)
         rows = await resolved_backend.update_worlds(count)
-        return Response(200, encode_json_bytes(rows), _JSON_HEADERS)
+        return Response(200, encode_json_bytes(rows), json_headers)
 
     @app.get("/cached-queries")
     async def cached_queries_endpoint(count: str | None = None) -> Response:
         """Return ``count`` cached World rows as JSON."""
         resolved_count = clamp_query_count(count)
         rows = await resolved_backend.get_cached_worlds(resolved_count)
-        return Response(200, encode_json_bytes(rows), _JSON_HEADERS)
+        return Response(200, encode_json_bytes(rows), json_headers)
+
+    @app.get("/fortunes")
+    async def fortunes_endpoint() -> Response:
+        """Return the TechEmpower / HttpArena Fortunes HTML table."""
+        rows = await resolved_backend.get_fortunes()
+        return Response(200, render_fortunes_html(rows), html_headers)
+
+    @app.get("/async-db")
+    async def async_db_endpoint(
+        min: str | None = None,
+        max: str | None = None,
+        min_price: str | None = None,
+        max_price: str | None = None,
+        limit: str | None = None,
+    ) -> Response:
+        """Query filtered catalog items and return an ``{items, count}`` JSON response."""
+        resolved_min = _parse_int_param(min, min_price, 0)
+        resolved_max = _parse_int_param(max, max_price, 10_000)
+        resolved_limit = clamp_query_count(limit, default=50, maximum=50)
+        items = await resolved_backend.query_items(resolved_min, resolved_max, resolved_limit)
+        return Response(200, encode_json_bytes(AsyncDbResponse(items=items, count=len(items))), json_headers)
 
     @app.get("/object/{key}")
     async def get_object_endpoint(key: str) -> Response:
         """Fetch an object payload by key or return HTTP 404 when absent."""
         payload = await resolved_backend.get_object(key)
         if payload is None:
-            return Response(404, b"Not Found", _TEXT_HEADERS)
-        return Response(200, payload, _BINARY_HEADERS)
+            return Response(404, b"Not Found", text_headers)
+        return Response(200, payload, binary_headers)
 
     @app.put("/object/{key}")
     async def put_object_endpoint(key: FromPath[str], body: RequestBody[bytes] = b"") -> Response:
         """Store an object payload by key and return its persisted byte length."""
         size = await resolved_backend.put_object(key, body)
-        return Response(200, encode_json_bytes({"key": key, "size": size}), _JSON_HEADERS)
+        return Response(200, encode_json_bytes({"key": key, "size": size}), json_headers)
 
     @app.get("/health")
     def health_endpoint() -> Response:
         """Return a lightweight readiness payload."""
-        return Response(200, b"ok", _TEXT_HEADERS)
+        return Response(200, b"ok", text_headers)
 
     return app
 

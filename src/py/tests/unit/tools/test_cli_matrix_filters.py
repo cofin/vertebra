@@ -11,9 +11,12 @@ from tools.benchmarks import cli as bench_cli
 from tools.benchmarks.runner import BrokerHostHook
 from tools.benchmarks.scenarios import (
     DATA_SCENARIOS,
+    FORTUNE_SCENARIOS,
     GRPC_NATIVE_SCENARIOS,
     GRPC_SCENARIOS,
+    HTTP_ARENA_DB_SCENARIOS,
     STORAGE_SCENARIOS,
+    TFB_FULL_SCENARIOS,
 )
 from tools.benchmarks.targets import (
     ALL_TARGETS,
@@ -21,6 +24,7 @@ from tools.benchmarks.targets import (
     DATA_TARGETS,
     FRAMEWORK_TARGETS,
     GRPC_TARGETS,
+    PG_ABLATION_TARGETS,
 )
 
 if TYPE_CHECKING:
@@ -414,3 +418,111 @@ def test_run_dispatches_grpc_scenario_to_ghz_driver(
     assert row["load_mode"] == "closed_loop"
     assert row["target_rps"] is None
     assert row["gil_enabled"] is True
+
+
+def test_cli_resolves_pg_ablation_and_external_scenarios(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: "Path",
+) -> None:
+    """Verify CLI resolves pg-ablation targets, new scenario presets, and clean SQLSpec SHM proxy DSN."""
+    assert bench_cli._resolve_targets("pg-ablation") == PG_ABLATION_TARGETS
+    assert bench_cli._resolve_scenarios("fortunes") == FORTUNE_SCENARIOS
+    assert bench_cli._resolve_scenarios("async_db") == ["async_db"]
+    assert bench_cli._resolve_scenarios("http_arena_db") == HTTP_ARENA_DB_SCENARIOS
+    assert bench_cli._resolve_scenarios("tfb_full") == TFB_FULL_SCENARIOS
+
+    shm_broker_targets = bench_cli.filter_targets(PG_ABLATION_TARGETS, broker_mode="shm_broker")
+    assert "vtb-data-sqlspec-asyncpg-shm-broker-4w" in shm_broker_targets
+    assert "vtb-data-sqlspec-psycopg-shm-broker-4w" in shm_broker_targets
+    assert "vtb-data-shm-asyncpg-4w" not in shm_broker_targets
+    assert "vtb-data-shm-psycopg-4w" not in shm_broker_targets
+    assert "vtb-data-sqlspec-asyncpg-4w" not in shm_broker_targets
+
+    runner = CliRunner(env={"COLUMNS": "160"})
+    list_res = runner.invoke(bench_cli.cli, ["list-scenarios"])
+    assert list_res.exit_code == 0, list_res.output
+    assert "fortunes" in list_res.output
+    assert "http_arena_db" in list_res.output
+    assert "tfb_full" in list_res.output
+
+    captured_runner_envs: list[dict[str, str]] = []
+    captured_hooks: list[Sequence[Any] | None] = []
+    oha_urls: list[str] = []
+
+    class FakeServerRunner:
+        def __init__(
+            self,
+            cmd: list[str],
+            host: str = "127.0.0.1",
+            port: int = 8000,
+            env: dict[str, str] | None = None,
+            hooks: "Sequence[Any] | None" = None,
+        ) -> None:
+            self.cmd = cmd
+            self.host = host
+            self.port = port
+            captured_runner_envs.append(dict(env or {}))
+            captured_hooks.append(hooks)
+
+        def __enter__(self) -> "FakeServerRunner":
+            return self
+
+        def __exit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc_val: BaseException | None,
+            exc_tb: "TracebackType | None",
+        ) -> None:
+            return None
+
+    class FakeOhaRunner:
+        def __init__(self, url: str, **_kwargs: Any) -> None:
+            oha_urls.append(url)
+
+        def run(self) -> dict[str, Any]:
+            return _fake_metrics()
+
+    class FakeStore:
+        def create_run(self, note: str = "") -> str:
+            return "run-pg-ablation"
+
+        def insert_result(self, run_id: str, result: dict[str, Any]) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    clean_dsn = "postgres://user:test-token-placeholder@127.0.0.1:5432/bench"
+    monkeypatch.setenv("VTB_BENCH_DB_DSN", clean_dsn)
+    monkeypatch.setattr(bench_cli, "ServerRunner", FakeServerRunner)
+    monkeypatch.setattr(bench_cli, "OhaRunner", FakeOhaRunner)
+    monkeypatch.setattr(bench_cli, "BenchmarkStore", FakeStore)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+
+    out_jsonl = tmp_path / "pg_ablation.jsonl"
+    run_res = runner.invoke(
+        bench_cli.cli,
+        [
+            "run",
+            "-t",
+            "vtb-data-sqlspec-asyncpg-shm-broker-4w",
+            "-s",
+            "async_db",
+            "-d",
+            "1",
+            "-c",
+            "8",
+            "-w",
+            "0",
+            "-o",
+            str(out_jsonl),
+        ],
+    )
+    assert run_res.exit_code == 0, run_res.output
+    assert len(captured_hooks) == 1
+    assert captured_hooks[0] is not None
+    assert isinstance(captured_hooks[0][0], BrokerHostHook)
+    assert captured_runner_envs[0]["VTB_BENCH_BROKER_MODE"] == "shm_broker"
+    assert captured_runner_envs[0]["VTB_BENCH_DB_DSN"] == clean_dsn
+    assert "?shm_broker=true" not in captured_runner_envs[0]["VTB_BENCH_DB_DSN"]
+    assert oha_urls == ["http://127.0.0.1:8174/async-db?min=10&max=50&limit=50"]

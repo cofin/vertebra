@@ -1,0 +1,20 @@
+{
+  "display_name": "Vertebra gRPC",
+  "language": "Python",
+  "engine": "vertebra-http",
+  "type": "emerging",
+  "mode": "standard",
+  "description": "Vertebra unary protobuf gRPC entry serving benchmark.BenchmarkService/GetSum via GrpcServiceRegistry.",
+  "repo": "https://github.com/cofin/vertebra",
+  "enabled": true,
+  "spec": [
+    "h2"
+  ],
+  "maintainers": [
+    "cofin"
+  ],
+  "tests": [
+    "unary-grpc",
+    "unary-grpc-tls"
+  ]
+}

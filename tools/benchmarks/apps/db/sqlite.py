@@ -10,20 +10,35 @@ from typing import Any, Final
 
 from tools.benchmarks.apps._data_backend import (
     WORLD_ROW_COUNT,
+    AsyncDbItem,
     DataBackendConfig,
+    FortuneRow,
     WorldRow,
+    clamp_query_count,
 )
 from tools.benchmarks.apps.db.core import (
     _LoopInitLocks,
+    mapping_to_fortune_row,
+    mapping_to_item_row,
     mapping_to_world_row,
     normalize_sqlite_target,
+    tuple_to_fortune_row,
+    tuple_to_item_row,
     tuple_to_world_row,
 )
 from tools.benchmarks.apps.db.seed import (
+    _SQLITE_COUNT_FORTUNE_SQL,
+    _SQLITE_COUNT_ITEMS_SQL,
     _SQLITE_COUNT_WORLD_SQL,
+    _SQLITE_CREATE_FORTUNE_SQL,
+    _SQLITE_CREATE_ITEMS_SQL,
     _SQLITE_CREATE_WORLD_SQL,
+    _SQLITE_INSERT_FORTUNE_SQL,
+    _SQLITE_INSERT_ITEMS_SQL,
     _SQLITE_INSERT_WORLD_SQL,
     _seed_sqlite_connection_inline,
+    fortune_seed_rows,
+    item_seed_rows,
     world_seed_rows,
 )
 from vertebra.db.adapters.sqlite import (
@@ -41,6 +56,19 @@ __all__ = (
 
 _SQLITE_SELECT_WORLD_SQL: Final[str] = "SELECT id, randomnumber FROM world WHERE id = ?"
 _SQLITE_UPDATE_WORLD_SQL: Final[str] = "UPDATE world SET randomnumber = ? WHERE id = ?"
+_SQLITE_SELECT_FORTUNES_SQL: Final[str] = "SELECT id, message FROM fortune"
+_SQLITE_SELECT_ITEMS_SQL: Final[str] = (
+    "SELECT id, name, category, price, quantity, active, tags, rating_score, rating_count "
+    "FROM items WHERE price BETWEEN ? AND ? ORDER BY id LIMIT ?"
+)
+
+
+def _sqlite_item_seed_params() -> list[tuple[int, str, str, int, int, int, str, float, int]]:
+    """Convert ``item_seed_rows`` booleans to SQLite integer flags."""
+    return [
+        (row_id, name, category, price, quantity, int(active), tags, rating_score, rating_count)
+        for row_id, name, category, price, quantity, active, tags, rating_score, rating_count in item_seed_rows()
+    ]
 
 
 class SQLiteWorldDriver:
@@ -66,31 +94,55 @@ class SQLiteWorldDriver:
 
     def _seed_native_sync(self, driver: SyncSQLiteDriver) -> None:
         driver.execute(_SQLITE_CREATE_WORLD_SQL)
-        existing = int(driver.select_value(_SQLITE_COUNT_WORLD_SQL))
-        if existing < WORLD_ROW_COUNT:
-            driver.execute("BEGIN")
-            try:
+        driver.execute(_SQLITE_CREATE_FORTUNE_SQL)
+        driver.execute(_SQLITE_CREATE_ITEMS_SQL)
+        existing_world = int(driver.select_value(_SQLITE_COUNT_WORLD_SQL))
+        existing_fortunes = int(driver.select_value(_SQLITE_COUNT_FORTUNE_SQL))
+        existing_items = int(driver.select_value(_SQLITE_COUNT_ITEMS_SQL))
+        if existing_world >= WORLD_ROW_COUNT and existing_fortunes >= 12 and existing_items >= 100:
+            return
+        driver.execute("BEGIN")
+        try:
+            if existing_world < WORLD_ROW_COUNT:
                 for row_id, random_num in world_seed_rows():
                     driver.execute(_SQLITE_INSERT_WORLD_SQL, (row_id, random_num))
-                driver.execute("COMMIT")
-            except BaseException:
-                with contextlib.suppress(DatabaseError, RuntimeError):
-                    driver.execute("ROLLBACK")
-                raise
+            if existing_fortunes < 12:
+                for row_id, message in fortune_seed_rows():
+                    driver.execute(_SQLITE_INSERT_FORTUNE_SQL, (row_id, message))
+            if existing_items < 100:
+                for item_row in _sqlite_item_seed_params():
+                    driver.execute(_SQLITE_INSERT_ITEMS_SQL, item_row)
+            driver.execute("COMMIT")
+        except BaseException:
+            with contextlib.suppress(DatabaseError, RuntimeError):
+                driver.execute("ROLLBACK")
+            raise
 
     async def _seed_native_async(self, driver: AsyncSQLiteDriver) -> None:
         await driver.execute(_SQLITE_CREATE_WORLD_SQL)
-        existing = int(await driver.select_value(_SQLITE_COUNT_WORLD_SQL))
-        if existing < WORLD_ROW_COUNT:
-            await driver.execute("BEGIN")
-            try:
+        await driver.execute(_SQLITE_CREATE_FORTUNE_SQL)
+        await driver.execute(_SQLITE_CREATE_ITEMS_SQL)
+        existing_world = int(await driver.select_value(_SQLITE_COUNT_WORLD_SQL))
+        existing_fortunes = int(await driver.select_value(_SQLITE_COUNT_FORTUNE_SQL))
+        existing_items = int(await driver.select_value(_SQLITE_COUNT_ITEMS_SQL))
+        if existing_world >= WORLD_ROW_COUNT and existing_fortunes >= 12 and existing_items >= 100:
+            return
+        await driver.execute("BEGIN")
+        try:
+            if existing_world < WORLD_ROW_COUNT:
                 for row_id, random_num in world_seed_rows():
                     await driver.execute(_SQLITE_INSERT_WORLD_SQL, (row_id, random_num))
-                await driver.execute("COMMIT")
-            except BaseException:
-                with contextlib.suppress(DatabaseError, RuntimeError):
-                    await driver.execute("ROLLBACK")
-                raise
+            if existing_fortunes < 12:
+                for row_id, message in fortune_seed_rows():
+                    await driver.execute(_SQLITE_INSERT_FORTUNE_SQL, (row_id, message))
+            if existing_items < 100:
+                for item_row in _sqlite_item_seed_params():
+                    await driver.execute(_SQLITE_INSERT_ITEMS_SQL, item_row)
+            await driver.execute("COMMIT")
+        except BaseException:
+            with contextlib.suppress(DatabaseError, RuntimeError):
+                await driver.execute("ROLLBACK")
+            raise
 
     async def _ensure_async_driver(self) -> AsyncSQLiteDriver:
         loop = asyncio.get_running_loop()
@@ -135,6 +187,19 @@ class SQLiteWorldDriver:
                 raise
         return updated
 
+    def fetch_fortunes_sync(self) -> list[FortuneRow]:
+        with self._sync_lock:
+            recs = self._sync_driver.select(_SQLITE_SELECT_FORTUNES_SQL)
+        return [mapping_to_fortune_row(rec) for rec in recs]
+
+    def query_items_sync(self, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
+        resolved_limit = clamp_query_count(limit, default=50, maximum=50)
+        if min_price > max_price:
+            return []
+        with self._sync_lock:
+            recs = self._sync_driver.select(_SQLITE_SELECT_ITEMS_SQL, (min_price, max_price, resolved_limit))
+        return [mapping_to_item_row(rec) for rec in recs]
+
     async def fetch_world_async(self, row_id: int) -> WorldRow:
         driver = await self._ensure_async_driver()
         rec = await driver.select_one(_SQLITE_SELECT_WORLD_SQL, (row_id,))
@@ -156,6 +221,19 @@ class SQLiteWorldDriver:
             await driver.execute(_SQLITE_UPDATE_WORLD_SQL, (new_value, row_id))
             updated.append(WorldRow(id=row_id, randomNumber=new_value))
         return updated
+
+    async def fetch_fortunes_async(self) -> list[FortuneRow]:
+        driver = await self._ensure_async_driver()
+        recs = await driver.select(_SQLITE_SELECT_FORTUNES_SQL)
+        return [mapping_to_fortune_row(rec) for rec in recs]
+
+    async def query_items_async(self, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
+        resolved_limit = clamp_query_count(limit, default=50, maximum=50)
+        if min_price > max_price:
+            return []
+        driver = await self._ensure_async_driver()
+        recs = await driver.select(_SQLITE_SELECT_ITEMS_SQL, (min_price, max_price, resolved_limit))
+        return [mapping_to_item_row(rec) for rec in recs]
 
     def close(self) -> None:
         with self._sync_lock:
@@ -220,11 +298,25 @@ class Sqlite3WorldDriver:
                 await conn.execute("PRAGMA busy_timeout = 5000")
             else:
                 await conn.execute(_SQLITE_CREATE_WORLD_SQL)
+                await conn.execute(_SQLITE_CREATE_FORTUNE_SQL)
+                await conn.execute(_SQLITE_CREATE_ITEMS_SQL)
+                dirty = False
                 async with conn.execute(_SQLITE_COUNT_WORLD_SQL) as cur:
                     row = await cur.fetchone()
-                existing_count = int(row[0]) if row is not None else 0
-                if existing_count < WORLD_ROW_COUNT:
+                if (int(row[0]) if row is not None else 0) < WORLD_ROW_COUNT:
                     await conn.executemany(_SQLITE_INSERT_WORLD_SQL, world_seed_rows())
+                    dirty = True
+                async with conn.execute(_SQLITE_COUNT_FORTUNE_SQL) as cur:
+                    row = await cur.fetchone()
+                if (int(row[0]) if row is not None else 0) < 12:
+                    await conn.executemany(_SQLITE_INSERT_FORTUNE_SQL, fortune_seed_rows())
+                    dirty = True
+                async with conn.execute(_SQLITE_COUNT_ITEMS_SQL) as cur:
+                    row = await cur.fetchone()
+                if (int(row[0]) if row is not None else 0) < 100:
+                    await conn.executemany(_SQLITE_INSERT_ITEMS_SQL, item_seed_rows())
+                    dirty = True
+                if dirty:
                     await conn.commit()
             self._async_conns[loop] = conn
             return conn
@@ -251,6 +343,19 @@ class Sqlite3WorldDriver:
             self._sync_conn.commit()
         return updated
 
+    def fetch_fortunes_sync(self) -> list[FortuneRow]:
+        with self._sync_lock:
+            recs = self._sync_conn.execute(_SQLITE_SELECT_FORTUNES_SQL).fetchall()
+        return [tuple_to_fortune_row(rec) for rec in recs]
+
+    def query_items_sync(self, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
+        resolved_limit = clamp_query_count(limit, default=50, maximum=50)
+        if min_price > max_price:
+            return []
+        with self._sync_lock:
+            recs = self._sync_conn.execute(_SQLITE_SELECT_ITEMS_SQL, (min_price, max_price, resolved_limit)).fetchall()
+        return [tuple_to_item_row(rec) for rec in recs]
+
     async def fetch_world_async(self, row_id: int) -> WorldRow:
         conn = await self._ensure_async_conn()
         async with conn.execute(_SQLITE_SELECT_WORLD_SQL, (row_id,)) as cur:
@@ -276,6 +381,21 @@ class Sqlite3WorldDriver:
             updated.append(WorldRow(id=row_id, randomNumber=new_value))
         await conn.commit()
         return updated
+
+    async def fetch_fortunes_async(self) -> list[FortuneRow]:
+        conn = await self._ensure_async_conn()
+        async with conn.execute(_SQLITE_SELECT_FORTUNES_SQL) as cur:
+            recs = await cur.fetchall()
+        return [tuple_to_fortune_row(rec) for rec in recs]
+
+    async def query_items_async(self, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
+        resolved_limit = clamp_query_count(limit, default=50, maximum=50)
+        if min_price > max_price:
+            return []
+        conn = await self._ensure_async_conn()
+        async with conn.execute(_SQLITE_SELECT_ITEMS_SQL, (min_price, max_price, resolved_limit)) as cur:
+            recs = await cur.fetchall()
+        return [tuple_to_item_row(rec) for rec in recs]
 
     def close(self) -> None:
         with self._sync_lock:

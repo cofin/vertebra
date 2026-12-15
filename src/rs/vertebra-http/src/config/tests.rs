@@ -1190,3 +1190,157 @@ fn apply_offload_json_and_env_parse_jwks_config() {
     assert_eq!(env_jwks.claims_header, "x-custom-claims");
     assert_eq!(env_jwks.static_jwks_json.as_deref(), Some(r#"{"keys":[]}"#));
 }
+
+#[test]
+fn server_header_and_h1_pipeline_flush_defaults_and_env_parsing() {
+    let default_cfg = ServerConfig::default();
+    assert!(default_cfg.server_header.is_none());
+    assert!(!default_cfg.h1_pipeline_flush);
+
+    let mut cfg = ServerConfig::default();
+    cfg.apply_ingress_env(|key| match key {
+        "VERTEBRA_SERVER_HEADER" => Some("  vertebra  ".to_string()),
+        "VERTEBRA_H1_PIPELINE_FLUSH" => Some("1".to_string()),
+        _ => None,
+    });
+    assert_eq!(
+        cfg.server_header.as_ref().and_then(|v| v.to_str().ok()),
+        Some("vertebra")
+    );
+    assert!(cfg.h1_pipeline_flush);
+
+    for invalid in ["", "   ", "vertebra\r\nX-Evil: 1", "bad\x07val", "vért"] {
+        let mut invalid_cfg = ServerConfig {
+            server_header: Some(http::HeaderValue::from_static("vertebra")),
+            ..ServerConfig::default()
+        };
+        invalid_cfg.apply_ingress_env(|key| match key {
+            "VERTEBRA_SERVER_HEADER" => Some(invalid.to_string()),
+            "VERTEBRA_H1_PIPELINE_FLUSH" => Some("false".to_string()),
+            _ => None,
+        });
+        assert!(
+            invalid_cfg.server_header.is_none(),
+            "expected None for {invalid:?}"
+        );
+        assert!(!invalid_cfg.h1_pipeline_flush);
+    }
+}
+
+#[test]
+fn apply_server_header_injects_only_when_configured_and_absent() {
+    let configured = http::HeaderValue::from_static("vertebra");
+
+    let mut empty_headers = http::HeaderMap::new();
+    crate::response::apply_server_header(&mut empty_headers, None);
+    assert!(!empty_headers.contains_key(http::header::SERVER));
+
+    crate::response::apply_server_header(&mut empty_headers, Some(&configured));
+    assert_eq!(empty_headers[http::header::SERVER], "vertebra");
+
+    let mut handler_headers = http::HeaderMap::new();
+    handler_headers.insert(
+        http::header::SERVER,
+        http::HeaderValue::from_static("custom-handler"),
+    );
+    crate::response::apply_server_header(&mut handler_headers, Some(&configured));
+    assert_eq!(handler_headers[http::header::SERVER], "custom-handler");
+}
+
+#[tokio::test]
+async fn dispatch_request_injects_server_header_on_error_and_routed_responses() {
+    use crate::batcher::PendingResponse;
+    use crate::dispatcher::Dispatcher;
+    use crate::response::handle_buffered;
+    use crate::routing::{RouteTable, Router};
+    use crate::server::ServerState;
+    use bytes::Bytes;
+    use std::sync::Arc;
+
+    let mut table = RouteTable::new();
+    table.insert("GET", "/hello");
+    let router = Arc::new(Router::from_table(table).unwrap());
+    let (dispatcher, _) = Dispatcher::new_direct(8);
+    let dispatcher = Arc::new(dispatcher);
+    let (collector_tx, mut collector_rx) = tokio::sync::mpsc::channel(8);
+
+    let default_state = Arc::new(ServerState::new(
+        Arc::clone(&router),
+        Arc::clone(&dispatcher),
+        Arc::new(ServerConfig::default()),
+        vec![collector_tx.clone()],
+    ));
+    let default_404 = handle_buffered(
+        hyper::Request::get("/missing")
+            .body(Bytes::new())
+            .expect("request"),
+        default_state,
+    )
+    .await
+    .unwrap();
+    assert_eq!(default_404.status(), http::StatusCode::NOT_FOUND);
+    assert!(!default_404.headers().contains_key(http::header::SERVER));
+
+    let state = Arc::new(ServerState::new(
+        router,
+        dispatcher,
+        Arc::new(ServerConfig {
+            server_header: Some(http::HeaderValue::from_static("vertebra")),
+            ..ServerConfig::default()
+        }),
+        vec![collector_tx],
+    ));
+
+    let error_resp = handle_buffered(
+        hyper::Request::get("/missing")
+            .body(Bytes::new())
+            .expect("request"),
+        Arc::clone(&state),
+    )
+    .await
+    .unwrap();
+    assert_eq!(error_resp.status(), http::StatusCode::NOT_FOUND);
+    assert_eq!(error_resp.headers()[http::header::SERVER], "vertebra");
+
+    let task = tokio::spawn(handle_buffered(
+        hyper::Request::get("/hello")
+            .body(Bytes::new())
+            .expect("request"),
+        Arc::clone(&state),
+    ));
+    let pending = collector_rx.recv().await.expect("routed request");
+    pending
+        .reply
+        .send(PendingResponse::unary(
+            200,
+            Bytes::new(),
+            Bytes::from_static(b"ok"),
+        ))
+        .unwrap();
+    let routed_resp = task.await.unwrap().unwrap();
+    assert_eq!(routed_resp.status(), http::StatusCode::OK);
+    assert_eq!(routed_resp.headers()[http::header::SERVER], "vertebra");
+
+    let raw_headers =
+        vertebra_core::transport::encode_headers_compact(&[("server", "handler-server")]);
+    let override_task = tokio::spawn(handle_buffered(
+        hyper::Request::get("/hello")
+            .body(Bytes::new())
+            .expect("request"),
+        state,
+    ));
+    let pending_override = collector_rx.recv().await.expect("routed override");
+    pending_override
+        .reply
+        .send(PendingResponse::unary(
+            200,
+            Bytes::from(raw_headers),
+            Bytes::from_static(b"ok"),
+        ))
+        .unwrap();
+    let override_resp = override_task.await.unwrap().unwrap();
+    assert_eq!(
+        override_resp.headers()[http::header::SERVER],
+        "handler-server"
+    );
+}

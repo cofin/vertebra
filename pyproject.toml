@@ -301,7 +301,7 @@ duckdb = [
 ]
 postgres-bench = [
     "asyncpg>=0.30; python_version < '3.14'",
-    "psycopg[binary]>=3.2,<3.4; python_version < '3.14'",
+    "psycopg[binary,pool]>=3.2,<3.4; python_version < '3.14'",
 ]
 bench-comparators = [
     "pymysql>=1.1",
@@ -512,6 +512,7 @@ strict = true
 warn_unreachable = true
 enable_error_code = ["redundant-expr", "truthy-bool", "redundant-self"]
 mypy_path = ["src/py"]
+exclude = ["^tools/benchmarks/external/"]
 files = [
     "src/py/vertebra",
     "src/py/tests/unit",

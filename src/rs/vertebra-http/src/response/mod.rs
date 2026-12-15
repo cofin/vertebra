@@ -213,6 +213,7 @@ async fn dispatch_request(
         &state,
     )
     .await;
+    apply_server_header(resp.headers_mut(), state.server_header.as_ref());
     if let Some(port) = state.http3_port {
         crate::http3::inject_alt_svc_header(
             resp.headers_mut(),
@@ -224,6 +225,17 @@ async fn dispatch_request(
         emit_access_log(logger, captured, &resp);
     }
     Ok(resp)
+}
+
+pub(crate) fn apply_server_header(
+    headers: &mut http::HeaderMap,
+    server_header: Option<&http::HeaderValue>,
+) {
+    if let Some(value) = server_header
+        && !headers.contains_key(header::SERVER)
+    {
+        headers.insert(header::SERVER, value.clone());
+    }
 }
 
 struct RoutedMeta {

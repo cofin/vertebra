@@ -295,6 +295,8 @@ pub struct ServerState {
     pub jwks: Option<Arc<JwksVerifier>>,
     /// Bound UDP port of the active HTTP/3 QUIC listener (`None` when inactive).
     pub http3_port: Option<u16>,
+    /// Optional `Server` response header cached from `ServerConfig`.
+    pub server_header: Option<http::HeaderValue>,
 }
 
 impl ServerState {
@@ -447,6 +449,7 @@ impl ServerState {
             .as_ref()
             .filter(|cfg| cfg.is_configured())
             .map(|cfg| Arc::new(JwksVerifier::from_config_or_fail_closed(cfg.clone())));
+        let server_header = config.server_header.clone();
 
         Self {
             router,
@@ -478,6 +481,7 @@ impl ServerState {
             realtime: None,
             jwks,
             http3_port: None,
+            server_header,
         }
     }
 
@@ -997,7 +1001,7 @@ async fn serve_plain(
         let conn = http1::Builder::new()
             .keep_alive(true)
             .half_close(false)
-            .pipeline_flush(false)
+            .pipeline_flush(state.config.h1_pipeline_flush)
             .max_buf_size(65_536)
             .timer(TokioTimer::new())
             .header_read_timeout(state.config.header_read_timeout)
@@ -1026,7 +1030,8 @@ async fn serve_plain(
                 stream,
                 state.config.keepalive_timeout,
             ));
-            let builder = configure_auto_builder(&state.config, false).http2_only();
+            let builder =
+                configure_auto_builder(&state.config, state.config.h1_pipeline_flush).http2_only();
             let conn = builder.serve_connection_with_upgrades(
                 io,
                 service_fn(move |req: Request<Incoming>| {
@@ -1041,7 +1046,7 @@ async fn serve_plain(
                 stream,
                 state.config.keepalive_timeout,
             ));
-            let builder = configure_auto_builder(&state.config, false);
+            let builder = configure_auto_builder(&state.config, state.config.h1_pipeline_flush);
             let conn = builder.serve_connection_with_upgrades(
                 io,
                 service_fn(move |req: Request<Incoming>| {
