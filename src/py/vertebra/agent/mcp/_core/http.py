@@ -92,6 +92,7 @@ class HttpHandlers(CoreBase):
                 message="Session not found or expired",
             )
         self.close_session_stream(session_id)
+        self._cleanup_session_event_subscriptions(session_id)
         for subscription_key in tuple(self._session_skill_subscribers):
             if subscription_key[0] == session_id:
                 self._session_skill_subscribers.pop(subscription_key, None)
@@ -161,6 +162,8 @@ class HttpHandlers(CoreBase):
             name_field = MCP_NAME_FIELDS.get(frame_method or "") or self._bindings.routing_target(
                 frame_method or "", negotiated.version
             )
+            if frame_method == "events/stream" and "name" not in params:
+                name_field = None
             if name_field is not None and mcp_name_header is None:
                 return self._header_error("Missing Mcp-Name", frame_id)
             if meta_version is None or request_meta is None:
@@ -501,6 +504,44 @@ class HttpHandlers(CoreBase):
                 context=context,
                 frame_id=cast("str | int", frame_id),
             )
+
+        if frame_kind == FRAME_KIND_SINGLE_REQUEST and "text/event-stream" in accept_types:
+            if frame_method == "events/stream":
+                events_binding = self._bindings.binding_for_method("events/stream", negotiated.version)
+                if events_binding is not None and self._is_method_enabled("events/stream"):
+                    if not events_binding.accepts(negotiated.version, self._client_capabilities(context)):
+                        return self._jsonrpc_http_error(
+                            status=400,
+                            code=-32021,
+                            message="Missing required client capability",
+                            req_id=frame_id,
+                            data={"requiredCapabilities": {"extensions": {events_binding.identifier: {}}}},
+                        )
+                    return await self._handle_events_stream(
+                        params=params,
+                        context=context,
+                        frame_id=cast("str | int", frame_id),
+                        negotiated=negotiated,
+                    )
+            elif frame_method == "events/subscribe" and (
+                params.get("stream") is True or (not negotiated.stateless and "application/json" not in accept_types)
+            ):
+                events_binding = self._bindings.binding_for_method("events/subscribe", negotiated.version)
+                if events_binding is not None and self._is_method_enabled("events/subscribe"):
+                    if not events_binding.accepts(negotiated.version, self._client_capabilities(context)):
+                        return self._jsonrpc_http_error(
+                            status=400,
+                            code=-32021,
+                            message="Missing required client capability",
+                            req_id=frame_id,
+                            data={"requiredCapabilities": {"extensions": {events_binding.identifier: {}}}},
+                        )
+                    return await self._handle_events_stream(
+                        params=params,
+                        context=context,
+                        frame_id=cast("str | int", frame_id),
+                        negotiated=negotiated,
+                    )
 
         progress_token = request_meta.get("progressToken") if request_meta is not None else None
         if (

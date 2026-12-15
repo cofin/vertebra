@@ -1,24 +1,27 @@
-"""Native polling subset of the pinned MCP Events Beta extension."""
+"""Native polling and push delivery for the pinned MCP Events Beta extension."""
 
+import asyncio
 import base64
 import binascii
+import contextlib
 import hmac
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from copy import deepcopy
 from datetime import UTC, datetime
 from secrets import token_bytes, token_urlsafe
 from threading import Lock
-from typing import Any, Protocol
+from typing import Any, Protocol, Self, cast, runtime_checkable
 
 import msgspec
 
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.cursor import paginate_sequence
-from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
+from vertebra.agent.core.jsonrpc import INVALID_PARAMS, INVALID_REQUEST, JSONRPCError, JSONRPCException
 from vertebra.agent.core.validation import require_positive_int
-from vertebra.agent.mcp.extensions import ExtensionBinding
+from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionMethod
+from vertebra.agent.mcp.models import SUPPORTED_PROTOCOL_VERSIONS
 from vertebra.agent.mcp.protocol import MCPParameterHeaders, compile_mcp_parameter_headers
 from vertebra.utils.serializers import encode_json_sorted
 
@@ -26,13 +29,19 @@ __all__ = [
     "EVENTS_REVISION",
     "EVENTS_SOURCE",
     "MCP_EVENTS_EXTENSION",
+    "BoundEventSubscription",
     "EventAuthorizer",
+    "EventMatcher",
+    "EventNotification",
     "EventOccurrence",
     "EventPoll",
     "EventSource",
+    "EventSubscription",
     "EventType",
     "EventsBinding",
     "MemoryEventSource",
+    "PushEventSource",
+    "PushedEvent",
 ]
 
 MCP_EVENTS_EXTENSION = "io.modelcontextprotocol/events"
@@ -72,6 +81,39 @@ class EventPoll(msgspec.Struct, frozen=True, kw_only=True):
     has_more: bool = False
 
 
+class PushedEvent(msgspec.Struct, frozen=True, kw_only=True):
+    """One event occurrence paired with its source-level resume position."""
+
+    event: EventOccurrence
+    position: str
+
+
+class EventNotification(msgspec.Struct, frozen=True, kw_only=True):
+    """Signed wire-ready push notification for ``notifications/events/event``."""
+
+    subscription_id: str
+    event_id: str
+    name: str
+    timestamp: datetime
+    data: dict[str, Any]
+    cursor: str
+    truncated: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the notification payload into the MCP Events wire object."""
+        payload: dict[str, Any] = {
+            "subscriptionId": self.subscription_id,
+            "eventId": self.event_id,
+            "name": self.name,
+            "timestamp": self.timestamp.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+            "data": self.data,
+            "cursor": self.cursor,
+        }
+        if self.truncated:
+            payload["truncated"] = True
+        return payload
+
+
 class EventSource(Protocol):
     """Application-owned event backend that validates filters and enforces bounds."""
 
@@ -86,6 +128,182 @@ class EventSource(Protocol):
     ) -> EventPoll:
         """Poll a subscription, treating an absent position as start from now."""
         ...
+
+
+@runtime_checkable
+class EventSubscription(Protocol):
+    """Active push subscription yielding replayed and live events in cursor order."""
+
+    @property
+    def position(self) -> str | None:
+        """Return the current or initial resume position for this subscription."""
+        ...
+
+    @property
+    def truncated(self) -> bool:
+        """Return whether events before the replay window or maxAgeMs floor were skipped."""
+        ...
+
+    def __aiter__(self) -> AsyncIterator[PushedEvent]:
+        """Return the async iterator over pushed event occurrences."""
+        ...
+
+    async def __anext__(self) -> PushedEvent:
+        """Return the next replayed or live event occurrence."""
+        ...
+
+    async def aclose(self) -> None:
+        """Close the subscription and release backend subscriber handles."""
+        ...
+
+
+@runtime_checkable
+class PushEventSource(EventSource, Protocol):
+    """Event backend supporting both bounded polling and live push subscriptions."""
+
+    async def subscribe(
+        self,
+        arguments: Mapping[str, Any],
+        context: AgentContext,
+        *,
+        position: str | None = None,
+        max_age_ms: int | None = None,
+    ) -> EventSubscription:
+        """Open a push subscription starting from now or replaying after ``position``."""
+        ...
+
+
+class _MemoryEventSubscription:
+    """Thread-safe async push subscription backed by ``MemoryEventSource``."""
+
+    def __init__(
+        self,
+        source: "MemoryEventSource",
+        *,
+        arguments: Mapping[str, Any],
+        context: AgentContext,
+        position: str,
+        truncated: bool,
+        max_age_ms: int | None,
+    ) -> None:
+        self._source = source
+        self._arguments = dict(arguments)
+        self._context = context
+        self._backlog: deque[tuple[int, EventOccurrence]] = deque()
+        self._live: deque[tuple[int, EventOccurrence]] = deque()
+        self._queue_lock = Lock()
+        self._position = position
+        self._truncated = truncated
+        self._max_age_ms = max_age_ms
+        self._closed = False
+        try:
+            self._loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
+        self._wakeup = asyncio.Event()
+
+    @property
+    def position(self) -> str:
+        """Return the current or initial resume position."""
+        return self._position
+
+    @property
+    def truncated(self) -> bool:
+        """Return whether retained history missed events before the replay floor."""
+        return self._truncated
+
+    def _set_initial_state(
+        self,
+        position: str,
+        *,
+        truncated: bool,
+        backlog: deque[tuple[int, EventOccurrence]],
+    ) -> None:
+        self._position = position
+        self._truncated = truncated
+        self._backlog = backlog
+
+    def _push(self, sequence: int, event: EventOccurrence) -> None:
+        with self._queue_lock:
+            if self._closed:
+                return
+            self._live.append((sequence, event))
+            loop = self._loop
+            wakeup = self._wakeup
+        self._signal(loop, wakeup)
+
+    def close(self) -> None:
+        """Synchronously detach this subscriber from its source and wake any waiter."""
+        with self._queue_lock:
+            if self._closed:
+                return
+            self._closed = True
+            loop = self._loop
+            wakeup = self._wakeup
+        self._source._remove_subscriber(self)
+        self._signal(loop, wakeup)
+
+    async def aclose(self) -> None:
+        """Detach this subscriber from its source."""
+        self.close()
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> PushedEvent:
+        while True:
+            with self._queue_lock:
+                if self._closed:
+                    raise StopAsyncIteration
+            if self._backlog:
+                sequence, event = self._backlog.popleft()
+                pos = self._source._position(sequence)
+                self._position = pos
+                return PushedEvent(event=event, position=pos)
+            item: tuple[int, EventOccurrence] | None = None
+            with self._queue_lock:
+                if self._closed:
+                    raise StopAsyncIteration
+                if self._live:
+                    item = self._live.popleft()
+                else:
+                    if self._loop is None:
+                        with contextlib.suppress(RuntimeError):
+                            self._loop = asyncio.get_running_loop()
+                    self._wakeup.clear()
+            if item is None:
+                await self._wakeup.wait()
+                continue
+            sequence, event = item
+            pos = self._source._position(sequence)
+            if self._source._matches is not None and not self._source._matches(
+                deepcopy(event), self._arguments, self._context
+            ):
+                self._position = pos
+                continue
+            if (
+                self._max_age_ms is not None
+                and (datetime.now(UTC) - event.timestamp).total_seconds() * 1000 > self._max_age_ms
+            ):
+                self._position = pos
+                continue
+            self._position = pos
+            return PushedEvent(event=event, position=pos)
+
+    @staticmethod
+    def _signal(loop: asyncio.AbstractEventLoop | None, wakeup: asyncio.Event) -> None:
+        if loop is None:
+            wakeup.set()
+            return
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if current is loop:
+            wakeup.set()
+        else:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(wakeup.set)
 
 
 class MemoryEventSource:
@@ -107,6 +325,7 @@ class MemoryEventSource:
         validated_next_poll_ms = require_positive_int(next_poll_ms, "next_poll_ms")
         self._records: deque[tuple[int, EventOccurrence]] = deque(maxlen=validated_capacity)
         self._ids: set[str] = set()
+        self._subscribers: set[_MemoryEventSubscription] = set()
         self._sequence = 0
         self._epoch = token_urlsafe(12)
         self._lock = Lock()
@@ -114,7 +333,7 @@ class MemoryEventSource:
         self._matches = matches
 
     def publish(self, event: EventOccurrence) -> bool:
-        """Publish an event once per retention window, returning whether it was appended."""
+        """Publish an event once per retention window, notifying active subscribers immediately."""
         raw_data: Any = event.data
         if not event.event_id or event.timestamp.utcoffset() is None or not isinstance(raw_data, dict):
             msg = "Events require an ID, a timezone-aware timestamp, and an object payload"
@@ -126,8 +345,12 @@ class MemoryEventSource:
             if len(self._records) == self._records.maxlen:
                 self._ids.remove(self._records[0][1].event_id)
             self._sequence += 1
-            self._records.append((self._sequence, stored))
+            seq = self._sequence
+            self._records.append((seq, stored))
             self._ids.add(stored.event_id)
+            subscribers = tuple(self._subscribers)
+        for subscriber in subscribers:
+            subscriber._push(seq, deepcopy(stored))
         return True
 
     async def poll(
@@ -148,15 +371,18 @@ class MemoryEventSource:
                 return EventPoll(events=(), position=self._position(latest), next_poll_ms=self._next_poll_ms)
             snapshot = tuple(self._records)
 
-        epoch, _, offset = position.partition(":")
-        if epoch != self._epoch:
+        epoch, sep, offset = position.partition(":")
+        prior: int | None = None
+        if epoch == self._epoch and sep == ":":
+            with contextlib.suppress(ValueError):
+                prior = int(offset)
+        if prior is None:
             return EventPoll(
                 events=(),
                 position=self._position(latest),
                 next_poll_ms=self._next_poll_ms,
                 truncated=True,
             )
-        prior = int(offset)
         retention_floor = snapshot[0][0] - 1 if snapshot else latest
         truncated = prior < retention_floor
         now = datetime.now(UTC) if max_age_ms is not None else None
@@ -190,12 +416,140 @@ class MemoryEventSource:
             has_more=has_more,
         )
 
+    async def subscribe(
+        self,
+        arguments: Mapping[str, Any],
+        context: AgentContext,
+        *,
+        position: str | None = None,
+        max_age_ms: int | None = None,
+    ) -> EventSubscription:
+        """Open a push subscription replaying missed events after ``position`` before live push."""
+        if arguments and self._matches is None:
+            raise _event_error(INVALID_PARAMS, "This event does not accept subscription arguments")
+        with self._lock:
+            latest = self._sequence
+            snapshot = tuple(self._records) if position is not None else ()
+            subscriber = _MemoryEventSubscription(
+                self,
+                arguments=arguments,
+                context=context,
+                position=self._position(latest),
+                truncated=False,
+                max_age_ms=max_age_ms,
+            )
+            self._subscribers.add(subscriber)
+
+        if position is not None:
+            epoch, sep, offset = position.partition(":")
+            prior: int | None = None
+            if epoch == self._epoch and sep == ":":
+                with contextlib.suppress(ValueError):
+                    prior = int(offset)
+            if prior is None:
+                subscriber._set_initial_state(self._position(latest), truncated=True, backlog=deque())
+            else:
+                retention_floor = snapshot[0][0] - 1 if snapshot else latest
+                truncated = prior < retention_floor
+                now = datetime.now(UTC) if max_age_ms is not None else None
+                backlog: deque[tuple[int, EventOccurrence]] = deque()
+                end = max(prior, retention_floor)
+                for sequence, event in snapshot:
+                    if sequence <= prior:
+                        continue
+                    if self._matches is not None and not self._matches(deepcopy(event), arguments, context):
+                        end = sequence
+                        continue
+                    if (
+                        now is not None
+                        and max_age_ms is not None
+                        and (now - event.timestamp).total_seconds() * 1000 > max_age_ms
+                    ):
+                        end = sequence
+                        truncated = True
+                        continue
+                    backlog.append((sequence, deepcopy(event)))
+                    end = sequence
+                start_seq = max(prior, retention_floor) if backlog else end
+                subscriber._set_initial_state(self._position(start_seq), truncated=truncated, backlog=backlog)
+        return subscriber
+
+    def _remove_subscriber(self, subscriber: _MemoryEventSubscription) -> None:
+        with self._lock:
+            self._subscribers.discard(subscriber)
+
     def _position(self, sequence: int) -> str:
         return f"{self._epoch}:{sequence}"
 
 
+class BoundEventSubscription:
+    """Authorized, cursor-signing async iterator over a push ``EventSubscription``."""
+
+    def __init__(
+        self,
+        *,
+        binding: "EventsBinding",
+        subscription_id: str,
+        name: str,
+        arguments: dict[str, Any],
+        context: AgentContext,
+        signing_key: bytes,
+        subscription: EventSubscription,
+        cursor: str | None,
+        truncated: bool,
+    ) -> None:
+        self._binding = binding
+        self.subscription_id = subscription_id
+        self.name = name
+        self._arguments = arguments
+        self._context = context
+        self._signing_key = signing_key
+        self._subscription = subscription
+        self.cursor = cursor
+        self.truncated = truncated
+        self._pending_truncated = truncated
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> EventNotification:
+        pushed = await self._subscription.__anext__()
+        if not await self._binding._authorized(self.name, self._arguments, self._context):
+            await self.aclose()
+            raise _event_error(_FORBIDDEN, "Event access denied")
+        signed_cursor = self._binding._encode_position(pushed.position, self._signing_key)
+        self.cursor = signed_cursor
+        is_truncated = self._pending_truncated
+        self._pending_truncated = False
+        return EventNotification(
+            subscription_id=self.subscription_id,
+            event_id=pushed.event.event_id,
+            name=self.name,
+            timestamp=pushed.event.timestamp,
+            data=pushed.event.data,
+            cursor=signed_cursor,
+            truncated=is_truncated,
+        )
+
+    def close_sync(self) -> None:
+        """Close the underlying subscription synchronously when detaching a stream."""
+        sync_close = getattr(self._subscription, "close", None)
+        if callable(sync_close):
+            sync_close()
+
+    async def aclose(self) -> None:
+        """Close the underlying backend subscription."""
+        await self._subscription.aclose()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
+
+
 class EventsBinding:
-    """Register selected poll sources and bind resume cursors to source and caller."""
+    """Register poll and push sources and bind resume cursors to source and caller."""
 
     def __init__(
         self,
@@ -220,36 +574,55 @@ class EventsBinding:
                 raise ValueError(msg)
             self._sources[name] = (deepcopy(event), source)
             self._arguments_headers[name] = compile_mcp_parameter_headers(event.input_schema)
+        self._has_push_sources = any(_supports_push(source) for _, source in self._sources.values())
         self._authorize = authorize
         self._secret = token_bytes(32) if cursor_secret is None else cursor_secret
         self._page_size = page_size
         self._max_events = max_events
+        self._standalone_subscriptions: dict[str, BoundEventSubscription] = {}
 
     def binding(self) -> ExtensionBinding:
-        """Advertise the implemented modes from explicitly configured sources."""
+        """Advertise the implemented delivery modes from explicitly configured sources."""
+        methods: dict[str, ExtensionMethod] = {
+            "events/list": self.list_events,
+            "events/poll": self.poll_events,
+        }
+        routing_targets: dict[str, str] = {"events/poll": "name"}
+        if self._has_push_sources:
+            methods["events/subscribe"] = self.subscribe_rpc
+            methods["events/unsubscribe"] = self.unsubscribe_rpc
+            methods["events/stream"] = self.stream_rpc
+            routing_targets["events/subscribe"] = "name"
+            routing_targets["events/stream"] = "name"
         return ExtensionBinding(
             identifier=MCP_EVENTS_EXTENSION,
             revision=EVENTS_REVISION,
             source=EVENTS_SOURCE,
-            methods={"events/list": self.list_events, "events/poll": self.poll_events},
-            routing_targets={"events/poll": "name"},
+            protocol_versions=SUPPORTED_PROTOCOL_VERSIONS,
+            methods=methods,
+            routing_targets=routing_targets,
             parameter_headers=self._parameter_headers,
+            event_binding=self,
         )
 
     async def list_events(self, params: Mapping[str, Any], context: AgentContext) -> dict[str, Any]:
-        """List the permitted pollable events."""
+        """List the permitted events with their supported delivery modes."""
         cursor = _cursor_value(params.get("cursor"))
-        visible = [event for name, (event, _) in self._sources.items() if await self._authorized(name, None, context)]
+        visible = [
+            (event, source)
+            for name, (event, source) in self._sources.items()
+            if await self._authorized(name, None, context)
+        ]
         page = paginate_sequence(visible, cursor, self._page_size)
         events = [
             {
                 "name": event.name,
                 "inputSchema": deepcopy(event.input_schema),
                 "payloadSchema": deepcopy(event.payload_schema),
-                "delivery": ["poll"],
+                "delivery": ["poll", "push"] if _supports_push(source) else ["poll"],
                 **({"description": event.description} if event.description is not None else {}),
             }
-            for event in page.items
+            for event, source in page.items
         ]
         result: dict[str, Any] = {"resultType": "complete", "events": events}
         if page.next_cursor is not None:
@@ -258,27 +631,10 @@ class EventsBinding:
 
     async def poll_events(self, params: Mapping[str, Any], context: AgentContext) -> dict[str, Any]:
         """Authorize, resume and return one batch with the pinned poll envelope."""
-        name = params.get("name")
-        if not isinstance(name, str) or not name:
-            raise _event_error(INVALID_PARAMS, "An event name is required")
-        registered = self._sources.get(name)
-        if registered is None:
-            raise _event_error(_NOT_FOUND, "Unknown event type", {"kind": "event"})
-        arguments = params.get("arguments", {})
-        if not isinstance(arguments, dict):
-            raise _event_error(INVALID_PARAMS, "Event arguments must be an object")
-        if not await self._authorized(name, arguments, context):
-            raise _event_error(_FORBIDDEN, "Event access denied")
-        _, source = registered
-        cursor = _cursor_value(params.get("cursor"))
+        name, arguments, source, position, max_age, signing_key = await self._resolve_request(params, context)
         limit = params.get("maxEvents", self._max_events)
-        max_age = params.get("maxAgeMs")
         if type(limit) is not int or limit <= 0:
             raise _event_error(INVALID_PARAMS, "maxEvents must be a positive integer")
-        if max_age is not None and (type(max_age) is not int or max_age < 0):
-            raise _event_error(INVALID_PARAMS, "maxAgeMs must be a non-negative integer")
-        signing_key = self._key(name, arguments, context)
-        position = self._decode_position(cursor, signing_key) if cursor is not None else None
         page = await source.poll(
             arguments, context, position=position, max_events=min(limit, self._max_events), max_age_ms=max_age
         )
@@ -299,8 +655,135 @@ class EventsBinding:
             "nextPollMs": page.next_poll_ms,
         }
 
+    async def subscribe_events(
+        self,
+        name: str,
+        context: AgentContext,
+        *,
+        arguments: Mapping[str, Any] | None = None,
+        cursor: str | None = None,
+        max_age_ms: int | None = None,
+        subscription_id: str | None = None,
+    ) -> BoundEventSubscription:
+        """Open an authorized, cursor-resumable push subscription directly from Python."""
+        params: dict[str, Any] = {"name": name, "arguments": dict(arguments or {})}
+        if cursor is not None:
+            params["cursor"] = cursor
+        if max_age_ms is not None:
+            params["maxAgeMs"] = max_age_ms
+        return await self.subscribe_events_from_params(params, context, subscription_id=subscription_id)
+
+    async def stream_events(
+        self,
+        name: str,
+        context: AgentContext,
+        *,
+        arguments: Mapping[str, Any] | None = None,
+        cursor: str | None = None,
+        max_age_ms: int | None = None,
+        subscription_id: str | None = None,
+    ) -> AsyncGenerator[EventNotification]:
+        """Async generator yielding signed push notifications until closed or cancelled."""
+        subscription = await self.subscribe_events(
+            name,
+            context,
+            arguments=arguments,
+            cursor=cursor,
+            max_age_ms=max_age_ms,
+            subscription_id=subscription_id,
+        )
+        try:
+            async for notification in subscription:
+                yield notification
+        finally:
+            await subscription.aclose()
+
+    async def subscribe_events_from_params(
+        self,
+        params: Mapping[str, Any],
+        context: AgentContext,
+        *,
+        subscription_id: str | None = None,
+    ) -> BoundEventSubscription:
+        """Validate wire subscription parameters and open a push subscription."""
+        name, arguments, source, position, max_age, signing_key = await self._resolve_request(params, context)
+        if not _supports_push(source):
+            raise _event_error(INVALID_PARAMS, "Event source does not support push delivery")
+        push_source = cast("PushEventSource", source)
+        backend_sub = await push_source.subscribe(arguments, context, position=position, max_age_ms=max_age)
+        sub_id = subscription_id or f"evsub-{token_urlsafe(12)}"
+        initial_position = backend_sub.position
+        initial_cursor = self._encode_position(initial_position, signing_key) if initial_position is not None else None
+        return BoundEventSubscription(
+            binding=self,
+            subscription_id=sub_id,
+            name=name,
+            arguments=arguments,
+            context=context,
+            signing_key=signing_key,
+            subscription=backend_sub,
+            cursor=initial_cursor,
+            truncated=backend_sub.truncated,
+        )
+
+    async def subscribe_rpc(self, params: Mapping[str, Any], context: AgentContext) -> dict[str, Any]:
+        """Handle standalone ``events/subscribe`` calls outside ``MCPCore``."""
+        sub = await self.subscribe_events_from_params(params, context)
+        self._standalone_subscriptions[sub.subscription_id] = sub
+        return {
+            "resultType": "complete",
+            "subscriptionId": sub.subscription_id,
+            "delivery": "push",
+            "cursor": sub.cursor,
+            "truncated": sub.truncated,
+        }
+
+    async def unsubscribe_rpc(self, params: Mapping[str, Any], context: AgentContext) -> dict[str, Any]:
+        """Handle standalone ``events/unsubscribe`` calls outside ``MCPCore``."""
+        del context
+        sub_id = params.get("subscriptionId")
+        if not isinstance(sub_id, str) or not sub_id:
+            raise _event_error(INVALID_PARAMS, "A subscriptionId is required")
+        sub = self._standalone_subscriptions.pop(sub_id, None)
+        if sub is None:
+            raise _event_error(INVALID_PARAMS, "Unknown event subscription")
+        await sub.aclose()
+        return {"resultType": "complete", "subscriptionId": sub_id, "unsubscribed": True}
+
+    async def stream_rpc(self, params: Mapping[str, Any], context: AgentContext) -> dict[str, Any]:
+        """Reject non-streaming ``events/stream`` calls that did not negotiate SSE."""
+        del params, context
+        raise _event_error(INVALID_REQUEST, "events/stream requires an SSE stream transport")
+
+    async def _resolve_request(
+        self, params: Mapping[str, Any], context: AgentContext
+    ) -> tuple[str, dict[str, Any], EventSource, str | None, int | None, bytes]:
+        name = params.get("name")
+        if not isinstance(name, str) or not name:
+            raise _event_error(INVALID_PARAMS, "An event name is required")
+        registered = self._sources.get(name)
+        if registered is None:
+            raise _event_error(_NOT_FOUND, "Unknown event type", {"kind": "event"})
+        arguments = params.get("arguments", {})
+        if not isinstance(arguments, dict):
+            raise _event_error(INVALID_PARAMS, "Event arguments must be an object")
+        if not await self._authorized(name, arguments, context):
+            raise _event_error(_FORBIDDEN, "Event access denied")
+        _, source = registered
+        cursor = _cursor_value(params.get("cursor"))
+        max_age = params.get("maxAgeMs")
+        if max_age is not None and (type(max_age) is not int or max_age < 0):
+            raise _event_error(INVALID_PARAMS, "maxAgeMs must be a non-negative integer")
+        signing_key = self._key(name, arguments, context)
+        position = self._decode_position(cursor, signing_key) if cursor is not None else None
+        return name, arguments, source, position, max_age, signing_key
+
     def _parameter_headers(self, method: str, name: str) -> MCPParameterHeaders:
-        return self._arguments_headers.get(name, ()) if method == "events/poll" else ()
+        return (
+            self._arguments_headers.get(name, ())
+            if method in ("events/poll", "events/subscribe", "events/stream")
+            else ()
+        )
 
     async def _authorized(self, name: str, arguments: Mapping[str, Any] | None, context: AgentContext) -> bool:
         if not context.identity.is_authenticated:
@@ -334,6 +817,10 @@ _INVALID_CURSOR = "Invalid event cursor for this subscription"
 _NOT_FOUND = -32023
 _FORBIDDEN = -32024
 _MAX_CURSOR_SIZE = 8192
+
+
+def _supports_push(source: EventSource) -> bool:
+    return callable(getattr(source, "subscribe", None))
 
 
 def _cursor_value(value: Any) -> str | None:

@@ -1,8 +1,15 @@
-"""Asynchronous framework-neutral cache store across memory, SHM, Valkey, Redis, and object storage."""
+"""Asynchronous framework-neutral cache store across memory, SHM, Valkey, Redis, object storage, and SQL."""
 
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self
 
 from vertebra.cache import keys as _keys
+from vertebra.cache._sql import (
+    _AsyncSqlBackend,
+    _build_async_sql_from_sync,
+    _open_async_sql_driver,
+    _SyncSqlBackend,
+    get_sql_dialect,
+)
 from vertebra.cache._sync import SyncCacheStore, _BaseCacheStore
 from vertebra.cache.backends import (
     _AsyncCacheBackend,
@@ -26,7 +33,7 @@ __all__ = ("AsyncCacheStore",)
 
 
 class AsyncCacheStore(_BaseCacheStore):
-    """Framework-neutral asynchronous cache store supporting memory, SHM, Valkey, Redis, and object storage."""
+    """Framework-neutral asynchronous cache store supporting memory, SHM, Valkey, Redis, object storage, and SQL."""
 
     __slots__ = ("_backend", "_get", "_set")
 
@@ -51,9 +58,11 @@ class AsyncCacheStore(_BaseCacheStore):
 
         Args:
             url: Backend URL (``memory://``, ``shm://``, ``valkey(s)://``, ``redis(s)://``,
-                ``s3://``, ``gs://``, ``az://``, ``r2://``, ``oci://``, or ``file://``). A ``shm://``
-                URL accepts ``capacity``, ``max_value_bytes``, and ``arena_bytes`` query values; a
-                ``capacity`` query value replaces the ``capacity`` argument.
+                ``s3://``, ``gs://``, ``az://``, ``r2://``, ``oci://``, ``file://``,
+                ``sqlite(3)://``, ``postgres(ql)://``, ``mysql://``, ``mariadb://``, ``mssql://``,
+                ``oracle://``, or ``duckdb://``). A ``shm://`` URL accepts ``capacity``,
+                ``max_value_bytes``, and ``arena_bytes`` query values; a ``capacity`` query value
+                replaces the ``capacity`` argument. A SQL URL accepts a ``table`` query parameter.
             l1_url: Optional L1 cache URL paired with an L2 backend (including ``memory://``).
             capacity: Maximum entry capacity (at least 1, at most 1,048,576 for ``shm://``).
             default_ttl: Default TTL in seconds applied when per-call ``ttl`` is omitted.
@@ -128,6 +137,56 @@ class AsyncCacheStore(_BaseCacheStore):
                     driver.add_invalidation_listener(instance.invalidate_l1)
         return instance
 
+    @classmethod
+    def from_sql_driver(
+        cls,
+        driver: Any,
+        *,
+        l1_url: str | None = None,
+        table: str = _keys._DEFAULT_SQL_TABLE,
+        capacity: int = 2048,
+        default_ttl: float | None = None,
+        key_prefix: str = "vtb:cache:",
+        _clock: "Callable[[], float] | None" = None,
+    ) -> Self:
+        """Create an ``AsyncCacheStore`` backed by an existing asynchronous ``vertebra.db`` SQL driver."""
+        raw_dialect = getattr(driver, "dialect", None)
+        if not isinstance(raw_dialect, str):
+            msg = "SQL driver must expose a string 'dialect' attribute"
+            raise ValueError(msg)
+        dialect = get_sql_dialect(raw_dialect)
+        validated_table = _keys._validate_sql_table(table)
+        url = f"{dialect.name}://from-driver?table={validated_table}"
+        instance = cls.__new__(cls)
+        _, validated_prefix = instance._init_common(
+            url=url,
+            l1_url=l1_url,
+            capacity=capacity,
+            default_ttl=default_ttl,
+            key_prefix=key_prefix,
+            clock=_clock,
+        )
+        instance._bind_backend(
+            _AsyncSqlBackend(
+                driver,
+                dialect=dialect,
+                table=validated_table,
+                key_prefix=validated_prefix,
+                default_ttl=default_ttl,
+                capacity=capacity,
+                clock=instance._clock,
+            )
+        )
+        if l1_url is not None:
+            instance._l1 = cls(
+                l1_url,
+                capacity=capacity,
+                default_ttl=default_ttl,
+                key_prefix=validated_prefix,
+                _clock=_clock,
+            )
+        return instance
+
     def invalidate_l1(self, keys: "Iterable[str | bytes]") -> None:
         """Evict logical or driver-prefixed keys from local memory."""
         state = self._l1._state if self._l1 is not None else self._state
@@ -179,10 +238,15 @@ class AsyncCacheStore(_BaseCacheStore):
 
         Memory stores share the underlying locked ``OrderedDict`` and counters directly.
         SHM stores attach a new handle to the same POSIX shared-memory segment.
-        Remote and object-storage backends construct independent async drivers/stores.
+        In-memory SQLite and DuckDB stores share the underlying engine connection pool;
+        file-backed SQL, remote SQL, RESP, and object-storage backends construct independent
+        async drivers/stores.
         """
         instance = cls.__new__(cls)
         l1_store = cls.from_sync(sync_store._l1) if sync_store._l1 is not None else None
+        if isinstance(sync_store._backend, _SyncSqlBackend):
+            instance._init_sql_from_sync(sync_store, sync_store._backend, l1_store=l1_store)
+            return instance
         instance._initialize(
             url=sync_store._url,
             l1_url=sync_store._l1_url,
@@ -369,6 +433,8 @@ class AsyncCacheStore(_BaseCacheStore):
 
     async def stats(self) -> "CacheStats":
         """Return a snapshot of hit, miss, eviction, expiration, size, and capacity metrics."""
+        if isinstance(self._backend, _AsyncSqlBackend):
+            return await self._backend.astats()
         return self._backend.stats()
 
     async def aclose(self) -> None:
@@ -381,6 +447,11 @@ class AsyncCacheStore(_BaseCacheStore):
     def driver(self) -> "AsyncValkeyDriver | AsyncRedisDriver | None":
         """Return the configured Redis or Valkey driver, if any."""
         return self._backend.driver if isinstance(self._backend, _AsyncRespBackend) else None
+
+    @property
+    def sql_driver(self) -> Any:
+        """Return the configured asynchronous SQL database driver, if any."""
+        return self._backend.driver if isinstance(self._backend, _AsyncSqlBackend) else None
 
     @property
     def _store(self) -> "AsyncObjectStore | None":
@@ -442,6 +513,34 @@ class AsyncCacheStore(_BaseCacheStore):
                 _clock=_clock,
             )
 
+    def _init_sql_from_sync(
+        self,
+        sync_store: SyncCacheStore,
+        sync_backend: _SyncSqlBackend,
+        *,
+        l1_store: "AsyncCacheStore | None",
+    ) -> None:
+        _, validated_prefix = self._init_common(
+            url=sync_store._url,
+            l1_url=sync_store._l1_url,
+            capacity=sync_store._capacity,
+            default_ttl=sync_store._default_ttl,
+            key_prefix=sync_store._key_prefix,
+            clock=sync_store._raw_clock,
+            max_value_bytes=sync_store._max_value_bytes,
+            arena_bytes=sync_store._arena_bytes,
+            l1_store=l1_store,
+        )
+        self._bind_backend(
+            _build_async_sql_from_sync(
+                sync_backend,
+                key_prefix=validated_prefix,
+                default_ttl=sync_store._default_ttl,
+                capacity=sync_store._capacity,
+                clock=self._clock,
+            )
+        )
+
     def _build_backend(self, *, scheme: str, url: str) -> _AsyncCacheBackend:
         if scheme == "memory":
             state = self._state
@@ -500,6 +599,17 @@ class AsyncCacheStore(_BaseCacheStore):
             return _AsyncObjectBackend(
                 storage_mod.AsyncObjectStore(url),
                 ns_dir=self._ns_dir,
+                default_ttl=self._default_ttl,
+                capacity=self._capacity,
+                clock=self._clock,
+            )
+        if scheme in _keys._SQL_SCHEMES:
+            driver, dialect, table = _open_async_sql_driver(scheme, url)
+            return _AsyncSqlBackend(
+                driver,
+                dialect=dialect,
+                table=table,
+                key_prefix=self._key_prefix,
                 default_ttl=self._default_ttl,
                 capacity=self._capacity,
                 clock=self._clock,

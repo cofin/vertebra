@@ -6,18 +6,44 @@ from vertebra.cli._convert.models import _DiagSpec, _ImportRule
 
 __all__ = (
     "_BODY_ROUTE_DECORATOR_NAMES",
-    "_CONTROLLER_ATTR_DIAGNOSTICS",
+    "_CONTROLLER_HANDLED_ATTRS",
+    "_CONVERTED_IMPORT_SENTINEL",
     "_DICT_ATTRS",
+    "_DTO_CONVERTIBLE_SYMBOLS",
+    "_HOOK_KW_NAMES",
     "_KW_DIAGNOSTICS",
     "_NON_BODY_MARKER_NAMES",
     "_NON_BODY_TYPE_NAMES",
     "_PARAM_LOCATION_TO_CLASS",
     "_RESERVED_PARAM_SUGGESTIONS",
     "_ROUTE_DECORATOR_NAMES",
+    "_TEMPLATE_WARNING_ENGINES",
     "_WEBSOCKET_SYMBOLS",
     "_classify_import_symbol",
     "_is_tracked_source_module",
     "_match_module_diagnostic",
+)
+
+_CONVERTED_IMPORT_SENTINEL: Final[str] = "__vertebra_converted__"
+
+_HOOK_KW_NAMES: Final[frozenset[str]] = frozenset({"after_request", "after_response", "before_request"})
+
+_DTO_CONVERTIBLE_SYMBOLS: Final[frozenset[str]] = frozenset(
+    {"DTOConfig", "DTOData", "DTOField", "DataclassDTO", "Mark", "MsgspecDTO", "RenameStrategy", "dto_field"}
+)
+
+_TEMPLATE_WARNING_ENGINES: Final[frozenset[str]] = frozenset({"MakoTemplateEngine", "MiniJinjaTemplateEngine"})
+
+_CONTROLLER_HANDLED_ATTRS: Final[frozenset[str]] = frozenset(
+    {
+        "after_request",
+        "after_response",
+        "before_request",
+        "dto",
+        "request_class",
+        "response_class",
+        "return_dto",
+    }
 )
 
 _VERTEBRA_CORE_SYMBOLS: Final[frozenset[str]] = frozenset(
@@ -70,12 +96,15 @@ _VERTEBRA_EXCEPTION_SYMBOLS: Final[frozenset[str]] = frozenset(
 _VERTEBRA_CONFIG_SYMBOLS: Final[frozenset[str]] = frozenset(
     {
         "AllowedHostsConfig",
+        "CACHE_FOREVER",
         "CORSConfig",
         "CompressionConfig",
         "ProblemDetailsConfig",
         "ProblemDetailsException",
         "ProblemDetailsPlugin",
+        "ResponseCacheConfig",
         "ServerSideSessionConfig",
+        "default_cache_key_builder",
     }
 )
 
@@ -156,30 +185,6 @@ _RESERVED_PARAM_SUGGESTIONS: Final[dict[str, str]] = {
 _DICT_ATTRS: Final[frozenset[str]] = frozenset(dir(dict))
 
 _KW_DIAGNOSTICS: Final[dict[str, _DiagSpec]] = {
-    "after_request": _DiagSpec(
-        code="VTB206",
-        severity="warning",
-        message="Litestar `after_request=` hook is not supported directly on Vertebra apps or handlers.",
-        suggestion="Convert request/response hooks into Vertebra middleware (`MiddlewareProtocol`).",
-    ),
-    "after_response": _DiagSpec(
-        code="VTB206",
-        severity="warning",
-        message="Litestar `after_response=` hook is not supported directly on Vertebra apps or handlers.",
-        suggestion="Use Vertebra middleware or background queue tasks (`vertebra.framework.queues`).",
-    ),
-    "before_request": _DiagSpec(
-        code="VTB206",
-        severity="warning",
-        message="Litestar `before_request=` hook is not supported directly on Vertebra apps or handlers.",
-        suggestion="Convert request hooks into Vertebra middleware (`MiddlewareProtocol`).",
-    ),
-    "dto": _DiagSpec(
-        code="VTB301",
-        severity="unconvertible",
-        message="Litestar `dto=` is not supported in Vertebra.",
-        suggestion="Model request payloads directly with `msgspec.Struct` and `RequestBody[...]`.",
-    ),
     "lifespan": _DiagSpec(
         code="VTB203",
         severity="warning",
@@ -192,111 +197,15 @@ _KW_DIAGNOSTICS: Final[dict[str, _DiagSpec]] = {
         message="Litestar `logging_config=` kwarg requires manual wiring in Vertebra.",
         suggestion="Configure `LoggingConfig` from `vertebra.telemetry.logger` or `[tool.vertebra.logging]`.",
     ),
-    "request_class": _DiagSpec(
-        code="VTB304",
-        severity="unconvertible",
-        message="Custom `request_class=` is not supported in Vertebra.",
-        suggestion="Use Vertebra's native `Request` (`vertebra._vertebra.Request`) and DI providers instead.",
-    ),
-    "response_cache_config": _DiagSpec(
-        code="VTB303",
-        severity="unconvertible",
-        message="Litestar `response_cache_config=` is not supported in Vertebra.",
-        suggestion="Implement caching with `vertebra.framework.stores` (`MemoryStore`, `RedisStore`, or `ValkeyStore`).",
-    ),
-    "response_class": _DiagSpec(
-        code="VTB304",
-        severity="unconvertible",
-        message="Custom `response_class=` is not supported in Vertebra.",
-        suggestion="Use Vertebra's native `Response` (`vertebra._vertebra.Response`).",
-    ),
-    "return_dto": _DiagSpec(
-        code="VTB301",
-        severity="unconvertible",
-        message="Litestar `return_dto=` is not supported in Vertebra.",
-        suggestion="Return a dedicated `msgspec.Struct` response model instead of a Litestar DTO.",
-    ),
     "static_files_config": _DiagSpec(
         code="VTB204",
         severity="warning",
         message="Litestar `static_files_config=` requires manual migration in Vertebra.",
         suggestion="Serve static assets via Vertebra static mounts or `VitePlugin` (`vertebra.framework.frontend.vite`).",
     ),
-    "template_config": _DiagSpec(
-        code="VTB302",
-        severity="unconvertible",
-        message="Litestar `template_config=` is not supported in Vertebra.",
-        suggestion="Render templates directly or migrate to Vertebra Inertia/Vite/HTMX responses.",
-    ),
 }
 
-_CONTROLLER_ATTR_DIAGNOSTICS: Final[frozenset[str]] = frozenset(
-    {
-        "after_request",
-        "after_response",
-        "before_request",
-        "dto",
-        "request_class",
-        "response_class",
-        "return_dto",
-    }
-)
-
 _UNCONVERTIBLE_MODULE_PREFIXES: Final[tuple[tuple[str, _DiagSpec], ...]] = (
-    (
-        "litestar.dto",
-        _DiagSpec(
-            code="VTB301",
-            severity="unconvertible",
-            message="Litestar DTO modules (`litestar.dto`) cannot be converted automatically.",
-            suggestion="Replace Litestar DTOs with explicit `msgspec.Struct` input/output models.",
-        ),
-    ),
-    (
-        "litestar.template",
-        _DiagSpec(
-            code="VTB302",
-            severity="unconvertible",
-            message="Litestar template engines (`litestar.template`) cannot be converted automatically.",
-            suggestion="Render templates directly with Jinja2/Mako or migrate to Vertebra Inertia/HTMX.",
-        ),
-    ),
-    (
-        "litestar.contrib.jinja",
-        _DiagSpec(
-            code="VTB302",
-            severity="unconvertible",
-            message="Litestar template engines (`litestar.contrib.jinja`) cannot be converted automatically.",
-            suggestion="Render templates directly or migrate to Vertebra Inertia/HTMX.",
-        ),
-    ),
-    (
-        "litestar.contrib.mako",
-        _DiagSpec(
-            code="VTB302",
-            severity="unconvertible",
-            message="Litestar template engines (`litestar.contrib.mako`) cannot be converted automatically.",
-            suggestion="Render templates directly or migrate to Vertebra Inertia/HTMX.",
-        ),
-    ),
-    (
-        "litestar.contrib.minijinja",
-        _DiagSpec(
-            code="VTB302",
-            severity="unconvertible",
-            message="Litestar template engines (`litestar.contrib.minijinja`) cannot be converted automatically.",
-            suggestion="Render templates directly or migrate to Vertebra Inertia/HTMX.",
-        ),
-    ),
-    (
-        "litestar.config.response_cache",
-        _DiagSpec(
-            code="VTB303",
-            severity="unconvertible",
-            message="Litestar response cache configuration (`litestar.config.response_cache`) cannot be converted automatically.",
-            suggestion="Use `vertebra.framework.stores` (`MemoryStore`, `RedisStore`, or `ValkeyStore`).",
-        ),
-    ),
     (
         "litestar.handlers.websocket_handlers",
         _DiagSpec(
@@ -327,6 +236,24 @@ _UNCONVERTIBLE_MODULE_PREFIXES: Final[tuple[tuple[str, _DiagSpec], ...]] = (
 )
 
 _WARNING_MODULE_PREFIXES: Final[tuple[tuple[str, _DiagSpec], ...]] = (
+    (
+        "litestar.contrib.mako",
+        _DiagSpec(
+            code="VTB302",
+            severity="warning",
+            message="Litestar Mako template engine (`litestar.contrib.mako`) requires manual engine wiring in Vertebra.",
+            suggestion="Configure Mako `TemplateLookup` explicitly or migrate templates to Jinja2 / Inertia / HTMX.",
+        ),
+    ),
+    (
+        "litestar.contrib.minijinja",
+        _DiagSpec(
+            code="VTB302",
+            severity="warning",
+            message="Litestar MiniJinja template engine (`litestar.contrib.minijinja`) requires manual engine wiring in Vertebra.",
+            suggestion="Configure MiniJinja `Environment` explicitly or migrate templates to Jinja2 / Inertia / HTMX.",
+        ),
+    ),
     (
         "litestar.status_codes",
         _DiagSpec(
@@ -365,7 +292,7 @@ _WARNING_MODULE_PREFIXES: Final[tuple[tuple[str, _DiagSpec], ...]] = (
     ),
 )
 
-_SPECIAL_RESPONSE_SYMBOLS: Final[frozenset[str]] = frozenset({"File", "Redirect", "Stream", "Template"})
+_SPECIAL_RESPONSE_SYMBOLS: Final[frozenset[str]] = frozenset({"File", "Redirect", "Stream"})
 
 _WEBSOCKET_SYMBOLS: Final[frozenset[str]] = frozenset({"WebsocketListener", "websocket", "websocket_listener"})
 
@@ -477,6 +404,31 @@ def _classify_import_symbol(module: str, name: str) -> tuple[_ImportRule | None,
             suggestion="Serve static files via Vertebra static mounts or `VitePlugin` (`vertebra.framework.frontend.vite`).",
         )
 
+    if (module == "litestar.dto" or module.startswith("litestar.dto.")) and name in _DTO_CONVERTIBLE_SYMBOLS:
+        return _ImportRule(module=_CONVERTED_IMPORT_SENTINEL), None
+
+    if (module == "litestar.dto" or module.startswith("litestar.dto.")) and name in (
+        "AbstractDTO",
+        "DTOFieldDefinition",
+    ):
+        return None, _DiagSpec(
+            code="VTB301",
+            severity="warning",
+            message=f"Custom Litestar DTO construct `{name}` requires manual review in Vertebra.",
+            suggestion="Replace custom `AbstractDTO` decode/encode logic with `msgspec.Struct` and `RequestBody[...]`.",
+        )
+
+    if (module == "litestar.template" or module.startswith("litestar.template.")) and name == "TemplateConfig":
+        return _ImportRule(module=_CONVERTED_IMPORT_SENTINEL), None
+
+    if (module == "litestar.contrib.jinja" or module.startswith("litestar.contrib.jinja.")) and (
+        name == "JinjaTemplateEngine"
+    ):
+        return _ImportRule(module=_CONVERTED_IMPORT_SENTINEL), None
+
+    if (module == "litestar.response" or module.startswith("litestar.response.")) and name == "Template":
+        return _ImportRule(module=_CONVERTED_IMPORT_SENTINEL), None
+
     if (module == "litestar.response" or module.startswith("litestar.response.")) and name in _SPECIAL_RESPONSE_SYMBOLS:
         return None, _DiagSpec(
             code="VTB210",
@@ -489,6 +441,9 @@ def _classify_import_symbol(module: str, name: str) -> tuple[_ImportRule | None,
 
 
 def _classify_convertible_litestar_symbol(module: str, name: str) -> tuple[_ImportRule | None, _DiagSpec | None]:
+    if name in ("TemplateConfig", "Template") and module == "litestar":
+        return _ImportRule(module=_CONVERTED_IMPORT_SENTINEL), None
+
     if name == "Litestar" and module in ("litestar", "litestar.app"):
         return _ImportRule(module="vertebra", target_name="Vertebra"), None
 

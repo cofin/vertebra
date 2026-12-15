@@ -1,12 +1,13 @@
-"""Synchronous framework-neutral cache store across memory, SHM, Valkey, Redis, and object storage."""
+"""Synchronous framework-neutral cache store across memory, SHM, Valkey, Redis, object storage, and SQL."""
 
 import logging
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 from vertebra._vertebra import SharedCache
 from vertebra.cache import keys as _keys
 from vertebra.cache._memory import _MemoryState
+from vertebra.cache._sql import _open_sync_sql_driver, _SyncSqlBackend, get_sql_dialect
 from vertebra.cache.backends import (
     _SyncCacheBackend,
     _SyncMemoryBackend,
@@ -111,7 +112,9 @@ class _BaseCacheStore:
         self._max_value_bytes = max_value_bytes
         self._arena_bytes = arena_bytes
         self._raw_clock = clock
-        default_clock = time.time if scheme in _keys._OBJECT_SCHEMES else time.monotonic
+        default_clock = (
+            time.time if (scheme in _keys._OBJECT_SCHEMES or scheme in _keys._SQL_SCHEMES) else time.monotonic
+        )
         self._clock: Callable[[], float] = clock if clock is not None else default_clock
         self._state: _MemoryState | None = None
         self._shm: SharedCache | None = None
@@ -167,7 +170,7 @@ class _BaseCacheStore:
 
 
 class SyncCacheStore(_BaseCacheStore):
-    """Framework-neutral synchronous cache store supporting memory, SHM, Valkey, Redis, and object storage."""
+    """Framework-neutral synchronous cache store supporting memory, SHM, Valkey, Redis, object storage, and SQL."""
 
     __slots__ = ("_backend", "_get", "_set")
 
@@ -192,9 +195,11 @@ class SyncCacheStore(_BaseCacheStore):
 
         Args:
             url: Backend URL (``memory://``, ``shm://``, ``valkey(s)://``, ``redis(s)://``,
-                ``s3://``, ``gs://``, ``az://``, ``r2://``, ``oci://``, or ``file://``). A ``shm://``
-                URL accepts ``capacity``, ``max_value_bytes``, and ``arena_bytes`` query values; a
-                ``capacity`` query value replaces the ``capacity`` argument.
+                ``s3://``, ``gs://``, ``az://``, ``r2://``, ``oci://``, ``file://``,
+                ``sqlite(3)://``, ``postgres(ql)://``, ``mysql://``, ``mariadb://``, ``mssql://``,
+                ``oracle://``, or ``duckdb://``). A ``shm://`` URL accepts ``capacity``,
+                ``max_value_bytes``, and ``arena_bytes`` query values; a ``capacity`` query value
+                replaces the ``capacity`` argument. A SQL URL accepts a ``table`` query parameter.
             l1_url: Optional L1 cache URL paired with an L2 backend (including ``memory://``).
             capacity: Maximum entry capacity (at least 1, at most 1,048,576 for ``shm://``).
             default_ttl: Default TTL in seconds applied when per-call ``ttl`` is omitted.
@@ -240,6 +245,56 @@ class SyncCacheStore(_BaseCacheStore):
                 arena_bytes=arena_bytes,
                 _clock=_clock,
             )
+
+    @classmethod
+    def from_sql_driver(
+        cls,
+        driver: Any,
+        *,
+        l1_url: str | None = None,
+        table: str = _keys._DEFAULT_SQL_TABLE,
+        capacity: int = 2048,
+        default_ttl: float | None = None,
+        key_prefix: str = "vtb:cache:",
+        _clock: "Callable[[], float] | None" = None,
+    ) -> Self:
+        """Create a ``SyncCacheStore`` backed by an existing synchronous ``vertebra.db`` SQL driver."""
+        raw_dialect = getattr(driver, "dialect", None)
+        if not isinstance(raw_dialect, str):
+            msg = "SQL driver must expose a string 'dialect' attribute"
+            raise ValueError(msg)
+        dialect = get_sql_dialect(raw_dialect)
+        validated_table = _keys._validate_sql_table(table)
+        url = f"{dialect.name}://from-driver?table={validated_table}"
+        instance = cls.__new__(cls)
+        _, validated_prefix = instance._init_common(
+            url=url,
+            l1_url=l1_url,
+            capacity=capacity,
+            default_ttl=default_ttl,
+            key_prefix=key_prefix,
+            clock=_clock,
+        )
+        instance._bind_backend(
+            _SyncSqlBackend(
+                driver,
+                dialect=dialect,
+                table=validated_table,
+                key_prefix=validated_prefix,
+                default_ttl=default_ttl,
+                capacity=capacity,
+                clock=instance._clock,
+            )
+        )
+        if l1_url is not None:
+            instance._l1 = cls(
+                l1_url,
+                capacity=capacity,
+                default_ttl=default_ttl,
+                key_prefix=validated_prefix,
+                _clock=_clock,
+            )
+        return instance
 
     def get(self, key: str) -> bytes | None:
         """Retrieve cached bytes for ``key`` or return ``None`` on miss or expiration."""
@@ -430,6 +485,11 @@ class SyncCacheStore(_BaseCacheStore):
         self._backend.close()
 
     @property
+    def sql_driver(self) -> Any:
+        """Return the configured synchronous SQL database driver, if any."""
+        return self._backend.driver if isinstance(self._backend, _SyncSqlBackend) else None
+
+    @property
     def _driver(self) -> "SyncValkeyDriver | SyncRedisDriver | None":
         return self._backend.driver if isinstance(self._backend, _SyncRespBackend) else None
 
@@ -522,6 +582,17 @@ class SyncCacheStore(_BaseCacheStore):
             return _SyncObjectBackend(
                 storage_mod.SyncObjectStore(url),
                 ns_dir=self._ns_dir,
+                default_ttl=self._default_ttl,
+                capacity=self._capacity,
+                clock=self._clock,
+            )
+        if scheme in _keys._SQL_SCHEMES:
+            driver, dialect, table = _open_sync_sql_driver(scheme, url)
+            return _SyncSqlBackend(
+                driver,
+                dialect=dialect,
+                table=table,
+                key_prefix=self._key_prefix,
                 default_ttl=self._default_ttl,
                 capacity=self._capacity,
                 clock=self._clock,

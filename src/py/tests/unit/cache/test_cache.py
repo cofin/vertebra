@@ -118,6 +118,15 @@ def test_invalid_configuration_raises_value_error(
         ("r2://bucket/prefix", "vertebra._storage", "storage"),
         ("oci://bucket/prefix", "vertebra._storage", "storage"),
         ("file:///tmp/vtb-missing-dep-test", "vertebra._storage", "storage"),
+        ("sqlite:///:memory:", "vertebra._sqlite", "sqlite"),
+        ("sqlite3:///:memory:", "vertebra._sqlite", "sqlite"),
+        ("postgres://localhost:5432/cache", "vertebra._postgres", "postgres"),
+        ("postgresql://localhost:5432/cache", "vertebra._postgres", "postgres"),
+        ("mysql://localhost:3306/cache", "vertebra._mysql", "mysql"),
+        ("mariadb://localhost:3306/cache", "vertebra._mysql", "mysql"),
+        ("mssql://localhost:1433/cache", "vertebra._mssql", "mssql"),
+        ("oracle://localhost:1521/FREEPDB1", "vertebra._oracle", "oracle"),
+        ("duckdb:///:memory:", "vertebra._duckdb", "duckdb"),
     ],
 )
 def test_missing_native_driver_raises_missing_dependency_error(
@@ -890,12 +899,16 @@ async def test_object_store_add_claims_a_key_once(flavor: str, tmp_path: "Path")
 
 
 @pytest.mark.anyio
-async def test_relay_listener_rejects_non_driver_schemes(tmp_path: "Path") -> None:
-    """Only Redis and Valkey stores can relay; memory and object stores refuse."""
-    for url in ("memory://", f"file://{tmp_path}"):
-        store = AsyncCacheStore(url)
+@pytest.mark.parametrize("url_suffix", ["memory://", "file", "sqlite:///:memory:"])
+async def test_relay_listener_rejects_non_driver_schemes(url_suffix: str, tmp_path: "Path") -> None:
+    """Only Redis and Valkey stores can relay; memory, object, and SQL stores refuse."""
+    url = f"file://{tmp_path}" if url_suffix == "file" else url_suffix
+    store = AsyncCacheStore(url)
+    try:
         with pytest.raises(ValueError, match="relay_listener"):
             await anext(store.relay_listener("vtb:*"))
+    finally:
+        await store.aclose()
 
 
 class _RacingSyncObjectStore:

@@ -64,11 +64,12 @@ from vertebra.agent.mcp._core.lifecycle import LifecycleHandlers
 from vertebra.agent.mcp._core.resources import ResourceHandlers
 from vertebra.agent.mcp._core.skills import SkillHandlers
 from vertebra.agent.mcp._core.streams import PendingServerRequest, StreamHandlers
-from vertebra.agent.mcp._core.subscriptions import ListenRegistration, SubscriptionHandlers
+from vertebra.agent.mcp._core.subscriptions import EventPushRegistration, ListenRegistration, SubscriptionHandlers
 from vertebra.agent.mcp._core.tasks import TaskHandlers
 from vertebra.agent.mcp._core.tools import ToolHandlers
 from vertebra.agent.mcp.catalog_pages import CatalogPageCache
 from vertebra.agent.mcp.controllers import coerce_prompt_messages
+from vertebra.agent.mcp.events import MCP_EVENTS_EXTENSION
 from vertebra.agent.mcp.extensions import ExtensionBinding, MCPExtensionRegistry
 from vertebra.agent.mcp.models import (
     A2UI_MCP_EXTENSION,
@@ -100,6 +101,7 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
+    from vertebra.agent.mcp.events import EventsBinding
     from vertebra.agent.mcp.middleware import MCPMiddleware
     from vertebra.agent.mcp.mrtr import MRTRManager
     from vertebra.framework.di import DIContext, DIRegistry
@@ -221,9 +223,12 @@ class MCPCore(
             if self.skill_catalog is not None and self.config.skills_enabled
             else None
         )
+        self._events_binding: EventsBinding | None = None
         self._extensions: dict[str, dict[str, Any]] = {}
         self._parameter_headers: dict[str, tuple[ToolSpec, MCPParameterHeaders]] = {}
         self._listen_registrations: dict[str, ListenRegistration] = {}
+        self._event_subscriptions: dict[str, EventPushRegistration] = {}
+        self._event_stream_index: dict[str, str] = {}
         self._session_skill_subscribers: dict[tuple[str, str], tuple[int, AgentContext]] = {}
         self._session_skill_cleanup_at = 0
         self._event_ids = SseEventIdSequence("mcp-evt")
@@ -376,6 +381,7 @@ class MCPCore(
             self.stream_broker.publish(registration.stream_id, frame)
             self.stream_broker.close_session(registration.stream_id)
         self._listen_registrations.clear()
+        await self._close_all_event_subscriptions()
         self._session_skill_subscribers.clear()
         if self._owned_session_store is not None:
             await self._owned_session_store.aclose()
@@ -427,6 +433,14 @@ class MCPCore(
         self._bindings = self._bindings.with_binding(binding)
         for method, handler in binding.methods.items():
             self._extension_router.register(method, handler)
+        if binding.identifier == MCP_EVENTS_EXTENSION and binding.event_binding is not None:
+            self._events_binding = binding.event_binding
+            if "events/subscribe" in binding.methods:
+                self._extension_router.register("events/subscribe", self._handle_events_subscribe)
+            if "events/unsubscribe" in binding.methods:
+                self._extension_router.register("events/unsubscribe", self._handle_events_unsubscribe)
+            if "events/stream" in binding.methods:
+                self._extension_router.register("events/stream", self._handle_events_stream_rpc)
         self._binding_generation += 1
         self._pages.clear()
 

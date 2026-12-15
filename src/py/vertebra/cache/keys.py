@@ -2,8 +2,9 @@
 
 import hashlib
 import math
+import re
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_into
 
@@ -17,15 +18,18 @@ __all__ = (
     "_encode_envelope",
     "_encode_shm_key",
     "_escape_redis_glob",
+    "_escape_sql_like",
     "_is_redis_int_error",
     "_object_store_item_hex",
     "_object_store_key",
     "_object_store_ns_dir",
     "_parse_int_bytes",
     "_parse_shm_url",
+    "_parse_sql_url",
     "_resolve_px_ms",
     "_validate_key_prefix",
     "_validate_shm_config",
+    "_validate_sql_table",
     "parse_url_scheme",
     "resolve_relative_key_prefix",
 )
@@ -47,10 +51,15 @@ _ENVELOPE_MAGIC_VIEW = memoryview(_ENVELOPE_MAGIC)
 _VALKEY_SCHEMES = frozenset({"valkey", "valkeys"})
 _REDIS_SCHEMES = frozenset({"redis", "rediss"})
 _OBJECT_SCHEMES = frozenset({"s3", "gs", "az", "r2", "oci", "file"})
-_SUPPORTED_SCHEMES = frozenset({"memory", "shm"}) | _VALKEY_SCHEMES | _REDIS_SCHEMES | _OBJECT_SCHEMES
+_SQL_SCHEMES = frozenset(
+    {"sqlite", "sqlite3", "postgres", "postgresql", "mysql", "mariadb", "mssql", "oracle", "duckdb"}
+)
+_SUPPORTED_SCHEMES = frozenset({"memory", "shm"}) | _VALKEY_SCHEMES | _REDIS_SCHEMES | _OBJECT_SCHEMES | _SQL_SCHEMES
 _WILDCARD_CHARS = frozenset({"*", "?", "["})
 _CAPPED_PROBES = 1024
-_CAPPED_SCHEME_ERROR = "capped append requires a memory, redis, valkey, or object-storage cache URL"
+_CAPPED_SCHEME_ERROR = "capped append requires a memory, redis, valkey, object-storage, or sql cache URL"
+_DEFAULT_SQL_TABLE = "vtb_cache_entries"
+_SQL_TABLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _APPEND_CAPPED_SCRIPT = """
 local seq = redis.call('INCR', KEYS[2])
 redis.call('RPUSH', KEYS[1], ARGV[1])
@@ -225,6 +234,45 @@ def _escape_redis_glob(text: str) -> str:
             out.append("\\")
         out.append(ch)
     return "".join(out)
+
+
+def _escape_sql_like(text: str) -> str:
+    """Escape ``\\``, ``%``, and ``_`` metacharacters for SQL ``LIKE ... ESCAPE '\\'``."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _validate_sql_table(table: str) -> str:
+    """Validate that a SQL cache table name is a safe bare SQL identifier."""
+    if not _SQL_TABLE_RE.fullmatch(table):
+        msg = f"Invalid SQL cache table name: {table!r}"
+        raise ValueError(msg)
+    return table
+
+
+def _parse_sql_url(url: str) -> tuple[str, str]:
+    """Extract the driver URL and validated ``table`` query parameter from a SQL cache URL."""
+    base, q_sep, rest = url.partition("?")
+    if not q_sep:
+        return url, _DEFAULT_SQL_TABLE
+    query_part, frag_sep, frag_part = rest.partition("#")
+    if not query_part:
+        return url, _DEFAULT_SQL_TABLE
+    table: str | None = None
+    remaining: list[tuple[str, str]] = []
+    for key, val in parse_qsl(query_part, keep_blank_values=True):
+        if key == "table":
+            if table is not None:
+                msg = f"Duplicate SQL cache 'table' query parameter in {url!r}"
+                raise ValueError(msg)
+            table = _validate_sql_table(val)
+        else:
+            remaining.append((key, val))
+    if table is None:
+        return url, _DEFAULT_SQL_TABLE
+    cleaned_query = urlencode(remaining, doseq=True)
+    query_suffix = f"?{cleaned_query}" if cleaned_query else ""
+    driver_url = f"{base}{query_suffix}{frag_sep}{frag_part}"
+    return driver_url, table
 
 
 def _resolve_px_ms(ttl: float) -> int:

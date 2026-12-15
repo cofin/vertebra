@@ -77,6 +77,7 @@ class MCPStreamableHttpClient:
         "_client_info",
         "_connected",
         "_enable_get_sse",
+        "_event_handler",
         "_get_sse_ready",
         "_get_sse_task",
         "_handlers",
@@ -127,6 +128,7 @@ class MCPStreamableHttpClient:
         roots: RootsSpec | None = None,
         log_handler: _Observer | None = None,
         progress_handler: _Observer | None = None,
+        event_handler: _Observer | None = None,
         enable_get_sse: bool | None = None,
         allowed_hosts: Sequence[str] | None = None,
         allow_private_addresses: bool = True,
@@ -174,11 +176,13 @@ class MCPStreamableHttpClient:
             sampling_handler=sampling_handler,
             elicitation_handler=elicitation_handler,
             roots=roots,
+            event_handler=event_handler,
         )
         self._max_input_rounds = validated_rounds
         self._on_notification = on_notification
         self._log_handler = log_handler
         self._progress_handler = progress_handler
+        self._event_handler = event_handler
         self._enable_get_sse = enable_get_sse
         self._token_provider = token_provider
         self._headers = dict(headers or {})
@@ -329,9 +333,9 @@ class MCPStreamableHttpClient:
         resources_list_changed: bool | None = None,
         prompts_list_changed: bool | None = None,
         task_ids: Sequence[str] | None = None,
+        event_subscriptions: Sequence[str] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Open a stateless ``subscriptions/listen`` SSE stream and yield decoded notification frames."""
-        await self._prepare()
         filter_payload = _build_listen_notifications(
             notifications,
             resource_subscriptions=resource_subscriptions,
@@ -339,10 +343,97 @@ class MCPStreamableHttpClient:
             resources_list_changed=resources_list_changed,
             prompts_list_changed=prompts_list_changed,
             task_ids=task_ids,
+            event_subscriptions=event_subscriptions,
         )
+        async for frame in self._open_sse_stream("subscriptions/listen", {"notifications": filter_payload}):
+            yield frame
+
+    async def list_events(self, cursor: str | None = None) -> dict[str, Any]:
+        """List available MCP event types and their delivery modes."""
+        return await self.call("events/list", {"cursor": cursor} if cursor else {})
+
+    async def poll_events(
+        self,
+        name: str,
+        *,
+        arguments: Mapping[str, Any] | None = None,
+        cursor: str | None = None,
+        max_events: int | None = None,
+        max_age_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Poll for event occurrences after an optional signed cursor."""
+        params: dict[str, Any] = {"name": name, "arguments": dict(arguments or {})}
+        if cursor is not None:
+            params["cursor"] = cursor
+        if max_events is not None:
+            params["maxEvents"] = max_events
+        if max_age_ms is not None:
+            params["maxAgeMs"] = max_age_ms
+        return await self.call("events/poll", params)
+
+    async def subscribe_events(
+        self,
+        name: str,
+        *,
+        arguments: Mapping[str, Any] | None = None,
+        cursor: str | None = None,
+        max_age_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Subscribe to push delivery for ``name`` and start the session SSE listener if needed."""
+        params: dict[str, Any] = {"name": name, "arguments": dict(arguments or {})}
+        if cursor is not None:
+            params["cursor"] = cursor
+        if max_age_ms is not None:
+            params["maxAgeMs"] = max_age_ms
+        result = await self.call("events/subscribe", params)
+        if (
+            self._session_mode
+            and self.session_id is not None
+            and self._enable_get_sse is not False
+            and (self.transport is None or self._transport_accepts_method)
+        ):
+            self._ensure_get_sse_task()
+        return result
+
+    async def unsubscribe_events(self, subscription_id: str) -> dict[str, Any]:
+        """Unsubscribe from an active push event subscription."""
+        return await self.call("events/unsubscribe", {"subscriptionId": subscription_id})
+
+    async def stream_events(
+        self,
+        name: str | None = None,
+        *,
+        subscription_id: str | None = None,
+        arguments: Mapping[str, Any] | None = None,
+        cursor: str | None = None,
+        max_age_ms: int | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Open an ``events/stream`` SSE stream and yield decoded event notification frames."""
+        params: dict[str, Any] = {}
+        if subscription_id is not None and name is None:
+            params["subscriptionId"] = subscription_id
+        else:
+            if name is None:
+                msg = "An event name or subscription_id is required"
+                raise ValueError(msg)
+            params["name"] = name
+            params["arguments"] = dict(arguments or {})
+        if cursor is not None:
+            params["cursor"] = cursor
+        if max_age_ms is not None:
+            params["maxAgeMs"] = max_age_ms
+        async for frame in self._open_sse_stream("events/stream", params):
+            yield frame
+
+    async def _open_sse_stream(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+    ) -> AsyncIterator[dict[str, Any]]:
+        await self._prepare()
         req_id = secrets.token_hex(8)
-        params: dict[str, Any] = {"notifications": filter_payload}
-        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": "subscriptions/listen", "params": params}
+        payload_params = dict(params)
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": payload_params}
         token = await self._current_bearer_token()
         headers = mcp_request_headers(
             payload,
@@ -356,10 +447,10 @@ class MCPStreamableHttpClient:
                 capabilities=self._capabilities,
                 protocol_version=self.protocol_version,
             )
-            params = {**params, "_meta": meta}
+            payload_params = {**payload_params, "_meta": meta}
             if "traceparent" in headers:
-                params["_meta"]["traceparent"] = headers["traceparent"]
-            payload["params"] = params
+                payload_params["_meta"]["traceparent"] = headers["traceparent"]
+            payload["params"] = payload_params
         headers = self._wire_headers(headers)
         body = encode_json_bytes(payload)
 
@@ -547,6 +638,7 @@ class MCPStreamableHttpClient:
             log_handler=self._log_handler,
             progress_handler=self._progress_handler,
             on_notification=self._on_notification,
+            event_handler=self._event_handler,
         )
 
     async def _handle_server_request(self, frame: dict[str, Any]) -> None:
@@ -584,6 +676,7 @@ class MCPStreamableHttpClient:
             self._on_notification is not None
             or self._log_handler is not None
             or self._progress_handler is not None
+            or self._event_handler is not None
             or self._handlers
         )
 
