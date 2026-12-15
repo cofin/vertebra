@@ -6,7 +6,7 @@ title: "Update module-and-class-layout.md and add unreviewed-limitations.md know
 description: "Update .agents/bundles/knowledge/patterns/python/module-and-class-layout.md with the new Python module layout rules and create .agents/bundles/knowledge/domains/unreviewed-limitations.md linked from domains/index.md."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: documentation_validation
 depends_on:
@@ -41,6 +41,8 @@ tags:
   - okf-docs
   - python-layout
   - limitations
+completed_at: 2026-12-15T05:31:39Z
+blocked_reason: null
 ---
 
 # `ch06:t03` — Update `module-and-class-layout.md` and add `unreviewed-limitations.md`

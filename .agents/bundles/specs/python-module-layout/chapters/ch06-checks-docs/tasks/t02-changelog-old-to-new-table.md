@@ -6,7 +6,7 @@ title: "Write old-to-new import table under Unreleased in CHANGELOG.md and docs/
 description: "Add the ## Unreleased section with the complete old-to-new dotted import migration table from the Chapters 01-05 move map to CHANGELOG.md and docs/changelog/index.md."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: documentation_validation
 depends_on:
@@ -39,6 +39,8 @@ tags:
   - changelog
   - python-layout
   - docs
+completed_at: 2026-12-15T05:31:39Z
+blocked_reason: null
 ---
 
 # `ch06:t02` — Write old-to-new import table under `Unreleased` in `CHANGELOG.md` and `docs/changelog/index.md`

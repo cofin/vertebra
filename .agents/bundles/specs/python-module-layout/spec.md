@@ -16,7 +16,7 @@ chapters:
   - ch05-extensions-agent
   - ch06-checks-docs
 current_chapter: ch06-checks-docs
-current_task: ch06:t01
+current_task: ch06:t04
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
@@ -215,7 +215,7 @@ One worker executes the six chapters sequentially on `feat/dunder-stuff` because
 - [x] [9db9852] `ch03-data` — Consolidate `db/driver/` (`resp*`, `sql_queue.py`, split `_gcp.py`), create `db/cloud/` with token providers, merge 14 `db/adapters/<engine>/driver.py` files, and expose `apply_dialect_metadata` and `cached_pid` ([`chapters/ch03-data/spec.md`](chapters/ch03-data/spec.md))
 - [x] [9db9852] `ch04-support` — Consolidate `storage/` (`_sync`, `_async`, `_common`), `cache/` (`keys.py` merge), `testing/_common.py`, `embeddings/`, `utils/serializers/pydantic.py` (with `msgspec_bridge.rs` + `make dev`), and `build/` ([`chapters/ch04-support/spec.md`](chapters/ch04-support/spec.md))
 - [x] [9db9852] `ch05-extensions-agent` — Reorganize `extensions/` (`web/`, `storage_common.py`, `sqlspec/{adk,driver,proxy,_common}`) and `agent/` (`lazy.py`, `core/awaitables.py`, `core/{validation,stream_host}.py`, `mcp/{catalog_pages,sse_text}.py`) ([`chapters/ch05-extensions-agent/spec.md`](chapters/ch05-extensions-agent/spec.md))
-- [ ] `ch06-checks-docs` — Add AST boundary tests to `test_import_boundaries.py`, update `CHANGELOG.md` and `docs/changelog/index.md`, update OKF knowledge and `areas.toml`, add `unreviewed-limitations.md`, and run full verification ([`chapters/ch06-checks-docs/spec.md`](chapters/ch06-checks-docs/spec.md))
+- [~] `ch06-checks-docs` — Add AST boundary tests to `test_import_boundaries.py`, update `CHANGELOG.md` and `docs/changelog/index.md`, update OKF knowledge and `areas.toml`, add `unreviewed-limitations.md`, and run full verification ([`chapters/ch06-checks-docs/spec.md`](chapters/ch06-checks-docs/spec.md))
 
 ### Per-Chapter Verification Command
 

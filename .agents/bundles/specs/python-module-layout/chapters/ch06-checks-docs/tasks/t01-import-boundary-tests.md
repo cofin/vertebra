@@ -6,7 +6,7 @@ title: "Add directory-private underscore and upward-import checks to test_import
 description: "Extend src/py/tests/unit/test_import_boundaries.py with test_underscore_modules_private_to_directory and test_top_level_packages_do_not_import_upward after Chapter 05 moves land."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -38,6 +38,8 @@ tags:
   - python-layout
   - import-boundaries
   - testing
+completed_at: 2026-12-15T05:31:39Z
+blocked_reason: null
 ---
 
 # `ch06:t01` — Add directory-private underscore and upward-import checks to `test_import_boundaries.py`

@@ -6,7 +6,7 @@ title: "Update areas.toml and bundle indexes, verify zero stale paths, and run f
 description: "Align .agents/skills/review-core/references/areas.toml and OKF bundle indexes with the reorganized src/py/vertebra layout, verify zero old paths remain, and pass the full polyglot verification suite."
 worksheet_format: compact
 status: draft
-state: pending
+state: in_progress
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
@@ -26,8 +26,8 @@ estimated_loc: 45
 plan_revision: 2
 plan_commit: "85a6ab7"
 state_revision: 1
-claimed_by: null
-claimed_at: null
+claimed_by: agy:coordinator
+claimed_at: 2026-12-15T05:31:39Z
 commit: null
 sources:
   - id: ch06-spec

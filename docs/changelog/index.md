@@ -2,6 +2,232 @@
 
 All notable changes to Vertebra are documented on this page.
 
+## Unreleased
+
+### Changed
+
+- **Breaking.** Python modules under `src/py/vertebra` are reorganized without backward-compatibility aliases or re-export shims. Update direct imports of moved, merged, or renamed modules using the table below.
+- Single-underscore modules and packages are directory-private and may only be imported from the same directory or inside that underscore package (dunders and root native extension stubs are excluded). The four reserved package-internal modules (`_sync.py`, `_async.py`, `_common.py`, and `_typing.py`) may also be imported from anywhere within the same top-level package or the same extension under `vertebra.extensions`. `vertebra._typing` remains restricted to `vertebra/typing.py`.
+- New subpackages (`vertebra.server.dispatch`, `vertebra.server.mounts`, `vertebra.server.protocols`, `vertebra.server.realtime`, `vertebra.server.routing`, `vertebra.framework.frontend`, `vertebra.framework.queues.backends`, `vertebra.framework.realtime`, and `vertebra.framework.routing`) use docstring-only `__init__.py` modules.
+- Two internal helpers are renamed and promoted to public package exports: `_apply_dialect_metadata` in `vertebra.db.dbapi._sync` becomes `apply_dialect_metadata` exported from `vertebra.db.dbapi`, and `_cached_pid` in `vertebra.db.driver._common` becomes `cached_pid` exported from `vertebra.db.driver`.
+- Cloud database token providers and Azure OAuth scopes move export from `vertebra.db.driver` to `vertebra.db.cloud`: `AWSRDSIAMTokenProvider`, `AWSAuroraDSQLIAMTokenProvider`, `AzureEntraTokenProvider`, `DatabaseTokenProvider`, `AZURE_MSSQL_SCOPE`, `AZURE_MYSQL_SCOPE`, `AZURE_POSTGRES_SCOPE`, and `AZURE_REDIS_SCOPE`.
+- External callers import promoted symbols from their owning package root instead of private submodules: `BaseDatabaseConfig` from `vertebra.db.driver`; `DEFAULT_CONNECTOR_RETRY_COUNT`, `DEFAULT_CONNECTOR_RETRY_DELAY`, `DEFAULT_CONNECTOR_RETRY_MAX_DELAY`, and `validate_connector_retry_config` from `vertebra.db.cloud`; `Sync*Driver` / `Async*Driver` (and `SyncOraclePool` / `AsyncOraclePool`) from each `vertebra.db.adapters.<engine>` package; `AsyncCacheStore` from `vertebra.cache`; `ModelSpec`, `get_model_spec`, and `list_model_specs` from `vertebra.embeddings`; and `resolve_uuid_utils_type` from `vertebra.utils.serializers`. `vertebra.db.driver._gcp` is split across `vertebra.db.driver._common` (`MUTATING_VERBS`, `hydrate_query_rows`, `leading_verb`, `_LEADING_COMMENT_RE`), `vertebra.db.driver._async` (`select_rows`, `_SyncSelectPort`), `vertebra.db.arrow` (`ArrowStreamView`, `ArrowArrayView`), `vertebra.db.adapters.bigquery.embeddings` (`VERTEX_TASK_TYPES`, `extract_vector`), and `vertebra.db.adapters.spanner.embeddings` (`VERTEX_TASK_TYPES`, `extract_vector`).
+
+Rows marked `(merged)` fold legacy modules into one target module or package.
+
+| Old Import | New Import |
+| --- | --- |
+| `vertebra.agent._lazy` | `vertebra.agent.lazy` |
+| `vertebra.agent.core._async` | `vertebra.agent.core.awaitables` |
+| `vertebra.agent.core._stream_host` | `vertebra.agent.core.stream_host` |
+| `vertebra.agent.core._validation` | `vertebra.agent.core.validation` |
+| `vertebra.agent.mcp._catalog_pages` | `vertebra.agent.mcp.catalog_pages` |
+| `vertebra.agent.mcp._sse_text` | `vertebra.agent.mcp.sse_text` |
+| `vertebra.build._assets` | `vertebra.build.assets` |
+| `vertebra.build._config` | `vertebra.build.config` |
+| `vertebra.build._executor` | `vertebra.build.executor` |
+| `vertebra.build._import_map` | `vertebra.build.import_map` |
+| `vertebra.build._npm` | `vertebra.build.npm` |
+| `vertebra.build._test_runner` | `vertebra.build.testrunner` |
+| `vertebra.build._typecheck` | `vertebra.build.typecheck` |
+| `vertebra.build.codegen._metadata` | `vertebra.build.codegen.metadata` |
+| `vertebra.build.codegen._typescript` | `vertebra.build.codegen.typescript` |
+| `vertebra.build.codegen._watch` | `vertebra.build.codegen.watch` |
+| `vertebra.cache._backends` | `vertebra.cache.backends` |
+| `vertebra.cache._keys` | `vertebra.cache.keys` (merged) |
+| `vertebra.cache._prefix` | `vertebra.cache.keys` (merged) |
+| `vertebra.cli._launch` | `vertebra.cli.launch` |
+| `vertebra.cli._logging` | `vertebra.cli.logging_setup` |
+| `vertebra.db._rows` | `vertebra.db.arrow` (merged) |
+| `vertebra.db._staging` | `vertebra.db.staging` |
+| `vertebra.db.adapters.bigquery._async` | `vertebra.db.adapters.bigquery.driver` (merged) |
+| `vertebra.db.adapters.bigquery._base` | `vertebra.db.adapters.bigquery.driver` (merged) |
+| `vertebra.db.adapters.bigquery._sync` | `vertebra.db.adapters.bigquery.driver` (merged) |
+| `vertebra.db.adapters.databricks._async` | `vertebra.db.adapters.databricks.driver` (merged) |
+| `vertebra.db.adapters.databricks._base` | `vertebra.db.adapters.databricks.driver` (merged) |
+| `vertebra.db.adapters.databricks._sync` | `vertebra.db.adapters.databricks.driver` (merged) |
+| `vertebra.db.adapters.db2._async` | `vertebra.db.adapters.db2.driver` (merged) |
+| `vertebra.db.adapters.db2._base` | `vertebra.db.adapters.db2.driver` (merged) |
+| `vertebra.db.adapters.db2._sync` | `vertebra.db.adapters.db2.driver` (merged) |
+| `vertebra.db.adapters.duckdb._async` | `vertebra.db.adapters.duckdb.driver` (merged) |
+| `vertebra.db.adapters.duckdb._base` | `vertebra.db.adapters.duckdb.driver` (merged) |
+| `vertebra.db.adapters.duckdb._sync` | `vertebra.db.adapters.duckdb.driver` (merged) |
+| `vertebra.db.adapters.mongodb._async` | `vertebra.db.adapters.mongodb.driver` (merged) |
+| `vertebra.db.adapters.mongodb._base` | `vertebra.db.adapters.mongodb.driver` (merged) |
+| `vertebra.db.adapters.mongodb._sync` | `vertebra.db.adapters.mongodb.driver` (merged) |
+| `vertebra.db.adapters.mssql._async` | `vertebra.db.adapters.mssql.driver` (merged) |
+| `vertebra.db.adapters.mssql._base` | `vertebra.db.adapters.mssql.driver` (merged) |
+| `vertebra.db.adapters.mssql._sync` | `vertebra.db.adapters.mssql.driver` (merged) |
+| `vertebra.db.adapters.mysql._async` | `vertebra.db.adapters.mysql.driver` (merged) |
+| `vertebra.db.adapters.mysql._base` | `vertebra.db.adapters.mysql.driver` (merged) |
+| `vertebra.db.adapters.mysql._sync` | `vertebra.db.adapters.mysql.driver` (merged) |
+| `vertebra.db.adapters.oracle._async` | `vertebra.db.adapters.oracle.driver` (merged) |
+| `vertebra.db.adapters.oracle._base` | `vertebra.db.adapters.oracle.driver` (merged) |
+| `vertebra.db.adapters.oracle._sync` | `vertebra.db.adapters.oracle.driver` (merged) |
+| `vertebra.db.adapters.postgres._async` | `vertebra.db.adapters.postgres.driver` (merged) |
+| `vertebra.db.adapters.postgres._base` | `vertebra.db.adapters.postgres.driver` (merged) |
+| `vertebra.db.adapters.postgres._sync` | `vertebra.db.adapters.postgres.driver` (merged) |
+| `vertebra.db.adapters.redis._async` | `vertebra.db.adapters.redis.driver` (merged) |
+| `vertebra.db.adapters.redis._sync` | `vertebra.db.adapters.redis.driver` (merged) |
+| `vertebra.db.adapters.spanner._async` | `vertebra.db.adapters.spanner.driver` (merged) |
+| `vertebra.db.adapters.spanner._base` | `vertebra.db.adapters.spanner.driver` (merged) |
+| `vertebra.db.adapters.spanner._farmhash` | `vertebra.db.adapters.spanner.farmhash` |
+| `vertebra.db.adapters.spanner._sync` | `vertebra.db.adapters.spanner.driver` (merged) |
+| `vertebra.db.adapters.sqlite._async` | `vertebra.db.adapters.sqlite.driver` (merged) |
+| `vertebra.db.adapters.sqlite._base` | `vertebra.db.adapters.sqlite.driver` (merged) |
+| `vertebra.db.adapters.sqlite._sync` | `vertebra.db.adapters.sqlite.driver` (merged) |
+| `vertebra.db.adapters.sybase._async` | `vertebra.db.adapters.sybase.driver` (merged) |
+| `vertebra.db.adapters.sybase._base` | `vertebra.db.adapters.sybase.driver` (merged) |
+| `vertebra.db.adapters.sybase._sync` | `vertebra.db.adapters.sybase.driver` (merged) |
+| `vertebra.db.adapters.valkey._async` | `vertebra.db.adapters.valkey.driver` (merged) |
+| `vertebra.db.adapters.valkey._sync` | `vertebra.db.adapters.valkey.driver` (merged) |
+| `vertebra.db.dialer` | `vertebra.db.cloud` (merged) |
+| `vertebra.db.dialer._base` | `vertebra.db.cloud._common` (merged) |
+| `vertebra.db.dialer.alloydb` | `vertebra.db.cloud.gcp` (merged) |
+| `vertebra.db.dialer.aws` | `vertebra.db.cloud.aws` (merged) |
+| `vertebra.db.dialer.azure` | `vertebra.db.cloud.azure` (merged) |
+| `vertebra.db.dialer.cloudsql` | `vertebra.db.cloud.gcp` (merged) |
+| `vertebra.db.driver._auth_http` | `vertebra.db.cloud._common` (merged) |
+| `vertebra.db.driver._aws_auth` | `vertebra.db.cloud.aws` (merged) |
+| `vertebra.db.driver._cloud_auth` | `vertebra.db.cloud._common` (merged) |
+| `vertebra.db.driver._entra_auth` | `vertebra.db.cloud.azure` (merged) |
+| `vertebra.db.driver._queue_rows` | `vertebra.db.driver.sql_queue` (merged) |
+| `vertebra.db.driver._resp` | `vertebra.db.driver.resp` (merged) |
+| `vertebra.db.driver._resp_driver` | `vertebra.db.driver.resp` (merged) |
+| `vertebra.db.driver._resp_notify` | `vertebra.db.driver.resp_notify` |
+| `vertebra.db.driver._resp_queue` | `vertebra.db.driver.resp_queue` (merged) |
+| `vertebra.db.driver._resp_queue_scripts` | `vertebra.db.driver.resp_queue` (merged) |
+| `vertebra.db.driver._sql_queue` | `vertebra.db.driver.sql_queue` (merged) |
+| `vertebra.extensions._storage_common` | `vertebra.extensions.storage_common` |
+| `vertebra.extensions._web` | `vertebra.extensions.web` |
+| `vertebra.extensions._web.asgi_headers` | `vertebra.extensions.web.asgi_headers` |
+| `vertebra.extensions._web.docs` | `vertebra.extensions.web.docs` |
+| `vertebra.extensions._web.fastpath_base` | `vertebra.extensions.web.fastpath_base` |
+| `vertebra.extensions._web.host_bind` | `vertebra.extensions.web.host_bind` |
+| `vertebra.extensions._web.offload` | `vertebra.extensions.web.offload` |
+| `vertebra.extensions._web.state` | `vertebra.extensions.web.state` |
+| `vertebra.extensions._web.vite` | `vertebra.extensions.web.vite` |
+| `vertebra.extensions._web.wsgi_fastpath` | `vertebra.extensions.web.wsgi_fastpath` |
+| `vertebra.extensions._web.wsgi_shared` | `vertebra.extensions.web.wsgi_shared` |
+| `vertebra.extensions.sqlspec._adk` | `vertebra.extensions.sqlspec.adk` |
+| `vertebra.extensions.sqlspec._adk._exec` | `vertebra.extensions.sqlspec.adk._common` |
+| `vertebra.extensions.sqlspec._adk.artifact` | `vertebra.extensions.sqlspec.adk.artifact` |
+| `vertebra.extensions.sqlspec._adk.memory` | `vertebra.extensions.sqlspec.adk.memory` |
+| `vertebra.extensions.sqlspec._adk.session` | `vertebra.extensions.sqlspec.adk.session` |
+| `vertebra.extensions.sqlspec._driver` | `vertebra.extensions.sqlspec.driver` |
+| `vertebra.extensions.sqlspec._driver.base` | `vertebra.extensions.sqlspec.driver.base` |
+| `vertebra.extensions.sqlspec._driver.config` | `vertebra.extensions.sqlspec.driver.config` |
+| `vertebra.extensions.sqlspec._driver.contexts` | `vertebra.extensions.sqlspec.driver.contexts` |
+| `vertebra.extensions.sqlspec._driver.projection` | `vertebra.extensions.sqlspec.driver.projection` |
+| `vertebra.extensions.sqlspec._leases` | `vertebra.extensions.sqlspec.leases` |
+| `vertebra.extensions.sqlspec._litestar` | `vertebra.extensions.sqlspec.litestar` |
+| `vertebra.extensions.sqlspec._reconcile` | `vertebra.extensions.sqlspec.reconcile` |
+| `vertebra.extensions.sqlspec._statement` | `vertebra.extensions.sqlspec.statement` |
+| `vertebra.extensions.sqlspec.provider._base` | `vertebra.extensions.sqlspec.provider._common` |
+| `vertebra.extensions.sqlspec.proxy.async_driver` | `vertebra.extensions.sqlspec.proxy._async` |
+| `vertebra.extensions.sqlspec.proxy.base` | `vertebra.extensions.sqlspec.proxy._common` |
+| `vertebra.extensions.sqlspec.proxy.sync` | `vertebra.extensions.sqlspec.proxy._sync` |
+| `vertebra.framework._cache` | `vertebra.framework.routing.response_cache` |
+| `vertebra.framework._config` | `vertebra.framework.config` |
+| `vertebra.framework._exceptions` | `vertebra.framework.exceptions` |
+| `vertebra.framework._expiry` | `vertebra.framework.expiring_store` |
+| `vertebra.framework._negotiation` | `vertebra.framework.routing.negotiation` |
+| `vertebra.framework._plugins` | `vertebra.framework.plugins` |
+| `vertebra.framework._router` | `vertebra.framework.routing.router` |
+| `vertebra.framework._store_utils` | `vertebra.framework.store_utils` |
+| `vertebra.framework._websocket` | `vertebra.framework.routing.websocket` |
+| `vertebra.framework.channels` | `vertebra.framework.realtime.channels` |
+| `vertebra.framework.dev` | `vertebra.framework.frontend.dev` |
+| `vertebra.framework.di._core` | `vertebra.framework.di.core` |
+| `vertebra.framework.di._registry` | `vertebra.framework.di.registry` |
+| `vertebra.framework.fragments` | `vertebra.framework.frontend.fragments` |
+| `vertebra.framework.htmx` | `vertebra.framework.frontend.htmx` |
+| `vertebra.framework.inertia` | `vertebra.framework.frontend.inertia` |
+| `vertebra.framework.inertia._redirects` | `vertebra.framework.frontend.inertia._redirects` |
+| `vertebra.framework.inertia._state` | `vertebra.framework.frontend.inertia._state` |
+| `vertebra.framework.live` | `vertebra.framework.realtime.live` |
+| `vertebra.framework.middleware._builtin` | `vertebra.framework.middleware.builtin` |
+| `vertebra.framework.middleware._config` | `vertebra.framework.middleware.config` |
+| `vertebra.framework.middleware._pipeline` | `vertebra.framework.middleware.pipeline` (merged) |
+| `vertebra.framework.middleware._types` | `vertebra.framework.middleware.pipeline` (merged) |
+| `vertebra.framework.params._declaration` | `vertebra.framework.params.declaration` |
+| `vertebra.framework.params._markers` | `vertebra.framework.params.markers` |
+| `vertebra.framework.params._request` | `vertebra.framework.params.request` |
+| `vertebra.framework.procedures` | `vertebra.framework.routing.procedures` |
+| `vertebra.framework.queues._identity` | `vertebra.framework.queues.identity` |
+| `vertebra.framework.queues._resp` | `vertebra.framework.queues.backends.resp` |
+| `vertebra.framework.queues._shm_ops` | `vertebra.framework.queues.backends.shm` |
+| `vertebra.framework.queues._sql` | `vertebra.framework.queues.backends.sql` |
+| `vertebra.framework.queues.backends` | `vertebra.framework.queues.backends.core` |
+| `vertebra.framework.queues.memory` | `vertebra.framework.queues.backends.memory` |
+| `vertebra.framework.queues.oracle` | `vertebra.framework.queues.backends.oracle` |
+| `vertebra.framework.queues.postgres` | `vertebra.framework.queues.backends.postgres` |
+| `vertebra.framework.queues.redis` | `vertebra.framework.queues.backends.redis` |
+| `vertebra.framework.queues.spanner` | `vertebra.framework.queues.backends.spanner` |
+| `vertebra.framework.queues.sqlite` | `vertebra.framework.queues.backends.sqlite` |
+| `vertebra.framework.queues.valkey` | `vertebra.framework.queues.backends.valkey` |
+| `vertebra.framework.realtime_auth` | `vertebra.framework.realtime.auth` |
+| `vertebra.framework.security._config` | `vertebra.framework.security.config` |
+| `vertebra.framework.security._crypto` | `vertebra.framework.security.crypto` |
+| `vertebra.framework.security._plugin` | `vertebra.framework.security.plugin` |
+| `vertebra.framework.security._plugin.cli` | `vertebra.framework.security.plugin.cli` |
+| `vertebra.framework.security._plugin.core` | `vertebra.framework.security.plugin.core` |
+| `vertebra.framework.security._plugin.mechanisms` | `vertebra.framework.security.plugin.mechanisms` |
+| `vertebra.framework.security._plugin.token_routes` | `vertebra.framework.security.plugin.token_routes` |
+| `vertebra.framework.security._policy` | `vertebra.framework.security.policy` |
+| `vertebra.framework.security._principal` | `vertebra.framework.security.principal` |
+| `vertebra.framework.security._surface` | `vertebra.framework.security.surface` |
+| `vertebra.framework.ssr` | `vertebra.framework.frontend.ssr` |
+| `vertebra.framework.ssr._circuit_breaker` | `vertebra.framework.frontend.ssr._circuit_breaker` |
+| `vertebra.framework.ssr._ipc` | `vertebra.framework.frontend.ssr._ipc` |
+| `vertebra.framework.static` | `vertebra.framework.frontend.static` |
+| `vertebra.framework.vite` | `vertebra.framework.frontend.vite` |
+| `vertebra.server._args` | `vertebra.server.dispatch.arguments` |
+| `vertebra.server._asgi` | `vertebra.server.protocols.asgi` |
+| `vertebra.server._asgi._queues` | `vertebra.server.protocols.asgi.queues` |
+| `vertebra.server._asgi._runner` | `vertebra.server.protocols.asgi.runner` |
+| `vertebra.server._asgi._sse` | `vertebra.server.protocols.asgi._sse` |
+| `vertebra.server._asgi._websocket` | `vertebra.server.protocols.asgi._websocket` |
+| `vertebra.server._asgi._wire` | `vertebra.server.protocols.asgi._wire` |
+| `vertebra.server._asgi._ws_bridge` | `vertebra.server.protocols.asgi.ws_bridge` |
+| `vertebra.server._channels` | `vertebra.server.channels` |
+| `vertebra.server._discovery` | `vertebra.server.discovery` |
+| `vertebra.server._dispatch` | `vertebra.server.dispatch.batch` |
+| `vertebra.server._exception_policy` | `vertebra.server.dispatch.exceptions` |
+| `vertebra.server._fastpath` | `vertebra.server.routing.direct` |
+| `vertebra.server._fastpath_core` | `vertebra.server.routing.compiled` |
+| `vertebra.server._gil_audit` | `vertebra.server.gil_audit` |
+| `vertebra.server._guards` | `vertebra.server.dispatch.guards` |
+| `vertebra.server._handler_spec` | `vertebra.server.dispatch.handlers` |
+| `vertebra.server._loops` | `vertebra.server.loops` |
+| `vertebra.server._mount_pipeline` | `vertebra.server.mounts.middleware` |
+| `vertebra.server._mounts` | `vertebra.server.mounts.spec` |
+| `vertebra.server._offload` | `vertebra.server.offload` |
+| `vertebra.server._protocol` | `vertebra.server.protocols.detect` |
+| `vertebra.server._realtime` | `vertebra.server.realtime.sessions` |
+| `vertebra.server._routing` | `vertebra.server.routing.paths` |
+| `vertebra.server._rsgi` | `vertebra.server.protocols.rsgi` |
+| `vertebra.server._rsgi._adapter` | `vertebra.server.protocols.rsgi.adapter` |
+| `vertebra.server._rsgi._websocket` | `vertebra.server.protocols.rsgi.websocket` |
+| `vertebra.server._vertebra_mount` | `vertebra.server.mounts.nested` |
+| `vertebra.server._websocket_routes` | `vertebra.server.dispatch.websocket` |
+| `vertebra.server._webtransport` | `vertebra.server.realtime.webtransport` |
+| `vertebra.server._wsgi` | `vertebra.server.protocols.wsgi` |
+| `vertebra.server._wsgi._adapter` | `vertebra.server.protocols.wsgi.adapter` |
+| `vertebra.server._wsgi._frameworks` | `vertebra.server.protocols.wsgi._frameworks` |
+| `vertebra.server.worker.mounts` | `vertebra.server.mounts.runners` |
+| `vertebra.storage._arrow` | `vertebra.storage.arrow` |
+| `vertebra.storage._config` | `vertebra.storage.config` |
+| `vertebra.storage._files` | `vertebra.storage.files` |
+| `vertebra.storage._signing` | `vertebra.storage.signing` |
+| `vertebra.storage._store` | `vertebra.storage` (merged) |
+| `vertebra.storage._store.async_store` | `vertebra.storage._async` |
+| `vertebra.storage._store.base` | `vertebra.storage._common` |
+| `vertebra.storage._store.sync` | `vertebra.storage._sync` |
+| `vertebra.storage._streaming` | `vertebra.storage.streaming` |
+| `vertebra.testing._base` | `vertebra.testing._common` |
+| `vertebra.utils.serializers._pydantic` | `vertebra.utils.serializers.pydantic` |
+
 ## 0.12.0
 
 ### Added

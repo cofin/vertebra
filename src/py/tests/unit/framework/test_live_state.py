@@ -1214,7 +1214,10 @@ async def test_projector_mutating_its_input_frame_is_withheld_from_every_group(
     room.attach_viewer(guest)
 
     state.entry = {"secret": "s1"}
-    with caplog.at_level("ERROR", logger="vertebra.framework.realtime.live"), pytest.raises(RuntimeError, match="in place"):
+    with (
+        caplog.at_level("ERROR", logger="vertebra.framework.realtime.live"),
+        pytest.raises(RuntimeError, match="in place"),
+    ):
         await room.broadcast_pending()
     assert published == []
     assert StateDeltaFrame.decode(room.published_frames[-1]).value == {"secret": "s1"}
@@ -1229,7 +1232,10 @@ async def test_projector_mutating_its_input_frame_is_withheld_from_every_group(
     ).encode()
     for client_frame in (_field_set(state, "entry", {"secret": "s2"}), call_bytes):
         caplog.clear()
-        with caplog.at_level("ERROR", logger="vertebra.framework.realtime.live"), pytest.raises(RuntimeError, match="in place"):
+        with (
+            caplog.at_level("ERROR", logger="vertebra.framework.realtime.live"),
+            pytest.raises(RuntimeError, match="in place"),
+        ):
             await room.handle_client_frame(client_frame, principal=guest)
         assert published == []
         assert "'ledger'" in caplog.text
@@ -1270,7 +1276,10 @@ async def test_unencodable_in_place_edit_withholds_only_its_own_frame(caplog: py
 
     state.note = "healthy"
     state.entry = {"secret": "s1"}
-    with caplog.at_level("ERROR", logger="vertebra.framework.realtime.live"), pytest.raises(RuntimeError, match="in place"):
+    with (
+        caplog.at_level("ERROR", logger="vertebra.framework.realtime.live"),
+        pytest.raises(RuntimeError, match="in place"),
+    ):
         await room.broadcast_pending()
     assert {ch: StateDeltaFrame.decode(payload).value for ch, payload in published} == {
         "ledger#guest": "healthy",

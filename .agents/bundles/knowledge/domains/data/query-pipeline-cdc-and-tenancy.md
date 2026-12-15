@@ -156,7 +156,7 @@ Because Oracle `SYS_CONTEXT` and `USERENV.CLIENT_IDENTIFIER` survive `ROLLBACK`,
 
 The AST gate scans `db/*.py` and `db/driver/*.py` for adapter imports, executable adapter-class use, literal adapter loading, and engine-specific SQL construction. It excludes docstrings, annotations, and engine metadata. The registry permits only module-level adapter config imports directly listed in `REGISTERED_CONFIG_TYPES`, their declarative tuple and annotation/type-alias uses, and guarded `TYPE_CHECKING` driver imports used in annotations/type aliases. `SCHEME_REGISTRY` derives URL schemes from that tuple. Runtime driver imports, engine-class branches, identity dispatch, and direct construction are forbidden.
 
-Cloud SQL and AlloyDB transport dialers belong in `db.dialer` with dedicated registry branches. Polymorphic `config_cls.from_url`, `config.build_sync_driver`, `config.build_async_driver`, and `ensure_module(self.driver_module)` provide configuration-owned driver resolution across stable broker dialect IDs. [^src-db-registry-py]
+Cloud SQL and AlloyDB transport dialers belong in `db.cloud` with dedicated registry branches. Polymorphic `config_cls.from_url`, `config.build_sync_driver`, `config.build_async_driver`, and `ensure_module(self.driver_module)` provide configuration-owned driver resolution across stable broker dialect IDs. [^src-db-registry-py]
 
 ## 3. Change Feed (`cdc.py`) & `SQLPostgresCheckpointStore`
 

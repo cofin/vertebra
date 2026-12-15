@@ -272,11 +272,13 @@ paths = [
   "src/py/vertebra/framework/**",
   "src/py/vertebra/extensions/**",
   "src/py/vertebra/agent/**",
+  "src/py/vertebra/cache/**",
   "src/py/vertebra/embeddings/**",
   "src/py/vertebra/storage/**",
   "src/py/vertebra/db/**",
   "src/py/vertebra/build/**",
-  "src/py/vertebra/cli/**"
+  "src/py/vertebra/cli/**",
+  "src/py/vertebra/testing/**"
 ]
 
 [areas.typescript-client]
