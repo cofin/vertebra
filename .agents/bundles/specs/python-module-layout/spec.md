@@ -6,7 +6,7 @@ parent_prd: null
 title: "Python Package Layout Reorganization"
 description: "Reorganize src/py/vertebra on branch feat/dunder-stuff into directory-scoped private modules, domain subpackages, and SQLSpec-aligned database adapters without behavior changes or compatibility aliases."
 status: draft
-state: active
+state: completed
 has_chapters: true
 chapters:
   - ch01-server
@@ -15,14 +15,14 @@ chapters:
   - ch04-support
   - ch05-extensions-agent
   - ch06-checks-docs
-current_chapter: ch06-checks-docs
-current_task: ch06:t04
+current_chapter: null
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
 plan_commit: "85a6ab7"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: c2662fbd
 created_at: "2026-12-15T01:39:37Z"
 tags:
   - python-layout
@@ -210,12 +210,12 @@ One worker executes the six chapters sequentially on `feat/dunder-stuff` because
 
 ### Chapters
 
-- [x] [9db9852] `ch01-server` — Create move map and AST rewrite script, move `server/`, `cli/`, and `supervisor/` callers, update `finalize.rs`, `mount.rs`, `main.rs`, and `pyproject.toml`, and rebuild with `make dev` ([`chapters/ch01-server/spec.md`](chapters/ch01-server/spec.md))
-- [x] [9db9852] `ch02-framework` — Reorganize `framework/` into `routing/`, `frontend/`, `realtime/`, and `queues/backends/`, remove leak underscores, merge `middleware/pipeline.py`, and update `__file__`-relative depths in `vite.py` and `dev.py` ([`chapters/ch02-framework/spec.md`](chapters/ch02-framework/spec.md))
-- [x] [9db9852] `ch03-data` — Consolidate `db/driver/` (`resp*`, `sql_queue.py`, split `_gcp.py`), create `db/cloud/` with token providers, merge 14 `db/adapters/<engine>/driver.py` files, and expose `apply_dialect_metadata` and `cached_pid` ([`chapters/ch03-data/spec.md`](chapters/ch03-data/spec.md))
-- [x] [9db9852] `ch04-support` — Consolidate `storage/` (`_sync`, `_async`, `_common`), `cache/` (`keys.py` merge), `testing/_common.py`, `embeddings/`, `utils/serializers/pydantic.py` (with `msgspec_bridge.rs` + `make dev`), and `build/` ([`chapters/ch04-support/spec.md`](chapters/ch04-support/spec.md))
-- [x] [9db9852] `ch05-extensions-agent` — Reorganize `extensions/` (`web/`, `storage_common.py`, `sqlspec/{adk,driver,proxy,_common}`) and `agent/` (`lazy.py`, `core/awaitables.py`, `core/{validation,stream_host}.py`, `mcp/{catalog_pages,sse_text}.py`) ([`chapters/ch05-extensions-agent/spec.md`](chapters/ch05-extensions-agent/spec.md))
-- [~] `ch06-checks-docs` — Add AST boundary tests to `test_import_boundaries.py`, update `CHANGELOG.md` and `docs/changelog/index.md`, update OKF knowledge and `areas.toml`, add `unreviewed-limitations.md`, and run full verification ([`chapters/ch06-checks-docs/spec.md`](chapters/ch06-checks-docs/spec.md))
+- [x] [c2662fb] `ch01-server` — Create move map and AST rewrite script, move `server/`, `cli/`, and `supervisor/` callers, update `finalize.rs`, `mount.rs`, `main.rs`, and `pyproject.toml`, and rebuild with `make dev` ([`chapters/ch01-server/spec.md`](chapters/ch01-server/spec.md))
+- [x] [c2662fb] `ch02-framework` — Reorganize `framework/` into `routing/`, `frontend/`, `realtime/`, and `queues/backends/`, remove leak underscores, merge `middleware/pipeline.py`, and update `__file__`-relative depths in `vite.py` and `dev.py` ([`chapters/ch02-framework/spec.md`](chapters/ch02-framework/spec.md))
+- [x] [c2662fb] `ch03-data` — Consolidate `db/driver/` (`resp*`, `sql_queue.py`, split `_gcp.py`), create `db/cloud/` with token providers, merge 14 `db/adapters/<engine>/driver.py` files, and expose `apply_dialect_metadata` and `cached_pid` ([`chapters/ch03-data/spec.md`](chapters/ch03-data/spec.md))
+- [x] [c2662fb] `ch04-support` — Consolidate `storage/` (`_sync`, `_async`, `_common`), `cache/` (`keys.py` merge), `testing/_common.py`, `embeddings/`, `utils/serializers/pydantic.py` (with `msgspec_bridge.rs` + `make dev`), and `build/` ([`chapters/ch04-support/spec.md`](chapters/ch04-support/spec.md))
+- [x] [c2662fb] `ch05-extensions-agent` — Reorganize `extensions/` (`web/`, `storage_common.py`, `sqlspec/{adk,driver,proxy,_common}`) and `agent/` (`lazy.py`, `core/awaitables.py`, `core/{validation,stream_host}.py`, `mcp/{catalog_pages,sse_text}.py`) ([`chapters/ch05-extensions-agent/spec.md`](chapters/ch05-extensions-agent/spec.md))
+- [x] [c2662fb] `ch06-checks-docs` — Add AST boundary tests to `test_import_boundaries.py`, update `CHANGELOG.md` and `docs/changelog/index.md`, update OKF knowledge and `areas.toml`, add `unreviewed-limitations.md`, and run full verification ([`chapters/ch06-checks-docs/spec.md`](chapters/ch06-checks-docs/spec.md))
 
 ### Per-Chapter Verification Command
 

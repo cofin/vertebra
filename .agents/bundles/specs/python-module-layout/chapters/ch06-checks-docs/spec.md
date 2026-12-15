@@ -7,18 +7,18 @@ chapter_id: ch06-checks-docs
 title: "Chapter 06: Import-Boundary Tests, Changelog, Knowledge Chapters & Full Verification"
 description: "Add permanent underscore-privacy and upward-import AST checks to test_import_boundaries.py, record the old-to-new import table in CHANGELOG.md and docs/changelog/index.md, update module-and-class-layout.md and areas.toml, add unreviewed-limitations.md, and run full verification."
 status: draft
-state: active
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch05-extensions-agent
 replan_trigger: null
-current_task: ch06:t04
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
 plan_commit: "85a6ab7"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: c2662fbd
 created_at: "2026-12-15T01:50:50Z"
 tags:
   - python-layout
@@ -138,10 +138,10 @@ Extending `src/py/tests/unit/test_import_boundaries.py`[^import-boundaries-test]
 
 ## 5. Implementation Plan
 
-- [x] `ch06:t01` — Add `test_underscore_modules_private_to_directory` and `test_top_level_packages_do_not_import_upward` to `test_import_boundaries.py` (tasks/t01-import-boundary-tests.md)
-- [x] `ch06:t02` — Write `## Unreleased` old-to-new import table in `CHANGELOG.md` and `docs/changelog/index.md` (tasks/t02-changelog-old-to-new-table.md)
-- [x] `ch06:t03` — Update `module-and-class-layout.md` and add `unreviewed-limitations.md` linked from `domains/index.md` (tasks/t03-knowledge-layout-and-unreviewed-limitations.md)
-- [~] `ch06:t04` — Update `areas.toml` and bundle indexes, verify zero leftover old paths, and run full `make` and `bb okf` verification (tasks/t04-review-areas-indexes-and-full-verification.md)
+- [x] [c2662fb] `ch06:t01` — Add `test_underscore_modules_private_to_directory` and `test_top_level_packages_do_not_import_upward` to `test_import_boundaries.py` (tasks/t01-import-boundary-tests.md)
+- [x] [c2662fb] `ch06:t02` — Write `## Unreleased` old-to-new import table in `CHANGELOG.md` and `docs/changelog/index.md` (tasks/t02-changelog-old-to-new-table.md)
+- [x] [c2662fb] `ch06:t03` — Update `module-and-class-layout.md` and add `unreviewed-limitations.md` linked from `domains/index.md` (tasks/t03-knowledge-layout-and-unreviewed-limitations.md)
+- [x] [c2662fb] `ch06:t04` — Update `areas.toml` and bundle indexes, verify zero leftover old paths, and run full `make` and `bb okf` verification (tasks/t04-review-areas-indexes-and-full-verification.md)
 
 ### Chapter Check
 
