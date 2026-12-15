@@ -513,7 +513,7 @@ jobs:
           save-cache: false
       - name: Restore Python 3.14 environment
         id: py314-venv
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: .venv
           key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
@@ -672,7 +672,7 @@ jobs:
           save-cache: false
       - name: Restore Python ${{ matrix.python-version }} environment
         id: py-venv
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: .venv
           key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
@@ -735,7 +735,7 @@ jobs:
           save-cache: false
       - name: Restore Python 3.14 environment
         id: py314-venv
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: .venv
           key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
@@ -793,7 +793,7 @@ jobs:
           save-cache: false
       - name: Restore Python 3.14 environment
         id: py314-venv
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: .venv
           key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
@@ -808,7 +808,7 @@ jobs:
           rm -rf /dev/shm/test-* /dev/shm/*vertebra* 2>/dev/null || true
           PY_BIN="$(realpath "$PWD/.venv/bin/python")"
           PY_HOME="$("$PY_BIN" -c 'import sys; print(sys.base_prefix)')"
-          PY_SITE="$("$PY_BIN" -c 'import os, site; print(os.pathsep.join(site.getsitepackages()))')"
+          PY_SITE="$("$PWD/.venv/bin/python" -c 'import os, site; print(os.pathsep.join(site.getsitepackages()))')"
           PY_LIB="$("$PY_BIN" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
           export PYTHONHOME="$PY_HOME"
           export PYTHONPATH="$PWD/src/py:$PY_SITE"
@@ -844,7 +844,7 @@ jobs:
           save-cache: false
       - name: Restore Python 3.14 environment
         id: py314-venv
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: .venv
           key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
@@ -901,7 +901,7 @@ jobs:
           save-cache: false
       - name: Restore Python 3.14 environment
         id: py314-venv
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: .venv
           key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
@@ -946,7 +946,7 @@ jobs:
           save-cache: false
       - name: Restore Python 3.14 environment
         id: py314-venv
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: .venv
           key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}

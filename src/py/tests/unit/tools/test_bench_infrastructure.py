@@ -263,7 +263,8 @@ def _venv_cache_key(job: dict[str, Any]) -> str:
     step = next(
         step
         for step in job["steps"]
-        if str(step.get("uses", "")).startswith("actions/cache@") and step.get("with", {}).get("path") == ".venv"
+        if str(step.get("uses", "")).startswith(("actions/cache@", "actions/cache/restore@"))
+        and step.get("with", {}).get("path") == ".venv"
     )
     return str(step["with"]["key"])
 
