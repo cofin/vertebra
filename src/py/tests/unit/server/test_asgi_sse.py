@@ -27,7 +27,7 @@ from vertebra.server.loops import EventLoopPool
 from vertebra.server.protocols.asgi._sse import SseEvent, SseResponse, extract_last_event_id
 from vertebra.server.responses import _await_async_item, _submit_coerced
 from vertebra.storage import AsyncObjectStore, MemoryConfig, SyncObjectStore
-from vertebra.storage._streaming import StreamingStorageResponse
+from vertebra.storage.streaming import StreamingStorageResponse
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 

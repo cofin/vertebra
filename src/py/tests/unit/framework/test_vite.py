@@ -13,8 +13,8 @@ import pytest
 
 import vertebra
 import vertebra.framework.frontend.vite as vite_module
-from vertebra.build._assets import AssetManifest, ManifestEntry
 from vertebra.build._vite import DevServerProcess, run_vite_build
+from vertebra.build.assets import AssetManifest, ManifestEntry
 from vertebra.framework import Vertebra
 from vertebra.framework.di import TypeDependency
 from vertebra.framework.frontend.vite import (

@@ -14,7 +14,7 @@ import msgspec
 from msgspec.inspect import is_struct_type, type_info
 
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
-from vertebra.build._assets import escape_html_json
+from vertebra.build.assets import escape_html_json
 from vertebra.framework._openapi_pydantic import (
     SchemaMode,
     build_pydantic_json_schemas,

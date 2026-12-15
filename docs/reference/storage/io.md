@@ -6,40 +6,40 @@ File-like readers and writers, object metadata and URL signing, GCS token caches
 
 Readers support `read`, `read_at`, `seek`, `tell`, and `close`; the async reader awaits `read` and `read_at`. Writers support `write`, `tell`, `close` (`aclose` on the async writer), `abort`, and the `result` property.
 
-::: vertebra.storage._store.SyncReadableFile
+::: vertebra.storage.SyncReadableFile
     options:
       heading_level: 4
       members: false
 
-::: vertebra.storage._store.AsyncReadableFile
+::: vertebra.storage.AsyncReadableFile
     options:
       heading_level: 4
       members: false
 
-::: vertebra.storage._store.SyncWritableFile
+::: vertebra.storage.SyncWritableFile
     options:
       heading_level: 4
       members: false
 
-::: vertebra.storage._store.AsyncWritableFile
+::: vertebra.storage.AsyncWritableFile
     options:
       heading_level: 4
       members: false
 
 ## Metadata and signing
 
-::: vertebra.storage._store.ObjectMeta
+::: vertebra.storage.ObjectMeta
     options:
       heading_level: 4
       show_bases: false
       members: false
 
-::: vertebra.storage._store.PutResult
+::: vertebra.storage.PutResult
     options:
       heading_level: 4
       members: false
 
-::: vertebra.storage._signing.SigningConfig
+::: vertebra.storage.signing.SigningConfig
     options:
       heading_level: 4
       show_bases: false
@@ -67,7 +67,7 @@ Readers support `read`, `read_at`, `seek`, `tell`, and `close`; the async reader
 
 `parse_byte_range(range_header, total_size)` resolves one `Range` header into a `ByteRange(start, end_exclusive, total_size)`, whose `content_length` and `content_range_header` properties feed the response headers. It returns `None` when the header is missing or uses a unit other than `bytes`, and raises `RangeNotSatisfiableError` (a `ValueError` carrying `total_size`) for malformed or unsatisfiable ranges.
 
-::: vertebra.storage._streaming.StreamingStorageResponse
+::: vertebra.storage.streaming.StreamingStorageResponse
     options:
       heading_level: 4
       show_bases: false

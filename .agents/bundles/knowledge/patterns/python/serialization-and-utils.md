@@ -100,8 +100,8 @@ sources:
   resource: repo:src/py/vertebra/utils/serializers/_zero_copy.py
   title: Python implementation module (src/py/vertebra/utils/serializers/_zero_copy.py)
 - id: src-utils-serializers-pydantic-py
-  resource: repo:src/py/vertebra/utils/serializers/_pydantic.py
-  title: Unified Pydantic v2 inspection and bounded TypeAdapter cache (src/py/vertebra/utils/serializers/_pydantic.py)
+  resource: repo:src/py/vertebra/utils/serializers/pydantic.py
+  title: Unified Pydantic v2 inspection and bounded TypeAdapter cache (src/py/vertebra/utils/serializers/pydantic.py)
 - id: src-utils-sync-tools-py
   resource: repo:src/py/vertebra/utils/sync_tools.py
   title: Python implementation module (src/py/vertebra/utils/sync_tools.py)
@@ -112,7 +112,7 @@ sources:
   resource: repo:src/py/tests/unit/utils/test_sync_tools.py
   title: Python implementation module (src/py/tests/unit/utils/test_sync_tools.py)
 - id: src-storage-codec-ownership
-  resource: repo:src/py/vertebra/storage/_arrow.py::_CodecBridge
+  resource: repo:src/py/vertebra/storage/arrow.py::_CodecBridge
   title: Storage codec scheduling and cancellation ownership
 ---
 
@@ -148,7 +148,7 @@ sources:
 
 `encode_json_lines` and `decode_json_lines` expose the encoder and decoder methods `encode_lines` and `decode_lines`. `to_json_builtins` produces JSON-compatible trees with `Decimal` values formatted as `str`, and `encode_json_sorted` (`order="sorted"`) and non-default format `JSONSerializer` instances route through `_normalize_supported_value` so `msgspec.Raw` never bypasses sorting or formatting [^json-codec]. Unordered JSON-bytes encoders (`encode_json_bytes`, `encode_json_into`, `JSONSerializer._encoder` with default `decimal_format="string", uuid_format="canonical"`) use `_normalize_json_bytes_value` and top-level `__pydantic_serializer__` fast paths (plus top-level `@pydantic.dataclasses.dataclass` interception in `encode_sorted` and `to_json_builtins`) to emit `msgspec.Raw(ser.to_json(val))` for Pydantic v2 models, Pydantic dataclasses, and `__get_pydantic_core_schema__` types [^json-codec][^src-utils-serializers-pydantic-py].
 
-[`_pydantic.py`](../../../../../src/py/vertebra/utils/serializers/_pydantic.py)[^src-utils-serializers-pydantic-py] provides the unified 1,024-entry copy-on-write `_TYPE_ADAPTER_CACHE` (`get_pydantic_type_adapter`, `get_pydantic_list_adapter`, `get_pydantic_serializer`, `get_pydantic_validator`, `has_pydantic_core_schema`, `is_pydantic_schema_type`). [`_zero_copy.py`](../../../../../src/py/vertebra/utils/serializers/_zero_copy.py)[^src-utils-serializers-zero-copy-py] provides `TypeCodecRegistry` (`TypeCodecPlan` classification across `msgspec`, `pydantic` including compound and `__get_pydantic_core_schema__` targets, `dataclass`, `attrs`, `protobuf`, `raw_buffer`, and `generic`), folds `__attrs_attrs__` extraction into `_default_zero_copy_json_enc_hook` (`msgspec.Raw` for JSON) and `_default_zero_copy_msgpack_enc_hook` (`ser.to_python(..., mode="json")`, never `msgspec.Raw`, for MessagePack), exposes thread-local `bytearray` scratch-arena encoders (`encode_json_into_arena`, `encode_msgpack_into_arena`) and zero-copy gRPC LPM helpers (`encode_grpc_frame_bytes`, `encode_grpc_frame_into`, `decode_grpc_frame`, `decode_grpc_frames`), and forwards `hydrate_rows_vectorcall`, `hydrate_one_vectorcall`, and `TypeCodecPlan.orm_to_struct(..., no_lazy_load=False)` (`orm_to_struct_vectorcall`) to `vertebra._vertebra` when compiled while falling back cleanly during documentation builds (`--only-group doc`).
+[`_pydantic.py`](../../../../../src/py/vertebra/utils/serializers/pydantic.py)[^src-utils-serializers-pydantic-py] provides the unified 1,024-entry copy-on-write `_TYPE_ADAPTER_CACHE` (`get_pydantic_type_adapter`, `get_pydantic_list_adapter`, `get_pydantic_serializer`, `get_pydantic_validator`, `has_pydantic_core_schema`, `is_pydantic_schema_type`). [`_zero_copy.py`](../../../../../src/py/vertebra/utils/serializers/_zero_copy.py)[^src-utils-serializers-zero-copy-py] provides `TypeCodecRegistry` (`TypeCodecPlan` classification across `msgspec`, `pydantic` including compound and `__get_pydantic_core_schema__` targets, `dataclass`, `attrs`, `protobuf`, `raw_buffer`, and `generic`), folds `__attrs_attrs__` extraction into `_default_zero_copy_json_enc_hook` (`msgspec.Raw` for JSON) and `_default_zero_copy_msgpack_enc_hook` (`ser.to_python(..., mode="json")`, never `msgspec.Raw`, for MessagePack), exposes thread-local `bytearray` scratch-arena encoders (`encode_json_into_arena`, `encode_msgpack_into_arena`) and zero-copy gRPC LPM helpers (`encode_grpc_frame_bytes`, `encode_grpc_frame_into`, `decode_grpc_frame`, `decode_grpc_frames`), and forwards `hydrate_rows_vectorcall`, `hydrate_one_vectorcall`, and `TypeCodecPlan.orm_to_struct(..., no_lazy_load=False)` (`orm_to_struct_vectorcall`) to `vertebra._vertebra` when compiled while falling back cleanly during documentation builds (`--only-group doc`).
 
 ## 2. Base Structs, Schema Dumping & Cached Hydration (`_schema.py`, `schema.py`, `typing.py`)
 
@@ -213,12 +213,12 @@ Code generation reads the serialized field name from each msgspec descriptor. Ty
 [^src-utils-serializers-schema-py]: `src/py/vertebra/utils/serializers/_schema.py` — Python implementation module (src/py/vertebra/utils/serializers/_schema.py).
 [^src-utils-serializers-numpy-py]: `src/py/vertebra/utils/serializers/_numpy.py` — Python implementation module (src/py/vertebra/utils/serializers/_numpy.py).
 [^src-utils-serializers-zero-copy-py]: `src/py/vertebra/utils/serializers/_zero_copy.py` — Python implementation module (src/py/vertebra/utils/serializers/_zero_copy.py).
-[^src-utils-serializers-pydantic-py]: `src/py/vertebra/utils/serializers/_pydantic.py` — Unified Pydantic v2 inspection and bounded TypeAdapter cache (src/py/vertebra/utils/serializers/_pydantic.py).
+[^src-utils-serializers-pydantic-py]: `src/py/vertebra/utils/serializers/pydantic.py` — Unified Pydantic v2 inspection and bounded TypeAdapter cache (src/py/vertebra/utils/serializers/pydantic.py).
 [^src-utils-sync-tools-py]: `src/py/vertebra/utils/sync_tools.py` — Python implementation module (src/py/vertebra/utils/sync_tools.py).
 [^src-utils-portal-py]: `src/py/vertebra/utils/portal.py` — Python implementation module (src/py/vertebra/utils/portal.py).
 [^src-tests-unit-utils-test-sync-tools-py]: `src/py/tests/unit/utils/test_sync_tools.py` — Python implementation module (src/py/tests/unit/utils/test_sync_tools.py).
 
-[^src-storage-codec-ownership]: `src/py/vertebra/storage/_arrow.py::_CodecBridge` — Storage codec scheduling and cancellation ownership.
+[^src-storage-codec-ownership]: `src/py/vertebra/storage/arrow.py::_CodecBridge` — Storage codec scheduling and cancellation ownership.
 [^codec-pool]: `src/py/vertebra/utils/serializers/_schema.py::get_thread_json_encoder` — Thread-local encoder pools.
 [^gc-bases]: `src/py/vertebra/_typing.py::BaseStruct` — Struct bases and garbage collection.
 [^codec-arena]: `src/py/vertebra/utils/serializers/_zero_copy.py::_acquire_writable_arena_buf` — Safe scratch-buffer reuse.

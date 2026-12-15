@@ -63,20 +63,20 @@ sources:
     resource: repo:src/py/vertebra/build/__init__.py
     title: "Python implementation module (src/py/vertebra/build/__init__.py)"
   - id: src-build-config-py
-    resource: repo:src/py/vertebra/build/_config.py
-    title: "Python implementation module (src/py/vertebra/build/_config.py)"
+    resource: repo:src/py/vertebra/build/config.py
+    title: "Python implementation module (src/py/vertebra/build/config.py)"
   - id: src-build-spa-py
     resource: repo:src/py/vertebra/build/spa.py
     title: "Python implementation module (src/py/vertebra/build/spa.py)"
   - id: src-build-assets-py
-    resource: repo:src/py/vertebra/build/_assets.py::AssetManifest
-    title: "Asset manifest parser, worker targets, and worker_paths lookup (src/py/vertebra/build/_assets.py)"
+    resource: repo:src/py/vertebra/build/assets.py::AssetManifest
+    title: "Asset manifest parser, worker targets, and worker_paths lookup (src/py/vertebra/build/assets.py)"
   - id: src-build-orchestrator-py
     resource: repo:src/py/vertebra/build/_orchestrator.py
     title: "Python implementation module (src/py/vertebra/build/_orchestrator.py)"
   - id: src-build-import-map-py
-    resource: repo:src/py/vertebra/build/_import_map.py
-    title: "Python implementation module (src/py/vertebra/build/_import_map.py)"
+    resource: repo:src/py/vertebra/build/import_map.py
+    title: "Python implementation module (src/py/vertebra/build/import_map.py)"
   - id: src-framework-dev-py
     resource: repo:src/py/vertebra/framework/frontend/dev.py
     title: "Python implementation module (src/py/vertebra/framework/frontend/dev.py)"
@@ -155,10 +155,10 @@ The frontend surface spans the [`_bundler`](../../../../../src/rs/vertebra-bundl
 | Symbol | Module | Responsibility |
 | --- | --- | --- |
 | `BuildOrchestrator` | `build/_orchestrator.py` | Runs unified codegen (via `CodegenPlugin.emit_all`), import map, and native bundler (`ensure_module("vertebra._bundler")`, Vite when the bundler is absent) for `vtb js build`, `vtb dev`, `vtb build`, `vtb js generate-types`. |
-| `BuildConfig`, `BuildEntryConfig`, `EntryTarget`, `JsConfig`, `CODEGEN_SCHEMA_TARGETS`, `DEFAULT_CODEGEN_TARGETS`, `normalize_codegen_targets` | [`build/_config.py`](../../../../../src/py/vertebra/build/_config.py)[^src-build-config-py] | Frozen `msgspec.Struct(gc=False)` views of `[tool.vertebra]` / `[tool.vtb]`, including `frontend_root` (`frontend-root`, `js_dir`, `js-dir`), HTML shell fields (`title`, `root_id`, `html_template`), `EntryTarget` (`"browser"`, `"service-worker"`, `"worker"`), and validated `codegen_targets` (`zod`, `valibot`, `openapi`, `protobuf`, `asyncapi`, `inertia`; default `("zod",)`). |
+| `BuildConfig`, `BuildEntryConfig`, `EntryTarget`, `JsConfig`, `CODEGEN_SCHEMA_TARGETS`, `DEFAULT_CODEGEN_TARGETS`, `normalize_codegen_targets` | [`build/_config.py`](../../../../../src/py/vertebra/build/config.py)[^src-build-config-py] | Frozen `msgspec.Struct(gc=False)` views of `[tool.vertebra]` / `[tool.vtb]`, including `frontend_root` (`frontend-root`, `js_dir`, `js-dir`), HTML shell fields (`title`, `root_id`, `html_template`), `EntryTarget` (`"browser"`, `"service-worker"`, `"worker"`), and validated `codegen_targets` (`zod`, `valibot`, `openapi`, `protobuf`, `asyncapi`, `inertia`; default `("zod",)`). |
 | `DevServerProcess`, `run_vite_build` | `build/_vite.py` | Vite dev server (`vite` or `npx vite`) and one-shot `run_vite_build`. |
-| `AssetManifest`, `ManifestEntry`, `ManifestTarget` | [`build/_assets.py`](../../../../../src/py/vertebra/build/_assets.py)[^src-build-assets-py] | Frozen `msgspec.Struct(gc=False)` views of Vite, Rolldown, and static-export `manifest.json` files with cycle-safe tag resolution. `ManifestEntry.target` (`ManifestTarget`: `"worker"` or `"service-worker"`, `None` for browser chunks) marks standalone bundles, and `AssetManifest.worker_paths(prefix)` returns sorted served worker URL paths for `CrossOriginIsolationPolicy.worker_paths`. The module does not import `vertebra.build._config`. |
-| `ImportMapGenerator`, `load_client_subpaths` | [`build/_import_map.py`](../../../../../src/py/vertebra/build/_import_map.py)[^src-build-import-map-py] | Derives `@vertebra/client*` subpaths dynamically from `package.json` (with `_FALLBACK_CLIENT_SUBPATHS` maintaining parity across all `18` subpaths including `./csrf`), syncs wheel `server/_js/bundle/` into `<output_dir>/client/`, and writes `import_map.json` with `npm:<name>@<version>` specifiers. |
+| `AssetManifest`, `ManifestEntry`, `ManifestTarget` | [`build/_assets.py`](../../../../../src/py/vertebra/build/assets.py)[^src-build-assets-py] | Frozen `msgspec.Struct(gc=False)` views of Vite, Rolldown, and static-export `manifest.json` files with cycle-safe tag resolution. `ManifestEntry.target` (`ManifestTarget`: `"worker"` or `"service-worker"`, `None` for browser chunks) marks standalone bundles, and `AssetManifest.worker_paths(prefix)` returns sorted served worker URL paths for `CrossOriginIsolationPolicy.worker_paths`. The module does not import `vertebra.build.config`. |
+| `ImportMapGenerator`, `load_client_subpaths` | [`build/_import_map.py`](../../../../../src/py/vertebra/build/import_map.py)[^src-build-import-map-py] | Derives `@vertebra/client*` subpaths dynamically from `package.json` (with `_FALLBACK_CLIENT_SUBPATHS` maintaining parity across all `18` subpaths including `./csrf`), syncs wheel `server/_js/bundle/` into `<output_dir>/client/`, and writes `import_map.json` with `npm:<name>@<version>` specifiers. |
 | `RouteCollector`, `RouteMetadata`, `TypeExtractor`, `TypeNode`, `TypeBridge` | `build/codegen/_extractor.py`, `framework/dev.py` | Route collection, type IR, and live dev type cache. |
 | `TypeScriptGenerator`, `ZodGenerator`, `ValibotGenerator`, `OpenAPIGenerator`, `ProtobufGenerator`, `ProtobufParser`, `ManifestGenerator`, `ProcedureClientGenerator` | `build/codegen/` | Codegen targets. |
 | `CodegenPlugin`, `CodegenConfig`, `CodegenWatcher`, `HmrNotifier`, `HmrEventRouter`, `procedure`, `ProcedureRegistry` | `build/codegen/plugin.py`, `build/codegen/procedures.py` | Multi-target emission, debounced watcher, HMR signaling helpers, and `@procedure` registry. |
@@ -220,11 +220,11 @@ Provenance sources: [^src-bundler-pyi], [^src-build-orchestrator-py], [^src-buil
 [^src-vertebra-bundler-src-lib-rs]: `src/rs/vertebra-bundler/src/lib.rs` — Rust implementation module (src/rs/vertebra-bundler/src/lib.rs).
 [^src-bundler-pyi]: `src/py/vertebra/_bundler.pyi` — Python implementation module (src/py/vertebra/_bundler.pyi).
 [^src-build-init-py]: `src/py/vertebra/build/__init__.py` — Python implementation module (src/py/vertebra/build/__init__.py).
-[^src-build-config-py]: `src/py/vertebra/build/_config.py` — Python implementation module (src/py/vertebra/build/_config.py).
+[^src-build-config-py]: `src/py/vertebra/build/config.py` — Python implementation module (src/py/vertebra/build/config.py).
 [^src-build-spa-py]: `src/py/vertebra/build/spa.py` — Python implementation module (src/py/vertebra/build/spa.py).
-[^src-build-assets-py]: `src/py/vertebra/build/_assets.py` — Asset manifest parser, `ManifestEntry.target`, and `AssetManifest.worker_paths` lookup.
+[^src-build-assets-py]: `src/py/vertebra/build/assets.py` — Asset manifest parser, `ManifestEntry.target`, and `AssetManifest.worker_paths` lookup.
 [^src-build-orchestrator-py]: `src/py/vertebra/build/_orchestrator.py` — Python implementation module (src/py/vertebra/build/_orchestrator.py).
-[^src-build-import-map-py]: `src/py/vertebra/build/_import_map.py` — Python implementation module (src/py/vertebra/build/_import_map.py).
+[^src-build-import-map-py]: `src/py/vertebra/build/import_map.py` — Python implementation module (src/py/vertebra/build/import_map.py).
 [^src-framework-dev-py]: `src/py/vertebra/framework/frontend/dev.py` — Python implementation module (src/py/vertebra/framework/frontend/dev.py).
 [^src-build-codegen-extractor-py]: `src/py/vertebra/build/codegen/_extractor.py` — Python implementation module (src/py/vertebra/build/codegen/_extractor.py).
 [^src-build-codegen-plugin-py]: `src/py/vertebra/build/codegen/plugin.py` — Python implementation module (src/py/vertebra/build/codegen/plugin.py).

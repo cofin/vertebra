@@ -30,7 +30,7 @@ from vertebra.agent.core.sse import (
     mark_frame,
 )
 from vertebra.cache import SyncCacheStore
-from vertebra.cache._prefix import resolve_relative_key_prefix
+from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 
 __all__ = ("CacheSseStreamBroker",)

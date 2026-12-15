@@ -1157,7 +1157,7 @@ def test_openapi_pydantic_mixed_batch_fallback_and_shared_cache() -> None:
     import pydantic_core
 
     from vertebra.framework._openapi_pydantic import build_pydantic_json_schemas
-    from vertebra.utils.serializers import _pydantic as serializers_pydantic
+    from vertebra.utils.serializers import pydantic as serializers_pydantic
 
     class ValidInput(pydantic.BaseModel):
         secret: str = pydantic.Field(exclude=True)

@@ -6,10 +6,7 @@ from typing import Any
 
 import msgspec
 
-from vertebra.build._config import BuildConfig, normalize_codegen_targets
 from vertebra.build.codegen._manifest import ManifestGenerator
-from vertebra.build.codegen._metadata import RouteMetadata, _filter_routes
-from vertebra.build.codegen._typescript import TypeScriptGenerator, render_routes_ts
 from vertebra.build.codegen.asyncapi import AsyncAPIGenerator, render_channels_ts
 from vertebra.build.codegen.inertia import (
     _build_inertia_pages_payload,
@@ -19,6 +16,7 @@ from vertebra.build.codegen.inertia import (
     render_inertia_dts,
     render_page_props_ts,
 )
+from vertebra.build.codegen.metadata import RouteMetadata, _filter_routes
 from vertebra.build.codegen.openapi import OpenAPIGenerator
 from vertebra.build.codegen.procedures import (
     ProcedureClientGenerator,
@@ -26,8 +24,10 @@ from vertebra.build.codegen.procedures import (
     get_procedure_registry,
 )
 from vertebra.build.codegen.protobuf import ProtobufGenerator
+from vertebra.build.codegen.typescript import TypeScriptGenerator, render_routes_ts
 from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.build.codegen.zod import ZodGenerator
+from vertebra.build.config import BuildConfig, normalize_codegen_targets
 from vertebra.framework.plugins import InitPlugin
 from vertebra.utils.serializers import format_json
 

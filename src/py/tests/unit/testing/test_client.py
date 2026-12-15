@@ -47,7 +47,7 @@ from vertebra import (
     route,
 )
 from vertebra._vertebra import HttpStatusError, Request, Response
-from vertebra.build._assets import AssetManifest, ManifestEntry
+from vertebra.build.assets import AssetManifest, ManifestEntry
 from vertebra.framework.exceptions import WebSocketDisconnect
 from vertebra.framework.frontend.static import SPAConfig, SPAPlugin
 from vertebra.framework.realtime.auth import (

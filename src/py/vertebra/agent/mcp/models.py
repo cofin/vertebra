@@ -17,7 +17,7 @@ from vertebra.agent.core._validation import (
     validate_allowed_host_patterns,
 )
 from vertebra.agent.core.schema import IconDescriptor
-from vertebra.cache._keys import parse_url_scheme
+from vertebra.cache.keys import parse_url_scheme
 from vertebra.typing import FrozenBaseStruct
 
 if TYPE_CHECKING:

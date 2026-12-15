@@ -34,10 +34,10 @@ sources:
     resource: repo:src/py/vertebra/cache/_sync.py
     title: SyncCacheStore facade over shared cache backends
   - id: src-cache-keys
-    resource: repo:src/py/vertebra/cache/_keys.py
+    resource: repo:src/py/vertebra/cache/keys.py
     title: BLAKE2b SHM key encoding, envelope codecs, and cache URL helpers
   - id: src-cache-backends
-    resource: repo:src/py/vertebra/cache/_backends.py
+    resource: repo:src/py/vertebra/cache/backends.py
     title: Shared sync and async cache backends including SHM L1 oversized-value eviction
   - id: src-extensions-alchemy-cache-py
     resource: repo:src/py/vertebra/extensions/alchemy/cache.py
@@ -89,7 +89,7 @@ sources:
 ## Operational Boundaries
 
 - **Process-Local `query_cache_size`**: SQLAlchemy caches compiled SQL constructs per engine inside each Python worker process via `query_cache_size`. Vertebra does not serialize compiled SQLAlchemy statements or query results into shared memory.
-- **`SharedCache` Key and Value Size Bounds**: Native [`broker/cache.rs`](../../../../../src/rs/vertebra-core/src/broker/cache/mod.rs)[^src-rs-broker] limits shared-memory keys to `128` bytes (`SHM_CACHE_MAX_KEY_BYTES`), stores values up to `856` bytes inline, and stores larger values up to the configured `max_value_bytes` (default `64 KiB`, `4 MiB` overflow ring arena on `shm://` stores) in a contiguous FIFO-by-overwrite ring. [`SyncCacheStore`](../../../../../src/py/vertebra/cache/_sync.py)[^src-cache-sync] and `AsyncCacheStore` delegate to [`_keys.py`](../../../../../src/py/vertebra/cache/_keys.py)[^src-cache-keys] (`_encode_shm_key`, hashing keys above `128` UTF-8 bytes with `hashlib.blake2b` while keeping a bounded namespace prefix) and [`_backends.py`](../../../../../src/py/vertebra/cache/_backends.py)[^src-cache-backends] (`_SyncSharedBackend` / `_AsyncSharedBackend`). When a payload exceeds the segment's `max_value_bytes`, SHM `set()` deletes any stale entry and `add()` returns `False`, while L1 `shm://` stores evict the key and serve from L2.
+- **`SharedCache` Key and Value Size Bounds**: Native [`broker/cache.rs`](../../../../../src/rs/vertebra-core/src/broker/cache/mod.rs)[^src-rs-broker] limits shared-memory keys to `128` bytes (`SHM_CACHE_MAX_KEY_BYTES`), stores values up to `856` bytes inline, and stores larger values up to the configured `max_value_bytes` (default `64 KiB`, `4 MiB` overflow ring arena on `shm://` stores) in a contiguous FIFO-by-overwrite ring. [`SyncCacheStore`](../../../../../src/py/vertebra/cache/_sync.py)[^src-cache-sync] and `AsyncCacheStore` delegate to [`_keys.py`](../../../../../src/py/vertebra/cache/keys.py)[^src-cache-keys] (`_encode_shm_key`, hashing keys above `128` UTF-8 bytes with `hashlib.blake2b` while keeping a bounded namespace prefix) and [`_backends.py`](../../../../../src/py/vertebra/cache/backends.py)[^src-cache-backends] (`_SyncSharedBackend` / `_AsyncSharedBackend`). When a payload exceeds the segment's `max_value_bytes`, SHM `set()` deletes any stale entry and `add()` returns `False`, while L1 `shm://` stores evict the key and serve from L2.
 - **No `ShmLeaseTable` Cache Invalidation Rings**: Neither [`vertebra.cache`](../../../../../src/py/vertebra/cache/__init__.py) nor [`alchemy/cache.py`](../../../../../src/py/vertebra/extensions/alchemy/cache.py)[^src-extensions-alchemy-cache-py] attaches `ShmLeaseTable` invalidation rings to Python cache stores. When pairing a process-local `memory://` L1 with a shared L2 backend (`valkey://`, `redis://`, or `shm://`), tune L1 `default_ttl` or issue explicit `delete` / `clear` calls.
 - **`advanced-alchemy>=1.13.0b5` PyPI Floor**: [`pyproject.toml`](../../../../../pyproject.toml)[^src-pyproject] declares `"advanced-alchemy>=1.13.0b5"` from PyPI without upstream git pins, exposing late-bound `sqlalchemy.create_engine` / `create_async_engine` factories for OpenTelemetry instrumentation, `ServiceGroup`, `FilterSet` (`advanced_alchemy.filters`), `RelationshipFilter`, `SchemaDumpConfig`, `SQLAlchemyStore.delete_expired`, `CursorPagination` overloads on `ResultConverter.to_schema`, public `advanced_alchemy.cache` exports (`NO_VALUE`, `SyncCacheRegionProtocol`, `AsyncCacheRegionProtocol`), `AuditColumnsIndexed`, `Bool`, AES-256-GCM encrypted `CursorFilter` tokens (requiring the optional `cryptography` extra when `encrypted=True`), single-pass UTF-8 `BLOB`-transport `ORA_JSONB` (`use_blob=True` for legacy `BLOB` columns), and Spanner/CockroachDB `IntegrityError` mapping.
 - **`RoutingAsyncSession` Direct Instantiation**: Direct `RoutingAsyncSession` instantiation succeeds on SQLAlchemy `2.1+` with `session.bind is None` ([`plugin.py`](../../../../../src/py/vertebra/extensions/alchemy/plugin.py)[^src-extensions-alchemy-plugin-py], [`alchemy/__init__.py`](../../../../../src/py/vertebra/extensions/alchemy/__init__.py)[^src-extensions-alchemy-init-py]).
@@ -102,8 +102,8 @@ sources:
 [^src-pyproject]: `pyproject.toml` — Advanced Alchemy `>=1.13.0b5` PyPI dependency floor without upstream git pins.
 [^src-rs-broker]: `src/rs/vertebra-core/src/broker/cache/mod.rs` — Native `SHM_CACHE_MAX_KEY_BYTES` (`128`), inline `856`-byte slots, and overflow ring arena bounds.
 [^src-cache-sync]: `src/py/vertebra/cache/_sync.py` — `SyncCacheStore` facade over shared cache backends.
-[^src-cache-keys]: `src/py/vertebra/cache/_keys.py` — BLAKE2b SHM key encoding, envelope codecs, and cache URL helpers.
-[^src-cache-backends]: `src/py/vertebra/cache/_backends.py` — Shared sync and async cache backends including SHM L1 oversized-value eviction.
+[^src-cache-keys]: `src/py/vertebra/cache/keys.py` — BLAKE2b SHM key encoding, envelope codecs, and cache URL helpers.
+[^src-cache-backends]: `src/py/vertebra/cache/backends.py` — Shared sync and async cache backends including SHM L1 oversized-value eviction.
 [^src-extensions-alchemy-cache-py]: `src/py/vertebra/extensions/alchemy/cache.py` — `SyncCacheRegion`, `AsyncCacheRegion`, and `create_cache_config` region factory.
 [^src-extensions-alchemy-plugin-py]: `src/py/vertebra/extensions/alchemy/plugin.py` — Framework-aware Alchemy config factories and `RoutingConfig` passthrough.
 [^src-extensions-alchemy-init-py]: `src/py/vertebra/extensions/alchemy/__init__.py` — Lazy exports for R2.09 Advanced Alchemy `main` surface.

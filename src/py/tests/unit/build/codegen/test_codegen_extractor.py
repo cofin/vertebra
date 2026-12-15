@@ -13,7 +13,7 @@ from vertebra import Vertebra, get
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import AnnotatedType, ArrayType, LiteralType, ObjectType, PrimitiveType, UnionType
 from vertebra.build.codegen._json_schema import resolve_parameter_node
-from vertebra.build.codegen._metadata import RouteCollector
+from vertebra.build.codegen.metadata import RouteCollector
 
 
 class Color(enum.Enum):

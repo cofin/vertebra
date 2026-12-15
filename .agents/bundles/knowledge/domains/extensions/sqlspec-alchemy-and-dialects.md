@@ -210,7 +210,7 @@ sources:
   resource: repo:pyproject.toml
   title: Python package metadata, dependencies, and tool configuration
 - id: src-storage-arrow-codecs
-  resource: repo:src/py/vertebra/storage/_arrow.py
+  resource: repo:src/py/vertebra/storage/arrow.py
   title: Bounded PyArrow codec scheduling and native I/O adapters
 ---
 
@@ -338,7 +338,7 @@ Provenance sources: [^src-extensions-sqlspec-init-py], [^src-extensions-sqlspec-
 [^src-extensions-sqlalchemy-alembic-impl-py]: `src/py/vertebra/extensions/sqlalchemy/alembic/impl.py` — `DuckDBAlembicImpl`, `BigQueryAlembicImpl`, `SpannerAlembicImpl`, and `SpangresAlembicImpl`.
 [^src-extensions-sqlalchemy-alembic-ops-py]: `src/py/vertebra/extensions/sqlalchemy/alembic/ops.py` — `MigrateOperation` view and vector index DDL operations.
 [^src-pyproject-toml]: `pyproject.toml` — Python package metadata, dependencies, and tool configuration.
-[^src-storage-arrow-codecs]: `src/py/vertebra/storage/_arrow.py` — Bounded codecs, format options, and resource ownership.
+[^src-storage-arrow-codecs]: `src/py/vertebra/storage/arrow.py` — Bounded codecs, format options, and resource ownership.
 [^src-oracle-driver-py]: `src/py/vertebra/db/adapters/oracle/driver.py::SyncOracleDriver` — Oracle drivers over the standalone `vertebra._oracle` module.
 [^adk-dialect]: `src/py/vertebra/extensions/sqlspec/_adk/_exec.py::ADKSQLDialect` — ADK SQL binding and pagination.
 [^config-sql]: `src/py/vertebra/extensions/sqlspec/_statement.py::native_statement_config` — Shared statement configuration.

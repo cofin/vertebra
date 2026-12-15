@@ -9,14 +9,14 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from vertebra.build._assets import (
+from vertebra.build._vite import DevServerProcess
+from vertebra.build.assets import (
     PROTECTED_METADATA_FILENAMES,
     AssetManifest,
     ManifestEntry,
     is_protected_build_metadata_path,
 )
-from vertebra.build._config import BuildConfig
-from vertebra.build._vite import DevServerProcess
+from vertebra.build.config import BuildConfig
 from vertebra.build.spa import export_static_spa
 from vertebra.framework.config import AppConfig
 from vertebra.framework.frontend.dev import DevMiddleware, TypeBridge

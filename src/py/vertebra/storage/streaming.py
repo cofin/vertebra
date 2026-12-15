@@ -5,7 +5,9 @@ from typing import TYPE_CHECKING, Final
 
 import msgspec
 
-from vertebra.storage._store import AsyncObjectStore, ObjectMeta, SyncObjectStore
+from vertebra.storage._async import AsyncObjectStore
+from vertebra.storage._sync import SyncObjectStore
+from vertebra.storage.config import ObjectMeta
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:

@@ -24,7 +24,7 @@ from vertebra.framework.params.markers import (
 )
 from vertebra.framework.security.surface import _parse_cookies
 from vertebra.utils.serializers import TypeCodecRegistry
-from vertebra.utils.serializers._pydantic import is_pydantic_schema_type
+from vertebra.utils.serializers.pydantic import is_pydantic_schema_type
 
 if TYPE_CHECKING:
     from vertebra._vertebra import Request

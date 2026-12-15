@@ -7,7 +7,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
-from vertebra.cache._prefix import resolve_relative_key_prefix
+from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import (

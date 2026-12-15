@@ -26,7 +26,7 @@ import msgspec
 if TYPE_CHECKING:
     from typing_extensions import TypeForm
 
-from vertebra.utils.serializers._pydantic import (
+from vertebra.utils.serializers.pydantic import (
     get_pydantic_list_adapter,
     get_pydantic_type_adapter,
     get_pydantic_validator,

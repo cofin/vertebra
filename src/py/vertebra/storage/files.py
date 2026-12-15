@@ -16,8 +16,8 @@ if TYPE_CHECKING:
         SyncStreamReader,
     )
     from vertebra._storage import ObjectMeta as NativeObjectMeta
-    from vertebra.storage._config import PutResult
-    from vertebra.storage._store import AsyncObjectStore, SyncObjectStore
+    from vertebra.storage import AsyncObjectStore, SyncObjectStore
+    from vertebra.storage.config import PutResult
 
     class _MultipartKwargs(TypedDict):
         content_type: str | None

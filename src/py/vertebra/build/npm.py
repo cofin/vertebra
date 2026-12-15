@@ -3,8 +3,8 @@
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from vertebra.build._config import BuildConfig, JsConfig
-from vertebra.build._import_map import ImportMapGenerator
+from vertebra.build.config import BuildConfig, JsConfig
+from vertebra.build.import_map import ImportMapGenerator
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json
 

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 import msgspec
 
 from vertebra._vertebra import Headers, Request, Response
-from vertebra.build._assets import (
+from vertebra.build.assets import (
     AssetManifest,
     EarlyHintsSpec,
     is_fingerprinted_asset,

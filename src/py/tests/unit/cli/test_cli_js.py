@@ -8,9 +8,9 @@ from types import SimpleNamespace
 import pytest
 from click.testing import CliRunner
 
-from vertebra.build._test_runner import JsTestSuiteOutcome
-from vertebra.build._typecheck import TypecheckConfig, TypecheckResult
 from vertebra.build.tauri import TauriConfig, TauriTargetPlan
+from vertebra.build.testrunner import JsTestSuiteOutcome
+from vertebra.build.typecheck import TypecheckConfig, TypecheckResult
 from vertebra.cli import cli
 from vertebra.cli.js import _parse_package_name
 

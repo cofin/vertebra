@@ -36,7 +36,7 @@ from vertebra.framework.config import AppConfig
 from vertebra.framework.di import Dependency, DIContext, DIContextClosedError, NamedDependency, Provider, TypeDependency
 from vertebra.framework.plugins import CLIPluginProtocol, InitPluginProtocol
 from vertebra.framework.queues.background import BackgroundResponse
-from vertebra.storage._streaming import StreamingStorageResponse
+from vertebra.storage.streaming import StreamingStorageResponse
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 

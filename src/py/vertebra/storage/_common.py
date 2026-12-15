@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Self
 from urllib.parse import unquote, urlparse
 
 from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
-from vertebra.storage._config import (
+from vertebra.storage.config import (
     _EXPLICIT_GCS_CREDENTIAL_KEYS,
     GCS_DEFAULT_SCOPES,
     AzureConfig,
@@ -26,14 +26,14 @@ from vertebra.storage._config import (
     S3Config,
     StorageConfig,
 )
-from vertebra.storage._signing import _derive_signing_from_config, _ensure_native_module, _ObjectStoreSigner
+from vertebra.storage.signing import _derive_signing_from_config, _ensure_native_module, _ObjectStoreSigner
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
     from vertebra._storage import AsyncObjectStore as NativeAsyncObjectStore
     from vertebra._storage import ObjectMeta as NativeObjectMeta
     from vertebra._storage import SyncObjectStore as NativeSyncObjectStore
-    from vertebra.storage._signing import SigningConfig
+    from vertebra.storage.signing import SigningConfig
 
 __all__ = ("_BaseObjectStore",)
 

@@ -1,4 +1,4 @@
-"""Tests for managed tsgo TypeScript typechecking in vertebra.build._typecheck."""
+"""Tests for managed tsgo TypeScript typechecking in vertebra.build.typecheck."""
 
 import hashlib
 import io
@@ -21,7 +21,7 @@ from vertebra.build import (
     run_typecheck,
     verify_sha256,
 )
-from vertebra.build._typecheck import TSGO_CHECKSUMS, TypecheckError
+from vertebra.build.typecheck import TSGO_CHECKSUMS, TypecheckError
 from vertebra.utils.serializers import decode_json
 
 

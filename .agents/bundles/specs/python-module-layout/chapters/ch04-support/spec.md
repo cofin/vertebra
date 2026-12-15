@@ -7,12 +7,12 @@ chapter_id: ch04-support
 title: "Chapter 04: Support Packages & Rust msgspec Bridge"
 description: "Flatten storage/_store/ into storage/{_sync,_async,_common}.py, remove underscore leaks in storage/, testing/, cache/, utils/serializers/, and build/, merge cache/keys.py, update msgspec_bridge.rs with make dev, and switch single external callers to package roots."
 status: draft
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch03-data
 replan_trigger: null
-current_task: ch04:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
@@ -153,8 +153,8 @@ Directory-private modules (`storage/_secrets.py`, `cache/_types.py`, `cache/_mem
 
 ## 5. Implementation Plan
 
-- [ ] `ch04:t01` — Append Chapter 04 move-map rows, run AST rewrite, delete `storage/_store/__init__.py`, update `storage/{__init__,_sync,_async,signing,streaming}.py`, and update `tools/scripts/verify_wheels.py` sentinel (`tasks/t01-move-map-and-storage-root.md`)
-- [ ] `ch04:t02` — Merge `cache/keys.py`, update `utils/serializers/__init__.py` exports, update `msgspec_bridge.rs`, rebuild with `make dev`, switch single outside callers to package roots, verify zero old paths, and pass Chapter 04 checks (`tasks/t02-cache-serializers-callers-and-verify.md`)
+- [x] `ch04:t01` — Append Chapter 04 move-map rows, run AST rewrite, delete `storage/_store/__init__.py`, update `storage/{__init__,_sync,_async,signing,streaming}.py`, and update `tools/scripts/verify_wheels.py` sentinel (`tasks/t01-move-map-and-storage-root.md`)
+- [x] `ch04:t02` — Merge `cache/keys.py`, update `utils/serializers/__init__.py` exports, update `msgspec_bridge.rs`, rebuild with `make dev`, switch single outside callers to package roots, verify zero old paths, and pass Chapter 04 checks (`tasks/t02-cache-serializers-callers-and-verify.md`)
 
 ### Chapter Verification
 

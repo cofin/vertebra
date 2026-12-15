@@ -23,9 +23,9 @@ from vertebra.build.codegen._ir import (
     UnionType,
     UnknownType,
 )
-from vertebra.build.codegen._metadata import ChannelKeyAllocator, RouteMetadata
-from vertebra.build.codegen._typescript import _extract_route_path_params
+from vertebra.build.codegen.metadata import ChannelKeyAllocator, RouteMetadata
 from vertebra.build.codegen.openapi import OpenAPIGenerator
+from vertebra.build.codegen.typescript import _extract_route_path_params
 from vertebra.utils.serializers import encode_json, format_json
 from vertebra.utils.text import slugify
 

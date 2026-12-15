@@ -10,7 +10,7 @@ from vertebra.agent.a2a.push import PushNotificationDispatcher
 from vertebra.agent.a2a.tasks import A2ATaskStore
 from vertebra.agent.core._validation import require_positive_int
 from vertebra.agent.core.sse import SseStreamBroker
-from vertebra.cache._keys import parse_url_scheme
+from vertebra.cache.keys import parse_url_scheme
 
 __all__ = ("A2AConfig",)
 

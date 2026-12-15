@@ -6,16 +6,6 @@ from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
     from vertebra.build import codegen, packaging, tauri
-    from vertebra.build._assets import (
-        PROTECTED_METADATA_FILENAMES,
-        AssetManifest,
-        EarlyHintsSpec,
-        ManifestEntry,
-        ResolvedAssetTags,
-        escape_html_json,
-        is_fingerprinted_asset,
-        is_protected_build_metadata_path,
-    )
     from vertebra.build._bundler import (
         BundleConfig,
         BundleDevConfig,
@@ -36,7 +26,18 @@ if TYPE_CHECKING:
         read_js_lockfile,
         run_js_tests,
     )
-    from vertebra.build._config import (
+    from vertebra.build._orchestrator import BuildOrchestrator
+    from vertebra.build.assets import (
+        PROTECTED_METADATA_FILENAMES,
+        AssetManifest,
+        EarlyHintsSpec,
+        ManifestEntry,
+        ResolvedAssetTags,
+        escape_html_json,
+        is_fingerprinted_asset,
+        is_protected_build_metadata_path,
+    )
+    from vertebra.build.config import (
         CODEGEN_SCHEMA_TARGETS,
         DEFAULT_CODEGEN_TARGETS,
         BuildConfig,
@@ -45,7 +46,7 @@ if TYPE_CHECKING:
         JsConfig,
         normalize_codegen_targets,
     )
-    from vertebra.build._executor import (
+    from vertebra.build.executor import (
         LOCKFILE_PRIORITY,
         PackageManager,
         build_exec_argv,
@@ -53,18 +54,26 @@ if TYPE_CHECKING:
         detect_package_manager,
         resolve_local_bin,
     )
-    from vertebra.build._npm import (
+    from vertebra.build.npm import (
         collect_js_dependencies,
         install_js_dependencies,
     )
-    from vertebra.build._orchestrator import BuildOrchestrator
-    from vertebra.build._test_runner import (
+    from vertebra.build.spa import export_static_spa
+    from vertebra.build.tauri import (
+        TAURI_TARGET_ENV,
+        TauriConfig,
+        TauriTargetPlan,
+        export_tauri_spa,
+        resolve_tauri_target,
+        validate_tauri_dev_url,
+    )
+    from vertebra.build.testrunner import (
         JsTestRunnerKind,
         JsTestSuiteOutcome,
         discover_js_test_files,
         run_js_test_suite,
     )
-    from vertebra.build._typecheck import (
+    from vertebra.build.typecheck import (
         DEFAULT_TSGO_VERSION,
         TSGO_BIN_ENV,
         TSGO_CHECKSUMS,
@@ -78,15 +87,6 @@ if TYPE_CHECKING:
         run_typecheck,
         tsgo_download_url,
         verify_sha256,
-    )
-    from vertebra.build.spa import export_static_spa
-    from vertebra.build.tauri import (
-        TAURI_TARGET_ENV,
-        TauriConfig,
-        TauriTargetPlan,
-        export_tauri_spa,
-        resolve_tauri_target,
-        validate_tauri_dev_url,
     )
 
 __all__ = (
@@ -162,18 +162,18 @@ __all__ = (
 )
 
 _EXPORTS: dict[str, str] = {
-    "CODEGEN_SCHEMA_TARGETS": "vertebra.build._config",
-    "DEFAULT_CODEGEN_TARGETS": "vertebra.build._config",
-    "DEFAULT_TSGO_VERSION": "vertebra.build._typecheck",
-    "LOCKFILE_PRIORITY": "vertebra.build._executor",
-    "PROTECTED_METADATA_FILENAMES": "vertebra.build._assets",
+    "CODEGEN_SCHEMA_TARGETS": "vertebra.build.config",
+    "DEFAULT_CODEGEN_TARGETS": "vertebra.build.config",
+    "DEFAULT_TSGO_VERSION": "vertebra.build.typecheck",
+    "LOCKFILE_PRIORITY": "vertebra.build.executor",
+    "PROTECTED_METADATA_FILENAMES": "vertebra.build.assets",
     "TAURI_TARGET_ENV": "vertebra.build.tauri",
-    "TSGO_BIN_ENV": "vertebra.build._typecheck",
-    "TSGO_CHECKSUMS": "vertebra.build._typecheck",
-    "TSGO_PLATFORMS": "vertebra.build._typecheck",
-    "AssetManifest": "vertebra.build._assets",
-    "BuildConfig": "vertebra.build._config",
-    "BuildEntryConfig": "vertebra.build._config",
+    "TSGO_BIN_ENV": "vertebra.build.typecheck",
+    "TSGO_CHECKSUMS": "vertebra.build.typecheck",
+    "TSGO_PLATFORMS": "vertebra.build.typecheck",
+    "AssetManifest": "vertebra.build.assets",
+    "BuildConfig": "vertebra.build.config",
+    "BuildEntryConfig": "vertebra.build.config",
     "BuildOrchestrator": "vertebra.build._orchestrator",
     "BundleConfig": "vertebra.build._bundler",
     "BundleDevConfig": "vertebra.build._bundler",
@@ -181,56 +181,56 @@ _EXPORTS: dict[str, str] = {
     "BundleOutput": "vertebra.build._bundler",
     "BundleResult": "vertebra.build._bundler",
     "Bundler": "vertebra.build._bundler",
-    "EarlyHintsSpec": "vertebra.build._assets",
-    "EntryTarget": "vertebra.build._config",
-    "JsConfig": "vertebra.build._config",
+    "EarlyHintsSpec": "vertebra.build.assets",
+    "EntryTarget": "vertebra.build.config",
+    "JsConfig": "vertebra.build.config",
     "JsTestCaseResult": "vertebra.build._bundler",
     "JsTestFileResult": "vertebra.build._bundler",
     "JsTestReport": "vertebra.build._bundler",
-    "JsTestRunnerKind": "vertebra.build._test_runner",
-    "JsTestSuiteOutcome": "vertebra.build._test_runner",
-    "ManifestEntry": "vertebra.build._assets",
+    "JsTestRunnerKind": "vertebra.build.testrunner",
+    "JsTestSuiteOutcome": "vertebra.build.testrunner",
+    "ManifestEntry": "vertebra.build.assets",
     "NpmInstallConfig": "vertebra.build._bundler",
     "NpmInstallResult": "vertebra.build._bundler",
     "NpmResolvedPackage": "vertebra.build._bundler",
-    "PackageManager": "vertebra.build._executor",
-    "ResolvedAssetTags": "vertebra.build._assets",
+    "PackageManager": "vertebra.build.executor",
+    "ResolvedAssetTags": "vertebra.build.assets",
     "SourceWatcher": "vertebra.build._bundler",
     "TauriConfig": "vertebra.build.tauri",
     "TauriTargetPlan": "vertebra.build.tauri",
     "TypeDeclarationGenerator": "vertebra.build._bundler",
-    "TypecheckConfig": "vertebra.build._typecheck",
-    "TypecheckResult": "vertebra.build._typecheck",
-    "build_exec_argv": "vertebra.build._executor",
-    "build_vite_argv": "vertebra.build._executor",
+    "TypecheckConfig": "vertebra.build.typecheck",
+    "TypecheckResult": "vertebra.build.typecheck",
+    "build_exec_argv": "vertebra.build.executor",
+    "build_vite_argv": "vertebra.build.executor",
     "codegen": "vertebra.build.codegen",
-    "collect_js_dependencies": "vertebra.build._npm",
-    "detect_package_manager": "vertebra.build._executor",
-    "discover_js_test_files": "vertebra.build._test_runner",
-    "escape_html_json": "vertebra.build._assets",
+    "collect_js_dependencies": "vertebra.build.npm",
+    "detect_package_manager": "vertebra.build.executor",
+    "discover_js_test_files": "vertebra.build.testrunner",
+    "escape_html_json": "vertebra.build.assets",
     "export_static_spa": "vertebra.build.spa",
     "export_tauri_spa": "vertebra.build.tauri",
-    "install_js_dependencies": "vertebra.build._npm",
+    "install_js_dependencies": "vertebra.build.npm",
     "install_npm_packages": "vertebra.build._bundler",
-    "is_fingerprinted_asset": "vertebra.build._assets",
-    "is_protected_build_metadata_path": "vertebra.build._assets",
+    "is_fingerprinted_asset": "vertebra.build.assets",
+    "is_protected_build_metadata_path": "vertebra.build.assets",
     "minify_css": "vertebra.build._bundler",
-    "normalize_codegen_targets": "vertebra.build._config",
+    "normalize_codegen_targets": "vertebra.build.config",
     "packaging": "vertebra.build.packaging",
     "read_js_lockfile": "vertebra.build._bundler",
-    "resolve_local_bin": "vertebra.build._executor",
+    "resolve_local_bin": "vertebra.build.executor",
     "resolve_tauri_target": "vertebra.build.tauri",
-    "resolve_tsconfig_path": "vertebra.build._typecheck",
-    "resolve_tsgo_binary": "vertebra.build._typecheck",
-    "resolve_tsgo_cache_path": "vertebra.build._typecheck",
-    "resolve_tsgo_platform": "vertebra.build._typecheck",
-    "run_js_test_suite": "vertebra.build._test_runner",
+    "resolve_tsconfig_path": "vertebra.build.typecheck",
+    "resolve_tsgo_binary": "vertebra.build.typecheck",
+    "resolve_tsgo_cache_path": "vertebra.build.typecheck",
+    "resolve_tsgo_platform": "vertebra.build.typecheck",
+    "run_js_test_suite": "vertebra.build.testrunner",
     "run_js_tests": "vertebra.build._bundler",
-    "run_typecheck": "vertebra.build._typecheck",
+    "run_typecheck": "vertebra.build.typecheck",
     "tauri": "vertebra.build.tauri",
-    "tsgo_download_url": "vertebra.build._typecheck",
+    "tsgo_download_url": "vertebra.build.typecheck",
     "validate_tauri_dev_url": "vertebra.build.tauri",
-    "verify_sha256": "vertebra.build._typecheck",
+    "verify_sha256": "vertebra.build.typecheck",
 }
 
 __getattr__, __dir__ = lazy_exports(__name__, _EXPORTS)

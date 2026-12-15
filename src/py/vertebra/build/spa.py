@@ -18,9 +18,9 @@ from urllib.parse import quote, unquote, urlsplit
 
 import msgspec
 
-from vertebra.build._assets import AssetManifest, ManifestEntry, escape_html_json
-from vertebra.build._config import BuildConfig, BuildEntryConfig
-from vertebra.build._import_map import ImportMapGenerator, load_client_subpaths
+from vertebra.build.assets import AssetManifest, ManifestEntry, escape_html_json
+from vertebra.build.config import BuildConfig, BuildEntryConfig
+from vertebra.build.import_map import ImportMapGenerator, load_client_subpaths
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json
 

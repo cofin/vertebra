@@ -66,7 +66,7 @@ from vertebra.server.responses.streaming import (
     _merge_special_response_headers,
 )
 from vertebra.server.routing.direct import serialize_fastpath_special_result
-from vertebra.storage._streaming import StreamingStorageResponse
+from vertebra.storage.streaming import StreamingStorageResponse
 from vertebra.utils.serializers import encode_json_bytes_with_encoders
 
 if TYPE_CHECKING:

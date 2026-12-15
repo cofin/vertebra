@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 from vertebra.build.codegen._emitter import SchemaEmitter, sanitize_ts_identifier
 from vertebra.build.codegen._ir import AnnotatedType, NamedTypeRef, ObjectType, TypeNode, UnknownType
-from vertebra.build.codegen._metadata import RouteMetadata, _is_trailing_slash_path
+from vertebra.build.codegen.metadata import RouteMetadata, _is_trailing_slash_path
 from vertebra.utils.serializers import encode_json
 
 if TYPE_CHECKING:

@@ -33,7 +33,7 @@ from vertebra.agent.mcp._cache_index import (
 )
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import AsyncCacheStore
-from vertebra.cache._prefix import resolve_relative_key_prefix
+from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.framework.queues.base import TaskDef, TaskLane
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 

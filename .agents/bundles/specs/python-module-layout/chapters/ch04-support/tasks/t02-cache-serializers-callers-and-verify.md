@@ -6,7 +6,7 @@ title: "Merge cache/keys.py, update serializers and msgspec_bridge, switch exter
 description: "Hand-merge cache/_keys.py and cache/_prefix.py into cache/keys.py, export resolve_uuid_utils_type on vertebra.utils.serializers, update msgspec_bridge.rs and rebuild with make dev, switch single outside callers to package roots, verify zero old paths and underscore leaks, and pass Chapter 04 checks."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
@@ -66,6 +66,8 @@ tags:
   - serializers
   - pyo3-strings
   - verification
+completed_at: 2026-12-15T04:48:12Z
+blocked_reason: null
 ---
 
 # `ch04:t02` — Merge `cache/keys.py`, update `serializers` and `msgspec_bridge`, switch external callers, and verify Chapter 04

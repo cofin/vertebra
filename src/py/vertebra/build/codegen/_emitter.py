@@ -24,7 +24,7 @@ from vertebra.build.codegen._json_schema import (
 from vertebra.utils.serializers import encode_json
 
 if TYPE_CHECKING:
-    from vertebra.build.codegen._metadata import RouteMetadata
+    from vertebra.build.codegen.metadata import RouteMetadata
 
 __all__ = (
     "SchemaEmitter",

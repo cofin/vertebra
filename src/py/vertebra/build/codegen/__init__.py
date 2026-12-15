@@ -5,11 +5,6 @@ from typing import TYPE_CHECKING
 from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
-    from vertebra.build._config import (
-        CODEGEN_SCHEMA_TARGETS,
-        DEFAULT_CODEGEN_TARGETS,
-        normalize_codegen_targets,
-    )
     from vertebra.build.codegen._emitter import SchemaEmitter
     from vertebra.build.codegen._extractor import TypeExtractor
     from vertebra.build.codegen._ir import (
@@ -33,14 +28,6 @@ if TYPE_CHECKING:
         resolve_parameter_node,
     )
     from vertebra.build.codegen._manifest import ManifestGenerator
-    from vertebra.build.codegen._metadata import RouteCollector, RouteMetadata
-    from vertebra.build.codegen._typescript import TypeScriptGenerator, format_typescript, render_routes_ts
-    from vertebra.build.codegen._watch import (
-        CodegenWatcher,
-        HmrEventRouter,
-        HmrNotifier,
-        classify_file,
-    )
     from vertebra.build.codegen.asyncapi import (
         AsyncAPIGenerator,
         extract_ws_server_url,
@@ -80,6 +67,7 @@ if TYPE_CHECKING:
         TypeDependency,
         URLEncodedBody,
     )
+    from vertebra.build.codegen.metadata import RouteCollector, RouteMetadata
     from vertebra.build.codegen.openapi import OpenAPIGenerator
     from vertebra.build.codegen.plugin import (
         CODEGEN_STATE_KEY,
@@ -103,8 +91,20 @@ if TYPE_CHECKING:
         ProtoServiceSpec,
         ProtoSpec,
     )
+    from vertebra.build.codegen.typescript import TypeScriptGenerator, format_typescript, render_routes_ts
     from vertebra.build.codegen.valibot import ValibotGenerator
+    from vertebra.build.codegen.watch import (
+        CodegenWatcher,
+        HmrEventRouter,
+        HmrNotifier,
+        classify_file,
+    )
     from vertebra.build.codegen.zod import ZodGenerator
+    from vertebra.build.config import (
+        CODEGEN_SCHEMA_TARGETS,
+        DEFAULT_CODEGEN_TARGETS,
+        normalize_codegen_targets,
+    )
 
 __all__ = (
     "CODEGEN_SCHEMA_TARGETS",
@@ -193,9 +193,9 @@ __all__ = (
 )
 
 _EXPORTS: dict[str, str] = {
-    "CODEGEN_SCHEMA_TARGETS": "vertebra.build._config",
+    "CODEGEN_SCHEMA_TARGETS": "vertebra.build.config",
     "CODEGEN_STATE_KEY": "vertebra.build.codegen.plugin",
-    "DEFAULT_CODEGEN_TARGETS": "vertebra.build._config",
+    "DEFAULT_CODEGEN_TARGETS": "vertebra.build.config",
     "AnnotatedType": "vertebra.build.codegen._ir",
     "ArrayType": "vertebra.build.codegen._ir",
     "AsyncAPIGenerator": "vertebra.build.codegen.asyncapi",
@@ -203,7 +203,7 @@ _EXPORTS: dict[str, str] = {
     "BodyKwarg": "vertebra.build.codegen.markers",
     "CodegenConfig": "vertebra.build.codegen.plugin",
     "CodegenPlugin": "vertebra.build.codegen.plugin",
-    "CodegenWatcher": "vertebra.build.codegen._watch",
+    "CodegenWatcher": "vertebra.build.codegen.watch",
     "CookieParameter": "vertebra.build.codegen.markers",
     "Dependency": "vertebra.build.codegen.markers",
     "FromCookie": "vertebra.build.codegen.markers",
@@ -212,8 +212,8 @@ _EXPORTS: dict[str, str] = {
     "FromQuery": "vertebra.build.codegen.markers",
     "GenericType": "vertebra.build.codegen._ir",
     "HeaderParameter": "vertebra.build.codegen.markers",
-    "HmrEventRouter": "vertebra.build.codegen._watch",
-    "HmrNotifier": "vertebra.build.codegen._watch",
+    "HmrEventRouter": "vertebra.build.codegen.watch",
+    "HmrNotifier": "vertebra.build.codegen.watch",
     "InertiaPageMetadata": "vertebra.build.codegen.inertia",
     "JSONBody": "vertebra.build.codegen.markers",
     "KwargDefinition": "vertebra.build.codegen.markers",
@@ -246,8 +246,8 @@ _EXPORTS: dict[str, str] = {
     "RawBody": "vertebra.build.codegen.markers",
     "RequestBody": "vertebra.build.codegen.markers",
     "RawType": "vertebra.build.codegen._ir",
-    "RouteCollector": "vertebra.build.codegen._metadata",
-    "RouteMetadata": "vertebra.build.codegen._metadata",
+    "RouteCollector": "vertebra.build.codegen.metadata",
+    "RouteMetadata": "vertebra.build.codegen.metadata",
     "SchemaEmitter": "vertebra.build.codegen._emitter",
     "SkipValidation": "vertebra.build.codegen.markers",
     "StreamType": "vertebra.build.codegen._ir",
@@ -255,26 +255,26 @@ _EXPORTS: dict[str, str] = {
     "TypeDependency": "vertebra.build.codegen.markers",
     "TypeExtractor": "vertebra.build.codegen._extractor",
     "TypeNode": "vertebra.build.codegen._ir",
-    "TypeScriptGenerator": "vertebra.build.codegen._typescript",
+    "TypeScriptGenerator": "vertebra.build.codegen.typescript",
     "URLEncodedBody": "vertebra.build.codegen.markers",
     "UnionType": "vertebra.build.codegen._ir",
     "UnknownType": "vertebra.build.codegen._ir",
     "ValibotGenerator": "vertebra.build.codegen.valibot",
     "ZodGenerator": "vertebra.build.codegen.zod",
-    "classify_file": "vertebra.build.codegen._watch",
+    "classify_file": "vertebra.build.codegen.watch",
     "extract_inertia_pages": "vertebra.build.codegen.inertia",
     "extract_ws_server_url": "vertebra.build.codegen.asyncapi",
-    "format_typescript": "vertebra.build.codegen._typescript",
+    "format_typescript": "vertebra.build.codegen.typescript",
     "generate_inertia_pages_json": "vertebra.build.codegen.inertia",
     "get_procedure_registry": "vertebra.build.codegen.procedures",
     "json_schema_to_type_node": "vertebra.build.codegen._json_schema",
     "normalize_asyncapi_document": "vertebra.build.codegen.asyncapi",
-    "normalize_codegen_targets": "vertebra.build._config",
+    "normalize_codegen_targets": "vertebra.build.config",
     "procedure": "vertebra.build.codegen.procedures",
     "render_channels_ts": "vertebra.build.codegen.asyncapi",
     "render_inertia_dts": "vertebra.build.codegen.inertia",
     "render_page_props_ts": "vertebra.build.codegen.inertia",
-    "render_routes_ts": "vertebra.build.codegen._typescript",
+    "render_routes_ts": "vertebra.build.codegen.typescript",
     "resolve_parameter_node": "vertebra.build.codegen._json_schema",
 }
 

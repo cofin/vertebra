@@ -20,7 +20,6 @@ from vertebra.build.codegen._json_schema import (
     json_schema_to_type_node,
     resolve_parameter_node,
 )
-from vertebra.build.codegen._typescript import TypeScriptGenerator
 from vertebra.build.codegen.markers import (
     Body,
     BodyKwarg,
@@ -47,6 +46,7 @@ from vertebra.build.codegen.markers import (
     TypeDependency,
     URLEncodedBody,
 )
+from vertebra.build.codegen.typescript import TypeScriptGenerator
 
 __all__ = (
     "Body",

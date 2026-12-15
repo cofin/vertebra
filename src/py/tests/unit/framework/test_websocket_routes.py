@@ -8,7 +8,7 @@ import pytest
 import vertebra
 import vertebra.framework
 from vertebra._vertebra import Request
-from vertebra.build.codegen._metadata import RouteCollector
+from vertebra.build.codegen.metadata import RouteCollector
 from vertebra.framework.app import Vertebra
 from vertebra.framework.exceptions import RouteNameCollisionError
 from vertebra.framework.routing.router import (

@@ -4,8 +4,8 @@ import collections
 import threading
 from typing import TYPE_CHECKING
 
-from vertebra.cache._keys import _parse_int_bytes
 from vertebra.cache._types import CacheStats
+from vertebra.cache.keys import _parse_int_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Callable

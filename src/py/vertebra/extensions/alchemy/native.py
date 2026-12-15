@@ -20,7 +20,7 @@ from vertebra.framework.di import Dependency, Provider
 from vertebra.framework.plugins import CLIPlugin, FieldDefinition, InitPlugin, OpenAPISchemaPlugin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, import_string
-from vertebra.utils.serializers._schema import resolve_uuid_utils_type
+from vertebra.utils.serializers import resolve_uuid_utils_type
 
 try:
     from advanced_alchemy.config import SQLAlchemyAsyncConfig, SQLAlchemySyncConfig

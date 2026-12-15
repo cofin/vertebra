@@ -10,7 +10,7 @@ import pytest
 import vertebra.framework as framework_mod
 from vertebra import NotFoundException, Vertebra, get, post
 from vertebra._vertebra import Request, Response
-from vertebra.build._assets import AssetManifest, EarlyHintsSpec, ManifestEntry
+from vertebra.build.assets import AssetManifest, EarlyHintsSpec, ManifestEntry
 from vertebra.framework.frontend.static import SPAConfig, SPAPlugin, StaticFilesConfig, StaticFilesPlugin
 from vertebra.framework.middleware import NextHandler
 from vertebra.framework.problem_details import PROBLEM_DETAILS_MEDIA_TYPE, ProblemDetailsConfig, ProblemDetailsPlugin

@@ -19,7 +19,7 @@ from vertebra.storage import (
     SyncGcpTokenCache,
     SyncObjectStore,
 )
-from vertebra.storage._arrow import normalize_arrow_format, write_batches_async, write_batches_sync
+from vertebra.storage.arrow import normalize_arrow_format, write_batches_async, write_batches_sync
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 
 try:

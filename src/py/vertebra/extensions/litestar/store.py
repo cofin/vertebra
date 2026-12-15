@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Self, cast
 
 from vertebra.cache import AsyncCacheStore
-from vertebra.cache._backends import ttl_seconds
+from vertebra.cache.backends import ttl_seconds
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
 from vertebra.db.adapters.valkey import AsyncValkeyDriver, ValkeyConfig
 from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder

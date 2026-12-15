@@ -16,7 +16,7 @@ from typing import Final
 
 import msgspec
 
-from vertebra.build._config import BuildConfig
+from vertebra.build.config import BuildConfig
 
 __all__ = (
     "DEFAULT_TSGO_VERSION",

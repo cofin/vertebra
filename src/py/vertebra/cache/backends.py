@@ -3,7 +3,7 @@
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
-from vertebra.cache import _keys
+from vertebra.cache import keys as _keys
 from vertebra.cache._types import CacheStats
 from vertebra.typing import PreconditionError
 from vertebra.utils.module_loader import ensure_module
@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from vertebra.cache._memory import _MemoryState
     from vertebra.db.adapters.redis import AsyncRedisDriver, SyncRedisDriver
     from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver
-    from vertebra.storage._store import AsyncObjectStore, SyncObjectStore
+    from vertebra.storage import AsyncObjectStore, SyncObjectStore
 
 __all__ = (
     "_AsyncCacheBackend",

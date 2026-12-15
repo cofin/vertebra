@@ -119,7 +119,7 @@ fn is_python_int_subtype(target_type: &Bound<'_, PyAny>) -> bool {
 fn is_pydantic_schema_type_py(py: Python<'_>, target_type: &Bound<'_, PyAny>) -> PyResult<bool> {
     let fn_obj = PYDANTIC_IS_SCHEMA_TYPE
         .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
-            let m = py.import("vertebra.utils.serializers._pydantic")?;
+            let m = py.import("vertebra.utils.serializers.pydantic")?;
             Ok(m.getattr(intern!(py, "is_pydantic_schema_type"))?.unbind())
         })?
         .bind(py);
@@ -132,7 +132,7 @@ fn get_pydantic_type_adapter_py<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let fn_obj = PYDANTIC_GET_TYPE_ADAPTER
         .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
-            let m = py.import("vertebra.utils.serializers._pydantic")?;
+            let m = py.import("vertebra.utils.serializers.pydantic")?;
             Ok(m.getattr(intern!(py, "get_pydantic_type_adapter"))?
                 .unbind())
         })?
@@ -146,7 +146,7 @@ fn get_pydantic_list_adapter_py<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let fn_obj = PYDANTIC_GET_LIST_ADAPTER
         .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
-            let m = py.import("vertebra.utils.serializers._pydantic")?;
+            let m = py.import("vertebra.utils.serializers.pydantic")?;
             Ok(m.getattr(intern!(py, "get_pydantic_list_adapter"))?
                 .unbind())
         })?

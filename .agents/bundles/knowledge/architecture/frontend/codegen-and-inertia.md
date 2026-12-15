@@ -39,8 +39,8 @@ sources:
     resource: repo:src/py/vertebra/build/codegen/_extractor.py
     title: "Python implementation module (src/py/vertebra/build/codegen/_extractor.py)"
   - id: src-build-codegen-typescript-py
-    resource: repo:src/py/vertebra/build/codegen/_typescript.py
-    title: "Python implementation module (src/py/vertebra/build/codegen/_typescript.py)"
+    resource: repo:src/py/vertebra/build/codegen/typescript.py
+    title: "Python implementation module (src/py/vertebra/build/codegen/typescript.py)"
   - id: src-build-codegen-manifest-py
     resource: repo:src/py/vertebra/build/codegen/_manifest.py
     title: "Python implementation module (src/py/vertebra/build/codegen/_manifest.py)"
@@ -158,7 +158,7 @@ Provenance sources: [^src-build-codegen-typescript-py], [^src-build-codegen-mani
 [^src-build-codegen-init-py]: `src/py/vertebra/build/codegen/__init__.py` — Python implementation module (src/py/vertebra/build/codegen/__init__.py).
 [^src-build-codegen-ir-py]: `src/py/vertebra/build/codegen/_ir.py` — Python implementation module (src/py/vertebra/build/codegen/_ir.py).
 [^src-build-codegen-extractor-py]: `src/py/vertebra/build/codegen/_extractor.py` — Python implementation module (src/py/vertebra/build/codegen/_extractor.py).
-[^src-build-codegen-typescript-py]: `src/py/vertebra/build/codegen/_typescript.py` — Python implementation module (src/py/vertebra/build/codegen/_typescript.py).
+[^src-build-codegen-typescript-py]: `src/py/vertebra/build/codegen/typescript.py` — Python implementation module (src/py/vertebra/build/codegen/typescript.py).
 [^src-build-codegen-manifest-py]: `src/py/vertebra/build/codegen/_manifest.py` — Python implementation module (src/py/vertebra/build/codegen/_manifest.py).
 [^src-build-codegen-zod-py]: `src/py/vertebra/build/codegen/zod.py` — Python implementation module (src/py/vertebra/build/codegen/zod.py).
 [^src-build-codegen-valibot-py]: `src/py/vertebra/build/codegen/valibot.py` — Python implementation module (src/py/vertebra/build/codegen/valibot.py).

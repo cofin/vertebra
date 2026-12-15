@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
 
-from vertebra.build._assets import (
+from vertebra.build.assets import (
     PROTECTED_METADATA_FILENAMES,
     AssetManifest,
     EarlyHintsSpec,
@@ -18,7 +18,7 @@ from vertebra.build._assets import (
     is_fingerprinted_asset,
     is_protected_build_metadata_path,
 )
-from vertebra.build._import_map import load_client_subpaths
+from vertebra.build.import_map import load_client_subpaths
 from vertebra.framework.di import Provider
 from vertebra.framework.frontend.fragments import (
     ComponentResponse,

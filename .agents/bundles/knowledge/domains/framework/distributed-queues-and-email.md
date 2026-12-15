@@ -37,7 +37,7 @@ sources:
     resource: repo:src/py/vertebra/cache/_async.py::AsyncCacheStore
     title: Asynchronous KV store
   - id: queue-kv-backends
-    resource: repo:src/py/vertebra/cache/_backends.py
+    resource: repo:src/py/vertebra/cache/backends.py
     title: Backend dispatch
   - id: queue-query
     resource: repo:src/py/vertebra/framework/queues/service/queries.py
@@ -198,5 +198,5 @@ Provenance sources: [^src-vertebra-storage-src-lib-rs], [^src-tests-unit-framewo
 [^queue-dialect]: `src/py/vertebra/db/driver/sql_queue.py::SqlQueueDialect` — SQL queue dialects.
 [^shm-queues]: `src/py/vertebra/framework/queues/backends/shm.py` — Ring notifications and fencing.
 [^queue-kv]: `src/py/vertebra/cache/_async.py::AsyncCacheStore` — Asynchronous KV store.
-[^queue-kv-backends]: `src/py/vertebra/cache/_backends.py` — Backend dispatch.
+[^queue-kv-backends]: `src/py/vertebra/cache/backends.py` — Backend dispatch.
 [^queue-query]: `src/py/vertebra/framework/queues/service/queries.py` — Task envelope decoding.

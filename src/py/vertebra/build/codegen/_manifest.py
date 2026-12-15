@@ -3,7 +3,7 @@
 from typing import TYPE_CHECKING, Any
 
 from vertebra.build.codegen._emitter import allocate_safe_ts_identifier
-from vertebra.build.codegen._metadata import RouteMetadata
+from vertebra.build.codegen.metadata import RouteMetadata
 from vertebra.utils.serializers import format_json
 
 if TYPE_CHECKING:

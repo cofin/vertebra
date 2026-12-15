@@ -2,15 +2,15 @@
 
 from typing import TYPE_CHECKING, Self
 
-from vertebra.cache import _keys
-from vertebra.cache._backends import (
+from vertebra.cache import keys as _keys
+from vertebra.cache._sync import SyncCacheStore, _BaseCacheStore
+from vertebra.cache.backends import (
     _AsyncCacheBackend,
     _AsyncMemoryBackend,
     _AsyncObjectBackend,
     _AsyncRespBackend,
     _AsyncSharedBackend,
 )
-from vertebra.cache._sync import SyncCacheStore, _BaseCacheStore
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from vertebra.cache._types import CacheStats
     from vertebra.db.adapters.redis import AsyncRedisDriver
     from vertebra.db.adapters.valkey import AsyncValkeyDriver
-    from vertebra.storage._store import AsyncObjectStore
+    from vertebra.storage import AsyncObjectStore
 
 __all__ = ("AsyncCacheStore",)
 

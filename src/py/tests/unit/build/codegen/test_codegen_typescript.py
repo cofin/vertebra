@@ -15,16 +15,16 @@ import pytest
 
 from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, A2AHttpHandler, A2AService
 from vertebra.agent.mcp import MCPConfig, MCPCore, MCPHttpHandler
-from vertebra.build._config import BuildConfig
 from vertebra.build._orchestrator import BuildOrchestrator
 from vertebra.build.codegen._ir import PrimitiveType
 from vertebra.build.codegen._manifest import ManifestGenerator
-from vertebra.build.codegen._metadata import RouteCollector, RouteMetadata
-from vertebra.build.codegen._typescript import TypeScriptGenerator, format_typescript, render_routes_ts
+from vertebra.build.codegen.metadata import RouteCollector, RouteMetadata
 from vertebra.build.codegen.openapi import OpenAPIGenerator
 from vertebra.build.codegen.protobuf import ProtobufGenerator, ProtobufParser
+from vertebra.build.codegen.typescript import TypeScriptGenerator, format_typescript, render_routes_ts
 from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.build.codegen.zod import ZodGenerator
+from vertebra.build.config import BuildConfig
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import Provider, TypeDependency
 from vertebra.framework.exceptions import RouteNameCollisionError

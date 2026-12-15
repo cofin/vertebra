@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 import msgspec
 from msgspec.inspect import is_struct
 
-from vertebra.build._assets import AssetManifest, EarlyHintsSpec, ResolvedAssetTags
+from vertebra.build.assets import AssetManifest, EarlyHintsSpec, ResolvedAssetTags
 from vertebra.framework.di import Provider
 from vertebra.framework.frontend.inertia._redirects import (
     InertiaBack,

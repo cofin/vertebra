@@ -9,7 +9,7 @@ from urllib.parse import unquote
 import msgspec
 
 from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
-from vertebra.storage._config import (
+from vertebra.storage.config import (
     AzureConfig,
     GCSConfig,
     OCIConfig,
@@ -21,7 +21,7 @@ from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
-    from vertebra.storage._store import _BaseObjectStore
+    from vertebra.storage._common import _BaseObjectStore
 
 __all__ = (
     "SigningConfig",

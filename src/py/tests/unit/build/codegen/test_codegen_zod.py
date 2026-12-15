@@ -7,8 +7,8 @@ from dataclasses import dataclass
 
 import msgspec
 
-from vertebra.build.codegen._metadata import RouteCollector
-from vertebra.build.codegen._typescript import TypeScriptGenerator
+from vertebra.build.codegen.metadata import RouteCollector
+from vertebra.build.codegen.typescript import TypeScriptGenerator
 from vertebra.build.codegen.zod import ZodGenerator
 from vertebra.framework.app import Vertebra
 

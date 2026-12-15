@@ -55,9 +55,9 @@ from vertebra.server.routing.compiled import (
 )
 from vertebra.server.routing.direct import attach_framework_fastpath, wrap_asgi_fastpath
 from vertebra.utils.module_loader import import_optional
-from vertebra.utils.serializers import _pydantic as _pydantic_mod
 from vertebra.utils.serializers import decode_json, encode_json_bytes
-from vertebra.utils.serializers._pydantic import get_pydantic_type_adapter
+from vertebra.utils.serializers import pydantic as _pydantic_mod
+from vertebra.utils.serializers.pydantic import get_pydantic_type_adapter
 
 
 class CreateOrderPayload(msgspec.Struct, frozen=True, gc=False):

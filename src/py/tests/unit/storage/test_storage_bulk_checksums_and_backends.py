@@ -42,7 +42,7 @@ from vertebra.storage import (
     StreamingStorageResponse,
     SyncObjectStore,
 )
-from vertebra.storage._arrow import (
+from vertebra.storage.arrow import (
     write_batches_async,
     write_batches_sync,
 )

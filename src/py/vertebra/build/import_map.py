@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from vertebra import __version__
-from vertebra.build._config import JsConfig
+from vertebra.build.config import JsConfig
 from vertebra.utils.serializers import decode_json, format_json
 
 __all__ = ("ImportMapGenerator", "load_client_subpaths")

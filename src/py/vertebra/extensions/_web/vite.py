@@ -8,7 +8,7 @@ from vertebra.framework.frontend.vite import ViteBridge, ViteConfig
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from vertebra.build._assets import AssetManifest, EarlyHintsSpec
+    from vertebra.build.assets import AssetManifest, EarlyHintsSpec
     from vertebra.framework.frontend.inertia import InertiaConfig
 
 __all__ = ("BaseViteExtension",)

@@ -13,7 +13,7 @@ from typing import Annotated, Any, AnyStr, Final, Literal, Union, cast, get_args
 import msgspec
 
 from vertebra._vertebra import GrpcResponseStream, Request, Response, TopicSubscription
-from vertebra.cache._backends import ttl_seconds
+from vertebra.cache.backends import ttl_seconds
 from vertebra.framework.app import State
 from vertebra.framework.di import (
     DependencyKey,
@@ -94,7 +94,7 @@ from vertebra.server.responses import (
 from vertebra.server.responses.media import TypeEncoders
 from vertebra.server.responses.streaming import _extract_streaming_response
 from vertebra.server.routing.direct import serialize_fastpath_special_result
-from vertebra.storage._streaming import StreamingStorageResponse
+from vertebra.storage.streaming import StreamingStorageResponse
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes_with_encoders
 from vertebra.utils.type_guards import unwrap_type_alias

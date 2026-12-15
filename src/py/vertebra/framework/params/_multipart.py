@@ -30,7 +30,7 @@ from vertebra.framework.params.markers import (
 )
 from vertebra.utils.module_loader import import_module
 from vertebra.utils.serializers import get_pydantic_type_adapter
-from vertebra.utils.serializers._pydantic import get_pydantic_validator, is_pydantic_schema_type
+from vertebra.utils.serializers.pydantic import get_pydantic_validator, is_pydantic_schema_type
 
 __all__ = (
     "UploadFile",

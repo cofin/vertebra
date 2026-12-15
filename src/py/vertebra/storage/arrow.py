@@ -22,7 +22,7 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.sync_tools import SyncPool
 
 if TYPE_CHECKING:
-    from vertebra.storage._store import (
+    from vertebra.storage import (
         AsyncObjectStore,
         AsyncReadableFile,
         PutResult,

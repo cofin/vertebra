@@ -6,7 +6,7 @@ from typing import Any, cast
 import msgspec
 import pytest
 
-from vertebra.build._assets import AssetManifest, ManifestEntry
+from vertebra.build.assets import AssetManifest, ManifestEntry
 from vertebra.framework import Vertebra
 from vertebra.framework.frontend.fragments import ComponentResponse, FragmentEngine, vite_fragment
 from vertebra.framework.frontend.ssr import (

@@ -10,8 +10,8 @@ from typing import Any, Literal
 
 import msgspec
 
-from vertebra.build._config import BuildConfig
-from vertebra.build._import_map import ImportMapGenerator, load_client_subpaths
+from vertebra.build.config import BuildConfig
+from vertebra.build.import_map import ImportMapGenerator, load_client_subpaths
 from vertebra.utils.module_loader import ensure_module
 
 __all__ = (

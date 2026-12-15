@@ -1584,7 +1584,7 @@ def test_custom_pydantic_core_schema_lax_param_decoding_and_positional_parity(
     pytest.importorskip("pydantic")
     from pydantic_core import core_schema
 
-    from vertebra.utils.serializers import _pydantic as pydantic_cache_mod
+    from vertebra.utils.serializers import pydantic as pydantic_cache_mod
 
     class CustomId:
         def __init__(self, value: int) -> None:

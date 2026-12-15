@@ -6,7 +6,8 @@ from collections.abc import Coroutine, Iterator, Mapping, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
-from vertebra.testing._base import (
+from vertebra.testing._capture import _max_unread_frames
+from vertebra.testing._common import (
     _BaseTestClient,
     _BodyContentInput,
     _CookiesInput,
@@ -15,7 +16,6 @@ from vertebra.testing._base import (
     _HeadersInput,
     _QueryParamsInput,
 )
-from vertebra.testing._capture import _max_unread_frames
 from vertebra.testing._response import TestResponse
 from vertebra.testing._websocket import AsyncWebSocketTestSession, SyncWebSocketTestSession
 

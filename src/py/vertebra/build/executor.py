@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
-from vertebra.build._config import BuildConfig
+from vertebra.build.config import BuildConfig
 from vertebra.utils.serializers import decode_json
 
 __all__ = (

@@ -28,10 +28,10 @@ verified:
   commit: 067fa901
 sources:
 - id: py-store
-  resource: repo:src/py/vertebra/storage/_store/sync.py::SyncObjectStore
+  resource: repo:src/py/vertebra/storage/_sync.py::SyncObjectStore
   title: Python SyncObjectStore and AsyncObjectStore facades
 - id: py-signing
-  resource: repo:src/py/vertebra/storage/_signing.py::SigningConfig
+  resource: repo:src/py/vertebra/storage/signing.py::SigningConfig
   title: Python SigningConfig and multicloud URL presigning/verification bridge
 - id: storage-lib-rs
   resource: repo:src/rs/vertebra-storage/src/lib.rs::extract_buffer_bytes
@@ -55,7 +55,7 @@ sources:
   resource: repo:src/py/vertebra/extensions/sqlspec/storage.py::ObjectStoreBackend
   title: SQLSpec storage backend and direct Arrow write support
 - id: py-arrow-codec
-  resource: repo:src/py/vertebra/storage/_arrow.py
+  resource: repo:src/py/vertebra/storage/arrow.py
   title: Demand-driven Parquet, Arrow IPC, and CSV storage codecs
 - id: bench-micro
   resource: repo:tools/benchmarks/micro.py::benchmark_arrow_storage_pipeline
@@ -78,7 +78,7 @@ sources:
 - `SyncObjectStore.verify_presigned_url` / `AsyncObjectStore.verify_presigned_url` verify HMAC-SHA256, S3/R2 SigV4, GCS V4, Azure SAS, and OCI PAR presigned URLs when `SigningConfig` is configured [^py-store] [^py-signing] [^storage-signing-rs]. GCS V4 requires `verify_key_pem`, `private_key_pem`, or HMAC credentials; Azure SAS requires `azure_access_key`; OCI PAR validates endpoint, bucket, namespace, object path, token, and caller-supplied `expires_at` [^storage-signing-rs] [^storage-oci-rs].
 - `DjangoStorage.get_created_time` and `DjangoStorage.get_accessed_time` raise `NotImplementedError` because creation and access timestamps are not mapped separately from `get_modified_time` [^ext-django-storage].
 - `VerifyingStream` delivers streamed `get_stream` and `open_reader` chunks progressively and raises `IntegrityError` on the final EOF poll when `expected_sha256` mismatches; callers needing all-or-nothing atomicity must use `get_file` or verify before consuming chunks [^py-store].
-- `ObjectStoreBackend.supports_direct_arrow_write`, `vertebra.storage._arrow`, and `select_to_storage` stream `parquet`, `arrow-ipc`, and `csv` without full-table buffering; `csv` batch streaming uses single-threaded `pyarrow.csv.open_csv` (inferring `null` on empty header-only files without `column_types`/`arrow_schema`), and `overwrite=False` uses conditional multipart completion [^ext-sqlspec-storage] [^py-arrow-codec].
+- `ObjectStoreBackend.supports_direct_arrow_write`, `vertebra.storage.arrow`, and `select_to_storage` stream `parquet`, `arrow-ipc`, and `csv` without full-table buffering; `csv` batch streaming uses single-threaded `pyarrow.csv.open_csv` (inferring `null` on empty header-only files without `column_types`/`arrow_schema`), and `overwrite=False` uses conditional multipart completion [^ext-sqlspec-storage] [^py-arrow-codec].
 - On `memory://` (`object_store::memory::InMemory`), multipart uploads retain zero-copy `PyBackedBytes` parts until `complete()`, so `tracemalloc` reflects cumulative parts; `file://` and cloud backends drop each part after `write_part` (`benchmark_arrow_storage_pipeline` therefore targets `file://`) [^storage-lib-rs] [^bench-micro].
 - Cloud credential fail-closed boundaries: `ObjectStoreEngine` rejects incomplete Azure Entra triples (`tenant_id`, `client_id`, `client_secret`), malformed Azure `sas_token` strings, and partial OCI Cavage credentials at construction (`ImproperConfigurationError`), while Azure Entra OAuth2 token exchange stays lazy until the first request [^storage-store-rs] [^py-store]. Explicit GCS credential options (`service_account_path`, `service_account_key`, `application_credentials_path`, `application_credentials`) fail closed during auto token-cache construction, whereas `skip_signature=True`, `access_token`, and `target_service_account` delegate validation to `GoogleCloudStorageBuilder::build()` [^py-store] [^storage-store-rs].
 - `if_not_exists=True` (`if_none_match="*"`, SQLSpec `overwrite=False`) streaming and multipart writes enforce atomic single-winner creation at completion on `file://` (`LocalCreateOnlyUpload` with `create_new` staging files `{dest}#{pid}{seq:012}` published via `hard_link`) and on `memory://` (`MemoryCreateOnlyUpload` committing via `PutMode::Create`), while keeping upfront `exists()` fast-fail on existing keys [^storage-store-rs] [^py-store]. Cloud and HTTP multipart backends (`s3`, `r2`, `gs`, `az`, `oci`, `http`) still rely on the upfront `exists()` pre-check for create-only streaming because `object_store 0.13.2` `PutMultipartOptions` carries no `PutMode` [^storage-store-rs] [^storage-cargo]. SQLSpec Arrow readers and writers raise `ValueError` when `file_format` and `format_hint` name different formats [^ext-sqlspec-storage].
@@ -91,15 +91,15 @@ sources:
 
 - Serve public R2 objects through the custom domain with unsigned URLs or Cloudflare access rules; use presigned URLs only for the S3 API host.
 - Prefer `open_reader(..., read_ahead=...)` or bounded `get_range` loops for multi-gigabyte objects on high-latency links.
-- Parquet batch readers in `vertebra.storage._arrow` pass `read_ahead=0` to `open_reader` so row-group demand paging stays bounded; keep that default when adding new demand-paged codecs.
+- Parquet batch readers in `vertebra.storage.arrow` pass `read_ahead=0` to `open_reader` so row-group demand paging stays bounded; keep that default when adding new demand-paged codecs.
 - Check `store.supports_atomic_rename` or pass `atomic_only=True` when callers require single-step move atomicity; use `overwrite=False` for create-only copy and rename only with providers supporting the configured conditional primitive and handle backend refusal explicitly.
 
 ## Open Limitations
 
 Open limitations include non-Unix parent-directory `fsync` omission in `get_file`, cancellation cleanup pool windows, `300 s` total client request timeouts, OCI PAR lacking URL-embedded expiry/signatures, and `DjangoStorage` created/accessed timestamps. Non-atomic `copy` + `delete` fallback on S3/R2/GCS/Azure/HTTP when `atomic_only=False` and cloud/HTTP create-only multipart pre-checks under `object_store 0.13.2` (`PutMultipartOptions` carries no `PutMode`) also remain open. The R2 presigned-host rule, whole-segment `list(prefix)` matching, progressive `VerifyingStream` EOF checks, and trailing-`/` normalization follow provider and `object_store` semantics and are documented behavior rather than engine defects.
 
-[^py-store]: `src/py/vertebra/storage/_store/sync.py::SyncObjectStore` — Python `SyncObjectStore` and `AsyncObjectStore` facades.
-[^py-signing]: `src/py/vertebra/storage/_signing.py::SigningConfig` — Python `SigningConfig` and multicloud URL presigning/verification bridge.
+[^py-store]: `src/py/vertebra/storage/_sync.py::SyncObjectStore` — Python `SyncObjectStore` and `AsyncObjectStore` facades.
+[^py-signing]: `src/py/vertebra/storage/signing.py::SigningConfig` — Python `SigningConfig` and multicloud URL presigning/verification bridge.
 [^storage-lib-rs]: `src/rs/vertebra-storage/src/lib.rs::extract_buffer_bytes` — PyO3 buffer extraction for `vertebra._storage`.
 [^storage-store-rs]: `src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine` — Rust `ObjectStoreEngine` file I/O, `fsync`, rename, and compose.
 [^storage-oci-rs]: `src/rs/vertebra-storage/src/oci.rs::OciObjectStore` — Native OCI Object Storage REST backend and PAR verification.
@@ -107,5 +107,5 @@ Open limitations include non-Unix parent-directory `fsync` omission in `get_file
 [^storage-cargo]: `src/rs/vertebra-storage/Cargo.toml` — `object_store = "0.13.2"` dependency with the `aws`, `gcp`, `azure`, and `http` features.
 [^ext-django-storage]: `src/py/vertebra/extensions/django/storage.py::DjangoStorage` — Django storage backend integration.
 [^ext-sqlspec-storage]: `src/py/vertebra/extensions/sqlspec/storage.py::ObjectStoreBackend` — SQLSpec storage backend and direct Arrow write support.
-[^py-arrow-codec]: `src/py/vertebra/storage/_arrow.py` — Demand-driven Parquet, Arrow IPC, and CSV storage codecs.
+[^py-arrow-codec]: `src/py/vertebra/storage/arrow.py` — Demand-driven Parquet, Arrow IPC, and CSV storage codecs.
 [^bench-micro]: `tools/benchmarks/micro.py::benchmark_arrow_storage_pipeline` — Direct streaming vs buffered Arrow storage microbenchmark.

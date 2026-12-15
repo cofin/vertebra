@@ -31,7 +31,7 @@ from vertebra.server.routing.direct import (
 )
 from vertebra.typing import Empty
 from vertebra.utils.serializers import decode_json, encode_json_bytes
-from vertebra.utils.serializers._pydantic import (
+from vertebra.utils.serializers.pydantic import (
     get_pydantic_type_adapter,
     get_pydantic_validator,
     is_pydantic_schema_type,

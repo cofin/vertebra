@@ -23,7 +23,7 @@ from vertebra.build.codegen._ir import (
     UnionType,
     UnknownType,
 )
-from vertebra.build.codegen._metadata import (
+from vertebra.build.codegen.metadata import (
     RouteCollector,
     RouteMetadata,
     _extract_opt_component,

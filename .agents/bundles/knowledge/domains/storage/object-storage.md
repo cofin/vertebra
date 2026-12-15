@@ -35,7 +35,7 @@ verified:
   commit: 18baadcd
 sources:
 - id: local-root
-  resource: repo:src/py/vertebra/storage/_store/base.py::_resolve_local
+  resource: repo:src/py/vertebra/storage/_common.py::_resolve_local
   title: Local path containment
 - id: store-io
   resource: repo:src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine
@@ -74,25 +74,25 @@ sources:
   resource: repo:src/py/vertebra/_storage.pyi
   title: Type stubs for vertebra._storage
 - id: py-store
-  resource: repo:src/py/vertebra/storage/_store/sync.py
+  resource: repo:src/py/vertebra/storage/_sync.py
   title: SyncObjectStore and AsyncObjectStore facades
 - id: py-signing
-  resource: repo:src/py/vertebra/storage/_signing.py
+  resource: repo:src/py/vertebra/storage/signing.py
   title: SigningConfig and _ObjectStoreSigner multicloud presigning bridge
 - id: py-config
-  resource: repo:src/py/vertebra/storage/_config.py
+  resource: repo:src/py/vertebra/storage/config.py
   title: Provider storage config structs, ObjectMeta, PutResult, and ArtifactReference
 - id: py-files
-  resource: repo:src/py/vertebra/storage/_files.py
+  resource: repo:src/py/vertebra/storage/files.py
   title: SyncReadableFile, AsyncReadableFile, SyncWritableFile, and AsyncWritableFile
 - id: py-secrets
   resource: repo:src/py/vertebra/storage/_secrets.py
   title: SyncGcsBearerSecretProvider and AsyncGcsBearerSecretProvider for DuckDB GCS rotation
 - id: py-streaming
-  resource: repo:src/py/vertebra/storage/_streaming.py
+  resource: repo:src/py/vertebra/storage/streaming.py
   title: StreamingStorageResponse and byte-range parsing
 - id: py-arrow
-  resource: repo:src/py/vertebra/storage/_arrow.py
+  resource: repo:src/py/vertebra/storage/arrow.py
   title: Demand-driven Arrow and Parquet codec bridge
 - id: py-typing
   resource: repo:src/py/vertebra/_typing.py
@@ -140,7 +140,7 @@ sources:
 - **Fail-Closed Credentials & HTTP Pooling**: Blank/partial Azure Entra triples, malformed Azure SAS tokens, partial OCI Cavage credentials, and invalid explicit GCS credential options fail with `ImproperConfigurationError`. HTTP clients pool 64 idle connections/host (`object_store`, 10 s connect / 300 s total) or 32 (`reqwest` compose 10 s / 300 s; IAM `signBlob` 10 s / 30 s) [^storage-store] [^storage-signing] [^py-store] [^py-config].
 - **Paths, Buffers & Preconditions**: `extract_buffer_bytes` keeps `StorageBuffer`/`bytes` zero-copy and copies writable buffers before GIL release; keys collapse empty `/` and `.` segments and reject `..` (`ValueError`). `AlreadyExists` maps to `FileExistsError`, `Precondition` to `PreconditionError`, and checksum mismatch (`expected_sha256`) to `IntegrityError` [^py-typing] [^storage-lib] [^storage-store].
 - **Files, Renames, Bulk & Readers/Writers**: `get_file` writes `.{name}.{pid}.{seq}.part`, calls `sync_all` on file and parent dir (Unix), and renames atomically; `supports_atomic_rename` is `True` only on `file`/`local`, `memory`, and `oci` (`atomic_only=True` raises `ValueError` elsewhere). `download_many`, `upload_many`, and `staged_download` run bounded `buffer_unordered`; `open_reader` caches a 4 MiB read-ahead window and `open_writer` buffers 8 MiB multipart chunks [^storage-store] [^py-store] [^py-files].
-- **Arrow/Parquet/CSV & Framework Adapters**: `vertebra.storage._arrow` streams `parquet`, `arrow-ipc`, and `csv`; `read_arrow_shm` wraps `VTBARROW` SHM in `ArrowCursor`. Advanced Alchemy, SQLSpec (`DirectStreamWriteProtocol`), Litestar, and Django adapters require an explicit store, config, or URI [^py-arrow] [^db-arrow] [^ext-alchemy-storage] [^ext-sqlspec-storage] [^ext-django-storage] [^verify-storage-wheel].
+- **Arrow/Parquet/CSV & Framework Adapters**: `vertebra.storage.arrow` streams `parquet`, `arrow-ipc`, and `csv`; `read_arrow_shm` wraps `VTBARROW` SHM in `ArrowCursor`. Advanced Alchemy, SQLSpec (`DirectStreamWriteProtocol`), Litestar, and Django adapters require an explicit store, config, or URI [^py-arrow] [^db-arrow] [^ext-alchemy-storage] [^ext-sqlspec-storage] [^ext-django-storage] [^verify-storage-wheel].
 - `storage/_store/` resolves the local root’s `realpath` once. `_resolve_local` still resolves each key and checks containment, including symlink targets [^local-root].
 - Synchronous local reads release the GIL on the calling thread. A `memory://` write issues one native put. `ObjectStoreEngine` shares one Tokio runtime for asynchronous work [^store-io].
 <!-- truth: end -->
@@ -156,9 +156,9 @@ Known caveats (R2 custom domains, non-atomic cloud rename, unsupported condition
 
 ## Python Facade (`vertebra.storage`)
 
-- **Configs & Token Auto-Wiring (`_config.py`, `_store/`, `_signing.py`, `_secrets.py`)**: Provider configs (`LocalConfig`, `S3Config`, `GCSConfig`, `AzureConfig`, `OCIConfig`, `R2Config`, `HTTPConfig`, `MemoryConfig`) and metadata structs (`ObjectMeta`, `PutResult`, `ArtifactReference`) live in [`_config.py`](../../../../../src/py/vertebra/storage/_config.py)[^py-config] as frozen `msgspec.Struct`s re-exported by [`_store/`](../../../../../src/py/vertebra/storage/_store/sync.py)[^py-store], requiring an explicit target (`MissingDependencyError` for `vertebra-core[storage]` if `_storage` is absent). `AzureConfig` and `OCIConfig` preserve explicit empty strings so Rust fails closed. Configs with credentials auto-derive [`SigningConfig`](../../../../../src/py/vertebra/storage/_signing.py)[^py-signing] (re-exported by `vertebra.storage`). GCS stores auto-create a token cache when `access_token` and `target_service_account` are omitted; [`_secrets.py`](../../../../../src/py/vertebra/storage/_secrets.py)[^py-secrets] exposes GCS bearer rotation providers for DuckDB.
+- **Configs & Token Auto-Wiring (`_config.py`, `_store/`, `_signing.py`, `_secrets.py`)**: Provider configs (`LocalConfig`, `S3Config`, `GCSConfig`, `AzureConfig`, `OCIConfig`, `R2Config`, `HTTPConfig`, `MemoryConfig`) and metadata structs (`ObjectMeta`, `PutResult`, `ArtifactReference`) live in [`_config.py`](../../../../../src/py/vertebra/storage/config.py)[^py-config] as frozen `msgspec.Struct`s re-exported by [`_store/`](../../../../../src/py/vertebra/storage/_sync.py)[^py-store], requiring an explicit target (`MissingDependencyError` for `vertebra-core[storage]` if `_storage` is absent). `AzureConfig` and `OCIConfig` preserve explicit empty strings so Rust fails closed. Configs with credentials auto-derive [`SigningConfig`](../../../../../src/py/vertebra/storage/signing.py)[^py-signing] (re-exported by `vertebra.storage`). GCS stores auto-create a token cache when `access_token` and `target_service_account` are omitted; [`_secrets.py`](../../../../../src/py/vertebra/storage/_secrets.py)[^py-secrets] exposes GCS bearer rotation providers for DuckDB.
 - **Bulk Transfers & `glob`**: `download_many`, `upload_many`, and `staged_download` (unique dir under writable `/dev/shm`, else temp dir) reject duplicate keys/basenames before starting. `glob` matches full keys (`*` and `?` match `/`).
-- **Multipart & File-Like I/O (`_files.py`, `_store/`)**: `put_multipart(path, parts)` streams each part before advancing the iterable and aborts on producer failure. [`SyncWritableFile` / `AsyncWritableFile`](../../../../../src/py/vertebra/storage/_files.py)[^py-files] lazily open multipart uploads on the first full part or close (`aclose()` returns `PutResult | None`; unclosed async writers emit `ResourceWarning`). `SyncReadableFile` / `AsyncReadableFile` serve short reads from a 4 MiB cached range window (`read_at` preserves cursor offset) [^py-files] [^py-store].
+- **Multipart & File-Like I/O (`_files.py`, `_store/`)**: `put_multipart(path, parts)` streams each part before advancing the iterable and aborts on producer failure. [`SyncWritableFile` / `AsyncWritableFile`](../../../../../src/py/vertebra/storage/files.py)[^py-files] lazily open multipart uploads on the first full part or close (`aclose()` returns `PutResult | None`; unclosed async writers emit `ResourceWarning`). `SyncReadableFile` / `AsyncReadableFile` serve short reads from a 4 MiB cached range window (`read_at` preserves cursor offset) [^py-files] [^py-store].
 
 ## Arrow, Parquet & CSV Codecs (`_arrow.py`)
 
@@ -188,13 +188,13 @@ Rust engine, streaming, and signing tests live in [`tests/it/main.rs`](../../../
 [^storage-r2]: `src/rs/vertebra-storage/src/r2.rs` — Cloudflare R2 uniform multipart chunking.
 [^storage-signing]: `src/rs/vertebra-storage/src/signing.rs` — Multicloud URL and header signing with pooled IAM clients.
 [^storage-pyi]: `src/py/vertebra/_storage.pyi` — Type stubs for `vertebra._storage`.
-[^py-store]: `src/py/vertebra/storage/_store/sync.py` — `SyncObjectStore` and `AsyncObjectStore` facades.
-[^py-signing]: `src/py/vertebra/storage/_signing.py` — `SigningConfig` and `_ObjectStoreSigner` multicloud presigning bridge.
-[^py-config]: `src/py/vertebra/storage/_config.py` — Provider storage config structs, `ObjectMeta`, `PutResult`, and `ArtifactReference`.
-[^py-files]: `src/py/vertebra/storage/_files.py` — `SyncReadableFile`, `AsyncReadableFile`, `SyncWritableFile`, and `AsyncWritableFile`.
+[^py-store]: `src/py/vertebra/storage/_sync.py` — `SyncObjectStore` and `AsyncObjectStore` facades.
+[^py-signing]: `src/py/vertebra/storage/signing.py` — `SigningConfig` and `_ObjectStoreSigner` multicloud presigning bridge.
+[^py-config]: `src/py/vertebra/storage/config.py` — Provider storage config structs, `ObjectMeta`, `PutResult`, and `ArtifactReference`.
+[^py-files]: `src/py/vertebra/storage/files.py` — `SyncReadableFile`, `AsyncReadableFile`, `SyncWritableFile`, and `AsyncWritableFile`.
 [^py-secrets]: `src/py/vertebra/storage/_secrets.py` — `SyncGcsBearerSecretProvider` and `AsyncGcsBearerSecretProvider` for DuckDB GCS rotation.
-[^py-streaming]: `src/py/vertebra/storage/_streaming.py` — `StreamingStorageResponse` and byte-range parsing.
-[^py-arrow]: `src/py/vertebra/storage/_arrow.py` — Demand-driven Arrow and Parquet codec bridge.
+[^py-streaming]: `src/py/vertebra/storage/streaming.py` — `StreamingStorageResponse` and byte-range parsing.
+[^py-arrow]: `src/py/vertebra/storage/arrow.py` — Demand-driven Arrow and Parquet codec bridge.
 [^py-typing]: `src/py/vertebra/_typing.py` — `PreconditionError` and `IntegrityError` definitions.
 [^db-arrow]: `src/py/vertebra/db/arrow.py` — `ArrowCursor` and zero-copy `read_arrow_shm`.
 [^core-notify]: `src/rs/vertebra-core/src/notify.rs` — Native `Notifier` event-loop completion wakeups.
@@ -207,5 +207,5 @@ Rust engine, streaming, and signing tests live in [`tests/it/main.rs`](../../../
 [^tests-storage-arrow]: `src/py/tests/unit/storage/test_storage_arrow_and_streaming.py` — Python Arrow, Parquet, IPC streaming, and buffered reader/writer tests.
 [^tests-storage-bulk]: `src/py/tests/unit/storage/test_storage_bulk_checksums_and_backends.py` — Python bulk transfer, multipart, checksum, and backend wiring tests.
 [^verify-storage-wheel]: `tools/scripts/verify_wheels.py::main` — Table-driven companion and standalone wheel isolation verifier.
-[^local-root]: `src/py/vertebra/storage/_store/base.py::_resolve_local` — Local path containment.
+[^local-root]: `src/py/vertebra/storage/_common.py::_resolve_local` — Local path containment.
 [^store-io]: `src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine` — Native object store operations.

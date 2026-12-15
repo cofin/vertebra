@@ -72,7 +72,7 @@ sources:
     resource: repo:src/ts/vertebra-client/src/websocket.ts
     title: "TypeScript ticket transport"
   - id: live-test-client
-    resource: repo:src/py/vertebra/testing/_base.py
+    resource: repo:src/py/vertebra/testing/_common.py
     title: "In-process test clients driving the ticket route, the ASGI socket path, and the ingress transport"
   - id: live-test-ingress
     resource: repo:src/py/vertebra/testing/_ingress.py
@@ -143,7 +143,7 @@ Apple arm64 WKWebView uses the `tauri://localhost` origin. The native smoke veri
 [^live-ingress]: `src/rs/vertebra-http/src/realtime.rs`, `src/rs/vertebra-http/tests/it/realtime.rs`, and `src/py/tests/integration/server/test_realtime_ingress.py`.
 [^live-grants]: `src/rs/vertebra-core/src/realtime.rs` and `src/rs/vertebra-py/src/realtime.rs`.
 [^live-client]: `src/ts/vertebra-client/src/live/index.ts`, `src/ts/vertebra-client/src/websocket.ts`, and `src/ts/vertebra-client/tests/live.test.ts`.
-[^live-test-client]: `src/py/vertebra/testing/_base.py` and `src/py/tests/unit/testing/test_client.py`.
+[^live-test-client]: `src/py/vertebra/testing/_common.py` and `src/py/tests/unit/testing/test_client.py`.
 [^live-test-ingress]: `src/py/vertebra/testing/_ingress.py`, `_ingress_admission.py`, `_ingress_ops.py`, `src/rs/vertebra-http/tests/fixtures/realtime_admission.json`, and `src/py/tests/unit/testing/test_client_realtime_ingress.py`.
 [^src-framework-live-py]: `src/py/vertebra/framework/realtime/live.py` — Python implementation module (src/py/vertebra/framework/realtime/live.py).
 [^src-src-live-index-ts]: `src/ts/vertebra-client/src/live/index.ts` — TypeScript client module (src/ts/vertebra-client/src/live/index.ts).

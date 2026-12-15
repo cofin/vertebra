@@ -6,7 +6,7 @@ title: "Append Chapter 04 move map, flatten storage/_store, fix storage siblings
 description: "Append all 24 Chapter 04 rows to the move map, run the AST rewrite script, delete storage/_store/__init__.py, update storage/{__init__,_sync,_async,signing,streaming}.py, and update verify_wheels.py core_sentinel."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -65,6 +65,8 @@ tags:
   - python-layout
   - storage
   - move-map
+completed_at: 2026-12-15T04:48:12Z
+blocked_reason: null
 ---
 
 # `ch04:t01` — Append Chapter 04 move map, flatten `storage/_store`, fix storage siblings, and update wheel sentinel

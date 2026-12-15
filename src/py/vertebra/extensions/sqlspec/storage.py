@@ -21,7 +21,7 @@ from vertebra.storage import (
     SyncObjectStore,
     SyncReadableFile,
 )
-from vertebra.storage._arrow import (
+from vertebra.storage.arrow import (
     iter_batches_async,
     iter_batches_sync,
     normalize_arrow_format,

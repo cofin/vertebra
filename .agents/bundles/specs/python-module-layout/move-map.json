@@ -1208,6 +1208,198 @@
       "new": "vertebra.db.adapters.valkey.driver",
       "old_file": "src/py/vertebra/db/adapters/valkey/_async.py",
       "new_file": "src/py/vertebra/db/adapters/valkey/driver.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.storage._store.sync",
+      "new": "vertebra.storage._sync",
+      "old_file": "src/py/vertebra/storage/_store/sync.py",
+      "new_file": "src/py/vertebra/storage/_sync.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.storage._store.async_store",
+      "new": "vertebra.storage._async",
+      "old_file": "src/py/vertebra/storage/_store/async_store.py",
+      "new_file": "src/py/vertebra/storage/_async.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.storage._store.base",
+      "new": "vertebra.storage._common",
+      "old_file": "src/py/vertebra/storage/_store/base.py",
+      "new_file": "src/py/vertebra/storage/_common.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "merge",
+      "old": "vertebra.storage._store",
+      "new": "vertebra.storage",
+      "old_file": "src/py/vertebra/storage/_store/__init__.py",
+      "new_file": "src/py/vertebra/storage/__init__.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.storage._config",
+      "new": "vertebra.storage.config",
+      "old_file": "src/py/vertebra/storage/_config.py",
+      "new_file": "src/py/vertebra/storage/config.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.storage._files",
+      "new": "vertebra.storage.files",
+      "old_file": "src/py/vertebra/storage/_files.py",
+      "new_file": "src/py/vertebra/storage/files.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.storage._signing",
+      "new": "vertebra.storage.signing",
+      "old_file": "src/py/vertebra/storage/_signing.py",
+      "new_file": "src/py/vertebra/storage/signing.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.storage._streaming",
+      "new": "vertebra.storage.streaming",
+      "old_file": "src/py/vertebra/storage/_streaming.py",
+      "new_file": "src/py/vertebra/storage/streaming.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.storage._arrow",
+      "new": "vertebra.storage.arrow",
+      "old_file": "src/py/vertebra/storage/_arrow.py",
+      "new_file": "src/py/vertebra/storage/arrow.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.testing._base",
+      "new": "vertebra.testing._common",
+      "old_file": "src/py/vertebra/testing/_base.py",
+      "new_file": "src/py/vertebra/testing/_common.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.cache._backends",
+      "new": "vertebra.cache.backends",
+      "old_file": "src/py/vertebra/cache/_backends.py",
+      "new_file": "src/py/vertebra/cache/backends.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "merge",
+      "old": "vertebra.cache._keys",
+      "new": "vertebra.cache.keys",
+      "old_file": "src/py/vertebra/cache/_keys.py",
+      "new_file": "src/py/vertebra/cache/keys.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "merge",
+      "old": "vertebra.cache._prefix",
+      "new": "vertebra.cache.keys",
+      "old_file": "src/py/vertebra/cache/_prefix.py",
+      "new_file": "src/py/vertebra/cache/keys.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.utils.serializers._pydantic",
+      "new": "vertebra.utils.serializers.pydantic",
+      "old_file": "src/py/vertebra/utils/serializers/_pydantic.py",
+      "new_file": "src/py/vertebra/utils/serializers/pydantic.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.build._assets",
+      "new": "vertebra.build.assets",
+      "old_file": "src/py/vertebra/build/_assets.py",
+      "new_file": "src/py/vertebra/build/assets.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.build._config",
+      "new": "vertebra.build.config",
+      "old_file": "src/py/vertebra/build/_config.py",
+      "new_file": "src/py/vertebra/build/config.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.build._executor",
+      "new": "vertebra.build.executor",
+      "old_file": "src/py/vertebra/build/_executor.py",
+      "new_file": "src/py/vertebra/build/executor.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.build._import_map",
+      "new": "vertebra.build.import_map",
+      "old_file": "src/py/vertebra/build/_import_map.py",
+      "new_file": "src/py/vertebra/build/import_map.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.build._npm",
+      "new": "vertebra.build.npm",
+      "old_file": "src/py/vertebra/build/_npm.py",
+      "new_file": "src/py/vertebra/build/npm.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.build._typecheck",
+      "new": "vertebra.build.typecheck",
+      "old_file": "src/py/vertebra/build/_typecheck.py",
+      "new_file": "src/py/vertebra/build/typecheck.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.build._test_runner",
+      "new": "vertebra.build.testrunner",
+      "old_file": "src/py/vertebra/build/_test_runner.py",
+      "new_file": "src/py/vertebra/build/testrunner.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.build.codegen._metadata",
+      "new": "vertebra.build.codegen.metadata",
+      "old_file": "src/py/vertebra/build/codegen/_metadata.py",
+      "new_file": "src/py/vertebra/build/codegen/metadata.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.build.codegen._typescript",
+      "new": "vertebra.build.codegen.typescript",
+      "old_file": "src/py/vertebra/build/codegen/_typescript.py",
+      "new_file": "src/py/vertebra/build/codegen/typescript.py"
+    },
+    {
+      "chapter": "ch04-support",
+      "kind": "move",
+      "old": "vertebra.build.codegen._watch",
+      "new": "vertebra.build.codegen.watch",
+      "old_file": "src/py/vertebra/build/codegen/_watch.py",
+      "new_file": "src/py/vertebra/build/codegen/watch.py"
     }
   ],
   "symbol_entries": [
@@ -1742,6 +1934,46 @@
       "old_name": "_decode_pubsub_item",
       "new_module": "vertebra.db.adapters.valkey.core",
       "new_name": "_decode_pubsub_item"
+    },
+    {
+      "chapter": "ch04-support",
+      "old_module": "vertebra.cache._async",
+      "old_name": "AsyncCacheStore",
+      "new_module": "vertebra.cache",
+      "new_name": "AsyncCacheStore",
+      "importer_scope": "outside:vertebra.cache"
+    },
+    {
+      "chapter": "ch04-support",
+      "old_module": "vertebra.embeddings._models",
+      "old_name": "ModelSpec",
+      "new_module": "vertebra.embeddings",
+      "new_name": "ModelSpec",
+      "importer_scope": "outside:vertebra.embeddings"
+    },
+    {
+      "chapter": "ch04-support",
+      "old_module": "vertebra.embeddings._models",
+      "old_name": "get_model_spec",
+      "new_module": "vertebra.embeddings",
+      "new_name": "get_model_spec",
+      "importer_scope": "outside:vertebra.embeddings"
+    },
+    {
+      "chapter": "ch04-support",
+      "old_module": "vertebra.embeddings._models",
+      "old_name": "list_model_specs",
+      "new_module": "vertebra.embeddings",
+      "new_name": "list_model_specs",
+      "importer_scope": "outside:vertebra.embeddings"
+    },
+    {
+      "chapter": "ch04-support",
+      "old_module": "vertebra.utils.serializers._schema",
+      "old_name": "resolve_uuid_utils_type",
+      "new_module": "vertebra.utils.serializers",
+      "new_name": "resolve_uuid_utils_type",
+      "importer_scope": "outside:vertebra.utils.serializers"
     }
   ]
 }

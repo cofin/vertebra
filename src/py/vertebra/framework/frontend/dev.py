@@ -11,7 +11,7 @@ from typing import Any, ClassVar, Final, Protocol
 import anyio
 import msgspec
 
-from vertebra.build.codegen._watch import HmrNotifier
+from vertebra.build.codegen.watch import HmrNotifier
 
 __all__ = ("HMR_BOOT_PATH", "ASGIApp", "DevMiddleware", "TypeAssets", "TypeBridge")
 

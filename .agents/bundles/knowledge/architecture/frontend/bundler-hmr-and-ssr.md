@@ -39,7 +39,7 @@ sources:
     resource: repo:src/py/vertebra/build/_orchestrator.py::BuildOrchestrator
     title: Watcher and notification loop
   - id: map-client
-    resource: repo:src/py/vertebra/build/_import_map.py::ImportMapGenerator
+    resource: repo:src/py/vertebra/build/import_map.py::ImportMapGenerator
     title: Explicit import targets
   - id: src-vertebra-bundler-src-lib-rs
     resource: repo:src/rs/vertebra-bundler/src/lib.rs
@@ -72,14 +72,14 @@ sources:
     resource: repo:src/py/vertebra/build/_orchestrator.py
     title: "Python implementation module (src/py/vertebra/build/_orchestrator.py)"
   - id: src-build-config-py
-    resource: repo:src/py/vertebra/build/_config.py
-    title: "Python implementation module (src/py/vertebra/build/_config.py)"
+    resource: repo:src/py/vertebra/build/config.py
+    title: "Python implementation module (src/py/vertebra/build/config.py)"
   - id: src-build-vite-py
     resource: repo:src/py/vertebra/build/_vite.py
     title: "Python implementation module (src/py/vertebra/build/_vite.py)"
   - id: src-build-import-map-py
-    resource: repo:src/py/vertebra/build/_import_map.py
-    title: "Python implementation module (src/py/vertebra/build/_import_map.py)"
+    resource: repo:src/py/vertebra/build/import_map.py
+    title: "Python implementation module (src/py/vertebra/build/import_map.py)"
   - id: src-framework-ssr-init-py
     resource: repo:src/py/vertebra/framework/frontend/ssr/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/frontend/ssr/__init__.py)"
@@ -148,7 +148,7 @@ The Python class (`SourceWatcherHandle`, exported as `SourceWatcher`) takes `(wa
 
 ## Build orchestration (`build/_orchestrator.py`, `build/_import_map.py`)
 
-[`BuildOrchestrator(project_dir, config=None, *, app_path=None, hmr_base_url=None)`](../../../../../src/py/vertebra/build/_orchestrator.py)[^src-build-orchestrator-py] loads [`BuildConfig`](../../../../../src/py/vertebra/build/_config.py)[^src-build-config-py] from `[tool.vertebra]` (or `[tool.vtb]`) in `pyproject.toml`: `entry`, `outdir="dist"`, `bundler="native"`, `dev-port`, `codegen=False`, `codegen-output=".vertebra/generated"`, `codegen-targets=("zod",)` (accepting `zod`, `valibot`, `openapi`, `protobuf`, or `[]`), `app`, `precompress=True`, and `js.{dependencies,dev-dependencies}`.
+[`BuildOrchestrator(project_dir, config=None, *, app_path=None, hmr_base_url=None)`](../../../../../src/py/vertebra/build/_orchestrator.py)[^src-build-orchestrator-py] loads [`BuildConfig`](../../../../../src/py/vertebra/build/config.py)[^src-build-config-py] from `[tool.vertebra]` (or `[tool.vtb]`) in `pyproject.toml`: `entry`, `outdir="dist"`, `bundler="native"`, `dev-port`, `codegen=False`, `codegen-output=".vertebra/generated"`, `codegen-targets=("zod",)` (accepting `zod`, `valibot`, `openapi`, `protobuf`, or `[]`), `app`, `precompress=True`, and `js.{dependencies,dev-dependencies}`.
 
 | Method | Callers | Stages |
 | --- | --- | --- |
@@ -181,13 +181,13 @@ Provenance sources: [^src-vertebra-bundler-src-bundler-rs], [^src-vertebra-bundl
 [^src-vertebra-bundler-src-errors-rs]: `src/rs/vertebra-bundler/src/errors.rs` — Rust implementation module (src/rs/vertebra-bundler/src/errors.rs).
 [^src-bundler-pyi]: `src/py/vertebra/_bundler.pyi` — Python implementation module (src/py/vertebra/_bundler.pyi).
 [^src-build-orchestrator-py]: `src/py/vertebra/build/_orchestrator.py` — Python implementation module (src/py/vertebra/build/_orchestrator.py).
-[^src-build-config-py]: `src/py/vertebra/build/_config.py` — Python implementation module (src/py/vertebra/build/_config.py).
+[^src-build-config-py]: `src/py/vertebra/build/config.py` — Python implementation module (src/py/vertebra/build/config.py).
 [^src-build-vite-py]: `src/py/vertebra/build/_vite.py` — Python implementation module (src/py/vertebra/build/_vite.py).
-[^src-build-import-map-py]: `src/py/vertebra/build/_import_map.py` — Python implementation module (src/py/vertebra/build/_import_map.py).
+[^src-build-import-map-py]: `src/py/vertebra/build/import_map.py` — Python implementation module (src/py/vertebra/build/import_map.py).
 [^src-framework-ssr-init-py]: `src/py/vertebra/framework/frontend/ssr/__init__.py` — Python implementation module (src/py/vertebra/framework/frontend/ssr/__init__.py).
 [^src-framework-vite-py]: `src/py/vertebra/framework/frontend/vite.py` — Framework-neutral Vite asset manifest, HMR tags, and `@vertebra/client` alias helpers.
 [^src-litestar-vite-plugin-py]: `src/py/vertebra/extensions/litestar/vite/plugin.py` — Litestar `VertebraVitePlugin` integration exposing `client_aliases`.
 [^src-ts-vite-index-ts]: `src/ts/vertebra-client/src/vite/index.ts` — Vite plugin fetching `/__vertebra/manifest.json` and polling `/__vertebra/types/version`.
 [^dev-cli]: `src/py/vertebra/cli/dev.py::hmr_base_url` — Dev listener selection.
 [^dev-loop]: `src/py/vertebra/build/_orchestrator.py::BuildOrchestrator` — Watcher and notification loop.
-[^map-client]: `src/py/vertebra/build/_import_map.py::ImportMapGenerator` — Explicit import targets.
+[^map-client]: `src/py/vertebra/build/import_map.py::ImportMapGenerator` — Explicit import targets.

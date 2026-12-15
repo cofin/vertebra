@@ -16,14 +16,14 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from vertebra.build._config import BuildConfig
-from vertebra.build._import_map import ImportMapGenerator
-from vertebra.build._npm import install_js_dependencies
 from vertebra.build._vite import DevServerProcess, run_vite_build
-from vertebra.build.codegen._metadata import RouteCollector, RouteMetadata
-from vertebra.build.codegen._typescript import render_routes_ts
-from vertebra.build.codegen._watch import CodegenWatcher, HmrNotifier
+from vertebra.build.codegen.metadata import RouteCollector, RouteMetadata
 from vertebra.build.codegen.plugin import CodegenConfig, CodegenPlugin
+from vertebra.build.codegen.typescript import render_routes_ts
+from vertebra.build.codegen.watch import CodegenWatcher, HmrNotifier
+from vertebra.build.config import BuildConfig
+from vertebra.build.import_map import ImportMapGenerator
+from vertebra.build.npm import install_js_dependencies
 from vertebra.build.spa import export_static_spa
 from vertebra.utils.module_loader import ensure_module, import_app
 from vertebra.utils.serializers import format_json

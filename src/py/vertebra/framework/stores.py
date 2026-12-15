@@ -7,7 +7,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
 
 from vertebra.cache import AsyncCacheStore
-from vertebra.cache._backends import ttl_seconds
+from vertebra.cache.backends import ttl_seconds
 from vertebra.framework.di import Provider
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.store_utils import register_with_litestar_store

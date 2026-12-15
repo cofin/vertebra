@@ -15,16 +15,16 @@ import msgspec
 from msgspec.json import Decoder, Encoder
 
 from vertebra.typing import PYDANTIC_INSTALLED
-from vertebra.utils.serializers._pydantic import (
-    get_pydantic_serializer,
-    get_pydantic_type_adapter,
-)
 from vertebra.utils.serializers._schema import (
     DecimalFormat,
     JsonUuidFormat,
     get_thread_json_encoder,
     is_uuid_instance,
     normalize_fallback_value,
+)
+from vertebra.utils.serializers.pydantic import (
+    get_pydantic_serializer,
+    get_pydantic_type_adapter,
 )
 
 if TYPE_CHECKING:

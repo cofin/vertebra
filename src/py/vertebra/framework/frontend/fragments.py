@@ -12,7 +12,7 @@ import msgspec
 from msgspec.inspect import is_struct
 
 from vertebra._vertebra import Response
-from vertebra.build._assets import AssetManifest, escape_html_json
+from vertebra.build.assets import AssetManifest, escape_html_json
 from vertebra.framework.frontend.ssr import (
     AsyncSSRClient,
     CircuitBreakerOpenError,

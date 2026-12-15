@@ -8,7 +8,7 @@ from typing import Annotated, Any, Final, Literal, NewType, TypeVar
 import msgspec
 
 from vertebra.typing import Empty, VertebraError
-from vertebra.utils.serializers._pydantic import get_pydantic_type_adapter, get_pydantic_validator
+from vertebra.utils.serializers.pydantic import get_pydantic_type_adapter, get_pydantic_validator
 
 __all__ = (
     "Body",

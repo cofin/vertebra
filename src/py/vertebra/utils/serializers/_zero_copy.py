@@ -19,14 +19,14 @@ from vertebra._vertebra import (
 from vertebra.typing import PYDANTIC_INSTALLED
 from vertebra.utils.serializers._json import _normalize_json_bytes_value, _write_bytes_into
 from vertebra.utils.serializers._msgpack import _normalize_msgpack_enc_value
-from vertebra.utils.serializers._pydantic import (
-    get_pydantic_serializer,
-    get_pydantic_type_adapter,
-    is_pydantic_schema_type,
-)
 from vertebra.utils.serializers._schema import (
     get_thread_json_encoder,
     get_thread_msgpack_encoder,
+)
+from vertebra.utils.serializers.pydantic import (
+    get_pydantic_serializer,
+    get_pydantic_type_adapter,
+    is_pydantic_schema_type,
 )
 
 if TYPE_CHECKING:

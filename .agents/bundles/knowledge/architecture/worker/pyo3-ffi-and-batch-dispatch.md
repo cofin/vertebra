@@ -171,10 +171,10 @@ sources:
   resource: repo:src/rs/vertebra-core/src/gcp_auth/cache.rs::GcpTokenCache
   title: Canonical GCP token authority
 - id: src-storage-python-facade
-  resource: repo:src/py/vertebra/storage/_store/sync.py
+  resource: repo:src/py/vertebra/storage/_sync.py
   title: Storage facade and shared cache handles
 - id: src-storage-codec-bridge
-  resource: repo:src/py/vertebra/storage/_arrow.py::_CodecBridge
+  resource: repo:src/py/vertebra/storage/arrow.py::_CodecBridge
   title: Caller-loop I/O and worker codec ownership
 ---
 
@@ -257,8 +257,8 @@ Provenance sources: [^src-vertebra-py-src-transport-rs].
 [^src-py-arrow-cursor]: `src/rs/vertebra-py/src/db/mod.rs` — `ArrowCursor` capsule adoption, dialers, and native DB exports.
 [^src-storage-native-completion]: `src/rs/vertebra-storage/src/lib.rs::spawn_rust_task` — Native storage completion & cancellation.
 [^src-storage-core-gcp]: `src/rs/vertebra-core/src/gcp_auth/cache.rs::GcpTokenCache` — Canonical GCP token authority.
-[^src-storage-python-facade]: `src/py/vertebra/storage/_store/sync.py` — Storage facade & shared cache handles.
-[^src-storage-codec-bridge]: `src/py/vertebra/storage/_arrow.py::_CodecBridge` — Caller-loop I/O & worker codec ownership.
+[^src-storage-python-facade]: `src/py/vertebra/storage/_sync.py` — Storage facade & shared cache handles.
+[^src-storage-codec-bridge]: `src/py/vertebra/storage/arrow.py::_CodecBridge` — Caller-loop I/O & worker codec ownership.
 [^wire-submit]: `src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw` — Batch response handoff.
 [^wire-streams]: `src/rs/vertebra-py/src/transport/stream.rs::submit_stream_frame` — Stream delivery.
 [^router-ffi]: `src/rs/vertebra-py/src/router.rs::PyRouter` — Python binding to the native router.
