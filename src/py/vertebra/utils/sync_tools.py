@@ -13,7 +13,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from vertebra.server.loops import create_event_loop
+from vertebra.utils.loops import create_event_loop
 from vertebra.utils.portal import PortalProvider
 
 if TYPE_CHECKING:
@@ -25,6 +25,7 @@ __all__ = (
     "SyncLoopShardedResource",
     "SyncPool",
     "async_",
+    "is_free_threaded",
     "run_",
 )
 
@@ -292,7 +293,8 @@ def async_[**ParamSpecT, ReturnT](
     return _AsyncWrapper(function, limiter)
 
 
-def _is_gil_disabled() -> bool:
+def is_free_threaded() -> bool:
+    """Return True when running on a free-threaded Python interpreter with the GIL disabled."""
     check = getattr(sys, "_is_gil_enabled", None)
     if callable(check):
         return not bool(check())
@@ -376,6 +378,6 @@ class _AsyncWrapper[**ParamSpecT, ReturnT]:
         return await self._dispatch(*args, **kwargs)
 
     async def _dispatch(self, *args: ParamSpecT.args, **kwargs: ParamSpecT.kwargs) -> ReturnT:
-        if _is_gil_disabled():
+        if is_free_threaded():
             return await SyncPool.default().submit_async(self._function, *args, **kwargs)
         return await asyncio.to_thread(self._function, *args, **kwargs)

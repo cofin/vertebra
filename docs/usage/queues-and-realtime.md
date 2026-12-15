@@ -706,11 +706,10 @@ logging, propagate or generate request-scoped W3C `TraceContext` spans, emit
 
 ```python
 from vertebra import TypeDependency, Vertebra, post
+from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
 from vertebra.telemetry import (
     GenAiRecorder,
     LoggingConfig,
-    TelemetryConfig,
-    TelemetryPlugin,
     TraceContext,
 )
 

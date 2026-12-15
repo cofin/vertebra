@@ -10,13 +10,13 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 import msgspec
 
 from vertebra._vertebra import Headers, Request, Response
-from vertebra.build.assets import (
+from vertebra.framework.exceptions import NotFoundException
+from vertebra.framework.frontend.assets import (
     AssetManifest,
     EarlyHintsSpec,
     is_fingerprinted_asset,
     is_protected_build_metadata_path,
 )
-from vertebra.framework.exceptions import NotFoundException
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.routing.negotiation import rank_accepted_encodings
 from vertebra.framework.routing.router import Route

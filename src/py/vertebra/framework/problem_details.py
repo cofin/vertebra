@@ -10,6 +10,7 @@ from vertebra._vertebra import Request, Response
 from vertebra.framework.exceptions import (
     ExceptionHandler,
     HTTPException,
+    _AsyncErrorStub,
     log_traceback_opt_in,
 )
 from vertebra.framework.plugins import InitPlugin
@@ -17,7 +18,6 @@ from vertebra.utils.serializers import encode_json_bytes_with_encoders
 
 if TYPE_CHECKING:
     from vertebra.framework.config import AppConfig
-    from vertebra.server.responses import _AsyncErrorStub
 
 __all__ = (
     "PROBLEM_DETAILS_MEDIA_TYPE",

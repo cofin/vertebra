@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from vertebra.framework.di import Provider
 from vertebra.framework.plugins import InitPlugin
-from vertebra.framework.queues.base import QueueConfig, TaskDef
+from vertebra.framework.queues.base import QUEUE_SERVICE_STATE_KEY, QueueConfig, TaskDef
 from vertebra.framework.queues.service import QueueService
 from vertebra.framework.queues.task import (
     get_task_registry,
@@ -14,7 +14,6 @@ from vertebra.framework.queues.task import (
     reset_default_queue_service,
     set_default_queue_service,
 )
-from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:

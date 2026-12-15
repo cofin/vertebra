@@ -6,6 +6,8 @@ from typing import Any
 import pytest
 from tools.scripts.check_package_metadata import REQUIRED_URLS, find_metadata_problems, main
 
+pytestmark = pytest.mark.repo_meta
+
 _URLS = "".join(f'{key} = "https://example.com/{key.lower()}"\n' for key in REQUIRED_URLS)
 
 

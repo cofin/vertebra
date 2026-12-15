@@ -1,12 +1,13 @@
 """Unit tests for KeyValueStoreProtocol, ExpirableStoreProtocol, SQLSpecStore, and SQLAlchemyStore."""
 
+import importlib.metadata
 import inspect
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import pytest
@@ -32,12 +33,9 @@ from vertebra.framework.stores import (
     MemoryStore,
     NamespacedStore,
     StoresPlugin,
-)
-from vertebra.framework.stores import (
-    SQLAlchemyStore as FrameworkSQLAlchemyStore,
-)
-from vertebra.framework.stores import (
-    SQLSpecStore as FrameworkSQLSpecStore,
+    TableBackedStoreProtocol,
+    register_store_factory,
+    resolve_store_factory,
 )
 
 
@@ -278,12 +276,13 @@ def test_store_protocols_and_lazy_exports() -> None:
     assert isinstance(expirable, ExpirableStoreProtocol)
     assert isinstance(sqlspec_store, KeyValueStoreProtocol)
     assert isinstance(sqlspec_store, ExpirableStoreProtocol)
+    assert isinstance(sqlspec_store, TableBackedStoreProtocol)
     assert isinstance(sa_store, KeyValueStoreProtocol)
     assert isinstance(sa_store, ExpirableStoreProtocol)
+    assert isinstance(sa_store, TableBackedStoreProtocol)
+    assert not isinstance(expirable, TableBackedStoreProtocol)
 
-    assert FrameworkSQLSpecStore is SQLSpecStore
     assert ExtSQLSpecStore is SQLSpecStore
-    assert FrameworkSQLAlchemyStore is SQLAlchemyStore
     assert ExtSQLAlchemyStore is SQLAlchemyStore
 
 
@@ -630,16 +629,54 @@ class _BlockDeps(MetaPathFinder):
 
 sys.meta_path.insert(0, _BlockDeps())
 
+import vertebra.extensions.sqlalchemy as sqlalchemy_ext
+import vertebra.extensions.sqlspec as sqlspec_ext
 import vertebra.framework.stores as stores
 assert "sqlspec" not in sys.modules
 assert "sqlalchemy" not in sys.modules
 assert "vertebra.extensions.sqlspec.store" not in sys.modules
 assert "vertebra.extensions.sqlalchemy.store" not in sys.modules
-assert "SQLSpecStore" in dir(stores)
-assert "SQLAlchemyStore" in dir(stores)
+assert "SQLSpecStore" not in dir(stores)
+assert "SQLAlchemyStore" not in dir(stores)
+assert "SQLSpecStore" in dir(sqlspec_ext)
+assert "SQLAlchemyStore" in dir(sqlalchemy_ext)
 """
     lazy_proc = subprocess.run([sys.executable, "-c", lazy_script], check=False, capture_output=True, text=True)
     assert lazy_proc.returncode == 0, lazy_proc.stderr
+
+
+def test_store_factory_registry_and_entry_point_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify store factory registration, validation, entry-point fallback, and sqlspec auto-registration."""
+    import vertebra.framework.stores as stores_mod
+
+    monkeypatch.setattr(stores_mod, "_STORE_FACTORIES", dict(stores_mod._STORE_FACTORIES))
+    assert resolve_store_factory("sqlspec") is SQLSpecStore
+
+    class _DummyTableStore(_CustomExpirableStore):
+        async def create_table(self) -> None:
+            return None
+
+    register_store_factory("custom_kv_test", _DummyTableStore)
+    assert resolve_store_factory("custom_kv_test") is _DummyTableStore
+
+    with pytest.raises(ValueError, match="non-empty"):
+        register_store_factory("   ", _DummyTableStore)
+    with pytest.raises(ValueError, match="callable"):
+        register_store_factory("bad_factory", cast("Any", "not-callable"))
+    with pytest.raises(ValueError, match="non-empty"):
+        resolve_store_factory("")
+
+    class _FakeEntryPoint:
+        name = "ep_dummy_store"
+
+        def load(self) -> type[_DummyTableStore]:
+            return _DummyTableStore
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda *, group="": [_FakeEntryPoint()])
+    assert resolve_store_factory("ep_dummy_store") is _DummyTableStore
+
+    with pytest.raises(LookupError, match="missing_backend"):
+        resolve_store_factory("missing_backend")
 
 
 async def _run_sa_async_engine(url: str, **kwargs: Any) -> None:

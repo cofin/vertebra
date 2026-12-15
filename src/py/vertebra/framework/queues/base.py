@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from vertebra.framework.queues.task import task as task
 
 __all__ = (
+    "QUEUE_SERVICE_STATE_KEY",
     "TASK_RELEASED",
     "TERMINAL_STATUSES",
     "CronLease",
@@ -86,6 +87,7 @@ type UniqueBy = Literal["task", "arguments"]
 type UniqueUntil = Literal["terminal", "forever"]
 
 TERMINAL_STATUSES: Final[frozenset[str]] = frozenset({"completed", "failed", "dead_letter", "cancelled", "expired"})
+QUEUE_SERVICE_STATE_KEY: Final[str] = "vertebra_queue_service"
 
 
 def make_claim_id(consumer_name: str) -> str:

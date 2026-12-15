@@ -1,5 +1,7 @@
 """Concurrency, inline fastpath, error isolation, and shutdown tests for the adaptive WSGI pool."""
 
+import contextlib
+import importlib.metadata
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable
@@ -314,8 +316,65 @@ def test_worker_run_calls_shutdown_wsgi_executor_in_finally(
         msg = "simulated startup failure"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(worker_mod.lifespan, "enter_litestar_server_lifespan", fail_lifespan)
-    failing_worker = Worker({}, mounts=[("/bad", object(), "asgi")], max_batches=0)
-    with pytest.raises(RuntimeError):
-        failing_worker.run()
+    worker_mod.lifespan.register_server_lifespan_hook("failing_test_hook", fail_lifespan)
+    try:
+        failing_worker = Worker({}, mounts=[("/bad", object(), "asgi")], max_batches=0)
+        with pytest.raises(RuntimeError):
+            failing_worker.run()
+    finally:
+        worker_mod.lifespan.unregister_server_lifespan_hook("failing_test_hook")
     assert calls == ["shutdown", "shutdown"]
+
+
+def test_server_lifespan_hook_registry_and_lazy_entry_points(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify server lifespan hook registration, unregistration, and lazy entry-point discovery."""
+    lifespan_mod = worker_mod.lifespan
+    observed: list[str] = []
+
+    @contextlib.contextmanager
+    def _ep_hook(app_obj: Any) -> Generator[None]:
+        _ = app_obj
+        observed.append("ep_enter")
+        try:
+            yield
+        finally:
+            observed.append("ep_exit")
+
+    @contextlib.contextmanager
+    def _manual_hook(app_obj: Any) -> Generator[None]:
+        _ = app_obj
+        observed.append("manual_enter")
+        yield
+
+    class _FakeEntryPoint:
+        name = "fake_framework"
+
+        def load(self) -> Any:
+            return _ep_hook
+
+    seen_groups: list[str] = []
+
+    def _fake_entry_points(*, group: str) -> list[_FakeEntryPoint]:
+        seen_groups.append(group)
+        if group == "vertebra.server.lifespan_hooks":
+            return [_FakeEntryPoint()]
+        return []
+
+    monkeypatch.setattr(lifespan_mod, "_SERVER_LIFESPAN_HOOKS", {})
+    monkeypatch.setattr(lifespan_mod, "_UNREGISTERED_SERVER_LIFESPAN_HOOKS", set())
+    monkeypatch.setattr(lifespan_mod, "_SERVER_LIFESPAN_LOADED_GROUPS", set())
+    monkeypatch.setattr(importlib.metadata, "entry_points", _fake_entry_points)
+
+    lifespan_mod.register_server_lifespan_hook("manual_hook", _manual_hook)
+    hooks = lifespan_mod.iter_server_lifespan_hooks()
+    assert seen_groups == ["vertebra.server.lifespan_hooks"]
+    assert hooks == (_manual_hook, _ep_hook)
+
+    with contextlib.ExitStack() as stack:
+        for hook in hooks:
+            stack.enter_context(hook(object()))
+    assert observed == ["manual_enter", "ep_enter", "ep_exit"]
+
+    assert lifespan_mod.unregister_server_lifespan_hook("fake_framework") is True
+    assert lifespan_mod.unregister_server_lifespan_hook("fake_framework") is False
+    assert lifespan_mod.iter_server_lifespan_hooks() == (_manual_hook,)

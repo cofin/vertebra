@@ -14,6 +14,8 @@ from tools.scripts.review_setup.markdown import MarkdownDocument
 from tools.scripts.review_setup.router import ReviewRouter
 from tools.scripts.review_setup.validator import ReviewSetupValidator
 
+pytestmark = pytest.mark.repo_meta
+
 
 def build_minimal_review_tree(tmp_path: Path) -> Path:
     """Build a minimal valid review infrastructure tree for isolated testing."""

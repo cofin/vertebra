@@ -21,6 +21,8 @@ __all__ = (
     "test_render_cli_reference_renders_all_vtb_commands_arguments_and_options_cleanly",
 )
 
+pytestmark = pytest.mark.repo_meta
+
 
 def test_render_cli_reference_renders_all_vtb_commands_arguments_and_options_cleanly() -> None:
     """Verify render_cli_reference emits vtb arguments, options, and headings without Sentinel or Rich leaks."""

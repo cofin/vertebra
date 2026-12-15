@@ -23,6 +23,8 @@ import pytest
 
 from vertebra.extensions.sqlspec.provider import SQLSpecSyncProvider
 
+pytestmark = pytest.mark.repo_meta
+
 _SRC_PY_ROOT = Path(__file__).resolve().parents[3]
 _SQLSPEC_PACKAGE_ROOT = _SRC_PY_ROOT / "vertebra" / "extensions" / "sqlspec"
 _SQLSPEC_ADAPTERS_ROOT = _SQLSPEC_PACKAGE_ROOT / "adapters"
@@ -254,10 +256,19 @@ def _is_forbidden_native_sqlspec_target(target: str) -> bool:
     return False
 
 
-@pytest.mark.parametrize("module_name", ["native.py", "cli.py"])
-def test_native_sqlspec_plugin_and_cli_have_zero_litestar_imports(module_name: str) -> None:
+@pytest.mark.parametrize(
+    ("module_name", "module_path"),
+    [
+        ("native.py", _SQLSPEC_PACKAGE_ROOT / "native.py"),
+        ("cli/sqlspec.py", _SRC_PY_ROOT / "vertebra" / "cli" / "sqlspec.py"),
+    ],
+    ids=["native.py", "cli/sqlspec.py"],
+)
+def test_native_sqlspec_plugin_and_cli_have_zero_litestar_imports(
+    module_name: str,
+    module_path: Path,
+) -> None:
     """Verify native SQLSpec plugin and CLI avoid Litestar and private ``sqlspec`` imports."""
-    module_path = _SQLSPEC_PACKAGE_ROOT / module_name
     source = module_path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(module_path))
 
@@ -302,7 +313,7 @@ def test_native_sqlspec_plugin_and_cli_have_zero_litestar_imports(module_name: s
     assert violations == [], f"Forbidden imports in {module_name}: {violations}"
 
 
-_NATIVE_SQLSPEC_ROOT_MODULES = ("vertebra.extensions.sqlspec.native", "vertebra.extensions.sqlspec.cli")
+_NATIVE_SQLSPEC_ROOT_MODULES = ("vertebra.extensions.sqlspec.native", "vertebra.cli.sqlspec")
 
 
 def _is_litestar_module(target: str) -> bool:

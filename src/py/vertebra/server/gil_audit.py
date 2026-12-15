@@ -8,6 +8,8 @@ from collections.abc import Iterable
 
 import msgspec
 
+from vertebra.utils.sync_tools import is_free_threaded
+
 __all__ = (
     "GilAuditReport",
     "is_free_threaded",
@@ -16,11 +18,6 @@ __all__ = (
 log = logging.getLogger(__name__)
 _NATIVE_SUFFIXES = (".so", ".pyd", ".dylib")
 _LOOP_MODULE_NAMES = frozenset({"uvloop", "winloop", "rloop", "zuvloop"})
-
-
-def is_free_threaded() -> bool:
-    """Return True when running on a free-threaded Python interpreter with the GIL disabled."""
-    return not GilAuditReport.gil_enabled()
 
 
 class GilAuditReport(msgspec.Struct, frozen=True, gc=False, kw_only=True):

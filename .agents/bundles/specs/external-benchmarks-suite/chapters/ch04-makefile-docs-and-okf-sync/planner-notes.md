@@ -1,3 +1,22 @@
+---
+type: Concept
+title: "Planner Notes: ch04 Makefile, Docs, and OKF Sync"
+description: "Task summary and file inventory for external-benchmarks-suite chapter 4."
+status: draft
+tags:
+  - benchmarks
+  - planner-notes
+generated:
+  by: black-belt/0.3
+  at: "2026-12-13T22:25:00Z"
+sources:
+  - id: ch04-spec
+    resource: repo:.agents/bundles/specs/external-benchmarks-suite/chapters/ch04-makefile-docs-and-okf-sync/spec.md
+    title: "Chapter 4 specification"
+---
+
+# Planner Notes: ch04 Makefile, Docs, and OKF Sync
+
 ## Files Written
 
 - `chapters/ch04-makefile-docs-and-okf-sync/spec.md`

@@ -3,15 +3,14 @@
 import http
 import traceback
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
+
+import msgspec
 
 from vertebra._vertebra import Headers, Request, Response
 from vertebra.framework.routing.negotiation import negotiate_media_type
 from vertebra.typing import ImproperConfigurationError, VertebraError
 from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders
-
-if TYPE_CHECKING:
-    from vertebra.server.responses import _AsyncErrorStub
 
 __all__ = (
     "AfterExceptionHookHandler",
@@ -45,6 +44,7 @@ __all__ = (
     "ValidationException",
     "WebSocketDisconnect",
     "WebSocketException",
+    "_AsyncErrorStub",
     "create_debug_response",
     "create_exception_response",
     "get_exception_handler",
@@ -55,6 +55,14 @@ type ExceptionHandler = Callable[[Any, Any], Any]
 type ExceptionHandlersMap = dict[int | type[Exception], ExceptionHandler]
 type AfterExceptionHookHandler = Callable[[Exception, Any], Any]
 type BeforeSendHookHandler = Callable[[Any, Any], Any]
+
+
+class _AsyncErrorStub(msgspec.Struct, frozen=True, gc=False):
+    """Lightweight request metadata carrier avoiding BatchSnapshot retention across await."""
+
+    request_id: int
+    method: str = "-"
+    path: str = "-"
 
 
 class HTTPException(VertebraError):

@@ -5,6 +5,7 @@ conditional exports for optional dependencies. Always import from ``vertebra.typ
 instead of ``vertebra._typing``.
 """
 
+import importlib
 from typing import TYPE_CHECKING, Any
 
 from vertebra import _typing
@@ -116,6 +117,14 @@ _DELEGATED_TYPING_ATTRS = frozenset(
 )
 
 
+def _import_optional(name: str) -> Any | None:
+    """Import an optional module by name, returning ``None`` on ``ImportError``."""
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        return None
+
+
 def __getattr__(name: str) -> Any:
     """Lazy-load optional dependency types on first access."""
     if name in _DELEGATED_TYPING_ATTRS:
@@ -127,23 +136,21 @@ def __getattr__(name: str) -> Any:
         msg = f"module {__name__!r} has no attribute {name!r}"
         raise AttributeError(msg)
 
-    from vertebra.utils.module_loader import import_optional
-
     val = None
     if name == "BaseModel":
-        pydantic_mod = import_optional("pydantic")
+        pydantic_mod = _import_optional("pydantic")
         if pydantic_mod is None:
             raise MissingDependencyError("pydantic")
         val = pydantic_mod.BaseModel
 
     elif name in {"ndarray", "NDArray"}:
-        np_mod = import_optional("numpy")
+        np_mod = _import_optional("numpy")
         if np_mod is None:
             raise MissingDependencyError("numpy", extra="numpy")
         val = np_mod.typing.NDArray if name == "NDArray" else np_mod.ndarray
 
     elif name in {"Table", "RecordBatch"}:
-        pa_mod = import_optional("pyarrow")
+        pa_mod = _import_optional("pyarrow")
         if pa_mod is None:
             raise MissingDependencyError("pyarrow", extra="arrow")
         val = getattr(pa_mod, name)

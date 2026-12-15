@@ -21,6 +21,7 @@ if TYPE_CHECKING:
         sessions,
         storage,
         stores,
+        telemetry,
     )
     from vertebra.framework._welcome import (
         WelcomePageRenderer,
@@ -169,6 +170,11 @@ if TYPE_CHECKING:
         Session,
         SessionPlugin,
     )
+    from vertebra.framework.telemetry import (
+        OpenSpanInfo,
+        TelemetryConfig,
+        TelemetryPlugin,
+    )
     from vertebra.telemetry.logger import RequestLoggingConfig
 
 __all__ = (
@@ -220,6 +226,7 @@ __all__ = (
     "NotFoundException",
     "NotImplementedException",
     "OpenAPISchemaPlugin",
+    "OpenSpanInfo",
     "ParameterKwarg",
     "PathParameter",
     "PayloadTooLargeException",
@@ -260,6 +267,8 @@ __all__ = (
     "State",
     "StaticFilesConfig",
     "StaticFilesPlugin",
+    "TelemetryConfig",
+    "TelemetryPlugin",
     "TooManyRequestsException",
     "TypeDependency",
     "UnprocessableEntityException",
@@ -316,6 +325,7 @@ __all__ = (
     "storage",
     "stores",
     "subscription",
+    "telemetry",
     "vite",
     "websocket",
 )
@@ -352,6 +362,7 @@ __lazy_modules__ = [
     "vertebra.framework.frontend.static",
     "vertebra.framework.storage",
     "vertebra.framework.stores",
+    "vertebra.framework.telemetry",
     "vertebra.framework.frontend.vite",
 ]
 
@@ -404,6 +415,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "NotFoundException": ("vertebra.framework.exceptions", "NotFoundException"),
     "NotImplementedException": ("vertebra.framework.exceptions", "NotImplementedException"),
     "OpenAPISchemaPlugin": ("vertebra.framework.plugins", "OpenAPISchemaPlugin"),
+    "OpenSpanInfo": ("vertebra.framework.telemetry", "OpenSpanInfo"),
     "ParameterKwarg": ("vertebra.framework.params", "ParameterKwarg"),
     "PathParameter": ("vertebra.framework.params", "PathParameter"),
     "PayloadTooLargeException": ("vertebra.framework.exceptions", "PayloadTooLargeException"),
@@ -444,6 +456,8 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "State": ("vertebra.framework.app", "State"),
     "StaticFilesConfig": ("vertebra.framework.frontend.static", "StaticFilesConfig"),
     "StaticFilesPlugin": ("vertebra.framework.frontend.static", "StaticFilesPlugin"),
+    "TelemetryConfig": ("vertebra.framework.telemetry", "TelemetryConfig"),
+    "TelemetryPlugin": ("vertebra.framework.telemetry", "TelemetryPlugin"),
     "TooManyRequestsException": ("vertebra.framework.exceptions", "TooManyRequestsException"),
     "TypeDependency": ("vertebra.framework.di", "TypeDependency"),
     "UnprocessableEntityException": ("vertebra.framework.exceptions", "UnprocessableEntityException"),
@@ -502,6 +516,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "static": ("vertebra.framework.frontend.static", ""),
     "storage": ("vertebra.framework.storage", ""),
     "stores": ("vertebra.framework.stores", ""),
+    "telemetry": ("vertebra.framework.telemetry", ""),
     "vite": ("vertebra.framework.frontend.vite", ""),
 }
 

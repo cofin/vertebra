@@ -18,17 +18,17 @@ from sqlspec.config import AsyncDatabaseConfig, NoPoolSyncConfig, SyncDatabaseCo
 
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
 from vertebra.cli import cli as root_cli
+from vertebra.cli.alchemy import db_group
 from vertebra.cli.plugin_registry import VertebraExtensionGroup
+from vertebra.cli.sqlspec import get_sqlspec_plugin, register_sqlspec_cli, sqlspec_group
 from vertebra.db.adapters.sqlite import SyncSQLiteDriver
 from vertebra.extensions.alchemy import AlchemyPlugin, AsyncAlchemyConfig
-from vertebra.extensions.alchemy.cli import db_group
 from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteAsyncConfig,
     SQLiteAsyncDriver,
     SQLiteSyncConfig,
     SQLiteSyncDriver,
 )
-from vertebra.extensions.sqlspec.cli import get_sqlspec_plugin, register_sqlspec_cli, sqlspec_group
 from vertebra.extensions.sqlspec.native import SQLSpecPlugin
 from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig, create_sqlspec_plugin
 from vertebra.framework.app import Vertebra

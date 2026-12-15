@@ -16,6 +16,7 @@ from vertebra.framework.store_utils import (
     validate_ttl_seconds,
     value_to_bytes,
 )
+from vertebra.framework.stores import register_store_factory
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.text import validate_identifier
 
@@ -895,3 +896,4 @@ def _extract_row_count(result: Any) -> int:
 
 
 register_with_litestar_store(SQLSpecStore)
+register_store_factory("sqlspec", SQLSpecStore)

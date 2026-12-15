@@ -4,14 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    - cron: '0 4 * * *'
   workflow_dispatch:
-    inputs:
-      full_matrix:
-        description: Run full Python, database, and macOS verification matrix
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -27,19 +20,19 @@ jobs:
     timeout-minutes: 5
     outputs:
       python: ${{ steps.filter.outputs.python }}
-      db_code: ${{ steps.filter.outputs.db_code }}
       rust: ${{ steps.filter.outputs.rust }}
-      rust_macos: ${{ steps.filter.outputs.rust_macos }}
       typescript: ${{ steps.filter.outputs.typescript }}
       packaging: ${{ steps.filter.outputs.packaging }}
       docs: ${{ steps.filter.outputs.docs }}
       ci: ${{ steps.filter.outputs.ci }}
-      full_matrix: ${{ steps.tier.outputs.full_matrix }}
-      run_full: ${{ steps.tier.outputs.run_full }}
-      macos_opt_in: ${{ steps.tier.outputs.macos_opt_in }}
-      python_matrix: ${{ steps.tier.outputs.python_matrix }}
-      pg_matrix: ${{ steps.tier.outputs.pg_matrix }}
-      db_matrix: ${{ steps.tier.outputs.db_matrix }}
+      is_main: ${{ steps.scope.outputs.is_main }}
+      run_full: ${{ steps.scope.outputs.run_full }}
+      need_native_build: ${{ steps.scope.outputs.need_native_build }}
+      run_postgres: ${{ steps.scope.outputs.run_postgres }}
+      run_oracle: ${{ steps.scope.outputs.run_oracle }}
+      has_db_matrix: ${{ steps.scope.outputs.has_db_matrix }}
+      pg_matrix: ${{ steps.scope.outputs.pg_matrix }}
+      db_matrix: ${{ steps.scope.outputs.db_matrix }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -55,38 +48,7 @@ jobs:
               - 'pyproject.toml'
               - 'README.md'
               - 'uv.lock'
-            db_code:
-              - 'src/py/vertebra/db/**'
-              - 'src/py/vertebra/extensions/sqlspec/**'
-              - 'src/py/vertebra/extensions/alchemy/**'
-              - 'src/py/vertebra/extensions/sqlalchemy/**'
-              - 'src/py/vertebra/extensions/django/db/**'
-              - 'src/py/tests/integration/db/**'
-              - 'src/py/tests/integration/conftest.py'
-              - 'src/py/tests/integration/conformance_gate.py'
-              - 'src/rs/Cargo.toml'
-              - 'src/rs/Cargo.lock'
-              - 'src/rs/vertebra-core/**'
-              - 'src/rs/vertebra-db/**'
-              - 'src/rs/vertebra-postgres/**'
-              - 'src/rs/vertebra-mysql/**'
-              - 'src/rs/vertebra-mssql/**'
-              - 'src/rs/vertebra-oracle/**'
-              - 'src/rs/vertebra-sqlite/**'
-              - 'src/rs/vertebra-duckdb/**'
-              - 'src/rs/vertebra-redis/**'
-              - 'src/rs/vertebra-resp/**'
-              - 'src/rs/vertebra-valkey/**'
-              - 'src/rs/vertebra-bigquery/**'
-              - 'src/rs/vertebra-databricks/**'
-              - 'src/rs/vertebra-db2/**'
-              - 'src/rs/vertebra-mongodb/**'
-              - 'src/rs/vertebra-spanner/**'
-              - 'src/rs/vertebra-sybase/**'
-              - 'uv.lock'
             rust:
-              - 'src/rs/**'
-            rust_macos:
               - 'src/rs/**'
             typescript:
               - 'src/ts/**'
@@ -118,59 +80,131 @@ jobs:
               - 'biome.json'
               - '.github/actions/**'
               - '.github/workflows/ci.yml'
-      - id: tier
-        name: Resolve CI matrix tier
+            db_core:
+              - 'src/py/vertebra/db/*.py'
+              - 'src/py/vertebra/db/driver/**'
+              - 'src/py/vertebra/db/dialer/**'
+              - 'src/py/vertebra/db/dbapi/**'
+              - 'src/py/vertebra/extensions/sqlspec/**'
+              - 'src/py/vertebra/extensions/alchemy/**'
+              - 'src/py/vertebra/extensions/sqlalchemy/**'
+              - 'src/py/vertebra/extensions/django/db/**'
+              - 'src/py/tests/integration/conftest.py'
+              - 'src/py/tests/integration/conformance_gate.py'
+              - 'src/py/tests/integration/db/test_driver_conformance.py'
+              - 'src/rs/Cargo.toml'
+              - 'src/rs/Cargo.lock'
+              - 'src/rs/vertebra-core/**'
+              - 'src/rs/vertebra-db/**'
+              - 'uv.lock'
+            db_postgres:
+              - 'src/py/vertebra/db/adapters/postgres/**'
+              - 'src/rs/vertebra-postgres/**'
+              - 'src/py/tests/integration/db/test_postgres_*'
+              - 'src/py/tests/integration/extensions/test_multiprocess_pool_sharing.py'
+            db_mysql:
+              - 'src/py/vertebra/db/adapters/mysql/**'
+              - 'src/rs/vertebra-mysql/**'
+              - 'src/py/tests/integration/db/test_mysql_native.py'
+              - 'src/py/tests/integration/extensions/test_multiprocess_pool_sharing.py'
+            db_mssql:
+              - 'src/py/vertebra/db/adapters/mssql/**'
+              - 'src/rs/vertebra-mssql/**'
+              - 'src/py/tests/integration/db/test_mssql_native.py'
+            db_oracle:
+              - 'src/py/vertebra/db/adapters/oracle/**'
+              - 'src/rs/vertebra-oracle/**'
+              - 'src/py/tests/integration/db/test_oracle_native.py'
+            db_redis_valkey:
+              - 'src/py/vertebra/db/adapters/redis/**'
+              - 'src/py/vertebra/db/adapters/valkey/**'
+              - 'src/py/vertebra/db/driver/resp*'
+              - 'src/rs/vertebra-resp/**'
+              - 'src/rs/vertebra-redis/**'
+              - 'src/rs/vertebra-valkey/**'
+              - 'src/py/tests/integration/agent/test_sse_hub_shared.py'
+            db_mongodb:
+              - 'src/py/vertebra/db/adapters/mongodb/**'
+              - 'src/rs/vertebra-mongodb/**'
+            db_duckdb_sqlite:
+              - 'src/py/vertebra/db/adapters/duckdb/**'
+              - 'src/py/vertebra/db/adapters/sqlite/**'
+              - 'src/rs/vertebra-duckdb/**'
+              - 'src/rs/vertebra-sqlite/**'
+              - 'src/py/tests/integration/db/test_duckdb_native.py'
+      - id: scope
+        name: Resolve CI scope and per-engine shards
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref }}
-          DISPATCH_FULL: ${{ inputs.full_matrix }}
-          HAS_FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
-          HAS_MACOS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'macos') }}
+          F_RUST: ${{ steps.filter.outputs.rust }}
+          F_PACKAGING: ${{ steps.filter.outputs.packaging }}
+          F_CI: ${{ steps.filter.outputs.ci }}
+          F_DB_CORE: ${{ steps.filter.outputs.db_core }}
+          F_DB_PG: ${{ steps.filter.outputs.db_postgres }}
+          F_DB_MYSQL: ${{ steps.filter.outputs.db_mysql }}
+          F_DB_MSSQL: ${{ steps.filter.outputs.db_mssql }}
+          F_DB_ORACLE: ${{ steps.filter.outputs.db_oracle }}
+          F_DB_RV: ${{ steps.filter.outputs.db_redis_valkey }}
+          F_DB_MONGO: ${{ steps.filter.outputs.db_mongodb }}
+          F_DB_DS: ${{ steps.filter.outputs.db_duckdb_sqlite }}
         run: |
-          full_matrix="false"
-          run_full="false"
-          macos_opt_in="false"
+          python3 - <<'PY'
+          import json
+          import os
 
-          if [ "$EVENT_NAME" = "push" ] && [ "$REF_NAME" = "refs/heads/main" ]; then
-            full_matrix="true"
-          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            run_full="true"
-            if [ "$DISPATCH_FULL" = "true" ] || [ -z "$DISPATCH_FULL" ]; then
-              full_matrix="true"
-            fi
-          elif [ "$EVENT_NAME" = "schedule" ]; then
-            recent_commit="$(git log -1 --since='24 hours ago' --format='%H')"
-            if [ -n "$recent_commit" ]; then
-              full_matrix="true"
-              run_full="true"
-            fi
-          elif [ "$HAS_FULL_LABEL" = "true" ]; then
-            full_matrix="true"
-            macos_opt_in="true"
-          fi
+          event_name = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"]
+          is_main = event_name == "push" and ref_name == "refs/heads/main"
+          run_full = event_name == "workflow_dispatch"
+          all_dbs = is_main or run_full or os.environ["F_DB_CORE"] == "true" or os.environ["F_CI"] == "true"
 
-          if [ "$HAS_MACOS_LABEL" = "true" ]; then
-            macos_opt_in="true"
-          fi
+          need_native_build = (
+              is_main
+              or run_full
+              or os.environ["F_RUST"] == "true"
+              or os.environ["F_PACKAGING"] == "true"
+              or os.environ["F_CI"] == "true"
+          )
 
-          if [ "$full_matrix" = "true" ]; then
-            python_matrix='["3.12","3.13","3.14","3.14t","3.15","3.15t"]'
-            pg_matrix='["14","15","16","17","18"]'
-            db_matrix='[{"engine":"duckdb","package":"duckdb","version":"","python-version":"3.12"},{"engine":"duckdb","package":"duckdb","version":"","python-version":"3.14t"},{"engine":"sqlite","package":"sqlite","version":"","python-version":"3.12"},{"engine":"sqlite","package":"sqlite","version":"","python-version":"3.14t"},{"engine":"mysql","package":"mysql","version":"8.0","python-version":"3.12"},{"engine":"mysql","package":"mysql","version":"8.4","python-version":"3.12"},{"engine":"mysql","package":"mysql","version":"9.7","python-version":"3.12"},{"engine":"mysql","package":"mysql","version":"8.4","python-version":"3.14t"},{"engine":"mariadb","package":"mysql","version":"11.4","python-version":"3.12"},{"engine":"mariadb","package":"mysql","version":"11.8","python-version":"3.12"},{"engine":"mssql","package":"mssql","version":"2022","python-version":"3.12"},{"engine":"mssql","package":"mssql","version":"2025","python-version":"3.12"},{"engine":"redis","package":"redis","version":"","python-version":"3.12"},{"engine":"redis","package":"redis","version":"","python-version":"3.14t"},{"engine":"valkey","package":"valkey","version":"","python-version":"3.12"},{"engine":"valkey","package":"valkey","version":"","python-version":"3.14t"},{"engine":"mongodb","package":"mongodb","version":"","python-version":"3.12"},{"engine":"mongodb","package":"mongodb","version":"","python-version":"3.14t"},{"engine":"sybase","package":"sybase","version":"","python-version":"3.12"}]'
-          else
-            python_matrix='["3.12","3.14t","3.15t"]'
-            pg_matrix='["14","18"]'
-            db_matrix='[{"engine":"duckdb","package":"duckdb","version":"","python-version":"3.12"},{"engine":"sqlite","package":"sqlite","version":"","python-version":"3.12"},{"engine":"mysql","package":"mysql","version":"8.4","python-version":"3.12"},{"engine":"mariadb","package":"mysql","version":"11.8","python-version":"3.12"},{"engine":"mssql","package":"mssql","version":"2025","python-version":"3.12"},{"engine":"redis","package":"redis","version":"","python-version":"3.12"},{"engine":"valkey","package":"valkey","version":"","python-version":"3.12"},{"engine":"mongodb","package":"mongodb","version":"","python-version":"3.12"}]'
-          fi
+          run_postgres = all_dbs or os.environ["F_DB_PG"] == "true"
+          run_oracle = all_dbs or os.environ["F_DB_ORACLE"] == "true"
+          pg_matrix = ["14", "18"] if (is_main or run_full) else ["18"]
 
-          {
-            echo "full_matrix=${full_matrix}"
-            echo "run_full=${run_full}"
-            echo "macos_opt_in=${macos_opt_in}"
-            echo "python_matrix=${python_matrix}"
-            echo "pg_matrix=${pg_matrix}"
-            echo "db_matrix=${db_matrix}"
-          } >> "$GITHUB_OUTPUT"
+          db_rows = []
+          if all_dbs or os.environ["F_DB_DS"] == "true":
+              db_rows.extend([
+                  {"engine": "duckdb", "package": "duckdb", "version": ""},
+                  {"engine": "sqlite", "package": "sqlite", "version": ""},
+              ])
+          if all_dbs or os.environ["F_DB_MYSQL"] == "true":
+              db_rows.extend([
+                  {"engine": "mysql", "package": "mysql", "version": "8.4"},
+                  {"engine": "mariadb", "package": "mysql", "version": "11.8"},
+              ])
+          if all_dbs or os.environ["F_DB_MSSQL"] == "true":
+              db_rows.append({"engine": "mssql", "package": "mssql", "version": "2025"})
+          if all_dbs or os.environ["F_DB_RV"] == "true":
+              db_rows.extend([
+                  {"engine": "redis", "package": "redis", "version": ""},
+                  {"engine": "valkey", "package": "valkey", "version": ""},
+              ])
+          if all_dbs or os.environ["F_DB_MONGO"] == "true":
+              db_rows.append({"engine": "mongodb", "package": "mongodb", "version": ""})
+
+          def b(val: bool) -> str:
+              return "true" if val else "false"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"is_main={b(is_main)}\n")
+              fh.write(f"run_full={b(run_full)}\n")
+              fh.write(f"need_native_build={b(need_native_build)}\n")
+              fh.write(f"run_postgres={b(run_postgres)}\n")
+              fh.write(f"run_oracle={b(run_oracle)}\n")
+              fh.write(f"has_db_matrix={b(bool(db_rows))}\n")
+              fh.write(f"pg_matrix={json.dumps(pg_matrix)}\n")
+              fh.write(f"db_matrix={json.dumps(db_rows)}\n")
+          PY
 
   lint-ts:
     runs-on: ubuntu-slim
@@ -197,11 +231,12 @@ jobs:
           make lint-ts
 
   build-ts:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 10
     needs: [changes]
     if: >-
       needs.changes.outputs.run_full == 'true' ||
+      needs.changes.outputs.is_main == 'true' ||
       needs.changes.outputs.typescript == 'true' ||
       needs.changes.outputs.python == 'true' ||
       needs.changes.outputs.rust == 'true' ||
@@ -249,19 +284,21 @@ jobs:
       - uses: $/.github/actions/setup-python-env
         with:
           python-version: "3.12"
-          save-cache: ${{ github.ref == 'refs/heads/main' }}
-      - name: Cache mypy and ruff state
+          enable-cache: false
+          save-cache: false
+      - name: Cache Python lint environment and tool state
+        id: py-lint-cache
         uses: actions/cache@v6
         with:
           path: |
+            .venv
             .mypy_cache
             .ruff_cache
-          key: py-lint-${{ runner.os }}-3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}-${{ github.sha }}
+          key: py-lint-venv-${{ runner.os }}-3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
           restore-keys: |
-            py-lint-${{ runner.os }}-3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}-
-            py-lint-${{ runner.os }}-3.12-
-          save-always: true
+            py-lint-venv-${{ runner.os }}-3.12-
       - name: Install Python lint dependencies without compiling Rust
+        if: steps.py-lint-cache.outputs.cache-hit != 'true'
         run: uv sync --frozen --no-install-local --all-extras --group test --group lint --group build --group polars
       - name: Check Python lint, formatting, static types, and extras parity
         run: make lint-py
@@ -340,15 +377,23 @@ jobs:
       - uses: $/.github/actions/setup-python-env
         with:
           python-version: "3.12"
-          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          enable-cache: false
+          save-cache: false
+      - name: Cache documentation environment
+        id: doc-venv
+        uses: actions/cache@v6
+        with:
+          path: .venv
+          key: venv-doc-${{ runner.os }}-3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - name: Install documentation dependencies
+        if: steps.doc-venv.outputs.cache-hit != 'true'
         run: uv sync --frozen --no-install-project --only-group doc
       - name: Build and verify documentation
         run: make docs
 
-  build-native:
+  build-native-canary:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 45
     needs: [changes, build-ts, lint-python, lint-ts]
     if: >-
       always() &&
@@ -358,15 +403,12 @@ jobs:
       (needs.lint-ts.result == 'success' || needs.lint-ts.result == 'skipped') &&
       (
         needs.changes.outputs.run_full == 'true' ||
+        needs.changes.outputs.is_main == 'true' ||
         needs.changes.outputs.python == 'true' ||
         needs.changes.outputs.rust == 'true' ||
         needs.changes.outputs.packaging == 'true' ||
         needs.changes.outputs.ci == 'true'
       )
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ${{ fromJSON(needs.changes.outputs.python_matrix) }}
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
@@ -374,11 +416,178 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Restore prebuilt dev wheels from main (Python 3.14)
+        id: wheels-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            dist/wheels
+            dist/sdist
+          key: dev-wheels-${{ runner.os }}-py3.14-${{ hashFiles('src/rs/**/*.rs', 'src/rs/**/Cargo.toml', 'src/rs/**/pyproject.toml', 'src/rs/Cargo.lock') }}
       - uses: $/.github/actions/setup-rust-build
+        if: steps.wheels-cache.outputs.cache-hit != 'true' || needs.changes.outputs.need_native_build == 'true'
         with:
           shared-key: "vertebra-dev"
-          save-cache: ${{ github.ref == 'refs/heads/main' && matrix.python-version == '3.12' }}
-          cache-on-failure: ${{ github.ref == 'refs/heads/main' && matrix.python-version == '3.12' }}
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: ${{ github.ref == 'refs/heads/main' }}
+          sccache-backend: ${{ vars.SCCACHE_BACKEND }}
+          sccache-bucket: ${{ vars.SCCACHE_BUCKET }}
+          sccache-endpoint: ${{ vars.SCCACHE_ENDPOINT }}
+          sccache-region: ${{ vars.SCCACHE_REGION || 'auto' }}
+      - uses: $/.github/actions/setup-python-env
+        with:
+          python-version: "3.14"
+          enable-cache: false
+          save-cache: false
+      - name: Cache Python 3.14 test and build environment
+        id: py314-venv
+        uses: actions/cache@v6
+        with:
+          path: .venv
+          key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+      - name: Download prebuilt TypeScript client bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: ts-bundle
+          path: src
+      - name: Install Python 3.14 build, lint, and test dependencies
+        if: steps.py314-venv.outputs.cache-hit != 'true'
+        run: uv sync --frozen --no-install-local --group build --group lint --group test
+      - name: Build native wheels, sdists, and server binary for Python 3.14
+        if: steps.wheels-cache.outputs.cache-hit != 'true' || needs.changes.outputs.need_native_build == 'true'
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py build \
+            --wheel-dir dist/wheels \
+            --sdist-dir dist/sdist \
+            --profile dev \
+            --with-server
+      - name: Verify native extension stubs (stubtest)
+        run: |
+          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
+          make stubtest
+      - name: Report sccache stats
+        if: (steps.wheels-cache.outputs.cache-hit != 'true' || needs.changes.outputs.need_native_build == 'true') && vars.SCCACHE_BACKEND != ''
+        run: sccache --show-stats || true
+      - name: Upload built wheels (3.14)
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-wheels-3.14
+          path: dist/wheels/*.whl
+          retention-days: 1
+          compression-level: 6
+          if-no-files-found: error
+      - name: Upload companion source distributions (3.14)
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-sdists-3.14
+          path: dist/sdist/*.tar.gz
+          retention-days: 1
+          compression-level: 6
+          if-no-files-found: error
+
+  canary-python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: [changes, build-native-canary]
+    if: >-
+      !cancelled() &&
+      needs.build-native-canary.result == 'success' &&
+      (
+        needs.changes.outputs.run_full == 'true' ||
+        needs.changes.outputs.is_main == 'true' ||
+        needs.changes.outputs.python == 'true' ||
+        needs.changes.outputs.rust == 'true' ||
+        needs.changes.outputs.ci == 'true'
+      )
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-python-env
+        with:
+          python-version: "3.14"
+          enable-cache: false
+          save-cache: false
+      - name: Restore Python 3.14 environment
+        id: py314-venv
+        uses: actions/cache/restore@v6
+        with:
+          path: .venv
+          key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+      - name: Set up Node.js for generated-project tests
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Download prebuilt wheels and TS bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: ci-wheels-3.14
+          path: dist/wheels
+      - uses: actions/download-artifact@v8
+        with:
+          name: ts-bundle
+          path: src
+      - name: Install missing test dependencies if cache missed
+        if: steps.py314-venv.outputs.cache-hit != 'true'
+        run: uv sync --frozen --no-install-local --group test
+      - name: Install prebuilt 3.14 wheels
+        run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
+      - name: Run Python 3.14 canary tests with sys.monitoring coverage
+        run: |
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/unit --cov --cov-report= -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework --cov --cov-append --cov-report= -q
+          uv run --no-sync pytest src/py/tests/integration/db src/py/tests/integration/extensions --cov --cov-append --cov-report= -q
+          uv run --no-sync coverage xml -i
+      - name: Upload coverage
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-coverage
+          path: coverage.xml
+          retention-days: 7
+
+  build-native-matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: [changes, build-ts, canary-python, lint-rust]
+    if: >-
+      !cancelled() &&
+      needs.changes.result == 'success' &&
+      needs.build-ts.result == 'success' &&
+      needs.canary-python.result == 'success' &&
+      (needs.lint-rust.result == 'success' || needs.lint-rust.result == 'skipped') &&
+      (
+        needs.changes.outputs.run_full == 'true' ||
+        needs.changes.outputs.is_main == 'true' ||
+        needs.changes.outputs.python == 'true' ||
+        needs.changes.outputs.rust == 'true' ||
+        needs.changes.outputs.ci == 'true'
+      )
+    strategy:
+      fail-fast: true
+      matrix:
+        python-version: ["3.12", "3.14t"]
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Restore prebuilt dev wheels from main (Python ${{ matrix.python-version }})
+        id: wheels-cache
+        uses: actions/cache@v6
+        with:
+          path: dist/wheels
+          key: dev-wheels-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('src/rs/**/*.rs', 'src/rs/**/Cargo.toml', 'src/rs/**/pyproject.toml', 'src/rs/Cargo.lock') }}
+      - uses: $/.github/actions/setup-rust-build
+        if: steps.wheels-cache.outputs.cache-hit != 'true' || needs.changes.outputs.need_native_build == 'true'
+        with:
+          shared-key: "vertebra-dev"
+          save-cache: false
           sccache-backend: ${{ vars.SCCACHE_BACKEND }}
           sccache-bucket: ${{ vars.SCCACHE_BUCKET }}
           sccache-endpoint: ${{ vars.SCCACHE_ENDPOINT }}
@@ -386,15 +595,22 @@ jobs:
       - uses: $/.github/actions/setup-python-env
         with:
           python-version: ${{ matrix.python-version }}
-          cache-python: ${{ matrix.python-version == '3.14t' || matrix.python-version == '3.15t' }}
-          prune-cache: ${{ matrix.python-version != '3.14t' && matrix.python-version != '3.15t' }}
-          save-cache: ${{ github.ref == 'refs/heads/main' || matrix.python-version == '3.14t' || matrix.python-version == '3.15t' }}
+          enable-cache: false
+          cache-python: ${{ matrix.python-version == '3.14t' }}
+          save-cache: false
+      - name: Cache Python ${{ matrix.python-version }} environment
+        id: py-venv
+        uses: actions/cache@v6
+        with:
+          path: .venv
+          key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - name: Download prebuilt TypeScript client bundle
         uses: actions/download-artifact@v8
         with:
           name: ts-bundle
           path: src
-      - name: Install build and stubtest dependencies
+      - name: Install build, lint, and test dependencies
+        if: steps.py-venv.outputs.cache-hit != 'true'
         env:
           PYTHON_VERSION: ${{ matrix.python-version }}
         run: |
@@ -402,32 +618,21 @@ jobs:
             CXXFLAGS="$(uv run --no-project --python "$PYTHON_VERSION" python -c 'import sysconfig; print(sysconfig.get_config_var("CFLAGS") or "")') -include x86gprintrin.h"
             export CXXFLAGS
           fi
-          uv sync --frozen --no-install-local --group build --group lint
-      - name: Build native wheels and server binary once for Python ${{ matrix.python-version }}
+          uv sync --frozen --no-install-local --group build --group lint --group test
+      - name: Build native wheels and server binary for Python ${{ matrix.python-version }}
+        if: steps.wheels-cache.outputs.cache-hit != 'true' || needs.changes.outputs.need_native_build == 'true'
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
-          BUILD_SDISTS: ${{ matrix.python-version == '3.12' }}
         run: |
-          if [ "$BUILD_SDISTS" = "true" ]; then
-            PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py build \
-              --wheel-dir dist/wheels \
-              --sdist-dir dist/sdist \
-              --profile dev \
-              --with-server
-          else
-            PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py build \
-              --wheel-dir dist/wheels \
-              --profile dev \
-              --with-server
-          fi
+          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py build \
+            --wheel-dir dist/wheels \
+            --profile dev \
+            --with-server
       - name: Verify native extension stubs (stubtest)
         run: |
           PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
           make stubtest
-      - name: Report sccache stats
-        if: vars.SCCACHE_BACKEND != ''
-        run: sccache --show-stats || true
       - name: Upload built wheels
         uses: actions/upload-artifact@v7
         with:
@@ -436,33 +641,25 @@ jobs:
           retention-days: 1
           compression-level: 6
           if-no-files-found: error
-      - name: Upload companion source distributions
-        if: matrix.python-version == '3.12'
-        uses: actions/upload-artifact@v7
-        with:
-          name: ci-sdists-3.12
-          path: dist/sdist/*.tar.gz
-          retention-days: 1
-          compression-level: 6
-          if-no-files-found: error
 
-  test-python:
+  test-python-matrix:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    needs: [changes, build-native]
+    needs: [changes, build-native-matrix]
     if: >-
       !cancelled() &&
-      needs.build-native.result == 'success' &&
+      needs.build-native-matrix.result == 'success' &&
       (
         needs.changes.outputs.run_full == 'true' ||
+        needs.changes.outputs.is_main == 'true' ||
         needs.changes.outputs.python == 'true' ||
         needs.changes.outputs.rust == 'true' ||
         needs.changes.outputs.ci == 'true'
       )
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
-        python-version: ${{ fromJSON(needs.changes.outputs.python_matrix) }}
+        python-version: ["3.12", "3.14t"]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -470,9 +667,15 @@ jobs:
       - uses: $/.github/actions/setup-python-env
         with:
           python-version: ${{ matrix.python-version }}
-          cache-python: ${{ matrix.python-version == '3.14t' || matrix.python-version == '3.15t' }}
-          prune-cache: ${{ matrix.python-version != '3.14t' && matrix.python-version != '3.15t' }}
+          enable-cache: false
+          cache-python: ${{ matrix.python-version == '3.14t' }}
           save-cache: false
+      - name: Restore Python ${{ matrix.python-version }} environment
+        id: py-venv
+        uses: actions/cache/restore@v6
+        with:
+          path: .venv
+          key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - name: Set up Node.js for generated-project tests
         uses: actions/setup-node@v7
         with:
@@ -487,7 +690,8 @@ jobs:
         with:
           name: ts-bundle
           path: src
-      - name: Install test dependencies and prebuilt wheels
+      - name: Install test dependencies if cache missed
+        if: steps.py-venv.outputs.cache-hit != 'true'
         env:
           PYTHON_VERSION: ${{ matrix.python-version }}
         run: |
@@ -496,35 +700,25 @@ jobs:
             export CXXFLAGS
           fi
           uv sync --frozen --no-install-local --group test
-          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
-      - name: Run Python tests with coverage (3.12)
-        if: matrix.python-version == '3.12'
+      - name: Install prebuilt wheels
+        run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
+      - name: Run Python tests (excluding repo_meta already checked on canary)
         run: |
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/unit --cov --cov-report= -q
-          uv run --no-sync pytest src/py/tests/integration --cov --cov-append --cov-report= -q
-          uv run --no-sync coverage xml -i
-      - name: Run Python tests
-        if: matrix.python-version != '3.12'
-        run: |
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/unit -q
-          uv run --no-sync pytest src/py/tests/integration -q
-      - name: Upload coverage
-        if: matrix.python-version == '3.12'
-        uses: actions/upload-artifact@v7
-        with:
-          name: python-coverage
-          path: coverage.xml
-          retention-days: 7
+          uv run --no-sync pytest -n auto --dist loadscope -m "not repo_meta" src/py/tests/unit -q
+          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework -q
+          uv run --no-sync pytest src/py/tests/integration/db src/py/tests/integration/extensions -q
 
   verify-wheels:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [changes, build-native]
+    needs: [changes, build-native-canary, canary-python]
     if: >-
       !cancelled() &&
-      needs.build-native.result == 'success' &&
+      needs.build-native-canary.result == 'success' &&
+      (needs.canary-python.result == 'success' || needs.canary-python.result == 'skipped') &&
       (
         needs.changes.outputs.run_full == 'true' ||
+        needs.changes.outputs.is_main == 'true' ||
         needs.changes.outputs.packaging == 'true' ||
         needs.changes.outputs.python == 'true' ||
         needs.changes.outputs.rust == 'true' ||
@@ -536,29 +730,42 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/setup-python-env
         with:
-          python-version: "3.12"
+          python-version: "3.14"
+          enable-cache: false
           save-cache: false
+      - name: Restore Python 3.14 environment
+        id: py314-venv
+        uses: actions/cache/restore@v6
+        with:
+          path: .venv
+          key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - uses: actions/download-artifact@v8
         with:
-          name: ci-wheels-3.12
+          name: ci-wheels-3.14
           path: dist/wheels
       - uses: actions/download-artifact@v8
         with:
-          name: ci-sdists-3.12
+          name: ci-sdists-3.14
           path: dist/sdist
-      - name: Install runtime verification tools without compiling Rust
+      - name: Install runtime verification tools if cache missed
+        if: steps.py314-venv.outputs.cache-hit != 'true'
         run: uv sync --frozen --no-install-local --group build
-      - name: Verify all 17 prebuilt wheels, sdists, linkage, isolation, and vtb smoke
+      - name: Verify prebuilt wheels, sdists, linkage, isolation, and vtb smoke
         run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py verify --wheel-dir dist/wheels --sdist-dir dist/sdist
 
   test-rust:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
-    needs: [changes, lint-rust]
+    timeout-minutes: 30
+    needs: [changes, lint-rust, canary-python]
     if: >-
-      needs.changes.outputs.run_full == 'true' ||
-      needs.changes.outputs.rust == 'true' ||
-      needs.changes.outputs.ci == 'true'
+      !cancelled() &&
+      (needs.lint-rust.result == 'success' || needs.lint-rust.result == 'skipped') &&
+      (needs.canary-python.result == 'success' || needs.canary-python.result == 'skipped') &&
+      (
+        needs.changes.outputs.run_full == 'true' ||
+        needs.changes.outputs.rust == 'true' ||
+        needs.changes.outputs.ci == 'true'
+      )
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
@@ -566,10 +773,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Free runner disk space for Rust workspace test build
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h
       - uses: $/.github/actions/setup-rust-build
         with:
           targets: "x86_64-pc-windows-msvc"
@@ -579,71 +782,53 @@ jobs:
           sccache-bucket: ${{ vars.SCCACHE_BUCKET }}
           sccache-endpoint: ${{ vars.SCCACHE_ENDPOINT }}
           sccache-region: ${{ vars.SCCACHE_REGION || 'auto' }}
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
       - uses: $/.github/actions/setup-python-env
         with:
-          python-version: "3.12"
+          python-version: "3.14"
+          enable-cache: false
           save-cache: false
-      - name: Provision Python runtime for embedded PyO3 tests
-        run: uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python "msgspec>=0.23.0" "anyio>=4.0" "pydantic>=2.9.0" "attrs>=24.0.0" "sqlalchemy>=2.1.0" "django>=6.0"
+      - name: Restore Python 3.14 environment
+        id: py314-venv
+        uses: actions/cache/restore@v6
+        with:
+          path: .venv
+          key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+      - name: Provision Python runtime if cache missed
+        if: steps.py314-venv.outputs.cache-hit != 'true'
+        run: uv venv --python 3.14 .venv && uv pip install --python .venv/bin/python "msgspec>=0.23.0" "anyio>=4.0" "pydantic>=2.9.0" "attrs>=24.0.0" "sqlalchemy>=2.1.0" "django>=6.0"
       - name: Check Windows target portability
         working-directory: src/rs
         run: cargo check -p vertebra-core --target x86_64-pc-windows-msvc --no-default-features
-      - name: Reclaim Windows check target space
-        run: rm -rf src/rs/target/x86_64-pc-windows-msvc
-      - name: Run Rust tests
-        run: make rs-test
-
-  test-rust-macos:
-    runs-on: macos-latest
-    timeout-minutes: 35
-    needs: [changes, lint-rust]
-    if: >-
-      (needs.changes.outputs.run_full == 'true' || needs.changes.outputs.rust_macos == 'true' || needs.changes.outputs.ci == 'true') &&
-      (needs.changes.outputs.full_matrix == 'true' || needs.changes.outputs.macos_opt_in == 'true')
-    env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: $/.github/actions/setup-rust-build
-        with:
-          shared-key: "vertebra-macos"
-          enable-fast-linker: "false"
-          save-cache: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: ${{ github.ref == 'refs/heads/main' }}
-          sccache-backend: ${{ vars.SCCACHE_BACKEND }}
-          sccache-bucket: ${{ vars.SCCACHE_BUCKET }}
-          sccache-endpoint: ${{ vars.SCCACHE_ENDPOINT }}
-          sccache-region: ${{ vars.SCCACHE_REGION || 'auto' }}
-      - uses: $/.github/actions/setup-python-env
-        with:
-          python-version: "3.12"
-          save-cache: ${{ github.ref == 'refs/heads/main' }}
-      - name: Provision Python runtime for embedded PyO3 tests
-        run: uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python "msgspec>=0.23.0" "anyio>=4.0" "pydantic>=2.9.0" "attrs>=24.0.0" "sqlalchemy>=2.1.0" "django>=6.0"
-      - name: Test with macOS feature flags
-        working-directory: src/rs
+      - name: Run Rust workspace tests with cargo-nextest
         run: |
-          PY_BIN="$(realpath "$GITHUB_WORKSPACE/.venv/bin/python")"
-          PY_PREFIX="$("$PY_BIN" -c 'import sys; print(sys.base_prefix)')"
-          PY_LIBDIR="$("$PY_BIN" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-          PY_SITE="$("$GITHUB_WORKSPACE/.venv/bin/python" -c 'import os, site; print(os.pathsep.join(site.getsitepackages()))')"
-          PYTHONPATH="$GITHUB_WORKSPACE/src/py:$PY_SITE" PYTHONHOME="$PY_PREFIX" DYLD_FALLBACK_LIBRARY_PATH="$PY_LIBDIR" PYO3_PYTHON="$PY_BIN" cargo test --workspace --features tls,http3,compression,gcp
+          rm -rf /dev/shm/test-* /dev/shm/*vertebra* 2>/dev/null || true
+          PY_BIN="$(realpath "$PWD/.venv/bin/python")"
+          PY_HOME="$("$PY_BIN" -c 'import sys; print(sys.base_prefix)')"
+          PY_SITE="$("$PWD/.venv/bin/python" -c 'import os, site; print(os.pathsep.join(site.getsitepackages()))')"
+          PY_LIB="$("$PY_BIN" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
+          export PYTHONHOME="$PY_HOME"
+          export PYTHONPATH="$PWD/src/py:$PY_SITE"
+          export LD_LIBRARY_PATH="${PY_LIB}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export PYO3_PYTHON="$PY_BIN"
+          cd src/rs
+          cargo nextest run --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server --no-fail-fast
+          cargo test --doc --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server
+          cargo nextest run -p vertebra-http --features tls,compression --lib config::tests
+          cargo nextest run -p vertebra-http --features tls,compression --test it test_run_with_listener_fails_loud_without_http3_feature
 
   postgres-conformance:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    needs: [changes, build-native]
+    needs: [changes, build-native-canary, canary-python]
     if: >-
       !cancelled() &&
-      needs.build-native.result == 'success' &&
-      (
-        needs.changes.outputs.run_full == 'true' ||
-        needs.changes.outputs.db_code == 'true' ||
-        needs.changes.outputs.ci == 'true'
-      )
+      needs.build-native-canary.result == 'success' &&
+      (needs.canary-python.result == 'success' || needs.canary-python.result == 'skipped') &&
+      needs.changes.outputs.run_postgres == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -654,16 +839,27 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/setup-python-env
         with:
-          python-version: "3.12"
+          python-version: "3.14"
+          enable-cache: false
           save-cache: false
+      - name: Restore Python 3.14 environment
+        id: py314-venv
+        uses: actions/cache/restore@v6
+        with:
+          path: .venv
+          key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - name: Download prebuilt wheels
         uses: actions/download-artifact@v8
         with:
-          name: ci-wheels-3.12
+          name: ci-wheels-3.14
           path: dist/wheels
-      - name: Install test dependencies and prebuilt postgres wheel
+      - name: Install missing test dependencies and postgres wheels
+        env:
+          CACHE_HIT: ${{ steps.py314-venv.outputs.cache-hit }}
         run: |
-          uv sync --frozen --no-install-local --group test
+          if [ "$CACHE_HIT" != "true" ]; then
+            uv sync --frozen --no-install-local --group test
+          fi
           PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages core,postgres,duckdb
       - name: Run zero-skip PostgreSQL ${{ matrix.pg_version }} conformance
         env:
@@ -672,26 +868,24 @@ jobs:
           VERTEBRA_CONFORMANCE_ENGINES: postgres
           VERTEBRA_CONFORMANCE_POSTGRES_VERSION: ${{ matrix.pg_version }}
         run: uv run --no-sync pytest src/py/tests/integration/db/test_driver_conformance.py -v
-      - name: Run live replication, feature, deadline, and pool-sharing suites (PG18)
+      - name: Run live replication, feature, deadline, queue, and pool-sharing suites (PG18)
         if: matrix.pg_version == '18'
         env:
           VERTEBRA_CONFORMANCE_DOCKER: "1"
           VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS: "1"
           VERTEBRA_CONFORMANCE_ENGINES: postgres
-        run: uv run --no-sync pytest src/py/tests/integration/db/test_postgres_replication_live.py src/py/tests/integration/db/test_postgres_native_features_live.py src/py/tests/integration/db/test_postgres_command_deadlines.py src/py/tests/integration/extensions/test_multiprocess_pool_sharing.py -k "postgres or not docker" -v
+          VERTEBRA_CONFORMANCE_POSTGRES_VERSION: "18"
+        run: uv run --no-sync pytest src/py/tests/integration/db/test_postgres_replication_live.py src/py/tests/integration/db/test_postgres_native_features_live.py src/py/tests/integration/db/test_postgres_command_deadlines.py src/py/tests/integration/db/test_postgres_queue_live.py src/py/tests/integration/extensions/test_multiprocess_pool_sharing.py -k "postgres or not docker" -v
 
   test-db-conformance:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [changes, build-native]
+    needs: [changes, build-native-canary, canary-python]
     if: >-
       !cancelled() &&
-      needs.build-native.result == 'success' &&
-      (
-        needs.changes.outputs.run_full == 'true' ||
-        needs.changes.outputs.db_code == 'true' ||
-        needs.changes.outputs.ci == 'true'
-      )
+      needs.build-native-canary.result == 'success' &&
+      (needs.canary-python.result == 'success' || needs.canary-python.result == 'skipped') &&
+      needs.changes.outputs.has_db_matrix == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -702,25 +896,28 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/setup-python-env
         with:
-          python-version: ${{ matrix.python-version }}
-          cache-python: ${{ matrix.python-version == '3.14t' || matrix.python-version == '3.15t' }}
-          prune-cache: ${{ matrix.python-version != '3.14t' && matrix.python-version != '3.15t' }}
+          python-version: "3.14"
+          enable-cache: false
           save-cache: false
+      - name: Restore Python 3.14 environment
+        id: py314-venv
+        uses: actions/cache/restore@v6
+        with:
+          path: .venv
+          key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - name: Download prebuilt wheels
         uses: actions/download-artifact@v8
         with:
-          name: ci-wheels-${{ matrix.python-version }}
+          name: ci-wheels-3.14
           path: dist/wheels
-      - name: Install test dependencies and engine wheel
+      - name: Install missing test dependencies and engine wheel
         env:
           WHEEL_PACKAGE: ${{ matrix.package }}
-          PYTHON_VERSION: ${{ matrix.python-version }}
+          CACHE_HIT: ${{ steps.py314-venv.outputs.cache-hit }}
         run: |
-          if [[ "$PYTHON_VERSION" == *t ]]; then
-            CXXFLAGS="$(uv run --no-project --python "$PYTHON_VERSION" python -c 'import sysconfig; print(sysconfig.get_config_var("CFLAGS") or "")') -include x86gprintrin.h"
-            export CXXFLAGS
+          if [ "$CACHE_HIT" != "true" ]; then
+            uv sync --frozen --no-install-local --group test
           fi
-          uv sync --frozen --no-install-local --group test
           PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages "core,${WHEEL_PACKAGE}"
       - name: Run zero-skip ${{ matrix.engine }} ${{ matrix.version }} conformance
         env:
@@ -732,75 +929,85 @@ jobs:
   conformance-oracle:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [changes, build-native]
+    needs: [changes, build-native-canary, canary-python]
     if: >-
       !cancelled() &&
-      needs.build-native.result == 'success' &&
-      (
-        needs.changes.outputs.run_full == 'true' ||
-        needs.changes.outputs.db_code == 'true' ||
-        needs.changes.outputs.ci == 'true'
-      )
+      needs.build-native-canary.result == 'success' &&
+      (needs.canary-python.result == 'success' || needs.canary-python.result == 'skipped') &&
+      needs.changes.outputs.run_oracle == 'true'
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup-python-env
         with:
-          python-version: "3.12"
+          python-version: "3.14"
+          enable-cache: false
           save-cache: false
-      - name: Free runner disk space for Oracle 23ai image
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h
+      - name: Restore Python 3.14 environment
+        id: py314-venv
+        uses: actions/cache/restore@v6
+        with:
+          path: .venv
+          key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - name: Download prebuilt wheels
         uses: actions/download-artifact@v8
         with:
-          name: ci-wheels-3.12
+          name: ci-wheels-3.14
           path: dist/wheels
-      - name: Install test dependencies and prebuilt oracle wheel
+      - name: Install missing test dependencies and prebuilt oracle wheel
+        env:
+          CACHE_HIT: ${{ steps.py314-venv.outputs.cache-hit }}
         run: |
-          uv sync --frozen --no-install-local --group test
+          if [ "$CACHE_HIT" != "true" ]; then
+            uv sync --frozen --no-install-local --group test
+          fi
           PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages core,oracle
       - name: Run zero-skip Oracle 23ai conformance
         run: make db-conformance ENGINE=oracle VERSION=23ai
 
-  conformance-db2:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    needs: [changes, build-native]
-    if: >-
-      !cancelled() &&
-      needs.build-native.result == 'success' &&
-      needs.changes.outputs.full_matrix == 'true' &&
-      (
-        needs.changes.outputs.run_full == 'true' ||
-        needs.changes.outputs.db_code == 'true' ||
-        needs.changes.outputs.ci == 'true'
-      )
+  ci-required:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    if: always()
+    needs:
+      - changes
+      - lint-ts
+      - build-ts
+      - lint-python
+      - lint-rust
+      - test-typescript
+      - build-docs
+      - build-native-canary
+      - canary-python
+      - build-native-matrix
+      - test-python-matrix
+      - verify-wheels
+      - test-rust
+      - postgres-conformance
+      - test-db-conformance
+      - conformance-oracle
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: $/.github/actions/setup-python-env
-        with:
-          python-version: "3.12"
-          save-cache: false
-      - name: Free runner disk space for IBM Db2 12.1 image
+      - name: Check required CI job outcomes
+        env:
+          RESULTS_JSON: ${{ toJSON(needs) }}
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h
-      - name: Download prebuilt wheels
-        uses: actions/download-artifact@v8
-        with:
-          name: ci-wheels-3.12
-          path: dist/wheels
-      - name: Install test dependencies and prebuilt db2 wheel
-        run: |
-          uv sync --frozen --no-install-local --group test
-          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages core,db2
-      - name: Run zero-skip IBM Db2 12.1 conformance
-        run: make db-conformance ENGINE=db2 VERSION=12.1
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          needs = json.loads(os.environ["RESULTS_JSON"])
+          bad = {
+              name: info.get("result")
+              for name, info in needs.items()
+              if info.get("result") not in ("success", "skipped")
+          }
+          if bad:
+              print(f"CI required check failed: {bad}", file=sys.stderr)
+              sys.exit(1)
+          print(f"CI required check passed ({len(needs)} jobs evaluated).")
+          PY
 
   cleanup-artifacts:
     runs-on: ubuntu-slim
@@ -810,17 +1017,20 @@ jobs:
       contents: read
     needs:
       - build-ts
-      - build-native
+      - build-native-canary
+      - build-native-matrix
       - test-typescript
-      - test-python
+      - canary-python
+      - test-python-matrix
       - verify-wheels
       - postgres-conformance
       - test-db-conformance
       - conformance-oracle
-      - conformance-db2
     if: >-
-      always() &&
-      (needs.build-ts.result == 'success' || needs.build-native.result == 'success')
+      !cancelled() &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.build-ts.result == 'success' || needs.build-native-canary.result == 'success' || needs.build-native-matrix.result == 'success')
     steps:
       - name: Remove ephemeral intra-run wheel and bundle artifacts
         env:

@@ -43,11 +43,10 @@ from vertebra.embeddings import (
     MultimodalPart,
     RemoteEmbedder,
     VertexEmbedder,
-    create_embedding_grpc_service,
     get_model_spec,
 )
 from vertebra.embeddings._remote import RemoteEmbedResponse
-from vertebra.extensions.grpc import encode_lpm_frame
+from vertebra.extensions.grpc import create_embedding_grpc_service, encode_lpm_frame
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_msgpack_bytes
 

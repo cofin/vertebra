@@ -7,6 +7,7 @@ from typing import Any
 
 import msgspec
 
+from vertebra.telemetry.logger import RequestLoggingOffloadSpec
 from vertebra.utils.serializers import encode_json
 
 __all__ = (
@@ -93,19 +94,6 @@ class AllowedHostsOffloadSpec(msgspec.Struct, frozen=True, gc=False):
     exclude_paths: tuple[str, ...] = ()
     www_redirect: bool = True
     redirect_domains: tuple[str, ...] = ()
-
-
-class RequestLoggingOffloadSpec(msgspec.Struct, frozen=True, gc=False):
-    """Framework-neutral structured request/response logging specification for Rust vertebra-http."""
-
-    enabled: bool = True
-    request_fields: tuple[str, ...] = ()
-    response_fields: tuple[str, ...] = ()
-    obfuscate_headers: tuple[str, ...] = ()
-    obfuscate_cookies: tuple[str, ...] = ()
-    redacted_value: str = "***"
-    exclude_paths: tuple[str, ...] = ()
-    format: str | None = None
 
 
 class OffloadPlan(msgspec.Struct, frozen=True):

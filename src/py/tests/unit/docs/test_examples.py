@@ -33,6 +33,8 @@ from vertebra.server.responses import _coerce_response
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
+pytestmark = pytest.mark.repo_meta
+
 __all__ = (
     "test_analytics_cdc_example_executes",
     "test_example_packages_define_docstring_and_dunder_all",

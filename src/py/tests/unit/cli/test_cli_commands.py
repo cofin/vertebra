@@ -1520,8 +1520,8 @@ def test_vtb_run_and_litestar_run_shutdown_timeout_resolution_and_errors(
     assert "shutdown_timeout_ms" in bad_res.output
 
     monkeypatch.setenv("LITESTAR_APP", "demo:app")
-    monkeypatch.setattr("vertebra.extensions.litestar.cli.build_server_command", lambda: ["vertebra-server"])
-    monkeypatch.setattr("vertebra.extensions.litestar.cli.run_supervisor", fake_supervisor)
+    monkeypatch.setattr("vertebra.cli.litestar.build_server_command", lambda: ["vertebra-server"])
+    monkeypatch.setattr("vertebra.cli.litestar.run_supervisor", fake_supervisor)
     plugin_group = click.Group("litestar")
     VertebraPlugin().on_cli_init(plugin_group)
 
@@ -1535,3 +1535,66 @@ def test_vtb_run_and_litestar_run_shutdown_timeout_resolution_and_errors(
     )
     assert ls_bad.exit_code == EXIT_CONFIG_ERROR
     assert "shutdown_timeout_ms" in ls_bad.output
+
+
+def test_entry_point_registries_for_litestar_cli_and_agent_host_adapters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify lazy entry-point discovery for Litestar CLI builder and AgentPlugin host adapters."""
+    from vertebra.agent import plugin as agent_plugin_mod
+    from vertebra.extensions.litestar import plugin as litestar_plugin_mod
+
+    builder_calls: list[Any] = []
+
+    def _fake_cli_builder(plugin: Any, enter_lifespan: Any) -> click.Command:
+        builder_calls.append((plugin, enter_lifespan))
+
+        @click.command("run")
+        def _cmd() -> None:
+            return None
+
+        return _cmd
+
+    class _FakeCliEP:
+        name = "run"
+
+        def load(self) -> Any:
+            return _fake_cli_builder
+
+    adapter_calls: list[tuple[Any, Any]] = []
+
+    def _fake_host_adapter(plugin: Any, app_config: Any) -> Any:
+        adapter_calls.append((plugin, app_config))
+        return app_config
+
+    class _FakeHostEP:
+        name = "tests.unit.cli"
+
+        def load(self) -> Any:
+            return _fake_host_adapter
+
+    def _fake_entry_points(*, group: str) -> list[Any]:
+        if group == "vertebra.cli.litestar":
+            return [_FakeCliEP()]
+        if group == "vertebra.agent.host_adapters":
+            return [_FakeHostEP()]
+        return []
+
+    monkeypatch.setattr(litestar_plugin_mod, "_LITESTAR_CLI_BUILDER", None)
+    monkeypatch.setattr(agent_plugin_mod, "_HOST_ADAPTERS", {})
+    monkeypatch.setattr(agent_plugin_mod, "_HOST_ADAPTER_LOADED_GROUPS", set())
+    monkeypatch.setattr(importlib.metadata, "entry_points", _fake_entry_points)
+
+    target_group = click.Group("litestar")
+    vtb_plugin = VertebraPlugin()
+    vtb_plugin.on_cli_init(target_group)
+    assert "run" in target_group.commands
+    assert builder_calls == [(vtb_plugin, litestar_plugin_mod.enter_litestar_server_lifespan)]
+
+    class _MockHostAppConfig:
+        pass
+
+    mock_cfg = _MockHostAppConfig()
+    agent_plugin = agent_plugin_mod.AgentPlugin()
+    assert agent_plugin.on_app_init(mock_cfg) is mock_cfg
+    assert adapter_calls == [(agent_plugin, mock_cfg)]

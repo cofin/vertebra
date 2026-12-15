@@ -848,15 +848,34 @@ impl DuckDBInner {
 
     pub fn interrupt_matching(&self, cancel_flag: &Arc<AtomicBool>) {
         cancel_flag.store(true, Ordering::Release);
-        self.writer.interrupt_if_matching(cancel_flag);
+        let mut matched = Vec::new();
+        if self.writer.interrupt_if_matching(cancel_flag) {
+            matched.push(Arc::clone(&self.writer));
+        }
         let readers = self
             .readers
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         for reader in &readers {
-            reader.interrupt_if_matching(cancel_flag);
+            if reader.interrupt_if_matching(cancel_flag) {
+                matched.push(Arc::clone(reader));
+            }
         }
+        if matched.is_empty() {
+            return;
+        }
+        let flag = Arc::clone(cancel_flag);
+        let _ = std::thread::Builder::new()
+            .name("vertebra-duckdb-cancel".to_string())
+            .spawn(move || {
+                let mut delay = Duration::from_millis(1);
+                while !matched.is_empty() {
+                    std::thread::sleep(delay);
+                    matched.retain(|slot| slot.interrupt_if_matching(&flag));
+                    delay = (delay * 2).min(Duration::from_millis(20));
+                }
+            });
     }
 
     pub fn interrupt_all(&self) {
@@ -2818,5 +2837,42 @@ mod tests {
             res.rows,
             vec![vec![DuckValue::Int(42)], vec![DuckValue::Int(99)]]
         );
+    }
+
+    #[test]
+    fn interrupt_matching_retries_until_worker_stops_across_startup_races() {
+        let pool = make_pool(1);
+        for iter in 0..200_u64 {
+            let cancel_flag = pool.register_cancel_flag();
+            let pool_q = Arc::clone(&pool);
+            let flag_q = Arc::clone(&cancel_flag);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let res = pool_q.query_sql(
+                    "SELECT max(random() * i) FROM range(100000000000) t(i)".to_string(),
+                    BoundParams::Empty,
+                    &flag_q,
+                );
+                let _ = tx.send(res);
+            });
+            let delay_us = (iter % 20) * 50;
+            if delay_us > 0 {
+                std::thread::sleep(Duration::from_micros(delay_us));
+            }
+            pool.interrupt_matching(&cancel_flag);
+            let res = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("cancelled DuckDB query must finish within 5s");
+            worker.join().expect("worker thread should exit cleanly");
+            assert!(
+                matches!(res, Err(DuckDBClientError::QueryTimeout(_))),
+                "iteration {iter} (delay {delay_us}us) returned {res:?}"
+            );
+            let follow_flag = pool.register_cancel_flag();
+            let follow = pool
+                .query_sql("SELECT 1".to_string(), BoundParams::Empty, &follow_flag)
+                .expect("SELECT 1 after interrupt must succeed");
+            assert_eq!(follow.rows, vec![vec![DuckValue::Int(1)]]);
+        }
     }
 }

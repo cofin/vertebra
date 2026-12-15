@@ -1,4 +1,4 @@
-"""Remote cluster gRPC embedder and GrpcServiceRegistry factory."""
+"""Remote cluster gRPC embedder."""
 
 import asyncio
 import urllib.error
@@ -14,15 +14,9 @@ from vertebra._vertebra import (
     VectorBatchView,
     VectorCache,
     decode_gemini_embed_grpc_frame_to_batch,
-    encode_gemini_embed_grpc_response_frame,
 )
 from vertebra.embeddings._base import Embedder, EmbeddingError
-from vertebra.extensions.grpc import (
-    GrpcServiceRegistry,
-    decode_lpm_frames,
-    encode_lpm_frame,
-    grpc_method,
-)
+from vertebra.utils.grpc import decode_lpm_frames, encode_lpm_frame
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 
 if TYPE_CHECKING:
@@ -32,7 +26,6 @@ __all__ = (
     "RemoteEmbedRequest",
     "RemoteEmbedResponse",
     "RemoteEmbedder",
-    "create_embedding_grpc_service",
 )
 
 
@@ -181,23 +174,3 @@ class RemoteEmbedder(Embedder):
                     exc.close()
 
         return await asyncio.to_thread(_sync_send)
-
-
-def create_embedding_grpc_service(embedder: Embedder) -> GrpcServiceRegistry:
-    """Create a `GrpcServiceRegistry` exposing `/vertebra.EmbeddingService/BatchEmbed`."""
-    registry = GrpcServiceRegistry()
-
-    @grpc_method(service="EmbeddingService", package="vertebra", name="BatchEmbed")
-    async def batch_embed(req: RemoteEmbedRequest) -> RemoteEmbedResponse:
-        batch = await embedder.embed_many(req.texts, task=req.task, titles=req.titles)
-        if req.dimensions > 0 and req.dimensions < batch.dimensions:
-            batch = batch.truncate(req.dimensions, normalize=True)
-        packed_frame = encode_gemini_embed_grpc_response_frame(batch)
-        return RemoteEmbedResponse(
-            packed_frame=packed_frame,
-            count=batch.count,
-            dimensions=batch.dimensions,
-        )
-
-    registry.register(batch_embed)
-    return registry

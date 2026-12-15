@@ -42,7 +42,6 @@ if TYPE_CHECKING:
         RemoteEmbedder,
         RemoteEmbedRequest,
         RemoteEmbedResponse,
-        create_embedding_grpc_service,
     )
 
 __all__ = (
@@ -70,7 +69,6 @@ __all__ = (
     "VectorCache",
     "VectorView",
     "VertexEmbedder",
-    "create_embedding_grpc_service",
     "get_model_spec",
     "list_model_specs",
 )
@@ -110,7 +108,6 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "VectorCache": ("vertebra.embeddings._base", "VectorCache"),
     "VectorView": ("vertebra.embeddings._base", "VectorView"),
     "VertexEmbedder": ("vertebra.embeddings._google", "VertexEmbedder"),
-    "create_embedding_grpc_service": ("vertebra.embeddings._remote", "create_embedding_grpc_service"),
     "get_model_spec": ("vertebra.embeddings._models", "get_model_spec"),
     "list_model_specs": ("vertebra.embeddings._models", "list_model_specs"),
 }

@@ -13,6 +13,9 @@ generated:
   by: flow/0.28.0
   at: "2026-11-12T01:15:00Z"
 verified:
+- by: agent:executor
+  at: "2026-12-15T14:50:00Z"
+  commit: "0e7787446"
 - by: agent:flow-executor
   at: "2026-12-13T16:35:13Z"
   commit: d033c298
@@ -164,6 +167,12 @@ sources:
 - id: pg-core
   resource: repo:src/py/vertebra/db/adapters/postgres/core.py::PostgreSQLCore
   title: PostgreSQL native JSONB and PGCOPY codec bindings
+- id: core-tls
+  resource: repo:src/rs/vertebra-core/src/tls.rs::TlsProfile
+  title: TlsProfile protocol versions and Strict key exchange group selection
+- id: cargo-lock
+  resource: repo:src/rs/Cargo.lock
+  title: Pinned rustls 0.23.49 and aws-lc-rs 1.20.0 versions
 ---
 
 # Database Driver Limitations
@@ -230,7 +239,7 @@ DuckDB release medians on arm64 macOS use 50 warmups and 500 iterations per case
 
 ## TLS Profile Limitations
 
-- `TlsProfile::Strict` (`tls_profile="strict"`, `VERTEBRA_TLS_PROFILE=strict`) restricts protocol version to TLS 1.3 and key exchange groups to `X25519MLKEM768` then `SECP384R1`. `SecP384r1MLKEM1024` is not yet exposed by `rustls` 0.23.48 (`aws-lc-rs`). Cipher suites and signature algorithms remain at the `aws-lc-rs` defaults (TLS 1.3 AES-128-GCM and ChaCha20-Poly1305 stay enabled).
+- `TlsProfile::Strict` (`tls_profile="strict"`, `VERTEBRA_TLS_PROFILE=strict`) restricts protocol version to TLS 1.3 and key exchange groups to `X25519MLKEM768` then `SECP384R1` [^core-tls]. `rustls` 0.23.49 (`aws-lc-rs` 1.20.0, pinned in `src/rs/Cargo.lock` [^cargo-lock]) exposes `SECP384R1MLKEM1024` (`0x11ed`) in `aws_lc_rs::kx_group` and `ALL_KX_GROUPS`, though `DEFAULT_KX_GROUPS` omits it, upstream `NamedGroup::post_quantum_secure()` omits it despite `NamedGroup::rank()` returning `0`, and `Hybrid::fips()` checks `classical.fips()` because `post_quantum_first` is `false`. Neither `TlsProfile::Strict` nor `TlsProfile::Compatible` offers `SECP384R1MLKEM1024`. Cipher suites and signature algorithms remain at the `aws-lc-rs` defaults (TLS 1.3 AES-128-GCM and ChaCha20-Poly1305 stay enabled).
 - MySQL/MariaDB (`mysql_async`) and Oracle (`oracledb`) raise a configuration error for `tls_profile="strict"` because their wire crates construct TLS internally without hooks for protocol versions or key exchange groups.
 - SQL Server (`tiberius`) only supports `tls_profile="strict"` with `encryption="strict"` (pre-login TLS) or a Cloud SQL connector endpoint.
 - BigQuery, Spanner, object storage, and outbound HTTPS clients (`reqwest`, `tonic`) are not covered by `tls_profile` and keep their library defaults.
@@ -290,3 +299,5 @@ DuckDB release medians on arm64 macOS use 50 warmups and 500 iterations per case
 
 [^bson-depth]: `src/rs/vertebra-mongodb/src/bson_encode.rs::validate_raw_depth` checks raw values before materializing a scope.
 [^postgres-loop]: `src/rs/vertebra-postgres/src/cursor.rs::PersistentLoopReader` manages reads from the pooled connection.
+[^core-tls]: `src/rs/vertebra-core/src/tls.rs::TlsProfile`: `TlsProfile` protocol versions and `Strict` key exchange groups.
+[^cargo-lock]: `src/rs/Cargo.lock`: Pinned `rustls 0.23.49` and `aws-lc-rs 1.20.0` versions.

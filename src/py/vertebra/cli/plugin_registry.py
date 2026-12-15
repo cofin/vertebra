@@ -19,7 +19,7 @@ from vertebra.framework.app import Vertebra
 from vertebra.framework.plugins import CLIPlugin, CLIPluginProtocol
 from vertebra.server.realtime.sessions import collect_realtime_mounts, ingress_eligible_mounts
 from vertebra.server.routing.compiled import _is_loaded_instance
-from vertebra.utils.module_loader import import_optional, resolve_app
+from vertebra.utils.module_loader import ensure_module, import_optional, resolve_app
 from vertebra.utils.serializers import decode_json, encode_json
 from vertebra.utils.type_guards import is_coroutine_callable
 
@@ -59,6 +59,24 @@ _AUTODISCOVER_ATTRS: tuple[str, ...] = (
     "application",
     "create_app",
     "make_app",
+)
+
+_CLI_PLUGINS_GROUP = "vertebra.cli.plugins"
+_APP_CLI_PLUGIN_SPECS: tuple[tuple[str, str, str, str, str], ...] = (
+    (
+        "alchemy",
+        "vertebra.extensions.alchemy.native",
+        "AlchemyPlugin",
+        "vertebra.cli.alchemy",
+        "register_alchemy_cli",
+    ),
+    (
+        "sqlspec",
+        "vertebra.extensions.sqlspec.native",
+        "SQLSpecPlugin",
+        "vertebra.cli.sqlspec",
+        "register_sqlspec_cli",
+    ),
 )
 
 
@@ -327,12 +345,47 @@ def register_app_cli_plugins(cli_group: click.Group, app: Any) -> list[str]:
         plugin_id = id(plugin)
         if plugin_id in seen_ids:
             continue
+        handled = _register_builtin_app_cli_plugin(cli_group, plugin)
         hook = getattr(plugin, "on_cli_init", None)
         if callable(hook):
             seen_ids.add(plugin_id)
             hook(cli_group)
             activated.append(type(plugin).__name__)
+        elif handled:
+            seen_ids.add(plugin_id)
+            activated.append(type(plugin).__name__)
     return activated
+
+
+def _register_builtin_app_cli_plugin(cli_group: click.Group, plugin: Any) -> bool:
+    """Mount built-in CLI command groups for recognized application plugins."""
+    for ep_name, plugin_mod, plugin_cls_name, cli_mod, cli_attr in _APP_CLI_PLUGIN_SPECS:
+        if not _is_loaded_instance(plugin, plugin_mod, plugin_cls_name):
+            continue
+        registrar = _resolve_cli_plugin_entry_point(ep_name)
+        if registrar is None:
+            registrar = getattr(ensure_module(cli_mod), cli_attr)
+        registrar(cli_group)
+        return True
+    return False
+
+
+def _resolve_cli_plugin_entry_point(name: str) -> "Callable[[click.Group], Any] | None":
+    """Return a callable entry point for ``name`` in ``vertebra.cli.plugins``, if registered."""
+    try:
+        eps = importlib.metadata.entry_points(group=_CLI_PLUGINS_GROUP)
+    except ImportError:
+        return None
+    for ep in eps:
+        if ep.name != name:
+            continue
+        try:
+            loaded = ep.load()
+        except ImportError:
+            return None
+        if callable(loaded):
+            return cast("Callable[[click.Group], Any]", loaded)
+    return None
 
 
 def ensure_vertebra_integration(app: Any, *, native: bool = True) -> Any:

@@ -33,7 +33,6 @@ if TYPE_CHECKING:
         SpanExporter,
         TraceContext,
     )
-    from vertebra.telemetry.plugin import OpenSpanInfo, TelemetryConfig, TelemetryPlugin
 
 __all__ = (
     "CostTable",
@@ -51,13 +50,10 @@ __all__ = (
     "LogSink",
     "LoggingConfig",
     "ModelPricing",
-    "OpenSpanInfo",
     "RequestLoggingConfig",
     "SpanData",
     "SpanExporter",
     "SqlTracePropagator",
-    "TelemetryConfig",
-    "TelemetryPlugin",
     "TraceContext",
     "extract_w3c_trace_context",
     "inject_w3c_trace_context",
@@ -68,7 +64,6 @@ __lazy_modules__ = [
     "vertebra.telemetry.genai",
     "vertebra.telemetry.logger",
     "vertebra.telemetry.otel",
-    "vertebra.telemetry.plugin",
 ]
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
@@ -87,13 +82,10 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "LogSink": ("vertebra.telemetry.logger", "LogSink"),
     "LoggingConfig": ("vertebra.telemetry.logger", "LoggingConfig"),
     "ModelPricing": ("vertebra.telemetry.genai", "ModelPricing"),
-    "OpenSpanInfo": ("vertebra.telemetry.plugin", "OpenSpanInfo"),
     "RequestLoggingConfig": ("vertebra.telemetry.logger", "RequestLoggingConfig"),
     "SpanData": ("vertebra.telemetry.otel", "SpanData"),
     "SpanExporter": ("vertebra.telemetry.otel", "SpanExporter"),
     "SqlTracePropagator": ("vertebra.telemetry.db_propagation", "SqlTracePropagator"),
-    "TelemetryConfig": ("vertebra.telemetry.plugin", "TelemetryConfig"),
-    "TelemetryPlugin": ("vertebra.telemetry.plugin", "TelemetryPlugin"),
     "TraceContext": ("vertebra.telemetry.otel", "TraceContext"),
     "extract_w3c_trace_context": ("vertebra.telemetry.genai", "extract_w3c_trace_context"),
     "inject_w3c_trace_context": ("vertebra.telemetry.genai", "inject_w3c_trace_context"),

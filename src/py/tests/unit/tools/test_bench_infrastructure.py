@@ -243,10 +243,14 @@ def test_db_conformance_missing_engine_exits_two() -> None:
     assert "ENGINE is required: duckdb, mysql, mariadb, mssql, oracle" in proc.stderr
 
 
-def _ci_jobs() -> dict[str, Any]:
-    ci_data = yaml.safe_load((_REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
-    jobs: dict[str, Any] = ci_data["jobs"]
+def _workflow_jobs(filename: str) -> dict[str, Any]:
+    workflow_data = yaml.safe_load((_REPO_ROOT / ".github" / "workflows" / filename).read_text(encoding="utf-8"))
+    jobs: dict[str, Any] = workflow_data["jobs"]
     return jobs
+
+
+def _ci_jobs() -> dict[str, Any]:
+    return _workflow_jobs("ci.yml")
 
 
 def _python_env_inputs(job: dict[str, Any]) -> dict[str, Any]:
@@ -255,43 +259,87 @@ def _python_env_inputs(job: dict[str, Any]) -> dict[str, Any]:
     return inputs
 
 
+def _venv_cache_key(job: dict[str, Any]) -> str:
+    step = next(
+        step
+        for step in job["steps"]
+        if str(step.get("uses", "")).startswith(("actions/cache@", "actions/cache/restore@"))
+        and step.get("with", {}).get("path") == ".venv"
+    )
+    return str(step["with"]["key"])
+
+
 @pytest.mark.parametrize(
-    "job", ["test-python", "verify-wheels", "postgres-conformance", "test-db-conformance", "conformance-oracle"]
+    ("job", "required_upstream"),
+    [
+        ("canary-python", "needs.build-native-canary.result == 'success'"),
+        ("build-native-matrix", "needs.canary-python.result == 'success'"),
+        ("test-python-matrix", "needs.build-native-matrix.result == 'success'"),
+        ("verify-wheels", "needs.build-native-canary.result == 'success'"),
+        ("postgres-conformance", "needs.build-native-canary.result == 'success'"),
+        ("test-db-conformance", "needs.build-native-canary.result == 'success'"),
+        ("conformance-oracle", "needs.build-native-canary.result == 'success'"),
+    ],
 )
-def test_ci_jobs_behind_build_native_state_their_own_status_check(job: str) -> None:
-    """A job behind ``build-native`` still runs when a lint job that ``build-native`` tolerates is skipped.
+def test_ci_jobs_behind_build_native_state_their_own_status_check(job: str, required_upstream: str) -> None:
+    """Jobs behind native build stages check their upstream result explicitly when lint jobs are skipped.
 
     GitHub skips a job without a status function whenever any job up its ``needs`` chain was skipped,
     even when the job it needs directly succeeded.
     """
     condition = _ci_jobs()[job]["if"]
     assert "!cancelled()" in condition
-    assert "needs.build-native.result == 'success'" in condition
+    assert required_upstream in condition
 
 
-@pytest.mark.parametrize("job", ["test-python", "test-db-conformance"])
-def test_ci_matrix_jobs_restore_the_uv_cache_that_build_native_saves(job: str) -> None:
-    """Matrix jobs pass the cache inputs ``build-native`` saves under and never save their own cache.
+@pytest.mark.parametrize(
+    "guard",
+    [
+        "!contains(needs.*.result, 'failure')",
+        "!contains(needs.*.result, 'cancelled')",
+    ],
+)
+def test_ci_cleanup_artifacts_skips_failed_or_cancelled_runs(guard: str) -> None:
+    """Keep ephemeral wheel artifacts when a job fails so failed jobs can be rerun."""
+    condition = str(_ci_jobs()["cleanup-artifacts"]["if"])
+    assert guard in condition
 
-    The uv cache key includes the prune and Python-toolchain settings. A job with different settings
-    misses the cache and rebuilds every dependency that has no free-threaded wheel.
-    """
+
+@pytest.mark.parametrize(
+    ("producer", "consumer"),
+    [
+        ("build-native-canary", "canary-python"),
+        ("build-native-canary", "postgres-conformance"),
+        ("build-native-canary", "test-db-conformance"),
+        ("build-native-canary", "conformance-oracle"),
+        ("build-native-matrix", "test-python-matrix"),
+    ],
+)
+def test_ci_matrix_jobs_restore_the_uv_cache_that_build_native_saves(producer: str, consumer: str) -> None:
+    """Downstream test and conformance jobs restore the exact lockfile-keyed ``.venv`` cached by native builds."""
     jobs = _ci_jobs()
-    saved = _python_env_inputs(jobs["build-native"])
-    restored = _python_env_inputs(jobs[job])
-    assert restored["python-version"] == saved["python-version"]
-    assert restored["cache-python"] == saved["cache-python"]
-    assert restored["prune-cache"] == saved["prune-cache"]
-    assert restored["save-cache"] is False
+    saved_env = _python_env_inputs(jobs[producer])
+    restored_env = _python_env_inputs(jobs[consumer])
+    assert restored_env["python-version"] == saved_env["python-version"]
+    assert saved_env["enable-cache"] is False
+    assert restored_env["enable-cache"] is False
+    assert restored_env["save-cache"] is False
+    assert _venv_cache_key(jobs[consumer]) == _venv_cache_key(jobs[producer])
 
 
-@pytest.mark.parametrize("job", ["test-rust", "test-rust-macos"])
-def test_ci_rust_test_jobs_provision_embedded_pyo3_python_dependencies(job: str) -> None:
+@pytest.mark.parametrize(
+    ("workflow", "job"),
+    [
+        ("ci.yml", "test-rust"),
+        ("ci-full.yml", "test-rust-macos"),
+    ],
+)
+def test_ci_rust_test_jobs_provision_embedded_pyo3_python_dependencies(workflow: str, job: str) -> None:
     """Rust test jobs provision the Python packages imported by embedded PyO3 tests."""
     step = next(
         step
-        for step in _ci_jobs()[job]["steps"]
-        if step.get("name") == "Provision Python runtime for embedded PyO3 tests"
+        for step in _workflow_jobs(workflow)[job]["steps"]
+        if str(step.get("name", "")).startswith("Provision Python runtime")
     )
     run_cmd = str(step["run"])
     assert '"msgspec>=0.23.0"' in run_cmd
@@ -315,11 +363,13 @@ def _extract_release_manifest_script() -> str:
 
 
 def test_release_workflow_guards_sdist_pypi_and_git_pins() -> None:
-    """Verify release.yaml includes valkey sdist, release-only PyPI upload, and manifest validation."""
+    """Verify release.yaml includes canary + grouped wheel builds, valkey sdist, release-only PyPI upload, and manifest checks."""
     release_data = yaml.safe_load((_REPO_ROOT / ".github" / "workflows" / "release.yaml").read_text(encoding="utf-8"))
     jobs = release_data["jobs"]
 
+    assert "validate_release_manifest" in jobs["build_core_canary"]["needs"]
     assert "validate_release_manifest" in jobs["build_wheels"]["needs"]
+    assert "build_core_canary" in jobs["build_wheels"]["needs"]
     assert "validate_release_manifest" in jobs["build_sdist"]["needs"]
     sdist_runs = "\n".join(str(step.get("run", "")) for step in jobs["build_sdist"]["steps"])
     assert "valkey" in sdist_runs
@@ -332,7 +382,22 @@ def test_release_workflow_guards_sdist_pypi_and_git_pins() -> None:
     assert "approve_release" in jobs["upload_release"]["needs"]
     assert "approve_release" in jobs["upload_pypi"]["needs"]
     assert jobs["upload_pypi"]["environment"]["name"] == "pypi"
-    wheel_packages = {entry["name"] for entry in jobs["build_wheels"]["strategy"]["matrix"]["package"]}
+
+    canary_dirs = {
+        str(step.get("with", {}).get("package-dir", ""))
+        for step in jobs["build_core_canary"]["steps"]
+        if str(step.get("uses", "")).startswith("pypa/cibuildwheel@")
+    }
+    wheel_packages: set[str] = set()
+    if "." in canary_dirs:
+        wheel_packages.add("core")
+    if "src/rs/vertebra-http" in canary_dirs:
+        wheel_packages.add("server")
+    for group in jobs["build_wheels"]["strategy"]["matrix"]["group"]:
+        for slot in ("p1_name", "p2_name", "p3_name", "p4_name"):
+            pkg_name = str(group.get(slot, "")).strip()
+            if pkg_name:
+                wheel_packages.add(pkg_name)
     upload_packages = set(jobs["upload_pypi"]["strategy"]["matrix"]["package"])
     assert upload_packages == wheel_packages
 
@@ -342,7 +407,7 @@ def test_release_workflow_guards_sdist_pypi_and_git_pins() -> None:
     bin_jobs = binaries_data["jobs"]
     assert "permissions" not in bin_jobs["build"]
     assert bin_jobs["upload_release"]["environment"] == "release"
-    assert bin_jobs["upload_release"]["if"] == "github.event_name == 'release'"
+    assert "github.event_name == 'release'" in str(bin_jobs["upload_release"]["if"])
     assert "build" in bin_jobs["upload_release"]["needs"]
 
 

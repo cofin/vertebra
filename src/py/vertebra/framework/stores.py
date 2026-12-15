@@ -1,24 +1,24 @@
 """Framework key-value stores with monotonic TTL, Valkey RESP3 caching, and Redis backing."""
 
+import importlib.metadata
 import inspect
 import sys
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import Callable, Mapping, Sequence
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, Self, cast, runtime_checkable
 
 from vertebra.cache import AsyncCacheStore
 from vertebra.cache.backends import ttl_seconds
 from vertebra.framework.di import Provider
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.store_utils import register_with_litestar_store
-from vertebra.utils.module_loader import ensure_module, lazy_exports
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
     from vertebra.db.adapters.valkey import AsyncValkeyDriver, ValkeyConfig
-    from vertebra.extensions.sqlalchemy.store import SQLAlchemyStore
-    from vertebra.extensions.sqlspec.store import SQLSpecStore
     from vertebra.framework.config import AppConfig
 
 __all__ = (
@@ -30,10 +30,11 @@ __all__ = (
     "MemoryStore",
     "NamespacedStore",
     "RedisStore",
-    "SQLAlchemyStore",
-    "SQLSpecStore",
     "StoresPlugin",
+    "TableBackedStoreProtocol",
     "ValkeyStore",
+    "register_store_factory",
+    "resolve_store_factory",
 )
 
 
@@ -86,6 +87,15 @@ class ExpirableStoreProtocol(KeyValueStoreProtocol, Protocol):
 
     async def delete_expired(self) -> int:
         """Delete expired entries and return the number of removed records."""
+        ...
+
+
+@runtime_checkable
+class TableBackedStoreProtocol(ExpirableStoreProtocol, Protocol):
+    """Structural protocol for table-backed key-value stores supporting schema creation."""
+
+    async def create_table(self) -> None:
+        """Create the backing database table and any expiration indexes if absent."""
         ...
 
 
@@ -594,10 +604,68 @@ class StoresPlugin(InitPlugin):
         return app_config
 
 
-_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    "SQLAlchemyStore": ("vertebra.extensions.sqlalchemy.store", "SQLAlchemyStore"),
-    "SQLSpecStore": ("vertebra.extensions.sqlspec.store", "SQLSpecStore"),
-}
+_STORE_FACTORY_GROUP = "vertebra.store_factories"
+_STORE_FACTORY_LOCK = threading.Lock()
+_STORE_FACTORIES: dict[str, Callable[..., TableBackedStoreProtocol]] = {}
+
+
+def register_store_factory(name: str, factory: Callable[..., TableBackedStoreProtocol]) -> None:
+    """Register a named factory returning a ``TableBackedStoreProtocol`` instance.
+
+    Args:
+        name: Registry key identifying the store backend (for example, ``"sqlspec"``).
+        factory: Callable constructing a ``TableBackedStoreProtocol`` instance.
+
+    Raises:
+        ValueError: When ``name`` is empty or ``factory`` is not callable.
+    """
+    normalized = name.strip()
+    if not normalized:
+        msg = "Store factory name must be a non-empty string"
+        raise ValueError(msg)
+    raw_factory: object = factory
+    if not callable(raw_factory):
+        msg = f"Store factory for {normalized!r} must be callable"
+        raise ValueError(msg)
+    with _STORE_FACTORY_LOCK:
+        _STORE_FACTORIES[normalized] = factory
+
+
+def resolve_store_factory(name: str) -> Callable[..., TableBackedStoreProtocol]:
+    """Resolve a registered store factory by name, falling back to entry points lazily.
+
+    Args:
+        name: Registry key identifying the store backend (for example, ``"sqlspec"``).
+
+    Returns:
+        Callable constructing a ``TableBackedStoreProtocol`` instance.
+
+    Raises:
+        ValueError: When ``name`` is empty or a discovered entry point is not callable.
+        LookupError: When no registered factory or matching entry point exists for ``name``.
+    """
+    normalized = name.strip()
+    if not normalized:
+        msg = "Store factory name must be a non-empty string"
+        raise ValueError(msg)
+    with _STORE_FACTORY_LOCK:
+        cached = _STORE_FACTORIES.get(normalized)
+    if cached is not None:
+        return cached
+
+    for entry_point in importlib.metadata.entry_points(group=_STORE_FACTORY_GROUP):
+        if entry_point.name != normalized:
+            continue
+        loaded = entry_point.load()
+        if not callable(loaded):
+            msg = f"Entry point {normalized!r} in {_STORE_FACTORY_GROUP!r} is not callable"
+            raise ValueError(msg)
+        factory = cast("Callable[..., TableBackedStoreProtocol]", loaded)
+        with _STORE_FACTORY_LOCK:
+            return _STORE_FACTORIES.setdefault(normalized, factory)
+
+    msg = f"Unknown store factory {normalized!r}"
+    raise LookupError(msg)
 
 
 def _register_stores() -> None:
@@ -614,12 +682,7 @@ def _register_stores() -> None:
         NamespacedStore,
     ):
         register_with_litestar_store(store_cls)
-    sqlspec_mod = sys.modules.get("vertebra.extensions.sqlspec.store")
-    sqlspec_cls = getattr(sqlspec_mod, "SQLSpecStore", None) if sqlspec_mod is not None else None
-    if isinstance(sqlspec_cls, type):
-        register_with_litestar_store(sqlspec_cls)
     _LITESTAR_STORES_REGISTERED = True
 
 
 _register_stores()
-__getattr__, __dir__ = lazy_exports(__name__, __all__, _LAZY_EXPORTS)

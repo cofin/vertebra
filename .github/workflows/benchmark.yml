@@ -7,8 +7,6 @@ on:
         description: 'Run full benchmark (not quick mode)'
         type: boolean
         default: false
-  release:
-    types: [published]
 
 concurrency:
   group: benchmark
@@ -43,13 +41,14 @@ jobs:
         uses: $/.github/actions/setup-python-env
         with:
           python-version: "3.12"
-          save-cache: true
+          enable-cache: false
+          save-cache: false
 
       - name: Install Rust and cache
         uses: $/.github/actions/setup-rust-build
         with:
-          shared-key: "vertebra-bench-release"
-          save-cache: "true"
+          shared-key: "vertebra-dev"
+          save-cache: "false"
           sccache-backend: ${{ vars.SCCACHE_BACKEND }}
           sccache-bucket: ${{ vars.SCCACHE_BUCKET }}
           sccache-endpoint: ${{ vars.SCCACHE_ENDPOINT }}

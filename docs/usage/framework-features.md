@@ -120,7 +120,7 @@ app = Vertebra(
 
 ## Key-Value Stores & Server-Side Sessions
 
-`KeyValueStoreProtocol` and `ExpirableStoreProtocol` (in `vertebra.framework.stores`) define `@runtime_checkable` async store contracts (`get`, `set`, `delete`, `delete_all`, `exists`, `expires_in`, and `delete_expired`). Built-in implementations include `MemoryStore`, `KeyValueStore`, `RedisStore`, `ValkeyStore`, `NamespacedStore`, standalone `SQLSpecStore` (zero `litestar` import), and standalone `SQLAlchemyStore` (zero `advanced_alchemy` or `litestar` import). See [Framework Extensions](extensions.md) for SQL-backed store setup.
+`KeyValueStoreProtocol` and `ExpirableStoreProtocol` (in `vertebra.framework.stores`) define `@runtime_checkable` async store contracts (`get`, `set`, `delete`, `delete_all`, `exists`, `expires_in`, and `delete_expired`). Built-in implementations include `MemoryStore`, `KeyValueStore`, `RedisStore`, `ValkeyStore`, and `NamespacedStore`, while SQL-backed `SQLSpecStore` (`vertebra.extensions.sqlspec`, zero `litestar` import) and `SQLAlchemyStore` (`vertebra.extensions.sqlalchemy`, zero `advanced_alchemy` or `litestar` import) live in their respective extensions. See [Framework Extensions](extensions.md) for SQL-backed store setup.
 
 Register `SessionPlugin(ServerSideSessionConfig(...))` alongside `StoresPlugin` to manage server-side HTTP sessions backed by any `KeyValueStoreProtocol`:
 
@@ -623,7 +623,7 @@ Pass built-in plugins directly to `Vertebra(plugins=[...])`:
 | `HTMXPlugin` | `vertebra.framework.frontend.htmx` | Provides request-scoped `HTMXRequest` injection alongside native `HTMXResponse` routes. |
 | `VitePlugin` | `vertebra.framework.frontend.vite` | Registers `ViteBridge` manifest resolution and HMR tag helpers in DI. |
 | `ZPagesPlugin` | `vertebra.server.platform` | Configures `ZPagesRegistry` (`/taskz`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`) and `LameDuckController`. |
-| `TelemetryPlugin` | `vertebra.telemetry` | Configures structured logging, request `TraceContext` spans, `SpanExporter`, and `GenAiRecorder`. |
+| `TelemetryPlugin` | `vertebra.framework.telemetry` | Configures structured logging, request `TraceContext` spans, `SpanExporter`, and `GenAiRecorder`. |
 | `GrpcPlugin` | `vertebra.extensions.grpc` | Registers `@grpc_method` handlers, native protobuf routes, and optional ASGI mounts. |
 | `AgentPlugin` | `vertebra.agent.plugin` | Mounts MCP, A2A, and SSE agent chat routes, tools, and discovery manifests. |
 | `CodegenPlugin` | `vertebra.build.codegen` | Integrates TypeScript, Zod, Valibot, OpenAPI, and Protobuf codegen with app routes. |

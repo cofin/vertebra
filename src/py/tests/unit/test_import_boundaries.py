@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.repo_meta
+
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _SRC_PY_ROOT = _REPO_ROOT / "src/py"
 _VERTEBRA_ROOT = _SRC_PY_ROOT / "vertebra"
@@ -74,42 +76,7 @@ _NEUTRAL_SERVER_PREFIXES: tuple[str, ...] = (
     "vertebra.server.loops",
     "vertebra.server.gil_audit",
 )
-_UPWARD_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("vertebra.utils.sync_tools", "server"),
-        ("vertebra.typing", "utils"),
-        ("vertebra.telemetry.logger", "server"),
-        ("vertebra.telemetry.plugin", "framework"),
-        ("vertebra.embeddings._broker", "server"),
-        ("vertebra.embeddings._remote", "extensions"),
-        ("vertebra.framework.stores", "extensions"),
-        ("vertebra.framework.security.sessions", "extensions"),
-        ("vertebra.framework.security.revocation", "extensions"),
-        ("vertebra.framework.security._refresh_stores", "extensions"),
-        ("vertebra.framework.frontend.vite", "build"),
-        ("vertebra.framework.frontend.static", "build"),
-        ("vertebra.framework.frontend.fragments", "build"),
-        ("vertebra.framework.frontend.inertia", "build"),
-        ("vertebra.framework.frontend.ssr", "build"),
-        ("vertebra.framework.frontend.dev", "build"),
-        ("vertebra.framework.openapi", "build"),
-        ("vertebra.server.worker.lifespan", "extensions"),
-        ("vertebra.agent.a2a.grpc_routes", "extensions"),
-        ("vertebra.agent.plugin", "extensions"),
-        ("vertebra.extensions.alchemy.cli", "cli"),
-        ("vertebra.extensions.litestar.cli", "cli"),
-        ("vertebra.extensions.litestar.cli", "supervisor"),
-        ("vertebra.extensions.sqlspec.cli", "cli"),
-        ("vertebra.framework.openapi", "server"),
-        ("vertebra.framework.queues", "server"),
-        ("vertebra.framework.queues._asgi", "server"),
-        ("vertebra.framework.queues.plugin", "server"),
-        ("vertebra.framework.email.plugin", "server"),
-        ("vertebra.framework.exceptions", "server"),
-        ("vertebra.framework.problem_details", "server"),
-        ("vertebra.server.protocols.asgi.ws_bridge", "framework"),
-    }
-)
+_UPWARD_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 
 
 @pytest.mark.parametrize("extension_name", _EXTENSION_HOSTS)

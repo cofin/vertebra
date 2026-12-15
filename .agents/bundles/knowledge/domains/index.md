@@ -19,6 +19,7 @@ Vertebra names classes, structs, and functions directly after their domain role 
 - [MCP Implementation Limitations](agent/mcp-limitations.md) — Per-process default store bounds, live-stream push limits, client protocol scope, mTLS header constraints, and host shims.
 - [Shared-Memory Vector Slabs, Cloud & SQL Embeddings, and Local Broker](agent/embeddings-and-vectors.md) — POSIX shared-memory vector slabs, zero-copy buffer views, cloud and SQL pushdown embedders, and the local embedding broker.
 - [Embeddings Limitations](agent/embeddings-limitations.md) — ADC OIDC audience limits, rejected credential modes, inbound vs. outbound auth boundaries, and loopback test coverage.
+- [Agent Providers, UI, and Workflow Limitations](agent/providers-ui-and-workflow-limitations.md) — Provider stream/tooling gaps, A2UI surface bounds, and workflow checkpoint durability limits.
 
 ## Server & Worker Runtime (`server/`)
 
@@ -39,6 +40,7 @@ Vertebra names classes, structs, and functions directly after their domain role 
 - [Standalone & Onefile Packaging and PGO Tooling](frontend/packaging-and-pgo.md) — Relocatable standalone staging, self-extracting onefile executables, wheel isolation, and contributor Rust/CPython PGO pipelines.
 - [WASM Plugin Host & Browser Bridge](frontend/wasm.md) — WebAssembly module validation, sandbox fuel policies, and the browser WASM client bridge.
 - [Client, Bundler, WASM, and Packaging Limitations](frontend/client-and-packaging-limitations.md) — Bundler entry and watch bounds, optional zstd compression, WASI network restrictions, WebMCP confirmation, and release manifest guards.
+- [TypeScript Client SDK Limitations](frontend/typescript-client-limitations.md) — Core client, ACP, live state, offline HLC outbox, Arrow, HTMX, Vite, and framework adapter gaps in `@vertebra/client`.
 
 ## Storage, Data, Telemetry & Extensions (`storage/`, `data/`, `telemetry/`, `extensions/`)
 
@@ -53,6 +55,7 @@ Vertebra names classes, structs, and functions directly after their domain role 
 - [Redis Native Driver Limitations](data/redis-limitations.md) — Dedicated pub/sub sockets, Cluster hash-tag rules, RESP3 client-tracking invalidations, and Unix socket constraints.
 - [Valkey Native Driver Limitations](data/valkey-limitations.md) — Dedicated pub/sub sockets, Valkey 9.0 hash expiration, Cluster hash-tag rules, and Unix socket constraints.
 - [Database Driver Limitations](data/database-driver-limitations.md) — Companion wheel loading, DuckDB benchmark packaging, queue store contracts, cloud IAM caveats, and Arrow IPC/adapter benchmarks.
+- [Rust Database Driver Crate Limitations](data/rust-driver-crate-limitations.md) — Wire-protocol, pooling, TLS (`rustls` 0.23.49 `SECP384R1MLKEM1024`), codec, and error-mapping limits across the nine native Rust driver crates.
 - [Google Cloud BigQuery & Spanner Native Drivers](data/gcp-bigquery-and-spanner-drivers.md) — Standalone free-threaded BigQuery and Spanner wheels, Arrow SHM framing, object-store staging, and agent tool providers.
 - [Native Pipelines, Change Feeds, Tenant Predicates & DataFusion](data/query-pipeline-cdc-and-tenancy.md) — Pipelined execution protocols, CDC change feeds, ANSI tenant predicates, and embedded DataFusion queries.
 - [Logging, Trace Context, SQL Trace Propagation & GenAI Metrics](telemetry/logging-tracing-and-genai.md) — Async Rust log core, W3C trace context, span export, SQL trace comments, GenAI metrics, and client telemetry.
@@ -64,7 +67,8 @@ Vertebra names classes, structs, and functions directly after their domain role 
 - [Advanced Alchemy & Cache Limitations](extensions/alchemy-limitations.md) — Process-local query caching, SHM cache key/value size bounds, missing invalidation rings, and Advanced Alchemy compatibility caveats.
 - [Oracle APEX, ORDS & 26ai Duality View Integration](extensions/oracle-apex.md) — APEX session auth handoff, reactive islands, offline HLC sync, federated queries, ORDS/Duality Views, and client integration.
 - [gRPC Services & Wire Framing](extensions/grpc.md) — Rust gRPC wire framing, service registration, status codes, and Protobuf schema generation.
+- [Codegen, gRPC, Oracle APEX, and Broker Limitations](extensions/codegen-grpc-apex-broker-limitations.md) — Operational limits and gaps across `build/codegen`, `extensions/grpc`, `extensions/apex`, and `extensions/broker`.
 
-## Unreviewed Areas
+## Audit Coverage
 
-- [Unreviewed Areas and Limitation Tracking](unreviewed-limitations.md) — Subsystems without a dedicated limitation review yet, tracked by GitHub issues `#427`–`#430`.
+- [Unreviewed Areas and Limitation Tracking](unreviewed-limitations.md) — Coverage index linking the completed limitation chapters across all previously unreviewed subsystems.

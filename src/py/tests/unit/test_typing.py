@@ -1197,6 +1197,7 @@ def _audit_package_tree(src_root: Path, package_dir: Path) -> list[str]:
     return _GcFalseAstAuditor(modules).audit()
 
 
+@pytest.mark.repo_meta
 def test_all_explicit_gc_false_structs_in_vertebra_are_strictly_acyclic() -> None:
     """Every explicit or inherited gc=False struct in src/py/vertebra/ must be frozen, non-generic, and acyclic."""
     src_root = Path(__file__).resolve().parents[2]

@@ -174,7 +174,7 @@ def run_loopback_pg(
     return port, thread, errors, srv
 
 
-def make_sync_client(port: int) -> SyncPostgresClient:
+def make_sync_client(port: int, *, connect_timeout: float = 5.0) -> SyncPostgresClient:
     """Create a loopback SyncPostgresClient for tests."""
     return SyncPostgresClient(
         user="postgres",
@@ -182,10 +182,11 @@ def make_sync_client(port: int) -> SyncPostgresClient:
         host="127.0.0.1",
         port=port,
         sslmode="disable",
+        connect_timeout=connect_timeout,
     )
 
 
-def make_async_client(port: int) -> AsyncPostgresClient:
+def make_async_client(port: int, *, connect_timeout: float = 5.0) -> AsyncPostgresClient:
     """Create a loopback AsyncPostgresClient for tests."""
     return AsyncPostgresClient(
         user="postgres",
@@ -193,10 +194,11 @@ def make_async_client(port: int) -> AsyncPostgresClient:
         host="127.0.0.1",
         port=port,
         sslmode="disable",
+        connect_timeout=connect_timeout,
     )
 
 
-CLIENT_FACTORIES: 'dict[Literal["sync", "async"], Callable[[int], Any]]' = {
+CLIENT_FACTORIES: 'dict[Literal["sync", "async"], Callable[..., Any]]' = {
     "sync": make_sync_client,
     "async": make_async_client,
 }

@@ -219,7 +219,8 @@ from vertebra.framework.sessions import (
     Session,
     SessionPlugin,
 )
-from vertebra.framework.stores import SQLAlchemyStore, SQLSpecStore
+from vertebra.extensions.sqlalchemy import SQLAlchemyStore
+from vertebra.extensions.sqlspec import SQLSpecStore
 
 session_config = ServerSideSessionConfig(
     secret="replace-with-32-byte-secret-key!",
@@ -245,8 +246,9 @@ app = Vertebra(
 ```
 
 For persistent key-value stores backing sessions, rate limits, or caches, replace
-Litestar's `Store` adapters with standalone `SQLSpecStore` or `SQLAlchemyStore`
-from `vertebra.framework.stores` (neither imports `litestar` or `advanced_alchemy`).
+Litestar's `Store` adapters with standalone `SQLSpecStore` (from
+`vertebra.extensions.sqlspec`) or `SQLAlchemyStore` (from
+`vertebra.extensions.sqlalchemy`); neither imports `litestar` or `advanced_alchemy`.
 
 ## Security, Auth, Data, and Ecosystem Plugins
 

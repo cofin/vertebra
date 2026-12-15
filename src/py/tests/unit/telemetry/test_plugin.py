@@ -10,13 +10,14 @@ from typing import Annotated, Any
 import msgspec
 import pytest
 
-import vertebra.telemetry.plugin as telemetry_plugin_module
+import vertebra.framework.telemetry as telemetry_plugin_module
 from vertebra._vertebra import Request as NativeRequest
 from vertebra._vertebra import Response as NativeResponse
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework import HTTPException, Vertebra
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import Dependency, TypeDependency
+from vertebra.framework.telemetry import OpenSpanInfo, TelemetryConfig, TelemetryPlugin
 from vertebra.server.dispatch.batch import BatchDispatchPlan, dispatch_batch, partition_batch
 from vertebra.server.dispatch.exceptions import apply_before_send_sync
 from vertebra.server.dispatch.handlers import compile_handler_spec
@@ -26,10 +27,7 @@ from vertebra.server.worker import Worker
 from vertebra.telemetry import (
     GenAiRecorder,
     LogHandler,
-    OpenSpanInfo,
     SpanExporter,
-    TelemetryConfig,
-    TelemetryPlugin,
     TraceContext,
 )
 from vertebra.telemetry.otel import DbPoolRecorder
@@ -220,7 +218,7 @@ def _leave_span_open_at(
 
     Free-threaded Python disables the native ``Request`` freelist, so allocator reuse of a
     dropped request's address is not guaranteed. Aliasing ``id`` only for the skipped request
-    inside ``vertebra.telemetry.plugin`` reproduces the address collision deterministically.
+    inside ``vertebra.framework.telemetry`` reproduces the address collision deterministically.
     """
     skipped = _route_request("GET", "/export", request_id=7, headers=[("traceparent", _SKIPPED_TRACEPARENT)])
     target_address = id(target)
@@ -785,7 +783,7 @@ def test_telemetry_plugin_default_does_not_import_opentelemetry() -> None:
     """Default ``TelemetryPlugin`` construction never imports ``opentelemetry``."""
     script = (
         "import sys; "
-        "from vertebra.telemetry import OpenSpanInfo, TelemetryConfig, TelemetryPlugin; "
+        "from vertebra.framework.telemetry import OpenSpanInfo, TelemetryConfig, TelemetryPlugin; "
         "p = TelemetryPlugin(TelemetryConfig()); "
         "assert 'opentelemetry' not in sys.modules; "
         "assert 'opentelemetry.trace' not in sys.modules; "

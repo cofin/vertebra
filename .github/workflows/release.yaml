@@ -4,6 +4,11 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      include_macos_x86_64:
+        description: Also build macOS x86_64 (Intel) wheels alongside arm64
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -123,10 +128,11 @@ jobs:
           compression-level: 6
           if-no-files-found: error
 
-  build_wheels:
-    name: Build ${{ matrix.package.name }} on ${{ matrix.platform.os }} (${{ matrix.platform.arch }})
+  build_core_canary:
+    name: Build core canary on ${{ matrix.platform.os }} (${{ matrix.platform.arch }})
     needs: [validate_release_manifest, build_ts]
     runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -136,94 +142,29 @@ jobs:
           - os: ubuntu-24.04-arm
             arch: aarch64
           - os: macos-latest
-            arch: "x86_64 arm64"
+            arch: arm64
           - os: windows-latest
             arch: AMD64
-        package:
-          - name: core
-            path: .
-            module: vertebra._vertebra
-            exports: ArrowCursor DatabaseError
-          - name: bigquery
-            path: src/rs/vertebra-bigquery
-            module: vertebra._bigquery
-            exports: SyncBigQueryClient AsyncBigQueryClient
-          - name: bundler
-            path: src/rs/vertebra-bundler
-            module: vertebra._bundler
-            exports: Bundler BundleConfig minify_css
-          - name: databricks
-            path: src/rs/vertebra-databricks
-            module: vertebra._databricks
-            exports: SyncDatabricksClient AsyncDatabricksClient SyncDatabricksCursor AsyncDatabricksCursor
-          - name: db2
-            path: src/rs/vertebra-db2
-            module: vertebra._db2
-            exports: SyncDB2Client AsyncDB2Client SyncDB2Pool AsyncDB2Pool
-          - name: duckdb
-            path: src/rs/vertebra-duckdb
-            module: vertebra._duckdb
-            exports: SyncDuckDBClient AsyncDuckDBClient
-          - name: mongodb
-            path: src/rs/vertebra-mongodb
-            module: vertebra._mongodb
-            exports: SyncMongoDBClient AsyncMongoDBClient SyncMongoDBCursor AsyncMongoDBCursor
-          - name: mssql
-            path: src/rs/vertebra-mssql
-            module: vertebra._mssql
-            exports: SyncMSSQLClient AsyncMSSQLClient
-          - name: mysql
-            path: src/rs/vertebra-mysql
-            module: vertebra._mysql
-            exports: SyncMySQLClient AsyncMySQLClient
-          - name: oracle
-            path: src/rs/vertebra-oracle
-            module: vertebra._oracle
-            exports: SyncOracleClient AsyncOracleClient SyncOraclePool AsyncOraclePool
-          - name: postgres
-            path: src/rs/vertebra-postgres
-            module: vertebra._postgres
-            exports: SyncPostgresClient AsyncPostgresClient SyncPostgresPool AsyncPostgresPool SyncPostgresPortal AsyncPostgresPortal SyncPostgresArrowStream AsyncPostgresArrowStream SyncPostgresCopyOut SyncPostgresCopyIn AsyncPostgresCopyOut AsyncPostgresCopyIn AsyncPostgresListener AsyncPostgresReplication
-          - name: redis
-            path: src/rs/vertebra-redis
-            module: vertebra._redis
-            exports: SyncRedisClient AsyncRedisClient SyncRedisPipeline AsyncRedisPipeline SyncRedisListener AsyncRedisListener
-          - name: spanner
-            path: src/rs/vertebra-spanner
-            module: vertebra._spanner
-            exports: SyncSpannerClient AsyncSpannerClient
-          - name: sqlite
-            path: src/rs/vertebra-sqlite
-            module: vertebra._sqlite
-            exports: SyncSQLiteClient AsyncSQLiteClient
-          - name: storage
-            path: src/rs/vertebra-storage
-            module: vertebra._storage
-            exports: SyncObjectStore AsyncObjectStore
-          - name: sybase
-            path: src/rs/vertebra-sybase
-            module: vertebra._sybase
-            exports: SyncSybaseClient AsyncSybaseClient
-          - name: valkey
-            path: src/rs/vertebra-valkey
-            module: vertebra._valkey
-            exports: SyncValkeyClient AsyncValkeyClient SyncValkeyPipeline AsyncValkeyPipeline SyncValkeyListener AsyncValkeyListener
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
-
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
+      - name: Configure shared Cargo target directory (non-Linux)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=${RUNNER_TEMP}/cibw-target" >> "$GITHUB_ENV"
+
       - name: Setup Rust and registry cache
         uses: $/.github/actions/setup-rust-build
         with:
-          targets: ${{ runner.os == 'macOS' && 'x86_64-apple-darwin,aarch64-apple-darwin' || '' }}
+          targets: ${{ runner.os == 'macOS' && (inputs.include_macos_x86_64 && 'x86_64-apple-darwin,aarch64-apple-darwin' || 'aarch64-apple-darwin') || '' }}
           shared-key: "vertebra-release-registry"
           cache-targets: "false"
-          save-cache: ${{ matrix.package.name == 'core' }}
+          save-cache: "true"
           enable-fast-linker: "false"
           sccache-backend: ${{ vars.SCCACHE_BACKEND }}
           sccache-bucket: ${{ vars.SCCACHE_BUCKET }}
@@ -231,7 +172,6 @@ jobs:
           sccache-region: ${{ vars.SCCACHE_REGION || 'auto' }}
 
       - name: Download prebuilt TypeScript client bundle
-        if: matrix.package.name == 'core'
         uses: actions/download-artifact@v8
         with:
           name: release-ts-bundle
@@ -249,9 +189,244 @@ jobs:
           restore-keys: |
             cibw-cargo-${{ matrix.platform.arch }}-
 
-      - name: Prepare Linux container cargo cache directory
+      - name: Prepare Linux container build cache directories
         if: runner.os == 'Linux'
-        run: mkdir -p "${{ runner.temp }}/cibw-cargo/registry" "${{ runner.temp }}/cibw-cargo/git"
+        run: |
+          mkdir -p \
+            "$RUNNER_TEMP/cibw-cargo/registry" \
+            "$RUNNER_TEMP/cibw-cargo/git" \
+            "$RUNNER_TEMP/cibw-cargo/bin" \
+            "$RUNNER_TEMP/cibw-rustup" \
+            "$RUNNER_TEMP/cibw-target" \
+            "$RUNNER_TEMP/cibw-bin"
+          if [ -n "${RUSTC_WRAPPER:-}" ] && command -v sccache >/dev/null 2>&1; then
+            sccache_bin="$(command -v sccache)"
+            if ! ldd "$sccache_bin" 2>&1 | grep -q 'libc.so'; then
+              cp "$sccache_bin" "$RUNNER_TEMP/cibw-bin/sccache"
+              chmod +x "$RUNNER_TEMP/cibw-bin/sccache"
+            else
+              echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+            fi
+          fi
+
+      - name: Install uv
+        uses: $/.github/actions/setup-python-env
+        with:
+          python-version: "3.12"
+          save-cache: false
+
+      - name: Build core wheels
+        uses: pypa/cibuildwheel@v4.3.5
+        with:
+          package-dir: .
+          output-dir: wheelhouse
+        env:
+          CIBW_BUILD: "cp312-* cp313-* cp314-* cp314t-* cp315-* cp315t-*"
+          CIBW_SKIP: "*-musllinux_*"
+          CIBW_ARCHS_MACOS: ${{ inputs.include_macos_x86_64 && 'x86_64 arm64' || 'arm64' }}
+          CIBW_ARCHS_LINUX: ${{ matrix.platform.arch }}
+          CIBW_ARCHS_WINDOWS: ${{ matrix.platform.arch }}
+          CIBW_CONTAINER_ENGINE_LINUX: "docker; create_args: -v ${{ runner.temp }}/cibw-cargo/registry:/root/.cargo/registry -v ${{ runner.temp }}/cibw-cargo/git:/root/.cargo/git -v ${{ runner.temp }}/cibw-cargo/bin:/root/.cargo/bin -v ${{ runner.temp }}/cibw-rustup:/root/.rustup -v ${{ runner.temp }}/cibw-target:/tmp/cibw-target -v ${{ runner.temp }}/cibw-bin:/tmp/cibw-bin"
+          CIBW_BEFORE_ALL_LINUX: >-
+            ([ -x /root/.cargo/bin/cargo ] || curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable)
+            && (command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh)
+            && uv python install 3.12 3.13 3.14 3.14t 3.15 3.15t
+          CIBW_ENVIRONMENT_LINUX: 'PATH="/tmp/cibw-bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="/tmp/cibw-target" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0"'
+          CIBW_ENVIRONMENT_PASS_LINUX: "RUSTC_WRAPPER AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_KEY_PREFIX SCCACHE_GCS_BUCKET SCCACHE_GCS_KEY_PREFIX SCCACHE_GCS_RW_MODE"
+          CIBW_BEFORE_BUILD: "python {package}/tools/scripts/build_server_binary.py build --repo-root {package}"
+          CIBW_BEFORE_BUILD_LINUX: "python {package}/tools/scripts/build_server_binary.py build --repo-root {package} --no-target-triple"
+          CIBW_BEFORE_BUILD_WINDOWS: "python {package}/tools/scripts/build_server_binary.py build --repo-root {package} --no-target-triple"
+          CIBW_REPAIR_WHEEL_COMMAND_LINUX: "python {package}/tools/scripts/build_server_binary.py repair --repo-root {package} -w {dest_dir} {wheel}"
+          CIBW_REPAIR_WHEEL_COMMAND_MACOS: "python {package}/tools/scripts/build_server_binary.py repair --repo-root {package} -w {dest_dir} {wheel}"
+          CIBW_TEST_COMMAND: >-
+            python -I -c "import importlib; module = importlib.import_module('vertebra._vertebra');
+            assert all(hasattr(module, name) for name in 'ArrowCursor DatabaseError'.split());
+            print(module.__file__)"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cibw-wheels-${{ matrix.platform.os }}-core
+          path: ./wheelhouse/*.whl
+          retention-days: 7
+          if-no-files-found: error
+
+  build_wheels:
+    name: Build ${{ matrix.group.name }} on ${{ matrix.platform.os }} (${{ matrix.platform.arch }})
+    needs: [validate_release_manifest, build_core_canary]
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - os: ubuntu-latest
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+          - os: macos-latest
+            arch: arm64
+          - os: windows-latest
+            arch: AMD64
+        group:
+          - name: duckdb
+            check_windows_postgres: false
+            p1_name: duckdb
+            p1_path: src/rs/vertebra-duckdb
+            p1_module: vertebra._duckdb
+            p1_exports: SyncDuckDBClient AsyncDuckDBClient
+            p2_name: ""
+            p2_path: ""
+            p2_module: ""
+            p2_exports: ""
+            p3_name: ""
+            p3_path: ""
+            p3_module: ""
+            p3_exports: ""
+            p4_name: ""
+            p4_path: ""
+            p4_module: ""
+            p4_exports: ""
+          - name: sql-core
+            check_windows_postgres: true
+            p1_name: postgres
+            p1_path: src/rs/vertebra-postgres
+            p1_module: vertebra._postgres
+            p1_exports: SyncPostgresClient AsyncPostgresClient SyncPostgresPool AsyncPostgresPool SyncPostgresPortal AsyncPostgresPortal SyncPostgresArrowStream AsyncPostgresArrowStream SyncPostgresCopyOut SyncPostgresCopyIn AsyncPostgresCopyOut AsyncPostgresCopyIn AsyncPostgresListener AsyncPostgresReplication
+            p2_name: mysql
+            p2_path: src/rs/vertebra-mysql
+            p2_module: vertebra._mysql
+            p2_exports: SyncMySQLClient AsyncMySQLClient
+            p3_name: mssql
+            p3_path: src/rs/vertebra-mssql
+            p3_module: vertebra._mssql
+            p3_exports: SyncMSSQLClient AsyncMSSQLClient
+            p4_name: sqlite
+            p4_path: src/rs/vertebra-sqlite
+            p4_module: vertebra._sqlite
+            p4_exports: SyncSQLiteClient AsyncSQLiteClient
+          - name: sql-enterprise
+            check_windows_postgres: false
+            p1_name: oracle
+            p1_path: src/rs/vertebra-oracle
+            p1_module: vertebra._oracle
+            p1_exports: SyncOracleClient AsyncOracleClient SyncOraclePool AsyncOraclePool
+            p2_name: db2
+            p2_path: src/rs/vertebra-db2
+            p2_module: vertebra._db2
+            p2_exports: SyncDB2Client AsyncDB2Client SyncDB2Pool AsyncDB2Pool
+            p3_name: sybase
+            p3_path: src/rs/vertebra-sybase
+            p3_module: vertebra._sybase
+            p3_exports: SyncSybaseClient AsyncSybaseClient
+            p4_name: ""
+            p4_path: ""
+            p4_module: ""
+            p4_exports: ""
+          - name: cloud-nosql
+            check_windows_postgres: false
+            p1_name: bigquery
+            p1_path: src/rs/vertebra-bigquery
+            p1_module: vertebra._bigquery
+            p1_exports: SyncBigQueryClient AsyncBigQueryClient
+            p2_name: spanner
+            p2_path: src/rs/vertebra-spanner
+            p2_module: vertebra._spanner
+            p2_exports: SyncSpannerClient AsyncSpannerClient
+            p3_name: databricks
+            p3_path: src/rs/vertebra-databricks
+            p3_module: vertebra._databricks
+            p3_exports: SyncDatabricksClient AsyncDatabricksClient SyncDatabricksCursor AsyncDatabricksCursor
+            p4_name: mongodb
+            p4_path: src/rs/vertebra-mongodb
+            p4_module: vertebra._mongodb
+            p4_exports: SyncMongoDBClient AsyncMongoDBClient SyncMongoDBCursor AsyncMongoDBCursor
+          - name: cache-runtime
+            check_windows_postgres: false
+            p1_name: redis
+            p1_path: src/rs/vertebra-redis
+            p1_module: vertebra._redis
+            p1_exports: SyncRedisClient AsyncRedisClient SyncRedisPipeline AsyncRedisPipeline SyncRedisListener AsyncRedisListener
+            p2_name: valkey
+            p2_path: src/rs/vertebra-valkey
+            p2_module: vertebra._valkey
+            p2_exports: SyncValkeyClient AsyncValkeyClient SyncValkeyPipeline AsyncValkeyPipeline SyncValkeyListener AsyncValkeyListener
+            p3_name: bundler
+            p3_path: src/rs/vertebra-bundler
+            p3_module: vertebra._bundler
+            p3_exports: Bundler BundleConfig minify_css
+            p4_name: storage
+            p4_path: src/rs/vertebra-storage
+            p4_module: vertebra._storage
+            p4_exports: SyncObjectStore AsyncObjectStore
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
+      CIBW_BUILD: "cp312-* cp313-* cp314-* cp314t-* cp315-* cp315t-*"
+      CIBW_SKIP: "*-musllinux_*"
+      CIBW_ARCHS_MACOS: ${{ inputs.include_macos_x86_64 && 'x86_64 arm64' || 'arm64' }}
+      CIBW_ARCHS_LINUX: ${{ matrix.platform.arch }}
+      CIBW_ARCHS_WINDOWS: ${{ matrix.platform.arch }}
+      CIBW_CONTAINER_ENGINE_LINUX: "docker; create_args: -v ${{ runner.temp }}/cibw-cargo/registry:/root/.cargo/registry -v ${{ runner.temp }}/cibw-cargo/git:/root/.cargo/git -v ${{ runner.temp }}/cibw-cargo/bin:/root/.cargo/bin -v ${{ runner.temp }}/cibw-rustup:/root/.rustup -v ${{ runner.temp }}/cibw-target:/tmp/cibw-target -v ${{ runner.temp }}/cibw-bin:/tmp/cibw-bin"
+      CIBW_BEFORE_ALL_LINUX: "([ -x /root/.cargo/bin/cargo ] || curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable)"
+      CIBW_ENVIRONMENT_LINUX: 'PATH="/tmp/cibw-bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="/tmp/cibw-target" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0"'
+      CIBW_ENVIRONMENT_PASS_LINUX: "RUSTC_WRAPPER AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_KEY_PREFIX SCCACHE_GCS_BUCKET SCCACHE_GCS_KEY_PREFIX SCCACHE_GCS_RW_MODE"
+      CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: "delvewheel repair --namespace-pkg vertebra -w {dest_dir} -v {wheel}"
+      CIBW_TEST_ENVIRONMENT: "PIP_NO_DEPS=1"
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Configure shared Cargo target directory (non-Linux)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=${RUNNER_TEMP}/cibw-target" >> "$GITHUB_ENV"
+
+      - name: Setup Rust and registry cache
+        uses: $/.github/actions/setup-rust-build
+        with:
+          targets: ${{ runner.os == 'macOS' && (inputs.include_macos_x86_64 && 'x86_64-apple-darwin,aarch64-apple-darwin' || 'aarch64-apple-darwin') || '' }}
+          shared-key: "vertebra-release-registry"
+          cache-targets: "false"
+          save-cache: "false"
+          enable-fast-linker: "false"
+          sccache-backend: ${{ vars.SCCACHE_BACKEND }}
+          sccache-bucket: ${{ vars.SCCACHE_BUCKET }}
+          sccache-endpoint: ${{ vars.SCCACHE_ENDPOINT }}
+          sccache-region: ${{ vars.SCCACHE_REGION || 'auto' }}
+
+      - name: Restore Linux Cargo registry cache
+        if: runner.os == 'Linux'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ runner.temp }}/cibw-cargo/registry/cache
+            ${{ runner.temp }}/cibw-cargo/registry/index
+            ${{ runner.temp }}/cibw-cargo/git/db
+          key: cibw-cargo-${{ matrix.platform.arch }}-${{ hashFiles('src/rs/Cargo.lock') }}
+          restore-keys: |
+            cibw-cargo-${{ matrix.platform.arch }}-
+
+      - name: Prepare Linux container build cache directories
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p \
+            "$RUNNER_TEMP/cibw-cargo/registry" \
+            "$RUNNER_TEMP/cibw-cargo/git" \
+            "$RUNNER_TEMP/cibw-cargo/bin" \
+            "$RUNNER_TEMP/cibw-rustup" \
+            "$RUNNER_TEMP/cibw-target" \
+            "$RUNNER_TEMP/cibw-bin"
+          if [ -n "${RUSTC_WRAPPER:-}" ] && command -v sccache >/dev/null 2>&1; then
+            sccache_bin="$(command -v sccache)"
+            if ! ldd "$sccache_bin" 2>&1 | grep -q 'libc.so'; then
+              cp "$sccache_bin" "$RUNNER_TEMP/cibw-bin/sccache"
+              chmod +x "$RUNNER_TEMP/cibw-bin/sccache"
+            else
+              echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+            fi
+          fi
 
       - name: Install uv
         uses: $/.github/actions/setup-python-env
@@ -260,60 +435,59 @@ jobs:
           save-cache: false
 
       - name: Check Windows MSVC targets for postgres
-        if: runner.os == 'Windows' && matrix.package.name == 'postgres'
+        if: runner.os == 'Windows' && matrix.group.check_windows_postgres
         run: cargo check --manifest-path src/rs/Cargo.toml -p vertebra-db -p vertebra-postgres --all-targets
 
-      - name: Build core wheel
-        if: matrix.package.name == 'core'
+      - name: Build ${{ matrix.group.p1_name }} wheels
         uses: pypa/cibuildwheel@v4.3.5
         with:
-          package-dir: ${{ matrix.package.path }}
+          package-dir: ${{ matrix.group.p1_path }}
+          output-dir: wheelhouse
         env:
-          CIBW_BUILD: "cp312-* cp313-* cp314-* cp314t-* cp315-* cp315t-*"
-          CIBW_SKIP: "*-musllinux_*"
-          CIBW_ARCHS_MACOS: ${{ matrix.platform.arch }}
-          CIBW_ARCHS_LINUX: ${{ matrix.platform.arch }}
-          CIBW_ARCHS_WINDOWS: ${{ matrix.platform.arch }}
-          CIBW_CONTAINER_ENGINE_LINUX: "docker; create_args: -v ${{ runner.temp }}/cibw-cargo/registry:/root/.cargo/registry -v ${{ runner.temp }}/cibw-cargo/git:/root/.cargo/git"
-          CIBW_BEFORE_ALL_LINUX: >-
-            curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable
-            && (command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh)
-            && uv python install 3.12 3.13 3.14 3.14t 3.15 3.15t
-          CIBW_ENVIRONMENT_LINUX: 'PATH="$HOME/.cargo/bin:$PATH" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0"'
-          CIBW_BEFORE_BUILD: "python {package}/tools/scripts/build_server_binary.py build --repo-root {package}"
-          CIBW_BEFORE_BUILD_LINUX: "python {package}/tools/scripts/build_server_binary.py build --repo-root {package} --no-target-triple"
-          CIBW_BEFORE_BUILD_WINDOWS: "python {package}/tools/scripts/build_server_binary.py build --repo-root {package} --no-target-triple"
-          CIBW_REPAIR_WHEEL_COMMAND_LINUX: "python {package}/tools/scripts/build_server_binary.py repair --repo-root {package} -w {dest_dir} {wheel}"
-          CIBW_REPAIR_WHEEL_COMMAND_MACOS: "python {package}/tools/scripts/build_server_binary.py repair --repo-root {package} -w {dest_dir} {wheel}"
           CIBW_TEST_COMMAND: >-
-            python -I -c "import importlib; module = importlib.import_module('${{ matrix.package.module }}');
-            assert all(hasattr(module, name) for name in '${{ matrix.package.exports }}'.split());
+            python -I -c "import importlib; module = importlib.import_module('${{ matrix.group.p1_module }}');
+            assert all(hasattr(module, name) for name in '${{ matrix.group.p1_exports }}'.split());
             print(module.__file__)"
 
-      - name: Build wheels
-        if: matrix.package.name != 'core'
+      - name: Build ${{ matrix.group.p2_name }} wheels
+        if: matrix.group.p2_name != ''
         uses: pypa/cibuildwheel@v4.3.5
         with:
-          package-dir: ${{ matrix.package.path }}
+          package-dir: ${{ matrix.group.p2_path }}
+          output-dir: wheelhouse
         env:
-          CIBW_BUILD: "cp312-* cp313-* cp314-* cp314t-* cp315-* cp315t-*"
-          CIBW_SKIP: "*-musllinux_*"
-          CIBW_ARCHS_MACOS: ${{ matrix.platform.arch }}
-          CIBW_ARCHS_LINUX: ${{ matrix.platform.arch }}
-          CIBW_ARCHS_WINDOWS: ${{ matrix.platform.arch }}
-          CIBW_CONTAINER_ENGINE_LINUX: "docker; create_args: -v ${{ runner.temp }}/cibw-cargo/registry:/root/.cargo/registry -v ${{ runner.temp }}/cibw-cargo/git:/root/.cargo/git"
-          CIBW_BEFORE_ALL_LINUX: "curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable"
-          CIBW_ENVIRONMENT_LINUX: 'PATH="$HOME/.cargo/bin:$PATH" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0"'
-          CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: "delvewheel repair --namespace-pkg vertebra -w {dest_dir} -v {wheel}"
-          CIBW_TEST_ENVIRONMENT: "PIP_NO_DEPS=1"
           CIBW_TEST_COMMAND: >-
-            python -I -c "import importlib; module = importlib.import_module('${{ matrix.package.module }}');
-            assert all(hasattr(module, name) for name in '${{ matrix.package.exports }}'.split());
+            python -I -c "import importlib; module = importlib.import_module('${{ matrix.group.p2_module }}');
+            assert all(hasattr(module, name) for name in '${{ matrix.group.p2_exports }}'.split());
+            print(module.__file__)"
+
+      - name: Build ${{ matrix.group.p3_name }} wheels
+        if: matrix.group.p3_name != ''
+        uses: pypa/cibuildwheel@v4.3.5
+        with:
+          package-dir: ${{ matrix.group.p3_path }}
+          output-dir: wheelhouse
+        env:
+          CIBW_TEST_COMMAND: >-
+            python -I -c "import importlib; module = importlib.import_module('${{ matrix.group.p3_module }}');
+            assert all(hasattr(module, name) for name in '${{ matrix.group.p3_exports }}'.split());
+            print(module.__file__)"
+
+      - name: Build ${{ matrix.group.p4_name }} wheels
+        if: matrix.group.p4_name != ''
+        uses: pypa/cibuildwheel@v4.3.5
+        with:
+          package-dir: ${{ matrix.group.p4_path }}
+          output-dir: wheelhouse
+        env:
+          CIBW_TEST_COMMAND: >-
+            python -I -c "import importlib; module = importlib.import_module('${{ matrix.group.p4_module }}');
+            assert all(hasattr(module, name) for name in '${{ matrix.group.p4_exports }}'.split());
             print(module.__file__)"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: cibw-wheels-${{ matrix.platform.os }}-${{ matrix.package.name }}-${{ strategy.job-index }}
+          name: cibw-wheels-${{ matrix.platform.os }}-${{ matrix.group.name }}
           path: ./wheelhouse/*.whl
           retention-days: 7
           if-no-files-found: error
@@ -351,7 +525,7 @@ jobs:
 
   test_wheels:
     name: Smoke test core and optional wheels on ${{ matrix.os }}
-    needs: [build_wheels, build_sdist]
+    needs: [build_core_canary, build_wheels, build_sdist]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -442,8 +616,8 @@ jobs:
                   "SyncPostgresArrowStream",
                   "AsyncPostgresArrowStream",
                   "SyncPostgresCopyOut",
-                  "SyncPostgresCopyIn",
                   "AsyncPostgresCopyOut",
+                  "SyncPostgresCopyIn",
                   "AsyncPostgresCopyIn",
                   "AsyncPostgresListener",
                   "AsyncPostgresReplication",
@@ -513,7 +687,7 @@ jobs:
 
   verify_dists:
     name: Check distribution metadata
-    needs: [build_wheels, build_sdist, test_wheels]
+    needs: [build_core_canary, build_wheels, build_sdist, test_wheels]
     runs-on: ubuntu-slim
     timeout-minutes: 25
     steps:
@@ -617,7 +791,7 @@ jobs:
     name: Publish vertebra-${{ matrix.package }} to PyPI
     needs: [verify_dists, approve_release]
     if: github.event_name == 'release'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -649,8 +823,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: cibw-wheels-*-${{ matrix.package }}-*
-          path: dist
+          pattern: cibw-wheels-*
+          path: wheels
           merge-multiple: true
 
       - uses: actions/download-artifact@v8
@@ -658,18 +832,27 @@ jobs:
           name: cibw-sdist
           path: sdist
 
-      - name: Stage package sdist
+      - name: Stage package wheels and sdist
         env:
           PACKAGE: ${{ matrix.package }}
         run: |
+          set -euo pipefail
           shopt -s nullglob
-          matches=(sdist/vertebra_"${PACKAGE}"-*.tar.gz sdist/vertebra-"${PACKAGE}"-*.tar.gz)
-          if [ "${#matches[@]}" -eq 0 ]; then
+          mkdir -p dist
+          wheel_matches=(wheels/vertebra_"${PACKAGE}"-*.whl)
+          if [ "${#wheel_matches[@]}" -eq 0 ]; then
+            echo "No wheels found for vertebra-${PACKAGE}" >&2
+            ls -la wheels >&2
+            exit 1
+          fi
+          cp "${wheel_matches[@]}" dist/
+          sdist_matches=(sdist/vertebra_"${PACKAGE}"-*.tar.gz sdist/vertebra-"${PACKAGE}"-*.tar.gz)
+          if [ "${#sdist_matches[@]}" -eq 0 ]; then
             echo "No sdist found for vertebra-${PACKAGE}" >&2
             ls -la sdist >&2
             exit 1
           fi
-          cp "${matches[@]}" dist/
+          cp "${sdist_matches[@]}" dist/
 
       - name: Publish vertebra-${{ matrix.package }} to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
