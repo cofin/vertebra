@@ -2,7 +2,7 @@
 
 import ast
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import msgspec
 import pytest
@@ -16,6 +16,7 @@ from vertebra.cli._convert import (
     convert_path,
     convert_source,
 )
+from vertebra.testing import SyncTestClient
 
 
 def test_report_models_are_frozen_and_msgspec_serializable() -> None:
@@ -390,11 +391,9 @@ def test_exceptions_configs_stores_testing_channels_alchemy_and_ecosystem_rewrit
 
 
 def test_unconvertible_constructs_are_flagged_and_never_dropped() -> None:
-    """All unconvertible Litestar imports and kwargs emit unconvertible diagnostics without dropping code."""
+    """All remaining unconvertible Litestar imports emit unconvertible diagnostics without dropping code."""
     source = (
         "from litestar import Controller, Litestar, websocket\n"
-        "from litestar.dto import DataclassDTO\n"
-        "from litestar.template.config import TemplateConfig\n"
         "from litestar.middleware.base import AbstractMiddleware, DefineMiddleware\n"
         "from litestar.handlers.websocket_handlers import WebsocketListener\n"
         "from litestar.security.jwt import JWTAuth, OAuth2PasswordBearerAuth\n"
@@ -403,27 +402,15 @@ def test_unconvertible_constructs_are_flagged_and_never_dropped() -> None:
         "\n"
         "class UserController(Controller):\n"
         "    path = '/users'\n"
-        "    dto = DataclassDTO\n"
-        "    return_dto = DataclassDTO\n"
-        "    request_class = object\n"
-        "    response_class = object\n"
         "\n"
         "app = Litestar(\n"
         "    route_handlers=[UserController],\n"
-        "    dto=DataclassDTO,\n"
-        "    return_dto=DataclassDTO,\n"
-        "    template_config=TemplateConfig,\n"
-        "    response_cache_config=object(),\n"
-        "    request_class=object,\n"
-        "    response_class=object,\n"
         ")\n"
     )
     converted, result = convert_source(source, path="unconvertible.py")
 
     assert "from vertebra import Controller, Vertebra" in converted
     assert "from litestar import websocket" in converted
-    assert "from litestar.dto import DataclassDTO" in converted
-    assert "from litestar.template.config import TemplateConfig" in converted
     assert "from litestar.middleware.base import AbstractMiddleware, DefineMiddleware" in converted
     assert "from litestar.handlers.websocket_handlers import WebsocketListener" in converted
     assert "from litestar.security.jwt import JWTAuth, OAuth2PasswordBearerAuth" in converted
@@ -432,10 +419,6 @@ def test_unconvertible_constructs_are_flagged_and_never_dropped() -> None:
 
     unconvertible_codes = {d.code for d in result.diagnostics if d.severity == "unconvertible"}
     assert unconvertible_codes == {
-        "VTB301",
-        "VTB302",
-        "VTB303",
-        "VTB304",
         "VTB305",
         "VTB306",
         "VTB307",
@@ -445,7 +428,7 @@ def test_unconvertible_constructs_are_flagged_and_never_dropped() -> None:
     ast.parse(converted)
 
 
-def test_warning_and_info_diagnostics_cover_hooks_state_reserved_params_and_status_codes() -> None:
+def test_warning_and_info_diagnostics_cover_state_reserved_params_and_status_codes() -> None:
     """All behavioral warnings and info diagnostics fire accurately without false positives."""
     source = (
         "from litestar import Litestar, State, delete, get, post\n"
@@ -488,7 +471,10 @@ def test_warning_and_info_diagnostics_cover_hooks_state_reserved_params_and_stat
     converted, result = convert_source(source, path="warnings.py")
 
     assert "from vertebra._vertebra import Response" in converted
-    assert "from litestar.response import File, Redirect, Stream, Template" in converted
+    assert "from litestar.response import File, Redirect, Stream" in converted
+    assert "before_request" not in converted
+    assert "after_request" not in converted
+    assert "after_response" not in converted
 
     by_code: dict[str, list[ConversionDiagnostic]] = {}
     for diag in result.diagnostics:
@@ -501,12 +487,12 @@ def test_warning_and_info_diagnostics_cover_hooks_state_reserved_params_and_stat
     assert len(by_code["VTB203"]) == 1
     assert len(by_code["VTB204"]) == 2
     assert len(by_code["VTB205"]) == 1
-    assert len(by_code["VTB206"]) == 3
+    assert "VTB206" not in by_code
     assert len(by_code["VTB207"]) == 1
     assert "state.db" in by_code["VTB207"][0].message
     assert len(by_code["VTB208"]) == 6
     assert len(by_code["VTB209"]) == 1
-    assert len(by_code["VTB210"]) == 4
+    assert len(by_code["VTB210"]) == 3
     ast.parse(converted)
 
 
@@ -733,7 +719,7 @@ def test_request_body_merges_into_existing_vertebra_import_and_inserts_when_abse
 def test_state_shadowing_and_plain_import_diagnostics() -> None:
     """Shadowed inner state params avoid false positives while plain unconvertible imports emit diagnostics."""
     source = (
-        "import litestar.dto\n"
+        "import litestar.security.jwt\n"
         "import litestar.status_codes\n"
         "from litestar import State, get\n"
         "\n"
@@ -747,7 +733,7 @@ def test_state_shadowing_and_plain_import_diagnostics() -> None:
 
     assert "from vertebra import State, get" in converted
     codes = {d.code for d in result.diagnostics}
-    assert "VTB301" in codes
+    assert "VTB307" in codes
     assert "VTB209" in codes
     assert "VTB207" not in codes
     ast.parse(converted)
@@ -814,3 +800,475 @@ def test_convert_litestar_testing_test_client_rewrites_to_sync_test_client(
     assert expected_import in converted
     assert expected_usage in converted
     ast.parse(converted)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_imports", "expected_call"),
+    [
+        (
+            "from litestar import Litestar, get\n"
+            "from litestar.config.response_cache import ResponseCacheConfig\n\n"
+            "@get('/items', cache=True)\n"
+            "async def items() -> dict[str, int]:\n"
+            "    return {'count': 1}\n\n"
+            "app = Litestar(\n"
+            "    route_handlers=[items],\n"
+            "    response_cache_config=ResponseCacheConfig(default_expiration=120, store='edge'),\n"
+            ")\n",
+            ("from vertebra import Vertebra, get", "from vertebra import ResponseCacheConfig"),
+            "response_cache_config=ResponseCacheConfig(default_expiration=120, store='edge')",
+        ),
+        (
+            "from litestar import Litestar, ResponseCacheConfig\n"
+            "from litestar.config.response_cache import default_cache_key_builder\n\n"
+            "app = Litestar(\n"
+            "    response_cache_config=ResponseCacheConfig(90, default_cache_key_builder, 'custom_cache'),\n"
+            ")\n",
+            ("from vertebra import ResponseCacheConfig, Vertebra", "from vertebra import default_cache_key_builder"),
+            "ResponseCacheConfig(default_expiration=90, key_builder=default_cache_key_builder, store='custom_cache')",
+        ),
+    ],
+)
+def test_response_cache_config_converts_without_warnings_or_errors(
+    source: str,
+    expected_imports: tuple[str, ...],
+    expected_call: str,
+) -> None:
+    """ResponseCacheConfig imports, positional args, and app wiring convert with zero diagnostics."""
+    converted, result = convert_source(source, path="cache_cfg.py")
+
+    assert result.changed is True
+    assert "VTB303" not in {d.code for d in result.diagnostics}
+    assert result.diagnostics == ()
+    for expected_import in expected_imports:
+        assert expected_import in converted
+    assert expected_call in converted
+    ast.parse(converted)
+
+
+def test_response_cache_config_converted_app_runs_with_sync_test_client() -> None:
+    """Converted app with response_cache_config runs on Vertebra and caches GET responses."""
+    source = (
+        "from litestar import Litestar, get\n"
+        "from litestar.config.response_cache import ResponseCacheConfig\n\n"
+        "calls = 0\n\n"
+        "@get('/counter', cache=True)\n"
+        "async def counter() -> dict[str, int]:\n"
+        "    global calls\n"
+        "    calls += 1\n"
+        "    return {'calls': calls}\n\n"
+        "app = Litestar(\n"
+        "    route_handlers=[counter],\n"
+        "    response_cache_config=ResponseCacheConfig(default_expiration=60, store='app_cache'),\n"
+        ")\n"
+    )
+    converted, result = convert_source(source, path="run_cache.py")
+    assert result.diagnostics == ()
+
+    namespace: dict[str, Any] = {}
+    exec(compile(converted, "run_cache.py", "exec"), namespace)
+    with SyncTestClient(namespace["app"]) as client:
+        first = client.get("/counter")
+        second = client.get("/counter")
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json() == {"calls": 1}
+    assert second.json() == {"calls": 1}
+
+
+@pytest.mark.parametrize(
+    ("layer_snippet", "expected_fragment"),
+    [
+        (
+            "app = Litestar(route_handlers=[ping], before_request=before_fn, after_request=after_fn)\n",
+            "middleware=[_vtb_hooks_middleware(before_request=before_fn, after_request=after_fn)]",
+        ),
+        (
+            "router = Router(path='/api', route_handlers=[ping], middleware=[existing_mw], before_request=before_fn)\n"
+            "app = Litestar(route_handlers=[router])\n",
+            "middleware=[existing_mw, _vtb_hooks_middleware(before_request=before_fn)]",
+        ),
+        (
+            "class PingController(Controller):\n"
+            "    path = '/ctrl'\n"
+            "    before_request = before_fn\n"
+            "    after_request = after_fn\n"
+            "    @get('/ping')\n"
+            "    def show(self) -> dict[str, str]:\n"
+            "        return {'ok': 'yes'}\n"
+            "app = Litestar(route_handlers=[PingController])\n",
+            "middleware = [_vtb_hooks_middleware(before_request=before_fn, after_request=after_fn)]",
+        ),
+        (
+            "@get('/direct', before_request=before_fn, after_request=after_fn)\n"
+            "async def direct() -> dict[str, str]:\n"
+            "    return {'ok': 'yes'}\n"
+            "app = Litestar(route_handlers=[direct])\n",
+            "middleware=[_vtb_hooks_middleware(before_request=before_fn, after_request=after_fn)]",
+        ),
+    ],
+)
+def test_request_lifecycle_hooks_translate_across_all_layers(
+    layer_snippet: str,
+    expected_fragment: str,
+) -> None:
+    """before_request and after_request hooks convert across app, router, controller, and route layers."""
+    source = (
+        "from litestar import Controller, Litestar, Router, get\n\n"
+        "def existing_mw(req, nxt):\n"
+        "    return nxt(req)\n\n"
+        "def before_fn(req):\n"
+        "    return None\n\n"
+        "def after_fn(resp):\n"
+        "    return resp\n\n"
+        "@get('/ping')\n"
+        "async def ping() -> dict[str, str]:\n"
+        "    return {'pong': 'ok'}\n\n"
+        f"{layer_snippet}"
+    )
+    converted, result = convert_source(source, path="hooks.py")
+
+    assert result.changed is True
+    assert expected_fragment in converted
+    assert "Litestar(" not in converted
+    assert all(d.code != "VTB206" for d in result.diagnostics)
+    assert all(d.severity in ("info",) for d in result.diagnostics)
+    ast.parse(converted)
+
+
+def test_request_lifecycle_hooks_converted_app_runs_sync_and_async_hooks() -> None:
+    """Converted sync and async before_request, after_request, and after_response hooks run via SyncTestClient."""
+    source = (
+        "from litestar import Litestar, Request, Response, get\n\n"
+        "events: list[str] = []\n\n"
+        "def check_gate(request: Request):\n"
+        "    if request.headers.get('x-deny') == '1':\n"
+        "        return {'denied': True}\n"
+        "    return None\n\n"
+        "async def tag_response(response: Response) -> Response:\n"
+        "    response.set_header('x-after-request', 'applied')\n"
+        "    return response\n\n"
+        "async def record_after(request: Request) -> None:\n"
+        "    events.append(request.path)\n\n"
+        "@get('/items')\n"
+        "async def list_items() -> dict[str, bool]:\n"
+        "    return {'ok': True}\n\n"
+        "app = Litestar(\n"
+        "    route_handlers=[list_items],\n"
+        "    before_request=check_gate,\n"
+        "    after_request=tag_response,\n"
+        "    after_response=record_after,\n"
+        ")\n"
+    )
+    converted, result = convert_source(source, path="run_hooks.py")
+    assert [d.code for d in result.diagnostics] == ["VTB104"]
+    assert result.diagnostics[0].severity == "info"
+
+    namespace: dict[str, Any] = {}
+    exec(compile(converted, "run_hooks.py", "exec"), namespace)
+    with SyncTestClient(namespace["app"]) as client:
+        ok_resp = client.get("/items")
+        denied_resp = client.get("/items", headers={"x-deny": "1"})
+
+    assert ok_resp.status_code == 200
+    assert ok_resp.json() == {"ok": True}
+    assert ok_resp.headers["x-after-request"] == "applied"
+    assert denied_resp.status_code == 200
+    assert denied_resp.json() == {"denied": True}
+    assert denied_resp.headers["x-after-request"] == "applied"
+    assert namespace["events"] == ["/items", "/items"]
+
+
+@pytest.mark.parametrize(
+    ("dto_import", "dto_base", "config_expr", "expected_snippets"),
+    [
+        (
+            "from litestar.dto import DTOConfig, MsgspecDTO",
+            "MsgspecDTO[User]",
+            "DTOConfig(exclude={'password'})",
+            ("class UserDTO(msgspec.Struct):", "id: int", "name: str"),
+        ),
+        (
+            "from litestar.dto import DTOConfig, DataclassDTO",
+            "DataclassDTO[User]",
+            "DTOConfig(include={'id', 'name'}, rename_fields={'name': 'full_name'})",
+            ("class UserDTO(msgspec.Struct):", "id: int", "name: str = msgspec.field(name='full_name')"),
+        ),
+        (
+            "from litestar.dto import DTOConfig, MsgspecDTO",
+            "MsgspecDTO[User]",
+            "DTOConfig(rename_strategy='camel', partial=True, forbid_unknown_fields=True)",
+            ("class UserDTO(msgspec.Struct, rename='camel', forbid_unknown_fields=True):", "id: int | None = None"),
+        ),
+    ],
+)
+def test_dto_subclasses_convert_to_msgspec_structs(
+    dto_import: str,
+    dto_base: str,
+    config_expr: str,
+    expected_snippets: tuple[str, ...],
+) -> None:
+    """MsgspecDTO and DataclassDTO subclasses convert into projected msgspec.Struct classes."""
+    source = (
+        "import msgspec\n"
+        "from litestar import Litestar, get\n"
+        f"{dto_import}\n\n"
+        "class User(msgspec.Struct):\n"
+        "    id: int\n"
+        "    name: str\n"
+        "    password: str\n\n"
+        f"class UserDTO({dto_base}):\n"
+        f"    config = {config_expr}\n\n"
+        "@get('/users', return_dto=UserDTO)\n"
+        "async def get_user() -> User:\n"
+        "    return User(id=1, name='Alice', password='secret')\n\n"
+        "app = Litestar(route_handlers=[get_user])\n"
+    )
+    converted, result = convert_source(source, path="dtos.py")
+
+    assert result.diagnostics == ()
+    assert "litestar.dto" not in converted
+    assert "return_dto=" not in converted
+    for snippet in expected_snippets:
+        assert snippet in converted
+    ast.parse(converted)
+
+
+def test_dto_create_read_and_dto_data_run_end_to_end_with_sync_test_client() -> None:
+    """Converted DTO create/read structs and DTOData parameters execute accurately on Vertebra."""
+    source = (
+        "from dataclasses import dataclass\n"
+        "from litestar import Litestar, get, post\n"
+        "from litestar.dto import DTOConfig, DTOData, DataclassDTO, MsgspecDTO\n\n"
+        "@dataclass\n"
+        "class User:\n"
+        "    id: int\n"
+        "    name: str\n"
+        "    password: str\n\n"
+        "class UserCreateDTO(DataclassDTO[User]):\n"
+        "    config = DTOConfig(exclude={'id'})\n\n"
+        "class UserReadDTO(DataclassDTO[User]):\n"
+        "    config = DTOConfig(exclude={'password'}, rename_fields={'name': 'full_name'})\n\n"
+        "@post('/users', dto=UserCreateDTO, return_dto=UserReadDTO, status_code=201)\n"
+        "async def create_user(data: DTOData[User]) -> User:\n"
+        "    return data.create_instance(id=42)\n\n"
+        "@get('/users', return_dto=UserReadDTO)\n"
+        "async def list_users() -> list[User]:\n"
+        "    return [User(id=1, name='Bob', password='hidden')]\n\n"
+        "app = Litestar(route_handlers=[create_user, list_users])\n"
+    )
+    converted, result = convert_source(source, path="run_dto.py")
+    assert result.diagnostics == ()
+    assert "RequestBody[UserCreateDTO]" in converted
+
+    namespace: dict[str, Any] = {}
+    exec(compile(converted, "run_dto.py", "exec"), namespace)
+    with SyncTestClient(namespace["app"]) as client:
+        created = client.post("/users", json={"name": "Alice", "password": "secret"})
+        listed = client.get("/users")
+
+    assert created.status_code == 201
+    assert created.json() == {"id": 42, "full_name": "Alice"}
+    assert listed.status_code == 200
+    assert listed.json() == [{"id": 1, "full_name": "Bob"}]
+
+
+def test_abstract_dto_subclass_emits_narrow_warning() -> None:
+    """Custom AbstractDTO subclass emits a narrow VTB301 warning instead of unconvertible."""
+    source = (
+        "from typing import Any\n"
+        "from litestar import Litestar, post\n"
+        "from litestar.dto import AbstractDTO\n\n"
+        "class CustomDTO(AbstractDTO[Any]):\n"
+        "    def decode_builtins(self, value: Any) -> Any:\n"
+        "        return value\n\n"
+        "@post('/custom', dto=CustomDTO, status_code=201)\n"
+        "async def handle(data: dict[str, Any]) -> dict[str, Any]:\n"
+        "    return data\n\n"
+        "app = Litestar(route_handlers=[handle])\n"
+    )
+    converted, result = convert_source(source, path="abstract_dto.py")
+
+    assert not any(d.severity == "unconvertible" for d in result.diagnostics)
+    vtb301 = [d for d in result.diagnostics if d.code == "VTB301"]
+    assert len(vtb301) >= 1
+    assert all(d.severity == "warning" for d in vtb301)
+    assert "dto=" not in converted
+    ast.parse(converted)
+
+
+def test_custom_request_and_response_classes_convert_and_run_via_sync_test_client() -> None:
+    """Custom Request and Response subclasses rewrite to composition wrappers, DI providers, and middleware."""
+    source = (
+        "from typing import Any\n"
+        "import msgspec\n"
+        "from litestar import Litestar, Request, Response, get\n\n"
+        "class TenantRequest(Request):\n"
+        "    @property\n"
+        "    def tenant_id(self) -> str:\n"
+        "        return self.headers.get('x-tenant', 'public')\n\n"
+        "class ApiResponse(Response):\n"
+        "    media_type = 'application/vnd.api+json'\n"
+        "    headers = {'x-api': 'v2'}\n\n"
+        "    def render(self, content: Any) -> bytes:\n"
+        "        return msgspec.json.encode({'data': content})\n\n"
+        "@get('/wrapped')\n"
+        "async def wrapped(request: TenantRequest) -> dict[str, str]:\n"
+        "    return {'tenant': request.tenant_id}\n\n"
+        "@get('/direct')\n"
+        "async def direct() -> ApiResponse:\n"
+        "    return ApiResponse({'status': 'ok'}, status_code=201)\n\n"
+        "app = Litestar(\n"
+        "    route_handlers=[wrapped, direct],\n"
+        "    request_class=TenantRequest,\n"
+        "    response_class=ApiResponse,\n"
+        ")\n"
+    )
+    converted, result = convert_source(source, path="custom_rr.py")
+
+    assert result.diagnostics == ()
+    assert "request_class=" not in converted
+    assert "response_class=" not in converted
+    assert "TypeDependency[TenantRequest]" in converted
+    assert "_provide_TenantRequest" in converted
+    assert "_vtb_response_class_middleware(ApiResponse)" in converted
+    ast.parse(converted)
+
+    namespace: dict[str, Any] = {}
+    exec(compile(converted, "custom_rr.py", "exec"), namespace)
+    with SyncTestClient(namespace["app"]) as client:
+        r_wrapped = client.get("/wrapped", headers={"x-tenant": "acme"})
+        r_direct = client.get("/direct")
+
+    assert r_wrapped.status_code == 200
+    assert r_wrapped.headers["content-type"] == "application/vnd.api+json"
+    assert r_wrapped.headers["x-api"] == "v2"
+    assert r_wrapped.json() == {"data": {"tenant": "acme"}}
+
+    assert r_direct.status_code == 201
+    assert r_direct.headers["content-type"] == "application/vnd.api+json"
+    assert r_direct.headers["x-api"] == "v2"
+    assert r_direct.json() == {"data": {"status": "ok"}}
+
+
+def test_template_config_and_template_response_convert_and_render_html(tmp_path: Path) -> None:
+    """TemplateConfig with JinjaTemplateEngine and Template responses render real Jinja2 HTML on Vertebra."""
+    tpl_file = tmp_path / "hello.html"
+    tpl_file.write_text("<h1>Hello {{ name }}</h1>", encoding="utf-8")
+
+    source = (
+        "from pathlib import Path\n"
+        "from litestar import Litestar, get\n"
+        "from litestar.contrib.jinja import JinjaTemplateEngine\n"
+        "from litestar.response import Template\n"
+        "from litestar.template.config import TemplateConfig\n\n"
+        "@get('/hello/{name:str}')\n"
+        "async def greet(name: str) -> Template:\n"
+        "    return Template(template_name='hello.html', context={'name': name})\n\n"
+        "@get('/inline')\n"
+        "async def inline_page() -> Template:\n"
+        "    return Template(template_str='<p>{{ msg }}</p>', context={'msg': 'hi'})\n\n"
+        "app = Litestar(\n"
+        "    route_handlers=[greet, inline_page],\n"
+        "    template_config=TemplateConfig(\n"
+        f"        directory=Path({str(tmp_path)!r}),\n"
+        "        engine=JinjaTemplateEngine,\n"
+        "    ),\n"
+        ")\n"
+    )
+    converted, result = convert_source(source, path="templates.py")
+
+    assert result.diagnostics == ()
+    assert "from jinja2 import Environment, FileSystemLoader" in converted
+    assert "template_config=" not in converted
+    assert "litestar" not in converted
+    assert "async def greet(name: str) -> Response:" in converted
+    ast.parse(converted)
+
+    namespace: dict[str, Any] = {}
+    exec(compile(converted, "templates.py", "exec"), namespace)
+    with SyncTestClient(namespace["app"]) as client:
+        r_file = client.get("/hello/Vertebra")
+        r_inline = client.get("/inline")
+
+    assert r_file.status_code == 200
+    assert "text/html" in r_file.headers["content-type"]
+    assert r_file.text == "<h1>Hello Vertebra</h1>"
+
+    assert r_inline.status_code == 200
+    assert "text/html" in r_inline.headers["content-type"]
+    assert r_inline.text == "<p>hi</p>"
+
+
+@pytest.mark.parametrize(
+    ("engine_import", "engine_name"),
+    [
+        ("from litestar.contrib.mako import MakoTemplateEngine", "MakoTemplateEngine"),
+        ("from litestar.contrib.minijinja import MiniJinjaTemplateEngine", "MiniJinjaTemplateEngine"),
+    ],
+)
+def test_non_jinja_template_engines_emit_narrow_warning(engine_import: str, engine_name: str) -> None:
+    """Mako and MiniJinja template engines emit narrow VTB302 warnings instead of unconvertible."""
+    source = (
+        "from litestar import Litestar\n"
+        f"{engine_import}\n"
+        "from litestar.template.config import TemplateConfig\n\n"
+        f"app = Litestar(template_config=TemplateConfig(directory='templates', engine={engine_name}))\n"
+    )
+    converted, result = convert_source(source, path="other_tpl.py")
+
+    assert not any(d.severity == "unconvertible" for d in result.diagnostics)
+    vtb302 = [d for d in result.diagnostics if d.code == "VTB302"]
+    assert len(vtb302) >= 1
+    assert all(d.severity == "warning" for d in vtb302)
+    assert "template_config=" not in converted
+    ast.parse(converted)
+
+
+def test_new_constructs_conversion_is_idempotent() -> None:
+    """Re-running convert_source on converted output using all new constructs yields zero changes."""
+    source = (
+        "import msgspec\n"
+        "from litestar import Litestar, Request, Response, get, post\n"
+        "from litestar.config.response_cache import ResponseCacheConfig\n"
+        "from litestar.contrib.jinja import JinjaTemplateEngine\n"
+        "from litestar.dto import DTOConfig, MsgspecDTO\n"
+        "from litestar.response import Template\n"
+        "from litestar.template.config import TemplateConfig\n\n"
+        "class Item(msgspec.Struct):\n"
+        "    id: int\n"
+        "    secret: str\n\n"
+        "class ItemReadDTO(MsgspecDTO[Item]):\n"
+        "    config = DTOConfig(exclude={'secret'})\n\n"
+        "class AppRequest(Request):\n"
+        "    @property\n"
+        "    def trace(self) -> str:\n"
+        "        return self.headers.get('x-trace', '')\n\n"
+        "class AppResponse(Response):\n"
+        "    media_type = 'application/json'\n\n"
+        "def before_hook(req: Request) -> None:\n"
+        "    return None\n\n"
+        "@get('/item', return_dto=ItemReadDTO, cache=True)\n"
+        "async def get_item(request: AppRequest) -> Item:\n"
+        "    return Item(id=1, secret='s')\n\n"
+        "@get('/page')\n"
+        "async def page() -> Template:\n"
+        "    return Template(template_str='<p>ok</p>')\n\n"
+        "app = Litestar(\n"
+        "    route_handlers=[get_item, page],\n"
+        "    response_cache_config=ResponseCacheConfig(default_expiration=30),\n"
+        "    before_request=before_hook,\n"
+        "    request_class=AppRequest,\n"
+        "    response_class=AppResponse,\n"
+        "    template_config=TemplateConfig(directory='templates', engine=JinjaTemplateEngine),\n"
+        ")\n"
+    )
+    first_out, first_res = convert_source(source, path="all_new.py")
+    assert first_res.changed is True
+    assert first_res.diagnostics == ()
+
+    second_out, second_res = convert_source(first_out, path="all_new.py")
+    assert second_out == first_out
+    assert second_res.changed is False
+    assert second_res.transforms_applied == 0
+    assert second_res.diff == ""

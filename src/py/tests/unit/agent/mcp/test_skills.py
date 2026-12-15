@@ -1238,11 +1238,19 @@ async def test_mcp_task_store_ttl_pruning_and_queue_service_dispatch_cancellatio
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("bad_url", ["sqlite:///local.db", "postgresql://user:pass@localhost/db", "not-a-url"])
-async def test_mcp_config_rejects_invalid_and_sql_cache_urls(bad_url: str) -> None:
-    """Verify MCPConfig raises ValueError for unsupported or SQL cache URL schemes."""
+@pytest.mark.parametrize("bad_url", ["ftp://example.com/cache", "not-a-url"])
+async def test_mcp_config_rejects_invalid_cache_urls(bad_url: str) -> None:
+    """Verify MCPConfig raises ValueError for unsupported cache URL schemes."""
     with pytest.raises(ValueError, match="Unsupported cache URL scheme"):
         MCPConfig(cache_url=bad_url)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("sql_url", ["sqlite:///local.db", "postgresql://user:pass@localhost/db"])
+async def test_mcp_config_accepts_sql_cache_urls(sql_url: str) -> None:
+    """Verify MCPConfig accepts SQL cache URL schemes supported by vertebra.cache."""
+    cfg = MCPConfig(cache_url=sql_url)
+    assert cfg.cache_url == sql_url
 
 
 @pytest.mark.anyio

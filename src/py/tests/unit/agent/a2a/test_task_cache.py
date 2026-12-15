@@ -30,11 +30,18 @@ def test_v1_binding_requires_atomic_storage() -> None:
         cache.close()
 
 
-@pytest.mark.parametrize("bad_url", ["sqlite:///local.db", "postgresql://user:pass@localhost/db", "not-a-url"])
-def test_a2a_config_rejects_invalid_and_sql_cache_urls(bad_url: str) -> None:
-    """Verify A2AConfig raises ValueError for unsupported or SQL cache URL schemes."""
+@pytest.mark.parametrize("bad_url", ["ftp://example.com/cache", "not-a-url"])
+def test_a2a_config_rejects_invalid_cache_urls(bad_url: str) -> None:
+    """Verify A2AConfig raises ValueError for unsupported cache URL schemes."""
     with pytest.raises(ValueError, match="Unsupported cache URL scheme"):
         A2AConfig(cache_url=bad_url)
+
+
+@pytest.mark.parametrize("sql_url", ["sqlite:///local.db", "postgresql://user:pass@localhost/db"])
+def test_a2a_config_accepts_sql_cache_urls(sql_url: str) -> None:
+    """Verify A2AConfig accepts SQL cache URL schemes supported by vertebra.cache."""
+    cfg = A2AConfig(cache_url=sql_url)
+    assert cfg.cache_url == sql_url
 
 
 @pytest.mark.anyio

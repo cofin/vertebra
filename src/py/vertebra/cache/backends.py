@@ -4,6 +4,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
 from vertebra.cache import keys as _keys
+from vertebra.cache._sql import _AsyncSqlBackend, _SyncSqlBackend
 from vertebra.cache._types import CacheStats
 from vertebra.typing import PreconditionError
 from vertebra.utils.module_loader import ensure_module
@@ -23,11 +24,13 @@ __all__ = (
     "_AsyncObjectBackend",
     "_AsyncRespBackend",
     "_AsyncSharedBackend",
+    "_AsyncSqlBackend",
     "_SyncCacheBackend",
     "_SyncMemoryBackend",
     "_SyncObjectBackend",
     "_SyncRespBackend",
     "_SyncSharedBackend",
+    "_SyncSqlBackend",
     "ttl_milliseconds",
     "ttl_seconds",
 )

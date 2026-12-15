@@ -122,6 +122,7 @@ class ExtensionBinding(msgspec.Struct, frozen=True, kw_only=True):
     project_tool_result: ExtensionResultProjector | None = None
     catalog_scope: ExtensionCatalogSelector | None = None
     format_task: "Callable[[TaskRecord], dict[str, Any]] | None" = None
+    event_binding: Any | None = None
     capability_only: bool = False
     experimental: bool = False
 
@@ -172,6 +173,9 @@ class ExtensionBinding(msgspec.Struct, frozen=True, kw_only=True):
             self.identifier != "io.modelcontextprotocol/tasks" or not callable(self.format_task)
         ):
             msg = "Only the MCP Tasks extension can define a task result formatter"
+            raise ValueError(msg)
+        if self.event_binding is not None and self.identifier != "io.modelcontextprotocol/events":
+            msg = "Only the MCP Events extension can bind an events provider"
             raise ValueError(msg)
         if not (implemented or self.capability_only):
             msg = f"MCP extension {self.identifier!r} requires an implementation"

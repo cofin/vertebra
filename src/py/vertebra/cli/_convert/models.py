@@ -12,9 +12,14 @@ __all__ = (
     "ConversionReport",
     "DiagnosticSeverity",
     "FileConversionResult",
+    "_CustomClassInfo",
+    "_DTOClassInfo",
+    "_DTOConfigSpec",
     "_DiagSpec",
     "_ImportBinding",
     "_ImportRule",
+    "_ModelClassInfo",
+    "_ModelFieldInfo",
     "_SourceIndex",
     "_TextEdit",
 )
@@ -149,6 +154,83 @@ class _ImportBinding(msgspec.Struct, frozen=True, gc=False):
     """Mapped Vertebra module, or ``None`` when not rewritten."""
     target_name: str | None = None
     """Mapped Vertebra symbol name when renamed."""
+
+
+class _DTOConfigSpec(msgspec.Struct, frozen=True, gc=False):
+    """Statically extracted ``DTOConfig`` options for a ``MsgspecDTO`` or ``DataclassDTO`` subclass."""
+
+    exclude: tuple[str, ...] = ()
+    """Field names excluded by the DTO."""
+    include: tuple[str, ...] = ()
+    """Explicitly included field names when non-empty."""
+    rename_fields: tuple[tuple[str, str], ...] = ()
+    """Python-to-wire field rename pairs."""
+    rename_strategy: str | None = None
+    """Optional rename strategy such as ``'camel'`` or ``'pascal'``."""
+    partial: bool = False
+    """Whether fields become optional with ``None`` defaults."""
+    forbid_unknown_fields: bool = False
+    """Whether unknown input keys are rejected."""
+    dynamic: bool = False
+    """Whether ``DTOConfig`` contained non-literal expressions."""
+
+
+class _ModelFieldInfo(msgspec.Struct, frozen=True, gc=False):
+    """Annotated field metadata extracted from a model class definition."""
+
+    name: str
+    """Python attribute name."""
+    annotation: str
+    """Source annotation text."""
+    default: str | None = None
+    """Optional default expression text."""
+    is_dataclass_field_call: bool = False
+    """Whether the default is a ``dataclasses.field(...)`` call."""
+    is_msgspec_field_call: bool = False
+    """Whether the default is a ``msgspec.field(...)`` call."""
+    mark: str | None = None
+    """Optional Litestar DTO mark (``'read-only'``, ``'write-only'``, ``'private'``)."""
+
+
+class _ModelClassInfo(msgspec.Struct, frozen=True, gc=False):
+    """Class fields discovered on a local model definition."""
+
+    name: str
+    """Class identifier."""
+    fields: tuple[_ModelFieldInfo, ...] = ()
+    """Ordered annotated fields."""
+
+
+class _DTOClassInfo(msgspec.Struct, frozen=True):
+    """Metadata for a ``MsgspecDTO`` or ``DataclassDTO`` subclass."""
+
+    name: str
+    """DTO class name."""
+    base_kind: str
+    """Original DTO base class (``'MsgspecDTO'`` or ``'DataclassDTO'``)."""
+    model_name: str | None
+    """Wrapped model class name when subscripted."""
+    config: _DTOConfigSpec
+    """Extracted ``DTOConfig`` settings."""
+    node: ast.ClassDef
+    """Class definition AST node."""
+    config_stmt: ast.stmt | None = None
+    """Optional ``config = DTOConfig(...)`` statement inside the class body."""
+
+
+class _CustomClassInfo(msgspec.Struct, frozen=True):
+    """Metadata for a local ``Request`` or ``Response`` subclass."""
+
+    name: str
+    """Subclass identifier."""
+    kind: str
+    """Either ``'request'`` or ``'response'``."""
+    node: ast.ClassDef
+    """Class definition AST node."""
+    base_node: ast.expr
+    """Base class expression referencing ``Request`` or ``Response``."""
+    has_complex_overrides: bool = False
+    """Whether the subclass overrides methods needing manual review."""
 
 
 class _SourceIndex:

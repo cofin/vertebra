@@ -17,8 +17,11 @@ _CONVERTIBLE_APP = (
 )
 
 _UNCONVERTIBLE_APP = (
-    "from litestar import Litestar, get\n\n"
-    '@get("/health", dto=object)\n'
+    "from litestar import Litestar, get, websocket\n\n"
+    '@websocket("/ws")\n'
+    "async def ws_handler(socket: object) -> None:\n"
+    "    return None\n\n"
+    '@get("/health")\n'
     "async def health() -> dict[str, str]:\n"
     '    return {"status": "ok"}\n\n'
     "app = Litestar(route_handlers=[health])\n"

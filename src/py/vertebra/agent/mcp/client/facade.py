@@ -44,6 +44,7 @@ class MCPClient:
         roots: RootsSpec | None = None,
         log_handler: _Observer | None = None,
         progress_handler: _Observer | None = None,
+        event_handler: _Observer | None = None,
         headers: Mapping[str, str] | None = None,
         token_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
         allowed_hosts: Sequence[str] | None = None,
@@ -65,6 +66,7 @@ class MCPClient:
             roots=roots,
             log_handler=log_handler,
             progress_handler=progress_handler,
+            event_handler=event_handler,
             headers=headers,
             token_provider=token_provider,
             allowed_hosts=allowed_hosts,
@@ -175,6 +177,82 @@ class MCPClient:
         ):
             yield frame
 
+    async def list_events(self, cursor: str | None = None) -> dict[str, Any]:
+        """List available MCP event types and their delivery modes."""
+        caller: Callable[..., Awaitable[dict[str, Any]]] | None = getattr(self._transport, "list_events", None)
+        if not callable(caller):
+            msg = f"Transport {type(self._transport).__name__} does not support list_events"
+            raise MCPClientError(msg)
+        return await caller(cursor=cursor)
+
+    async def poll_events(
+        self,
+        name: str,
+        *,
+        arguments: Mapping[str, Any] | None = None,
+        cursor: str | None = None,
+        max_events: int | None = None,
+        max_age_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Poll for event occurrences after an optional signed cursor."""
+        caller: Callable[..., Awaitable[dict[str, Any]]] | None = getattr(self._transport, "poll_events", None)
+        if not callable(caller):
+            msg = f"Transport {type(self._transport).__name__} does not support poll_events"
+            raise MCPClientError(msg)
+        return await caller(
+            name,
+            arguments=arguments,
+            cursor=cursor,
+            max_events=max_events,
+            max_age_ms=max_age_ms,
+        )
+
+    async def subscribe_events(
+        self,
+        name: str,
+        *,
+        arguments: Mapping[str, Any] | None = None,
+        cursor: str | None = None,
+        max_age_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Subscribe to push delivery for ``name``."""
+        caller: Callable[..., Awaitable[dict[str, Any]]] | None = getattr(self._transport, "subscribe_events", None)
+        if not callable(caller):
+            msg = f"Transport {type(self._transport).__name__} does not support subscribe_events"
+            raise MCPClientError(msg)
+        return await caller(name, arguments=arguments, cursor=cursor, max_age_ms=max_age_ms)
+
+    async def unsubscribe_events(self, subscription_id: str) -> dict[str, Any]:
+        """Unsubscribe from an active push event subscription."""
+        caller: Callable[..., Awaitable[dict[str, Any]]] | None = getattr(self._transport, "unsubscribe_events", None)
+        if not callable(caller):
+            msg = f"Transport {type(self._transport).__name__} does not support unsubscribe_events"
+            raise MCPClientError(msg)
+        return await caller(subscription_id)
+
+    async def stream_events(
+        self,
+        name: str | None = None,
+        *,
+        subscription_id: str | None = None,
+        arguments: Mapping[str, Any] | None = None,
+        cursor: str | None = None,
+        max_age_ms: int | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream pushed MCP event notifications from ``events/stream``."""
+        caller: Callable[..., AsyncIterator[dict[str, Any]]] | None = getattr(self._transport, "stream_events", None)
+        if not callable(caller):
+            msg = f"Transport {type(self._transport).__name__} does not support stream_events"
+            raise MCPClientError(msg)
+        async for frame in caller(
+            name,
+            subscription_id=subscription_id,
+            arguments=arguments,
+            cursor=cursor,
+            max_age_ms=max_age_ms,
+        ):
+            yield frame
+
     async def aclose(self) -> None:
         """Close the underlying transport and release all resources."""
         await self._transport.aclose()
@@ -188,6 +266,7 @@ class MCPClient:
         roots: RootsSpec | None,
         log_handler: _Observer | None,
         progress_handler: _Observer | None,
+        event_handler: _Observer | None,
         headers: Mapping[str, str] | None,
         token_provider: Callable[[], str | None | Awaitable[str | None]] | None,
         allowed_hosts: Sequence[str] | None,
@@ -225,6 +304,7 @@ class MCPClient:
                 roots=roots,
                 log_handler=log_handler,
                 progress_handler=progress_handler,
+                event_handler=event_handler,
                 on_notification=on_notification,
                 allowed_hosts=allowed_hosts,
                 allow_private_addresses=allow_private_addresses,

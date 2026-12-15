@@ -19,8 +19,9 @@ if TYPE_CHECKING:
     from vertebra.agent.core.sse import SseEventIdSequence, SseFrame, SseStreamBroker
     from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.agent.mcp._core.streams import PendingServerRequest
-    from vertebra.agent.mcp._core.subscriptions import ListenRegistration
+    from vertebra.agent.mcp._core.subscriptions import EventPushRegistration, ListenRegistration
     from vertebra.agent.mcp.catalog_pages import CatalogPage, CatalogPageCache
+    from vertebra.agent.mcp.events import EventsBinding
     from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionCatalogScope, MCPExtensionRegistry
     from vertebra.agent.mcp.models import (
         ContentBlock,
@@ -109,9 +110,12 @@ class CoreBase:
     _bindings: "MCPExtensionRegistry"
     _apps_binding: "ExtensionBinding | None"
     _skills_binding: "SkillsBinding | None"
+    _events_binding: "EventsBinding | None"
     _extensions: dict[str, dict[str, Any]]
     _parameter_headers: "dict[str, tuple[ToolSpec, MCPParameterHeaders]]"
     _listen_registrations: "dict[str, ListenRegistration]"
+    _event_subscriptions: "dict[str, EventPushRegistration]"
+    _event_stream_index: "dict[str, str]"
     _session_skill_subscribers: "dict[tuple[str, str], tuple[int, AgentContext]]"
     _session_skill_cleanup_at: int
     _event_ids: "SseEventIdSequence"
@@ -241,6 +245,31 @@ class CoreBase:
             context: "AgentContext",
             frame_id: str | int | None,
         ) -> "MCPHttpResponse": ...
+
+        async def _handle_events_subscribe(
+            self, params: "Mapping[str, Any]", context: "AgentContext"
+        ) -> dict[str, Any]: ...
+
+        async def _handle_events_unsubscribe(
+            self, params: "Mapping[str, Any]", context: "AgentContext"
+        ) -> dict[str, Any]: ...
+
+        async def _handle_events_stream_rpc(
+            self, params: "Mapping[str, Any]", context: "AgentContext"
+        ) -> dict[str, Any]: ...
+
+        async def _handle_events_stream(
+            self,
+            *,
+            params: "Mapping[str, Any]",
+            context: "AgentContext",
+            frame_id: str | int | None,
+            negotiated: "NegotiatedProtocol",
+        ) -> "MCPHttpResponse": ...
+
+        def _cleanup_session_event_subscriptions(self, session_id: str) -> None: ...
+
+        async def _close_all_event_subscriptions(self) -> None: ...
 
         def _is_method_enabled(self, method: str) -> bool: ...
 

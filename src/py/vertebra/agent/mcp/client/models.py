@@ -56,7 +56,10 @@ __all__ = (
 
 logger = logging.getLogger(__name__)
 _TASK_METHODS = {f"tasks/{operation}": "taskId" for operation in ("get", "update", "cancel")}
-MCP_NAME_FIELDS = {**CORE_NAME_FIELDS, **_TASK_METHODS}
+_EVENT_METHODS = {f"events/{operation}": "name" for operation in ("poll", "subscribe", "stream")}
+MCP_NAME_FIELDS = {**CORE_NAME_FIELDS, **_TASK_METHODS, **_EVENT_METHODS}
+_SESSION_EVENT_NAME_FIELDS = {**SESSION_NAME_FIELDS, **_EVENT_METHODS}
+_EVENTS: Final = "io.modelcontextprotocol/events"
 _INPUT_METHODS: Final[frozenset[str]] = frozenset({"tools/call", "prompts/get", "resources/read"})
 
 _INPUT_CAPABILITIES: Final[dict[str, str]] = {
@@ -343,7 +346,7 @@ def mcp_request_headers(
             data = None
     if isinstance(data, Mapping) and isinstance(method := data.get("method"), str) and method:
         headers["Mcp-Method"] = method
-        fields = SESSION_NAME_FIELDS if protocol_version in SESSION_PROTOCOL_VERSIONS else MCP_NAME_FIELDS
+        fields = _SESSION_EVENT_NAME_FIELDS if protocol_version in SESSION_PROTOCOL_VERSIONS else MCP_NAME_FIELDS
         if (field := fields.get(method)) and isinstance(params := data.get("params"), Mapping):
             value = params.get(field, params.get("task_id") if field == "taskId" else None)
             if isinstance(value, str) and value:
@@ -408,6 +411,7 @@ def _build_handlers_and_capabilities(
     sampling_handler: _InputHandler | None = None,
     elicitation_handler: _InputHandler | None = None,
     roots: RootsSpec | None = None,
+    event_handler: _Observer | None = None,
 ) -> tuple[dict[str, _InputHandler], dict[str, Any]]:
     capabilities = dict(client_capabilities or {})
     handlers = dict(input_handlers or {})
@@ -420,6 +424,12 @@ def _build_handlers_and_capabilities(
     if roots is not None:
         handlers["roots/list"] = _make_roots_handler(roots)
         capabilities.setdefault("roots", {})
+    if event_handler is not None:
+        extensions = (
+            dict(capabilities.get("extensions") or {}) if isinstance(capabilities.get("extensions"), Mapping) else {}
+        )
+        extensions.setdefault(_EVENTS, {})
+        capabilities["extensions"] = extensions
     for method, capability in _INPUT_CAPABILITIES.items():
         if method in handlers:
             capabilities.setdefault(capability, {"form": {}} if capability == "elicitation" else {})
@@ -465,6 +475,7 @@ async def _dispatch_client_notification(
     log_handler: _Observer | None,
     progress_handler: _Observer | None,
     on_notification: _Observer | None,
+    event_handler: _Observer | None = None,
 ) -> None:
     method = frame.get("method")
     raw_params = frame.get("params")
@@ -473,6 +484,8 @@ async def _dispatch_client_notification(
         await maybe_await(log_handler(params))
     elif method == "notifications/progress" and progress_handler is not None:
         await maybe_await(progress_handler(params))
+    elif method in ("notifications/events/event", "notifications/events/terminated") and event_handler is not None:
+        await maybe_await(event_handler(dict(frame)))
     if on_notification is not None:
         await maybe_await(on_notification(dict(frame)))
 
@@ -485,6 +498,7 @@ def _build_listen_notifications(
     resources_list_changed: bool | None = None,
     prompts_list_changed: bool | None = None,
     task_ids: Sequence[str] | None = None,
+    event_subscriptions: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = dict(notifications) if notifications is not None else {}
     if resource_subscriptions is not None:
@@ -497,6 +511,8 @@ def _build_listen_notifications(
         payload["promptsListChanged"] = bool(prompts_list_changed)
     if task_ids is not None:
         payload["taskIds"] = list(task_ids)
+    if event_subscriptions is not None:
+        payload["eventSubscriptions"] = list(event_subscriptions)
     return payload
 
 
