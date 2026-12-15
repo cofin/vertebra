@@ -42,6 +42,7 @@ vtb run [OPTIONS] [APP]
 | --- | --- | --- | --- |
 | `--host` | `text` | `"127.0.0.1"` | Host to bind to |
 | `--port` | `integer` | `8000` | Port to bind to |
+| `--stream-queue-depth` | `integer` | - | Bounded per-stream response frame queue depth (minimum 1, default 64) |
 | `--log-level` | `text` | - | Log level (default: info) |
 | `--log-format` | `choice(auto | plain | json | rich)` | - | Log output format (auto, plain, json, or rich) |
 | `--access-log`, `--no-access-log` | `flag` | `False` | Enable or disable HTTP access logs |
@@ -94,6 +95,7 @@ vtb dev [OPTIONS] [APP]
 | --- | --- | --- | --- |
 | `--host` | `text` | `"127.0.0.1"` | Host to bind to |
 | `--port` | `integer` | `8000` | Port to bind to |
+| `--stream-queue-depth` | `integer` | - | Bounded per-stream response frame queue depth (minimum 1, default 64) |
 | `--log-level` | `text` | - | Log level (default: info) |
 | `--log-format` | `choice(auto | plain | json | rich)` | - | Log output format (auto, plain, json, or rich) |
 | `--access-log`, `--no-access-log` | `flag` | `False` | Enable or disable HTTP access logs |

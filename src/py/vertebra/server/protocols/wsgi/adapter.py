@@ -27,7 +27,7 @@ class WsgiError(RuntimeError):
 class WsgiAdapter:
     """Adapts a PEP 3333 WSGI callable to Vertebra's request/response pipeline."""
 
-    __slots__ = ("_app", "_mount_prefix", "_mount_segments")
+    __slots__ = ("_app", "_inherit_before_send", "_inherit_state", "_mount_prefix", "_mount_segments")
 
     def __init__(
         self,
@@ -36,6 +36,8 @@ class WsgiAdapter:
         mount_prefix: str = "",
     ) -> None:
         self._mount_prefix = mount_prefix.rstrip("/")
+        self._inherit_before_send = True
+        self._inherit_state = True
         self._mount_segments = self._mount_prefix.split("/")[1:] if "{" in self._mount_prefix else ()
         wrapped = attach_framework_fastpath(app, mount_prefix=self._mount_prefix, protocol="wsgi")
         wsgi_app = getattr(wrapped, "wsgi_app", None)

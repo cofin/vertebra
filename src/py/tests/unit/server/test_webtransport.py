@@ -9,10 +9,18 @@ import pytest
 import vertebra._vertebra as _native
 from vertebra.server import (
     WebTransportDispatcher,
+    WebTransportRecvStream,
+    WebTransportSendStream,
     WebTransportSession,
     WebTransportStream,
     register_webtransport_handler,
 )
+from vertebra.server.dispatch.batch import _WEBTRANSPORT_HANDLER_ID
+from vertebra.server.realtime.webtransport import (
+    activate_pending_webtransport_handler,
+    has_pending_webtransport_handler,
+)
+from vertebra.server.worker import runner as worker_runner
 
 
 class _SyntheticStreamPeer(Protocol):
@@ -27,11 +35,19 @@ class _SyntheticStreamPeer(Protocol):
 
     def is_finished(self) -> bool: ...
 
+    def stop_error(self) -> int | None: ...
+
+    def reset_error(self) -> int | None: ...
+
 
 class _SyntheticSessionPeer(Protocol):
     def push_client_stream(self, stream_id: int = 8) -> _SyntheticStreamPeer: ...
 
     def pop_server_stream(self) -> _SyntheticStreamPeer | None: ...
+
+    def push_client_uni_stream(self, stream_id: int = 10) -> _SyntheticStreamPeer: ...
+
+    def pop_server_uni_stream(self) -> _SyntheticStreamPeer | None: ...
 
     def push_datagram(self, data: bytes | bytearray | memoryview) -> None: ...
 
@@ -273,3 +289,121 @@ def test_register_webtransport_handler_rejects_non_callable() -> None:
     )
     with pytest.raises(TypeError):
         native_register("not-callable")
+    with pytest.raises(TypeError):
+        register_webtransport_handler(cast("Any", "not-callable"))
+
+
+@pytest.mark.parametrize(
+    ("stream_id", "payload", "stop_code", "reset_code"),
+    [
+        (10, b"uni-hello", 7, 19),
+        (14, b"\x00\xfe\xffbin", 0, 42),
+    ],
+)
+def test_webtransport_unidirectional_streams_roundtrip_and_controls(
+    stream_id: int,
+    payload: bytes,
+    stop_code: int,
+    reset_code: int,
+) -> None:
+    """Verify accept_uni, open_uni, stop_sending, and reset on WebTransport streams."""
+
+    async def _run() -> None:
+        raw_session, peer = _make_synthetic_pair(session_id=72, path="/wt/uni")
+        session = cast("WebTransportSession", raw_session)
+
+        client_uni_peer = peer.push_client_uni_stream(stream_id)
+        client_uni_peer.push_data(payload)
+        client_uni_peer.finish_input()
+
+        recv_stream = await session.accept_uni()
+        assert isinstance(recv_stream, WebTransportRecvStream)
+        assert recv_stream.stream_id == stream_id
+        assert await recv_stream.recv(64) == payload
+        assert await recv_stream.recv(64) == b""
+        await recv_stream.stop_sending(stop_code)
+        assert client_uni_peer.stop_error() == stop_code
+
+        send_stream = await session.open_uni()
+        send_peer = peer.pop_server_uni_stream()
+        assert isinstance(send_stream, WebTransportSendStream)
+        assert send_peer is not None
+        assert send_stream.stream_id == send_peer.stream_id
+        await send_stream.send(memoryview(b"srv:" + payload))
+        await send_stream.finish()
+        assert send_peer.take_written() == b"srv:" + payload
+        assert send_peer.is_finished() is True
+
+        reset_stream = await session.open_uni()
+        reset_peer = peer.pop_server_uni_stream()
+        assert reset_peer is not None
+        await reset_stream.reset(reset_code)
+        assert reset_peer.reset_error() == reset_code
+        assert reset_peer.is_finished() is True
+
+        peer.close_from_peer()
+        with pytest.raises(ConnectionResetError):
+            await session.accept_uni()
+        with pytest.raises(ConnectionResetError):
+            await session.open_uni()
+
+    asyncio.run(_run())
+
+
+def test_register_webtransport_handler_deferred_activation() -> None:
+    """Verify module-level WebTransport registration binds lazily onto worker loops."""
+    _init_inprocess_transport()
+    has_native_handler = cast("Callable[[], bool]", vars(_native)["_has_webtransport_handler"])
+    loop = asyncio.new_event_loop()
+    observed: list[tuple[int, str]] = []
+    done = asyncio.Event()
+
+    async def _handler(session: WebTransportSession) -> None:
+        observed.append((session.session_id, session.path))
+        await session.close(0, "deferred-ok")
+        loop.call_soon_threadsafe(done.set)
+
+    try:
+        register_webtransport_handler(None)
+        assert has_pending_webtransport_handler() is False
+        assert has_native_handler() is False
+
+        register_webtransport_handler(_handler)
+        assert has_pending_webtransport_handler() is True
+        assert has_native_handler() is False
+
+        assert activate_pending_webtransport_handler(loop) is True
+        assert has_native_handler() is True
+
+        async def _drive() -> None:
+            nonlocal done
+            done = asyncio.Event()
+            submitted, peer = _make_synthetic_pair(
+                session_id=84,
+                path="/wt/deferred",
+                submit_to_bridge=True,
+            )
+            assert submitted is True
+            await asyncio.wait_for(done.wait(), timeout=2.0)
+            assert observed == [(84, "/wt/deferred")]
+            assert peer.closed_info() == (True, 0, "deferred-ok")
+
+        loop.run_until_complete(_drive())
+    finally:
+        register_webtransport_handler(None)
+        assert has_pending_webtransport_handler() is False
+        assert has_native_handler() is False
+        loop.close()
+
+
+def test_worker_reserved_request_routes_webtransport(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Worker reserved dispatch routes WEBTRANSPORT_HANDLER_ID to the SHM bridge."""
+    assert _WEBTRANSPORT_HANDLER_ID in worker_runner._RESERVED_HANDLER_IDS
+    routed: list[Any] = []
+    monkeypatch.setattr(worker_runner, "_handle_webtransport_request", routed.append)
+
+    worker = worker_runner.Worker.__new__(worker_runner.Worker)
+    fake_req = type("_FakeReq", (), {"handler_id": _WEBTRANSPORT_HANDLER_ID})()
+    fake_pool = cast("Any", object())
+    worker._handle_reserved_request(fake_req, fake_pool)
+    assert routed == [fake_req]

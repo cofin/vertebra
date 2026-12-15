@@ -14,6 +14,7 @@ from vertebra._vertebra import Request as _NativeRequest
 from vertebra._vertebra import (
     RequestBatch,
     Response,
+    _handle_webtransport_request,
     cancel_request_sleep,
     clear_request_notification,
     drive_asgi_batch,
@@ -33,6 +34,7 @@ from vertebra.server.discovery import find_document
 from vertebra.server.dispatch.batch import (
     _REALTIME_HANDLER_ID,
     _WEBSOCKET_HANDLER_ID,
+    _WEBTRANSPORT_HANDLER_ID,
     _ZPAGES_HANDLER_ID,
     _discovery_response,
     _run_worker_middleware_request,
@@ -108,7 +110,13 @@ _INLINE_DRAIN_BUDGET = 16
 _LOOP_POOL_ZPAGES_NAME = "worker"
 _DISCOVERY_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 _RESERVED_HANDLER_IDS = frozenset(
-    {_ZPAGES_HANDLER_ID, _REALTIME_HANDLER_ID, _WEBSOCKET_HANDLER_ID, _DISCOVERY_HANDLER_ID}
+    {
+        _ZPAGES_HANDLER_ID,
+        _REALTIME_HANDLER_ID,
+        _WEBSOCKET_HANDLER_ID,
+        _DISCOVERY_HANDLER_ID,
+        _WEBTRANSPORT_HANDLER_ID,
+    }
 )
 _REALTIME_TASK_NAME = "vertebra.realtime.operation"
 _WEBSOCKET_TASK_NAME = "vertebra.websocket.operation"
@@ -799,16 +807,22 @@ class Worker:
             _schedule_coros(loop_pool, async_coros)
 
     def _handle_reserved_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
-        """Route a reserved-handler request to discovery, WebSocket, realtime, or z-page handlers."""
+        """Route a reserved-handler request to discovery, WebTransport, WebSocket, realtime, or z-page handlers."""
         handler_id = req.handler_id
         if handler_id == _DISCOVERY_HANDLER_ID:
             self._handle_discovery_request(req, loop_pool)
+        elif handler_id == _WEBTRANSPORT_HANDLER_ID:
+            self._handle_webtransport_request(req)
         elif handler_id == _WEBSOCKET_HANDLER_ID:
             self._handle_websocket_request(req, loop_pool)
         elif handler_id == _REALTIME_HANDLER_ID:
             self._handle_realtime_request(req, loop_pool)
         else:
             self._handle_zpage_request(req, loop_pool)
+
+    def _handle_webtransport_request(self, req: _NativeRequest) -> None:
+        """Forward an SHM WebTransport session request into the native SHM session bridge."""
+        _handle_webtransport_request(req)
 
     def _handle_discovery_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
         """Serve a worker-fallback discovery request routed via ``DISCOVERY_HANDLER_ID``."""

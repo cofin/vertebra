@@ -443,6 +443,21 @@ fn limits_and_drain_defaults_and_env_parsing() {
 }
 
 #[test]
+fn validate_stream_queue_depth_requires_at_least_one() {
+    let mut cfg = ServerConfig::default();
+    assert!(cfg.validate_stream_queue_depth().is_ok());
+
+    cfg.stream_queue_depth = 1;
+    assert!(cfg.validate_stream_queue_depth().is_ok());
+
+    cfg.stream_queue_depth = 0;
+    assert_eq!(
+        cfg.validate_stream_queue_depth(),
+        Err("stream_queue_depth must be >= 1".to_string())
+    );
+}
+
+#[test]
 fn zpages_defaults_and_env_parsing() {
     let mut cfg = ServerConfig::default();
     assert!(!cfg.zpages.enabled);

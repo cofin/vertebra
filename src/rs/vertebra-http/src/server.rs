@@ -684,11 +684,7 @@ pub async fn run_with_listener_state(
         let h3_state = Arc::clone(&state);
         let h3_cfg = config.http3.clone();
         let embedded_topology = config.topology == crate::config::Topology::Embedded;
-        if !embedded_topology && h3_cfg.enable_webtransport {
-            warn!(
-                "WebTransport over HTTP/3 is only supported in Topology::Embedded; CONNECT requests will return 501 Not Implemented under Topology::Shm"
-            );
-        }
+        let h3_dispatcher = Arc::clone(&state.dispatcher);
         let h3_handler = Arc::new(move |req: http::Request<Bytes>, peer: SocketAddr| {
             let state = Arc::clone(&h3_state);
             async move {
@@ -705,6 +701,7 @@ pub async fn run_with_listener_state(
             h3_cfg,
             h3_max_body_size,
             h3_handler,
+            h3_dispatcher,
             embedded_topology,
             h3_shutdown_rx,
         ));
@@ -956,6 +953,7 @@ fn configure_auto_builder(
     builder
         .http1()
         .keep_alive(true)
+        .half_close(false)
         .pipeline_flush(pipeline_flush)
         .max_buf_size(65_536)
         .timer(TokioTimer::new())
@@ -998,6 +996,7 @@ async fn serve_plain(
         ));
         let conn = http1::Builder::new()
             .keep_alive(true)
+            .half_close(false)
             .pipeline_flush(false)
             .max_buf_size(65_536)
             .timer(TokioTimer::new())

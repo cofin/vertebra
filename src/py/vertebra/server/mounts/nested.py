@@ -1,13 +1,13 @@
 """Runner that serves a ``Vertebra`` app mounted under another app inside the worker."""
 
-import asyncio
 import functools
 import logging
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra._vertebra import Request, Response, Router, normalize_request_path
+from vertebra.framework.app.core import MountOptions
 from vertebra.framework.exceptions import MethodNotAllowedException
 from vertebra.framework.middleware.pipeline import compile_middleware_chain
 from vertebra.server.discovery import find_document
@@ -25,18 +25,24 @@ from vertebra.server.dispatch.exceptions import (
     handle_exception_async,
 )
 from vertebra.server.dispatch.handlers import _coerce_middleware_response, compile_handler_table
-from vertebra.server.responses import get_worker_executor
+from vertebra.server.mounts.middleware import (
+    drive_asgi_mount,
+    drive_rsgi_mount,
+    drive_wsgi_mount,
+    mount_stream_scope,
+)
+from vertebra.server.mounts.spec import _AsgiMountRunner
 
 if TYPE_CHECKING:
     from vertebra.framework.app import Vertebra
     from vertebra.framework.middleware.pipeline import MiddlewareCallable, NextHandler
     from vertebra.server.discovery import DiscoveryDocument
-    from vertebra.server.protocols.asgi.queues import AsgiResponse
 
 __all__ = ("MountedAppRunner",)
 
 _logger = logging.getLogger(__name__)
 _DISCOVERY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_EXCLUDED_STATE_KEYS = frozenset({"_vertebra_mount_matched", "root_path"})
 
 
 class MountedAppRunner:
@@ -52,11 +58,14 @@ class MountedAppRunner:
 
     __slots__ = (
         "_app",
+        "_child_options",
         "_children",
         "_coercer",
         "_context",
         "_endpoint",
         "_handlers",
+        "_inherit_before_send",
+        "_inherit_state",
         "_joined_prefix",
         "_outer",
         "_parent_context",
@@ -77,6 +86,9 @@ class MountedAppRunner:
         parent_middlewares: "tuple[MiddlewareCallable, ...]",
         parent_context: ExceptionDispatchContext,
         executor: ThreadPoolExecutor | None = None,
+        inherit_state: bool = True,
+        inherit_before_send: bool = True,
+        child_options: Sequence[MountOptions] | None = None,
     ) -> None:
         """Compile the mounted app's native router, handler table, and middleware pipeline.
 
@@ -87,11 +99,14 @@ class MountedAppRunner:
             context: Exception dispatch context of the mounted app.
             middlewares: Python middleware the mounted app runs, outer to inner.
             children: ``(relative_prefix, joined_prefix, runner, protocol)`` for each mount
-                inside the mounted app. An exception a WSGI child raises answers a plain
-                ``500`` as a top-level WSGI mount does.
+                inside the mounted app. An exception a protocol child raises answers a plain
+                ``500`` as a top-level protocol mount does.
             parent_middlewares: Python middleware of the parent app, outer to inner.
             parent_context: Exception dispatch context of the parent app.
             executor: Thread pool for ``sync_to_thread`` handlers; ``None`` uses the worker pool.
+            inherit_state: Whether parent ``request.state`` entries propagate into ``nested``.
+            inherit_before_send: Whether ``parent_context.before_send`` hooks run on responses.
+            child_options: Per-child ``MountOptions`` aligned with ``children``.
         """
         self._app = app
         self._prefix_segment_count = prefix.rstrip("/").count("/")
@@ -99,6 +114,9 @@ class MountedAppRunner:
         self._context = context
         self._children = tuple(children)
         self._parent_context = parent_context
+        self._inherit_state = bool(inherit_state)
+        self._inherit_before_send = bool(inherit_before_send)
+        self._child_options = tuple(child_options) if child_options is not None else ()
         router = Router()
         for handler_id, info in app.handler_index.items():
             router.add_route(info.method, info.path, handler_id)
@@ -120,17 +138,15 @@ class MountedAppRunner:
         """Mounts inside the mounted app, in registration order."""
         return self._children
 
-    def run(self, request: Request, submit: Callable[[Any], None]) -> Coroutine[Any, Any, None]:
-        """Return a coroutine that serves ``request`` inside the parent's middleware and submits the result.
+    async def run(self, request: Request, submit: Callable[[Any], None]) -> None:
+        """Serve ``request`` inside the parent's middleware, handle progressive streams, and submit the result.
 
         Args:
             request: Request as the ingress delivered it, with the full path.
             submit: Callable that receives the final response.
-
-        Returns:
-            Coroutine that runs the parent middleware, this runner, and any background tasks.
         """
-        return _run_worker_middleware_request(self._outer, request, self._parent_context, submit)
+        async with mount_stream_scope(buffered=False):
+            await _run_worker_middleware_request(self._outer, request, self._parent_context, submit)
 
     async def handle(self, request: Request) -> Response:
         """Serve ``request`` through the mounted app.
@@ -161,11 +177,15 @@ class MountedAppRunner:
             client=request.client,
             http_version=request.http_version,
         )
+        if self._inherit_state and request.state:
+            for key, value in request.state.items():
+                if key not in _EXCLUDED_STATE_KEYS:
+                    nested.state[key] = value
         root_path = request.state.get("root_path", "") + concrete
         if root_path:
             nested.state["root_path"] = root_path
         try:
-            return await self._pipeline(nested)
+            response = await self._pipeline(nested)
         except Exception as exc:
             background_tasks = _WORKER_MW_BG_TASKS.get()
             if background_tasks is not None:
@@ -173,10 +193,16 @@ class MountedAppRunner:
             special_slot = _WORKER_MW_SPECIAL.get()
             if special_slot is not None:
                 special_slot.clear()
-            return cast(
+            response = cast(
                 "Response",
                 await handle_exception_async(exc, nested, self._context, coerce_response=self._coercer),
             )
+        if self._inherit_before_send and self._parent_context.before_send:
+            response = cast(
+                "Response",
+                await apply_before_send_async(response, request, self._parent_context.before_send),
+            )
+        return response
 
     def _find_discovery_document(self, request: Request) -> "DiscoveryDocument | None":
         """Return a published discovery document answering ``request``, or ``None``."""
@@ -206,7 +232,7 @@ class MountedAppRunner:
             return response
         match = self._router.resolve(request.method, request.path)
         if match.kind == "found" and match.is_mount and match.mount_index is not None:
-            return await self._dispatch_child(self._children[match.mount_index], request)
+            return await self._dispatch_child(match.mount_index, request)
         if match.kind == "method_not_allowed":
             exc = MethodNotAllowedException(headers={"allow": ", ".join(sorted(match.allowed_methods))})
             return cast(
@@ -215,11 +241,16 @@ class MountedAppRunner:
             )
         return await self._endpoint(request)
 
-    async def _dispatch_child(self, child: tuple[str, str, Any, str], request: Request) -> Response:
-        """Serve the rebuilt request through a child mount and return a buffered response."""
-        _, _, runner, protocol = child
+    async def _dispatch_child(self, mount_index: int, request: Request) -> Response:
+        """Serve the rebuilt request through a child mount with streaming, state, and hook propagation."""
+        _, _, runner, protocol = self._children[mount_index]
         if protocol == "vertebra":
             return cast("Response", await runner.handle(request))
+        child_opts = self._child_options[mount_index] if mount_index < len(self._child_options) else None
+        inherit_state = child_opts.inherit_state if child_opts is not None else getattr(runner, "_inherit_state", True)
+        inherit_before_send = (
+            child_opts.inherit_before_send if child_opts is not None else getattr(runner, "_inherit_before_send", True)
+        )
         raw_query = request.raw_query
         root_path = request.state.get("root_path", self._joined_prefix)
         full_path = f"{root_path}{request.raw_path.decode()}"
@@ -235,27 +266,31 @@ class MountedAppRunner:
             client=request.client,
             http_version=request.http_version,
         )
-        if protocol == "asgi":
-            return _asgi_to_response(await runner.run_single(child_request), request.request_id)
-        if protocol == "rsgi":
-            return cast("Response", await runner.run_single(child_request))
+        if inherit_state and request.state:
+            for key, value in request.state.items():
+                if key not in _EXCLUDED_STATE_KEYS:
+                    child_request.state[key] = value
+        if root_path:
+            child_request.state["root_path"] = root_path
         try:
-            return await asyncio.get_running_loop().run_in_executor(get_worker_executor(), runner, child_request)
+            if protocol == "asgi":
+                asgi_runner = runner._runner if isinstance(runner, _AsgiMountRunner) else runner
+                response = await drive_asgi_mount(asgi_runner, child_request)
+            elif protocol == "rsgi":
+                response = await drive_rsgi_mount(runner, child_request)
+            else:
+                response = await drive_wsgi_mount(runner, child_request)
         except Exception:
-            _logger.exception("WSGI application raised an unhandled exception")
-            return Response(
+            _logger.exception("%s application raised an unhandled exception", protocol.upper())
+            response = Response(
                 500,
                 b"Internal Server Error",
                 [("content-type", "text/plain")],
                 request.request_id,
             )
-
-
-def _asgi_to_response(response: "AsgiResponse", request_id: int) -> Response:
-    """Convert a collected ASGI response into a native ``Response``."""
-    headers: Any = response.raw_headers or (list(response.headers) or None)
-    if response.file_path is not None:
-        return Response.from_file(response.file_path, status=response.status, headers=headers, request_id=request_id)
-    if response.zero_copy_buffer is not None:
-        return Response.from_buffer(response.status, response.zero_copy_buffer, headers, request_id)
-    return Response(response.status, bytes(response.body), headers, request_id)
+        if inherit_before_send and self._context.before_send:
+            response = cast(
+                "Response",
+                await apply_before_send_async(response, request, self._context.before_send),
+            )
+        return response

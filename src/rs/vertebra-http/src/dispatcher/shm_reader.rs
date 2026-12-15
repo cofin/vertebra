@@ -7,13 +7,14 @@
 //! On each wakeup, drains all available responses from the tiered response rings
 //! and completes the corresponding correlations in the dispatcher.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 
 use bytes::Bytes;
+use hyper::body::Frame;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -25,7 +26,7 @@ use tokio::io::unix::AsyncFd;
 use vertebra_core::bridge::{ResponseStreamFrame, StreamDelivery};
 use vertebra_core::transport::ring_pair::RingPair;
 
-use super::streams::DEFAULT_STREAM_QUEUE_DEPTH;
+use super::streams::{FrameSender, ResponseStreamRegistry};
 use crate::body::PendingResponse;
 use crate::dispatcher::Dispatcher;
 
@@ -312,8 +313,222 @@ async fn run_response_reader_with_ready(
 }
 
 struct StreamPump {
-    tx: mpsc::Sender<ResponseStreamFrame>,
+    tx: mpsc::UnboundedSender<ResponseStreamFrame>,
     handle: JoinHandle<()>,
+}
+
+struct QueuedFrame {
+    frame: Frame<Bytes>,
+    counts_credit: bool,
+    terminal_after: bool,
+}
+
+fn push_response_frame(
+    frame: ResponseStreamFrame,
+    pending: &mut VecDeque<QueuedFrame>,
+    received: &mut u64,
+    queued_data: &mut u64,
+) -> bool {
+    let terminal = frame.is_terminal();
+    let has_trailers = frame.has_trailers();
+    let trailers = has_trailers.then(|| ResponseStreamRegistry::decode_trailers(&frame));
+    let body_non_empty = !frame.body.is_empty();
+    if body_non_empty {
+        *received = received.saturating_add(1);
+        *queued_data = queued_data.saturating_add(1);
+        pending.push_back(QueuedFrame {
+            frame: Frame::data(frame.body),
+            counts_credit: true,
+            terminal_after: terminal && trailers.is_none(),
+        });
+    }
+    if let Some(trailers) = trailers {
+        pending.push_back(QueuedFrame {
+            frame: Frame::trailers(trailers),
+            counts_credit: false,
+            terminal_after: terminal,
+        });
+    }
+    !body_non_empty && !has_trailers && terminal
+}
+
+fn spawn_shm_stream_pump(
+    request_id: u64,
+    first_had_body: bool,
+    registry: ResponseStreamRegistry,
+    sender: FrameSender,
+    cancelled: CancellationToken,
+    shutdown: CancellationToken,
+    mut rx: mpsc::UnboundedReceiver<ResponseStreamFrame>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let capacity = registry.capacity() as u64;
+        let mut credited = capacity;
+        let mut received = u64::from(first_had_body);
+        let mut queued_data: u64 = 0;
+        let mut pending: VecDeque<QueuedFrame> = VecDeque::new();
+        let mut saw_terminal = false;
+
+        let issue_credits =
+            |credited: &mut u64, received: u64, queued_data: u64, saw_terminal: bool| {
+                if saw_terminal {
+                    return;
+                }
+                let in_sender = capacity.saturating_sub(sender.capacity() as u64);
+                let in_flight = credited.saturating_sub(received);
+                let occupied = in_flight
+                    .saturating_add(queued_data)
+                    .saturating_add(in_sender);
+                let grant = capacity.saturating_sub(occupied);
+                if grant > 0 {
+                    *credited = credited.saturating_add(grant);
+                    registry.return_credit(request_id, grant);
+                }
+            };
+
+        let ingest_frame = |frame: ResponseStreamFrame,
+                            pending: &mut VecDeque<QueuedFrame>,
+                            received: &mut u64,
+                            queued_data: &mut u64,
+                            saw_terminal: &mut bool|
+         -> bool {
+            if frame.is_error() {
+                let _ = registry.handle_error_frame(&frame);
+                return false;
+            }
+            let terminal = frame.is_terminal();
+            let empty_terminal = push_response_frame(frame, pending, received, queued_data);
+            if terminal {
+                *saw_terminal = true;
+            }
+            if empty_terminal && pending.is_empty() {
+                let _ = registry.complete_continuation(request_id, true, true);
+                return false;
+            }
+            true
+        };
+
+        loop {
+            while !saw_terminal {
+                match rx.try_recv() {
+                    Ok(frame) => {
+                        if !ingest_frame(
+                            frame,
+                            &mut pending,
+                            &mut received,
+                            &mut queued_data,
+                            &mut saw_terminal,
+                        ) {
+                            return;
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        if pending.is_empty() {
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            issue_credits(&mut credited, received, queued_data, saw_terminal);
+
+            if let Some(front_peek) = pending.front() {
+                let _ = front_peek;
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = cancelled.cancelled() => break,
+                    _ = sender.closed() => {
+                        let _ = registry.close_stream_on_disconnect(request_id);
+                        break;
+                    }
+                    permit = sender.reserve() => {
+                        let Ok(permit) = permit else {
+                            let _ = registry.close_stream_on_disconnect(request_id);
+                            break;
+                        };
+                        let item = pending.pop_front().expect("pending checked non-empty");
+                        if item.counts_credit {
+                            queued_data = queued_data.saturating_sub(1);
+                        }
+                        permit.send(Ok(item.frame));
+                        if item.terminal_after {
+                            let _ = registry.complete_continuation(request_id, true, true);
+                            break;
+                        }
+                    }
+                    maybe_frame = rx.recv(), if !saw_terminal => {
+                        let Some(frame) = maybe_frame else { continue };
+                        if !ingest_frame(
+                            frame,
+                            &mut pending,
+                            &mut received,
+                            &mut queued_data,
+                            &mut saw_terminal,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            } else if saw_terminal {
+                let _ = registry.complete_continuation(request_id, true, true);
+                break;
+            } else if sender.capacity() == 0 {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = cancelled.cancelled() => break,
+                    _ = sender.closed() => {
+                        let _ = registry.close_stream_on_disconnect(request_id);
+                        break;
+                    }
+                    permit = sender.reserve() => {
+                        let Ok(permit) = permit else {
+                            let _ = registry.close_stream_on_disconnect(request_id);
+                            break;
+                        };
+                        drop(permit);
+                    }
+                    maybe_frame = rx.recv() => {
+                        let Some(frame) = maybe_frame else { break };
+                        if !ingest_frame(
+                            frame,
+                            &mut pending,
+                            &mut received,
+                            &mut queued_data,
+                            &mut saw_terminal,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = cancelled.cancelled() => break,
+                    _ = sender.closed() => {
+                        let _ = registry.close_stream_on_disconnect(request_id);
+                        break;
+                    }
+                    maybe_frame = rx.recv() => {
+                        let Some(frame) = maybe_frame else { break };
+                        if !ingest_frame(
+                            frame,
+                            &mut pending,
+                            &mut received,
+                            &mut queued_data,
+                            &mut saw_terminal,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 #[derive(Default)]
@@ -342,9 +557,30 @@ impl StreamPumpTable {
         if frame.is_first() {
             let request_id = frame.request_id;
             let terminal = frame.is_terminal();
+            let first_had_body = !frame.body.is_empty();
             let delivery = dispatcher.deliver_stream_frame(frame).await;
             if !terminal && delivery == StreamDelivery::Accepted {
-                self.streams.insert(request_id, None);
+                if let Some(shm) = dispatcher.shm_dispatcher() {
+                    let registry = shm.stream_registry().clone();
+                    if let Some((sender, cancelled)) = registry.stream_handles(request_id) {
+                        let (tx, rx) = mpsc::unbounded_channel();
+                        let handle = spawn_shm_stream_pump(
+                            request_id,
+                            first_had_body,
+                            registry,
+                            sender,
+                            cancelled,
+                            shutdown.clone(),
+                            rx,
+                        );
+                        self.streams
+                            .insert(request_id, Some(StreamPump { tx, handle }));
+                    } else {
+                        let _ = registry.close_stream_on_disconnect(request_id);
+                    }
+                } else {
+                    self.streams.insert(request_id, None);
+                }
             }
             return;
         }
@@ -356,35 +592,11 @@ impl StreamPumpTable {
         };
 
         if let Some(pump) = slot {
-            match pump.tx.try_send(frame) {
-                Ok(()) => {
-                    if terminal_or_error && let Some(Some(pump)) = self.streams.remove(&request_id)
-                    {
-                        drop(pump.tx);
-                        self.finishing.push(pump.handle);
-                    }
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    warn!(
-                        request_id,
-                        "stalled response stream staging queue saturated; closing stream"
-                    );
-                    if let Some(Some(pump)) = self.streams.remove(&request_id) {
-                        pump.handle.abort();
-                        drop(pump.tx);
-                    }
-                    let close_frame = ResponseStreamFrame {
-                        request_id,
-                        status: 500,
-                        flags: FLAG_STREAMING | FLAG_ERROR,
-                        headers_raw: Bytes::new(),
-                        body: Bytes::new(),
-                    };
-                    let _ = dispatcher.deliver_stream_frame(close_frame).await;
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    self.streams.remove(&request_id);
-                }
+            if pump.tx.send(frame).is_err() {
+                self.streams.remove(&request_id);
+            } else if terminal_or_error && let Some(Some(pump)) = self.streams.remove(&request_id) {
+                drop(pump.tx);
+                self.finishing.push(pump.handle);
             }
             return;
         }
@@ -395,7 +607,7 @@ impl StreamPumpTable {
             return;
         }
 
-        let (tx, mut rx) = mpsc::channel(DEFAULT_STREAM_QUEUE_DEPTH);
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let task_dispatcher = Arc::clone(dispatcher);
         let task_shutdown = shutdown.clone();
         let handle = tokio::spawn(async move {

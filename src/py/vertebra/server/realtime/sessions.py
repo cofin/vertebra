@@ -12,6 +12,7 @@ import logging
 import os
 import threading
 import time
+import weakref
 from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
 from typing import Any
 
@@ -46,7 +47,7 @@ _PRUNE_BATCH = 64
 _EMPTY = b""
 
 _SHARED_LOCK = threading.Lock()
-_SHARED: "dict[tuple[tuple[str, int], ...], RealtimeConnections]" = {}
+_SHARED: "weakref.WeakValueDictionary[tuple[tuple[str, int], ...], RealtimeConnections]" = weakref.WeakValueDictionary()
 
 
 class RealtimeRequest(msgspec.Struct, frozen=True):

@@ -1,8 +1,10 @@
 """Verify the worker answers the realtime operations the Vertebra ingress sends."""
 
 import asyncio
+import gc
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
@@ -13,12 +15,14 @@ from vertebra.framework.realtime import auth as realtime_auth
 from vertebra.framework.realtime.auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
 from vertebra.framework.realtime.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
 from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext
+from vertebra.server.realtime import sessions as realtime_sessions
 from vertebra.server.realtime.sessions import (
     RealtimeConnections,
     RealtimeRequest,
     collect_realtime_mounts,
     encode_reply,
     served_realtime_mounts,
+    shared_connections,
 )
 from vertebra.utils.serializers import encode_msgpack_bytes
 
@@ -871,3 +875,20 @@ async def test_other_group_projector_failure_keeps_caller_socket_open(
     assert "projector down" in caplog.text
 
     assert (await _sync_snapshot(connections, 1))["title"] == "Renamed"
+
+
+def test_shared_connections_releases_dropped_mounts_on_gc() -> None:
+    """Verify ``shared_connections`` shares live registries and releases them once unreferenced."""
+    mount = _mount(_fixed(None))
+    mount_ref = weakref.ref(mount)
+    key = (("/live", id(mount)),)
+    first = shared_connections([("/live", mount)])
+    second = shared_connections([("/live", mount)])
+    assert first is second
+    assert key in realtime_sessions._SHARED
+
+    del first, second, mount
+    gc.collect()
+
+    assert key not in realtime_sessions._SHARED
+    assert mount_ref() is None

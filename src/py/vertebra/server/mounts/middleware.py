@@ -1,11 +1,14 @@
 """Root Python middleware around protocol mounts served by the worker."""
 
 import asyncio
+import contextlib
 import contextvars
 import inspect
 import logging
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Coroutine, Iterable
 from typing import TYPE_CHECKING, Any, Literal, cast
+
+import msgspec
 
 from vertebra._vertebra import (
     AsgiStreamChannel,
@@ -17,7 +20,7 @@ from vertebra._vertebra import (
 )
 from vertebra.framework.middleware.pipeline import compile_middleware_chain
 from vertebra.server.dispatch.batch import _WORKER_MW_SPECIAL, _run_worker_middleware_request
-from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, apply_before_send_async
 from vertebra.server.loops import get_loop_task_set, spawn_loop_task
 from vertebra.server.mounts.spec import _AsgiMountRunner
 from vertebra.server.protocols.asgi.queues import (
@@ -33,13 +36,24 @@ if TYPE_CHECKING:
     from vertebra.framework.middleware.pipeline import MiddlewareCallable, NextHandler
     from vertebra.server.loops import EventLoopPool
 
-__all__ = ("MiddlewareMountRunner", "wrap_mount_runners")
+__all__ = (
+    "MiddlewareMountRunner",
+    "drive_asgi_mount",
+    "drive_rsgi_mount",
+    "drive_wsgi_mount",
+    "mount_stream_scope",
+    "wrap_mount_runners",
+)
 
 _logger = logging.getLogger(__name__)
 
 _APP_EXIT = "vertebra.app.exit"
 _BODY_MESSAGES = frozenset({"http.response.body", "http.response.zerocopysend", "http.response.sse"})
-_CURRENT_HOLDER: contextvars.ContextVar["_StreamHolder"] = contextvars.ContextVar("_vertebra_mount_stream_holder")
+_CURRENT_HOLDER: contextvars.ContextVar["_StreamHolder | None"] = contextvars.ContextVar(
+    "_vertebra_mount_stream_holder",
+    default=None,
+)
+_EXCLUDED_STATE_KEYS = frozenset({"_vertebra_mount_matched", "root_path"})
 _WRAPPED_PROTOCOLS = frozenset({"asgi", "rsgi", "wsgi"})
 
 type _BodyStream = _AsgiBodyStream | _MountBodyStream
@@ -87,7 +101,17 @@ class MiddlewareMountRunner:
         else:
             self._asgi: AsgiRunner = inner.runner if isinstance(inner, _AsgiMountRunner) else inner
             endpoint = self._asgi_endpoint
-        self._chain: NextHandler = compile_middleware_chain(middlewares, endpoint)
+        if context.before_send:
+            base_endpoint = endpoint
+
+            async def _endpoint_with_before_send(request: Request) -> Response:
+                response = await base_endpoint(request)
+                return cast("Response", await apply_before_send_async(response, request, context.before_send))
+
+            final_endpoint: NextHandler = _endpoint_with_before_send
+        else:
+            final_endpoint = endpoint
+        self._chain: NextHandler = compile_middleware_chain(middlewares, final_endpoint)
 
     @property
     def inner(self) -> Any:
@@ -147,160 +171,179 @@ class MiddlewareMountRunner:
         buffered: bool = False,
     ) -> None:
         """Run ``request`` through the chain, submit the result, and close any stream middleware dropped."""
-        holder = _StreamHolder()
-        holder.buffered = buffered
-        token = _CURRENT_HOLDER.set(holder)
-        try:
+        async with mount_stream_scope(buffered=buffered):
             await _run_worker_middleware_request(self._chain, request, self._context, submit)
-        finally:
-            _CURRENT_HOLDER.reset(token)
-            await holder.aclose_if_unconsumed()
 
     async def _asgi_endpoint(self, request: Request) -> Response:
-        """Drive the ASGI app on an eager task and return its response.
-
-        A unary body returns as a plain ``Response``. A body sent over several messages, or one
-        followed by trailers, returns a streaming placeholder whose stream the dispatcher sends
-        after middleware; buffered requests read the whole stream into the returned ``Response``.
-
-        When the endpoint ends before the stream exists, by an error or by middleware
-        cancelling it, it cancels the app task and waits for it to finish.
-
-        Raises:
-            AsgiProtocolError: When the app returns without starting a response, starts one
-                with a status outside 100-599, or sends a message this endpoint does not serve.
-            OSError: When a ``pathsend`` file cannot be read.
-        """
-        request.state["_vertebra_mount_matched"] = True
-        runner = self._asgi
-        pair = AsgiStreamChannel()
-        pair.push_inbound_nowait({"type": "http.request", "body": request.body or b"", "more_body": False})
-        task = _start_eager_task(_drive_app(runner.dispatch_app, runner._build_scope(request), pair))
-        exit_seen = False
-        responded = False
-        stream: _AsgiBodyStream | None = None
-        try:
-            start = await pair.pop_outbound()
-            if start["type"] == _APP_EXIT:
-                exit_seen = True
-                _raise_app_exit(start, "returned without sending 'http.response.start'")
-            if start["type"] != "http.response.start":
-                msg = f"Expected 'http.response.start', received {start['type']!r}"
-                raise AsgiProtocolError(msg)
-            status = int(start["status"])
-            if not 100 <= status <= 599:
-                msg = f"ASGI response status out of range: {status}"
-                raise AsgiProtocolError(msg)
-            headers = list(start.get("headers", ()))
-            expects_trailers = bool(start.get("trailers"))
-            message = await pair.pop_outbound()
-            msg_type = message["type"]
-            request_id = request.request_id
-            if msg_type == "http.response.pathsend":
-                response = Response.from_file(
-                    str(message["path"]), status=status, headers=headers, request_id=request_id
-                )
-            elif msg_type == _APP_EXIT:
-                exit_seen = True
-                _raise_app_exit(message, None)
-                response = Response(status, b"", headers, request_id)
-            elif msg_type in _BODY_MESSAGES and not expects_trailers and not message.get("more_body"):
-                response = Response(status, _body_chunk(message), headers, request_id)
-            else:
-                if msg_type not in _BODY_MESSAGES and not (expects_trailers and msg_type == "http.response.trailers"):
-                    msg = f"Unsupported ASGI message {msg_type!r} for a mount response"
-                    raise AsgiProtocolError(msg)
-                stream = _AsgiBodyStream(pair, task, message, expects_trailers=expects_trailers)
-                placeholder = _CURRENT_HOLDER.get().hand_off(status, headers, stream, request_id)
-                if placeholder is None:
-                    response = Response(status, await _join(stream), headers, request_id)
-                else:
-                    response = placeholder
-            responded = True
-        finally:
-            if stream is None:
-                pair.close_inbound()
-                if not responded and not task.done():
-                    task.cancel()
-                    await asyncio.wait((task,))
-                task.add_done_callback(_consume_failure if exit_seen else _log_app_failure)
-        return response
+        """Drive the ASGI app on an eager task and return its response."""
+        return await drive_asgi_mount(self._asgi, request)
 
     async def _wsgi_endpoint(self, request: Request) -> Response:
-        """Run the WSGI app on a worker-executor thread and return its response.
-
-        The endpoint waits for the first body bytes or for the app to finish. A finished app
-        returns a plain ``Response``, or a file response when its body is a
-        ``wsgi.file_wrapper`` over a disk file; otherwise it returns a streaming placeholder
-        whose bounded stream the dispatcher sends after middleware. Buffered requests read the
-        stream while the app runs.
-
-        Raises:
-            WsgiError: When the app breaks PEP 3333 by skipping ``start_response``, passes a
-                status outside 100-599, or raises a ``BaseException`` that is not an ``Exception``.
-            Exception: The exception the app raised before its first body bytes.
-            OSError: When the wrapped file cannot be read.
-        """
-        request.state["_vertebra_mount_matched"] = True
-        adapter = self._wsgi
-        environ = request.wsgi_environ()
-        adapter._apply_mount_prefix(environ)
-        loop = asyncio.get_running_loop()
-        capture = WsgiMountCapture(DEFAULT_STREAM_HIGH_WATERMARK)
-        thread = loop.run_in_executor(get_worker_executor(), capture.run, adapter.app, environ)
-        thread.add_done_callback(_consume_failure)
-        handed_off = False
-        try:
-            kind, payload = await capture.next_event()
-            if kind == "error":
-                raise payload
-            request_id = request.request_id
-            status, headers = capture.status, capture.headers
-            if kind == "file":
-                return Response.from_file(payload, status=status, headers=headers, request_id=request_id)
-            if kind in {"unary", "end"}:
-                return Response(status, payload, headers, request_id)
-            stream = _MountBodyStream(capture, first=payload)
-            placeholder = _CURRENT_HOLDER.get().hand_off(status, headers, stream, request_id)
-            if placeholder is None:
-                return Response(status, await _join(stream), headers, request_id)
-            handed_off = True
-            return placeholder
-        finally:
-            if not handed_off:
-                capture.cancel()
+        """Run the WSGI app on a worker-executor thread and return its response."""
+        return await drive_wsgi_mount(self._wsgi, request)
 
     async def _rsgi_endpoint(self, request: Request) -> Response:
         """Return the app's last unary response or hand its live stream to root middleware."""
-        request.state["_vertebra_mount_matched"] = True
-        adapter = self._rsgi
-        protocol = RsgiMountProtocol(request.body or b"", capacity=DEFAULT_STREAM_HIGH_WATERMARK)
-        scope = request.rsgi_scope(
-            scheme=adapter._scheme,
-            server=adapter._server,
-            client=adapter._client,
-            root_path=adapter._mount_prefix,
-        )
-        task = _start_eager_task(_drive_rsgi(adapter._target, scope, protocol))
-        task.add_done_callback(_consume_failure)
-        stream = _MountBodyStream(protocol, task=task)
-        handed_off = False
-        try:
-            kind, payload = await protocol.next_event()
-            if kind == "error":
-                raise payload
-            response: Response = payload
-            response.request_id = request.request_id
-            if kind == "unary":
-                return response
-            placeholder = _CURRENT_HOLDER.get().hand_off(response.status, response.headers, stream, request.request_id)
+        return await drive_rsgi_mount(self._rsgi, request)
+
+
+@contextlib.asynccontextmanager
+async def mount_stream_scope(*, buffered: bool = False) -> AsyncIterator["_StreamHolder"]:
+    """Provide a per-request ``_StreamHolder`` and close any dropped stream on exit."""
+    holder = _StreamHolder()
+    holder.buffered = buffered
+    token = _CURRENT_HOLDER.set(holder)
+    try:
+        yield holder
+    finally:
+        _CURRENT_HOLDER.reset(token)
+        await holder.aclose_if_unconsumed()
+
+
+async def drive_asgi_mount(runner: AsgiRunner, request: Request) -> Response:
+    """Drive an ASGI mount on an eager task and return a response or streaming placeholder."""
+    request.state["_vertebra_mount_matched"] = True
+    pair = AsgiStreamChannel()
+    pair.push_inbound_nowait({"type": "http.request", "body": request.body or b"", "more_body": False})
+    task = _start_eager_task(_drive_app(runner.dispatch_app, runner._build_scope(request), pair))
+    exit_seen = False
+    responded = False
+    stream: _AsgiBodyStream | None = None
+    try:
+        start = await pair.pop_outbound()
+        if start["type"] == _APP_EXIT:
+            exit_seen = True
+            _raise_app_exit(start, "returned without sending 'http.response.start'")
+        if start["type"] != "http.response.start":
+            msg = f"Expected 'http.response.start', received {start['type']!r}"
+            raise AsgiProtocolError(msg)
+        status = int(start["status"])
+        if not 100 <= status <= 599:
+            msg = f"ASGI response status out of range: {status}"
+            raise AsgiProtocolError(msg)
+        headers = list(start.get("headers", ()))
+        expects_trailers = bool(start.get("trailers"))
+        message = await pair.pop_outbound()
+        msg_type = message["type"]
+        request_id = request.request_id
+        if msg_type == "http.response.pathsend":
+            response = Response.from_file(str(message["path"]), status=status, headers=headers, request_id=request_id)
+        elif msg_type == _APP_EXIT:
+            exit_seen = True
+            _raise_app_exit(message, None)
+            response = Response(status, b"", headers, request_id)
+        elif msg_type in _BODY_MESSAGES and not expects_trailers and not message.get("more_body"):
+            response = Response(status, _body_chunk(message), headers, request_id)
+        else:
+            if msg_type not in _BODY_MESSAGES and not (expects_trailers and msg_type == "http.response.trailers"):
+                msg = f"Unsupported ASGI message {msg_type!r} for a mount response"
+                raise AsgiProtocolError(msg)
+            stream = _AsgiBodyStream(pair, task, message, expects_trailers=expects_trailers)
+            holder = _CURRENT_HOLDER.get()
+            placeholder = holder.hand_off(status, headers, stream, request_id) if holder is not None else None
             if placeholder is None:
-                return Response(response.status, await _join(stream), response.headers, request.request_id)
-            handed_off = True
-            return placeholder
-        finally:
-            if not handed_off:
-                await stream.aclose()
+                response = Response(status, await _join(stream), headers, request_id)
+            else:
+                response = placeholder
+        responded = True
+    finally:
+        if stream is None:
+            pair.close_inbound()
+            if not responded and not task.done():
+                task.cancel()
+                await asyncio.wait((task,))
+            task.add_done_callback(_consume_failure if exit_seen else _log_app_failure)
+    return response
+
+
+async def drive_wsgi_mount(adapter: WsgiAdapter, request: Request) -> Response:
+    """Run a WSGI mount on a worker-executor thread and return a response or streaming placeholder."""
+    request.state["_vertebra_mount_matched"] = True
+    environ = request.wsgi_environ()
+    adapter._apply_mount_prefix(environ)
+    if adapter._inherit_state and request.state:
+        inherited = {key: value for key, value in request.state.items() if key not in _EXCLUDED_STATE_KEYS}
+        if inherited:
+            environ["vertebra.state"] = inherited
+    loop = asyncio.get_running_loop()
+    capture = WsgiMountCapture(DEFAULT_STREAM_HIGH_WATERMARK)
+    thread = loop.run_in_executor(get_worker_executor(), capture.run, adapter.app, environ)
+    thread.add_done_callback(_consume_failure)
+    handed_off = False
+    try:
+        kind, payload = await capture.next_event()
+        if kind == "error":
+            raise payload
+        request_id = request.request_id
+        status, headers = capture.status, capture.headers
+        if kind == "file":
+            return Response.from_file(payload, status=status, headers=headers, request_id=request_id)
+        if kind in {"unary", "end"}:
+            return Response(status, payload, headers, request_id)
+        stream = _MountBodyStream(capture, first=payload)
+        holder = _CURRENT_HOLDER.get()
+        placeholder = holder.hand_off(status, headers, stream, request_id) if holder is not None else None
+        if placeholder is None:
+            return Response(status, await _join(stream), headers, request_id)
+        handed_off = True
+        return placeholder
+    finally:
+        if not handed_off:
+            capture.cancel()
+
+
+class _RsgiScopeProxy:
+    """Delegate RSGI scope attributes while exposing inherited request state."""
+
+    __slots__ = ("_inner", "state")
+
+    def __init__(self, inner: Any, state: dict[str, Any]) -> None:
+        self._inner = inner
+        self.state = state
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+async def drive_rsgi_mount(adapter: RsgiAdapter, request: Request) -> Response:
+    """Drive an RSGI mount and return a unary response or streaming placeholder."""
+    request.state["_vertebra_mount_matched"] = True
+    protocol = RsgiMountProtocol(request.body or b"", capacity=DEFAULT_STREAM_HIGH_WATERMARK)
+    scope: Any = request.rsgi_scope(
+        scheme=adapter._scheme,
+        server=adapter._server,
+        client=adapter._client,
+        root_path=adapter._mount_prefix,
+    )
+    if adapter._inherit_state and request.state:
+        inherited = {key: value for key, value in request.state.items() if key not in _EXCLUDED_STATE_KEYS}
+        if inherited:
+            scope = _RsgiScopeProxy(scope, inherited)
+    task = _start_eager_task(_drive_rsgi(adapter._target, scope, protocol))
+    task.add_done_callback(_consume_failure)
+    stream = _MountBodyStream(protocol, task=task)
+    handed_off = False
+    try:
+        kind, payload = await protocol.next_event()
+        if kind == "error":
+            raise payload
+        response: Response = payload
+        response.request_id = request.request_id
+        if kind == "unary":
+            return response
+        holder = _CURRENT_HOLDER.get()
+        placeholder = (
+            holder.hand_off(response.status, response.headers, stream, request.request_id)
+            if holder is not None
+            else None
+        )
+        if placeholder is None:
+            return Response(response.status, await _join(stream), response.headers, request.request_id)
+        handed_off = True
+        return placeholder
+    finally:
+        if not handed_off:
+            await stream.aclose()
 
 
 def wrap_mount_runners(
@@ -310,9 +353,9 @@ def wrap_mount_runners(
     context: ExceptionDispatchContext,
     scheduler: "EventLoopPool",
 ) -> list[tuple[str, Any, str]]:
-    """Wrap a worker's ASGI, RSGI, and WSGI mount runners in the root app's Python middleware.
+    """Wrap a worker's ASGI, RSGI, and WSGI mount runners in the root app's Python middleware and hooks.
 
-    ``Vertebra`` mounts keep their runner, which already runs the root middleware.
+    ``Vertebra`` mounts keep their runner, which already runs the root middleware and hooks.
 
     Args:
         mount_runners: Top-level ``(prefix, runner, protocol)`` entries the worker built.
@@ -321,21 +364,24 @@ def wrap_mount_runners(
         scheduler: Event loop pool that runs mount requests.
 
     Returns:
-        ``mount_runners`` itself when ``middlewares`` is empty, otherwise a new list with each
-        protocol mount runner wrapped in a ``MiddlewareMountRunner``.
+        ``mount_runners`` itself when neither ``middlewares`` nor ``context.before_send`` is set,
+        otherwise a new list with eligible protocol mount runners wrapped in ``MiddlewareMountRunner``.
     """
-    if not middlewares:
+    if not middlewares and not context.before_send:
         return mount_runners
     wrapped: list[tuple[str, Any, str]] = []
     for prefix, runner, protocol in mount_runners:
         if protocol in _WRAPPED_PROTOCOLS:
-            runner = MiddlewareMountRunner(
-                runner,
-                cast('Literal["asgi", "rsgi", "wsgi"]', protocol),
-                middlewares=middlewares,
-                context=context,
-                scheduler=scheduler,
-            )
+            inherit_before_send = getattr(runner, "_inherit_before_send", True)
+            effective_context = context if inherit_before_send else msgspec.structs.replace(context, before_send=())
+            if middlewares or effective_context.before_send:
+                runner = MiddlewareMountRunner(
+                    runner,
+                    cast('Literal["asgi", "rsgi", "wsgi"]', protocol),
+                    middlewares=middlewares,
+                    context=effective_context,
+                    scheduler=scheduler,
+                )
         wrapped.append((prefix, runner, protocol))
     return wrapped
 

@@ -17,7 +17,9 @@ use vertebra_core::transport::{BatchSnapshot, decode_headers_raw, push_compact_p
 
 use crate::file_io::read_file_range_sync;
 use crate::response::Response;
-use crate::transport::{ResponseSubmitter, with_buffer_slice};
+use crate::transport::{
+    ResponseSubmitter, closed_streams, shm_transport_initialized, with_buffer_slice,
+};
 
 use super::awaitables::{EmptyAwaitable, ValueAwaitable, get_empty_awaitable};
 use super::finalize::{
@@ -91,6 +93,7 @@ struct AsgiProtocolState {
     expects_trailers: bool,
     trailers_done: bool,
     has_content_length: bool,
+    registered_disconnect: bool,
     status: u16,
     headers_raw: Vec<u8>,
     trailers_raw: Vec<u8>,
@@ -513,6 +516,7 @@ impl AsgiProtocol {
             }
         };
         if let Some(status) = finalize_stream_status {
+            closed_streams::forget_stream_with_py(py, self.request_id);
             match ResponseSubmitter::submit_stream_frame_inner(
                 py,
                 self.request_id,
@@ -578,6 +582,7 @@ impl AsgiProtocol {
             }
         };
         if let Some(status) = error_stream_status {
+            closed_streams::forget_stream_with_py(py, self.request_id);
             let _ = ResponseSubmitter::submit_stream_frame_inner(
                 py,
                 self.request_id,
@@ -621,6 +626,7 @@ impl AsgiProtocol {
             }
         };
         if let Some(status) = finalize_stream_status {
+            closed_streams::forget_stream_with_py(py, self.request_id);
             match ResponseSubmitter::submit_stream_frame_inner(
                 py,
                 self.request_id,
@@ -697,6 +703,7 @@ impl AsgiProtocol {
             }
         };
         if let Some(status) = error_stream_status {
+            closed_streams::forget_stream_with_py(py, self.request_id);
             let _ = ResponseSubmitter::submit_stream_frame_inner(
                 py,
                 self.request_id,
@@ -789,11 +796,11 @@ impl AsgiProtocol {
     }
 
     pub fn __call__(
-        &self,
+        slf: &Bound<'_, Self>,
         py: Python<'_>,
         message: &Bound<'_, PyDict>,
-    ) -> PyResult<Py<EmptyAwaitable>> {
-        self.send(py, message)
+    ) -> PyResult<Py<PyAny>> {
+        slf.get().send_with_ref(py, message, slf)
     }
 
     #[pyo3(signature = (status, headers=None, body=None))]
@@ -856,10 +863,79 @@ impl AsgiProtocol {
     }
 
     pub fn send(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        message: &Bound<'_, PyDict>,
+    ) -> PyResult<Py<PyAny>> {
+        slf.get().send_with_ref(py, message, slf)
+    }
+
+    pub fn notify_disconnect(&self, py: Python<'_>) -> PyResult<()> {
+        self.disconnected.store(true, Ordering::Release);
+        let maybe_fut = {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("ASGI state lock poisoned"))?;
+            st.disconnect_future.take()
+        };
+        if let Some(fut) = maybe_fut {
+            let disc = build_http_disconnect_dict(py)?;
+            let _ = fut
+                .bind(py)
+                .call_method1(pyo3::intern!(py, "set_result"), (disc,));
+        }
+        Ok(())
+    }
+
+    #[getter]
+    pub fn started(&self) -> bool {
+        self.state.lock().is_ok_and(|st| st.started)
+    }
+
+    #[getter]
+    pub fn complete(&self) -> bool {
+        self.state.lock().is_ok_and(|st| st.complete)
+    }
+
+    #[getter]
+    pub fn status(&self) -> u16 {
+        self.state.lock().map_or(200, |st| st.status)
+    }
+
+    pub fn take_response(&self, py: Python<'_>) -> PyResult<Response> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("ASGI state lock poisoned"))?;
+        if !st.started {
+            return Err(PyRuntimeError::new_err(
+                "ASGI application did not send 'http.response.start' before completing",
+            ));
+        }
+        let body = if let Some(py_b) = st.single_body_py.take() {
+            Bytes::copy_from_slice(py_b.bind(py).as_bytes())
+        } else {
+            Bytes::from(std::mem::take(&mut st.body_buf))
+        };
+        let headers = decode_headers_raw(&st.headers_raw);
+        st.headers_raw.clear();
+        Ok(Response {
+            status: st.status,
+            body,
+            headers,
+            request_id: self.request_id,
+        })
+    }
+}
+
+impl AsgiProtocol {
+    fn send_with_ref(
         &self,
         py: Python<'_>,
         message: &Bound<'_, PyDict>,
-    ) -> PyResult<Py<EmptyAwaitable>> {
+        slf: &Bound<'_, Self>,
+    ) -> PyResult<Py<PyAny>> {
         let type_obj = message
             .get_item(pyo3::intern!(py, "type"))?
             .ok_or_else(|| PyKeyError::new_err("type"))?;
@@ -1053,7 +1129,7 @@ impl AsgiProtocol {
                         if let Some(flush) = stream_flushes[0].take() {
                             self.flush_stream_chunk(py, flush)?;
                         }
-                        return get_empty_awaitable(py);
+                        return Ok(get_empty_awaitable(py)?.into_any());
                     }
                     Self::materialize_single_into_buf(py, &mut st_after);
                     if !st_after.has_content_length {
@@ -1087,7 +1163,7 @@ impl AsgiProtocol {
                             flushed.body.as_slice(py),
                         )?;
                     }
-                    return get_empty_awaitable(py);
+                    return Ok(get_empty_awaitable(py)?.into_any());
                 }
                 "http.response.trailers" => {
                     if !st.started {
@@ -1187,6 +1263,7 @@ impl AsgiProtocol {
             }
         }
 
+        let has_stream_flush = stream_flushes.iter().any(Option::is_some);
         for flush in stream_flushes.into_iter().flatten() {
             self.flush_stream_chunk(py, flush)?;
         }
@@ -1201,64 +1278,64 @@ impl AsgiProtocol {
             )?;
         }
 
-        get_empty_awaitable(py)
-    }
-
-    pub fn notify_disconnect(&self, py: Python<'_>) -> PyResult<()> {
-        self.disconnected.store(true, Ordering::Release);
-        let maybe_fut = {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("ASGI state lock poisoned"))?;
-            st.disconnect_future.take()
-        };
-        if let Some(fut) = maybe_fut {
-            let disc = build_http_disconnect_dict(py)?;
-            let _ = fut
-                .bind(py)
-                .call_method1(pyo3::intern!(py, "set_result"), (disc,));
+        if has_stream_flush && self.direct_submit && shm_transport_initialized() {
+            let (is_done, need_register, cached_loop) = {
+                let st = self
+                    .state
+                    .lock()
+                    .map_err(|_| PyRuntimeError::new_err("ASGI state lock poisoned"))?;
+                (
+                    st.complete || st.stream_closed,
+                    !st.registered_disconnect,
+                    st.loop_obj.as_ref().map(|l| l.clone_ref(py)),
+                )
+            };
+            if is_done {
+                closed_streams::forget_stream_with_py(py, self.request_id);
+            } else {
+                let loop_bound = if let Some(lp) = cached_loop {
+                    lp.into_bound(py)
+                } else {
+                    let asyncio = py.import(pyo3::intern!(py, "asyncio"))?;
+                    let lp = asyncio.call_method0(pyo3::intern!(py, "get_running_loop"))?;
+                    if let Ok(mut st) = self.state.lock()
+                        && st.loop_obj.is_none()
+                    {
+                        st.loop_obj = Some(lp.clone().unbind());
+                    }
+                    lp
+                };
+                if need_register {
+                    let cb = slf
+                        .getattr(pyo3::intern!(py, "notify_disconnect"))?
+                        .unbind();
+                    match closed_streams::register_disconnect_callback(
+                        py,
+                        self.request_id,
+                        &loop_bound,
+                        cb,
+                    ) {
+                        Ok(()) => {
+                            if let Ok(mut st) = self.state.lock() {
+                                st.registered_disconnect = true;
+                            }
+                        }
+                        Err(err) => {
+                            if let Ok(mut st) = self.state.lock() {
+                                st.stream_closed = true;
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                if let Some(fut) =
+                    closed_streams::wait_credit_future(py, self.request_id, &loop_bound)?
+                {
+                    return Ok(fut);
+                }
+            }
         }
-        Ok(())
-    }
 
-    #[getter]
-    pub fn started(&self) -> bool {
-        self.state.lock().is_ok_and(|st| st.started)
-    }
-
-    #[getter]
-    pub fn complete(&self) -> bool {
-        self.state.lock().is_ok_and(|st| st.complete)
-    }
-
-    #[getter]
-    pub fn status(&self) -> u16 {
-        self.state.lock().map_or(200, |st| st.status)
-    }
-
-    pub fn take_response(&self, py: Python<'_>) -> PyResult<Response> {
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("ASGI state lock poisoned"))?;
-        if !st.started {
-            return Err(PyRuntimeError::new_err(
-                "ASGI application did not send 'http.response.start' before completing",
-            ));
-        }
-        let body = if let Some(py_b) = st.single_body_py.take() {
-            Bytes::copy_from_slice(py_b.bind(py).as_bytes())
-        } else {
-            Bytes::from(std::mem::take(&mut st.body_buf))
-        };
-        let headers = decode_headers_raw(&st.headers_raw);
-        st.headers_raw.clear();
-        Ok(Response {
-            status: st.status,
-            body,
-            headers,
-            request_id: self.request_id,
-        })
+        Ok(get_empty_awaitable(py)?.into_any())
     }
 }

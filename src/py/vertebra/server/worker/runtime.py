@@ -11,6 +11,8 @@ from contextlib import ExitStack, suppress
 from typing import TYPE_CHECKING, Any
 
 from vertebra._vertebra import (
+    _close_webtransport_sessions,
+    _has_webtransport_handler,
     get_request_notify_fd,
     init_transport,
     shutdown_wsgi_executor,
@@ -49,6 +51,10 @@ from vertebra.server.realtime.sessions import (
     ingress_realtime_prefixes,
     served_realtime_mounts,
     shared_connections,
+)
+from vertebra.server.realtime.webtransport import (
+    activate_pending_webtransport_handler,
+    has_pending_webtransport_handler,
 )
 from vertebra.server.worker.lifespan import _enter_shared_lifespan
 from vertebra.telemetry.otel import EventLoopRecorder
@@ -320,6 +326,7 @@ def shutdown_worker_runtime(worker: "Worker", runtime: _WorkerRuntime) -> None:
                     loop_pool.primary_loop,
                 ).result(timeout=3.0)
         worker._ws_bridge = None
+    _close_webtransport_sessions()
     if runtime.executor is not None:
         runtime.executor.shutdown(wait=True)
     shutdown_worker_executor(wait=True)
@@ -441,6 +448,10 @@ def start_runtime_mounts(worker: "Worker", runtime: _WorkerRuntime) -> None:
         worker_id=runtime.worker_idx,
         state="ready",
     )
+    if activate_pending_webtransport_handler(loop_pool.primary_loop) and (
+        not runtime.use_inline_event_loop and runtime.notify_fd >= 0 and loop_pool.size == 1
+    ):
+        runtime.use_inline_event_loop = True
 
 
 def setup_worker_runtime(worker: "Worker") -> _WorkerRuntime:
@@ -495,8 +506,14 @@ def setup_worker_runtime(worker: "Worker") -> _WorkerRuntime:
         "yes",
     }
     has_websocket_routes = isinstance(worker._app_obj, Vertebra) and bool(worker._app_obj.websocket_routes)
+    has_webtransport = has_pending_webtransport_handler() or _has_webtransport_handler()
     needs_event_loop = (
-        has_async_handlers or has_async_mounts or has_websocket_routes or has_colocated_workers or bool(app_middlewares)
+        has_async_handlers
+        or has_async_mounts
+        or has_websocket_routes
+        or has_webtransport
+        or has_colocated_workers
+        or bool(app_middlewares)
     )
     notify_fd = get_request_notify_fd()
 

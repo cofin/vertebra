@@ -17,8 +17,14 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 /// HTTP/3 frame type for a WebTransport bidirectional stream (`0x41`).
 pub const WEBTRANSPORT_BI_STREAM_TYPE: u64 = 0x41;
 
+/// HTTP/3 unidirectional stream type for a WebTransport unidirectional stream (`0x54`).
+pub const WEBTRANSPORT_UNI_STREAM_TYPE: u64 = 0x54;
+
 /// Maximum queued incoming bidirectional streams per WebTransport session.
 pub const DEFAULT_BIDI_CHANNEL_CAPACITY: usize = 64;
+
+/// Maximum queued incoming unidirectional streams per WebTransport session.
+pub const DEFAULT_UNI_CHANNEL_CAPACITY: usize = 64;
 
 /// Maximum queued incoming datagrams per WebTransport session.
 pub const DEFAULT_DATAGRAM_CHANNEL_CAPACITY: usize = 256;
@@ -28,6 +34,8 @@ const QUIC_VARINT_MAX: u64 = (1u64 << 62) - 1;
 type WtBidiStream = h3_quinn::BidiStream<Bytes>;
 type WtSendHalf = BufRecvStream<<WtBidiStream as H3BidiStream<Bytes>>::SendStream, Bytes>;
 type WtRecvHalf = BufRecvStream<<WtBidiStream as H3BidiStream<Bytes>>::RecvStream, Bytes>;
+pub(crate) type WtUniRecvStream = BufRecvStream<h3_quinn::RecvStream, Bytes>;
+pub(crate) type WtUniSendStream = BufRecvStream<h3_quinn::SendStream<Bytes>, Bytes>;
 pub(crate) type CloseCommand = (u32, String, oneshot::Sender<()>);
 
 /// Errors returned by WebTransport session and stream operations.
@@ -86,6 +94,14 @@ pub fn decode_varint(buf: &mut impl Buf) -> Result<u64, WebTransportError> {
 pub fn encode_bidi_stream_header(session_id: u64) -> Result<Bytes, WebTransportError> {
     let mut buf = BytesMut::with_capacity(16);
     encode_varint(WEBTRANSPORT_BI_STREAM_TYPE, &mut buf)?;
+    encode_varint(session_id, &mut buf)?;
+    Ok(buf.freeze())
+}
+
+/// Encode the `0x54 + SessionId` header prefix for a WebTransport unidirectional stream.
+pub fn encode_uni_stream_header(session_id: u64) -> Result<Bytes, WebTransportError> {
+    let mut buf = BytesMut::with_capacity(16);
+    encode_varint(WEBTRANSPORT_UNI_STREAM_TYPE, &mut buf)?;
     encode_varint(session_id, &mut buf)?;
     Ok(buf.freeze())
 }
@@ -182,14 +198,103 @@ impl WebTransportStream {
     }
 }
 
+/// Incoming client-initiated unidirectional WebTransport stream.
+pub struct WebTransportRecvStream {
+    stream_id: u64,
+    recv: AsyncMutex<WtUniRecvStream>,
+}
+
+impl WebTransportRecvStream {
+    pub(crate) fn from_buf_stream(stream: WtUniRecvStream) -> Self {
+        let stream_id = H3RecvStream::recv_id(&stream).into_inner();
+        Self {
+            stream_id,
+            recv: AsyncMutex::new(stream),
+        }
+    }
+
+    /// Return the underlying QUIC stream ID.
+    pub fn stream_id(&self) -> u64 {
+        self.stream_id
+    }
+
+    /// Read up to `max_bytes` from this receive stream. Returns empty `Bytes` on EOF.
+    pub async fn recv(&self, max_bytes: usize) -> Result<Bytes, WebTransportError> {
+        if max_bytes == 0 {
+            return Ok(Bytes::new());
+        }
+        let mut buf = vec![0u8; max_bytes];
+        let mut guard = self.recv.lock().await;
+        let read = guard
+            .read(&mut buf)
+            .await
+            .map_err(|e| WebTransportError::Stream(e.to_string()))?;
+        buf.truncate(read);
+        Ok(Bytes::from(buf))
+    }
+
+    /// Send `STOP_SENDING` on this receive stream with `error_code`.
+    pub async fn stop_sending(&self, error_code: u64) {
+        let mut guard = self.recv.lock().await;
+        H3RecvStream::stop_sending(&mut *guard, error_code);
+    }
+}
+
+/// Outgoing server-initiated unidirectional WebTransport stream.
+pub struct WebTransportSendStream {
+    stream_id: u64,
+    send: AsyncMutex<WtUniSendStream>,
+}
+
+impl WebTransportSendStream {
+    pub(crate) fn from_buf_stream(stream: WtUniSendStream) -> Self {
+        let stream_id = H3SendStream::send_id(&stream).into_inner();
+        Self {
+            stream_id,
+            send: AsyncMutex::new(stream),
+        }
+    }
+
+    /// Return the underlying QUIC stream ID.
+    pub fn stream_id(&self) -> u64 {
+        self.stream_id
+    }
+
+    /// Write all bytes in `data` onto this send stream.
+    pub async fn send(&self, data: &[u8]) -> Result<(), WebTransportError> {
+        let mut guard = self.send.lock().await;
+        guard
+            .write_all(data)
+            .await
+            .map_err(|e| WebTransportError::Stream(e.to_string()))
+    }
+
+    /// Finish this send stream (sending QUIC FIN).
+    pub async fn finish(&self) -> Result<(), WebTransportError> {
+        let mut guard = self.send.lock().await;
+        guard
+            .shutdown()
+            .await
+            .map_err(|e| WebTransportError::Stream(e.to_string()))
+    }
+
+    /// Abruptly reset this send stream with `error_code`.
+    pub async fn reset(&self, error_code: u64) {
+        let mut guard = self.send.lock().await;
+        H3SendStream::reset(&mut *guard, error_code);
+    }
+}
+
 struct SessionEntry {
     bidi_tx: mpsc::Sender<WebTransportStream>,
+    uni_tx: mpsc::Sender<WebTransportRecvStream>,
     datagram_tx: mpsc::Sender<Bytes>,
     closed: Arc<AtomicBool>,
 }
 
 pub(crate) struct SessionRegistration {
     pub bidi_rx: mpsc::Receiver<WebTransportStream>,
+    pub uni_rx: mpsc::Receiver<WebTransportRecvStream>,
     pub datagram_rx: mpsc::Receiver<Bytes>,
     pub closed: Arc<AtomicBool>,
 }
@@ -215,18 +320,21 @@ impl WebTransportRegistry {
             return None;
         }
         let (bidi_tx, bidi_rx) = mpsc::channel(DEFAULT_BIDI_CHANNEL_CAPACITY);
+        let (uni_tx, uni_rx) = mpsc::channel(DEFAULT_UNI_CHANNEL_CAPACITY);
         let (datagram_tx, datagram_rx) = mpsc::channel(DEFAULT_DATAGRAM_CHANNEL_CAPACITY);
         let closed = Arc::new(AtomicBool::new(false));
         guard.insert(
             session_id,
             SessionEntry {
                 bidi_tx,
+                uni_tx,
                 datagram_tx,
                 closed: Arc::clone(&closed),
             },
         );
         Some(SessionRegistration {
             bidi_rx,
+            uni_rx,
             datagram_rx,
             closed,
         })
@@ -285,6 +393,31 @@ impl WebTransportRegistry {
         }
     }
 
+    pub(crate) fn dispatch_uni_stream(&self, session_id: u64, mut stream: WtUniRecvStream) -> bool {
+        let tx = {
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(&session_id).map(|entry| entry.uni_tx.clone())
+        };
+        let Some(tx) = tx else {
+            H3RecvStream::stop_sending(&mut stream, h3::error::Code::H3_REQUEST_REJECTED.value());
+            return false;
+        };
+        let wt_stream = WebTransportRecvStream::from_buf_stream(stream);
+        match tx.try_send(wt_stream) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(rejected))
+            | Err(mpsc::error::TrySendError::Closed(rejected)) => {
+                if let Ok(mut recv) = rejected.recv.try_lock() {
+                    H3RecvStream::stop_sending(
+                        &mut *recv,
+                        h3::error::Code::H3_REQUEST_REJECTED.value(),
+                    );
+                }
+                false
+            }
+        }
+    }
+
     pub(crate) fn dispatch_datagram(&self, raw: Bytes) -> bool {
         let Ok((session_id, payload)) = decode_quarter_stream_datagram(raw) else {
             return false;
@@ -308,6 +441,7 @@ pub struct WebTransportSession {
     path: String,
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     bidi_rx: AsyncMutex<mpsc::Receiver<WebTransportStream>>,
+    uni_rx: AsyncMutex<mpsc::Receiver<WebTransportRecvStream>>,
     datagram_rx: AsyncMutex<mpsc::Receiver<Bytes>>,
     quic_conn: quinn::Connection,
     opener: h3_quinn::OpenStreams,
@@ -317,6 +451,10 @@ pub struct WebTransportSession {
 }
 
 impl WebTransportSession {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal constructor wires session registration, connection handles, and close notifier"
+    )]
     pub(crate) fn new(
         session_id: u64,
         path: String,
@@ -332,6 +470,7 @@ impl WebTransportSession {
             path,
             headers,
             bidi_rx: AsyncMutex::new(registration.bidi_rx),
+            uni_rx: AsyncMutex::new(registration.uni_rx),
             datagram_rx: AsyncMutex::new(registration.datagram_rx),
             quic_conn,
             opener,
@@ -381,6 +520,30 @@ impl WebTransportSession {
             .map_err(|e| WebTransportError::Stream(e.to_string()))?;
         let wt_stream = WebTransportStream::from_buf_stream(BufRecvStream::new(stream));
         let header = encode_bidi_stream_header(self.session_id)?;
+        wt_stream.send(&header).await?;
+        Ok(wt_stream)
+    }
+
+    /// Accept the next client-initiated unidirectional stream for this session.
+    pub async fn accept_uni(&self) -> Result<WebTransportRecvStream, WebTransportError> {
+        let mut guard = self.uni_rx.lock().await;
+        guard
+            .recv()
+            .await
+            .ok_or(WebTransportError::SessionClosed(self.session_id))
+    }
+
+    /// Open a new server-initiated unidirectional stream prefixed with `0x54 + SessionId`.
+    pub async fn open_uni(&self) -> Result<WebTransportSendStream, WebTransportError> {
+        if self.is_closed() {
+            return Err(WebTransportError::SessionClosed(self.session_id));
+        }
+        let mut opener = self.opener.clone();
+        let stream = futures_util::future::poll_fn(|cx| opener.poll_open_send(cx))
+            .await
+            .map_err(|e| WebTransportError::Stream(e.to_string()))?;
+        let wt_stream = WebTransportSendStream::from_buf_stream(BufRecvStream::new(stream));
+        let header = encode_uni_stream_header(self.session_id)?;
         wt_stream.send(&header).await?;
         Ok(wt_stream)
     }
@@ -473,6 +636,14 @@ mod tests {
         let mut hdr4 = encode_bidi_stream_header(64).unwrap();
         assert_eq!(decode_varint(&mut hdr4).unwrap(), 0x41);
         assert_eq!(decode_varint(&mut hdr4).unwrap(), 64);
+
+        let mut uni_hdr = encode_uni_stream_header(0).unwrap();
+        assert_eq!(decode_varint(&mut uni_hdr).unwrap(), 0x54);
+        assert_eq!(decode_varint(&mut uni_hdr).unwrap(), 0);
+
+        let mut uni_hdr4 = encode_uni_stream_header(64).unwrap();
+        assert_eq!(decode_varint(&mut uni_hdr4).unwrap(), 0x54);
+        assert_eq!(decode_varint(&mut uni_hdr4).unwrap(), 64);
 
         let dgram = encode_quarter_stream_datagram(16, b"hello-wt").unwrap();
         let mut raw_check = dgram.clone();

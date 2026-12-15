@@ -378,3 +378,108 @@ def test_worker_rejects_a_nested_root_websocket_target_beside_another(
     assert isinstance(cause, ImproperConfigurationError)
     assert "_echo_asgi" in str(cause)
     assert "_root_asgi" in str(cause)
+
+
+@pytest.mark.parametrize(
+    ("target_kind", "inherit_ws"),
+    [
+        ("vertebra", True),
+        ("nested_vertebra", True),
+        ("asgi", True),
+        ("nested_asgi", True),
+        ("vertebra", False),
+        ("asgi", False),
+    ],
+    ids=[
+        "mounted-vertebra-inherited",
+        "nested-vertebra-inherited",
+        "mounted-asgi-inherited",
+        "nested-asgi-inherited",
+        "mounted-vertebra-opt-out",
+        "mounted-asgi-opt-out",
+    ],
+)
+def test_root_websocket_middleware_wraps_mounted_targets(
+    monkeypatch: pytest.MonkeyPatch,
+    target_kind: str,
+    inherit_ws: bool,
+) -> None:
+    """Root and parent ``websocket_middleware`` wrap mounted WebSocket handlers and ASGI targets in order."""
+    trace: list[str] = []
+
+    def asgi_factory(label: str) -> Any:
+        def _factory(next_app: Any) -> Any:
+            async def _wrapped(scope: dict[str, Any], receive: Any, send: Any) -> None:
+                trace.append(label)
+                state = dict(scope.get("state") or {})
+                state[f"seen_{label}"] = True
+                await next_app({**scope, "state": state}, receive, send)
+
+            return _wrapped
+
+        return _factory
+
+    async def handshake_mw(request: Any, call_next: Any) -> Any:
+        trace.append("handshake")
+        request.state["role"] = "member"
+        return await call_next()
+
+    sub = Vertebra(websocket_middleware=[asgi_factory("parent")])
+    child = Vertebra(websocket_middleware=[asgi_factory("child")])
+
+    @child.websocket("/ws")
+    async def child_ws(socket: WebSocket) -> None:
+        await socket.accept()
+        await socket.send_text(
+            f"ws:{socket.scope['state'].get('role')}:{socket.scope['state'].get('seen_root')}:{socket.scope['state'].get('seen_parent')}"
+        )
+
+    @sub.websocket("/ws")
+    async def sub_ws(socket: WebSocket) -> None:
+        await socket.accept()
+        await socket.send_text(
+            f"ws:{socket.scope['state'].get('role')}:{socket.scope['state'].get('seen_root')}:{socket.scope['state'].get('seen_parent')}"
+        )
+
+    async def leaf_asgi_ws(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "websocket":
+            return
+        await receive()
+        await send({"type": "websocket.accept"})
+        state = scope.get("state") or {}
+        await send(
+            {
+                "type": "websocket.send",
+                "text": f"asgi:{state.get('role')}:{state.get('seen_root')}:{state.get('seen_parent')}",
+            }
+        )
+        await send({"type": "websocket.close", "code": 1000})
+
+    root = Vertebra(websocket_middleware=[asgi_factory("root"), handshake_mw])
+    if target_kind == "vertebra":
+        root.mount("/sub", sub, inherit_websocket_middleware=inherit_ws)
+        connect_path = "/sub/ws"
+        expected_trace = ["root", "handshake", "parent"] if inherit_ws else ["parent"]
+        expected_text = "ws:member:True:True" if inherit_ws else "ws:None:None:True"
+    elif target_kind == "nested_vertebra":
+        sub.mount("/child", child)
+        root.mount("/sub", sub)
+        connect_path = "/sub/child/ws"
+        expected_trace = ["root", "handshake", "parent", "child"]
+        expected_text = "ws:member:True:True"
+    elif target_kind == "asgi":
+        root.mount("/sub", leaf_asgi_ws, protocol="asgi", inherit_websocket_middleware=inherit_ws)
+        connect_path = "/sub/ws"
+        expected_trace = ["root", "handshake"] if inherit_ws else []
+        expected_text = "asgi:member:True:None" if inherit_ws else "asgi:None:None:None"
+    else:
+        sub.mount("/child", leaf_asgi_ws, protocol="asgi")
+        root.mount("/sub", sub)
+        connect_path = "/sub/child/ws"
+        expected_trace = ["root", "handshake", "parent"]
+        expected_text = "asgi:member:True:True"
+
+    statuses, texts = _connect(monkeypatch, root, connect_path)
+    assert statuses == []
+    assert texts == [expected_text]
+    assert trace == expected_trace

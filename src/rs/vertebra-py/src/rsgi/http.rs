@@ -23,7 +23,9 @@ use crate::asgi::{
 use crate::file_io::read_file_range_sync;
 use crate::response::Response;
 use crate::rsgi::scope::{RsgiScope, RsgiServerMeta};
-use crate::transport::{ResponseSubmitter, with_buffer_slice};
+use crate::transport::{
+    ResponseSubmitter, closed_streams, shm_transport_initialized, with_buffer_slice,
+};
 
 /// Immediately completed frozen Python awaitable wrapping a precomputed result value.
 #[cfg_attr(
@@ -95,6 +97,7 @@ pub(crate) struct RsgiStreamState {
     inner: Mutex<RsgiStreamInner>,
     stream_chunks: Option<Arc<Mutex<Vec<u8>>>>,
     disconnected: AtomicBool,
+    loop_obj: Mutex<Option<Py<PyAny>>>,
 }
 
 impl RsgiStreamState {
@@ -145,6 +148,7 @@ impl RsgiTransport {
                 }),
                 stream_chunks: Some(chunks),
                 disconnected: AtomicBool::new(false),
+                loop_obj: Mutex::new(None),
             }),
         }
     }
@@ -153,7 +157,7 @@ impl RsgiTransport {
         Self { stream }
     }
 
-    fn send_chunk(&self, py: Python<'_>, data: &[u8]) -> PyResult<Py<RsgiReadyAwaitable>> {
+    fn send_chunk(&self, py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> {
         if !self.stream.direct_submit {
             if let Some(ref chunks) = self.stream.stream_chunks {
                 let mut guard = chunks
@@ -161,7 +165,7 @@ impl RsgiTransport {
                     .map_err(|_| PyRuntimeError::new_err("stream chunks lock poisoned"))?;
                 guard.extend_from_slice(data);
             }
-            return get_rsgi_done(py);
+            return Ok(get_rsgi_done(py)?.into_any());
         }
 
         if self.stream.disconnected.load(Ordering::Acquire) {
@@ -188,7 +192,7 @@ impl RsgiTransport {
                 )
             } else {
                 if data.is_empty() {
-                    return get_rsgi_done(py);
+                    return Ok(get_rsgi_done(py)?.into_any());
                 }
                 (FLAG_STREAMING, Vec::new())
             }
@@ -202,7 +206,30 @@ impl RsgiTransport {
             &headers_raw,
             data,
         ) {
-            Ok(()) => get_rsgi_done(py),
+            Ok(()) => {
+                if shm_transport_initialized() {
+                    let cached_loop = self
+                        .stream
+                        .loop_obj
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|l| l.clone_ref(py)));
+                    let loop_bound = if let Some(lp) = cached_loop {
+                        Some(lp.into_bound(py))
+                    } else {
+                        py.import(pyo3::intern!(py, "asyncio"))
+                            .and_then(|m| m.call_method0(pyo3::intern!(py, "get_running_loop")))
+                            .ok()
+                    };
+                    if let Some(lp) = loop_bound
+                        && let Some(fut) =
+                            closed_streams::wait_credit_future(py, self.stream.request_id, &lp)?
+                    {
+                        return Ok(fut);
+                    }
+                }
+                Ok(get_rsgi_done(py)?.into_any())
+            }
             Err(err) => {
                 if err.is_instance_of::<PyConnectionResetError>(py) {
                     if let Ok(mut st) = self.stream.inner.lock() {
@@ -218,11 +245,11 @@ impl RsgiTransport {
 
 #[pymethods]
 impl RsgiTransport {
-    pub fn send_bytes(&self, py: Python<'_>, data: &[u8]) -> PyResult<Py<RsgiReadyAwaitable>> {
+    pub fn send_bytes(&self, py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> {
         self.send_chunk(py, data)
     }
 
-    pub fn send_str(&self, py: Python<'_>, data: &str) -> PyResult<Py<RsgiReadyAwaitable>> {
+    pub fn send_str(&self, py: Python<'_>, data: &str) -> PyResult<Py<PyAny>> {
         self.send_chunk(py, data.as_bytes())
     }
 }
@@ -392,6 +419,7 @@ impl RsgiHttpProtocol {
             }
         };
         if let Some((status, flags, headers_raw)) = finalize_stream {
+            closed_streams::forget_stream_with_py(py, self.request_id);
             match ResponseSubmitter::submit_stream_frame_inner(
                 py,
                 self.request_id,
@@ -433,6 +461,7 @@ impl RsgiHttpProtocol {
             }
         }
         if let Some(status) = error_stream_status {
+            closed_streams::forget_stream_with_py(py, self.request_id);
             let _ = ResponseSubmitter::submit_stream_frame_inner(
                 py,
                 self.request_id,
@@ -493,6 +522,80 @@ impl RsgiHttpProtocol {
             self.finish_direct_stream(py, &stream)?;
         }
         Ok(maybe_unary)
+    }
+
+    pub(crate) fn response_stream_with_ref(
+        &self,
+        py: Python<'_>,
+        status: u16,
+        headers: &Bound<'_, PyAny>,
+        slf: Option<&Bound<'_, Self>>,
+    ) -> PyResult<RsgiTransport> {
+        let (stream, loop_for_reg) = {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("protocol state lock poisoned"))?;
+            st.started = true;
+            st.status = status;
+            st.headers_raw.clear();
+            st.single_body_py = None;
+            let mut has_cl = false;
+            encode_py_headers_into(py, headers, &mut st.headers_raw, &mut has_cl)?;
+            st.has_content_length = has_cl;
+            if self.direct_submit {
+                st.submitted = true;
+            }
+            let existing_fut = st.disconnect_future.take();
+            let cached_loop = st.loop_obj.as_ref().map(|l| l.clone_ref(py));
+            let stream = Arc::new(RsgiStreamState {
+                request_id: self.request_id,
+                direct_submit: self.direct_submit,
+                status,
+                inner: Mutex::new(RsgiStreamInner {
+                    headers_raw: std::mem::take(&mut st.headers_raw),
+                    stream_started: false,
+                    stream_closed: false,
+                    disconnect_future: existing_fut,
+                }),
+                stream_chunks: (!self.direct_submit).then(|| Arc::new(Mutex::new(Vec::new()))),
+                disconnected: AtomicBool::new(self.disconnected.load(Ordering::Acquire)),
+                loop_obj: Mutex::new(cached_loop.as_ref().map(|l| l.clone_ref(py))),
+            });
+            st.stream = Some(Arc::clone(&stream));
+            (stream, cached_loop)
+        };
+        if self.direct_submit
+            && shm_transport_initialized()
+            && let Some(slf) = slf
+        {
+            let loop_bound = if let Some(lp) = loop_for_reg {
+                Some(lp.into_bound(py))
+            } else {
+                py.import(pyo3::intern!(py, "asyncio"))
+                    .and_then(|m| m.call_method0(pyo3::intern!(py, "get_running_loop")))
+                    .ok()
+            };
+            if let Some(lp) = loop_bound {
+                if let Ok(mut guard) = stream.loop_obj.lock()
+                    && guard.is_none()
+                {
+                    *guard = Some(lp.clone().unbind());
+                }
+                if let Ok(cb) = slf.getattr(pyo3::intern!(py, "notify_disconnect"))
+                    && let Err(err) = closed_streams::register_disconnect_callback(
+                        py,
+                        self.request_id,
+                        &lp,
+                        cb.unbind(),
+                    )
+                    && err.is_instance_of::<PyConnectionResetError>(py)
+                {
+                    stream.disconnected.store(true, Ordering::Release);
+                }
+            }
+        }
+        Ok(RsgiTransport::from_stream(stream))
     }
 
     pub(crate) fn take_error_for_batch(&self, py: Python<'_>) -> Option<FlushedProtocolResponse> {
@@ -971,41 +1074,13 @@ impl RsgiHttpProtocol {
 
     /// Start a streaming response and return an `RsgiTransport`.
     pub fn response_stream(
-        &self,
+        slf: &Bound<'_, Self>,
         py: Python<'_>,
         status: u16,
         headers: &Bound<'_, PyAny>,
     ) -> PyResult<RsgiTransport> {
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("protocol state lock poisoned"))?;
-        st.started = true;
-        st.status = status;
-        st.headers_raw.clear();
-        st.single_body_py = None;
-        let mut has_cl = false;
-        encode_py_headers_into(py, headers, &mut st.headers_raw, &mut has_cl)?;
-        st.has_content_length = has_cl;
-        if self.direct_submit {
-            st.submitted = true;
-        }
-        let existing_fut = st.disconnect_future.take();
-        let stream = Arc::new(RsgiStreamState {
-            request_id: self.request_id,
-            direct_submit: self.direct_submit,
-            status,
-            inner: Mutex::new(RsgiStreamInner {
-                headers_raw: std::mem::take(&mut st.headers_raw),
-                stream_started: false,
-                stream_closed: false,
-                disconnect_future: existing_fut,
-            }),
-            stream_chunks: (!self.direct_submit).then(|| Arc::new(Mutex::new(Vec::new()))),
-            disconnected: AtomicBool::new(self.disconnected.load(Ordering::Acquire)),
-        });
-        st.stream = Some(Arc::clone(&stream));
-        Ok(RsgiTransport::from_stream(stream))
+        slf.get()
+            .response_stream_with_ref(py, status, headers, Some(slf))
     }
 
     #[getter]
@@ -1346,7 +1421,7 @@ mod tests {
             proto.notify_disconnect(py).expect("notify disconnect");
             let empty_hdrs = PyList::empty(py);
             let transport = proto
-                .response_stream(py, 200, empty_hdrs.as_any())
+                .response_stream_with_ref(py, 200, empty_hdrs.as_any(), None)
                 .expect("create response_stream");
             let _ = transport.send_str(py, "after-disconnect");
 
@@ -1379,7 +1454,7 @@ mod tests {
 
             let streaming = RsgiHttpProtocol::new(Bytes::new(), 43);
             let transport = streaming
-                .response_stream(py, 202, empty_hdrs.as_any())
+                .response_stream_with_ref(py, 202, empty_hdrs.as_any(), None)
                 .expect("response_stream");
             assert!(streaming.state.lock().unwrap().stream.is_some());
             transport.send_str(py, "part1-").expect("chunk 1");

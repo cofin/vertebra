@@ -21,6 +21,11 @@ from vertebra._vertebra import (
     RawMsgPackResponse,
     Response,
     TopicSubscription,
+    _is_shm_transport,
+    _stream_is_closed,
+    _stream_register_async,
+    _stream_unregister,
+    _stream_wait_credit,
     submit_stream_frame,
     submit_topic_subscription,
 )
@@ -249,11 +254,19 @@ async def _stream_async_iterable(
     iteration ends, the final frame carries those pairs with the trailers flag set.
     """
     active_submit = submit_stream_frame if stream_submitter is None else stream_submitter
+    shm_flow = stream_submitter is None and _is_shm_transport()
     aiterator = aiter(body_iter)
     aclose_fn = getattr(aiterator, "aclose", None)
     headers_sent = False
     terminal_sent = False
+    loop: asyncio.AbstractEventLoop | None = None
+    registered = False
     try:
+        if shm_flow:
+            loop = asyncio.get_running_loop()
+            task = asyncio.current_task(loop)
+            _stream_register_async(request_id, loop, task)
+            registered = True
         active_submit(
             request_id,
             status,
@@ -262,7 +275,15 @@ async def _stream_async_iterable(
             b"",
         )
         headers_sent = True
-        async for item in aiterator:
+        while True:
+            if registered and loop is not None:
+                wait_fut = _stream_wait_credit(request_id, loop)
+                if wait_fut is not None:
+                    await wait_fut
+            try:
+                item = await aiterator.__anext__()
+            except StopAsyncIteration:
+                break
             chunk = _coerce_stream_chunk(item)
             if chunk:
                 active_submit(
@@ -281,7 +302,7 @@ async def _stream_async_iterable(
     except ConnectionResetError:
         return
     except asyncio.CancelledError:
-        if headers_sent and not terminal_sent:
+        if headers_sent and not terminal_sent and not (registered and _stream_is_closed(request_id)):
             with contextlib.suppress(ConnectionResetError):
                 active_submit(
                     request_id,
@@ -303,6 +324,9 @@ async def _stream_async_iterable(
                     b"",
                 )
     finally:
+        if registered:
+            with contextlib.suppress(Exception):
+                _stream_unregister(request_id)
         if callable(aclose_fn):
             with contextlib.suppress(Exception):
                 res = aclose_fn()

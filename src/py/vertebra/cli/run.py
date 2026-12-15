@@ -162,6 +162,7 @@ def run(
     log_format: str | None,
     access_log: bool | None,
     access_log_format: str | None,
+    stream_queue_depth: int | None,
     drain_timeout: int,
     shutdown_timeout: int | None,
     asgi: bool,
@@ -318,29 +319,33 @@ def run(
 
     resolved_jit = _resolve_jit_setting(jit)
 
-    launch_env = ServerLaunchEnv(
-        app_path=resolved_app,
-        host=host,
-        port=port,
-        workers=workers,
-        log_level=effective_log_level,
-        log_format=effective_log_format,
-        access_log=effective_access_log,
-        access_log_format=effective_access_log_format,
-        dev=False,
-        native=not asgi,
-        topology=topology,
-        threads=threads,
-        jit=resolved_jit,
-        loop=loop,
-        with_workers=effective_with_workers,
-        worker_queues=resolved_queues,
-        worker_lane_concurrency=effective_lanes,
-        zpages=zpages,
-        zpages_token=zpages_token,
-        mounts=effective_mounts,
-        base_app_path=base_app_path,
-    )
+    try:
+        launch_env = ServerLaunchEnv(
+            app_path=resolved_app,
+            host=host,
+            port=port,
+            workers=workers,
+            log_level=effective_log_level,
+            log_format=effective_log_format,
+            access_log=effective_access_log,
+            access_log_format=effective_access_log_format,
+            dev=False,
+            native=not asgi,
+            topology=topology,
+            threads=threads,
+            jit=resolved_jit,
+            loop=loop,
+            with_workers=effective_with_workers,
+            worker_queues=resolved_queues,
+            worker_lane_concurrency=effective_lanes,
+            zpages=zpages,
+            zpages_token=zpages_token,
+            mounts=effective_mounts,
+            base_app_path=base_app_path,
+            stream_queue_depth=stream_queue_depth,
+        )
+    except ValueError as exc:
+        raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
     env = launch_env.to_environ()
     resolved_interface = "asgi" if asgi and interface.lower() == "auto" else interface.lower()
     env["VERTEBRA_INTERFACE"] = resolved_interface

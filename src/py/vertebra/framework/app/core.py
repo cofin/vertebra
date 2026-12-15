@@ -61,7 +61,7 @@ if TYPE_CHECKING:
     from vertebra.server.offload import JwksOffloadSpec, OffloadPlan, StaticMountOffloadSpec
     from vertebra.telemetry.logger import RequestLoggingConfig
 
-__all__ = ("FlattenedMountRoute", "HandlerInfo", "MountAncestor", "State", "Vertebra")
+__all__ = ("FlattenedMountRoute", "HandlerInfo", "MountAncestor", "MountOptions", "State", "Vertebra")
 logger = logging.getLogger(__name__)
 
 
@@ -81,11 +81,24 @@ class HandlerInfo(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
     sync_to_thread: bool = False
 
 
+class MountOptions(msgspec.Struct, frozen=True):
+    """Per-mount propagation and schema options for a mounted sub-application."""
+
+    include_in_schema: bool = True
+    inherit_state: bool = True
+    inherit_before_send: bool = True
+    inherit_websocket_middleware: bool = True
+    websocket_middleware: tuple[Any, ...] = ()
+    tags: tuple[str, ...] = ()
+
+
 class MountAncestor(msgspec.Struct, frozen=True):
     """Mounted ``Vertebra`` ancestor along a flattened route's mount chain."""
 
     app: "Vertebra"
     relative_prefix: str
+    inherit_state: bool = True
+    inherit_before_send: bool = True
 
 
 class FlattenedMountRoute(msgspec.Struct, frozen=True):
@@ -129,6 +142,7 @@ class Vertebra:
         "_handlers",
         "_jwks_config",
         "_middleware",
+        "_mount_options",
         "_mount_paths",
         "_mounts",
         "_openapi_builder",
@@ -153,6 +167,7 @@ class Vertebra:
         "_tags",
         "_type_encoders",
         "_websocket_handlers",
+        "_websocket_middleware",
         "_websocket_routes",
         "_welcome_route_active",
     )
@@ -194,6 +209,7 @@ class Vertebra:
         static_mounts: "Sequence[StaticMountOffloadSpec]" = (),
         debug: bool = False,
         cross_origin_isolation: CrossOriginIsolationMode | CrossOriginIsolationPolicy = "off",
+        websocket_middleware: Sequence[Any] = (),
     ) -> None:
         """Initialize a Vertebra application via the mutable AppConfig and plugin pipeline."""
         initial_parameters = list(coerce_layer_parameters(parameters))
@@ -274,6 +290,7 @@ class Vertebra:
         self._handlers: dict[int, Callable[..., Any]] = {}
         self._route_layers: dict[int, _RouteLayers] = {}
         self._mounts: list[tuple[str, Any, str]] = []
+        self._mount_options: list[MountOptions] = []
         self._discovery_documents: dict[str, DiscoveryDocument] = {}
         self._discovery_lock = threading.Lock()
         self._discovery_revision = 0
@@ -329,6 +346,7 @@ class Vertebra:
         self._parameters: LayerParameters = coerce_layer_parameters(app_config.parameters)
         self._tags: tuple[str, ...] = tuple(app_config.tags)
         self._static_mounts: tuple[StaticMountOffloadSpec, ...] = tuple(app_config.static_mounts)
+        self._websocket_middleware: tuple[Any, ...] = tuple(websocket_middleware)
 
         self._procedure_router = ProcedureRouter(
             guards=self._guards,
@@ -523,6 +541,22 @@ class Vertebra:
     def mounts(self) -> tuple[tuple[str, Any, str], ...]:
         """All mounted sub-applications as (prefix, app, protocol) tuples."""
         return tuple(self._mounts)
+
+    @property
+    def mount_options(self) -> tuple[MountOptions, ...]:
+        """Per-mount propagation and schema options aligned with ``mounts``."""
+        return tuple(self.mount_options_at(index) for index in range(len(self._mounts)))
+
+    def mount_options_at(self, index: int) -> MountOptions:
+        """Return ``MountOptions`` for the mount at ``index``, defaulting when omitted."""
+        if 0 <= index < len(self._mount_options):
+            return self._mount_options[index]
+        return MountOptions()
+
+    @property
+    def websocket_middleware(self) -> tuple[Any, ...]:
+        """Application-level WebSocket middleware wrappers in outer-to-inner execution order."""
+        return self._websocket_middleware
 
     def ingress_route_table(
         self,
@@ -1163,6 +1197,12 @@ class Vertebra:
         *,
         protocol: str = "auto",
         lazy: bool = True,
+        include_in_schema: bool = True,
+        inherit_state: bool = True,
+        inherit_before_send: bool = True,
+        inherit_websocket_middleware: bool = True,
+        websocket_middleware: Sequence[Any] = (),
+        tags: Sequence[str] = (),
     ) -> None:
         """Mount a Vertebra, WSGI, ASGI, or RSGI sub-application under a path prefix.
 
@@ -1173,8 +1213,26 @@ class Vertebra:
             protocol: Gateway protocol (``"auto"``, ``"asgi"``, ``"wsgi"``, or ``"rsgi"``).
             lazy: When ``True`` (default) and ``sub_app`` is an import string, defer
                 importing until worker startup. When ``False``, resolve immediately.
+            include_in_schema: Whether mounted routes are merged into the parent OpenAPI schema.
+            inherit_state: Whether parent ``request.state`` entries propagate into the mount.
+            inherit_before_send: Whether parent ``before_send`` hooks run on mount responses.
+            inherit_websocket_middleware: Whether parent WebSocket middleware wraps mount targets.
+            websocket_middleware: Additional WebSocket middleware wrappers for this mount.
+            tags: OpenAPI tags applied to routes collected from this mount.
         """
-        routing.mount_subapp(self, prefix, sub_app, protocol=protocol, lazy=lazy)
+        routing.mount_subapp(
+            self,
+            prefix,
+            sub_app,
+            protocol=protocol,
+            lazy=lazy,
+            include_in_schema=include_in_schema,
+            inherit_state=inherit_state,
+            inherit_before_send=inherit_before_send,
+            inherit_websocket_middleware=inherit_websocket_middleware,
+            websocket_middleware=websocket_middleware,
+            tags=tags,
+        )
 
     def ensure_dev_welcome_route(self, *, force_dev: bool = False) -> bool:
         """Register the development welcome route on unclaimed ``GET /`` when debug or ``VERTEBRA_DEV`` is active."""

@@ -571,6 +571,17 @@ fn drive_native_items_inline(
                                     ProtocolFinalizer::StreamDone,
                                     "ResponseStream",
                                 )?;
+                                if crate::transport::shm_transport_initialized()
+                                    && crate::transport::closed_streams::register_async_stream(
+                                        py,
+                                        request_id,
+                                        &lp,
+                                        Some(&task),
+                                    )
+                                    .is_err()
+                                {
+                                    let _ = task.call_method0(pyo3::intern!(py, "cancel"));
+                                }
                                 if drive_until_complete {
                                     spawned_tasks.push(task);
                                 }

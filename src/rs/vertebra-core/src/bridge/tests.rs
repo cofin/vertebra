@@ -1046,6 +1046,18 @@ impl WebTransportSessionOps for MockWtSession {
         Box::pin(async { Ok(Arc::new(MockWtStream { id: 9 }) as WebTransportStreamHandle) })
     }
 
+    fn accept_uni(
+        self: Arc<Self>,
+    ) -> WebTransportFuture<Result<WebTransportRecvStreamHandle, WebTransportBridgeError>> {
+        Box::pin(async move { Err(WebTransportBridgeError::SessionClosed(self.id)) })
+    }
+
+    fn open_uni(
+        self: Arc<Self>,
+    ) -> WebTransportFuture<Result<WebTransportSendStreamHandle, WebTransportBridgeError>> {
+        Box::pin(async move { Err(WebTransportBridgeError::SessionClosed(self.id)) })
+    }
+
     fn recv_datagram(
         self: Arc<Self>,
     ) -> WebTransportFuture<Result<bytes::Bytes, WebTransportBridgeError>> {

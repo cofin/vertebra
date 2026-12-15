@@ -11,8 +11,11 @@ mod stream;
 mod submit;
 
 pub use capture::TestResponseSink;
-pub(crate) use stream::{StreamFramePart, closed_streams};
-pub use stream::{max_stream_frame_payload, set_stream_sink_py, submit_stream_frame};
+pub(crate) use stream::{StreamFramePart, closed_streams, submit_shm_stream_frames_detached};
+pub use stream::{
+    is_shm_transport, max_stream_frame_payload, set_stream_sink_py, stream_is_closed,
+    stream_register_async, stream_unregister, stream_wait_credit, submit_stream_frame,
+};
 pub(crate) use submit::with_buffer_slice;
 pub use submit::{ResponseSubmitter, submit_batch_raw};
 #[cfg(test)]
@@ -127,10 +130,12 @@ pub fn init_transport(mode: &str) -> PyResult<()> {
                     PyRuntimeError::new_err(format!("failed to init SHM transport: {e}"))
                 })?;
 
-                let transport = Transport::new_shared_memory(Arc::new(ring_pair));
+                let ring_pair = Arc::new(ring_pair);
+                let transport = Transport::new_shared_memory(Arc::clone(&ring_pair));
                 SHM_TRANSPORT
                     .set(transport)
                     .map_err(|_| PyRuntimeError::new_err("SHM transport already initialized"))?;
+                closed_streams::start_shm_control_watcher(ring_pair);
 
                 Ok(())
             }

@@ -7,8 +7,10 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from vertebra.framework.app import Vertebra
+from vertebra.framework.app.core import MountOptions
 from vertebra.framework.middleware.builtin import build_builtin_middlewares
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
+from vertebra.server.dispatch.websocket import wrap_websocket_app
 from vertebra.server.mounts.nested import MountedAppRunner
 from vertebra.server.mounts.spec import (
     WorkerStartupError,
@@ -182,10 +184,14 @@ def _collect_websocket_targets(
                 prefix,
             )
         elif protocol == "rsgi" and isinstance(runner, RsgiAdapter):
+            ws_app: Any = RsgiWebSocketApp(runner._target)
+            ws_mws = getattr(runner, "_ws_middlewares", ())
+            if ws_mws:
+                ws_app = wrap_websocket_app(ws_mws, ws_app)
             targets.append(
                 _WebSocketMountTarget(
                     prefix=prefix,
-                    target=AsgiWebSocketTarget(app=RsgiWebSocketApp(runner._target), root_path=prefix),
+                    target=AsgiWebSocketTarget(app=ws_app, root_path=prefix),
                     label=_describe_mounted_app(runner._app, parent_prefix),
                     parent_prefix=parent_prefix,
                 )
@@ -193,11 +199,15 @@ def _collect_websocket_targets(
         elif protocol == "asgi":
             asgi_runner = runner._runner if isinstance(runner, _AsgiMountRunner) else runner
             if isinstance(asgi_runner, AsgiRunner):
+                ws_app = asgi_runner.dispatch_app
+                ws_mws = getattr(runner, "_ws_middlewares", ()) or getattr(asgi_runner, "_ws_middlewares", ())
+                if ws_mws:
+                    ws_app = wrap_websocket_app(ws_mws, ws_app)
                 targets.append(
                     _WebSocketMountTarget(
                         prefix=prefix,
                         target=AsgiWebSocketTarget(
-                            app=asgi_runner.dispatch_app,
+                            app=ws_app,
                             root_path=prefix,
                             lifespan_state=asgi_runner.lifespan_state,
                         ),
@@ -272,6 +282,7 @@ def build_mount_runners(
     parent_middlewares: "tuple[MiddlewareCallable, ...]",
     parent_context: ExceptionDispatchContext,
     lifespan_states: Mapping[str, dict[str, Any]] | None,
+    parent_ws_middlewares: tuple[Any, ...] = (),
 ) -> list[tuple[str, str, Any, str]]:
     """Build a runner for each of one app's mounts, with a ``MountedAppRunner`` per ``Vertebra`` mount.
 
@@ -287,6 +298,7 @@ def build_mount_runners(
         parent_context: Exception dispatch context of ``parent``.
         lifespan_states: Top-level states keyed by declared prefix, or ``None`` below the top level,
             where ASGI states come from ``runtime.nested_lifespan_states``.
+        parent_ws_middlewares: Inherited WebSocket middleware wrappers from enclosing ``Vertebra`` apps.
 
     Returns:
         ``(relative_prefix, joined_prefix, runner, protocol)`` for each mount in declared order.
@@ -295,8 +307,14 @@ def build_mount_runners(
     Raises:
         WorkerStartupError: An RSGI child's ``__rsgi_init__`` failed.
     """
+    effective_parent_ws = parent_ws_middlewares or (parent.websocket_middleware if isinstance(parent, Vertebra) else ())
     runners: list[tuple[str, str, Any, str]] = []
-    for prefix, target, protocol in runtime.mount_tree[id(parent)]:
+    for index, (prefix, target, protocol) in enumerate(runtime.mount_tree[id(parent)]):
+        opts = parent.mount_options_at(index) if isinstance(parent, Vertebra) else MountOptions()
+        base_ws = effective_parent_ws if opts.inherit_websocket_middleware else ()
+        child_ws_middlewares = (*base_ws, *opts.websocket_middleware)
+        if isinstance(target, Vertebra) and target.websocket_middleware:
+            child_ws_middlewares = (*child_ws_middlewares, *target.websocket_middleware)
         relative = _normalize_mount_prefix(prefix)
         joined = f"{parent_joined}{relative}"
         if protocol == "vertebra":
@@ -309,7 +327,9 @@ def build_mount_runners(
                 parent_middlewares=(),
                 parent_context=context,
                 lifespan_states=None,
+                parent_ws_middlewares=child_ws_middlewares,
             )
+            child_options = tuple(target.mount_options_at(idx) for idx in range(len(runtime.mount_tree[id(target)])))
             runner: Any = MountedAppRunner(
                 target,
                 prefix=relative,
@@ -320,6 +340,9 @@ def build_mount_runners(
                 parent_middlewares=parent_middlewares,
                 parent_context=parent_context,
                 executor=runtime.executor,
+                inherit_state=opts.inherit_state,
+                inherit_before_send=opts.inherit_before_send,
+                child_options=child_options,
             )
             runners.append((relative, joined, runner, protocol))
             continue
@@ -336,6 +359,18 @@ def build_mount_runners(
         )
         if lifespan_states is None and isinstance(runner, _AsgiMountRunner):
             runner = runner.runner
+        if isinstance(runner, _AsgiMountRunner):
+            runner._inherit_before_send = opts.inherit_before_send
+            runner._inherit_state = opts.inherit_state
+            runner._ws_middlewares = child_ws_middlewares
+            runner.runner._inherit_before_send = opts.inherit_before_send
+            runner.runner._inherit_state = opts.inherit_state
+            runner.runner._ws_middlewares = child_ws_middlewares
+        else:
+            runner._inherit_before_send = opts.inherit_before_send
+            runner._inherit_state = opts.inherit_state
+            if resolved in {"asgi", "rsgi"}:
+                runner._ws_middlewares = child_ws_middlewares
         runners.append((relative, joined, runner, resolved))
     return runners
 

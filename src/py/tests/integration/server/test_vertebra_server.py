@@ -743,3 +743,150 @@ def test_vertebra_server_serves_native_websocket_route_beside_sync_http_routes(
         with connect(f"ws://127.0.0.1:{run.port}/ws", open_timeout=5.0) as client:
             client.send("hi")
             assert client.recv(timeout=5.0) == "echo:hi"
+
+
+_SHM_BACKPRESSURE_MODULE = """
+import asyncio
+import time
+from collections.abc import AsyncIterator
+
+from vertebra import Vertebra
+
+app = Vertebra()
+
+_STATE = {
+    "produced": 0,
+    "completed": False,
+    "cancel_closed_at": 0.0,
+}
+
+
+@app.get("/health")
+def health() -> str:
+    return "ok"
+
+
+@app.get("/slow-stream")
+async def slow_stream() -> tuple[int, dict[str, str], AsyncIterator[bytes]]:
+    _STATE["produced"] = 0
+    _STATE["completed"] = False
+
+    async def _gen() -> AsyncIterator[bytes]:
+        for idx in range(64):
+            _STATE["produced"] = idx + 1
+            yield f"{idx:04d}:".encode() + (b"x" * 262139)
+        _STATE["completed"] = True
+
+    return (
+        200,
+        {"content-type": "application/octet-stream"},
+        _gen(),
+    )
+
+
+@app.get("/cancel-stream")
+async def cancel_stream() -> tuple[int, dict[str, str], AsyncIterator[bytes]]:
+    _STATE["cancel_closed_at"] = 0.0
+
+    async def _gen() -> AsyncIterator[bytes]:
+        try:
+            yield b"first-chunk\\n"
+            await asyncio.sleep(30.0)
+        finally:
+            _STATE["cancel_closed_at"] = time.monotonic()
+
+    return (
+        200,
+        {"content-type": "text/plain"},
+        _gen(),
+    )
+
+
+@app.get("/state")
+def get_state() -> dict[str, object]:
+    return {
+        "produced": _STATE["produced"],
+        "completed": _STATE["completed"],
+        "cancel_closed": _STATE["cancel_closed_at"] > 0.0,
+    }
+"""
+
+
+def test_vertebra_server_shm_slow_consumer_and_prompt_disconnect(tmp_path: Path) -> None:
+    """Verify SHM slow-reader backpressure without 500 overflow, sibling concurrency, and prompt cancel."""
+    with serve_vtb_run(
+        tmp_path,
+        "shm",
+        "shm_backpressure_app",
+        _SHM_BACKPRESSURE_MODULE,
+        extra_env={"VERTEBRA_STREAM_QUEUE_DEPTH": "2"},
+    ) as run:
+        assert run.healthy, (tmp_path / "stderr.log").read_text(encoding="utf-8")
+
+        slow_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        slow_sock.settimeout(5.0)
+        slow_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+        slow_sock.connect(("127.0.0.1", run.port))
+        with slow_sock:
+            slow_sock.sendall(
+                f"GET /slow-stream HTTP/1.1\r\nHost: 127.0.0.1:{run.port}\r\nConnection: close\r\n\r\n".encode()
+            )
+            first_bytes = _recv_until_contains(slow_sock, b"0000:")
+            assert first_bytes.startswith(b"HTTP/1.1 200")
+
+            health_head, health_body = http_get(run.port, "/health")
+            assert health_head.startswith(b"http/1.1 200")
+            assert health_body == b"ok"
+
+            time.sleep(0.05)
+            _, state_raw = http_get(run.port, "/state")
+            state = json.loads(state_raw)
+            assert 1 <= state["produced"] < 64, f"expected generator to pause under slow reader, got {state}"
+
+            rest = bytearray(first_bytes)
+            while True:
+                piece = slow_sock.recv(65536)
+                if not piece:
+                    break
+                rest.extend(piece)
+
+        head, wire_rest = bytes(rest).split(b"\r\n\r\n", 1)
+        assert head.startswith(b"HTTP/1.1 200")
+        decoded = bytearray()
+        if b"transfer-encoding: chunked" in head.lower():
+            pos = 0
+            while True:
+                crlf = wire_rest.find(b"\r\n", pos)
+                if crlf == -1:
+                    break
+                size = int(wire_rest[pos:crlf].split(b";", 1)[0], 16)
+                pos = crlf + 2
+                if size == 0:
+                    break
+                decoded.extend(wire_rest[pos : pos + size])
+                pos += size + 2
+        else:
+            decoded.extend(wire_rest)
+
+        expected = b"".join(f"{idx:04d}:".encode() + (b"x" * 262139) for idx in range(64))
+        assert bytes(decoded) == expected
+
+        with socket.create_connection(("127.0.0.1", run.port), timeout=5.0) as cancel_sock:
+            cancel_sock.settimeout(5.0)
+            cancel_sock.sendall(
+                f"GET /cancel-stream HTTP/1.1\r\nHost: 127.0.0.1:{run.port}\r\nConnection: close\r\n\r\n".encode()
+            )
+            _recv_until_contains(cancel_sock, b"first-chunk")
+            disconnected_at = time.monotonic()
+
+        deadline = time.monotonic() + 0.4
+        closed_observed = False
+        while time.monotonic() < deadline:
+            _, state_raw = http_get(run.port, "/state")
+            if json.loads(state_raw)["cancel_closed"]:
+                closed_observed = True
+                break
+            time.sleep(0.01)
+
+        elapsed = time.monotonic() - disconnected_at
+        assert closed_observed, f"worker generator was not cancelled promptly ({elapsed:.3f}s)"
