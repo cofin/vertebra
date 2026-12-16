@@ -5,11 +5,11 @@ chapter_id: ch11-typescript-client
 title: "TypeScript Client Backlog Fixes"
 description: "Resolve 6 @vertebra/client backlog issues (#532-#537) across HttpClient, SSE/WebSocket, APEX/LiveState, AgentStream/A2UI/WebMCP, ACPClient, HTMX/Vite/Arrow, and React/Vue/Svelte/Angular adapters in one stacked PR."
 status: draft
-state: active
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
-current_task: ch11:t06
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -17,7 +17,7 @@ parent_prd: null
 plan_revision: 1
 plan_commit: "468b320"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: cfd95a95f
 created_at: "2026-12-15T22:48:00Z"
 tags:
   - typescript
@@ -141,10 +141,10 @@ Checklist status: `[0/1 deferred to ch12]`
 - [x] [15243f6] `ch11:t03` — Fix `ApexOfflineOutbox` `BigInt` HLC overflow and complete `LiveStateClient` `ActionCall`/`ActionResult`, `ObjectReplace`, and `deleteField()` (`#534`, depends on `ch11:t02`)
 - [x] [15243f6] `ch11:t04` — Fix `AgentStreamClient` `resp.ok`/encoding, A2UI protocol-relative URL sanitization, and `WebMCP` inline manifest header trust (`#535`)
 - [x] [15243f6] `ch11:t05` — Add `ACPClient` `fs/*`/`terminal/*` RPC handlers, `connectToken` origin/WSS guard, binary `Blob` frames, and `session/cancel` on abort (`#536`)
-- [ ] `ch11:t06` — Add `ACPClient` Streamable HTTP transport (`POST`/`GET` SSE/`DELETE`) and reconnect support (`#536`, depends on `ch11:t05`, `ch11:t02`)
+- [x] [cfd95a9] `ch11:t06` — Add `ACPClient` Streamable HTTP transport (`POST`/`GET` SSE/`DELETE`) and reconnect support (`#536`, depends on `ch11:t05`, `ch11:t02`)
 - [x] [15243f6] `ch11:t07` — Fix HTMX `dispose()`/origin/encoding, Vite `.d.ts`/recovery, and Arrow streaming `ReadableStream` (`#537`)
-- [ ] `ch11:t08` — Bound React `QueryCache` and add `AbortSignal`, circular-safe keys, and provider cleanup (`#537`)
-- [ ] `ch11:t09` — Fix Vue, Svelte, and Angular adapter reactivity, falsy payloads, `AbortSignal`, and DI/cleanup (`#537`)
+- [x] [15243f6] `ch11:t08` — Bound React `QueryCache` and add `AbortSignal`, circular-safe keys, and provider cleanup (`#537`)
+- [x] [cfd95a9] `ch11:t09` — Fix Vue, Svelte, and Angular adapter reactivity, falsy payloads, `AbortSignal`, and DI/cleanup (`#537`)
 
 ### Chapter Verification
 

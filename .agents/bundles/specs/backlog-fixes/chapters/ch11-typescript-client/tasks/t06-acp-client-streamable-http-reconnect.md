@@ -6,7 +6,7 @@ title: "Add ACPClient Streamable HTTP transport and reconnect support (#536)"
 description: "Support transport: 'websocket' | 'http' | 'auto' in ACPClient with POST JSON-RPC, GET SSE notification/request streaming, DELETE session close, and bounded reconnects matching Python ACPMount."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -34,7 +34,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cfd95a95f
 sources:
   - id: acp-client
     resource: repo:src/ts/vertebra-client/src/acp/client.ts::ACPClient
@@ -47,6 +47,8 @@ tags:
   - acp
   - streamable-http
   - reconnect
+completed_at: 2026-12-16T15:18:27Z
+blocked_reason: null
 ---
 
 # Task ch11:t06 — Add ACPClient Streamable HTTP transport and reconnect support (#536)

@@ -6,7 +6,7 @@ title: "Fix Vue, Svelte, and Angular adapter reactivity, falsy payloads, AbortSi
 description: "Add deep/reactive input & enabled tracking, falsy payload preservation, AbortSignal cancellation, ClientCallOptions, and DI/cleanup support across vue/index.ts, svelte/index.ts, and angular/index.ts."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -30,7 +30,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cfd95a95f
 sources:
   - id: vue-adapter
     resource: repo:src/ts/vertebra-client/src/vue/index.ts::useQuery
@@ -47,6 +47,8 @@ tags:
   - svelte
   - angular
   - abort-signal
+completed_at: 2026-12-16T15:16:19Z
+blocked_reason: null
 ---
 
 # Task ch11:t09 — Fix Vue, Svelte, and Angular adapter reactivity, falsy payloads, AbortSignal, and DI (#537)

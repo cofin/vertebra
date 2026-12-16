@@ -6,7 +6,7 @@ title: "Bound React QueryCache eviction and add AbortSignal/lifecycle cleanup in
 description: "Add bounded LRU/FIFO eviction and circular-safe canonicalize to QueryCache, avoid Suspense rejection loops, close ClientProvider HttpClient on cleanup, and forward AbortSignal and ClientCallOptions in useQuery/useMutation."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -25,7 +25,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 15243f604
 sources:
   - id: react-cache
     resource: repo:src/ts/vertebra-client/src/react/cache.ts::QueryCache
@@ -38,6 +38,8 @@ tags:
   - react
   - cache
   - abort-signal
+completed_at: 2026-12-16T15:12:41Z
+blocked_reason: null
 ---
 
 # Task ch11:t08 — Bound React QueryCache eviction and add AbortSignal/lifecycle cleanup in React hooks (#537)
