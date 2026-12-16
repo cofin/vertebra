@@ -32,7 +32,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 15243f604
 sources:
   - id: ui-a2ui
     resource: repo:src/py/vertebra/agent/ui/a2ui.py::with_a2ui_capabilities

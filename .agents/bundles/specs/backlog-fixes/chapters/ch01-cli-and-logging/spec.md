@@ -21,7 +21,7 @@ parent_prd: null
 plan_revision: 1
 plan_commit: "468b320"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 09acc1c10
 created_at: "2026-12-15T22:25:00Z"
 tags:
   - cli
@@ -145,14 +145,14 @@ Checklist status: `[0/2 chapter doc targets planned]`
 
 ### Tasks
 
-- [x] `ch01:t01` — Preserve user `extra=` fields across `StructuredFormatter`, `JsonFormatter`, `RichHandler`, and `LogHandler` (`#436`)
-- [x] `ch01:t02` — Parse booleans strictly, honor traceback env vars, and validate logging `format`/`level` settings (`#437`)
-- [x] `ch01:t03` — Honor `log_format` in `LogHandler`/`LoggingConfig`, preserve named-logger handlers, and align root levels (`#438`)
-- [x] `ch01:t04` — Propagate `request_id`, `method`, and `path` on `StreamDone` and `ResponseStream` PyO3 exception logs (`#439`)
-- [x] `ch01:t05` — Add WSGI pool method/path context and structured JSON server errors in `vertebra-http` (`#439`)
-- [x] `ch01:t06` — Surface parent CLI app import errors and standardize exit codes in `run`/`dev`/`plugin_registry` (`#440`)
-- [x] `ch01:t07` — Handle `execute_worker_cli` import errors cleanly and emit complete `StartupSummary` counts (`#440`)
-- [x] `ch01:t08` — Fix tri-state flag doc defaults, document `vtb dev` access-log behavior, and close logging test gaps (`#441`)
+- [x] [15243f6] `ch01:t01` — Preserve user `extra=` fields across `StructuredFormatter`, `JsonFormatter`, `RichHandler`, and `LogHandler` (`#436`)
+- [x] [15243f6] `ch01:t02` — Parse booleans strictly, honor traceback env vars, and validate logging `format`/`level` settings (`#437`)
+- [x] [15243f6] `ch01:t03` — Honor `log_format` in `LogHandler`/`LoggingConfig`, preserve named-logger handlers, and align root levels (`#438`)
+- [x] [15243f6] `ch01:t04` — Propagate `request_id`, `method`, and `path` on `StreamDone` and `ResponseStream` PyO3 exception logs (`#439`)
+- [x] [15243f6] `ch01:t05` — Add WSGI pool method/path context and structured JSON server errors in `vertebra-http` (`#439`)
+- [x] [15243f6] `ch01:t06` — Surface parent CLI app import errors and standardize exit codes in `run`/`dev`/`plugin_registry` (`#440`)
+- [x] [15243f6] `ch01:t07` — Handle `execute_worker_cli` import errors cleanly and emit complete `StartupSummary` counts (`#440`)
+- [x] [15243f6] `ch01:t08` — Fix tri-state flag doc defaults, document `vtb dev` access-log behavior, and close logging test gaps (`#441`)
 
 ### Chapter Verification Checkpoint
 

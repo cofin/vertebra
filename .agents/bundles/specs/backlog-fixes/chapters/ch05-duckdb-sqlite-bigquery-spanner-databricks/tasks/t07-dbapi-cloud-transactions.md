@@ -6,7 +6,7 @@ title: "Enable DB-API autocommit=False, begin, commit, and rollback on BigQuery,
 description: "Allow autocommit=False on BigQuery, Spanner, and Databricks DB-API connections, wire begin/commit/rollback and cursor routing, and preserve clear unsupported-mode errors."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -32,7 +32,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 09acc1c10
 sources:
   - id: dbapi-sync
     resource: repo:src/py/vertebra/db/dbapi/_sync.py::_BaseDBAPIConnection
@@ -52,6 +52,8 @@ tags:
   - spanner
   - databricks
   - transactions
+completed_at: 2026-12-16T14:41:28Z
+blocked_reason: null
 ---
 
 # Task ch05:t07 — Enable DB-API autocommit=False, begin, commit, and rollback on BigQuery, Spanner, and Databricks (#467)

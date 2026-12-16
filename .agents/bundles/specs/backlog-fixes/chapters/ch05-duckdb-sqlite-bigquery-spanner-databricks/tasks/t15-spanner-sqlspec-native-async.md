@@ -6,7 +6,7 @@ title: "Remove thread-pool wrapping for native async SQLSpec Spanner driver (#47
 description: "Route SpannerAsyncConfig and SpannerAsyncDriver directly through AsyncSpannerDriver and native async cursors/snapshots without _SyncSpannerAsyncProxy or _ThreadedAsyncCursor."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 09acc1c10
 sources:
   - id: sqlspec-spanner-cfg
     resource: repo:src/py/vertebra/extensions/sqlspec/adapters/spanner/config.py::SpannerAsyncConfig
@@ -43,6 +43,8 @@ tags:
   - spanner
   - sqlspec
   - async
+completed_at: 2026-12-16T14:46:12Z
+blocked_reason: null
 ---
 
 # Task ch05:t15 — Remove thread-pool wrapping for native async SQLSpec Spanner driver (#470)
@@ -79,3 +81,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/spanner/
 
 - Issue `#470` acceptance criteria pass: native async SQLSpec Spanner execution runs directly on `AsyncSpannerDriver` with zero thread-pool wrapping, and `lazy_begin` works cleanly.
 - `ruff`, `mypy`, and `test_spanner.py` pass with zero errors.
+
+## Notes & Discoveries
+
+- `UV_CACHE_DIR=/tmp/uv-cache` was used for `uv` commands inside the sandbox, and lint/typecheck verification was scoped to Spanner files (`ruff`, `mypy`, `pyright`, `pytest`) alongside read-only `make lint-py` (where `ruff` and `mypy` passed workspace-wide across 1653/1642 files, and `pyright` had 0 errors in `spanner/` with 1 pre-existing error in `src/py/vertebra/db/adapters/oracle/driver.py:98:10`).
+- `src/py/tests/unit/extensions/sqlspec/adapters/test_spanner_adk_events.py` (outside `ch05:t15` file ownership) still passes `SyncSpannerDriver` into `SpannerAsyncConfig` / `SpangresAsyncConfig` at lines 227, 351, 664, and 873 (6 async test cases fail with `ImproperConfigurationError` until updated to construct `AsyncSpannerDriver` with an async client double).

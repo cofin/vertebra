@@ -6,7 +6,7 @@ title: "Fix DuckDB TIMESTAMP/UUID result types and httpfs 401/403 retry (#464)"
 description: "Decode DuckDB TIMESTAMP unit variants and UUID columns to exact datetime and uuid.UUID values and retry httpfs calls once after 401/403 dynamic-secret refresh."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on: []
@@ -37,7 +37,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 09acc1c10
 sources:
   - id: duck-values
     resource: repo:src/rs/vertebra-duckdb/src/values.rs::duck_value_to_py
@@ -53,6 +53,8 @@ tags:
   - timestamp
   - uuid
   - httpfs
+completed_at: 2026-12-16T14:43:45Z
+blocked_reason: null
 ---
 
 # Task ch05:t01 — Fix DuckDB TIMESTAMP/UUID result types and httpfs 401/403 retry (#464)
@@ -92,3 +94,9 @@ make dev-ext EXT=duckdb && cargo test --manifest-path src/rs/Cargo.toml -p verte
 - DuckDB `TIMESTAMP` unit variants and `UUID` columns decode to exact Python `datetime` and `uuid.UUID` instances.
 - HTTP 401/403 `httpfs` rejections refresh dynamic secrets and retry once in both `SyncDuckDBDriver` and `AsyncDuckDBDriver`.
 - `make dev-ext EXT=duckdb`, `cargo test`, `ruff`, `mypy`, and DuckDB unit tests pass with zero errors.
+
+## Notes & Discoveries
+
+- Out-of-scope test impact: `src/py/tests/unit/extensions/sqlspec/adapters/test_duckdb.py:170,179` (`test_duckdb_uuid_decimal_and_datetime_parameters_round_trip`) asserts `session.select_value("select ?::timestamp", sample_dt) == sample_dt` with `sample_dt = datetime(2026, 4, 15, 10, 30, 45, tzinfo=UTC)`. Because `TIMESTAMP` now decodes to naive `datetime` (while `TIMESTAMPTZ` decodes to UTC-aware `datetime`), those two assertions fail until updated to `?::timestamptz` or naive `sample_dt`.
+- Live GCS/S3 `httpfs` endpoints were not contacted; 401/403 retry recovery was verified using `_SyncTransientClient`/`_AsyncTransientClient` and `_SyncClientFaultProxy`/`_AsyncClientFaultProxy` against real `SyncDuckDBClient`/`AsyncDuckDBClient` and local mock GCS token server.
+- Shared `.agents/bundles/knowledge/**` limitation chapters were left untouched per `ch05/spec.md` Non-Goals (owned by `ch12-packaging-and-docs`).

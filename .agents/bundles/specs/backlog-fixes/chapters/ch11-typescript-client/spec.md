@@ -136,13 +136,13 @@ Checklist status: `[0/1 deferred to ch12]`
 
 ### Tasks
 
-- [x] `ch11:t01` — Fix `HttpClient` headers, method normalization, `timeout: 0`, `Retry-After` cap, RFC 9457 errors, WS derivation, and `close()` (`#532`)
-- [x] `ch11:t02` — Retain SSE `id`/`retry`, fix fragment-safe `SseClient` URLs/callbacks, and add `WebSocketClient` error/close hooks and `Blob` handling (`#533`)
-- [x] `ch11:t03` — Fix `ApexOfflineOutbox` `BigInt` HLC overflow and complete `LiveStateClient` `ActionCall`/`ActionResult`, `ObjectReplace`, and `deleteField()` (`#534`, depends on `ch11:t02`)
-- [x] `ch11:t04` — Fix `AgentStreamClient` `resp.ok`/encoding, A2UI protocol-relative URL sanitization, and `WebMCP` inline manifest header trust (`#535`)
-- [x] `ch11:t05` — Add `ACPClient` `fs/*`/`terminal/*` RPC handlers, `connectToken` origin/WSS guard, binary `Blob` frames, and `session/cancel` on abort (`#536`)
+- [x] [15243f6] `ch11:t01` — Fix `HttpClient` headers, method normalization, `timeout: 0`, `Retry-After` cap, RFC 9457 errors, WS derivation, and `close()` (`#532`)
+- [x] [15243f6] `ch11:t02` — Retain SSE `id`/`retry`, fix fragment-safe `SseClient` URLs/callbacks, and add `WebSocketClient` error/close hooks and `Blob` handling (`#533`)
+- [x] [15243f6] `ch11:t03` — Fix `ApexOfflineOutbox` `BigInt` HLC overflow and complete `LiveStateClient` `ActionCall`/`ActionResult`, `ObjectReplace`, and `deleteField()` (`#534`, depends on `ch11:t02`)
+- [x] [15243f6] `ch11:t04` — Fix `AgentStreamClient` `resp.ok`/encoding, A2UI protocol-relative URL sanitization, and `WebMCP` inline manifest header trust (`#535`)
+- [x] [15243f6] `ch11:t05` — Add `ACPClient` `fs/*`/`terminal/*` RPC handlers, `connectToken` origin/WSS guard, binary `Blob` frames, and `session/cancel` on abort (`#536`)
 - [ ] `ch11:t06` — Add `ACPClient` Streamable HTTP transport (`POST`/`GET` SSE/`DELETE`) and reconnect support (`#536`, depends on `ch11:t05`, `ch11:t02`)
-- [x] `ch11:t07` — Fix HTMX `dispose()`/origin/encoding, Vite `.d.ts`/recovery, and Arrow streaming `ReadableStream` (`#537`)
+- [x] [15243f6] `ch11:t07` — Fix HTMX `dispose()`/origin/encoding, Vite `.d.ts`/recovery, and Arrow streaming `ReadableStream` (`#537`)
 - [ ] `ch11:t08` — Bound React `QueryCache` and add `AbortSignal`, circular-safe keys, and provider cleanup (`#537`)
 - [ ] `ch11:t09` — Fix Vue, Svelte, and Angular adapter reactivity, falsy payloads, `AbortSignal`, and DI/cleanup (`#537`)
 

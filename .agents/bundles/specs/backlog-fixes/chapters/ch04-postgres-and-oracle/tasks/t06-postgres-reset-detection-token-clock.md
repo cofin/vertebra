@@ -32,7 +32,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 15243f604
 sources:
   - id: pg-clean-oneshot
     resource: repo:src/rs/vertebra-postgres/src/pool.rs::is_clean_oneshot_query

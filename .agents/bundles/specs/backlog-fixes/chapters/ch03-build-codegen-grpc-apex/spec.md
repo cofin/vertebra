@@ -15,7 +15,7 @@ current_task: null
 plan_revision: 1
 plan_commit: "468b320"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 09acc1c10
 created_at: "2026-12-15T22:25:00Z"
 tags:
   - build
@@ -159,14 +159,14 @@ No shared documentation or knowledge chapters are edited in `ch03`. Once `ch03` 
 
 ## 5. Implementation Plan
 
-- [x] `ch03:t01` — `#451`: Populate `TSGO_CHECKSUMS` for `7.0.0-dev.20250601.1` and add `win32-arm64` platform mapping (`build/typecheck.py`)
-- [x] `ch03:t02` — `#452`: Add `build_node_path_env` in `build/executor.py` and wire into `build/_vite.py` and `build/spa.py`
-- [x] `ch03:t03` — `#452`: Wire `build_node_path_env` into `build/typecheck.py` and `build/testrunner.py` (`depends_on: ["ch03:t01", "ch03:t02"]`)
-- [x] `ch03:t04` — `#546`: Emit OpenAPI 3.1 numeric bounds, fix Zod regex escaping and empty unions, and align `CodegenConfig.enable_procedures` (`build/codegen/{openapi,zod,plugin}.py`)
-- [x] `ch03:t05` — `#546`: Lock `ProcedureRegistry` reads and support balanced nested Protobuf blocks plus `int64` mapping (`build/codegen/{procedures,protobuf}.py`, `depends_on: ["ch03:t04"]`)
-- [x] `ch03:t06` — `#547`: Wire gzip LPM compression, `grpc-timeout`, `grpc-status-details-bin`, pre-header checks, `INTERNAL` redaction, and native route inbound/cancel fixes
-- [x] `ch03:t07` — `#463`: Wire default `AsyncHttpClient` ORDS transports in `ApexGateway`, `DualityViewMCPHandler`, and `ORDSMCPSynthesizer`
-- [x] `ch03:t08` — `#548`: Persist `ApexOfflineSyncEngine` mutations to Oracle, propagate handoff `roles`/`workspace_id`, clear VPD on detach, and guard empty ORDS bearer tokens (`depends_on: ["ch03:t07"]`)
+- [x] [15243f6] `ch03:t01` — `#451`: Populate `TSGO_CHECKSUMS` for `7.0.0-dev.20250601.1` and add `win32-arm64` platform mapping (`build/typecheck.py`)
+- [x] [15243f6] `ch03:t02` — `#452`: Add `build_node_path_env` in `build/executor.py` and wire into `build/_vite.py` and `build/spa.py`
+- [x] [15243f6] `ch03:t03` — `#452`: Wire `build_node_path_env` into `build/typecheck.py` and `build/testrunner.py` (`depends_on: ["ch03:t01", "ch03:t02"]`)
+- [x] [15243f6] `ch03:t04` — `#546`: Emit OpenAPI 3.1 numeric bounds, fix Zod regex escaping and empty unions, and align `CodegenConfig.enable_procedures` (`build/codegen/{openapi,zod,plugin}.py`)
+- [x] [15243f6] `ch03:t05` — `#546`: Lock `ProcedureRegistry` reads and support balanced nested Protobuf blocks plus `int64` mapping (`build/codegen/{procedures,protobuf}.py`, `depends_on: ["ch03:t04"]`)
+- [x] [15243f6] `ch03:t06` — `#547`: Wire gzip LPM compression, `grpc-timeout`, `grpc-status-details-bin`, pre-header checks, `INTERNAL` redaction, and native route inbound/cancel fixes
+- [x] [15243f6] `ch03:t07` — `#463`: Wire default `AsyncHttpClient` ORDS transports in `ApexGateway`, `DualityViewMCPHandler`, and `ORDSMCPSynthesizer`
+- [x] [15243f6] `ch03:t08` — `#548`: Persist `ApexOfflineSyncEngine` mutations to Oracle, propagate handoff `roles`/`workspace_id`, clear VPD on detach, and guard empty ORDS bearer tokens (`depends_on: ["ch03:t07"]`)
 
 ### Chapter Verification Checkpoint
 

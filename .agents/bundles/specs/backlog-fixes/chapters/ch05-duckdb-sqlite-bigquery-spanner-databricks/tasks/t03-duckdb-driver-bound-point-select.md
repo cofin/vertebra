@@ -6,7 +6,7 @@ title: "Wire bound point-select fast path into DuckDB Python drivers (#465)"
 description: "Route eligible select_one, select_one_or_none, and select_value calls in SyncDuckDBDriver and AsyncDuckDBDriver through the native DuckDB point-select fast path."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 09acc1c10
 sources:
   - id: duck-driver
     resource: repo:src/py/vertebra/db/adapters/duckdb/driver.py::SyncDuckDBDriver.select_one
@@ -35,6 +35,8 @@ tags:
   - duckdb
   - performance
   - point-select
+completed_at: 2026-12-16T14:58:33Z
+blocked_reason: null
 ---
 
 # Task ch05:t03 — Wire bound point-select fast path into DuckDB Python drivers (#465)

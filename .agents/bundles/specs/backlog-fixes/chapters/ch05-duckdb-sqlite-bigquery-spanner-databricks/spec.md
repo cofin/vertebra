@@ -5,11 +5,11 @@ chapter_id: ch05-duckdb-sqlite-bigquery-spanner-databricks
 title: "DuckDB, SQLite, BigQuery, Spanner, and Databricks Backlog Fixes"
 description: "Resolve 11 backlog issues (#464-#472, #480, #541) across DuckDB, SQLite, DB-API, BigQuery, Cloud Spanner, and Databricks native drivers and SQLSpec adapters in one stacked PR."
 status: draft
-state: active
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
-current_task: ch05:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -17,7 +17,7 @@ parent_prd: null
 plan_revision: 1
 plan_commit: "468b320"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 09acc1c10
 created_at: "2026-12-15T22:26:00Z"
 tags:
   - duckdb
@@ -180,24 +180,24 @@ Checklist status: `[0/4 deferred to ch12]`
 
 ## 5. Implementation Plan
 
-- [ ] `ch05:t01` — Fix DuckDB `TIMESTAMP`/`UUID` result types and `httpfs` 401/403 retry (`#464`, `tasks/t01-duckdb-timestamp-uuid-httpfs-retry.md`)
-- [ ] `ch05:t02` — Add bound point-select fast path in `vertebra-duckdb` (`#465`, `tasks/t02-duckdb-native-bound-point-select.md`)
-- [ ] `ch05:t03` — Wire bound point-select fast path into DuckDB Python drivers (`#465`, `tasks/t03-duckdb-driver-bound-point-select.md`)
-- [x] `ch05:t04` — Fix SQLite shared in-memory URI mode, cancelled fetch reset, and Rust Arrow schema hints (`#466`, `tasks/t04-sqlite-shared-mem-cancel-arrow-rust.md`)
-- [x] `ch05:t05` — Expose SQLite Arrow schema hints on client, stub, and drivers (`#466`, `tasks/t05-sqlite-arrow-schema-hints-driver.md`)
-- [x] `ch05:t06` — Add Databricks session transaction lifecycle and clear mode errors (`#467`, `tasks/t06-databricks-session-transactions.md`)
-- [ ] `ch05:t07` — Enable DB-API `autocommit=False`, `begin()`, `commit()`, `rollback()` on BigQuery, Spanner, and Databricks (`#467`, `tasks/t07-dbapi-cloud-transactions.md`)
-- [x] `ch05:t08` — Add BigQuery polling backoff, strict codec decoding, `BEGIN TRANSACTION` promotion, and nested params (`#541`, `tasks/t08-bigquery-polling-codec-nested-params.md`)
-- [x] `ch05:t09` — Expose `create_session` option on native BigQuery cursors (`#468`, `tasks/t09-bigquery-cursor-create-session.md`)
-- [x] `ch05:t10` — Wire `create_session` on BigQuery drivers and tenant settings in SQLSpec session mode (`#468`, `tasks/t10-bigquery-driver-session-tenant.md`)
-- [x] `ch05:t11` — Implement `SyncBigQueryDriver.pipeline()` and `AsyncBigQueryDriver.pipeline()` (`#469`, `tasks/t11-bigquery-pipeline.md`)
-- [x] `ch05:t12` — Classify Spanner `WITH` CTE DML and await Arrow producer errors (`#541`, `tasks/t12-spanner-cte-dml-arrow-producer.md`)
-- [x] `ch05:t13` — Implement inline `lazy_begin` transactions in `vertebra-spanner` (`#470`, `tasks/t13-spanner-lazy-begin-rust.md`)
-- [x] `ch05:t14` — Expose `lazy_begin` on Spanner drivers, transactions, and `_spanner.pyi` (`#470`, `tasks/t14-spanner-lazy-begin-driver.md`)
-- [ ] `ch05:t15` — Remove thread-pool wrapping for native async SQLSpec Spanner driver (`#470`, `tasks/t15-spanner-sqlspec-native-async.md`)
-- [x] `ch05:t16` — Raise on GoogleSQL-only `OPTIONS` clauses in Spangres (`#471`, `tasks/t16-spangres-reject-options.md`)
-- [ ] `ch05:t17` — Implement `SyncSpannerDriver.pipeline()` and `AsyncSpannerDriver.pipeline()` (`#472`, `tasks/t17-spanner-pipeline.md`)
-- [x] `ch05:t18` — Implement Databricks `pipeline()` and `load_from_arrow` (`#480`, `tasks/t18-databricks-pipeline-load-arrow.md`)
+- [x] [09acc1c] `ch05:t01` — Fix DuckDB `TIMESTAMP`/`UUID` result types and `httpfs` 401/403 retry (`#464`, `tasks/t01-duckdb-timestamp-uuid-httpfs-retry.md`)
+- [x] [09acc1c] `ch05:t02` — Add bound point-select fast path in `vertebra-duckdb` (`#465`, `tasks/t02-duckdb-native-bound-point-select.md`)
+- [x] [09acc1c] `ch05:t03` — Wire bound point-select fast path into DuckDB Python drivers (`#465`, `tasks/t03-duckdb-driver-bound-point-select.md`)
+- [x] [15243f6] `ch05:t04` — Fix SQLite shared in-memory URI mode, cancelled fetch reset, and Rust Arrow schema hints (`#466`, `tasks/t04-sqlite-shared-mem-cancel-arrow-rust.md`)
+- [x] [15243f6] `ch05:t05` — Expose SQLite Arrow schema hints on client, stub, and drivers (`#466`, `tasks/t05-sqlite-arrow-schema-hints-driver.md`)
+- [x] [15243f6] `ch05:t06` — Add Databricks session transaction lifecycle and clear mode errors (`#467`, `tasks/t06-databricks-session-transactions.md`)
+- [x] [09acc1c] `ch05:t07` — Enable DB-API `autocommit=False`, `begin()`, `commit()`, `rollback()` on BigQuery, Spanner, and Databricks (`#467`, `tasks/t07-dbapi-cloud-transactions.md`)
+- [x] [15243f6] `ch05:t08` — Add BigQuery polling backoff, strict codec decoding, `BEGIN TRANSACTION` promotion, and nested params (`#541`, `tasks/t08-bigquery-polling-codec-nested-params.md`)
+- [x] [15243f6] `ch05:t09` — Expose `create_session` option on native BigQuery cursors (`#468`, `tasks/t09-bigquery-cursor-create-session.md`)
+- [x] [15243f6] `ch05:t10` — Wire `create_session` on BigQuery drivers and tenant settings in SQLSpec session mode (`#468`, `tasks/t10-bigquery-driver-session-tenant.md`)
+- [x] [15243f6] `ch05:t11` — Implement `SyncBigQueryDriver.pipeline()` and `AsyncBigQueryDriver.pipeline()` (`#469`, `tasks/t11-bigquery-pipeline.md`)
+- [x] [15243f6] `ch05:t12` — Classify Spanner `WITH` CTE DML and await Arrow producer errors (`#541`, `tasks/t12-spanner-cte-dml-arrow-producer.md`)
+- [x] [15243f6] `ch05:t13` — Implement inline `lazy_begin` transactions in `vertebra-spanner` (`#470`, `tasks/t13-spanner-lazy-begin-rust.md`)
+- [x] [15243f6] `ch05:t14` — Expose `lazy_begin` on Spanner drivers, transactions, and `_spanner.pyi` (`#470`, `tasks/t14-spanner-lazy-begin-driver.md`)
+- [x] [09acc1c] `ch05:t15` — Remove thread-pool wrapping for native async SQLSpec Spanner driver (`#470`, `tasks/t15-spanner-sqlspec-native-async.md`)
+- [x] [15243f6] `ch05:t16` — Raise on GoogleSQL-only `OPTIONS` clauses in Spangres (`#471`, `tasks/t16-spangres-reject-options.md`)
+- [x] [09acc1c] `ch05:t17` — Implement `SyncSpannerDriver.pipeline()` and `AsyncSpannerDriver.pipeline()` (`#472`, `tasks/t17-spanner-pipeline.md`)
+- [x] [15243f6] `ch05:t18` — Implement Databricks `pipeline()` and `load_from_arrow` (`#480`, `tasks/t18-databricks-pipeline-load-arrow.md`)
 
 ### Chapter Verification Command
 

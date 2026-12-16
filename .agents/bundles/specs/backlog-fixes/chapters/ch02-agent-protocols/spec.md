@@ -17,7 +17,7 @@ parent_prd: null
 plan_revision: 1
 plan_commit: "468b320"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 09acc1c10
 created_at: "2026-12-15T22:25:00Z"
 tags:
   - agent
@@ -163,22 +163,22 @@ Checklist status: `[0/1 deferred to ch12]`
 
 ## 5. Implementation Plan
 
-- [x] `ch02:t01` — Attach stdio MCP servers to ACP sessions (`#442`, `tasks/t01-acp-stdio-mcp.md`)
-- [x] `ch02:t02` — Share ACP Streamable HTTP sessions across workers (`#443`, `tasks/t02-acp-shared-http-sessions.md`)
-- [x] `ch02:t03` — Persist `OAuthProxy` clients, codes, and tokens in shared cache (`#444`, `tasks/t03-oauth-proxy-shared-store.md`)
-- [x] `ch02:t04` — Add `client_credentials` grant to `OAuthProxy` (`#445`, `tasks/t04-oauth-proxy-client-credentials.md`)
-- [x] `ch02:t05` — Wire shared MRTR continuation by default and support L1+L2 cache (`#446`, `tasks/t05-mcp-shared-layered-mrtr.md`)
-- [x] `ch02:t07` — Verify atomic object-store sequence claims and document `#448` closure (`#448`, `tasks/t07-object-store-atomic-claims-verify.md`)
-- [x] `ch02:t06` — Enable SSE live fan-out on ASGI-host mounts and non-Redis stores (`#447`, `tasks/t06-mcp-sse-fanout-non-redis.md`)
-- [x] `ch02:t08` — Add `enable_rest` toggle to A2A HTTP+JSON binding (`#449`, `tasks/t08-a2a-enable-rest-toggle.md`)
-- [x] `ch02:t09` — Close provider clients on shutdown and add `TurnRequest` generation controls (`#543`, `tasks/t09-provider-lifecycle-and-turn-controls.md`)
-- [x] `ch02:t10` — Fix `GoogleGenAIProvider` and `BedrockProvider` auth, replay keys, and controls (`#543`, `tasks/t10-google-bedrock-auth-replay-controls.md`)
-- [x] `ch02:t11` — Add per-request generation controls to Anthropic and Responses providers (`#543`, `tasks/t11-anthropic-responses-generation-controls.md`)
-- [x] `ch02:t12` — Add per-request generation controls to Chat and Ollama providers (`#543`, `tasks/t12-chat-ollama-generation-controls.md`)
-- [x] `ch02:t13` — Unify A2UI catalog IDs, preserve metadata, and fix `html_fallback` (`#544`, `tasks/t13-a2ui-catalogs-and-html-fallback.md`)
-- [x] `ch02:t14` — Fix `SQLiteWorkflowCheckpointStore` lock/retention and add durable confirmation store (`#545`, `tasks/t14-workflow-store-and-durable-confirmations.md`)
-- [x] `ch02:t15` — Enforce `WorkflowEngine` timeouts, concurrency, CAS cap, and `cancel_plan` (`#545`, `tasks/t15-workflow-engine-timeouts-and-cancel.md`)
-- [x] `ch02:t16` — Wire `queue_service` in `AgentChatController.turns_async` (`#545`, `tasks/t16-controller-queue-service.md`)
+- [x] [15243f6] `ch02:t01` — Attach stdio MCP servers to ACP sessions (`#442`, `tasks/t01-acp-stdio-mcp.md`)
+- [x] [15243f6] `ch02:t02` — Share ACP Streamable HTTP sessions across workers (`#443`, `tasks/t02-acp-shared-http-sessions.md`)
+- [x] [15243f6] `ch02:t03` — Persist `OAuthProxy` clients, codes, and tokens in shared cache (`#444`, `tasks/t03-oauth-proxy-shared-store.md`)
+- [x] [15243f6] `ch02:t04` — Add `client_credentials` grant to `OAuthProxy` (`#445`, `tasks/t04-oauth-proxy-client-credentials.md`)
+- [x] [15243f6] `ch02:t05` — Wire shared MRTR continuation by default and support L1+L2 cache (`#446`, `tasks/t05-mcp-shared-layered-mrtr.md`)
+- [x] [15243f6] `ch02:t07` — Verify atomic object-store sequence claims and document `#448` closure (`#448`, `tasks/t07-object-store-atomic-claims-verify.md`)
+- [x] [15243f6] `ch02:t06` — Enable SSE live fan-out on ASGI-host mounts and non-Redis stores (`#447`, `tasks/t06-mcp-sse-fanout-non-redis.md`)
+- [x] [15243f6] `ch02:t08` — Add `enable_rest` toggle to A2A HTTP+JSON binding (`#449`, `tasks/t08-a2a-enable-rest-toggle.md`)
+- [x] [15243f6] `ch02:t09` — Close provider clients on shutdown and add `TurnRequest` generation controls (`#543`, `tasks/t09-provider-lifecycle-and-turn-controls.md`)
+- [x] [15243f6] `ch02:t10` — Fix `GoogleGenAIProvider` and `BedrockProvider` auth, replay keys, and controls (`#543`, `tasks/t10-google-bedrock-auth-replay-controls.md`)
+- [x] [15243f6] `ch02:t11` — Add per-request generation controls to Anthropic and Responses providers (`#543`, `tasks/t11-anthropic-responses-generation-controls.md`)
+- [x] [15243f6] `ch02:t12` — Add per-request generation controls to Chat and Ollama providers (`#543`, `tasks/t12-chat-ollama-generation-controls.md`)
+- [x] [15243f6] `ch02:t13` — Unify A2UI catalog IDs, preserve metadata, and fix `html_fallback` (`#544`, `tasks/t13-a2ui-catalogs-and-html-fallback.md`)
+- [x] [15243f6] `ch02:t14` — Fix `SQLiteWorkflowCheckpointStore` lock/retention and add durable confirmation store (`#545`, `tasks/t14-workflow-store-and-durable-confirmations.md`)
+- [x] [15243f6] `ch02:t15` — Enforce `WorkflowEngine` timeouts, concurrency, CAS cap, and `cancel_plan` (`#545`, `tasks/t15-workflow-engine-timeouts-and-cancel.md`)
+- [x] [15243f6] `ch02:t16` — Wire `queue_service` in `AgentChatController.turns_async` (`#545`, `tasks/t16-controller-queue-service.md`)
 
 ### Chapter Verification Command
 

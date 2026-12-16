@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 15243f604
 sources:
   - id: htmx-init
     resource: repo:src/ts/vertebra-client/src/htmx/index.ts::initHtmx

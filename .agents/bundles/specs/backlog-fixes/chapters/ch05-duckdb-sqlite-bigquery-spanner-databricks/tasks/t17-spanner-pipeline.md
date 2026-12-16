@@ -6,7 +6,7 @@ title: "Implement SyncSpannerDriver.pipeline() and AsyncSpannerDriver.pipeline()
 description: "Add SyncSpannerPipeline and AsyncSpannerPipeline in spanner/pipeline.py leveraging execute_batch_dml for consecutive DML operations and wire pipeline() on Spanner drivers."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 09acc1c10
 sources:
   - id: spanner-driver
     resource: repo:src/py/vertebra/db/adapters/spanner/driver.py::SyncSpannerDriver
@@ -40,6 +40,8 @@ tags:
   - spanner
   - pipeline
   - batch-dml
+completed_at: 2026-12-16T14:50:12Z
+blocked_reason: null
 ---
 
 # Task ch05:t17 — Implement SyncSpannerDriver.pipeline() and AsyncSpannerDriver.pipeline() (#472)

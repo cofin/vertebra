@@ -30,7 +30,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 15243f604
 sources:
   - id: sqlite-client
     resource: repo:src/rs/vertebra-sqlite/src/client.rs::SyncSQLiteClient.select_to_arrow

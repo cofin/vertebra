@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 15243f604
 sources:
   - id: oauth-models
     resource: repo:src/py/vertebra/agent/mcp/oauth_proxy/models.py::RegisteredOAuthClient

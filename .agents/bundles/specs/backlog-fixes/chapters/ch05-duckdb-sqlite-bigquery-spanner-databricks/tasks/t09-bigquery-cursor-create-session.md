@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 15243f604
 sources:
   - id: bq-cursor-rs
     resource: repo:src/rs/vertebra-bigquery/src/cursor.rs::CursorQueryOptions

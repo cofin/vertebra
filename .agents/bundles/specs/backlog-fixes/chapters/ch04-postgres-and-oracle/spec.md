@@ -17,7 +17,7 @@ parent_prd: null
 plan_revision: 1
 plan_commit: "468b320"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 09acc1c10
 created_at: "2026-12-15T22:25:00Z"
 tags:
   - postgres
@@ -161,18 +161,18 @@ Checklist status: `[0/3 deferred to ch12]`
 
 ## 5. Implementation Plan
 
-- [x] `ch04:t01` — Forward `timeout` and `parameter_oids` through Postgres `execute_many` (`#453`, `tasks/t01-postgres-execute-many-timeout-oids.md`)
-- [x] `ch04:t02` — Create and drop Postgres logical `replication_slot` and publication DDL (`#454`, `tasks/t02-postgres-replication-slot-publication-ddl.md`)
-- [x] `ch04:t03` — Close Postgres Arrow and PGCOPY conversion gaps (`#455`, `tasks/t03-postgres-arrow-pgcopy-gaps.md`)
-- [x] `ch04:t04` — Wire query cancellation for pooled Postgres queries without retiring sockets (`#456`, `tasks/t04-postgres-pooled-cancel-keep-socket.md`)
-- [x] `ch04:t05` — Fix Postgres LISTEN readiness signaling and pooled cursor leases (`#457`, `tasks/t05-postgres-listen-readiness-cursor-leases.md`)
-- [x] `ch04:t06` — Tighten Postgres pool reset detection and use monotonic Google Cloud token cache clock (`#457`, `tasks/t06-postgres-reset-detection-token-clock.md`)
-- [x] `ch04:t07` — Add `DISCARD ALL` session reset option for SQLSpec Postgres pools (`#458`, `tasks/t07-sqlspec-postgres-discard-all-reset.md`)
-- [x] `ch04:t08` — Fix Oracle session ordering, out-binds, release rollback, and cancel flag (`#459`, `tasks/t08-oracle-session-outbinds-rollback-cancel.md`)
-- [x] `ch04:t09` — Support 3DES PKCS#12 wallets in Oracle SEPS credential loading (`#460`, `tasks/t09-oracle-seps-3des-pkcs12.md`)
-- [x] `ch04:t10` — Add native Oracle sessionless transaction and `TXN_PRIORITY` worker/driver hooks (`#461`, `tasks/t10-oracle-sessionless-priority-native.md`)
-- [x] `ch04:t11` — Wire `suspend_on_success` on Oracle native cursors and update `_oracle.pyi` stubs (`#461`, `tasks/t11-oracle-sessionless-cursor-stubs.md`)
-- [x] `ch04:t12` — Implement transactional Oracle AQ `ack()` and `nack()` in SQLSpec events (`#462`, `tasks/t12-sqlspec-oracle-aq-ack-nack.md`)
+- [x] [15243f6] `ch04:t01` — Forward `timeout` and `parameter_oids` through Postgres `execute_many` (`#453`, `tasks/t01-postgres-execute-many-timeout-oids.md`)
+- [x] [15243f6] `ch04:t02` — Create and drop Postgres logical `replication_slot` and publication DDL (`#454`, `tasks/t02-postgres-replication-slot-publication-ddl.md`)
+- [x] [15243f6] `ch04:t03` — Close Postgres Arrow and PGCOPY conversion gaps (`#455`, `tasks/t03-postgres-arrow-pgcopy-gaps.md`)
+- [x] [15243f6] `ch04:t04` — Wire query cancellation for pooled Postgres queries without retiring sockets (`#456`, `tasks/t04-postgres-pooled-cancel-keep-socket.md`)
+- [x] [15243f6] `ch04:t05` — Fix Postgres LISTEN readiness signaling and pooled cursor leases (`#457`, `tasks/t05-postgres-listen-readiness-cursor-leases.md`)
+- [x] [15243f6] `ch04:t06` — Tighten Postgres pool reset detection and use monotonic Google Cloud token cache clock (`#457`, `tasks/t06-postgres-reset-detection-token-clock.md`)
+- [x] [15243f6] `ch04:t07` — Add `DISCARD ALL` session reset option for SQLSpec Postgres pools (`#458`, `tasks/t07-sqlspec-postgres-discard-all-reset.md`)
+- [x] [15243f6] `ch04:t08` — Fix Oracle session ordering, out-binds, release rollback, and cancel flag (`#459`, `tasks/t08-oracle-session-outbinds-rollback-cancel.md`)
+- [x] [15243f6] `ch04:t09` — Support 3DES PKCS#12 wallets in Oracle SEPS credential loading (`#460`, `tasks/t09-oracle-seps-3des-pkcs12.md`)
+- [x] [15243f6] `ch04:t10` — Add native Oracle sessionless transaction and `TXN_PRIORITY` worker/driver hooks (`#461`, `tasks/t10-oracle-sessionless-priority-native.md`)
+- [x] [15243f6] `ch04:t11` — Wire `suspend_on_success` on Oracle native cursors and update `_oracle.pyi` stubs (`#461`, `tasks/t11-oracle-sessionless-cursor-stubs.md`)
+- [x] [15243f6] `ch04:t12` — Implement transactional Oracle AQ `ack()` and `nack()` in SQLSpec events (`#462`, `tasks/t12-sqlspec-oracle-aq-ack-nack.md`)
 
 ### Chapter Verification Command
 

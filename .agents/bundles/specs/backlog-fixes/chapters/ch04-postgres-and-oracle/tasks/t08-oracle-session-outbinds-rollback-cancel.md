@@ -32,7 +32,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 15243f604
 sources:
   - id: ora-worker
     resource: repo:src/rs/vertebra-oracle/src/client/worker.rs::WorkerSession.ensure_connected_and_flush_attrs

@@ -30,7 +30,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 15243f604
 sources:
   - id: apex-outbox
     resource: repo:src/ts/vertebra-client/src/apex/index.ts::ApexOfflineOutbox
