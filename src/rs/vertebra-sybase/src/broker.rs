@@ -1,9 +1,12 @@
 //! Shared-memory connection lease broker, statement plan cache, and `BrokerEngineBackend` /
 //! `BrokerPoolBackend` implementation for `vertebra-sybase` (`DIALECT_TAG_SYBASE = 16`).
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vertebra_core::broker::{
     LeaseGrant, LeaseTableStats, ShmLeaseTable, ShmStatementCache, StatementCacheStats,
 };
@@ -11,6 +14,7 @@ use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::py_async::block_on_db;
 use vertebra_db::py_broker::BrokerPoolRegistry;
+use vertebra_db::py_cursor::lock_state;
 use vertebra_db::{
     BrokerEngineBackend, BrokerPoolBackend, DbRpcEncodedResponse, DbRpcScalar,
     decode_dbrpc_request_frame, encode_dbrpc_response_frame,
@@ -25,13 +29,160 @@ use crate::params::{SybaseParam, rewrite_sybase_placeholders};
 /// Canonical broker dialect tag for SAP ASE / Sybase (`16`), matching `SYBASE_DIALECT_TAG` in Python.
 pub const DIALECT_TAG_SYBASE: u16 = 16;
 
+/// Bounded multi-connection client pool managed by [`SybaseBrokerBackend`].
+pub struct SybaseBrokerPool {
+    config: SybaseClientConfig,
+    max_size: usize,
+    idle: Mutex<VecDeque<Arc<SybaseClient>>>,
+    semaphore: Arc<Semaphore>,
+    active: Mutex<Vec<Arc<SybaseClient>>>,
+    closed: AtomicBool,
+}
+
+struct PooledSybaseClient {
+    pool: Arc<SybaseBrokerPool>,
+    client: Option<Arc<SybaseClient>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl PooledSybaseClient {
+    fn client(&self) -> &SybaseClient {
+        self.client.as_ref().expect("pooled client active")
+    }
+
+    async fn release(mut self) {
+        if let Some(client) = self.client.take() {
+            let should_close = self.pool.release_client(&client);
+            if should_close && !client.is_closed() {
+                let _ = client.close().await;
+            }
+        }
+    }
+}
+
+impl Drop for PooledSybaseClient {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            let _ = self.pool.release_client(&client);
+        }
+    }
+}
+
+impl SybaseBrokerPool {
+    /// Construct a bounded pool holding up to `max_size` concurrent [`SybaseClient`] instances.
+    pub fn new(config: SybaseClientConfig, max_size: usize) -> Result<Self, SybaseError> {
+        if max_size == 0 {
+            return Err(SybaseError::config("Sybase pool max_size must be >= 1"));
+        }
+        config.validate()?;
+        Ok(Self {
+            config,
+            max_size,
+            idle: Mutex::new(VecDeque::with_capacity(max_size)),
+            semaphore: Arc::new(Semaphore::new(max_size)),
+            active: Mutex::new(Vec::with_capacity(max_size)),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    /// Return the configured upper bound on concurrent clients in this pool.
+    #[must_use]
+    pub const fn max_size(&self) -> usize {
+        self.max_size
+    }
+
+    async fn checkout(self: &Arc<Self>) -> Result<PooledSybaseClient, SybaseError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(SybaseError::config("Sybase broker pool is closed"));
+        }
+        let permit = Arc::clone(&self.semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| SybaseError::config("Sybase broker pool is closed"))?;
+        let reused = {
+            let mut idle = lock_state(&self.idle);
+            let mut found = None;
+            while let Some(candidate) = idle.pop_front() {
+                if !candidate.is_closed() {
+                    found = Some(candidate);
+                    break;
+                }
+            }
+            found
+        };
+        let client = match reused {
+            Some(c) => c,
+            None => Arc::new(SybaseClient::new(self.config.clone())?),
+        };
+        {
+            let mut active = lock_state(&self.active);
+            if self.closed.load(Ordering::Acquire) {
+                return Err(SybaseError::config("Sybase broker pool is closed"));
+            }
+            active.push(Arc::clone(&client));
+        }
+        Ok(PooledSybaseClient {
+            pool: Arc::clone(self),
+            client: Some(client),
+            _permit: permit,
+        })
+    }
+
+    fn release_client(&self, client: &Arc<SybaseClient>) -> bool {
+        {
+            let mut active = lock_state(&self.active);
+            if let Some(pos) = active.iter().position(|c| Arc::ptr_eq(c, client)) {
+                active.swap_remove(pos);
+            }
+        }
+        if self.closed.load(Ordering::Acquire) || client.is_closed() {
+            return true;
+        }
+        let mut idle = lock_state(&self.idle);
+        if self.closed.load(Ordering::Acquire) || idle.len() >= self.max_size {
+            return true;
+        }
+        idle.push_back(Arc::clone(client));
+        false
+    }
+
+    fn cancel_active(&self) {
+        let clients: Vec<Arc<SybaseClient>> = {
+            let active = lock_state(&self.active);
+            active.iter().map(Arc::clone).collect()
+        };
+        for client in clients {
+            client.cancel();
+        }
+    }
+
+    async fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.semaphore.close();
+        let active_clients = {
+            let mut active = lock_state(&self.active);
+            std::mem::take(&mut *active)
+        };
+        let idle_clients = {
+            let mut idle = lock_state(&self.idle);
+            idle.drain(..).collect::<Vec<_>>()
+        };
+        for client in &active_clients {
+            client.cancel();
+        }
+        for client in active_clients.into_iter().chain(idle_clients) {
+            let _ = client.close().await;
+        }
+    }
+}
+
 /// Shared-memory broker backend managing Sybase connection leases, `?`-rewritten SQL plans, and
 /// broker-hosted native client pools.
 #[derive(Clone)]
 pub struct SybaseBrokerBackend {
     lease_table: Option<Arc<ShmLeaseTable>>,
     stmt_cache: Option<Arc<ShmStatementCache>>,
-    pools: Arc<BrokerPoolRegistry<SybaseClient>>,
+    pools: Arc<BrokerPoolRegistry<SybaseBrokerPool>>,
 }
 
 impl SybaseBrokerBackend {
@@ -201,6 +352,30 @@ fn encode_sybase_err(request_id: u64, err: &SybaseError) -> Vec<u8> {
     ))
 }
 
+enum BrokerControlOp {
+    Begin,
+    Commit,
+    Rollback,
+    RollbackToSavepoint(String),
+    Savepoint(String),
+}
+
+async fn run_broker_control_op(
+    pool: Arc<SybaseBrokerPool>,
+    op: BrokerControlOp,
+) -> Result<(), SybaseError> {
+    let lease = pool.checkout().await?;
+    let res = match op {
+        BrokerControlOp::Begin => lease.client().begin(None).await,
+        BrokerControlOp::Commit => lease.client().commit().await,
+        BrokerControlOp::Rollback => lease.client().rollback().await,
+        BrokerControlOp::RollbackToSavepoint(sp) => lease.client().rollback_to_savepoint(&sp).await,
+        BrokerControlOp::Savepoint(sp) => lease.client().savepoint(&sp).await,
+    };
+    lease.release().await;
+    res
+}
+
 impl BrokerEngineBackend for SybaseBrokerBackend {
     fn dialect_tag(&self) -> u16 {
         DIALECT_TAG_SYBASE
@@ -221,12 +396,13 @@ impl BrokerPoolBackend for SybaseBrokerBackend {
             return Err("Sybase pool max_size must be >= 1".to_string());
         }
         let cfg = SybaseClientConfig::from_dsn(dsn).map_err(|e| e.to_string())?;
-        let client = Arc::new(SybaseClient::new(cfg).map_err(|e| e.to_string())?);
-        Ok(self.pools.register(client))
+        let max_size_usize = usize::try_from(max_size).map_err(|e| e.to_string())?;
+        let pool = Arc::new(SybaseBrokerPool::new(cfg, max_size_usize).map_err(|e| e.to_string())?);
+        Ok(self.pools.register(pool))
     }
 
     fn execute(&self, pool_id: u64, frame: &[u8]) -> Result<Vec<u8>, String> {
-        let client = self
+        let pool = self
             .pools
             .get(pool_id)
             .ok_or_else(|| format!("unknown pool id {pool_id}"))?;
@@ -241,9 +417,12 @@ impl BrokerPoolBackend for SybaseBrokerBackend {
                 let (rewritten, _) = self.resolve_or_rewrite_sql(&raw_sql);
                 let params: Vec<SybaseParam> =
                     req.params.iter().map(scalar_to_sybase_param).collect();
-                match block_on_db(
-                    async move { client.execute_statement(&rewritten, &params).await },
-                ) {
+                match block_on_db(async move {
+                    let lease = pool.checkout().await?;
+                    let res = lease.client().execute_statement(&rewritten, &params).await;
+                    lease.release().await;
+                    res
+                }) {
                     Ok(res) => {
                         if res.columns.is_empty() {
                             Ok(encode_dbrpc_response_frame(
@@ -284,36 +463,23 @@ impl BrokerPoolBackend for SybaseBrokerBackend {
                     Err(err) => Ok(encode_sybase_err(req_id, &err)),
                 }
             }
-            DbRpcOp::Begin => match block_on_db(async move { client.begin(None).await }) {
-                Ok(()) => Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                )),
-                Err(err) => Ok(encode_sybase_err(req_id, &err)),
-            },
-            DbRpcOp::Commit => match block_on_db(async move { client.commit().await }) {
-                Ok(()) => Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                )),
-                Err(err) => Ok(encode_sybase_err(req_id, &err)),
-            },
-            DbRpcOp::Rollback => {
-                let res = if let Some(sp) = req.savepoint {
-                    block_on_db(async move { client.rollback_to_savepoint(&sp).await })
-                } else {
-                    block_on_db(async move { client.rollback().await })
+            DbRpcOp::Begin | DbRpcOp::Commit | DbRpcOp::Rollback | DbRpcOp::Savepoint => {
+                let op = match req.op {
+                    DbRpcOp::Begin => BrokerControlOp::Begin,
+                    DbRpcOp::Commit => BrokerControlOp::Commit,
+                    DbRpcOp::Rollback => match req.savepoint {
+                        Some(sp) => BrokerControlOp::RollbackToSavepoint(sp),
+                        None => BrokerControlOp::Rollback,
+                    },
+                    DbRpcOp::Savepoint => {
+                        let sp = req.savepoint.ok_or_else(|| {
+                            "DBRPC Savepoint frame missing savepoint name".to_string()
+                        })?;
+                        BrokerControlOp::Savepoint(sp)
+                    }
+                    _ => unreachable!(),
                 };
-                match res {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                    )),
-                    Err(err) => Ok(encode_sybase_err(req_id, &err)),
-                }
-            }
-            DbRpcOp::Savepoint => {
-                let sp = req
-                    .savepoint
-                    .ok_or_else(|| "DBRPC Savepoint frame missing savepoint name".to_string())?;
-                match block_on_db(async move { client.savepoint(&sp).await }) {
+                match block_on_db(run_broker_control_op(pool, op)) {
                     Ok(()) => Ok(encode_dbrpc_response_frame(
                         &DbRpcEncodedResponse::ok_count(req_id, 0, None),
                     )),
@@ -321,7 +487,7 @@ impl BrokerPoolBackend for SybaseBrokerBackend {
                 }
             }
             DbRpcOp::Cancel => {
-                client.cancel();
+                pool.cancel_active();
                 Ok(encode_dbrpc_response_frame(
                     &DbRpcEncodedResponse::ok_count(req_id, 0, None),
                 ))
@@ -339,8 +505,8 @@ impl BrokerPoolBackend for SybaseBrokerBackend {
     }
 
     fn close_pool(&self, pool_id: u64) {
-        if let Some(client) = self.pools.remove(pool_id) {
-            let _ = block_on_db(async move { client.close().await });
+        if let Some(pool) = self.pools.remove(pool_id) {
+            block_on_db(async move { pool.close().await });
         }
     }
 }
@@ -403,5 +569,308 @@ mod tests {
             .acquire_lease(std::process::id(), 1_000_000_000, Duration::from_millis(10))
             .unwrap_err();
         assert_eq!(err.kind, SybaseErrorKind::Interface);
+    }
+
+    fn mp_write_u64(buf: &mut Vec<u8>, v: u64) {
+        if v <= 0x7f {
+            buf.push(v as u8);
+        } else if v <= u64::from(u8::MAX) {
+            buf.push(0xcc);
+            buf.push(v as u8);
+        } else if v <= u64::from(u16::MAX) {
+            buf.push(0xcd);
+            buf.extend_from_slice(&(v as u16).to_be_bytes());
+        } else if v <= u64::from(u32::MAX) {
+            buf.push(0xce);
+            buf.extend_from_slice(&(v as u32).to_be_bytes());
+        } else {
+            buf.push(0xcf);
+            buf.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+
+    fn mp_write_opt_str(buf: &mut Vec<u8>, val: Option<&str>) {
+        match val {
+            None => buf.push(0xc0),
+            Some(s) => {
+                let b = s.as_bytes();
+                if b.len() <= 31 {
+                    buf.push(0xa0 | (b.len() as u8));
+                } else if b.len() <= usize::from(u8::MAX) {
+                    buf.push(0xd9);
+                    buf.push(b.len() as u8);
+                } else {
+                    buf.push(0xda);
+                    buf.extend_from_slice(&(b.len() as u16).to_be_bytes());
+                }
+                buf.extend_from_slice(b);
+            }
+        }
+    }
+
+    fn encode_dbrpc_req(op: DbRpcOp, request_id: u64, sql: Option<&str>) -> Vec<u8> {
+        use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcHeader};
+
+        let mut out = DbRpcHeader::new(op, request_id, 0, 0).encode().to_vec();
+        out.push(0x99);
+        mp_write_u64(&mut out, u64::from(DBRPC_VERSION));
+        mp_write_u64(&mut out, u64::from(op as u8));
+        mp_write_u64(&mut out, request_id);
+        mp_write_u64(&mut out, 0);
+        mp_write_u64(&mut out, 0);
+        mp_write_opt_str(&mut out, sql);
+        out.push(0x90);
+        mp_write_opt_str(&mut out, None);
+        mp_write_u64(&mut out, 0);
+        out
+    }
+
+    fn push_done(buf: &mut Vec<u8>, status: u16, count: i32) {
+        buf.push(0xFD);
+        buf.extend_from_slice(&status.to_le_bytes());
+        buf.extend_from_slice(&0_u16.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+    }
+
+    fn push_login_ok(buf: &mut Vec<u8>) {
+        use crate::tds::login::TDS_LOG_SUCCEED;
+
+        let mut env_db = vec![1, 6];
+        env_db.extend_from_slice(b"master");
+        env_db.push(0);
+        buf.push(0xE3);
+        buf.extend_from_slice(&(env_db.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&env_db);
+
+        let mut env_pkt = vec![4, 4];
+        env_pkt.extend_from_slice(b"4096");
+        env_pkt.push(3);
+        env_pkt.extend_from_slice(b"512");
+        buf.push(0xE3);
+        buf.extend_from_slice(&(env_pkt.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&env_pkt);
+
+        let mut ack = vec![TDS_LOG_SUCCEED, 5, 0, 0, 0, 3];
+        ack.extend_from_slice(b"ASE");
+        ack.extend_from_slice(&[16, 0, 0, 0]);
+        buf.push(0xAD);
+        buf.extend_from_slice(&(ack.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&ack);
+
+        push_done(buf, 0, 0);
+    }
+
+    #[test]
+    fn open_pool_rejects_zero_max_size() {
+        let backend = SybaseBrokerBackend::new_capsule_backend();
+        let err = backend
+            .open_pool("sybase://sa@127.0.0.1:5000/master", 0)
+            .unwrap_err();
+        assert!(err.contains("max_size must be >= 1"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn broker_pool_honors_max_size_concurrency_cancel_and_close() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+        use tokio::sync::Barrier;
+
+        use crate::tds::packet::{
+            DEFAULT_MAX_MESSAGE_BYTES, PacketType, TdsPacketStream, write_tds_message,
+        };
+        use crate::tds::requests::TDS_TOKEN_LANGUAGE;
+        use crate::tds::tokens::DoneStatus;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let peak_conns = Arc::new(AtomicUsize::new(0));
+        let exec_barrier = Arc::new(Barrier::new(2));
+        let hold_seen = Arc::new(AtomicUsize::new(0));
+        let attn_seen = Arc::new(AtomicUsize::new(0));
+        let hold_notify = Arc::new(tokio::sync::Notify::new());
+
+        let active_srv = Arc::clone(&active_conns);
+        let peak_srv = Arc::clone(&peak_conns);
+        let barrier_srv = Arc::clone(&exec_barrier);
+        let hold_seen_srv = Arc::clone(&hold_seen);
+        let attn_seen_srv = Arc::clone(&attn_seen);
+        let hold_notify_srv = Arc::clone(&hold_notify);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let cur = active_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_srv.fetch_max(cur, Ordering::SeqCst);
+
+                let active_conn = Arc::clone(&active_srv);
+                let barrier = Arc::clone(&barrier_srv);
+                let hold_cnt = Arc::clone(&hold_seen_srv);
+                let attn_cnt = Arc::clone(&attn_seen_srv);
+                let hold_wakeup = Arc::clone(&hold_notify_srv);
+
+                tokio::spawn(async move {
+                    let mut pkt = TdsPacketStream::new();
+                    if let Ok((PacketType::Login, _, _)) = pkt
+                        .read_full_message(&mut sock, DEFAULT_MAX_MESSAGE_BYTES)
+                        .await
+                    {
+                        let mut login_reply = Vec::new();
+                        push_login_ok(&mut login_reply);
+                        if write_tds_message(&mut sock, PacketType::Reply, &login_reply, 512)
+                            .await
+                            .is_ok()
+                        {
+                            while let Ok((pt, _, body)) = pkt
+                                .read_full_message(&mut sock, DEFAULT_MAX_MESSAGE_BYTES)
+                                .await
+                            {
+                                if pt == PacketType::Attention {
+                                    attn_cnt.fetch_add(1, Ordering::SeqCst);
+                                    let mut attn_done = Vec::new();
+                                    push_done(&mut attn_done, DoneStatus::ATTN, 0);
+                                    let _ = write_tds_message(
+                                        &mut sock,
+                                        PacketType::Reply,
+                                        &attn_done,
+                                        4096,
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                if body.is_empty() || body[0] != TDS_TOKEN_LANGUAGE {
+                                    let mut d = Vec::new();
+                                    push_done(&mut d, DoneStatus::COUNT, 0);
+                                    if write_tds_message(&mut sock, PacketType::Reply, &d, 4096)
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let sql = String::from_utf8_lossy(&body[6..]).into_owned();
+                                if sql == "BARRIER_QUERY" {
+                                    barrier.wait().await;
+                                } else if sql == "HOLD_QUERY" {
+                                    hold_cnt.fetch_add(1, Ordering::SeqCst);
+                                    hold_wakeup.notify_waiters();
+                                    continue;
+                                }
+                                let mut d = Vec::new();
+                                push_done(&mut d, DoneStatus::COUNT, 1);
+                                if write_tds_message(&mut sock, PacketType::Reply, &d, 4096)
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    active_conn.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let backend = SybaseBrokerBackend::new_capsule_backend();
+        let dsn = format!(
+            "sybase://sa@127.0.0.1:{port}/master?password_encryption=disabled&query_timeout_ms=5000"
+        );
+        let pool_id = backend.open_pool(&dsn, 2).expect("open pool max_size=2");
+
+        let b1 = backend.clone();
+        let b2 = backend.clone();
+        let f1 = encode_dbrpc_req(DbRpcOp::Execute, 1, Some("BARRIER_QUERY"));
+        let f2 = encode_dbrpc_req(DbRpcOp::Execute, 2, Some("BARRIER_QUERY"));
+        let h1 = tokio::task::spawn_blocking(move || b1.execute(pool_id, &f1));
+        let h2 = tokio::task::spawn_blocking(move || b2.execute(pool_id, &f2));
+
+        let r1 = tokio::time::timeout(Duration::from_secs(3), h1)
+            .await
+            .expect("concurrent query 1 must not deadlock")
+            .expect("join 1")
+            .expect("exec 1");
+        let r2 = tokio::time::timeout(Duration::from_secs(3), h2)
+            .await
+            .expect("concurrent query 2 must not deadlock")
+            .expect("join 2")
+            .expect("exec 2");
+        assert_eq!(
+            r1,
+            encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_count(1, 1, None))
+        );
+        assert_eq!(
+            r2,
+            encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_count(2, 1, None))
+        );
+        assert_eq!(peak_conns.load(Ordering::SeqCst), 2);
+
+        let b_hold1 = backend.clone();
+        let b_hold2 = backend.clone();
+        let fh1 = encode_dbrpc_req(DbRpcOp::Execute, 3, Some("HOLD_QUERY"));
+        let fh2 = encode_dbrpc_req(DbRpcOp::Execute, 4, Some("HOLD_QUERY"));
+        let hh1 = tokio::task::spawn_blocking(move || b_hold1.execute(pool_id, &fh1));
+        let hh2 = tokio::task::spawn_blocking(move || b_hold2.execute(pool_id, &fh2));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while hold_seen.load(Ordering::SeqCst) < 2 {
+                hold_notify.notified().await;
+            }
+        })
+        .await
+        .expect("both held queries reached server");
+
+        let b_cancel = backend.clone();
+        let cancel_frame = encode_dbrpc_req(DbRpcOp::Cancel, 5, None);
+        let cancel_resp =
+            tokio::task::spawn_blocking(move || b_cancel.execute(pool_id, &cancel_frame))
+                .await
+                .expect("join cancel")
+                .expect("cancel ok");
+        assert_eq!(
+            cancel_resp,
+            encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_count(5, 0, None))
+        );
+
+        let c1 = tokio::time::timeout(Duration::from_secs(3), hh1)
+            .await
+            .expect("cancelled query 1 finishes")
+            .expect("join hold 1")
+            .expect("exec hold 1");
+        let c2 = tokio::time::timeout(Duration::from_secs(3), hh2)
+            .await
+            .expect("cancelled query 2 finishes")
+            .expect("join hold 2")
+            .expect("exec hold 2");
+        assert_eq!(attn_seen.load(Ordering::SeqCst), 2);
+        assert!(String::from_utf8_lossy(&c1).contains("SybaseError"));
+        assert!(String::from_utf8_lossy(&c2).contains("SybaseError"));
+        assert_eq!(peak_conns.load(Ordering::SeqCst), 2);
+
+        let close_frame = encode_dbrpc_req(DbRpcOp::Close, 6, None);
+        let b_close = backend.clone();
+        let close_resp =
+            tokio::task::spawn_blocking(move || b_close.execute(pool_id, &close_frame))
+                .await
+                .expect("join close")
+                .expect("close ok");
+        assert_eq!(
+            close_resp,
+            encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_count(6, 0, None))
+        );
+
+        let after_close = backend
+            .execute(
+                pool_id,
+                &encode_dbrpc_req(DbRpcOp::Execute, 7, Some("SELECT 1")),
+            )
+            .unwrap_err();
+        assert!(after_close.contains("unknown pool id"));
+
+        server.abort();
     }
 }

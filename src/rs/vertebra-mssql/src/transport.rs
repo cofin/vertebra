@@ -3,13 +3,16 @@
 
 use std::fmt::Write as _;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
 use tiberius::error::Error as TiberiusError;
 use tiberius::{Client as TiberiusClient, Command, CommandItem, ToSql};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use vertebra_db::arrow_ffi::ArrowFfiInput;
@@ -79,10 +82,153 @@ impl CancelHandle for MssqlCancelHandle {
     }
 }
 
-/// Active TDS 7.4 wire session wrapping `tiberius::Client<Compat<TransportStream>>`.
+const TDS_PKT_SQL_BATCH: u8 = 0x01;
+const TDS_PKT_RPC_REQUEST: u8 = 0x03;
+const TDS_STATUS_EOM: u8 = 0x01;
+const TDS_STATUS_RESETCONNECTION: u8 = 0x08;
+
+/// Stream wrapper that ORs the TDS `RESETCONNECTION` (`0x08`) status bit onto packet 0 of the
+/// next outgoing `SQLBatch` (`0x01`) or `RPCRequest` (`0x03`) message when armed.
+pub struct ResettableTdsStream<S = TransportStream> {
+    inner: S,
+    reset_next_packet: Arc<AtomicBool>,
+    in_packet_remaining: usize,
+    awaiting_continuation: bool,
+    patch_byte_one: bool,
+}
+
+impl<S> ResettableTdsStream<S> {
+    /// Wrap `inner` with a shared `reset_next_packet` flag.
+    pub fn new(inner: S, reset_next_packet: Arc<AtomicBool>) -> Self {
+        Self {
+            inner,
+            reset_next_packet,
+            in_packet_remaining: 0,
+            awaiting_continuation: false,
+            patch_byte_one: false,
+        }
+    }
+
+    fn advance_framing(&mut self, buf: &[u8], written_len: usize) {
+        let mut offset = 0;
+        while offset < written_len {
+            if self.in_packet_remaining > 0 {
+                let take = self.in_packet_remaining.min(written_len - offset);
+                self.in_packet_remaining -= take;
+                offset += take;
+            } else {
+                let avail = &buf[offset..];
+                if avail.len() < 4 {
+                    self.in_packet_remaining = 0;
+                    self.awaiting_continuation = false;
+                    break;
+                }
+                let status = avail[1];
+                let raw_len = usize::from(u16::from_be_bytes([avail[2], avail[3]]));
+                let pkt_len = if raw_len >= 8 { raw_len } else { avail.len() };
+                self.awaiting_continuation = (status & TDS_STATUS_EOM) == 0;
+                let consumed_in_pkt = written_len - offset;
+                if consumed_in_pkt >= pkt_len {
+                    offset += pkt_len;
+                    self.in_packet_remaining = 0;
+                } else {
+                    self.in_packet_remaining = pkt_len - consumed_in_pkt;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ResettableTdsStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ResettableTdsStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if buf.is_empty() {
+            return Pin::new(&mut this.inner).poll_write(cx, buf);
+        }
+
+        if this.in_packet_remaining > 0 {
+            if this.patch_byte_one {
+                let mut patched = buf.to_vec();
+                patched[0] |= TDS_STATUS_RESETCONNECTION;
+                let poll = Pin::new(&mut this.inner).poll_write(cx, &patched);
+                if let Poll::Ready(Ok(n)) = &poll
+                    && *n > 0
+                {
+                    this.patch_byte_one = false;
+                    this.reset_next_packet.store(false, Ordering::Release);
+                    this.advance_framing(&patched, *n);
+                }
+                return poll;
+            }
+            let poll = Pin::new(&mut this.inner).poll_write(cx, buf);
+            if let Poll::Ready(Ok(n)) = &poll
+                && *n > 0
+            {
+                this.advance_framing(buf, *n);
+            }
+            return poll;
+        }
+
+        let should_patch = !this.awaiting_continuation
+            && buf.len() >= 8
+            && matches!(buf[0], TDS_PKT_SQL_BATCH | TDS_PKT_RPC_REQUEST)
+            && this.reset_next_packet.load(Ordering::Acquire);
+
+        if should_patch {
+            let mut patched = buf.to_vec();
+            patched[1] |= TDS_STATUS_RESETCONNECTION;
+            let poll = Pin::new(&mut this.inner).poll_write(cx, &patched);
+            if let Poll::Ready(Ok(n)) = &poll
+                && *n > 0
+            {
+                if *n >= 2 {
+                    this.reset_next_packet.store(false, Ordering::Release);
+                } else {
+                    this.patch_byte_one = true;
+                }
+                this.advance_framing(&patched, *n);
+            }
+            poll
+        } else {
+            let poll = Pin::new(&mut this.inner).poll_write(cx, buf);
+            if let Poll::Ready(Ok(n)) = &poll
+                && *n > 0
+            {
+                this.advance_framing(buf, *n);
+            }
+            poll
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Active TDS 7.4 wire session wrapping `tiberius::Client<Compat<ResettableTdsStream<TransportStream>>>`.
 pub struct MssqlSession {
-    client: TiberiusClient<Compat<TransportStream>>,
+    client: TiberiusClient<Compat<ResettableTdsStream<TransportStream>>>,
     cancel_state: Arc<MssqlCancelState>,
+    reset_next_packet: Arc<AtomicBool>,
     broken: bool,
     in_transaction: bool,
     routed: bool,
@@ -150,10 +296,12 @@ impl MssqlSession {
             };
             let pre_encrypted = stream.is_tls();
             let tib_cfg = config.to_tiberius_config(&target_host, target_port, pre_encrypted);
+            let reset_next_packet = Arc::new(AtomicBool::new(false));
+            let resettable = ResettableTdsStream::new(stream, Arc::clone(&reset_next_packet));
 
             let connect_res = tokio::time::timeout(
                 config.connect_timeout,
-                TiberiusClient::connect(tib_cfg, stream.compat_write()),
+                TiberiusClient::connect(tib_cfg, resettable.compat_write()),
             )
             .await;
 
@@ -162,6 +310,7 @@ impl MssqlSession {
                     return Ok(Self {
                         client,
                         cancel_state: Arc::new(MssqlCancelState::new()),
+                        reset_next_packet,
                         broken: false,
                         in_transaction: false,
                         routed: hop > 0,
@@ -234,6 +383,28 @@ impl MssqlSession {
         }
     }
 
+    /// Arm TDS `RESETCONNECTION` (`0x08`) on the next outgoing `SQLBatch` or `RPCRequest` packet.
+    pub fn mark_reset_pending(&self) {
+        self.reset_next_packet.store(true, Ordering::Release);
+    }
+
+    /// Reset session state by clearing tracked transaction state and arming TDS `RESETCONNECTION`
+    /// (`0x08`) on the next outgoing `SQLBatch` or `RPCRequest` packet.
+    pub async fn reset_session(&mut self) -> Result<(), MssqlError> {
+        if self.broken {
+            return Err(MssqlError::new(
+                MssqlErrorKind::ConnectionFailure,
+                "cannot reset broken MSSQL session",
+                Some("08001"),
+                None,
+                true,
+            ));
+        }
+        self.in_transaction = false;
+        self.mark_reset_pending();
+        Ok(())
+    }
+
     /// Return a cloneable [`MssqlCancelHandle`] for out-of-band `ATTENTION` cancellation.
     pub fn mssql_cancel_handle(&self) -> MssqlCancelHandle {
         MssqlCancelHandle::new(Arc::clone(&self.cancel_state))
@@ -260,7 +431,7 @@ impl MssqlSession {
     async fn run_cancellable<T, F>(&mut self, op: F) -> Result<T, MssqlError>
     where
         F: FnOnce(
-            &mut TiberiusClient<Compat<TransportStream>>,
+            &mut TiberiusClient<Compat<ResettableTdsStream<TransportStream>>>,
         ) -> BoxFuture<'_, Result<T, MssqlError>>,
     {
         if self.cancel_state.take_armed() {
@@ -341,7 +512,7 @@ impl MssqlSession {
     }
 
     /// Execute a query (`SELECT`, DML, DDL, or `OUTPUT`) via `sp_executesql` [`Command`],
-    /// preserving `DONE` row counts and keeping only the first result set that has column metadata.
+    /// preserving all ordered result sets (`extra_sets`) and `DONE` row counts.
     pub async fn execute_query(
         &mut self,
         sql: &str,
@@ -368,48 +539,91 @@ impl MssqlSession {
                 }
 
                 let mut stream = cmd.exec(client).await?;
-                let mut stored_result_index: Option<usize> = None;
-                let mut columns = Vec::new();
-                let mut rows = Vec::new();
+                let mut sets: Vec<MssqlQueryResult> = Vec::new();
+                let mut active_row_set: Option<(usize, usize)> = None;
                 let mut dml_rows_affected = 0_u64;
+                let mut has_dml_count = false;
 
                 while let Some(item) = stream.try_next().await? {
                     match item {
                         CommandItem::Metadata(meta) => {
-                            if stored_result_index.is_none() && !meta.columns().is_empty() {
-                                stored_result_index = Some(meta.result_index());
-                                columns = MssqlQueryResult::extract_columns(meta.columns());
+                            if !meta.columns().is_empty() {
+                                if has_dml_count {
+                                    sets.push(MssqlQueryResult {
+                                        columns: Vec::new(),
+                                        rows: Vec::new(),
+                                        rows_affected: dml_rows_affected,
+                                        extra_sets: Vec::new(),
+                                    });
+                                    dml_rows_affected = 0;
+                                    has_dml_count = false;
+                                }
+                                sets.push(MssqlQueryResult {
+                                    columns: MssqlQueryResult::extract_columns(meta.columns()),
+                                    rows: Vec::new(),
+                                    rows_affected: 0,
+                                    extra_sets: Vec::new(),
+                                });
+                                active_row_set = Some((meta.result_index(), sets.len() - 1));
                             }
                         }
                         CommandItem::Row(row) => {
                             let row_idx = row.result_index();
-                            if stored_result_index.is_none() && !row.columns().is_empty() {
-                                stored_result_index = Some(row_idx);
-                                columns = MssqlQueryResult::extract_columns(row.columns());
-                            }
-                            if stored_result_index == Some(row_idx) {
-                                rows.push(MssqlQueryResult::decode_row(&row)?);
+                            let target_pos = match active_row_set {
+                                Some((active_idx, pos)) if active_idx == row_idx => Some(pos),
+                                _ if !row.columns().is_empty() => {
+                                    if has_dml_count {
+                                        sets.push(MssqlQueryResult {
+                                            columns: Vec::new(),
+                                            rows: Vec::new(),
+                                            rows_affected: dml_rows_affected,
+                                            extra_sets: Vec::new(),
+                                        });
+                                        dml_rows_affected = 0;
+                                        has_dml_count = false;
+                                    }
+                                    sets.push(MssqlQueryResult {
+                                        columns: MssqlQueryResult::extract_columns(row.columns()),
+                                        rows: Vec::new(),
+                                        rows_affected: 0,
+                                        extra_sets: Vec::new(),
+                                    });
+                                    let pos = sets.len() - 1;
+                                    active_row_set = Some((row_idx, pos));
+                                    Some(pos)
+                                }
+                                _ => None,
+                            };
+                            if let Some(pos) = target_pos {
+                                sets[pos].rows.push(MssqlQueryResult::decode_row(&row)?);
+                                sets[pos].rows_affected = sets[pos].rows.len() as u64;
                             }
                         }
                         CommandItem::RowsAffected(count) => {
-                            if stored_result_index.is_none() {
+                            if active_row_set.is_some() {
+                                active_row_set = None;
+                            } else {
                                 dml_rows_affected = dml_rows_affected.saturating_add(count);
+                                has_dml_count = true;
                             }
                         }
                         CommandItem::ReturnStatus(_) | CommandItem::ReturnValue(_) => {}
                     }
                 }
 
-                let rows_affected = if stored_result_index.is_some() {
-                    rows.len() as u64
-                } else {
-                    dml_rows_affected
-                };
-                Ok(MssqlQueryResult {
-                    columns,
-                    rows,
-                    rows_affected,
-                })
+                if has_dml_count {
+                    sets.push(MssqlQueryResult {
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                        rows_affected: dml_rows_affected,
+                        extra_sets: Vec::new(),
+                    });
+                }
+
+                let mut iter = sets.into_iter();
+                let mut root = iter.next().unwrap_or_default();
+                root.extra_sets = iter.collect();
+                Ok(root)
             })
         })
         .await
@@ -678,3 +892,127 @@ impl Connection for MssqlSession {
 
 #[allow(dead_code, reason = "compile-time Future + Send assertion")]
 fn _assert_session_future_send<F: Future + Send>(_: F) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[derive(Default)]
+    struct CaptureWriteStream {
+        written: Vec<u8>,
+        max_chunk: Option<usize>,
+    }
+
+    impl AsyncRead for CaptureWriteStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for CaptureWriteStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            let take = this
+                .max_chunk
+                .map_or(buf.len(), |limit| limit.min(buf.len()));
+            this.written.extend_from_slice(&buf[..take]);
+            Poll::Ready(Ok(take))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn tds_packet(pkt_type: u8, status: u8, payload: &[u8]) -> Vec<u8> {
+        let total_len = u16::try_from(8 + payload.len()).expect("packet fits in u16");
+        let mut out = Vec::with_capacity(usize::from(total_len));
+        out.push(pkt_type);
+        out.push(status);
+        out.extend_from_slice(&total_len.to_be_bytes());
+        out.extend_from_slice(&[0x00, 0x00, 0x01, 0x00]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[tokio::test]
+    async fn resettable_tds_stream_sets_resetconnection_once_for_sqlbatch_and_rpc() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let mut stream = ResettableTdsStream::new(CaptureWriteStream::default(), Arc::clone(&flag));
+
+        let prelogin = tds_packet(0x12, TDS_STATUS_EOM, &[1, 2]);
+        let login7 = tds_packet(0x10, TDS_STATUS_EOM, &[3, 4]);
+        stream.write_all(&prelogin).await.unwrap();
+        stream.write_all(&login7).await.unwrap();
+        assert!(flag.load(Ordering::Acquire));
+
+        let sql_part0 = tds_packet(TDS_PKT_SQL_BATCH, 0x00, &[0xAA, 0xBB]);
+        let sql_part1 = tds_packet(TDS_PKT_SQL_BATCH, TDS_STATUS_EOM, &[0xCC, 0xDD]);
+        stream.write_all(&sql_part0).await.unwrap();
+        stream.write_all(&sql_part1).await.unwrap();
+        assert!(!flag.load(Ordering::Acquire));
+
+        let next_rpc = tds_packet(TDS_PKT_RPC_REQUEST, TDS_STATUS_EOM, &[0xEE]);
+        stream.write_all(&next_rpc).await.unwrap();
+
+        flag.store(true, Ordering::Release);
+        let armed_rpc = tds_packet(TDS_PKT_RPC_REQUEST, TDS_STATUS_EOM, &[0xFF]);
+        stream.write_all(&armed_rpc).await.unwrap();
+        assert!(!flag.load(Ordering::Acquire));
+
+        let wire = &stream.inner.written;
+        let off_prelogin = 0;
+        let off_login7 = prelogin.len();
+        let off_sql0 = off_login7 + login7.len();
+        let off_sql1 = off_sql0 + sql_part0.len();
+        let off_next_rpc = off_sql1 + sql_part1.len();
+        let off_armed_rpc = off_next_rpc + next_rpc.len();
+
+        assert_eq!(wire[off_prelogin + 1] & TDS_STATUS_RESETCONNECTION, 0);
+        assert_eq!(wire[off_login7 + 1] & TDS_STATUS_RESETCONNECTION, 0);
+        assert_eq!(wire[off_sql0 + 1], TDS_STATUS_RESETCONNECTION);
+        assert_eq!(wire[off_sql1 + 1] & TDS_STATUS_RESETCONNECTION, 0);
+        assert_eq!(wire[off_next_rpc + 1] & TDS_STATUS_RESETCONNECTION, 0);
+        assert_eq!(
+            wire[off_armed_rpc + 1],
+            TDS_STATUS_EOM | TDS_STATUS_RESETCONNECTION
+        );
+    }
+
+    #[tokio::test]
+    async fn resettable_tds_stream_handles_single_byte_partial_write_and_continuation() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let inner = CaptureWriteStream {
+            written: Vec::new(),
+            max_chunk: Some(1),
+        };
+        let mut stream = ResettableTdsStream::new(inner, Arc::clone(&flag));
+
+        let sql_part0 = tds_packet(TDS_PKT_SQL_BATCH, 0x00, &[0x11, 0x22]);
+        let sql_part1 = tds_packet(TDS_PKT_SQL_BATCH, TDS_STATUS_EOM, &[0x33]);
+        stream.write_all(&sql_part0).await.unwrap();
+        flag.store(true, Ordering::Release);
+        stream.write_all(&sql_part1).await.unwrap();
+
+        let wire = &stream.inner.written;
+        assert_eq!(
+            wire[1] & TDS_STATUS_RESETCONNECTION,
+            TDS_STATUS_RESETCONNECTION
+        );
+        assert_eq!(wire[sql_part0.len() + 1] & TDS_STATUS_RESETCONNECTION, 0);
+        assert!(flag.load(Ordering::Acquire));
+    }
+}

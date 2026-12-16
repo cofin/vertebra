@@ -1,19 +1,21 @@
 """Synchronous and asynchronous pure-Rust SAP ASE / Sybase (TDS 5.0) drivers."""
 
 import contextlib
-from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self
 
 from anyio import CancelScope
 
-from vertebra._vertebra import NotFoundError, NotSupportedError, OperationalError
+from vertebra._vertebra import NotFoundError, OperationalError
 from vertebra.db.adapters.sybase.config import SYBASE_DIALECT_TAG, SybaseConfig
 from vertebra.db.adapters.sybase.core import SybaseCore
-from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
+from vertebra.db.adapters.sybase.pipeline import AsyncSybasePipeline, SyncSybasePipeline
+from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, _table_to_rows_and_cols
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
+from vertebra.utils.module_loader import import_optional
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
 
@@ -120,6 +122,98 @@ class _SybaseDriverBase[ClientT: _SybaseClientShape](CommonDriverMixin[SybaseCon
             raise OperationalError(msg)
         return client
 
+    @staticmethod
+    def _build_insert_sql(table_name: str, cols: Sequence[str]) -> str:
+        """Validate column identifiers and format a parameterized ``INSERT INTO`` statement."""
+        for col in cols:
+            validate_identifier(str(col), "column", allow_dots=False)
+        col_sql = ", ".join(str(col) for col in cols)
+        placeholders = ", ".join("?" for _ in cols)
+        return f"INSERT INTO {table_name} ({col_sql}) VALUES ({placeholders})"
+
+    @classmethod
+    def _iter_record_batches(
+        cls,
+        table_name: str,
+        batches: Iterable[Any],
+        columns: Sequence[str] | None,
+        chunk_size: int | None,
+    ) -> Iterator[tuple[str, list[tuple[Any, ...]]]]:
+        """Yield ``(insert_sql, batch_rows)`` chunks from PyArrow ``RecordBatch`` objects."""
+        sql: str | None = None
+        for batch in batches:
+            rows, cols = _table_to_rows_and_cols(batch, columns)
+            if not rows or not cols:
+                continue
+            if sql is None:
+                sql = cls._build_insert_sql(table_name, cols)
+            if chunk_size is None:
+                yield sql, rows
+            else:
+                for offset in range(0, len(rows), chunk_size):
+                    yield sql, rows[offset : offset + chunk_size]
+
+    @classmethod
+    def _iter_arrow_batches(
+        cls,
+        table_name: str,
+        data: Any,
+        columns: Sequence[str] | None,
+        *,
+        batch_size: int | None = None,
+    ) -> Iterator[tuple[str, list[tuple[Any, ...]]]]:
+        """Validate identifiers and yield ``(insert_sql, batch_rows)`` chunks for ``load_from_arrow``."""
+        validate_identifier(table_name, "table_name", allow_dots=True)
+        if columns is not None:
+            for col in columns:
+                validate_identifier(str(col), "column", allow_dots=False)
+        else:
+            schema = getattr(data, "schema", None)
+            if schema is not None:
+                for field_name in getattr(schema, "names", ()):
+                    validate_identifier(str(field_name), "column", allow_dots=False)
+
+        chunk_size = max(1, int(batch_size)) if batch_size is not None else None
+        pa = import_optional("pyarrow")
+        if pa is not None:
+            if isinstance(data, pa.RecordBatchReader):
+                yield from cls._iter_record_batches(table_name, data, columns, chunk_size)
+                return
+            if isinstance(data, pa.Table):
+                if data.num_rows == 0:
+                    return
+                yield from cls._iter_record_batches(
+                    table_name,
+                    data.to_batches(max_chunksize=chunk_size),
+                    columns,
+                    chunk_size,
+                )
+                return
+            if (
+                not isinstance(data, (ArrowCursor, pa.RecordBatch))
+                and not hasattr(data, "to_pylist")
+                and not hasattr(data, "to_dicts")
+                and hasattr(data, "__arrow_c_stream__")
+            ):
+                reader = pa.RecordBatchReader.from_stream(data)
+                yield from cls._iter_record_batches(table_name, reader, columns, chunk_size)
+                return
+
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            if not data:
+                return
+            data = ArrowCursor(bytes(data))
+
+        rows, cols = _table_to_rows_and_cols(data, columns)
+        if not rows or not cols:
+            return
+        sql = cls._build_insert_sql(table_name, cols)
+        if chunk_size is None:
+            yield sql, rows
+            return
+        for offset in range(0, len(rows), chunk_size):
+            yield sql, rows[offset : offset + chunk_size]
+
 
 class SyncSybaseDriver(_SybaseDriverBase["SyncSybaseClient"], SyncDatabaseDriver[SybaseConfig]):
     """Synchronous SAP ASE / Sybase (TDS 5.0) driver backed by ``vertebra._sybase.SyncSybaseClient``."""
@@ -146,6 +240,10 @@ class SyncSybaseDriver(_SybaseDriverBase["SyncSybaseClient"], SyncDatabaseDriver
     def cursor(self, *, lazy_begin: bool = False) -> "SyncSybaseCursor":
         """Return a native ``SyncSybaseCursor`` bound to this driver's client."""
         return self._ensure_open().cursor(lazy_begin=lazy_begin)
+
+    def pipeline(self) -> SyncSybasePipeline:
+        """Create a new synchronous transactional query pipeline bound to this driver."""
+        return SyncSybasePipeline(self)
 
     def connect(self) -> Self:
         """Open or reuse the native ``SyncSybaseClient`` and attach any configured broker lease.
@@ -397,9 +495,13 @@ class SyncSybaseDriver(_SybaseDriverBase["SyncSybaseClient"], SyncDatabaseDriver
         columns: Sequence[str] | None = None,
         **kwargs: Any,
     ) -> int:
-        """Raise ``NotSupportedError`` because Sybase ASE does not support native Arrow bulk load."""
-        msg = "Sybase ASE driver does not support load_from_arrow()"
-        raise NotSupportedError(msg)
+        """Bulk-load an Arrow Table, ``RecordBatchReader``, ``RecordBatch``, ``ArrowCursor``, or row sequence."""
+        self._ensure_open()
+        batch_size = kwargs.pop("batch_size", None)
+        total = 0
+        for sql, batch_rows in self._iter_arrow_batches(table_name, data, columns, batch_size=batch_size):
+            total += self.execute_many(sql, batch_rows, **kwargs)
+        return total
 
 
 class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDriver[SybaseConfig]):
@@ -427,6 +529,10 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
     def cursor(self, *, lazy_begin: bool = False) -> "AsyncSybaseCursor":
         """Return a native ``AsyncSybaseCursor`` bound to this driver's client."""
         return self._ensure_open().cursor(lazy_begin=lazy_begin)
+
+    def pipeline(self) -> AsyncSybasePipeline:
+        """Create a new asynchronous transactional query pipeline bound to this driver."""
+        return AsyncSybasePipeline(self)
 
     async def connect(self) -> Self:
         """Open or reuse the native ``AsyncSybaseClient`` and attach any configured broker lease.
@@ -680,6 +786,10 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
         columns: Sequence[str] | None = None,
         **kwargs: Any,
     ) -> int:
-        """Raise ``NotSupportedError`` because Sybase ASE does not support native Arrow bulk load."""
-        msg = "Sybase ASE driver does not support load_from_arrow()"
-        raise NotSupportedError(msg)
+        """Bulk-load an Arrow Table, ``RecordBatchReader``, ``RecordBatch``, ``ArrowCursor``, or row sequence."""
+        self._ensure_open()
+        batch_size = kwargs.pop("batch_size", None)
+        total = 0
+        for sql, batch_rows in self._iter_arrow_batches(table_name, data, columns, batch_size=batch_size):
+            total += await self.execute_many(sql, batch_rows, **kwargs)
+        return total

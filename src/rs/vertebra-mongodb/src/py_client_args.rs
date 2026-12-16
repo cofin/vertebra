@@ -45,6 +45,9 @@ pub(crate) struct ClientArgs<'py> {
     pub(crate) preserve_int_types: bool,
     pub(crate) preserve_binary: bool,
     pub(crate) uuid_representation: String,
+    pub(crate) gssapi_service_name: Option<String>,
+    pub(crate) gssapi_service_realm: Option<String>,
+    pub(crate) gssapi_canonicalize_host_name: Option<String>,
 }
 
 /// Default `app_name` value exposed on native MongoDB client constructors.
@@ -94,6 +97,9 @@ pub(crate) fn build_config(py: Python<'_>, args: ClientArgs<'_>) -> PyResult<Mon
         password: args.password,
         auth_source: args.auth_source,
         auth_mechanism: args.auth_mechanism,
+        gssapi_service_name: args.gssapi_service_name,
+        gssapi_service_realm: args.gssapi_service_realm,
+        gssapi_canonicalize_host_name: args.gssapi_canonicalize_host_name,
         oidc_callback,
         server_selection_timeout_ms: args.server_selection_timeout_ms,
         connect_timeout_ms: args.connect_timeout_ms,
@@ -212,6 +218,9 @@ mod tests {
             preserve_int_types: false,
             preserve_binary: false,
             uuid_representation: DEFAULT_UUID_REPRESENTATION.to_string(),
+            gssapi_service_name: None,
+            gssapi_service_realm: None,
+            gssapi_canonicalize_host_name: None,
         }
     }
 
@@ -260,6 +269,33 @@ mod tests {
             args.uuid_representation = "java".to_string();
             let err = match build_engine(py, args) {
                 Ok(_) => panic!("bad uuid_representation must fail"),
+                Err(err) => err,
+            };
+            assert!(err.is_instance(py, types.improper_configuration.bind(py)));
+        });
+    }
+
+    #[test]
+    fn test_gssapi_args_forwarded_and_validated() {
+        Python::attach(|py| {
+            let types = resolve_db_exceptions(py).expect("resolve db exceptions");
+
+            let mut args = default_args("mongodb://127.0.0.1:1/app");
+            args.gssapi_service_name = Some("mongodb".to_string());
+            args.gssapi_service_realm = Some("EXAMPLE.COM".to_string());
+            args.gssapi_canonicalize_host_name = Some("forwardAndReverse".to_string());
+            let cfg = build_config(py, args).expect("valid GSSAPI properties");
+            assert_eq!(cfg.gssapi_service_name.as_deref(), Some("mongodb"));
+            assert_eq!(cfg.gssapi_service_realm.as_deref(), Some("EXAMPLE.COM"));
+            assert_eq!(
+                cfg.gssapi_canonicalize_host_name.as_deref(),
+                Some("forwardAndReverse")
+            );
+
+            let mut bad_mode = default_args("mongodb://127.0.0.1:1/app");
+            bad_mode.gssapi_canonicalize_host_name = Some("invalid".to_string());
+            let err = match build_engine(py, bad_mode) {
+                Ok(_) => panic!("invalid gssapi_canonicalize_host_name must fail"),
                 Err(err) => err,
             };
             assert!(err.is_instance(py, types.improper_configuration.bind(py)));

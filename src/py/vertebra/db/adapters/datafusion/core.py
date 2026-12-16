@@ -3,24 +3,25 @@
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import Any, Final, Literal, cast
 from urllib.parse import unquote, urlparse
 
 from vertebra.db.adapters.datafusion.config import DataFusionConfig, TableRegistration
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import NotSupportedError
+from vertebra.storage import SyncObjectStore
+from vertebra.storage.arrow import read_table_sync
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 
-if TYPE_CHECKING:
-    from vertebra.storage import SyncObjectStore
-
 __all__ = (
     "ARROW_STREAM_MEDIA_TYPE",
+    "REMOTE_OBJECT_STORE_SCHEMES",
     "DataFusionCore",
 )
 
 ARROW_STREAM_MEDIA_TYPE: Final[str] = "application/vnd.apache.arrow.stream"
+REMOTE_OBJECT_STORE_SCHEMES: Final[tuple[str, ...]] = ("s3", "gs", "az", "r2", "oci")
 
 
 class DataFusionCore:
@@ -102,6 +103,120 @@ class DataFusionCore:
         ctx.register_table(name, arrow_table)
 
     @staticmethod
+    def is_remote_object_store_uri(uri: str) -> bool:
+        """Return True when ``uri`` uses a supported remote object-store scheme."""
+        parsed = urlparse(uri.strip())
+        return parsed.scheme.lower() in REMOTE_OBJECT_STORE_SCHEMES
+
+    @staticmethod
+    def split_object_store_uri(uri: str) -> tuple[str, str]:
+        """Split a remote object-store URI into ``(base_url, key)``."""
+        cleaned = uri.strip()
+        if not cleaned or "://" not in cleaned:
+            msg = f"Invalid object-store URI {uri!r}: expected '<scheme>://<bucket>/<key>'"
+            raise ImproperConfigurationError(msg)
+        parsed = urlparse(cleaned)
+        scheme = parsed.scheme.lower()
+        if not scheme:
+            msg = f"Invalid object-store URI {uri!r}: missing scheme"
+            raise ImproperConfigurationError(msg)
+        if scheme not in REMOTE_OBJECT_STORE_SCHEMES:
+            msg = f"Unsupported remote object-store URI scheme {scheme!r} in {uri!r}"
+            raise NotSupportedError(msg)
+        if not parsed.netloc:
+            msg = f"Object-store URI {uri!r} is missing bucket or authority"
+            raise ImproperConfigurationError(msg)
+        key = parsed.path.lstrip("/")
+        if not key:
+            msg = f"Object-store URI {uri!r} is missing an object key"
+            raise ImproperConfigurationError(msg)
+        return f"{scheme}://{parsed.netloc}", key
+
+    @staticmethod
+    def normalize_store_prefix(prefix: str) -> str:
+        """Normalize an object-store registration prefix for longest-prefix matching."""
+        cleaned = prefix.strip()
+        if not cleaned or "://" not in cleaned:
+            msg = f"Object-store prefix {prefix!r} must include a valid URI scheme"
+            raise ImproperConfigurationError(msg)
+        parsed = urlparse(cleaned)
+        scheme = parsed.scheme.lower()
+        if not scheme:
+            msg = f"Object-store prefix {prefix!r} must include a valid URI scheme"
+            raise ImproperConfigurationError(msg)
+        if scheme not in REMOTE_OBJECT_STORE_SCHEMES and scheme not in {"file", "local", "memory"}:
+            msg = f"Unsupported object-store scheme {scheme!r} in prefix {prefix!r}"
+            raise NotSupportedError(msg)
+        if scheme in REMOTE_OBJECT_STORE_SCHEMES and not parsed.netloc:
+            msg = f"Object-store prefix {prefix!r} is missing bucket or authority"
+            raise ImproperConfigurationError(msg)
+        if not parsed.netloc and not parsed.path.strip("/"):
+            return f"{scheme}://"
+        if parsed.netloc:
+            return f"{scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
+        return f"{scheme}://{parsed.path.rstrip('/')}"
+
+    @staticmethod
+    def resolve_remote_store(
+        uri: str,
+        *,
+        stores: Mapping[str, SyncObjectStore] | None = None,
+        storage_options: Mapping[str, Any] | None = None,
+    ) -> tuple[SyncObjectStore, str, bool]:
+        """Resolve a remote URI to ``(store, key, is_ephemeral)`` using registered prefixes or a new store."""
+        uri_base, full_key = DataFusionCore.split_object_store_uri(uri)
+        normalized_uri = f"{uri_base}/{full_key}"
+        best_prefix = ""
+        best_store: SyncObjectStore | None = None
+        for raw_prefix, candidate in (stores or {}).items():
+            norm_prefix = DataFusionCore.normalize_store_prefix(raw_prefix)
+            if normalized_uri.startswith(f"{norm_prefix}/") and len(norm_prefix) > len(best_prefix):
+                best_prefix = norm_prefix
+                best_store = candidate
+        if best_store is not None:
+            rel_key = normalized_uri[len(best_prefix) + 1 :]
+            if not rel_key:
+                msg = f"Object-store URI {uri!r} is missing an object key under {best_prefix!r}"
+                raise ImproperConfigurationError(msg)
+            return best_store, rel_key, False
+
+        options: dict[str, str] | None = (
+            {str(k): (str(v).lower() if isinstance(v, bool) else str(v)) for k, v in storage_options.items()}
+            if storage_options
+            else None
+        )
+        return SyncObjectStore(uri_base, options=options), full_key, True
+
+    @staticmethod
+    def validate_table_registration(registration: TableRegistration) -> None:
+        """Validate source format and URI scheme before registration or lazy context initialization."""
+        if registration.format not in ("parquet", "csv", "ndjson"):
+            msg = f"Unsupported DataFusion source format {registration.format!r} for table {registration.name!r}"
+            raise NotSupportedError(msg)
+        cleaned_uri = registration.uri.strip()
+        if not cleaned_uri:
+            msg = f"Table {registration.name!r} URI must not be empty"
+            raise ImproperConfigurationError(msg)
+        if "://" in cleaned_uri:
+            parsed = urlparse(cleaned_uri)
+            scheme = parsed.scheme.lower()
+            if not scheme:
+                msg = f"Invalid URI {registration.uri!r} for table {registration.name!r}"
+                raise ImproperConfigurationError(msg)
+            if scheme == "file":
+                DataFusionCore.resolve_local_path(cleaned_uri)
+                return
+            if scheme in REMOTE_OBJECT_STORE_SCHEMES:
+                DataFusionCore.split_object_store_uri(cleaned_uri)
+                return
+            msg = f"Unsupported URI scheme {scheme!r} for DataFusion table {registration.name!r}"
+            raise NotSupportedError(msg)
+        parsed = urlparse(cleaned_uri)
+        if parsed.scheme and len(parsed.scheme) > 1:
+            msg = f"Unsupported URI scheme {parsed.scheme.lower()!r} for DataFusion table {registration.name!r}"
+            raise NotSupportedError(msg)
+
+    @staticmethod
     def resolve_local_path(uri: str) -> str:
         """Convert a ``file://`` URI or filesystem path into a normalized local path string."""
         parsed = urlparse(uri)
@@ -116,37 +231,28 @@ class DataFusionCore:
         return uri
 
     @staticmethod
-    def register_file_source(ctx: Any, registration: TableRegistration) -> None:
-        """Register a Parquet, CSV, or NDJSON source with the DataFusion ``SessionContext``."""
+    def _register_local_path_source(ctx: Any, registration: TableRegistration) -> Any | None:
         fmt = registration.format
-        if fmt not in ("parquet", "csv", "ndjson"):
-            msg = f"Unsupported DataFusion source format {fmt!r} for table {registration.name!r}"
-            raise NotSupportedError(msg)
-
-        target = (
-            DataFusionCore.resolve_local_path(registration.uri)
-            if registration.uri.startswith("file://")
-            else registration.uri
-        )
+        target = registration.uri
         if fmt == "parquet":
             register_parquet = getattr(ctx, "register_parquet", None)
             if callable(register_parquet):
                 register_parquet(registration.name, target)
-                return
-            local_path = DataFusionCore.resolve_local_path(registration.uri)
+                return None
             pq = ensure_module("pyarrow.parquet", package="pyarrow", extra="arrow")
-            DataFusionCore.register_arrow_source(ctx, registration.name, pq.read_table(local_path))
-            return
+            arrow_table = pq.read_table(target)
+            DataFusionCore.register_arrow_source(ctx, registration.name, arrow_table)
+            return arrow_table
 
         if fmt == "csv":
             register_csv = getattr(ctx, "register_csv", None)
             if callable(register_csv):
                 register_csv(registration.name, target)
-                return
-            local_path = DataFusionCore.resolve_local_path(registration.uri)
+                return None
             pa_csv = ensure_module("pyarrow.csv", package="pyarrow", extra="arrow")
-            DataFusionCore.register_arrow_source(ctx, registration.name, pa_csv.read_csv(local_path))
-            return
+            arrow_table = pa_csv.read_csv(target)
+            DataFusionCore.register_arrow_source(ctx, registration.name, arrow_table)
+            return arrow_table
 
         register_json = getattr(ctx, "register_json", None)
         if callable(register_json):
@@ -158,41 +264,106 @@ class DataFusionCore:
                     register_json(registration.name, target)
             else:
                 register_json(registration.name, target)
-            return
-        local_path = DataFusionCore.resolve_local_path(registration.uri)
+            return None
         pa_json = ensure_module("pyarrow.json", package="pyarrow", extra="arrow")
-        DataFusionCore.register_arrow_source(ctx, registration.name, pa_json.read_json(local_path))
+        arrow_table = pa_json.read_json(target)
+        DataFusionCore.register_arrow_source(ctx, registration.name, arrow_table)
+        return arrow_table
+
+    @staticmethod
+    def register_file_source(
+        ctx: Any,
+        registration: TableRegistration,
+        *,
+        stores: Mapping[str, SyncObjectStore] | None = None,
+        storage_options: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Register a local or remote Parquet, CSV, or NDJSON source with the DataFusion ``SessionContext``."""
+        DataFusionCore.validate_table_registration(registration)
+        if DataFusionCore.is_remote_object_store_uri(registration.uri):
+            store, key, ephemeral = DataFusionCore.resolve_remote_store(
+                registration.uri,
+                stores=stores,
+                storage_options=storage_options,
+            )
+            try:
+                DataFusionCore.register_store_source(
+                    ctx,
+                    registration.name,
+                    store,
+                    key,
+                    file_format=cast("Literal['parquet', 'csv', 'ndjson']", registration.format),
+                )
+            finally:
+                if ephemeral:
+                    store.close()
+            return
+
+        cleaned = registration.uri.strip()
+        target = DataFusionCore.resolve_local_path(cleaned) if urlparse(cleaned).scheme == "file" else cleaned
+        local_reg = TableRegistration(name=registration.name, uri=target, format=registration.format)
+        DataFusionCore._register_local_path_source(ctx, local_reg)
+
+    @staticmethod
+    def register_store_source(
+        ctx: Any,
+        name: str,
+        store: SyncObjectStore,
+        key: str,
+        *,
+        file_format: Literal["parquet", "csv", "ndjson"] = "parquet",
+    ) -> tuple[TableRegistration, Any | None]:
+        """Register a Parquet, CSV, or NDJSON object from a ``SyncObjectStore`` with the session context."""
+        if file_format not in ("parquet", "csv", "ndjson"):
+            msg = f"Unsupported DataFusion source format {file_format!r} for table {name!r}"
+            raise NotSupportedError(msg)
+        cleaned_key = key.lstrip("/")
+        if not cleaned_key:
+            msg = f"Object key must not be empty for table {name!r}"
+            raise ImproperConfigurationError(msg)
+        base = store.url.rstrip("/")
+        uri = f"{store.url}{cleaned_key}" if store.url.endswith("://") else f"{base}/{cleaned_key}"
+        reg = TableRegistration(name=name, uri=uri, format=file_format)
+        if store.scheme in {"file", "local"} or uri.startswith("file://"):
+            local_path = DataFusionCore.resolve_local_path(uri)
+            if ctx is not None:
+                local_reg = TableRegistration(name=name, uri=local_path, format=file_format)
+                arrow_table = DataFusionCore._register_local_path_source(ctx, local_reg)
+                return reg, arrow_table
+            return reg, None
+
+        pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
+        if file_format == "parquet":
+            if callable(getattr(store, "open_reader", None)):
+                arrow_table = read_table_sync(store, cleaned_key, file_format="parquet")
+            else:
+                pq = ensure_module("pyarrow.parquet", package="pyarrow", extra="arrow")
+                arrow_table = pq.read_table(pa.BufferReader(store.get(cleaned_key)))
+        elif file_format == "csv":
+            pa_csv = ensure_module("pyarrow.csv", package="pyarrow", extra="arrow")
+            arrow_table = pa_csv.read_csv(pa.BufferReader(store.get(cleaned_key)))
+        else:
+            pa_json = ensure_module("pyarrow.json", package="pyarrow", extra="arrow")
+            arrow_table = pa_json.read_json(pa.BufferReader(store.get(cleaned_key)))
+        if ctx is not None:
+            DataFusionCore.register_arrow_source(ctx, name, arrow_table)
+        return reg, arrow_table
 
     @staticmethod
     def register_store_parquet(
         ctx: Any,
         name: str,
-        store: "SyncObjectStore",
+        store: SyncObjectStore,
         key: str,
     ) -> tuple[TableRegistration, Any | None]:
         """Register a Parquet object from a ``SyncObjectStore`` with the session context."""
-        uri = f"{store.url.rstrip('/')}/{key.lstrip('/')}"
-        reg = TableRegistration(name=name, uri=uri, format="parquet")
-        if store.scheme == "file" or uri.startswith("file://"):
-            local_path = DataFusionCore.resolve_local_path(uri)
-            if ctx is not None:
-                register_parquet = getattr(ctx, "register_parquet", None)
-                if callable(register_parquet):
-                    register_parquet(name, local_path)
-                    return reg, None
-                pq = ensure_module("pyarrow.parquet", package="pyarrow", extra="arrow")
-                arrow_table = pq.read_table(local_path)
-                DataFusionCore.register_arrow_source(ctx, name, arrow_table)
-                return reg, arrow_table
-            return reg, None
-
-        pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
-        pq = ensure_module("pyarrow.parquet", package="pyarrow", extra="arrow")
-        payload = store.get(key)
-        arrow_table = pq.read_table(pa.BufferReader(payload))
-        if ctx is not None:
-            DataFusionCore.register_arrow_source(ctx, name, arrow_table)
-        return reg, arrow_table
+        return DataFusionCore.register_store_source(
+            ctx,
+            name,
+            store,
+            key,
+            file_format="parquet",
+        )
 
     @staticmethod
     def format_explain_plan(

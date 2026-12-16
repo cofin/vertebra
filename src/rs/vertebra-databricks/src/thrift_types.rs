@@ -36,12 +36,13 @@ impl THandleIdentifier {
     }
 
     /// Encode this handle identifier into `w`.
-    pub fn write(&self, w: &mut BinaryWriter) {
+    pub fn write(&self, w: &mut BinaryWriter) -> Result<(), DatabricksError> {
         w.write_field_begin(TType::String, 1);
-        w.write_bytes(&self.guid);
+        w.write_bytes(&self.guid)?;
         w.write_field_begin(TType::String, 2);
-        w.write_bytes(&self.secret);
+        w.write_bytes(&self.secret)?;
         w.write_field_stop();
+        Ok(())
     }
 
     /// Decode a `THandleIdentifier` struct from `r`.
@@ -67,10 +68,11 @@ pub struct TSessionHandle {
 
 impl TSessionHandle {
     /// Encode this session handle into `w`.
-    pub fn write(&self, w: &mut BinaryWriter) {
+    pub fn write(&self, w: &mut BinaryWriter) -> Result<(), DatabricksError> {
         w.write_field_begin(TType::Struct, 1);
-        self.session_id.write(w);
+        self.session_id.write(w)?;
         w.write_field_stop();
+        Ok(())
     }
 
     /// Decode a `TSessionHandle` struct from `r`.
@@ -97,9 +99,9 @@ pub struct TOperationHandle {
 
 impl TOperationHandle {
     /// Encode this operation handle into `w`.
-    pub fn write(&self, w: &mut BinaryWriter) {
+    pub fn write(&self, w: &mut BinaryWriter) -> Result<(), DatabricksError> {
         w.write_field_begin(TType::Struct, 1);
-        self.operation_id.write(w);
+        self.operation_id.write(w)?;
         w.write_field_begin(TType::I32, 2);
         w.write_i32(self.operation_type);
         w.write_field_begin(TType::Bool, 3);
@@ -109,6 +111,7 @@ impl TOperationHandle {
             w.write_double(count);
         }
         w.write_field_stop();
+        Ok(())
     }
 
     /// Decode a `TOperationHandle` struct from `r`.
@@ -147,19 +150,19 @@ pub struct TStatus {
 
 impl TStatus {
     /// Encode this status struct into `w`.
-    pub fn write(&self, w: &mut BinaryWriter) {
+    pub fn write(&self, w: &mut BinaryWriter) -> Result<(), DatabricksError> {
         w.write_field_begin(TType::I32, 1);
         w.write_i32(self.status_code);
         if !self.info_messages.is_empty() {
             w.write_field_begin(TType::List, 2);
-            w.write_list_begin(TType::String, self.info_messages.len());
+            w.write_list_begin(TType::String, self.info_messages.len())?;
             for msg in &self.info_messages {
-                w.write_string(msg);
+                w.write_string(msg)?;
             }
         }
         if let Some(ref sql_state) = self.sql_state {
             w.write_field_begin(TType::String, 3);
-            w.write_string(sql_state);
+            w.write_string(sql_state)?;
         }
         if let Some(error_code) = self.error_code {
             w.write_field_begin(TType::I32, 4);
@@ -167,9 +170,10 @@ impl TStatus {
         }
         if let Some(ref error_message) = self.error_message {
             w.write_field_begin(TType::String, 5);
-            w.write_string(error_message);
+            w.write_string(error_message)?;
         }
         w.write_field_stop();
+        Ok(())
     }
 
     /// Decode a `TStatus` struct from `r`.
@@ -277,7 +281,7 @@ pub struct TSparkGetDirectResults {
 
 impl TSparkGetDirectResults {
     /// Encode this struct into `w`.
-    pub fn write(&self, w: &mut BinaryWriter) {
+    pub fn write(&self, w: &mut BinaryWriter) -> Result<(), DatabricksError> {
         w.write_field_begin(TType::I64, 1);
         w.write_i64(self.max_rows);
         if let Some(max_bytes) = self.max_bytes {
@@ -285,6 +289,7 @@ impl TSparkGetDirectResults {
             w.write_i64(max_bytes);
         }
         w.write_field_stop();
+        Ok(())
     }
 
     /// Decode a `TSparkGetDirectResults` struct from `r`.
@@ -327,7 +332,7 @@ impl TSparkArrowTypes {
     }
 
     /// Encode this struct into `w`.
-    pub fn write(&self, w: &mut BinaryWriter) {
+    pub fn write(&self, w: &mut BinaryWriter) -> Result<(), DatabricksError> {
         if let Some(v) = self.timestamp_as_arrow {
             w.write_field_begin(TType::Bool, 1);
             w.write_bool(v);
@@ -345,6 +350,7 @@ impl TSparkArrowTypes {
             w.write_bool(v);
         }
         w.write_field_stop();
+        Ok(())
     }
 
     /// Decode a `TSparkArrowTypes` struct from `r`.
@@ -373,10 +379,10 @@ pub struct TSparkParameterValue {
 
 impl TSparkParameterValue {
     /// Encode this parameter value struct into `w`.
-    pub fn write(&self, w: &mut BinaryWriter) {
+    pub fn write(&self, w: &mut BinaryWriter) -> Result<(), DatabricksError> {
         if let Some(ref v) = self.string_value {
             w.write_field_begin(TType::String, 1);
-            w.write_string(v);
+            w.write_string(v)?;
         }
         if let Some(v) = self.double_value {
             w.write_field_begin(TType::Double, 2);
@@ -387,6 +393,7 @@ impl TSparkParameterValue {
             w.write_bool(v);
         }
         w.write_field_stop();
+        Ok(())
     }
 
     /// Decode a `TSparkParameterValue` struct from `r`.
@@ -415,24 +422,25 @@ pub struct TSparkParameter {
 
 impl TSparkParameter {
     /// Encode this parameter struct into `w`.
-    pub fn write(&self, w: &mut BinaryWriter) {
+    pub fn write(&self, w: &mut BinaryWriter) -> Result<(), DatabricksError> {
         if let Some(ordinal) = self.ordinal {
             w.write_field_begin(TType::I32, 1);
             w.write_i32(ordinal);
         }
         if let Some(ref name) = self.name {
             w.write_field_begin(TType::String, 2);
-            w.write_string(name);
+            w.write_string(name)?;
         }
         if let Some(ref param_type) = self.param_type {
             w.write_field_begin(TType::String, 3);
-            w.write_string(param_type);
+            w.write_string(param_type)?;
         }
         if let Some(ref value) = self.value {
             w.write_field_begin(TType::Struct, 4);
-            value.write(w);
+            value.write(w)?;
         }
         w.write_field_stop();
+        Ok(())
     }
 
     /// Decode a `TSparkParameter` struct from `r`.
@@ -502,25 +510,24 @@ pub fn spark_parameters(params: &[DatabricksParameter]) -> Vec<TSparkParameter> 
         .collect()
 }
 
-fn encode_rpc_call<F>(method: &str, seq_id: i32, write_req: F) -> Vec<u8>
+fn encode_rpc_call<F>(method: &str, seq_id: i32, write_req: F) -> Result<Vec<u8>, DatabricksError>
 where
-    F: FnOnce(&mut BinaryWriter),
+    F: FnOnce(&mut BinaryWriter) -> Result<(), DatabricksError>,
 {
     let mut w = BinaryWriter::with_capacity(128);
-    w.write_message_begin(method, TMessageType::Call, seq_id);
+    w.write_message_begin(method, TMessageType::Call, seq_id)?;
     w.write_field_begin(TType::Struct, 1);
-    write_req(&mut w);
+    write_req(&mut w)?;
     w.write_field_stop();
-    w.into_bytes()
+    Ok(w.into_bytes())
 }
 
 /// Encode an `OpenSession` RPC call using `client_protocol_i64` (`1282`) = [`SPARK_CLI_SERVICE_PROTOCOL_V7`].
-#[must_use]
 pub fn encode_open_session_req(
     seq_id: i32,
     catalog: Option<&str>,
     schema: Option<&str>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, DatabricksError> {
     encode_rpc_call("OpenSession", seq_id, |w| {
         w.write_field_begin(TType::I64, 1282);
         w.write_i64(SPARK_CLI_SERVICE_PROTOCOL_V7);
@@ -531,11 +538,11 @@ pub fn encode_open_session_req(
             w.write_field_begin(TType::Struct, 1284);
             if let Some(c) = cat {
                 w.write_field_begin(TType::String, 1);
-                w.write_string(c);
+                w.write_string(c)?;
             }
             if let Some(s) = sch {
                 w.write_field_begin(TType::String, 2);
-                w.write_string(s);
+                w.write_string(s)?;
             }
             w.write_field_stop();
         }
@@ -543,21 +550,24 @@ pub fn encode_open_session_req(
         w.write_field_begin(TType::Bool, 1285);
         w.write_bool(true);
         w.write_field_stop();
+        Ok(())
     })
 }
 
 /// Encode a `CloseSession` RPC call.
-#[must_use]
-pub fn encode_close_session_req(seq_id: i32, session: &TSessionHandle) -> Vec<u8> {
+pub fn encode_close_session_req(
+    seq_id: i32,
+    session: &TSessionHandle,
+) -> Result<Vec<u8>, DatabricksError> {
     encode_rpc_call("CloseSession", seq_id, |w| {
         w.write_field_begin(TType::Struct, 1);
-        session.write(w);
+        session.write(w)?;
         w.write_field_stop();
+        Ok(())
     })
 }
 
 /// Encode an `ExecuteStatement` RPC call with `getDirectResults`, Arrow capabilities, and parameters.
-#[must_use]
 pub fn encode_execute_statement_req(
     seq_id: i32,
     session: &TSessionHandle,
@@ -565,16 +575,16 @@ pub fn encode_execute_statement_req(
     query_timeout_secs: i64,
     direct: TSparkGetDirectResults,
     params: &[TSparkParameter],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, DatabricksError> {
     encode_rpc_call("ExecuteStatement", seq_id, |w| {
         w.write_field_begin(TType::Struct, 1);
-        session.write(w);
+        session.write(w)?;
 
         w.write_field_begin(TType::String, 2);
-        w.write_string(sql);
+        w.write_string(sql)?;
 
         w.write_field_begin(TType::Map, 3);
-        w.write_map_begin(TType::String, TType::String, 0);
+        w.write_map_begin(TType::String, TType::String, 0)?;
 
         w.write_field_begin(TType::Bool, 4);
         w.write_bool(true);
@@ -583,7 +593,7 @@ pub fn encode_execute_statement_req(
         w.write_i64(query_timeout_secs);
 
         w.write_field_begin(TType::Struct, 1281);
-        direct.write(w);
+        direct.write(w)?;
 
         w.write_field_begin(TType::Bool, 1282);
         w.write_bool(true);
@@ -595,64 +605,103 @@ pub fn encode_execute_statement_req(
         w.write_bool(true);
 
         w.write_field_begin(TType::Struct, 1286);
-        TSparkArrowTypes::all_enabled().write(w);
+        TSparkArrowTypes::all_enabled().write(w)?;
 
         if !params.is_empty() {
             w.write_field_begin(TType::List, 1288);
-            w.write_list_begin(TType::Struct, params.len());
+            w.write_list_begin(TType::Struct, params.len())?;
             for param in params {
-                param.write(w);
+                param.write(w)?;
             }
         }
 
         w.write_field_stop();
+        Ok(())
     })
 }
 
-fn encode_operation_req(method: &str, seq_id: i32, op: &TOperationHandle) -> Vec<u8> {
+fn encode_operation_req(
+    method: &str,
+    seq_id: i32,
+    op: &TOperationHandle,
+) -> Result<Vec<u8>, DatabricksError> {
     encode_rpc_call(method, seq_id, |w| {
         w.write_field_begin(TType::Struct, 1);
-        op.write(w);
+        op.write(w)?;
         w.write_field_stop();
+        Ok(())
     })
 }
 
 /// Encode a `GetOperationStatus` RPC call.
-#[must_use]
-pub fn encode_get_operation_status_req(seq_id: i32, op: &TOperationHandle) -> Vec<u8> {
+pub fn encode_get_operation_status_req(
+    seq_id: i32,
+    op: &TOperationHandle,
+) -> Result<Vec<u8>, DatabricksError> {
     encode_operation_req("GetOperationStatus", seq_id, op)
 }
 
 /// Encode a `GetResultSetMetadata` RPC call.
-#[must_use]
-pub fn encode_get_result_set_metadata_req(seq_id: i32, op: &TOperationHandle) -> Vec<u8> {
+pub fn encode_get_result_set_metadata_req(
+    seq_id: i32,
+    op: &TOperationHandle,
+) -> Result<Vec<u8>, DatabricksError> {
     encode_operation_req("GetResultSetMetadata", seq_id, op)
 }
 
 /// Encode a `CancelOperation` RPC call.
-#[must_use]
-pub fn encode_cancel_operation_req(seq_id: i32, op: &TOperationHandle) -> Vec<u8> {
+pub fn encode_cancel_operation_req(
+    seq_id: i32,
+    op: &TOperationHandle,
+) -> Result<Vec<u8>, DatabricksError> {
     encode_operation_req("CancelOperation", seq_id, op)
 }
 
 /// Encode a `CloseOperation` RPC call.
-#[must_use]
-pub fn encode_close_operation_req(seq_id: i32, op: &TOperationHandle) -> Vec<u8> {
+pub fn encode_close_operation_req(
+    seq_id: i32,
+    op: &TOperationHandle,
+) -> Result<Vec<u8>, DatabricksError> {
     encode_operation_req("CloseOperation", seq_id, op)
 }
 
-/// Encode a `FetchResults` RPC call with `FETCH_NEXT` (`orientation = 0`).
-#[must_use]
-pub fn encode_fetch_results_req(seq_id: i32, op: &TOperationHandle, max_rows: i64) -> Vec<u8> {
+/// Fetch orientation for `TFetchResultsReq.orientation` (`TFetchOrientation`).
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchOrientation {
+    Next = 0,
+    Prior = 1,
+    Relative = 2,
+    Absolute = 3,
+    First = 4,
+}
+
+/// Encode a `FetchResults` RPC call with an explicit [`FetchOrientation`].
+pub fn encode_fetch_results_req_with_orientation(
+    seq_id: i32,
+    op: &TOperationHandle,
+    orientation: FetchOrientation,
+    max_rows: i64,
+) -> Result<Vec<u8>, DatabricksError> {
     encode_rpc_call("FetchResults", seq_id, |w| {
         w.write_field_begin(TType::Struct, 1);
-        op.write(w);
+        op.write(w)?;
         w.write_field_begin(TType::I32, 2);
-        w.write_i32(0);
+        w.write_i32(orientation as i32);
         w.write_field_begin(TType::I64, 3);
         w.write_i64(max_rows);
         w.write_field_stop();
+        Ok(())
     })
+}
+
+/// Encode a `FetchResults` RPC call with `FETCH_NEXT` (`orientation = 0`).
+pub fn encode_fetch_results_req(
+    seq_id: i32,
+    op: &TOperationHandle,
+    max_rows: i64,
+) -> Result<Vec<u8>, DatabricksError> {
+    encode_fetch_results_req_with_orientation(seq_id, op, FetchOrientation::Next, max_rows)
 }
 
 #[cfg(test)]
@@ -666,7 +715,7 @@ mod tests {
             max_bytes: Some(1_048_576),
         };
         let mut w = BinaryWriter::new();
-        direct.write(&mut w);
+        direct.write(&mut w).unwrap();
         let bytes = w.into_bytes();
         assert_eq!(
             TSparkGetDirectResults::read(&mut BinaryReader::new(&bytes)).unwrap(),
@@ -675,7 +724,7 @@ mod tests {
 
         let arrow = TSparkArrowTypes::all_enabled();
         let mut w = BinaryWriter::new();
-        arrow.write(&mut w);
+        arrow.write(&mut w).unwrap();
         let bytes = w.into_bytes();
         assert_eq!(
             TSparkArrowTypes::read(&mut BinaryReader::new(&bytes)).unwrap(),
@@ -692,7 +741,7 @@ mod tests {
             modified_row_count: Some(5.0),
         };
         let mut w = BinaryWriter::new();
-        op.write(&mut w);
+        op.write(&mut w).unwrap();
         let bytes = w.into_bytes();
         assert_eq!(
             TOperationHandle::read(&mut BinaryReader::new(&bytes)).unwrap(),
@@ -708,7 +757,7 @@ mod tests {
             error_message: Some("table not found".into()),
         };
         let mut w = BinaryWriter::new();
-        status.write(&mut w);
+        status.write(&mut w).unwrap();
         let bytes = w.into_bytes();
         assert_eq!(
             TStatus::read(&mut BinaryReader::new(&bytes)).unwrap(),
@@ -765,7 +814,7 @@ mod tests {
 
         for p in &converted {
             let mut w = BinaryWriter::new();
-            p.write(&mut w);
+            p.write(&mut w).unwrap();
             let bytes = w.into_bytes();
             assert_eq!(
                 TSparkParameter::read(&mut BinaryReader::new(&bytes)).unwrap(),
@@ -776,7 +825,7 @@ mod tests {
 
     #[test]
     fn open_session_writes_v7_i64_and_omits_field_1() {
-        let bytes = encode_open_session_req(7, Some("main"), Some("default"));
+        let bytes = encode_open_session_req(7, Some("main"), Some("default")).unwrap();
         let mut r = BinaryReader::new(&bytes);
         let (method, msg_type, seq) = r.read_message_begin().unwrap();
         assert_eq!(method, "OpenSession");
@@ -836,7 +885,7 @@ mod tests {
         }]);
 
         let with_params =
-            encode_execute_statement_req(2, &session, "SELECT ?", 30, direct, &params);
+            encode_execute_statement_req(2, &session, "SELECT ?", 30, direct, &params).unwrap();
         let mut r = BinaryReader::new(&with_params);
         let (method, _, _) = r.read_message_begin().unwrap();
         assert_eq!(method, "ExecuteStatement");
@@ -869,7 +918,8 @@ mod tests {
         assert_eq!(decoded_arrow, Some(TSparkArrowTypes::all_enabled()));
         assert_eq!(decoded_params, Some(params));
 
-        let without_params = encode_execute_statement_req(3, &session, "SELECT 1", 0, direct, &[]);
+        let without_params =
+            encode_execute_statement_req(3, &session, "SELECT 1", 0, direct, &[]).unwrap();
         let mut r2 = BinaryReader::new(&without_params);
         r2.read_message_begin().unwrap();
         r2.read_field_begin().unwrap();

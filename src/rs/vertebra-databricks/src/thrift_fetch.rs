@@ -20,7 +20,9 @@ use crate::thrift_decode::{
     ArrowBatch, FetchResultsPage, TRowSetData, ThriftResultLink, decode_fetch_results_resp,
     tcolumns_to_rows,
 };
-use crate::thrift_types::{TOperationHandle, encode_fetch_results_req};
+use crate::thrift_types::{
+    FetchOrientation, TOperationHandle, encode_fetch_results_req_with_orientation,
+};
 
 /// Raw Thrift execution outcome producing either uncompressed Arrow IPC streams or columnar rows.
 #[derive(Debug)]
@@ -147,19 +149,122 @@ fn assemble_arrow_batch_stream(
     }))
 }
 
-async fn fetch_next_page(
+const MAX_EMPTY_REFRESH_PAGES: usize = 8;
+
+async fn fetch_page_with_orientation(
     client: &ThriftHttpClient,
     op_handle: &TOperationHandle,
+    orientation: FetchOrientation,
 ) -> Result<FetchResultsPage, DatabricksError> {
-    let req = encode_fetch_results_req(
+    let req = encode_fetch_results_req_with_orientation(
         client.next_seq(),
         op_handle,
+        orientation,
         client.config().fetch_rows_per_rpc.max(1),
-    );
+    )?;
     let resp_bytes = client.call(req).await?;
     let page = decode_fetch_results_resp(&resp_bytes)?;
     page.status.check()?;
     Ok(page)
+}
+
+async fn fetch_next_page(
+    client: &ThriftHttpClient,
+    op_handle: &TOperationHandle,
+) -> Result<FetchResultsPage, DatabricksError> {
+    fetch_page_with_orientation(client, op_handle, FetchOrientation::Next).await
+}
+
+async fn refresh_result_link(
+    client: &ThriftHttpClient,
+    op_handle: &TOperationHandle,
+    seq_idx: usize,
+    target: &ThriftResultLink,
+    refresh_lock: &tokio::sync::Mutex<()>,
+) -> Result<Option<ThriftResultLink>, DatabricksError> {
+    let _guard = refresh_lock.lock().await;
+    let mut orientation = FetchOrientation::First;
+    let mut seen_idx = 0usize;
+    let mut fallback_match: Option<ThriftResultLink> = None;
+    let mut empty_pages = 0usize;
+
+    loop {
+        let page = fetch_page_with_orientation(client, op_handle, orientation).await?;
+        let has_more = page.has_more_rows;
+        match page.rows {
+            TRowSetData::ResultLinks(links) => {
+                if links.is_empty() {
+                    empty_pages += 1;
+                    if !has_more || empty_pages >= MAX_EMPTY_REFRESH_PAGES {
+                        break;
+                    }
+                } else {
+                    empty_pages = 0;
+                    for candidate in links {
+                        if candidate.start_row_offset == target.start_row_offset {
+                            if seen_idx == seq_idx || target.row_count > 0 {
+                                return Ok(Some(candidate));
+                            }
+                            if fallback_match.is_none() {
+                                fallback_match = Some(candidate);
+                            }
+                        }
+                        seen_idx += 1;
+                    }
+                }
+            }
+            _ => {
+                empty_pages += 1;
+                if !has_more || empty_pages >= MAX_EMPTY_REFRESH_PAGES {
+                    break;
+                }
+            }
+        }
+        if !has_more {
+            break;
+        }
+        orientation = FetchOrientation::Next;
+    }
+
+    Ok(fallback_match)
+}
+
+async fn download_result_link_with_refresh(
+    client: &ThriftHttpClient,
+    op_handle: &TOperationHandle,
+    closed_by_server: bool,
+    refresh_lock: &tokio::sync::Mutex<()>,
+    seq_idx: usize,
+    link: &ThriftResultLink,
+) -> Result<(Bytes, Option<usize>), DatabricksError> {
+    let initial_row_count = usize::try_from(link.row_count).ok();
+    match client
+        .downloader()
+        .download(&link.file_link, link.http_headers.as_ref())
+        .await
+    {
+        Ok(bytes) => Ok((bytes, initial_row_count)),
+        Err(expired @ DownloadError::Expired { .. }) => {
+            if closed_by_server {
+                return Err(expired.into_databricks_error());
+            }
+            let Some(refreshed) =
+                refresh_result_link(client, op_handle, seq_idx, link, refresh_lock).await?
+            else {
+                return Err(expired.into_databricks_error());
+            };
+            let refreshed_row_count = usize::try_from(refreshed.row_count)
+                .ok()
+                .or(initial_row_count);
+            let bytes = client
+                .downloader()
+                .download(&refreshed.file_link, refreshed.http_headers.as_ref())
+                .await
+                .map_err(DownloadError::into_databricks_error)?;
+            Ok((bytes, refreshed_row_count))
+        }
+        Err(other) => Err(other.into_databricks_error()),
+    }
 }
 
 async fn close_if_needed(client: &ThriftHttpClient, op_handle: &TOperationHandle, closed: bool) {
@@ -258,13 +363,24 @@ async fn fetch_all_inner(
 
     if !all_links.is_empty() {
         all_links.sort_by_key(|(seq_idx, link)| (link.start_row_offset, *seq_idx));
+        let op_handle = &op.handle;
+        let closed_by_server = op.closed_by_server;
+        let refresh_lock = tokio::sync::Mutex::new(());
         let mut prefetch = stream::iter(all_links)
-            .map(|(_, link)| async move {
-                client
-                    .downloader()
-                    .download(&link.file_link, link.http_headers.as_ref())
-                    .await
-                    .map_err(DownloadError::into_databricks_error)
+            .map(|(seq_idx, link)| {
+                let lock = &refresh_lock;
+                async move {
+                    let (bytes, _) = download_result_link_with_refresh(
+                        client,
+                        op_handle,
+                        closed_by_server,
+                        lock,
+                        seq_idx,
+                        &link,
+                    )
+                    .await?;
+                    Ok::<Bytes, DatabricksError>(bytes)
+                }
             })
             .buffered(PRESIGNED_PREFETCH_CONCURRENCY);
 
@@ -405,15 +521,23 @@ async fn fetch_all_to_shm_inner(
             shm_stream = Some(DatabricksArrowShmStream::new(&schema)?);
         }
         let writer = shm_stream.as_mut().expect("shm_stream initialized");
+        let op_handle = &op.handle;
+        let closed_by_server = op.closed_by_server;
+        let refresh_lock = tokio::sync::Mutex::new(());
         let mut prefetch = stream::iter(all_links)
-            .map(|(_, link)| async move {
-                let row_count = usize::try_from(link.row_count).ok();
-                let bytes = client
-                    .downloader()
-                    .download(&link.file_link, link.http_headers.as_ref())
+            .map(|(seq_idx, link)| {
+                let lock = &refresh_lock;
+                async move {
+                    download_result_link_with_refresh(
+                        client,
+                        op_handle,
+                        closed_by_server,
+                        lock,
+                        seq_idx,
+                        &link,
+                    )
                     .await
-                    .map_err(DownloadError::into_databricks_error)?;
-                Ok::<(Bytes, Option<usize>), DatabricksError>((bytes, row_count))
+                }
             })
             .buffered(PRESIGNED_PREFETCH_CONCURRENCY);
 

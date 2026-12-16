@@ -878,32 +878,39 @@ mod tests {
     use crate::thrift_proto::{BinaryWriter, TMessageType};
     use crate::thrift_types::THandleIdentifier;
 
-    fn write_ok_status(w: &mut BinaryWriter) {
+    fn write_ok_status(w: &mut BinaryWriter) -> Result<(), DatabricksError> {
         TStatus {
             status_code: 0,
             ..Default::default()
         }
-        .write(w);
+        .write(w)
     }
 
-    fn write_reply(method: &str, body: impl FnOnce(&mut BinaryWriter)) -> Vec<u8> {
+    fn write_reply(
+        method: &str,
+        body: impl FnOnce(&mut BinaryWriter) -> Result<(), DatabricksError>,
+    ) -> Vec<u8> {
         let mut w = BinaryWriter::new();
-        w.write_message_begin(method, TMessageType::Reply, 1);
+        w.write_message_begin(method, TMessageType::Reply, 1)
+            .expect("message begin");
         w.write_field_begin(TType::Struct, 0);
-        body(&mut w);
+        body(&mut w).expect("write reply body");
         w.write_field_stop();
         w.into_bytes()
     }
 
-    fn write_table_schema_for_test(w: &mut BinaryWriter, cols: &[(&str, i32)]) {
+    fn write_table_schema_for_test(
+        w: &mut BinaryWriter,
+        cols: &[(&str, i32)],
+    ) -> Result<(), DatabricksError> {
         w.write_field_begin(TType::List, 1);
-        w.write_list_begin(TType::Struct, cols.len());
+        w.write_list_begin(TType::Struct, cols.len())?;
         for (idx, (name, type_id)) in cols.iter().enumerate() {
             w.write_field_begin(TType::String, 1);
-            w.write_string(name);
+            w.write_string(name)?;
             w.write_field_begin(TType::Struct, 2);
             w.write_field_begin(TType::List, 1);
-            w.write_list_begin(TType::Struct, 1);
+            w.write_list_begin(TType::Struct, 1)?;
             w.write_field_begin(TType::Struct, 1);
             w.write_field_begin(TType::I32, 1);
             w.write_i32(*type_id);
@@ -915,6 +922,7 @@ mod tests {
             w.write_field_stop();
         }
         w.write_field_stop();
+        Ok(())
     }
 
     #[test]
@@ -931,10 +939,11 @@ mod tests {
 
         let plain_bytes = write_reply("ExecuteStatement", |w| {
             w.write_field_begin(TType::Struct, 1);
-            write_ok_status(w);
+            write_ok_status(w)?;
             w.write_field_begin(TType::Struct, 2);
-            op.write(w);
+            op.write(w)?;
             w.write_field_stop();
+            Ok(())
         });
         let plain = decode_execute_statement_resp(&plain_bytes).expect("decode plain");
         assert_eq!(plain.operation, Some(op.clone()));
@@ -942,36 +951,36 @@ mod tests {
 
         let direct_bytes = write_reply("ExecuteStatement", |w| {
             w.write_field_begin(TType::Struct, 1);
-            write_ok_status(w);
+            write_ok_status(w)?;
             w.write_field_begin(TType::Struct, 2);
-            op.write(w);
+            op.write(w)?;
             w.write_field_begin(TType::Struct, 1281);
             w.write_field_begin(TType::Struct, 1);
             w.write_field_begin(TType::Struct, 1);
-            write_ok_status(w);
+            write_ok_status(w)?;
             w.write_field_begin(TType::I32, 2);
             w.write_i32(2);
             w.write_field_stop();
             w.write_field_begin(TType::Struct, 2);
             w.write_field_begin(TType::Struct, 1);
-            write_ok_status(w);
+            write_ok_status(w)?;
             w.write_field_begin(TType::Struct, 2);
-            write_table_schema_for_test(w, &[("flag", 0), ("unknown_col", 999)]);
+            write_table_schema_for_test(w, &[("flag", 0), ("unknown_col", 999)])?;
             w.write_field_begin(TType::Bool, 1282);
             w.write_bool(true);
             w.write_field_begin(TType::String, 1283);
-            w.write_bytes(b"arrow-schema");
+            w.write_bytes(b"arrow-schema")?;
             w.write_field_stop();
             w.write_field_begin(TType::Struct, 3);
             w.write_field_begin(TType::Struct, 1);
-            write_ok_status(w);
+            write_ok_status(w)?;
             w.write_field_begin(TType::Bool, 2);
             w.write_bool(false);
             w.write_field_begin(TType::Struct, 3);
             w.write_field_begin(TType::List, 1281);
-            w.write_list_begin(TType::Struct, 1);
+            w.write_list_begin(TType::Struct, 1)?;
             w.write_field_begin(TType::String, 1);
-            w.write_bytes(b"batch-bytes");
+            w.write_bytes(b"batch-bytes")?;
             w.write_field_begin(TType::I64, 2);
             w.write_i64(2);
             w.write_field_stop();
@@ -979,10 +988,11 @@ mod tests {
             w.write_field_stop();
             w.write_field_begin(TType::Struct, 4);
             w.write_field_begin(TType::Struct, 1);
-            write_ok_status(w);
+            write_ok_status(w)?;
             w.write_field_stop();
             w.write_field_stop();
             w.write_field_stop();
+            Ok(())
         });
 
         let full = decode_execute_statement_resp(&direct_bytes).expect("decode full direct");
@@ -1016,16 +1026,17 @@ mod tests {
     fn decodes_direct_results_running_and_all_row_set_variants() {
         let running_bytes = write_reply("ExecuteStatement", |w| {
             w.write_field_begin(TType::Struct, 1);
-            write_ok_status(w);
+            write_ok_status(w)?;
             w.write_field_begin(TType::Struct, 1281);
             w.write_field_begin(TType::Struct, 1);
             w.write_field_begin(TType::Struct, 1);
-            write_ok_status(w);
+            write_ok_status(w)?;
             w.write_field_begin(TType::I32, 2);
             w.write_i32(7);
             w.write_field_stop();
             w.write_field_stop();
             w.write_field_stop();
+            Ok(())
         });
         let running = decode_execute_statement_resp(&running_bytes).expect("running");
         let direct = running.direct_results.expect("direct");
@@ -1037,14 +1048,14 @@ mod tests {
 
         let links_bytes = write_reply("FetchResults", |w| {
             w.write_field_begin(TType::Struct, 1);
-            write_ok_status(w);
+            write_ok_status(w)?;
             w.write_field_begin(TType::Bool, 2);
             w.write_bool(true);
             w.write_field_begin(TType::Struct, 3);
             w.write_field_begin(TType::List, 1282);
-            w.write_list_begin(TType::Struct, 1);
+            w.write_list_begin(TType::Struct, 1)?;
             w.write_field_begin(TType::String, 1);
-            w.write_string("https://storage.example.com/chunk-0");
+            w.write_string("https://storage.example.com/chunk-0")?;
             w.write_field_begin(TType::I64, 2);
             w.write_i64(1_700_000_000);
             w.write_field_begin(TType::I64, 3);
@@ -1054,12 +1065,13 @@ mod tests {
             w.write_field_begin(TType::I64, 5);
             w.write_i64(2048);
             w.write_field_begin(TType::Map, 6);
-            w.write_map_begin(TType::String, TType::String, 1);
-            w.write_string("x-ms-version");
-            w.write_string("2020-04-08");
+            w.write_map_begin(TType::String, TType::String, 1)?;
+            w.write_string("x-ms-version")?;
+            w.write_string("2020-04-08")?;
             w.write_field_stop();
             w.write_field_stop();
             w.write_field_stop();
+            Ok(())
         });
         let links_page = decode_fetch_results_resp(&links_bytes).expect("links page");
         assert!(links_page.has_more_rows);
@@ -1081,32 +1093,33 @@ mod tests {
 
         let cols_bytes = write_reply("FetchResults", |w| {
             w.write_field_begin(TType::Struct, 1);
-            write_ok_status(w);
+            write_ok_status(w)?;
             w.write_field_begin(TType::Bool, 2);
             w.write_bool(false);
             w.write_field_begin(TType::Struct, 3);
             w.write_field_begin(TType::List, 3);
-            w.write_list_begin(TType::Struct, 2);
+            w.write_list_begin(TType::Struct, 2)?;
             w.write_field_begin(TType::Struct, 5);
             w.write_field_begin(TType::List, 1);
-            w.write_list_begin(TType::I64, 2);
+            w.write_list_begin(TType::I64, 2)?;
             w.write_i64(10);
             w.write_i64(0);
             w.write_field_begin(TType::String, 2);
-            w.write_bytes(&[0b0000_0010]);
+            w.write_bytes(&[0b0000_0010])?;
             w.write_field_stop();
             w.write_field_stop();
             w.write_field_begin(TType::Struct, 7);
             w.write_field_begin(TType::List, 1);
-            w.write_list_begin(TType::String, 2);
-            w.write_string("");
-            w.write_string("bob");
+            w.write_list_begin(TType::String, 2)?;
+            w.write_string("")?;
+            w.write_string("bob")?;
             w.write_field_begin(TType::String, 2);
-            w.write_bytes(&[0b0000_0001]);
+            w.write_bytes(&[0b0000_0001])?;
             w.write_field_stop();
             w.write_field_stop();
             w.write_field_stop();
             w.write_field_stop();
+            Ok(())
         });
         let cols_page = decode_fetch_results_resp(&cols_bytes).expect("cols page");
         match cols_page.rows {
@@ -1142,9 +1155,10 @@ mod tests {
     #[test]
     fn exception_reply_returns_thrift_error() {
         let mut w = BinaryWriter::new();
-        w.write_message_begin("FetchResults", TMessageType::Exception, 3);
+        w.write_message_begin("FetchResults", TMessageType::Exception, 3)
+            .unwrap();
         w.write_field_begin(TType::String, 1);
-        w.write_string("internal server error");
+        w.write_string("internal server error").unwrap();
         w.write_field_begin(TType::I32, 2);
         w.write_i32(6);
         w.write_field_stop();

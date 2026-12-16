@@ -11,14 +11,25 @@ from anyio import Event, create_task_group
 
 from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
 from vertebra._sybase import AsyncSybaseClient, SyncSybaseClient
-from vertebra._vertebra import NotFoundError, NotSupportedError, OperationalError, PoolExhaustedError
-from vertebra.db.adapters.sybase import AsyncSybaseDriver, SyncSybaseDriver
+from vertebra._vertebra import NotFoundError, OperationalError, PoolExhaustedError
+from vertebra.db.adapters.sybase import (
+    AsyncSybaseDriver,
+    AsyncSybasePipeline,
+    SyncSybaseDriver,
+    SyncSybasePipeline,
+)
 from vertebra.db.adapters.sybase.config import SYBASE_DIALECT_TAG, SybaseConfig
 from vertebra.db.adapters.sybase.core import SybaseCore
 from vertebra.db.adapters.sybase.driver import _SybaseDriverBase
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._sync import SyncDatabaseDriver
+from vertebra.db.driver.capabilities import (
+    AsyncPipeline,
+    AsyncPipelineCapable,
+    SyncPipeline,
+    SyncPipelineCapable,
+)
 from vertebra.typing import reset_dependency_cache
 
 
@@ -40,9 +51,16 @@ class _FakeSyncCursor:
 class _FakeSyncClient:
     """In-memory synchronous Sybase client double matching SyncSybaseClient methods."""
 
-    def __init__(self, *, fail_close: bool = False, empty_results: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fail_close: bool = False,
+        empty_results: bool = False,
+        fail_sql: str | None = None,
+    ) -> None:
         self.fail_close = fail_close
         self.empty_results = empty_results
+        self.fail_sql = fail_sql
         self.calls: list[tuple[str, Any]] = []
         self.lease_releasers: list[Callable[[], None]] = []
         self.close_count = 0
@@ -121,6 +139,9 @@ class _FakeSyncClient:
     ) -> list[dict[str, Any]]:
         """Record fetch_dicts call and return synthetic dict rows."""
         self.calls.append(("fetch_dicts", (sql, parameters)))
+        if self.fail_sql is not None and sql == self.fail_sql:
+            msg = "query failed"
+            raise OperationalError(msg)
         if self.empty_results:
             return []
         return [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]
@@ -144,6 +165,9 @@ class _FakeSyncClient:
     ) -> tuple[int, int | None]:
         """Record execute_dml call and return affected count and None lastrowid."""
         self.calls.append(("execute_dml", (sql, parameters)))
+        if self.fail_sql is not None and sql == self.fail_sql:
+            msg = "query failed"
+            raise OperationalError(msg)
         return 3, None
 
     def execute_many(
@@ -217,9 +241,10 @@ class _FakeAsyncClient:
         *,
         fail_close: bool = False,
         empty_results: bool = False,
+        fail_sql: str | None = None,
         rollback_hook: Callable[[], None] | None = None,
     ) -> None:
-        self._inner = _FakeSyncClient(fail_close=fail_close, empty_results=empty_results)
+        self._inner = _FakeSyncClient(fail_close=fail_close, empty_results=empty_results, fail_sql=fail_sql)
         self._rollback_hook = rollback_hook
 
     @property
@@ -564,8 +589,8 @@ async def test_single_call_queries_arrow_and_unsupported_bulk_load(
     await settle(mode, driver.cancel())
     assert ("cancel", None) in fake.calls
 
-    with pytest.raises(NotSupportedError):
-        await settle(mode, driver.load_from_arrow("items", [{"id": 1}]))
+    assert await settle(mode, driver.load_from_arrow("items", [{"id": 1}])) == 1
+    assert fake.calls[-1] == ("execute_many", ("INSERT INTO items (id) VALUES (?)", [(1,)]))
 
     empty_fake: Any = _FakeSyncClient(empty_results=True) if mode == "sync" else _FakeAsyncClient(empty_results=True)
     empty_driver = _make_driver(mode, client=empty_fake)
@@ -606,7 +631,7 @@ async def test_async_transaction_rolls_back_under_shielded_cancel_scope() -> Non
 def test_sybase_package_lazy_exports_do_not_import_native_module(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """dir(vertebra.db.adapters.sybase) exposes all seven exports without importing vertebra._sybase."""
+    """dir(vertebra.db.adapters.sybase) exposes all nine exports without importing vertebra._sybase."""
     monkeypatch.setitem(sys.modules, "vertebra._sybase", None)
     reset_dependency_cache("vertebra._sybase")
     try:
@@ -615,9 +640,11 @@ def test_sybase_package_lazy_exports_do_not_import_native_module(
             "SYBASE_DIALECT_TAG",
             "ArrowCursor",
             "AsyncSybaseDriver",
+            "AsyncSybasePipeline",
             "SybaseConfig",
             "SybaseCore",
             "SyncSybaseDriver",
+            "SyncSybasePipeline",
             "rewrite_sybase_placeholders",
         )
         assert pkg.__all__ == expected
@@ -627,10 +654,174 @@ def test_sybase_package_lazy_exports_do_not_import_native_module(
         assert pkg.SybaseCore is SybaseCore
         assert pkg.SyncSybaseDriver is SyncSybaseDriver
         assert pkg.AsyncSybaseDriver is AsyncSybaseDriver
+        assert pkg.SyncSybasePipeline is SyncSybasePipeline
+        assert pkg.AsyncSybasePipeline is AsyncSybasePipeline
         assert pkg.ArrowCursor is ArrowCursor
         assert callable(pkg.rewrite_sybase_placeholders)
     finally:
         reset_dependency_cache("vertebra._sybase")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_pipeline_execution_savepoints_and_rollback(
+    mode: Literal["sync", "async"],
+) -> None:
+    """pipeline() executes queued ops in order with zero eager I/O, supports nested savepoints, and rolls back errors."""
+    fake: Any = _FakeSyncClient(fail_sql="BAD_SQL") if mode == "sync" else _FakeAsyncClient(fail_sql="BAD_SQL")
+    driver = _make_driver(mode, client=fake)
+
+    if mode == "sync":
+        sync_driver: SyncSybaseDriver = driver
+        assert isinstance(sync_driver, SyncPipelineCapable)
+        with sync_driver.pipeline() as empty_pipe:
+            assert isinstance(empty_pipe, SyncPipeline)
+            assert isinstance(empty_pipe, SyncSybasePipeline)
+        assert fake.calls == []
+
+        with sync_driver.pipeline() as pipe:
+            pipe.execute("INSERT INTO items VALUES (?)", [1])
+            pipe.select("SELECT id, name FROM items", [])
+            assert fake.calls == []
+            out = pipe.results()
+            assert out == [3, [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]]
+            pipe.execute("INSERT INTO items VALUES (?)", [2])
+    else:
+        async_driver: AsyncSybaseDriver = driver
+        assert isinstance(async_driver, AsyncPipelineCapable)
+        async with async_driver.pipeline() as empty_pipe:
+            assert isinstance(empty_pipe, AsyncPipeline)
+            assert isinstance(empty_pipe, AsyncSybasePipeline)
+        assert fake.calls == []
+
+        async with async_driver.pipeline() as pipe:
+            pipe.execute("INSERT INTO items VALUES (?)", [1])
+            pipe.select("SELECT id, name FROM items", [])
+            assert fake.calls == []
+            out = await pipe.results()
+            assert out == [3, [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]]
+            pipe.execute("INSERT INTO items VALUES (?)", [2])
+
+    in_tx = driver.in_transaction
+    assert in_tx is False
+    assert [name for name, _ in fake.calls] == [
+        "begin",
+        "execute_dml",
+        "fetch_dicts",
+        "execute_dml",
+        "commit",
+    ]
+
+    fake.calls.clear()
+    await settle(mode, driver.begin())
+    in_tx = driver.in_transaction
+    assert in_tx is True
+
+    if mode == "sync":
+        with driver.pipeline() as nested_ok:
+            nested_ok.execute("INSERT INTO items VALUES (?)", [3])
+            assert nested_ok.results() == [3]
+    else:
+        async with driver.pipeline() as nested_ok:
+            nested_ok.execute("INSERT INTO items VALUES (?)", [3])
+            assert await nested_ok.results() == [3]
+
+    in_tx = driver.in_transaction
+    assert in_tx is True
+    assert [name for name, _ in fake.calls] == ["begin", "savepoint", "execute_dml"]
+
+    fake.calls.clear()
+    if mode == "sync":
+        with pytest.raises(OperationalError, match="query failed"), driver.pipeline() as nested_fail:
+            nested_fail.execute("INSERT INTO items VALUES (?)", [4])
+            nested_fail.execute("BAD_SQL")
+            nested_fail.results()
+    else:
+        with pytest.raises(OperationalError, match="query failed"):
+            async with driver.pipeline() as nested_fail:
+                nested_fail.execute("INSERT INTO items VALUES (?)", [4])
+                nested_fail.execute("BAD_SQL")
+                await nested_fail.results()
+
+    in_tx = driver.in_transaction
+    assert in_tx is True
+    assert fake.calls == [
+        ("savepoint", "_vtb_pipe_1"),
+        ("execute_dml", ("INSERT INTO items VALUES (?)", [4])),
+        ("execute_dml", ("BAD_SQL", None)),
+        ("rollback_to_savepoint", "_vtb_pipe_1"),
+    ]
+    await settle(mode, driver.rollback())
+    in_tx = driver.in_transaction
+    assert in_tx is False
+
+    fake.calls.clear()
+    if mode == "sync":
+        with pytest.raises(RuntimeError, match="abort"), driver.pipeline() as body_abort:
+            body_abort.execute("INSERT INTO items VALUES (?)", [5])
+            assert body_abort.results() == [3]
+            body_abort.execute("INSERT INTO items VALUES (?)", [6])
+            msg = "abort"
+            raise RuntimeError(msg)
+    else:
+        with pytest.raises(RuntimeError, match="abort"):
+            async with driver.pipeline() as body_abort:
+                body_abort.execute("INSERT INTO items VALUES (?)", [5])
+                assert await body_abort.results() == [3]
+                body_abort.execute("INSERT INTO items VALUES (?)", [6])
+                msg = "abort"
+                raise RuntimeError(msg)
+
+    in_tx = driver.in_transaction
+    assert in_tx is False
+    assert [name for name, _ in fake.calls] == ["begin", "execute_dml", "rollback"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("payload_kind", ["table", "record_batch", "record_batch_reader", "arrow_cursor", "empty"])
+async def test_load_from_arrow_payloads_and_identifier_validation(
+    mode: Literal["sync", "async"],
+    payload_kind: Literal["table", "record_batch", "record_batch_reader", "arrow_cursor", "empty"],
+) -> None:
+    """load_from_arrow coerces Arrow payloads into batched execute_many inserts and validates identifiers."""
+    pa = pytest.importorskip("pyarrow")
+    fake: Any = _FakeSyncClient() if mode == "sync" else _FakeAsyncClient()
+    driver = _make_driver(mode, client=fake)
+
+    batch1 = pa.record_batch({"id": [1, 2], "name": ["alpha", "beta"]})
+    batch2 = pa.record_batch({"id": [3], "name": ["gamma"]})
+
+    if payload_kind == "table":
+        payload: Any = pa.Table.from_batches([batch1, batch2])
+        expected_batches = [[(1, "alpha"), (2, "beta")], [(3, "gamma")]]
+    elif payload_kind == "record_batch":
+        payload = batch1
+        expected_batches = [[(1, "alpha"), (2, "beta")]]
+    elif payload_kind == "record_batch_reader":
+        payload = pa.RecordBatchReader.from_batches(batch1.schema, [batch1, batch2])
+        expected_batches = [[(1, "alpha"), (2, "beta")], [(3, "gamma")]]
+    elif payload_kind == "arrow_cursor":
+        payload = ArrowCursor.from_rows([(1, "alpha"), (2, "beta")], ("id", "name"))
+        expected_batches = [[(1, "alpha"), (2, "beta")]]
+    else:
+        payload = pa.table({"id": pa.array([], type=pa.int64()), "name": pa.array([], type=pa.string())})
+        expected_batches = []
+
+    inserted = await settle(mode, driver.load_from_arrow("dbo.items", payload))
+    expected_total = sum(len(chunk) for chunk in expected_batches)
+    assert inserted == expected_total
+    recorded = [call for call in fake.calls if call[0] == "execute_many"]
+    assert recorded == [
+        ("execute_many", ("INSERT INTO dbo.items (id, name) VALUES (?, ?)", chunk)) for chunk in expected_batches
+    ]
+
+    before_validation_calls = len(fake.calls)
+    with pytest.raises(ValueError, match="Invalid SQL identifier"):
+        await settle(mode, driver.load_from_arrow("bad;items", [{"id": 1}]))
+    with pytest.raises(ValueError, match="Invalid SQL identifier"):
+        await settle(mode, driver.load_from_arrow("items", [{"id": 1}], columns=["dbo.id"]))
+    assert len(fake.calls) == before_validation_calls
 
 
 @pytest.mark.parametrize("client_cls", [SyncSybaseClient, AsyncSybaseClient])

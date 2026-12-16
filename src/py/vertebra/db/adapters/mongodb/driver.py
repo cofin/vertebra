@@ -12,6 +12,7 @@ from vertebra.db.adapters.mongodb.core import (
     load_native_mongodb,
     normalize_arrow_schema,
 )
+from vertebra.db.adapters.mongodb.pipeline import AsyncMongoDBPipeline, SyncMongoDBPipeline
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver._common import MONGODB_DIALECT_TAG, CommonDriverMixin
 from vertebra.typing import ImproperConfigurationError
@@ -122,6 +123,11 @@ class SyncMongoDBDriver(_MongoDBDriverBase):
     def closed(self) -> bool:
         """Return ``True`` when the driver or its native client has been closed."""
         return self._closed or (self._client is not None and self._client.closed)
+
+    def pipeline(self) -> SyncMongoDBPipeline:
+        """Create a synchronous command and query pipeline bound to this driver."""
+        self._ensure_open()
+        return SyncMongoDBPipeline(self)
 
     def ping(self, *, database: str | None = None) -> bool:
         """Send a ``ping`` command to verify server reachability."""
@@ -470,6 +476,11 @@ class AsyncMongoDBDriver(_MongoDBDriverBase):
     def closed(self) -> bool:
         """Return ``True`` when the driver or its native client has been closed."""
         return self._closed or (self._client is not None and self._client.closed)
+
+    def pipeline(self) -> AsyncMongoDBPipeline:
+        """Create an asynchronous command and query pipeline bound to this driver."""
+        self._ensure_open()
+        return AsyncMongoDBPipeline(self)
 
     async def ping(self, *, database: str | None = None) -> bool:
         """Send an asynchronous ``ping`` command to verify server reachability."""

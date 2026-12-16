@@ -1,5 +1,6 @@
 //! Shared PEP 249 cursor state, placeholder rewrite plan cache, and sync/async cursor classes for `vertebra-mssql`.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -240,10 +241,34 @@ impl Drop for InFlightGuard {
     }
 }
 
+struct MssqlCursorState {
+    buffer: BufferedCursorState,
+    extra_sets: VecDeque<MssqlQueryResult>,
+}
+
+impl MssqlCursorState {
+    fn new() -> Self {
+        Self {
+            buffer: BufferedCursorState::new(),
+            extra_sets: VecDeque::new(),
+        }
+    }
+
+    fn clear_result(&mut self) {
+        self.extra_sets.clear();
+        self.buffer.clear_result();
+    }
+
+    fn close(&mut self) {
+        self.extra_sets.clear();
+        self.buffer.close();
+    }
+}
+
 #[derive(Clone)]
 struct MssqlCursorCore {
     client: Arc<MssqlClient>,
-    state: Arc<Mutex<BufferedCursorState>>,
+    state: Arc<Mutex<MssqlCursorState>>,
     lazy_begin: bool,
 }
 
@@ -251,57 +276,94 @@ impl MssqlCursorCore {
     fn new(client: Arc<MssqlClient>, lazy_begin: bool) -> Self {
         Self {
             client,
-            state: Arc::new(Mutex::new(BufferedCursorState::new())),
+            state: Arc::new(Mutex::new(MssqlCursorState::new())),
             lazy_begin,
         }
     }
 
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        lock_state(&self.state).description(py)
+        lock_state(&self.state).buffer.description(py)
     }
 
     fn rowcount(&self) -> i64 {
-        lock_state(&self.state).rowcount()
+        lock_state(&self.state).buffer.rowcount()
     }
 
     fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        lock_state(&self.state).lastrowid(py)
+        lock_state(&self.state).buffer.lastrowid(py)
     }
 
     fn arraysize(&self) -> usize {
-        lock_state(&self.state).arraysize()
+        lock_state(&self.state).buffer.arraysize()
     }
 
     fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        lock_state(&self.state).set_arraysize(py, value)
+        lock_state(&self.state).buffer.set_arraysize(py, value)
     }
 
     fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        lock_state(&self.state).fetchone(py)
+        lock_state(&self.state).buffer.fetchone(py)
     }
 
     fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        lock_state(&self.state).fetchmany(py, size)
+        lock_state(&self.state).buffer.fetchmany(py, size)
     }
 
     fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        lock_state(&self.state).fetchall(py)
+        lock_state(&self.state).buffer.fetchall(py)
+    }
+
+    fn nextset(&self, py: Python<'_>) -> PyResult<bool> {
+        let next_res = {
+            let mut guard = lock_state(&self.state);
+            guard.buffer.ensure_open(py)?;
+            guard.extra_sets.pop_front()
+        };
+        match next_res {
+            Some(query_res) => {
+                let desc = match describe_columns(py, &query_res.columns) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        Self::clear_state(&self.state);
+                        return Err(err);
+                    }
+                };
+                let rows = match rows_to_tuples(py, &query_res.rows, cell_to_py) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        Self::clear_state(&self.state);
+                        return Err(err);
+                    }
+                };
+                lock_state(&self.state).buffer.store(
+                    desc,
+                    rows,
+                    query_res.rows_affected as i64,
+                    None,
+                );
+                Ok(true)
+            }
+            None => {
+                lock_state(&self.state).clear_result();
+                Ok(false)
+            }
+        }
     }
 
     fn close(&self) {
         lock_state(&self.state).close();
     }
 
-    fn ensure_open_state(state: &Mutex<BufferedCursorState>, py: Python<'_>) -> PyResult<()> {
-        lock_state(state).ensure_open(py)
+    fn ensure_open_state(state: &Mutex<MssqlCursorState>, py: Python<'_>) -> PyResult<()> {
+        lock_state(state).buffer.ensure_open(py)
     }
 
-    fn clear_state(state: &Mutex<BufferedCursorState>) {
+    fn clear_state(state: &Mutex<MssqlCursorState>) {
         lock_state(state).clear_result();
     }
 
     fn prepare_execute_for(
-        state: &Mutex<BufferedCursorState>,
+        state: &Mutex<MssqlCursorState>,
         py: Python<'_>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
@@ -316,7 +378,7 @@ impl MssqlCursorCore {
     }
 
     fn prepare_executemany_for(
-        state: &Mutex<BufferedCursorState>,
+        state: &Mutex<MssqlCursorState>,
         py: Python<'_>,
         sql: &str,
         seq_of_params: &Bound<'_, PyAny>,
@@ -331,9 +393,9 @@ impl MssqlCursorCore {
     }
 
     fn install_query_result(
-        state: &Mutex<BufferedCursorState>,
+        state: &Mutex<MssqlCursorState>,
         py: Python<'_>,
-        query_res: &MssqlQueryResult,
+        query_res: MssqlQueryResult,
     ) -> PyResult<()> {
         let desc = match describe_columns(py, &query_res.columns) {
             Ok(d) => d,
@@ -349,12 +411,18 @@ impl MssqlCursorCore {
                 return Err(err);
             }
         };
-        lock_state(state).store(desc, rows, query_res.rows_affected as i64, None);
+        let mut guard = lock_state(state);
+        guard.extra_sets = VecDeque::from(query_res.extra_sets);
+        guard
+            .buffer
+            .store(desc, rows, query_res.rows_affected as i64, None);
         Ok(())
     }
 
-    fn install_many_result(state: &Mutex<BufferedCursorState>, total: u64) {
-        lock_state(state).store(None, Vec::new(), total as i64, None);
+    fn install_many_result(state: &Mutex<MssqlCursorState>, total: u64) {
+        let mut guard = lock_state(state);
+        guard.extra_sets.clear();
+        guard.buffer.store(None, Vec::new(), total as i64, None);
     }
 }
 
@@ -456,7 +524,7 @@ impl SyncMSSQLCursor {
 
         match res {
             Ok(query_res) => {
-                MssqlCursorCore::install_query_result(&parts.state, py, &query_res)?;
+                MssqlCursorCore::install_query_result(&parts.state, py, query_res)?;
                 Ok(slf)
             }
             Err(err) => {
@@ -511,6 +579,10 @@ impl SyncMSSQLCursor {
 
     fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
         self.core.fetchall(py)
+    }
+
+    fn nextset(&self, py: Python<'_>) -> PyResult<bool> {
+        self.core.nextset(py)
     }
 
     fn close(&self) {
@@ -624,7 +696,7 @@ impl AsyncMSSQLCursor {
                 }
             },
             move |py, (query_res, _guard)| {
-                MssqlCursorCore::install_query_result(&state_for_ok, py, &query_res)?;
+                MssqlCursorCore::install_query_result(&state_for_ok, py, query_res)?;
                 Ok(slf_for_ok.into_any())
             },
             mssql_error_to_py,
@@ -683,6 +755,16 @@ impl AsyncMSSQLCursor {
     fn fetchall(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
         match self.core.fetchall(py) {
             Ok(rows) => ready_ok(py, rows.into_any()),
+            Err(err) => ready_err(py, err),
+        }
+    }
+
+    fn nextset(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
+        match self.core.nextset(py) {
+            Ok(has_next) => ready_ok(
+                py,
+                has_next.into_pyobject(py)?.to_owned().into_any().unbind(),
+            ),
             Err(err) => ready_err(py, err),
         }
     }
@@ -1051,6 +1133,109 @@ mod tests {
                 "ProgrammingError"
             );
             assert_eq!(prog.value(py).str().unwrap().to_str().unwrap(), "x");
+        });
+    }
+
+    #[test]
+    fn cursor_core_nextset_steps_through_extra_sets_and_clears_on_exhaustion() {
+        Python::initialize();
+        Python::attach(|py| {
+            let client = Arc::new(
+                MssqlClient::new(
+                    crate::config::MssqlClientConfig::from_dsn(
+                        "mssql://sa:Passw0rd@127.0.0.1:1433/master",
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+            );
+            let core = MssqlCursorCore::new(client, false);
+
+            let first = MssqlQueryResult {
+                columns: vec![MssqlColumnMeta {
+                    name: "first_id".to_string(),
+                    column_type: ColumnType::Int4,
+                }],
+                rows: vec![
+                    vec![MssqlCellValue::Int64(10)],
+                    vec![MssqlCellValue::Int64(20)],
+                ],
+                rows_affected: 2,
+                extra_sets: vec![
+                    MssqlQueryResult {
+                        columns: vec![MssqlColumnMeta {
+                            name: "second_id".to_string(),
+                            column_type: ColumnType::Int4,
+                        }],
+                        rows: vec![vec![MssqlCellValue::Int64(99)]],
+                        rows_affected: 1,
+                        extra_sets: Vec::new(),
+                    },
+                    MssqlQueryResult {
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                        rows_affected: 4,
+                        extra_sets: Vec::new(),
+                    },
+                ],
+            };
+
+            MssqlCursorCore::install_query_result(&core.state, py, first).unwrap();
+            assert_eq!(core.rowcount(), 2);
+            assert_eq!(core.fetchall(py).unwrap().bind(py).len(), 2);
+
+            assert!(core.nextset(py).unwrap());
+            assert_eq!(core.rowcount(), 1);
+            let desc2 = core.description(py).unwrap();
+            assert_eq!(
+                desc2
+                    .bind(py)
+                    .get_item(0)
+                    .unwrap()
+                    .get_item(0)
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "second_id"
+            );
+            let rows2 = core.fetchall(py).unwrap();
+            assert_eq!(rows2.bind(py).len(), 1);
+
+            assert!(core.nextset(py).unwrap());
+            assert!(core.description(py).is_none());
+            assert_eq!(core.rowcount(), 4);
+            assert!(core.fetchall(py).unwrap().bind(py).is_empty());
+
+            assert!(!core.nextset(py).unwrap());
+            assert!(core.description(py).is_none());
+            assert_eq!(core.rowcount(), -1);
+            assert!(core.fetchall(py).unwrap().bind(py).is_empty());
+
+            let reset_res = MssqlQueryResult {
+                columns: vec![MssqlColumnMeta {
+                    name: "a".to_string(),
+                    column_type: ColumnType::Int4,
+                }],
+                rows: vec![vec![MssqlCellValue::Int64(1)]],
+                rows_affected: 1,
+                extra_sets: vec![MssqlQueryResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    rows_affected: 2,
+                    extra_sets: Vec::new(),
+                }],
+            };
+            MssqlCursorCore::install_query_result(&core.state, py, reset_res).unwrap();
+            MssqlCursorCore::install_many_result(&core.state, 5);
+            assert_eq!(core.rowcount(), 5);
+            assert!(!core.nextset(py).unwrap());
+
+            core.close();
+            let err = core.nextset(py).unwrap_err();
+            assert_eq!(
+                err.get_type(py).name().unwrap().to_str().unwrap(),
+                "InterfaceError"
+            );
         });
     }
 }

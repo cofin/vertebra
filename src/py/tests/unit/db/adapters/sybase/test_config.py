@@ -246,3 +246,29 @@ def test_sybase_config_accepts_broker_with_zero_upward_imports() -> None:
         node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module is not None
     ] + [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
     assert not any(mod.startswith("vertebra.extensions") for mod in imports)
+
+
+@pytest.mark.parametrize(
+    "bad_database",
+    [
+        "db]injection",
+        "bad]db",
+        "]leading",
+        "trailing]",
+    ],
+)
+def test_sybase_config_rejects_closing_bracket_across_entry_points(bad_database: str) -> None:
+    """SybaseConfig rejects closing brackets in database names across constructor, from_url, and for_database."""
+    with pytest.raises(ImproperConfigurationError):
+        SybaseConfig(database=bad_database)
+
+    with pytest.raises(ImproperConfigurationError):
+        SybaseConfig.from_url(f"sybase://sa:pw@db.local/{bad_database}")
+
+    encoded_db = bad_database.replace("]", "%5D")
+    with pytest.raises(ImproperConfigurationError):
+        SybaseConfig.from_url(f"sybase://sa:pw@db.local/{encoded_db}")
+
+    base = SybaseConfig.from_url("sybase://sa:pw@db.local/master")
+    with pytest.raises(ImproperConfigurationError):
+        base.for_database(bad_database)

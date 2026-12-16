@@ -29,6 +29,7 @@ pub struct MssqlClient {
     routing_destination: StdMutex<Option<(String, u16)>>,
     in_transaction: AtomicBool,
     closed: AtomicBool,
+    reset_pending: AtomicBool,
 }
 
 impl MssqlClient {
@@ -48,6 +49,7 @@ impl MssqlClient {
             routing_destination: StdMutex::new(None),
             in_transaction: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            reset_pending: AtomicBool::new(false),
         })
     }
 
@@ -106,6 +108,11 @@ impl MssqlClient {
                     *cancel_guard = Some(fresh.mssql_cancel_handle());
                 }
                 *guard = Some(fresh);
+                self.reset_pending.store(false, Ordering::Release);
+            } else if self.reset_pending.swap(false, Ordering::AcqRel)
+                && let Some(sess) = guard.as_mut()
+            {
+                sess.mark_reset_pending();
             }
             let sess = guard.as_mut().expect("session initialized");
             if let Ok(mut cancel_guard) = self.active_cancel.lock() {
@@ -135,6 +142,27 @@ impl MssqlClient {
         self.with_session(|_| Box::pin(async { Ok(()) })).await
     }
 
+    /// Arm TDS `RESETCONNECTION` (`0x08`) on the next wire request and clear tracked transaction state.
+    pub async fn reset_session(&self) -> Result<(), MssqlError> {
+        self.ensure_open()?;
+        let mut guard = self.session.lock().await;
+        if let Some(sess) = guard.as_mut() {
+            if sess.is_broken() {
+                *guard = None;
+                self.in_transaction.store(false, Ordering::Release);
+                self.reset_pending.store(true, Ordering::Release);
+            } else {
+                sess.reset_session().await?;
+                self.in_transaction.store(false, Ordering::Release);
+                self.reset_pending.store(false, Ordering::Release);
+            }
+        } else {
+            self.in_transaction.store(false, Ordering::Release);
+            self.reset_pending.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// Trigger out-of-band TDS `ATTENTION` cancellation on the active session.
     pub async fn cancel(&self) -> Result<(), MssqlError> {
         let handle_opt = self
@@ -157,6 +185,7 @@ impl MssqlClient {
     pub async fn close(&self) -> Result<(), MssqlError> {
         self.closed.store(true, Ordering::Release);
         self.in_transaction.store(false, Ordering::Release);
+        self.reset_pending.store(false, Ordering::Release);
         let mut guard = self.session.lock().await;
         if let Some(sess) = guard.take() {
             let _ = sess.close().await;
@@ -376,4 +405,33 @@ const fn _assert_client_send_sync() {
     const fn check<T: Send + Sync>() {}
     check::<MssqlClient>();
     check::<MssqlErrorKind>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reset_session_sets_deferred_flag_and_rejects_closed_client() {
+        let mut cfg = MssqlClientConfig::default();
+        cfg.host = "127.0.0.1".to_string();
+        cfg.port = Some(1433);
+        let client = MssqlClient::new(cfg).expect("valid config");
+        client.in_transaction.store(true, Ordering::Release);
+
+        client
+            .reset_session()
+            .await
+            .expect("disconnected reset succeeds");
+        assert!(!client.in_transaction());
+        assert!(client.reset_pending.load(Ordering::Acquire));
+
+        client.close().await.expect("close succeeds");
+        assert!(!client.reset_pending.load(Ordering::Acquire));
+        let err = client
+            .reset_session()
+            .await
+            .expect_err("closed client must fail reset");
+        assert_eq!(err.kind, MssqlErrorKind::Interface);
+    }
 }

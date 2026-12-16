@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from vertebra._vertebra import NotSupportedError
 from vertebra.db.adapters.mongodb.config import MongoDBConfig
 from vertebra.db.adapters.mongodb.core import (
     adapt_oidc_callback,
@@ -169,3 +170,90 @@ def test_load_native_mongodb_raises_missing_dependency(monkeypatch: pytest.Monke
 def test_is_mongodb_auth_error(exc: BaseException, expected: bool) -> None:
     """is_mongodb_auth_error detects MongoDB authentication and authorization failures."""
     assert is_mongodb_auth_error(exc) is expected
+
+
+@pytest.mark.parametrize("client_name", ["SyncMongoDBClient", "AsyncMongoDBClient"])
+@pytest.mark.parametrize(
+    "canonicalize_mode",
+    [None, "none", "forward", "forwardAndReverse", "true", "false"],
+    ids=["default", "none", "forward", "forwardAndReverse", "true", "false"],
+)
+def test_native_clients_accept_gssapi_kwargs_and_positional_args(
+    client_name: str,
+    canonicalize_mode: str | None,
+) -> None:
+    """SyncMongoDBClient and AsyncMongoDBClient accept GSSAPI kwargs while preserving positional callers."""
+    native = load_native_mongodb()
+    client_cls = getattr(native, client_name)
+
+    client_kw = client_cls(
+        "mongodb://127.0.0.1:27017/app",
+        gssapi_service_name="mongodb",
+        gssapi_service_realm="EXAMPLE.COM",
+        gssapi_canonicalize_host_name=canonicalize_mode,
+    )
+    assert client_kw.closed is False
+
+    client_pos = client_cls("mongodb://127.0.0.1:27017/app", "app")
+    assert client_pos.closed is False
+
+
+@pytest.mark.parametrize("client_name", ["SyncMongoDBClient", "AsyncMongoDBClient"])
+@pytest.mark.parametrize(
+    "bad_mode",
+    ["invalid", "", "yes"],
+    ids=["unknown", "empty", "yes"],
+)
+def test_native_clients_reject_invalid_gssapi_canonicalize_mode(
+    client_name: str,
+    bad_mode: str,
+) -> None:
+    """SyncMongoDBClient and AsyncMongoDBClient reject unsupported gssapi_canonicalize_host_name values."""
+    native = load_native_mongodb()
+    client_cls = getattr(native, client_name)
+
+    with pytest.raises(ImproperConfigurationError):
+        client_cls(
+            "mongodb://127.0.0.1:27017/app",
+            gssapi_canonicalize_host_name=bad_mode,
+        )
+
+
+@pytest.mark.parametrize("client_name", ["SyncMongoDBClient", "AsyncMongoDBClient"])
+def test_native_clients_reject_gssapi_options_with_non_gssapi_mechanism(client_name: str) -> None:
+    """SyncMongoDBClient and AsyncMongoDBClient reject gssapi_* options when auth_mechanism is not GSSAPI."""
+    native = load_native_mongodb()
+    client_cls = getattr(native, client_name)
+
+    with pytest.raises(ImproperConfigurationError, match="gssapi_"):
+        client_cls(
+            "mongodb://127.0.0.1:27017/app",
+            auth_mechanism="SCRAM-SHA-256",
+            gssapi_service_name="mongodb",
+        )
+
+
+@pytest.mark.parametrize("client_name", ["SyncMongoDBClient", "AsyncMongoDBClient"])
+def test_native_clients_gssapi_auth_mechanism_feature_gate(client_name: str) -> None:
+    """SyncMongoDBClient and AsyncMongoDBClient gate auth_mechanism='GSSAPI' on GSSAPI_AUTH_COMPILED."""
+    native = load_native_mongodb()
+    client_cls = getattr(native, client_name)
+
+    if native.GSSAPI_AUTH_COMPILED:
+        client = client_cls(
+            "mongodb://127.0.0.1:27017/app",
+            auth_mechanism="GSSAPI",
+            gssapi_service_name="mongodb",
+            gssapi_service_realm="EXAMPLE.COM",
+            gssapi_canonicalize_host_name="forward",
+        )
+        assert client.closed is False
+    else:
+        with pytest.raises(NotSupportedError, match="gssapi-auth"):
+            client_cls(
+                "mongodb://127.0.0.1:27017/app",
+                auth_mechanism="GSSAPI",
+                gssapi_service_name="mongodb",
+                gssapi_service_realm="EXAMPLE.COM",
+                gssapi_canonicalize_host_name="forward",
+            )

@@ -31,6 +31,7 @@ __all__ = (
     "missing_index_ddls",
     "resolve_json_init",
     "resolve_mssql_json_codecs",
+    "resolve_vector_config",
 )
 
 MSSQL_ADK_DIALECT: Final = ADKSQLDialect("qmark", limit_style="tsql_offset_fetch", metadata_key_column="[key]")
@@ -43,8 +44,44 @@ MSSQL_ADK_EXTENSION_OPTIONS: Final[frozenset[str]] = frozenset(
         "memory_retention_days",
         "native_json",
         "use_fts",
+        "vector_dimensions",
+        "vector_distance_type",
     }
 )
+_MAX_VECTOR_DIMENSIONS: Final[int] = 1998
+_VECTOR_DISTANCE_TYPES: Final[frozenset[str]] = frozenset({"cosine", "euclidean", "dot"})
+
+
+def resolve_vector_config(config: Any) -> tuple[int | None, str]:
+    """Resolve and validate ``(vector_dimensions, vector_distance_type)`` from ADK config."""
+    adk_cfg = adk_settings(config)
+    raw_dimensions = adk_cfg.get("vector_dimensions")
+    dimensions: int | None = None
+    if raw_dimensions is not None:
+        if (
+            isinstance(raw_dimensions, bool)
+            or not isinstance(raw_dimensions, int)
+            or raw_dimensions <= 0
+            or raw_dimensions > _MAX_VECTOR_DIMENSIONS
+        ):
+            msg = (
+                f"MSSQL ADK vector_dimensions must be an integer between 1 and {_MAX_VECTOR_DIMENSIONS}, "
+                f"got {raw_dimensions!r}"
+            )
+            raise ImproperConfigurationError(msg)
+        dimensions = raw_dimensions
+
+    raw_metric = adk_cfg.get("vector_distance_type")
+    if raw_metric is None:
+        return dimensions, "cosine"
+    if not isinstance(raw_metric, str) or not raw_metric.strip():
+        msg = f"Unsupported MSSQL ADK vector_distance_type: {raw_metric!r}; expected 'cosine', 'euclidean', or 'dot'"
+        raise ImproperConfigurationError(msg)
+    normalized_metric = raw_metric.strip().lower()
+    if normalized_metric not in _VECTOR_DISTANCE_TYPES:
+        msg = f"Unsupported MSSQL ADK vector_distance_type: {raw_metric!r}; expected 'cosine', 'euclidean', or 'dot'"
+        raise ImproperConfigurationError(msg)
+    return dimensions, normalized_metric
 
 
 def resolve_json_init(config: Any) -> tuple[bool | None, str | None]:

@@ -331,6 +331,7 @@ mod tests {
                 ],
             ],
             rows_affected: 2,
+            extra_sets: Vec::new(),
         };
 
         let (shm_name, byte_len, row_count, region) =

@@ -79,6 +79,12 @@ impl TryFrom<u8> for TMessageType {
     }
 }
 
+/// Validate that a Thrift element or payload length fits in signed 32 bits.
+pub fn checked_i32_len(len: usize, kind: &str) -> Result<i32, DatabricksError> {
+    i32::try_from(len)
+        .map_err(|_| DatabricksError::Codec(format!("Thrift {kind} length {len} exceeds i32::MAX")))
+}
+
 /// Strict `TBinaryProtocol` writer over an owned byte buffer.
 #[derive(Clone, Debug, Default)]
 pub struct BinaryWriter {
@@ -113,11 +119,19 @@ impl BinaryWriter {
     }
 
     /// Write a strict `TBinaryProtocol` message header (`VERSION_1 | msg_type`).
-    pub fn write_message_begin(&mut self, name: &str, msg_type: TMessageType, seq_id: i32) {
+    pub fn write_message_begin(
+        &mut self,
+        name: &str,
+        msg_type: TMessageType,
+        seq_id: i32,
+    ) -> Result<(), DatabricksError> {
+        let len = checked_i32_len(name.len(), "binary")?;
         let header = VERSION_1 | u32::from(msg_type as u8);
         self.buf.extend_from_slice(&header.to_be_bytes());
-        self.write_string(name);
+        self.write_i32(len);
+        self.buf.extend_from_slice(name.as_bytes());
         self.write_i32(seq_id);
+        Ok(())
     }
 
     /// Write a struct field header `(ttype, field_id)`.
@@ -162,30 +176,38 @@ impl BinaryWriter {
     }
 
     /// Write a length-prefixed binary payload.
-    pub fn write_bytes(&mut self, data: &[u8]) {
-        let len = i32::try_from(data.len()).expect("Thrift binary payload fits in i32");
+    pub fn write_bytes(&mut self, data: &[u8]) -> Result<(), DatabricksError> {
+        let len = checked_i32_len(data.len(), "binary")?;
         self.write_i32(len);
         self.buf.extend_from_slice(data);
+        Ok(())
     }
 
     /// Write a length-prefixed UTF-8 string.
-    pub fn write_string(&mut self, value: &str) {
-        self.write_bytes(value.as_bytes());
+    pub fn write_string(&mut self, value: &str) -> Result<(), DatabricksError> {
+        self.write_bytes(value.as_bytes())
     }
 
     /// Write a list header `(element_type, len)`.
-    pub fn write_list_begin(&mut self, elem: TType, len: usize) {
-        let count = i32::try_from(len).expect("Thrift list length fits in i32");
+    pub fn write_list_begin(&mut self, elem: TType, len: usize) -> Result<(), DatabricksError> {
+        let count = checked_i32_len(len, "list")?;
         self.buf.push(elem as u8);
         self.write_i32(count);
+        Ok(())
     }
 
     /// Write a map header `(key_type, val_type, len)`.
-    pub fn write_map_begin(&mut self, key: TType, val: TType, len: usize) {
-        let count = i32::try_from(len).expect("Thrift map length fits in i32");
+    pub fn write_map_begin(
+        &mut self,
+        key: TType,
+        val: TType,
+        len: usize,
+    ) -> Result<(), DatabricksError> {
+        let count = checked_i32_len(len, "map")?;
         self.buf.push(key as u8);
         self.buf.push(val as u8);
         self.write_i32(count);
+        Ok(())
     }
 }
 
@@ -476,7 +498,8 @@ mod tests {
     #[test]
     fn round_trips_message_header_and_all_primitives_and_containers() {
         let mut w = BinaryWriter::new();
-        w.write_message_begin("ExecuteStatement", TMessageType::Call, 42);
+        w.write_message_begin("ExecuteStatement", TMessageType::Call, 42)
+            .unwrap();
 
         w.write_field_begin(TType::Bool, 1);
         w.write_bool(true);
@@ -491,20 +514,20 @@ mod tests {
         w.write_field_begin(TType::Double, 6);
         w.write_double(3.5);
         w.write_field_begin(TType::String, 7);
-        w.write_string("hello");
+        w.write_string("hello").unwrap();
         w.write_field_begin(TType::String, 8);
-        w.write_bytes(&[0xde, 0xad, 0xbe, 0xef]);
+        w.write_bytes(&[0xde, 0xad, 0xbe, 0xef]).unwrap();
         w.write_field_begin(TType::List, 9);
-        w.write_list_begin(TType::I32, 2);
+        w.write_list_begin(TType::I32, 2).unwrap();
         w.write_i32(10);
         w.write_i32(20);
         w.write_field_begin(TType::Map, 10);
-        w.write_map_begin(TType::String, TType::I64, 1);
-        w.write_string("k");
+        w.write_map_begin(TType::String, TType::I64, 1).unwrap();
+        w.write_string("k").unwrap();
         w.write_i64(99);
         w.write_field_begin(TType::Struct, 11);
         w.write_field_begin(TType::String, 1);
-        w.write_string("nested");
+        w.write_string("nested").unwrap();
         w.write_field_stop();
         w.write_field_stop();
 
@@ -552,11 +575,11 @@ mod tests {
         let mut w = BinaryWriter::new();
         w.write_field_begin(TType::Struct, 99);
         w.write_field_begin(TType::List, 1);
-        w.write_list_begin(TType::String, 2);
-        w.write_string("a");
-        w.write_string("b");
+        w.write_list_begin(TType::String, 2).unwrap();
+        w.write_string("a").unwrap();
+        w.write_string("b").unwrap();
         w.write_field_begin(TType::Map, 2);
-        w.write_map_begin(TType::I32, TType::Bool, 1);
+        w.write_map_begin(TType::I32, TType::Bool, 1).unwrap();
         w.write_i32(7);
         w.write_bool(false);
         w.write_field_stop();
@@ -585,7 +608,7 @@ mod tests {
         ));
 
         let mut non_strict = BinaryWriter::new();
-        non_strict.write_string("OpenSession");
+        non_strict.write_string("OpenSession").unwrap();
         let non_strict_bytes = non_strict.into_bytes();
         let mut ns_reader = BinaryReader::new(&non_strict_bytes);
         assert!(matches!(
@@ -627,9 +650,10 @@ mod tests {
     #[test]
     fn decodes_application_exception_reply_into_thrift_error() {
         let mut w = BinaryWriter::new();
-        w.write_message_begin("ExecuteStatement", TMessageType::Exception, 9);
+        w.write_message_begin("ExecuteStatement", TMessageType::Exception, 9)
+            .unwrap();
         w.write_field_begin(TType::String, 1);
-        w.write_string("unknown method ExecuteStatement");
+        w.write_string("unknown method ExecuteStatement").unwrap();
         w.write_field_begin(TType::I32, 2);
         w.write_i32(1);
         w.write_field_stop();
@@ -658,5 +682,41 @@ mod tests {
             r2.read_application_exception().unwrap(),
             "unknown method ExecuteStatement"
         );
+    }
+
+    #[test]
+    fn checked_i32_len_and_writer_reject_lengths_exceeding_i32_max() {
+        assert_eq!(checked_i32_len(0, "list").unwrap(), 0);
+        assert_eq!(
+            checked_i32_len(i32::MAX as usize, "binary").unwrap(),
+            i32::MAX
+        );
+
+        let too_long = (i32::MAX as usize) + 1;
+        for kind in ["binary", "list", "map"] {
+            let err = checked_i32_len(too_long, kind).expect_err("must reject > i32::MAX");
+            match err {
+                DatabricksError::Codec(msg) => {
+                    assert!(msg.contains(kind));
+                    assert!(msg.contains("exceeds i32::MAX"));
+                }
+                other => panic!("expected Codec error, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            checked_i32_len(usize::MAX, "map"),
+            Err(DatabricksError::Codec(_))
+        ));
+
+        let mut w = BinaryWriter::new();
+        assert!(matches!(
+            w.write_list_begin(TType::I32, too_long),
+            Err(DatabricksError::Codec(_))
+        ));
+        assert!(matches!(
+            w.write_map_begin(TType::String, TType::String, too_long),
+            Err(DatabricksError::Codec(_))
+        ));
+        assert!(w.as_slice().is_empty());
     }
 }

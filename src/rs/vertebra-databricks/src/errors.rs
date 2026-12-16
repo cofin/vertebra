@@ -159,6 +159,11 @@ fn classify_sqlstate<'a>(
         Some((&types.data, false))
     } else if code.starts_with("23") {
         Some((&types.integrity, false))
+    } else if code == "57014"
+        || code.eq_ignore_ascii_case("HYT00")
+        || code.eq_ignore_ascii_case("HYT01")
+    {
+        Some((&types.operational, true))
     } else {
         None
     }
@@ -546,6 +551,26 @@ mod tests {
                 },
             );
             assert!(thrift_other.is_instance(py, types.database.bind(py)));
+
+            for timeout_state in ["57014", "HYT00", "HYT01", "hyt00"] {
+                let thrift_timeout = databricks_error_to_py(
+                    py,
+                    DatabricksError::Thrift {
+                        message: "thrift sqlstate timeout".into(),
+                        sqlstate: Some(timeout_state.into()),
+                        error_code: None,
+                    },
+                );
+                assert!(thrift_timeout.is_instance(py, types.operational.bind(py)));
+                assert!(
+                    thrift_timeout
+                        .value(py)
+                        .getattr("is_transient")
+                        .unwrap()
+                        .extract::<bool>()
+                        .unwrap()
+                );
+            }
 
             let cancelled =
                 databricks_error_to_py(py, DatabricksError::Cancelled("aborted".into()));

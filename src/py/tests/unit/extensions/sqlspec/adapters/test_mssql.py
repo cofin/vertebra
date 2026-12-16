@@ -28,6 +28,7 @@ from tests.unit.extensions.sqlspec.adapters._doubles import (
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
 from vertebra.db.dbapi import AsyncDBAPIConnection, SyncDBAPIConnection
+from vertebra.db.rls import TenantPredicate, TenantScopeConfig
 from vertebra.extensions.sqlspec.adapters.mssql import (
     AzureEntraTokenProvider as SQLSpecMSSQLAzureEntraTokenProvider,
 )
@@ -59,7 +60,15 @@ from vertebra.extensions.sqlspec.adapters.mssql.adk import (
     MSSQLSyncADKMemoryStore,
     MSSQLSyncADKStore,
 )
-from vertebra.extensions.sqlspec.adapters.mssql.core import build_mssql_scope_where, quote_bracket_identifier
+from vertebra.extensions.sqlspec.adapters.mssql.adk._common import resolve_vector_config
+from vertebra.extensions.sqlspec.adapters.mssql.core import (
+    build_mssql_scope_where,
+    build_session_context_sql,
+    build_tenant_predicate_sql,
+    mssql_vector_distance_sql,
+    mssql_vector_literal,
+    quote_bracket_identifier,
+)
 from vertebra.storage import ArtifactReference
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 
@@ -1487,13 +1496,22 @@ def test_mssql_sqlspec_param_typeddict_keys_are_not_rejected_as_unknown(param_ke
     ("bad_params", "expected_match"),
     [
         ({"authentication": "ActiveDirectoryPassword"}, "ActiveDirectoryPassword"),
-        ({"authentication": "ActiveDirectoryServicePrincipal"}, "AzureEntraTokenProvider"),
-        ({"fedauth": "ActiveDirectoryDefault"}, "AzureEntraTokenProvider"),
-        ({"client_id": "cid", "client_secret": "csec"}, "AzureEntraTokenProvider"),
+        ({"fedauth": "ActiveDirectoryPassword"}, "ActiveDirectoryPassword"),
         (
             {"connection_string": "Server=db.internal;Authentication=ActiveDirectoryPassword;"},
             "AzureEntraTokenProvider",
         ),
+        (
+            {"connection_string": "Server=db.internal;FedAuth=ActiveDirectoryPassword;"},
+            "ActiveDirectoryPassword",
+        ),
+        ({"authentication": "UnsupportedMode"}, "Unsupported MSSQL authentication"),
+        ({"fedauth": "UnknownFedAuth"}, "Unsupported MSSQL fedauth"),
+        (
+            {"authentication": "ActiveDirectoryDefault", "fedauth": "ActiveDirectoryServicePrincipal"},
+            "Conflicting MSSQL",
+        ),
+        ({"authentication": "SqlPassword", "client_id": "cid"}, "SqlPassword"),
         ({"pool_recycle": 300}, "pool_recycle"),
         ({"unknown_mssql_opt": True}, "unknown_mssql_opt"),
         ({"extra": {"unsupported_nested": 1}}, "unsupported_nested"),
@@ -1504,12 +1522,184 @@ def test_mssql_sqlspec_rejects_unsupported_and_entra_params(
     bad_params: dict[str, Any],
     expected_match: str,
 ) -> None:
-    """`MSSQLSyncConfig` and `MSSQLAsyncConfig` fail loudly on unsupported and raw Entra/ROPC keys."""
+    """`MSSQLSyncConfig` and `MSSQLAsyncConfig` fail loudly on unsupported and Entra ROPC keys."""
     with pytest.raises(ImproperConfigurationError, match=expected_match):
         config_cls(
             connection_config={"host": "127.0.0.1", "database": "master", **bad_params},
             share_pool=False,
         )
+
+
+@pytest.mark.parametrize("config_cls", [MSSQLSyncConfig, MSSQLAsyncConfig])
+@pytest.mark.parametrize(
+    ("entra_params", "expected_provider_attrs", "expected_aad_token"),
+    [
+        (
+            {
+                "client_id": "cid-placeholder",
+                "client_secret": "test-token-placeholder",
+                "tenant_id": "contoso.onmicrosoft.com",
+            },
+            {
+                "client_id": "cid-placeholder",
+                "client_secret": "test-token-placeholder",
+                "tenant_id": "contoso.onmicrosoft.com",
+            },
+            None,
+        ),
+        (
+            {"fedauth": "ActiveDirectoryDefault"},
+            {"scope": "https://database.windows.net/.default"},
+            None,
+        ),
+        (
+            {
+                "authentication": "ActiveDirectoryServicePrincipal",
+                "client_id": "sp-client",
+                "client_secret": "test-token-placeholder",
+                "tenant_id": "contoso.onmicrosoft.com",
+                "authority_host": "https://login.microsoftonline.com",
+                "scope": "https://custom.database.windows.net/.default",
+            },
+            {
+                "client_id": "sp-client",
+                "tenant_id": "contoso.onmicrosoft.com",
+                "authority_host": "https://login.microsoftonline.com",
+                "scope": "https://custom.database.windows.net/.default",
+            },
+            None,
+        ),
+        (
+            {
+                "authentication": "ActiveDirectoryWorkloadIdentity",
+                "client_id": "wi-client",
+                "tenant_id": "contoso.onmicrosoft.com",
+                "federated_token_file": "/var/run/secrets/azure/tokens/azure-identity-token",
+            },
+            {
+                "client_id": "wi-client",
+                "tenant_id": "contoso.onmicrosoft.com",
+                "federated_token_file": "/var/run/secrets/azure/tokens/azure-identity-token",
+            },
+            None,
+        ),
+        (
+            {
+                "fedauth": "ActiveDirectoryManagedIdentity",
+                "imds_endpoint": "http://169.254.169.254/metadata/identity/oauth2/token",
+                "token_endpoint": "https://login.microsoftonline.com/contoso/oauth2/v2.0/token",
+            },
+            {
+                "imds_endpoint": "http://169.254.169.254/metadata/identity/oauth2/token",
+                "token_endpoint": "https://login.microsoftonline.com/contoso/oauth2/v2.0/token",
+            },
+            None,
+        ),
+        (
+            {"authentication": "ActiveDirectoryInteractive"},
+            {"scope": "https://database.windows.net/.default"},
+            None,
+        ),
+        (
+            {
+                "connection_string": (
+                    "Server=127.0.0.1;Database=master;"
+                    "Authentication=ActiveDirectoryServicePrincipal;"
+                    "tenant_id=contoso.onmicrosoft.com;client_id=odbc-client;"
+                    "client_secret=test-token-placeholder;"
+                )
+            },
+            {"tenant_id": "contoso.onmicrosoft.com", "client_id": "odbc-client"},
+            None,
+        ),
+        (
+            {"access_token": "test-token-placeholder"},
+            None,
+            "test-token-placeholder",
+        ),
+        (
+            {"aad_token": "test-token-placeholder"},
+            None,
+            "test-token-placeholder",
+        ),
+        (
+            {"connection_string": "Server=127.0.0.1;Database=master;access_token=test-token-placeholder;"},
+            None,
+            "test-token-placeholder",
+        ),
+    ],
+)
+def test_mssql_sqlspec_forwards_non_ropc_entra_params(
+    config_cls: type[Any],
+    entra_params: dict[str, Any],
+    expected_provider_attrs: dict[str, Any] | None,
+    expected_aad_token: str | None,
+) -> None:
+    """`MSSQLSyncConfig` and `MSSQLAsyncConfig` forward non-ROPC Entra params and `access_token`."""
+    cfg = config_cls(
+        connection_config={"host": "127.0.0.1", "database": "master", **entra_params},
+        share_pool=False,
+    )
+    driver_cfg = cfg.driver_config
+    assert driver_cfg.aad_token == expected_aad_token
+    if expected_provider_attrs is None:
+        assert driver_cfg.token_provider is None
+    else:
+        assert isinstance(driver_cfg.token_provider, SQLSpecMSSQLAzureEntraTokenProvider)
+        for attr, expected_val in expected_provider_attrs.items():
+            assert getattr(driver_cfg.token_provider, attr) == expected_val
+
+
+def test_mssql_sqlspec_explicit_token_provider_takes_precedence() -> None:
+    """Explicit `token_provider` is preserved without synthesis or `access_token` fallback."""
+    explicit = SQLSpecMSSQLAzureEntraTokenProvider(
+        fetcher=lambda _scope: ("test-token-placeholder", 9999.0),
+    )
+    cfg = build_mssql_connection_config(
+        connection_config={
+            "host": "127.0.0.1",
+            "database": "master",
+            "token_provider": explicit,
+            "access_token": "test-token-placeholder-ignored",
+            "client_id": "cid-ignored",
+        }
+    )
+    assert cfg.token_provider == explicit.with_default_scope("https://database.windows.net/.default")
+    assert cfg.aad_token is None
+
+
+@pytest.mark.parametrize(
+    "ca_pem_value",
+    [
+        "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n",
+        b"-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n",
+    ],
+)
+@pytest.mark.parametrize("via", ["connection_config", "overrides", "sync_config", "async_config"])
+def test_mssql_sqlspec_forwards_ca_pem(ca_pem_value: str | bytes, via: str) -> None:
+    """`build_connection_config` and SQLSpec MSSQL configs forward `str` and `bytes` `ca_pem`."""
+    expected_bytes = ca_pem_value.encode("utf-8") if isinstance(ca_pem_value, str) else ca_pem_value
+    if via == "connection_config":
+        cfg = build_mssql_connection_config(
+            connection_config={"host": "127.0.0.1", "database": "master", "ca_pem": ca_pem_value}
+        )
+    elif via == "overrides":
+        cfg = build_mssql_connection_config(
+            connection_config={"host": "127.0.0.1", "database": "master"},
+            overrides={"ca_pem": ca_pem_value},
+        )
+    elif via == "sync_config":
+        cfg = MSSQLSyncConfig(
+            connection_config={"host": "127.0.0.1", "database": "master", "ca_pem": ca_pem_value},
+            share_pool=False,
+        ).driver_config
+    else:
+        cfg = MSSQLAsyncConfig(
+            connection_config={"host": "127.0.0.1", "database": "master", "ca_pem": ca_pem_value},
+            share_pool=False,
+        ).driver_config
+
+    assert cfg.ca_pem == expected_bytes
 
 
 @pytest.mark.anyio
@@ -1587,3 +1777,400 @@ async def test_mssql_adk_upsert_app_and_user_state_placeholder_parity_and_round_
     assert await astore.get_user_state("app-1", "user-1") == {"lang": "en"}
     await astore.upsert_user_state("app-1", "user-1", {"lang": "de"})
     assert await astore.get_user_state("app-1", "user-1") == {"lang": "de"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
+async def test_mssql_driver_apply_tenant_predicate(is_async_mode: bool) -> None:
+    """MSSQL sync and async drivers bind sp_set_session_context and return the tenant predicate."""
+    scope = TenantScopeConfig(
+        setting_name="tenant_ctx",
+        tenant_column="org_id",
+        parameter_cast="UNIQUEIDENTIFIER",
+    )
+    default_predicate = TenantPredicate(tenant_value="tenant-42")
+    scoped_predicate = TenantPredicate(table_alias="o", tenant_value="org-9", config=scope)
+    bad_predicate = TenantPredicate(tenant_value="tenant-x", config=TenantScopeConfig(setting_name="bad\x00key"))
+
+    if not is_async_mode:
+        conn = RecordingSyncConn()
+        driver = MSSQLSyncDriver(conn)
+        assert driver.apply_tenant_predicate(default_predicate) == "tenant_id = ?"
+        assert driver.apply_tenant_predicate(scoped_predicate) == "o.org_id = CAST(? AS UNIQUEIDENTIFIER)"
+        assert conn.calls == [
+            (
+                "execute",
+                "EXEC sys.sp_set_session_context @key = ?, @value = ?, @read_only = ?",
+                ("app.tenant_id", "tenant-42", 1),
+            ),
+            (
+                "execute",
+                "EXEC sys.sp_set_session_context @key = ?, @value = ?, @read_only = ?",
+                ("tenant_ctx", "org-9", 1),
+            ),
+        ]
+        with pytest.raises(ImproperConfigurationError):
+            driver.apply_tenant_predicate(bad_predicate)
+        assert len(conn.calls) == 2
+        return
+
+    aconn = RecordingAsyncConn()
+    adriver = MSSQLAsyncDriver(aconn)
+    assert await adriver.apply_tenant_predicate(default_predicate) == "tenant_id = ?"
+    assert await adriver.apply_tenant_predicate(scoped_predicate) == "o.org_id = CAST(? AS UNIQUEIDENTIFIER)"
+    assert aconn.calls == [
+        (
+            "execute",
+            "EXEC sys.sp_set_session_context @key = ?, @value = ?, @read_only = ?",
+            ("app.tenant_id", "tenant-42", 1),
+        ),
+        (
+            "execute",
+            "EXEC sys.sp_set_session_context @key = ?, @value = ?, @read_only = ?",
+            ("tenant_ctx", "org-9", 1),
+        ),
+    ]
+    with pytest.raises(ImproperConfigurationError):
+        await adriver.apply_tenant_predicate(bad_predicate)
+    assert len(aconn.calls) == 2
+
+
+def test_mssql_session_context_and_tenant_predicate_helpers() -> None:
+    """Verify build_session_context_sql and build_tenant_predicate_sql validation and rendering."""
+    scope = TenantScopeConfig(
+        setting_name="app'tenant",
+        tenant_column="org_id",
+        parameter_cast="UNIQUEIDENTIFIER",
+    )
+    sql, binds = build_session_context_sql("t-1", scope, read_only=False)
+    assert sql == "EXEC sys.sp_set_session_context @key = ?, @value = ?, @read_only = ?"
+    assert binds == ("app'tenant", "t-1", 0)
+
+    predicate = TenantPredicate(table_alias="o", tenant_value="t-1", config=scope)
+    assert build_tenant_predicate_sql(predicate, placeholder="@P1") == "o.org_id = CAST(@P1 AS UNIQUEIDENTIFIER)"
+    assert (
+        build_tenant_predicate_sql(predicate, use_session_context=True)
+        == "o.org_id = CAST(SESSION_CONTEXT(N'app''tenant') AS UNIQUEIDENTIFIER)"
+    )
+    plain = TenantPredicate(tenant_value="t-1")
+    assert (
+        build_tenant_predicate_sql(plain, use_session_context=True) == "tenant_id = SESSION_CONTEXT(N'app.tenant_id')"
+    )
+
+
+@pytest.mark.parametrize("bad_key", ["", "   ", "k" * 129, "bad\x00key"])
+def test_mssql_session_context_rejects_invalid_setting_name(bad_key: str) -> None:
+    """Reject empty, whitespace, oversized, and NUL-byte session context keys."""
+    scope = TenantScopeConfig(setting_name=bad_key)
+    with pytest.raises(ImproperConfigurationError):
+        build_session_context_sql("tenant-1", scope)
+    with pytest.raises(ImproperConfigurationError):
+        build_tenant_predicate_sql(TenantPredicate(tenant_value="tenant-1", config=scope), use_session_context=True)
+
+
+@pytest.mark.parametrize(
+    ("embedding", "expected"),
+    [
+        ([1, 2.5, -0.25], "[1.0,2.5,-0.25]"),
+        ((0.0, 1.0), "[0.0,1.0]"),
+    ],
+)
+def test_mssql_vector_literal_formats_finite_vectors(embedding: Any, expected: str) -> None:
+    """Format finite numeric sequences into SQL Server VECTOR JSON array literals."""
+    assert mssql_vector_literal(embedding) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_embedding",
+    [
+        [],
+        (),
+        [float("nan")],
+        [1.0, float("inf")],
+        [float("-inf"), 0.0],
+        [True, 1.0],
+        ["not-a-number"],
+        "123",
+    ],
+)
+def test_mssql_vector_literal_rejects_invalid_vectors(bad_embedding: Any) -> None:
+    """Reject empty, non-finite, boolean, and non-numeric vector inputs."""
+    with pytest.raises(ImproperConfigurationError):
+        mssql_vector_literal(bad_embedding)
+
+
+@pytest.mark.parametrize(
+    ("column", "placeholder", "metric", "dimensions", "expected"),
+    [
+        ("embedding", "?", "cosine", 1536, "VECTOR_DISTANCE('cosine', embedding, CAST(? AS VECTOR(1536)))"),
+        ("m.embedding", "@P1", "euclidean", None, "VECTOR_DISTANCE('euclidean', m.embedding, CAST(@P1 AS VECTOR))"),
+        ("[embedding]", "?", "dot", 3, "VECTOR_DISTANCE('dot', [embedding], CAST(? AS VECTOR(3)))"),
+        ("embedding", ":vec", "COSINE", 4, "VECTOR_DISTANCE('cosine', embedding, CAST(:vec AS VECTOR(4)))"),
+    ],
+)
+def test_mssql_vector_distance_sql_builds_valid_expressions(
+    column: str,
+    placeholder: str,
+    metric: Any,
+    dimensions: int | None,
+    expected: str,
+) -> None:
+    """Emit SQL Server 2025 VECTOR_DISTANCE expressions with optional VECTOR(N) cast."""
+    assert mssql_vector_distance_sql(column, placeholder, metric=metric, dimensions=dimensions) == expected
+
+
+@pytest.mark.parametrize(
+    ("column", "placeholder", "metric", "dimensions"),
+    [
+        ("embedding", "?", "l2", 3),
+        ("embedding", "?", "manhattan", None),
+        ("embedding", "?", "", 3),
+        ("embedding", "?", "cosine'; DROP TABLE t--", 3),
+        ("", "?", "cosine", 3),
+        ("embedding; DROP TABLE t", "?", "cosine", 3),
+        ("embedding", " ", "cosine", 3),
+        ("embedding", "?", "cosine", 0),
+        ("embedding", "?", "cosine", -4),
+        ("embedding", "?", "cosine", True),
+    ],
+)
+def test_mssql_vector_distance_sql_rejects_invalid_inputs(
+    column: str,
+    placeholder: str,
+    metric: Any,
+    dimensions: Any,
+) -> None:
+    """Reject unsupported distance metrics, unsafe column names, empty placeholders, and bad dimensions."""
+    with pytest.raises(ImproperConfigurationError):
+        mssql_vector_distance_sql(column, placeholder, metric=metric, dimensions=dimensions)
+
+
+@pytest.mark.parametrize(
+    ("adk_options", "expected"),
+    [
+        ({}, (None, "cosine")),
+        ({"vector_dimensions": 3}, (3, "cosine")),
+        ({"vector_dimensions": 1998, "vector_distance_type": "COSINE"}, (1998, "cosine")),
+        ({"vector_dimensions": 768, "vector_distance_type": "euclidean"}, (768, "euclidean")),
+        ({"vector_dimensions": 512, "vector_distance_type": "Dot"}, (512, "dot")),
+    ],
+)
+def test_mssql_adk_resolve_vector_config_accepts_valid_options(
+    adk_options: dict[str, Any],
+    expected: tuple[int | None, str],
+) -> None:
+    """Resolve and normalize valid MSSQL ADK vector_dimensions and vector_distance_type options."""
+    cfg = MSSQLSyncConfig(
+        url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
+        extension_config={"adk": adk_options},
+    )
+    assert resolve_vector_config(cfg) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_adk_options",
+    [
+        {"vector_dimensions": True},
+        {"vector_dimensions": False},
+        {"vector_dimensions": 0},
+        {"vector_dimensions": -8},
+        {"vector_dimensions": 1999},
+        {"vector_dimensions": 3.5},
+        {"vector_dimensions": "3"},
+        {"vector_dimensions": 3, "vector_distance_type": "l2"},
+        {"vector_dimensions": 3, "vector_distance_type": ""},
+        {"vector_dimensions": 3, "vector_distance_type": 123},
+    ],
+)
+def test_mssql_adk_resolve_vector_config_rejects_invalid_options(bad_adk_options: dict[str, Any]) -> None:
+    """Reject boolean, out-of-range, and non-integer vector_dimensions or invalid distance metrics."""
+    cfg = MSSQLSyncConfig(
+        url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
+        extension_config={"adk": bad_adk_options},
+    )
+    with pytest.raises(ImproperConfigurationError):
+        resolve_vector_config(cfg)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("distance_type", ["cosine", "euclidean", "dot"])
+async def test_mssql_adk_memory_vector_ddl_insert_and_distance_search(
+    is_async_mode: bool,
+    distance_type: str,
+) -> None:
+    """Verify MSSQL ADK memory VECTOR(N) DDL, CAST(? AS VECTOR(N)) inserts, VECTOR_DISTANCE search, and errors."""
+    now = datetime(2026, 11, 17, 4, 0, tzinfo=UTC)
+    sample_rows = [
+        {
+            "id": "m1",
+            "session_id": "s1",
+            "app_name": "app-a",
+            "user_id": "u1",
+            "scope": "user",
+            "event_id": "e1",
+            "author": "user",
+            "timestamp": now,
+            "content_json": '{"text": "first"}',
+            "content_text": "sqlserver vector memory",
+            "metadata_json": None,
+            "inserted_at": now,
+        }
+    ]
+    entries: Any = [
+        {
+            "id": "m1",
+            "session_id": "s1",
+            "app_name": "app-a",
+            "user_id": "u1",
+            "scope": "user",
+            "event_id": "e1",
+            "author": "user",
+            "timestamp": now,
+            "content_json": {"text": "first"},
+            "content_text": "sqlserver vector memory",
+            "metadata_json": None,
+            "inserted_at": now,
+            "embedding": [0.1, 0.2, 0.3],
+        },
+        {
+            "id": "m2",
+            "session_id": "s1",
+            "app_name": "app-a",
+            "user_id": "u1",
+            "scope": "user",
+            "event_id": "e2",
+            "author": "user",
+            "timestamp": now,
+            "content_json": {"text": "second"},
+            "content_text": "no embedding",
+            "metadata_json": None,
+            "inserted_at": now,
+            "embedding": None,
+        },
+    ]
+
+    def _handler(op: str, sql: str, params: Any) -> Any:
+        _ = params
+        if op == "execute_with_description":
+            if "@@VERSION" in sql or "SERVERPROPERTY" in sql:
+                return [("Microsoft SQL Server 2025 (RTM) - 17.0.1000.0",)], ["version"]
+            if "sys.indexes" in sql:
+                return [], ["table_name", "index_name", "columns", "is_unique", "is_primary"]
+            cols = list(sample_rows[0].keys())
+            return [tuple(r[c] for c in cols) for r in sample_rows], cols
+        if op == "execute_many":
+            return len(params)
+        if op == "execute":
+            return 1
+        return []
+
+    ext_cfg = {
+        "adk": {
+            "memory_table": "sales.adk_memory_vec",
+            "create_schema": True,
+            "vector_dimensions": 3,
+            "vector_distance_type": distance_type,
+        }
+    }
+    expected_distance = f"VECTOR_DISTANCE('{distance_type}', embedding, CAST(? AS VECTOR(3)))"
+
+    if not is_async_mode:
+        conn = _MSSQLADKScriptedConn(_handler)
+        cfg = MSSQLSyncConfig(
+            url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
+            share_pool=False,
+            connection_instance=conn,
+            extension_config=ext_cfg,
+        )
+        mem = MSSQLSyncADKMemoryStore(cfg)
+        mem.create_tables()
+        ddl_sql = next(c[1] for c in conn.calls if "CREATE TABLE [sales].[adk_memory_vec]" in c[1])
+        assert "embedding VECTOR(3) NULL" in ddl_sql
+
+        conn.calls.clear()
+        inserted = mem.insert_memory_entries(entries)
+        assert inserted == 2
+        ins_call = next(c for c in conn.calls if c[0] == "execute_many")
+        assert ", embedding)" in ins_call[1]
+        assert "CAST(? AS VECTOR(3))" in ins_call[1]
+        assert ins_call[1].count("?") == len(ins_call[2][0])
+        assert ins_call[2][0][11] == "[0.1,0.2,0.3]"
+        assert ins_call[2][1][11] is None
+
+        bad_entry: Any = [{**entries[0], "id": "m-bad", "event_id": "e-bad", "embedding": [0.1, 0.2]}]
+        with pytest.raises(ImproperConfigurationError, match="dimension mismatch"):
+            mem.insert_memory_entries(bad_entry)
+
+        conn.calls.clear()
+        hits = mem.search_entries("", "app-a", "u1", limit=5, embedding=[0.2, 0.4, 0.6])
+        assert [h["id"] for h in hits] == ["m1"]
+        vec_call = next(c for c in conn.calls if "VECTOR_DISTANCE" in c[1])
+        assert "SELECT TOP (?)" in vec_call[1]
+        assert "AND embedding IS NOT NULL" in vec_call[1]
+        assert f"ORDER BY {expected_distance} ASC, timestamp DESC" in vec_call[1]
+        assert vec_call[1].count("?") == len(vec_call[2])
+        assert vec_call[2] == [5, "app-a", "u1", "[0.2,0.4,0.6]"]
+
+        with pytest.raises(ImproperConfigurationError, match="dimension mismatch"):
+            mem.search_entries("", "app-a", "u1", embedding=[0.1, 0.2])
+
+        unconfigured_mem = MSSQLSyncADKMemoryStore(
+            MSSQLSyncConfig(
+                url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
+                share_pool=False,
+                connection_instance=conn,
+            )
+        )
+        with pytest.raises(ImproperConfigurationError, match="Vector embeddings are not configured"):
+            unconfigured_mem.search_entries("sqlserver", "app-a", "u1", embedding=[0.1, 0.2, 0.3])
+        return
+
+    aconn = _MSSQLADKAsyncScriptedConn(_handler)
+    acfg = MSSQLAsyncConfig(
+        url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
+        share_pool=False,
+        connection_instance=aconn,
+        extension_config=ext_cfg,
+    )
+    amem = MSSQLAsyncADKMemoryStore(acfg)
+    await amem.create_tables()
+    ddl_sql_a = next(c[1] for c in aconn.calls if "CREATE TABLE [sales].[adk_memory_vec]" in c[1])
+    assert "embedding VECTOR(3) NULL" in ddl_sql_a
+
+    aconn.calls.clear()
+    inserted_a = await amem.insert_memory_entries(entries)
+    assert inserted_a == 2
+    ins_call_a = next(c for c in aconn.calls if c[0] == "execute_many")
+    assert ", embedding)" in ins_call_a[1]
+    assert "CAST(? AS VECTOR(3))" in ins_call_a[1]
+    assert ins_call_a[1].count("?") == len(ins_call_a[2][0])
+    assert ins_call_a[2][0][11] == "[0.1,0.2,0.3]"
+    assert ins_call_a[2][1][11] is None
+
+    bad_entry_a: Any = [{**entries[0], "id": "m-bad", "event_id": "e-bad", "embedding": [0.1, 0.2]}]
+    with pytest.raises(ImproperConfigurationError, match="dimension mismatch"):
+        await amem.insert_memory_entries(bad_entry_a)
+
+    aconn.calls.clear()
+    hits_a = await amem.search_entries("", "app-a", "u1", limit=5, embedding=[0.2, 0.4, 0.6])
+    assert [h["id"] for h in hits_a] == ["m1"]
+    vec_call_a = next(c for c in aconn.calls if "VECTOR_DISTANCE" in c[1])
+    assert "SELECT TOP (?)" in vec_call_a[1]
+    assert "AND embedding IS NOT NULL" in vec_call_a[1]
+    assert f"ORDER BY {expected_distance} ASC, timestamp DESC" in vec_call_a[1]
+    assert vec_call_a[1].count("?") == len(vec_call_a[2])
+    assert vec_call_a[2] == [5, "app-a", "u1", "[0.2,0.4,0.6]"]
+
+    with pytest.raises(ImproperConfigurationError, match="dimension mismatch"):
+        await amem.search_entries("", "app-a", "u1", embedding=[0.1, 0.2])
+
+    unconfigured_amem = MSSQLAsyncADKMemoryStore(
+        MSSQLAsyncConfig(
+            url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
+            share_pool=False,
+            connection_instance=aconn,
+        )
+    )
+    with pytest.raises(ImproperConfigurationError, match="Vector embeddings are not configured"):
+        await unconfigured_amem.search_entries("sqlserver", "app-a", "u1", embedding=[0.1, 0.2, 0.3])

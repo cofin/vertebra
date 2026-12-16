@@ -14,6 +14,7 @@ from vertebra.extensions.sqlspec.adapters.mssql.adk._common import (
     missing_index_ddls,
     resolve_json_init,
     resolve_mssql_json_codecs,
+    resolve_vector_config,
 )
 from vertebra.extensions.sqlspec.adapters.mssql.core import (
     build_mssql_scope_where,
@@ -25,6 +26,8 @@ from vertebra.extensions.sqlspec.adapters.mssql.core import (
     mssql_json_dict,
     mssql_row_value,
     mssql_table_ref,
+    mssql_vector_distance_sql,
+    mssql_vector_literal,
     quote_bracket_identifier,
     split_schema_and_table,
 )
@@ -71,6 +74,7 @@ class _MSSQLADKMemorySQLMixin(_ADKMemoryStoreCore):
     _owner_id_column_name: str | None
     _native_json: bool | None
     _json_column_type: str | None
+    _vector_distance_type: str
 
     def _quote_table(self, name: str) -> str:
         return mssql_table_ref(name)
@@ -84,12 +88,21 @@ class _MSSQLADKMemorySQLMixin(_ADKMemoryStoreCore):
     def _init_common(self, config: Any) -> None:
         self._json_serializer, self._json_deserializer = resolve_mssql_json_codecs(config)
         self._native_json, self._json_column_type = resolve_json_init(config)
+        vector_dimensions, self._vector_distance_type = resolve_vector_config(config)
+        cast("Any", self)._vector_dimensions = vector_dimensions
         adk_cfg = adk_settings(config)
         if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg:
             self._use_fts = bool(adk_cfg["use_fts"])
 
+    def _configured_vector_dimensions(self) -> int | None:
+        return cast("int | None", getattr(self, "_vector_dimensions", None))
+
     def _build_memory_table_ddl(self) -> str:
         json_col_type = self._json_column_type or JSON_FALLBACK_TYPE
+        vector_dimensions = self._configured_vector_dimensions()
+        embedding_line = (
+            f",\n        embedding VECTOR({vector_dimensions}) NULL" if vector_dimensions is not None else ""
+        )
         owner_line = f",\n        {self._owner_id_column_ddl}" if self._owner_id_column_ddl else ""
         schema_name, table_name = split_schema_and_table(self._memory_table)
         return (
@@ -109,7 +122,7 @@ class _MSSQLADKMemorySQLMixin(_ADKMemoryStoreCore):
             f"        content_json {json_col_type} NOT NULL,\n"
             "        content_text NVARCHAR(MAX) NOT NULL,\n"
             f"        metadata_json {json_col_type} NULL,\n"
-            f"        inserted_at DATETIMEOFFSET(6) NOT NULL CONSTRAINT {mssql_constraint_ref('df', self._memory_table, 'inserted_at')} DEFAULT SYSDATETIMEOFFSET(){owner_line},\n"
+            f"        inserted_at DATETIMEOFFSET(6) NOT NULL CONSTRAINT {mssql_constraint_ref('df', self._memory_table, 'inserted_at')} DEFAULT SYSDATETIMEOFFSET(){embedding_line}{owner_line},\n"
             f"        CONSTRAINT {mssql_constraint_ref('pk', self._memory_table, 'id')} PRIMARY KEY (id),\n"
             f"        CONSTRAINT {mssql_constraint_ref('uq', self._memory_table, 'event_id')} UNIQUE (app_name, user_id, event_id)\n"
             "    );\n"
@@ -125,18 +138,35 @@ class _MSSQLADKMemorySQLMixin(_ADKMemoryStoreCore):
             (f"idx_{table_name}_timestamp", self._memory_table, "timestamp DESC"),
         ]
 
+    def _serialize_vector_embedding(self, embedding: "Sequence[float]") -> str:
+        vector_dimensions = self._configured_vector_dimensions()
+        if vector_dimensions is None:
+            msg = f"Vector embeddings are not configured for {type(self).__name__}"
+            raise ImproperConfigurationError(msg)
+        if isinstance(embedding, (str, bytes, bytearray)):
+            msg = "MSSQL vector embedding must be a non-empty sequence of finite numbers"
+            raise ImproperConfigurationError(msg)
+        if len(embedding) != vector_dimensions:
+            msg = f"Vector embedding dimension mismatch: expected {vector_dimensions}, got {len(embedding)}"
+            raise ImproperConfigurationError(msg)
+        return mssql_vector_literal(embedding)
+
     def _build_memory_insert_statement(
         self,
         entries: list[StoredMemory],
         owner_id: object | None,
     ) -> tuple[str, list[tuple[Any, ...]]]:
+        vector_dimensions = self._configured_vector_dimensions()
+        has_vector = vector_dimensions is not None
+        embedding_col = ", embedding" if has_vector else ""
+        embedding_param = f", CAST(? AS VECTOR({vector_dimensions}))" if has_vector else ""
         owner_col = f", {quote_bracket_identifier(self._owner_id_column_name)}" if self._owner_id_column_name else ""
         owner_param = ", ?" if self._owner_id_column_name else ""
         table_ref = mssql_table_ref(self._memory_table)
         sql = (
             f"INSERT INTO {table_ref} "
-            f"(id, session_id, app_name, user_id, scope, event_id, author, timestamp, content_json, content_text, metadata_json{owner_col}) "
-            f"SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{owner_param} "
+            f"(id, session_id, app_name, user_id, scope, event_id, author, timestamp, content_json, content_text, metadata_json{embedding_col}{owner_col}) "
+            f"SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{embedding_param}{owner_param} "
             f"WHERE NOT EXISTS (SELECT 1 FROM {table_ref} WITH (UPDLOCK, HOLDLOCK) "
             "WHERE app_name = ? AND user_id = ? AND event_id = ?)"
         )
@@ -156,6 +186,12 @@ class _MSSQLADKMemorySQLMixin(_ADKMemoryStoreCore):
                 entry["content_text"],
                 self._json_serializer(meta) if meta is not None else None,
             )
+            if has_vector:
+                raw_embedding = entry.get("embedding")
+                row_params = (
+                    *row_params,
+                    self._serialize_vector_embedding(raw_embedding) if raw_embedding is not None else None,
+                )
             if self._owner_id_column_name:
                 row_params = (*row_params, owner_id)
             batch.append((*row_params, entry["app_name"], entry["user_id"], entry["event_id"]))
@@ -178,6 +214,30 @@ class _MSSQLADKMemorySQLMixin(_ADKMemoryStoreCore):
             f"WHERE {where_scope} AND content_text LIKE ? ESCAPE N'\\' ORDER BY timestamp DESC"
         )
         return sql, (limit_value, *scope_params, f"%{escaped}%")
+
+    def _build_memory_vector_search_query(
+        self,
+        app_name: str,
+        user_id: str,
+        limit_value: int,
+        scope_filter: Literal["all", "user", "app"],
+        vec_literal: str,
+    ) -> tuple[str, tuple[Any, ...]]:
+        where_scope, scope_params = build_mssql_scope_where(app_name, user_id, scope_filter)
+        distance_expr = mssql_vector_distance_sql(
+            "embedding",
+            "?",
+            metric=cast("Literal['cosine', 'euclidean', 'dot']", self._vector_distance_type),
+            dimensions=self._configured_vector_dimensions(),
+        )
+        sql = (
+            "SELECT TOP (?) id, session_id, app_name, user_id, scope, event_id, author, timestamp, "
+            "content_json, content_text, metadata_json, inserted_at "
+            f"FROM {mssql_table_ref(self._memory_table)} "
+            f"WHERE {where_scope} AND embedding IS NOT NULL "
+            f"ORDER BY {distance_expr} ASC, timestamp DESC"
+        )
+        return sql, (limit_value, *scope_params, vec_literal)
 
     def _prepare_memory_insert(
         self,
@@ -204,8 +264,14 @@ class _MSSQLADKMemorySQLMixin(_ADKMemoryStoreCore):
             msg = "Memory store is disabled"
             raise RuntimeError(msg)
         if embedding is not None:
-            msg = f"Vector embeddings are not configured for {type(self).__name__}"
-            raise ImproperConfigurationError(msg)
+            vec_literal = self._serialize_vector_embedding(embedding)
+            limit_value = limit if limit is not None else self._max_results
+            if limit_value <= 0:
+                return None
+            sql, params = self._build_memory_vector_search_query(
+                app_name, user_id, limit_value, scope_filter, vec_literal
+            )
+            return sql, params, limit_value
         if not query or not query.strip():
             return None
         limit_value = limit if limit is not None else self._max_results
@@ -249,7 +315,7 @@ class _MSSQLADKMemorySQLMixin(_ADKMemoryStoreCore):
 class MSSQLSyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterSyncADKMemoryStore):
     """Synchronous SQL Server ADK memory store with ``UPDLOCK, HOLDLOCK`` deduplication and ``LIKE`` search."""
 
-    __slots__ = ("_json_column_type", "_native_json")
+    __slots__ = ("_json_column_type", "_native_json", "_vector_dimensions", "_vector_distance_type")
 
     def __init__(self, config: "MSSQLSyncConfig", *, read_config: "MSSQLSyncConfig | None" = None) -> None:
         """Initialize the synchronous SQL Server ADK memory store."""
@@ -317,7 +383,7 @@ class MSSQLSyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
 class MSSQLAsyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterAsyncADKMemoryStore):
     """Asynchronous SQL Server ADK memory store."""
 
-    __slots__ = ("_json_column_type", "_native_json")
+    __slots__ = ("_json_column_type", "_native_json", "_vector_dimensions", "_vector_distance_type")
 
     def __init__(self, config: "MSSQLAsyncConfig", *, read_config: "MSSQLAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous SQL Server ADK memory store."""

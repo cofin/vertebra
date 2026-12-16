@@ -5,7 +5,10 @@ from typing import TYPE_CHECKING, Any, cast
 from sqlspec.core import ParameterStyle, StatementConfig
 from sqlspec.driver import validate_savepoint_name
 
+from vertebra.db.rls import TenantPredicate
 from vertebra.extensions.sqlspec.adapters.mssql.core import (
+    build_session_context_sql,
+    build_tenant_predicate_sql,
     default_statement_config,
     map_mssql_exception,
 )
@@ -80,6 +83,12 @@ class MSSQLSyncDriver(BaseSyncDriver):
             return
         self.connection.execute(f"ROLLBACK TRANSACTION {valid}")
 
+    def apply_tenant_predicate(self, predicate: TenantPredicate) -> str:
+        """Bind SQL Server session context via ``sp_set_session_context`` and return predicate SQL."""
+        sql, parameters = build_session_context_sql(str(predicate.tenant_value), predicate.config)
+        self.connection.execute(sql, parameters)
+        return build_tenant_predicate_sql(predicate)
+
     @classmethod
     def _default_statement_config(cls) -> StatementConfig:
         """Build default SQL Server `StatementConfig` targeting `tsql` and `ParameterStyle.QMARK`."""
@@ -147,6 +156,12 @@ class MSSQLAsyncDriver(BaseAsyncDriver):
             await cast("Any", fn)(valid)
             return
         await self.connection.execute(f"ROLLBACK TRANSACTION {valid}")
+
+    async def apply_tenant_predicate(self, predicate: TenantPredicate) -> str:
+        """Asynchronously bind SQL Server session context via ``sp_set_session_context`` and return predicate SQL."""
+        sql, parameters = build_session_context_sql(str(predicate.tenant_value), predicate.config)
+        await self.connection.execute(sql, parameters)
+        return build_tenant_predicate_sql(predicate)
 
     @classmethod
     def _default_statement_config(cls) -> StatementConfig:

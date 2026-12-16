@@ -4,6 +4,7 @@ import inspect
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
+from vertebra.db.adapters.mongodb.config import normalize_gssapi_canonicalize_host_name
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 
@@ -137,6 +138,9 @@ def build_mongodb_client_kwargs(config: "MongoDBConfig") -> dict[str, Any]:
         "preserve_int_types": config.preserve_int_types,
         "preserve_binary": config.preserve_binary,
         "uuid_representation": config.uuid_representation,
+        "gssapi_service_name": config.gssapi_service_name,
+        "gssapi_service_realm": config.gssapi_service_realm,
+        "gssapi_canonicalize_host_name": normalize_gssapi_canonicalize_host_name(config.gssapi_canonicalize_host_name),
     }
 
 

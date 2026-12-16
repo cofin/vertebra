@@ -10,11 +10,13 @@ __version__: str
 FREE_THREADED: bool
 GIL_USED: bool
 AWS_AUTH_COMPILED: bool
+GSSAPI_AUTH_COMPILED: bool
 
 __all__ = [
     "AWS_AUTH_COMPILED",
     "FREE_THREADED",
     "GIL_USED",
+    "GSSAPI_AUTH_COMPILED",
     "AsyncMongoDBClient",
     "AsyncMongoDBCursor",
     "AsyncMongoDBRawCursor",
@@ -263,6 +265,9 @@ class SyncMongoDBClient:
         preserve_int_types: bool = ...,
         preserve_binary: bool = ...,
         uuid_representation: str = ...,
+        gssapi_service_name: str | None = ...,
+        gssapi_service_realm: str | None = ...,
+        gssapi_canonicalize_host_name: str | None = ...,
     ) -> SyncMongoDBClient: ...
     @property
     def closed(self) -> bool: ...
@@ -416,6 +421,9 @@ class AsyncMongoDBClient:
         preserve_int_types: bool = ...,
         preserve_binary: bool = ...,
         uuid_representation: str = ...,
+        gssapi_service_name: str | None = ...,
+        gssapi_service_realm: str | None = ...,
+        gssapi_canonicalize_host_name: str | None = ...,
     ) -> AsyncMongoDBClient: ...
     @property
     def closed(self) -> bool: ...

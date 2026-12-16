@@ -75,7 +75,10 @@ impl SyncMongoDBClient {
         use_aws_rds_ca = false,
         preserve_int_types = false,
         preserve_binary = false,
-        uuid_representation = DEFAULT_UUID_REPRESENTATION.to_string()
+        uuid_representation = DEFAULT_UUID_REPRESENTATION.to_string(),
+        gssapi_service_name = None,
+        gssapi_service_realm = None,
+        gssapi_canonicalize_host_name = None
     ))]
     pub fn new(
         py: Python<'_>,
@@ -108,6 +111,9 @@ impl SyncMongoDBClient {
         preserve_int_types: bool,
         preserve_binary: bool,
         uuid_representation: String,
+        gssapi_service_name: Option<String>,
+        gssapi_service_realm: Option<String>,
+        gssapi_canonicalize_host_name: Option<String>,
     ) -> PyResult<Self> {
         let engine = build_engine(
             py,
@@ -141,6 +147,9 @@ impl SyncMongoDBClient {
                 preserve_int_types,
                 preserve_binary,
                 uuid_representation,
+                gssapi_service_name,
+                gssapi_service_realm,
+                gssapi_canonicalize_host_name,
             },
         )?;
         Ok(Self { engine })
@@ -486,6 +495,9 @@ mod tests {
             false,
             false,
             DEFAULT_UUID_REPRESENTATION.to_string(),
+            None,
+            None,
+            None,
         )
         .expect("construct SyncMongoDBClient")
     }

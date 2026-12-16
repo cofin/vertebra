@@ -84,6 +84,8 @@ class MSSQLConnectionParams(TypedDict, total=False):
     """Alias for ``trust_server_certificate``."""
     tls_profile: NotRequired[str]
     """TLS profile (`compatible` or `strict`); `strict` needs ``encryption="strict"``."""
+    ca_pem: NotRequired[bytes | str | None]
+    """Custom root CA certificate bundle in PEM format (`bytes` or UTF-8 `str`)."""
     server_name: NotRequired[str | None]
     """TLS SNI server name override."""
     hostname_in_certificate: NotRequired[str]
@@ -124,6 +126,28 @@ class MSSQLConnectionParams(TypedDict, total=False):
     """Override address for Cloud SQL proxy endpoint."""
     token_provider: NotRequired[Any]
     """Callable or provider supplying OAuth/Entra access tokens."""
+    aad_token: NotRequired[str | None]
+    """Static Microsoft Entra ID bearer token for TDS `FEDAUTH` authentication."""
+    tenant_id: NotRequired[str | None]
+    """Microsoft Entra ID tenant identifier (GUID or domain)."""
+    client_id: NotRequired[str | None]
+    """Microsoft Entra ID application or user-assigned managed identity client ID."""
+    client_secret: NotRequired[str | None]
+    """Microsoft Entra ID client secret for service principal authentication."""
+    federated_token_file: NotRequired[str | None]
+    """Path to projected OIDC token file for Azure Workload Identity."""
+    authority_host: NotRequired[str | None]
+    """Azure Entra authority host URL override."""
+    scope: NotRequired[str | None]
+    """OAuth scope override for Azure Entra token acquisition."""
+    token_endpoint: NotRequired[str | None]
+    """Explicit OAuth2 token endpoint URL override."""
+    imds_endpoint: NotRequired[str | None]
+    """Azure Instance Metadata Service (IMDS) token endpoint URL override."""
+    authentication: NotRequired[str | None]
+    """ODBC/TDS authentication mode string (non-ROPC Entra modes or ``SqlPassword``)."""
+    fedauth: NotRequired[str | None]
+    """TDS ``FEDAUTH`` authentication mode string."""
     extra: NotRequired[dict[str, Any]]
     """Additional backend-specific keyword parameters."""
 

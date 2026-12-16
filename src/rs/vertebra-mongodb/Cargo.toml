@@ -15,6 +15,7 @@ crate-type = ["cdylib", "rlib"]
 default = []
 extension-module = ["pyo3/extension-module"]
 aws-auth = ["mongodb/aws-auth"]
+gssapi-auth = ["mongodb/gssapi-auth"]
 
 [dependencies]
 arrow-array = { workspace = true }

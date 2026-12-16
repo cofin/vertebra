@@ -4,7 +4,9 @@
 //! counts in `ShmStatementCache` under [`DIALECT_TAG_DB2`] (`15`), and exports the
 //! `BrokerEngineBackend` / `BrokerPoolBackend` contract for `vertebra.BrokerEngineCapsule`.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use vertebra_core::broker::{
@@ -14,6 +16,7 @@ use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::py_async::block_on_db;
 use vertebra_db::py_broker::BrokerPoolRegistry;
+use vertebra_db::py_cursor::lock_state;
 use vertebra_db::{
     BrokerEngineBackend, BrokerPoolBackend, DbRpcEncodedResponse, DbRpcScalar,
     decode_dbrpc_request_frame, encode_dbrpc_response_frame,
@@ -24,6 +27,59 @@ use crate::config::parse_db2_dsn;
 use crate::errors::Db2Error;
 use crate::pool::{Db2PoolCore, Db2PoolSettings};
 use crate::runner::Db2StatementRunner;
+use crate::transport::Db2CancelHandle;
+
+type ActiveCancelMap = HashMap<u64, Vec<(u64, Db2CancelHandle)>>;
+
+#[derive(Default)]
+struct CancelRegistry {
+    next_token: AtomicU64,
+    by_pool: Mutex<ActiveCancelMap>,
+}
+
+struct ActiveCancelGuard {
+    registry: Arc<CancelRegistry>,
+    pool_id: u64,
+    token: u64,
+}
+
+impl CancelRegistry {
+    fn register(self: &Arc<Self>, pool_id: u64, handle: Db2CancelHandle) -> ActiveCancelGuard {
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let mut guard = lock_state(&self.by_pool);
+        guard.entry(pool_id).or_default().push((token, handle));
+        ActiveCancelGuard {
+            registry: Arc::clone(self),
+            pool_id,
+            token,
+        }
+    }
+
+    fn snapshot(&self, pool_id: u64) -> Vec<Db2CancelHandle> {
+        let guard = lock_state(&self.by_pool);
+        guard
+            .get(&pool_id)
+            .map(|entries| entries.iter().map(|(_, handle)| handle.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn clear_pool(&self, pool_id: u64) {
+        let mut guard = lock_state(&self.by_pool);
+        guard.remove(&pool_id);
+    }
+}
+
+impl Drop for ActiveCancelGuard {
+    fn drop(&mut self) {
+        let mut guard = lock_state(&self.registry.by_pool);
+        if let Some(entries) = guard.get_mut(&self.pool_id) {
+            entries.retain(|(token, _)| *token != self.token);
+            if entries.is_empty() {
+                guard.remove(&self.pool_id);
+            }
+        }
+    }
+}
 
 /// Canonical broker dialect tag for IBM Db2 LUW (`DB2_DIALECT_TAG = 15`).
 pub const DIALECT_TAG_DB2: u16 = 15;
@@ -35,6 +91,7 @@ pub struct Db2BrokerBackend {
     lease_table: Option<Arc<ShmLeaseTable>>,
     stmt_cache: Option<Arc<ShmStatementCache>>,
     pools: Arc<BrokerPoolRegistry<Db2PoolCore>>,
+    active_cancels: Arc<CancelRegistry>,
 }
 
 impl Db2BrokerBackend {
@@ -57,6 +114,7 @@ impl Db2BrokerBackend {
             lease_table: Some(Arc::new(table)),
             stmt_cache: cache,
             pools: Arc::new(BrokerPoolRegistry::new()),
+            active_cancels: Arc::new(CancelRegistry::default()),
         })
     }
 
@@ -67,6 +125,7 @@ impl Db2BrokerBackend {
             lease_table: None,
             stmt_cache: None,
             pools: Arc::new(BrokerPoolRegistry::new()),
+            active_cancels: Arc::new(CancelRegistry::default()),
         }
     }
 
@@ -174,19 +233,49 @@ fn scalar_to_db2_param(scalar: &DbRpcScalar) -> Db2Param {
     }
 }
 
-fn db2_cell_to_scalar(cell: &Db2CellValue) -> DbRpcScalar {
+fn db2_cell_to_scalar(cell: &Db2CellValue) -> Result<DbRpcScalar, Db2Error> {
     match cell {
-        Db2CellValue::Null => DbRpcScalar::Null,
-        Db2CellValue::Bool(b) => DbRpcScalar::Bool(*b),
-        Db2CellValue::Int64(v) => DbRpcScalar::Int(*v),
-        Db2CellValue::Float64(v) => DbRpcScalar::Float(*v),
-        Db2CellValue::Decimal(s) | Db2CellValue::String(s) => DbRpcScalar::Str(s.clone()),
-        Db2CellValue::Bytes(b) => DbRpcScalar::Bytes(b.clone()),
-        Db2CellValue::Date(d) => DbRpcScalar::Str(d.to_string()),
-        Db2CellValue::Time(t) => DbRpcScalar::Str(t.to_string()),
-        Db2CellValue::Timestamp(dt) => DbRpcScalar::Str(dt.to_string()),
-        Db2CellValue::Lob(_) => DbRpcScalar::Null,
+        Db2CellValue::Null => Ok(DbRpcScalar::Null),
+        Db2CellValue::Bool(b) => Ok(DbRpcScalar::Bool(*b)),
+        Db2CellValue::Int64(v) => Ok(DbRpcScalar::Int(*v)),
+        Db2CellValue::Float64(v) => Ok(DbRpcScalar::Float(*v)),
+        Db2CellValue::Decimal(s) | Db2CellValue::String(s) => Ok(DbRpcScalar::Str(s.clone())),
+        Db2CellValue::Bytes(b) => Ok(DbRpcScalar::Bytes(b.clone())),
+        Db2CellValue::Date(d) => Ok(DbRpcScalar::Str(d.to_string())),
+        Db2CellValue::Time(t) => Ok(DbRpcScalar::Str(t.to_string())),
+        Db2CellValue::Timestamp(dt) => Ok(DbRpcScalar::Str(dt.to_string())),
+        Db2CellValue::Lob(lob) => Err(Db2Error::data(format!(
+            "unmaterialized Db2 progressive LOB (byte_length={}, sql_type=0x{:02x}) cannot be encoded as DBRPC scalar",
+            lob.byte_length, lob.sql_type
+        ))),
     }
+}
+
+enum BrokerControlOp {
+    Begin,
+    Commit,
+    Rollback(Option<String>),
+    Savepoint(String),
+}
+
+async fn run_broker_control_op(
+    pool: Arc<Db2PoolCore>,
+    active_cancels: Arc<CancelRegistry>,
+    pool_id: u64,
+    op: BrokerControlOp,
+) -> Result<(), Db2Error> {
+    let mut conn = pool.acquire().await?;
+    let cancel_guard = active_cancels.register(pool_id, conn.cancel.clone());
+    let out = match op {
+        BrokerControlOp::Begin => conn.begin(None).await,
+        BrokerControlOp::Commit => conn.commit().await,
+        BrokerControlOp::Rollback(Some(sp)) => conn.rollback_to_savepoint(&sp).await,
+        BrokerControlOp::Rollback(None) => conn.rollback().await,
+        BrokerControlOp::Savepoint(sp) => conn.savepoint(&sp).await,
+    };
+    drop(cancel_guard);
+    conn.return_to_pool().await;
+    out
 }
 
 fn encode_db2_err(request_id: u64, err: &Db2Error) -> Vec<u8> {
@@ -239,11 +328,15 @@ impl BrokerPoolBackend for Db2BrokerBackend {
                     .sql
                     .ok_or_else(|| "DBRPC Execute frame missing SQL".to_string())?;
                 let params: Vec<Db2Param> = req.params.iter().map(scalar_to_db2_param).collect();
+                let active_cancels = Arc::clone(&self.active_cancels);
                 let res = block_on_db(async move {
                     let mut conn = pool.acquire().await?;
-                    let outcome =
-                        Db2StatementRunner::run_statement(&mut conn, &raw_sql, &params, false)
-                            .await;
+                    let cancel_guard = active_cancels.register(pool_id, conn.cancel.clone());
+                    let outcome = Db2StatementRunner::run_statement_materializing_lobs(
+                        &mut conn, &raw_sql, &params, false,
+                    )
+                    .await;
+                    drop(cancel_guard);
                     conn.return_to_pool().await;
                     outcome
                 });
@@ -251,11 +344,17 @@ impl BrokerPoolBackend for Db2BrokerBackend {
                     Ok(outcome) => {
                         if outcome.has_result_set {
                             let cols = outcome.columns.into_iter().map(|c| c.name).collect();
-                            let rows = outcome
-                                .rows
-                                .iter()
-                                .map(|r| r.iter().map(db2_cell_to_scalar).collect())
-                                .collect();
+                            let mut rows = Vec::with_capacity(outcome.rows.len());
+                            for row in &outcome.rows {
+                                let mut scalars = Vec::with_capacity(row.len());
+                                for cell in row {
+                                    match db2_cell_to_scalar(cell) {
+                                        Ok(scalar) => scalars.push(scalar),
+                                        Err(err) => return Ok(encode_db2_err(req_id, &err)),
+                                    }
+                                }
+                                rows.push(scalars);
+                            }
                             Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_rows(
                                 req_id,
                                 outcome.rowcount,
@@ -276,12 +375,13 @@ impl BrokerPoolBackend for Db2BrokerBackend {
                 }
             }
             DbRpcOp::Begin => {
-                let res = block_on_db(async move {
-                    let mut conn = pool.acquire().await?;
-                    let out = conn.begin(None).await;
-                    conn.return_to_pool().await;
-                    out
-                });
+                let active_cancels = Arc::clone(&self.active_cancels);
+                let res = block_on_db(run_broker_control_op(
+                    pool,
+                    active_cancels,
+                    pool_id,
+                    BrokerControlOp::Begin,
+                ));
                 match res {
                     Ok(()) => Ok(encode_dbrpc_response_frame(
                         &DbRpcEncodedResponse::ok_count(req_id, 0, None),
@@ -290,12 +390,13 @@ impl BrokerPoolBackend for Db2BrokerBackend {
                 }
             }
             DbRpcOp::Commit => {
-                let res = block_on_db(async move {
-                    let mut conn = pool.acquire().await?;
-                    let out = conn.commit().await;
-                    conn.return_to_pool().await;
-                    out
-                });
+                let active_cancels = Arc::clone(&self.active_cancels);
+                let res = block_on_db(run_broker_control_op(
+                    pool,
+                    active_cancels,
+                    pool_id,
+                    BrokerControlOp::Commit,
+                ));
                 match res {
                     Ok(()) => Ok(encode_dbrpc_response_frame(
                         &DbRpcEncodedResponse::ok_count(req_id, 0, None),
@@ -304,17 +405,13 @@ impl BrokerPoolBackend for Db2BrokerBackend {
                 }
             }
             DbRpcOp::Rollback => {
-                let savepoint = req.savepoint;
-                let res = block_on_db(async move {
-                    let mut conn = pool.acquire().await?;
-                    let out = if let Some(sp) = savepoint {
-                        conn.rollback_to_savepoint(&sp).await
-                    } else {
-                        conn.rollback().await
-                    };
-                    conn.return_to_pool().await;
-                    out
-                });
+                let active_cancels = Arc::clone(&self.active_cancels);
+                let res = block_on_db(run_broker_control_op(
+                    pool,
+                    active_cancels,
+                    pool_id,
+                    BrokerControlOp::Rollback(req.savepoint),
+                ));
                 match res {
                     Ok(()) => Ok(encode_dbrpc_response_frame(
                         &DbRpcEncodedResponse::ok_count(req_id, 0, None),
@@ -326,12 +423,13 @@ impl BrokerPoolBackend for Db2BrokerBackend {
                 let sp = req
                     .savepoint
                     .ok_or_else(|| "DBRPC Savepoint frame missing savepoint name".to_string())?;
-                let res = block_on_db(async move {
-                    let mut conn = pool.acquire().await?;
-                    let out = conn.savepoint(&sp).await;
-                    conn.return_to_pool().await;
-                    out
-                });
+                let active_cancels = Arc::clone(&self.active_cancels);
+                let res = block_on_db(run_broker_control_op(
+                    pool,
+                    active_cancels,
+                    pool_id,
+                    BrokerControlOp::Savepoint(sp),
+                ));
                 match res {
                     Ok(()) => Ok(encode_dbrpc_response_frame(
                         &DbRpcEncodedResponse::ok_count(req_id, 0, None),
@@ -339,9 +437,31 @@ impl BrokerPoolBackend for Db2BrokerBackend {
                     Err(err) => Ok(encode_db2_err(req_id, &err)),
                 }
             }
-            DbRpcOp::Cancel => Ok(encode_dbrpc_response_frame(
-                &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-            )),
+            DbRpcOp::Cancel => {
+                let handles = self.active_cancels.snapshot(pool_id);
+                if handles.is_empty() {
+                    return Ok(encode_dbrpc_response_frame(
+                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                    ));
+                }
+                let err = block_on_db(async move {
+                    let mut first_err: Option<Db2Error> = None;
+                    for handle in handles {
+                        if let Err(err) = handle.interrupt().await
+                            && first_err.is_none()
+                        {
+                            first_err = Some(err);
+                        }
+                    }
+                    first_err
+                });
+                match err {
+                    Some(err) => Ok(encode_db2_err(req_id, &err)),
+                    None => Ok(encode_dbrpc_response_frame(
+                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                    )),
+                }
+            }
             DbRpcOp::Close => {
                 self.close_pool(pool_id);
                 Ok(encode_dbrpc_response_frame(
@@ -353,6 +473,7 @@ impl BrokerPoolBackend for Db2BrokerBackend {
     }
 
     fn close_pool(&self, pool_id: u64) {
+        self.active_cancels.clear_pool(pool_id);
         if let Some(pool) = self.pools.remove(pool_id) {
             block_on_db(async move { pool.close().await });
         }
@@ -435,5 +556,224 @@ mod tests {
         assert_eq!(broker.resolve_cached_qmark_count(&oversized), 1);
         let stats_after = broker.statement_cache_stats().expect("stats");
         assert_eq!(stats_after.inserts, 1);
+    }
+
+    fn make_dbrpc_frame(
+        op: DbRpcOp,
+        request_id: u64,
+        sql: Option<&str>,
+        savepoint: Option<&str>,
+    ) -> Vec<u8> {
+        use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcHeader};
+
+        let hdr = DbRpcHeader::new(op, request_id, 0, 1);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&hdr.encode());
+        frame.push(0x99);
+        frame.push(DBRPC_VERSION as u8);
+        frame.push(op as u8);
+        frame.push(request_id as u8);
+        frame.push(0);
+        frame.push(1);
+        match sql {
+            Some(s) => {
+                let b = s.as_bytes();
+                frame.push(0xd9);
+                frame.push(b.len() as u8);
+                frame.extend_from_slice(b);
+            }
+            None => frame.push(0xc0),
+        }
+        frame.push(0x90);
+        match savepoint {
+            Some(sp) => {
+                let b = sp.as_bytes();
+                frame.push(0xd9);
+                frame.push(b.len() as u8);
+                frame.extend_from_slice(b);
+            }
+            None => frame.push(0xc0),
+        }
+        frame.push(0);
+        frame
+    }
+
+    #[test]
+    fn test_broker_cancel_idle_unsupported_closed_and_unknown_pool() {
+        use crate::secrets::Db2StagedSecrets;
+
+        let broker = Db2BrokerBackend::new_capsule_backend();
+        let pool_id = broker
+            .open_pool("db2://u:p@127.0.0.1:50000/DB", 2)
+            .expect("open pool");
+
+        let idle_resp = broker
+            .execute(pool_id, &make_dbrpc_frame(DbRpcOp::Cancel, 11, None, None))
+            .expect("idle cancel");
+        assert_eq!(
+            idle_resp,
+            encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_count(11, 0, None))
+        );
+
+        let cfg = parse_db2_dsn("db2://u:p@127.0.0.1:50000/DB").expect("parse");
+        let secrets = Db2StagedSecrets::stage(&cfg).expect("stage");
+        let handle = Db2CancelHandle::unsupported(Duration::from_secs(1), secrets);
+        let guard = broker.active_cancels.register(pool_id, handle.clone());
+
+        let err_resp = broker
+            .execute(pool_id, &make_dbrpc_frame(DbRpcOp::Cancel, 12, None, None))
+            .expect("unsupported cancel encodes Db2Error");
+        let expected_err = encode_db2_err(
+            12,
+            &Db2Error::not_supported(
+                "Db2 server did not provide an RDB interrupt token; cancel is not supported",
+            ),
+        );
+        assert_eq!(err_resp, expected_err);
+
+        handle.mark_closed();
+        let closed_resp = broker
+            .execute(pool_id, &make_dbrpc_frame(DbRpcOp::Cancel, 13, None, None))
+            .expect("closed cancel is no-op");
+        assert_eq!(
+            closed_resp,
+            encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_count(13, 0, None))
+        );
+
+        drop(guard);
+        assert!(broker.active_cancels.snapshot(pool_id).is_empty());
+
+        broker.close_pool(pool_id);
+        let missing_err = broker
+            .execute(pool_id, &make_dbrpc_frame(DbRpcOp::Cancel, 14, None, None))
+            .expect_err("unknown pool must err");
+        assert!(missing_err.contains("unknown Db2 pool id"));
+    }
+
+    #[test]
+    fn test_db2_cell_to_scalar_maps_materialized_and_rejects_unmaterialized_lob() {
+        use justybase_db2::network::{codepoint as cp, ddm, dss};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        use crate::connection::Db2Connection;
+        use crate::secrets::Db2StagedSecrets;
+
+        assert_eq!(
+            db2_cell_to_scalar(&Db2CellValue::Bytes(vec![1, 2, 3])).expect("bytes"),
+            DbRpcScalar::Bytes(vec![1, 2, 3])
+        );
+        assert_eq!(
+            db2_cell_to_scalar(&Db2CellValue::String("clob text".to_string())).expect("string"),
+            DbRpcScalar::Str("clob text".to_string())
+        );
+
+        let lob_cell = block_on_db(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+
+            let server = tokio::spawn(async move {
+                async fn read_chain(socket: &mut tokio::net::TcpStream) -> Vec<dss::DssPacket> {
+                    let mut out = Vec::new();
+                    loop {
+                        let Ok(pkt) = dss::read_dss(socket).await else {
+                            return out;
+                        };
+                        let chained = pkt.header.chained;
+                        out.push(pkt);
+                        if !chained {
+                            return out;
+                        }
+                    }
+                }
+                async fn send(
+                    socket: &mut tokio::net::TcpStream,
+                    codepoint: cp::CodePoint,
+                    payload: &[u8],
+                    chained: bool,
+                ) {
+                    let obj = ddm::pack_ddm_object(codepoint, payload);
+                    let bytes = dss::encode_reply_dss(&obj, chained, 1);
+                    let _ = socket.write_all(&bytes).await;
+                }
+
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let _ = read_chain(&mut socket).await;
+                send(
+                    &mut socket,
+                    cp::ACCSECRD,
+                    &ddm::pack_u16(cp::SECMEC, 3),
+                    false,
+                )
+                .await;
+                let _ = read_chain(&mut socket).await;
+                send(
+                    &mut socket,
+                    cp::SECCHKRM,
+                    &ddm::pack_bytes(cp::SECCHKCD, &[0]),
+                    true,
+                )
+                .await;
+                send(&mut socket, cp::ACCRDBRM, &[], false).await;
+
+                loop {
+                    let chain = read_chain(&mut socket).await;
+                    if chain.is_empty() {
+                        return;
+                    }
+                    if chain.iter().any(|p| p.codepoint == cp::OPNQRY) {
+                        break;
+                    }
+                    send(&mut socket, cp::SQLCARD, &[0u8; 54], false).await;
+                }
+                send(
+                    &mut socket,
+                    cp::QRYDSC,
+                    &[6, 0x76, 0xd0, 0xc9, 0x80, 9],
+                    true,
+                )
+                .await;
+                send(
+                    &mut socket,
+                    cp::OPNQRYRM,
+                    &ddm::pack_bytes(cp::QRYINSID, &1u64.to_be_bytes()),
+                    false,
+                )
+                .await;
+
+                let _ = read_chain(&mut socket).await;
+                let mut row = vec![0xff, 0x00, 0x00, 0x03];
+                row.extend_from_slice(&0u64.to_be_bytes());
+                row.extend_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+                send(&mut socket, cp::QRYDTA, &row, true).await;
+                send(&mut socket, cp::ENDQRYRM, &[], false).await;
+            });
+
+            let cfg = Arc::new(
+                parse_db2_dsn(&format!("db2://db2inst1:password@127.0.0.1:{port}/TESTDB"))
+                    .expect("parse"),
+            );
+            let secrets = Db2StagedSecrets::stage(&cfg).expect("stage");
+            let mut conn = Db2Connection::open(cfg, secrets).await.expect("open");
+            let outcome =
+                Db2StatementRunner::run_statement(&mut conn, "SELECT b FROM t", &[], false)
+                    .await
+                    .expect("run_statement");
+            let _ = conn.close().await;
+            let _ = server.await;
+            outcome
+                .rows
+                .into_iter()
+                .next()
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap()
+        });
+
+        assert!(matches!(lob_cell, Db2CellValue::Lob(_)));
+        let err = db2_cell_to_scalar(&lob_cell).expect_err("unmaterialized LOB must fail");
+        assert_eq!(err.kind, Db2ErrorKind::Data);
+        assert!(err.message.contains("unmaterialized Db2 progressive LOB"));
     }
 }

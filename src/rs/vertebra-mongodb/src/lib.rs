@@ -22,6 +22,7 @@ use pyo3::prelude::*;
 
 pub const FREE_THREADED: bool = cfg!(Py_GIL_DISABLED);
 pub const AWS_AUTH_COMPILED: bool = cfg!(feature = "aws-auth");
+pub const GSSAPI_AUTH_COMPILED: bool = cfg!(feature = "gssapi-auth");
 
 /// Sorted public exports exposed on `vertebra._mongodb.__all__`.
 pub const MODULE_EXPORTS: &[&str] = &[
@@ -38,6 +39,7 @@ pub const MODULE_EXPORTS: &[&str] = &[
     "Decimal128",
     "FREE_THREADED",
     "GIL_USED",
+    "GSSAPI_AUTH_COMPILED",
     "Int32",
     "Int64",
     "MaxKey",
@@ -59,6 +61,7 @@ fn populate_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("FREE_THREADED", FREE_THREADED)?;
     m.add("GIL_USED", false)?;
     m.add("AWS_AUTH_COMPILED", AWS_AUTH_COMPILED)?;
+    m.add("GSSAPI_AUTH_COMPILED", GSSAPI_AUTH_COMPILED)?;
     bson_types::register_bson_types(m)?;
     bson_markers::register_bson_markers(m)?;
     bson_encode::register_bson_encode(m)?;
@@ -83,6 +86,11 @@ mod tests {
     #[test]
     fn aws_auth_compiled_matches_feature() {
         assert_eq!(AWS_AUTH_COMPILED, cfg!(feature = "aws-auth"));
+    }
+
+    #[test]
+    fn gssapi_auth_compiled_matches_feature() {
+        assert_eq!(GSSAPI_AUTH_COMPILED, cfg!(feature = "gssapi-auth"));
     }
 
     #[test]

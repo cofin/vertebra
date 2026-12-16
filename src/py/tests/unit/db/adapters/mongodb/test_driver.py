@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING, Any, Literal, assert_type, cast
 import pytest
 
 from vertebra._vertebra import DataError, InterfaceError
-from vertebra.db.adapters.mongodb import AsyncMongoDBDriver, SyncMongoDBDriver
+from vertebra.db.adapters.mongodb import (
+    AsyncMongoDBDriver,
+    AsyncMongoDBPipeline,
+    SyncMongoDBDriver,
+    SyncMongoDBPipeline,
+)
 from vertebra.db.adapters.mongodb.config import MongoDBConfig
 from vertebra.db.adapters.mongodb.driver import _MongoDBDriverBase
 from vertebra.db.arrow import ArrowCursor
@@ -18,7 +23,7 @@ from vertebra.typing import ImproperConfigurationError, MissingDependencyError, 
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from vertebra._mongodb import (
         AsyncMongoDBCursor,
@@ -374,3 +379,305 @@ async def _assert_cursor_overload_narrowing(
     assert_type(await async_driver.aggregate("users", []), AsyncMongoDBCursor)
     assert_type(await async_driver.aggregate(None, [], raw=False), AsyncMongoDBCursor)
     assert_type(await async_driver.aggregate("users", [], raw=True), AsyncMongoDBRawCursor)
+    assert_type(sync_driver.pipeline(), SyncMongoDBPipeline)
+    assert_type(async_driver.pipeline(), AsyncMongoDBPipeline)
+
+
+class _RecordingSyncCursor:
+    """In-memory synchronous cursor recording fetch_all and close calls."""
+
+    def __init__(self, docs: list[dict[str, Any]], events: list[tuple[Any, ...]]) -> None:
+        self._docs = docs
+        self._events = events
+
+    def fetch_all(self) -> list[dict[str, Any]]:
+        self._events.append(("cursor_fetch_all", len(self._docs)))
+        return list(self._docs)
+
+    def close(self) -> None:
+        self._events.append(("cursor_close", None))
+
+
+class _RecordingAsyncCursor:
+    """In-memory asynchronous cursor recording fetch_all and aclose calls."""
+
+    def __init__(self, docs: list[dict[str, Any]], events: list[tuple[Any, ...]]) -> None:
+        self._docs = docs
+        self._events = events
+
+    async def fetch_all(self) -> list[dict[str, Any]]:
+        self._events.append(("cursor_fetch_all", len(self._docs)))
+        return list(self._docs)
+
+    async def aclose(self) -> None:
+        self._events.append(("cursor_close", None))
+
+
+class _RecordingSyncMongoClient:
+    """In-memory synchronous native client stand-in recording ordered pipeline calls."""
+
+    def __init__(self, *, fail_on: str | None = None) -> None:
+        self.events: list[tuple[Any, ...]] = []
+        self.fail_on = fail_on
+
+    def run_command(self, command: "Mapping[str, Any]", *, database: str | None = None) -> dict[str, Any]:
+        self.events.append(("run_command", dict(command), database))
+        if self.fail_on == "run_command":
+            raise RuntimeError("boom_run_command")
+        return {"ok": 1.0, "cmd": dict(command), "database": database}
+
+    def run_raw_command(self, command: bytes, *, database: str | None = None) -> bytes:
+        self.events.append(("run_raw_command", bytes(command), database))
+        if self.fail_on == "run_raw_command":
+            raise RuntimeError("boom_run_raw_command")
+        return bytes(command)
+
+    def find(self, collection: str, **kwargs: Any) -> _RecordingSyncCursor:
+        self.events.append(("find", collection, kwargs))
+        if self.fail_on == "find":
+            raise RuntimeError("boom_find")
+        return _RecordingSyncCursor([{"collection": collection, "kind": "find"}], self.events)
+
+    def aggregate(
+        self,
+        collection: str | None,
+        pipeline: "Sequence[Mapping[str, Any]]",
+        **kwargs: Any,
+    ) -> _RecordingSyncCursor:
+        self.events.append(("aggregate", collection, list(pipeline), kwargs))
+        if self.fail_on == "aggregate":
+            raise RuntimeError("boom_aggregate")
+        return _RecordingSyncCursor([{"collection": collection, "kind": "aggregate"}], self.events)
+
+
+class _RecordingAsyncMongoClient:
+    """In-memory asynchronous native client stand-in recording ordered pipeline calls."""
+
+    def __init__(self, *, fail_on: str | None = None) -> None:
+        self.events: list[tuple[Any, ...]] = []
+        self.fail_on = fail_on
+
+    async def run_command(self, command: "Mapping[str, Any]", *, database: str | None = None) -> dict[str, Any]:
+        self.events.append(("run_command", dict(command), database))
+        if self.fail_on == "run_command":
+            raise RuntimeError("boom_run_command")
+        return {"ok": 1.0, "cmd": dict(command), "database": database}
+
+    async def run_raw_command(self, command: bytes, *, database: str | None = None) -> bytes:
+        self.events.append(("run_raw_command", bytes(command), database))
+        if self.fail_on == "run_raw_command":
+            raise RuntimeError("boom_run_raw_command")
+        return bytes(command)
+
+    async def find(self, collection: str, **kwargs: Any) -> _RecordingAsyncCursor:
+        self.events.append(("find", collection, kwargs))
+        if self.fail_on == "find":
+            raise RuntimeError("boom_find")
+        return _RecordingAsyncCursor([{"collection": collection, "kind": "find"}], self.events)
+
+    async def aggregate(
+        self,
+        collection: str | None,
+        pipeline: "Sequence[Mapping[str, Any]]",
+        **kwargs: Any,
+    ) -> _RecordingAsyncCursor:
+        self.events.append(("aggregate", collection, list(pipeline), kwargs))
+        if self.fail_on == "aggregate":
+            raise RuntimeError("boom_aggregate")
+        return _RecordingAsyncCursor([{"collection": collection, "kind": "aggregate"}], self.events)
+
+
+def _valid_empty_bson_doc() -> bytes:
+    """Return the minimal valid 5-byte empty BSON document frame."""
+    return b"\x05\x00\x00\x00\x00"
+
+
+def test_mongodb_pipeline_lazy_exports() -> None:
+    """SyncMongoDBPipeline and AsyncMongoDBPipeline resolve identically from package and module."""
+    pipeline_mod = importlib.import_module("vertebra.db.adapters.mongodb.pipeline")
+    pkg_mod = importlib.import_module("vertebra.db.adapters.mongodb")
+    assert pkg_mod.SyncMongoDBPipeline is pipeline_mod.SyncMongoDBPipeline
+    assert pkg_mod.AsyncMongoDBPipeline is pipeline_mod.AsyncMongoDBPipeline
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_driver_pipeline_ordered_execution_and_no_io_until_flush(mode: Literal["sync", "async"]) -> None:
+    """Pipeline queues operations with zero I/O until results() or clean exit and returns ordered results."""
+    driver = _make_driver(mode, MongoDBConfig())
+    client: Any = _RecordingSyncMongoClient() if mode == "sync" else _RecordingAsyncMongoClient()
+    driver._client = client
+
+    pipe = driver.pipeline()
+    assert isinstance(pipe, SyncMongoDBPipeline if mode == "sync" else AsyncMongoDBPipeline)
+
+    raw_cmd = _valid_empty_bson_doc()
+    pipe.run_command({"ping": 1}, database="admin")
+    pipe.run_raw_command(raw_cmd, database="admin")
+    pipe.find(
+        "users",
+        {"active": True},
+        database="app",
+        projection={"_id": 0},
+        sort={"created_at": -1},
+        limit=5,
+        skip=1,
+        max_time_ms=250,
+        batch_size=10,
+    )
+    pipe.aggregate(
+        "orders",
+        [{"$match": {"status": "paid"}}],
+        database="app",
+        max_time_ms=500,
+        allow_disk_use=True,
+        batch_size=20,
+    )
+    pipe.aggregate(None, [{"$currentOp": {}}], database="admin")
+
+    assert client.events == []
+
+    results = await _call_driver(mode, pipe.results())
+    assert results == [
+        {"ok": 1.0, "cmd": {"ping": 1}, "database": "admin"},
+        raw_cmd,
+        [{"collection": "users", "kind": "find"}],
+        [{"collection": "orders", "kind": "aggregate"}],
+        [{"collection": None, "kind": "aggregate"}],
+    ]
+    assert [ev[0] for ev in client.events] == [
+        "run_command",
+        "run_raw_command",
+        "find",
+        "cursor_fetch_all",
+        "cursor_close",
+        "aggregate",
+        "cursor_fetch_all",
+        "cursor_close",
+        "aggregate",
+        "cursor_fetch_all",
+        "cursor_close",
+    ]
+    assert client.events[2][2] == {
+        "filter": {"active": True},
+        "database": "app",
+        "projection": {"_id": 0},
+        "sort": {"created_at": -1},
+        "limit": 5,
+        "skip": 1,
+        "max_time_ms": 250,
+        "batch_size": 10,
+        "raw": False,
+    }
+    assert client.events[5][3] == {
+        "database": "app",
+        "max_time_ms": 500,
+        "allow_disk_use": True,
+        "batch_size": 20,
+        "raw": False,
+    }
+
+    assert await _call_driver(mode, pipe.results()) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_driver_pipeline_clean_context_exit_flushes_once(mode: Literal["sync", "async"]) -> None:
+    """Clean context exit executes remaining queued operations and ignores already-flushed queues."""
+    driver = _make_driver(mode, MongoDBConfig())
+    client: Any = _RecordingSyncMongoClient() if mode == "sync" else _RecordingAsyncMongoClient()
+    driver._client = client
+
+    if mode == "sync":
+        with driver.pipeline() as pipe:
+            pipe.run_command({"ping": 1})
+            pipe.find("users")
+            assert client.events == []
+        assert [ev[0] for ev in client.events] == ["run_command", "find", "cursor_fetch_all", "cursor_close"]
+
+        client.events.clear()
+        with driver.pipeline() as pipe:
+            pipe.run_command({"ping": 2})
+            flushed = pipe.results()
+        assert flushed == [{"ok": 1.0, "cmd": {"ping": 2}, "database": None}]
+        assert len(client.events) == 1
+        return
+
+    async with driver.pipeline() as pipe:
+        pipe.run_command({"ping": 1})
+        pipe.find("users")
+        assert client.events == []
+    assert [ev[0] for ev in client.events] == ["run_command", "find", "cursor_fetch_all", "cursor_close"]
+
+    client.events.clear()
+    async with driver.pipeline() as pipe:
+        pipe.run_command({"ping": 2})
+        flushed = await pipe.results()
+    assert flushed == [{"ok": 1.0, "cmd": {"ping": 2}, "database": None}]
+    assert len(client.events) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_driver_pipeline_rejects_closed_driver_and_invalid_inputs(mode: Literal["sync", "async"]) -> None:
+    """Pipeline rejects closed drivers with InterfaceError and validates collection/raw commands eagerly."""
+    driver = _make_driver(mode, MongoDBConfig())
+    pipe = driver.pipeline()
+
+    with pytest.raises(ImproperConfigurationError):
+        pipe.find("")
+    with pytest.raises(ImproperConfigurationError):
+        pipe.find("   ")
+    with pytest.raises(ImproperConfigurationError):
+        pipe.aggregate("", [])
+    with pytest.raises(DataError):
+        pipe.run_raw_command(b"\x01\x02")
+
+    if mode == "sync":
+        driver.close()
+    else:
+        await driver.aclose()
+
+    with pytest.raises(InterfaceError):
+        driver.pipeline()
+    with pytest.raises(InterfaceError):
+        pipe.run_command({"ping": 1})
+    with pytest.raises(InterfaceError):
+        await _call_driver(mode, pipe.results())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_driver_pipeline_error_mid_batch_discards_remaining_operations(mode: Literal["sync", "async"]) -> None:
+    """Errors during results() or active context exit discard remaining operations without invoking them."""
+    driver = _make_driver(mode, MongoDBConfig())
+    client: Any = (
+        _RecordingSyncMongoClient(fail_on="find") if mode == "sync" else _RecordingAsyncMongoClient(fail_on="find")
+    )
+    driver._client = client
+
+    pipe = driver.pipeline()
+    pipe.run_command({"ping": 1})
+    pipe.find("users")
+    pipe.aggregate("orders", [{"$match": {}}])
+
+    with pytest.raises(RuntimeError, match="boom_find"):
+        await _call_driver(mode, pipe.results())
+
+    assert [ev[0] for ev in client.events] == ["run_command", "find"]
+    assert await _call_driver(mode, pipe.results()) == []
+
+    client.events.clear()
+    if mode == "sync":
+        with pytest.raises(RuntimeError, match="caller_abort"), driver.pipeline() as active:
+            active.run_command({"ping": 1})
+            active.find("users")
+            raise RuntimeError("caller_abort")
+    else:
+        with pytest.raises(RuntimeError, match="caller_abort"):
+            async with driver.pipeline() as active:
+                active.run_command({"ping": 1})
+                active.find("users")
+                raise RuntimeError("caller_abort")
+
+    assert client.events == []

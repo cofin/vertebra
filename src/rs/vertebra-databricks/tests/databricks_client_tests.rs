@@ -9,6 +9,7 @@ use _databricks::codec::{
     DatabricksCellValue, DatabricksParameter, DatabricksQueryOptions, ProtocolMode,
     ResultDisposition,
 };
+use _databricks::errors::DatabricksError;
 use _databricks::thrift_proto::{BinaryReader, BinaryWriter, TMessageType, TType};
 use _databricks::thrift_types::{
     THandleIdentifier, TOperationHandle, TSessionHandle, TSparkParameter, TStatus,
@@ -36,32 +37,37 @@ fn make_int64_ipc(values: Vec<i64>) -> Vec<u8> {
     writer.into_inner().expect("inner")
 }
 
-fn write_ok_status(w: &mut BinaryWriter) {
+fn write_ok_status(w: &mut BinaryWriter) -> Result<(), DatabricksError> {
     TStatus {
         status_code: 0,
         ..Default::default()
     }
-    .write(w);
+    .write(w)
 }
 
-fn write_reply(method: &str, seq: i32, body: impl FnOnce(&mut BinaryWriter)) -> Vec<u8> {
+fn write_reply(
+    method: &str,
+    seq: i32,
+    body: impl FnOnce(&mut BinaryWriter) -> Result<(), DatabricksError>,
+) -> Vec<u8> {
     let mut w = BinaryWriter::new();
-    w.write_message_begin(method, TMessageType::Reply, seq);
+    w.write_message_begin(method, TMessageType::Reply, seq)
+        .expect("message begin");
     w.write_field_begin(TType::Struct, 0);
-    body(&mut w);
+    body(&mut w).expect("write reply body");
     w.write_field_stop();
     w.into_bytes()
 }
 
-fn write_table_schema(w: &mut BinaryWriter, cols: &[(&str, i32)]) {
+fn write_table_schema(w: &mut BinaryWriter, cols: &[(&str, i32)]) -> Result<(), DatabricksError> {
     w.write_field_begin(TType::List, 1);
-    w.write_list_begin(TType::Struct, cols.len());
+    w.write_list_begin(TType::Struct, cols.len())?;
     for (idx, (name, type_id)) in cols.iter().enumerate() {
         w.write_field_begin(TType::String, 1);
-        w.write_string(name);
+        w.write_string(name)?;
         w.write_field_begin(TType::Struct, 2);
         w.write_field_begin(TType::List, 1);
-        w.write_list_begin(TType::Struct, 1);
+        w.write_list_begin(TType::Struct, 1)?;
         w.write_field_begin(TType::Struct, 1);
         w.write_field_begin(TType::I32, 1);
         w.write_i32(*type_id);
@@ -73,6 +79,7 @@ fn write_table_schema(w: &mut BinaryWriter, cols: &[(&str, i32)]) {
         w.write_field_stop();
     }
     w.write_field_stop();
+    Ok(())
 }
 
 #[tokio::test]
@@ -99,10 +106,11 @@ async fn thrift_client_forwards_positional_parameter_on_field_1288_and_returns_r
                     "application/x-thrift",
                     write_reply("OpenSession", seq, |w| {
                         w.write_field_begin(TType::Struct, 1);
-                        write_ok_status(w);
+                        write_ok_status(w)?;
                         w.write_field_begin(TType::Struct, 3);
-                        session.write(w);
+                        session.write(w)?;
                         w.write_field_stop();
+                        Ok(())
                     }),
                 )
             }
@@ -134,46 +142,47 @@ async fn thrift_client_forwards_positional_parameter_on_field_1288_and_returns_r
                     "application/x-thrift",
                     write_reply("ExecuteStatement", seq, |w| {
                         w.write_field_begin(TType::Struct, 1);
-                        write_ok_status(w);
+                        write_ok_status(w)?;
                         w.write_field_begin(TType::Struct, 2);
-                        op.write(w);
+                        op.write(w)?;
                         w.write_field_begin(TType::Struct, 1281);
                         w.write_field_begin(TType::Struct, 1);
                         w.write_field_begin(TType::Struct, 1);
-                        write_ok_status(w);
+                        write_ok_status(w)?;
                         w.write_field_begin(TType::I32, 2);
                         w.write_i32(2);
                         w.write_field_stop();
                         w.write_field_begin(TType::Struct, 2);
                         w.write_field_begin(TType::Struct, 1);
-                        write_ok_status(w);
+                        write_ok_status(w)?;
                         w.write_field_begin(TType::Struct, 2);
-                        write_table_schema(w, &[("n", 4)]);
+                        write_table_schema(w, &[("n", 4)])?;
                         w.write_field_stop();
                         w.write_field_begin(TType::Struct, 3);
                         w.write_field_begin(TType::Struct, 1);
-                        write_ok_status(w);
+                        write_ok_status(w)?;
                         w.write_field_begin(TType::Bool, 2);
                         w.write_bool(false);
                         w.write_field_begin(TType::Struct, 3);
                         w.write_field_begin(TType::List, 3);
-                        w.write_list_begin(TType::Struct, 1);
+                        w.write_list_begin(TType::Struct, 1)?;
                         w.write_field_begin(TType::Struct, 5);
                         w.write_field_begin(TType::List, 1);
-                        w.write_list_begin(TType::I64, 1);
+                        w.write_list_begin(TType::I64, 1)?;
                         w.write_i64(42);
                         w.write_field_begin(TType::String, 2);
-                        w.write_bytes(&[0]);
+                        w.write_bytes(&[0])?;
                         w.write_field_stop();
                         w.write_field_stop();
                         w.write_field_stop();
                         w.write_field_stop();
                         w.write_field_begin(TType::Struct, 4);
                         w.write_field_begin(TType::Struct, 1);
-                        write_ok_status(w);
+                        write_ok_status(w)?;
                         w.write_field_stop();
                         w.write_field_stop();
                         w.write_field_stop();
+                        Ok(())
                     }),
                 )
             }
@@ -184,8 +193,9 @@ async fn thrift_client_forwards_positional_parameter_on_field_1288_and_returns_r
                     "application/x-thrift",
                     write_reply("CloseSession", seq, |w| {
                         w.write_field_begin(TType::Struct, 1);
-                        write_ok_status(w);
+                        write_ok_status(w)?;
                         w.write_field_stop();
+                        Ok(())
                     }),
                 )
             }
@@ -194,8 +204,9 @@ async fn thrift_client_forwards_positional_parameter_on_field_1288_and_returns_r
                 "application/x-thrift",
                 write_reply(other, seq, |w| {
                     w.write_field_begin(TType::Struct, 1);
-                    write_ok_status(w);
+                    write_ok_status(w)?;
                     w.write_field_stop();
+                    Ok(())
                 }),
             ),
         }
