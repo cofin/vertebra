@@ -15,11 +15,6 @@ __all__ = (
     "app",
     "create_app",
     "create_registry",
-    "decode_sum_reply",
-    "decode_sum_request",
-    "encode_sum_reply",
-    "encode_sum_request",
-    "grpc_registry",
     "registry",
 )
 
@@ -109,13 +104,31 @@ class SumRequest(msgspec.Struct, frozen=True, gc=False):
 
     def SerializeToString(self) -> bytes:
         """Encode this request in protobuf binary wire format."""
-        return encode_sum_request(self)
+        return _encode_int32_field(1, self.a) + _encode_int32_field(2, self.b)
 
     @classmethod
     def FromString(cls, data: bytes) -> Self:
         """Decode a ``SumRequest`` from protobuf binary wire bytes."""
-        decoded = decode_sum_request(data)
-        return cls(a=decoded.a, b=decoded.b)
+        a = 0
+        b = 0
+        offset = 0
+        length = len(data)
+        while offset < length:
+            tag, offset = _decode_varint(data, offset)
+            field_number = tag >> 3
+            wire_type = tag & 0x07
+            if field_number == 1 and wire_type == 0:
+                raw, offset = _decode_varint(data, offset)
+                a = _wrap_int32(raw)
+            elif field_number == 2 and wire_type == 0:
+                raw, offset = _decode_varint(data, offset)
+                b = _wrap_int32(raw)
+            elif field_number in {1, 2}:
+                msg = f"unexpected wire type {wire_type} for SumRequest field {field_number}"
+                raise ValueError(msg)
+            else:
+                offset = _skip_field(data, offset, wire_type)
+        return cls(a=a, b=b)
 
 
 class SumReply(msgspec.Struct, frozen=True, gc=False):
@@ -125,67 +138,27 @@ class SumReply(msgspec.Struct, frozen=True, gc=False):
 
     def SerializeToString(self) -> bytes:
         """Encode this reply in protobuf binary wire format."""
-        return encode_sum_reply(self)
+        return _encode_int32_field(1, self.result)
 
     @classmethod
     def FromString(cls, data: bytes) -> Self:
         """Decode a ``SumReply`` from protobuf binary wire bytes."""
-        decoded = decode_sum_reply(data)
-        return cls(result=decoded.result)
-
-
-def encode_sum_request(req: SumRequest) -> bytes:
-    """Serialize ``SumRequest`` to protobuf wire bytes."""
-    return _encode_int32_field(1, req.a) + _encode_int32_field(2, req.b)
-
-
-def decode_sum_request(data: bytes) -> SumRequest:
-    """Deserialize ``SumRequest`` from protobuf wire bytes."""
-    a = 0
-    b = 0
-    offset = 0
-    length = len(data)
-    while offset < length:
-        tag, offset = _decode_varint(data, offset)
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-        if field_number == 1 and wire_type == 0:
-            raw, offset = _decode_varint(data, offset)
-            a = _wrap_int32(raw)
-        elif field_number == 2 and wire_type == 0:
-            raw, offset = _decode_varint(data, offset)
-            b = _wrap_int32(raw)
-        elif field_number in {1, 2}:
-            msg = f"unexpected wire type {wire_type} for SumRequest field {field_number}"
-            raise ValueError(msg)
-        else:
-            offset = _skip_field(data, offset, wire_type)
-    return SumRequest(a=a, b=b)
-
-
-def encode_sum_reply(reply: SumReply) -> bytes:
-    """Serialize ``SumReply`` to protobuf wire bytes."""
-    return _encode_int32_field(1, reply.result)
-
-
-def decode_sum_reply(data: bytes) -> SumReply:
-    """Deserialize ``SumReply`` from protobuf wire bytes."""
-    result = 0
-    offset = 0
-    length = len(data)
-    while offset < length:
-        tag, offset = _decode_varint(data, offset)
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-        if field_number == 1 and wire_type == 0:
-            raw, offset = _decode_varint(data, offset)
-            result = _wrap_int32(raw)
-        elif field_number == 1:
-            msg = f"unexpected wire type {wire_type} for SumReply field 1"
-            raise ValueError(msg)
-        else:
-            offset = _skip_field(data, offset, wire_type)
-    return SumReply(result=result)
+        result = 0
+        offset = 0
+        length = len(data)
+        while offset < length:
+            tag, offset = _decode_varint(data, offset)
+            field_number = tag >> 3
+            wire_type = tag & 0x07
+            if field_number == 1 and wire_type == 0:
+                raw, offset = _decode_varint(data, offset)
+                result = _wrap_int32(raw)
+            elif field_number == 1:
+                msg = f"unexpected wire type {wire_type} for SumReply field 1"
+                raise ValueError(msg)
+            else:
+                offset = _skip_field(data, offset, wire_type)
+        return cls(result=result)
 
 
 def create_registry() -> GrpcServiceRegistry:
@@ -207,6 +180,5 @@ def create_app(svc_registry: GrpcServiceRegistry | None = None) -> Vertebra:
     return Vertebra(plugins=[GrpcPlugin(resolved, mount_prefix="/")])
 
 
-grpc_registry: GrpcServiceRegistry = create_registry()
-registry: GrpcServiceRegistry = grpc_registry
-app: Vertebra = create_app(grpc_registry)
+registry: GrpcServiceRegistry = create_registry()
+app: Vertebra = create_app(registry)

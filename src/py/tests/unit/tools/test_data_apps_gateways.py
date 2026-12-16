@@ -10,7 +10,6 @@ import tools.benchmarks.apps.data_asgi as data_asgi_mod
 import tools.benchmarks.apps.data_rsgi as data_rsgi_mod
 import tools.benchmarks.apps.data_wsgi as data_wsgi_mod
 from tools.benchmarks.apps._data_backend import (
-    JSON_HELLO_PAYLOAD,
     WORLD_ROW_COUNT,
     DataBackend,
     DataBackendConfig,
@@ -182,7 +181,7 @@ def test_rsgi_data_routes_and_object_storage() -> None:
     async def _run() -> None:
         json_res = await _call_rsgi(app, "/json")
         assert json_res.status == 200
-        assert json_res.body == JSON_HELLO_PAYLOAD
+        assert json_res.body == b'{"message":"Hello, World!"}'
 
         db_res = await _call_rsgi(app, "/db")
         assert db_res.status == 200
@@ -299,7 +298,7 @@ def test_asgi_lifespan_and_data_routes() -> None:
         status, headers, body = await _call_asgi_http(app, "/json")
         assert status == 200
         assert headers[b"content-type"] == b"application/json"
-        assert body == JSON_HELLO_PAYLOAD
+        assert body == b'{"message":"Hello, World!"}'
 
         status, _, body = await _call_asgi_http(app, "/db")
         assert status == 200
@@ -381,7 +380,7 @@ def test_wsgi_data_routes_and_object_storage() -> None:
     status, headers, body = _call_wsgi(app, "/json")
     assert status == "200 OK"
     assert headers["content-type"] == "application/json"
-    assert body == JSON_HELLO_PAYLOAD
+    assert body == b'{"message":"Hello, World!"}'
 
     status, _, body = _call_wsgi(app, "/db")
     assert status == "200 OK"

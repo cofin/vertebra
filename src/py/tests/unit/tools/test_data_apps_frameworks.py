@@ -9,7 +9,6 @@ from typing import Any
 import pytest
 import tools.benchmarks.apps.data_frameworks as data_frameworks
 from tools.benchmarks.apps._data_backend import (
-    JSON_HELLO_PAYLOAD,
     WORLD_ROW_COUNT,
     DataBackend,
     DataBackendConfig,
@@ -102,7 +101,7 @@ def _assert_standardized_responses(
     """Assert TechEmpower and object-storage routes via a framework-neutral invoker."""
     status, body = invoke("GET", "/json", b"", b"")
     assert status == 200
-    assert body == JSON_HELLO_PAYLOAD
+    assert body == b'{"message":"Hello, World!"}'
 
     status, body = invoke("GET", "/db", b"", b"")
     assert status == 200
@@ -159,7 +158,7 @@ def _extract_spikard_handlers(app: Any) -> dict[str, Callable[..., Any]]:
 
 
 def test_module_imports_cleanly_without_optional_frameworks() -> None:
-    """Verify data_frameworks imports cleanly and exposes all 6 baseline identifiers."""
+    """Verify data_frameworks imports cleanly and exposes all 8 baseline identifiers."""
     reloaded = importlib.reload(data_frameworks)
     assert reloaded.SUPPORTED_FRAMEWORK_BASELINES == (
         "django_bolt",

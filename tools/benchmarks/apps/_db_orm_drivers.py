@@ -27,21 +27,25 @@ from tools.benchmarks.apps.db.core import (
     POSTGRES_BENCH_INSTALL_HINT,
     WorldDriver,
     _LoopInitLocks,
-    _parse_item_tags,
     ensure_task_context,
-    mapping_to_fortune_row,
-    mapping_to_item_row,
     mapping_to_world_row,
     normalize_sqlite_target,
+    parse_item_tags,
+    record_to_fortune_row,
+    record_to_item_row,
     require_postgres_dsn,
     resolve_async_broker_transport,
     resolve_benchmark_broker,
     resolve_sync_broker_transport,
     strip_shm_broker_dsn,
-    tuple_to_fortune_row,
-    tuple_to_item_row,
 )
 from tools.benchmarks.apps.db.seed import (
+    _SQLITE_CREATE_FORTUNE_SQL,
+    _SQLITE_CREATE_ITEMS_SQL,
+    _SQLITE_CREATE_WORLD_SQL,
+    _SQLITE_INSERT_FORTUNE_SQL,
+    _SQLITE_INSERT_ITEMS_SQL,
+    _SQLITE_INSERT_WORLD_SQL,
     fortune_seed_rows,
     item_seed_rows,
     seed_postgres_world_async,
@@ -76,32 +80,6 @@ _PG_SELECT_ITEMS_DOLLAR_SQL: Final[str] = (
 _PG_SELECT_ITEMS_PERCENT_SQL: Final[str] = (
     "SELECT id, name, category, price, quantity, active, tags, rating_score, rating_count "
     "FROM items WHERE price BETWEEN %s AND %s ORDER BY id LIMIT %s"
-)
-
-_SQLITE_CREATE_WORLD_SQL: Final[str] = (
-    "CREATE TABLE IF NOT EXISTS world (id INTEGER PRIMARY KEY, randomnumber INTEGER NOT NULL)"
-)
-_SQLITE_INSERT_WORLD_SQL: Final[str] = "INSERT OR IGNORE INTO world (id, randomnumber) VALUES (?, ?)"
-_SQLITE_CREATE_FORTUNE_SQL: Final[str] = (
-    "CREATE TABLE IF NOT EXISTS fortune (id INTEGER PRIMARY KEY, message TEXT NOT NULL)"
-)
-_SQLITE_INSERT_FORTUNE_SQL: Final[str] = "INSERT OR IGNORE INTO fortune (id, message) VALUES (?, ?)"
-_SQLITE_CREATE_ITEMS_SQL: Final[str] = (
-    "CREATE TABLE IF NOT EXISTS items ("
-    "id INTEGER PRIMARY KEY, "
-    "name TEXT NOT NULL, "
-    "category TEXT NOT NULL, "
-    "price INTEGER NOT NULL, "
-    "quantity INTEGER NOT NULL, "
-    "active INTEGER NOT NULL, "
-    "tags TEXT NOT NULL, "
-    "rating_score REAL NOT NULL, "
-    "rating_count INTEGER NOT NULL)"
-)
-_SQLITE_INSERT_ITEMS_SQL: Final[str] = (
-    "INSERT OR IGNORE INTO items "
-    "(id, name, category, price, quantity, active, tags, rating_score, rating_count) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 
 
@@ -140,20 +118,6 @@ def rewrite_sqlalchemy_url(
 
     msg = f"Unsupported SQLAlchemy backend: {backend!r}"
     raise ValueError(msg)
-
-
-def _record_to_fortune_row(record: Any) -> FortuneRow:
-    """Convert either a mapping or positional ``fortune`` row into ``FortuneRow``."""
-    if isinstance(record, Mapping):
-        return mapping_to_fortune_row(record)
-    return tuple_to_fortune_row(record)
-
-
-def _record_to_item_row(record: Any) -> AsyncDbItem:
-    """Convert either a mapping or positional 9-column ``items`` row into ``AsyncDbItem``."""
-    if isinstance(record, Mapping):
-        return mapping_to_item_row(record)
-    return tuple_to_item_row(record)
 
 
 def _extract_count(row: Any) -> int:
@@ -478,7 +442,7 @@ class SQLSpecWorldDriver:
             if self.is_memory:
                 _seed_sqlite_session_sqlspec_sync(session)
             recs = session.select(_SELECT_FORTUNES_SQL)
-        return [_record_to_fortune_row(rec) for rec in recs]
+        return [record_to_fortune_row(rec) for rec in recs]
 
     def query_items_sync(self, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
         resolved_limit = clamp_query_count(limit, default=50, maximum=50)
@@ -490,7 +454,7 @@ class SQLSpecWorldDriver:
             if self.is_memory:
                 _seed_sqlite_session_sqlspec_sync(session)
             recs = session.select(sql, (min_price, max_price, resolved_limit))
-        return [_record_to_item_row(rec) for rec in recs]
+        return [record_to_item_row(rec) for rec in recs]
 
     async def fetch_world_async(self, row_id: int) -> WorldRow:
         if self.flavor != "vertebra":
@@ -546,7 +510,7 @@ class SQLSpecWorldDriver:
             if self.is_memory:
                 await _seed_sqlite_session_sqlspec_async(session)
             recs = await session.select(_SELECT_FORTUNES_SQL)
-        return [_record_to_fortune_row(rec) for rec in recs]
+        return [record_to_fortune_row(rec) for rec in recs]
 
     async def query_items_async(self, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
         resolved_limit = clamp_query_count(limit, default=50, maximum=50)
@@ -560,7 +524,7 @@ class SQLSpecWorldDriver:
             if self.is_memory:
                 await _seed_sqlite_session_sqlspec_async(session)
             recs = await session.select(sql, (min_price, max_price, resolved_limit))
-        return [_record_to_item_row(rec) for rec in recs]
+        return [record_to_item_row(rec) for rec in recs]
 
     def close(self) -> None:
         with self._sync_lock:
@@ -615,7 +579,7 @@ class SQLSpecWorldDriver:
                 self.close()
 
 
-class _AATypes(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class _AATypes(msgspec.Struct, frozen=True, kw_only=True):
     """Cached SQLAlchemy declarative models and Advanced Alchemy service classes."""
 
     base_cls: Any
@@ -766,7 +730,7 @@ def _item_model_to_row(model: Any) -> AsyncDbItem:
         price=int(model.price),
         quantity=int(model.quantity),
         active=bool(model.active),
-        tags=_parse_item_tags(model.tags),
+        tags=parse_item_tags(model.tags),
         rating=AsyncDbRating(
             score=float(model.rating_score),
             count=int(model.rating_count),

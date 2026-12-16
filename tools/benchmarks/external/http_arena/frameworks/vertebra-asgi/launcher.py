@@ -24,10 +24,19 @@ def _resolve_vtb_prefix() -> list[str]:
     return [sys.executable, "-c", "import sys; from vertebra import main_cli; sys.exit(main_cli())"]
 
 
+def _first_non_empty_env(*names: str) -> str | None:
+    """Return the first stripped non-empty environment value among ``names``."""
+    for name in names:
+        raw = os.environ.get(name, "").strip()
+        if raw:
+            return raw
+    return None
+
+
 def _resolve_workers() -> int:
-    """Resolve worker process count from environment or CPU count."""
-    raw = os.environ.get("VERTEBRA_WORKERS", "").strip()
-    if raw:
+    """Resolve worker process count from ``WORKERS``, ``VERTEBRA_WORKERS``, or CPU count."""
+    raw = _first_non_empty_env("WORKERS", "VERTEBRA_WORKERS")
+    if raw is not None:
         try:
             return max(1, int(raw))
         except ValueError:
@@ -74,8 +83,8 @@ def build_server_commands(
 
 def main() -> int:
     """Spawn ASGI server processes and forward termination signals."""
-    cert_path = os.environ.get("TLS_CERT_PATH", _DEFAULT_CERT_PATH)
-    key_path = os.environ.get("TLS_KEY_PATH", _DEFAULT_KEY_PATH)
+    cert_path = _first_non_empty_env("TLS_CERT_FILE", "TLS_CERT_PATH") or _DEFAULT_CERT_PATH
+    key_path = _first_non_empty_env("TLS_KEY_FILE", "TLS_KEY_PATH") or _DEFAULT_KEY_PATH
     commands = build_server_commands(cert_path=cert_path, key_path=key_path)
     app_dir = str(Path(__file__).resolve().parent)
     env = dict(os.environ)

@@ -5,11 +5,13 @@ import contextlib
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pytest
+from sqlspec.config import AsyncDatabaseConfig
+from sqlspec.core import SQL, SQLResult, StatementConfig
+from sqlspec.core.parameters import ParameterStyle, ParameterStyleConfig
 from tools.benchmarks.apps._data_backend import (
-    JSON_HELLO_PAYLOAD,
     VALID_DB_ADAPTER_FLAVORS,
     AsyncDbItem,
     AsyncDbRating,
@@ -28,7 +30,9 @@ from tools.benchmarks.apps.db.postgres import AsyncpgWorldDriver, PsycopgAsyncWo
 from tools.benchmarks.apps.db.seed import fortune_seed_rows, item_seed_rows
 from tools.benchmarks.apps.db.sqlite import Sqlite3WorldDriver, SQLiteWorldDriver
 
+from vertebra.extensions.sqlspec import plugin as sqlspec_plugin
 from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig
+from vertebra.extensions.sqlspec.provider import SQLSpecAsyncProvider
 from vertebra.utils.module_loader import import_optional as real_import_optional
 from vertebra.utils.serializers import decode_json
 
@@ -252,19 +256,36 @@ class _FakePsycopgAsyncPool:
         self.closed = True
 
 
+class _FakeAsyncLease:
+    """Fake broker lease handle supporting coordinate extraction and async release."""
+
+    def __init__(self, *, slot_index: int = 0, generation: int = 1) -> None:
+        self.slot_index = slot_index
+        self.generation = generation
+        self.quarantined = False
+        self.released = False
+
+    async def release(self) -> None:
+        self.released = True
+
+
 class _FakeAsyncBrokerTransport:
-    """Fake AsyncBrokerLeaseSource recording async close calls for ProxyAsyncConfig tests."""
+    """Fake AsyncBrokerLeaseSource recording lease lifecycle and async close calls."""
 
     def __init__(self) -> None:
         self.closed = False
+        self.leases: list[_FakeAsyncLease] = []
 
     async def acquire(
         self,
         *,
         bind_key: str | None = "default",
         worker_id: int | None = None,
-    ) -> dict[str, Any]:
-        return {"bind_key": bind_key, "worker_id": worker_id, "slot_index": 0, "generation": 1}
+    ) -> _FakeAsyncLease:
+        _ = bind_key, worker_id
+        lease = _FakeAsyncLease()
+        self.leases.append(lease)
+        return lease
 
     async def quarantine(self, lease: Any, /) -> None:
         _ = lease
@@ -273,41 +294,82 @@ class _FakeAsyncBrokerTransport:
         self.closed = True
 
 
-class _FakeUpstreamSqlspecConfig:
-    """Fake SQLSpec upstream adapter config tracking connection_config and pool teardown."""
+class _FakeUpstreamSqlspecConfig(AsyncDatabaseConfig[Any, Any, Any]):
+    """Fake SQLSpec upstream adapter config tracking connection_config, SQL, and pool teardown."""
 
     def __init__(self, *, connection_config: dict[str, Any]) -> None:
-        self.connection_config = connection_config
-        self.bind_key = "default"
-        self.statement_config = None
-        self.driver_features = None
-        self.extension_config: dict[str, Any] = {}
-        self.is_replica = False
+        style = ParameterStyle.NUMERIC if "dsn" in connection_config else ParameterStyle.POSITIONAL_PYFORMAT
+        stmt_cfg = StatementConfig(
+            parameter_config=ParameterStyleConfig(
+                default_parameter_style=style,
+                supported_parameter_styles={style},
+                default_execution_parameter_style=style,
+                supported_execution_parameter_styles={style},
+            )
+        )
+        super().__init__(connection_config=connection_config, statement_config=stmt_cfg)
         self.pool_closed = False
+        self.executed: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def _create_pool(self) -> None:
+        return None
+
+    async def _close_pool(self) -> None:
+        self.pool_closed = True
 
     @contextlib.asynccontextmanager
     async def provide_session(self, *_args: Any, **_kwargs: Any) -> AsyncIterator[Any]:
-        yield SimpleNamespace(select=self._select, select_one=self._select_one, execute=self._execute)
+        yield SimpleNamespace(execute=self._execute, select_one=self._select_one)
 
-    async def _select(self, *_args: Any, **_kwargs: Any) -> list[Any]:
-        return []
+    async def _select_one(self, sql: str, *params: Any) -> dict[str, Any]:
+        self.executed.append((sql, params))
+        row_id = int(params[0]) if params else 1
+        return {"id": row_id, "randomnumber": 42}
 
-    async def _select_one(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        return {"id": 1, "randomnumber": 1}
-
-    async def _execute(self, *_args: Any, **_kwargs: Any) -> None:
-        return None
-
-    async def close_pool(self) -> None:
-        self.pool_closed = True
+    async def _execute(self, sql: str, *params: Any) -> SQLResult:
+        self.executed.append((sql, params))
+        if "FROM world" in sql:
+            row_id = int(params[0]) if params else 1
+            return SQLResult(
+                statement=SQL(sql),
+                data=[(row_id, 42)],
+                column_names=["id", "randomnumber"],
+                rows_affected=1,
+            )
+        if "FROM fortune" in sql:
+            rows = list(fortune_seed_rows(12))
+            return SQLResult(
+                statement=SQL(sql),
+                data=rows,
+                column_names=["id", "message"],
+                rows_affected=len(rows),
+            )
+        min_price, max_price, limit = int(params[0]), int(params[1]), int(params[2])
+        item_rows = [row for row in item_seed_rows(100) if min_price <= row[3] <= max_price][:limit]
+        return SQLResult(
+            statement=SQL(sql),
+            data=item_rows,
+            column_names=[
+                "id",
+                "name",
+                "category",
+                "price",
+                "quantity",
+                "active",
+                "tags",
+                "rating_score",
+                "rating_count",
+            ],
+            rows_affected=len(item_rows),
+        )
 
 
 def test_encode_json_hello_and_render_fortunes_xss_escaping() -> None:
     """Verify dynamic hello JSON encoding, fortune seed counts/chars, ordinal sorting, and XSS escaping."""
     first_hello = encode_json_hello()
     second_hello = encode_json_hello()
-    assert first_hello == JSON_HELLO_PAYLOAD
-    assert second_hello == JSON_HELLO_PAYLOAD
+    assert first_hello == b'{"message":"Hello, World!"}'
+    assert second_hello == b'{"message":"Hello, World!"}'
     assert decode_json(first_hello) == {"message": "Hello, World!"}
 
     twelve = fortune_seed_rows(12)
@@ -628,34 +690,61 @@ def test_sqlspec_world_driver_shm_proxy_asyncpg_and_psycopg(
     )
     monkeypatch.setattr("tools.benchmarks.apps._db_orm_drivers.seed_postgres_world_async", _noop_seed_async)
 
-    backend = DataBackend(cfg)
-    driver = cast("SQLSpecWorldDriver", backend._driver)
-    assert isinstance(driver, SQLSpecWorldDriver)
-    assert expected_placeholder in driver._select_sql(is_async=True)
-
+    real_proxy_cls = sqlspec_plugin.ProxyAsyncConfig
+    created_proxies: list[ProxyAsyncConfig[Any]] = []
     provider_closed = False
+    real_provider_close = SQLSpecAsyncProvider.close
 
-    class _FakeProvider:
-        async def close(self) -> None:
-            nonlocal provider_closed
-            provider_closed = True
+    def _spy_proxy_async_config(*args: Any, **kwargs: Any) -> ProxyAsyncConfig[Any]:
+        proxy = real_proxy_cls(*args, **kwargs)
+        created_proxies.append(proxy)
+        return proxy
+
+    async def _spy_provider_close(self: SQLSpecAsyncProvider) -> None:
+        nonlocal provider_closed
+        await real_provider_close(self)
+        provider_closed = True
+
+    monkeypatch.setattr(sqlspec_plugin, "ProxyAsyncConfig", _spy_proxy_async_config)
+    monkeypatch.setattr(SQLSpecAsyncProvider, "close", _spy_provider_close)
+
+    backend = DataBackend(cfg)
 
     async def _run() -> None:
-        proxy_cfg = await driver._ensure_async_cfg()
-        assert isinstance(proxy_cfg, ProxyAsyncConfig)
-        assert len(created_upstream) == 1
-        assert created_upstream[0].connection_config[conn_key] == clean_dsn
-        assert "shm_broker" not in created_upstream[0].connection_config[conn_key]
-        assert len(created_brokers) == 1
-        assert proxy_cfg.broker is created_brokers[0]
-        proxy_cfg.provider = cast("Any", _FakeProvider())
-        await backend.aclose()
+        try:
+            world = await backend.get_world()
+            fortunes = await backend.get_fortunes()
+            items = await backend.query_items(min_price=10, max_price=50, limit=5)
+
+            assert type(world) is WorldRow
+            assert 1 <= world.id <= 10_000
+            assert world.randomNumber == 42
+            assert len(fortunes) == 12
+            assert all(type(row) is FortuneRow for row in fortunes)
+            assert 1 <= len(items) <= 5
+            assert all(type(item) is AsyncDbItem for item in items)
+            assert all(10 <= item.price <= 50 for item in items)
+
+            assert len(created_proxies) == 1
+            proxy_cfg = created_proxies[0]
+            assert isinstance(proxy_cfg, real_proxy_cls)
+            assert len(created_upstream) == 1
+            assert created_upstream[0].connection_config[conn_key] == clean_dsn
+            assert "shm_broker" not in created_upstream[0].connection_config[conn_key]
+            assert len(created_brokers) == 1
+            assert proxy_cfg.broker is created_brokers[0]
+            assert isinstance(proxy_cfg.provider, SQLSpecAsyncProvider)
+            assert any(expected_placeholder in sql for sql, _ in created_upstream[0].executed)
+        finally:
+            await backend.aclose()
 
     asyncio.run(_run())
 
     assert provider_closed is True
     assert created_upstream[0].pool_closed is True
     assert created_brokers[0].closed is True
+    assert created_brokers[0].leases
+    assert all(lease.released is True for lease in created_brokers[0].leases)
 
 
 @pytest.mark.parametrize(

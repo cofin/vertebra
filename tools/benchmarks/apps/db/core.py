@@ -30,11 +30,13 @@ __all__ = (
     "_LoopInitLocks",
     "build_world_driver",
     "ensure_task_context",
-    "is_postgres_dsn",
     "mapping_to_fortune_row",
     "mapping_to_item_row",
     "mapping_to_world_row",
     "normalize_sqlite_target",
+    "parse_item_tags",
+    "record_to_fortune_row",
+    "record_to_item_row",
     "require_postgres_dsn",
     "resolve_async_broker_transport",
     "resolve_benchmark_broker",
@@ -47,7 +49,6 @@ __all__ = (
 )
 
 POSTGRES_BENCH_INSTALL_HINT: Final[str] = "uv sync --group postgres-bench"
-_POSTGRES_SCHEMES: Final[tuple[str, ...]] = ("postgres://", "postgresql://", "postgresql+")
 
 
 class WorldDriver(Protocol):
@@ -110,12 +111,6 @@ async def ensure_task_context() -> None:
     """
     if asyncio.current_task() is None:
         await asyncio.sleep(0)
-
-
-def is_postgres_dsn(dsn: str) -> bool:
-    """Return True when ``dsn`` uses a PostgreSQL URI scheme."""
-    lowered = dsn.strip().lower()
-    return lowered.startswith(_POSTGRES_SCHEMES)
 
 
 def require_postgres_dsn(dsn: str) -> str:
@@ -202,7 +197,7 @@ def tuple_to_world_row(record: Sequence[int] | None, fallback_id: int) -> WorldR
     return WorldRow(id=int(record[0]), randomNumber=int(record[1]))
 
 
-def _parse_item_tags(raw_tags: Any) -> list[str]:
+def parse_item_tags(raw_tags: object) -> list[str]:
     """Normalize a JSONB/JSON text payload or sequence of tags into ``list[str]``."""
     if raw_tags is None:
         return []
@@ -240,7 +235,7 @@ def mapping_to_item_row(record: Mapping[str, Any]) -> AsyncDbItem:
         price=int(record["price"]),
         quantity=int(record["quantity"]),
         active=bool(record["active"]),
-        tags=_parse_item_tags(record["tags"]),
+        tags=parse_item_tags(record["tags"]),
         rating=AsyncDbRating(
             score=float(record["rating_score"]),
             count=int(record["rating_count"]),
@@ -257,12 +252,26 @@ def tuple_to_item_row(record: Sequence[Any]) -> AsyncDbItem:
         price=int(record[3]),
         quantity=int(record[4]),
         active=bool(record[5]),
-        tags=_parse_item_tags(record[6]),
+        tags=parse_item_tags(record[6]),
         rating=AsyncDbRating(
             score=float(record[7]),
             count=int(record[8]),
         ),
     )
+
+
+def record_to_fortune_row(record: Any) -> FortuneRow:
+    """Convert either a mapping or positional ``fortune`` row into ``FortuneRow``."""
+    if isinstance(record, Mapping):
+        return mapping_to_fortune_row(record)
+    return tuple_to_fortune_row(record)
+
+
+def record_to_item_row(record: Any) -> AsyncDbItem:
+    """Convert either a mapping or positional 9-column ``items`` row into ``AsyncDbItem``."""
+    if isinstance(record, Mapping):
+        return mapping_to_item_row(record)
+    return tuple_to_item_row(record)
 
 
 def _worker_broker_config(shm_name: str, *, pool_size: int) -> BrokerConfig:
@@ -283,19 +292,33 @@ def _worker_broker_config(shm_name: str, *, pool_size: int) -> BrokerConfig:
     )
 
 
+def _resolve_broker_source(
+    broker_mode: str,
+    *,
+    pool_size: int = 40,
+) -> tuple[BrokerConfig | None, Any] | None:
+    """Resolve worker ``BrokerConfig`` or process-local native broker when ``broker_mode == 'shm_broker'``."""
+    if broker_mode.strip().lower() != "shm_broker":
+        return None
+    shm_name = os.environ.get("VERTEBRA_BROKER_SHM", "").strip()
+    shm_fd = os.environ.get("VERTEBRA_BROKER_SHM_FD", "").strip()
+    if shm_name and not shm_fd:
+        return _worker_broker_config(shm_name, pool_size=pool_size), None
+    return None, DatabaseRegistry.default_broker(pool_size=max(1, pool_size))
+
+
 def resolve_sync_broker_transport(
     broker_mode: str,
     *,
     pool_size: int = 40,
 ) -> SyncBrokerTransport | None:
     """Resolve a single sync SHM broker transport when ``broker_mode == 'shm_broker'``."""
-    if broker_mode.strip().lower() != "shm_broker":
+    source = _resolve_broker_source(broker_mode, pool_size=pool_size)
+    if source is None:
         return None
-    shm_name = os.environ.get("VERTEBRA_BROKER_SHM", "").strip()
-    shm_fd = os.environ.get("VERTEBRA_BROKER_SHM_FD", "").strip()
-    if shm_name and not shm_fd:
-        return SyncBrokerTransport(_worker_broker_config(shm_name, pool_size=pool_size))
-    native_broker = DatabaseRegistry.default_broker(pool_size=max(1, pool_size))
+    broker_cfg, native_broker = source
+    if broker_cfg is not None:
+        return SyncBrokerTransport(broker_cfg)
     return SyncBrokerTransport(native=native_broker)
 
 
@@ -305,25 +328,24 @@ def resolve_async_broker_transport(
     pool_size: int = 40,
 ) -> AsyncBrokerTransport | None:
     """Resolve a single async SHM broker transport when ``broker_mode == 'shm_broker'``."""
-    if broker_mode.strip().lower() != "shm_broker":
+    source = _resolve_broker_source(broker_mode, pool_size=pool_size)
+    if source is None:
         return None
-    shm_name = os.environ.get("VERTEBRA_BROKER_SHM", "").strip()
-    shm_fd = os.environ.get("VERTEBRA_BROKER_SHM_FD", "").strip()
-    if shm_name and not shm_fd:
-        return AsyncBrokerTransport(_worker_broker_config(shm_name, pool_size=pool_size))
-    native_broker = DatabaseRegistry.default_broker(pool_size=max(1, pool_size))
+    broker_cfg, native_broker = source
+    if broker_cfg is not None:
+        return AsyncBrokerTransport(broker_cfg)
     return AsyncBrokerTransport(native=native_broker)
 
 
 def resolve_benchmark_broker(broker_mode: str, *, pool_size: int = 40) -> Any:
     """Resolve a sync-capable SHM broker handle when ``broker_mode == 'shm_broker'``."""
-    if broker_mode.strip().lower() != "shm_broker":
+    source = _resolve_broker_source(broker_mode, pool_size=pool_size)
+    if source is None:
         return None
-    shm_name = os.environ.get("VERTEBRA_BROKER_SHM", "").strip()
-    shm_fd = os.environ.get("VERTEBRA_BROKER_SHM_FD", "").strip()
-    if shm_name and not shm_fd:
-        return SyncBrokerTransport(_worker_broker_config(shm_name, pool_size=pool_size))
-    return DatabaseRegistry.default_broker(pool_size=max(1, pool_size))
+    broker_cfg, native_broker = source
+    if broker_cfg is not None:
+        return SyncBrokerTransport(broker_cfg)
+    return native_broker
 
 
 def resolve_broker_transports(
@@ -332,14 +354,12 @@ def resolve_broker_transports(
     pool_size: int = 40,
 ) -> tuple[SyncBrokerTransport | None, AsyncBrokerTransport | None]:
     """Resolve paired sync and async SHM broker transports for SQLAlchemy ``SyncBrokerPool``."""
-    if broker_mode.strip().lower() != "shm_broker":
+    source = _resolve_broker_source(broker_mode, pool_size=pool_size)
+    if source is None:
         return None, None
-    shm_name = os.environ.get("VERTEBRA_BROKER_SHM", "").strip()
-    shm_fd = os.environ.get("VERTEBRA_BROKER_SHM_FD", "").strip()
-    if shm_name and not shm_fd:
-        broker_cfg = _worker_broker_config(shm_name, pool_size=pool_size)
+    broker_cfg, native_broker = source
+    if broker_cfg is not None:
         return SyncBrokerTransport(broker_cfg), AsyncBrokerTransport(broker_cfg)
-    native_broker = DatabaseRegistry.default_broker(pool_size=max(1, pool_size))
     return (
         SyncBrokerTransport(native=native_broker),
         AsyncBrokerTransport(native=native_broker),

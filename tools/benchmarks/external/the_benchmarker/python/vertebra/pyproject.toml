@@ -8,7 +8,7 @@ version = "0.12.0"
 description = "Vertebra submission for The Benchmarker web-frameworks v2 suite"
 requires-python = ">=3.12"
 dependencies = [
-    "vertebra-core>=0.12.0",
+    "vertebra-core[cli]>=0.12.0",
 ]
 
 [tool.setuptools]

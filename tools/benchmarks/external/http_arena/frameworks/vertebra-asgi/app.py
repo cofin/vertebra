@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Final
 from urllib.parse import parse_qs
 
+import anyio
 import msgspec
 
 from vertebra.utils.module_loader import import_optional
@@ -166,16 +167,30 @@ def _parse_number_or_default(values: list[str] | None, default: int) -> int | fl
         return float(raw)
 
 
+def _parse_qvalue(params: list[str]) -> float:
+    """Parse an HTTP ``q`` parameter weight, defaulting to ``1.0`` when omitted."""
+    for param in params:
+        key, sep, val = param.partition("=")
+        if sep and key.strip().lower() == "q":
+            try:
+                return float(val.strip())
+            except ValueError:
+                return 0.0
+    return 1.0
+
+
 def _accepted_encodings(headers: Iterable[tuple[bytes, bytes]]) -> set[str]:
-    """Extract lowercase encoding tokens from ``Accept-Encoding`` headers."""
-    accepted: set[str] = set()
+    """Extract accepted lowercase encoding tokens from ``Accept-Encoding`` headers."""
+    weights: dict[str, float] = {}
     for name, value in headers:
         if name.lower() == b"accept-encoding":
             for part in value.decode("latin-1").split(","):
-                token = part.split(";", 1)[0].strip().lower()
-                if token:
-                    accepted.add(token)
-    return accepted
+                segments = part.split(";")
+                token = segments[0].strip().lower()
+                if not token:
+                    continue
+                weights[token] = _parse_qvalue(segments[1:])
+    return {token for token, qvalue in weights.items() if qvalue > 0.0}
 
 
 def _brotli_compressor() -> Callable[[bytes], bytes] | None:
@@ -267,7 +282,7 @@ def _record_to_item(rec: Any) -> dict[str, Any]:
 def _resolve_pool_size() -> int:
     """Compute per-worker asyncpg pool capacity from ``DATABASE_MAX_CONN``."""
     raw_max = os.environ.get("DATABASE_MAX_CONN", "256").strip()
-    raw_workers = os.environ.get("VERTEBRA_WORKERS", "1").strip()
+    raw_workers = os.environ.get("WORKERS", "").strip() or os.environ.get("VERTEBRA_WORKERS", "").strip() or "1"
     try:
         total = max(1, int(raw_max))
     except ValueError:
@@ -277,6 +292,49 @@ def _resolve_pool_size() -> int:
     except ValueError:
         workers = 1
     return max(1, total // workers)
+
+
+async def _serve_static(
+    resolved_static_dir: Path,
+    send: ASGISend,
+    rel_path: str,
+    encodings: set[str],
+    *,
+    head_only: bool,
+) -> None:
+    """Serve a static asset or precompressed sidecar from ``resolved_static_dir``."""
+    if not rel_path or "\x00" in rel_path:
+        await _send_response(send, 404, b"text/plain", b"Not Found")
+        return
+    candidate = (resolved_static_dir / rel_path).resolve()
+    if not candidate.is_relative_to(resolved_static_dir) or not candidate.is_file():
+        await _send_response(send, 404, b"text/plain", b"Not Found")
+        return
+
+    mime, _ = mimetypes.guess_type(candidate.name)
+    content_type = (mime or "application/octet-stream").encode("ascii")
+    extra_headers: list[tuple[bytes, bytes]] = []
+
+    br_sidecar = Path(f"{candidate}.br")
+    gz_sidecar = Path(f"{candidate}.gz")
+    target_file = candidate
+    if "br" in encodings and br_sidecar.is_file():
+        target_file = br_sidecar
+        extra_headers.extend([(b"content-encoding", b"br"), (b"vary", b"Accept-Encoding")])
+    elif "gzip" in encodings and gz_sidecar.is_file():
+        target_file = gz_sidecar
+        extra_headers.extend([(b"content-encoding", b"gzip"), (b"vary", b"Accept-Encoding")])
+
+    payload = await anyio.to_thread.run_sync(target_file.read_bytes)
+
+    await _send_response(
+        send,
+        200,
+        content_type,
+        payload,
+        extra_headers=extra_headers,
+        head_only=head_only,
+    )
 
 
 def create_app(
@@ -324,45 +382,6 @@ def create_app(
                     pool = None
                 await send({"type": "lifespan.shutdown.complete"})
                 return
-
-    async def _handle_static(
-        send: ASGISend,
-        rel_path: str,
-        encodings: set[str],
-        *,
-        head_only: bool,
-    ) -> None:
-        if not rel_path or "\x00" in rel_path:
-            await _send_response(send, 404, b"text/plain", b"Not Found")
-            return
-        candidate = (resolved_static_dir / rel_path).resolve()
-        if not candidate.is_relative_to(resolved_static_dir) or not candidate.is_file():
-            await _send_response(send, 404, b"text/plain", b"Not Found")
-            return
-
-        mime, _ = mimetypes.guess_type(candidate.name)
-        content_type = (mime or "application/octet-stream").encode("ascii")
-        extra_headers: list[tuple[bytes, bytes]] = []
-
-        br_sidecar = Path(f"{candidate}.br")
-        gz_sidecar = Path(f"{candidate}.gz")
-        if "br" in encodings and br_sidecar.is_file():
-            payload = br_sidecar.read_bytes()
-            extra_headers.extend([(b"content-encoding", b"br"), (b"vary", b"Accept-Encoding")])
-        elif "gzip" in encodings and gz_sidecar.is_file():
-            payload = gz_sidecar.read_bytes()
-            extra_headers.extend([(b"content-encoding", b"gzip"), (b"vary", b"Accept-Encoding")])
-        else:
-            payload = candidate.read_bytes()
-
-        await _send_response(
-            send,
-            200,
-            content_type,
-            payload,
-            extra_headers=extra_headers,
-            head_only=head_only,
-        )
 
     async def _asgi_app(scope: ASGIScope, receive: ASGIReceive, send: ASGISend) -> None:
         scope_type = scope.get("type")
@@ -460,11 +479,12 @@ def create_app(
                 return
             try:
                 decoded = decode_json(body)
-            except (msgspec.DecodeError, ValueError, UnicodeDecodeError):
+                transformed = transform_json_value(decoded, k)
+                payload = encode_json_bytes(transformed)
+            except (msgspec.DecodeError, ValueError, UnicodeDecodeError, RecursionError):
                 await _send_response(send, 400, b"text/plain", b"Bad Request")
                 return
-            transformed = transform_json_value(decoded, k)
-            await _send_response(send, 200, b"application/json", encode_json_bytes(transformed))
+            await _send_response(send, 200, b"application/json", payload)
             return
 
         if path == "/echo" and method == "POST":
@@ -474,7 +494,13 @@ def create_app(
 
         if path.startswith("/static/") and method in {"GET", "HEAD"}:
             rel_path = path.removeprefix("/static/")
-            await _handle_static(send, rel_path, _accepted_encodings(headers), head_only=method == "HEAD")
+            await _serve_static(
+                resolved_static_dir,
+                send,
+                rel_path,
+                _accepted_encodings(headers),
+                head_only=method == "HEAD",
+            )
             return
 
         if path == "/async-db" and method == "GET":

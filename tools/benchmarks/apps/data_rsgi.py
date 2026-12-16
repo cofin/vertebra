@@ -6,15 +6,15 @@ application mounting the RSGI callable at ``/``.
 
 from collections.abc import Awaitable, Callable
 from typing import Any
-from urllib.parse import parse_qs
 
 from tools.benchmarks.apps._data_backend import (
     AsyncDbResponse,
     DataBackend,
     assert_free_threaded_runtime,
-    clamp_query_count,
     encode_json_hello,
     get_default_backend,
+    parse_async_db_params,
+    parse_query_count,
     render_fortunes_html,
 )
 from vertebra.framework.app import Vertebra
@@ -36,38 +36,6 @@ def _build_headers(content_type: str, server_header: str) -> list[tuple[str, str
     if server_header:
         headers.append(("server", server_header))
     return headers
-
-
-def _query_count(query_string: str, key: str) -> int:
-    """Extract and clamp a TechEmpower count parameter from a query string."""
-    if not query_string:
-        return 1
-    values = parse_qs(query_string).get(key)
-    return clamp_query_count(values[0] if values else None)
-
-
-def _parse_int_param(raw: str | None, default: int) -> int:
-    """Parse an integer query parameter with safe fallback."""
-    if raw is None or raw.strip() == "":
-        return default
-    try:
-        return int(raw.strip())
-    except ValueError:
-        return default
-
-
-def _async_db_params(query_string: str) -> tuple[int, int, int]:
-    """Extract ``min``, ``max``, and clamped ``limit`` parameters for ``/async-db``."""
-    if not query_string:
-        return 0, 10_000, 50
-    params = parse_qs(query_string)
-    min_values = params.get("min") or params.get("min_price")
-    max_values = params.get("max") or params.get("max_price")
-    limit_values = params.get("limit")
-    min_price = _parse_int_param(min_values[0] if min_values else None, 0)
-    max_price = _parse_int_param(max_values[0] if max_values else None, 10_000)
-    limit = clamp_query_count(limit_values[0] if limit_values else None, default=50, maximum=50)
-    return min_price, max_price, limit
 
 
 def create_rsgi_data_app(backend: DataBackend | None = None) -> Callable[[Any, Any], Awaitable[None]]:
@@ -111,19 +79,19 @@ def create_rsgi_data_app(backend: DataBackend | None = None) -> Callable[[Any, A
             return
 
         if path == "/queries":
-            count = _query_count(query_string, "queries")
+            count = parse_query_count(query_string, "queries")
             rows = await resolved_backend.get_worlds(count)
             protocol.response_bytes(200, json_headers, encode_json_bytes(rows))
             return
 
         if path == "/updates":
-            count = _query_count(query_string, "queries")
+            count = parse_query_count(query_string, "queries")
             rows = await resolved_backend.update_worlds(count)
             protocol.response_bytes(200, json_headers, encode_json_bytes(rows))
             return
 
         if path == "/cached-queries":
-            count = _query_count(query_string, "count")
+            count = parse_query_count(query_string, "count")
             rows = await resolved_backend.get_cached_worlds(count)
             protocol.response_bytes(200, json_headers, encode_json_bytes(rows))
             return
@@ -134,7 +102,7 @@ def create_rsgi_data_app(backend: DataBackend | None = None) -> Callable[[Any, A
             return
 
         if path == "/async-db":
-            min_price, max_price, limit = _async_db_params(query_string)
+            min_price, max_price, limit = parse_async_db_params(query_string)
             items = await resolved_backend.query_items(min_price, max_price, limit)
             protocol.response_bytes(
                 200, json_headers, encode_json_bytes(AsyncDbResponse(items=items, count=len(items)))

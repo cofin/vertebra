@@ -10,7 +10,6 @@ in-memory fallback when no PostgreSQL host or DSN is configured.
 import asyncio
 import contextlib
 import html
-import inspect
 import os
 import random
 import sys
@@ -256,15 +255,15 @@ def _resolve_async_broker(broker_mode: str, *, pool_size: int) -> AsyncBrokerTra
 class _LoopInitLocks:
     """Thread-safe registry of per-event-loop initialization locks."""
 
-    __slots__ = ("_guard", "_locks")
+    __slots__ = ("_locks", "guard")
 
     def __init__(self) -> None:
-        self._guard = threading.Lock()
+        self.guard = threading.Lock()
         self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
 
     def for_loop(self, loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
         """Return the ``asyncio.Lock`` associated with ``loop``."""
-        with self._guard:
+        with self.guard:
             lock = self._locks.get(loop)
             if lock is None:
                 lock = asyncio.Lock()
@@ -328,16 +327,19 @@ class _TfbRepository:
     async def _ensure_native_driver(self) -> AsyncPostgreSQLDriver:
         """Lazily initialize the per-event-loop ``AsyncPostgreSQLDriver``."""
         loop = asyncio.get_running_loop()
-        existing = self._native_drivers.get(loop)
+        with self._loop_locks.guard:
+            existing = self._native_drivers.get(loop)
         if existing is not None:
             return existing
         async with self._loop_locks.for_loop(loop):
-            existing = self._native_drivers.get(loop)
+            with self._loop_locks.guard:
+                existing = self._native_drivers.get(loop)
             if existing is not None:
                 return existing
             broker = _resolve_async_broker(self.config.broker_mode, pool_size=self.config.pool_size)
             if broker is not None:
-                self._async_brokers.append(broker)
+                with self._loop_locks.guard:
+                    self._async_brokers.append(broker)
             pg_config = PostgreSQLConfig.from_url(
                 self.config.dsn,
                 min_size=1,
@@ -346,17 +348,20 @@ class _TfbRepository:
             )
             driver = AsyncPostgreSQLDriver(pg_config)
             await driver.connect()
-            self._native_drivers[loop] = driver
+            with self._loop_locks.guard:
+                self._native_drivers[loop] = driver
             return driver
 
     async def _ensure_sqlspec_config(self) -> Any:
         """Lazily initialize the per-event-loop SQLSpec ``PostgresAsyncConfig``."""
         loop = asyncio.get_running_loop()
-        existing = self._sqlspec_cfgs.get(loop)
+        with self._loop_locks.guard:
+            existing = self._sqlspec_cfgs.get(loop)
         if existing is not None:
             return existing
         async with self._loop_locks.for_loop(loop):
-            existing = self._sqlspec_cfgs.get(loop)
+            with self._loop_locks.guard:
+                existing = self._sqlspec_cfgs.get(loop)
             if existing is not None:
                 return existing
             pg_mod: Any = import_optional("vertebra.extensions.sqlspec.adapters.postgres")
@@ -364,8 +369,6 @@ class _TfbRepository:
                 msg = "vertebra.extensions.sqlspec.adapters.postgres and sqlspec are required for vertebra-sqlspec"
                 raise RuntimeError(msg)
             broker = _resolve_async_broker(self.config.broker_mode, pool_size=self.config.pool_size)
-            if broker is not None:
-                self._async_brokers.append(broker)
             cfg = pg_mod.PostgresAsyncConfig(
                 connection_config={
                     "dsn": self.config.dsn,
@@ -375,7 +378,10 @@ class _TfbRepository:
                 share_pool=self.config.broker_mode == "shm_broker",
                 broker=broker,
             )
-            self._sqlspec_cfgs[loop] = cfg
+            with self._loop_locks.guard:
+                if broker is not None:
+                    self._async_brokers.append(broker)
+                self._sqlspec_cfgs[loop] = cfg
             return cfg
 
     @contextlib.asynccontextmanager
@@ -401,11 +407,7 @@ class _TfbRepository:
             finally:
                 if lease is not None:
                     with CancelScope(shield=True):
-                        release_sync = getattr(lease, "release_sync", None)
-                        if callable(release_sync):
-                            release_sync()
-                        else:
-                            await lease.release()
+                        lease.release_sync()
 
     async def get_world(self) -> WorldRow:
         """Fetch one random ``world`` row."""
@@ -463,11 +465,7 @@ class _TfbRepository:
                 for row_id, new_value in sorted_updates:
                     _ = await session.select_one(_SELECT_WORLD_SQL, (row_id,))
                     await session.execute(_UPDATE_WORLD_SQL, (new_value, row_id))
-                commit_fn = getattr(session, "commit", None)
-                if callable(commit_fn):
-                    res = commit_fn()
-                    if inspect.isawaitable(res):
-                        await res
+                await session.commit()
             updated = [WorldRow(id=row_id, randomNumber=new_value) for row_id, new_value in updates]
         else:
             driver = await self._ensure_native_driver()
@@ -541,26 +539,20 @@ class _TfbRepository:
 
     async def aclose(self) -> None:
         """Close open native drivers, SQLSpec pools, and broker transports."""
-        drivers = list(self._native_drivers.values())
-        self._native_drivers.clear()
-        cfgs = list(self._sqlspec_cfgs.values())
-        self._sqlspec_cfgs.clear()
-        brokers = list(self._async_brokers)
-        self._async_brokers.clear()
-        for driver in drivers:
-            await driver.close()
-        for cfg in cfgs:
-            close_pool = getattr(cfg, "close_pool", None) or getattr(cfg, "_close_pool", None)
-            if callable(close_pool):
-                res = close_pool()
-                if inspect.isawaitable(res):
-                    await res
-        for broker in brokers:
-            close_fn = getattr(broker, "close", None)
-            if callable(close_fn):
-                res = close_fn()
-                if inspect.isawaitable(res):
-                    await res
+        with self._loop_locks.guard:
+            drivers = list(self._native_drivers.values())
+            self._native_drivers.clear()
+            cfgs = list(self._sqlspec_cfgs.values())
+            self._sqlspec_cfgs.clear()
+            brokers = list(self._async_brokers)
+            self._async_brokers.clear()
+        async with contextlib.AsyncExitStack() as stack:
+            for broker in reversed(brokers):
+                stack.push_async_callback(broker.close)
+            for cfg in reversed(cfgs):
+                stack.push_async_callback(cfg.close_pool)
+            for driver in reversed(drivers):
+                stack.push_async_callback(driver.close)
 
 
 def _build_headers(content_type: str, server_header: str) -> list[tuple[str, str]]:

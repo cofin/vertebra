@@ -4,7 +4,6 @@ import ast
 import asyncio
 import hashlib
 import importlib.util
-import json
 import re
 import sys
 import tomllib
@@ -208,6 +207,65 @@ async def _invoke_grpc_sum(
     return int(start_msg["status"]), body_bytes, trailers
 
 
+class _FakeLauncherProcess:
+    """Minimal subprocess.Popen stand-in returning immediately for launcher unit tests."""
+
+    def __init__(self, *, exit_code: int = 0) -> None:
+        self._exit_code = exit_code
+
+    def poll(self) -> int:
+        return self._exit_code
+
+    def wait(self, timeout: float | None = None) -> int:
+        _ = timeout
+        return self._exit_code
+
+    def terminate(self) -> None:
+        return None
+
+    def kill(self) -> None:
+        return None
+
+
+@pytest.fixture(scope="module")
+def http_arena_vertebra_mod() -> ModuleType:
+    """Load the flagship HttpArena Vertebra submission module once per module."""
+    return _load_external_module(
+        "ext_http_arena_vertebra_app",
+        _HTTP_ARENA_FRAMEWORKS / "vertebra" / "app.py",
+    )
+
+
+@pytest.fixture(scope="module")
+def http_arena_asgi_mod() -> ModuleType:
+    """Load the HttpArena raw ASGI submission module once per module."""
+    return _load_external_module(
+        "ext_http_arena_vertebra_asgi_app",
+        _HTTP_ARENA_FRAMEWORKS / "vertebra-asgi" / "app.py",
+    )
+
+
+@pytest.fixture(scope="module")
+def http_arena_grpc_mod() -> ModuleType:
+    """Load the HttpArena gRPC submission module once per module."""
+    return _load_external_module(
+        "ext_http_arena_vertebra_grpc_app",
+        _HTTP_ARENA_FRAMEWORKS / "vertebra-grpc" / "app.py",
+    )
+
+
+@pytest.fixture(scope="module")
+def benchmarker_server_mod() -> ModuleType:
+    """Load The Benchmarker v2 server module once per module."""
+    return _load_external_module("ext_the_benchmarker_server", _BENCHMARKER_ROOT / "server.py")
+
+
+@pytest.fixture(scope="module")
+def techempower_app_mod() -> ModuleType:
+    """Load the TechEmpower app module once per module."""
+    return _load_external_module("ext_techempower_app", _TECHEMPOWER_ROOT / "app.py")
+
+
 @pytest.mark.parametrize(
     "py_path",
     _EXTERNAL_PY_FILES,
@@ -229,56 +287,200 @@ def test_external_apps_have_no_tools_imports(py_path: Path) -> None:
                 assert not node.module.startswith("tools.")
 
 
-def test_http_arena_manifests_dockerfiles_and_routes() -> None:
-    """Verify HttpArena meta.json schemas, Dockerfiles, and flagship Vertebra routes offline."""
-    entries = ("vertebra", "vertebra-asgi", "vertebra-grpc")
-    metas: dict[str, dict[str, Any]] = {}
-    for entry in entries:
-        entry_dir = _HTTP_ARENA_FRAMEWORKS / entry
-        meta = json.loads((entry_dir / "meta.json").read_text(encoding="utf-8"))
-        assert isinstance(meta, dict)
-        assert not (_FORBIDDEN_HTTP_ARENA_META_KEYS & set(meta))
-        assert _REQUIRED_HTTP_ARENA_BASE_KEYS.issubset(meta)
-        tests_list = meta["tests"]
-        assert isinstance(tests_list, list) and len(tests_list) > 0
-        assert len(tests_list) == len(set(tests_list))
-        assert set(tests_list).issubset(_VALID_HTTP_ARENA_PROFILES)
+@pytest.mark.parametrize(
+    ("entry", "expected_type", "expected_extra_keys", "expected_mode", "expected_completeness"),
+    [
+        (
+            "vertebra",
+            "emerging",
+            {"mode", "completeness"},
+            "standard",
+            {"routing": True, "middleware": True, "request": True, "response": True},
+        ),
+        ("vertebra-asgi", "engine", set(), None, None),
+        ("vertebra-grpc", "emerging", {"mode"}, "standard", None),
+    ],
+)
+def test_http_arena_meta_schemas(
+    entry: str,
+    expected_type: str,
+    expected_extra_keys: set[str],
+    expected_mode: str | None,
+    expected_completeness: dict[str, bool] | None,
+) -> None:
+    """Verify HttpArena meta.json schemas and profile allow-lists for all three entries."""
+    meta = decode_json((_HTTP_ARENA_FRAMEWORKS / entry / "meta.json").read_bytes())
+    assert isinstance(meta, dict)
+    assert not (_FORBIDDEN_HTTP_ARENA_META_KEYS & set(meta))
+    assert _REQUIRED_HTTP_ARENA_BASE_KEYS.issubset(meta)
+    assert set(meta) == _REQUIRED_HTTP_ARENA_BASE_KEYS | expected_extra_keys
+    assert meta["type"] == expected_type
+    assert meta.get("mode") == expected_mode
+    assert meta.get("completeness") == expected_completeness
 
-        dockerfile_text = (entry_dir / "Dockerfile").read_text(encoding="utf-8")
-        assert "ARG INSTALL_SOURCE=pypi" in dockerfile_text
-        assert "pypi)" in dockerfile_text
-        assert "source)" in dockerfile_text
-        assert "*)" in dockerfile_text
-        metas[entry] = meta
+    tests_list = meta["tests"]
+    assert isinstance(tests_list, list) and len(tests_list) > 0
+    assert len(tests_list) == len(set(tests_list))
+    assert set(tests_list).issubset(_VALID_HTTP_ARENA_PROFILES)
 
-    assert set(metas["vertebra"]) == _REQUIRED_HTTP_ARENA_BASE_KEYS | {"mode", "completeness"}
-    assert metas["vertebra"]["type"] == "emerging"
-    assert metas["vertebra"]["mode"] == "standard"
-    assert metas["vertebra"]["completeness"] == {
-        "routing": True,
-        "middleware": True,
-        "request": True,
-        "response": True,
-    }
 
-    assert set(metas["vertebra-asgi"]) == _REQUIRED_HTTP_ARENA_BASE_KEYS
-    assert metas["vertebra-asgi"]["type"] == "engine"
-    assert "mode" not in metas["vertebra-asgi"]
-    assert "completeness" not in metas["vertebra-asgi"]
+@pytest.mark.parametrize(
+    ("entry", "expected_tokens"),
+    [
+        (
+            "vertebra",
+            (
+                '"vertebra-core[cli,postgres]" jinja2',
+                '"${SRC_DIR}/src/rs/vertebra-http"',
+                '"${SRC_DIR}/src/rs/vertebra-postgres"',
+            ),
+        ),
+        (
+            "vertebra-asgi",
+            (
+                '"vertebra-core[cli]" asyncpg brotli',
+                '"${SRC_DIR}/src/rs/vertebra-http"',
+            ),
+        ),
+        (
+            "vertebra-grpc",
+            (
+                '"vertebra-core[cli]"',
+                '"${SRC_DIR}/src/rs/vertebra-http"',
+            ),
+        ),
+    ],
+)
+def test_http_arena_dockerfiles_and_templates(entry: str, expected_tokens: tuple[str, ...]) -> None:
+    """Verify HttpArena Dockerfiles support pypi/source installs and flagships include templates."""
+    entry_dir = _HTTP_ARENA_FRAMEWORKS / entry
+    dockerfile_text = (entry_dir / "Dockerfile").read_text(encoding="utf-8")
+    assert "ARG INSTALL_SOURCE=pypi" in dockerfile_text
+    assert "ARG VERTEBRA_SOURCE_URL=https://github.com/cofin/vertebra.git" in dockerfile_text
+    assert "pypi)" in dockerfile_text
+    assert "source)" in dockerfile_text
+    assert "*)" in dockerfile_text
+    assert 'CMD ["python", "launcher.py"]' in dockerfile_text
+    for token in expected_tokens:
+        assert token in dockerfile_text
 
-    assert set(metas["vertebra-grpc"]) == _REQUIRED_HTTP_ARENA_BASE_KEYS | {"mode"}
-    assert metas["vertebra-grpc"]["type"] == "emerging"
-    assert metas["vertebra-grpc"]["mode"] == "standard"
-    assert "completeness" not in metas["vertebra-grpc"]
+    if entry == "vertebra":
+        template_path = entry_dir / "templates" / "fortunes.html"
+        assert template_path.is_file()
+        assert "{% for item in fortunes %}" in template_path.read_text(encoding="utf-8")
 
-    vertebra_dir = _HTTP_ARENA_FRAMEWORKS / "vertebra"
-    template_path = vertebra_dir / "templates" / "fortunes.html"
-    assert template_path.is_file()
-    assert "{% for item in fortunes %}" in template_path.read_text(encoding="utf-8")
 
-    app_mod = _load_external_module("ext_http_arena_vertebra_app", vertebra_dir / "app.py")
-    app = app_mod.create_app(database_url="")
+@pytest.mark.parametrize(
+    ("env_overrides", "expected_pool_size", "expected_workers"),
+    [
+        ({"WORKERS": "3", "DATABASE_MAX_CONN": "128"}, "128", "3"),
+        ({"WORKERS": "2"}, "256", "2"),
+    ],
+)
+def test_http_arena_vertebra_launcher(
+    env_overrides: dict[str, str],
+    expected_pool_size: str,
+    expected_workers: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify flagship HttpArena launcher sets VERTEBRA_BROKER_POOL_SIZE, workers, and TLS listeners."""
+    launcher_mod = _load_external_module(
+        "ext_http_arena_vertebra_launcher",
+        _HTTP_ARENA_FRAMEWORKS / "vertebra" / "launcher.py",
+    )
+    cert_file = tmp_path / "server.crt"
+    key_file = tmp_path / "server.key"
+    cert_file.write_text("cert", encoding="utf-8")
+    key_file.write_text("key", encoding="utf-8")
 
+    for var in ("WORKERS", "DATABASE_MAX_CONN", "VERTEBRA_BROKER_POOL_SIZE", "TLS_CERT_FILE", "TLS_KEY_FILE"):
+        monkeypatch.delenv(var, raising=False)
+    for var, value in env_overrides.items():
+        monkeypatch.setenv(var, value)
+    monkeypatch.setenv("TLS_CERT_FILE", str(cert_file))
+    monkeypatch.setenv("TLS_KEY_FILE", str(key_file))
+
+    spawned: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_popen(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> _FakeLauncherProcess:
+        _ = cwd
+        spawned.append((cmd, env))
+        return _FakeLauncherProcess(exit_code=0)
+
+    monkeypatch.setattr(launcher_mod.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(launcher_mod.signal, "signal", lambda *_args: None)
+
+    exit_code = launcher_mod.main()
+    assert exit_code == 1
+    assert len(spawned) == 4
+    ports = [cmd[cmd.index("--port") + 1] for cmd, _ in spawned]
+    assert ports == ["8080", "8082", "8081", "8443"]
+    assert all(cmd[cmd.index("--workers") + 1] == expected_workers for cmd, _ in spawned)
+    assert all(env["VERTEBRA_BROKER_POOL_SIZE"] == expected_pool_size for _, env in spawned)
+    assert spawned[1][1]["VERTEBRA_H2C"] == "1"
+    assert spawned[3][1]["VERTEBRA_HTTP3"] == "1"
+    assert "--tls-cert" in spawned[2][0] and str(cert_file) in spawned[2][0]
+    assert "--tls-key" in spawned[3][0] and str(key_file) in spawned[3][0]
+
+
+@pytest.mark.parametrize(
+    ("entry", "worker_var", "cert_var", "key_var", "expected_workers", "expected_tls_port"),
+    [
+        ("vertebra-asgi", "WORKERS", "TLS_CERT_FILE", "TLS_KEY_FILE", "3", "8081"),
+        ("vertebra-asgi", "VERTEBRA_WORKERS", "TLS_CERT_PATH", "TLS_KEY_PATH", "4", "8081"),
+        ("vertebra-grpc", "WORKERS", "TLS_CERT_FILE", "TLS_KEY_FILE", "2", "8443"),
+        ("vertebra-grpc", "VERTEBRA_WORKERS", "TLS_CERT_PATH", "TLS_KEY_PATH", "5", "8443"),
+    ],
+)
+def test_http_arena_asgi_and_grpc_launchers(
+    entry: str,
+    worker_var: str,
+    cert_var: str,
+    key_var: str,
+    expected_workers: str,
+    expected_tls_port: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify ASGI and gRPC launchers honor WORKERS/TLS_*_FILE and VERTEBRA_WORKERS/TLS_*_PATH fallbacks."""
+    launcher_mod = _load_external_module(
+        f"ext_http_arena_{entry.replace('-', '_')}_launcher",
+        _HTTP_ARENA_FRAMEWORKS / entry / "launcher.py",
+    )
+    cert_file = tmp_path / "server.crt"
+    key_file = tmp_path / "server.key"
+    cert_file.write_text("cert", encoding="utf-8")
+    key_file.write_text("key", encoding="utf-8")
+
+    for var in ("WORKERS", "VERTEBRA_WORKERS", "TLS_CERT_FILE", "TLS_CERT_PATH", "TLS_KEY_FILE", "TLS_KEY_PATH"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv(worker_var, expected_workers)
+    monkeypatch.setenv(cert_var, str(cert_file))
+    monkeypatch.setenv(key_var, str(key_file))
+
+    spawned: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_popen(cmd: list[str], *, cwd: str, env: dict[str, str]) -> _FakeLauncherProcess:
+        _ = cwd
+        spawned.append((cmd, env))
+        return _FakeLauncherProcess(exit_code=0)
+
+    monkeypatch.setattr(launcher_mod.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(launcher_mod.signal, "signal", lambda *_args: None)
+
+    assert launcher_mod.main() == 0
+    assert len(spawned) == 2
+    ports = [cmd[cmd.index("--port") + 1] for cmd, _ in spawned]
+    assert ports == ["8080", expected_tls_port]
+    assert all(cmd[cmd.index("--workers") + 1] == expected_workers for cmd, _ in spawned)
+    assert "--tls-cert" in spawned[1][0] and str(cert_file) in spawned[1][0]
+    assert "--tls-key" in spawned[1][0] and str(key_file) in spawned[1][0]
+
+
+def test_http_arena_vertebra_baseline_and_delay(http_arena_vertebra_mod: ModuleType) -> None:
+    """Verify flagship HttpArena /baseline11, /baseline2, /pipeline, and /delay routes."""
+    app = http_arena_vertebra_mod.create_app(database_url="")
     with SyncTestClient(app) as client:
         baseline11_get = client.get("/baseline11?a=10&b=25")
         assert baseline11_get.status_code == 200
@@ -303,13 +505,17 @@ def test_http_arena_manifests_dockerfiles_and_routes() -> None:
         assert delay.status_code == 200
         assert delay.content == b"0"
 
+
+def test_http_arena_vertebra_json_and_echo(http_arena_vertebra_mod: ModuleType) -> None:
+    """Verify flagship HttpArena /json/{count}, POST /json, and POST /echo routes."""
+    app = http_arena_vertebra_mod.create_app(database_url="")
+    with SyncTestClient(app) as client:
         json_get = client.get("/json/5?m=3")
         assert json_get.status_code == 200
         catalog = json_get.json()
         assert catalog["count"] == 5
         assert len(catalog["items"]) == 5
-        for item in catalog["items"]:
-            assert item["total"] == item["price"] * item["quantity"] * 3
+        assert all(item["total"] == item["price"] * item["quantity"] * 3 for item in catalog["items"])
 
         json_post = client.post(
             "/json?k=1",
@@ -318,10 +524,6 @@ def test_http_arena_manifests_dockerfiles_and_routes() -> None:
         )
         assert json_post.status_code == 200
         assert json_post.json() == {"items": [1, 4, 3, 2], "flag": True, "nested": [10, 20]}
-
-        for bad_json in (b"", b"{bad", b"[1,]", b'{"x": NaN}'):
-            bad_resp = client.post("/json?k=1", content=bad_json, headers={"content-type": "application/json"})
-            assert bad_resp.status_code == 400
 
         raw_bytes = bytes(range(256))
         echo_bytes = client.post("/echo", content=raw_bytes)
@@ -333,6 +535,33 @@ def test_http_arena_manifests_dockerfiles_and_routes() -> None:
         assert echo_empty.status_code == 200
         assert echo_empty.content == b""
 
+
+@pytest.mark.parametrize(
+    ("payload", "expected_status"),
+    [
+        (b"", 400),
+        (b"{bad", 400),
+        (b"[1,]", 400),
+        (b'{"x": NaN}', 400),
+        (b'"' + b"a" * 1_048_577 + b'"', 413),
+    ],
+)
+def test_http_arena_vertebra_post_json_negative_paths(
+    http_arena_vertebra_mod: ModuleType,
+    payload: bytes,
+    expected_status: int,
+) -> None:
+    """Verify flagship HttpArena POST /json returns 400 on invalid JSON and 413 above 1 MiB."""
+    app = http_arena_vertebra_mod.create_app(database_url="")
+    with SyncTestClient(app) as client:
+        resp = client.post("/json?k=1", content=payload, headers={"content-type": "application/json"})
+        assert resp.status_code == expected_status
+
+
+def test_http_arena_vertebra_async_db_and_fortunes(http_arena_vertebra_mod: ModuleType) -> None:
+    """Verify flagship HttpArena /async-db and /fortunes offline fallback routes."""
+    app = http_arena_vertebra_mod.create_app(database_url="")
+    with SyncTestClient(app) as client:
         db_resp = client.get("/async-db?min=10&max=50&limit=5")
         assert db_resp.status_code == 200
         db_payload = db_resp.json()
@@ -358,15 +587,11 @@ def test_http_arena_manifests_dockerfiles_and_routes() -> None:
         assert "<script>" not in fortunes_html
 
 
-def test_http_arena_asgi_and_grpc_entries() -> None:
-    """Exercise HttpArena vertebra-asgi via ASGI 3.0 and vertebra-grpc via GrpcServiceRegistry."""
-    asgi_mod = _load_external_module(
-        "ext_http_arena_vertebra_asgi_app",
-        _HTTP_ARENA_FRAMEWORKS / "vertebra-asgi" / "app.py",
-    )
-    asgi_app = asgi_mod.create_app(database_url="")
+def test_http_arena_asgi_lifespan_and_core_routes(http_arena_asgi_mod: ModuleType) -> None:
+    """Exercise HttpArena vertebra-asgi lifespan and core HTTP/1.1 routes via ASGI 3.0."""
+    asgi_app = http_arena_asgi_mod.create_app(database_url="")
 
-    async def _run_asgi_checks() -> None:
+    async def _run() -> None:
         lifespan_events = await _invoke_asgi_lifespan(asgi_app)
         assert lifespan_events == ["lifespan.startup.complete", "lifespan.shutdown.complete"]
 
@@ -390,8 +615,7 @@ def test_http_arena_asgi_and_grpc_entries() -> None:
         assert status == 200
         catalog = decode_json(body)
         assert catalog["count"] == 3
-        for item in catalog["items"]:
-            assert item["total"] == item["price"] * item["quantity"] * 2
+        assert all(item["total"] == item["price"] * item["quantity"] * 2 for item in catalog["items"])
 
         status, _, body = await _invoke_asgi_http(
             asgi_app,
@@ -403,9 +627,6 @@ def test_http_arena_asgi_and_grpc_entries() -> None:
         assert status == 200
         assert decode_json(body) == [1, 3, 2]
 
-        status, _, _ = await _invoke_asgi_http(asgi_app, "POST", "/json", query_string=b"k=1", body=b"{bad")
-        assert status == 400
-
         status, headers, body = await _invoke_asgi_http(asgi_app, "POST", "/echo", body=b"\x00\x01\xff")
         assert status == 200
         assert headers[b"content-type"] == b"application/octet-stream"
@@ -415,6 +636,14 @@ def test_http_arena_asgi_and_grpc_entries() -> None:
         assert status == 200
         assert body == b""
 
+    asyncio.run(_run())
+
+
+def test_http_arena_asgi_async_db_and_fortunes(http_arena_asgi_mod: ModuleType) -> None:
+    """Exercise HttpArena vertebra-asgi /async-db and /fortunes routes via ASGI 3.0."""
+    asgi_app = http_arena_asgi_mod.create_app(database_url="")
+
+    async def _run() -> None:
         status, _, body = await _invoke_asgi_http(asgi_app, "GET", "/async-db", query_string=b"min=1&max=100&limit=4")
         assert status == 200
         db_data = decode_json(body)
@@ -429,38 +658,174 @@ def test_http_arena_asgi_and_grpc_entries() -> None:
         assert "&lt;script&gt;" in fortunes_html
         assert "<script>" not in fortunes_html
 
-    asyncio.run(_run_asgi_checks())
-
-    grpc_mod = _load_external_module(
-        "ext_http_arena_vertebra_grpc_app",
-        _HTTP_ARENA_FRAMEWORKS / "vertebra-grpc" / "app.py",
-    )
-    registry: GrpcServiceRegistry = grpc_mod.registry
-
-    async def _run_grpc_checks() -> None:
-        cases = (
-            (15, 27, 42),
-            (-12, 5, -7),
-            (-100, -250, -350),
-            (0, 0, 0),
-            (2_147_483_647, 1, -2_147_483_648),
-        )
-        for a_val, b_val, expected_sum in cases:
-            req = grpc_mod.SumRequest(a=a_val, b=b_val)
-            framed = encode_lpm_frame(req.SerializeToString())
-            status, body_bytes, trailers = await _invoke_grpc_sum(registry, framed)
-            assert status == 200
-            assert trailers[b"grpc-status"] == b"0"
-            frames = decode_lpm_frames(body_bytes)
-            assert len(frames) == 1
-            reply = grpc_mod.SumReply.FromString(frames[0])
-            assert reply.result == expected_sum
-
-    asyncio.run(_run_grpc_checks())
+    asyncio.run(_run())
 
 
-def test_the_benchmarker_v2_config_and_gherkin_contracts() -> None:
-    """Verify The Benchmarker v2 manifests and all 6 .spec/v2 routes and edge cases."""
+@pytest.mark.parametrize(
+    ("method", "path", "query", "body", "expected_status"),
+    [
+        ("POST", "/json", b"k=1", b"{bad", 400),
+        ("POST", "/json", b"k=1", b'"' + b"a" * 1_048_577 + b'"', 413),
+        ("GET", "/delay/-1", b"", b"", 400),
+        ("GET", "/delay/abc", b"", b"", 400),
+        ("GET", "/delay/", b"", b"", 400),
+        ("GET", "/json/-1", b"", b"", 400),
+        ("GET", "/json/abc", b"", b"", 400),
+        ("GET", "/json/", b"", b"", 400),
+    ],
+)
+def test_http_arena_asgi_negative_paths(
+    http_arena_asgi_mod: ModuleType,
+    method: str,
+    path: str,
+    query: bytes,
+    body: bytes,
+    expected_status: int,
+) -> None:
+    """Verify HttpArena vertebra-asgi rejects negative parameters, invalid JSON, and > 1 MiB bodies."""
+    asgi_app = http_arena_asgi_mod.create_app(database_url="")
+
+    async def _run() -> None:
+        status, _, _ = await _invoke_asgi_http(asgi_app, method, path, query_string=query, body=body)
+        assert status == expected_status
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("request_path", "expected_status", "expected_body"),
+    [
+        ("/static/hello.txt", 200, b"hello"),
+        ("/static/../secret.txt", 404, b"Not Found"),
+        ("/static/../../etc/passwd", 404, b"Not Found"),
+        ("/static/hello.txt\x00.png", 404, b"Not Found"),
+        ("/static/", 404, b"Not Found"),
+    ],
+)
+def test_http_arena_asgi_static_traversal_and_nul_rejection(
+    http_arena_asgi_mod: ModuleType,
+    tmp_path: Path,
+    request_path: str,
+    expected_status: int,
+    expected_body: bytes,
+) -> None:
+    """Verify HttpArena vertebra-asgi serves valid static assets and rejects path traversal or NUL bytes."""
+    static_dir = tmp_path / "static"
+    static_dir.mkdir()
+    (static_dir / "hello.txt").write_bytes(b"hello")
+    (tmp_path / "secret.txt").write_bytes(b"secret")
+    asgi_app = http_arena_asgi_mod.create_app(static_dir=str(static_dir), database_url="")
+
+    async def _run() -> None:
+        sent: list[dict[str, Any]] = []
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: dict[str, Any]) -> None:
+            sent.append(message)
+
+        scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "path": request_path,
+            "query_string": b"",
+            "headers": [],
+        }
+        await asgi_app(scope, receive, send)
+        start_msg = next(msg for msg in sent if msg["type"] == "http.response.start")
+        body = b"".join(bytes(msg.get("body", b"")) for msg in sent if msg["type"] == "http.response.body")
+        assert int(start_msg["status"]) == expected_status
+        assert body == expected_body
+
+    asyncio.run(_run())
+
+
+def test_http_arena_grpc_exports(http_arena_grpc_mod: ModuleType) -> None:
+    """Verify vertebra-grpc/app.py exports only the public gRPC service and protobuf symbols."""
+    assert set(http_arena_grpc_mod.__all__) == {
+        "GRPC_PACKAGE",
+        "GRPC_SERVICE",
+        "SumReply",
+        "SumRequest",
+        "app",
+        "create_app",
+        "create_registry",
+        "registry",
+    }
+    assert isinstance(http_arena_grpc_mod.registry, GrpcServiceRegistry)
+    for removed in (
+        "grpc_registry",
+        "encode_sum_request",
+        "decode_sum_request",
+        "encode_sum_reply",
+        "decode_sum_reply",
+    ):
+        assert not hasattr(http_arena_grpc_mod, removed)
+
+
+@pytest.mark.parametrize(
+    ("a_val", "b_val", "expected_sum"),
+    [
+        (15, 27, 42),
+        (-12, 5, -7),
+        (-100, -250, -350),
+        (0, 0, 0),
+        (2_147_483_647, 1, -2_147_483_648),
+    ],
+)
+def test_http_arena_grpc_get_sum(
+    http_arena_grpc_mod: ModuleType,
+    a_val: int,
+    b_val: int,
+    expected_sum: int,
+) -> None:
+    """Exercise HttpArena vertebra-grpc unary GetSum across positive, negative, and int32 overflow values."""
+    registry: GrpcServiceRegistry = http_arena_grpc_mod.registry
+
+    async def _run() -> None:
+        req = http_arena_grpc_mod.SumRequest(a=a_val, b=b_val)
+        framed = encode_lpm_frame(req.SerializeToString())
+        status, body_bytes, trailers = await _invoke_grpc_sum(registry, framed)
+        assert status == 200
+        assert trailers[b"grpc-status"] == b"0"
+        frames = decode_lpm_frames(body_bytes)
+        assert len(frames) == 1
+        reply = http_arena_grpc_mod.SumReply.FromString(frames[0])
+        assert reply.result == expected_sum
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    "bad_frame",
+    [
+        b"\x00\x00\x00",
+        b"\x00\x00\x00\x05\x08\x01",
+        encode_lpm_frame(b"\x80"),
+        encode_lpm_frame(b"\x08\x80"),
+        encode_lpm_frame(b"\x09\x01"),
+    ],
+)
+def test_http_arena_grpc_truncated_or_invalid_frames(
+    http_arena_grpc_mod: ModuleType,
+    bad_frame: bytes,
+) -> None:
+    """Verify truncated LPM frames and malformed protobuf varints return non-zero grpc-status trailers."""
+    registry: GrpcServiceRegistry = http_arena_grpc_mod.registry
+
+    async def _run() -> None:
+        status, _, trailers = await _invoke_grpc_sum(registry, bad_frame)
+        assert status == 200
+        assert trailers[b"grpc-status"] != b"0"
+
+    asyncio.run(_run())
+
+
+def test_the_benchmarker_v2_manifests() -> None:
+    """Verify The Benchmarker v2 config.yaml and pyproject.toml metadata."""
     config_data = yaml.safe_load((_BENCHMARKER_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert isinstance(config_data, Mapping)
     assert config_data["specs"] == "v2"
@@ -473,11 +838,12 @@ def test_the_benchmarker_v2_config_and_gherkin_contracts() -> None:
 
     pyproject_data = tomllib.loads((_BENCHMARKER_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     deps = pyproject_data["project"]["dependencies"]
-    assert any(str(dep).startswith("vertebra-core") for dep in deps)
+    assert "vertebra-core[cli]>=0.12.0" in deps
 
-    server_mod = _load_external_module("ext_the_benchmarker_server", _BENCHMARKER_ROOT / "server.py")
-    app = server_mod.create_app()
 
+def test_the_benchmarker_v2_user_and_root_routes(benchmarker_server_mod: ModuleType) -> None:
+    """Verify The Benchmarker v2 root and /user routes and strict ID validation."""
+    app = benchmarker_server_mod.create_app()
     with SyncTestClient(app) as client:
         root_resp = client.get("/")
         assert root_resp.status_code == 200
@@ -497,22 +863,40 @@ def test_the_benchmarker_v2_config_and_gherkin_contracts() -> None:
         assert user_post.status_code == 200
         assert user_post.content == b""
 
+
+def test_the_benchmarker_v2_serialization_valid(benchmarker_server_mod: ModuleType) -> None:
+    """Verify The Benchmarker v2 GET /serialization valid seed response."""
+    app = benchmarker_server_mod.create_app()
+    with SyncTestClient(app) as client:
         ser_ok = client.get("/serialization?seed=abcdefgh")
         assert ser_ok.status_code == 200
         ser_items = ser_ok.json()
         assert len(ser_items) == 100
         assert all(item == {"seed": "abcdefgh"} for item in ser_items)
 
-        for bad_ser in (
-            "/serialization",
-            "/serialization?seed=ABCDEFGH",
-            "/serialization?seed=abcdefg",
-            "/serialization?seed=abcdefg1",
-            "/serialization?seed=abcdefgh&seed=ijklmnop",
-            "/serialization?seed=abcdefgh&%73eed=ijklmnop",
-        ):
-            assert client.get(bad_ser).status_code == 400
 
+@pytest.mark.parametrize(
+    "bad_query",
+    [
+        "/serialization",
+        "/serialization?seed=ABCDEFGH",
+        "/serialization?seed=abcdefg",
+        "/serialization?seed=abcdefg1",
+        "/serialization?seed=abcdefgh&seed=ijklmnop",
+        "/serialization?seed=abcdefgh&%73eed=ijklmnop",
+    ],
+)
+def test_the_benchmarker_v2_serialization_invalid(benchmarker_server_mod: ModuleType, bad_query: str) -> None:
+    """Verify The Benchmarker v2 GET /serialization rejects missing, malformed, or duplicate seeds."""
+    app = benchmarker_server_mod.create_app()
+    with SyncTestClient(app) as client:
+        assert client.get(bad_query).status_code == 400
+
+
+def test_the_benchmarker_v2_deserialization_valid_and_boundary_errors(benchmarker_server_mod: ModuleType) -> None:
+    """Verify The Benchmarker v2 POST /deserialization media types, query checks, and valid payload."""
+    app = benchmarker_server_mod.create_app()
+    with SyncTestClient(app) as client:
         assert (
             client.post(
                 "/deserialization",
@@ -541,16 +925,6 @@ def test_the_benchmarker_v2_config_and_gherkin_contracts() -> None:
         assert deser_ok.status_code == 200
         assert deser_ok.json() == {"count": 100, "checksum": 4950}
 
-        for bad_item in (True, False, 1.5, -1, 1_000_001, "1"):
-            bad_items = [{"id": i} for i in range(99)] + [{"id": bad_item}]
-            assert (
-                client.post(
-                    "/deserialization",
-                    content=encode_json_bytes({"items": bad_items}),
-                    headers={"content-type": "application/json"},
-                ).status_code
-                == 400
-            )
         assert (
             client.post(
                 "/deserialization",
@@ -560,6 +934,28 @@ def test_the_benchmarker_v2_config_and_gherkin_contracts() -> None:
             == 400
         )
 
+
+@pytest.mark.parametrize("bad_item", [True, False, 1.5, -1, 1_000_001, "1"])
+def test_the_benchmarker_v2_deserialization_invalid_item(
+    benchmarker_server_mod: ModuleType,
+    bad_item: Any,
+) -> None:
+    """Verify The Benchmarker v2 POST /deserialization rejects non-integer or out-of-range item IDs."""
+    app = benchmarker_server_mod.create_app()
+    bad_items = [{"id": i} for i in range(99)] + [{"id": bad_item}]
+    with SyncTestClient(app) as client:
+        resp = client.post(
+            "/deserialization",
+            content=encode_json_bytes({"items": bad_items}),
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 400
+
+
+def test_the_benchmarker_v2_upload_route(benchmarker_server_mod: ModuleType) -> None:
+    """Verify The Benchmarker v2 POST /upload multipart parsing, SHA-256 digest, and validation."""
+    app = benchmarker_server_mod.create_app()
+    with SyncTestClient(app) as client:
         assert (
             client.post(
                 "/upload",
@@ -628,57 +1024,77 @@ def test_the_benchmarker_v2_config_and_gherkin_contracts() -> None:
         )
 
 
-def test_techempower_config_dockerfiles_and_routes() -> None:
-    """Verify local TFB benchmark_config.json, 3 Dockerfiles, and all 7 routes offline."""
-    config = json.loads((_TECHEMPOWER_ROOT / "benchmark_config.json").read_text(encoding="utf-8"))
+@pytest.mark.parametrize(
+    ("test_key", "dockerfile_name", "expected_tokens"),
+    [
+        (
+            "default",
+            "vertebra.dockerfile",
+            ("VERTEBRA_BROKER_POOL_SIZE=40", "VTB_BENCH_DB_ADAPTER=native", "VTB_BENCH_BROKER_MODE=shm_broker"),
+        ),
+        (
+            "vertebra-ft",
+            "vertebra-ft.dockerfile",
+            ("PYTHON_GIL=0", "VERTEBRA_STRICT_FREE_THREADING=1", "VTB_BENCH_BROKER_MODE=none"),
+        ),
+        (
+            "vertebra-sqlspec",
+            "vertebra-sqlspec.dockerfile",
+            ("VERTEBRA_BROKER_POOL_SIZE=40", "VTB_BENCH_DB_ADAPTER=sqlspec", "VTB_BENCH_BROKER_MODE=shm_broker"),
+        ),
+    ],
+)
+def test_techempower_config_and_dockerfiles(
+    test_key: str,
+    dockerfile_name: str,
+    expected_tokens: tuple[str, ...],
+) -> None:
+    """Verify local TFB benchmark_config.json entries and all three Dockerfiles."""
+    config = decode_json((_TECHEMPOWER_ROOT / "benchmark_config.json").read_bytes())
     assert config["framework"] == "vertebra"
     tests_entries = config["tests"]
     assert isinstance(tests_entries, list)
     assert len(tests_entries) == 3
 
-    keyed_configs: dict[str, dict[str, Any]] = {}
-    for entry in tests_entries:
-        assert isinstance(entry, dict) and len(entry) == 1
-        key, value = next(iter(entry.items()))
-        keyed_configs[key] = value
+    keyed_configs = {next(iter(entry)): next(iter(entry.values())) for entry in tests_entries}
+    assert list(keyed_configs) == ["default", "vertebra-ft", "vertebra-sqlspec"]
 
-    expected_dockerfiles = {
-        "default": "vertebra.dockerfile",
-        "vertebra-ft": "vertebra-ft.dockerfile",
-        "vertebra-sqlspec": "vertebra-sqlspec.dockerfile",
-    }
-    assert list(keyed_configs) == list(expected_dockerfiles)
+    cfg = keyed_configs[test_key]
+    assert cfg["port"] == 8080
+    assert cfg["approach"] == "Realistic"
+    assert cfg["classification"] == "Micro"
+    assert cfg["database"] == "Postgres"
+    assert cfg["webserver"] == "None"
+    assert cfg["json_url"] == "/json"
+    assert cfg["plaintext_url"] == "/plaintext"
+    assert cfg["db_url"] == "/db"
+    assert cfg["query_url"] == "/queries?queries="
+    assert cfg["fortune_url"] == "/fortunes"
+    assert cfg["update_url"] == "/updates?queries="
+    assert cfg["cached_query_url"] == "/cached-queries?count="
 
-    expected_urls = {
-        "json_url": "/json",
-        "plaintext_url": "/plaintext",
-        "db_url": "/db",
-        "query_url": "/queries?queries=",
-        "fortune_url": "/fortunes",
-        "update_url": "/updates?queries=",
-        "cached_query_url": "/cached-queries?count=",
-    }
-    for test_key, dockerfile_name in expected_dockerfiles.items():
-        cfg = keyed_configs[test_key]
-        assert cfg["port"] == 8080
-        assert cfg["approach"] == "Realistic"
-        assert cfg["classification"] == "Micro"
-        assert cfg["database"] == "Postgres"
-        assert cfg["webserver"] == "None"
-        for url_key, expected_url in expected_urls.items():
-            assert cfg[url_key] == expected_url
+    df_text = (_TECHEMPOWER_ROOT / dockerfile_name).read_text(encoding="utf-8")
+    assert "VERTEBRA_SERVER_HEADER=vertebra" in df_text
+    assert "VERTEBRA_H1_PIPELINE_FLUSH=1" in df_text
+    assert "ARG INSTALL_SOURCE=pypi" in df_text
+    assert "pypi)" in df_text
+    assert "source)" in df_text
+    assert "*)" in df_text
+    for token in expected_tokens:
+        assert token in df_text
 
-        df_text = (_TECHEMPOWER_ROOT / dockerfile_name).read_text(encoding="utf-8")
-        assert "VERTEBRA_SERVER_HEADER=vertebra" in df_text
-        assert "VERTEBRA_H1_PIPELINE_FLUSH=1" in df_text
-        assert "ARG INSTALL_SOURCE=pypi" in df_text
-        assert "pypi)" in df_text
-        assert "source)" in df_text
-        assert "*)" in df_text
 
-    tfb_mod = _load_external_module("ext_techempower_app", _TECHEMPOWER_ROOT / "app.py")
-    app = tfb_mod.create_app(
-        tfb_mod.TfbConfig(
+def test_techempower_readme_build_context() -> None:
+    """Verify TechEmpower README.md documents the 7-level repo build context resolving to root."""
+    readme_text = (_TECHEMPOWER_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "--build-context repo=../../../../../../.." in readme_text
+    assert (_TECHEMPOWER_ROOT / "../../../../../../..").resolve() == _REPO_ROOT
+
+
+def test_techempower_routes_core(techempower_app_mod: ModuleType) -> None:
+    """Verify local TFB /json, /plaintext, /db, /fortunes, /updates, and /cached-queries offline."""
+    app = techempower_app_mod.create_app(
+        techempower_app_mod.TfbConfig(
             dsn="",
             db_adapter="native",
             broker_mode="none",
@@ -686,7 +1102,6 @@ def test_techempower_config_dockerfiles_and_routes() -> None:
             server_header="vertebra",
         )
     )
-
     with SyncTestClient(app) as client:
         json_resp = client.get("/json")
         assert json_resp.status_code == 200
@@ -705,13 +1120,6 @@ def test_techempower_config_dockerfiles_and_routes() -> None:
         assert 1 <= db_row["id"] <= 10_000
         assert 1 <= db_row["randomNumber"] <= 10_000
 
-        for query_param, expected_len in (("5", 5), ("0", 1), ("999", 500), ("abc", 1)):
-            q_resp = client.get(f"/queries?queries={query_param}")
-            assert q_resp.status_code == 200
-            rows = q_resp.json()
-            assert isinstance(rows, list)
-            assert len(rows) == expected_len
-
         fortunes_resp = client.get("/fortunes")
         assert fortunes_resp.status_code == 200
         assert fortunes_resp.headers["content-type"].startswith("text/html")
@@ -725,10 +1133,40 @@ def test_techempower_config_dockerfiles_and_routes() -> None:
         assert updates_resp.status_code == 200
         updated_rows = updates_resp.json()
         assert len(updated_rows) == 4
-        for row in updated_rows:
-            assert 1 <= row["id"] <= 10_000
-            assert 1 <= row["randomNumber"] <= 10_000
+        assert all(1 <= row["id"] <= 10_000 and 1 <= row["randomNumber"] <= 10_000 for row in updated_rows)
 
         cached_resp = client.get("/cached-queries?count=7")
         assert cached_resp.status_code == 200
         assert len(cached_resp.json()) == 7
+
+
+@pytest.mark.parametrize(
+    ("query_param", "expected_len"),
+    [
+        ("5", 5),
+        ("0", 1),
+        ("999", 500),
+        ("abc", 1),
+    ],
+)
+def test_techempower_queries_clamping(
+    techempower_app_mod: ModuleType,
+    query_param: str,
+    expected_len: int,
+) -> None:
+    """Verify local TFB /queries clamps query count parameters to [1, 500]."""
+    app = techempower_app_mod.create_app(
+        techempower_app_mod.TfbConfig(
+            dsn="",
+            db_adapter="native",
+            broker_mode="none",
+            strict_free_threading=False,
+            server_header="vertebra",
+        )
+    )
+    with SyncTestClient(app) as client:
+        q_resp = client.get(f"/queries?queries={query_param}")
+        assert q_resp.status_code == 200
+        rows = q_resp.json()
+        assert isinstance(rows, list)
+        assert len(rows) == expected_len

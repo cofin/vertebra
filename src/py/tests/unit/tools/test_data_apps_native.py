@@ -9,7 +9,6 @@ import pytest
 import tools.benchmarks.apps.data_native as data_native_mod
 from tools.benchmarks.apps._data_backend import (
     FORBIDDEN_STORAGE_BACKENDS,
-    JSON_HELLO_PAYLOAD,
     WORLD_ROW_COUNT,
     DataBackend,
     DataBackendConfig,
@@ -294,7 +293,7 @@ def test_create_native_data_app_routes_and_handlers() -> None:
 
             json_resp = route_map[("GET", "/json")]()
             assert json_resp.status == 200
-            assert json_resp.body == JSON_HELLO_PAYLOAD
+            assert json_resp.body == b'{"message":"Hello, World!"}'
 
             health_resp = route_map[("GET", "/health")]()
             assert health_resp.status == 200

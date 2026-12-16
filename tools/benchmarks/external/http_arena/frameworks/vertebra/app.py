@@ -112,42 +112,18 @@ class AsyncDbResponse(msgspec.Struct, frozen=True, kw_only=True):
     count: int
 
 
-def _default_dataset() -> list[dict[str, Any]]:
-    """Return a deterministic 50-item fallback dataset for offline validation."""
-    items: list[dict[str, Any]] = []
-    for idx in range(1, 51):
-        category = _CATEGORIES[(idx - 1) % len(_CATEGORIES)]
-        items.append(
-            {
-                "id": idx,
-                "name": f"Item {idx:03d}",
-                "category": category,
-                "price": ((idx * 7) % 120) + 1,
-                "quantity": ((idx * 3) % 50) + 1,
-                "active": idx % 5 != 0,
-                "tags": [category, _TAG_POOL[(idx - 1) % len(_TAG_POOL)], _TAG_POOL[(idx + 2) % len(_TAG_POOL)]],
-                "rating": {
-                    "score": round(3.0 + ((idx % 20) * 0.1), 1),
-                    "count": 10 + ((idx * 11) % 250),
-                },
-            }
-        )
-    return items
-
-
 def load_dataset(path: str = _DEFAULT_DATASET_PATH) -> list[dict[str, Any]]:
     """Load the HttpArena ``dataset.json`` catalog or return a 50-item fallback."""
     target = Path(path)
-    if not target.is_file():
-        return _default_dataset()
-    decoded = decode_json(target.read_bytes())
-    if isinstance(decoded, list):
-        return [dict(item) for item in decoded if isinstance(item, Mapping)]
-    if isinstance(decoded, Mapping):
-        nested = decoded.get("items")
-        if isinstance(nested, list):
-            return [dict(item) for item in nested if isinstance(item, Mapping)]
-    return _default_dataset()
+    if target.is_file():
+        decoded = decode_json(target.read_bytes())
+        if isinstance(decoded, list):
+            return [dict(item) for item in decoded if isinstance(item, Mapping)]
+        if isinstance(decoded, Mapping):
+            nested = decoded.get("items")
+            if isinstance(nested, list):
+                return [dict(item) for item in nested if isinstance(item, Mapping)]
+    return [dict(item) for item in msgspec.to_builtins(_fallback_items()[:50])]
 
 
 def transform_json_value(value: Any, k: int) -> Any:
@@ -488,7 +464,7 @@ def create_app(
         await socket.accept()
         try:
             while True:
-                message = await socket._receive_message()
+                message = await socket.receive()
                 text = message.get("text")
                 if text is not None:
                     await socket.send_text(str(text))

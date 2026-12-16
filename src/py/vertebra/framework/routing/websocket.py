@@ -215,6 +215,24 @@ class WebSocket:
         self._accepted_subprotocol = selected
         self._connection_state = "connected"
 
+    async def receive(self) -> dict[str, Any]:
+        """Wait for the next raw ASGI WebSocket event.
+
+        Returns:
+            Raw ASGI message dictionary.
+
+        Raises:
+            RuntimeError: The connection has not been accepted yet.
+            WebSocketDisconnect: The client closed the connection or the connection is closed.
+        """
+        self._ensure_open("receiving")
+        message = await self._receive()
+        if message["type"] == "websocket.disconnect":
+            self._connection_state = "closed"
+            self._close_code = _CLIENT_GONE_CODE
+            raise WebSocketDisconnect(int(message.get("code", 1005)), str(message.get("reason") or ""))
+        return message
+
     async def receive_text(self) -> str:
         """Wait for the next text message.
 
@@ -225,7 +243,7 @@ class WebSocket:
             WebSocketDisconnect: The client closed the connection.
             WebSocketException: The message was binary (code 1003).
         """
-        message = await self._receive_message()
+        message = await self.receive()
         text = message.get("text")
         if text is None:
             raise WebSocketException(_UNSUPPORTED_DATA_CODE, "Unsupported data")
@@ -241,7 +259,7 @@ class WebSocket:
             WebSocketDisconnect: The client closed the connection.
             WebSocketException: The message was text (code 1003).
         """
-        message = await self._receive_message()
+        message = await self.receive()
         data = message.get("bytes")
         if data is None:
             raise WebSocketException(_UNSUPPORTED_DATA_CODE, "Unsupported data")
@@ -257,7 +275,7 @@ class WebSocket:
             WebSocketDisconnect: The client closed the connection.
             WebSocketException: The message was not valid JSON (code 1007).
         """
-        message = await self._receive_message()
+        message = await self.receive()
         text = message.get("text")
         payload: str | bytes = str(text) if text is not None else bytes(message.get("bytes") or b"")
         try:
@@ -352,15 +370,6 @@ class WebSocket:
         self._connection_state = "closed"
         self._close_code = code
         await self._send({"type": "websocket.close", "code": code, "reason": _truncate_close_reason(reason)})
-
-    async def _receive_message(self) -> dict[str, Any]:
-        self._ensure_open("receiving")
-        message = await self._receive()
-        if message["type"] == "websocket.disconnect":
-            self._connection_state = "closed"
-            self._close_code = _CLIENT_GONE_CODE
-            raise WebSocketDisconnect(int(message.get("code", 1005)), str(message.get("reason") or ""))
-        return message
 
     def _ensure_open(self, action: str) -> None:
         if self._connection_state == "connecting":

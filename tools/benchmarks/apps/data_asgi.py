@@ -6,15 +6,15 @@ Exports both a raw ASGI callable for Granian and Uvicorn baselines and a
 
 from collections.abc import Awaitable, Callable
 from typing import Any
-from urllib.parse import parse_qs
 
 from tools.benchmarks.apps._data_backend import (
     AsyncDbResponse,
     DataBackend,
     assert_free_threaded_runtime,
-    clamp_query_count,
     encode_json_hello,
     get_default_backend,
+    parse_async_db_params,
+    parse_query_count,
     render_fortunes_html,
 )
 from vertebra.framework.app import Vertebra
@@ -39,44 +39,6 @@ _TEXT_CONTENT_TYPE = b"text/plain"
 _HTML_CONTENT_TYPE = b"text/html; charset=utf-8"
 _BINARY_CONTENT_TYPE = b"application/octet-stream"
 _OBJECT_PREFIX = "/object/"
-
-
-def _decode_query_params(raw_query_string: bytes | bytearray | str) -> dict[str, list[str]]:
-    """Decode an ASGI query string into a mapping of query parameter lists."""
-    query_string = (
-        raw_query_string.decode("latin-1")
-        if isinstance(raw_query_string, (bytes, bytearray))
-        else str(raw_query_string)
-    )
-    return parse_qs(query_string) if query_string else {}
-
-
-def _query_count(raw_query_string: bytes | bytearray | str, key: str) -> int:
-    """Decode and clamp a TechEmpower count parameter from an ASGI query string."""
-    values = _decode_query_params(raw_query_string).get(key)
-    return clamp_query_count(values[0] if values else None)
-
-
-def _parse_int_param(raw: str | None, default: int) -> int:
-    """Parse an integer query parameter with safe fallback."""
-    if raw is None or raw.strip() == "":
-        return default
-    try:
-        return int(raw.strip())
-    except ValueError:
-        return default
-
-
-def _async_db_params(raw_query_string: bytes | bytearray | str) -> tuple[int, int, int]:
-    """Extract ``min``, ``max``, and clamped ``limit`` parameters for ``/async-db``."""
-    params = _decode_query_params(raw_query_string)
-    min_values = params.get("min") or params.get("min_price")
-    max_values = params.get("max") or params.get("max_price")
-    limit_values = params.get("limit")
-    min_price = _parse_int_param(min_values[0] if min_values else None, 0)
-    max_price = _parse_int_param(max_values[0] if max_values else None, 10_000)
-    limit = clamp_query_count(limit_values[0] if limit_values else None, default=50, maximum=50)
-    return min_price, max_price, limit
 
 
 async def _send_response(
@@ -170,19 +132,19 @@ def create_asgi_data_app(
             return
 
         if path == "/queries":
-            count = _query_count(raw_qs, "queries")
+            count = parse_query_count(raw_qs, "queries")
             rows = await resolved_backend.get_worlds(count)
             await _send_response(send, 200, _JSON_CONTENT_TYPE, encode_json_bytes(rows), server_header)
             return
 
         if path == "/updates":
-            count = _query_count(raw_qs, "queries")
+            count = parse_query_count(raw_qs, "queries")
             rows = await resolved_backend.update_worlds(count)
             await _send_response(send, 200, _JSON_CONTENT_TYPE, encode_json_bytes(rows), server_header)
             return
 
         if path == "/cached-queries":
-            count = _query_count(raw_qs, "count")
+            count = parse_query_count(raw_qs, "count")
             rows = await resolved_backend.get_cached_worlds(count)
             await _send_response(send, 200, _JSON_CONTENT_TYPE, encode_json_bytes(rows), server_header)
             return
@@ -193,7 +155,7 @@ def create_asgi_data_app(
             return
 
         if path == "/async-db":
-            min_price, max_price, limit = _async_db_params(raw_qs)
+            min_price, max_price, limit = parse_async_db_params(raw_qs)
             items = await resolved_backend.query_items(min_price, max_price, limit)
             await _send_response(
                 send,

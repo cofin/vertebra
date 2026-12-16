@@ -15,6 +15,7 @@ import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
+from urllib.parse import parse_qs
 
 import msgspec
 
@@ -38,7 +39,6 @@ if TYPE_CHECKING:
 
 __all__ = (
     "FORBIDDEN_STORAGE_BACKENDS",
-    "JSON_HELLO_PAYLOAD",
     "VALID_DB_ADAPTERS",
     "VALID_DB_ADAPTER_FLAVORS",
     "VALID_DB_BACKENDS",
@@ -56,12 +56,13 @@ __all__ = (
     "encode_json_hello",
     "get_default_backend",
     "load_backend_config",
+    "parse_async_db_params",
+    "parse_query_count",
     "render_fortunes_html",
     "resolve_pool_budget",
 )
 
 WORLD_ROW_COUNT: Final[int] = 10_000
-JSON_HELLO_PAYLOAD: Final[bytes] = b'{"message":"Hello, World!"}'
 FORBIDDEN_STORAGE_BACKENDS: Final[frozenset[str]] = frozenset({"minio"})
 VALID_DB_BACKENDS: Final[frozenset[str]] = frozenset({"memory", "sqlite", "postgres"})
 VALID_DB_ADAPTERS: Final[frozenset[str]] = frozenset(
@@ -289,6 +290,65 @@ def clamp_query_count(raw: str | int | None, *, default: int = 1, maximum: int =
     if parsed > upper:
         return upper
     return parsed
+
+
+def _decode_query_params(raw_query_string: bytes | bytearray | str) -> dict[str, list[str]]:
+    """Decode an ASGI, RSGI, or WSGI query string into a mapping of query parameter lists."""
+    query_string = (
+        raw_query_string.decode("latin-1")
+        if isinstance(raw_query_string, (bytes, bytearray))
+        else str(raw_query_string)
+    )
+    return parse_qs(query_string) if query_string else {}
+
+
+def _parse_int_param(raw: str | None, default: int) -> int:
+    """Parse an integer query parameter with safe fallback."""
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
+
+
+def parse_query_count(raw_query_string: bytes | bytearray | str, key: str) -> int:
+    """Extract and clamp a TechEmpower count parameter from a raw query string."""
+    if not raw_query_string:
+        return 1
+    values = _decode_query_params(raw_query_string).get(key)
+    return clamp_query_count(values[0] if values else None)
+
+
+def parse_async_db_params(
+    raw_query_string: bytes | bytearray | str | None = None,
+    *,
+    min_value: str | None = None,
+    max_value: str | None = None,
+    min_price: str | None = None,
+    max_price: str | None = None,
+    limit: str | None = None,
+) -> tuple[int, int, int]:
+    """Extract ``min``, ``max``, and clamped ``limit`` parameters for ``/async-db``."""
+    if raw_query_string is not None:
+        if not raw_query_string:
+            return 0, 10_000, 50
+        params = _decode_query_params(raw_query_string)
+        min_values = params.get("min") or params.get("min_price")
+        max_values = params.get("max") or params.get("max_price")
+        limit_values = params.get("limit")
+        raw_min = min_values[0] if min_values else None
+        raw_max = max_values[0] if max_values else None
+        raw_limit = limit_values[0] if limit_values else None
+    else:
+        raw_min = min_value if min_value is not None and min_value.strip() != "" else min_price
+        raw_max = max_value if max_value is not None and max_value.strip() != "" else max_price
+        raw_limit = limit
+    return (
+        _parse_int_param(raw_min, 0),
+        _parse_int_param(raw_max, 10_000),
+        clamp_query_count(raw_limit, default=50, maximum=50),
+    )
 
 
 def assert_free_threaded_runtime(*, strict: bool | None = None) -> bool:

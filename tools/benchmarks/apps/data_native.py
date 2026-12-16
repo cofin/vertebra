@@ -11,6 +11,7 @@ from tools.benchmarks.apps._data_backend import (
     clamp_query_count,
     encode_json_hello,
     get_default_backend,
+    parse_async_db_params,
     render_fortunes_html,
 )
 from vertebra._vertebra import Response
@@ -27,17 +28,6 @@ def _build_headers(content_type: str, server_header: str) -> list[tuple[str, str
     if server_header:
         headers.append(("server", server_header))
     return headers
-
-
-def _parse_int_param(primary: str | None, fallback: str | None, default: int) -> int:
-    """Parse an integer query parameter with fallback key and default."""
-    raw = primary if primary is not None and primary.strip() != "" else fallback
-    if raw is None or raw.strip() == "":
-        return default
-    try:
-        return int(raw.strip())
-    except ValueError:
-        return default
 
 
 def create_native_data_app(backend: DataBackend | None = None) -> Vertebra:
@@ -116,9 +106,13 @@ def create_native_data_app(backend: DataBackend | None = None) -> Vertebra:
         limit: str | None = None,
     ) -> Response:
         """Query filtered catalog items and return an ``{items, count}`` JSON response."""
-        resolved_min = _parse_int_param(min, min_price, 0)
-        resolved_max = _parse_int_param(max, max_price, 10_000)
-        resolved_limit = clamp_query_count(limit, default=50, maximum=50)
+        resolved_min, resolved_max, resolved_limit = parse_async_db_params(
+            min_value=min,
+            max_value=max,
+            min_price=min_price,
+            max_price=max_price,
+            limit=limit,
+        )
         items = await resolved_backend.query_items(resolved_min, resolved_max, resolved_limit)
         return Response(200, encode_json_bytes(AsyncDbResponse(items=items, count=len(items))), json_headers)
 

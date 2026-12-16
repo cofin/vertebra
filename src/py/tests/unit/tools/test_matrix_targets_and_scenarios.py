@@ -329,12 +329,9 @@ def test_target_category_groups_do_not_pollute_static_groups() -> None:
     assert ALL_TARGETS["flask-vtb-data"].transport == "wsgi"
 
 
-def test_pg_ablation_targets_ports_dsn_and_presets(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify the 5 SHM Postgres ablation targets (8171-8175), clean proxy DSNs, and new presets."""
-    clean_dsn = "postgres://user:test-token-placeholder@127.0.0.1:5432/bench"
-    monkeypatch.setenv("VTB_BENCH_DB_DSN", clean_dsn)
-
-    expected_targets: tuple[tuple[str, int, str, int, str, str, str, bool], ...] = (
+@pytest.mark.parametrize(
+    ("name", "port", "broker_mode", "pool_size", "adapter", "env_adapter", "env_flavor", "is_broker"),
+    [
         ("vtb-data-shm-asyncpg-4w", 8171, "per_worker", 10, "asyncpg", "asyncpg", "upstream", False),
         ("vtb-data-shm-psycopg-4w", 8172, "per_worker", 10, "psycopg", "psycopg", "upstream", False),
         (
@@ -367,29 +364,46 @@ def test_pg_ablation_targets_ports_dsn_and_presets(monkeypatch: pytest.MonkeyPat
             "upstream_psycopg",
             True,
         ),
-    )
+    ],
+)
+def test_pg_ablation_targets_ports_and_dsn(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    port: int,
+    broker_mode: str,
+    pool_size: int,
+    adapter: str,
+    env_adapter: str,
+    env_flavor: str,
+    is_broker: bool,
+) -> None:
+    """Verify each of the 5 SHM Postgres ablation targets (8171-8175) and clean proxy DSNs."""
+    clean_dsn = "postgres://user:test-token-placeholder@127.0.0.1:5432/bench"
+    monkeypatch.setenv("VTB_BENCH_DB_DSN", clean_dsn)
 
-    for name, port, broker_mode, pool_size, adapter, env_adapter, env_flavor, is_broker in expected_targets:
-        target = ALL_TARGETS[name]
-        assert target.port == port
-        assert target.topology is Topology.SHM
-        assert target.workers == 4
-        assert target.pool_size == pool_size
-        assert target.broker_mode == broker_mode
-        assert target.category == "pg-ablation"
-        assert target.adapter == adapter
-        assert name in PG_ABLATION_TARGETS
+    target = ALL_TARGETS[name]
+    assert target.port == port
+    assert target.topology is Topology.SHM
+    assert target.workers == 4
+    assert target.pool_size == pool_size
+    assert target.broker_mode == broker_mode
+    assert target.category == "pg-ablation"
+    assert target.adapter == adapter
+    assert name in PG_ABLATION_TARGETS
 
-        env = target.env
-        assert env["VTB_BENCH_DB_ADAPTER"] == env_adapter
-        assert env["VTB_BENCH_DB_ADAPTER_FLAVOR"] == env_flavor
-        assert env["VTB_BENCH_BROKER_MODE"] == broker_mode
-        if is_broker:
-            assert env["VTB_BENCH_DB_DSN"] == clean_dsn
-            assert "?shm_broker=true" not in env["VTB_BENCH_DB_DSN"]
-        else:
-            assert "VTB_BENCH_DB_DSN" not in env
+    env = target.env
+    assert env["VTB_BENCH_DB_ADAPTER"] == env_adapter
+    assert env["VTB_BENCH_DB_ADAPTER_FLAVOR"] == env_flavor
+    assert env["VTB_BENCH_BROKER_MODE"] == broker_mode
+    if is_broker:
+        assert env["VTB_BENCH_DB_DSN"] == clean_dsn
+        assert "?shm_broker=true" not in env["VTB_BENCH_DB_DSN"]
+    else:
+        assert "VTB_BENCH_DB_DSN" not in env
 
+
+def test_pg_ablation_groups_and_presets() -> None:
+    """Verify pg-ablation target group membership and HttpArena/TFB scenario presets."""
     assert len(PG_ABLATION_TARGETS) == len(set(PG_ABLATION_TARGETS))
     assert set(PG_ABLATION_TARGETS).issubset(set(ALL_TARGETS))
     assert {

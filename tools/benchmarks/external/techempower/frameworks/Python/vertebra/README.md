@@ -33,7 +33,7 @@ Build from local repository source:
 ```bash
 docker build \
   --build-arg INSTALL_SOURCE=source \
-  --build-context repo=../../../../.. \
+  --build-context repo=../../../../../../.. \
   -f vertebra.dockerfile \
   -t vertebra-tfb-source .
 ```

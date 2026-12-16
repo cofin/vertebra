@@ -112,6 +112,33 @@ def test_subprotocols_hide_connect_token_items(parameter: str, offered: list[str
     assert socket.subprotocols == expected
 
 
+@pytest.mark.parametrize(
+    ("inbound", "expected"),
+    [
+        ({"type": "websocket.receive", "text": "hello"}, {"type": "websocket.receive", "text": "hello"}),
+        ({"type": "websocket.receive", "bytes": b"\x01\x02"}, {"type": "websocket.receive", "bytes": b"\x01\x02"}),
+        ({"type": "websocket.disconnect", "code": 1001, "reason": "away"}, None),
+    ],
+)
+@pytest.mark.anyio
+async def test_receive_returns_raw_frame_or_raises_disconnect(
+    inbound: dict[str, Any],
+    expected: dict[str, Any] | None,
+) -> None:
+    peer = _Peer()
+    socket = _socket(peer)
+    await socket.accept()
+    peer.inbound.put_nowait(inbound)
+
+    if expected is None:
+        with pytest.raises(WebSocketDisconnect) as excinfo:
+            await socket.receive()
+        assert (excinfo.value.code, excinfo.value.reason) == (1001, "away")
+        assert socket.connection_state == "closed"
+    else:
+        assert await socket.receive() == expected
+
+
 @pytest.mark.anyio
 async def test_receive_kinds_and_mismatch_codes() -> None:
     peer = _Peer()

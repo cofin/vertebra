@@ -23,11 +23,11 @@ from tools.benchmarks.apps.db.core import (
     mapping_to_fortune_row,
     mapping_to_item_row,
     mapping_to_world_row,
+    record_to_fortune_row,
+    record_to_item_row,
     require_postgres_dsn,
     resolve_broker_transports,
     strip_shm_broker_dsn,
-    tuple_to_fortune_row,
-    tuple_to_item_row,
     tuple_to_world_row,
 )
 from tools.benchmarks.apps.db.seed import (
@@ -102,20 +102,6 @@ def _record_to_world_row(record: Any, fallback_id: int) -> WorldRow:
     return tuple_to_world_row(record, fallback_id)
 
 
-def _record_to_fortune_row(record: Any) -> FortuneRow:
-    """Convert either a mapping or positional ``fortune`` row into ``FortuneRow``."""
-    if isinstance(record, Mapping):
-        return mapping_to_fortune_row(record)
-    return tuple_to_fortune_row(record)
-
-
-def _record_to_item_row(record: Any) -> AsyncDbItem:
-    """Convert either a mapping or positional 9-column ``items`` row into ``AsyncDbItem``."""
-    if isinstance(record, Mapping):
-        return mapping_to_item_row(record)
-    return tuple_to_item_row(record)
-
-
 async def _seed_pg_asyncpg_pool(pool: Any) -> None:
     """Create and seed PostgreSQL ``world``, ``fortune``, and ``items`` via an ``asyncpg`` pool."""
     async with pool.acquire() as conn, conn.transaction():
@@ -188,14 +174,14 @@ async def _asyncpg_fetch_fortunes(pool: Any) -> list[FortuneRow]:
     """Fetch all ``fortune`` rows using an ``asyncpg`` pool."""
     async with pool.acquire() as conn:
         recs = await conn.fetch(_PG_SELECT_FORTUNES_SQL)
-    return [_record_to_fortune_row(rec) for rec in recs]
+    return [record_to_fortune_row(rec) for rec in recs]
 
 
 async def _asyncpg_query_items(pool: Any, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
     """Query bounded ``items`` rows using an ``asyncpg`` pool."""
     async with pool.acquire() as conn:
         recs = await conn.fetch(_PG_SELECT_ITEMS_DOLLAR_SQL, min_price, max_price, limit)
-    return [_record_to_item_row(rec) for rec in recs]
+    return [record_to_item_row(rec) for rec in recs]
 
 
 def _psycopg_sync_fetch_worlds(conn: Any, row_ids: list[int]) -> list[WorldRow]:
@@ -221,13 +207,13 @@ def _psycopg_sync_update_worlds(conn: Any, updates: list[tuple[int, int]], *, co
 def _psycopg_sync_fetch_fortunes(conn: Any) -> list[FortuneRow]:
     """Fetch all ``fortune`` rows on an open sync ``psycopg`` connection."""
     recs = conn.execute(_PG_SELECT_FORTUNES_SQL).fetchall()
-    return [_record_to_fortune_row(rec) for rec in recs]
+    return [record_to_fortune_row(rec) for rec in recs]
 
 
 def _psycopg_sync_query_items(conn: Any, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
     """Query bounded ``items`` rows on an open sync ``psycopg`` connection."""
     recs = conn.execute(_PG_SELECT_ITEMS_PERCENT_SQL, (min_price, max_price, limit)).fetchall()
-    return [_record_to_item_row(rec) for rec in recs]
+    return [record_to_item_row(rec) for rec in recs]
 
 
 def _raise_asyncpg_sync_unsupported() -> NoReturn:
@@ -635,7 +621,7 @@ class PsycopgAsyncWorldDriver:
         async with pool.connection() as conn:
             cur = await conn.execute(_PG_SELECT_FORTUNES_SQL)
             recs = await cur.fetchall()
-        return [_record_to_fortune_row(rec) for rec in recs]
+        return [record_to_fortune_row(rec) for rec in recs]
 
     async def query_items_async(self, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
         resolved_limit = clamp_query_count(limit, default=50, maximum=50)
@@ -646,7 +632,7 @@ class PsycopgAsyncWorldDriver:
         async with pool.connection() as conn:
             cur = await conn.execute(_PG_SELECT_ITEMS_PERCENT_SQL, (min_price, max_price, resolved_limit))
             recs = await cur.fetchall()
-        return [_record_to_item_row(rec) for rec in recs]
+        return [record_to_item_row(rec) for rec in recs]
 
     def close(self) -> None:
         with self._sync_lock:

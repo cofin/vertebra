@@ -31,11 +31,12 @@ __all__ = (
 DEFAULT_HOST: Final[str] = "0.0.0.0"
 DEFAULT_TLS_CERT: Final[Path] = Path("/certs/server.crt")
 DEFAULT_TLS_KEY: Final[Path] = Path("/certs/server.key")
+_DEFAULT_BROKER_POOL_SIZE: Final[int] = 256
 _POLL_INTERVAL_SECONDS: Final[float] = 0.2
 _SHUTDOWN_GRACE_SECONDS: Final[float] = 5.0
 
 
-class ListenerSpec(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ListenerSpec(msgspec.Struct, frozen=True, kw_only=True):
     """Immutable specification for one ``vtb run`` protocol listener."""
 
     port: int
@@ -44,15 +45,20 @@ class ListenerSpec(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     env_overrides: dict[str, str] = msgspec.field(default_factory=dict)
 
 
+def _resolve_positive_int(raw: str | None, default: int) -> int:
+    """Parse a positive integer environment value with a bounded fallback."""
+    if raw is not None and raw.strip():
+        try:
+            return max(1, int(raw.strip()))
+        except ValueError:
+            return default
+    return default
+
+
 def resolve_worker_count(raw: str | None = None) -> int:
     """Resolve the worker count per listener from ``WORKERS`` or CPU count."""
     candidate = os.environ.get("WORKERS") if raw is None else raw
-    if candidate is not None and candidate.strip():
-        try:
-            return max(1, int(candidate.strip()))
-        except ValueError:
-            return max(1, os.cpu_count() or 1)
-    return max(1, os.cpu_count() or 1)
+    return _resolve_positive_int(candidate, max(1, os.cpu_count() or 1))
 
 
 def build_listener_specs(
@@ -109,6 +115,8 @@ def _build_env(base_env: Mapping[str, str], overrides: Mapping[str, str], *, wor
     """Assemble child environment variables with listener-specific overrides."""
     env = dict(base_env)
     env.setdefault("VERTEBRA_ACCESS_LOG", "0")
+    broker_pool_size = _resolve_positive_int(env.get("DATABASE_MAX_CONN"), _DEFAULT_BROKER_POOL_SIZE)
+    env.setdefault("VERTEBRA_BROKER_POOL_SIZE", str(broker_pool_size))
     existing_pythonpath = env.get("PYTHONPATH", "")
     workdir_str = str(workdir)
     if workdir_str not in existing_pythonpath.split(os.pathsep):
