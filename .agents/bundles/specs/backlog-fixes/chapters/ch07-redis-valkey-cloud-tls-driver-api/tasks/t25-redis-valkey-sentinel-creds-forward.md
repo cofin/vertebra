@@ -6,7 +6,7 @@ title: "Forward sentinel_username and sentinel_password from Redis and Valkey co
 description: "Pass sentinel_username and sentinel_password through build_redis_client_kwargs and _build_valkey_client_config."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: resp-driver-py
     resource: repo:src/py/vertebra/db/driver/resp.py::BaseRESPConfig
@@ -35,6 +35,8 @@ tags:
   - redis
   - valkey
   - sentinel
+completed_at: 2026-12-16T20:30:13Z
+blocked_reason: null
 ---
 
 # Task ch07:t25 — Forward sentinel_username and sentinel_password from Redis and Valkey configs (#476)

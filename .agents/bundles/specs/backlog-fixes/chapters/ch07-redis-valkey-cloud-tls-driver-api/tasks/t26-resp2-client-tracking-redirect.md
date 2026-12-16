@@ -6,7 +6,7 @@ title: "Add RESP2 CLIENT TRACKING REDIRECT support in vertebra-resp (#477)"
 description: "Support RESP2 CLIENT TRACKING ON REDIRECT <client_id> using a dedicated tracking connection or listener id for push invalidations on RESP2 servers."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: resp-client-rs
     resource: repo:src/rs/vertebra-resp/src/client.rs::RespEngine
@@ -39,6 +39,8 @@ tags:
   - resp
   - resp2
   - client-tracking
+completed_at: 2026-12-16T20:27:12Z
+blocked_reason: null
 ---
 
 # Task ch07:t26 — Add RESP2 CLIENT TRACKING REDIRECT support in vertebra-resp (#477)

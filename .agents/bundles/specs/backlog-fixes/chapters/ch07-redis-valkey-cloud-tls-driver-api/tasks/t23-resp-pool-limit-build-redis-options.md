@@ -6,7 +6,7 @@ title: "Enforce active checkout pool limit and forward Redis options in RespConf
 description: "Bound active RESP pool checkouts with pool_max_size, forward TLS/timeout/Sentinel options in RespConfig::build_redis, verify TLS handshake signatures, and add sqlstate/vendor_code to RespError."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -32,7 +32,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: resp-client-rs
     resource: repo:src/rs/vertebra-resp/src/client.rs::RespEngine
@@ -45,6 +45,8 @@ tags:
   - redis
   - valkey
   - pooling
+completed_at: 2026-12-16T20:18:18Z
+blocked_reason: null
 ---
 
 # Task ch07:t23 — Enforce active checkout pool limit and forward Redis options in RespConfig (#540)

@@ -6,7 +6,7 @@ title: "Expose sentinel_username and sentinel_password in BaseRESPConfig and _re
 description: "Add sentinel_username and sentinel_password fields on BaseRESPConfig and wire them through SyncRedisClient, AsyncRedisClient, and _redis.pyi."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -31,7 +31,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: resp-driver-py
     resource: repo:src/py/vertebra/db/driver/resp.py::BaseRESPConfig
@@ -40,6 +40,8 @@ tags:
   - redis
   - sentinel
   - pyo3
+completed_at: 2026-12-16T20:25:44Z
+blocked_reason: null
 ---
 
 # Task ch07:t24 — Expose sentinel_username and sentinel_password in BaseRESPConfig and _redis (#476)

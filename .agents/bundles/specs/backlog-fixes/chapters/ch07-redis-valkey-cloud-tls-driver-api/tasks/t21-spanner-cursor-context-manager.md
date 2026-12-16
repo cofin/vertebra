@@ -6,7 +6,7 @@ title: "Add async context manager to AsyncSpannerCursor (#487)"
 description: "Implement __aenter__/__aexit__ on AsyncSpannerCursor in vertebra-spanner and update _spanner.pyi."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: spanner-cursor-rs
     resource: repo:src/rs/vertebra-spanner/src/cursor.rs::AsyncSpannerCursor
@@ -36,6 +36,8 @@ tags:
   - spanner
   - cursor
   - context-manager
+completed_at: 2026-12-16T20:24:21Z
+blocked_reason: null
 ---
 
 # Task ch07:t21 — Add async context manager to AsyncSpannerCursor (#487)

@@ -6,7 +6,7 @@ title: "Wire tls_profile into Python BigQueryConfig and BigQueryCore (#486)"
 description: "Add tls_profile validation and DSN/kwarg forwarding on BigQueryConfig and BigQueryCore."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: bq-client-rs
     resource: repo:src/rs/vertebra-bigquery/src/client.rs::BigQueryClient
@@ -35,6 +35,8 @@ tags:
   - bigquery
   - tls
   - config
+completed_at: 2026-12-16T20:58:13Z
+blocked_reason: null
 ---
 
 # Task ch07:t10 — Wire tls_profile into Python BigQueryConfig and BigQueryCore (#486)

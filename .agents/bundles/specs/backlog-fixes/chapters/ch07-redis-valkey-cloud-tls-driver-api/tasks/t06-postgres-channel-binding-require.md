@@ -6,7 +6,7 @@ title: "Fail fast on Postgres channel_binding=require with unsupported cert OID 
 description: "Propagate PostgresError::UnsupportedAuth from extract_tls_server_end_point instead of returning Ok(None) when channel_binding is require."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: pg-tls-rs
     resource: repo:src/rs/vertebra-postgres/src/tls.rs::extract_tls_server_end_point
@@ -35,6 +35,8 @@ tags:
   - postgres
   - tls
   - channel-binding
+completed_at: 2026-12-16T20:02:14Z
+blocked_reason: null
 ---
 
 # Task ch07:t06 — Fail fast on Postgres channel_binding=require with unsupported cert OID (#538)

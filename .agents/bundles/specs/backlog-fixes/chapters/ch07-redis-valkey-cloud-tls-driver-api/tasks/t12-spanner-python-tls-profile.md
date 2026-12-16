@@ -6,7 +6,7 @@ title: "Wire tls_profile into Python SpannerConfig and SpannerCore (#486)"
 description: "Add tls_profile validation and DSN/kwarg forwarding on SpannerConfig and SpannerCore."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: spanner-client-rs
     resource: repo:src/rs/vertebra-spanner/src/client.rs::SpannerClient
@@ -35,6 +35,8 @@ tags:
   - spanner
   - tls
   - config
+completed_at: 2026-12-16T20:24:04Z
+blocked_reason: null
 ---
 
 # Task ch07:t12 — Wire tls_profile into Python SpannerConfig and SpannerCore (#486)

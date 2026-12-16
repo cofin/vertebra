@@ -6,7 +6,7 @@ title: "Add async context manager to AsyncMySQLCursor (#487)"
 description: "Implement __aenter__/__aexit__ on AsyncMySQLCursor in vertebra-mysql and update _mysql.pyi."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -26,7 +26,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: mysql-cursor-rs
     resource: repo:src/rs/vertebra-mysql/src/cursor.rs::AsyncMySQLCursor
@@ -35,6 +35,8 @@ tags:
   - mysql
   - cursor
   - context-manager
+completed_at: 2026-12-16T20:05:41Z
+blocked_reason: null
 ---
 
 # Task ch07:t18 — Add async context manager to AsyncMySQLCursor (#487)

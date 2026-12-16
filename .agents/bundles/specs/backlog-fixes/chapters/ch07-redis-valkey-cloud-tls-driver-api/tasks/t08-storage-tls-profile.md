@@ -6,7 +6,7 @@ title: "Wire tls_profile into vertebra-storage configs and HTTP connector (#486)
 description: "Accept tls_profile across remote Python storage configs and apply TlsProfile rustls ClientConfig in object_store HttpConnector builders."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -33,7 +33,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: storage-config-rs
     resource: repo:src/rs/vertebra-storage/src/store/config.rs::build_http_client_options
@@ -45,6 +45,8 @@ tags:
   - storage
   - tls
   - object-store
+completed_at: 2026-12-16T20:14:18Z
+blocked_reason: null
 ---
 
 # Task ch07:t08 — Wire tls_profile into vertebra-storage configs and HTTP connector (#486)
@@ -86,3 +88,10 @@ make dev-ext EXT=storage && cargo test --manifest-path src/rs/Cargo.toml -p vert
 ## Acceptance Criteria
 
 - All remote storage backends validate and apply `tls_profile` (`Refs #486`).
+
+## Notes & Discoveries
+
+- `OciObjectStore` (`src/rs/vertebra-storage/src/oci.rs`), GCS JSON `objects.compose` (`src/rs/vertebra-storage/src/store/gcs_compose.rs`), and IAM `signBlob` (`src/rs/vertebra-storage/src/signing.rs`) use static `reqwest::Client` pools directly rather than `object_store::client::HttpConnector` (`TlsProfileConnector`) and were outside `ch07:t08` declared `files:`. `BackendConfig::Oci` still stores `tls_profile` and rejects `Strict` with `http://` endpoints, and this boundary is recorded in `.agents/bundles/knowledge/domains/storage/object-storage-limitations.md`.
+- `object_store 0.13.2` depends on `reqwest 0.12` while `vertebra-storage` uses workspace `reqwest 0.13`, so `TlsProfileConnector` wraps the `TlsProfile::Strict` `reqwest::Client` in a `StrictReqwestService` adapter implementing `object_store::client::HttpService` (adding workspace `http-body-util` and `hyper` to `src/rs/vertebra-storage/Cargo.toml`).
+- Emitting `opts["tls_profile"] = self.tls_profile` unconditionally in `HTTPConfig.to_url_and_options()` causes `src/py/tests/unit/storage/test_storage_core_and_ranges.py::test_http_config_encodes_headers_under_json_headers_option` (lines 543 and 550, outside `ch07:t08` declared `tests:`) to fail on `assert empty_opts == {}` and `assert list(opts) == ["headers"]`.
+

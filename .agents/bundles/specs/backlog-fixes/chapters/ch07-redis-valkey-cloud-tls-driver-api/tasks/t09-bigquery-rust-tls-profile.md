@@ -6,7 +6,7 @@ title: "Wire tls_profile into BigQuery Rust REST client and _bigquery.pyi (Refs 
 description: "Add tls_profile to BigQueryClientConfig, SyncBigQueryClient, AsyncBigQueryClient, and _bigquery.pyi, enforcing TlsProfile on REST v2 reqwest transport and recording the pinned Storage gRPC builder gap for ch12."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: bq-client-rs
     resource: repo:src/rs/vertebra-bigquery/src/client.rs::BigQueryClient
@@ -42,6 +42,8 @@ tags:
   - bigquery
   - tls
   - pyo3
+completed_at: 2026-12-16T20:58:13Z
+blocked_reason: null
 ---
 
 # Task ch07:t09 — Wire tls_profile into BigQuery Rust REST client and _bigquery.pyi (Refs #486)
@@ -81,3 +83,9 @@ make dev-ext EXT=bigquery && cargo test --manifest-path src/rs/Cargo.toml -p ver
 ## Acceptance Criteria
 
 - BigQuery Rust REST client and `.pyi` stub validate and apply `tls_profile`, and the Storage Read/Write gRPC builder gap is recorded for `ch12` (`Refs #486`).
+
+## Notes & Discoveries
+
+- **Deferred gRPC limitation (`ch12`, `Refs #486`)**: Pinned `google-cloud-bigquery = "=0.19.0"` exposes no custom `Channel` or `rustls::ClientConfig` hook on `Read::builder()` or `Write::builder()`, so `BigQueryClientConfig.tls_profile` (like `ca_pem`) applies only to the REST v2 `reqwest::Client` (`jobs.query`, `jobs.getQueryResults`, `jobs.insert`). Storage Read/Write gRPC traffic continues to use the pinned crate builder's system trust store and default TLS settings. Record this in `gcp-bigquery-and-spanner-drivers.md` and `rust-driver-crate-limitations.md` under `ch12-packaging-and-docs` (`ch12:t11`, `ch12:t12`).
+- **Loopback `no_proxy()` on REST HTTPS**: `BigQueryClient::new` passes `no_proxy()` to `reqwest::Client::builder()` when either `rest_endpoint` or `storage_endpoint` is cleartext `http://` or loopback (`vertebra_core::util::url_is_loopback`) so local `https://127.0.0.1` servers bypass `HTTPS_PROXY` while remote HTTPS endpoints continue to honor proxy settings.
+- **Stub & Python property parity**: Added `#[getter] fn tls_profile(&self) -> &'static str` on `SyncBigQueryClient` and `AsyncBigQueryClient` and `@property def tls_profile(self) -> str` in `src/py/vertebra/_bigquery.pyi` (matching sibling drivers and passing `mypy.stubtest`).

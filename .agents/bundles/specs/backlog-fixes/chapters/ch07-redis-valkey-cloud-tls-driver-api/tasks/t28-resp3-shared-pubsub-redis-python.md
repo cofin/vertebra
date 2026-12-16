@@ -6,7 +6,7 @@ title: "Forward shared_pubsub_socket across BaseRESPConfig and Redis PyO3/adapte
 description: "Expose shared_pubsub_socket on BaseRESPConfig and forward it through build_redis_client_kwargs, SyncRedisClient/AsyncRedisClient, SyncRedisListener/AsyncRedisListener, and _redis.pyi."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -40,7 +40,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: resp-driver-py
     resource: repo:src/py/vertebra/db/driver/resp.py::BaseRESPConfig
@@ -53,6 +53,8 @@ tags:
   - pubsub
   - redis
   - pyo3
+completed_at: 2026-12-16T20:44:39Z
+blocked_reason: null
 ---
 
 # Task ch07:t28 — Forward shared_pubsub_socket across BaseRESPConfig and Redis PyO3/adapter (#477)
@@ -92,3 +94,9 @@ make dev-ext EXT=redis && uv run --no-sync python -m mypy.stubtest vertebra._red
 ## Acceptance Criteria
 
 - Issue `#477` `BaseRESPConfig` and Redis Python/PyO3 `shared_pubsub_socket` forwarding and `stubtest` pass.
+
+## Notes & Discoveries
+
+- `SyncRedisListener` and `AsyncRedisListener` wrap `vertebra_resp::pubsub::CommandDrivenListener`; `from_engine(engine: Arc<RespEngine>)` delegates to `CommandDrivenListener::from_engine(engine, with_notifier, handle)`, which spawns `run_shared_command_listener_loop` backed by `RespListenerCore::from_engine(engine)` when `shared_pubsub_socket=True` and `!cluster_enabled`.
+- `ValkeyConfig` inherits `shared_pubsub_socket` and `protocol != 3` validation from `BaseRESPConfig`; Valkey PyO3/adapter forwarding and full-repo `make lint` / `make test` were not run in this targeted task execution.
+- Loopback `accept_count == 1` tests run against an in-process fake RESP3 TCP server rather than a live Redis server container.

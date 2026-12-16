@@ -6,7 +6,7 @@ title: "Add Google Cloud federation certificate source and non-aws1 environments
 description: "Support X.509 certificate credential sources and non-aws1 regionalized AWS environment IDs in Google Cloud Workload Identity Federation parsing and STS token exchange."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -27,7 +27,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: gcp-source-rs
     resource: repo:src/rs/vertebra-core/src/gcp_auth/source.rs::parse_external_account_json
@@ -39,6 +39,8 @@ tags:
   - gcp
   - federation
   - auth
+completed_at: 2026-12-16T20:06:19Z
+blocked_reason: null
 ---
 
 # Task ch07:t01 — Add Google Cloud federation certificate source and non-aws1 environments (#450)

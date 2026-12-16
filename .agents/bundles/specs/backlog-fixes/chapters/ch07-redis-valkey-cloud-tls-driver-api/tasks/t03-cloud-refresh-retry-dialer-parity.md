@@ -6,7 +6,7 @@ title: "Align cloud token refresh, metadata retries, and dialer timeouts (#485)"
 description: "Add transient HTTP retry handling for cloud credential requests, clamp short-TTL Azure refresh margins once on store, and add timeout support to AsyncCloudSQLDialer.connect and AsyncAlloyDBDialer.connect."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -32,7 +32,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: cloud-common-py
     resource: repo:src/py/vertebra/db/cloud/_common.py::_read_credential_response
@@ -47,6 +47,8 @@ tags:
   - cloud-auth
   - dialers
   - bugfix
+completed_at: 2026-12-16T20:12:02Z
+blocked_reason: null
 ---
 
 # Task ch07:t03 — Align cloud token refresh, metadata retries, and dialer timeouts (#485)

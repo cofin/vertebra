@@ -5,14 +5,14 @@ chapter_id: ch07-redis-valkey-cloud-tls-driver-api
 title: "Redis, Valkey, Cloud Credentials, TLS, and Driver API Backlog Fixes"
 description: "Resolve 10 backlog issues (#450, #476, #477, #484-#487, #538-#540) across Google Cloud/AWS/Azure credentials, TlsProfile and gRPC ca_pem propagation, native cursor context managers, cross-crate error transience, and RESP pooling, Sentinel auth, and pub/sub tracking."
 status: draft
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch04-postgres-and-oracle
   - ch05-duckdb-sqlite-bigquery-spanner-databricks
   - ch06-mssql-db2-sybase-mongodb-datafusion
 replan_trigger: null
-current_task: ch07:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -20,7 +20,7 @@ parent_prd: null
 plan_revision: 1
 plan_commit: "468b320"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 376eb7ec5
 created_at: "2026-12-15T22:35:00Z"
 tags:
   - redis
@@ -171,35 +171,35 @@ Google Cloud Workload Identity STS/certificate exchange, AWS STS `AssumeRole` / 
 
 ### Tasks
 
-- [ ] `ch07:t01` — Add Google Cloud federation certificate source and non-`aws1` environments (`#450`)
-- [ ] `ch07:t02` — Implement AWS `source_profile` chains, SSO cache, and `credential_process` (`#484`)
-- [ ] `ch07:t03` — Align cloud token refresh, metadata retries, and dialer timeouts (`#485`)
-- [ ] `ch07:t04` — Expose `SECP384R1MLKEM1024` in `TlsProfile` and update resp TLS comment (`Refs #538`)
-- [ ] `ch07:t05` — Propagate `ca_pem` to Spanner `DatabaseAdmin` REST client (`Refs #538`)
-- [ ] `ch07:t06` — Fail fast on Postgres `channel_binding=require` with unsupported cert OID (`Refs #538`)
-- [ ] `ch07:t07` — Wire `tls_profile` into `OutboundClient` and Python `HttpClient` (`Refs #486`)
-- [ ] `ch07:t08` — Wire `tls_profile` into `vertebra-storage` configs and HTTP connector (`Refs #486`)
-- [ ] `ch07:t09` — Wire `tls_profile` into BigQuery Rust REST client and `_bigquery.pyi` (`Refs #486`)
-- [ ] `ch07:t10` — Wire `tls_profile` into Python `BigQueryConfig` and `BigQueryCore` (`Refs #486`)
-- [ ] `ch07:t11` — Wire `tls_profile` into Spanner Rust `DatabaseAdmin` REST client and `_spanner.pyi` (`Refs #486`)
-- [ ] `ch07:t12` — Wire `tls_profile` into Python `SpannerConfig` and `SpannerCore` (`Refs #486`)
-- [ ] `ch07:t13` — Align Postgres `Protocol` transience, `Config` error type, and broker `sslmode` (`#539`)
-- [ ] `ch07:t14` — Align `QueryCancelled` transience and forward MongoDB `socket_timeout_ms` (`#539`)
-- [ ] `ch07:t15` — Add sync and async context managers to native SQLite cursors (`#487`)
-- [ ] `ch07:t16` — Add sync and async context managers to native DuckDB cursors (`#487`)
-- [ ] `ch07:t17` — Add sync and async context managers to native Postgres cursors (`#487`)
-- [ ] `ch07:t18` — Add async context manager to `AsyncMySQLCursor` (`#487`)
-- [ ] `ch07:t19` — Add async context manager to `AsyncMSSQLCursor` (`#487`)
-- [ ] `ch07:t20` — Add async context manager to `AsyncBigQueryCursor` (`#487`)
-- [ ] `ch07:t21` — Add async context manager to `AsyncSpannerCursor` (`#487`)
-- [ ] `ch07:t22` — Add async context manager to `AsyncOracleCursor` (`#487`)
-- [ ] `ch07:t23` — Enforce active checkout pool limit and forward Redis options in `RespConfig` (`#540`)
-- [ ] `ch07:t24` — Expose `sentinel_username` and `sentinel_password` in `BaseRESPConfig` and `_redis` (`#476`)
-- [ ] `ch07:t25` — Forward `sentinel_username` and `sentinel_password` from Redis and Valkey configs (`#476`)
-- [ ] `ch07:t26` — Add RESP2 `CLIENT TRACKING REDIRECT` support in `vertebra-resp` (`#477`)
-- [ ] `ch07:t27` — Add multiplexed RESP3 shared pub/sub socket in `vertebra-resp` (`#477`)
-- [ ] `ch07:t28` — Forward `shared_pubsub_socket` across `BaseRESPConfig` and Redis PyO3/adapter (`#477`)
-- [ ] `ch07:t29` — Forward `shared_pubsub_socket` across Valkey PyO3/adapter (`#477`)
+- [x] [376eb7e] `ch07:t01` — Add Google Cloud federation certificate source and non-`aws1` environments (`#450`)
+- [x] [376eb7e] `ch07:t02` — Implement AWS `source_profile` chains, SSO cache, and `credential_process` (`#484`)
+- [x] [376eb7e] `ch07:t03` — Align cloud token refresh, metadata retries, and dialer timeouts (`#485`)
+- [x] [376eb7e] `ch07:t04` — Expose `SECP384R1MLKEM1024` in `TlsProfile` and update resp TLS comment (`Refs #538`)
+- [x] [376eb7e] `ch07:t05` — Propagate `ca_pem` to Spanner `DatabaseAdmin` REST client (`Refs #538`)
+- [x] [376eb7e] `ch07:t06` — Fail fast on Postgres `channel_binding=require` with unsupported cert OID (`Refs #538`)
+- [x] [376eb7e] `ch07:t07` — Wire `tls_profile` into `OutboundClient` and Python `HttpClient` (`Refs #486`)
+- [x] [376eb7e] `ch07:t08` — Wire `tls_profile` into `vertebra-storage` configs and HTTP connector (`Refs #486`)
+- [x] [376eb7e] `ch07:t09` — Wire `tls_profile` into BigQuery Rust REST client and `_bigquery.pyi` (`Refs #486`)
+- [x] [376eb7e] `ch07:t10` — Wire `tls_profile` into Python `BigQueryConfig` and `BigQueryCore` (`Refs #486`)
+- [x] [376eb7e] `ch07:t11` — Wire `tls_profile` into Spanner Rust `DatabaseAdmin` REST client and `_spanner.pyi` (`Refs #486`)
+- [x] [376eb7e] `ch07:t12` — Wire `tls_profile` into Python `SpannerConfig` and `SpannerCore` (`Refs #486`)
+- [x] [376eb7e] `ch07:t13` — Align Postgres `Protocol` transience, `Config` error type, and broker `sslmode` (`#539`)
+- [x] [376eb7e] `ch07:t14` — Align `QueryCancelled` transience and forward MongoDB `socket_timeout_ms` (`#539`)
+- [x] [376eb7e] `ch07:t15` — Add sync and async context managers to native SQLite cursors (`#487`)
+- [x] [376eb7e] `ch07:t16` — Add sync and async context managers to native DuckDB cursors (`#487`)
+- [x] [376eb7e] `ch07:t17` — Add sync and async context managers to native Postgres cursors (`#487`)
+- [x] [376eb7e] `ch07:t18` — Add async context manager to `AsyncMySQLCursor` (`#487`)
+- [x] [376eb7e] `ch07:t19` — Add async context manager to `AsyncMSSQLCursor` (`#487`)
+- [x] [376eb7e] `ch07:t20` — Add async context manager to `AsyncBigQueryCursor` (`#487`)
+- [x] [376eb7e] `ch07:t21` — Add async context manager to `AsyncSpannerCursor` (`#487`)
+- [x] [376eb7e] `ch07:t22` — Add async context manager to `AsyncOracleCursor` (`#487`)
+- [x] [376eb7e] `ch07:t23` — Enforce active checkout pool limit and forward Redis options in `RespConfig` (`#540`)
+- [x] [376eb7e] `ch07:t24` — Expose `sentinel_username` and `sentinel_password` in `BaseRESPConfig` and `_redis` (`#476`)
+- [x] [376eb7e] `ch07:t25` — Forward `sentinel_username` and `sentinel_password` from Redis and Valkey configs (`#476`)
+- [x] [376eb7e] `ch07:t26` — Add RESP2 `CLIENT TRACKING REDIRECT` support in `vertebra-resp` (`#477`)
+- [x] [376eb7e] `ch07:t27` — Add multiplexed RESP3 shared pub/sub socket in `vertebra-resp` (`#477`)
+- [x] [376eb7e] `ch07:t28` — Forward `shared_pubsub_socket` across `BaseRESPConfig` and Redis PyO3/adapter (`#477`)
+- [x] [376eb7e] `ch07:t29` — Forward `shared_pubsub_socket` across Valkey PyO3/adapter (`#477`)
 
 ### Fast Chapter Check
 

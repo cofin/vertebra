@@ -6,7 +6,7 @@ title: "Implement AWS source_profile chains, SSO cache, and credential_process (
 description: "Add source_profile role assumption chains, AWS IAM Identity Center SSO cached token exchange, and opt-in credential_process execution to Python AWS IAM token resolution."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: cloud-aws-py
     resource: repo:src/py/vertebra/db/cloud/aws.py::_resolve_aws_credentials
@@ -38,6 +38,8 @@ tags:
   - aws
   - cloud-auth
   - credentials
+completed_at: 2026-12-16T20:05:14Z
+blocked_reason: null
 ---
 
 # Task ch07:t02 — Implement AWS source_profile chains, SSO cache, and credential_process (#484)
