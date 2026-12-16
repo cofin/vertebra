@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 import msgspec
@@ -27,7 +28,13 @@ from vertebra.agent import (
     TurnRequest,
     build_tools,
 )
-from vertebra.agent.confirmation import ConfirmationCapacityError, ConfirmationTicket
+from vertebra.agent.confirmation import (
+    CacheConfirmationStore,
+    ConfirmationCapacityError,
+    ConfirmationTicket,
+    ConfirmationTicketStore,
+)
+from vertebra.cache import SyncCacheStore
 from vertebra.db.driver import DatabaseError
 from vertebra.typing import ToolPolicyError, VertebraError
 
@@ -742,3 +749,184 @@ def test_confirmation_gate_arguments_equal_uses_struct_inspection(
 ) -> None:
     """ConfirmationGate.arguments_equal handles msgspec.Struct values recursively."""
     assert ConfirmationGate.arguments_equal(left, right) is expected
+
+
+def _build_cache_confirmation_store(
+    tmp_path: Path, backend: str, key_prefix: str
+) -> tuple[SyncCacheStore, CacheConfirmationStore]:
+    url = "memory://" if backend == "memory" else f"sqlite:///{tmp_path / 'confirm.db'}"
+    cache = SyncCacheStore(url, key_prefix=key_prefix)
+    return cache, CacheConfirmationStore(cache)
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"], ids=["memory", "sqlite"])
+@pytest.mark.parametrize("key_prefix", ["vtb:confirm:", "vtb:cache:"], ids=["confirm-prefix", "default-prefix"])
+def test_confirmation_gate_shared_cache_store_cross_gate_lifecycle(
+    tmp_path: Path,
+    backend: str,
+    key_prefix: str,
+) -> None:
+    """Two ConfirmationGate instances share tickets, approvals, rejections, and atomic single-use claims."""
+    cache, store = _build_cache_confirmation_store(tmp_path, backend, key_prefix)
+    try:
+        assert isinstance(store, CacheConfirmationStore)
+        gate_a = ConfirmationGate(ttl_seconds=60.0, store=store)
+        gate_b = ConfirmationGate(ttl_seconds=60.0, store=store)
+
+        pending = gate_a.request_confirmation(
+            "drop_db",
+            "call_1",
+            {"db": "prod"},
+            owner_id="acme:alice",
+            reason="confirm drop",
+        )
+        seen_on_b = gate_b.get_ticket(pending.token)
+        assert seen_on_b is not None
+        assert seen_on_b.status == "pending"
+        assert seen_on_b.arguments == {"db": "prod"}
+
+        assert gate_b.approve(pending.token, owner_id="acme:wrong") is False
+        assert gate_b.approve(pending.token, owner_id="acme:alice") is True
+        assert (
+            gate_a.can_consume_call_approval(
+                pending.token,
+                tool_name="drop_db",
+                arguments={"db": "prod"},
+                owner_id="acme:alice",
+            )
+            is True
+        )
+
+        assert (
+            gate_b.consume_call_approval(
+                pending.token,
+                tool_name="drop_db",
+                arguments={"db": "prod"},
+                owner_id="acme:alice",
+            )
+            is True
+        )
+        assert (
+            gate_a.consume_call_approval(
+                pending.token,
+                tool_name="drop_db",
+                arguments={"db": "prod"},
+                owner_id="acme:alice",
+            )
+            is False
+        )
+        assert cache.get(f"{'' if key_prefix == 'vtb:confirm:' else 'vtb:confirm:'}{pending.token}:consumed") == b"1"
+
+        gate_restarted = ConfirmationGate(ttl_seconds=60.0, store=store)
+        consumed_view = gate_restarted.get_ticket(pending.token)
+        assert consumed_view is not None
+        assert consumed_view.status == "consumed"
+        assert (
+            gate_restarted.consume_call_approval(
+                pending.token,
+                tool_name="drop_db",
+                arguments={"db": "prod"},
+                owner_id="acme:alice",
+            )
+            is False
+        )
+
+        rejected = gate_a.request_confirmation("drop_db", "call_2", {"db": "staging"}, owner_id="acme:alice")
+        assert gate_b.reject(rejected.token, owner_id="acme:alice", reason="denied") is True
+        rejected_view = gate_a.get_ticket(rejected.token)
+        assert rejected_view is not None
+        assert rejected_view.status == "rejected"
+        assert rejected_view.reason == "denied"
+        assert gate_a.approve(rejected.token, owner_id="acme:alice") is False
+
+        batch_1 = gate_a.request_confirmation("op", "c1", {"n": 1})
+        batch_2 = gate_b.request_confirmation("op", "c2", {"n": 2})
+        assert gate_b.approve(batch_1.token) is True
+        assert gate_a.approve(batch_2.token) is True
+        assert (
+            gate_a.consume_call_approvals(
+                [(batch_1.token, "op", {"n": 1}, None), (pending.token, "drop_db", {"db": "prod"}, None)],
+            )
+            is False
+        )
+        assert (
+            gate_a.consume_call_approvals(
+                [(batch_1.token, "op", {"n": 1}, None), (batch_2.token, "op", {"n": 2}, None)]
+            )
+            is True
+        )
+        assert gate_b.consume_call_approval(batch_1.token, tool_name="op", arguments={"n": 1}) is False
+    finally:
+        cache.close()
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"], ids=["memory", "sqlite"])
+def test_confirmation_gate_shared_cache_store_persists_wildcard_payload_across_gates(
+    tmp_path: Path,
+    backend: str,
+) -> None:
+    """Wildcard-payload approvals survive across gates and remain single-use."""
+    cache, store = _build_cache_confirmation_store(tmp_path, backend, "vtb:confirm:")
+    try:
+        gate_a = ConfirmationGate(ttl_seconds=60.0, store=store)
+        gate_b = ConfirmationGate(ttl_seconds=60.0, store=store)
+        token = "test-token-placeholder"
+        assert gate_a.approve(token, owner_id="acme:alice", target="*") is True
+        assert gate_b.is_approved(token, owner_id="acme:alice", target="DELETE", payload={"id": 99}) is True
+        assert gate_b.consume(token, owner_id="acme:alice", target="DELETE", payload={"id": 99}) is True
+        assert gate_a.consume(token, owner_id="acme:alice", target="DELETE", payload={"id": 99}) is False
+        consumed = gate_a.get_ticket(token)
+        assert consumed is not None
+        assert consumed.status == "consumed"
+    finally:
+        cache.close()
+
+
+def test_confirmation_gate_shared_store_claim_blocks_replay_when_record_write_lags() -> None:
+    """claim_consumed enforces single-use even if another gate reads before the ticket record updates."""
+
+    class _LaggyWriteStore:
+        def __init__(self, inner: ConfirmationTicketStore) -> None:
+            self.inner = inner
+
+        def put(self, token: str, record: bytes, ttl_seconds: float) -> None:
+            self.inner.put(token, record, ttl_seconds)
+
+        def get(self, token: str) -> bytes | None:
+            return self.inner.get(token)
+
+        def claim_consumed(self, token: str, ttl_seconds: float) -> bool:
+            return self.inner.claim_consumed(token, ttl_seconds)
+
+        def delete(self, token: str) -> bool:
+            return self.inner.delete(token)
+
+    cache = SyncCacheStore("memory://", key_prefix="vtb:confirm:")
+    try:
+        store = CacheConfirmationStore(cache)
+        gate_a = ConfirmationGate(ttl_seconds=60.0, store=_LaggyWriteStore(store))
+        gate_b = ConfirmationGate(ttl_seconds=60.0, store=store)
+
+        rounds, thread_count = 120, 8
+        tokens: list[str] = []
+        for idx in range(rounds):
+            ticket = gate_a.request_confirmation("op", f"c{idx}", {"id": idx})
+            assert gate_b.approve(ticket.token) is True
+            tokens.append(ticket.token)
+
+        barrier = threading.Barrier(thread_count)
+        wins = [0] * rounds
+        wins_lock = threading.Lock()
+
+        def worker(thread_index: int) -> None:
+            gate = gate_a if thread_index % 2 == 0 else gate_b
+            for idx, token in enumerate(tokens):
+                barrier.wait(timeout=10)
+                if gate.consume_call_approval(token, tool_name="op", arguments={"id": idx}):
+                    with wins_lock:
+                        wins[idx] += 1
+
+        _run_gate_threads(worker, thread_count)
+        assert wins == [1] * rounds
+    finally:
+        cache.close()

@@ -597,13 +597,17 @@ def resolve_stream_broker(
     """Pick the stream broker for a service on first use inside a worker.
 
     Returns ``configured`` when given; else ``HubStreamBroker`` when the service
-    is served only by native routes and the hub transport is ready, in shared mode
-    when ``cache_store`` is Redis or Valkey; else ``CacheSseStreamBroker`` over
-    ``cache_store``; else ``SseStreamBroker``.
+    is served only by native routes, the hub transport is ready, and
+    ``cache_store`` is ``None``, ``memory``, or in ``_SHARED_SCHEMES``; else
+    ``CacheSseStreamBroker`` over ``cache_store``; else ``SseStreamBroker``.
     """
     if configured is not None:
         return configured
-    if native_mount and hub_transport_ready():
+    if (
+        native_mount
+        and hub_transport_ready()
+        and (cache_store is None or cache_store.scheme in _SHARED_SCHEMES or cache_store.scheme == "memory")
+    ):
         return hub_stream_broker(
             namespace=namespace,
             cache_store=cache_store,

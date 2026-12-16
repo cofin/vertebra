@@ -11,7 +11,10 @@ from pathlib import Path
 import pytest
 
 from vertebra.build import (
+    DEFAULT_TSGO_VERSION,
     TSGO_BIN_ENV,
+    TSGO_CHECKSUMS,
+    TSGO_PLATFORMS,
     TypecheckConfig,
     TypecheckResult,
     resolve_tsconfig_path,
@@ -21,7 +24,7 @@ from vertebra.build import (
     run_typecheck,
     verify_sha256,
 )
-from vertebra.build.typecheck import TSGO_CHECKSUMS, TypecheckError
+from vertebra.build.typecheck import TypecheckError
 from vertebra.utils.serializers import decode_json
 
 
@@ -39,6 +42,8 @@ def _make_executable_script(path: Path, body: str) -> Path:
         ("linux", "x86_64", "linux-x64"),
         ("linux", "aarch64", "linux-arm64"),
         ("win32", "AMD64", "win32-x64"),
+        ("win32", "arm64", "win32-arm64"),
+        ("win32", "aarch64", "win32-arm64"),
     ],
 )
 def test_resolve_tsgo_platform_maps_supported_hosts(system: str, machine: str, expected: str) -> None:
@@ -59,6 +64,9 @@ def test_resolve_tsgo_cache_path_layout(tmp_path: Path) -> None:
 
     win_path = resolve_tsgo_cache_path("7.0.0", "win32-x64", cache_dir=tmp_path)
     assert win_path == tmp_path / "tools" / "tsgo" / "7.0.0" / "win32-x64" / "tsgo.exe"
+
+    win_arm_path = resolve_tsgo_cache_path("7.0.0", "win32-arm64", cache_dir=tmp_path)
+    assert win_arm_path == tmp_path / "tools" / "tsgo" / "7.0.0" / "win32-arm64" / "tsgo.exe"
 
 
 def test_resolve_tsgo_binary_honors_explicit_and_env_overrides(
@@ -93,9 +101,9 @@ def test_resolve_tsgo_binary_fails_closed_when_checksum_is_unpinned(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify default checksums contain no synthetic digests and unpinned versions fail closed."""
+    """Verify default release checksums are pinned while unpinned versions fail closed."""
     monkeypatch.delenv(TSGO_BIN_ENV, raising=False)
-    assert TSGO_CHECKSUMS == {}
+    assert DEFAULT_TSGO_VERSION in TSGO_CHECKSUMS
 
     called = False
 
@@ -103,7 +111,7 @@ def test_resolve_tsgo_binary_fails_closed_when_checksum_is_unpinned(
         nonlocal called
         called = True
 
-    cfg = TypecheckConfig(cache_dir=str(tmp_path / "cache"))
+    cfg = TypecheckConfig(tsgo_version="7.0.0-unpinned", cache_dir=str(tmp_path / "cache"))
     with pytest.raises(TypecheckError) as exc_info:
         resolve_tsgo_binary(cfg, downloader=_unexpected_download)
 
@@ -112,6 +120,48 @@ def test_resolve_tsgo_binary_fails_closed_when_checksum_is_unpinned(
     assert TSGO_BIN_ENV in message
     assert "SHA-256" in message
     assert called is False
+
+
+@pytest.mark.parametrize(
+    "platform_tag",
+    ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64", "win32-arm64"],
+)
+def test_default_tsgo_checksums_pin_all_platforms(platform_tag: str) -> None:
+    """Verify DEFAULT_TSGO_VERSION pins valid 64-char SHA-256 digests for all canonical platforms."""
+    pinned = TSGO_CHECKSUMS[DEFAULT_TSGO_VERSION]
+    assert set(pinned) == set(TSGO_PLATFORMS.values())
+    digest = pinned[platform_tag]
+    assert len(digest) == 64
+    assert all(ch in "0123456789abcdef" for ch in digest)
+
+
+def test_resolve_tsgo_binary_succeeds_from_default_checksums_table(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify resolve_tsgo_binary downloads and verifies against TSGO_CHECKSUMS when payload matches."""
+    monkeypatch.delenv(TSGO_BIN_ENV, raising=False)
+    platform_tag = resolve_tsgo_platform()
+    binary_name = "tsgo.exe" if platform_tag.startswith("win32") else "tsgo"
+    payload = f"#!{sys.executable}\nimport sys\nsys.exit(0)\n".encode()
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        info = tarfile.TarInfo(name=f"package/bin/{binary_name}")
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+    tgz_bytes = buf.getvalue()
+    valid_sha = hashlib.sha256(tgz_bytes).hexdigest()
+
+    monkeypatch.setitem(TSGO_CHECKSUMS[DEFAULT_TSGO_VERSION], platform_tag, valid_sha)
+
+    def _download_tgz(_url: str, dest: Path) -> None:
+        dest.write_bytes(tgz_bytes)
+
+    cache_dir = tmp_path / "cache"
+    resolved = resolve_tsgo_binary(TypecheckConfig(cache_dir=str(cache_dir)), downloader=_download_tgz)
+    assert resolved == resolve_tsgo_cache_path(DEFAULT_TSGO_VERSION, platform_tag, cache_dir=cache_dir)
+    assert resolved.read_bytes() == payload
 
 
 def test_run_typecheck_honors_pyproject_tsgo_version_when_config_omits_version(
@@ -350,3 +400,53 @@ def test_typecheck_rejects_invalid_frontend_root(tmp_path: Path, kind: str) -> N
         resolve_tsconfig_path(project)
     with pytest.raises(ValueError):
         run_typecheck(project)
+
+
+@pytest.mark.parametrize(
+    ("frontend_subpath", "caller_node_path"),
+    [
+        ("", None),
+        ("", f"/custom/a{os.pathsep}/custom/b"),
+        ("frontend", None),
+        ("frontend", f"/custom/a{os.pathsep}/custom/b"),
+    ],
+)
+def test_run_typecheck_injects_frontend_node_modules_into_node_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    frontend_subpath: str,
+    caller_node_path: str | None,
+) -> None:
+    """Verify run_typecheck prepends <frontend_root>/node_modules to child NODE_PATH without mutating os.environ."""
+    monkeypatch.delenv(TSGO_BIN_ENV, raising=False)
+    if caller_node_path is None:
+        monkeypatch.delenv("NODE_PATH", raising=False)
+    else:
+        monkeypatch.setenv("NODE_PATH", caller_node_path)
+
+    if frontend_subpath:
+        (tmp_path / "pyproject.toml").write_text(
+            f'[tool.vertebra]\nfrontend_root = "{frontend_subpath}"\n',
+            encoding="utf-8",
+        )
+        frontend_root = (tmp_path / frontend_subpath).resolve()
+    else:
+        frontend_root = tmp_path.resolve()
+
+    node_modules = frontend_root / "node_modules"
+    node_modules.mkdir(parents=True)
+    tsconfig = frontend_root / "tsconfig.json"
+    tsconfig.write_text('{"compilerOptions":{"strict":true}}\n', encoding="utf-8")
+
+    probe_script = _make_executable_script(
+        tmp_path / "fake-tsgo-env",
+        "import json, os, sys\nprint(json.dumps({'node_path': os.environ.get('NODE_PATH')}))\nsys.exit(0)\n",
+    )
+    res = run_typecheck(tmp_path, TypecheckConfig(tsgo_bin=str(probe_script)))
+    assert res.ok is True
+    payload = decode_json(res.stdout)
+    expected_parts = [str(node_modules)]
+    if caller_node_path:
+        expected_parts.extend(caller_node_path.split(os.pathsep))
+    assert payload["node_path"] == os.pathsep.join(expected_parts)
+    assert os.environ.get("NODE_PATH") == caller_node_path

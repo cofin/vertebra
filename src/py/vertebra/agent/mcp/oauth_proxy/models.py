@@ -21,6 +21,7 @@ from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.validation import is_disallowed_ip, parse_literal_ip, resolve_os_host_ips
 from vertebra.agent.mcp.auth import MCPAuthError
 from vertebra.agent.mcp.models import MCPHttpResponse
+from vertebra.cache.keys import parse_url_scheme
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
 from vertebra.utils.validation import contains_control_or_whitespace, validate_https_url
@@ -84,7 +85,7 @@ _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "::1", "localho
 _FORBIDDEN_HOST_SUFFIXES: Final[tuple[str, ...]] = (".localhost", ".local", ".internal")
 _FORBIDDEN_REDIRECT_SCHEMES: Final[frozenset[str]] = frozenset({"javascript", "data", "vbscript", "file", "blob"})
 _DCR_AUTH_METHODS: Final[frozenset[str]] = frozenset({"none", "client_secret_basic", "client_secret_post"})
-_SUPPORTED_GRANT_TYPES: Final[frozenset[str]] = frozenset({"authorization_code", "refresh_token"})
+_SUPPORTED_GRANT_TYPES: Final[frozenset[str]] = frozenset({"authorization_code", "refresh_token", "client_credentials"})
 _SUPPORTED_RESPONSE_TYPES: Final[frozenset[str]] = frozenset({"code"})
 
 _LOOPBACK_WILDCARD_RE: Final[re.Pattern[str]] = re.compile(
@@ -148,15 +149,21 @@ class RegisteredOAuthClient(msgspec.Struct, frozen=True, gc=False, kw_only=True)
     """Validated OAuth 2.1 client record sourced from preregistration, DCR, or CIMD."""
 
     client_id: str
-    redirect_uris: tuple[str, ...]
+    redirect_uris: tuple[str, ...] = ()
     token_endpoint_auth_method: _ClientAuthMethod = "none"
     grant_types: tuple[str, ...] = ("authorization_code", "refresh_token")
     response_types: tuple[str, ...] = ("code",)
+    allowed_scopes: tuple[str, ...] | None = None
     client_name: str = ""
     client_secret_hash: bytes | None = None
     issued_at: float = 0.0
     is_cimd: bool = False
     is_dynamic: bool = False
+
+    def __post_init__(self) -> None:
+        """Normalize ``allowed_scopes`` when explicitly provided."""
+        if self.allowed_scopes is not None:
+            msgspec.structs.force_setattr(self, "allowed_scopes", _normalize_scopes(self.allowed_scopes))
 
     def __repr__(self) -> str:
         """Render client metadata without exposing secret hashes."""
@@ -198,9 +205,12 @@ class OAuthProxyConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     max_active_tokens: int = 16_384
     cimd_cache_ttl_seconds: float = 300.0
     max_cimd_bytes: int = 65_536
+    cache_url: str | None = None
 
     def __post_init__(self) -> None:
         """Validate endpoints, redirect allowlists, scopes, and numeric bounds."""
+        if self.cache_url is not None:
+            parse_url_scheme(self.cache_url)
         _validate_endpoint_url(
             self.issuer,
             allow_insecure_localhost=self.allow_insecure_localhost,
@@ -307,9 +317,12 @@ class OIDCProxyConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     cimd_cache_ttl_seconds: float = 300.0
     max_cimd_bytes: int = 65_536
     discovery_url: str | None = None
+    cache_url: str | None = None
 
     def __post_init__(self) -> None:
         """Validate public issuer, upstream OIDC issuer, and optional discovery URL."""
+        if self.cache_url is not None:
+            parse_url_scheme(self.cache_url)
         _validate_endpoint_url(
             self.issuer,
             allow_insecure_localhost=self.allow_insecure_localhost,
@@ -378,6 +391,7 @@ class OIDCProxyConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             max_active_tokens=self.max_active_tokens,
             cimd_cache_ttl_seconds=self.cimd_cache_ttl_seconds,
             max_cimd_bytes=self.max_cimd_bytes,
+            cache_url=self.cache_url,
         )
 
 

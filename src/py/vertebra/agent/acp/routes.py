@@ -1,27 +1,35 @@
 """ASGI 3.0 WebSocket and optional Streamable HTTP mount serving Agent Client Protocol (ACP)."""
 
 import contextlib
+import hashlib
 import logging
 import secrets
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from typing import Any
+from typing import Any, cast
 
 import anyio
+import anyio.to_thread
 import msgspec
 
 from vertebra.agent.acp.connection import ACPConnection, ACPProtocolError
-from vertebra.agent.acp.models import ACP_RESOURCE_NOT_FOUND
-from vertebra.agent.acp.service import ACPService
+from vertebra.agent.acp.models import (
+    ACP_RESOURCE_NOT_FOUND,
+    ACPClientCapabilities,
+    ACPImplementationInfo,
+)
+from vertebra.agent.acp.service import ACPConnectionStateSnapshot, ACPService
 from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
 from vertebra.agent.core.sse import SseEventIdSequence, SseFrame, SseStreamBroker, StreamLimitExceededError
+from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.core.validation import match_allowed_host, origin_allowed
+from vertebra.cache import AsyncCacheStore
 from vertebra.framework.security.websocket import (
     WebSocketSecurityConfig,
     extract_websocket_handshake,
 )
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
 from vertebra.utils.validation import FrozenDict
 
 __all__ = (
@@ -102,7 +110,25 @@ class ACPMount:
         self.ws_security = ws_security if ws_security is not None else service.config.ws_security
         self._http_sessions: dict[str, _HttpACPSession] = {}
         self._http_sessions_lock = threading.Lock()
-        self._sse_broker = SseStreamBroker()
+        self._http_session_store: AsyncCacheStore | None = None
+        self._owned_cache_sse_broker: CacheSseStreamBroker | None = None
+        self._shared_closed = False
+        if service.config.cache_url is not None:
+            ttl_seconds = service.config.http_session_ttl_seconds
+            self._http_session_store = AsyncCacheStore(
+                service.config.cache_url,
+                key_prefix="vtb:acp:http:",
+                default_ttl=ttl_seconds,
+            )
+            cache_sse_broker = CacheSseStreamBroker(
+                cache_url=service.config.cache_url,
+                key_prefix="vtb:acp:sse:",
+                ttl_seconds=ttl_seconds,
+            )
+            self._owned_cache_sse_broker = cache_sse_broker
+            self._sse_broker: SseStreamBroker = cache_sse_broker
+        else:
+            self._sse_broker = SseStreamBroker()
         self._sse_event_ids = SseEventIdSequence("acp-evt")
 
     async def __call__(self, scope: Mapping[str, Any], receive: _ASGIReceive, send: _ASGISend) -> None:
@@ -317,7 +343,7 @@ class ACPMount:
         created_new = False
 
         if header_session_id:
-            session = self._get_http_session(header_session_id, caller_owner)
+            session = await self._get_http_session(header_session_id, context)
             if session is None:
                 await self._send_jsonrpc_error(
                     send,
@@ -358,6 +384,7 @@ class ACPMount:
             on_notification = session.connection._on_notification
             if on_notification is not None:
                 await on_notification(rpc_method, params)
+            await self._flush_shared_sse_broker()
             await self._send_empty(send, 202, extra_headers=session_headers)
             return
 
@@ -423,6 +450,8 @@ class ACPMount:
             with self._http_sessions_lock:
                 self._http_sessions[session.session_token] = session
 
+        await self._flush_shared_sse_broker()
+
         await self._send_json(
             send,
             200,
@@ -455,7 +484,7 @@ class ACPMount:
             await self._send_json(send, 400, {"error": "Bad Request", "detail": "Missing ACP-Session-Id header."})
             return
 
-        session = self._get_http_session(session_token, context.identity.owner_key())
+        session = await self._get_http_session(session_token, context)
         if session is None:
             await self._send_json(
                 send,
@@ -534,13 +563,29 @@ class ACPMount:
             return
 
         caller_owner = context.identity.owner_key()
-        session: _HttpACPSession | None = None
-        with self._http_sessions_lock:
-            existing = self._http_sessions.get(session_token)
-            if existing is not None and existing.owner_key == caller_owner:
-                session = self._http_sessions.pop(session_token)
+        if self._http_session_store is None:
+            session: _HttpACPSession | None = None
+            with self._http_sessions_lock:
+                existing = self._http_sessions.get(session_token)
+                if existing is not None and existing.owner_key == caller_owner:
+                    session = self._http_sessions.pop(session_token)
 
-        if session is None:
+            if session is None:
+                await self._send_json(
+                    send,
+                    404,
+                    {"error": "Not Found", "detail": f"ACP HTTP session not found: {session_token}"},
+                )
+                return
+
+            await self._close_http_session(session)
+            await self._send_empty(send, 204)
+            return
+
+        cache_key = _http_session_cache_key(session_token)
+        raw = await self._http_session_store.get(cache_key)
+        if raw is None:
+            await self._evict_local_http_session(session_token)
             await self._send_json(
                 send,
                 404,
@@ -548,8 +593,51 @@ class ACPMount:
             )
             return
 
-        await self._close_http_session(session)
+        try:
+            record = decode_json(raw, type=_SharedHttpSessionRecord)
+        except msgspec.DecodeError:
+            await self._http_session_store.delete(cache_key)
+            await self._evict_local_http_session(session_token)
+            await self._send_json(
+                send,
+                404,
+                {"error": "Not Found", "detail": f"ACP HTTP session not found: {session_token}"},
+            )
+            return
+
+        if record.owner_key != caller_owner:
+            await self._send_json(
+                send,
+                404,
+                {"error": "Not Found", "detail": f"ACP HTTP session not found: {session_token}"},
+            )
+            return
+
+        await self._http_session_store.delete(cache_key)
+        with self._http_sessions_lock:
+            local_session = self._http_sessions.pop(session_token, None)
+        if local_session is not None:
+            await self._close_http_session(local_session, delete_shared=True)
+        else:
+            self._sse_broker.close_session(session_token)
+        await self._flush_shared_sse_broker()
         await self._send_empty(send, 204)
+
+    async def aclose(self) -> None:
+        """Close local HTTP sessions and any owned shared cache resources."""
+        with self._http_sessions_lock:
+            sessions = list(self._http_sessions.values())
+            self._http_sessions.clear()
+        delete_shared = self._http_session_store is None
+        for session in sessions:
+            await self._close_http_session(session, delete_shared=delete_shared)
+        if not self._shared_closed:
+            self._shared_closed = True
+            if self._owned_cache_sse_broker is not None:
+                await anyio.to_thread.run_sync(self._owned_cache_sse_broker.close)
+            if self._http_session_store is not None:
+                await self._http_session_store.aclose()
+        await self.service.aclose()
 
     async def _handle_lifespan(self, receive: _ASGIReceive, send: _ASGISend) -> None:
         while True:
@@ -558,19 +646,19 @@ class ACPMount:
             if event_type == "lifespan.startup":
                 await send({"type": "lifespan.startup.complete"})
             elif event_type == "lifespan.shutdown":
-                with self._http_sessions_lock:
-                    sessions = list(self._http_sessions.values())
-                    self._http_sessions.clear()
-                for session in sessions:
-                    await self._close_http_session(session)
-                await self.service.aclose()
+                await self.aclose()
                 await send({"type": "lifespan.shutdown.complete"})
                 return
 
     def _create_http_session(self, context: AgentContext, owner_key: str | None) -> "_HttpACPSession":
         session_token = f"acp-http-{secrets.token_urlsafe(24)}"
         transport = _HttpACPTransport(session_token, self._sse_broker, self._sse_event_ids)
-        connection = self.service.build_connection(transport, context=context)
+        on_state_change = self._build_state_change_callback(session_token, owner_key, context)
+        connection = self.service.build_connection(
+            transport,
+            context=context,
+            on_state_change=on_state_change,
+        )
         connection._closed_inbound = True
         return _HttpACPSession(
             session_token=session_token,
@@ -579,21 +667,143 @@ class ACPMount:
             transport=transport,
         )
 
-    def _get_http_session(self, session_token: str, owner_key: str | None) -> "_HttpACPSession | None":
+    async def _get_http_session(self, session_token: str, context: AgentContext) -> "_HttpACPSession | None":
+        owner_key = context.identity.owner_key()
         with self._http_sessions_lock:
             session = self._http_sessions.get(session_token)
-        if session is None or session.owner_key != owner_key:
-            return None
-        return session
 
-    async def _close_http_session(self, session: "_HttpACPSession") -> None:
+        if self._http_session_store is None:
+            if session is None or session.owner_key != owner_key:
+                return None
+            return session
+
+        if session is not None and session.owner_key != owner_key:
+            return None
+
+        cache_key = _http_session_cache_key(session_token)
+        if session is not None:
+            touched = await self._http_session_store.touch(cache_key)
+            if not touched:
+                await self._evict_local_http_session(session_token)
+                return None
+            return session
+
+        raw = await self._http_session_store.get(cache_key)
+        if raw is None:
+            return None
+
+        try:
+            record = decode_json(raw, type=_SharedHttpSessionRecord)
+        except msgspec.DecodeError:
+            await self._http_session_store.delete(cache_key)
+            self._sse_broker.close_session(session_token)
+            return None
+
+        if record.owner_key != owner_key:
+            return None
+
+        await self._http_session_store.touch(cache_key)
+        return self._materialize_shared_http_session(session_token, record, context)
+
+    def _build_state_change_callback(
+        self,
+        session_token: str,
+        owner_key: str | None,
+        context: AgentContext,
+    ) -> Callable[[ACPConnectionStateSnapshot], Awaitable[None]] | None:
+        if self._http_session_store is None:
+            return None
+        serialized_metadata = _serialize_context_metadata(context.metadata)
+
+        async def _persist_state(snapshot: ACPConnectionStateSnapshot) -> None:
+            record = _SharedHttpSessionRecord(
+                owner_key=owner_key,
+                initialized=snapshot.initialized,
+                authenticated=snapshot.authenticated,
+                client_capabilities=snapshot.client_capabilities,
+                client_info=snapshot.client_info,
+                connection_id=snapshot.connection_id,
+                context_metadata=serialized_metadata,
+            )
+            await self._save_shared_http_session(session_token, record)
+
+        return _persist_state
+
+    async def _save_shared_http_session(self, session_token: str, record: "_SharedHttpSessionRecord") -> None:
+        if self._http_session_store is None:
+            return
+        await self._http_session_store.set(
+            _http_session_cache_key(session_token),
+            encode_json_bytes(record),
+        )
+
+    def _materialize_shared_http_session(
+        self,
+        session_token: str,
+        record: "_SharedHttpSessionRecord",
+        context: AgentContext,
+    ) -> "_HttpACPSession":
+        restored_context = context.fork()
+        if record.context_metadata:
+            merged_metadata = dict(record.context_metadata)
+            merged_metadata.update(restored_context.metadata)
+            restored_context.metadata = merged_metadata
+        initial_state = ACPConnectionStateSnapshot(
+            initialized=record.initialized,
+            authenticated=record.authenticated,
+            client_capabilities=record.client_capabilities,
+            client_info=record.client_info,
+            connection_id=record.connection_id,
+        )
+        transport = _HttpACPTransport(session_token, self._sse_broker, self._sse_event_ids)
+        on_state_change = self._build_state_change_callback(session_token, record.owner_key, restored_context)
+        connection = self.service.build_connection(
+            transport,
+            context=restored_context,
+            initial_state=initial_state,
+            on_state_change=on_state_change,
+        )
+        connection._closed_inbound = True
+        self._sse_broker.open_topic(session_token, owner_id=record.owner_key)
+        candidate = _HttpACPSession(
+            session_token=session_token,
+            owner_key=record.owner_key,
+            connection=connection,
+            transport=transport,
+        )
+        with self._http_sessions_lock:
+            existing = self._http_sessions.get(session_token)
+            if existing is not None:
+                return existing
+            self._http_sessions[session_token] = candidate
+            return candidate
+
+    async def _evict_local_http_session(self, session_token: str) -> None:
+        with self._http_sessions_lock:
+            local_session = self._http_sessions.pop(session_token, None)
+        if local_session is not None:
+            await self._close_http_session(local_session, delete_shared=True)
+        else:
+            self._sse_broker.close_session(session_token)
+
+    async def _flush_shared_sse_broker(self) -> None:
+        broker = self._owned_cache_sse_broker
+        if broker is None or broker._store.scheme in ("memory", "shm"):
+            return
+        await anyio.to_thread.run_sync(broker.flush)
+
+    async def _close_http_session(self, session: "_HttpACPSession", *, delete_shared: bool = True) -> None:
+        session.transport._close_shared = delete_shared
         with contextlib.suppress(Exception):
             await self.service._cancel_connection_turns(session.connection)
         with contextlib.suppress(Exception):
             await self.service._cleanup_connection_sessions(session.connection)
         with contextlib.suppress(Exception):
             await session.connection.aclose()
-        self._sse_broker.close_session(session.session_token)
+        if delete_shared:
+            self._sse_broker.close_session(session.session_token)
+        else:
+            self._sse_broker.disconnect(session.session_token)
 
     @staticmethod
     def _extract_headers(scope: Mapping[str, Any]) -> LoweredHeaders:
@@ -679,7 +889,7 @@ class ACPMount:
 class _HttpACPTransport:
     """Server-to-client ``ACPTransport`` adapter publishing outbound ACP notifications as SSE frames."""
 
-    __slots__ = ("_broker", "_closed", "_event_ids", "_session_token")
+    __slots__ = ("_broker", "_close_shared", "_closed", "_event_ids", "_session_token")
 
     def __init__(
         self,
@@ -691,6 +901,7 @@ class _HttpACPTransport:
         self._broker = broker
         self._event_ids = event_ids
         self._closed = False
+        self._close_shared = True
 
     @property
     def is_disconnected(self) -> bool:
@@ -713,7 +924,10 @@ class _HttpACPTransport:
         if self._closed:
             return
         self._closed = True
-        self._broker.close_session(self._session_token)
+        if self._close_shared:
+            self._broker.close_session(self._session_token)
+        else:
+            self._broker.disconnect(self._session_token)
 
 
 class _EmptyFrameIterator:
@@ -726,6 +940,28 @@ class _EmptyFrameIterator:
 
     async def __anext__(self) -> bytes:
         raise StopAsyncIteration
+
+
+class _SharedHttpSessionRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """JSON-serializable Streamable HTTP session record persisted in shared cache storage."""
+
+    owner_key: str | None = None
+    initialized: bool = False
+    authenticated: bool = False
+    client_capabilities: ACPClientCapabilities = msgspec.field(default_factory=ACPClientCapabilities)
+    client_info: ACPImplementationInfo | None = None
+    connection_id: str | None = None
+    context_metadata: dict[str, Any] = msgspec.field(default_factory=dict)
+
+
+def _http_session_cache_key(session_token: str) -> str:
+    return hashlib.sha256(session_token.encode("utf-8")).hexdigest()
+
+
+def _serialize_context_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    if not metadata:
+        return {}
+    return cast("dict[str, Any]", to_json_builtins(dict(metadata)))
 
 
 class _HttpACPSession:

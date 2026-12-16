@@ -13,6 +13,7 @@ from vertebra.extensions.sqlspec.driver import (
     _rollback_connection_async,
     _rollback_connection_sync,
 )
+from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
@@ -119,12 +120,28 @@ class PostgresDriverFeatures(TypedDict):
     """PgBouncer or connection pooler multiplexing mode."""
     reset_session_on_release: NotRequired[bool]
     """Reset session state automatically when returning a connection."""
+    session_reset_statement: NotRequired[Literal["RESET ALL", "DISCARD ALL"] | None]
+    """SQL statement executed when resetting session state on release (``"RESET ALL"``, ``"DISCARD ALL"``, or ``None`` to skip)."""
     tenant_strategy: NotRequired[Any]
     """Multi-tenant schema or row isolation strategy."""
     stack_native_disabled: NotRequired[bool]
     """Disable native Rust transport optimizations for compatibility fallback."""
     on_connection_create: NotRequired[Callable[[Any], Any]]
     """Hook invoked with each newly established connection."""
+
+
+def _normalize_session_reset_statement(value: Any) -> Literal["RESET ALL", "DISCARD ALL"] | None:
+    """Validate and normalize PostgreSQL ``session_reset_statement`` values case-insensitively."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        normalized = value.strip().upper()
+        if normalized == "RESET ALL":
+            return "RESET ALL"
+        if normalized == "DISCARD ALL":
+            return "DISCARD ALL"
+    msg = f"Invalid session_reset_statement {value!r}; expected 'RESET ALL', 'DISCARD ALL', or None."
+    raise ImproperConfigurationError(msg)
 
 
 class PostgresSyncConnectionContext(_SyncConnectionBase):
@@ -138,7 +155,12 @@ class PostgresSyncConnectionContext(_SyncConnectionBase):
         _rollback_connection_sync(conn)
 
     def _reset_conn(self, conn: Any) -> None:
-        _reset_connection_sync(conn, "RESET ALL")
+        statement = _normalize_session_reset_statement(
+            self._config.driver_features.get("session_reset_statement", "RESET ALL")
+        )
+        if statement is None:
+            return
+        _reset_connection_sync(conn, statement)
 
 
 class PostgresAsyncConnectionContext(_AsyncConnectionBase):
@@ -152,7 +174,12 @@ class PostgresAsyncConnectionContext(_AsyncConnectionBase):
         await _rollback_connection_async(conn)
 
     async def _reset_conn(self, conn: Any) -> None:
-        await _reset_connection_async(conn, "RESET ALL")
+        statement = _normalize_session_reset_statement(
+            self._config.driver_features.get("session_reset_statement", "RESET ALL")
+        )
+        if statement is None:
+            return
+        await _reset_connection_async(conn, statement)
 
 
 class PostgresSyncSessionContext(_SyncSessionBase):

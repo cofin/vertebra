@@ -62,6 +62,7 @@ class ApexSessionContext(msgspec.Struct, frozen=True, kw_only=True):
     session_id: int
     app_user: str
     workspace_id: int | None = None
+    roles: tuple[str, ...] = ()
     client_info: str | None = None
     vpd_context: dict[str, dict[str, str]] = msgspec.field(default_factory=dict)
     page_items: dict[str, str] = msgspec.field(default_factory=dict)
@@ -101,6 +102,7 @@ class ApexHandoffClaims(msgspec.Struct, frozen=True, kw_only=True):
             session_id=self.session_id,
             app_user=self.app_user,
             workspace_id=self.workspace_id,
+            roles=self.roles,
             page_items=dict(self.page_items),
         )
 
@@ -194,6 +196,9 @@ class OracleSessionManager:
             "page_id": context.page_id,
             "session_id": context.session_id,
         }
+        if context.workspace_id is not None:
+            statements.append("APEX_UTIL.SET_SECURITY_GROUP_ID(p_security_group_id => :workspace_id);")
+            binds["workspace_id"] = context.workspace_id
         if context.client_info is not None:
             statements.append("DBMS_APPLICATION_INFO.SET_CLIENT_INFO(:client_info);")
             binds["client_info"] = context.client_info
@@ -239,9 +244,8 @@ class OracleSessionManager:
         context_clear_proc: str | None = None,
     ) -> str | tuple[str, dict[str, Any]]:
         """Build the cleanup PL/SQL block that detaches APEX and clears VPD context and client identifier."""
-        if context_clear_proc is None:
-            return "BEGIN\n    APEX_SESSION.DETACH;\n    DBMS_SESSION.CLEAR_IDENTIFIER;\nEND;"
-        validate_identifier(context_clear_proc, "context_clear_proc", allow_dots=True)
+        if context_clear_proc is not None:
+            validate_identifier(context_clear_proc, "context_clear_proc", allow_dots=True)
         statements: list[str] = [
             "APEX_SESSION.DETACH;",
             "DBMS_SESSION.CLEAR_IDENTIFIER;",
@@ -253,10 +257,15 @@ class OracleSessionManager:
                 for attr_name in attrs:
                     ns_bind = f"vpd_ns_{ctx_idx}"
                     attr_bind = f"vpd_attr_{ctx_idx}"
-                    statements.append(f"{context_clear_proc}(:{ns_bind}, :{attr_bind});")
+                    if context_clear_proc is not None:
+                        statements.append(f"{context_clear_proc}(:{ns_bind}, :{attr_bind});")
+                    else:
+                        statements.append(f"DBMS_SESSION.CLEAR_CONTEXT(:{ns_bind}, NULL, :{attr_bind});")
                     binds[ns_bind] = namespace
                     binds[attr_bind] = attr_name
                     ctx_idx += 1
+        if context_clear_proc is None and not binds:
+            return "BEGIN\n    APEX_SESSION.DETACH;\n    DBMS_SESSION.CLEAR_IDENTIFIER;\nEND;"
         body = "\n    ".join(statements)
         return f"BEGIN\n    {body}\nEND;", binds
 

@@ -3,6 +3,7 @@ import { HttpClient } from "../src/client/client";
 import { HotReloadClient, type HotReloadOptions, initHotReload, type ServerMessage } from "../src/hmr/index";
 import { SseClient, WebSocketClient } from "../src/index";
 import { BoundedKeySet } from "../src/internal/lru_set";
+import { readSseEvents, type SseEventMeta } from "../src/internal/sse_events";
 import type {
   PubSubWireFrame,
   WebSocketClientOptions,
@@ -110,8 +111,12 @@ class MockWebSocket {
     this.onmessage?.(new MessageEvent("message", { data }));
   }
 
-  simulateBinary(data: ArrayBuffer = new ArrayBuffer(1)): void {
+  simulateBinary(data: ArrayBuffer | ArrayBufferView | Blob = new ArrayBuffer(1)): void {
     this.onmessage?.(new MessageEvent("message", { data }));
+  }
+
+  simulateError(): void {
+    this.onerror?.(new Event("error"));
   }
 }
 
@@ -947,6 +952,242 @@ describe("SseClient & WebSocketClient", () => {
       expect(onConnectionChange.mock.calls).toEqual([[true], [false]]);
       await vi.advanceTimersByTimeAsync(100);
       expect(MockWebSocket.instances).toHaveLength(2);
+      client.close();
+    });
+  });
+
+  describe("SSE id/retry, SseClient URL/hooks, and WebSocketClient hooks (#533)", () => {
+    function makeSseResponse(chunks: string[]): Response {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) {
+            controller.enqueue(encoder.encode(chunk));
+          }
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        headers: { "content-type": "text/event-stream" },
+      });
+    }
+
+    it("readSseEvents retains id (ignoring null bytes) and non-negative integer retry across events", async () => {
+      const streamText = [
+        "id: evt-1\nretry: 1500\nevent: update\ndata: first\n\n",
+        "id: bad\0id\nretry: -10\nretry: 2.5\nretry: abc\ndata: second\n\n",
+        "retry: 0\ndata: third\n\n",
+        "id:\ndata: fourth\n\n",
+      ];
+      const seen: Array<{ data: string; eventName: string; meta: SseEventMeta }> = [];
+      const ids: string[] = [];
+      const retries: number[] = [];
+
+      const count = await readSseEvents(
+        makeSseResponse(streamText),
+        (data, eventName, meta) => {
+          seen.push({ data, eventName, meta });
+          return undefined;
+        },
+        {
+          onLastEventId: (id) => ids.push(id),
+          onRetry: (retryMs) => retries.push(retryMs),
+        },
+      );
+
+      expect(count).toBe(4);
+      expect(seen).toEqual([
+        { data: "first", eventName: "update", meta: { id: "evt-1", retry: 1500 } },
+        { data: "second", eventName: "", meta: { id: "evt-1", retry: 1500 } },
+        { data: "third", eventName: "", meta: { id: "evt-1", retry: 0 } },
+        { data: "fourth", eventName: "", meta: { id: "", retry: 0 } },
+      ]);
+      expect(ids).toEqual(["evt-1", ""]);
+      expect(retries).toEqual([1500, 0]);
+    });
+
+    it.each([
+      {
+        label: "absolute URL with existing lastEventId and fragment",
+        url: "https://api.example.com/events?lastEventId=old&stream=1#section-2",
+        queryParam: undefined,
+        expected: "https://api.example.com/events?lastEventId=evt-9&stream=1#section-2",
+      },
+      {
+        label: "relative path with existing custom param and fragment",
+        url: "/events?cursor=old&stream=1#top",
+        queryParam: "cursor",
+        expected: "/events?cursor=evt-9&stream=1#top",
+      },
+      {
+        label: "bare relative path with fragment",
+        url: "events#bottom",
+        queryParam: undefined,
+        expected: "events?lastEventId=evt-9#bottom",
+      },
+    ])(
+      "SseClient.buildConnectionUrl preserves #fragment and replaces param for $label",
+      ({ url, queryParam, expected }) => {
+        const client = new SseClient(url, {
+          initialLastEventId: "evt-9",
+          lastEventIdQueryParam: queryParam,
+        });
+        client.connect();
+        expect(MockEventSource.instances[0]?.url).toBe(expected);
+        client.close();
+      },
+    );
+
+    it("SseClient isolates listener errors, fires onError, onConnectionChange, and onReconnectExhausted", async () => {
+      const onError = vi.fn();
+      const onConnectionChange = vi.fn();
+      const onReconnectExhausted = vi.fn();
+      const secondHandler = vi.fn();
+      const boom = new Error("listener exploded");
+
+      const client = new SseClient("https://api.example.com/events", {
+        maxReconnectAttempts: 1,
+        baseDelayMs: 10,
+        maxDelayMs: 10,
+        onError,
+        onConnectionChange,
+        onReconnectExhausted,
+      });
+
+      client.on("msg", () => {
+        throw boom;
+      });
+      client.on("msg", secondHandler);
+
+      client.connect();
+      const es1 = MockEventSource.instances[0];
+      if (!es1) throw new Error("expected first EventSource");
+      es1.emitOpen();
+      expect(onConnectionChange).toHaveBeenCalledWith(true);
+
+      es1.emitEvent("msg", JSON.stringify({ ok: true }), "1");
+      expect(secondHandler).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledWith(boom);
+
+      es1.emitError();
+      expect(onConnectionChange).toHaveBeenLastCalledWith(false);
+      expect(onError).toHaveBeenCalledTimes(2);
+      expect(onReconnectExhausted).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(20);
+      const es2 = MockEventSource.instances[1];
+      if (!es2) throw new Error("expected second EventSource");
+      es2.emitError();
+      expect(onReconnectExhausted).toHaveBeenCalledTimes(1);
+      expect(onConnectionChange).toHaveBeenCalledTimes(2);
+      client.close();
+    });
+
+    it("WebSocketClient reports publish status, onError, onClose, onReconnectExhausted, and isolates subscriber errors", async () => {
+      const onError = vi.fn();
+      const onClose = vi.fn();
+      const onReconnectExhausted = vi.fn();
+      const secondSubscriber = vi.fn();
+      const handlerError = new Error("subscriber failed");
+
+      const client = new WebSocketClient("wss://api.example.com/ws", {
+        maxReconnectAttempts: 1,
+        baseDelayMs: 10,
+        maxDelayMs: 10,
+        onError,
+        onClose,
+        onReconnectExhausted,
+      });
+
+      expect(client.publish("chat", { text: "offline" })).toBe(false);
+
+      client.subscribe("chat", () => {
+        throw handlerError;
+      });
+      client.subscribe("chat", secondSubscriber);
+
+      const ws1 = MockWebSocket.instances[0];
+      if (!ws1) throw new Error("expected first WebSocket");
+      ws1.simulateOpen();
+      expect(client.publish("chat", { text: "online" })).toBe(true);
+
+      ws1.simulateMessage({ type: "event", topic: "chat", data: "hi" });
+      expect(secondSubscriber).toHaveBeenCalledWith("hi", expect.objectContaining({ topic: "chat" }));
+      expect(onError).toHaveBeenCalledWith(handlerError);
+
+      ws1.simulateError();
+      expect(onError).toHaveBeenCalledTimes(2);
+      expect(onClose).toHaveBeenCalledWith({ code: 1000, reason: "" });
+      expect(onReconnectExhausted).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(20);
+      const ws2 = MockWebSocket.instances[1];
+      if (!ws2) throw new Error("expected second WebSocket");
+      ws2.simulateOpen();
+      ws2.close(4002, "server shutdown");
+      expect(onClose).toHaveBeenLastCalledWith({ code: 4002, reason: "server shutdown" });
+      expect(onReconnectExhausted).toHaveBeenCalledTimes(1);
+      client.close();
+    });
+
+    it.each([
+      { kind: "ticket", credential: null, expectError: false },
+      { kind: "ticket", credential: "invalid ticket!", expectError: true },
+      { kind: "token", credential: null, expectError: false },
+      { kind: "token", credential: "bad token!", expectError: true },
+    ])(
+      "WebSocketClient openManaged distinguishes null from invalid $kind ($credential)",
+      async ({ kind, credential, expectError }) => {
+        const onError = vi.fn();
+        const connectSocket = vi.fn();
+        const client =
+          kind === "ticket"
+            ? new WebSocketClient("wss://api.example.com/live/room", {
+                getAuthTicket: async () => credential,
+                onError,
+              })
+            : new WebSocketClient("wss://api.example.com/live/room", {
+                connectSocket,
+                authOrigin: "https://api.example.com",
+                getAccessToken: async () => credential,
+                onError,
+              });
+
+        client.connect();
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(MockWebSocket.instances).toHaveLength(0);
+        expect(connectSocket).not.toHaveBeenCalled();
+        if (expectError) {
+          expect(onError).toHaveBeenCalledTimes(1);
+          expect(onError.mock.calls[0]?.[0]).toBeInstanceOf(TypeError);
+        } else {
+          expect(onError).not.toHaveBeenCalled();
+        }
+        client.close();
+      },
+    );
+
+    it("WebSocketClient decodes Blob binary frames and returns false from publish in binary mode", async () => {
+      const received: ArrayBuffer[] = [];
+      const client = new WebSocketClient("wss://api.example.com/bin", {
+        onBinaryMessage: (frame) => {
+          if (frame instanceof ArrayBuffer) received.push(frame);
+        },
+      });
+
+      client.connect();
+      const ws = MockWebSocket.instances[0];
+      if (!ws) throw new Error("expected binary WebSocket");
+      ws.simulateOpen();
+
+      expect(client.publish("ignored", { a: 1 })).toBe(false);
+
+      const bytes = new Uint8Array([10, 20, 30, 40]);
+      const blob = new Blob([bytes]);
+      ws.simulateBinary(blob);
+      await vi.waitFor(() => expect(received).toHaveLength(1));
+      expect(Array.from(new Uint8Array(received[0] as ArrayBuffer))).toEqual([10, 20, 30, 40]);
       client.close();
     });
   });

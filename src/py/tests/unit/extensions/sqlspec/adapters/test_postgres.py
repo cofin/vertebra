@@ -49,6 +49,7 @@ from vertebra.extensions.sqlspec.adapters.postgres import (
 )
 from vertebra.extensions.sqlspec.adapters.postgres.adk import PostgresADKConfig
 from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
+from vertebra.typing import ImproperConfigurationError
 
 
 @pytest.mark.anyio
@@ -122,7 +123,7 @@ def test_postgres_config_lazy_adk_store_attr_defers_google_adk_import() -> None:
 
 
 class _ResettableFakePostgresCluster(FakePostgresCluster):
-    """FakePostgresCluster subclass handling PostgreSQL ``RESET`` control statements in memory."""
+    """FakePostgresCluster subclass handling PostgreSQL ``RESET`` and ``DISCARD`` control statements in memory."""
 
     def execute_sql(
         self,
@@ -135,8 +136,10 @@ class _ResettableFakePostgresCluster(FakePostgresCluster):
         pid: int,
         timeout: float | None = None,
     ) -> PostgresQueryResult:
-        """Record ``RESET ...`` statements and clear session state without passing them to SQLite."""
-        if sql.strip().upper().startswith("RESET "):
+        """Record ``RESET ...`` and ``DISCARD ...`` statements and clear session state without passing them to SQLite."""
+        normalized_sql = sql.strip().upper()
+        if normalized_sql.startswith(("RESET ", "DISCARD ")):
+            command_tag = "DISCARD ALL" if normalized_sql == "DISCARD ALL" else "RESET"
             with self._lock:
                 self.recorded_queries.append((sql, tuple(parameters or ()), timeout))
                 session_vars.clear()
@@ -144,7 +147,7 @@ class _ResettableFakePostgresCluster(FakePostgresCluster):
                 columns=(),
                 rows=(),
                 affected_rows=0,
-                command_tag="RESET",
+                command_tag=command_tag,
                 transaction_status="T" if in_tx else "I",
             )
         return super().execute_sql(
@@ -981,3 +984,160 @@ def test_postgres_adk_memory_ilike_wildcard_escaping(is_async_mode: bool) -> Non
     sql, params = built
     assert "content_text ILIKE $3 ESCAPE '\\'" in sql
     assert params == ("app-a", "u1", "%100\\%\\_a\\\\b%", 10)
+
+
+_OMITTED_STRATEGY: Any = object()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("strategy", "expected_sql"),
+    [
+        (_OMITTED_STRATEGY, "RESET ALL"),
+        ("RESET ALL", "RESET ALL"),
+        ("reset all", "RESET ALL"),
+        ("DISCARD ALL", "DISCARD ALL"),
+        ("discard all", "DISCARD ALL"),
+        (None, None),
+    ],
+    ids=["omitted", "reset-all", "reset-all-lower", "discard-all", "discard-all-lower", "disabled-none"],
+)
+async def test_postgres_session_reset_statement_strategy(
+    is_async_mode: bool,
+    strategy: Any,
+    expected_sql: str | None,
+) -> None:
+    """PostgresSyncConfig and PostgresAsyncConfig enforce session_reset_statement on release and across derivation."""
+    cluster = _ResettableFakePostgresCluster()
+    features: dict[str, Any] = {"reset_session_on_release": True, "pooler_mode": "transaction"}
+    if strategy is not _OMITTED_STRATEGY:
+        features["session_reset_statement"] = strategy
+
+    pg_config = PostgreSQLConfig(
+        dsn="postgresql://pgbouncer.internal:6432/app",
+        direct_dsn="postgresql://primary-direct.internal:5432/app",
+        pooler_mode="transaction",
+    )
+
+    if not is_async_mode:
+        native_sync = SyncPostgreSQLDriver(pg_config, pool=FakeSyncPostgresPool(cluster))
+        cfg = PostgresSyncConfig(
+            pg_config,
+            connection_instance=native_sync,
+            share_pool=False,
+            driver_features=cast("PostgresDriverFeatures", features),
+        )
+        assert cfg.driver_features.get("session_reset_statement") == expected_sql
+
+        with cfg.provide_session() as driver:
+            driver.begin()
+            assert driver.connection.in_transaction is True
+        assert native_sync.in_transaction is False
+
+        with cfg.provide_connection() as conn:
+            conn.begin()
+            assert conn.in_transaction is True
+        assert native_sync.in_transaction is False
+
+        reset_queries = [q for q, _, _ in cluster.recorded_queries if q in ("RESET ALL", "DISCARD ALL")]
+        if expected_sql is None:
+            assert reset_queries == []
+        else:
+            assert reset_queries == [expected_sql, expected_sql]
+
+        direct_cfg = cfg.derive_direct_config()
+        assert "session_reset_statement" in direct_cfg.driver_features
+        assert direct_cfg.driver_features["session_reset_statement"] == expected_sql
+
+        derived_same_dsn = cfg.derive_pool(max_size=8)
+        assert "session_reset_statement" in derived_same_dsn.driver_features
+        assert derived_same_dsn.driver_features["session_reset_statement"] == expected_sql
+
+        derived_new_dsn = cfg.derive_pool(dsn="postgresql://replica.internal:5432/app")
+        assert "session_reset_statement" in derived_new_dsn.driver_features
+        assert derived_new_dsn.driver_features["session_reset_statement"] == expected_sql
+
+        cfg.close()
+        return
+
+    native_async = AsyncPostgreSQLDriver(pg_config, pool=FakeAsyncPostgresPool(cluster))
+    async_cfg = PostgresAsyncConfig(
+        pg_config,
+        connection_instance=native_async,
+        share_pool=False,
+        driver_features=cast("PostgresDriverFeatures", features),
+    )
+    assert async_cfg.driver_features.get("session_reset_statement") == expected_sql
+
+    async with async_cfg.provide_session() as async_driver:
+        await async_driver.begin()
+        assert async_driver.connection.in_transaction is True
+    assert native_async.in_transaction is False
+
+    async with async_cfg.provide_connection() as async_conn:
+        await async_conn.begin()
+        assert async_conn.in_transaction is True
+    assert native_async.in_transaction is False
+
+    reset_queries = [q for q, _, _ in cluster.recorded_queries if q in ("RESET ALL", "DISCARD ALL")]
+    if expected_sql is None:
+        assert reset_queries == []
+    else:
+        assert reset_queries == [expected_sql, expected_sql]
+
+    direct_async_cfg = async_cfg.derive_direct_config()
+    assert "session_reset_statement" in direct_async_cfg.driver_features
+    assert direct_async_cfg.driver_features["session_reset_statement"] == expected_sql
+
+    derived_async_same_dsn = async_cfg.derive_pool(max_size=8)
+    assert "session_reset_statement" in derived_async_same_dsn.driver_features
+    assert derived_async_same_dsn.driver_features["session_reset_statement"] == expected_sql
+
+    derived_async_new_dsn = async_cfg.derive_pool(dsn="postgresql://replica.internal:5432/app")
+    assert "session_reset_statement" in derived_async_new_dsn.driver_features
+    assert derived_async_new_dsn.driver_features["session_reset_statement"] == expected_sql
+
+    await async_cfg.close()
+
+
+@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("invalid_statement", ["", "RESET", "DISCARD", "SELECT 1", 123, True])
+def test_postgres_session_reset_statement_rejects_invalid_values(
+    is_async_mode: bool,
+    invalid_statement: Any,
+) -> None:
+    """Invalid session_reset_statement values raise ImproperConfigurationError during config init and derivation."""
+    config_cls: type[PostgresSyncConfig] | type[PostgresAsyncConfig] = (
+        PostgresAsyncConfig if is_async_mode else PostgresSyncConfig
+    )
+    with pytest.raises(ImproperConfigurationError, match="session_reset_statement"):
+        config_cls(
+            dsn="postgresql://localhost:5432/app",
+            share_pool=False,
+            driver_features=cast(
+                "PostgresDriverFeatures",
+                {"reset_session_on_release": True, "session_reset_statement": invalid_statement},
+            ),
+        )
+
+    with pytest.raises(ImproperConfigurationError, match="session_reset_statement"):
+        config_cls(
+            PostgreSQLConfig(dsn="postgresql://localhost:5432/app"),
+            share_pool=False,
+            driver_features=cast(
+                "PostgresDriverFeatures",
+                {"session_reset_statement": invalid_statement},
+            ),
+        )
+
+    valid_cfg = config_cls(
+        dsn="postgresql://localhost:5432/app",
+        share_pool=False,
+        driver_features={"reset_session_on_release": True},
+    )
+    with pytest.raises(ImproperConfigurationError, match="session_reset_statement"):
+        valid_cfg.derive_pool(
+            dsn="postgresql://replica.internal:5432/app",
+            driver_features_overrides={"session_reset_statement": invalid_statement},
+        )

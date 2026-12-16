@@ -19,6 +19,7 @@ import {
   parseUsage,
   requestKey,
   validateConnectTokenParam,
+  validateConnectTokenTarget,
   validatePositiveFinite,
 } from "./parsers";
 import {
@@ -32,6 +33,7 @@ import {
   ACPClientError,
   type ACPClientOptions,
   type ACPContentBlock,
+  type ACPFilesystemHandler,
   type ACPImplementationInfo,
   type ACPInitializeOptions,
   type ACPInitializeResult,
@@ -43,11 +45,14 @@ import {
   type ACPPromptOptions,
   type ACPPromptResult,
   type ACPProtocolErrorHandler,
+  type ACPReadTextFileParams,
   type ACPSessionInfo,
   type ACPSessionListResult,
   type ACPSessionResult,
   type ACPSessionUpdate,
   type ACPSetConfigOptionResult,
+  type ACPTerminalCreateParams,
+  type ACPTerminalHandler,
   type ACPUpdateHandler,
   type ACPWebSocketLike,
   DEFAULT_CONNECT_TIMEOUT_MS,
@@ -78,6 +83,8 @@ export class ACPClient {
   private readonly url: string;
   private readonly connectToken?: ACPClientOptions["connectToken"];
   private readonly connectTokenParam: string;
+  private readonly allowedOrigins?: readonly string[];
+  private readonly allowInsecureLoopback: boolean;
   private readonly protocols?: string | string[];
   private readonly clientInfo: ACPImplementationInfo;
   private readonly clientCapabilities?: ACPClientCapabilities;
@@ -86,6 +93,8 @@ export class ACPClient {
   private readonly onProtocolError?: ACPProtocolErrorHandler;
   private readonly onCloseCallback?: (event: { code: number; reason: string }) => void;
   private readonly webSocketFactory?: ACPClientOptions["webSocketFactory"];
+  private readonly filesystemHandler?: ACPFilesystemHandler;
+  private readonly terminalHandler?: ACPTerminalHandler;
 
   private ws: ACPWebSocketLike | null = null;
   private connectPromise: Promise<void> | null = null;
@@ -98,6 +107,8 @@ export class ACPClient {
   private readonly sessionUpdateHandlers = new Map<string, Set<ACPUpdateHandler>>();
   private permissionHandler: ACPPermissionHandler | null;
 
+  private frameDecodeQueue: Promise<void> = Promise.resolve();
+  private pendingFrameDecodes = 0;
   private notificationQueue: Promise<void> = Promise.resolve();
   private pendingNotifications = 0;
 
@@ -117,6 +128,8 @@ export class ACPClient {
     this.url = resolved.url;
     this.connectToken = resolved.connectToken;
     this.connectTokenParam = validateConnectTokenParam(resolved.connectTokenParam ?? ACP_DEFAULT_CONNECT_TOKEN_PARAM);
+    this.allowedOrigins = resolved.allowedOrigins ? [...resolved.allowedOrigins] : undefined;
+    this.allowInsecureLoopback = resolved.allowInsecureLoopback ?? false;
     this.protocols = Array.isArray(resolved.protocols) ? [...resolved.protocols] : resolved.protocols;
     this.clientInfo = resolved.clientInfo ?? { name: sdkName, version: sdkVersion };
     this.clientCapabilities = resolved.clientCapabilities;
@@ -129,6 +142,8 @@ export class ACPClient {
       "connectTimeoutMs",
     );
     this.permissionHandler = resolved.onPermissionRequest ?? null;
+    this.filesystemHandler = resolved.filesystemHandler;
+    this.terminalHandler = resolved.terminalHandler;
     this.onProtocolError = resolved.onProtocolError;
     this.onCloseCallback = resolved.onClose;
     this.webSocketFactory = resolved.webSocketFactory;
@@ -168,7 +183,10 @@ export class ACPClient {
   }
 
   /** Open the underlying ACP WebSocket connection, appending any single-use connect token query parameter. */
-  async connect(): Promise<void> {
+  async connect(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      throw new ACPClientError("ACP WebSocket connection aborted", { code: ACP_REQUEST_CANCELLED });
+    }
     if (this.state === "open") {
       return;
     }
@@ -176,11 +194,14 @@ export class ACPClient {
       throw new ACPClientError("ACP client is closed", { code: ACP_REQUEST_CANCELLED });
     }
     if (this.connectPromise) {
-      return this.connectPromise;
+      if (!signal) {
+        return this.connectPromise;
+      }
+      return this.raceConnectWithAbort(this.connectPromise, signal);
     }
 
     this.state = "connecting";
-    const promise = this.openSocket();
+    const promise = this.openSocket(signal);
     this.connectPromise = promise;
     try {
       await promise;
@@ -224,11 +245,14 @@ export class ACPClient {
   /** Perform the ACP `initialize` handshake with `protocolVersion: 1`. */
   async initialize(options: ACPInitializeOptions = {}): Promise<ACPInitializeResult> {
     if (this.state === "idle") {
-      await this.connect();
+      await this.connect(options.signal);
     }
     const params = {
       protocolVersion: options.protocolVersion ?? ACP_PROTOCOL_VERSION,
-      clientCapabilities: buildClientCapabilities(options.clientCapabilities ?? this.clientCapabilities),
+      clientCapabilities: buildClientCapabilities(options.clientCapabilities ?? this.clientCapabilities, {
+        filesystemHandler: this.filesystemHandler,
+        terminalHandler: this.terminalHandler,
+      }),
       clientInfo: options.clientInfo ?? this.clientInfo,
     };
     const raw = await this.sendRequest("initialize", params, options.signal);
@@ -297,6 +321,7 @@ export class ACPClient {
           mcpServers: options.mcpServers ?? [],
         },
         options.signal,
+        () => this.sendCancelBestEffort(sessionId),
       );
       return this.parseSessionResult(raw, "session/load");
     } finally {
@@ -378,6 +403,7 @@ export class ACPClient {
           prompt: blocks,
         },
         options.signal,
+        () => this.sendCancelBestEffort(sessionId),
       );
       if (!rpcObject(raw) || !isStopReason(raw.stopReason)) {
         throw new ACPClientError("Invalid ACP session/prompt response", { code: JSONRPC_INTERNAL_ERROR });
@@ -418,28 +444,100 @@ export class ACPClient {
     return { configOptions: parseConfigOptions(raw.configOptions) ?? [] };
   }
 
-  private async openSocket(): Promise<void> {
+  private raceConnectWithAbort(connectPromise: Promise<void>, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) {
+      return Promise.reject(new ACPClientError("ACP WebSocket connection aborted", { code: ACP_REQUEST_CANCELLED }));
+    }
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        reject(new ACPClientError("ACP WebSocket connection aborted", { code: ACP_REQUEST_CANCELLED }));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      connectPromise.then(
+        () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        },
+        (error: unknown) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+      );
+    });
+  }
+
+  private async resolveConnectToken(signal?: AbortSignal): Promise<string> {
+    if (typeof this.connectToken !== "function") {
+      return this.connectToken ?? "";
+    }
+    const tokenPromise = Promise.resolve(this.connectToken());
+    if (!signal) {
+      return tokenPromise;
+    }
+    return new Promise<string>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(new ACPClientError("ACP WebSocket connection aborted", { code: ACP_REQUEST_CANCELLED }));
+        return;
+      }
+      const onAbort = () => {
+        reject(new ACPClientError("ACP WebSocket connection aborted", { code: ACP_REQUEST_CANCELLED }));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      tokenPromise.then(
+        (token) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(token);
+        },
+        (error: unknown) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+      );
+    });
+  }
+
+  private async openSocket(signal?: AbortSignal): Promise<void> {
     let targetUrl = this.url;
     if (this.connectToken !== undefined) {
-      const token = typeof this.connectToken === "function" ? await this.connectToken() : this.connectToken;
+      targetUrl = validateConnectTokenTarget(targetUrl, {
+        allowedOrigins: this.allowedOrigins,
+        allowInsecureLoopback: this.allowInsecureLoopback,
+      });
+      const token = await this.resolveConnectToken(signal);
       if (this.state === "closed") {
         throw new ACPClientError("ACP client is closed", { code: ACP_REQUEST_CANCELLED });
+      }
+      if (signal?.aborted) {
+        throw new ACPClientError("ACP WebSocket connection aborted", { code: ACP_REQUEST_CANCELLED });
       }
       if (token) {
         targetUrl = appendQueryParameter(targetUrl, this.connectTokenParam, token);
       }
     }
 
+    if (signal?.aborted) {
+      throw new ACPClientError("ACP WebSocket connection aborted", { code: ACP_REQUEST_CANCELLED });
+    }
+
     const socket = this.createSocket(targetUrl);
+    try {
+      socket.binaryType = "arraybuffer";
+    } catch {
+      // Ignore read-only binaryType on custom socket adapters.
+    }
     this.ws = socket;
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
+      let onAbort: (() => void) | undefined;
       const timer = setTimeout(() => {
         if (settled) {
           return;
         }
         settled = true;
+        if (onAbort) {
+          signal?.removeEventListener("abort", onAbort);
+        }
         this.state = "closed";
         this.ws = null;
         this.detachSocketHandlers(socket);
@@ -457,12 +555,37 @@ export class ACPClient {
         }
         settled = true;
         clearTimeout(timer);
+        if (onAbort) {
+          signal?.removeEventListener("abort", onAbort);
+        }
         if (err) {
           reject(err);
         } else {
           resolve();
         }
       };
+
+      if (signal) {
+        onAbort = () => {
+          if (settled) {
+            return;
+          }
+          this.state = "closed";
+          this.ws = null;
+          this.detachSocketHandlers(socket);
+          try {
+            socket.close(1000, "Connection aborted");
+          } catch {
+            // Ignore close errors after connect abort.
+          }
+          finish(new ACPClientError("ACP WebSocket connection aborted", { code: ACP_REQUEST_CANCELLED }));
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
 
       socket.onopen = () => {
         if (this.state === "closed" || this.ws !== socket) {
@@ -565,12 +688,28 @@ export class ACPClient {
     return pending;
   }
 
+  private sendCancelBestEffort(sessionId: string): void {
+    if (this.state !== "open" || !this.ws || this.ws.readyState !== WS_OPEN) {
+      return;
+    }
+    try {
+      this.sendFrame({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+    } catch {
+      // Best-effort cancel when transport closes concurrently.
+    }
+  }
+
   private sendNotification(method: string, params: Record<string, unknown>): void {
     this.assertOpenForSend();
     this.sendFrame({ jsonrpc: "2.0", method, params });
   }
 
-  private sendRequest(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+  private sendRequest(
+    method: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+    onAbortNotify?: () => void,
+  ): Promise<unknown> {
     if (signal?.aborted) {
       return Promise.reject(new ACPClientError(`ACP request "${method}" aborted`, { code: ACP_REQUEST_CANCELLED }));
     }
@@ -594,6 +733,7 @@ export class ACPClient {
       if (signal) {
         const onAbort = () => {
           this.takePending(key);
+          onAbortNotify?.();
           reject(new ACPClientError(`ACP request "${method}" aborted`, { code: ACP_REQUEST_CANCELLED }));
         };
         signal.addEventListener("abort", onAbort, { once: true });
@@ -635,6 +775,17 @@ export class ACPClient {
     this.ws.send(JSON.stringify(payload));
   }
 
+  private sendSuccessReply(id: RequestId, result: unknown): void {
+    if (this.state === "closed" || !this.ws || this.ws.readyState !== WS_OPEN) {
+      return;
+    }
+    try {
+      this.sendFrame({ jsonrpc: "2.0", id, result });
+    } catch {
+      // Transport closed while attempting to send reply.
+    }
+  }
+
   private sendErrorReply(id: RequestId | null, code: number, message: string, data?: unknown): void {
     if (!this.ws || this.ws.readyState !== WS_OPEN || this.state === "closed") {
       return;
@@ -656,7 +807,39 @@ export class ACPClient {
   }
 
   private handleRawMessage(rawData: unknown): void {
-    const text = decodeSocketPayload(rawData);
+    const isBlob = typeof Blob !== "undefined" && rawData instanceof Blob;
+    if (!isBlob && this.pendingFrameDecodes === 0) {
+      this.processDecodedPayload(decodeSocketPayload(rawData));
+      return;
+    }
+    const run = async (): Promise<void> => {
+      if (this.isClosed) {
+        return;
+      }
+      if (isBlob) {
+        try {
+          const buffer = await rawData.arrayBuffer();
+          if (this.isClosed) {
+            return;
+          }
+          this.processDecodedPayload(decodeSocketPayload(buffer));
+        } catch {
+          if (!this.isClosed) {
+            this.reportProtocolError(JSONRPC_PARSE_ERROR, "Failed to decode binary Blob frame");
+          }
+        }
+        return;
+      }
+      this.processDecodedPayload(decodeSocketPayload(rawData));
+    };
+    const chained = this.pendingFrameDecodes > 0 ? this.frameDecodeQueue.then(run) : run();
+    this.pendingFrameDecodes += 1;
+    this.frameDecodeQueue = chained.finally(() => {
+      this.pendingFrameDecodes -= 1;
+    });
+  }
+
+  private processDecodedPayload(text: string | null): void {
     if (text === null) {
       this.reportProtocolError(JSONRPC_PARSE_ERROR, "Unsupported non-text ACP frame");
       return;
@@ -837,11 +1020,31 @@ export class ACPClient {
   }
 
   private async handleServerRequest(id: RequestId, method: string, params: Record<string, unknown>): Promise<void> {
-    if (method !== "session/request_permission") {
-      this.sendErrorReply(id, JSONRPC_METHOD_NOT_FOUND, `Unsupported client RPC method: ${method}`);
-      return;
+    switch (method) {
+      case "session/request_permission":
+        await this.handlePermissionRequest(id, params);
+        return;
+      case "fs/read_text_file":
+        await this.handleReadTextFile(id, params);
+        return;
+      case "fs/write_text_file":
+        await this.handleWriteTextFile(id, params);
+        return;
+      case "terminal/create":
+        await this.handleTerminalCreate(id, params);
+        return;
+      case "terminal/output":
+      case "terminal/wait_for_exit":
+      case "terminal/kill":
+      case "terminal/release":
+        await this.handleTerminalCommand(id, method, params);
+        return;
+      default:
+        this.sendErrorReply(id, JSONRPC_METHOD_NOT_FOUND, `Unsupported client RPC method: ${method}`);
     }
+  }
 
+  private async handlePermissionRequest(id: RequestId, params: Record<string, unknown>): Promise<void> {
     const request = parsePermissionRequest(params);
     if (!request) {
       this.sendErrorReply(id, JSONRPC_INVALID_PARAMS, "Invalid session/request_permission params");
@@ -858,24 +1061,168 @@ export class ACPClient {
       }
     }
 
-    if (this.state === "closed" || !this.ws || this.ws.readyState !== WS_OPEN) {
-      return;
-    }
-
     const wireOutcome: Record<string, unknown> = { outcome: outcome.outcome };
     if (outcome.outcome === "selected" && outcome.optionId) {
       wireOutcome.optionId = outcome.optionId;
     }
+    this.sendSuccessReply(id, { outcome: wireOutcome });
+  }
 
+  private async runClientRpc(id: RequestId, execute: () => Promise<unknown>): Promise<void> {
     try {
-      this.sendFrame({
-        jsonrpc: "2.0",
-        id,
-        result: { outcome: wireOutcome },
-      });
-    } catch {
-      // Socket closed while sending permission response.
+      const result = await execute();
+      this.sendSuccessReply(id, result);
+    } catch (error) {
+      const code = error instanceof ACPClientError && error.code !== undefined ? error.code : JSONRPC_INTERNAL_ERROR;
+      const message = error instanceof Error ? error.message : String(error);
+      this.sendErrorReply(id, code, message, error instanceof ACPClientError ? error.data : undefined);
     }
+  }
+
+  private async handleReadTextFile(id: RequestId, params: Record<string, unknown>): Promise<void> {
+    const readTextFile = this.filesystemHandler?.readTextFile;
+    if (typeof readTextFile !== "function") {
+      this.sendErrorReply(id, JSONRPC_METHOD_NOT_FOUND, "Unsupported client RPC method: fs/read_text_file");
+      return;
+    }
+    if (typeof params.path !== "string" || params.path.length === 0) {
+      this.sendErrorReply(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        "Invalid fs/read_text_file params: path must be a non-empty string",
+      );
+      return;
+    }
+    if (
+      params.line !== undefined &&
+      params.line !== null &&
+      (typeof params.line !== "number" || !Number.isInteger(params.line))
+    ) {
+      this.sendErrorReply(id, JSONRPC_INVALID_PARAMS, "Invalid fs/read_text_file params: line must be an integer");
+      return;
+    }
+    if (
+      params.limit !== undefined &&
+      params.limit !== null &&
+      (typeof params.limit !== "number" || !Number.isInteger(params.limit))
+    ) {
+      this.sendErrorReply(id, JSONRPC_INVALID_PARAMS, "Invalid fs/read_text_file params: limit must be an integer");
+      return;
+    }
+    const readParams: ACPReadTextFileParams = {
+      sessionId: typeof params.sessionId === "string" ? params.sessionId : "",
+      path: params.path,
+    };
+    if (typeof params.line === "number") {
+      readParams.line = params.line;
+    }
+    if (typeof params.limit === "number") {
+      readParams.limit = params.limit;
+    }
+    await this.runClientRpc(id, async () => {
+      const outcome = await readTextFile(readParams);
+      const content = typeof outcome === "string" ? outcome : outcome.content;
+      return { content };
+    });
+  }
+
+  private async handleWriteTextFile(id: RequestId, params: Record<string, unknown>): Promise<void> {
+    const writeTextFile = this.filesystemHandler?.writeTextFile;
+    if (typeof writeTextFile !== "function") {
+      this.sendErrorReply(id, JSONRPC_METHOD_NOT_FOUND, "Unsupported client RPC method: fs/write_text_file");
+      return;
+    }
+    if (typeof params.path !== "string" || params.path.length === 0 || typeof params.content !== "string") {
+      this.sendErrorReply(id, JSONRPC_INVALID_PARAMS, "Invalid fs/write_text_file params");
+      return;
+    }
+    const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
+    const path = params.path;
+    const content = params.content;
+    await this.runClientRpc(id, async () => {
+      await writeTextFile({ sessionId, path, content });
+      return {};
+    });
+  }
+
+  private async handleTerminalCreate(id: RequestId, params: Record<string, unknown>): Promise<void> {
+    const create = this.terminalHandler?.create;
+    if (typeof create !== "function") {
+      this.sendErrorReply(id, JSONRPC_METHOD_NOT_FOUND, "Unsupported client RPC method: terminal/create");
+      return;
+    }
+    if (typeof params.command !== "string" || params.command.length === 0) {
+      this.sendErrorReply(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        "Invalid terminal/create params: command must be a non-empty string",
+      );
+      return;
+    }
+    if (params.args !== undefined && params.args !== null && !Array.isArray(params.args)) {
+      this.sendErrorReply(id, JSONRPC_INVALID_PARAMS, "Invalid terminal/create params: args must be an array");
+      return;
+    }
+    const createParams: ACPTerminalCreateParams = {
+      sessionId: typeof params.sessionId === "string" ? params.sessionId : "",
+      command: params.command,
+    };
+    if (Array.isArray(params.args)) {
+      createParams.args = params.args.map((entry) => String(entry));
+    }
+    if (typeof params.cwd === "string") {
+      createParams.cwd = params.cwd;
+    }
+    if (Array.isArray(params.env)) {
+      createParams.env = params.env.filter(
+        (entry): entry is { name: string; value: string } =>
+          rpcObject(entry) && typeof entry.name === "string" && typeof entry.value === "string",
+      );
+    }
+    if (typeof params.outputByteLimit === "number" && Number.isInteger(params.outputByteLimit)) {
+      createParams.outputByteLimit = params.outputByteLimit;
+    }
+    await this.runClientRpc(id, async () => {
+      const created = await create(createParams);
+      const terminalId = typeof created === "string" ? created : created.terminalId;
+      return { terminalId };
+    });
+  }
+
+  private async handleTerminalCommand(
+    id: RequestId,
+    method: "terminal/output" | "terminal/wait_for_exit" | "terminal/kill" | "terminal/release",
+    params: Record<string, unknown>,
+  ): Promise<void> {
+    const handler = this.terminalHandler;
+    const fn =
+      method === "terminal/output"
+        ? handler?.output
+        : method === "terminal/wait_for_exit"
+          ? handler?.waitForExit
+          : method === "terminal/kill"
+            ? handler?.kill
+            : handler?.release;
+    if (typeof fn !== "function") {
+      this.sendErrorReply(id, JSONRPC_METHOD_NOT_FOUND, `Unsupported client RPC method: ${method}`);
+      return;
+    }
+    if (typeof params.terminalId !== "string" || params.terminalId.length === 0) {
+      this.sendErrorReply(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        `Invalid ${method} params: terminalId must be a non-empty string`,
+      );
+      return;
+    }
+    const callParams = {
+      sessionId: typeof params.sessionId === "string" ? params.sessionId : "",
+      terminalId: params.terminalId,
+    };
+    await this.runClientRpc(id, async () => {
+      const outcome = await fn(callParams);
+      return outcome === undefined ? {} : outcome;
+    });
   }
 
   private addSessionUpdateHandler(sessionId: string, handler: ACPUpdateHandler): () => void {

@@ -1,12 +1,17 @@
 """Verify continuation validation, isolation, and atomic one-time redemption."""
 
+import logging
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 
 from vertebra.agent.core.context import AgentContext, CallerIdentity, bind_agent_context, reset_agent_context
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
+from vertebra.agent.core.schema import tool
+from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.mcp.mrtr import (
     CONFIRMED_ACTION_CONTEXT_KEY,
     AsyncMCPContinuationStore,
@@ -19,6 +24,8 @@ from vertebra.agent.mcp.mrtr import (
     _compare_hash_digest,
     confirm_tool_call,
 )
+from vertebra.agent.mcp.service import MCPCore
+from vertebra.agent.mcp.sessions import MCPSessionStore
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 
 _METHOD = "tools/call"
@@ -365,3 +372,180 @@ async def test_mrtr_compare_hash_digest_utf8_and_async_sync_store_roundtrip() ->
     consumed = await manager.aconsume(_METHOD, retry, caller, _CAPABILITIES)
     assert isinstance(consumed, MCPStepContinuation)
     assert consumed.state == {"step": 2}
+
+
+@pytest.mark.anyio
+async def test_cache_mrtr_store_layered_l1_l2_concurrent_single_use_and_prefix(tmp_path: Path) -> None:
+    """Layered L1+L2 AsyncCacheStore supports atomic single-use claims across instances without prefix duplication."""
+    l2_url = f"file://{tmp_path}"
+    signing_key = b"l" * 32
+    backend_a = AsyncCacheStore(l2_url, l1_url="memory://", key_prefix="vtb:mcp:mrtr:")
+    backend_b = AsyncCacheStore(l2_url, l1_url="memory://", key_prefix="vtb:mcp:mrtr:")
+    default_prefix_backend = AsyncCacheStore("memory://")
+    try:
+        store_a = CacheMRTRStore(backend_a, key_prefix="vtb:mcp:mrtr:")
+        store_b = CacheMRTRStore(backend_b, key_prefix="vtb:mcp:mrtr:")
+        store_default = CacheMRTRStore(default_prefix_backend, key_prefix="vtb:mcp:mrtr:")
+        assert store_a._relative_prefix == ""
+        assert store_default._relative_prefix == "vtb:mcp:mrtr:"
+
+        manager_a = MRTRManager(signing_key=signing_key, store=store_a, namespace="layered", ttl_seconds=30)
+        manager_b = MRTRManager(signing_key=signing_key, store=store_b, namespace="layered", ttl_seconds=30)
+        caller = _caller("alice")
+        issued = await manager_a.aissue(
+            _METHOD,
+            _PARAMS,
+            caller,
+            _CAPABILITIES,
+            MCPInputRequired(state={"step": "layered"}),
+        )
+        request_state = issued["requestState"]
+        identifier = request_state.partition(".")[0]
+        warmed = await backend_b.get(manager_b._storage_key(identifier))
+        assert warmed is not None
+
+        retry = {**_PARAMS, "requestState": request_state}
+        outcomes: list[MCPStepContinuation | None] = []
+
+        async def try_consume(mgr: MRTRManager) -> None:
+            try:
+                res = await mgr.aconsume(_METHOD, retry, caller, _CAPABILITIES)
+                assert isinstance(res, MCPStepContinuation)
+                outcomes.append(res)
+            except JSONRPCException:
+                outcomes.append(None)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(try_consume, manager_a)
+            tg.start_soon(try_consume, manager_b)
+
+        redeemed = [item for item in outcomes if item is not None]
+        assert len(redeemed) == 1
+        assert redeemed[0].state == {"step": "layered"}
+        assert outcomes.count(None) == 1
+
+        for mgr in (manager_a, manager_b):
+            with pytest.raises(JSONRPCException, match="invalid, expired, or already used"):
+                await mgr.aconsume(_METHOD, retry, caller, _CAPABILITIES)
+    finally:
+        await backend_a.aclose()
+        await backend_b.aclose()
+        await default_prefix_backend.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("custom_session_store", [False, True])
+async def test_mcp_core_auto_wires_shared_mrtr_continuation_from_cache_url(
+    tmp_path: Path,
+    custom_session_store: bool,
+) -> None:
+    """Two MCPCore instances with cache_url and continuation_signing_key share MRTR continuations."""
+    cache_url = f"file://{tmp_path}"
+    signing_key = b"m" * 32
+    executed: list[str] = []
+
+    @tool(name="purge_items")
+    async def purge_items(target: str) -> Any:
+        prompt = confirm_tool_call(f"Purge {target}?", confirmation_id=f"purge:{target}")
+        if prompt is not None:
+            return prompt
+        executed.append(target)
+        return {"purged": target}
+
+    core_a = MCPCore(
+        config=MCPConfig(
+            cache_url=cache_url,
+            continuation_signing_key=signing_key,
+            session_store=MCPSessionStore() if custom_session_store else None,
+        )
+    )
+    core_b = MCPCore(
+        config=MCPConfig(
+            cache_url=cache_url,
+            continuation_signing_key=signing_key,
+            session_store=MCPSessionStore() if custom_session_store else None,
+        )
+    )
+    core_a.registry.register_tool(purge_items)
+    core_b.registry.register_tool(purge_items)
+    caller = AgentContext(
+        identity=CallerIdentity(user_id="alice", tenant_id="t1"),
+        metadata={"mcp_stateless_mode": True, "mcp_client_capabilities": {"elicitation": {"form": {}}}},
+    )
+    try:
+        first = await core_a.handle_tool_call({"name": "purge_items", "arguments": {"target": "logs"}}, context=caller)
+        assert first["resultType"] == "input_required"
+        assert core_a._owned_continuation_cache is not None
+
+        second = await core_b.handle_tool_call(
+            {
+                "name": "purge_items",
+                "arguments": {"target": "logs"},
+                "requestState": first["requestState"],
+                "inputResponses": {"confirm": {"action": "accept", "content": {"confirm": True}}},
+            },
+            context=caller,
+        )
+        assert second["structuredContent"] == {"purged": "logs"}
+        assert executed == ["logs"]
+        assert core_b._owned_continuation_cache is not None
+
+        with pytest.raises(JSONRPCException, match="invalid, expired, or already used"):
+            await core_a.handle_tool_call(
+                {
+                    "name": "purge_items",
+                    "arguments": {"target": "logs"},
+                    "requestState": first["requestState"],
+                    "inputResponses": {"confirm": {"action": "accept", "content": {"confirm": True}}},
+                },
+                context=caller,
+            )
+    finally:
+        await core_a.aclose()
+        await core_b.aclose()
+        assert core_a._owned_continuation_cache is None
+        assert core_b._owned_continuation_cache is None
+
+
+@pytest.mark.anyio
+async def test_mcp_config_continuation_signing_key_validation_and_warning_fallback(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Short continuation_signing_key raises ValueError and omitted key logs one warning for cache_url."""
+    with pytest.raises(ValueError, match="continuation_signing_key"):
+        MCPConfig(continuation_signing_key=b"short")
+
+    @tool(name="purge_single")
+    async def purge_single(target: str) -> Any:
+        prompt = confirm_tool_call(f"Purge {target}?", confirmation_id=f"purge:{target}")
+        if prompt is not None:
+            return prompt
+        return {"purged": target}
+
+    core = MCPCore(config=MCPConfig(cache_url=f"file://{tmp_path}"))
+    core.registry.register_tool(purge_single)
+    caller = AgentContext(
+        identity=CallerIdentity(user_id="bob", tenant_id="t1"),
+        metadata={"mcp_stateless_mode": True, "mcp_client_capabilities": {"elicitation": {"form": {}}}},
+    )
+    try:
+        with caplog.at_level(logging.WARNING, logger="vertebra.agent.mcp.service"):
+            first = await core.handle_tool_call(
+                {"name": "purge_single", "arguments": {"target": "tmp"}}, context=caller
+            )
+            second = await core.handle_tool_call(
+                {
+                    "name": "purge_single",
+                    "arguments": {"target": "tmp"},
+                    "requestState": first["requestState"],
+                    "inputResponses": {"confirm": {"action": "accept", "content": {"confirm": True}}},
+                },
+                context=caller,
+            )
+        assert second["structuredContent"] == {"purged": "tmp"}
+        warnings = [rec for rec in caplog.records if "continuation_signing_key" in rec.message]
+        assert len(warnings) == 1
+    finally:
+        await core.aclose()
+        assert core._owned_continuation_cache is None

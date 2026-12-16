@@ -16,7 +16,8 @@ from vertebra._postgres import (
     AsyncPostgresPool,
     SyncPostgresClient,
 )
-from vertebra._vertebra import InterfaceError, QueryCancelledError
+from vertebra._vertebra import InterfaceError, OperationalError, QueryCancelledError
+from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig
 from vertebra.db.adapters.postgres.types import PostgresPipelineOperation
 
 _CANCEL_REQUEST_CODE = 80_877_102
@@ -48,10 +49,10 @@ def _error_57014(tx_status: bytes) -> bytes:
     return _frame(b"E", body) + _frame(b"Z", tx_status)
 
 
-def _select_pid_response(pid: int, tx_status: bytes, *, warm: bool) -> bytes:
+def _select_pid_response(pid: int, tx_status: bytes, *, warm: bool, param_count: int = 0) -> bytes:
     """Build single-row int4 response returning pid."""
     fmt = 1 if warm else 0
-    col = struct.pack("!h", 1) + b"pid\x00" + struct.pack("!ihihih", 0, 0, 23, 4, -1, fmt)
+    col = struct.pack("!h", 1) + b"pid\0" + struct.pack("!ihihih", 0, 0, 23, 4, -1, fmt)
     if warm:
         row = struct.pack("!hii", 1, 4, pid)
         return b"".join(
@@ -64,10 +65,11 @@ def _select_pid_response(pid: int, tx_status: bytes, *, warm: bool) -> bytes:
         )
     pid_s = str(pid).encode("ascii")
     row = struct.pack("!hi", 1, len(pid_s)) + pid_s
+    param_desc = struct.pack("!h", param_count) + (struct.pack("!i", 25) * param_count)
     return b"".join(
         (
             _frame(b"1", b""),
-            _frame(b"t", struct.pack("!h", 0)),
+            _frame(b"t", param_desc),
             _frame(b"T", col),
             _frame(b"2", b""),
             _frame(b"T", col),
@@ -244,6 +246,7 @@ class _CancelAwareServer:
                     self._live_connections += 1
                     self._notify_waiters_locked()
                 tx = b"I"
+                slow_stmts: set[bytes] = set()
                 conn.sendall(_auth_ok_and_ready(pid, secret))
 
                 try:
@@ -277,13 +280,26 @@ class _CancelAwareServer:
                                 conn.sendall(_frame(b"C", b"RELEASE\x00") + _frame(b"Z", tx))
                             elif up == "DISCARD ALL":
                                 tx = b"I"
+                                slow_stmts.clear()
                                 conn.sendall(_frame(b"C", b"DISCARD ALL\x00") + _frame(b"Z", tx))
                             else:
                                 conn.sendall(_frame(b"C", b"OK\x00") + _frame(b"Z", tx))
                             continue
 
+                        for t, b in grp:
+                            if t == b"P" and b"pg_sleep" in b:
+                                stmt_name = b.split(b"\x00", 1)[0]
+                                slow_stmts.add(stmt_name)
+                        bind_bodies = [b for t, b in grp if t == b"B"]
                         combined = b" ".join(b for t, b in grp if t == b"P")
-                        if b"pg_sleep" in combined:
+                        is_warm_slow = any(
+                            len(parts := b.split(b"\x00", 2)) >= 3 and parts[1] in slow_stmts and b"10" in parts[2]
+                            for b in bind_bodies
+                        )
+                        is_cold_slow = b"pg_sleep" in combined and (
+                            b"pg_sleep($1)" not in combined or any(b"10" in b for b in bind_bodies)
+                        )
+                        if is_cold_slow or is_warm_slow:
                             cancel_ev = threading.Event()
                             with self._lock:
                                 self._slow_events[pid] = cancel_ev
@@ -300,10 +316,13 @@ class _CancelAwareServer:
                                     self._error_57014_count += 1
                                     self._notify_waiters_locked()
                             else:
-                                conn.sendall(_select_pid_response(pid, tx, warm=False))
+                                warm = not any(t == b"P" for t, _ in grp)
+                                pcount = 1 if b"pg_sleep($1)" in combined else 0
+                                conn.sendall(_select_pid_response(pid, tx, warm=warm, param_count=pcount))
                         else:
                             warm = not any(t == b"P" for t, _ in grp)
-                            conn.sendall(_select_pid_response(pid, tx, warm=warm))
+                            pcount = 1 if b"pg_sleep($1)" in combined else 0
+                            conn.sendall(_select_pid_response(pid, tx, warm=warm, param_count=pcount))
                 finally:
                     with self._lock:
                         self._live_connections -= 1
@@ -546,6 +565,121 @@ def test_ambient_begin_cancel_allows_immediate_rollback_without_query_polling() 
             await asyncio.wait_for(client.query("SELECT pg_sleep(10)"), timeout=0.05)
         await client.rollback()
         assert client.closed
+
+    try:
+        asyncio.run(_run())
+    finally:
+        srv.stop()
+
+
+@pytest.mark.parametrize(
+    "call_kind",
+    ["fetch_rows", "fetch_json_bytes", "cursor_execute", "driver_select_value"],
+)
+def test_pooled_oneshot_cancel_sends_cancel_request_and_reuses_backend_pid(call_kind: str) -> None:
+    """Verify pooled AsyncPostgresPool and AsyncPostgreSQLDriver cancel sends CancelRequest and reuses PID."""
+    srv = _CancelAwareServer()
+
+    async def _run() -> None:
+        pool = AsyncPostgresPool(
+            user="postgres",
+            database="appdb",
+            host="127.0.0.1",
+            port=srv.port,
+            sslmode="disable",
+            channel_binding="disable",
+            min_size=0,
+            max_size=1,
+            acquire_timeout=2.0,
+            reset_timeout=1.0,
+        )
+        driver = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool) if call_kind == "driver_select_value" else None
+
+        async def _pid() -> int:
+            rows, _ = await pool.fetch_rows("SELECT pg_backend_pid() AS pid")
+            return int(rows[0][0])
+
+        async def _sleep_call(*, timeout: float | None = None) -> Any:
+            if call_kind == "fetch_rows":
+                return await pool.fetch_rows("SELECT pg_sleep(10)", timeout=timeout)
+            if call_kind == "fetch_json_bytes":
+                return await pool.fetch_json_bytes("SELECT pg_sleep(10)", timeout=timeout)
+            if call_kind == "cursor_execute":
+                cur = pool.cursor()
+                return await cur.execute("SELECT pg_sleep(10)", timeout=timeout)
+            assert driver is not None
+            return await driver.select_value("SELECT pg_sleep(10)", timeout=timeout)
+
+        try:
+            pid1 = await _pid()
+            for expected_cancels in (1, 2):
+                srv.slow_started.clear()
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(_sleep_call(), timeout=0.05)
+                assert await srv.wait_for_error_count_async(expected_cancels, timeout=2.0)
+                assert len(srv.cancel_packets) == expected_cancels
+                assert srv.cancel_packets[-1][0] == pid1
+                assert srv.cancel_packets[-1][1] == 50_000 + pid1
+                assert await _pid() == pid1
+
+            srv.slow_started.clear()
+            with pytest.raises(OperationalError):
+                await _sleep_call(timeout=0.05)
+            assert await srv.wait_for_error_count_async(3, timeout=2.0)
+            assert len(srv.cancel_packets) == 3
+            assert srv.cancel_packets[-1][0] == pid1
+            assert await _pid() == pid1
+            assert await srv.wait_for_live_connections_async(1, timeout=2.0)
+        finally:
+            if driver is not None:
+                await driver.close()
+            else:
+                await pool.close()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        srv.stop()
+
+
+def test_pooled_warm_loop_oneshot_cancel_reuses_backend_pid() -> None:
+    """Verify warm loop-driven pooled one-shot query cancellation sends CancelRequest and reuses backend PID."""
+    srv = _CancelAwareServer()
+
+    async def _run() -> None:
+        pool = AsyncPostgresPool(
+            user="postgres",
+            database="appdb",
+            host="127.0.0.1",
+            port=srv.port,
+            sslmode="disable",
+            channel_binding="disable",
+            min_size=0,
+            max_size=1,
+            acquire_timeout=2.0,
+            reset_timeout=1.0,
+        )
+        try:
+            rows1, _ = await pool.fetch_rows("SELECT pg_backend_pid() AS pid")
+            pid1 = int(rows1[0][0])
+
+            await pool.fetch_rows("SELECT pg_sleep($1)", ("0",))
+
+            srv.slow_started.clear()
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(
+                    pool.fetch_rows("SELECT pg_sleep($1)", ("10",)),
+                    timeout=0.05,
+                )
+            assert await srv.wait_for_error_count_async(1, timeout=2.0)
+            assert len(srv.cancel_packets) == 1
+            assert srv.cancel_packets[0][0] == pid1
+
+            rows2, _ = await pool.fetch_rows("SELECT pg_backend_pid() AS pid")
+            assert int(rows2[0][0]) == pid1
+            assert await srv.wait_for_live_connections_async(1, timeout=2.0)
+        finally:
+            await pool.close()
 
     try:
         asyncio.run(_run())

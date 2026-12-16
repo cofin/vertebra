@@ -1014,3 +1014,192 @@ def test_message_shaped_websocket_route_keeps_inference() -> None:
 
     assert list(meta.params) == ["room_id"]
     assert "receive: CreateUserInput; send: User" in TypeScriptGenerator().generate([meta])
+
+
+@pytest.mark.parametrize(
+    (
+        "proto_source",
+        "expected_messages",
+        "expected_enums",
+        "expected_services",
+        "expected_field_checks",
+    ),
+    [
+        (
+            """
+            syntax = "proto3";
+            package acme.nested.v1;
+
+            option (custom_file_opt) = {
+              description: "brace { inside } string // and ;"
+              nested: { a: 1; b: 2; }
+            };
+
+            message Outer {
+              option (msg_opt) = {
+                note: "keep { outer } intact"
+              };
+              reserved 10, 11 to 15;
+              reserved "legacy_field";
+
+              message Inner {
+                string label = 1;
+                int64 weight = 2;
+              }
+
+              enum Status {
+                option allow_alias = true;
+                STATUS_UNSPECIFIED = 0;
+                STATUS_READY = 1;
+              }
+
+              oneof selection {
+                Inner inner_choice = 1;
+                string raw_choice = 2 [(rules).string = { min_len: 1 }];
+              }
+
+              Status status = 3;
+              string tail = 4;
+            }
+
+            service NestedService {
+              rpc Inspect (Outer) returns (Outer.Inner) {
+                option (google.api.http) = {
+                  post: "/v1/inspect/{id}"
+                  body: "*"
+                };
+              }
+              rpc Ping (Outer.Inner) returns (Outer);
+            }
+            """,
+            {"Inner", "Outer"},
+            {"Status": ("STATUS_UNSPECIFIED", "STATUS_READY")},
+            {"NestedService": ("Inspect", "Ping")},
+            {
+                "Outer": {
+                    "inner_choice": ("Inner", True),
+                    "raw_choice": ("string", True),
+                    "status": ("Status", False),
+                    "tail": ("string", False),
+                },
+                "Inner": {
+                    "label": ("string", False),
+                    "weight": ("int64", False),
+                },
+            },
+        ),
+        (
+            """
+            syntax = "proto3";
+            package acme.collision.v1;
+
+            message OuterA {
+              message Item {
+                string code = 1;
+              }
+              enum Kind {
+                KIND_UNSPECIFIED = 0;
+                KIND_A = 1;
+              }
+              Item item = 1;
+              Kind kind = 2;
+            }
+
+            message OuterB {
+              message Item {
+                int64 qty = 1;
+              }
+              enum Kind {
+                KIND_UNSPECIFIED = 0;
+                KIND_B = 1;
+              }
+              Item item = 1;
+              OuterA.Item from_a = 2;
+              Kind kind = 3;
+            }
+
+            service InventoryService {
+              rpc SyncA (OuterA) returns (OuterB) {
+                option (rpc_opt) = { path: "/sync/{scope}"; };
+              }
+            }
+            """,
+            {"OuterA_Item", "OuterA", "OuterB_Item", "OuterB"},
+            {
+                "OuterA_Kind": ("KIND_UNSPECIFIED", "KIND_A"),
+                "OuterB_Kind": ("KIND_UNSPECIFIED", "KIND_B"),
+            },
+            {"InventoryService": ("SyncA",)},
+            {
+                "OuterA": {
+                    "item": ("OuterA_Item", False),
+                    "kind": ("OuterA_Kind", False),
+                },
+                "OuterB": {
+                    "item": ("OuterB_Item", False),
+                    "from_a": ("OuterA_Item", False),
+                    "kind": ("OuterB_Kind", False),
+                },
+            },
+        ),
+    ],
+)
+def test_protobuf_parser_nested_blocks_oneof_options_and_stubs(
+    tmp_path: Path,
+    proto_source: str,
+    expected_messages: set[str],
+    expected_enums: dict[str, tuple[str, ...]],
+    expected_services: dict[str, tuple[str, ...]],
+    expected_field_checks: dict[str, dict[str, tuple[str, bool]]],
+) -> None:
+    """Verify ProtobufParser handles nested blocks, collisions, oneof, options, and emits valid Python identifiers."""
+    spec = ProtobufParser.parse(proto_source)
+
+    assert set(spec.messages) == expected_messages
+    assert all(name.isidentifier() and "." not in name for name in spec.messages)
+    assert all(name.isidentifier() and "." not in name for name in spec.enums)
+    assert spec.enums == expected_enums
+    assert set(spec.declared_types) == expected_messages
+
+    for svc_name, method_names in expected_services.items():
+        assert svc_name in spec.services
+        assert tuple(m.name for m in spec.services[svc_name].methods) == method_names
+
+    for msg_name, field_expectations in expected_field_checks.items():
+        field_map = {f.name: f for f in spec.messages[msg_name].fields}
+        for fname, (expected_type, expected_opt) in field_expectations.items():
+            assert field_map[fname].proto_type == expected_type
+            assert field_map[fname].optional is expected_opt
+
+    stubs_code = ProtobufGenerator.generate_python_stubs(proto_source)
+    for msg_name in expected_messages:
+        assert f"class {msg_name}(msgspec.Struct" in stubs_code
+    assert "class OuterA.Item" not in stubs_code
+    assert "class OuterB.Item" not in stubs_code
+    assert "class Outer.Inner" not in stubs_code
+
+    stub_path = tmp_path / "nested_stubs.py"
+    stub_path.write_text(stubs_code, encoding="utf-8")
+    loaded_module = runpy.run_path(str(stub_path))
+    for msg_name in expected_messages:
+        assert msg_name in loaded_module
+
+    runtime_structs = ProtobufGenerator.load_runtime_types(proto_source)
+    assert set(runtime_structs) == expected_messages
+    for msg_name, struct_cls in runtime_structs.items():
+        assert struct_cls.__name__ == msg_name
+
+
+@pytest.mark.parametrize(
+    "malformed_proto",
+    [
+        'syntax = "proto3";\nmessage Unclosed {\n  string name = 1;\n',
+        'syntax = "proto3";\nmessage ExtraClose {\n  string name = 1;\n}\n}\n',
+        'syntax = "proto3";\nmessage NestedBroken {\n  message Inner {\n    string x = 1;\n}\n',
+        'syntax = "proto3";\nservice BrokenSvc {\n  rpc Call (Req) returns (Resp) {\n    option (x) = { a: 1;\n  }\n',
+    ],
+)
+def test_protobuf_parser_rejects_unbalanced_braces(malformed_proto: str) -> None:
+    """Verify ProtobufParser raises ValueError on unbalanced braces rather than silently truncating."""
+    with pytest.raises(ValueError, match="Unbalanced"):
+        ProtobufParser.parse(malformed_proto)

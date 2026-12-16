@@ -218,6 +218,34 @@ async def test_agent_to_a2a_builds_card_deduplicates_skills_and_executes_turns()
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("enable_rest", [True, False])
+async def test_agent_to_a2a_enable_rest_toggle(enable_rest: bool) -> None:
+    """agent_to_a2a includes HTTP+JSON in supported_interfaces only when enable_rest is True."""
+    agent = Agent(name="rest-toggle-agent", description="Rest toggle check")
+    service = agent_to_a2a(
+        agent,
+        path="/a2a/toggle",
+        base_url="https://agents.example.com",
+        model_provider=_StaticModelProvider("ok"),
+        enable_rest=enable_rest,
+    )
+    try:
+        assert service.config.enable_rest is enable_rest
+        card = service.config.agent_card
+        assert card is not None
+        expected = [
+            ("JSONRPC", "1.0", "https://agents.example.com/a2a/toggle"),
+        ]
+        if enable_rest:
+            expected.append(("HTTP+JSON", "1.0", "https://agents.example.com/a2a/toggle"))
+        assert [
+            (iface.protocol_binding, iface.protocol_version, iface.url) for iface in card.supported_interfaces
+        ] == expected
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.anyio
 async def test_agent_to_a2a_agent_group_deduplication_and_context_builders() -> None:
     """agent_to_a2a deduplicates skills across AgentGroup members and supports sync/async context_builder."""
 

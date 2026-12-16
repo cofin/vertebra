@@ -3,7 +3,7 @@
 import os
 import shutil
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -14,6 +14,7 @@ __all__ = (
     "LOCKFILE_PRIORITY",
     "PackageManager",
     "build_exec_argv",
+    "build_node_path_env",
     "build_vite_argv",
     "detect_package_manager",
     "resolve_local_bin",
@@ -194,6 +195,39 @@ def build_vite_argv(
 
     msg = "Neither 'vite' nor a supported package-manager executor (bunx, pnpm, yarn, deno, npx) found on PATH (Vite not found)"
     raise RuntimeError(msg)
+
+
+def build_node_path_env(
+    frontend_root: Path,
+    *,
+    extra_env: Mapping[str, str] | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str] | None:
+    """Build a subprocess environment with ``<frontend_root>/node_modules`` first on ``NODE_PATH``.
+
+    Args:
+        frontend_root: Project or frontend root directory.
+        extra_env: Optional extra environment variables to merge into the returned mapping.
+        base_env: Optional base environment mapping, defaulting to ``os.environ``.
+
+    Returns:
+        A copied environment dictionary with ``NODE_PATH`` prepended when ``node_modules``
+        exists and ``extra_env`` merged, or ``None`` when ``node_modules`` does not exist
+        and ``extra_env`` is ``None``.
+    """
+    resolved_root = _resolve_frontend_dir(frontend_root)
+    node_modules = resolved_root / "node_modules"
+    has_node_modules = node_modules.is_dir()
+    if not has_node_modules and extra_env is None:
+        return None
+    env = dict(base_env if base_env is not None else os.environ)
+    if has_node_modules:
+        node_modules_str = str(node_modules)
+        existing = [item for item in env.get("NODE_PATH", "").split(os.pathsep) if item and item != node_modules_str]
+        env["NODE_PATH"] = os.pathsep.join([node_modules_str, *existing])
+    if extra_env is not None:
+        env.update(extra_env)
+    return env
 
 
 def _resolve_frontend_dir(project_dir: Path) -> Path:

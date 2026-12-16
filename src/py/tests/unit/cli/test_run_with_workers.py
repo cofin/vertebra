@@ -34,12 +34,23 @@ def runner() -> CliRunner:
     return CliRunner()
 
 
+def _register_stub_app(monkeypatch: pytest.MonkeyPatch, module_name: str, *, with_queue: bool = True) -> None:
+    dependencies: dict[Any, Any] = {}
+    if with_queue:
+        qs = QueueService(QueueConfig(backend_url="memory://"))
+        dependencies[QueueService] = Provider.value(qs, key=QueueService, scope="app")
+    mod = types.ModuleType(module_name)
+    mod.__dict__["app"] = Vertebra(dependencies=dependencies)
+    monkeypatch.setitem(sys.modules, module_name, mod)
+
+
 def test_vtb_run_with_workers_cli_flags_populate_server_launch_env(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify vtb run --with-workers --queues --lane-concurrency populates ServerLaunchEnv."""
     captured: dict[str, Any] = {}
+    _register_stub_app(monkeypatch, "sample_app")
 
     monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
 
@@ -75,6 +86,7 @@ def test_vtb_dev_with_workers_cli_flags_populate_server_launch_env(
 ) -> None:
     """Verify vtb dev --with-workers --queues --lane-concurrency populates ServerLaunchEnv."""
     captured: dict[str, Any] = {}
+    _register_stub_app(monkeypatch, "sample_app")
 
     monkeypatch.setattr(cli_dev_mod, "build_server_command", lambda: ["vertebra-server"])
     monkeypatch.setattr(cli_dev_mod, "_start_frontend_dev", lambda *args, **kwargs: (None, None))
@@ -152,6 +164,7 @@ lanes = { default = 8, embeddings = 1 }
     assert by_name["embeddings"].concurrency == 1
 
     monkeypatch.chdir(tmp_path)
+    _register_stub_app(monkeypatch, "demo")
     monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
     captured: dict[str, Any] = {}
 
@@ -479,6 +492,7 @@ def test_vtb_run_zpages_cli_flags_populate_server_launch_env(
 ) -> None:
     """Verify vtb run --zpages --zpages-token forwards Z-Pages env vars to the supervisor."""
     captured: dict[str, Any] = {}
+    _register_stub_app(monkeypatch, "sample_app")
 
     monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
 

@@ -933,6 +933,7 @@ pub(crate) fn enqueue_notification_sync(
         out_binds,
         fetch_decimals: false,
         lowercase_column_names: true,
+        suspend_on_success: false,
     })?;
     if let WorkerReply::QueryOutcome(outcome) = reply
         && let OutBindsPayload::Named(pairs) = outcome.out_binds

@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 
 from vertebra.agent.a2a.config import A2AConfig
-from vertebra.agent.a2a.models import A2ASendOptions, AgentCard, Message, TaskStatus, TextPart
+from vertebra.agent.a2a.models import A2ASendOptions, AgentCapabilities, AgentCard, Message, TaskStatus, TextPart
 from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.a2a.signing import AgentCardSigner
 from vertebra.agent.core.context import AgentContext, CallerIdentity
@@ -24,18 +24,24 @@ from vertebra.agent.mcp.models import (
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.ui import (
     A2UI_A2A_EXTENSION,
+    A2UI_BASIC_CATALOG_ID,
     A2UI_DEFAULT_CATALOG_ID,
     A2UI_MCP_EXTENSION,
     A2UI_MIME_TYPE,
     A2UI_RENDERER_DATA_MODEL_KEY,
+    A2UI_STANDARD_CATALOG_IDS,
     A2UI_URI_PREFIX,
+    A2AAgentExtension,
     Card,
+    ExtendedAgentCapabilities,
     Surface,
     Text,
     a2ui_artifact,
     a2ui_data_part,
     get_renderer_data_model,
     supports_a2ui_capability,
+    validate_a2ui_peer_settings,
+    with_a2ui_capabilities,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -506,3 +512,100 @@ async def test_a2a_agent_card_extension_and_a2ui_datapart_emission() -> None:
     finally:
         await default_service.aclose()
         await a2ui_service.aclose()
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    [
+        ({"supportedCatalogIds": [A2UI_DEFAULT_CATALOG_ID]}, True),
+        ({"supportedCatalogIds": [A2UI_BASIC_CATALOG_ID]}, True),
+        ({"supportedCatalogIds": ["org.a2ui/basic/v1.0"]}, True),
+        ({"supportedCatalogIds": ["https://custom.example/catalog/v1.json"]}, True),
+        ({"supportedCatalogIds": [], "acceptInlineCatalogs": True}, True),
+        ({"supportedCatalogIds": []}, False),
+        ({"supportedCatalogIds": ["not-a-uri"]}, False),
+        ({"supportedCatalogIds": ["   "]}, False),
+        ({"supportedCatalogIds": ["javascript:alert(1)"]}, False),
+        ({"supportedCatalogIds": [A2UI_DEFAULT_CATALOG_ID], "acceptInlineCatalogs": "false"}, False),
+    ],
+)
+def test_a2ui_catalog_ids_and_peer_settings_validation(settings: dict[str, Any], expected: bool) -> None:
+    """Standard catalog constants are unified and peer catalog settings validate URIs and inline toggles."""
+    assert A2UI_DEFAULT_CATALOG_ID in A2UI_STANDARD_CATALOG_IDS
+    assert A2UI_BASIC_CATALOG_ID in A2UI_STANDARD_CATALOG_IDS
+    assert validate_a2ui_peer_settings(settings) is expected
+
+
+def test_with_a2ui_capabilities_replaces_existing_a2ui_extension() -> None:
+    """with_a2ui_capabilities updates existing A2UI extensions with explicit overrides while keeping others."""
+    other_ext = A2AAgentExtension(uri="https://example.test/ext/v1", description="Other", required=False)
+    stale_a2ui = A2AAgentExtension(
+        uri=A2UI_A2A_EXTENSION,
+        description="Stale",
+        required=False,
+        params={"supportedCatalogIds": [A2UI_DEFAULT_CATALOG_ID], "acceptInlineCatalogs": False},
+    )
+    existing = ExtendedAgentCapabilities(
+        streaming=True,
+        push_notifications=True,
+        extended_card=False,
+        extensions=(other_ext, stale_a2ui),
+    )
+
+    updated = with_a2ui_capabilities(
+        existing,
+        catalog_ids=(A2UI_BASIC_CATALOG_ID, "https://custom.example/catalog.json"),
+        accept_inline_catalogs=True,
+        required=True,
+    )
+    assert updated.streaming is True
+    assert updated.push_notifications is True
+    assert len(updated.extensions) == 2
+    assert updated.extensions[0] == other_ext
+    replaced = updated.extensions[1]
+    assert replaced.uri == A2UI_A2A_EXTENSION
+    assert replaced.required is True
+    assert replaced.params == {
+        "supportedCatalogIds": [A2UI_BASIC_CATALOG_ID, "https://custom.example/catalog.json"],
+        "acceptInlineCatalogs": True,
+    }
+
+    plain_updated = with_a2ui_capabilities(
+        AgentCapabilities(streaming=False, push_notifications=False, extended_card=True),
+        catalog_ids=(A2UI_BASIC_CATALOG_ID,),
+        accept_inline_catalogs=False,
+        required=True,
+    )
+    assert plain_updated.extended_card is True
+    assert len(plain_updated.extensions) == 1
+    assert plain_updated.extensions[0].params == {
+        "supportedCatalogIds": [A2UI_BASIC_CATALOG_ID],
+        "acceptInlineCatalogs": False,
+    }
+
+
+def test_a2ui_artifact_forwards_metadata_and_pins_mime_type() -> None:
+    """a2ui_artifact forwards caller metadata to inner DataParts and prevents mimeType spoofing."""
+    surface = Surface(
+        id="meta_surface",
+        root=Card(id="root", title="Meta", children=(Text(id="note", text="hello"),)),
+        data_model={"ok": True},
+    )
+    artifact = a2ui_artifact(
+        surface,
+        artifact_id="art-meta",
+        metadata={"mimeType": "text/html", "traceId": "trace-42", "surfaceVersion": 2},
+    )
+    assert artifact.metadata == {
+        "mimeType": A2UI_MIME_TYPE,
+        "traceId": "trace-42",
+        "surfaceVersion": 2,
+    }
+    assert len(artifact.parts) == 3
+    for part in artifact.parts:
+        assert part.media_type == A2UI_MIME_TYPE
+        assert part.metadata == {
+            "mimeType": A2UI_MIME_TYPE,
+            "traceId": "trace-42",
+            "surfaceVersion": 2,
+        }

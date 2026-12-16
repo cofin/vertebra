@@ -127,11 +127,12 @@ class ProcedureRegistry:
         return cast("Self", cls._instance)
 
     def __init__(self) -> None:
-        if self._initialized:
-            return
-        self._procedures = {}
-        self._version = 0
-        self._initialized = True
+        with self._lock:
+            if self._initialized:
+                return
+            self._procedures = {}
+            self._version = 0
+            self._initialized = True
 
     def register(self, info: ProcedureInfo) -> None:
         """Register a ProcedureInfo entry by unique procedure name."""
@@ -153,20 +154,23 @@ class ProcedureRegistry:
 
     def get(self, name: str) -> ProcedureInfo | None:
         """Look up a registered ProcedureInfo by name."""
-        return self._procedures.get(name)
+        with self._lock:
+            return self._procedures.get(name)
 
     def get_all(self) -> dict[str, ProcedureInfo]:
         """Return a shallow copy of all registered procedures."""
-        return dict(self._procedures)
+        with self._lock:
+            return dict(self._procedures)
 
     def get_version(self) -> str:
         """Compute a deterministic 16-char SHA-256 fingerprint of registered procedure signatures."""
-        parts: list[str] = []
-        for name in sorted(self._procedures):
-            proc = self._procedures[name]
-            param_sig = ",".join(f"{p.name}:{p.type_node.to_typescript()}" for p in proc.params.values())
-            parts.append(f"{name}({param_sig})->{proc.return_type.to_typescript()}")
-        return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+        with self._lock:
+            parts: list[str] = []
+            for name in sorted(self._procedures):
+                proc = self._procedures[name]
+                param_sig = ",".join(f"{p.name}:{p.type_node.to_typescript()}" for p in proc.params.values())
+                parts.append(f"{name}({param_sig})->{proc.return_type.to_typescript()}")
+            return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
 
     def clear(self) -> None:
         """Clear all registered procedures."""
@@ -175,10 +179,12 @@ class ProcedureRegistry:
             self._version += 1
 
     def __len__(self) -> int:
-        return len(self._procedures)
+        with self._lock:
+            return len(self._procedures)
 
     def __contains__(self, name: str) -> bool:
-        return name in self._procedures
+        with self._lock:
+            return name in self._procedures
 
 
 def get_procedure_registry() -> ProcedureRegistry:

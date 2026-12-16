@@ -1,10 +1,13 @@
 """Standalone asynchronous PEP 249 DB-API 2.0 connection and module."""
 
-from collections.abc import Mapping, Sequence
-from typing import Any, Protocol
+import inspect
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
+from typing import Any, Protocol, Self, cast
 
 from vertebra.db.dbapi._sync import (
     InterfaceError,
+    ProgrammingError,
     _BaseDBAPIConnection,
     _BaseDBAPIModule,
     _connect_error,
@@ -58,9 +61,159 @@ class AsyncSQLDriverProtocol(Protocol):
         """Roll back the active asynchronous transaction."""
         ...
 
+    async def __aenter__(self) -> Self:
+        """Enter asynchronous connection context."""
+        self._require_open()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Exit asynchronous connection context, committing or rolling back transaction."""
+        if exc_type is not None:
+            await self.rollback()
+        else:
+            await self.commit()
+
     async def close(self) -> None:
         """Close the underlying asynchronous driver."""
         ...
+
+
+class _DeferredBeginAsyncCursor:
+    """Async PEP 249 cursor wrapper deferring ``begin()`` and native cursor construction until execution."""
+
+    __slots__ = ("_arraysize", "_closed", "_conn", "_cursor", "_factory")
+
+    def __init__(self, conn: "AsyncDBAPIConnection", factory: Callable[..., Any]) -> None:
+        self._conn = conn
+        self._factory = factory
+        self._cursor: Any = None
+        self._closed = False
+        self._arraysize = 1
+
+    @property
+    def description(self) -> Any:
+        """Return column descriptions from the underlying cursor, or ``None`` before execution."""
+        return self._cursor.description if self._cursor is not None else None
+
+    @property
+    def rowcount(self) -> int:
+        """Return affected or fetched row count from the underlying cursor, or ``-1``."""
+        return int(self._cursor.rowcount) if self._cursor is not None else -1
+
+    @property
+    def lastrowid(self) -> Any:
+        """Return last inserted row ID from the underlying cursor, or ``None``."""
+        return getattr(self._cursor, "lastrowid", None) if self._cursor is not None else None
+
+    @property
+    def arraysize(self) -> int:
+        """Return the cursor fetch array size."""
+        return int(self._cursor.arraysize) if self._cursor is not None else self._arraysize
+
+    @arraysize.setter
+    def arraysize(self, value: int) -> None:
+        """Set the cursor fetch array size."""
+        self._arraysize = value
+        if self._cursor is not None:
+            self._cursor.arraysize = value
+
+    @property
+    def closed(self) -> bool:
+        """Return whether this cursor has been closed."""
+        return self._closed or bool(getattr(self._cursor, "closed", False))
+
+    def __getattr__(self, name: str) -> Any:
+        if self._cursor is not None:
+            return getattr(self._cursor, name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    async def _ensure_cursor(self) -> Any:
+        if self._closed:
+            raise InterfaceError("Cannot operate on a closed cursor.")
+        if self._conn.closed:
+            raise InterfaceError("Cannot operate on a closed connection.")
+        if not self._conn.autocommit and not self._conn._in_transaction:
+            await self._conn.begin()
+        if self._cursor is None:
+            raw = self._factory()
+            if inspect.isawaitable(raw):
+                raw = await raw
+            if self._arraysize != 1 and hasattr(raw, "arraysize"):
+                raw.arraysize = self._arraysize
+            self._cursor = raw
+        return self._cursor
+
+    async def execute(
+        self,
+        operation: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | str | None = None,
+    ) -> Any:
+        """Begin a transaction if inactive, construct the native cursor, and execute ``operation``."""
+        cursor = await self._ensure_cursor()
+        if parameters is None:
+            return await cursor.execute(operation)
+        return await cursor.execute(operation, parameters)
+
+    async def executemany(
+        self,
+        operation: str,
+        seq_of_parameters: Sequence[Any],
+    ) -> Any:
+        """Begin a transaction if inactive, construct the native cursor, and execute ``operation`` across sets."""
+        cursor = await self._ensure_cursor()
+        return await cursor.executemany(operation, seq_of_parameters)
+
+    async def fetchone(self) -> Any:
+        """Fetch the next row from the underlying cursor, or ``None`` if unexecuted."""
+        if self._closed:
+            raise InterfaceError("Cannot operate on a closed cursor.")
+        if self._cursor is None:
+            return None
+        return await self._cursor.fetchone()
+
+    async def fetchmany(self, size: int | None = None) -> list[Any]:
+        """Fetch up to ``size`` rows from the underlying cursor."""
+        if self._closed:
+            raise InterfaceError("Cannot operate on a closed cursor.")
+        if self._cursor is None:
+            if size is not None and size < 0:
+                raise ProgrammingError("fetchmany size must be >= 0")
+            return []
+        if size is not None:
+            return list(await self._cursor.fetchmany(size))
+        return list(await self._cursor.fetchmany())
+
+    async def fetchall(self) -> list[Any]:
+        """Fetch all remaining rows from the underlying cursor."""
+        if self._closed:
+            raise InterfaceError("Cannot operate on a closed cursor.")
+        if self._cursor is None:
+            return []
+        return list(await self._cursor.fetchall())
+
+    async def close(self) -> None:
+        """Close the underlying cursor if created and mark this wrapper closed."""
+        if not self._closed:
+            self._closed = True
+            if self._cursor is not None:
+                res = self._cursor.close()
+                if inspect.isawaitable(res):
+                    await res
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> Any:
+        row = await self.fetchone()
+        if row is None:
+            raise StopAsyncIteration
+        return row
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        await self.close()
 
 
 class AsyncDBAPIConnection(_BaseDBAPIConnection[AsyncSQLDriverProtocol]):
@@ -144,6 +297,24 @@ class AsyncDBAPIConnection(_BaseDBAPIConnection[AsyncSQLDriverProtocol]):
                 await self._driver.rollback()
         finally:
             self._in_transaction = False
+
+    def _begin_routed_cursor(self, *args: Any, **kwargs: Any) -> _DeferredBeginAsyncCursor:
+        """Return a deferred-begin async cursor wrapper synchronously for begin-routed dialects."""
+        base_factory = cast("Callable[..., Any]", self._driver_cursor)
+        factory = partial(base_factory, *args, **kwargs) if (args or kwargs) else base_factory
+        return _DeferredBeginAsyncCursor(self, factory)
+
+    async def __aenter__(self) -> Self:
+        """Enter asynchronous connection context."""
+        self._require_open()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Exit asynchronous connection context, committing or rolling back transaction."""
+        if exc_type is not None:
+            await self.rollback()
+        else:
+            await self.commit()
 
     async def close(self) -> None:
         """Close the asynchronous driver connection."""

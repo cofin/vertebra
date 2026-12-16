@@ -1,5 +1,6 @@
 """Tests for Tauri SPA target validation/export, lockfile-aware executor, and Vite lifecycle improvements."""
 
+import os
 import re
 import shutil
 import sys
@@ -23,7 +24,8 @@ from vertebra.build import (
     resolve_tauri_target,
     validate_tauri_dev_url,
 )
-from vertebra.build._vite import DevServerProcess
+from vertebra.build._vite import DevServerProcess, run_vite_build
+from vertebra.build.executor import build_node_path_env
 from vertebra.utils.serializers import decode_json, encode_json
 
 
@@ -500,3 +502,165 @@ def test_executor_detects_package_json_package_manager_under_frontend_root(
 
     target_dir = fe_root if pass_frontend_root_directly else tmp_path
     assert detect_package_manager(target_dir) == "pnpm"
+
+
+@pytest.mark.parametrize(
+    ("create_node_modules", "use_pyproject_frontend", "pass_frontend_root_directly", "caller_node_path", "extra_env"),
+    [
+        (False, False, True, None, None),
+        (False, True, False, None, {"BROWSER": "none", "PORT": "5173"}),
+        (True, False, True, None, None),
+        (True, True, False, None, None),
+        (True, True, True, "existing", None),
+        (True, True, False, "duplicate_and_extra", {"BROWSER": "none", "PORT": "5173"}),
+    ],
+)
+def test_build_node_path_env_resolves_frontend_root_and_preserves_caller_node_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    create_node_modules: bool,
+    use_pyproject_frontend: bool,
+    pass_frontend_root_directly: bool,
+    caller_node_path: str | None,
+    extra_env: dict[str, str] | None,
+) -> None:
+    """build_node_path_env resolves frontend_root, deduplicates NODE_PATH, and merges extra_env."""
+    fe_root = tmp_path / "frontend" if use_pyproject_frontend else tmp_path
+    fe_root.mkdir(parents=True, exist_ok=True)
+    if use_pyproject_frontend:
+        (tmp_path / "pyproject.toml").write_text('[tool.vertebra]\nfrontend_root = "frontend"\n', encoding="utf-8")
+
+    expected_node_modules = (fe_root / "node_modules").resolve()
+    if create_node_modules:
+        expected_node_modules.mkdir(parents=True, exist_ok=True)
+
+    extra_a = str((tmp_path / "caller-a").resolve())
+    extra_b = str((tmp_path / "caller-b").resolve())
+    if caller_node_path == "existing":
+        monkeypatch.setenv("NODE_PATH", os.pathsep.join([extra_a, extra_b]))
+    elif caller_node_path == "duplicate_and_extra":
+        monkeypatch.setenv("NODE_PATH", os.pathsep.join([extra_a, str(expected_node_modules), extra_b, ""]))
+    else:
+        monkeypatch.delenv("NODE_PATH", raising=False)
+
+    env_before = os.environ.get("NODE_PATH")
+    target_dir = fe_root if pass_frontend_root_directly else tmp_path
+    result = build_node_path_env(target_dir, extra_env=extra_env)
+
+    assert os.environ.get("NODE_PATH") == env_before
+
+    if not create_node_modules and extra_env is None:
+        assert result is None
+        return
+
+    assert result is not None
+    if create_node_modules:
+        entries = result["NODE_PATH"].split(os.pathsep)
+        expected_entries = [str(expected_node_modules)]
+        if caller_node_path is not None:
+            expected_entries.extend([extra_a, extra_b])
+        assert entries == expected_entries
+    else:
+        assert "NODE_PATH" not in result
+
+    if extra_env is not None:
+        for key, value in extra_env.items():
+            assert result[key] == value
+
+
+def test_build_node_path_env_uses_base_env_without_mutating_caller_mapping(tmp_path: Path) -> None:
+    """build_node_path_env copies base_env rather than mutating it or falling back to os.environ."""
+    (tmp_path / "node_modules").mkdir()
+    base: dict[str, str] = {"CUSTOM_VAR": "1", "NODE_PATH": "/opt/shared"}
+
+    result = build_node_path_env(tmp_path, extra_env={"PORT": "4173"}, base_env=base)
+
+    assert result == {
+        "CUSTOM_VAR": "1",
+        "NODE_PATH": os.pathsep.join([str((tmp_path / "node_modules").resolve()), "/opt/shared"]),
+        "PORT": "4173",
+    }
+    assert base == {"CUSTOM_VAR": "1", "NODE_PATH": "/opt/shared"}
+
+
+@pytest.mark.parametrize("has_node_modules", [True, False])
+@pytest.mark.parametrize("pass_frontend_root_directly", [False, True])
+def test_vite_runners_propagate_node_path_and_runtime_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    has_node_modules: bool,
+    pass_frontend_root_directly: bool,
+) -> None:
+    """DevServerProcess.start and run_vite_build pass build_node_path_env to subprocesses."""
+    fe_root = tmp_path / "frontend"
+    fe_root.mkdir()
+    (tmp_path / "pyproject.toml").write_text('[tool.vertebra]\nfrontend_root = "frontend"\n', encoding="utf-8")
+
+    env_dump = tmp_path / "captured-env.json"
+    ready_marker = tmp_path / "ready.txt"
+    script_body = (
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        f"with open({str(env_dump)!r}, 'w', encoding='utf-8') as fh:\n"
+        "    json.dump(dict(os.environ), fh)\n"
+        "if len(sys.argv) > 1 and sys.argv[1] == 'build':\n"
+        "    sys.exit(0)\n"
+        f"with open({str(ready_marker)!r}, 'w', encoding='utf-8') as fh:\n"
+        "    fh.write('ready')\n"
+        "sys.stdin.read()\n"
+    )
+
+    if has_node_modules:
+        bin_dir = fe_root / "node_modules" / ".bin"
+        bin_dir.mkdir(parents=True)
+        fake_vite = bin_dir / "vite"
+    else:
+        fallback_bin = tmp_path / "fallback-bin"
+        fallback_bin.mkdir()
+        fake_vite = fallback_bin / "vite"
+        monkeypatch.setenv("PATH", os.pathsep.join([str(fallback_bin), os.environ.get("PATH", "")]))
+
+    fake_vite.write_text(script_body, encoding="utf-8")
+    fake_vite.chmod(0o755)
+
+    caller_extra = str((tmp_path / "caller-node-modules").resolve())
+    monkeypatch.setenv("NODE_PATH", caller_extra)
+    target_dir = fe_root if pass_frontend_root_directly else tmp_path
+
+    run_vite_build(target_dir)
+    build_env = decode_json(env_dump.read_text(encoding="utf-8"))
+    if has_node_modules:
+        assert build_env["NODE_PATH"].split(os.pathsep) == [
+            str((fe_root / "node_modules").resolve()),
+            caller_extra,
+        ]
+    else:
+        assert build_env["NODE_PATH"] == caller_extra
+
+    env_dump.unlink()
+
+    def _wait_marker(_self: DevServerProcess, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if ready_marker.is_file():
+                return True
+            time.sleep(0.02)
+        return False
+
+    monkeypatch.setattr(DevServerProcess, "_wait_for_ready", _wait_marker)
+    dev_server = DevServerProcess(target_dir, 5173)
+    dev_server.start()
+    try:
+        dev_env = decode_json(env_dump.read_text(encoding="utf-8"))
+        assert dev_env["BROWSER"] == "none"
+        assert dev_env["PORT"] == "5173"
+        if has_node_modules:
+            assert dev_env["NODE_PATH"].split(os.pathsep) == [
+                str((fe_root / "node_modules").resolve()),
+                caller_extra,
+            ]
+        else:
+            assert dev_env["NODE_PATH"] == caller_extra
+    finally:
+        dev_server.stop()
+    assert os.environ.get("NODE_PATH") == caller_extra

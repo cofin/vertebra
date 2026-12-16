@@ -163,6 +163,15 @@ const reactRuntime = vi.hoisted(() => {
       };
       return [slot.value as T, setter];
     },
+    useEffect(effect: () => (() => void) | undefined, deps?: readonly unknown[]): void {
+      const idx = hookIndex++;
+      const existing = activeSlots[idx];
+      if (!existing || !deps || depsChanged(existing.deps, deps)) {
+        existing?.cleanup?.();
+        const cleanup = effect();
+        activeSlots[idx] = { value: effect, deps, cleanup: typeof cleanup === "function" ? cleanup : undefined };
+      }
+    },
     useSyncExternalStore<T>(
       subscribe: (onStoreChange: () => void) => () => void,
       getSnapshot: () => T,
@@ -218,6 +227,7 @@ vi.mock("react", () => ({
   useRef: reactRuntime.useRef,
   useCallback: reactRuntime.useCallback,
   useState: reactRuntime.useState,
+  useEffect: reactRuntime.useEffect,
   useSyncExternalStore: reactRuntime.useSyncExternalStore,
   use: reactRuntime.use,
 }));
@@ -518,6 +528,284 @@ describe("React adapter", () => {
         );
         expect(afterInvalidate.result.data).toEqual({ id: 2, refreshed: true });
         expect(mockFetch).toHaveBeenCalledTimes(4);
+      });
+    });
+  });
+
+  it("evicts oldest unused QueryCache entries beyond maxEntries and falls back to oldest active entry", () => {
+    expect(() => new reactAdapter.QueryCache({ maxEntries: 0 })).toThrow(RangeError);
+
+    const cache = new reactAdapter.QueryCache({ maxEntries: 2 });
+    const k1 = reactAdapter.QueryCache.stableKey("GET", "/one", undefined);
+    const k2 = reactAdapter.QueryCache.stableKey("GET", "/two", undefined);
+    const k3 = reactAdapter.QueryCache.stableKey("GET", "/three", undefined);
+    const k4 = reactAdapter.QueryCache.stableKey("GET", "/four", undefined);
+
+    cache.set(k1, 1);
+    cache.set(k2, 2);
+    expect(cache.get(k1, 5000)?.data).toBe(1);
+    cache.set(k3, 3);
+    expect(cache.get(k2, 5000)).toBeUndefined();
+    expect(cache.get(k1, 5000)?.data).toBe(1);
+    expect(cache.get(k3, 5000)?.data).toBe(3);
+
+    const unsub1 = cache.onKeyChange(k1, vi.fn());
+    cache.set(k4, 4);
+    expect(cache.get(k1, 5000)?.data).toBe(1);
+    expect(cache.get(k3, 5000)).toBeUndefined();
+    expect(cache.get(k4, 5000)?.data).toBe(4);
+
+    const unsub4 = cache.onKeyChange(k4, vi.fn());
+    cache.set(k2, 22);
+    expect(cache.get(k1, 5000)).toBeUndefined();
+    expect(cache.get(k4, 5000)?.data).toBe(4);
+    expect(cache.get(k2, 5000)?.data).toBe(22);
+
+    unsub1();
+    unsub4();
+  });
+
+  it("canonicalizes circular references, shared DAG objects, Maps, and Sets in stableKey", () => {
+    const circular: Record<string, unknown> = { a: 1 };
+    circular.self = circular;
+    const keyCircular = reactAdapter.QueryCache.stableKey("POST", "/graph", circular);
+    expect(keyCircular).toContain('"[Circular]"');
+
+    const shared = { x: 42 };
+    const dagKey1 = reactAdapter.QueryCache.stableKey("POST", "/dag", { left: shared, right: shared });
+    const dagKey2 = reactAdapter.QueryCache.stableKey("POST", "/dag", { right: { x: 42 }, left: { x: 42 } });
+    expect(dagKey1).toBe(dagKey2);
+
+    const m1 = new Map<string, unknown>([
+      ["b", new Set([3, 1, 2])],
+      ["a", { z: 2, y: 1 }],
+    ]);
+    const m2 = new Map<string, unknown>([
+      ["a", { y: 1, z: 2 }],
+      ["b", new Set([2, 3, 1])],
+    ]);
+    expect(reactAdapter.QueryCache.stableKey("POST", "/collections", m1)).toBe(
+      reactAdapter.QueryCache.stableKey("POST", "/collections", m2),
+    );
+    expect(reactAdapter.QueryCache.stableKey("POST", "/collections", m1)).not.toBe("POST:/collections:{}");
+  });
+
+  it("retains failed Suspense fetch until invalidate so rejecting fetcher does not loop", async () => {
+    const client = new (await import("../src/client/client")).HttpClient({
+      baseURL: "http://api.test",
+      retry: { maxAttempts: 0 },
+    });
+    const cache = new reactAdapter.QueryCache();
+    const ctx = reactAdapter.ClientContext as unknown as MockContext<typeof client | null>;
+    const cacheCtx = reactAdapter.QueryCacheContext as unknown as MockContext<reactAdapter.QueryCache>;
+    const mockFetch = vi.mocked(fetch);
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ message: "server error" }, 500))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }));
+
+    await withReactContext(ctx, client, async () => {
+      await withReactContext(cacheCtx, cache, async () => {
+        const firstRender = reactRuntime.createInstance();
+        let thrownPromise: Promise<unknown> | null = null;
+        try {
+          firstRender.run(() => reactAdapter.useQuery("GET", "/unstable"));
+        } catch (thrown: unknown) {
+          thrownPromise = thrown as Promise<unknown>;
+        }
+        expect(thrownPromise).toBeInstanceOf(Promise);
+        await thrownPromise?.catch(() => undefined);
+
+        const retryRender = reactRuntime.createInstance();
+        expect(() => retryRender.run(() => reactAdapter.useQuery("GET", "/unstable"))).toThrow("server error");
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+
+        cache.invalidate("GET:/unstable");
+        const recovered = await retryRender.renderWithSuspense(() =>
+          reactAdapter.useQuery<undefined, { ok: boolean }>("GET", "/unstable"),
+        );
+        expect(recovered.result.data).toEqual({ ok: true });
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+      });
+    });
+  });
+
+  it("stabilizes ClientProvider across inline config literals and closes HttpClient on replace and unmount", async () => {
+    const provider = reactRuntime.createInstance();
+    const element1 = provider.run(() =>
+      reactAdapter.ClientProvider({
+        config: { baseURL: "http://api.test", headers: { "X-Env": "dev", "X-Role": "admin" } },
+        children: null,
+      }),
+    ) as unknown as { props: { value: { close: () => void } } };
+    const client1 = element1.props.value;
+    const closeSpy1 = vi.spyOn(client1, "close");
+
+    const element2 = provider.run(() =>
+      reactAdapter.ClientProvider({
+        config: { headers: { "X-Role": "admin", "X-Env": "dev" }, baseURL: "http://api.test" },
+        children: null,
+      }),
+    ) as unknown as { props: { value: { close: () => void } } };
+    expect(element2.props.value).toBe(client1);
+    expect(closeSpy1).not.toHaveBeenCalled();
+
+    const element3 = provider.run(() =>
+      reactAdapter.ClientProvider({
+        config: { baseURL: "http://api2.test" },
+        children: null,
+      }),
+    ) as unknown as { props: { value: { close: () => void } } };
+    const client2 = element3.props.value;
+    expect(client2).not.toBe(client1);
+    expect(closeSpy1).toHaveBeenCalledTimes(1);
+
+    const closeSpy2 = vi.spyOn(client2, "close");
+    provider.reset();
+    expect(closeSpy2).toHaveBeenCalledTimes(1);
+  });
+
+  it("forwards ClientCallOptions in useQuery and aborts in-flight requests on unmount, key change, and external signal", async () => {
+    const client = new (await import("../src/client/client")).HttpClient({
+      baseURL: "http://api.test",
+      retry: { maxAttempts: 0 },
+    });
+    const cache = new reactAdapter.QueryCache();
+    const ctx = reactAdapter.ClientContext as unknown as MockContext<typeof client | null>;
+    const cacheCtx = reactAdapter.QueryCacheContext as unknown as MockContext<reactAdapter.QueryCache>;
+    const callSpy = vi.spyOn(client, "call");
+
+    await withReactContext(ctx, client, async () => {
+      await withReactContext(cacheCtx, cache, async () => {
+        const externalController = new AbortController();
+        const deferred1 = createDeferred<Response>();
+        const deferred2 = createDeferred<Response>();
+        const deferred3 = createDeferred<Response>();
+        vi.mocked(fetch)
+          .mockReturnValueOnce(deferred1.promise)
+          .mockReturnValueOnce(deferred2.promise)
+          .mockReturnValueOnce(deferred3.promise);
+
+        const instance = reactRuntime.createInstance();
+        expect(() =>
+          instance.run(() =>
+            reactAdapter.useQuery(
+              "GET",
+              "/items",
+              { page: 1 },
+              {
+                headers: { "X-Trace": "abc" },
+                timeout: 2500,
+                signal: externalController.signal,
+                requireBearer: false,
+                retry: false,
+                retryUnauthorized: false,
+              },
+            ),
+          ),
+        ).toThrow();
+
+        expect(callSpy).toHaveBeenLastCalledWith(
+          "GET",
+          "/items",
+          { page: 1 },
+          expect.objectContaining({
+            headers: { "X-Trace": "abc" },
+            timeout: 2500,
+            requireBearer: false,
+            retry: false,
+            retryUnauthorized: false,
+            signal: expect.any(AbortSignal),
+          }),
+        );
+        const signal1 = vi.mocked(fetch).mock.calls[0]?.[1]?.signal as AbortSignal;
+        expect(signal1.aborted).toBe(false);
+
+        externalController.abort("caller-cancelled");
+        expect(signal1.aborted).toBe(true);
+
+        expect(() => instance.run(() => reactAdapter.useQuery("GET", "/items", { page: 2 }))).toThrow();
+        const signal2 = vi.mocked(fetch).mock.calls[1]?.[1]?.signal as AbortSignal;
+        expect(signal2.aborted).toBe(false);
+
+        expect(() => instance.run(() => reactAdapter.useQuery("GET", "/items", { page: 3 }))).toThrow();
+        expect(signal2.aborted).toBe(true);
+
+        const signal3 = vi.mocked(fetch).mock.calls[2]?.[1]?.signal as AbortSignal;
+        expect(signal3.aborted).toBe(false);
+        instance.reset();
+        expect(signal3.aborted).toBe(true);
+      });
+    });
+  });
+
+  it("supports data, reset(), invalidatePattern, callbacks, and unmount safety in useMutation", async () => {
+    const client = new (await import("../src/client/client")).HttpClient({
+      baseURL: "http://api.test",
+      retry: { maxAttempts: 0 },
+    });
+    const cache = new reactAdapter.QueryCache();
+    const invalidateSpy = vi.spyOn(cache, "invalidate");
+    const ctx = reactAdapter.ClientContext as unknown as MockContext<typeof client | null>;
+    const cacheCtx = reactAdapter.QueryCacheContext as unknown as MockContext<reactAdapter.QueryCache>;
+
+    await withReactContext(ctx, client, async () => {
+      await withReactContext(cacheCtx, cache, async () => {
+        const onSuccess = vi.fn();
+        const onError = vi.fn();
+        const mutInstance = reactRuntime.createInstance();
+
+        vi.mocked(fetch)
+          .mockResolvedValueOnce(jsonResponse({ id: 10, ok: true }))
+          .mockResolvedValueOnce(jsonResponse({ message: "bad request" }, 400))
+          .mockResolvedValueOnce(jsonResponse({ id: 11 }));
+
+        const renderHook = (invalidatePattern: string | false = false) =>
+          mutInstance.run(() =>
+            reactAdapter.useMutation<{ name: string }, { id: number; ok?: boolean }>("POST", "/widgets", {
+              invalidatePattern,
+              headers: { "X-Mut": "1" },
+              onSuccess,
+              onError,
+            }),
+          );
+
+        const initial = renderHook(false);
+        expect(initial.data).toBeNull();
+        const created = await initial.mutate({ name: "Gear" });
+        expect(created).toEqual({ id: 10, ok: true });
+        expect(onSuccess).toHaveBeenCalledWith({ id: 10, ok: true });
+        expect(invalidateSpy).not.toHaveBeenCalled();
+        expect(vi.mocked(fetch).mock.calls[0]?.[1]).toEqual(
+          expect.objectContaining({
+            headers: expect.objectContaining({ "x-mut": "1" }),
+          }),
+        );
+
+        const afterSuccess = renderHook(false);
+        expect(afterSuccess.data).toEqual({ id: 10, ok: true });
+        afterSuccess.reset();
+        const afterReset = renderHook("GET:/widgets");
+        expect(afterReset.data).toBeNull();
+        expect(afterReset.error).toBeNull();
+
+        await expect(afterReset.mutate({ name: "Broken" })).rejects.toThrow("bad request");
+        expect(onError).toHaveBeenCalledTimes(1);
+        const afterError = renderHook("GET:/widgets");
+        expect(afterError.error).toBeInstanceOf(Error);
+
+        const deferred = createDeferred<Response>();
+        vi.mocked(fetch).mockReset().mockReturnValueOnce(deferred.promise);
+        const unmountedInstance = reactRuntime.createInstance();
+        const hook = unmountedInstance.run(() =>
+          reactAdapter.useMutation<{ name: string }, { id: number }>("POST", "/widgets", {
+            invalidatePattern: "GET:/widgets",
+          }),
+        );
+        const inFlight = hook.mutate({ name: "Late" });
+        unmountedInstance.reset();
+        deferred.resolve(jsonResponse({ id: 99 }));
+        await expect(inFlight).resolves.toEqual({ id: 99 });
+        expect(invalidateSpy).toHaveBeenCalledWith("GET:/widgets");
       });
     });
   });

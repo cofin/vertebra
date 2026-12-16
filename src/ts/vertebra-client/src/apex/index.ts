@@ -33,7 +33,7 @@ export interface ApexOfflineMutationEntry {
   mutationId: string;
   regionId: string;
   operation: ApexOfflineOperation;
-  hlcTimestamp: number;
+  hlcTimestamp: bigint | number;
   itemName?: string;
   value?: unknown;
   etag?: string;
@@ -43,7 +43,7 @@ export class ApexOfflineOutbox {
   private readonly maxCapacity: number;
   private readonly queue: ApexOfflineMutationEntry[] = [];
   private logicalCounter = 0;
-  private lastWallMs = 0;
+  private lastWallMs = 0n;
 
   constructor(maxCapacity = 512) {
     this.maxCapacity = Math.max(1, maxCapacity);
@@ -53,14 +53,18 @@ export class ApexOfflineOutbox {
     return this.queue.length;
   }
 
-  private nextHlc(nowMs = Date.now()): number {
-    if (nowMs > this.lastWallMs) {
-      this.lastWallMs = nowMs;
+  private nextHlc(nowMs = Date.now()): bigint {
+    const currentWallMs = BigInt(Math.trunc(nowMs));
+    if (currentWallMs > this.lastWallMs) {
+      this.lastWallMs = currentWallMs;
+      this.logicalCounter = 0;
+    } else if (this.logicalCounter >= 0xffff) {
+      this.lastWallMs += 1n;
       this.logicalCounter = 0;
     } else {
-      this.logicalCounter = Math.min(0xffff, this.logicalCounter + 1);
+      this.logicalCounter += 1;
     }
-    return this.lastWallMs * 65536 + this.logicalCounter;
+    return (this.lastWallMs << 16n) | BigInt(this.logicalCounter);
   }
 
   private pushEntry(entry: ApexOfflineMutationEntry, replaceIdx = -1): ApexOfflineMutationEntry {

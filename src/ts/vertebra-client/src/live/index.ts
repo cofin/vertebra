@@ -1,5 +1,6 @@
 import type { HttpClient } from "../client/client";
-import { ClientError } from "../client/errors";
+import { ClientError, TimeoutError } from "../client/errors";
+import { abortReason } from "../internal/abort";
 import { type WebSocketBinaryFrame, WebSocketClient, type WebSocketClientOptions } from "../websocket";
 
 export const StateOpcode = {
@@ -68,7 +69,7 @@ export class HybridLogicalClock {
       this.wallMs = clamped;
       this.logical = 0;
     } else {
-      this.logical = Math.min(0xffff, this.logical + 1);
+      this.advanceLogical(this.logical + 1);
     }
     return this.pack();
   }
@@ -80,14 +81,23 @@ export class HybridLogicalClock {
       this.wallMs = clamped;
       this.logical = 0;
     } else if (this.wallMs === remote.wallMs) {
-      this.logical = Math.min(0xffff, Math.max(this.logical, remote.logical) + 1);
+      this.advanceLogical(Math.max(this.logical, remote.logical) + 1);
     } else if (remote.wallMs > this.wallMs) {
       this.wallMs = remote.wallMs;
-      this.logical = Math.min(0xffff, remote.logical + 1);
+      this.advanceLogical(remote.logical + 1);
     } else {
-      this.logical = Math.min(0xffff, this.logical + 1);
+      this.advanceLogical(this.logical + 1);
     }
     return this.pack();
+  }
+
+  private advanceLogical(nextLogical: number): void {
+    if (nextLogical > 0xffff) {
+      this.wallMs = (this.wallMs + 1n) & HLC_WALL_MASK;
+      this.logical = 0;
+    } else {
+      this.logical = nextLogical;
+    }
   }
 }
 
@@ -116,7 +126,7 @@ export class OfflineDeltaQueue {
   }
 
   enqueue(delta: StateDeltaMessage): void {
-    if (delta.fieldId === undefined) {
+    if (delta.opcode === StateOpcode.ActionCall || delta.fieldId === undefined) {
       this.insert(String(this.sequence++), delta);
       return;
     }
@@ -172,6 +182,16 @@ export interface LiveStateTransportOptions
   codec: LiveStateTransportCodec;
   /** Browser ticket authentication. Omit this to use cookies or an injected native bearer connector. */
   ticket?: LiveStateTicketOptions;
+  /** Called when the LiveState transport connection state changes. */
+  onConnectionChange?: (connected: boolean) => void;
+  /** Called when the transport, decoder, or a state listener raises an error. */
+  onError?: (error: unknown) => void;
+}
+
+interface PendingActionCall {
+  resolve: (value: unknown) => void;
+  reject: (reason?: unknown) => void;
+  cleanup: () => void;
 }
 
 export class LiveStateClient<TState extends Record<string, unknown>> {
@@ -184,9 +204,16 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
   private readonly fieldIdToKey = new Map<number, keyof TState & string>();
   private readonly listeners = new Set<LiveStateListener<TState>>();
   private readonly offlineQueue: OfflineDeltaQueue;
+  private readonly pendingActions = new Map<bigint, PendingActionCall>();
+  private nextCallId = 1n;
   private connected = true;
   private readonly onSend?: (delta: StateDeltaMessage) => void;
-  private transport: { socket: WebSocketClient; codec: LiveStateTransportCodec } | null = null;
+  private readonly onError?: (error: unknown) => void;
+  private transport: {
+    socket: WebSocketClient;
+    codec: LiveStateTransportCodec;
+    onError?: (error: unknown) => void;
+  } | null = null;
   private syncMarks: bigint[] = [];
 
   constructor(
@@ -195,6 +222,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     options?: {
       connected?: boolean;
       onSend?: (delta: StateDeltaMessage) => void;
+      onError?: (error: unknown) => void;
       /** Upper bound on deltas held while offline. Defaults to 256. */
       maxOfflineDeltas?: number;
     },
@@ -205,6 +233,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     this.state = { ...initialState };
     this.connected = options?.connected ?? true;
     this.onSend = options?.onSend;
+    this.onError = options?.onError;
     for (const key of Object.keys(initialState)) {
       this.fieldIdFor(key);
     }
@@ -212,6 +241,10 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
 
   getSnapshot(): Readonly<TState> {
     return this.state;
+  }
+
+  isConnected(): boolean {
+    return this.connected;
   }
 
   get pendingOfflineCount(): number {
@@ -228,7 +261,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
   /** Connect directly to a binary LiveState room. The returned cleanup cancels pending authentication and retries. */
   connectTransport(options: LiveStateTransportOptions): () => void {
     if (this.transport !== null) throw new TypeError("A LiveState transport is already attached");
-    const { url, topic, codec, ticket, ...socketOptions } = options;
+    const { url, topic, codec, ticket, onConnectionChange, onError, ...socketOptions } = options;
     if (!topic.trim()) throw new TypeError("LiveState transport requires a room topic");
     if (ticket && socketOptions.getAccessToken) {
       throw new TypeError("Choose browser ticket or native bearer authentication for the LiveState transport");
@@ -237,13 +270,15 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     if (ticket && ticketOrigin) validateTicketPath(ticket.path, ticketOrigin);
     const socket = new WebSocketClient(url, {
       ...socketOptions,
+      onError,
       authOrigin: ticketOrigin ?? socketOptions.authOrigin,
       getAuthTicket: ticket ? (signal) => requestTicket(ticket, topic, signal) : undefined,
       onBinaryMessage: (frame) => {
         let delta: StateDeltaMessage | null;
         try {
           delta = codec.decode(frame);
-        } catch {
+        } catch (error: unknown) {
+          onError?.(error);
           return;
         }
         if (delta?.opcode === StateOpcode.SyncResponse) {
@@ -258,17 +293,30 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
         this.syncMarks = [];
         this.setConnected(connected);
         if (connected) this.requestSync();
+        try {
+          onConnectionChange?.(connected);
+        } catch (error: unknown) {
+          onError?.(error);
+        }
       },
     });
-    this.transport = { socket, codec };
+    this.transport = { socket, codec, onError };
     this.setConnected(false);
     socket.connect();
     return () => {
       if (this.transport?.socket !== socket) return;
+      const wasConnected = this.connected;
       this.transport = null;
       this.syncMarks = [];
       this.setConnected(false);
       socket.close();
+      if (wasConnected) {
+        try {
+          onConnectionChange?.(false);
+        } catch (error: unknown) {
+          onError?.(error);
+        }
+      }
     };
   }
 
@@ -342,9 +390,112 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     return deltas;
   }
 
+  deleteField<K extends keyof TState & string>(key: K, nowMs?: bigint): StateDeltaMessage {
+    const fieldId = this.fieldIdFor(key);
+    const ts = this.hlc.tick(nowMs);
+    this.fieldTimestamps.set(fieldId, ts);
+    const changed = Object.hasOwn(this.state, key);
+    if (changed) {
+      const next: Record<string, unknown> = { ...this.state };
+      delete next[key];
+      this.state = next as TState;
+    }
+    const delta: StateDeltaMessage = {
+      opcode: StateOpcode.FieldDelete,
+      stateId: this.stateId,
+      fieldId,
+      timestampNs: ts,
+    };
+    if (this.connected) {
+      this.sendDelta(delta);
+    } else {
+      this.offlineQueue.enqueue(delta);
+    }
+    if (changed) this.notify();
+    return delta;
+  }
+
+  callAction<TResult = unknown>(
+    action: string,
+    payload?: unknown,
+    options?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<TResult> {
+    if (options?.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) {
+      return Promise.reject(new TypeError("LiveState action timeout must be finite and positive"));
+    }
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      return Promise.reject(abortReason(signal));
+    }
+    const callId = this.nextCallId++;
+    const delta: StateDeltaMessage = {
+      opcode: StateOpcode.ActionCall,
+      stateId: this.stateId,
+      fieldId: fnv1aFieldId(action),
+      callId,
+      value: payload,
+    };
+    return new Promise<TResult>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let onAbort: (() => void) | undefined;
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (onAbort && signal) {
+          signal.removeEventListener("abort", onAbort);
+          onAbort = undefined;
+        }
+      };
+      this.pendingActions.set(callId, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        cleanup,
+      });
+      if (options?.timeoutMs !== undefined) {
+        const timeoutMs = options.timeoutMs;
+        timer = setTimeout(() => {
+          const pending = this.pendingActions.get(callId);
+          if (!pending) return;
+          this.pendingActions.delete(callId);
+          pending.cleanup();
+          pending.reject(new TimeoutError(`LiveState action '${action}' timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }
+      if (signal) {
+        onAbort = () => {
+          const pending = this.pendingActions.get(callId);
+          if (!pending) return;
+          this.pendingActions.delete(callId);
+          pending.cleanup();
+          pending.reject(abortReason(signal));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      try {
+        if (this.connected) {
+          this.sendDelta(delta);
+        } else {
+          this.offlineQueue.enqueue(delta);
+        }
+      } catch (error: unknown) {
+        const pending = this.pendingActions.get(callId);
+        if (pending) {
+          this.pendingActions.delete(callId);
+          pending.cleanup();
+          pending.reject(error);
+        }
+      }
+    });
+  }
+
   applyServerDelta(delta: StateDeltaMessage): boolean {
     if (delta.stateId !== this.stateId) {
       return false;
+    }
+    if (delta.opcode === StateOpcode.ActionResult) {
+      return this.handleActionResult(delta);
     }
     if (delta.opcode === StateOpcode.BatchPatch) {
       return this.applyBatchPatch(delta);
@@ -367,6 +518,10 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
 
     for (const delta of deltas) {
       if (delta.stateId !== this.stateId) continue;
+      if (delta.opcode === StateOpcode.ActionResult) {
+        if (this.handleActionResult(delta)) acceptedCount++;
+        continue;
+      }
       if (delta.opcode === StateOpcode.SyncResponse) {
         if (next !== null) {
           this.state = next as TState;
@@ -447,10 +602,32 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     return fieldId;
   }
 
+  private handleActionResult(delta: StateDeltaMessage): boolean {
+    if (delta.callId === undefined) {
+      return false;
+    }
+    const pending = this.pendingActions.get(delta.callId);
+    if (!pending) {
+      return false;
+    }
+    this.pendingActions.delete(delta.callId);
+    pending.cleanup();
+    const failure = extractActionError(delta.value);
+    if (failure !== undefined) {
+      pending.reject(failure);
+    } else {
+      pending.resolve(delta.value);
+    }
+    return true;
+  }
+
   private applySingleDeltaToDraft(
     delta: StateDeltaMessage,
     next: Record<string, unknown> | null,
   ): { accepted: boolean; next: Record<string, unknown> | null } {
+    if (delta.opcode === StateOpcode.ObjectReplace && delta.fieldId === undefined) {
+      return this.applyWholeObjectReplaceToDraft(delta, next);
+    }
     const isSet = delta.opcode === StateOpcode.FieldSet || delta.opcode === StateOpcode.ObjectReplace;
     if (
       !(isSet || delta.opcode === StateOpcode.FieldDelete) ||
@@ -484,6 +661,38 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     const draft = next ?? { ...base };
     delete draft[key];
     return { accepted: true, next: draft };
+  }
+
+  private applyWholeObjectReplaceToDraft(
+    delta: StateDeltaMessage,
+    next: Record<string, unknown> | null,
+  ): { accepted: boolean; next: Record<string, unknown> | null } {
+    const { timestampNs, value } = delta;
+    if (timestampNs === undefined || !isFieldRecord(value)) {
+      return { accepted: false, next };
+    }
+    let maxFieldTimestamp = 0n;
+    for (const ts of this.fieldTimestamps.values()) {
+      if (ts > maxFieldTimestamp) maxFieldTimestamp = ts;
+    }
+    if (timestampNs < maxFieldTimestamp) {
+      return { accepted: false, next };
+    }
+    this.hlc.receive(timestampNs);
+    for (const fieldId of this.fieldIdToKey.keys()) {
+      this.fieldTimestamps.set(fieldId, timestampNs);
+    }
+    const base: Record<string, unknown> = next ?? this.state;
+    const keys = Object.keys(value);
+    let differs = keys.length !== countOwnKeys(base);
+    for (const key of keys) {
+      const fieldId = this.fieldIdFor(key);
+      this.fieldTimestamps.set(fieldId, timestampNs);
+      if (!differs && (!Object.is(base[key], value[key]) || !Object.hasOwn(base, key))) {
+        differs = true;
+      }
+    }
+    return { accepted: true, next: differs ? { ...value } : next };
   }
 
   private applyBatchPatchToDraft(
@@ -560,10 +769,50 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
 
   private notify(): void {
     const snapshot = this.getSnapshot();
+    const onError = this.transport?.onError ?? this.onError;
     for (const listener of this.listeners) {
-      listener(snapshot);
+      try {
+        listener(snapshot);
+      } catch (error: unknown) {
+        onError?.(error);
+      }
     }
   }
+}
+
+function extractActionError(value: unknown): unknown {
+  if (value instanceof Error) {
+    return value;
+  }
+  if (!isFieldRecord(value)) {
+    return undefined;
+  }
+  const errorValue = value.error;
+  if (errorValue !== undefined && errorValue !== null && errorValue !== false) {
+    if (errorValue instanceof Error) {
+      return errorValue;
+    }
+    const status = typeof value.status === "number" ? value.status : undefined;
+    if (typeof errorValue === "string") {
+      return new ClientError(errorValue, status);
+    }
+    if (isFieldRecord(errorValue) && typeof errorValue.message === "string") {
+      const nestedStatus = typeof errorValue.status === "number" ? errorValue.status : status;
+      return new ClientError(errorValue.message, nestedStatus);
+    }
+    return new ClientError(String(errorValue), status);
+  }
+  if (value.ok === false) {
+    const status = typeof value.status === "number" ? value.status : undefined;
+    const message =
+      typeof value.message === "string"
+        ? value.message
+        : typeof value.detail === "string"
+          ? value.detail
+          : "LiveState action failed";
+    return new ClientError(message, status);
+  }
+  return undefined;
 }
 
 function countOwnKeys(record: Record<string, unknown>): number {

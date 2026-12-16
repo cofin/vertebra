@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyString};
 use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
 use vertebra_db::lease_guard::LeaseGuard;
 use vertebra_db::oracle::OracleSessionAttrs;
@@ -12,6 +12,7 @@ use vertebra_db::py_async::{
 };
 use vertebra_db::py_broker::next_shm_name;
 
+use super::worker::{normalize_transaction_priority, validate_sessionless_txid};
 use super::{
     ORACLE_COMPLETION_DRAINER_ATTR, OracleWorkerHandle, WorkerCommand, WorkerPipelineStepOutcome,
     WorkerReply, build_raw_oracle_options, extract_bind_args, extract_bind_seq,
@@ -126,11 +127,83 @@ fn reply_to_query_result(py: Python<'_>, reply: WorkerReply) -> PyResult<OracleQ
     }
 }
 
+fn extract_sessionless_txid(
+    py: Python<'_>,
+    transaction_id: Option<&Bound<'_, PyAny>>,
+    required: bool,
+) -> PyResult<Option<Vec<u8>>> {
+    let Some(obj) = transaction_id else {
+        if required {
+            return Err(OracleError::Config(
+                "Oracle sessionless transaction_id is required".to_owned(),
+            )
+            .to_py_err(py));
+        }
+        return Ok(None);
+    };
+    if obj.is_none() {
+        if required {
+            return Err(OracleError::Config(
+                "Oracle sessionless transaction_id is required".to_owned(),
+            )
+            .to_py_err(py));
+        }
+        return Ok(None);
+    }
+    let bytes = if obj.is_instance_of::<PyBytes>() {
+        obj.extract::<Vec<u8>>()?
+    } else if obj.is_instance_of::<PyString>() {
+        obj.extract::<String>()?.into_bytes()
+    } else {
+        return Err(OracleError::Config(
+            "Oracle sessionless transaction_id must be a string or bytes".to_owned(),
+        )
+        .to_py_err(py));
+    };
+    validate_sessionless_txid(&bytes).map_err(|e| e.to_py_err(py))?;
+    Ok(Some(bytes))
+}
+
+fn validate_sessionless_timeout(py: Python<'_>, timeout: i64, is_resume: bool) -> PyResult<u32> {
+    let min_val = if is_resume { 0 } else { 1 };
+    if timeout < min_val {
+        return Err(OracleError::Config(
+            "Oracle sessionless timeout must be positive (nonnegative on resume)".to_owned(),
+        )
+        .to_py_err(py));
+    }
+    u32::try_from(timeout).map_err(|_| {
+        OracleError::Config("Oracle sessionless timeout exceeds u32 range".to_owned()).to_py_err(py)
+    })
+}
+
+fn validate_transaction_priority_arg(
+    py: Python<'_>,
+    priority: &Bound<'_, PyAny>,
+) -> PyResult<String> {
+    let raw = if priority.is_instance_of::<PyString>() {
+        priority.extract::<String>()?
+    } else if let Ok(name_attr) = priority.getattr("name")
+        && name_attr.is_instance_of::<PyString>()
+    {
+        name_attr.extract::<String>()?
+    } else {
+        return Err(OracleError::Config(
+            "Oracle transaction priority must be DEFAULT, LOW, MEDIUM, or HIGH".to_owned(),
+        )
+        .to_py_err(py));
+    };
+    normalize_transaction_priority(&raw)
+        .map(str::to_owned)
+        .map_err(|e| e.to_py_err(py))
+}
+
 macro_rules! impl_oracle_client_pymethods {
     (
         $client:ident,
         cursor = $cursor:ident,
         unit_ret = $unit_ret:ty,
+        bytes_ret = $bytes_ret:ty,
         single_ret = $single_ret:ty,
         pipeline_ret = $pipeline_ret:ty,
         single_calls = [ $( $sc_name:ident => $sc_shape:path ),* $(,)? ],
@@ -500,6 +573,65 @@ macro_rules! impl_oracle_client_pymethods {
                 self.dispatch_unit(py, WorkerCommand::RollbackToSavepoint(name))
             }
 
+            #[pyo3(signature = (transaction_id=None, *, timeout=60, defer_round_trip=true))]
+            pub fn begin_sessionless_transaction(
+                &self,
+                py: Python<'_>,
+                transaction_id: Option<&Bound<'_, PyAny>>,
+                timeout: i64,
+                defer_round_trip: bool,
+            ) -> PyResult<$bytes_ret> {
+                let txid = extract_sessionless_txid(py, transaction_id, false)?;
+                let resolved_timeout = validate_sessionless_timeout(py, timeout, false)?;
+                self.dispatch_bytes(
+                    py,
+                    WorkerCommand::BeginSessionless {
+                        txid,
+                        timeout: resolved_timeout,
+                        defer_round_trip,
+                    },
+                )
+            }
+
+            #[pyo3(signature = (transaction_id, *, timeout=60, defer_round_trip=true))]
+            pub fn resume_sessionless_transaction(
+                &self,
+                py: Python<'_>,
+                transaction_id: &Bound<'_, PyAny>,
+                timeout: i64,
+                defer_round_trip: bool,
+            ) -> PyResult<$bytes_ret> {
+                let txid = extract_sessionless_txid(py, Some(transaction_id), true)?
+                    .ok_or_else(|| {
+                        OracleError::Config(
+                            "Oracle sessionless transaction_id is required".to_owned(),
+                        )
+                        .to_py_err(py)
+                    })?;
+                let resolved_timeout = validate_sessionless_timeout(py, timeout, true)?;
+                self.dispatch_bytes(
+                    py,
+                    WorkerCommand::ResumeSessionless {
+                        txid,
+                        timeout: resolved_timeout,
+                        defer_round_trip,
+                    },
+                )
+            }
+
+            pub fn suspend_sessionless_transaction(&self, py: Python<'_>) -> PyResult<$unit_ret> {
+                self.dispatch_unit(py, WorkerCommand::SuspendSessionless)
+            }
+
+            pub fn set_transaction_priority(
+                &self,
+                py: Python<'_>,
+                priority: &Bound<'_, PyAny>,
+            ) -> PyResult<$unit_ret> {
+                let normalized = validate_transaction_priority_arg(py, priority)?;
+                self.dispatch_unit(py, WorkerCommand::SetTransactionPriority(normalized))
+            }
+
             #[pyo3(signature = (operations, *, continue_on_error=false))]
             pub fn run_pipeline(
                 &self,
@@ -537,6 +669,17 @@ impl SyncOracleClient {
             .map_err(|e| e.to_py_err(py))
     }
 
+    fn dispatch_bytes(&self, py: Python<'_>, cmd: WorkerCommand) -> PyResult<Py<PyBytes>> {
+        let worker = Arc::clone(&self.worker);
+        let reply = py
+            .detach(|| worker.dispatch_sync(cmd))
+            .map_err(|e| e.to_py_err(py))?;
+        match reply {
+            WorkerReply::Bytes(bytes) => Ok(PyBytes::new(py, &bytes).unbind()),
+            _ => Ok(PyBytes::new(py, &[]).unbind()),
+        }
+    }
+
     fn single_call(
         &self,
         py: Python<'_>,
@@ -572,6 +715,7 @@ impl_oracle_client_pymethods!(
     SyncOracleClient,
     cursor = SyncOracleCursor,
     unit_ret = (),
+    bytes_ret = Py<PyBytes>,
     single_ret = Py<PyAny>,
     pipeline_ret = Vec<OraclePipelineOutcome>,
     single_calls = [
@@ -597,6 +741,7 @@ impl_oracle_client_pymethods!(
             out_binds=None,
             fetch_decimals=false,
             enable_lowercase_column_names=None,
+            suspend_on_success=false,
         ))]
         pub fn execute(
             &self,
@@ -606,6 +751,7 @@ impl_oracle_client_pymethods!(
             out_binds: Option<&Bound<'_, PyAny>>,
             fetch_decimals: bool,
             enable_lowercase_column_names: Option<bool>,
+            suspend_on_success: bool,
         ) -> PyResult<OracleQueryResult> {
             let bind_args = extract_bind_args(params).map_err(|e| e.to_py_err(py))?;
             let out_spec = extract_out_bind_spec(out_binds).map_err(|e| e.to_py_err(py))?;
@@ -620,6 +766,7 @@ impl_oracle_client_pymethods!(
                         out_binds: out_spec,
                         fetch_decimals,
                         lowercase_column_names: lowercase,
+                        suspend_on_success,
                     })
                 })
                 .map_err(|e| e.to_py_err(py))?;
@@ -859,6 +1006,14 @@ impl AsyncOracleClient {
         self.worker.dispatch_async(py, cmd, |py, _| Ok(py.None()))
     }
 
+    fn dispatch_bytes(&self, py: Python<'_>, cmd: WorkerCommand) -> PyResult<TaskAwaitable> {
+        self.worker
+            .dispatch_async(py, cmd, |py, reply| match reply {
+                WorkerReply::Bytes(bytes) => Ok(PyBytes::new(py, &bytes).into_any().unbind()),
+                _ => Ok(PyBytes::new(py, &[]).into_any().unbind()),
+            })
+    }
+
     fn single_call(
         &self,
         py: Python<'_>,
@@ -894,6 +1049,7 @@ impl_oracle_client_pymethods!(
     AsyncOracleClient,
     cursor = AsyncOracleCursor,
     unit_ret = TaskAwaitable,
+    bytes_ret = TaskAwaitable,
     single_ret = TaskAwaitable,
     pipeline_ret = TaskAwaitable,
     single_calls = [
@@ -924,6 +1080,7 @@ impl_oracle_client_pymethods!(
             out_binds=None,
             fetch_decimals=false,
             enable_lowercase_column_names=None,
+            suspend_on_success=false,
         ))]
         pub fn execute(
             &self,
@@ -933,6 +1090,7 @@ impl_oracle_client_pymethods!(
             out_binds: Option<&Bound<'_, PyAny>>,
             fetch_decimals: bool,
             enable_lowercase_column_names: Option<bool>,
+            suspend_on_success: bool,
         ) -> PyResult<TaskAwaitable> {
             let bind_args = extract_bind_args(params).map_err(|e| e.to_py_err(py))?;
             let out_spec = extract_out_bind_spec(out_binds).map_err(|e| e.to_py_err(py))?;
@@ -946,6 +1104,7 @@ impl_oracle_client_pymethods!(
                     out_binds: out_spec,
                     fetch_decimals,
                     lowercase_column_names: lowercase,
+                    suspend_on_success,
                 },
                 |py, reply| {
                     let qres = reply_to_query_result(py, reply)?;

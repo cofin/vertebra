@@ -106,3 +106,50 @@ def test_sqlite_driver_open_in_memory_and_loose_config_coercion(
     bad = SQLiteConfig(mmap_size=cast("Any", "not-an-int"))
     with pytest.raises(ValueError, match="invalid literal for int"):
         driver_cls(bad)
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_path", "expect_shared_pool_key"),
+    [
+        pytest.param(
+            "sqlite:///file:mem_shared?mode=memory&cache=shared",
+            "file:mem_shared?mode=memory&cache=shared",
+            True,
+            id="named_file_shared_memory",
+        ),
+        pytest.param(
+            "sqlite:///file::memory:?cache=shared",
+            "file::memory:?cache=shared",
+            True,
+            id="colon_memory_shared",
+        ),
+        pytest.param(
+            "sqlite:///?mode=memory&cache=shared",
+            "file::memory:?mode=memory&cache=shared",
+            True,
+            id="bare_query_shared_memory",
+        ),
+        pytest.param(
+            "sqlite:///mem_bare?mode=memory&cache=shared",
+            "file:mem_bare?mode=memory&cache=shared",
+            True,
+            id="bare_name_shared_memory",
+        ),
+        pytest.param(
+            "sqlite:///file:mem_iso?mode=memory",
+            "file:mem_iso?mode=memory",
+            False,
+            id="isolated_memory_uri",
+        ),
+    ],
+)
+def test_sqlite_config_shared_in_memory_uri_parsing(
+    url: str,
+    expected_path: str,
+    expect_shared_pool_key: bool,
+) -> None:
+    """Parse shared and isolated in-memory SQLite URIs into normalized config paths and pool keys."""
+    cfg = SQLiteConfig.from_url(url)
+    assert cfg.path == expected_path
+    assert cfg.is_in_memory is True
+    assert (cfg.pool_key() is not None) is expect_shared_pool_key

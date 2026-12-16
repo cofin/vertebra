@@ -23,6 +23,7 @@ from vertebra.db import (
     InterfaceError,
     NotSupportedError,
     OperationalError,
+    ProgrammingError,
 )
 from vertebra.db.adapters.postgres.types import (
     PG_UNCHANGED_TOAST,
@@ -83,15 +84,32 @@ def _pg_text_row_description(columns: list[tuple[str, int]]) -> bytes:
     return _pg_frame(b"T", bytes(out))
 
 
-def _pg_data_row(cells: list[str | None]) -> bytes:
-    """Encode a PostgreSQL DataRow ('D') frame using text cells and -1 for NULL."""
+def _pg_data_row(
+    cells: list[str | None],
+    columns: list[tuple[str, int]] | None = None,
+    result_formats: list[int] | None = None,
+) -> bytes:
+    """Encode a PostgreSQL DataRow ('D') frame honoring binary bool/int4 when requested."""
     out = bytearray(struct.pack("!h", len(cells)))
-    for cell in cells:
+    for idx, cell in enumerate(cells):
         if cell is None:
             out.extend(struct.pack("!i", -1))
+            continue
+        fmt = 0
+        if result_formats:
+            fmt = (
+                result_formats[0]
+                if len(result_formats) == 1
+                else (result_formats[idx] if idx < len(result_formats) else 0)
+            )
+        oid = columns[idx][1] if columns and idx < len(columns) else 25
+        if fmt == 1 and oid == 16:
+            raw = b"\x01" if cell.lower() in ("t", "true", "1") else b"\x00"
+        elif fmt == 1 and oid == 23:
+            raw = struct.pack("!i", int(cell))
         else:
             raw = cell.encode("utf-8")
-            out.extend(struct.pack("!i", len(raw)) + raw)
+        out.extend(struct.pack("!i", len(raw)) + raw)
     return _pg_frame(b"D", bytes(out))
 
 
@@ -104,19 +122,22 @@ def _pg_extended_select(
     has_describe_stmt: bool = True,
     has_describe_portal: bool = False,
     has_close_portal: bool = False,
+    param_oids: list[int] | None = None,
+    result_formats: list[int] | None = None,
 ) -> bytes:
     """Encode ParseComplete/ParameterDescription/RowDescription/BindComplete/DataRow/CommandComplete/CloseComplete/ReadyForQuery."""
     out = bytearray()
     if has_parse:
         out.extend(_pg_frame(b"1", b""))
     if has_describe_stmt:
-        out.extend(_pg_frame(b"t", struct.pack("!hi", 1, 25)))
+        oids = [25] if param_oids is None else param_oids
+        out.extend(_pg_frame(b"t", struct.pack(f"!h{len(oids)}i", len(oids), *oids)))
         out.extend(_pg_text_row_description(columns))
     out.extend(_pg_frame(b"2", b""))
     if has_describe_portal:
         out.extend(_pg_text_row_description(columns))
     for row in rows:
-        out.extend(_pg_data_row(row))
+        out.extend(_pg_data_row(row, columns=columns, result_formats=result_formats))
     out.extend(_pg_frame(b"C", tag.encode("utf-8") + b"\x00"))
     if has_close_portal:
         out.extend(_pg_frame(b"3", b""))
@@ -265,6 +286,15 @@ class _ReplicationPeerSpec:
     restart_lsn: str = "1/100"
     confirmed_flush_lsn: str = "1/200"
     active: str = "f"
+    slot_exists: bool = True
+    slot_type: str = "logical"
+    slot_plugin: str = "pgoutput"
+    slot_database: str | None = None
+    slot_active_sequence: list[str] = field(default_factory=list)
+    pub_exists: bool = True
+    create_slot_error: tuple[str, str] | None = None
+    drop_slot_error: tuple[str, str] | None = None
+    ddl_error: tuple[str, str] | None = None
     pub_rows: list[list[str | None]] = field(
         default_factory=lambda: [["vtb_pub", "f", "t", "t", "t", "f", "f", "public", "items", None, None]]
     )
@@ -292,6 +322,8 @@ class _ReplicationSession:
         self._ack_waiters: list[tuple[asyncio.AbstractEventLoop, int, asyncio.Event]] = []
         self._close_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         self.simple_queries: list[str] = []
+        self.extended_queries: list[tuple[str, list[str | bool | None]]] = []
+        self.prepared_sql: dict[str, str] = {}
         self.standby_acks: list[int] = []
         self.saw_copy_done = False
 
@@ -601,14 +633,50 @@ class _ScriptedReplicationServer:
             with contextlib.suppress(OSError):
                 conn.close()
 
+    @staticmethod
+    def _parse_bind_params(body: bytes, param_oids: list[int]) -> tuple[list[str | bool | None], list[int]]:
+        """Decode binary or text parameter payloads and result formats from a Bind ('B') frame."""
+        portal_end = body.index(b"\x00")
+        stmt_end = body.index(b"\x00", portal_end + 1)
+        pos = stmt_end + 1
+        (fmt_count,) = struct.unpack_from("!h", body, pos)
+        pos += 2
+        formats = list(struct.unpack_from(f"!{fmt_count}h", body, pos))
+        pos += 2 * fmt_count
+        (param_count,) = struct.unpack_from("!h", body, pos)
+        pos += 2
+        values: list[str | bool | None] = []
+        for idx in range(param_count):
+            (val_len,) = struct.unpack_from("!i", body, pos)
+            pos += 4
+            if val_len < 0:
+                values.append(None)
+                continue
+            raw = body[pos : pos + val_len]
+            pos += val_len
+            fmt = formats[0] if len(formats) == 1 else (formats[idx] if idx < len(formats) else 0)
+            oid = param_oids[idx] if idx < len(param_oids) else 25
+            if oid == 16:
+                if fmt == 1:
+                    values.append(raw != b"\x00")
+                else:
+                    values.append(raw.decode("utf-8", errors="replace").lower() in ("t", "true", "1"))
+            else:
+                values.append(raw.decode("utf-8", errors="replace"))
+        (res_fmt_count,) = struct.unpack_from("!h", body, pos)
+        pos += 2
+        result_formats = list(struct.unpack_from(f"!{res_fmt_count}h", body, pos))
+        return values, result_formats
+
     def _handle_extended(
         self,
         sess: _ReplicationSession,
         spec: _ReplicationPeerSpec,
         frames: list[tuple[bytes, bytes]],
     ) -> None:
-        """Respond to pg_replication_slots, pg_publication, and custom-type preload extended queries."""
+        """Respond to pg_replication_slots, pg_publication, DDL function calls, and custom-type preload queries."""
         sql = ""
+        bind_body: bytes | None = None
         has_parse = False
         has_describe_stmt = False
         has_describe_portal = False
@@ -617,8 +685,17 @@ class _ScriptedReplicationServer:
             if tag == b"P":
                 has_parse = True
                 stmt_end = body.index(b"\x00")
+                stmt_name = body[:stmt_end].decode("utf-8", errors="replace")
                 sql_end = body.index(b"\x00", stmt_end + 1)
                 sql = body[stmt_end + 1 : sql_end].decode("utf-8", errors="replace")
+                sess.prepared_sql[stmt_name] = sql
+            elif tag == b"B":
+                bind_body = body
+                if not sql:
+                    portal_end = body.index(b"\x00")
+                    stmt_end = body.index(b"\x00", portal_end + 1)
+                    stmt_name = body[portal_end + 1 : stmt_end].decode("utf-8", errors="replace")
+                    sql = sess.prepared_sql.get(stmt_name, "")
             elif tag == b"D" and body[:1] == b"S":
                 has_describe_stmt = True
             elif tag == b"D" and body[:1] == b"P":
@@ -626,31 +703,129 @@ class _ScriptedReplicationServer:
             elif tag == b"C" and body[:1] == b"P":
                 has_close_portal = True
 
+        param_oids = [25]
+        if "pg_create_logical_replication_slot" in sql:
+            param_oids = [19, 19, 16]
+        elif "pg_drop_replication_slot" in sql:
+            param_oids = [19]
+
+        params, result_formats = self._parse_bind_params(bind_body, param_oids) if bind_body is not None else ([], [])
+        with sess._state_lock:
+            sess.extended_queries.append((sql, params))
+
+        if "pg_create_logical_replication_slot" in sql:
+            if spec.create_slot_error is not None:
+                code, msg = spec.create_slot_error
+                out = bytearray()
+                if has_parse:
+                    out.extend(_pg_frame(b"1", b""))
+                if has_describe_stmt:
+                    out.extend(_pg_frame(b"t", struct.pack("!hiii", 3, 19, 19, 16)))
+                    out.extend(_pg_text_row_description([("slot_name", 25), ("lsn", 25)]))
+                out.extend(_pg_frame(b"2", b""))
+                out.extend(_pg_error("ERROR", code, msg))
+                out.extend(_pg_frame(b"Z", b"I"))
+                sess.send_raw(bytes(out))
+                return
+            slot_val = str(params[0]) if params else spec.slot_name
+            sess.send_raw(
+                _pg_extended_select(
+                    [("slot_name", 25), ("lsn", 25)],
+                    [[slot_val, "1/300"]],
+                    has_parse=has_parse,
+                    has_describe_stmt=has_describe_stmt,
+                    has_describe_portal=has_describe_portal,
+                    has_close_portal=has_close_portal,
+                    param_oids=param_oids,
+                    result_formats=result_formats,
+                )
+            )
+            return
+
+        if "pg_drop_replication_slot" in sql:
+            if spec.drop_slot_error is not None:
+                code, msg = spec.drop_slot_error
+                out = bytearray()
+                if has_parse:
+                    out.extend(_pg_frame(b"1", b""))
+                if has_describe_stmt:
+                    out.extend(_pg_frame(b"t", struct.pack("!hi", 1, 19)))
+                    out.extend(_pg_text_row_description([("drop", 23)]))
+                out.extend(_pg_frame(b"2", b""))
+                out.extend(_pg_error("ERROR", code, msg))
+                out.extend(_pg_frame(b"Z", b"I"))
+                sess.send_raw(bytes(out))
+                return
+            sess.send_raw(
+                _pg_extended_select(
+                    [("drop", 23)],
+                    [["1"]],
+                    has_parse=has_parse,
+                    has_describe_stmt=has_describe_stmt,
+                    has_describe_portal=has_describe_portal,
+                    has_close_portal=has_close_portal,
+                    param_oids=param_oids,
+                    result_formats=result_formats,
+                )
+            )
+            return
+
         rows: list[list[str | None]]
         if "pg_replication_slots" in sql:
-            cols = [
-                ("current_database", 19),
-                ("database", 19),
-                ("slot_type", 25),
-                ("plugin", 19),
-                ("active", 16),
-                ("restart_lsn", 25),
-                ("confirmed_flush_lsn", 25),
-                ("wal_status", 25),
-            ]
-            rows = [
-                [
-                    spec.database,
-                    spec.database,
-                    "logical",
-                    "pgoutput",
-                    spec.active,
-                    spec.restart_lsn,
-                    spec.confirmed_flush_lsn,
-                    "reserved",
+            with sess._state_lock:
+                active_val = spec.slot_active_sequence.pop(0) if spec.slot_active_sequence else spec.active
+            if "restart_lsn" in sql:
+                cols = [
+                    ("current_database", 19),
+                    ("database", 19),
+                    ("slot_type", 25),
+                    ("plugin", 19),
+                    ("active", 16),
+                    ("restart_lsn", 25),
+                    ("confirmed_flush_lsn", 25),
+                    ("wal_status", 25),
                 ]
-            ]
-        elif "puballtables" in sql:
+                rows = (
+                    [
+                        [
+                            spec.database,
+                            spec.slot_database if spec.slot_database is not None else spec.database,
+                            spec.slot_type,
+                            spec.slot_plugin,
+                            active_val,
+                            spec.restart_lsn,
+                            spec.confirmed_flush_lsn,
+                            "reserved",
+                        ]
+                    ]
+                    if spec.slot_exists
+                    else []
+                )
+            elif "current_database" in sql:
+                cols = [
+                    ("current_database", 19),
+                    ("database", 19),
+                    ("slot_type", 25),
+                    ("plugin", 19),
+                    ("active", 16),
+                ]
+                rows = (
+                    [
+                        [
+                            spec.database,
+                            spec.slot_database if spec.slot_database is not None else spec.database,
+                            spec.slot_type,
+                            spec.slot_plugin,
+                            active_val,
+                        ]
+                    ]
+                    if spec.slot_exists
+                    else []
+                )
+            else:
+                cols = [("active", 16)]
+                rows = [[active_val]] if spec.slot_exists else []
+        elif "pubinsert" in sql:
             cols = [
                 ("pubname", 19),
                 ("puballtables", 16),
@@ -665,6 +840,9 @@ class _ScriptedReplicationServer:
                 ("rowfilter", 25),
             ]
             rows = spec.pub_rows
+        elif "pg_publication_tables" not in sql and "pg_publication" in sql:
+            cols = [("puballtables", 16)]
+            rows = [["t"]] if spec.pub_exists else []
         else:
             cols = [
                 ("oid", 26),
@@ -694,6 +872,8 @@ class _ScriptedReplicationServer:
                 has_describe_stmt=has_describe_stmt,
                 has_describe_portal=has_describe_portal,
                 has_close_portal=has_close_portal,
+                param_oids=param_oids,
+                result_formats=result_formats,
             )
         )
 
@@ -703,7 +883,7 @@ class _ScriptedReplicationServer:
         spec: _ReplicationPeerSpec,
         sql: str,
     ) -> None:
-        """Respond to IDENTIFY_SYSTEM or START_REPLICATION simple queries."""
+        """Respond to IDENTIFY_SYSTEM, START_REPLICATION, or publication DDL simple queries."""
         if sql == "IDENTIFY_SYSTEM":
             if spec.hang_before_identify_reply is not None:
                 spec.hang_before_identify_reply.wait(timeout=3.0)
@@ -727,6 +907,14 @@ class _ScriptedReplicationServer:
             for chunk in spec.wal_chunks:
                 out.extend(chunk)
             sess.send_raw(bytes(out))
+            return
+        if sql.startswith(("CREATE PUBLICATION", "DROP PUBLICATION")):
+            if spec.ddl_error is not None:
+                code, msg = spec.ddl_error
+                sess.send_raw(_pg_error("ERROR", code, msg) + _pg_frame(b"Z", b"I"))
+                return
+            tag = "CREATE PUBLICATION" if sql.startswith("CREATE PUBLICATION") else "DROP PUBLICATION"
+            sess.send_raw(_pg_frame(b"C", tag.encode("utf-8") + b"\x00") + _pg_frame(b"Z", b"I"))
 
 
 @contextlib.contextmanager
@@ -1217,3 +1405,432 @@ def test_replication_error_propagates_as_operational_error() -> None:
 
         asyncio.run(_run())
         assert srv.wait_for_live_connections(0, timeout=2.0)
+
+
+@pytest.mark.parametrize("bad_ident", ("", "a" * 64, "bad\x00ident", "bad\nident"))
+def test_replication_ddl_rejects_invalid_identifiers_before_dial(bad_ident: str) -> None:
+    """Reject invalid slot, plugin, publication, and qualified table identifiers before opening any TCP socket."""
+    with _running_repl_server() as srv:
+
+        async def _run() -> None:
+            client = AsyncPostgresClient(
+                host="127.0.0.1",
+                port=srv.port,
+                user="postgres",
+                database="appdb",
+                sslmode="disable",
+                channel_binding="disable",
+            )
+            try:
+                with pytest.raises(DataError):
+                    await AsyncPostgresReplication.create_replication_slot(client, bad_ident)
+                with pytest.raises(DataError):
+                    await AsyncPostgresReplication.create_replication_slot(client, "vtb_slot", plugin=bad_ident)
+                with pytest.raises(DataError):
+                    await AsyncPostgresReplication.drop_replication_slot(client, bad_ident)
+                with pytest.raises(DataError):
+                    await AsyncPostgresReplication.create_publication(client, bad_ident, all_tables=True)
+                with pytest.raises(DataError):
+                    await AsyncPostgresReplication.drop_publication(client, bad_ident)
+            finally:
+                await client.close()
+
+        asyncio.run(_run())
+        assert srv.accept_count == 0
+
+
+@pytest.mark.parametrize(
+    "bad_table",
+    (
+        "",
+        ".items",
+        "public.",
+        ".",
+        "a.b.c",
+        "pub\x00.items",
+        "public.it\nems",
+        "a" * 64,
+        f"{'a' * 64}.items",
+        f"public.{'a' * 64}",
+    ),
+)
+def test_create_publication_rejects_invalid_qualified_tables_before_dial(bad_table: str) -> None:
+    """Reject empty, NUL, control, over-63-byte, and multi-dot qualified table names before dialing."""
+    with _running_repl_server() as srv:
+
+        async def _run() -> None:
+            cfg = {
+                "host": "127.0.0.1",
+                "port": srv.port,
+                "user": "postgres",
+                "database": "appdb",
+                "sslmode": "disable",
+                "channel_binding": "disable",
+            }
+            with pytest.raises(DataError):
+                await AsyncPostgresReplication.create_publication(cfg, "vtb_pub", tables=[bad_table])
+
+        asyncio.run(_run())
+        assert srv.accept_count == 0
+
+
+def test_replication_ddl_pre_dial_option_and_pooler_validations() -> None:
+    """Reject closed clients, non-session poolers, bad config objects, and invalid publication options before I/O."""
+    with _running_repl_server() as srv:
+        no_loop_client = AsyncPostgresClient(
+            host="127.0.0.1",
+            port=srv.port,
+            user="postgres",
+            database="appdb",
+            sslmode="disable",
+            channel_binding="disable",
+        )
+        with pytest.raises(RuntimeError):
+            AsyncPostgresReplication.create_replication_slot(no_loop_client, "vtb_slot")
+        with pytest.raises(RuntimeError):
+            AsyncPostgresReplication.drop_replication_slot(no_loop_client, "vtb_slot")
+        with pytest.raises(RuntimeError):
+            AsyncPostgresReplication.create_publication(no_loop_client, "vtb_pub", all_tables=True)
+        with pytest.raises(RuntimeError):
+            AsyncPostgresReplication.drop_publication(no_loop_client, "vtb_pub")
+        assert srv.accept_count == 0
+
+        async def _run() -> None:
+            closed_client = AsyncPostgresClient(
+                host="127.0.0.1",
+                port=srv.port,
+                user="postgres",
+                database="appdb",
+                sslmode="disable",
+                channel_binding="disable",
+            )
+            await closed_client.close()
+            with pytest.raises(InterfaceError):
+                await AsyncPostgresReplication.create_replication_slot(closed_client, "vtb_slot")
+            with pytest.raises(InterfaceError):
+                await AsyncPostgresReplication.drop_replication_slot(closed_client, "vtb_slot")
+            with pytest.raises(InterfaceError):
+                await AsyncPostgresReplication.create_publication(closed_client, "vtb_pub", all_tables=True)
+            with pytest.raises(InterfaceError):
+                await AsyncPostgresReplication.drop_publication(closed_client, "vtb_pub")
+
+            with pytest.raises(TypeError):
+                await AsyncPostgresReplication.create_replication_slot(cast("Any", 123), "vtb_slot")
+            with pytest.raises(ValueError):
+                await AsyncPostgresReplication.create_replication_slot(
+                    {
+                        "host": "127.0.0.1",
+                        "port": srv.port,
+                        "user": "postgres",
+                        "database": "appdb",
+                        "unknown_opt": True,
+                    },
+                    "vtb_slot",
+                )
+
+            base_cfg = {
+                "host": "127.0.0.1",
+                "port": srv.port,
+                "user": "postgres",
+                "database": "appdb",
+                "sslmode": "disable",
+                "channel_binding": "disable",
+            }
+            with pytest.raises(ValueError):
+                await AsyncPostgresReplication.create_publication(
+                    base_cfg, "vtb_pub", tables=["public.items"], all_tables=True
+                )
+            with pytest.raises(ValueError):
+                await AsyncPostgresReplication.create_publication(base_cfg, "vtb_pub", tables=None, all_tables=False)
+            with pytest.raises(ValueError):
+                await AsyncPostgresReplication.create_publication(base_cfg, "vtb_pub", tables=[], all_tables=False)
+            with pytest.raises(TypeError):
+                await AsyncPostgresReplication.create_publication(
+                    base_cfg, "vtb_pub", tables=cast("Any", "public.items")
+                )
+
+            for mode, exc_cls in (
+                ("transaction", NotSupportedError),
+                ("statement", NotSupportedError),
+                ("auto", InterfaceError),
+            ):
+                bad_cfg = {**base_cfg, "pooler_mode": mode}
+                with pytest.raises(exc_cls):
+                    await AsyncPostgresReplication.create_replication_slot(bad_cfg, "vtb_slot")
+                with pytest.raises(exc_cls):
+                    await AsyncPostgresReplication.drop_replication_slot(bad_cfg, "vtb_slot")
+                with pytest.raises(exc_cls):
+                    await AsyncPostgresReplication.create_publication(bad_cfg, "vtb_pub", all_tables=True)
+                with pytest.raises(exc_cls):
+                    await AsyncPostgresReplication.drop_publication(bad_cfg, "vtb_pub")
+
+        asyncio.run(_run())
+        assert srv.accept_count == 0
+
+
+@pytest.mark.parametrize(
+    ("temporary", "if_not_exists", "slot_exists", "plugin", "slot_plugin", "expect_create", "expect_exc"),
+    (
+        (False, False, False, "pgoutput", "pgoutput", True, None),
+        (True, False, False, "test_decoding", "test_decoding", True, None),
+        (False, True, False, "pgoutput", "pgoutput", True, None),
+        (True, True, True, "pgoutput", "pgoutput", False, None),
+        (False, True, True, "pgoutput", "test_decoding", False, OperationalError),
+    ),
+)
+def test_create_replication_slot_wire_lifecycle(
+    temporary: bool,
+    if_not_exists: bool,
+    slot_exists: bool,
+    plugin: str,
+    slot_plugin: str,
+    expect_create: bool,
+    expect_exc: type[BaseException] | None,
+) -> None:
+    """Verify create_replication_slot sends pg_create_logical_replication_slot($1, $2, $3) and honors if_not_exists."""
+
+    def _factory(_idx: int, _params: dict[str, str]) -> _ReplicationPeerSpec:
+        return _ReplicationPeerSpec(slot_exists=slot_exists, slot_plugin=slot_plugin)
+
+    with _running_repl_server(_factory) as srv:
+
+        async def _run() -> None:
+            client = AsyncPostgresClient(
+                host="127.0.0.1",
+                port=srv.port,
+                user="postgres",
+                database="appdb",
+                sslmode="disable",
+                channel_binding="disable",
+            )
+            try:
+                if expect_exc is not None:
+                    with pytest.raises(expect_exc):
+                        await AsyncPostgresReplication.create_replication_slot(
+                            client,
+                            "vtb_slot",
+                            plugin=plugin,
+                            temporary=temporary,
+                            if_not_exists=if_not_exists,
+                        )
+                else:
+                    await AsyncPostgresReplication.create_replication_slot(
+                        client,
+                        "vtb_slot",
+                        plugin=plugin,
+                        temporary=temporary,
+                        if_not_exists=if_not_exists,
+                    )
+            finally:
+                await client.close()
+
+        asyncio.run(_run())
+        assert srv.accept_count == 1
+        sess = srv.session(0)
+        create_calls = [
+            (sql, params) for sql, params in sess.extended_queries if "pg_create_logical_replication_slot" in sql
+        ]
+        if expect_create:
+            assert len(create_calls) == 1
+            assert create_calls[0][1] == ["vtb_slot", plugin, temporary]
+        else:
+            assert create_calls == []
+        assert srv.wait_for_live_connections(0, timeout=2.0)
+
+
+@pytest.mark.parametrize(
+    ("if_exists", "wait", "slot_exists", "active_seq", "expect_drop", "expect_exc"),
+    (
+        (False, False, True, ["f"], True, None),
+        (True, False, False, [], False, None),
+        (True, False, True, ["f"], True, None),
+        (True, False, True, ["t"], False, OperationalError),
+        (True, True, True, ["t", "t", "f"], True, None),
+    ),
+)
+def test_drop_replication_slot_wire_lifecycle(
+    if_exists: bool,
+    wait: bool,
+    slot_exists: bool,
+    active_seq: list[str],
+    expect_drop: bool,
+    expect_exc: type[BaseException] | None,
+) -> None:
+    """Verify drop_replication_slot honors if_exists, active-slot failure, and wait polling."""
+
+    def _factory(_idx: int, _params: dict[str, str]) -> _ReplicationPeerSpec:
+        return _ReplicationPeerSpec(
+            slot_exists=slot_exists,
+            slot_active_sequence=list(active_seq),
+        )
+
+    with _running_repl_server(_factory) as srv:
+
+        async def _run() -> None:
+            cfg = {
+                "host": "127.0.0.1",
+                "port": srv.port,
+                "user": "postgres",
+                "database": "appdb",
+                "sslmode": "disable",
+                "channel_binding": "disable",
+            }
+            if expect_exc is not None:
+                with pytest.raises(expect_exc):
+                    await AsyncPostgresReplication.drop_replication_slot(
+                        cfg, "vtb_slot", if_exists=if_exists, wait=wait
+                    )
+            else:
+                await AsyncPostgresReplication.drop_replication_slot(cfg, "vtb_slot", if_exists=if_exists, wait=wait)
+
+        asyncio.run(_run())
+        assert srv.accept_count == 1
+        sess = srv.session(0)
+        drop_calls = [(sql, params) for sql, params in sess.extended_queries if "pg_drop_replication_slot" in sql]
+        if expect_drop:
+            assert len(drop_calls) == 1
+            assert drop_calls[0][1] == ["vtb_slot"]
+        else:
+            assert drop_calls == []
+        assert srv.wait_for_live_connections(0, timeout=2.0)
+
+
+@pytest.mark.parametrize(
+    ("tables", "all_tables", "if_not_exists", "pub_exists", "expected_sql"),
+    (
+        (
+            ["public.items", "events"],
+            False,
+            False,
+            False,
+            'CREATE PUBLICATION "vtb_pub" FOR TABLE "public"."items", "events"',
+        ),
+        (
+            None,
+            True,
+            False,
+            False,
+            'CREATE PUBLICATION "vtb_pub" FOR ALL TABLES',
+        ),
+        (
+            ["public.items"],
+            False,
+            True,
+            False,
+            'CREATE PUBLICATION "vtb_pub" FOR TABLE "public"."items"',
+        ),
+        (
+            ["public.items"],
+            False,
+            True,
+            True,
+            None,
+        ),
+    ),
+)
+def test_create_publication_wire_lifecycle(
+    tables: list[str] | None,
+    all_tables: bool,
+    if_not_exists: bool,
+    pub_exists: bool,
+    expected_sql: str | None,
+) -> None:
+    """Verify create_publication emits quoted DDL and skips creation when if_not_exists finds pg_publication."""
+
+    def _factory(_idx: int, _params: dict[str, str]) -> _ReplicationPeerSpec:
+        return _ReplicationPeerSpec(pub_exists=pub_exists)
+
+    with _running_repl_server(_factory) as srv:
+
+        async def _run() -> None:
+            client = AsyncPostgresClient(
+                host="127.0.0.1",
+                port=srv.port,
+                user="postgres",
+                database="appdb",
+                sslmode="disable",
+                channel_binding="disable",
+            )
+            try:
+                await AsyncPostgresReplication.create_publication(
+                    client,
+                    "vtb_pub",
+                    tables=tables,
+                    all_tables=all_tables,
+                    if_not_exists=if_not_exists,
+                )
+            finally:
+                await client.close()
+
+        asyncio.run(_run())
+        assert srv.accept_count == 1
+        sess = srv.session(0)
+        if expected_sql is None:
+            assert sess.simple_queries == []
+            assert any("pg_publication" in sql for sql, _ in sess.extended_queries)
+        else:
+            assert sess.simple_queries == [expected_sql]
+        assert srv.wait_for_live_connections(0, timeout=2.0)
+
+
+@pytest.mark.parametrize(
+    ("if_exists", "cascade", "expected_sql"),
+    (
+        (False, False, 'DROP PUBLICATION "vtb_pub"'),
+        (True, False, 'DROP PUBLICATION IF EXISTS "vtb_pub"'),
+        (False, True, 'DROP PUBLICATION "vtb_pub" CASCADE'),
+        (True, True, 'DROP PUBLICATION IF EXISTS "vtb_pub" CASCADE'),
+    ),
+)
+def test_drop_publication_wire_lifecycle(
+    if_exists: bool,
+    cascade: bool,
+    expected_sql: str,
+) -> None:
+    """Verify drop_publication emits DROP PUBLICATION [IF EXISTS] <quoted> [CASCADE] and propagates server errors."""
+    with _running_repl_server() as srv:
+
+        async def _run() -> None:
+            cfg = {
+                "host": "127.0.0.1",
+                "port": srv.port,
+                "user": "postgres",
+                "database": "appdb",
+                "sslmode": "disable",
+                "channel_binding": "disable",
+            }
+            await AsyncPostgresReplication.drop_publication(
+                cfg,
+                "vtb_pub",
+                if_exists=if_exists,
+                cascade=cascade,
+            )
+
+        asyncio.run(_run())
+        assert srv.accept_count == 1
+        assert srv.session(0).simple_queries == [expected_sql]
+        assert srv.wait_for_live_connections(0, timeout=2.0)
+
+    def _err_factory(_idx: int, _params: dict[str, str]) -> _ReplicationPeerSpec:
+        return _ReplicationPeerSpec(ddl_error=("42704", 'publication "vtb_pub" does not exist'))
+
+    with _running_repl_server(_err_factory) as err_srv:
+
+        async def _run_err() -> None:
+            client = AsyncPostgresClient(
+                host="127.0.0.1",
+                port=err_srv.port,
+                user="postgres",
+                database="appdb",
+                sslmode="disable",
+                channel_binding="disable",
+            )
+            try:
+                with pytest.raises(ProgrammingError) as exc_info:
+                    await AsyncPostgresReplication.drop_publication(client, "vtb_pub")
+                assert exc_info.value.sqlstate == "42704"
+            finally:
+                await client.close()
+
+        asyncio.run(_run_err())
+        assert err_srv.wait_for_live_connections(0, timeout=2.0)

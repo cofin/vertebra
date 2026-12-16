@@ -11,7 +11,11 @@ from tests.unit._wire import WireRequest, WireResponse, WireServer
 from vertebra._vertebra import AsyncHttpClient
 from vertebra.agent import Agent, AgentRuntime, RetryPolicy, Tool, TurnRequest
 from vertebra.agent.agents import AgentMessage
+from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import ToolCall, ToolResult
+from vertebra.agent.providers.anthropic import AnthropicProvider
+from vertebra.agent.providers.responses import AzureOpenAIProvider, OpenAIProvider
+from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
@@ -642,3 +646,226 @@ async def test_responses_history_encodes_each_tool_output_once_per_turn(monkeypa
     assert len(transcripts) == 3
     for request, payload in zip(requests, fresh, strict=True):
         assert request["input"] == payload["input"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("defaults", "request_options", "expected_present", "expected_absent"),
+    [
+        (
+            {},
+            None,
+            {"max_tokens": 4096},
+            ("temperature", "top_p", "top_k", "stop_sequences"),
+        ),
+        (
+            {
+                "max_tokens": 512,
+                "temperature": 0.0,
+                "top_p": 0.85,
+                "top_k": 32,
+                "stop_sequences": ("END",),
+            },
+            None,
+            {
+                "max_tokens": 512,
+                "temperature": 0.0,
+                "top_p": 0.85,
+                "top_k": 32,
+                "stop_sequences": ["END"],
+            },
+            (),
+        ),
+        (
+            {
+                "max_tokens": 512,
+                "temperature": 0.7,
+                "top_p": 0.9,
+                "top_k": 40,
+                "stop_sequences": ("END",),
+            },
+            GenerationOptions(temperature=0.0, max_tokens=256, stop_sequences=("HALT", "STOP")),
+            {
+                "max_tokens": 256,
+                "temperature": 0.0,
+                "top_p": 0.9,
+                "top_k": 40,
+                "stop_sequences": ["HALT", "STOP"],
+            },
+            (),
+        ),
+    ],
+    ids=["unset", "defaults-only", "per-request-overlay"],
+)
+async def test_anthropic_forwards_generation_defaults_and_overrides(
+    defaults: dict[str, Any],
+    request_options: GenerationOptions | None,
+    expected_present: dict[str, Any],
+    expected_absent: tuple[str, ...],
+) -> None:
+    """AnthropicProvider emits constructor defaults and overlays TurnRequest.generation."""
+    requests: list[dict[str, Any]] = []
+
+    def handle(request: WireRequest) -> WireResponse:
+        requests.append(decode_json(request.body))
+        return _sse(
+            [
+                {"type": "message_start", "message": {"model": "resolved"}},
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "ok"}},
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+                {"type": "message_stop"},
+            ]
+        )
+
+    async with _served(handle) as served:
+        provider = AnthropicProvider(
+            "model",
+            api_key="test-token-placeholder",
+            base_url=f"{served.url}/v1",
+            client=served.client,
+            **defaults,
+        )
+        runtime = AgentRuntime(model_provider=provider)
+        result = await runtime.run_turn(TurnRequest(message="Hello", generation=request_options))
+
+    assert result.status == "completed"
+    assert len(requests) == 1
+    payload = requests[0]
+    for key, value in expected_present.items():
+        assert payload[key] == value
+    for key in expected_absent:
+        assert key not in payload
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider_kind", ["openai", "azure"])
+@pytest.mark.parametrize(
+    ("defaults", "request_options", "expected_present", "expected_absent"),
+    [
+        (
+            {},
+            None,
+            {},
+            ("max_output_tokens", "max_tokens", "temperature", "top_p", "top_k", "stop_sequences", "stop"),
+        ),
+        (
+            {"max_output_tokens": 512, "temperature": 0.0, "top_p": 0.9},
+            None,
+            {"max_output_tokens": 512, "temperature": 0.0, "top_p": 0.9},
+            ("max_tokens", "top_k", "stop_sequences", "stop"),
+        ),
+        (
+            {"max_output_tokens": 512, "temperature": 0.7, "top_p": 0.9},
+            GenerationOptions(
+                max_tokens=200,
+                temperature=0.0,
+                top_k=50,
+                stop_sequences=("END",),
+            ),
+            {"max_output_tokens": 200, "temperature": 0.0, "top_p": 0.9},
+            ("max_tokens", "top_k", "stop_sequences", "stop"),
+        ),
+    ],
+    ids=["unset", "defaults-only", "per-request-overlay-ignores-unsupported"],
+)
+async def test_responses_forwards_generation_defaults_and_overrides(
+    provider_kind: str,
+    defaults: dict[str, Any],
+    request_options: GenerationOptions | None,
+    expected_present: dict[str, Any],
+    expected_absent: tuple[str, ...],
+) -> None:
+    """OpenAIProvider and AzureOpenAIProvider forward supported defaults and GenerationOptions overrides."""
+    requests: list[dict[str, Any]] = []
+
+    def handle(request: WireRequest) -> WireResponse:
+        requests.append(decode_json(request.body))
+        return _sse([{"type": "response.completed", "response": {"status": "completed", "output": []}}])
+
+    async with _served(handle) as served:
+        provider: OpenAIProvider
+        if provider_kind == "azure":
+            provider = AzureOpenAIProvider(
+                "deployment",
+                endpoint=served.url,
+                api_key="test-token-placeholder",
+                client=served.client,
+                **defaults,
+            )
+        else:
+            provider = OpenAIProvider(
+                "model",
+                api_key="test-token-placeholder",
+                base_url=f"{served.url}/v1",
+                client=served.client,
+                **defaults,
+            )
+        runtime = AgentRuntime(model_provider=provider)
+        result = await runtime.run_turn(TurnRequest(message="Hello", generation=request_options))
+
+    assert result.status == "completed"
+    assert len(requests) == 1
+    payload = requests[0]
+    for key, value in expected_present.items():
+        assert payload[key] == value
+    for key in expected_absent:
+        assert key not in payload
+
+
+@pytest.mark.parametrize(
+    ("provider_kind", "kwargs"),
+    [
+        ("anthropic", {"max_tokens": 0}),
+        ("anthropic", {"max_tokens": True}),
+        ("anthropic", {"temperature": -0.1}),
+        ("anthropic", {"top_p": 0.0}),
+        ("anthropic", {"top_k": 0}),
+        ("anthropic", {"stop_sequences": ("",)}),
+        ("openai", {"max_output_tokens": 0}),
+        ("openai", {"max_output_tokens": True}),
+        ("openai", {"temperature": float("nan")}),
+        ("openai", {"top_p": 1.5}),
+        ("azure", {"max_output_tokens": -1}),
+        ("azure", {"temperature": -0.5}),
+        ("azure", {"top_p": 0.0}),
+    ],
+)
+def test_provider_generation_defaults_reject_invalid_values(provider_kind: str, kwargs: dict[str, Any]) -> None:
+    """Provider constructors reject invalid generation defaults."""
+    with pytest.raises(ValueError):
+        if provider_kind == "anthropic":
+            AnthropicProvider("model", api_key="test-token-placeholder", **kwargs)
+        elif provider_kind == "azure":
+            AzureOpenAIProvider(
+                "deployment",
+                endpoint="https://example.openai.azure.com",
+                api_key="test-token-placeholder",
+                **kwargs,
+            )
+        else:
+            OpenAIProvider("model", api_key="test-token-placeholder", **kwargs)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider_kind", ["anthropic", "openai"])
+async def test_provider_rejects_non_generation_options_context_metadata(provider_kind: str) -> None:
+    """Providers fail loudly when agent.generation_options metadata is not a GenerationOptions."""
+
+    def handle(_request: WireRequest) -> WireResponse:
+        return _sse([{"type": "response.completed", "response": {"status": "completed", "output": []}}])
+
+    async with _served(handle) as served:
+        provider: AnthropicProvider | OpenAIProvider = (
+            AnthropicProvider(
+                "model", api_key="test-token-placeholder", base_url=f"{served.url}/v1", client=served.client
+            )
+            if provider_kind == "anthropic"
+            else OpenAIProvider(
+                "model", api_key="test-token-placeholder", base_url=f"{served.url}/v1", client=served.client
+            )
+        )
+        context = AgentContext(metadata={GENERATION_OPTIONS_CONTEXT_KEY: {"temperature": 0.5}})
+        with pytest.raises(TypeError):
+            async for _ in provider.stream_chat([], (), "", context=context):
+                pass

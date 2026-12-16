@@ -30,6 +30,7 @@ from vertebra.extensions.sqlspec.adk import (
     returns_when_table_missing_async,
 )
 from vertebra.extensions.sqlspec.adk.memory import _ADKMemoryStoreCore
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json
 
@@ -536,11 +537,12 @@ class _SpannerADKMemoryMixin(_ADKMemoryStoreCore):
     ) -> list[str]:
         table = validate_spanner_identifier(memory_table, "memory_table")
         dialect = config_dialect(config)
+        validated_options = _SpannerADKMemoryMixin._validate_ddl_option(dialect, "memory_table_options", table_options)
         owner_col = f"{owner_id_ddl}, " if owner_id_ddl else ""
         dims = max(1, int(vector_dimensions))
         leaves = max(1, int(scann_num_leaves))
         ttl_clause = row_deletion_suffix(dialect, ttl_days, "inserted_at")
-        options_clause = f" OPTIONS ({table_options})" if table_options else ""
+        options_clause = f" OPTIONS ({validated_options})" if validated_options else ""
         if dialect == "spangres":
             return [
                 f"CREATE TABLE IF NOT EXISTS {table} ("
@@ -620,11 +622,33 @@ class _SpannerADKMemoryMixin(_ADKMemoryStoreCore):
         )
 
     @staticmethod
+    def _validate_ddl_option(
+        dialect: Literal["googlesql", "spangres"],
+        key: str,
+        value: Any,
+    ) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            msg = f"Spanner ADK extension config '{key}' must be a string"
+            raise ImproperConfigurationError(msg)
+        if not value.strip():
+            return None
+        if dialect == "spangres":
+            msg = f"Spanner ADK extension config '{key}' uses GoogleSQL OPTIONS and is not supported under spangres"
+            raise ImproperConfigurationError(msg)
+        return value
+
+    @staticmethod
     def _extract_memory_store_options(
         config: Any,
         memory_table: str,
     ) -> tuple[int, str | None, int | None, str, bool, int, bool, bool, str]:
         adk = adk_settings(config)
+        dialect = config_dialect(config)
+        memory_table_options = _SpannerADKMemoryMixin._validate_ddl_option(
+            dialect, "memory_table_options", adk.get("memory_table_options")
+        )
         raw_shard = adk.get("shard_count")
         shard_count = int(raw_shard) if isinstance(raw_shard, int) and raw_shard > 0 else 0
         raw_distance = str(adk.get("vector_distance_type") or "COSINE").upper()
@@ -642,7 +666,7 @@ class _SpannerADKMemoryMixin(_ADKMemoryStoreCore):
         validate_spanner_identifier(graph_name, "memory_graph_name")
         return (
             shard_count,
-            cast("str | None", adk.get("memory_table_options")),
+            memory_table_options,
             retention_ttl_days(adk, "memory_ttl_seconds"),
             raw_distance,
             bool(adk.get("vector_index_enabled", False)),

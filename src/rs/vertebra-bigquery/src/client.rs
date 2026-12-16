@@ -40,6 +40,10 @@ pub const BIGQUERY_OAUTH_SCOPES: &[&str] = &[
     "https://www.googleapis.com/auth/cloud-platform",
 ];
 
+const DEFAULT_POLL_INITIAL_DELAY: Duration = Duration::from_millis(50);
+const DEFAULT_POLL_MAX_DELAY: Duration = Duration::from_secs(2);
+const DEFAULT_MAX_POLL_ITERATIONS: usize = 600;
+
 /// Errors produced by [`BigQueryClient`].
 #[derive(Debug, Error)]
 pub enum BigQueryError {
@@ -871,7 +875,8 @@ impl BigQueryClient {
         let resp = self
             .send_rest_json(reqwest::Method::POST, &self.queries_url, Some(&payload))
             .await?;
-        self.collect_query_response_pages(resp).await
+        let timeout_ms = options.job_timeout_ms.or(self.config.job_timeout_ms);
+        self.collect_query_response_pages(resp, timeout_ms).await
     }
 
     async fn execute_jobs_insert_query(
@@ -901,12 +906,13 @@ impl BigQueryClient {
             return decode_single_query_response(&resp);
         };
 
+        let timeout_ms = options.job_timeout_ms.or(self.config.job_timeout_ms);
         let query_results_url = self.build_get_query_results_url(jid, location.as_deref(), None)?;
         match self
             .send_rest_json(reqwest::Method::GET, &query_results_url, None)
             .await
         {
-            Ok(qresp) => self.collect_query_response_pages(qresp).await,
+            Ok(qresp) => self.collect_query_response_pages(qresp, timeout_ms).await,
             Err(BigQueryError::Api { status: 404, .. }) => decode_single_query_response(&resp),
             Err(e) => Err(e),
         }
@@ -914,7 +920,26 @@ impl BigQueryClient {
 
     async fn collect_query_response_pages(
         &self,
+        current: Value,
+        timeout_ms: Option<u64>,
+    ) -> Result<BigQueryQueryResult, BigQueryError> {
+        self.collect_query_response_pages_with_policy(
+            current,
+            timeout_ms,
+            DEFAULT_POLL_INITIAL_DELAY,
+            DEFAULT_POLL_MAX_DELAY,
+            DEFAULT_MAX_POLL_ITERATIONS,
+        )
+        .await
+    }
+
+    async fn collect_query_response_pages_with_policy(
+        &self,
         mut current: Value,
+        timeout_ms: Option<u64>,
+        initial_delay: Duration,
+        max_delay: Duration,
+        max_polls: usize,
     ) -> Result<BigQueryQueryResult, BigQueryError> {
         check_rest_error(&current)?;
 
@@ -930,6 +955,10 @@ impl BigQueryClient {
             .map(str::to_string)
             .or_else(|| self.config.location.clone());
 
+        let deadline = timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+        let mut delay = initial_delay;
+        let mut polls = 0usize;
+
         while !current
             .get("jobComplete")
             .and_then(Value::as_bool)
@@ -941,6 +970,36 @@ impl BigQueryClient {
                         .to_string(),
                 )
             })?;
+            if polls >= max_polls {
+                return Err(BigQueryError::Api {
+                    status: 504,
+                    message: format!(
+                        "BigQuery job '{jid}' did not complete within {max_polls} poll attempts"
+                    ),
+                    reason: Some("timeout".to_string()),
+                    canonical_status: Some("DEADLINE_EXCEEDED".to_string()),
+                });
+            }
+            if let Some(dl) = deadline
+                && tokio::time::Instant::now() >= dl
+            {
+                return Err(BigQueryError::Api {
+                    status: 504,
+                    message: format!("BigQuery job '{jid}' polling exceeded deadline"),
+                    reason: Some("timeout".to_string()),
+                    canonical_status: Some("DEADLINE_EXCEEDED".to_string()),
+                });
+            }
+            let sleep_for = match deadline {
+                Some(dl) => delay.min(dl.saturating_duration_since(tokio::time::Instant::now())),
+                None => delay,
+            };
+            if !sleep_for.is_zero() {
+                tokio::time::sleep(sleep_for).await;
+            }
+            delay = delay.saturating_mul(2).min(max_delay);
+            polls += 1;
+
             let poll_url = self.build_get_query_results_url(jid, location.as_deref(), None)?;
             current = self
                 .send_rest_json(reqwest::Method::GET, &poll_url, None)
@@ -1004,7 +1063,7 @@ impl BigQueryClient {
             }
             if let Some(raw_rows) = page_resp.get("rows").and_then(Value::as_array) {
                 for raw_row in raw_rows {
-                    result.rows.push(decode_table_row(raw_row, &result.schema));
+                    result.rows.push(decode_table_row(raw_row, &result.schema)?);
                 }
             }
             page_token = page_resp
@@ -1526,5 +1585,105 @@ mod tests {
             .await
             .expect("zero-row append must be a no-op without Storage Write RPC");
         assert_eq!(append_res.appended_rows, 0);
+    }
+
+    #[tokio::test]
+    async fn polling_job_complete_false_backs_off_and_stops_on_budget_or_timeout() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let poll_timestamps = Arc::new(std::sync::Mutex::new(Vec::<std::time::Instant>::new()));
+        let poll_count_srv = Arc::clone(&poll_count);
+        let poll_ts_srv = Arc::clone(&poll_timestamps);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let poll_count_srv = Arc::clone(&poll_count_srv);
+                let poll_ts_srv = Arc::clone(&poll_ts_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    poll_count_srv.fetch_add(1, Ordering::SeqCst);
+                    poll_ts_srv
+                        .lock()
+                        .expect("lock")
+                        .push(std::time::Instant::now());
+                    let body = r#"{"jobComplete":false,"jobReference":{"projectId":"test-proj","jobId":"slow-job","location":"US"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let mut config = BigQueryClientConfig::new("test-proj");
+        config.rest_endpoint = format!("http://{addr}");
+        config.storage_endpoint = "http://127.0.0.1:9".to_string();
+        let client = BigQueryClient::new(config).expect("client");
+
+        let initial = json!({
+            "jobComplete": false,
+            "jobReference": { "projectId": "test-proj", "jobId": "slow-job", "location": "US" }
+        });
+
+        let err = client
+            .collect_query_response_pages_with_policy(
+                initial.clone(),
+                None,
+                Duration::from_millis(5),
+                Duration::from_millis(20),
+                3,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BigQueryError::Api {
+                status: 504,
+                ref canonical_status,
+                ..
+            } if canonical_status.as_deref() == Some("DEADLINE_EXCEEDED")
+        ));
+        assert_eq!(poll_count.load(Ordering::SeqCst), 3);
+
+        let ts = poll_timestamps.lock().expect("lock").clone();
+        assert_eq!(ts.len(), 3);
+        let gap1 = ts[1].duration_since(ts[0]);
+        let gap2 = ts[2].duration_since(ts[1]);
+        assert!(
+            gap2 >= gap1,
+            "expected backoff gap2 ({gap2:?}) >= gap1 ({gap1:?})"
+        );
+
+        poll_count.store(0, Ordering::SeqCst);
+        let timeout_err = client
+            .collect_query_response_pages_with_policy(
+                initial,
+                Some(12),
+                Duration::from_millis(5),
+                Duration::from_millis(20),
+                100,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            timeout_err,
+            BigQueryError::Api {
+                status: 504,
+                ref canonical_status,
+                ..
+            } if canonical_status.as_deref() == Some("DEADLINE_EXCEEDED")
+        ));
+        assert!(poll_count.load(Ordering::SeqCst) < 5);
+
+        server.abort();
     }
 }

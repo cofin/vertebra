@@ -28,8 +28,12 @@ from vertebra.agent import (
     Tool,
     agent_turn_channel,
 )
+from vertebra.agent.core.sse_cache import CacheSseStreamBroker
+from vertebra.cache import AsyncCacheStore, SyncCacheStore
+from vertebra.framework.queues import QueueBackendSettings, QueueService
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.validation import FrozenDict
 
 
 @pytest.mark.anyio
@@ -608,3 +612,263 @@ async def test_chat_controller_rejects_caller_turn_id_with_400(endpoint: str) ->
         b'{"message": "hi", "turn_id": "caller-chosen"}',
     )
     assert status == 400
+
+
+class _StubQueueService:
+    """Test double recording enqueued turn task names and serialized payloads."""
+
+    def __init__(self, *, fail_enqueue: bool = False) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.fail_enqueue = fail_enqueue
+
+    async def enqueue(self, task_name: str, *, payload: dict[str, Any]) -> None:
+        if self.fail_enqueue:
+            raise RuntimeError("queue unavailable")
+        self.calls.append((task_name, payload))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("task_name", ["vertebra.agent.turn", "custom.agent.turn"])
+async def test_turns_async_dispatches_via_queue_service_and_shares_owner_on_peers(
+    monkeypatch: pytest.MonkeyPatch,
+    task_name: str,
+) -> None:
+    """turns_async enqueues serialized turn payloads, stores turn_owner, and streams on peer controllers."""
+    seen_contexts: list[AgentContext | None] = []
+
+    class ContextRecordingProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            seen_contexts.append(context)
+            yield ModelDelta(event_type="delta", text="Queued peer reply")
+
+    created_tasks: list[Any] = []
+    real_create_task = asyncio.create_task
+
+    def _spy_create_task(coro: Any, *args: Any, **kwargs: Any) -> asyncio.Task[Any]:
+        created_tasks.append(coro)
+        return real_create_task(coro, *args, **kwargs)
+
+    monkeypatch.setattr("vertebra.agent.controller.asyncio.create_task", _spy_create_task)
+
+    shared_cache = SyncCacheStore("memory://")
+    shared_sessions = MemorySessionStore()
+    stub_queue = _StubQueueService()
+
+    owner_ctx = AgentContext(
+        identity=CallerIdentity(
+            user_id="alice",
+            tenant_id="acme",
+            roles=("admin",),
+            scopes=("agent:run",),
+            auth_scheme="jwt",
+            additional_claims=FrozenDict({"org": "platform"}),
+        ),
+        metadata={"trace_id": "trace-1"},
+    )
+    other_ctx = AgentContext(identity=CallerIdentity(user_id="bob", tenant_id="acme"))
+
+    enqueue_ctrl = AgentChatController(
+        AgentRuntime(model_provider=ContextRecordingProvider()),
+        session_store=shared_sessions,
+        queue_service=stub_queue,
+        stream_broker=CacheSseStreamBroker(store=shared_cache, ttl_seconds=120.0),
+        turn_task_name=task_name,
+    )
+    worker_ctrl = AgentChatController(
+        AgentRuntime(model_provider=ContextRecordingProvider()),
+        session_store=shared_sessions,
+        queue_service=stub_queue,
+        stream_broker=CacheSseStreamBroker(store=shared_cache, ttl_seconds=120.0),
+        turn_task_name=task_name,
+    )
+    peer_reader_ctrl = AgentChatController(
+        AgentRuntime(model_provider=ContextRecordingProvider()),
+        session_store=shared_sessions,
+        queue_service=stub_queue,
+        stream_broker=CacheSseStreamBroker(store=shared_cache, ttl_seconds=120.0),
+        turn_task_name=task_name,
+    )
+
+    try:
+        ticket = await enqueue_ctrl.turns_async(
+            ChatRequest(message="Hello queued", session_id="sess-q1", metadata={"source": "api"}),
+            context=owner_ctx,
+        )
+        assert created_tasks == []
+        assert len(stub_queue.calls) == 1
+        enqueued_name, enqueued_payload = stub_queue.calls[0]
+        assert enqueued_name == task_name
+        assert enqueued_payload["turn_id"] == ticket.turn_id
+        assert enqueued_payload["session_id"] == "sess-q1"
+        assert enqueued_payload["owner"] == "acme:alice"
+        assert enqueued_payload["request"]["message"] == "Hello queued"
+        assert enqueued_payload["request"]["metadata"] == {"source": "api"}
+        assert enqueued_payload["context"]["identity"]["user_id"] == "alice"
+
+        stored_owner = shared_cache.get(f"vtb:agent:turn_owner:{ticket.turn_id}")
+        assert stored_owner == b"acme:alice"
+
+        wire_payload = encode_json_bytes(enqueued_payload)
+        await worker_ctrl.execute_queued_turn(wire_payload)
+
+        assert len(seen_contexts) == 1
+        restored_ctx = seen_contexts[0]
+        assert restored_ctx is not None
+        assert restored_ctx.identity.user_id == "alice"
+        assert restored_ctx.identity.tenant_id == "acme"
+        assert restored_ctx.identity.roles == ("admin",)
+        assert restored_ctx.identity.additional_claims == {"org": "platform"}
+        assert restored_ctx.metadata["trace_id"] == "trace-1"
+
+        with pytest.raises(SessionNotFoundError):
+            await peer_reader_ctrl.get_turn_stream(ticket.turn_id, context=other_ctx)
+        with pytest.raises(SessionNotFoundError):
+            await peer_reader_ctrl.get_turn_stream("turn_missing", context=owner_ctx)
+
+        with anyio.fail_after(2):
+            frames = [
+                frame
+                async for frame in python_stream(
+                    await peer_reader_ctrl.get_turn_stream(ticket.turn_id, context=owner_ctx)
+                )
+            ]
+        assert any(b"Queued peer reply" in frame for frame in frames)
+        assert b"event: done\n" in frames[-1]
+
+        history = await peer_reader_ctrl.get_session("sess-q1", context=owner_ctx)
+        assert [m.content for m in history.messages] == ["Hello queued", "Queued peer reply"]
+    finally:
+        shared_cache.close()
+
+
+@pytest.mark.anyio
+async def test_turns_async_with_real_queue_service_and_cache_store() -> None:
+    """Real QueueService registers turn_task_name, executes queued turns, and streams via cache_store."""
+    qs = QueueService(QueueBackendSettings(kind="memory"))
+    shared_cache = SyncCacheStore("memory://")
+    owner_ctx = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+    outsider_ctx = AgentContext(identity=CallerIdentity(user_id="mallory", tenant_id="t1"))
+
+    controller = AgentChatController(
+        AgentRuntime(model_provider=DummyMockModel([[ModelDelta(event_type="delta", text="From QueueService")]])),
+        queue_service=qs,
+        cache_store=shared_cache,
+    )
+    try:
+        assert controller.turn_task_name in qs.registered_tasks
+        ticket = await controller.turns_async(ChatRequest(message="Run via queue"), context=owner_ctx)
+        assert shared_cache.get(f"vtb:agent:turn_owner:{ticket.turn_id}") == b"t1:alice"
+
+        await qs.drain_once()
+
+        with pytest.raises(SessionNotFoundError):
+            await controller.get_turn_stream(ticket.turn_id, context=outsider_ctx)
+
+        with anyio.fail_after(2):
+            frames = [
+                frame
+                async for frame in python_stream(await controller.get_turn_stream(ticket.turn_id, context=owner_ctx))
+            ]
+        assert any(b"From QueueService" in frame for frame in frames)
+        assert b"event: done\n" in frames[-1]
+    finally:
+        shared_cache.close()
+        await qs.close()
+
+
+@pytest.mark.anyio
+async def test_turns_async_cleans_up_turn_owner_on_enqueue_failure_and_supports_async_cache_store() -> None:
+    """Failed enqueue cleans up turn_owner metadata, and AsyncCacheStore works as configured cache_store."""
+    async_cache = AsyncCacheStore("memory://")
+    failing_queue = _StubQueueService(fail_enqueue=True)
+    owner_ctx = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+    controller = AgentChatController(
+        AgentRuntime(model_provider=DummyMockModel([[ModelDelta(event_type="delta", text="ok")]])),
+        queue_service=failing_queue,
+        cache_store=async_cache,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="queue unavailable"):
+            await controller.turns_async(ChatRequest(message="Fail enqueue"), context=owner_ctx)
+        assert controller._queued_turns == {}
+    finally:
+        await async_cache.aclose()
+
+
+@pytest.mark.anyio
+async def test_turns_async_hub_broker_verifies_shared_turn_owner_on_peer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Peer controller with HubStreamBroker and shared cache_store enforces turn_owner before attach."""
+    from vertebra._vertebra import TopicSubscription, _sse_capture, init_transport
+    from vertebra.agent.core import sse_hub
+
+    init_transport()
+    _sse_capture()
+    monkeypatch.setattr(sse_hub, "hub_transport_ready", lambda: True)
+    shared_cache = SyncCacheStore("memory://")
+    stub_queue = _StubQueueService()
+    owner_ctx = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+    other_ctx = AgentContext(identity=CallerIdentity(user_id="bob", tenant_id="t1"))
+
+    try:
+        ctrl = AgentChatController(
+            AgentRuntime(model_provider=DummyMockModel([[ModelDelta(event_type="delta", text="hub")]])),
+            queue_service=stub_queue,
+            cache_store=shared_cache,
+        )
+        ctrl.mark_native_mount()
+        peer = AgentChatController(
+            AgentRuntime(model_provider=DummyMockModel([[ModelDelta(event_type="delta", text="hub")]])),
+            queue_service=stub_queue,
+            cache_store=shared_cache,
+        )
+        peer.mark_native_mount()
+
+        ticket = await ctrl.turns_async(ChatRequest(message="Hello hub"), context=owner_ctx)
+        with pytest.raises(SessionNotFoundError):
+            await peer.get_turn_stream(ticket.turn_id, context=other_ctx)
+        marker = await peer.get_turn_stream(ticket.turn_id, context=owner_ctx)
+        assert type(marker) is TopicSubscription
+        assert marker.topic == f"turn:{ticket.turn_id}"
+    finally:
+        _sse_capture(False)
+        shared_cache.close()
+
+
+@pytest.mark.anyio
+async def test_turns_async_without_queue_service_uses_local_create_task_and_owner_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """queue_service=None preserves local asyncio.create_task execution and owner isolation."""
+    spawned: list[asyncio.Task[Any]] = []
+    real_create_task = asyncio.create_task
+
+    def _spy_create_task(coro: Any, *args: Any, **kwargs: Any) -> asyncio.Task[Any]:
+        task = real_create_task(coro, *args, **kwargs)
+        spawned.append(task)
+        return task
+
+    monkeypatch.setattr("vertebra.agent.controller.asyncio.create_task", _spy_create_task)
+    owner_ctx = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+    other_ctx = AgentContext(identity=CallerIdentity(user_id="bob", tenant_id="t1"))
+    controller = AgentChatController(
+        AgentRuntime(model_provider=DummyMockModel([[ModelDelta(event_type="delta", text="Local task reply")]]))
+    )
+    ticket = await controller.turns_async(ChatRequest(message="Local turn"), context=owner_ctx)
+    assert len(spawned) == 1
+
+    with pytest.raises(SessionNotFoundError):
+        await controller.get_turn_stream(ticket.turn_id, context=other_ctx)
+
+    with anyio.fail_after(2):
+        frames = [
+            frame async for frame in python_stream(await controller.get_turn_stream(ticket.turn_id, context=owner_ctx))
+        ]
+    assert any(b"Local task reply" in frame for frame in frames)
+    assert b"event: done\n" in frames[-1]

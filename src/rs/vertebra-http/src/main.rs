@@ -135,6 +135,7 @@ fn log_python_exception<'py>(
     logger_name: &str,
     args: Bound<'py, PyTuple>,
     exc: &Bound<'py, PyAny>,
+    extra: Option<Bound<'py, PyDict>>,
 ) -> PyResult<()> {
     let logger = py
         .import("logging")?
@@ -144,6 +145,9 @@ fn log_python_exception<'py>(
         "exc_info",
         (exc.get_type(), exc, exc.getattr("__traceback__")?),
     )?;
+    if let Some(extra_dict) = extra {
+        kwargs.set_item("extra", extra_dict)?;
+    }
     logger.call_method("error", args, Some(&kwargs))?;
     Ok(())
 }
@@ -158,7 +162,9 @@ fn log_app_import_failure(py: Python<'_>, app_path: &str, err: &PyErr) -> PyResu
         value,
     )
         .into_pyobject(py)?;
-    log_python_exception(py, "vertebra.server", args, value)
+    let extra = PyDict::new(py);
+    extra.set_item("app_path", app_path)?;
+    log_python_exception(py, "vertebra.server", args, value, Some(extra))
 }
 
 /// Report whether `err` is the Python `WorkerStartupError` raised by `run_worker`.
@@ -174,9 +180,11 @@ fn is_worker_startup_error(py: Python<'_>, err: &PyErr) -> bool {
 fn log_embedded_worker_failure(py: Python<'_>, idx: usize, err: &PyErr) -> PyResult<()> {
     let value = err.value(py).as_any();
     let logger_name = format!("vertebra.worker.{idx}");
+    let extra = PyDict::new(py);
+    extra.set_item("worker_id", idx)?;
     if !is_worker_startup_error(py, err) {
         let args = ("Python worker thread failed: %s", value).into_pyobject(py)?;
-        return log_python_exception(py, &logger_name, args, value);
+        return log_python_exception(py, &logger_name, args, value, Some(extra));
     }
     let cause = value.getattr("__cause__")?;
     let root = if cause.is_none() {
@@ -184,14 +192,18 @@ fn log_embedded_worker_failure(py: Python<'_>, idx: usize, err: &PyErr) -> PyRes
     } else {
         cause
     };
+    let phase = value.getattr("phase")?;
+    let prefix = value.getattr("prefix")?;
+    extra.set_item("phase", &phase)?;
+    extra.set_item("prefix", &prefix)?;
     let args = (
         "Worker startup failed (%s for %r): %s",
-        value.getattr("phase")?,
-        value.getattr("prefix")?,
+        phase,
+        prefix,
         &root,
     )
         .into_pyobject(py)?;
-    log_python_exception(py, &logger_name, args, &root)
+    log_python_exception(py, &logger_name, args, &root, Some(extra))
 }
 
 #[cfg(feature = "python")]
@@ -596,8 +608,13 @@ fn spawn_python_workers(
                                     EMBEDDED_STARTUP_FAILED
                                         .store(true, std::sync::atomic::Ordering::Release);
                                 }
-                                if log_embedded_worker_failure(py, idx, &e).is_err() {
-                                    e.print(py);
+                                if let Err(log_err) = log_embedded_worker_failure(py, idx, &e) {
+                                    error!(
+                                        worker_id = idx,
+                                        error = %e,
+                                        log_error = %log_err,
+                                        "embedded Python worker failed"
+                                    );
                                 }
                             }
                             let _ = stop_ref.bind(py).call_method0("set");
@@ -878,8 +895,13 @@ async fn run_server(
                     Ok(app_obj) => app_obj,
                     Err(err) => {
                         configure_embedded_python_logging(py);
-                        if log_app_import_failure(py, &app_path, &err).is_err() {
-                            err.print(py);
+                        if let Err(log_err) = log_app_import_failure(py, &app_path, &err) {
+                            error!(
+                                app_path = %app_path,
+                                error = %err,
+                                log_error = %log_err,
+                                "worker startup failed during import"
+                            );
                         }
                         return Err(StartupFailure.into());
                     }
@@ -1296,6 +1318,10 @@ fn run() -> Result<(), BoxError> {
     rt.block_on(run_server(config))
 }
 
+fn emit_fatal_error(err: &dyn std::fmt::Display) {
+    error!(error = %err, "vertebra-server failed");
+}
+
 fn main() -> ExitCode {
     init_tracing();
     match run() {
@@ -1304,7 +1330,7 @@ fn main() -> ExitCode {
             ExitCode::from(vertebra_http::workers::EXIT_STARTUP_FAILURE as u8)
         }
         Err(err) => {
-            eprintln!("Error: {err:?}");
+            emit_fatal_error(&err);
             ExitCode::FAILURE
         }
     }
@@ -1380,5 +1406,160 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(resolve_rust_log_json(input), expected, "input {input:?}");
         }
+    }
+
+    #[derive(Clone)]
+    struct VecMakeWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    struct VecWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for VecWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("test writer lock")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for VecMakeWriter {
+        type Writer = VecWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            VecWriter(std::sync::Arc::clone(&self.0))
+        }
+    }
+
+    #[test]
+    fn fatal_error_formats_json_and_compact_lines() {
+        let json_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let json_sub = tracing_subscriber::fmt()
+            .with_writer(VecMakeWriter(std::sync::Arc::clone(&json_buf)))
+            .json()
+            .finish();
+        tracing::subscriber::with_default(json_sub, || {
+            super::emit_fatal_error(&"invalid bind address");
+        });
+        let json_line = String::from_utf8(json_buf.lock().expect("json lock").clone())
+            .expect("valid utf8 json log");
+        let parsed: serde_json::Value =
+            serde_json::from_str(json_line.trim()).expect("fatal error emits valid JSON");
+        assert_eq!(parsed["level"], "ERROR");
+        assert!(parsed["timestamp"].is_string());
+        assert_eq!(parsed["fields"]["message"], "vertebra-server failed");
+        assert_eq!(parsed["fields"]["error"], "invalid bind address");
+
+        let compact_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let compact_sub = tracing_subscriber::fmt()
+            .with_writer(VecMakeWriter(std::sync::Arc::clone(&compact_buf)))
+            .with_ansi(false)
+            .compact()
+            .finish();
+        tracing::subscriber::with_default(compact_sub, || {
+            super::emit_fatal_error(&"invalid bind address");
+        });
+        let compact_line = String::from_utf8(compact_buf.lock().expect("compact lock").clone())
+            .expect("valid utf8 compact log");
+        assert!(compact_line.contains("ERROR"));
+        assert!(compact_line.contains("vertebra-server failed"));
+        assert!(compact_line.contains("invalid bind address"));
+    }
+
+    #[cfg(feature = "python")]
+    #[test]
+    fn python_worker_error_helpers_attach_extra_fields() {
+        use pyo3::prelude::*;
+
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let setup = std::ffi::CString::new(concat!(
+                "import logging\n",
+                "records = []\n",
+                "class _Capture(logging.Handler):\n",
+                "    def emit(self, record):\n",
+                "        records.append(record)\n",
+                "handler = _Capture()\n",
+                "for name in ('vertebra.server', 'vertebra.worker.2'):\n",
+                "    lg = logging.getLogger(name)\n",
+                "    lg.handlers = [handler]\n",
+                "    lg.propagate = False\n",
+                "    lg.setLevel(logging.ERROR)\n",
+                "class WorkerStartupError(RuntimeError):\n",
+                "    def __init__(self, phase, prefix):\n",
+                "        super().__init__(f'{phase}:{prefix}')\n",
+                "        self.phase = phase\n",
+                "        self.prefix = prefix\n",
+            ))
+            .expect("valid python setup");
+            let globals = pyo3::types::PyDict::new(py);
+            py.run(setup.as_c_str(), Some(&globals), None)
+                .expect("run python setup");
+
+            let import_err = PyErr::new::<pyo3::exceptions::PyImportError, _>("missing mod");
+            super::log_app_import_failure(py, "missing:app", &import_err)
+                .expect("log_app_import_failure");
+
+            let startup_cls = globals
+                .get_item("WorkerStartupError")
+                .expect("lookup")
+                .expect("WorkerStartupError");
+            let startup_inst = startup_cls
+                .call1(("lifespan", "/admin"))
+                .expect("instantiate");
+            let root = pyo3::exceptions::PyRuntimeError::new_err("lifespan exploded");
+            startup_inst
+                .setattr("__cause__", root.value(py))
+                .expect("set cause");
+            let startup_err = PyErr::from_value(startup_inst);
+            super::log_embedded_worker_failure(py, 2, &startup_err)
+                .expect("log_embedded_worker_failure");
+
+            let records = globals
+                .get_item("records")
+                .expect("lookup records")
+                .expect("records list");
+            assert_eq!(records.len().expect("len"), 2);
+
+            let first = records.get_item(0).expect("record 0");
+            assert_eq!(
+                first
+                    .getattr("app_path")
+                    .expect("app_path")
+                    .extract::<String>()
+                    .expect("str"),
+                "missing:app"
+            );
+
+            let second = records.get_item(1).expect("record 1");
+            assert_eq!(
+                second
+                    .getattr("worker_id")
+                    .expect("worker_id")
+                    .extract::<usize>()
+                    .expect("usize"),
+                2
+            );
+            assert_eq!(
+                second
+                    .getattr("phase")
+                    .expect("phase")
+                    .extract::<String>()
+                    .expect("str"),
+                "lifespan"
+            );
+            assert_eq!(
+                second
+                    .getattr("prefix")
+                    .expect("prefix")
+                    .extract::<String>()
+                    .expect("str"),
+                "/admin"
+            );
+        });
     }
 }

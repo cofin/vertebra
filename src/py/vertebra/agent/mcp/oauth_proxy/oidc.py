@@ -20,6 +20,7 @@ from vertebra.agent.mcp.oauth_proxy.models import (
     _require_discovered_url,
 )
 from vertebra.agent.mcp.oauth_proxy.proxy import OAuthProxy
+from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
@@ -43,6 +44,8 @@ class OIDCProxy(OAuthProxy):
         dns_resolver: _DnsResolver | None = None,
         clock: Callable[[], float] = time.time,
         preregistered_clients: Sequence[RegisteredOAuthClient] = (),
+        cache_store: SyncCacheStore | AsyncCacheStore | None = None,
+        cache_key_prefix: str = "vtb:oauth:",
     ) -> None:
         placeholder = config.to_proxy_config(
             authorization_endpoint=config.oidc_issuer.rstrip("/") + "/authorize",
@@ -54,6 +57,8 @@ class OIDCProxy(OAuthProxy):
             dns_resolver=dns_resolver,
             clock=clock,
             preregistered_clients=preregistered_clients,
+            cache_store=cache_store,
+            cache_key_prefix=cache_key_prefix,
         )
         self._oidc_config = config
         self._discovered: OIDCDiscoveryDocument | None = None
@@ -91,6 +96,8 @@ class OIDCProxy(OAuthProxy):
         dns_resolver: _DnsResolver | None = None,
         clock: Callable[[], float] = time.time,
         preregistered_clients: Sequence[RegisteredOAuthClient] = (),
+        cache_store: SyncCacheStore | AsyncCacheStore | None = None,
+        cache_key_prefix: str = "vtb:oauth:",
     ) -> "OIDCProxy":
         """Construct an ``OIDCProxy`` and immediately run OIDC Discovery 1.0."""
         proxy = cls(
@@ -99,6 +106,8 @@ class OIDCProxy(OAuthProxy):
             dns_resolver=dns_resolver,
             clock=clock,
             preregistered_clients=preregistered_clients,
+            cache_store=cache_store,
+            cache_key_prefix=cache_key_prefix,
         )
         await proxy.discover()
         return proxy

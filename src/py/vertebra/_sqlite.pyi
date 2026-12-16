@@ -92,6 +92,7 @@ class SyncSQLiteClient:
         params: Sequence[Any] | Mapping[str, Any] | None = None,
         *,
         batch_size: int = 8192,
+        schema: Any = None,
     ) -> ArrowCursor:
         """Stream query results into an ArrowCursor backed by VTBARROW shared memory."""
 
@@ -315,6 +316,7 @@ class AsyncSQLiteClient:
         params: Sequence[Any] | Mapping[str, Any] | None = None,
         *,
         batch_size: int = 8192,
+        schema: Any = None,
     ) -> Awaitable[ArrowCursor]:
         """Stream query results asynchronously into an ArrowCursor."""
 

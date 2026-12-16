@@ -22,6 +22,10 @@ if TYPE_CHECKING:
         ObjectRef,
         ObjectTableConfig,
     )
+    from vertebra.db.adapters.bigquery.pipeline import (
+        AsyncBigQueryPipeline,
+        SyncBigQueryPipeline,
+    )
     from vertebra.db.adapters.bigquery.tools import BigQueryToolProvider
 
 __all__ = (
@@ -29,6 +33,7 @@ __all__ = (
     "DEFAULT_BIGQUERY_REST_ENDPOINT",
     "DEFAULT_BIGQUERY_STORAGE_ENDPOINT",
     "AsyncBigQueryDriver",
+    "AsyncBigQueryPipeline",
     "BigQueryConfig",
     "BigQueryCore",
     "BigQueryDryRunResult",
@@ -37,6 +42,7 @@ __all__ = (
     "ObjectRef",
     "ObjectTableConfig",
     "SyncBigQueryDriver",
+    "SyncBigQueryPipeline",
 )
 
 __lazy_modules__ = [
@@ -46,6 +52,7 @@ __lazy_modules__ = [
     "vertebra.db.adapters.bigquery.core",
     "vertebra.db.adapters.bigquery.object_tables",
     "vertebra.db.adapters.bigquery.driver",
+    "vertebra.db.adapters.bigquery.pipeline",
 ]
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
@@ -58,12 +65,14 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
         "DEFAULT_BIGQUERY_STORAGE_ENDPOINT",
     ),
     "AsyncBigQueryDriver": ("vertebra.db.adapters.bigquery.driver", "AsyncBigQueryDriver"),
+    "AsyncBigQueryPipeline": ("vertebra.db.adapters.bigquery.pipeline", "AsyncBigQueryPipeline"),
     "BigQueryConfig": ("vertebra.db.adapters.bigquery.config", "BigQueryConfig"),
     "BigQueryCore": ("vertebra.db.adapters.bigquery.core", "BigQueryCore"),
     "BigQueryDryRunResult": ("vertebra.db.adapters.bigquery.config", "BigQueryDryRunResult"),
     "ObjectRef": ("vertebra.db.adapters.bigquery.object_tables", "ObjectRef"),
     "ObjectTableConfig": ("vertebra.db.adapters.bigquery.object_tables", "ObjectTableConfig"),
     "SyncBigQueryDriver": ("vertebra.db.adapters.bigquery.driver", "SyncBigQueryDriver"),
+    "SyncBigQueryPipeline": ("vertebra.db.adapters.bigquery.pipeline", "SyncBigQueryPipeline"),
 }
 
 __getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)

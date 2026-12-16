@@ -28,8 +28,8 @@ use crate::codec::{
     BigQueryFieldSchema, BigQueryQueryOptions, BigQueryQueryResult, parse_query_parameters_json,
 };
 use crate::cursor::{
-    AsyncBigQueryCursor, CursorQueryOptions, SyncBigQueryCursor, cursor_not_supported_err,
-    extract_labels,
+    AsyncBigQueryCursor, CursorQueryOptions, SyncBigQueryCursor, cursor_interface_err,
+    cursor_not_supported_err, extract_labels,
 };
 use crate::errors::bigquery_error_to_py;
 
@@ -336,6 +336,7 @@ macro_rules! impl_bigquery_client_pymethods {
             #[pyo3(signature = (
                 *,
                 session_id=None,
+                create_session=false,
                 destination_table=None,
                 write_disposition=None,
                 maximum_bytes_billed=None,
@@ -349,6 +350,7 @@ macro_rules! impl_bigquery_client_pymethods {
                 &self,
                 py: Python<'_>,
                 session_id: Option<String>,
+                create_session: bool,
                 destination_table: Option<String>,
                 write_disposition: Option<String>,
                 maximum_bytes_billed: Option<i64>,
@@ -364,7 +366,15 @@ macro_rules! impl_bigquery_client_pymethods {
                         "BigQuery client cursors require autocommit and do not support lazy_begin",
                     ));
                 }
+                let session_id = session_id.filter(|s| !s.trim().is_empty());
+                if create_session && session_id.is_some() {
+                    return Err(cursor_interface_err(
+                        py,
+                        "BigQuery cursor cannot combine session_id and create_session=True",
+                    ));
+                }
                 let options = CursorQueryOptions {
+                    create_session,
                     destination_table,
                     write_disposition,
                     maximum_bytes_billed,
@@ -491,7 +501,8 @@ impl_bigquery_client_pymethods!(
             self.inner
                 .ensure_open()
                 .map_err(|e| bigquery_error_to_py(py, e))?;
-            let codec = BigQueryArrowCompression::from_str_opt(Some(compression));
+            let codec = BigQueryArrowCompression::from_str_opt(Some(compression))
+                .map_err(|e| bigquery_error_to_py(py, e))?;
             let fields = selected_fields.unwrap_or_default();
             let (shm_name, byte_len, row_count, region) = py
                 .detach(|| {
@@ -659,7 +670,8 @@ impl_bigquery_client_pymethods!(
             self.inner
                 .ensure_open()
                 .map_err(|e| bigquery_error_to_py(py, e))?;
-            let codec = BigQueryArrowCompression::from_str_opt(Some(compression));
+            let codec = BigQueryArrowCompression::from_str_opt(Some(compression))
+                .map_err(|e| bigquery_error_to_py(py, e))?;
             let fields = selected_fields.unwrap_or_default();
             let client = Arc::clone(&self.inner);
             spawn_rust_db_task_with_attr(

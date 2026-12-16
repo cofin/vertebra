@@ -1,6 +1,6 @@
 """Workflow checkpoint persistence, revisions, and owner isolation."""
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,14 +23,23 @@ backends = pytest.mark.parametrize("persistent", [False, True], ids=["memory", "
 
 
 @asynccontextmanager
-async def open_stores(tmp_path: Path, persistent: bool) -> AsyncGenerator[tuple[WorkflowCheckpointStore, ...]]:
+async def open_stores(
+    tmp_path: Path,
+    persistent: bool,
+    *,
+    clock: Callable[[], float] | None = None,
+) -> AsyncGenerator[tuple[MemoryWorkflowCheckpointStore | SQLiteWorkflowCheckpointStore, ...]]:
     """Yield two handles on one checkpoint database, closing native clients on exit."""
     if not persistent:
-        memory = MemoryWorkflowCheckpointStore()
+        memory = MemoryWorkflowCheckpointStore() if clock is None else MemoryWorkflowCheckpointStore(clock=clock)
         yield memory, memory
         return
     path = tmp_path / "workflows.db"
-    stores = SQLiteWorkflowCheckpointStore(path), SQLiteWorkflowCheckpointStore(path)
+    stores = (
+        (SQLiteWorkflowCheckpointStore(path), SQLiteWorkflowCheckpointStore(path))
+        if clock is None
+        else (SQLiteWorkflowCheckpointStore(path, clock=clock), SQLiteWorkflowCheckpointStore(path, clock=clock))
+    )
     try:
         yield stores
     finally:
@@ -229,3 +238,222 @@ async def test_sqlite_store_closes(tmp_path: Path) -> None:
     unused = SQLiteWorkflowCheckpointStore(tmp_path / "unused.db")
     await unused.aclose()
     assert not (tmp_path / "unused.db").exists()
+
+
+@pytest.mark.anyio
+async def test_sqlite_store_initializes_schema_once_under_concurrency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    native = ensure_module("vertebra._sqlite")
+    real_client = native.AsyncSQLiteClient(path=str(tmp_path / "concurrent.db"), wal_mode=True, busy_timeout_ms=250)
+    script_calls = 0
+    original_execute_script = real_client.execute_script
+    entered = anyio.Event()
+    release = anyio.Event()
+
+    async def counting_execute_script(sql: str) -> None:
+        nonlocal script_calls
+        script_calls += 1
+        entered.set()
+        await release.wait()
+        await original_execute_script(sql)
+
+    wrapped = SimpleNamespace(
+        execute_script=counting_execute_script,
+        fetch_rows=real_client.fetch_rows,
+        execute=real_client.execute,
+        execute_pipeline=real_client.execute_pipeline,
+        close=real_client.close,
+    )
+    monkeypatch.setattr(
+        workflow_store,
+        "ensure_module",
+        lambda *_, **__: SimpleNamespace(AsyncSQLiteClient=lambda **__: wrapped),
+    )
+
+    store = SQLiteWorkflowCheckpointStore(tmp_path / "concurrent.db")
+    results: list[Any] = []
+
+    async def call_load(idx: int) -> None:
+        results.append(("load", idx, await store.load("owner", f"missing-{idx}")))
+
+    async def call_swap(idx: int) -> None:
+        results.append(("swap", idx, await store.compare_and_swap("owner", f"run-{idx}", None, b"s")))
+
+    async def controller() -> None:
+        await entered.wait()
+        await anyio.sleep(0.01)
+        release.set()
+
+    try:
+        async with anyio.create_task_group() as group:
+            for idx in range(4):
+                group.start_soon(call_load, idx)
+                group.start_soon(call_swap, idx)
+            group.start_soon(controller)
+    finally:
+        await store.aclose()
+
+    assert script_calls == 1
+    assert len(results) == 8
+    monkeypatch.undo()
+    verify_store = SQLiteWorkflowCheckpointStore(tmp_path / "concurrent.db")
+    try:
+        assert sorted(await verify_store.list_runs("owner")) == [
+            "run-0",
+            "run-1",
+            "run-2",
+            "run-3",
+        ]
+    finally:
+        await verify_store.aclose()
+
+
+@pytest.mark.anyio
+async def test_sqlite_store_aclose_drains_inflight_operations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    native = ensure_module("vertebra._sqlite")
+    real_client = native.AsyncSQLiteClient(path=str(tmp_path / "drain.db"), wal_mode=True, busy_timeout_ms=250)
+    await real_client.execute_script(workflow_store._SCHEMA)
+    fetch_entered = anyio.Event()
+    fetch_release = anyio.Event()
+    closed = False
+
+    async def slow_fetch_rows(sql: str, params: Any = ()) -> Any:
+        if "workflow_runs" in sql and "SELECT 0" in sql:
+            fetch_entered.set()
+            await fetch_release.wait()
+        return await real_client.fetch_rows(sql, params)
+
+    async def tracked_close() -> None:
+        nonlocal closed
+        closed = True
+        await real_client.close()
+
+    wrapped = SimpleNamespace(
+        execute_script=real_client.execute_script,
+        fetch_rows=slow_fetch_rows,
+        execute=real_client.execute,
+        execute_pipeline=real_client.execute_pipeline,
+        close=tracked_close,
+    )
+    monkeypatch.setattr(
+        workflow_store,
+        "ensure_module",
+        lambda *_, **__: SimpleNamespace(AsyncSQLiteClient=lambda **__: wrapped),
+    )
+
+    store = SQLiteWorkflowCheckpointStore(tmp_path / "drain.db")
+    loaded: list[StoredCheckpoint | None] = []
+    close_finished = False
+
+    async def do_load() -> None:
+        loaded.append(await store.load("owner", "absent"))
+
+    async def do_close() -> None:
+        nonlocal close_finished
+        await fetch_entered.wait()
+        await store.aclose()
+        close_finished = True
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(do_load)
+        group.start_soon(do_close)
+        await fetch_entered.wait()
+        await anyio.sleep(0.01)
+        assert not closed
+        assert not close_finished
+        with pytest.raises(RuntimeError, match="Workflow checkpoint store is closed"):
+            await store.load("owner", "late")
+        fetch_release.set()
+
+    assert loaded == [None]
+    assert closed is True
+    assert close_finished is True
+
+
+@pytest.mark.anyio
+async def test_sqlite_store_migrates_legacy_table_without_metadata_columns(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.db"
+    native = ensure_module("vertebra._sqlite")
+    legacy = native.AsyncSQLiteClient(path=str(path), wal_mode=True, busy_timeout_ms=250)
+    await legacy.execute_script(
+        """
+        CREATE TABLE workflow_runs (
+            owner_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            state BLOB NOT NULL,
+            PRIMARY KEY (owner_id, run_id)
+        ) WITHOUT ROWID;
+        CREATE TABLE workflow_plans (
+            owner_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            plan BLOB NOT NULL,
+            PRIMARY KEY (owner_id, run_id)
+        ) WITHOUT ROWID;
+        CREATE TABLE workflow_step_outputs (
+            owner_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            step_id TEXT NOT NULL,
+            output BLOB NOT NULL,
+            PRIMARY KEY (owner_id, run_id, step_id)
+        ) WITHOUT ROWID;
+        INSERT INTO workflow_runs (owner_id, run_id, revision, state) VALUES ('owner', 'legacy-run', 1, X'61');
+        INSERT INTO workflow_step_outputs (owner_id, run_id, step_id, output) VALUES ('owner', 'legacy-run', 's1', X'62');
+        """
+    )
+    await legacy.close()
+
+    store = SQLiteWorkflowCheckpointStore(path)
+    try:
+        loaded = await store.load("owner", "legacy-run")
+        assert loaded == StoredCheckpoint(revision=1, state=b"a", outputs={"s1": b"b"})
+        assert await store.list_runs("owner") == ("legacy-run",)
+        assert await store.compare_and_swap("owner", "fresh-run", None, b"new")
+        assert await store.prune_expired(max_age_seconds=60.0, now_ms=100_000) == 1
+        assert await store.list_runs("owner") == ("fresh-run",)
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.anyio
+@backends
+async def test_checkpoint_list_runs_delete_and_prune_expired(tmp_path: Path, persistent: bool) -> None:
+    now = [1_000.0]
+    async with open_stores(tmp_path, persistent, clock=lambda: now[0]) as (store, peer):
+        assert await store.list_runs("alice") == ()
+        assert await store.delete("alice", "missing") is False
+
+        assert await store.compare_and_swap("alice", "run-a", None, b"a1", {"s1": b"out-a"}, b"plan-a")
+        now[0] += 10.0
+        assert await store.compare_and_swap("alice", "run-b", None, b"b1", {"s1": b"out-b"}, ttl_seconds=5.0)
+        now[0] += 10.0
+        assert await store.compare_and_swap("alice", "run-c", None, b"c1", {"s1": b"out-c"})
+        assert await store.compare_and_swap("bob", "run-a", None, b"bob1", {"s1": b"out-bob"})
+
+        assert await peer.list_runs("alice") == ("run-c", "run-b", "run-a")
+        assert await peer.list_runs("alice", limit=2) == ("run-c", "run-b")
+        assert await peer.list_runs("bob") == ("run-a",)
+
+        assert await store.delete("alice", "run-c") is True
+        assert await store.delete("alice", "run-c") is False
+        assert await peer.load("alice", "run-c") is None
+        assert await peer.list_runs("alice") == ("run-b", "run-a")
+        assert await peer.load("bob", "run-a") == StoredCheckpoint(
+            revision=1, state=b"bob1", outputs={"s1": b"out-bob"}
+        )
+
+        assert await store.prune_expired(max_age_seconds=15.0) == 2
+        assert await peer.load("alice", "run-a") is None
+        assert await peer.load("alice", "run-b") is None
+        assert await peer.list_runs("alice") == ()
+        assert await peer.list_runs("bob") == ("run-a",)
+        assert await peer.load("bob", "run-a") == StoredCheckpoint(
+            revision=1, state=b"bob1", outputs={"s1": b"out-bob"}
+        )
+        assert await store.compare_and_swap("alice", "run-a", None, b"reborn")
+        assert await peer.load("alice", "run-a") == StoredCheckpoint(revision=1, state=b"reborn", outputs={}, plan=b"")

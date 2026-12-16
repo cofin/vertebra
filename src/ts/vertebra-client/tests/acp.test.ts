@@ -10,7 +10,14 @@ import {
   type ACPSessionUpdate,
   type ACPWebSocketLike,
 } from "../src/acp";
-import { decodeSocketPayload, extractRpcError } from "../src/acp/parsers";
+import {
+  appendQueryParameter,
+  buildClientCapabilities,
+  decodeSocketPayload,
+  extractRpcError,
+  validateConnectTokenTarget,
+} from "../src/acp/parsers";
+import type { ACPFilesystemHandler, ACPTerminalHandler } from "../src/acp/types";
 import { ACPClient as RootACPClient } from "../src/index";
 import { createDeferred } from "./helpers";
 
@@ -23,6 +30,7 @@ class FakeWebSocket implements ACPWebSocketLike {
   readonly url: string;
   readonly protocols?: string | string[];
   readyState = FakeWebSocket.CONNECTING;
+  binaryType?: BinaryType;
   readonly sentFrames: string[] = [];
   closedWith: { code?: number; reason?: string } | null = null;
 
@@ -66,7 +74,11 @@ class FakeWebSocket implements ACPWebSocketLike {
   }
 
   simulateMessage(payload: unknown): void {
-    const data = typeof payload === "string" ? payload : JSON.stringify(payload);
+    const isBinary =
+      payload instanceof ArrayBuffer ||
+      ArrayBuffer.isView(payload) ||
+      (typeof Blob !== "undefined" && payload instanceof Blob);
+    const data = typeof payload === "string" || isBinary ? payload : JSON.stringify(payload);
     this.onmessage?.call(this as unknown as WebSocket, new MessageEvent("message", { data }));
   }
 
@@ -143,6 +155,7 @@ function chunkText(update: ACPSessionUpdate): string | null | undefined {
 describe("ACPClient", () => {
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   it("re-exports ACPClient from root @vertebra/client entrypoint", () => {
@@ -861,6 +874,451 @@ describe("ACPClient", () => {
       name: "ACPClientError",
       code: ACP_REQUEST_CANCELLED,
     });
+
+    client.close();
+  });
+
+  it("advertises client fs/terminal capabilities only when handlers are registered and not disabled", async () => {
+    expect(buildClientCapabilities({ fs: { readTextFile: true, writeTextFile: true }, terminal: true })).toEqual({
+      fs: { readTextFile: false, writeTextFile: false },
+      terminal: false,
+    });
+
+    const readOnlyFs: ACPFilesystemHandler = {
+      readTextFile: async ({ path }) => path,
+    };
+    expect(buildClientCapabilities(undefined, { filesystemHandler: readOnlyFs })).toEqual({
+      fs: { readTextFile: true, writeTextFile: false },
+      terminal: false,
+    });
+
+    const fullFs: ACPFilesystemHandler = {
+      readTextFile: async ({ path }) => ({ content: path }),
+      writeTextFile: async () => undefined,
+    };
+    const terminalHandler: ACPTerminalHandler = {
+      create: async () => "term-1",
+      output: async () => ({ output: "ok" }),
+      waitForExit: async () => ({ exitCode: 0 }),
+      kill: async () => undefined,
+      release: async () => undefined,
+    };
+
+    expect(
+      buildClientCapabilities(
+        { fs: { writeTextFile: false }, terminal: true },
+        { filesystemHandler: fullFs, terminalHandler },
+      ),
+    ).toEqual({
+      fs: { readTextFile: true, writeTextFile: false },
+      terminal: true,
+    });
+
+    const ws = new FakeWebSocket("wss://agent.example.com/acp");
+    const client = new ACPClient("wss://agent.example.com/acp", {
+      filesystemHandler: fullFs,
+      terminalHandler,
+      webSocketFactory: () => {
+        queueMicrotask(() => ws.simulateOpen());
+        return ws;
+      },
+    });
+    const initPromise = client.initialize();
+    await vi.waitFor(() => {
+      expect(ws.sentFrames.length).toBe(1);
+    });
+    expect(ws.lastSent().params).toMatchObject({
+      clientCapabilities: {
+        fs: { readTextFile: true, writeTextFile: true },
+        terminal: true,
+      },
+    });
+    ws.simulateMessage({
+      jsonrpc: "2.0",
+      id: ws.lastSent().id,
+      result: { protocolVersion: 1, agentCapabilities: {} },
+    });
+    await initPromise;
+    client.close();
+  });
+
+  it("dispatches fs/* and terminal/* server RPCs and rejects absent handlers with -32601", async () => {
+    const writes: Array<{ sessionId: string; path: string; content: string }> = [];
+    const terminalCalls: string[] = [];
+    const ws = new FakeWebSocket("wss://agent.example.com/acp");
+    const client = new ACPClient("wss://agent.example.com/acp", {
+      filesystemHandler: {
+        readTextFile: async ({ sessionId, path, line, limit }) => {
+          if (path === "/missing") {
+            throw new ACPClientError("File not found", { code: ACP_RESOURCE_NOT_FOUND });
+          }
+          if (path === "/obj") {
+            return { content: `${sessionId}:obj` };
+          }
+          return `${sessionId}:${path}:${line ?? 0}:${limit ?? 0}`;
+        },
+        writeTextFile: async (params) => {
+          writes.push(params);
+        },
+      },
+      terminalHandler: {
+        create: async ({ command, args, cwd }) => {
+          terminalCalls.push(`create:${command}:${(args ?? []).join(",")}:${cwd ?? ""}`);
+          return "term-42";
+        },
+        output: async ({ terminalId }) => {
+          terminalCalls.push(`output:${terminalId}`);
+          return { output: "hello\n", truncated: false };
+        },
+        waitForExit: async ({ terminalId }) => {
+          terminalCalls.push(`wait:${terminalId}`);
+          return { exitCode: 0, signal: null };
+        },
+        kill: async ({ terminalId }) => {
+          terminalCalls.push(`kill:${terminalId}`);
+        },
+        release: async ({ terminalId }) => {
+          terminalCalls.push(`release:${terminalId}`);
+        },
+      },
+      webSocketFactory: () => {
+        queueMicrotask(() => ws.simulateOpen());
+        return ws;
+      },
+    });
+    await client.connect();
+
+    ws.simulateMessage({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "fs/read_text_file",
+      params: { sessionId: "s-1", path: "/app/main.ts", line: 10, limit: 5 },
+    });
+    await flushMicrotasks();
+    expect(ws.lastSent()).toEqual({ jsonrpc: "2.0", id: 1, result: { content: "s-1:/app/main.ts:10:5" } });
+
+    ws.simulateMessage({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "fs/read_text_file",
+      params: { sessionId: "s-1", path: "/obj" },
+    });
+    await flushMicrotasks();
+    expect(ws.lastSent()).toEqual({ jsonrpc: "2.0", id: 2, result: { content: "s-1:obj" } });
+
+    ws.simulateMessage({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "fs/read_text_file",
+      params: { sessionId: "s-1", path: "/missing" },
+    });
+    await flushMicrotasks();
+    expect(ws.lastSent()).toEqual({
+      jsonrpc: "2.0",
+      id: 3,
+      error: { code: ACP_RESOURCE_NOT_FOUND, message: "File not found" },
+    });
+
+    ws.simulateMessage({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "fs/write_text_file",
+      params: { sessionId: "s-1", path: "/app/out.txt", content: "updated" },
+    });
+    await flushMicrotasks();
+    expect(ws.lastSent()).toEqual({ jsonrpc: "2.0", id: 4, result: {} });
+    expect(writes).toEqual([{ sessionId: "s-1", path: "/app/out.txt", content: "updated" }]);
+
+    ws.simulateMessage({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "terminal/create",
+      params: { sessionId: "s-1", command: "pytest", args: ["-q"], cwd: "/repo" },
+    });
+    await flushMicrotasks();
+    expect(ws.lastSent()).toEqual({ jsonrpc: "2.0", id: 5, result: { terminalId: "term-42" } });
+
+    ws.simulateMessage({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "terminal/output",
+      params: { sessionId: "s-1", terminalId: "term-42" },
+    });
+    await flushMicrotasks();
+    expect(ws.lastSent()).toEqual({ jsonrpc: "2.0", id: 6, result: { output: "hello\n", truncated: false } });
+
+    ws.simulateMessage({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "terminal/wait_for_exit",
+      params: { sessionId: "s-1", terminalId: "term-42" },
+    });
+    await flushMicrotasks();
+    expect(ws.lastSent()).toEqual({ jsonrpc: "2.0", id: 7, result: { exitCode: 0, signal: null } });
+
+    ws.simulateMessage({
+      jsonrpc: "2.0",
+      id: 8,
+      method: "terminal/kill",
+      params: { sessionId: "s-1", terminalId: "term-42" },
+    });
+    await flushMicrotasks();
+    expect(ws.lastSent()).toEqual({ jsonrpc: "2.0", id: 8, result: {} });
+
+    ws.simulateMessage({
+      jsonrpc: "2.0",
+      id: 9,
+      method: "terminal/release",
+      params: { sessionId: "s-1", terminalId: "term-42" },
+    });
+    await flushMicrotasks();
+    expect(ws.lastSent()).toEqual({ jsonrpc: "2.0", id: 9, result: {} });
+    expect(terminalCalls).toEqual([
+      "create:pytest:-q:/repo",
+      "output:term-42",
+      "wait:term-42",
+      "kill:term-42",
+      "release:term-42",
+    ]);
+    client.close();
+
+    const { client: bareClient, ws: bareWs } = await connectedClient();
+    for (const [idx, method] of [
+      "fs/read_text_file",
+      "fs/write_text_file",
+      "terminal/create",
+      "terminal/output",
+      "terminal/wait_for_exit",
+      "terminal/kill",
+      "terminal/release",
+    ].entries()) {
+      bareWs.simulateMessage({ jsonrpc: "2.0", id: 100 + idx, method, params: {} });
+      await flushMicrotasks();
+      expect(bareWs.lastSent()).toEqual({
+        jsonrpc: "2.0",
+        id: 100 + idx,
+        error: { code: -32601, message: `Unsupported client RPC method: ${method}` },
+      });
+    }
+    bareClient.close();
+  });
+
+  it("enforces WSS, loopback, credential, and origin guards when connectToken is configured", async () => {
+    expect(() => appendQueryParameter("://not valid", "connect_token", "tok")).toThrow(TypeError);
+    expect(() => appendQueryParameter("/relative/acp", "connect_token", "tok")).toThrow(TypeError);
+
+    const tokenFactory = vi.fn(async () => "wsct.secret");
+
+    for (const badUrl of [
+      "ws://agent.example.com/acp",
+      "ws://127.0.0.1:8000/acp",
+      "ws://localhost:8000/acp",
+      "ws://[::1]:8000/acp",
+      "wss://user:pass@agent.example.com/acp",
+      "://invalid-url",
+    ]) {
+      const client = new ACPClient(badUrl, {
+        connectToken: tokenFactory,
+        webSocketFactory: () => new FakeWebSocket(badUrl),
+      });
+      await expect(client.connect()).rejects.toThrow(TypeError);
+    }
+    expect(tokenFactory).not.toHaveBeenCalled();
+
+    const remoteLoopbackClient = new ACPClient("ws://agent.example.com/acp", {
+      connectToken: tokenFactory,
+      allowInsecureLoopback: true,
+      webSocketFactory: (url) => new FakeWebSocket(url),
+    });
+    await expect(remoteLoopbackClient.connect()).rejects.toThrow(TypeError);
+    expect(tokenFactory).not.toHaveBeenCalled();
+
+    const disallowedOriginClient = new ACPClient("wss://agent.example.com/acp", {
+      connectToken: tokenFactory,
+      allowedOrigins: ["https://other.example.com"],
+      webSocketFactory: (url) => new FakeWebSocket(url),
+    });
+    await expect(disallowedOriginClient.connect()).rejects.toThrow(TypeError);
+    expect(tokenFactory).not.toHaveBeenCalled();
+
+    for (const loopbackUrl of ["ws://localhost:8000/acp", "ws://127.0.0.1:8000/acp", "ws://[::1]:8000/acp"]) {
+      const sockets: FakeWebSocket[] = [];
+      const localClient = new ACPClient(loopbackUrl, {
+        connectToken: "wsct.local",
+        allowInsecureLoopback: true,
+        webSocketFactory: (url) => {
+          const ws = new FakeWebSocket(url);
+          sockets.push(ws);
+          queueMicrotask(() => ws.simulateOpen());
+          return ws;
+        },
+      });
+      await localClient.connect();
+      expect(sockets[0]?.url).toBe(`${loopbackUrl}?connect_token=wsct.local`);
+      localClient.close();
+    }
+
+    vi.stubGlobal("location", {
+      href: "https://app.example.com/workspace",
+      origin: "https://app.example.com",
+    });
+
+    const crossOriginClient = new ACPClient("wss://other.example.com/acp", {
+      connectToken: tokenFactory,
+      webSocketFactory: (url) => new FakeWebSocket(url),
+    });
+    await expect(crossOriginClient.connect()).rejects.toThrow(TypeError);
+    expect(tokenFactory).not.toHaveBeenCalled();
+
+    const relativeSockets: FakeWebSocket[] = [];
+    const sameOriginClient = new ACPClient("/acp", {
+      connectToken: tokenFactory,
+      webSocketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        relativeSockets.push(ws);
+        queueMicrotask(() => ws.simulateOpen());
+        return ws;
+      },
+    });
+    await sameOriginClient.connect();
+    expect(relativeSockets[0]?.url).toBe("wss://app.example.com/acp?connect_token=wsct.secret");
+    expect(tokenFactory).toHaveBeenCalledTimes(1);
+    sameOriginClient.close();
+
+    expect(
+      validateConnectTokenTarget("https://agent.example.com/acp", {
+        allowedOrigins: ["https://agent.example.com"],
+      }),
+    ).toBe("wss://agent.example.com/acp");
+  });
+
+  it("configures arraybuffer binaryType and decodes ArrayBuffer, Uint8Array, and Blob frames in order", async () => {
+    const ws = new FakeWebSocket("wss://agent.example.com/acp");
+    const seen: string[] = [];
+    const client = new ACPClient("wss://agent.example.com/acp", {
+      onUpdate: (update) => {
+        seen.push(chunkText(update) ?? "");
+      },
+      webSocketFactory: () => {
+        queueMicrotask(() => ws.simulateOpen());
+        return ws;
+      },
+    });
+    await client.connect();
+    expect(ws.binaryType).toBe("arraybuffer");
+
+    const encoder = new TextEncoder();
+    const mkUpdate = (text: string) =>
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "s-bin",
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+        },
+      });
+
+    ws.simulateMessage(encoder.encode(mkUpdate("arraybuffer")).buffer);
+    ws.simulateMessage(encoder.encode(mkUpdate("uint8")));
+    ws.simulateMessage(new Blob([mkUpdate("blob")], { type: "application/json" }));
+    ws.simulateMessage(mkUpdate("after-blob"));
+
+    await vi.waitFor(() => {
+      expect(seen).toEqual(["arraybuffer", "uint8", "blob", "after-blob"]);
+    });
+
+    const promptPromise = client.prompt("s-bin", "ping");
+    const req = ws.lastSent();
+    ws.simulateMessage(new Blob([JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } })]));
+    expect((await promptPromise).stopReason).toBe("end_turn");
+    client.close();
+
+    let roReadyState = FakeWebSocket.CONNECTING;
+    const readOnlySocket: ACPWebSocketLike = {
+      get readyState(): number {
+        return roReadyState;
+      },
+      onopen: null,
+      onclose: null,
+      onerror: null,
+      onmessage: null,
+      send: () => undefined,
+      close: () => undefined,
+      get binaryType(): BinaryType {
+        return "blob";
+      },
+    };
+    const roClient = new ACPClient("wss://agent.example.com/acp", {
+      webSocketFactory: () => {
+        queueMicrotask(() => {
+          roReadyState = FakeWebSocket.OPEN;
+          readOnlySocket.onopen?.call(readOnlySocket as unknown as WebSocket, new Event("open"));
+        });
+        return readOnlySocket;
+      },
+    });
+    await roClient.connect();
+    expect(roClient.isConnected).toBe(true);
+    roClient.close();
+  });
+
+  it("sends session/cancel when aborting prompt or loadSession and supports AbortSignal on connect", async () => {
+    const connectWs = new FakeWebSocket("wss://agent.example.com/acp");
+    const connectController = new AbortController();
+    const abortedConnectClient = new ACPClient("wss://agent.example.com/acp", {
+      webSocketFactory: () => connectWs,
+    });
+    const connectPromise = abortedConnectClient.connect(connectController.signal);
+    connectController.abort();
+    await expect(connectPromise).rejects.toMatchObject({
+      name: "ACPClientError",
+      code: ACP_REQUEST_CANCELLED,
+    });
+    expect(connectWs.closedWith).toEqual({ code: 1000, reason: "Connection aborted" });
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const factorySpy = vi.fn(() => new FakeWebSocket("wss://agent.example.com/acp"));
+    const preAbortedClient = new ACPClient("wss://agent.example.com/acp", { webSocketFactory: factorySpy });
+    await expect(preAbortedClient.connect(preAborted.signal)).rejects.toMatchObject({
+      name: "ACPClientError",
+      code: ACP_REQUEST_CANCELLED,
+    });
+    expect(factorySpy).not.toHaveBeenCalled();
+
+    const { client, ws } = await connectedClient();
+
+    const promptController = new AbortController();
+    const promptPromise = client.prompt("sess-prompt", "Cancel turn", { signal: promptController.signal });
+    promptController.abort();
+    await expect(promptPromise).rejects.toMatchObject({
+      name: "ACPClientError",
+      code: ACP_REQUEST_CANCELLED,
+    });
+    expect(ws.lastSent()).toEqual({
+      jsonrpc: "2.0",
+      method: "session/cancel",
+      params: { sessionId: "sess-prompt" },
+    });
+
+    const loadController = new AbortController();
+    const loadPromise = client.loadSession("sess-load", "/workspace", { signal: loadController.signal });
+    loadController.abort();
+    await expect(loadPromise).rejects.toMatchObject({
+      name: "ACPClientError",
+      code: ACP_REQUEST_CANCELLED,
+    });
+    expect(ws.lastSent()).toEqual({
+      jsonrpc: "2.0",
+      method: "session/cancel",
+      params: { sessionId: "sess-load" },
+    });
+
+    const sentCountBeforePreAbort = ws.sentFrames.length;
+    await expect(client.prompt("sess-pre", "Never sent", { signal: preAborted.signal })).rejects.toMatchObject({
+      code: ACP_REQUEST_CANCELLED,
+    });
+    expect(ws.sentFrames.length).toBe(sentCountBeforePreAbort);
 
     client.close();
   });

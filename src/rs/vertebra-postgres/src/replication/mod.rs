@@ -32,15 +32,18 @@ pub(crate) use py_bridge::{
     spawn_replication_identity,
 };
 
-use crate::codecs::CodecContext;
+use crate::codecs::{BOOL_OID, CodecContext, NAME_OID, TEXT_OID};
 use crate::config::PostgresConfig;
 use crate::errors::PostgresError;
+use crate::extended::Parameter;
 use crate::protocol::{
     MAX_BACKEND_FRAME_LENGTH, ReplicationBackendMessage, TERMINATE_FRAME, parse_error_fields,
     read_replication_message,
 };
-use crate::result::TransactionStatus;
-use crate::session::{ExchangeState, PostgresConnection, establish_standalone_connection};
+use crate::result::{PgValue, TransactionStatus};
+use crate::session::{
+    CommandBudget, ExchangeState, PostgresConnection, establish_standalone_connection,
+};
 use crate::types::TypeCatalog;
 use postgres_protocol::message::backend::Message;
 use postgres_protocol::message::frontend;
@@ -59,6 +62,14 @@ use tokio::time::Instant;
 pub const MAX_REPLICATION_IDENTIFIER_BYTES: usize = 63;
 
 const SOCKET_DISCARD_GRACE: Duration = Duration::from_millis(50);
+const SLOT_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const SLOT_EXISTS_SQL: &str = "SELECT pg_catalog.current_database(), s.database, s.slot_type, s.plugin, s.active FROM pg_catalog.pg_replication_slots s WHERE s.slot_name = $1";
+const CREATE_LOGICAL_SLOT_SQL: &str = "SELECT slot_name::pg_catalog.text, lsn::pg_catalog.text FROM pg_catalog.pg_create_logical_replication_slot($1, $2, $3)";
+const DROP_SLOT_EXISTS_SQL: &str =
+    "SELECT s.active FROM pg_catalog.pg_replication_slots s WHERE s.slot_name = $1";
+const DROP_REPLICATION_SLOT_SQL: &str = "SELECT 1 FROM pg_catalog.pg_drop_replication_slot($1)";
+const PUBLICATION_EXISTS_SQL: &str =
+    "SELECT p.puballtables FROM pg_catalog.pg_publication p WHERE p.pubname = $1";
 
 /// Verified server, slot, and publication identity captured from catalog preflight and `IDENTIFY_SYSTEM`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +149,201 @@ impl PostgresReplicationConnection {
         verify_system_database(&system, &preflight.database)?;
 
         Ok(build_verified_identity(slot, preflight, system))
+    }
+
+    /// Create a logical PostgreSQL replication slot over a standalone non-pooled SQL connection.
+    ///
+    /// When `if_not_exists` is `true`, probes `pg_replication_slots` first and returns `Ok(())` if
+    /// an identical logical slot with `plugin` already exists in the current database.
+    pub async fn create_replication_slot(
+        config: &PostgresConfig,
+        slot: &str,
+        plugin: &str,
+        temporary: bool,
+        if_not_exists: bool,
+    ) -> Result<(), PostgresError> {
+        ensure_session_capable_pooler(config)?;
+        validate_replication_identifier(slot, "slot")?;
+        validate_replication_identifier(plugin, "plugin")?;
+
+        let mut conn = establish_standalone_connection(config, false).await?;
+        let outcome = async {
+            if if_not_exists
+                && let Some(row) = query_slot_row(&mut conn, config.connect_timeout, slot).await?
+            {
+                verify_existing_logical_slot(row, slot, plugin)?;
+                return Ok(());
+            }
+            let params = [
+                Parameter::new(PgValue::Text(slot.to_owned())),
+                Parameter::new(PgValue::Text(plugin.to_owned())),
+                Parameter::new(PgValue::Bool(temporary)),
+            ];
+            let param_oids = [NAME_OID, NAME_OID, BOOL_OID];
+            let budget =
+                CommandBudget::from_deadline(Some(Instant::now() + config.connect_timeout));
+            match conn
+                .query_with_deadline(CREATE_LOGICAL_SLOT_SQL, &params, Some(&param_oids), budget)
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(PostgresError::Server(srv)) if if_not_exists && srv.sqlstate == "42710" => {
+                    if let Some(row) =
+                        query_slot_row(&mut conn, config.connect_timeout, slot).await?
+                    {
+                        verify_existing_logical_slot(row, slot, plugin)?;
+                    }
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        }
+        .await;
+        close_connection_bounded(&mut conn, config.connect_timeout).await;
+        outcome
+    }
+
+    /// Drop a PostgreSQL replication slot over a standalone non-pooled SQL connection.
+    ///
+    /// When `if_exists` is `true`, probes `pg_replication_slots` and ignores a missing slot. When
+    /// `wait` is `true`, polls until an active slot becomes inactive up to `config.connect_timeout`.
+    pub async fn drop_replication_slot(
+        config: &PostgresConfig,
+        slot: &str,
+        if_exists: bool,
+        wait: bool,
+    ) -> Result<(), PostgresError> {
+        ensure_session_capable_pooler(config)?;
+        validate_replication_identifier(slot, "slot")?;
+
+        let mut conn = establish_standalone_connection(config, false).await?;
+        let outcome = async {
+            let deadline = Instant::now() + config.connect_timeout;
+            if if_exists || wait {
+                loop {
+                    let existing = query_slot_active(&mut conn, config.connect_timeout, slot).await?;
+                    match existing {
+                        None => {
+                            if if_exists {
+                                return Ok(());
+                            }
+                            break;
+                        }
+                        Some(false) => break,
+                        Some(true) => {
+                            if !wait {
+                                return Err(PostgresError::Operational(format!(
+                                    "PostgreSQL replication slot {slot:?} is active"
+                                )));
+                            }
+                            let now = Instant::now();
+                            if now >= deadline {
+                                return Err(PostgresError::Operational(format!(
+                                    "timed out waiting for active PostgreSQL replication slot {slot:?} to become inactive"
+                                )));
+                            }
+                            tokio::time::sleep(SLOT_WAIT_POLL_INTERVAL.min(deadline - now)).await;
+                        }
+                    }
+                }
+            }
+
+            loop {
+                let params = [Parameter::new(PgValue::Text(slot.to_owned()))];
+                let param_oids = [NAME_OID];
+                let budget =
+                    CommandBudget::from_deadline(Some(Instant::now() + config.connect_timeout));
+                match conn
+                    .query_with_deadline(
+                        DROP_REPLICATION_SLOT_SQL,
+                        &params,
+                        Some(&param_oids),
+                        budget,
+                    )
+                    .await
+                {
+                    Ok(_) => return Ok(()),
+                    Err(PostgresError::Server(srv)) if if_exists && srv.sqlstate == "42704" => {
+                        return Ok(());
+                    }
+                    Err(PostgresError::Server(srv)) if wait && srv.sqlstate == "55006" => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Err(PostgresError::Server(srv));
+                        }
+                        tokio::time::sleep(SLOT_WAIT_POLL_INTERVAL.min(deadline - now)).await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        .await;
+        close_connection_bounded(&mut conn, config.connect_timeout).await;
+        outcome
+    }
+
+    /// Create a PostgreSQL logical replication publication over a standalone non-pooled SQL connection.
+    ///
+    /// Rejects specifying both `tables` and `all_tables = true`, as well as empty `tables` when
+    /// `all_tables = false`. When `if_not_exists` is `true`, probes `pg_publication` first.
+    pub async fn create_publication(
+        config: &PostgresConfig,
+        publication: &str,
+        tables: Option<&[&str]>,
+        all_tables: bool,
+        if_not_exists: bool,
+    ) -> Result<(), PostgresError> {
+        ensure_session_capable_pooler(config)?;
+        let create_sql = build_create_publication_sql(publication, tables, all_tables)?;
+
+        let mut conn = establish_standalone_connection(config, false).await?;
+        let outcome = async {
+            if if_not_exists {
+                let params = [Parameter::new(PgValue::Text(publication.to_owned()))];
+                let param_oids = [TEXT_OID];
+                let budget =
+                    CommandBudget::from_deadline(Some(Instant::now() + config.connect_timeout));
+                let existing = conn
+                    .query_with_deadline(PUBLICATION_EXISTS_SQL, &params, Some(&param_oids), budget)
+                    .await?;
+                if !existing.rows.is_empty() {
+                    return Ok(());
+                }
+            }
+
+            let budget =
+                CommandBudget::from_deadline(Some(Instant::now() + config.connect_timeout));
+            match conn.simple_query_with_deadline(&create_sql, budget).await {
+                Ok(_) => Ok(()),
+                Err(PostgresError::Server(srv)) if if_not_exists && srv.sqlstate == "42710" => {
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        }
+        .await;
+        close_connection_bounded(&mut conn, config.connect_timeout).await;
+        outcome
+    }
+
+    /// Drop a PostgreSQL logical replication publication over a standalone non-pooled SQL connection.
+    pub async fn drop_publication(
+        config: &PostgresConfig,
+        publication: &str,
+        if_exists: bool,
+        cascade: bool,
+    ) -> Result<(), PostgresError> {
+        ensure_session_capable_pooler(config)?;
+        let drop_sql = build_drop_publication_sql(publication, if_exists, cascade)?;
+
+        let mut conn = establish_standalone_connection(config, false).await?;
+        let budget = CommandBudget::from_deadline(Some(Instant::now() + config.connect_timeout));
+        let outcome = conn
+            .simple_query_with_deadline(&drop_sql, budget)
+            .await
+            .map(|_| ());
+        close_connection_bounded(&mut conn, config.connect_timeout).await;
+        outcome
     }
 
     /// Establish a dedicated `replication=database` logical `pgoutput` `CopyBoth` session after
@@ -750,3 +956,376 @@ async fn discard_raw_connection(conn: &mut PostgresConnection) {
 
 #[cfg(test)]
 mod tests;
+
+fn quote_sql_identifier(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push('"');
+    for ch in name.chars() {
+        if ch == '"' {
+            out.push_str("\"\"");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn validate_and_quote_qualified_table(table: &str) -> Result<String, PostgresError> {
+    if let Some((schema, rel)) = table.split_once('.') {
+        if rel.contains('.') {
+            return Err(PostgresError::Data(format!(
+                "PostgreSQL publication table identifier {table:?} cannot contain more than one '.' separator"
+            )));
+        }
+        validate_replication_identifier(schema, "schema")?;
+        validate_replication_identifier(rel, "table")?;
+        Ok(format!(
+            "{}.{}",
+            quote_sql_identifier(schema),
+            quote_sql_identifier(rel)
+        ))
+    } else {
+        validate_replication_identifier(table, "table")?;
+        Ok(quote_sql_identifier(table))
+    }
+}
+
+pub(crate) fn build_create_publication_sql(
+    publication: &str,
+    tables: Option<&[&str]>,
+    all_tables: bool,
+) -> Result<String, PostgresError> {
+    validate_replication_identifier(publication, "publication")?;
+    let quoted_pub = quote_sql_identifier(publication);
+    if all_tables {
+        if tables.is_some() {
+            return Err(PostgresError::Config(
+                "cannot specify both `tables` and `all_tables=True` when creating a publication"
+                    .to_string(),
+            ));
+        }
+        return Ok(format!("CREATE PUBLICATION {quoted_pub} FOR ALL TABLES"));
+    }
+
+    let Some(table_list) = tables else {
+        return Err(PostgresError::Config(
+            "must specify `tables` or `all_tables=True` when creating a publication".to_string(),
+        ));
+    };
+    if table_list.is_empty() {
+        return Err(PostgresError::Config(
+            "`tables` cannot be empty when `all_tables=False`".to_string(),
+        ));
+    }
+
+    let mut quoted_tables = Vec::with_capacity(table_list.len());
+    for table in table_list {
+        quoted_tables.push(validate_and_quote_qualified_table(table)?);
+    }
+    Ok(format!(
+        "CREATE PUBLICATION {quoted_pub} FOR TABLE {}",
+        quoted_tables.join(", ")
+    ))
+}
+
+pub(crate) fn build_drop_publication_sql(
+    publication: &str,
+    if_exists: bool,
+    cascade: bool,
+) -> Result<String, PostgresError> {
+    validate_replication_identifier(publication, "publication")?;
+    let quoted_pub = quote_sql_identifier(publication);
+    let if_exists_clause = if if_exists { " IF EXISTS" } else { "" };
+    let cascade_clause = if cascade { " CASCADE" } else { "" };
+    Ok(format!(
+        "DROP PUBLICATION{if_exists_clause} {quoted_pub}{cascade_clause}"
+    ))
+}
+
+async fn query_slot_row(
+    conn: &mut PostgresConnection,
+    timeout: Duration,
+    slot: &str,
+) -> Result<Option<Vec<PgValue>>, PostgresError> {
+    let params = [Parameter::new(PgValue::Text(slot.to_owned()))];
+    let param_oids = [TEXT_OID];
+    let budget = CommandBudget::from_deadline(Some(Instant::now() + timeout));
+    let mut res = conn
+        .query_with_deadline(SLOT_EXISTS_SQL, &params, Some(&param_oids), budget)
+        .await?;
+    if res.rows.len() > 1 {
+        return Err(PostgresError::Protocol(format!(
+            "expected at most 1 pg_replication_slots row for {slot:?}, got {}",
+            res.rows.len()
+        )));
+    }
+    Ok(res.rows.pop())
+}
+
+async fn query_slot_active(
+    conn: &mut PostgresConnection,
+    timeout: Duration,
+    slot: &str,
+) -> Result<Option<bool>, PostgresError> {
+    let params = [Parameter::new(PgValue::Text(slot.to_owned()))];
+    let param_oids = [TEXT_OID];
+    let budget = CommandBudget::from_deadline(Some(Instant::now() + timeout));
+    let res = conn
+        .query_with_deadline(DROP_SLOT_EXISTS_SQL, &params, Some(&param_oids), budget)
+        .await?;
+    if res.rows.len() > 1 {
+        return Err(PostgresError::Protocol(format!(
+            "expected at most 1 pg_replication_slots row for {slot:?}, got {}",
+            res.rows.len()
+        )));
+    }
+    let Some(row) = res.rows.first() else {
+        return Ok(None);
+    };
+    let Some(active_val) = row.first() else {
+        return Err(PostgresError::Protocol(
+            "expected active column from pg_replication_slots probe".to_string(),
+        ));
+    };
+    match active_val {
+        PgValue::Bool(active) => Ok(Some(*active)),
+        other => Err(PostgresError::Protocol(format!(
+            "expected boolean for pg_replication_slots.active, got {other:?}"
+        ))),
+    }
+}
+
+fn verify_existing_logical_slot(
+    row: Vec<PgValue>,
+    slot: &str,
+    expected_plugin: &str,
+) -> Result<(), PostgresError> {
+    if row.len() < 4 {
+        return Err(PostgresError::Protocol(format!(
+            "expected at least 4 columns from pg_replication_slots probe, got {}",
+            row.len()
+        )));
+    }
+    let current_db = match &row[0] {
+        PgValue::Text(s) => s.as_str(),
+        other => {
+            return Err(PostgresError::Protocol(format!(
+                "expected text for current_database, got {other:?}"
+            )));
+        }
+    };
+    if let PgValue::Text(slot_db) = &row[1]
+        && slot_db != current_db
+    {
+        return Err(PostgresError::Operational(format!(
+            "PostgreSQL logical replication slot {slot:?} belongs to database {slot_db:?}, connected to {current_db:?}"
+        )));
+    }
+    let slot_type = match &row[2] {
+        PgValue::Text(s) => s.as_str(),
+        other => {
+            return Err(PostgresError::Protocol(format!(
+                "expected text for pg_replication_slots.slot_type, got {other:?}"
+            )));
+        }
+    };
+    if slot_type != "logical" {
+        return Err(PostgresError::Operational(format!(
+            "PostgreSQL replication slot {slot:?} already exists with slot_type {slot_type:?}; logical slot required"
+        )));
+    }
+    let existing_plugin = match &row[3] {
+        PgValue::Text(s) => s.as_str(),
+        PgValue::Null => {
+            return Err(PostgresError::Operational(format!(
+                "PostgreSQL logical replication slot {slot:?} has NULL output plugin; {expected_plugin:?} required"
+            )));
+        }
+        other => {
+            return Err(PostgresError::Protocol(format!(
+                "expected text for pg_replication_slots.plugin, got {other:?}"
+            )));
+        }
+    };
+    if existing_plugin != expected_plugin {
+        return Err(PostgresError::Operational(format!(
+            "PostgreSQL logical replication slot {slot:?} uses output plugin {existing_plugin:?}; {expected_plugin:?} required"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod ddl_tests {
+    use super::*;
+    use crate::config::RawPostgresOptions;
+
+    #[test]
+    fn create_publication_sql_quotes_identifiers_and_qualifies_tables() {
+        assert_eq!(
+            build_create_publication_sql("vtb_pub", None, true).unwrap(),
+            "CREATE PUBLICATION \"vtb_pub\" FOR ALL TABLES"
+        );
+        assert_eq!(
+            build_create_publication_sql(
+                "My\"Pub",
+                Some(&["public.items", "My\"Schema.My\"Table", "events"]),
+                false,
+            )
+            .unwrap(),
+            "CREATE PUBLICATION \"My\"\"Pub\" FOR TABLE \"public\".\"items\", \"My\"\"Schema\".\"My\"\"Table\", \"events\""
+        );
+    }
+
+    #[test]
+    fn drop_publication_sql_formats_if_exists_and_cascade_combinations() {
+        assert_eq!(
+            build_drop_publication_sql("vtb_pub", false, false).unwrap(),
+            "DROP PUBLICATION \"vtb_pub\""
+        );
+        assert_eq!(
+            build_drop_publication_sql("vtb_pub", true, false).unwrap(),
+            "DROP PUBLICATION IF EXISTS \"vtb_pub\""
+        );
+        assert_eq!(
+            build_drop_publication_sql("vtb_pub", false, true).unwrap(),
+            "DROP PUBLICATION \"vtb_pub\" CASCADE"
+        );
+        assert_eq!(
+            build_drop_publication_sql("My\"Pub", true, true).unwrap(),
+            "DROP PUBLICATION IF EXISTS \"My\"\"Pub\" CASCADE"
+        );
+    }
+
+    #[test]
+    fn publication_sql_rejects_invalid_option_combinations_and_identifiers() {
+        assert!(matches!(
+            build_create_publication_sql("vtb_pub", Some(&["items"]), true),
+            Err(PostgresError::Config(_))
+        ));
+        assert!(matches!(
+            build_create_publication_sql("vtb_pub", Some(&[]), true),
+            Err(PostgresError::Config(_))
+        ));
+        assert!(matches!(
+            build_create_publication_sql("vtb_pub", None, false),
+            Err(PostgresError::Config(_))
+        ));
+        assert!(matches!(
+            build_create_publication_sql("vtb_pub", Some(&[]), false),
+            Err(PostgresError::Config(_))
+        ));
+
+        let too_long = "a".repeat(MAX_REPLICATION_IDENTIFIER_BYTES + 1);
+        let max_valid = "a".repeat(MAX_REPLICATION_IDENTIFIER_BYTES);
+        assert!(build_create_publication_sql(&max_valid, None, true).is_ok());
+        assert!(
+            build_create_publication_sql(
+                "vtb_pub",
+                Some(&[&format!("{max_valid}.{max_valid}")]),
+                false
+            )
+            .is_ok()
+        );
+
+        for bad in ["", &too_long, "bad\0id", "bad\nid"] {
+            assert!(matches!(
+                build_create_publication_sql(bad, None, true),
+                Err(PostgresError::Data(_))
+            ));
+            assert!(matches!(
+                build_drop_publication_sql(bad, true, false),
+                Err(PostgresError::Data(_))
+            ));
+        }
+
+        for bad_table in [
+            "",
+            ".items",
+            "public.",
+            ".",
+            "a.b.c",
+            "pub\0.items",
+            "public.it\nems",
+            &too_long,
+            &format!("{too_long}.items"),
+            &format!("public.{too_long}"),
+        ] {
+            assert!(
+                matches!(
+                    build_create_publication_sql("vtb_pub", Some(&[bad_table]), false),
+                    Err(PostgresError::Data(_))
+                ),
+                "expected Data error for table {bad_table:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn replication_ddl_rejects_invalid_identifiers_and_poolers_before_dial() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for mode in ["transaction", "statement", "auto"] {
+                let mut raw = RawPostgresOptions::new("127.0.0.1", "postgres", "appdb");
+                raw.port = 1;
+                raw.sslmode = "disable".to_string();
+                raw.channel_binding = "disable".to_string();
+                raw.pooler_mode = mode.to_string();
+                let cfg = PostgresConfig::validate(raw).unwrap();
+
+                assert!(matches!(
+                    PostgresReplicationConnection::create_replication_slot(
+                        &cfg, "vtb_slot", "pgoutput", true, true,
+                    )
+                    .await,
+                    Err(PostgresError::Interface(_))
+                ));
+                assert!(matches!(
+                    PostgresReplicationConnection::drop_replication_slot(
+                        &cfg, "vtb_slot", true, false
+                    )
+                    .await,
+                    Err(PostgresError::Interface(_))
+                ));
+                assert!(matches!(
+                    PostgresReplicationConnection::create_publication(
+                        &cfg, "vtb_pub", None, true, true,
+                    )
+                    .await,
+                    Err(PostgresError::Interface(_))
+                ));
+                assert!(matches!(
+                    PostgresReplicationConnection::drop_publication(&cfg, "vtb_pub", true, true)
+                        .await,
+                    Err(PostgresError::Interface(_))
+                ));
+            }
+
+            let mut raw = RawPostgresOptions::new("127.0.0.1", "postgres", "appdb");
+            raw.port = 1;
+            raw.sslmode = "disable".to_string();
+            raw.channel_binding = "disable".to_string();
+            let cfg = PostgresConfig::validate(raw).unwrap();
+
+            assert!(matches!(
+                PostgresReplicationConnection::create_replication_slot(
+                    &cfg,
+                    "vtb_slot",
+                    "bad\0plugin",
+                    false,
+                    false,
+                )
+                .await,
+                Err(PostgresError::Data(_))
+            ));
+            assert!(matches!(
+                PostgresReplicationConnection::drop_replication_slot(&cfg, "", false, false).await,
+                Err(PostgresError::Data(_))
+            ));
+        });
+    }
+}

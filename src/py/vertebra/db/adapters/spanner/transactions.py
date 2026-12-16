@@ -285,6 +285,7 @@ class _SpannerTransactionBase[
         "_committed",
         "_driver",
         "_handle",
+        "_lazy_begin",
         "_mutations",
         "_rolled_back",
         "_transaction_tag",
@@ -296,14 +297,21 @@ class _SpannerTransactionBase[
         handle: HandleT,
         *,
         transaction_tag: str | None = None,
+        lazy_begin: bool = False,
     ) -> None:
         """Initialize an interactive `ReadWrite` transaction without performing I/O."""
         self._driver = driver
         self._handle = handle
         self._transaction_tag = transaction_tag
+        self._lazy_begin = lazy_begin
         self._mutations: list[Mutation] = []
         self._committed = False
         self._rolled_back = False
+
+    @property
+    def lazy_begin(self) -> bool:
+        """Return whether this transaction defers `BeginTransaction` until the first statement."""
+        return self._lazy_begin
 
     @property
     def transaction_id(self) -> bytes:

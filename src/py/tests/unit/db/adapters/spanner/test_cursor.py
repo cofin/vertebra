@@ -1,8 +1,9 @@
 """Unit tests for native Google Cloud Spanner sync and async cursors."""
 
 import asyncio
+import contextlib
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from typing import Any, Literal, cast
 
@@ -119,7 +120,7 @@ def test_sync_cursor_parameters_executemany_tx_ddl_lazy_begin_and_errors() -> No
         )
         try:
             with pytest.raises(NotSupportedError):
-                client.cursor(lazy_begin=True)
+                client.cursor(staleness_mode="max_staleness", staleness_value=5000, lazy_begin=True)
             assert handler.rpc_count == 0
 
             cur_no_enc = client.cursor()
@@ -380,7 +381,7 @@ async def test_async_cursor_parameters_executemany_tx_ddl_concurrency_and_errors
         )
         try:
             with pytest.raises(NotSupportedError):
-                client.cursor(lazy_begin=True)
+                client.cursor(staleness_mode="max_staleness", staleness_value=5000, lazy_begin=True)
             assert handler.rpc_count == 0
 
             cur_no_enc = client.cursor()
@@ -511,7 +512,7 @@ async def test_spanner_driver_on_native_cursor_matrix(mode: Literal["sync", "asy
             assert handler.ddl_requests == [["CREATE TABLE t (id INT64) PRIMARY KEY (id)"]]
 
             with pytest.raises(NotSupportedError):
-                driver.cursor(lazy_begin=True)
+                driver.cursor(staleness=StalenessBound.max_staleness(5000), lazy_begin=True)
 
             tx_cm = driver.transaction() if mode == "async" else _sync_cm(driver.transaction())
             async with tx_cm:
@@ -571,3 +572,266 @@ async def test_spanner_driver_on_native_cursor_matrix(mode: Literal["sync", "asy
             assert cache_stats.hits == 0
         finally:
             await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("sql", "expected_kind", "has_returning"),
+    [
+        ("WITH cte AS (SELECT 1 AS id) INSERT INTO t (id) SELECT id FROM cte", "dml", False),
+        (
+            "@{OPTIMIZER_VERSION=1} /* c */ WITH cte AS (SELECT 1 AS id) UPDATE t SET v = 1 FROM cte WHERE true",
+            "dml",
+            False,
+        ),
+        (
+            "WITH RECURSIVE c(id) AS (SELECT 1), \"insert\" AS (SELECT ')' AS s) DELETE FROM t WHERE id IN (SELECT id FROM c)",
+            "dml",
+            False,
+        ),
+        (
+            "WITH cte AS (SELECT 1 AS id) INSERT INTO t (id) SELECT id FROM cte THEN RETURN id",
+            "dml",
+            True,
+        ),
+        ("WITH cte AS (SELECT 1 AS a) SELECT a, 'x' AS b FROM cte", "query", False),
+        (
+            "WITH cte AS (INSERT INTO t (id) VALUES (1) RETURNING id) SELECT * FROM cte",
+            "query",
+            False,
+        ),
+    ],
+)
+async def test_cursor_with_cte_statement_classification(
+    mode: Literal["sync", "async"],
+    sql: str,
+    expected_kind: Literal["dml", "query"],
+    has_returning: bool,
+) -> None:
+    """Verify WITH CTE DML and query statements route through the expected Spanner RPC path."""
+    with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, handler):
+        client_cls: Any = {"sync": SyncSpannerClient, "async": AsyncSpannerClient}[mode]
+        client = client_cls(
+            database="projects/p/instances/i/databases/d",
+            endpoint=endpoint,
+            admin_endpoint=admin_endpoint,
+        )
+        try:
+            cur = client.cursor(param_encoder=SpannerCore.encode_parameters_json)
+            commits_before = len(handler.commit_requests)
+
+            if expected_kind == "dml":
+                if has_returning:
+                    await settle(mode, cur.execute(sql))
+                    last_req = handler.sql_requests[-1]
+                    assert last_req.transaction.id == b"tx-wire-1"
+                    assert len(handler.commit_requests) == commits_before + 1
+                    dml_desc = cast("Any", cur.description)
+                    assert dml_desc is not None
+                    assert [col[0] for col in dml_desc] == ["id"]
+                    assert await settle(mode, cur.fetchall()) == [(1,)]
+                else:
+                    with pytest.raises(SpannerError, match="No stats returned"):
+                        await settle(mode, cur.execute(sql))
+                    last_req = handler.sql_requests[-1]
+                    assert last_req.transaction._pb.WhichOneof("selector") == "begin"
+                    assert last_req.transaction.begin._pb.WhichOneof("mode") == "read_write"
+                    assert cur.description is None
+                batch_before = len(handler.batch_dml_requests)
+                await settle(mode, cur.executemany(sql, [{"a": 1}, {"a": 2}]))
+                assert cur.rowcount == 2
+                assert len(handler.batch_dml_requests) == batch_before + 1
+            else:
+                await settle(mode, cur.execute(sql))
+                last_req = handler.sql_requests[-1]
+                assert last_req.transaction._pb.WhichOneof("selector") == "single_use"
+                assert len(handler.commit_requests) == commits_before
+                assert cur.description is not None
+                assert await settle(mode, cur.fetchall()) == [(1, "x")]
+                with pytest.raises(NotSupportedError):
+                    await settle(mode, cur.executemany(sql, [{"a": 1}]))
+
+            await settle(mode, cur.close())
+        finally:
+            client.close()
+
+
+@contextlib.contextmanager
+def _lazy_spanner_wire_server() -> Iterator[tuple[str, str, Any, dict[str, list[Any]]]]:
+    """Wrap the in-process Spanner wire server to track Begin/Rollback and emit streaming inline tx metadata."""
+    with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, handler):
+        tracked: dict[str, list[Any]] = {
+            "begin_requests": [],
+            "rollback_requests": [],
+        }
+        orig_begin = handler._begin_transaction
+        orig_rollback = handler._rollback
+        orig_streaming = handler._execute_streaming_sql
+
+        def _wrapped_begin(request_bytes: bytes, context: Any) -> bytes:
+            req = handler._spanner_pb.BeginTransactionRequest.deserialize(request_bytes)
+            with handler.lock:
+                tracked["begin_requests"].append(req)
+            return bytes(orig_begin(request_bytes, context))
+
+        def _wrapped_rollback(request_bytes: bytes, context: Any) -> bytes:
+            req = handler._spanner_pb.RollbackRequest.deserialize(request_bytes)
+            with handler.lock:
+                tracked["rollback_requests"].append(req)
+            return bytes(orig_rollback(request_bytes, context))
+
+        def _wrapped_streaming(request_bytes: bytes, context: Any) -> Any:
+            pb = handler._spanner_pb
+            req = pb.ExecuteSqlRequest.deserialize(request_bytes)
+            selector = req.transaction._pb.WhichOneof("selector")
+            if selector != "begin":
+                yield from orig_streaming(request_bytes, context)
+                return
+            meta, values, row_count_exact = handler._handle_sql_common(req, context)
+            if meta is None:
+                meta = pb.ResultSetMetadata(transaction=pb.Transaction(id=b"tx-stream-1"))
+            else:
+                meta.transaction = pb.Transaction(id=b"tx-stream-1")
+            stats = pb.ResultSetStats(row_count_exact=row_count_exact) if row_count_exact is not None else None
+            chunk = pb.PartialResultSet(metadata=meta, stats=stats)
+            chunk._pb.values.extend(values)
+            yield bytes(pb.PartialResultSet.serialize(chunk))
+
+        handler._begin_transaction = _wrapped_begin
+        handler._rollback = _wrapped_rollback
+        handler._execute_streaming_sql = _wrapped_streaming
+        yield endpoint, admin_endpoint, handler, tracked
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("first_stmt", ["dml", "select", "executemany"])
+async def test_client_cursor_lazy_begin_matrix(
+    mode: Literal["sync", "async"],
+    first_stmt: Literal["dml", "select", "executemany"],
+) -> None:
+    """Verify Sync/AsyncSpannerClient.cursor(lazy_begin=True) defers begin to the first statement and reuses tx id."""
+    with _lazy_spanner_wire_server() as (endpoint, admin_endpoint, handler, tracked):
+        client_cls: Any = {"sync": SyncSpannerClient, "async": AsyncSpannerClient}[mode]
+        client = client_cls(
+            database="projects/p/instances/i/databases/d",
+            endpoint=endpoint,
+            admin_endpoint=admin_endpoint,
+        )
+        try:
+            cur = client.cursor(
+                transaction_tag="cur-lazy-tag",
+                param_encoder=SpannerCore.encode_parameters_json,
+                lazy_begin=True,
+            )
+            assert handler.rpc_count == 0
+            assert tracked["begin_requests"] == []
+
+            expected_tx_id: bytes
+            if first_stmt == "dml":
+                await settle(mode, cur.execute("UPDATE t SET v = 1 WHERE true"))
+                assert cur.rowcount == 2
+                first_req = handler.sql_requests[-1]
+                assert first_req.transaction._pb.WhichOneof("selector") == "begin"
+                assert first_req.transaction.begin._pb.WhichOneof("mode") == "read_write"
+                assert first_req.request_options.transaction_tag == "cur-lazy-tag"
+                expected_tx_id = b"tx-inline-1"
+            elif first_stmt == "select":
+                await settle(mode, cur.execute("SELECT 1 AS a, 'x' AS b"))
+                assert await settle(mode, cur.fetchall()) == [(1, "x")]
+                first_req = handler.sql_requests[-1]
+                assert first_req.transaction._pb.WhichOneof("selector") == "begin"
+                assert first_req.transaction.begin._pb.WhichOneof("mode") == "read_write"
+                assert first_req.request_options.transaction_tag == "cur-lazy-tag"
+                expected_tx_id = b"tx-stream-1"
+            else:
+                await settle(mode, cur.executemany("INSERT INTO t (id) VALUES (@a)", [{"a": 1}, {"a": 2}]))
+                assert cur.rowcount == 2
+                batch_req = handler.batch_dml_requests[-1]
+                assert batch_req.transaction._pb.WhichOneof("selector") == "begin"
+                assert batch_req.transaction.begin._pb.WhichOneof("mode") == "read_write"
+                assert batch_req.request_options.transaction_tag == "cur-lazy-tag"
+                expected_tx_id = b"tx-batch-1"
+
+            await settle(mode, cur.execute("SELECT @a AS a, 'x' AS b", {"a": 9}))
+            assert await settle(mode, cur.fetchall()) == [(9, "x")]
+            follow_req = handler.sql_requests[-1]
+            assert follow_req.transaction._pb.WhichOneof("selector") == "id"
+            assert follow_req.transaction.id == expected_tx_id
+            assert tracked["begin_requests"] == []
+
+            with pytest.raises(NotSupportedError):
+                await settle(mode, cur.execute("CREATE TABLE t2 (id INT64) PRIMARY KEY (id)"))
+
+            await settle(mode, cur.close())
+        finally:
+            client.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_read_write_transaction_lazy_begin_and_zero_rpc_noop(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify lazy_begin on ReadWriteTransaction defers begin, reuses id, and makes empty commit/rollback zero-RPC."""
+    with _lazy_spanner_wire_server() as (endpoint, admin_endpoint, handler, tracked):
+        client_cls: Any = {"sync": SyncSpannerClient, "async": AsyncSpannerClient}[mode]
+        client = client_cls(
+            database="projects/p/instances/i/databases/d",
+            endpoint=endpoint,
+            admin_endpoint=admin_endpoint,
+        )
+        try:
+            tx = await settle(
+                mode,
+                client.begin_read_write_transaction(
+                    transaction_tag="tx-lazy-tag",
+                    lazy_begin=True,
+                ),
+            )
+            assert handler.rpc_count == 0
+            assert tx.transaction_id == b""
+
+            tx_cur = tx.cursor(request_tag="tx-req-1", param_encoder=SpannerCore.encode_parameters_json)
+            await settle(mode, tx_cur.execute("UPDATE t SET v = 1 WHERE true"))
+            assert tx.transaction_id == b"tx-inline-1"
+            assert handler.sql_requests[-1].transaction._pb.WhichOneof("selector") == "begin"
+
+            await settle(mode, tx_cur.execute("SELECT @a AS a, 'x' AS b", {"a": 11}))
+            assert await settle(mode, tx_cur.fetchall()) == [(11, "x")]
+            assert handler.sql_requests[-1].transaction.id == b"tx-inline-1"
+
+            commit_res = await settle(mode, tx.commit())
+            assert commit_res["commit_timestamp_micros"] == 1_700_000_000_000_000
+            assert handler.commit_requests[-1].transaction_id == b"tx-inline-1"
+            await settle(mode, tx_cur.close())
+
+            if mode == "async":
+                sync_lazy_tx = client.lazy_read_write_transaction(transaction_tag="sync-ctor")
+                assert sync_lazy_tx.transaction_id == b""
+                sync_lazy_cur = sync_lazy_tx.cursor()
+                await sync_lazy_cur.execute("SELECT 1 AS a, 'x' AS b")
+                assert sync_lazy_tx.transaction_id == b"tx-stream-1"
+                await sync_lazy_tx.rollback()
+                assert tracked["rollback_requests"][-1].transaction_id == b"tx-stream-1"
+                await sync_lazy_cur.close()
+
+            rpc_before_noop = handler.rpc_count
+            commits_before_noop = len(handler.commit_requests)
+            rollbacks_before_noop = len(tracked["rollback_requests"])
+
+            noop_commit_tx = await settle(mode, client.begin_read_write_transaction(lazy_begin=True))
+            noop_res = await settle(mode, noop_commit_tx.commit())
+            assert noop_res["commit_timestamp_micros"] is None
+            assert noop_res["mutation_count"] == 0
+
+            noop_rb_tx = await settle(mode, client.begin_read_write_transaction(lazy_begin=True))
+            await settle(mode, noop_rb_tx.rollback())
+
+            assert handler.rpc_count == rpc_before_noop
+            assert len(handler.commit_requests) == commits_before_noop
+            assert len(tracked["rollback_requests"]) == rollbacks_before_noop
+            assert tracked["begin_requests"] == []
+        finally:
+            client.close()

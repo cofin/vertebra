@@ -3,7 +3,9 @@
 import asyncio
 import collections
 import contextlib
+import inspect
 import logging
+import math
 import threading
 import time
 import uuid
@@ -519,7 +521,7 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
     """Synchronous Oracle AQ / TxEventQ event backend over `SyncOracleNotificationSource`."""
 
     __slots__ = (
-        "_buffers",
+        "_aq_session",
         "_closed",
         "_cond",
         "_config",
@@ -543,11 +545,13 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
         *,
         source: SyncOracleNotificationSource | None = None,
         queue: OracleEventQueueStore | None = None,
+        aq_session: Any | None = None,
     ) -> None:
         """Initialize the synchronous Oracle AQ event backend."""
         self._config = config
         self._source = source
         self._owns_source = False
+        self._aq_session = aq_session
         self._queue = queue or OracleEventQueueStore(config)
         self._subscribed: set[str] = set()
         self._cond = threading.Condition()
@@ -555,7 +559,6 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
         self._pump_thread: threading.Thread | None = None
         self._pump_done = False
         self._pump_error: BaseException | None = None
-        self._buffers: dict[str, collections.deque[EventMessage]] = collections.defaultdict(collections.deque)
         self._unacked: dict[str, tuple[str, EventMessage]] = {}
         self._closed = False
 
@@ -594,11 +597,6 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
         if self._closed:
             return None
         norm_channel = normalize_event_channel_name(channel)
-        buffered = self._buffers.get(norm_channel)
-        if buffered:
-            msg = buffered.popleft()
-            self._unacked[msg.event_id] = (norm_channel, msg)
-            return msg
 
         if self._source is not None:
             if norm_channel not in self._subscribed:
@@ -661,8 +659,13 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
 
     def ack(self, event_id: str) -> None:
         """Acknowledge an Oracle event message."""
-        self._unacked.pop(event_id, None)
+        entry = self._unacked.pop(event_id, None)
         if self._source is not None:
+            if entry is None:
+                return
+            tx_session = _resolve_aq_tx_session(self._aq_session, self._source)
+            if tx_session is not None:
+                tx_session.commit()
             return
         table_ref = oracle_table_ref(self._queue.table_name)
         try:
@@ -681,8 +684,41 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
         if entry is None:
             return
         channel, msg = entry
-        msg.attempts += 1
-        self._buffers[channel].append(msg)
+        if self._source is not None:
+            tx_session = _resolve_aq_tx_session(self._aq_session, self._source)
+            if tx_session is not None:
+                tx_session.rollback()
+                return
+            encoded = _encode_aq_frame(msg.event_id, msg.payload, msg.metadata, attempts=msg.attempts + 1)
+            publish_fn = getattr(self._source, "publish", None)
+            if callable(publish_fn):
+                publish_fn(channel, encoded)
+                return
+            publish_aq_fn = getattr(self._source, "publish_aq", None)
+            if callable(publish_aq_fn):
+                publish_aq_fn(channel, encoded)
+            return
+        table_ref = oracle_table_ref(self._queue.table_name)
+        backoff = _nack_backoff_seconds(self._queue, msg.attempts)
+        try:
+            with self._config.provide_session() as driver:
+                if backoff > 0.0:
+                    driver.execute(
+                        f"UPDATE {table_ref} SET status = 'pending', "
+                        "available_at = SYSTIMESTAMP + NUMTODSINTERVAL(:backoff_seconds, 'SECOND') "
+                        "WHERE event_id = :event_id",
+                        {"event_id": event_id, "backoff_seconds": backoff},
+                    )
+                else:
+                    driver.execute(
+                        f"UPDATE {table_ref} SET status = 'pending', available_at = SYSTIMESTAMP "
+                        "WHERE event_id = :event_id",
+                        {"event_id": event_id},
+                    )
+                driver.commit()
+        except Exception as exc:
+            if not is_oracle_table_missing(exc):
+                raise
 
     def shutdown(self) -> None:
         """Close owned Oracle notification sources and clear buffered messages."""
@@ -699,7 +735,6 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
                 self._pump_thread = None
                 self._raw_queues.clear()
                 self._unacked.clear()
-                self._buffers.clear()
 
     def _ensure_source(self) -> SyncOracleNotificationSource:
         if self._source is not None:
@@ -760,7 +795,7 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
     """Asynchronous Oracle AQ / TxEventQ event backend over `AsyncOracleNotificationSource`."""
 
     __slots__ = (
-        "_buffers",
+        "_aq_session",
         "_channel_queues",
         "_closed",
         "_config",
@@ -782,17 +817,18 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
         *,
         source: AsyncOracleNotificationSource | None = None,
         queue: OracleEventQueueStore | None = None,
+        aq_session: Any | None = None,
     ) -> None:
         """Initialize the asynchronous Oracle AQ event backend."""
         self._config = config
         self._source = source
         self._owns_source = False
+        self._aq_session = aq_session
         self._queue = queue or OracleEventQueueStore(config)
         self._subscribed: set[str] = set()
         self._channel_queues: dict[str, asyncio.Queue[Any]] = {}
         self._pump_task: asyncio.Task[None] | None = None
         self._pump_error: BaseException | None = None
-        self._buffers: dict[str, collections.deque[EventMessage]] = collections.defaultdict(collections.deque)
         self._unacked: dict[str, tuple[str, EventMessage]] = {}
         self._closed = False
 
@@ -834,11 +870,6 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
         if self._closed:
             return None
         norm_channel = normalize_event_channel_name(channel)
-        buffered = self._buffers.get(norm_channel)
-        if buffered:
-            msg = buffered.popleft()
-            self._unacked[msg.event_id] = (norm_channel, msg)
-            return msg
 
         if self._source is not None:
             if norm_channel not in self._subscribed:
@@ -908,8 +939,15 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
 
     async def ack(self, event_id: str) -> None:
         """Asynchronously acknowledge an Oracle event message."""
-        self._unacked.pop(event_id, None)
+        entry = self._unacked.pop(event_id, None)
         if self._source is not None:
+            if entry is None:
+                return
+            tx_session = _resolve_aq_tx_session(self._aq_session, self._source)
+            if tx_session is not None:
+                res = tx_session.commit()
+                if inspect.isawaitable(res):
+                    await res
             return
         table_ref = oracle_table_ref(self._queue.table_name)
         try:
@@ -928,8 +966,47 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
         if entry is None:
             return
         channel, msg = entry
-        msg.attempts += 1
-        self._buffers[channel].append(msg)
+        if self._source is not None:
+            tx_session = _resolve_aq_tx_session(self._aq_session, self._source)
+            if tx_session is not None:
+                res = tx_session.rollback()
+                if inspect.isawaitable(res):
+                    await res
+                return
+            encoded = _encode_aq_frame(msg.event_id, msg.payload, msg.metadata, attempts=msg.attempts + 1)
+            publish_fn = getattr(self._source, "publish", None)
+            if callable(publish_fn):
+                res = publish_fn(channel, encoded)
+                if inspect.isawaitable(res):
+                    await res
+                return
+            publish_aq_fn = getattr(self._source, "publish_aq", None)
+            if callable(publish_aq_fn):
+                res = publish_aq_fn(channel, encoded)
+                if inspect.isawaitable(res):
+                    await res
+            return
+        table_ref = oracle_table_ref(self._queue.table_name)
+        backoff = _nack_backoff_seconds(self._queue, msg.attempts)
+        try:
+            async with self._config.provide_session() as driver:
+                if backoff > 0.0:
+                    await driver.execute(
+                        f"UPDATE {table_ref} SET status = 'pending', "
+                        "available_at = SYSTIMESTAMP + NUMTODSINTERVAL(:backoff_seconds, 'SECOND') "
+                        "WHERE event_id = :event_id",
+                        {"event_id": event_id, "backoff_seconds": backoff},
+                    )
+                else:
+                    await driver.execute(
+                        f"UPDATE {table_ref} SET status = 'pending', available_at = SYSTIMESTAMP "
+                        "WHERE event_id = :event_id",
+                        {"event_id": event_id},
+                    )
+                await driver.commit()
+        except Exception as exc:
+            if not is_oracle_table_missing(exc):
+                raise
 
     async def shutdown(self) -> None:
         """Asynchronously close owned Oracle notification sources and clear buffered work."""
@@ -943,7 +1020,6 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
         finally:
             self._channel_queues.clear()
             self._unacked.clear()
-            self._buffers.clear()
             if self._source is not None and self._owns_source:
                 await self._source.aclose()
 
@@ -1005,12 +1081,64 @@ _CREATE_TXEVENTQ_PLSQL: Final[str] = (
 _START_QUEUE_PLSQL: Final[str] = "BEGIN DBMS_AQADM.START_QUEUE(queue_name => :queue_name); END;"
 
 
-def _encode_aq_frame(event_id: str, payload: dict[str, Any], metadata: dict[str, Any] | None) -> str:
+def _has_tx_methods(candidate: Any) -> bool:
+    return (
+        candidate is not None
+        and callable(getattr(candidate, "commit", None))
+        and callable(getattr(candidate, "rollback", None))
+    )
+
+
+def _resolve_aq_tx_session(aq_session: Any, source: Any) -> Any | None:
+    if _has_tx_methods(aq_session):
+        return aq_session
+    for attr in ("aq_session", "session", "dequeue_session"):
+        candidate = getattr(source, attr, None)
+        if _has_tx_methods(candidate):
+            return candidate
+    if _has_tx_methods(source):
+        return source
+    return None
+
+
+def _nack_backoff_seconds(queue: OracleEventQueueStore, attempts: int) -> float:
+    raw = queue.settings.get("retry_backoff_seconds")
+    if raw is None or isinstance(raw, bool):
+        return 0.0
+    base = float(raw)
+    if not math.isfinite(base) or base <= 0.0:
+        return 0.0
+    return float(base * (2 ** max(0, attempts - 1)))
+
+
+def _parse_aq_attempts(raw: Any) -> int:
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+        return raw
+    return 1
+
+
+def _encode_aq_frame(
+    event_id: str,
+    payload: dict[str, Any],
+    metadata: dict[str, Any] | None,
+    *,
+    attempts: int | None = None,
+) -> str:
     """Serialize an Oracle AQ notification envelope payload."""
-    try:
-        return encode_notify_payload(event_id, payload, metadata)
-    except (SQLSpecError, TypeError, ValueError):
-        return encode_json({"event_id": event_id, "payload": payload, "metadata": metadata})
+    if attempts is None:
+        try:
+            return encode_notify_payload(event_id, payload, metadata)
+        except (SQLSpecError, TypeError, ValueError):
+            return encode_json({"event_id": event_id, "payload": payload, "metadata": metadata})
+    return encode_json(
+        {
+            "event_id": event_id,
+            "payload": payload,
+            "metadata": metadata,
+            "attempts": attempts,
+            "published_at": datetime.now(UTC).isoformat(timespec="microseconds"),
+        }
+    )
 
 
 def _decode_aq_event(event_channel: str, raw_payload: Any) -> EventMessage:
@@ -1025,7 +1153,7 @@ def _decode_aq_event(event_channel: str, raw_payload: Any) -> EventMessage:
             channel=event_channel,
             payload=body if isinstance(body, dict) else dict(raw_payload),
             metadata=meta if isinstance(meta, dict) else None,
-            attempts=1,
+            attempts=_parse_aq_attempts(raw_payload.get("attempts")),
             available_at=now,
             lease_expires_at=None,
             created_at=now,
@@ -1035,13 +1163,18 @@ def _decode_aq_event(event_channel: str, raw_payload: Any) -> EventMessage:
         if isinstance(raw_payload, (bytes, bytearray, memoryview))
         else str(raw_payload)
     )
+    parsed: Any = None
+    with contextlib.suppress(TypeError, ValueError):
+        parsed = decode_json(text)
+    attempts = _parse_aq_attempts(parsed.get("attempts")) if isinstance(parsed, dict) else 1
     try:
         decoded = decode_notify_payload(event_channel, text)
         ev_id = decoded.event_id
         body = decoded.payload
         meta = decoded.metadata
     except (SQLSpecError, TypeError, ValueError):
-        parsed = decode_json(text)
+        if parsed is None:
+            parsed = decode_json(text)
         if isinstance(parsed, dict):
             ev_id = str(parsed.get("event_id") or uuid.uuid4().hex)
             body = parsed.get("payload") if isinstance(parsed.get("payload"), dict) else parsed
@@ -1055,7 +1188,7 @@ def _decode_aq_event(event_channel: str, raw_payload: Any) -> EventMessage:
         channel=event_channel,
         payload=body if isinstance(body, dict) else {"value": body},
         metadata=meta if isinstance(meta, dict) else None,
-        attempts=1,
+        attempts=attempts,
         available_at=now,
         lease_expires_at=None,
         created_at=now,

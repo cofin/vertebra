@@ -1,13 +1,17 @@
 """Unit tests for Vertebra non-blocking logger, LoggingConfig, and structlog sink."""
 
+import io
 import logging
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import msgspec
 import pytest
 
+import vertebra.telemetry.logger as logger_mod
 from vertebra.telemetry import LoggingConfig, LogHandler, LogSink, TraceContext
+from vertebra.telemetry.logger import TRACE_LEVEL
 
 
 def test_w3c_traceparent_and_non_blocking_rust_log_handler() -> None:
@@ -145,3 +149,369 @@ def test_structlog_zero_round_trip_bytes_sink(tmp_path: Path) -> None:
         assert record["event"] == "db.connected"
         assert record["seq"] == seq
         assert record["trace_id"] == "4bf92f3577b34da6a3ce929d0e0e4736"
+
+
+class _OpaqueTelemetryExtra:
+    """Unserializable custom object for testing LogHandler JSON fallback."""
+
+    def __str__(self) -> str:
+        return "opaque-telemetry-value"
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected_extras"),
+    [
+        pytest.param(
+            {"request_id": "req-1", "method": "POST", "path": "/orders", "tenant": "acme", "ignored": None},
+            {"request_id": "req-1", "method": "POST", "path": "/orders", "tenant": "acme"},
+            id="context-and-custom-extras",
+        ),
+        pytest.param(
+            {
+                "request_id": "req-2",
+                "timestamp": 0,
+                "level": "FAKE",
+                "logger": "evil.logger",
+                "trace_id": "evil-trace",
+                "span_id": "evil-span",
+                "exception": "evil-exc",
+                "_private": "hidden",
+                "color_message": "ignored",
+                "opaque": _OpaqueTelemetryExtra(),
+            },
+            {"request_id": "req-2", "opaque": "opaque-telemetry-value"},
+            id="reserved-keys-protected-and-opaque-stringified",
+        ),
+    ],
+)
+def test_log_handler_preserves_extra_and_protects_reserved_fields(
+    extra: dict[str, object],
+    expected_extras: dict[str, object],
+) -> None:
+    """Verify LogHandler emits user ``extra=`` fields while protecting canonical payload keys."""
+    sink = LogSink(capacity=4, overflow_policy="drop_oldest")
+    handler = LogHandler(
+        sink,
+        trace_context_getter=lambda: ("4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"),
+    )
+    logger = logging.getLogger("vertebra.test.log_handler_extras")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    logger.addHandler(handler)
+    try:
+        logger.info("request handled", extra=extra)
+    finally:
+        logger.removeHandler(handler)
+        logger.propagate = True
+
+    drained = sink.drain()
+    assert len(drained) == 1
+    decoded = msgspec.json.decode(drained[0])
+    assert isinstance(decoded["timestamp"], float)
+    assert decoded["timestamp"] > 0
+    assert decoded["level"] == "INFO"
+    assert decoded["logger"] == "vertebra.test.log_handler_extras"
+    assert decoded["message"] == "request handled"
+    assert decoded["trace_id"] == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert decoded["span_id"] == "00f067aa0ba902b7"
+    assert "exception" not in decoded
+    assert "stack_info" not in decoded
+    for key, value in expected_extras.items():
+        assert decoded[key] == value
+    for omitted in ("ignored", "_private", "color_message"):
+        assert omitted not in decoded
+
+
+def test_trace_level_registered_and_exported() -> None:
+    """Verify TRACE_LEVEL is exported and registered with stdlib logging."""
+    assert TRACE_LEVEL == 5
+    assert logging.getLevelName(TRACE_LEVEL) == "TRACE"
+    assert "TRACE_LEVEL" in logger_mod.__all__
+
+
+@pytest.mark.parametrize(
+    ("log_format", "json_format", "expected"),
+    [
+        pytest.param("json", False, "json", id="explicit-json-wins"),
+        pytest.param("plain", True, "plain", id="explicit-plain-wins"),
+        pytest.param("rich", True, "plain", id="rich-falls-back-to-plain"),
+        pytest.param("auto", True, "json", id="auto-with-json-true"),
+        pytest.param("auto", False, "plain", id="auto-with-json-false"),
+    ],
+)
+def test_logging_config_resolved_log_format(log_format: str, json_format: bool, expected: str) -> None:
+    """Verify LoggingConfig.resolved_log_format resolves effective off-GIL handler formats."""
+    cfg = LoggingConfig(log_format=log_format, json_format=json_format)
+    assert cfg.resolved_log_format() == expected
+
+
+@pytest.mark.parametrize(
+    ("section", "expected_json_format", "expected_access_log", "expected_log_format"),
+    [
+        pytest.param(
+            '[tool.vertebra.logging]\njson_format = "false"\naccess_log_enabled = "false"\n',
+            False,
+            False,
+            "plain",
+            id="string-false",
+        ),
+        pytest.param(
+            '[tool.vertebra.logging]\njson_format = "False"\naccess_log_enabled = "no"\n',
+            False,
+            False,
+            "plain",
+            id="string-mixedcase-no",
+        ),
+        pytest.param(
+            '[tool.vertebra.logging]\njson_format = "0"\naccess_log_enabled = "off"\n',
+            False,
+            False,
+            "plain",
+            id="string-zero-off",
+        ),
+        pytest.param(
+            '[tool.vertebra.logging]\njson_format = "yes"\naccess_log_enabled = "1"\n',
+            True,
+            True,
+            "json",
+            id="string-yes-one",
+        ),
+    ],
+)
+def test_logging_config_from_pyproject_strict_booleans(
+    tmp_path: Path,
+    section: str,
+    expected_json_format: bool,
+    expected_access_log: bool,
+    expected_log_format: str,
+) -> None:
+    """Verify LoggingConfig.from_pyproject parses string boolean tokens strictly."""
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(section, encoding="utf-8")
+    cfg = LoggingConfig.from_pyproject(pyproject)
+    assert cfg.json_format is expected_json_format
+    assert cfg.access_log_enabled is expected_access_log
+    assert cfg.log_format == expected_log_format
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        pytest.param('[tool.vertebra.logging]\njson_format = "maybe"\n', id="invalid-json-format-str"),
+        pytest.param("[tool.vertebra.logging]\njson_format = 1\n", id="invalid-json-format-int"),
+        pytest.param('[tool.vertebra.logging]\naccess_log_enabled = "maybe"\n', id="invalid-access-log-str"),
+        pytest.param("[tool.vertebra.logging]\naccess_log_enabled = 0\n", id="invalid-access-log-int"),
+        pytest.param('[tool.vertebra.logging]\nformat = "yaml"\n', id="invalid-format-yaml"),
+        pytest.param('[tool.vertebra.logging]\nformat = ""\n', id="invalid-format-empty"),
+        pytest.param('[tool.vertebra.logging]\nlevel = "bogus"\n', id="invalid-level-bogus"),
+        pytest.param('[tool.vertebra.logging]\nlevel = ""\n', id="invalid-level-empty"),
+    ],
+)
+def test_logging_config_from_pyproject_rejects_invalid_values(tmp_path: Path, section: str) -> None:
+    """Verify LoggingConfig.from_pyproject rejects invalid booleans, formats, and levels."""
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(section, encoding="utf-8")
+    with pytest.raises(ValueError):
+        LoggingConfig.from_pyproject(pyproject)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "should_raise"),
+    [
+        pytest.param({"level": "info"}, False, id="lowercase-info"),
+        pytest.param({"level": "trace", "log_format": "rich"}, False, id="lowercase-trace-rich"),
+        pytest.param({"level": "warn", "log_format": "auto"}, False, id="lowercase-warn-auto"),
+        pytest.param({"level": "bogus"}, True, id="invalid-level"),
+        pytest.param({"log_format": "yaml"}, True, id="invalid-format-yaml"),
+        pytest.param({"log_format": "text"}, True, id="invalid-format-text"),
+    ],
+)
+def test_logging_config_validation_accepts_case_insensitive_and_rejects_invalid(
+    kwargs: dict[str, Any],
+    should_raise: bool,
+) -> None:
+    """Verify LoggingConfig validates level and log_format case-insensitively."""
+    if should_raise:
+        with pytest.raises(ValueError):
+            LoggingConfig(**kwargs)
+    else:
+        cfg = LoggingConfig(**kwargs)
+        assert cfg.level == kwargs.get("level", "INFO")
+
+
+@pytest.mark.parametrize(
+    ("log_format", "expected_mode"),
+    [
+        pytest.param("json", "json", id="json"),
+        pytest.param("auto", "json", id="auto-defaults-json"),
+        pytest.param("plain", "plain", id="plain"),
+        pytest.param("text", "plain", id="text"),
+        pytest.param("rich", "plain", id="rich-fallback-plain"),
+    ],
+)
+def test_log_handler_formats_json_and_plain_with_extras_and_tracebacks(
+    log_format: str,
+    expected_mode: str,
+) -> None:
+    """Verify LogHandler encodes JSON or structured plain text lines with extras and tracebacks."""
+    sink = LogSink(capacity=4, overflow_policy="drop_oldest")
+    handler = LogHandler(
+        sink,
+        trace_context_getter=lambda: ("4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"),
+        log_format=log_format,
+    )
+    assert handler.log_format == expected_mode
+    logger = logging.getLogger("vertebra.test.log_handler_formats")
+    logger.setLevel(TRACE_LEVEL)
+    logger.propagate = False
+    logger.addHandler(handler)
+
+    def _raise_boom() -> None:
+        raise ValueError("boom")
+
+    try:
+        try:
+            _raise_boom()
+        except ValueError:
+            logger.log(
+                TRACE_LEVEL,
+                "trace failed",
+                exc_info=True,
+                stack_info=True,
+                extra={"request_id": "req-9", "note": "two words"},
+            )
+    finally:
+        logger.removeHandler(handler)
+        logger.propagate = True
+        handler.close()
+
+    drained = sink.drain()
+    assert len(drained) == 1
+    if expected_mode == "json":
+        payload = msgspec.json.decode(drained[0])
+        assert payload["level"] == "TRACE"
+        assert payload["logger"] == "vertebra.test.log_handler_formats"
+        assert payload["message"] == "trace failed"
+        assert payload["trace_id"] == "4bf92f3577b34da6a3ce929d0e0e4736"
+        assert payload["span_id"] == "00f067aa0ba902b7"
+        assert payload["request_id"] == "req-9"
+        assert payload["note"] == "two words"
+        assert "ValueError: boom" in payload["exception"]
+        assert "stack_info" in payload
+    else:
+        text = drained[0].decode("utf-8")
+        lines = text.splitlines()
+        assert " | TRACE    | vertebra.test.log_handler_formats | trace failed | " in lines[0]
+        assert "trace_id=4bf92f3577b34da6a3ce929d0e0e4736" in lines[0]
+        assert "span_id=00f067aa0ba902b7" in lines[0]
+        assert "request_id=req-9" in lines[0]
+        assert 'note="two words"' in lines[0]
+        assert "Traceback (most recent call last):" in text
+        assert "ValueError: boom" in text
+        assert "Stack (most recent call last):" in text
+
+
+def test_log_handler_plain_uses_custom_formatter() -> None:
+    """Verify LogHandler delegates plain formatting to an explicit stdlib Formatter when set."""
+    sink = LogSink(capacity=4, overflow_policy="drop_oldest")
+    handler = LogHandler(sink, trace_context_getter=lambda: None, log_format="text")
+    handler.setFormatter(logging.Formatter("%(levelname)s::%(message)s"))
+    logger = logging.getLogger("vertebra.test.log_handler_custom_formatter")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    logger.addHandler(handler)
+    try:
+        logger.info("custom formatted")
+    finally:
+        logger.removeHandler(handler)
+        logger.propagate = True
+        handler.close()
+
+    drained = sink.drain()
+    assert len(drained) == 1
+    assert drained[0].rstrip(b"\n") == b"INFO::custom formatted"
+
+
+@pytest.mark.parametrize(
+    ("level_name", "expected_level"),
+    [
+        pytest.param("TRACE", TRACE_LEVEL, id="trace"),
+        pytest.param("DEBUG", logging.DEBUG, id="debug"),
+        pytest.param("INFO", logging.INFO, id="info"),
+        pytest.param("WARN", logging.WARNING, id="warn"),
+        pytest.param("WARNING", logging.WARNING, id="warning"),
+        pytest.param("ERROR", logging.ERROR, id="error"),
+    ],
+)
+def test_logging_config_configure_stdlib_aligns_levels_and_replaces_stale(
+    level_name: str,
+    expected_level: int,
+) -> None:
+    """Verify configure_stdlib applies log_format, aligns logger/handler levels, and replaces stale LogHandlers."""
+    root = logging.getLogger()
+    old_handlers = root.handlers[:]
+    old_level = root.level
+    root.handlers = []
+    cfg = LoggingConfig(level=level_name, log_format="plain", json_format=True)
+    first: LogHandler | None = None
+    second: LogHandler | None = None
+    try:
+        first = cfg.configure_stdlib()
+        second = cfg.configure_stdlib()
+        assert second is not first
+        assert second.log_format == "plain"
+        assert second.level == expected_level
+        assert root.level == expected_level
+        log_handlers = [h for h in root.handlers if isinstance(h, LogHandler)]
+        assert log_handlers == [second]
+    finally:
+        for h in (first, second):
+            if h is not None:
+                root.removeHandler(h)
+                h.close()
+        root.handlers = old_handlers
+        root.level = old_level
+
+
+def test_logging_config_configure_stdlib_preserves_named_user_handlers() -> None:
+    """Verify configure_stdlib(preserve_user_handlers=True) respects named app handlers and ignores internal ones."""
+    root = logging.getLogger()
+    old_handlers = root.handlers[:]
+    old_level = root.level
+    root.handlers = []
+    root.setLevel(logging.ERROR)
+
+    app_logger = logging.getLogger("myapp.audit.stdlib")
+    app_handler = logging.StreamHandler(io.StringIO())
+    app_logger.addHandler(app_handler)
+    cfg = LoggingConfig(level="DEBUG", log_format="plain")
+    installed: LogHandler | None = None
+    try:
+        skipped = cfg.configure_stdlib(preserve_user_handlers=True)
+        assert skipped is None
+        assert root.handlers == []
+        assert root.level == logging.ERROR
+
+        app_logger.removeHandler(app_handler)
+        null_logger = logging.getLogger("myapp.null.stdlib")
+        null_handler = logging.NullHandler()
+        null_logger.addHandler(null_handler)
+        internal_logger = logging.getLogger("vertebra.worker.test_stdlib")
+        internal_handler = logging.StreamHandler(io.StringIO())
+        internal_logger.addHandler(internal_handler)
+        try:
+            installed = cfg.configure_stdlib(preserve_user_handlers=True)
+            assert installed is not None
+            assert installed in root.handlers
+            assert installed.level == logging.DEBUG
+            assert root.level == logging.DEBUG
+        finally:
+            null_logger.removeHandler(null_handler)
+            internal_logger.removeHandler(internal_handler)
+    finally:
+        app_logger.removeHandler(app_handler)
+        if installed is not None:
+            root.removeHandler(installed)
+            installed.close()
+        root.handlers = old_handlers
+        root.level = old_level

@@ -4,13 +4,14 @@ import os
 import shutil
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
 import msgspec
 
 from vertebra.build.config import BuildConfig
+from vertebra.build.executor import build_node_path_env
 from vertebra.build.import_map import ImportMapGenerator, load_client_subpaths
 from vertebra.utils.module_loader import ensure_module
 
@@ -189,6 +190,7 @@ def run_js_test_suite(
             report=report,
         )
 
+    env = build_node_path_env(frontend_root)
     if resolved_runner == "bun":
         argv = [str(backend), "test"]
         if filter_pattern:
@@ -198,13 +200,13 @@ def run_js_test_suite(
         if bail:
             argv.append("--bail")
         argv.extend(file_strs)
-        return _run_subprocess_runner("bun", argv, runner_cwd, file_strs)
+        return _run_subprocess_runner("bun", argv, runner_cwd, file_strs, env=env)
 
     argv = [str(backend), "--test"]
     if filter_pattern:
         argv.extend(["--test-name-pattern", filter_pattern])
     argv.extend(file_strs)
-    return _run_subprocess_runner("node", argv, runner_cwd, file_strs)
+    return _run_subprocess_runner("node", argv, runner_cwd, file_strs, env=env)
 
 
 def _walk_test_files(directory: Path, output: set[Path]) -> None:
@@ -284,12 +286,14 @@ def _run_subprocess_runner(
     argv: list[str],
     cwd: Path,
     files: tuple[str, ...],
+    env: Mapping[str, str] | None = None,
 ) -> JsTestSuiteOutcome:
     """Execute an external JS test runner subprocess and capture its outcome."""
     start = time.perf_counter()
     completed = subprocess.run(
         argv,
         cwd=cwd,
+        env=env,
         capture_output=True,
         text=True,
         check=False,

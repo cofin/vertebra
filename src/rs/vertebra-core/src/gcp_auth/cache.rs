@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
@@ -32,10 +32,26 @@ pub(super) struct ServiceAccountJwtClaims<'a> {
     pub(super) exp: u64,
 }
 
+struct CachedToken {
+    snapshot: Arc<GcpTokenSnapshot>,
+    monotonic_expires_at: Instant,
+}
+
+fn monotonic_deadline_from_unix(
+    now_instant: Instant,
+    now_unix_ms: u64,
+    expires_at_unix_ms: u64,
+) -> Instant {
+    const MAX_MONOTONIC_TTL: Duration = Duration::from_secs(100 * 365 * 86_400);
+    let remaining = Duration::from_millis(expires_at_unix_ms.saturating_sub(now_unix_ms));
+    let bounded = remaining.min(MAX_MONOTONIC_TTL);
+    now_instant.checked_add(bounded).unwrap_or(now_instant)
+}
+
 pub struct GcpTokenCache {
     pub(super) source: GcpAuthSource,
     refresh_skew_ms: u64,
-    snapshot: RwLock<Option<Arc<GcpTokenSnapshot>>>,
+    snapshot: RwLock<Option<CachedToken>>,
     refresh_lock: tokio::sync::Mutex<()>,
     generation: AtomicU64,
     pub(super) client: reqwest::Client,
@@ -756,17 +772,42 @@ impl GcpTokenCache {
     }
 
     pub fn get_cached(&self, now_unix_ms: u64) -> Option<Arc<GcpTokenSnapshot>> {
+        self.get_cached_at(now_unix_ms, Instant::now())
+    }
+
+    pub fn get_cached_at(
+        &self,
+        now_unix_ms: u64,
+        now_instant: Instant,
+    ) -> Option<Arc<GcpTokenSnapshot>> {
         let guard = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
-        let snap = guard.as_ref()?;
-        if now_unix_ms.saturating_add(self.refresh_skew_ms) < snap.expires_at_unix_ms {
-            Some(snap.clone())
+        let cached = guard.as_ref()?;
+        let wall_fresh =
+            now_unix_ms.saturating_add(self.refresh_skew_ms) < cached.snapshot.expires_at_unix_ms;
+        let monotonic_fresh = now_instant
+            .checked_add(Duration::from_millis(self.refresh_skew_ms))
+            .is_some_and(|effective| effective < cached.monotonic_expires_at);
+        if wall_fresh && monotonic_fresh {
+            Some(cached.snapshot.clone())
         } else {
             None
         }
     }
 
+    pub fn monotonic_deadline_for_generation(&self, generation: u64) -> Option<Instant> {
+        let guard = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_ref()
+            .filter(|cached| cached.snapshot.generation == generation)
+            .map(|cached| cached.monotonic_expires_at)
+    }
+
     pub fn needs_refresh(&self, now_unix_ms: u64) -> bool {
         self.get_cached(now_unix_ms).is_none()
+    }
+
+    pub fn needs_refresh_at(&self, now_unix_ms: u64, now_instant: Instant) -> bool {
+        self.get_cached_at(now_unix_ms, now_instant).is_none()
     }
 
     pub fn invalidate(&self, failed_generation: u64) {
@@ -775,7 +816,7 @@ impl GcpTokenCache {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(current) = guard.as_ref()
-            && current.generation == failed_generation
+            && current.snapshot.generation == failed_generation
         {
             *guard = None;
         }
@@ -786,13 +827,17 @@ impl GcpTokenCache {
         force_refresh: bool,
     ) -> Result<Arc<GcpTokenSnapshot>, String> {
         let now = unix_now_ms();
-        if !force_refresh && let Some(snap) = self.get_cached(now) {
+        let now_instant = Instant::now();
+        if !force_refresh && let Some(snap) = self.get_cached_at(now, now_instant) {
             return Ok(snap);
         }
 
         let _flight = self.refresh_lock.lock().await;
         let now_after_lock = unix_now_ms();
-        if !force_refresh && let Some(snap) = self.get_cached(now_after_lock) {
+        let now_instant_after_lock = Instant::now();
+        if !force_refresh
+            && let Some(snap) = self.get_cached_at(now_after_lock, now_instant_after_lock)
+        {
             return Ok(snap);
         }
 
@@ -805,12 +850,20 @@ impl GcpTokenCache {
             generation: next_gen,
             quota_project_id,
         });
+        let monotonic_expires_at = monotonic_deadline_from_unix(
+            now_instant_after_lock,
+            now_after_lock,
+            expires_at_unix_ms,
+        );
         {
             let mut guard = self
                 .snapshot
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            *guard = Some(new_snapshot.clone());
+            *guard = Some(CachedToken {
+                snapshot: new_snapshot.clone(),
+                monotonic_expires_at,
+            });
         }
         Ok(new_snapshot)
     }

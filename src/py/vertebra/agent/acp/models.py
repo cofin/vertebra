@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 import msgspec
 
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
+from vertebra.cache.keys import parse_url_scheme
 
 if TYPE_CHECKING:
     from vertebra.agent.core.identity import IdentitySource
@@ -318,12 +319,17 @@ class ACPConfig(msgspec.Struct, frozen=True, kw_only=True):
     auth_methods: tuple[ACPAuthMethod, ...] = ()
     require_authentication: bool = False
     enable_http_transport: bool = False
+    cache_url: str | None = None
+    http_session_ttl_seconds: float = 3600.0
 
     def __post_init__(self) -> None:
-        """Validate path prefix, message limits, and RPC timeout."""
+        """Validate path prefix, message limits, RPC timeout, and shared cache configuration."""
         if not self.path.startswith("/"):
             msg = f"ACPConfig.path must start with '/': {self.path!r}"
             raise ValueError(msg)
         require_positive_int(self.max_message_bytes, "ACPConfig.max_message_bytes")
         require_positive_int(self.max_pending_requests, "ACPConfig.max_pending_requests")
         require_positive_finite(self.client_rpc_timeout_s, "ACPConfig.client_rpc_timeout_s")
+        require_positive_finite(self.http_session_ttl_seconds, "ACPConfig.http_session_ttl_seconds")
+        if self.cache_url is not None:
+            parse_url_scheme(self.cache_url)

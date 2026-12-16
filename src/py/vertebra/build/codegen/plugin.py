@@ -53,7 +53,7 @@ class CodegenConfig(msgspec.Struct, frozen=True, gc=False):
     """Emit an OpenAPI 3.1.0 specification (``openapi.json``)."""
     enable_protobuf: bool = False
     """Emit a Protobuf v3 service definition (``service.proto``)."""
-    enable_procedures: bool = True
+    enable_procedures: bool = False
     """Emit typed RPC procedure client definitions (``procedures.client.ts``)."""
     openapi_title: str = "Vertebra API"
     """Document title placed in generated OpenAPI and fallback AsyncAPI metadata."""

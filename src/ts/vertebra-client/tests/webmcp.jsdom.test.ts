@@ -217,4 +217,54 @@ describe("WebMCP confirmation round trips under jsdom", () => {
     expect(received[0]?.aborted).toBe(true);
     handle.dispose();
   });
+
+  it.each([
+    {
+      label: "same-origin relative endpoint",
+      endpoint: "/mcp",
+      trustedOrigins: undefined,
+      expectedAuth: "Bearer secret",
+    },
+    {
+      label: "same-origin absolute endpoint",
+      endpoint: "http://localhost:3000/mcp",
+      trustedOrigins: undefined,
+      expectedAuth: "Bearer secret",
+    },
+    {
+      label: "untrusted cross-origin endpoint",
+      endpoint: "https://evil.example/mcp",
+      trustedOrigins: undefined,
+      expectedAuth: null,
+    },
+    {
+      label: "explicitly trusted cross-origin endpoint",
+      endpoint: "https://trusted.example/mcp",
+      trustedOrigins: ["https://trusted.example"],
+      expectedAuth: "Bearer secret",
+    },
+  ])("enforces inline manifest header trust for $label", async ({ endpoint, trustedOrigins, expectedAuth }) => {
+    const authHeaders: Array<string | null> = [];
+    const handle = await registerWebMCPTools(
+      {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        mcpEndpoint: endpoint,
+        tools: [{ name: "ping", description: "Pings", inputSchema: { type: "object" } }],
+      },
+      {
+        modelContext: null,
+        headers: { Authorization: "Bearer secret" },
+        ...(trustedOrigins !== undefined ? { trustedOrigins } : {}),
+        fetchImpl: async (_input, init) => {
+          authHeaders.push(new Headers(init?.headers).get("authorization"));
+          const { id } = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+          return Response.json({ jsonrpc: "2.0", id, result: { pong: true } });
+        },
+      },
+    );
+
+    expect(await handle.tools[0]?.execute({})).toEqual({ pong: true });
+    expect(authHeaders).toEqual([expectedAuth]);
+    handle.dispose();
+  });
 });

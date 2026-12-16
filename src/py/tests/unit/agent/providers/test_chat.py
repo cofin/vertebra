@@ -12,11 +12,18 @@ import pytest
 from tests.unit._wire import WireRequest, WireResponse, WireServer
 from vertebra._vertebra import AsyncHttpClient
 from vertebra.agent.agents import Agent, AgentMessage, ProviderReplay
+from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool, ToolCall, ToolResult
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers.chat import ChatProfile, OpenAICompatibleProvider, OpenRouterProvider
 from vertebra.agent.providers.ollama import OllamaProvider
-from vertebra.agent.runtime import AgentRuntime, RetryPolicy, TurnRequest
+from vertebra.agent.runtime import (
+    GENERATION_OPTIONS_CONTEXT_KEY,
+    AgentRuntime,
+    GenerationOptions,
+    RetryPolicy,
+    TurnRequest,
+)
 from vertebra.utils.serializers import decode_json, encode_json
 
 
@@ -691,3 +698,191 @@ def test_wire_history_memo_is_bounded_and_identity_keyed() -> None:
 
     with pytest.raises(ValueError, match="capacity"):
         WireHistoryMemo(capacity=0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider_kind", ["openai", "openrouter"])
+@pytest.mark.parametrize(
+    ("request_options", "generation", "expected_present", "expected_absent"),
+    [
+        ({}, None, {}, ("temperature", "max_tokens", "top_p", "top_k", "stop")),
+        (
+            {"temperature": 0.7, "max_tokens": 512, "top_p": 0.9, "stop": ["END"], "seed": 7},
+            None,
+            {"temperature": 0.7, "max_tokens": 512, "top_p": 0.9, "stop": ["END"], "seed": 7},
+            ("top_k",),
+        ),
+        (
+            {"temperature": 0.7, "max_tokens": 512, "top_p": 0.9, "stop": ["END"], "seed": 7},
+            GenerationOptions(temperature=0.0, max_tokens=256, top_k=40, stop_sequences=("HALT", "STOP")),
+            {"temperature": 0.0, "max_tokens": 256, "top_p": 0.9, "stop": ["HALT", "STOP"], "seed": 7},
+            ("top_k",),
+        ),
+        (
+            {"stop": ["END"], "seed": 7},
+            GenerationOptions(stop_sequences=()),
+            {"seed": 7},
+            ("temperature", "max_tokens", "top_p", "top_k", "stop"),
+        ),
+    ],
+    ids=["unset", "defaults-only", "per-request-overlay", "empty-stop-clears-default"],
+)
+async def test_chat_providers_forward_generation_options_without_mutation(
+    provider_kind: str,
+    request_options: dict[str, Any],
+    generation: GenerationOptions | None,
+    expected_present: dict[str, Any],
+    expected_absent: tuple[str, ...],
+) -> None:
+    """Chat Completions providers emit constructor options and per-turn overrides without mutating state."""
+    bodies: list[dict[str, Any]] = []
+    caller_options = {key: list(value) if isinstance(value, list) else value for key, value in request_options.items()}
+    snapshot = {key: list(value) if isinstance(value, list) else value for key, value in caller_options.items()}
+
+    def handle(_request: WireRequest) -> WireResponse:
+        bodies.append(decode_json(_request.body))
+        return _reply(200, text=_CHAT_STOP[0], headers={"Content-Type": _CHAT_STOP[1]})
+
+    async with _served(handle) as served:
+        provider: OpenAICompatibleProvider = (
+            OpenRouterProvider(
+                "fixture",
+                api_key="test-token-placeholder",
+                base_url=f"{served.url}/api/v1",
+                client=served.client,
+                request_options=caller_options or None,
+            )
+            if provider_kind == "openrouter"
+            else OpenAICompatibleProvider(
+                "fixture",
+                api_key="test-token-placeholder",
+                base_url=f"{served.url}/v1",
+                client=served.client,
+                request_options=caller_options or None,
+            )
+        )
+        runtime = AgentRuntime(Agent(name="chat"), model_provider=provider)
+        first = await runtime.run_turn(TurnRequest(prompt="First", generation=generation))
+        second = await runtime.run_turn(TurnRequest(prompt="Second"))
+
+    assert first.status == second.status == "completed"
+    assert caller_options == snapshot
+    assert len(bodies) == 2
+    first_payload, second_payload = bodies
+    for key, value in expected_present.items():
+        assert first_payload[key] == value
+    for key in expected_absent:
+        assert key not in first_payload
+    for key, value in snapshot.items():
+        assert second_payload[key] == value
+    if "stop" in first_payload and "stop" in second_payload:
+        assert second_payload["stop"] == snapshot["stop"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("options", "generation", "expected_options"),
+    [
+        (None, None, None),
+        (
+            {"num_ctx": 8192, "temperature": 0.7, "num_predict": 512, "top_p": 0.9, "top_k": 40, "stop": ["END"]},
+            None,
+            {"num_ctx": 8192, "temperature": 0.7, "num_predict": 512, "top_p": 0.9, "top_k": 40, "stop": ["END"]},
+        ),
+        (
+            {"num_ctx": 8192, "temperature": 0.7, "num_predict": 512, "top_p": 0.9, "top_k": 40, "stop": ["END"]},
+            GenerationOptions(temperature=0.0, max_tokens=256, top_p=0.5, top_k=20, stop_sequences=("HALT", "STOP")),
+            {
+                "num_ctx": 8192,
+                "temperature": 0.0,
+                "num_predict": 256,
+                "top_p": 0.5,
+                "top_k": 20,
+                "stop": ["HALT", "STOP"],
+            },
+        ),
+        (
+            {"num_ctx": 4096, "stop": ["END"]},
+            GenerationOptions(stop_sequences=()),
+            {"num_ctx": 4096},
+        ),
+    ],
+    ids=["unset", "defaults-only", "per-request-overlay", "empty-stop-clears-default"],
+)
+async def test_ollama_forwards_generation_options_without_mutation(
+    options: dict[str, Any] | None,
+    generation: GenerationOptions | None,
+    expected_options: dict[str, Any] | None,
+) -> None:
+    """OllamaProvider merges constructor options and GenerationOptions into payload.options without mutation."""
+    bodies: list[dict[str, Any]] = []
+    caller_options = (
+        {key: list(value) if isinstance(value, list) else value for key, value in options.items()}
+        if options is not None
+        else None
+    )
+    snapshot = (
+        {key: list(value) if isinstance(value, list) else value for key, value in caller_options.items()}
+        if caller_options is not None
+        else None
+    )
+
+    def handle(request: WireRequest) -> WireResponse:
+        bodies.append(decode_json(request.body))
+        return _reply(200, text=_OLLAMA_STOP[0], headers={"Content-Type": _OLLAMA_STOP[1]})
+
+    async with _served(handle) as served:
+        provider = OllamaProvider("qwen3", base_url=served.url, client=served.client, options=caller_options)
+        runtime = AgentRuntime(Agent(name="local"), model_provider=provider)
+        first = await runtime.run_turn(TurnRequest(prompt="First", generation=generation))
+        second = await runtime.run_turn(TurnRequest(prompt="Second"))
+
+    assert first.status == second.status == "completed"
+    assert caller_options == snapshot
+    assert len(bodies) == 2
+    first_payload, second_payload = bodies
+    if expected_options is None:
+        assert "options" not in first_payload
+    else:
+        assert first_payload["options"] == expected_options
+    if snapshot is None:
+        assert "options" not in second_payload
+    else:
+        assert second_payload["options"] == snapshot
+
+
+@pytest.mark.parametrize("provider_kind", ["openai", "openrouter"])
+@pytest.mark.parametrize("field", ["model", "messages", "stream", "tools", "provider"])
+def test_chat_providers_reject_reserved_request_fields(provider_kind: str, field: str) -> None:
+    """Chat Completions providers reject request_options that override runtime request fields."""
+    with pytest.raises(ValueError, match="runtime request fields"):
+        if provider_kind == "openrouter":
+            OpenRouterProvider("fixture", api_key="test-token-placeholder", request_options={field: "override"})
+        else:
+            OpenAICompatibleProvider("fixture", api_key="test-token-placeholder", request_options={field: "override"})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider_kind", ["openai", "openrouter", "ollama"])
+async def test_chat_and_ollama_reject_non_generation_options_context_metadata(provider_kind: str) -> None:
+    """Chat and Ollama providers fail loudly when agent.generation_options metadata is not GenerationOptions."""
+
+    def handle(_request: WireRequest) -> WireResponse:
+        return _reply(200, text=_CHAT_STOP[0], headers={"Content-Type": _CHAT_STOP[1]})
+
+    async with _served(handle) as served:
+        provider: OpenAICompatibleProvider | OllamaProvider
+        if provider_kind == "ollama":
+            provider = OllamaProvider("qwen3", base_url=served.url, client=served.client)
+        elif provider_kind == "openrouter":
+            provider = OpenRouterProvider(
+                "fixture", api_key="test-token-placeholder", base_url=f"{served.url}/api/v1", client=served.client
+            )
+        else:
+            provider = OpenAICompatibleProvider(
+                "fixture", api_key="test-token-placeholder", base_url=f"{served.url}/v1", client=served.client
+            )
+        context = AgentContext(metadata={GENERATION_OPTIONS_CONTEXT_KEY: {"temperature": 0.5}})
+        with pytest.raises(TypeError, match="GenerationOptions"):
+            async for _ in provider.stream_chat([], (), "", context=context):
+                pass

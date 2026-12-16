@@ -6,7 +6,7 @@ import logging
 import threading
 import traceback
 import weakref
-from collections.abc import Awaitable
+from collections.abc import AsyncIterator, Awaitable
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any, cast
@@ -62,6 +62,7 @@ from vertebra.server.routing.compiled import (
     has_custom_exception_handlers,
     set_attached_fastpath,
 )
+from vertebra.storage import AsyncObjectStore, StreamingStorageResponse
 
 
 async def _noop_app(scope: Any, receive: Any, send: Any) -> None:
@@ -1411,6 +1412,70 @@ async def test_drive_native_batch_exception_logs_exc_info_and_request_id(
     assert extra["request_id"] == 99
     assert "method" not in extra
     assert "path" not in extra
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("suspend_handler", "suspend_stream", "expected_protocol"),
+    [
+        (False, False, "ResponseStream"),
+        (False, True, "ResponseStream"),
+        (True, False, "Native"),
+        (True, True, "Native"),
+    ],
+    ids=[
+        "inline_handler_inline_stream",
+        "inline_handler_suspended_stream",
+        "suspended_handler_inline_stream",
+        "suspended_handler_suspended_stream",
+    ],
+)
+async def test_drive_native_batch_4tuple_stream_exception_logs_request_context(
+    caplog: pytest.LogCaptureFixture,
+    suspend_handler: bool,
+    suspend_stream: bool,
+    expected_protocol: str,
+) -> None:
+    """Verify 4-tuple ResponseStream and StreamDone failures log exc_info, request_id, method, and path."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+    request_id = 9200 + (10 if suspend_handler else 0) + (1 if suspend_stream else 0)
+    req = Request.from_parts("POST", "/events/stream", request_id=request_id)
+
+    class _FailingAiter:
+        def __aiter__(self) -> AsyncIterator[bytes]:
+            msg = "stream failed"
+            raise RuntimeError(msg)
+
+    async def stream_handler() -> Any:
+        if suspend_handler:
+            await asyncio.sleep(0)
+        if suspend_stream:
+            return StreamingStorageResponse(key="missing.bin", store=AsyncObjectStore("memory://"))
+        return _FailingAiter()
+
+    before = asyncio.all_tasks()
+    with caplog.at_level(logging.ERROR, logger="vertebra.server"):
+        drive_native_batch([(req.request_id, stream_handler(), 200, req)], loop_obj=loop)
+        spawned = asyncio.all_tasks() - before
+        await asyncio.gather(*spawned)
+
+    records = [r for r in caplog.records if r.name == "vertebra.server" and r.levelno == logging.ERROR]
+    assert len(records) == 1
+    record = records[0]
+    assert record.exc_info is not None
+    expected_exc: type[Exception] = FileNotFoundError if suspend_stream else RuntimeError
+    assert record.exc_info[0] is not None and issubclass(record.exc_info[0], expected_exc)
+    rendered = "".join(traceback.format_exception(*record.exc_info))
+    assert ("to_async_fastpath_tuple" if suspend_stream else "__aiter__") in rendered
+    message = record.getMessage()
+    assert "POST /events/stream" in message
+    assert f"request_id={request_id}" in message
+    extra = record.__dict__
+    assert extra["protocol"] == expected_protocol
+    assert extra["method"] == "POST"
+    assert extra["path"] == "/events/stream"
+    assert extra["request_id"] == request_id
 
 
 @pytest.mark.anyio

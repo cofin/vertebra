@@ -262,6 +262,7 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     telemetry=recorder,
                 )
         self._live_mounted_apps: list[Vertebra] = []
+        self._runtime_shutdown_apps: list[Vertebra] = []
         self.chat_controller = AgentChatController(
             runtime=self.runtime,
             session_store=self.config.session_store,
@@ -327,6 +328,11 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
         if self.live_bridge is not None and not any(mounted is app for mounted in self._live_mounted_apps):
             self._live_mounted_apps.append(app)
             app.mount(self.live_bridge.config.path, self.live_bridge, protocol="asgi")
+
+        if not any(mounted is app for mounted in self._runtime_shutdown_apps):
+            self._runtime_shutdown_apps.append(app)
+            if self.runtime.aclose not in app._shutdown_hooks:
+                app.on_shutdown(self.runtime.aclose)
 
     def mount_native(self, app: Vertebra) -> None:
         """Mount agent routes and discovery endpoints on native Vertebra app."""
@@ -449,6 +455,8 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     app_config.on_shutdown.append(self.a2a_service.aclose)
             if self.acp_service is not None and self.acp_service.aclose not in app_config.on_shutdown:
                 app_config.on_shutdown.append(self.acp_service.aclose)
+            if self.runtime.aclose not in app_config.on_shutdown:
+                app_config.on_shutdown.append(self.runtime.aclose)
 
             return app_config
 
@@ -487,9 +495,9 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             if self.mcp_service is not None:
                 self.mcp_service.validate()
 
+        shutdown = getattr(app_config, "on_shutdown", None)
         if self.mcp_service is not None:
             startup = getattr(app_config, "on_startup", None)
-            shutdown = getattr(app_config, "on_shutdown", None)
             if self.mcp_server is not None and self.mcp_server.has_lifespan:
                 if isinstance(startup, list) and self.mcp_server.startup not in startup:
                     startup.append(self.mcp_server.startup)
@@ -497,6 +505,8 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     shutdown.append(self.mcp_server.shutdown)
             elif isinstance(shutdown, list) and self.mcp_service.aclose not in shutdown:
                 shutdown.append(self.mcp_service.aclose)
+        if isinstance(shutdown, list) and self.runtime.aclose not in shutdown:
+            shutdown.append(self.runtime.aclose)
 
         return app_config
 

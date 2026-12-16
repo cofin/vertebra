@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from tools.docs.generate_cli_docs import (
+    DEFAULT_OUTPUT_PATH,
     ensure_native_stub_module,
     render_cli_reference,
 )
@@ -15,8 +16,10 @@ from tools.docs.generate_cli_docs import (
 )
 
 __all__ = (
+    "test_cli_docs_check_matches_committed_reference",
     "test_cli_docs_main_writes_and_checks_staleness",
     "test_ensure_native_stub_module_supports_mandatory_utils_imports_without_compiled_extension",
+    "test_render_cli_reference_formats_tristate_and_standard_flag_defaults",
     "test_render_cli_reference_includes_command_heading",
     "test_render_cli_reference_renders_all_vtb_commands_arguments_and_options_cleanly",
 )
@@ -154,3 +157,31 @@ def test_ensure_native_stub_module_supports_mandatory_utils_imports_without_comp
 
     markdown = render_cli_reference()
     assert "#### `vtb run`" in markdown
+
+
+@pytest.mark.parametrize(
+    ("option_col", "expected_default"),
+    [
+        pytest.param("`--access-log`, `--no-access-log`", "-", id="tristate-access-log"),
+        pytest.param("`--with-workers`, `--no-workers`", "-", id="tristate-with-workers"),
+        pytest.param("`--jit`, `--no-jit`", "-", id="tristate-jit"),
+        pytest.param("`--asgi`", "`False`", id="standard-flag-asgi"),
+    ],
+)
+def test_render_cli_reference_formats_tristate_and_standard_flag_defaults(
+    option_col: str,
+    expected_default: str,
+) -> None:
+    """Verify tri-state ``default=None`` flags render ``-`` while standard flags render `` `False` ``."""
+    markdown = render_cli_reference()
+    matching_rows = [line for line in markdown.splitlines() if line.startswith(f"| {option_col} | `flag` |")]
+    assert matching_rows
+    for row in matching_rows:
+        assert f"| `flag` | {expected_default} |" in row
+
+
+def test_cli_docs_check_matches_committed_reference() -> None:
+    """Verify ``tools.docs.generate_cli_docs --check`` succeeds against ``docs/reference/cli.md``."""
+    repo_root = Path(__file__).resolve().parents[5]
+    reference_path = repo_root / DEFAULT_OUTPUT_PATH
+    assert cli_docs_main(["--check", "--output", str(reference_path)]) == 0

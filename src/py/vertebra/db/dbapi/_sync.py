@@ -371,10 +371,27 @@ class _BaseDBAPIConnection[TDriver]:
         if factory is None:
             return self._no_driver_cursor
         if self._autocommit:
+            if inspect.iscoroutinefunction(factory):
+                return self._begin_routed_cursor
             return factory
-        if self._engine_key() in _POOL_ROUTED_DIALECTS:
+        engine = self._engine_key()
+        if engine in _BEGIN_ROUTED_DIALECTS:
+            return self._begin_routed_cursor
+        if engine in _POOL_ROUTED_DIALECTS:
             return self._session_routed_cursor
         return partial(factory, lazy_begin=True)
+
+    def _begin_routed_cursor(self, *args: Any, **kwargs: Any) -> Any:
+        """Return a cursor for dialects whose transactions start via ``begin()`` instead of ``lazy_begin``."""
+        factory = cast("Callable[..., Any]", self._driver_cursor)
+        return factory(*args, **kwargs)
+
+    def _begin_routed_cursor(self, *args: Any, **kwargs: Any) -> Any:
+        """Begin a transaction when inactive and return a native cursor without ``lazy_begin``."""
+        factory = cast("Callable[..., Any]", self._driver_cursor)
+        if not self._in_transaction:
+            self.begin()
+        return factory(*args, **kwargs)
 
     def _session_routed_cursor(self) -> Any:
         """Return a lazy-begin cursor on a pinned session, raising if no session is active."""
@@ -401,6 +418,8 @@ class _BaseDBAPIConnection[TDriver]:
             in_tx = getattr(self._driver, "in_transaction", None)
             if in_tx is not None:
                 return bool(in_tx)
+            if getattr(self._driver, "_active_transaction", None) is not None:
+                return True
         return self._in_transaction
 
     def _require_open(self) -> None:
@@ -500,9 +519,11 @@ class SyncDBAPIConnection(_BaseDBAPIConnection[SyncSQLDriverProtocol]):
     def begin(self) -> None:
         """Begin a native transaction when implicit commit is disabled."""
         self._require_open()
-        if self._autocommit or self._in_transaction:
+        if self._autocommit:
+            if self._in_transaction:
+                self.commit()
             return
-        if self._driver is not None and hasattr(self._driver, "begin"):
+        if not self._in_transaction and self._driver is not None and hasattr(self._driver, "begin"):
             self._driver.begin()
             self._in_transaction = True
 
@@ -556,6 +577,13 @@ class SyncDBAPIConnection(_BaseDBAPIConnection[SyncSQLDriverProtocol]):
         if value and self._transaction_open():
             self.commit()
         super()._set_autocommit_value(value)
+
+    def _begin_routed_cursor(self, *args: Any, **kwargs: Any) -> Any:
+        """Begin a transaction when inactive and return a native cursor without ``lazy_begin``."""
+        factory = cast("Callable[..., Any]", self._driver_cursor)
+        if not self._in_transaction:
+            self.begin()
+        return factory(*args, **kwargs)
 
     def _session_routed_cursor(self) -> Any:
         """Return a transactional cursor, pinning a pooled session via ``begin()`` when unpinned."""
@@ -904,6 +932,34 @@ _SUPPORTED_CONNECT_ARGS_BY_DIALECT: Final[dict[str, frozenset[str]]] = {
     ),
     "spanner": _SPANNER_CONNECT_ARGS,
     "spangres": _SPANNER_CONNECT_ARGS,
+    "databricks": frozenset(
+        {
+            "host",
+            "http_path",
+            "warehouse_id",
+            "catalog",
+            "schema",
+            "token",
+            "client_id",
+            "client_secret",
+            "oauth_scope",
+            "config_file",
+            "config_profile",
+            "cli_provider",
+            "auth_type",
+            "token_provider",
+            "protocol",
+            "disposition",
+            "wait_timeout_secs",
+            "query_timeout_ms",
+            "cli_timeout_s",
+            "oauth_timeout_s",
+            "ca_pem",
+            "user_agent",
+            "acquire_timeout",
+            "dsn",
+        }
+    ),
 }
 
 _SCHEME_ALIASES: Final[dict[str, str]] = {
@@ -916,6 +972,7 @@ _SCHEME_ALIASES: Final[dict[str, str]] = {
 }
 
 _POOL_ROUTED_DIALECTS: Final[frozenset[str]] = frozenset({"postgres"})
+_BEGIN_ROUTED_DIALECTS: Final[frozenset[str]] = frozenset({"bigquery", "databricks"})
 
 
 def _connect_error(exc: Exception) -> Exception | None:

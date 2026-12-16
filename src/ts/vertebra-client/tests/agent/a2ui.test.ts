@@ -598,4 +598,35 @@ describe("A2UI v1.0 processor and renderer", () => {
     expect(res.ok).toBe(true);
     expect(store.getSurface("py_default")?.catalogId).toBe("https://a2ui.org/catalogs/standard/v1.0");
   });
+
+  it.each([
+    { url: "//evil.example/a.png", allowed: false },
+    { url: "/\\evil.example/a.png", allowed: false },
+    { url: "/\t/evil.example/a.png", allowed: false },
+    { url: " /\r\n/evil.example/a.png", allowed: false },
+    { url: "/assets/logo.png", allowed: true },
+    { url: "#anchor", allowed: true },
+  ])("sanitizes Image URL $url in renderA2UISurfaceToHtml", ({ url, allowed }) => {
+    const store = new A2UISurfaceStore();
+    store.processMessage({
+      version: "1.0",
+      createSurface: {
+        surfaceId: "img_surface",
+        components: [{ id: "root", component: "Image", url, alt: "Preview" }],
+      },
+    });
+    const surface = store.getSurface("img_surface");
+    expect(surface).toBeDefined();
+    if (!surface) {
+      throw new Error("Expected img_surface");
+    }
+    const html = renderA2UISurfaceToHtml(surface);
+    if (allowed) {
+      expect(html).toContain(`<img data-a2ui-id="root" data-a2ui-component="Image" src="${url}" alt="Preview" />`);
+    } else {
+      expect(html).toBe(
+        `<div data-a2ui-surface="img_surface" data-a2ui-catalog="${A2UI_BASIC_CATALOG_ID}"><div data-a2ui-id="root" data-a2ui-component="Image">Preview</div></div>`,
+      );
+    }
+  });
 });

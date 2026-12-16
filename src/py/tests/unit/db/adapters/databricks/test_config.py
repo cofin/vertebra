@@ -26,7 +26,7 @@ def test_databricks_dialect_tag_exported_in_common() -> None:
     assert DatabricksConfig.driver_module == "vertebra.db.adapters.databricks.driver"
     assert DatabricksConfig.sync_driver_name == "SyncDatabricksDriver"
     assert DatabricksConfig.async_driver_name == "AsyncDatabricksDriver"
-    assert DatabricksConfig.requires_statement_autocommit is True
+    assert DatabricksConfig.requires_statement_autocommit is False
     assert not hasattr(DatabricksConfig(), "tls_profile")
 
 
@@ -237,3 +237,48 @@ def test_databricks_config_accepts_typed_broker_with_no_extensions_import() -> N
         node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module is not None
     ] + [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
     assert not any(str(mod).startswith("vertebra.extensions") for mod in imports)
+
+
+@pytest.mark.parametrize("bad_protocol", ["grpc", "http", "ws", "AUTO", ""])
+def test_databricks_config_rejects_invalid_protocol_on_init(bad_protocol: str) -> None:
+    """Direct construction rejects unsupported wire protocol values with ImproperConfigurationError."""
+    bad_value: Any = bad_protocol
+    with pytest.raises(ImproperConfigurationError, match="Unsupported Databricks protocol"):
+        DatabricksConfig(
+            host="adb-1.azuredatabricks.net",
+            http_path="/sql/1.0/warehouses/wh1",
+            protocol=bad_value,
+        )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"http_path": "/sql/1.0/warehouses/wh1", "protocol": "auto"}, "rest"),
+        ({"http_path": "/sql/1.0/endpoints/ep1", "protocol": "auto"}, "rest"),
+        ({"warehouse_id": "wh1", "protocol": "auto"}, "rest"),
+        ({"http_path": "/sql/1.0/warehouses/wh1", "protocol": "rest"}, "rest"),
+        ({"http_path": "/sql/1.0/warehouses/wh1", "protocol": "thrift"}, "thrift"),
+        ({"http_path": "/sql/protocolv1/o/12345/0102-cluster", "protocol": "auto"}, "thrift"),
+        (
+            {
+                "http_path": "/sql/protocolv1/o/12345/0102-cluster",
+                "warehouse_id": "wh1",
+                "protocol": "auto",
+            },
+            "rest",
+        ),
+        ({"http_path": "/custom/thrift/endpoint", "protocol": "auto"}, "thrift"),
+        (
+            {"dsn": "databricks://test-token-placeholder@adb-1.azuredatabricks.net?http_path=/sql/protocolv1/o/1/c-1"},
+            "thrift",
+        ),
+    ],
+)
+def test_resolved_protocol_matches_transport_rules(
+    kwargs: dict[str, Any],
+    expected: str,
+) -> None:
+    """``resolved_protocol`` resolves REST vs Thrift consistently with the Rust transport rules."""
+    cfg = DatabricksConfig(host="adb-1.azuredatabricks.net", **kwargs)
+    assert cfg.resolved_protocol() == expected

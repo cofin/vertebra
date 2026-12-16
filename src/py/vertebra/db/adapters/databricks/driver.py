@@ -1,19 +1,33 @@
 """Synchronous and asynchronous pure-Rust Databricks SQL drivers."""
 
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, Self
 
+import msgspec
 from anyio import CancelScope
 
 from vertebra._vertebra import ArrowCursor as _RustArrowCursor
-from vertebra._vertebra import InterfaceError
+from vertebra._vertebra import InterfaceError, NotSupportedError
 from vertebra.db.adapters.databricks.config import DATABRICKS_DIALECT_TAG, DatabricksConfig
 from vertebra.db.adapters.databricks.core import DatabricksCore
-from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
+from vertebra.db.adapters.databricks.pipeline import AsyncDatabricksPipeline, SyncDatabricksPipeline
+from vertebra.db.arrow import (
+    ARROW_SHM_THRESHOLD_ROWS,
+    ArrowArrayView,
+    ArrowCursor,
+    ArrowStreamView,
+    _table_to_rows_and_cols,
+    write_arrow_shm,
+)
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
+from vertebra.db.staging import ObjectStoreStaging
+from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.module_loader import ensure_module, import_optional
+from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from vertebra.db.driver._common import DriverBroker
@@ -27,11 +41,94 @@ __all__ = (
     "SyncDatabricksDriver",
 )
 
+_VALID_COPY_FILE_FORMATS: Final[frozenset[str]] = frozenset(
+    {"PARQUET", "CSV", "JSON", "AVRO", "ORC", "TEXT", "BINARYFILE", "ARROW", "IPC", "ARROW-IPC"}
+)
+
+
+class _PreparedDatabricksArrowLoad(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Normalized ingestion plan for Databricks staged ``COPY INTO`` or batched ``INSERT INTO``."""
+
+    rows: tuple[tuple[Any, ...], ...]
+    columns: tuple[str, ...]
+    staging_uri: str | None = None
+    store: Any = None
+    stage_format: str = "parquet"
+    compression: str = "ZSTD"
+    copy_sql: str | None = None
+    cursor: ArrowCursor | None = None
+
+
+def _format_sql_kv_options(options: Mapping[str, Any]) -> str:
+    """Format SQL single-quoted ``'key' = 'value'`` option clauses for Databricks ``COPY INTO``."""
+    return ", ".join(
+        f"'{str(k).replace(chr(39), chr(39) * 2)}' = '{str(v).replace(chr(39), chr(39) * 2)}'"
+        for k, v in options.items()
+    )
+
+
+def _build_copy_into_sql(
+    table_name: str,
+    staging_uri: str,
+    *,
+    file_format: str = "PARQUET",
+    format_options: Mapping[str, Any] | None = None,
+    copy_options: Mapping[str, Any] | None = None,
+) -> str:
+    """Build a Databricks ``COPY INTO`` statement referencing a validated table and staged URI."""
+    escaped_uri = staging_uri.replace("'", "''")
+    fmt_upper = file_format.strip().upper() or "PARQUET"
+    if fmt_upper in {"ARROW", "IPC", "ARROW-IPC"}:
+        fmt_upper = "PARQUET"
+    parts = [f"COPY INTO {table_name} FROM '{escaped_uri}' FILEFORMAT = {fmt_upper}"]
+    if format_options:
+        parts.append(f"FORMAT_OPTIONS ({_format_sql_kv_options(format_options)})")
+    if copy_options:
+        parts.append(f"COPY_OPTIONS ({_format_sql_kv_options(copy_options)})")
+    return " ".join(parts)
+
+
+def _coerce_databricks_arrow_source(
+    data: Any,
+    columns: Sequence[str] | None,
+) -> tuple[list[tuple[Any, ...]], tuple[str, ...], Any]:
+    """Normalize Arrow, IPC, Polars, or row-sequence inputs into ``(rows, columns, stage_source)``."""
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        if len(data) == 0:
+            return [], tuple(columns or ()), None
+        cursor_source = ArrowCursor(bytes(data))
+        rows, cols = _table_to_rows_and_cols(cursor_source, columns)
+        return rows, cols, cursor_source if columns is None else None
+    if hasattr(data, "read_all"):
+        table = data.read_all()
+        rows, cols = _table_to_rows_and_cols(table, columns)
+        return rows, cols, table if columns is None else None
+    if not isinstance(data, ArrowCursor) and not hasattr(data, "to_pylist") and not hasattr(data, "to_dicts"):
+        if hasattr(data, "__arrow_c_stream__") or type(data).__name__ == "PyCapsule":
+            pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
+            stream_source = ArrowStreamView(data) if type(data).__name__ == "PyCapsule" else data
+            table = pa.RecordBatchReader.from_stream(stream_source).read_all()
+            rows, cols = _table_to_rows_and_cols(table, columns)
+            return rows, cols, table if columns is None else None
+        if hasattr(data, "__arrow_c_array__") or (
+            isinstance(data, tuple)
+            and len(data) == 2
+            and type(data[0]).__name__ == "PyCapsule"
+            and type(data[1]).__name__ == "PyCapsule"
+        ):
+            pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
+            array_source = ArrowArrayView(data) if isinstance(data, tuple) else data
+            table = pa.table(array_source)
+            rows, cols = _table_to_rows_and_cols(table, columns)
+            return rows, cols, table if columns is None else None
+    rows, cols = _table_to_rows_and_cols(data, columns)
+    return rows, cols, data if (columns is None and isinstance(data, ArrowCursor)) else None
+
 
 class _DatabricksDriverBase(CommonDriverMixin[DatabricksConfig]):
     """Shared dialect metadata, parameter encoding, and column description helpers for Databricks drivers."""
 
-    __slots__ = ()
+    __slots__ = ("_in_transaction",)
 
     dialect: ClassVar[str] = "databricks"
     dialect_tag: ClassVar[int] = DATABRICKS_DIALECT_TAG
@@ -44,6 +141,34 @@ class _DatabricksDriverBase(CommonDriverMixin[DatabricksConfig]):
     ) -> None:
         """Initialize shared Databricks driver state without performing network I/O."""
         super().__init__(config, broker=broker)
+        self._in_transaction: bool = False
+
+    @property
+    def in_transaction(self) -> bool:
+        """Return whether a session-backed transaction is currently active."""
+        return self._in_transaction
+
+    def _require_transaction_support(self, client: Any | None) -> None:
+        """Verify that the driver is open and using a session-capable Thrift transport."""
+        if self._closed:
+            msg = f"{type(self).__name__} is closed"
+            raise InterfaceError(msg)
+        if self.config.protocol == "rest":
+            msg = (
+                "Databricks transactions are not supported in stateless REST mode; "
+                "configure protocol='thrift' or a Thrift cluster http_path"
+            )
+            raise NotSupportedError(msg)
+        client_protocol = getattr(client, "protocol", None) if client is not None else None
+        active_protocol = (
+            client_protocol.lower() if isinstance(client_protocol, str) else self.config.resolved_protocol()
+        )
+        if active_protocol != "thrift":
+            msg = (
+                f"Databricks transactions are not supported in stateless {active_protocol!r} mode; "
+                "configure protocol='thrift' or a Thrift cluster http_path"
+            )
+            raise NotSupportedError(msg)
 
     def _lease_timeout_ms(self) -> int:
         """Return the broker lease wait timeout in milliseconds, defaulting to 30 seconds when unset."""
@@ -103,6 +228,113 @@ class _DatabricksDriverBase(CommonDriverMixin[DatabricksConfig]):
         if not raw_rows:
             return [], column_names
         return [tuple(row) for row in raw_rows], column_names
+
+    def _prepare_arrow_load(
+        self,
+        table_name: str,
+        data: Any,
+        *,
+        columns: Sequence[str] | None,
+        catalog: str | None,
+        schema: str | None,
+        staging_uri: str | None,
+        kwargs: dict[str, Any],
+    ) -> _PreparedDatabricksArrowLoad | None:
+        """Validate identifiers, normalize Arrow/row data, and plan staged or batched ingestion."""
+        validate_identifier(table_name, "table_name", allow_dots=True)
+        if catalog is not None:
+            validate_identifier(catalog, "catalog", allow_dots=False)
+        if schema is not None:
+            validate_identifier(schema, "schema", allow_dots=False)
+        if columns is not None:
+            for col in columns:
+                validate_identifier(str(col), "column", allow_dots=False)
+        if self._closed:
+            msg = f"{type(self).__name__} is closed"
+            raise InterfaceError(msg)
+
+        store = kwargs.pop("store", None)
+        if store is None:
+            store = kwargs.pop("staging_store", None)
+        else:
+            kwargs.pop("staging_store", None)
+        raw_format = str(kwargs.pop("file_format", kwargs.pop("format", "parquet"))).strip() or "parquet"
+        compression = str(kwargs.pop("compression", "ZSTD")).strip() or "ZSTD"
+        format_options = kwargs.pop("format_options", None)
+        copy_options = kwargs.pop("copy_options", None)
+
+        effective_staging_uri: str | None = None
+        if staging_uri is not None:
+            ObjectStoreStaging.validate_staging_target(store, staging_uri)
+            effective_staging_uri = staging_uri
+        elif store is not None:
+            base_url = getattr(store, "url", None) or getattr(store, "store_uri", None)
+            if not isinstance(base_url, str) or not base_url.strip():
+                msg = "staging_uri is required when staging storage has no base URL"
+                raise ImproperConfigurationError(msg)
+            ext = "parquet" if raw_format.lower() in {"arrow", "ipc", "arrow-ipc"} else raw_format.lower()
+            effective_staging_uri = f"{base_url.rstrip('/')}/_vertebra_staging/{table_name}/{uuid.uuid4().hex}.{ext}"
+            ObjectStoreStaging.validate_staging_target(store, effective_staging_uri)
+
+        if effective_staging_uri is not None:
+            fmt_upper = raw_format.upper()
+            if fmt_upper not in _VALID_COPY_FILE_FORMATS:
+                msg = f"Unsupported Databricks COPY INTO FILEFORMAT {raw_format!r}"
+                raise ImproperConfigurationError(msg)
+
+        rows, cols, stage_source = _coerce_databricks_arrow_source(data, columns)
+        for col in cols:
+            validate_identifier(str(col), "column", allow_dots=False)
+        if not rows or not cols:
+            return None
+
+        normalized_cols = tuple(str(col) for col in cols)
+        normalized_rows = tuple(tuple(row) for row in rows)
+        if effective_staging_uri is not None:
+            if isinstance(stage_source, ArrowCursor):
+                cursor = stage_source
+            elif stage_source is not None and import_optional("pyarrow") is not None:
+                cursor = ArrowCursor(write_arrow_shm(stage_source), used_shm=True)
+            else:
+                cursor = ArrowCursor.from_rows(normalized_rows, columns=normalized_cols, threshold_rows=1)
+            stage_format = "parquet" if raw_format.lower() in {"arrow", "ipc", "arrow-ipc"} else raw_format.lower()
+            copy_sql = _build_copy_into_sql(
+                table_name,
+                effective_staging_uri,
+                file_format=raw_format,
+                format_options=format_options,
+                copy_options=copy_options,
+            )
+            return _PreparedDatabricksArrowLoad(
+                rows=normalized_rows,
+                columns=normalized_cols,
+                staging_uri=effective_staging_uri,
+                store=store,
+                stage_format=stage_format,
+                compression=compression,
+                copy_sql=copy_sql,
+                cursor=cursor,
+            )
+        return _PreparedDatabricksArrowLoad(rows=normalized_rows, columns=normalized_cols)
+
+    @staticmethod
+    def _build_insert_batches(
+        table_name: str,
+        plan: _PreparedDatabricksArrowLoad,
+        batch_size: int,
+    ) -> list[tuple[str, list[Any]]]:
+        """Partition ``plan`` rows into chunked parameterized multi-row ``INSERT INTO`` statements."""
+        col_sql = ", ".join(plan.columns)
+        row_placeholder = f"({', '.join('?' for _ in plan.columns)})"
+        chunk = max(1, int(batch_size))
+        batches: list[tuple[str, list[Any]]] = []
+        for start in range(0, len(plan.rows), chunk):
+            batch = plan.rows[start : start + chunk]
+            values_sql = ", ".join(row_placeholder for _ in batch)
+            sql = f"INSERT INTO {table_name} ({col_sql}) VALUES {values_sql}"
+            flat_params = [val for row in batch for val in row]
+            batches.append((sql, flat_params))
+        return batches
 
 
 class SyncDatabricksCursorProtocol(Protocol):
@@ -319,12 +551,49 @@ class SyncDatabricksDriver(_DatabricksDriverBase, SyncDatabaseDriver[DatabricksC
         return self
 
     def close(self) -> None:
-        """Close the native Databricks client idempotently and release references."""
+        """Roll back any active transaction, close the native client idempotently, and release references."""
         client = self._client
-        self._client = None
-        self._closed = True
-        if client is not None:
-            client.close()
+        try:
+            if self._in_transaction and client is not None:
+                with suppress(Exception):
+                    self.rollback()
+            if client is not None:
+                client.close()
+        finally:
+            self._in_transaction = False
+            self._client = None
+            self._closed = True
+
+    def begin(self) -> None:
+        """Begin an explicit Databricks SQL session transaction."""
+        self._require_transaction_support(self._client)
+        if self._in_transaction:
+            msg = "Nested Databricks transactions are not supported"
+            raise NotSupportedError(msg)
+        client = self._ensure_client()
+        self._require_transaction_support(client)
+        client.execute_dml("BEGIN TRANSACTION")
+        self._in_transaction = True
+
+    def commit(self) -> None:
+        """Commit the active Databricks SQL session transaction."""
+        if not self._in_transaction:
+            return
+        client = self._ensure_client()
+        try:
+            client.execute_dml("COMMIT")
+        finally:
+            self._in_transaction = False
+
+    def rollback(self) -> None:
+        """Roll back the active Databricks SQL session transaction."""
+        if not self._in_transaction:
+            return
+        client = self._ensure_client()
+        try:
+            client.execute_dml("ROLLBACK")
+        finally:
+            self._in_transaction = False
 
     def cursor(
         self,
@@ -508,6 +777,49 @@ class SyncDatabricksDriver(_DatabricksDriverBase, SyncDatabaseDriver[DatabricksC
         if isinstance(raw, ArrowCursor):
             return raw
         return ArrowCursor(raw)
+
+    def pipeline(self, *, transaction: bool = False) -> SyncDatabricksPipeline:
+        """Create a synchronous query pipeline bound to this driver."""
+        return SyncDatabricksPipeline(self, transaction=transaction)
+
+    def load_from_arrow(
+        self,
+        table_name: str,
+        data: Any,
+        *,
+        columns: Sequence[str] | None = None,
+        catalog: str | None = None,
+        schema: str | None = None,
+        staging_uri: str | None = None,
+        batch_size: int = 1000,
+        **kwargs: Any,
+    ) -> int:
+        """Bulk-load an ``ArrowCursor``, PyArrow/Polars table, IPC bytes, or row sequence into ``table_name``."""
+        extra = dict(kwargs)
+        plan = self._prepare_arrow_load(
+            table_name,
+            data,
+            columns=columns,
+            catalog=catalog,
+            schema=schema,
+            staging_uri=staging_uri,
+            kwargs=extra,
+        )
+        if plan is None:
+            return 0
+        if plan.staging_uri is not None and plan.copy_sql is not None and plan.cursor is not None:
+            ObjectStoreStaging.write_cursor_sync(
+                plan.cursor,
+                destination_uri=plan.staging_uri,
+                store=plan.store,
+                format=plan.stage_format,
+                compression=plan.compression,
+            )
+            self.execute(plan.copy_sql, catalog=catalog, schema=schema, **extra)
+            return len(plan.rows)
+        for sql, flat_params in self._build_insert_batches(table_name, plan, batch_size):
+            self.execute(sql, flat_params, catalog=catalog, schema=schema, **extra)
+        return len(plan.rows)
 
     def cancel(self, statement_id: str | None = None) -> None:
         """Cancel an in-flight statement, or act as a no-op when no client is initialized."""
@@ -748,12 +1060,50 @@ class AsyncDatabricksDriver(_DatabricksDriverBase, AsyncDatabaseDriver[Databrick
         return self
 
     async def close(self) -> None:
-        """Close the native Databricks client idempotently and release references."""
+        """Roll back any active transaction, close the native client idempotently, and release references."""
         client = self._client
-        self._client = None
-        self._closed = True
-        if client is not None:
-            await client.close()
+        try:
+            if self._in_transaction and client is not None:
+                with CancelScope(shield=True), suppress(Exception):
+                    await self.rollback()
+            if client is not None:
+                with CancelScope(shield=True):
+                    await client.close()
+        finally:
+            self._in_transaction = False
+            self._client = None
+            self._closed = True
+
+    async def begin(self) -> None:
+        """Begin an explicit Databricks SQL session transaction asynchronously."""
+        self._require_transaction_support(self._client)
+        if self._in_transaction:
+            msg = "Nested Databricks transactions are not supported"
+            raise NotSupportedError(msg)
+        client = await self._ensure_client()
+        self._require_transaction_support(client)
+        await client.execute_dml("BEGIN TRANSACTION")
+        self._in_transaction = True
+
+    async def commit(self) -> None:
+        """Commit the active Databricks SQL session transaction asynchronously."""
+        if not self._in_transaction:
+            return
+        client = await self._ensure_client()
+        try:
+            await client.execute_dml("COMMIT")
+        finally:
+            self._in_transaction = False
+
+    async def rollback(self) -> None:
+        """Roll back the active Databricks SQL session transaction asynchronously."""
+        if not self._in_transaction:
+            return
+        client = await self._ensure_client()
+        try:
+            await client.execute_dml("ROLLBACK")
+        finally:
+            self._in_transaction = False
 
     async def cursor(
         self,
@@ -938,6 +1288,49 @@ class AsyncDatabricksDriver(_DatabricksDriverBase, AsyncDatabaseDriver[Databrick
         if isinstance(raw, ArrowCursor):
             return raw
         return ArrowCursor(raw)
+
+    def pipeline(self, *, transaction: bool = False) -> AsyncDatabricksPipeline:
+        """Create an asynchronous query pipeline bound to this driver."""
+        return AsyncDatabricksPipeline(self, transaction=transaction)
+
+    async def load_from_arrow(
+        self,
+        table_name: str,
+        data: Any,
+        *,
+        columns: Sequence[str] | None = None,
+        catalog: str | None = None,
+        schema: str | None = None,
+        staging_uri: str | None = None,
+        batch_size: int = 1000,
+        **kwargs: Any,
+    ) -> int:
+        """Bulk-load an ``ArrowCursor``, PyArrow/Polars table, IPC bytes, or row sequence asynchronously."""
+        extra = dict(kwargs)
+        plan = self._prepare_arrow_load(
+            table_name,
+            data,
+            columns=columns,
+            catalog=catalog,
+            schema=schema,
+            staging_uri=staging_uri,
+            kwargs=extra,
+        )
+        if plan is None:
+            return 0
+        if plan.staging_uri is not None and plan.copy_sql is not None and plan.cursor is not None:
+            await ObjectStoreStaging.write_cursor_async(
+                plan.cursor,
+                destination_uri=plan.staging_uri,
+                store=plan.store,
+                format=plan.stage_format,
+                compression=plan.compression,
+            )
+            await self.execute(plan.copy_sql, catalog=catalog, schema=schema, **extra)
+            return len(plan.rows)
+        for sql, flat_params in self._build_insert_batches(table_name, plan, batch_size):
+            await self.execute(sql, flat_params, catalog=catalog, schema=schema, **extra)
+        return len(plan.rows)
 
     async def cancel(self, statement_id: str | None = None) -> None:
         """Cancel an in-flight statement asynchronously, or act as a no-op when no client is initialized."""

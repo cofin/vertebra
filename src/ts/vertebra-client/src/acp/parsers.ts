@@ -8,6 +8,7 @@ import {
   type ACPConfigOption,
   type ACPConfigOptionValue,
   type ACPContentBlock,
+  type ACPFilesystemHandler,
   type ACPImplementationInfo,
   type ACPPermissionOption,
   type ACPPermissionOptionKind,
@@ -19,6 +20,7 @@ import {
   type ACPSessionUpdate,
   type ACPSessionUpdateKind,
   type ACPStopReason,
+  type ACPTerminalHandler,
   type ACPToolCallContent,
   type ACPToolCallLocation,
   type ACPUsage,
@@ -144,24 +146,82 @@ export function validateConnectTokenParam(param: string): string {
   return param;
 }
 
-export function appendQueryParameter(rawUrl: string, param: string, value: string): string {
-  try {
-    const base = globalThis.location?.href;
-    const parsed = base ? new URL(rawUrl, base) : new URL(rawUrl);
-    if (parsed.protocol === "http:") {
-      parsed.protocol = "ws:";
-    } else if (parsed.protocol === "https:") {
-      parsed.protocol = "wss:";
-    }
-    parsed.searchParams.set(param, value);
-    return parsed.toString();
-  } catch {
-    const hashIndex = rawUrl.indexOf("#");
-    const withoutHash = hashIndex === -1 ? rawUrl : rawUrl.slice(0, hashIndex);
-    const hash = hashIndex === -1 ? "" : rawUrl.slice(hashIndex);
-    const separator = withoutHash.includes("?") ? "&" : "?";
-    return `${withoutHash}${separator}${encodeURIComponent(param)}=${encodeURIComponent(value)}${hash}`;
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+function parseTargetSocketUrl(rawUrl: string): URL {
+  const base = globalThis.location?.href;
+  const parsed = base ? new URL(rawUrl, base) : new URL(rawUrl);
+  if (parsed.protocol === "http:") {
+    parsed.protocol = "ws:";
+  } else if (parsed.protocol === "https:") {
+    parsed.protocol = "wss:";
   }
+  return parsed;
+}
+
+function normalizeHttpOrigin(origin: string): string {
+  const parsed = new URL(origin);
+  if (parsed.protocol === "ws:") {
+    return `http://${parsed.host}`;
+  }
+  if (parsed.protocol === "wss:") {
+    return `https://${parsed.host}`;
+  }
+  if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.host) {
+    return `${parsed.protocol}//${parsed.host}`;
+  }
+  throw new TypeError(`Invalid origin: ${origin}`);
+}
+
+function resolveCurrentLocationOrigin(): string | null {
+  const loc = globalThis.location;
+  if (!loc) {
+    return null;
+  }
+  if (typeof loc.origin === "string" && loc.origin !== "" && loc.origin !== "null") {
+    return normalizeHttpOrigin(loc.origin);
+  }
+  if (typeof loc.href === "string" && loc.href !== "") {
+    return normalizeHttpOrigin(loc.href);
+  }
+  throw new TypeError("ACP connectToken requires a valid same-origin location or explicit allowedOrigins");
+}
+
+export function validateConnectTokenTarget(
+  rawUrl: string,
+  options: { allowedOrigins?: readonly string[]; allowInsecureLoopback?: boolean } = {},
+): string {
+  const parsed = parseTargetSocketUrl(rawUrl);
+  if (parsed.username || parsed.password) {
+    throw new TypeError("ACP connectToken URL must not contain embedded credentials");
+  }
+  const loopback = LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  const protocolAllowed =
+    parsed.protocol === "wss:" || (parsed.protocol === "ws:" && loopback && options.allowInsecureLoopback === true);
+  if (!protocolAllowed || !parsed.host) {
+    throw new TypeError("ACP connectToken requires wss:// (or ws:// on loopback with allowInsecureLoopback)");
+  }
+
+  const targetOrigin = `${parsed.protocol === "wss:" ? "https:" : "http:"}//${parsed.host}`;
+  if (options.allowedOrigins !== undefined) {
+    const allowed = new Set(options.allowedOrigins.map((entry) => normalizeHttpOrigin(entry)));
+    if (!allowed.has(targetOrigin)) {
+      throw new TypeError(`ACP connectToken origin "${targetOrigin}" is not allowed`);
+    }
+  } else {
+    const sameOrigin = resolveCurrentLocationOrigin();
+    if (sameOrigin !== null && targetOrigin !== sameOrigin) {
+      throw new TypeError(`ACP connectToken origin "${targetOrigin}" does not match same-origin "${sameOrigin}"`);
+    }
+  }
+
+  return parsed.toString();
+}
+
+export function appendQueryParameter(rawUrl: string, param: string, value: string): string {
+  const parsed = parseTargetSocketUrl(rawUrl);
+  parsed.searchParams.set(param, value);
+  return parsed.toString();
 }
 
 let cachedTextDecoder: TextDecoder | undefined;
@@ -459,13 +519,27 @@ export function normalizePermissionOutcome(raw: unknown): ACPPermissionOutcome {
   return { outcome: "cancelled" };
 }
 
-export function buildClientCapabilities(capabilities?: ACPClientCapabilities): Record<string, unknown> {
+export function buildClientCapabilities(
+  capabilities?: ACPClientCapabilities,
+  handlers?: {
+    filesystemHandler?: ACPFilesystemHandler;
+    terminalHandler?: ACPTerminalHandler;
+  },
+): Record<string, unknown> {
+  const hasReadTextFile = typeof handlers?.filesystemHandler?.readTextFile === "function";
+  const hasWriteTextFile = typeof handlers?.filesystemHandler?.writeTextFile === "function";
+  const hasTerminal =
+    typeof handlers?.terminalHandler?.create === "function" &&
+    typeof handlers?.terminalHandler?.output === "function" &&
+    typeof handlers?.terminalHandler?.waitForExit === "function" &&
+    typeof handlers?.terminalHandler?.kill === "function" &&
+    typeof handlers?.terminalHandler?.release === "function";
   const payload: Record<string, unknown> = {
     fs: {
-      readTextFile: capabilities?.fs?.readTextFile ?? false,
-      writeTextFile: capabilities?.fs?.writeTextFile ?? false,
+      readTextFile: hasReadTextFile && capabilities?.fs?.readTextFile !== false,
+      writeTextFile: hasWriteTextFile && capabilities?.fs?.writeTextFile !== false,
     },
-    terminal: capabilities?.terminal ?? false,
+    terminal: hasTerminal && capabilities?.terminal !== false,
   };
   if (capabilities?._meta !== undefined && capabilities._meta !== null) {
     payload._meta = capabilities._meta;

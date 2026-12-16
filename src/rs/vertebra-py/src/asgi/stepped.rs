@@ -49,7 +49,7 @@ impl SteppedCoroutine {
                         && let Some(followup_coro) = fin.on_return(py, ret_val.bind(py))?
                     {
                         self.coro = Some(followup_coro);
-                        self.finalizer = Some(ProtocolFinalizer::StreamDone);
+                        self.finalizer = Some(fin.into_stream_done(py));
                         // SAFETY: GIL is attached (`py`); `Py_None()` returns a borrowed pointer to immortal `None`.
                         arg_ptr = unsafe { ffi::Py_None() };
                         continue;
@@ -140,7 +140,7 @@ impl SteppedCoroutine {
                             .unwrap_or_else(|_| py.None().into_bound(py));
                         if let Some(followup_coro) = fin.on_return(py, &val_bound)? {
                             self.coro = Some(followup_coro);
-                            self.finalizer = Some(ProtocolFinalizer::StreamDone);
+                            self.finalizer = Some(fin.into_stream_done(py));
                             // SAFETY: GIL is attached (`py`); `Py_None()` returns a borrowed pointer to
                             // immortal `None` kept valid for the `step_ptr` call.
                             return self.step_ptr(py, unsafe { ffi::Py_None() });
@@ -196,7 +196,8 @@ impl SteppedCoroutine {
         match self.finalizer {
             Some(ProtocolFinalizer::Asgi(ref proto)) => visit.call(proto)?,
             Some(ProtocolFinalizer::Rsgi(ref proto)) => visit.call(proto)?,
-            Some(ProtocolFinalizer::Native { .. } | ProtocolFinalizer::StreamDone) | None => {}
+            Some(ProtocolFinalizer::Native { .. } | ProtocolFinalizer::StreamDone { .. })
+            | None => {}
         }
         Ok(())
     }

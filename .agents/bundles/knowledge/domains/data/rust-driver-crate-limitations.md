@@ -372,10 +372,11 @@ sources:
 ### Per-Crate Bugs and Code Gaps
 
 - **`vertebra-spanner`**:
-  - `classify_statement_uncached` routes only leading `INSERT`, `UPDATE`, and `DELETE` to DML and `CREATE`, `ALTER`, and `DROP` to DDL; `WITH` CTE DML routes to Query [^spanner-cursor].
-  - Arrow FFI streaming uses `mpsc::channel(2)` and discards `producer.await` [^spanner-client].
+  - `classify_statement_uncached` now walks `WITH` CTE prefixes (including `RECURSIVE`, `MATERIALIZED` / `NOT MATERIALIZED`, hints, comments, quoted identifiers, dollar-quoted strings, and parenthesized CTE bodies) to route top-level `INSERT`/`UPDATE`/`DELETE` to `StatementKind::Dml`; `SEARCH`/`CYCLE` post-CTE clauses in Spangres remain untested against a live emulator [^spanner-cursor].
+  - Arrow FFI streaming (`load_from_arrow`) awaits `producer.await` via `finish_arrow_stream_producer` and maps `JoinError` panics/cancellations to `SpannerError::Protocol` (code `13`); `FFI_ArrowArrayStream` wraps an `extern "C"` boundary where Rust unwinds cannot cross, so panic propagation is covered via `spawn_arrow_stream_producer` and `finish_arrow_stream_producer` unit tests [^spanner-client].
   - `effective_admin_endpoint` derives a non-googleapis admin REST endpoint only for `http://...:9010` to `:9020` [^spanner-client].
   - `SpannerReadWriteTx` caches one `tonic::transport::Channel` (`OnceCell`) and one multiplexed session, and buffers all `PartialResultSet` rows into a `Vec` instead of streaming batches. `PartialResultDecoder::push` rejects values arriving before `row_type` metadata and incompatible chunk merges [^spanner-rw-tx] [^spanner-client].
+  - `SpannerReadWriteTx::new_lazy` defers `BeginTransaction` using `TransactionSelector::Begin` on the first statement and transitions `Pending -> Committed` / `RolledBack` with zero RPCs when no statements run (`commit` with non-empty mutations while `Pending` sends `CommitRequest.single_use_transaction`); live Spanner emulator verification of inline `Begin` and `stubtest` parity (pending `src/py/vertebra/_spanner.pyi` in `ch05:t14`) remain unverified until `ch05:t14` lands [^spanner-rw-tx].
   - `SpannerTypeCode::from_type_str` maps unknown type names to `String` [^spanner-codec].
 - **`vertebra-bigquery`**:
   - `collect_query_response_pages` polls `jobComplete=false` in a tight loop with no sleep, backoff, or iteration cap, and drains all `pageToken` pages into memory [^bq-client].

@@ -336,6 +336,7 @@ pub(crate) fn prepare_callable(
         out_binds: out_spec.clone(),
         fetch_decimals: options.fetch_decimals,
         lowercase_column_names: lowercase,
+        suspend_on_success: false,
     };
 
     Ok(PreparedCallable {

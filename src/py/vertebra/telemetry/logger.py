@@ -5,16 +5,21 @@ import time
 import tomllib
 import traceback
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Final, Literal, cast, overload
 
 import msgspec
 
 from vertebra._vertebra import LogSink as _CoreLogSink
 from vertebra.telemetry.otel import TraceContext
+from vertebra.utils.config_tools import FALSE_VALUES, TRUE_VALUES
 from vertebra.utils.serializers import encode_json_bytes
 
 __all__ = (
+    "TRACE_LEVEL",
+    "VALID_LOG_FORMATS",
+    "VALID_LOG_LEVELS",
     "LogHandler",
     "LogOverflowPolicy",
     "LogSink",
@@ -23,7 +28,20 @@ __all__ = (
     "RequestLoggingOffloadSpec",
 )
 
+TRACE_LEVEL: Final[int] = 5
+logging.addLevelName(TRACE_LEVEL, "TRACE")
+
+VALID_LOG_FORMATS: Final[frozenset[str]] = frozenset({"auto", "plain", "json", "rich"})
+VALID_LOG_LEVELS: Final[frozenset[str]] = frozenset({"trace", "debug", "info", "warn", "warning", "error", "critical"})
+
 type LogOverflowPolicy = Literal["drop_oldest", "drop_newest", "block"]
+
+_STANDARD_LOG_RECORD_ATTRS: frozenset[str] = frozenset(
+    logging.LogRecord("", 0, "", 0, "", (), None).__dict__.keys()
+) | {"message", "asctime", "color_message", "taskName"}
+_LOG_HANDLER_RESERVED_FIELDS: frozenset[str] = frozenset(
+    {"timestamp", "level", "logger", "message", "trace_id", "span_id", "exception", "stack_info"}
+)
 
 
 class RequestLoggingOffloadSpec(msgspec.Struct, frozen=True, gc=False):
@@ -50,6 +68,17 @@ class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     access_log_format: str = '%h - - "%m %U %H" %s %b "%R" "%A" %D'
     log_format: str = "auto"
 
+    def __post_init__(self) -> None:
+        """Validate logging level and format values."""
+        normalized_level = self.level.strip().lower()
+        if normalized_level not in VALID_LOG_LEVELS:
+            msg = f"Unsupported log level {self.level!r}; expected one of {sorted(VALID_LOG_LEVELS)}"
+            raise ValueError(msg)
+        normalized_format = self.log_format.strip().lower()
+        if normalized_format not in VALID_LOG_FORMATS:
+            msg = f"Unsupported log format {self.log_format!r}; expected one of {sorted(VALID_LOG_FORMATS)}"
+            raise ValueError(msg)
+
     @classmethod
     def from_pyproject(cls, pyproject_path: str | Path = "pyproject.toml") -> "LoggingConfig":
         """Load [tool.vertebra.logging] settings from pyproject.toml.
@@ -72,18 +101,32 @@ class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             "block": "block",
         }
         policy: LogOverflowPolicy = policy_map.get(raw_policy, "drop_oldest")
+        json_format = (
+            _parse_strict_bool(section["json_format"], field="json_format") if "json_format" in section else True
+        )
+        access_log_enabled = (
+            _parse_strict_bool(section["access_log_enabled"], field="access_log_enabled")
+            if "access_log_enabled" in section
+            else True
+        )
         if "format" in section:
-            log_format = str(section["format"])
+            raw_format = section["format"]
+            log_format = raw_format.strip().lower() if isinstance(raw_format, str) else str(raw_format).strip().lower()
+            if log_format not in VALID_LOG_FORMATS:
+                msg = f"Unsupported log format {raw_format!r}; expected one of {sorted(VALID_LOG_FORMATS)}"
+                raise ValueError(msg)
         elif "json_format" in section:
-            log_format = "json" if bool(section["json_format"]) else "plain"
+            log_format = "json" if json_format else "plain"
         else:
             log_format = "auto"
+        raw_level = section.get("level", "INFO")
+        level = raw_level.strip().upper() if isinstance(raw_level, str) else str(raw_level).strip().upper()
         return cls(
-            level=str(section.get("level", "INFO")).upper(),
-            json_format=bool(section.get("json_format", True)),
+            level=level,
+            json_format=json_format,
             queue_capacity=int(section.get("queue_capacity", 8192)),
             overflow_policy=policy,
-            access_log_enabled=bool(section.get("access_log_enabled", True)),
+            access_log_enabled=access_log_enabled,
             access_log_format=str(section.get("access_log_format", '%h - - "%m %U %H" %s %b "%R" "%A" %D')),
             log_format=log_format,
         )
@@ -107,16 +150,56 @@ class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 return _CallableLogFormatter(fmt=str(fmt), datefmt=datefmt)
         return _CallableLogFormatter("%(levelname)s - %(asctime)s - %(name)s - %(message)s")
 
-    def configure_stdlib(self, root_logger_name: str = "") -> "LogHandler":
+    def resolved_log_format(self) -> Literal["json", "plain"]:
+        """Resolve the effective off-GIL handler format from ``log_format`` and ``json_format``."""
+        normalized = self.log_format.strip().lower()
+        if normalized == "json":
+            return "json"
+        if normalized in {"plain", "text", "rich"}:
+            return "plain"
+        if normalized == "auto":
+            return "json" if self.json_format else "plain"
+        return "json" if self.json_format else "plain"
+
+    @overload
+    def configure_stdlib(
+        self,
+        root_logger_name: str = "",
+        *,
+        preserve_user_handlers: Literal[False] = False,
+    ) -> "LogHandler": ...
+
+    @overload
+    def configure_stdlib(
+        self,
+        root_logger_name: str = "",
+        *,
+        preserve_user_handlers: bool,
+    ) -> "LogHandler | None": ...
+
+    def configure_stdlib(
+        self,
+        root_logger_name: str = "",
+        *,
+        preserve_user_handlers: bool = False,
+    ) -> "LogHandler | None":
         """Configure standard library logging to emit through LogSink off-GIL."""
+        root = logging.getLogger(root_logger_name)
+        if preserve_user_handlers and _has_user_handlers(root):
+            return None
+        for existing in tuple(root.handlers):
+            if isinstance(existing, LogHandler):
+                root.removeHandler(existing)
+                existing.close()
         sink = LogSink(
             capacity=self.queue_capacity,
             overflow_policy=self.overflow_policy,
             target="stdout",
         )
-        handler = LogHandler(sink)
-        root = logging.getLogger(root_logger_name)
-        root.setLevel(getattr(logging, self.level.upper(), logging.INFO))
+        log_level = _resolve_log_level(self.level)
+        handler = LogHandler(sink, log_format=self.resolved_log_format())
+        handler.setLevel(log_level)
+        root.setLevel(log_level)
         root.addHandler(handler)
         return handler
 
@@ -315,31 +398,53 @@ class LogSink:
 
 
 class LogHandler(logging.Handler):
-    """Non-blocking logging.Handler encoding log records via msgspec.json."""
+    """Non-blocking logging.Handler encoding log records to UTF-8 JSON or plain text."""
 
     def __init__(
         self,
         sink: LogSink | None = None,
         *,
         trace_context_getter: Callable[[], TraceContext | tuple[str | None, str | None] | None] | None = None,
+        log_format: str = "json",
     ) -> None:
         super().__init__()
         self.sink = sink or LogSink()
         self._trace_context_getter = trace_context_getter or TraceContext.current
+        self.log_format: Literal["json", "plain"] = _normalize_log_handler_format(log_format)
+
+    def _resolve_trace_context(self, record: logging.LogRecord) -> tuple[str | None, str | None]:
+        """Extract trace and span identifiers from context getter or record attributes."""
+        trace_id: str | None = None
+        span_id: str | None = None
+        ctx = self._trace_context_getter()
+        if isinstance(ctx, TraceContext):
+            trace_id = ctx.trace_id
+            span_id = ctx.span_id
+        elif isinstance(ctx, tuple) and len(ctx) == 2:
+            trace_id, span_id = ctx
+        if trace_id is None:
+            record_trace_id = getattr(record, "trace_id", None)
+            if isinstance(record_trace_id, str):
+                trace_id = record_trace_id
+        if span_id is None:
+            record_span_id = getattr(record, "span_id", None)
+            if isinstance(record_span_id, str):
+                span_id = record_span_id
+        return trace_id, span_id
 
     def emit(self, record: logging.LogRecord) -> None:
-        """Encode record to UTF-8 JSON bytes and enqueue into self.sink."""
-        trace_id: str | None = getattr(record, "trace_id", None)
-        span_id: str | None = getattr(record, "span_id", None)
-        if trace_id is None or span_id is None:
-            ctx = self._trace_context_getter()
-            if isinstance(ctx, TraceContext):
-                trace_id = trace_id or ctx.trace_id
-                span_id = span_id or ctx.span_id
-            elif isinstance(ctx, tuple) and len(ctx) == 2:
-                t_id, s_id = ctx
-                trace_id = trace_id or t_id
-                span_id = span_id or s_id
+        """Encode record to UTF-8 JSON or plain text bytes and enqueue into self.sink."""
+        if self.log_format == "plain":
+            if self.formatter is not None:
+                self.sink.write_bytes(self.formatter.format(record).encode("utf-8"))
+                return
+            trace_id, span_id = self._resolve_trace_context(record)
+            extras = _extract_extra_fields(record)
+            plain_line = _format_plain_record(record, trace_id, span_id, extras)
+            self.sink.write_bytes(plain_line.encode("utf-8"))
+            return
+
+        trace_id, span_id = self._resolve_trace_context(record)
         payload: dict[str, Any] = {
             "timestamp": record.created,
             "level": record.levelname,
@@ -360,7 +465,12 @@ class LogHandler(logging.Handler):
             payload["stack_info"] = (
                 self.formatter.formatStack(record.stack_info) if self.formatter is not None else str(record.stack_info)
             )
-        self.sink.write_bytes(encode_json_bytes(payload))
+        payload.update(_extract_extra_fields(record))
+        try:
+            encoded = encode_json_bytes(payload)
+        except TypeError:
+            encoded = encode_json_bytes({key: _json_safe_value(value) for key, value in payload.items()})
+        self.sink.write_bytes(encoded)
 
 
 class _CallableLogFormatter(logging.Formatter):
@@ -371,7 +481,7 @@ class _CallableLogFormatter(logging.Formatter):
         if isinstance(record, logging.LogRecord):
             return self.format(record)
         level_name = str(record.get("level", "INFO")).upper()
-        level_no = getattr(logging, level_name, logging.INFO)
+        level_no = _resolve_log_level(level_name)
         log_record = logging.LogRecord(
             name=str(record.get("logger", "vertebra")),
             level=level_no,
@@ -382,3 +492,118 @@ class _CallableLogFormatter(logging.Formatter):
             exc_info=None,
         )
         return self.format(log_record)
+
+
+def _parse_strict_bool(value: object, *, field: str) -> bool:
+    """Parse a boolean or strict boolean token string, rejecting ambiguous values."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in TRUE_VALUES:
+            return True
+        if normalized in FALSE_VALUES:
+            return False
+    msg = f"Invalid boolean value for {field}: {value!r}"
+    raise ValueError(msg)
+
+
+def _normalize_log_handler_format(log_format: str) -> Literal["json", "plain"]:
+    """Normalize a LogHandler format string into ``json`` or ``plain``."""
+    normalized = log_format.strip().lower()
+    if normalized in {"plain", "text", "rich"}:
+        return "plain"
+    return "json"
+
+
+def _resolve_log_level(level: str) -> int:
+    """Resolve a logging level name (including ``TRACE`` and ``WARN``) to its integer threshold."""
+    normalized = level.strip().lower()
+    if normalized not in VALID_LOG_LEVELS:
+        msg = f"Unsupported log level {level!r}; expected one of {sorted(VALID_LOG_LEVELS)}"
+        raise ValueError(msg)
+    if normalized == "trace":
+        return TRACE_LEVEL
+    if normalized == "warn":
+        return logging.WARNING
+    return int(logging.getLevelNamesMapping()[normalized.upper()])
+
+
+def _is_user_handler(handler: logging.Handler) -> bool:
+    """Return True for non-null handlers not owned by pytest capture machinery."""
+    return not isinstance(handler, logging.NullHandler) and not type(handler).__module__.startswith("_pytest")
+
+
+def _has_user_handlers(root: logging.Logger) -> bool:
+    """Return True when root or any non-internal named logger carries a user handler."""
+    if any(_is_user_handler(handler) for handler in root.handlers):
+        return True
+    for entry in list(logging.Logger.manager.loggerDict.values()):
+        if not isinstance(entry, logging.Logger):
+            continue
+        if entry.name in {"vertebra", "litestar"} or entry.name.startswith(("vertebra.", "litestar.", "_pytest")):
+            continue
+        if any(_is_user_handler(handler) for handler in entry.handlers):
+            return True
+    return False
+
+
+def _extract_extra_fields(record: logging.LogRecord) -> dict[str, Any]:
+    """Extract non-standard, non-reserved ``extra=`` attributes from a log record."""
+    return {
+        key: value
+        for key, value in record.__dict__.items()
+        if key not in _STANDARD_LOG_RECORD_ATTRS
+        and key not in _LOG_HANDLER_RESERVED_FIELDS
+        and not key.startswith("_")
+        and value is not None
+    }
+
+
+def _format_extra_value(value: Any) -> str:
+    """Format an extra log attribute value cleanly for single-line text logs."""
+    text = str(value)
+    if not text or any(ch.isspace() for ch in text) or "=" in text or '"' in text:
+        escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+        return f'"{escaped}"'
+    return text
+
+
+def _format_plain_record(
+    record: logging.LogRecord,
+    trace_id: str | None,
+    span_id: str | None,
+    extras: dict[str, Any],
+) -> str:
+    """Format a log record as structured plain text with extra fields and tracebacks."""
+    ts = datetime.fromtimestamp(record.created, tz=UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    level = record.levelname.ljust(8)
+    line = f"{ts} | {level} | {record.name} | {record.getMessage()}"
+    text_extras: dict[str, Any] = {}
+    if trace_id is not None:
+        text_extras["trace_id"] = trace_id
+    if span_id is not None:
+        text_extras["span_id"] = span_id
+    text_extras.update(extras)
+    if text_extras:
+        extra_suffix = " ".join(f"{key}={_format_extra_value(value)}" for key, value in text_extras.items())
+        line = f"{line} | {extra_suffix}"
+    if record.exc_info and record.exc_info[1] is not None:
+        exc_text = record.exc_text or "".join(traceback.format_exception(*record.exc_info)).rstrip("\n")
+        line = f"{line}\n{exc_text}"
+    if record.stack_info:
+        line = f"{line}\n{record.stack_info}"
+    return line
+
+
+def _json_safe_value(value: Any) -> Any:
+    """Convert unencodable values into JSON-safe representations."""
+    try:
+        encode_json_bytes(value)
+    except TypeError:
+        if isinstance(value, dict):
+            return {str(key): _json_safe_value(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [_json_safe_value(item) for item in value]
+        return str(value)
+    return value

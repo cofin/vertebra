@@ -2,9 +2,11 @@
 
 import asyncio
 import gc
+import math
 import socket
 import struct
 import threading
+import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal, cast
@@ -27,16 +29,26 @@ from tests.unit.db.adapters.postgres._doubles.wire import (
     run_loopback_pg,
 )
 from vertebra._postgres import (
+    AsyncPostgresClient,
     AsyncPostgresCursor,
+    AsyncPostgresPool,
+    SyncPostgresClient,
     SyncPostgresCursor,
+    SyncPostgresPool,
 )
 from vertebra._vertebra import (
+    DataError,
     IntegrityError,
     InterfaceError,
     OperationalError,
     ProgrammingError,
 )
 from vertebra.db import dbapi
+from vertebra.db.adapters.postgres import (
+    AsyncPostgreSQLDriver,
+    PostgreSQLConfig,
+    SyncPostgreSQLDriver,
+)
 from vertebra.db.adapters.postgres.types import (
     PG_UNCHANGED_TOAST,
 )
@@ -64,6 +76,52 @@ def _extract_bind_params_from_frames(frames: list[tuple[bytes, bytes]]) -> list[
                 idx += plen
         return values
     return []
+
+
+def _extract_parse_oids_from_frames(frames: list[tuple[bytes, bytes]]) -> list[int] | None:
+    """Decode declared parameter OIDs from the first Parse ('P') frame."""
+    for tag, body in frames:
+        if tag != b"P":
+            continue
+        idx = body.index(b"\x00") + 1
+        idx = body.index(b"\x00", idx) + 1
+        (num_params,) = struct.unpack("!h", body[idx : idx + 2])
+        idx += 2
+        return [struct.unpack("!I", body[idx + 4 * i : idx + 4 * (i + 1)])[0] for i in range(num_params)]
+    return None
+
+
+def _make_loopback_client(is_async: bool, port: int) -> Any:
+    """Construct a sync or async native Postgres client targeting the loopback port."""
+    cls: type[Any] = AsyncPostgresClient if is_async else SyncPostgresClient
+    return cls(
+        user="postgres",
+        database="app",
+        host="127.0.0.1",
+        port=port,
+        sslmode="disable",
+        connect_timeout=5.0,
+    )
+
+
+def _make_loopback_pool(is_async: bool, port: int, *, statement_cache_size: int = 0) -> Any:
+    """Construct a sync or async native Postgres pool targeting the loopback port."""
+    cls: type[Any] = AsyncPostgresPool if is_async else SyncPostgresPool
+    return cls(
+        user="postgres",
+        database="appdb",
+        host="127.0.0.1",
+        port=port,
+        sslmode="disable",
+        channel_binding="disable",
+        min_size=0,
+        max_size=1,
+        connect_timeout=1.0,
+        acquire_timeout=1.0,
+        reset_timeout=1.0,
+        close_timeout=1.0,
+        statement_cache_size=statement_cache_size,
+    )
 
 
 def _extended_ok(
@@ -936,3 +994,369 @@ async def test_async_cursor_fetch_ready_negative_size_error_on_await() -> None:
     assert type(aw).__name__ == "ReadyAwaitable"
     with pytest.raises(ProgrammingError):
         await aw
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("backing", ["session", "pool"])
+@pytest.mark.parametrize("parameter_oids", [(1043, 20), (0, 20)])
+async def test_cursor_executemany_forwards_parameter_oids_across_batches(
+    is_async: bool,
+    backing: Literal["session", "pool"],
+    parameter_oids: tuple[int, int],
+) -> None:
+    """Verify explicit parameter_oids propagate to Parse frames for every batch item on session and pool cursors."""
+    mode: Literal["sync", "async"] = "async" if is_async else "sync"
+    seen_parse_oids: list[list[int]] = []
+    seen_params: list[list[bytes | None]] = []
+    expected_parse_oids = list(parameter_oids)
+    expected_desc_oids = (1043, 20) if parameter_oids == (1043, 20) else (25, 20)
+
+    def _serve(conn: socket.socket) -> None:
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
+        prepared: dict[bytes, str] = {}
+        while True:
+            frames = read_until_sync_or_query(conn)
+            if any(tag == b"X" for tag, _ in frames):
+                break
+            has_parse = any(tag == b"P" for tag, _ in frames)
+            has_describe = any(tag == b"D" for tag, _ in frames)
+            if has_parse or any(tag == b"B" for tag, _ in frames):
+                assert extract_sql_from_frames(frames, prepared) == "INSERT INTO t VALUES ($1, $2)"
+                parse_oids = _extract_parse_oids_from_frames(frames)
+                if parse_oids is not None:
+                    seen_parse_oids.append(parse_oids)
+                seen_params.append(_extract_bind_params_from_frames(frames))
+                conn.sendall(
+                    _extended_ok(
+                        expected_desc_oids,
+                        (),
+                        [],
+                        b"INSERT 0 1",
+                        has_parse=has_parse,
+                        has_describe=has_describe,
+                    )
+                )
+            else:
+                conn.sendall(_extended_ok((), (), [], b"DISCARD ALL", is_simple=True))
+
+    port, thread, errors, _ = run_loopback_pg(_serve)
+    resource = _make_loopback_client(is_async, port) if backing == "session" else _make_loopback_pool(is_async, port)
+    if backing == "session":
+        await settle(mode, resource.connect())
+    try:
+        cur = resource.cursor()
+        returned = await settle(
+            mode,
+            cur.executemany(
+                "INSERT INTO t VALUES (%s, %s)",
+                [("alpha", 1), ("beta", 2), ("gamma", 3)],
+                parameter_oids=parameter_oids,
+            ),
+        )
+        assert returned is cur
+        assert cur.rowcount == 3
+    finally:
+        await settle(mode, resource.close())
+        thread.join(timeout=5.0)
+    assert not errors
+    expected_parses = 1 if backing == "session" else 3
+    assert seen_parse_oids == [expected_parse_oids] * expected_parses
+    if backing == "session":
+        assert seen_params == [
+            [b"alpha", b"1"],
+            [b"beta", struct.pack("!q", 2)],
+            [b"gamma", struct.pack("!q", 3)],
+        ]
+    else:
+        assert seen_params == [[b"alpha", b"1"], [b"beta", b"2"], [b"gamma", b"3"]]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("backing", ["session", "pool"])
+@pytest.mark.parametrize(
+    ("seq_of_params", "parameter_oids", "expected_exc"),
+    [
+        ([(1, 2)], (23,), DataError),
+        ([(1, 2)], (23, 23, 23), DataError),
+        ([], (23,), DataError),
+        ([], (23, 23, 23), DataError),
+        ([], (True, 23), DataError),
+        ([], "bad", InterfaceError),
+    ],
+)
+async def test_cursor_executemany_rejects_invalid_parameter_oids_before_io(
+    is_async: bool,
+    backing: Literal["session", "pool"],
+    seq_of_params: list[tuple[int, int]],
+    parameter_oids: Any,
+    expected_exc: type[BaseException],
+) -> None:
+    """Verify mismatched or invalid parameter_oids raise before any SQL executes, even on empty batches."""
+    mode: Literal["sync", "async"] = "async" if is_async else "sync"
+    executed_queries = 0
+
+    def _serve(conn: socket.socket) -> None:
+        nonlocal executed_queries
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
+        while True:
+            frames = read_until_sync_or_query(conn)
+            if any(tag == b"X" for tag, _ in frames):
+                break
+            executed_queries += 1
+            conn.sendall(_extended_ok((), (), [], b"INSERT 0 1"))
+
+    if backing == "pool":
+        resource = _make_loopback_pool(is_async, 1)
+        try:
+            cur = resource.cursor()
+            with pytest.raises(expected_exc):
+                await settle(
+                    mode,
+                    cur.executemany(
+                        "INSERT INTO t VALUES (%s, %s)",
+                        seq_of_params,
+                        parameter_oids=parameter_oids,
+                    ),
+                )
+        finally:
+            await settle(mode, resource.close())
+        return
+
+    port, thread, errors, _ = run_loopback_pg(_serve)
+    resource = _make_loopback_client(is_async, port)
+    await settle(mode, resource.connect())
+    try:
+        cur = resource.cursor()
+        with pytest.raises(expected_exc):
+            await settle(
+                mode,
+                cur.executemany(
+                    "INSERT INTO t VALUES (%s, %s)",
+                    seq_of_params,
+                    parameter_oids=parameter_oids,
+                ),
+            )
+    finally:
+        await settle(mode, resource.close())
+        thread.join(timeout=5.0)
+    assert not errors
+    assert executed_queries == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("backing", ["session", "pool"])
+async def test_cursor_executemany_enforces_cumulative_timeout_budget(
+    is_async: bool,
+    backing: Literal["session", "pool"],
+) -> None:
+    """Verify positive timeout enforces a cumulative CommandBudget across batch items on session and pool cursors."""
+    mode: Literal["sync", "async"] = "async" if is_async else "sync"
+    release = threading.Event()
+    batch_queries = 0
+
+    def _serve(conn: socket.socket) -> None:
+        nonlocal batch_queries
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
+        prepared: dict[bytes, str] = {}
+        while True:
+            frames = read_until_sync_or_query(conn)
+            if any(tag == b"X" for tag, _ in frames):
+                break
+            has_parse = any(tag == b"P" for tag, _ in frames)
+            has_describe = any(tag == b"D" for tag, _ in frames)
+            if has_parse or any(tag == b"B" for tag, _ in frames):
+                assert extract_sql_from_frames(frames, prepared) == "INSERT INTO t VALUES ($1)"
+                batch_queries += 1
+                time.sleep(0.045)
+                if batch_queries >= 2:
+                    release.wait(timeout=5.0)
+                conn.sendall(
+                    _extended_ok(
+                        (23,),
+                        (),
+                        [],
+                        b"INSERT 0 1",
+                        has_parse=has_parse,
+                        has_describe=has_describe,
+                    )
+                )
+            else:
+                conn.sendall(_extended_ok((), (), [], b"DISCARD ALL", is_simple=True))
+
+    port, thread, _errors, _ = run_loopback_pg(_serve)
+    resource = _make_loopback_client(is_async, port) if backing == "session" else _make_loopback_pool(is_async, port)
+    if backing == "session":
+        await settle(mode, resource.connect())
+    try:
+        cur = resource.cursor()
+        with pytest.raises(OperationalError):
+            await settle(
+                mode,
+                cur.executemany(
+                    "INSERT INTO t VALUES (%s)",
+                    [(1,), (2,), (3,)],
+                    timeout=0.07,
+                ),
+            )
+        assert cur.description is None
+        assert cur.rowcount == -1
+        assert batch_queries == 2
+    finally:
+        release.set()
+        await settle(mode, resource.close())
+        thread.join(timeout=5.0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("backing", ["session", "pool"])
+@pytest.mark.parametrize("bad_timeout", [0.0, -0.5, math.nan, math.inf, -math.inf, True, "bad"])
+async def test_cursor_executemany_rejects_invalid_timeout_on_empty_batch(
+    is_async: bool,
+    backing: Literal["session", "pool"],
+    bad_timeout: Any,
+) -> None:
+    """Verify non-positive, NaN, infinite, bool, and non-numeric timeouts fail fast even on empty batches."""
+    mode: Literal["sync", "async"] = "async" if is_async else "sync"
+    executed_queries = 0
+
+    def _serve(conn: socket.socket) -> None:
+        nonlocal executed_queries
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
+        while True:
+            frames = read_until_sync_or_query(conn)
+            if any(tag == b"X" for tag, _ in frames):
+                break
+            executed_queries += 1
+            conn.sendall(_extended_ok((), (), [], b"INSERT 0 1"))
+
+    if backing == "pool":
+        resource = _make_loopback_pool(is_async, 1)
+        try:
+            cur = resource.cursor()
+            with pytest.raises((InterfaceError, ValueError)):
+                await settle(
+                    mode,
+                    cur.executemany("INSERT INTO t VALUES (%s)", [], timeout=bad_timeout),
+                )
+        finally:
+            await settle(mode, resource.close())
+        return
+
+    port, thread, errors, _ = run_loopback_pg(_serve)
+    resource = _make_loopback_client(is_async, port)
+    await settle(mode, resource.connect())
+    try:
+        cur = resource.cursor()
+        with pytest.raises((InterfaceError, ValueError)):
+            await settle(
+                mode,
+                cur.executemany("INSERT INTO t VALUES (%s)", [], timeout=bad_timeout),
+            )
+    finally:
+        await settle(mode, resource.close())
+        thread.join(timeout=5.0)
+    assert not errors
+    assert executed_queries == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_driver_execute_many_forwards_parameter_oids_and_timeout(is_async: bool) -> None:
+    """Verify SyncPostgreSQLDriver and AsyncPostgreSQLDriver forward parameter_oids and timeout end-to-end."""
+    mode: Literal["sync", "async"] = "async" if is_async else "sync"
+    seen_parse_oids: list[list[int] | None] = []
+    release = threading.Event()
+    slow_mode = False
+
+    def _serve(conn: socket.socket) -> None:
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
+        prepared: dict[bytes, str] = {}
+        while True:
+            frames = read_until_sync_or_query(conn)
+            if any(tag == b"X" for tag, _ in frames):
+                break
+            has_parse = any(tag == b"P" for tag, _ in frames)
+            has_describe = any(tag == b"D" for tag, _ in frames)
+            if has_parse or any(tag == b"B" for tag, _ in frames):
+                assert extract_sql_from_frames(frames, prepared) == "INSERT INTO t VALUES ($1, $2)"
+                seen_parse_oids.append(_extract_parse_oids_from_frames(frames))
+                if slow_mode:
+                    release.wait(timeout=5.0)
+                conn.sendall(
+                    _extended_ok(
+                        (1043, 20),
+                        (),
+                        [],
+                        b"INSERT 0 1",
+                        has_parse=has_parse,
+                        has_describe=has_describe,
+                    )
+                )
+            else:
+                conn.sendall(_extended_ok((), (), [], b"DISCARD ALL", is_simple=True))
+
+    port, thread, _errors, _ = run_loopback_pg(_serve)
+    pool = _make_loopback_pool(is_async, port)
+    driver: Any = (
+        AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
+        if is_async
+        else SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
+    )
+    try:
+        empty_count = await settle(
+            mode,
+            driver.execute_many(
+                "INSERT INTO t VALUES (%s, %s)",
+                [],
+                parameter_oids=(1043, 20),
+                timeout=1.0,
+            ),
+        )
+        assert empty_count == 0
+        with pytest.raises((InterfaceError, ValueError)):
+            await settle(
+                mode,
+                driver.execute_many("INSERT INTO t VALUES (%s, %s)", [], timeout=-1.0),
+            )
+        with pytest.raises(DataError):
+            await settle(
+                mode,
+                driver.execute_many("INSERT INTO t VALUES (%s, %s)", [], parameter_oids=(23,)),
+            )
+
+        affected = await settle(
+            mode,
+            driver.execute_many(
+                "INSERT INTO t VALUES (%s, %s)",
+                [("one", 1), ("two", 2)],
+                parameter_oids=(1043, 20),
+                timeout=2.0,
+            ),
+        )
+        assert affected == 2
+        assert seen_parse_oids == [[1043, 20], [1043, 20]]
+
+        slow_mode = True
+        with pytest.raises(OperationalError):
+            await settle(
+                mode,
+                driver.execute_many(
+                    "INSERT INTO t VALUES (%s, %s)",
+                    [("slow", 3)],
+                    parameter_oids=(1043, 20),
+                    timeout=0.05,
+                ),
+            )
+    finally:
+        release.set()
+        await settle(mode, driver.close())
+        thread.join(timeout=5.0)

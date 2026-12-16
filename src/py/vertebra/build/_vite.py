@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import IO
 
-from vertebra.build.executor import PackageManager, build_vite_argv
+from vertebra.build.executor import PackageManager, build_node_path_env, build_vite_argv
 
 __all__ = ("DevServerProcess", "run_vite_build")
 
@@ -73,7 +73,7 @@ class DevServerProcess:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
                 probe.bind(("127.0.0.1", self._port))
         argv = self._resolve_argv()
-        env = {**os.environ, "BROWSER": "none", "PORT": str(self._port)}
+        env = build_node_path_env(self._project_dir, extra_env={"BROWSER": "none", "PORT": str(self._port)})
         self._stderr_ring.clear()
 
         self._process = subprocess.Popen(
@@ -209,7 +209,8 @@ class DevServerProcess:
 def run_vite_build(project_dir: Path, *, manager: PackageManager | None = None) -> None:
     """Run a one-shot Vite production build."""
     cmd = _resolve_vite_argv("build", project_dir=project_dir, manager=manager)
-    result = subprocess.run(cmd, cwd=project_dir, check=False)
+    env = build_node_path_env(project_dir)
+    result = subprocess.run(cmd, cwd=project_dir, env=env, check=False)
     if result.returncode != 0:
         msg = f"Vite build exited with status {result.returncode}"
         raise RuntimeError(msg)

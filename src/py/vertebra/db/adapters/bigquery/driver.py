@@ -28,6 +28,10 @@ from vertebra.db.adapters.bigquery.object_tables import (
     ObjectRef,
     ObjectTableConfig,
 )
+from vertebra.db.adapters.bigquery.pipeline import (
+    AsyncBigQueryPipeline,
+    SyncBigQueryPipeline,
+)
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, is_arrow_bulk_input
 from vertebra.db.driver import DatabaseError
 from vertebra.db.driver._async import AsyncDatabaseDriver
@@ -159,6 +163,59 @@ class _BigQueryDriverBase[ClientT](CommonDriverMixin[BigQueryConfig]):
     ) -> tuple[str, str | None]:
         """Encode SQL and parameters for the native BigQuery cursor callback."""
         return self._prepare_sql_and_params(sql, parameters)
+
+    def _capture_cursor_session(self, cursor: Any) -> None:
+        """Persist a session ID established by a cursor query on this driver."""
+        session_id = getattr(cursor, "session_id", None)
+        if not session_id:
+            metadata = getattr(cursor, "query_metadata", None)
+            if isinstance(metadata, Mapping):
+                session_id = metadata.get("session_id")
+        if session_id:
+            object.__setattr__(self, "_session_id", str(session_id))
+
+    def _build_cursor_kwargs(
+        self,
+        client: Any,
+        *,
+        job_labels: Mapping[str, str] | None,
+        destination_table: str | None,
+        write_disposition: str | None,
+        maximum_bytes_billed: int | None,
+        lazy_begin: bool,
+        create_session: bool,
+    ) -> dict[str, Any]:
+        """Construct keyword arguments forwarded to the underlying BigQuery client cursor factory."""
+        merged_labels = BigQueryCore.sanitize_labels(self.config.labels, job_labels)
+        effective_max_bytes = (
+            maximum_bytes_billed if maximum_bytes_billed is not None else self.config.maximum_bytes_billed
+        )
+        cursor_kwargs: dict[str, Any] = {
+            "session_id": None if create_session else self._session_id,
+            "destination_table": destination_table,
+            "write_disposition": write_disposition,
+            "maximum_bytes_billed": effective_max_bytes,
+            "job_timeout_ms": self.config.job_timeout_ms,
+            "priority": self.config.priority,
+            "labels": merged_labels or None,
+            "param_encoder": self._encode_for_cursor,
+            "lazy_begin": lazy_begin,
+        }
+        if create_session:
+            cursor_fn = getattr(client, "cursor", None)
+            supports_create_session = True
+            if callable(cursor_fn):
+                try:
+                    sig = inspect.signature(cursor_fn)
+                except (TypeError, ValueError):
+                    supports_create_session = True
+                else:
+                    supports_create_session = "create_session" in sig.parameters or any(
+                        param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+                    )
+            if supports_create_session:
+                cursor_kwargs["create_session"] = True
+        return cursor_kwargs
 
     def _after_query(self, metadata: Mapping[str, Any]) -> None:
         """Record session state, last query statistics, and FinOps telemetry from job metadata."""
@@ -295,6 +352,7 @@ class SyncBigQueryClientProtocol(Protocol):
         self,
         *,
         session_id: str | None = None,
+        create_session: bool = False,
         destination_table: str | None = None,
         write_disposition: str | None = None,
         maximum_bytes_billed: int | None = None,
@@ -354,23 +412,22 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
         write_disposition: str | None = None,
         maximum_bytes_billed: int | None = None,
         lazy_begin: bool = False,
+        create_session: bool = False,
     ) -> SyncBigQueryCursorProtocol:
         """Create a synchronous PEP 249 cursor bound to this driver's client and session."""
-        merged_labels = BigQueryCore.sanitize_labels(self.config.labels, job_labels)
-        effective_max_bytes = (
-            maximum_bytes_billed if maximum_bytes_billed is not None else self.config.maximum_bytes_billed
-        )
-        return self._ensure_client().cursor(
-            session_id=self._session_id,
+        client = self._ensure_client()
+        cursor_kwargs = self._build_cursor_kwargs(
+            client,
+            job_labels=job_labels,
             destination_table=destination_table,
             write_disposition=write_disposition,
-            maximum_bytes_billed=effective_max_bytes,
-            job_timeout_ms=self.config.job_timeout_ms,
-            priority=self.config.priority,
-            labels=merged_labels or None,
-            param_encoder=self._encode_for_cursor,
+            maximum_bytes_billed=maximum_bytes_billed,
             lazy_begin=lazy_begin,
+            create_session=create_session,
         )
+        raw_cursor = client.cursor(**cursor_kwargs)
+        self._capture_cursor_session(raw_cursor)
+        return raw_cursor
 
     def execute(
         self,
@@ -708,6 +765,10 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
         finally:
             self._in_transaction = False
 
+    def pipeline(self, *, transaction: bool = False) -> SyncBigQueryPipeline:
+        """Create a synchronous query pipeline bound to this driver."""
+        return SyncBigQueryPipeline(self, transaction=transaction)
+
     def export_to_object_store(
         self,
         sql_or_table: str,
@@ -1006,6 +1067,7 @@ class AsyncBigQueryClientProtocol(Protocol):
         self,
         *,
         session_id: str | None = None,
+        create_session: bool = False,
         destination_table: str | None = None,
         write_disposition: str | None = None,
         maximum_bytes_billed: int | None = None,
@@ -1067,23 +1129,22 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         write_disposition: str | None = None,
         maximum_bytes_billed: int | None = None,
         lazy_begin: bool = False,
+        create_session: bool = False,
     ) -> AsyncBigQueryCursorProtocol:
         """Create an asynchronous PEP 249 cursor bound to this driver's client and session."""
-        merged_labels = BigQueryCore.sanitize_labels(self.config.labels, job_labels)
-        effective_max_bytes = (
-            maximum_bytes_billed if maximum_bytes_billed is not None else self.config.maximum_bytes_billed
-        )
-        return self._ensure_client().cursor(
-            session_id=self._session_id,
+        client = self._ensure_client()
+        cursor_kwargs = self._build_cursor_kwargs(
+            client,
+            job_labels=job_labels,
             destination_table=destination_table,
             write_disposition=write_disposition,
-            maximum_bytes_billed=effective_max_bytes,
-            job_timeout_ms=self.config.job_timeout_ms,
-            priority=self.config.priority,
-            labels=merged_labels or None,
-            param_encoder=self._encode_for_cursor,
+            maximum_bytes_billed=maximum_bytes_billed,
             lazy_begin=lazy_begin,
+            create_session=create_session,
         )
+        raw_cursor = client.cursor(**cursor_kwargs)
+        self._capture_cursor_session(raw_cursor)
+        return raw_cursor
 
     async def execute(
         self,
@@ -1420,6 +1481,10 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
             await cur.close()
         finally:
             self._in_transaction = False
+
+    def pipeline(self, *, transaction: bool = False) -> AsyncBigQueryPipeline:
+        """Create an asynchronous query pipeline bound to this driver."""
+        return AsyncBigQueryPipeline(self, transaction=transaction)
 
     async def export_to_object_store(
         self,

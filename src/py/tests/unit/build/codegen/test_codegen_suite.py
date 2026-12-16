@@ -1,5 +1,7 @@
 """Unit tests for vertebra.build.codegen (Valibot, Zod, OpenAPI 3.1.0, Protobuf v3, @procedure, Litestar v2/v3 markers)."""
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any
@@ -25,6 +27,7 @@ from vertebra.build.codegen import (
     OpenAPIGenerator,
     ParameterKwarg,
     ProcedureClientGenerator,
+    ProcedureInfo,
     ProcedureRegistry,
     ProtobufGenerator,
     QueryParameter,
@@ -244,6 +247,51 @@ def test_openapi_310_generator_supports_litestar_v2_and_v3_markers() -> None:
     assert header_param["name"] == "X-Correlation-Id"
     assert header_param["in"] == "header"
     assert header_param["schema"]["minLength"] == 8
+
+
+@pytest.mark.parametrize(
+    ("gt_value", "lt_value"),
+    [
+        (0, 100),
+        (1.5, 99.5),
+    ],
+)
+def test_openapi_310_emits_numeric_exclusive_bounds(gt_value: int | float, lt_value: int | float) -> None:
+    """Verify OpenAPIGenerator emits JSON Schema 2020-12 numeric exclusiveMinimum and exclusiveMaximum."""
+    extractor = TypeExtractor()
+
+    async def bounded_handler(
+        score: Annotated[int | float, FromQuery[int | float], QueryParameter("score", gt=gt_value, lt=lt_value)],
+    ) -> OrderRecord:
+        _ = score
+        return OrderRecord(order_id="ord-5", sku="sku-5", quantity=1)
+
+    params, return_type = extractor.extract(bounded_handler)
+    route = RouteMetadata(
+        operation_id="get.bounded",
+        handler_fn=bounded_handler,
+        source_file=Path("orders.py"),
+        params=params,
+        return_type=return_type,
+        path="/bounded",
+        method="GET",
+        handler_name="bounded_handler",
+    )
+    doc = OpenAPIGenerator().generate([route])
+    schema = doc["paths"]["/bounded"]["get"]["parameters"][0]["schema"]
+    assert schema["exclusiveMinimum"] == gt_value
+    assert schema["exclusiveMaximum"] == lt_value
+    assert "minimum" not in schema
+    assert "maximum" not in schema
+
+
+def test_codegen_config_enable_procedures_defaults_to_false() -> None:
+    """Verify CodegenConfig.enable_procedures defaults to False consistently with from_targets."""
+    default_config = CodegenConfig()
+    target_config = CodegenConfig.from_targets(["zod"])
+    assert default_config.enable_procedures is False
+    assert target_config.enable_procedures is False
+    assert default_config.enable_procedures is target_config.enable_procedures
 
 
 def test_protobuf_v3_generator() -> None:
@@ -689,3 +737,100 @@ def test_codegen_config_from_targets_maps_inertia_and_asyncapi_end_to_end(tmp_pa
     assert 'export const WS_SERVER_URL = "wss://ws.example.com/events";' in (out_dir / "channels.ts").read_text(
         encoding="utf-8"
     )
+
+
+def test_procedure_registry_concurrent_reads_and_writes() -> None:
+    """Verify ProcedureRegistry locks reads and writes safely under concurrent thread contention."""
+    registry = ProcedureRegistry()
+    registry.clear()
+    worker_count = 8
+    iterations = 40
+    barrier = threading.Barrier(worker_count)
+
+    def _dummy_proc(value: int) -> int:
+        return value
+
+    def _make_info(proc_name: str) -> ProcedureInfo:
+        return ProcedureInfo(
+            name=proc_name,
+            func=_dummy_proc,
+            params={},
+            return_type=PrimitiveType("number", format="integer"),
+            is_async=False,
+        )
+
+    def _writer(worker_id: int) -> None:
+        barrier.wait()
+        for step in range(iterations):
+            name = f"worker.{worker_id}.{step}"
+            registry.register(_make_info(name))
+            assert name in registry
+            assert registry.get(name) is not None
+            if step % 2 == 0:
+                assert registry.unregister(name) is True
+
+    def _reader() -> None:
+        barrier.wait()
+        for _ in range(iterations * 2):
+            snapshot = registry.get_all()
+            version = registry.get_version()
+            count = len(registry)
+            assert isinstance(snapshot, dict)
+            assert len(version) == 16
+            assert count >= 0
+            _ = "worker.0.0" in registry
+            _ = registry.get("worker.0.0")
+
+    try:
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futures = [pool.submit(_writer, idx) if idx < 4 else pool.submit(_reader) for idx in range(worker_count)]
+            for future in futures:
+                future.result()
+        assert len(registry) == 4 * (iterations // 2)
+    finally:
+        registry.clear()
+
+
+@pytest.mark.parametrize(
+    ("field_node", "expected_decl"),
+    [
+        (PrimitiveType("number", format="integer"), "int64 value = 1;"),
+        (PrimitiveType("number"), "double value = 1;"),
+        (PrimitiveType("number", format="integer"), "int64 value = 1;"),
+    ],
+)
+def test_protobuf_generator_numeric_scalar_types(field_node: PrimitiveType, expected_decl: str) -> None:
+    """Verify ProtobufGenerator emits int64 for integer primitives and double for float primitives."""
+    payload_type = ObjectType(name="MetricPayload", fields={"value": field_node})
+    route = RouteMetadata(
+        operation_id="post.metrics.record",
+        handler_fn=None,
+        source_file=Path("<test>"),
+        params={"body": payload_type},
+        return_type=payload_type,
+        path="/metrics",
+        method="POST",
+        handler_name="record_metric",
+    )
+    proto_text = ProtobufGenerator(package="metrics.v1", service_name="MetricService").generate([route])
+    assert expected_decl in proto_text
+
+
+def test_protobuf_generator_int_and_float_struct_fields() -> None:
+    """Verify RouteCollector + ProtobufGenerator emits int64 for Python int and double for Python float."""
+
+    class NumericSample(msgspec.Struct, frozen=True):
+        count: int
+        ratio: float
+        scores: list[int]
+
+    app = Vertebra()
+
+    @app.post("/numbers")
+    def submit_numbers(data: NumericSample) -> NumericSample:
+        return data
+
+    proto_text = ProtobufGenerator(package="numbers.v1", service_name="NumberService").generate_from_app(app)
+    assert "int64 count = 1;" in proto_text
+    assert "double ratio = 2;" in proto_text
+    assert "repeated int64 scores = 3;" in proto_text

@@ -14,8 +14,10 @@ from tests.unit._wire import WireRequest, WireResponse, WireServer
 from vertebra._vertebra import AsyncHttpClient
 from vertebra.agent import Agent, AgentRuntime, RetryPolicy, Tool, TurnBudget, TurnRequest
 from vertebra.agent.agents import AgentMessage, ProviderReplay
+from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import ToolCall, ToolResult
 from vertebra.agent.providers.bedrock import AWSCredentials, BedrockProvider
+from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
 type Event = tuple[str, dict[str, Any]]
@@ -419,3 +421,81 @@ async def test_bedrock_without_credentials_raises_before_request(monkeypatch: py
             async for _ in provider.stream_chat((AgentMessage(role="user", content="Hi"),), (), ""):
                 pass
     assert bedrock.requests == []
+
+
+@pytest.mark.parametrize("env_var", ["AWS_REGION", "AWS_DEFAULT_REGION"])
+def test_bedrock_replay_key_matches_explicit_and_env_region(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+) -> None:
+    """Environment-derived and explicit regions produce identical replay keys."""
+    for name in ("AWS_REGION", "AWS_DEFAULT_REGION"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(env_var, "us-west-2")
+    env_provider = BedrockProvider("test-model", api_key="test-token-placeholder", replay_scope="fixture")
+    explicit_provider = BedrockProvider(
+        "test-model", region="us-west-2", api_key="test-token-placeholder", replay_scope="fixture"
+    )
+    assert env_provider.region == "us-west-2"
+    assert env_provider.replay_key == explicit_provider.replay_key
+
+
+def test_bedrock_requires_region_eagerly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Constructing BedrockProvider without an explicit or environment region fails immediately."""
+    for name in ("AWS_REGION", "AWS_DEFAULT_REGION"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(ValueError, match="Bedrock requires a region"):
+        BedrockProvider("test-model", api_key="test-token-placeholder")
+
+
+@pytest.mark.anyio
+async def test_bedrock_generation_options_populate_inference_config() -> None:
+    """BedrockProvider merges constructor defaults and per-request GenerationOptions into inferenceConfig."""
+    async with _endpoint([_final(), _final(), _final(), _final()]) as (bedrock, server):
+        defaulted = _provider(
+            server,
+            temperature=0.6,
+            max_tokens=256,
+            top_p=0.9,
+            stop_sequences=("END",),
+        )
+        runtime = AgentRuntime(agent=Agent(name="test"), model_provider=defaulted)
+        await runtime.run_turn(TurnRequest(prompt="Default"))
+        await runtime.run_turn(
+            TurnRequest(
+                prompt="Override",
+                generation=GenerationOptions(
+                    temperature=0.2,
+                    max_tokens=64,
+                    top_p=0.5,
+                    top_k=20,
+                    stop_sequences=("STOP", "DONE"),
+                ),
+            )
+        )
+        partial = AgentContext(metadata={GENERATION_OPTIONS_CONTEXT_KEY: GenerationOptions(temperature=0.4)})
+        async for _ in defaulted.stream_chat((AgentMessage(role="user", content="Partial"),), (), "", context=partial):
+            pass
+        plain = _provider(server)
+        async for _ in plain.stream_chat((AgentMessage(role="user", content="Plain"),), (), ""):
+            pass
+
+    assert bedrock.requests[0]["inferenceConfig"] == {
+        "temperature": 0.6,
+        "maxTokens": 256,
+        "topP": 0.9,
+        "stopSequences": ["END"],
+    }
+    assert bedrock.requests[1]["inferenceConfig"] == {
+        "temperature": 0.2,
+        "maxTokens": 64,
+        "topP": 0.5,
+        "stopSequences": ["STOP", "DONE"],
+    }
+    assert bedrock.requests[2]["inferenceConfig"] == {
+        "temperature": 0.4,
+        "maxTokens": 256,
+        "topP": 0.9,
+        "stopSequences": ["END"],
+    }
+    assert "inferenceConfig" not in bedrock.requests[3]

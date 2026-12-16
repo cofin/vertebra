@@ -845,6 +845,7 @@ class _ScriptedSingleCallPoolServer:
         self._sock.settimeout(0.2)
         self.port: int = self._sock.getsockname()[1]
         self.accept_count = 0
+        self.discard_count = 0
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._workers: list[threading.Thread] = []
@@ -882,6 +883,8 @@ class _ScriptedSingleCallPoolServer:
                     if last_tag == b"Q":
                         sql = last_body.rstrip(b"\x00").decode("utf-8", errors="replace").strip().upper()
                         if sql == "DISCARD ALL":
+                            with self._lock:
+                                self.discard_count += 1
                             prepared.clear()
                             conn.sendall(_frame(b"C", b"DISCARD ALL\x00") + _frame(b"Z", b"I"))
                         else:
@@ -1208,6 +1211,37 @@ async def test_pool_wire_projection_and_validation(mode: Literal["sync", "async"
         assert bytes(scalar) == b"1"
         assert await settle(mode, pool.fetch_structs(sql, None, Record)) == [Record(a=1, b="x")]
         assert await settle(mode, pool.fetch_rows(sql, json_decode_mode="raw")) == ([(1, "x")], ("a", "b"))
+    finally:
+        await settle(mode, pool.close())
+        srv.stop()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("sql", "expected_discards"),
+    [
+        ("SELECT 1", 0),
+        ("SELECT ';' AS lit", 0),
+        ("SET application_name = 'x'", 1),
+        ("LISTEN events", 1),
+        ("PREPARE p AS SELECT 1", 1),
+        ("SELECT 1; SELECT 2", 1),
+    ],
+)
+async def test_pool_session_mutating_and_multi_statement_queries_trigger_discard_all(
+    mode: Literal["sync", "async"],
+    sql: str,
+    expected_discards: int,
+) -> None:
+    """Verify session-mutating and multi-statement queries run DISCARD ALL instead of return_clean()."""
+    srv = _ScriptedSingleCallPoolServer()
+    pool = (_make_sync_pool if mode == "sync" else _make_async_pool)(srv.port, max_size=1)
+    try:
+        assert await settle(mode, pool.fetch_value(sql)) == 1
+        assert await settle(mode, pool.fetch_value("SELECT 1")) == 1
+        assert srv.accept_count == 1
+        assert srv.discard_count == expected_discards
     finally:
         await settle(mode, pool.close())
         srv.stop()

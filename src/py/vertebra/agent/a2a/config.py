@@ -34,6 +34,8 @@ class A2AConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Allow `message/stream` and `tasks/resubscribe` SSE event streams."""
     enable_push_notifications: bool = True
     """Enable webhook registration and delivery via `PushNotificationDispatcher`."""
+    enable_rest: bool = True
+    """Expose and advertise the HTTP+JSON REST binding alongside JSON-RPC."""
     allow_insecure_webhooks: bool = False
     """Allow plain HTTP or loopback/private-network webhook URLs (for local testing only)."""
     max_tasks: int = 10000

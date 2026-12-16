@@ -9,8 +9,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::marker::PhantomData;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use futures::StreamExt;
@@ -60,6 +60,7 @@ pub struct SpannerBeginTransactionOptions {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TxLifecycleState {
+    Pending,
     Active,
     Committed,
     RolledBack,
@@ -73,19 +74,92 @@ struct TxMutableState {
     recorded_abort: Option<GcpErrorInfo>,
 }
 
+enum PreparedTxExecution<'a> {
+    Existing {
+        channel: Channel,
+        session_name: String,
+        selector: ProtoTransactionSelector,
+    },
+    InlineBegin {
+        _pending_guard: tokio::sync::MutexGuard<'a, ()>,
+        channel: Channel,
+        session_name: String,
+        selector: ProtoTransactionSelector,
+    },
+}
+
+impl PreparedTxExecution<'_> {
+    fn is_inline_begin(&self) -> bool {
+        matches!(self, Self::InlineBegin { .. })
+    }
+
+    fn channel(&self) -> &Channel {
+        match self {
+            Self::Existing { channel, .. } | Self::InlineBegin { channel, .. } => channel,
+        }
+    }
+
+    fn session_name(&self) -> &str {
+        match self {
+            Self::Existing { session_name, .. } | Self::InlineBegin { session_name, .. } => {
+                session_name
+            }
+        }
+    }
+
+    fn selector(&self) -> &ProtoTransactionSelector {
+        match self {
+            Self::Existing { selector, .. } | Self::InlineBegin { selector, .. } => selector,
+        }
+    }
+}
+
 /// Stateful interactive Cloud Spanner `ReadWrite` transaction session handle.
 #[derive(Clone, Debug)]
 pub struct SpannerReadWriteTx {
     client: SpannerClient,
-    session_name: String,
-    transaction_id: Vec<u8>,
+    session_name: Arc<OnceLock<String>>,
+    transaction_id: Arc<OnceLock<Vec<u8>>>,
     transaction_tag: Option<String>,
+    previous_transaction_id: Bytes,
+    exclude_txn_from_change_streams: bool,
     max_commit_delay_ms: Option<u64>,
     seqno: Arc<AtomicI64>,
+    pending_begin_lock: Arc<Mutex<()>>,
     state: Arc<Mutex<TxMutableState>>,
 }
 
 impl SpannerReadWriteTx {
+    /// Construct a deferred `ReadWrite` transaction handle that begins inline on its first statement.
+    pub fn new_lazy(client: &SpannerClient, options: SpannerBeginTransactionOptions) -> Self {
+        let tx_tag = options.transaction_tag.filter(|tag| !tag.is_empty());
+        let prev_id = options
+            .previous_transaction_id
+            .filter(|id| !id.is_empty())
+            .map(Bytes::from)
+            .unwrap_or_default();
+        let effective_delay = options
+            .max_commit_delay_ms
+            .or(client.config().max_commit_delay_ms);
+
+        Self {
+            client: client.clone(),
+            session_name: Arc::new(OnceLock::new()),
+            transaction_id: Arc::new(OnceLock::new()),
+            transaction_tag: tx_tag,
+            previous_transaction_id: prev_id,
+            exclude_txn_from_change_streams: options.exclude_txn_from_change_streams,
+            max_commit_delay_ms: effective_delay,
+            seqno: Arc::new(AtomicI64::new(1)),
+            pending_begin_lock: Arc::new(Mutex::new(())),
+            state: Arc::new(Mutex::new(TxMutableState {
+                lifecycle: TxLifecycleState::Pending,
+                precommit_token: None,
+                recorded_abort: None,
+            })),
+        }
+    }
+
     /// Open a new interactive `ReadWrite` transaction via `BeginTransaction` on `client`.
     pub async fn begin(
         client: &SpannerClient,
@@ -108,16 +182,10 @@ impl SpannerReadWriteTx {
 
         let req = ProtoBeginTransactionRequest {
             session: session_name.clone(),
-            options: Some(ProtoTransactionOptions {
-                exclude_txn_from_change_streams: options.exclude_txn_from_change_streams,
-                isolation_level: 0,
-                mode: Some(proto_transaction_options::Mode::ReadWrite(
-                    proto_transaction_options::ReadWrite {
-                        read_lock_mode: 0,
-                        multiplexed_session_previous_transaction_id: prev_id,
-                    },
-                )),
-            }),
+            options: Some(build_proto_tx_options(
+                options.exclude_txn_from_change_streams,
+                &prev_id,
+            )),
             request_options,
         };
 
@@ -135,13 +203,21 @@ impl SpannerReadWriteTx {
             .max_commit_delay_ms
             .or(client.config().max_commit_delay_ms);
 
+        let session_cell = OnceLock::new();
+        let _ = session_cell.set(session_name);
+        let tx_id_cell = OnceLock::new();
+        let _ = tx_id_cell.set(tx_resp.id.to_vec());
+
         Ok(Self {
             client: client.clone(),
-            session_name,
-            transaction_id: tx_resp.id.to_vec(),
+            session_name: Arc::new(session_cell),
+            transaction_id: Arc::new(tx_id_cell),
             transaction_tag: tx_tag,
+            previous_transaction_id: prev_id,
+            exclude_txn_from_change_streams: options.exclude_txn_from_change_streams,
             max_commit_delay_ms: effective_delay,
             seqno: Arc::new(AtomicI64::new(1)),
+            pending_begin_lock: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(TxMutableState {
                 lifecycle: TxLifecycleState::Active,
                 precommit_token: tx_resp.precommit_token,
@@ -152,12 +228,12 @@ impl SpannerReadWriteTx {
 
     /// Return the server-assigned Cloud Spanner transaction identifier bytes.
     pub fn transaction_id(&self) -> &[u8] {
-        &self.transaction_id
+        self.transaction_id.get().map(Vec::as_slice).unwrap_or(&[])
     }
 
     /// Return the resolved multiplexed session resource name backing this transaction.
     pub fn session_name(&self) -> &str {
-        &self.session_name
+        self.session_name.get().map(String::as_str).unwrap_or("")
     }
 
     /// Execute a SQL query inside this interactive transaction via `ExecuteStreamingSql`.
@@ -167,12 +243,13 @@ impl SpannerReadWriteTx {
         params: &[SpannerQueryParameter],
         request_tag: Option<&str>,
     ) -> Result<SpannerQueryResult, SpannerError> {
-        self.ensure_active().await?;
+        let exec = self.prepare_statement_tx().await?;
+        let is_inline_begin = exec.is_inline_begin();
         let seqno = self.next_seqno();
         let (encoded_sql, proto_params, proto_param_types) = self.encode_statement(sql, params);
         let request = ProtoExecuteSqlRequest {
-            session: self.session_name.clone(),
-            transaction: Some(self.tx_selector()),
+            session: exec.session_name().to_string(),
+            transaction: Some(exec.selector().clone()),
             sql: encoded_sql,
             params: proto_params,
             param_types: proto_param_types,
@@ -185,8 +262,7 @@ impl SpannerReadWriteTx {
             last_statement: false,
         };
 
-        let channel = self.client.grpc_channel().await?;
-        let mut grpc = Grpc::new(channel).max_decoding_message_size(usize::MAX);
+        let mut grpc = Grpc::new(exec.channel().clone()).max_decoding_message_size(usize::MAX);
         grpc.ready().await.map_err(|err| {
             SpannerError::Gcp(GcpErrorInfo::new(
                 14,
@@ -221,10 +297,23 @@ impl SpannerReadWriteTx {
                     return Err(self.record_error_if_aborted(err).await);
                 }
             };
+            self.capture_inline_transaction(
+                chunk
+                    .metadata
+                    .as_ref()
+                    .and_then(|meta| meta.transaction.as_ref()),
+            )
+            .await;
             if let Some(token) = chunk.precommit_token.as_ref() {
                 self.update_precommit_token(token).await;
             }
             decoder.push(chunk)?;
+        }
+        if is_inline_begin && self.transaction_id.get().is_none() {
+            return Err(SpannerError::Protocol(
+                "ExecuteStreamingSql with TransactionSelector::Begin returned no transaction id"
+                    .to_string(),
+            ));
         }
         decoder.finish()
     }
@@ -236,12 +325,13 @@ impl SpannerReadWriteTx {
         params: &[SpannerQueryParameter],
         request_tag: Option<&str>,
     ) -> Result<i64, SpannerError> {
-        self.ensure_active().await?;
+        let exec = self.prepare_statement_tx().await?;
+        let is_inline_begin = exec.is_inline_begin();
         let seqno = self.next_seqno();
         let (encoded_sql, proto_params, proto_param_types) = self.encode_statement(sql, params);
         let request = ProtoExecuteSqlRequest {
-            session: self.session_name.clone(),
-            transaction: Some(self.tx_selector()),
+            session: exec.session_name().to_string(),
+            transaction: Some(exec.selector().clone()),
             sql: encoded_sql,
             params: proto_params,
             param_types: proto_param_types,
@@ -254,17 +344,27 @@ impl SpannerReadWriteTx {
             last_statement: false,
         };
 
-        let channel = self.client.grpc_channel().await?;
         let resp: ProtoResultSet = match self
             .client
-            .unary_rpc(&channel, EXECUTE_SQL_PATH, request, true)
+            .unary_rpc(exec.channel(), EXECUTE_SQL_PATH, request, true)
             .await
         {
             Ok(resp) => resp,
             Err(err) => return Err(self.record_error_if_aborted(err).await),
         };
+        self.capture_inline_transaction(
+            resp.metadata
+                .as_ref()
+                .and_then(|meta| meta.transaction.as_ref()),
+        )
+        .await;
         if let Some(token) = resp.precommit_token.as_ref() {
             self.update_precommit_token(token).await;
+        }
+        if is_inline_begin && self.transaction_id.get().is_none() {
+            return Err(SpannerError::Protocol(
+                "ExecuteSql with TransactionSelector::Begin returned no transaction id".to_string(),
+            ));
         }
 
         let Some(stats) = resp.stats else {
@@ -287,10 +387,12 @@ impl SpannerReadWriteTx {
         statements: &[SpannerBatchDmlStatement],
         request_tag: Option<&str>,
     ) -> Result<Vec<i64>, SpannerError> {
-        self.ensure_active().await?;
         if statements.is_empty() {
+            self.ensure_not_finished().await?;
             return Ok(Vec::new());
         }
+        let exec = self.prepare_statement_tx().await?;
+        let is_inline_begin = exec.is_inline_begin();
         let seqno = self.next_seqno();
         let encoded_statements = statements
             .iter()
@@ -306,18 +408,17 @@ impl SpannerReadWriteTx {
             .collect();
 
         let request = ProtoExecuteBatchDmlRequest {
-            session: self.session_name.clone(),
-            transaction: Some(self.tx_selector()),
+            session: exec.session_name().to_string(),
+            transaction: Some(exec.selector().clone()),
             statements: encoded_statements,
             seqno,
             request_options: self.build_request_options(request_tag),
             last_statements: false,
         };
 
-        let channel = self.client.grpc_channel().await?;
         let resp: ProtoExecuteBatchDmlResponse = match self
             .client
-            .unary_rpc(&channel, EXECUTE_BATCH_DML_PATH, request, true)
+            .unary_rpc(exec.channel(), EXECUTE_BATCH_DML_PATH, request, true)
             .await
         {
             Ok(resp) => resp,
@@ -328,6 +429,12 @@ impl SpannerReadWriteTx {
             self.update_precommit_token(token).await;
         }
         for rs in &resp.result_sets {
+            self.capture_inline_transaction(
+                rs.metadata
+                    .as_ref()
+                    .and_then(|meta| meta.transaction.as_ref()),
+            )
+            .await;
             if let Some(token) = rs.precommit_token.as_ref() {
                 self.update_precommit_token(token).await;
             }
@@ -338,6 +445,12 @@ impl SpannerReadWriteTx {
         {
             let err = rpc_status_to_spanner_error(&status);
             return Err(self.record_error_if_aborted(err).await);
+        }
+        if is_inline_begin && self.transaction_id.get().is_none() {
+            return Err(SpannerError::Protocol(
+                "ExecuteBatchDml with TransactionSelector::Begin returned no transaction id"
+                    .to_string(),
+            ));
         }
 
         let mut counts = Vec::with_capacity(resp.result_sets.len());
@@ -359,10 +472,46 @@ impl SpannerReadWriteTx {
         &self,
         mutations: &[SpannerMutation],
     ) -> Result<SpannerCommitResult, SpannerError> {
-        let initial_token = {
+        let mut _pending_guard = None;
+        let (is_pending, initial_token) = {
             let guard = self.state.lock().await;
             match guard.lifecycle {
-                TxLifecycleState::Active => {}
+                TxLifecycleState::Pending => {
+                    drop(guard);
+                    let pending_guard = self.pending_begin_lock.lock().await;
+                    _pending_guard = Some(pending_guard);
+                    let mut guard = self.state.lock().await;
+                    match guard.lifecycle {
+                        TxLifecycleState::Pending => {
+                            if mutations.is_empty() {
+                                guard.lifecycle = TxLifecycleState::Committed;
+                                return Ok(SpannerCommitResult {
+                                    commit_timestamp_micros: None,
+                                    mutation_count: Some(0),
+                                    retry_count: 0,
+                                });
+                            }
+                            (true, guard.precommit_token.clone())
+                        }
+                        TxLifecycleState::Active => (false, guard.precommit_token.clone()),
+                        TxLifecycleState::Committed => {
+                            return Err(SpannerError::Gcp(GcpErrorInfo::new(
+                                9,
+                                "Transaction has already been committed",
+                            )));
+                        }
+                        TxLifecycleState::RolledBack => {
+                            return Err(SpannerError::Gcp(GcpErrorInfo::new(
+                                9,
+                                "Transaction has already been rolled back",
+                            )));
+                        }
+                        TxLifecycleState::Aborted => {
+                            return Err(abort_error_from_state(guard.recorded_abort.as_ref()));
+                        }
+                    }
+                }
+                TxLifecycleState::Active => (false, guard.precommit_token.clone()),
                 TxLifecycleState::Committed => {
                     return Err(SpannerError::Gcp(GcpErrorInfo::new(
                         9,
@@ -379,27 +528,37 @@ impl SpannerReadWriteTx {
                     return Err(abort_error_from_state(guard.recorded_abort.as_ref()));
                 }
             }
-            guard.precommit_token.clone()
         };
+
+        if is_pending {
+            self.client.ensure_open()?;
+        }
 
         let proto_mutations: Vec<ProtoMutation> =
             mutations.iter().map(encode_proto_mutation).collect();
         let channel = self.client.grpc_channel().await?;
+        let session_name = self.ensure_session(&channel).await?;
+        let commit_tx = if is_pending {
+            proto_commit_request::Transaction::SingleUseTransaction(self.build_tx_options())
+        } else {
+            let tx_id = self.transaction_id.get().ok_or_else(|| {
+                SpannerError::Protocol("Active transaction missing transaction id".to_string())
+            })?;
+            proto_commit_request::Transaction::TransactionId(Bytes::from(tx_id.clone()))
+        };
         let mut current_token = initial_token;
         let mut retry_count: u32 = 0;
         let mut pending_mutations = proto_mutations;
 
         loop {
             let req = ProtoCommitRequest {
-                session: self.session_name.clone(),
+                session: session_name.clone(),
                 mutations: std::mem::take(&mut pending_mutations),
                 return_commit_stats: true,
                 max_commit_delay: self.max_commit_delay_ms.map(ms_to_proto_duration),
                 request_options: self.build_request_options(None),
                 precommit_token: current_token.clone(),
-                transaction: Some(proto_commit_request::Transaction::TransactionId(
-                    Bytes::from(self.transaction_id.clone()),
-                )),
+                transaction: Some(commit_tx.clone()),
             };
 
             let resp: ProtoCommitResponse = match self
@@ -475,6 +634,25 @@ impl SpannerReadWriteTx {
         {
             let mut guard = self.state.lock().await;
             match guard.lifecycle {
+                TxLifecycleState::Pending => {
+                    drop(guard);
+                    let _pending_guard = self.pending_begin_lock.lock().await;
+                    let mut guard = self.state.lock().await;
+                    match guard.lifecycle {
+                        TxLifecycleState::Pending => {
+                            guard.lifecycle = TxLifecycleState::RolledBack;
+                            return Ok(());
+                        }
+                        TxLifecycleState::Active => {
+                            guard.lifecycle = TxLifecycleState::RolledBack;
+                        }
+                        TxLifecycleState::Committed
+                        | TxLifecycleState::RolledBack
+                        | TxLifecycleState::Aborted => {
+                            return Ok(());
+                        }
+                    }
+                }
                 TxLifecycleState::Active => {
                     guard.lifecycle = TxLifecycleState::RolledBack;
                 }
@@ -487,9 +665,13 @@ impl SpannerReadWriteTx {
         }
 
         let channel = self.client.grpc_channel().await?;
+        let session_name = self.ensure_session(&channel).await?;
+        let tx_id = self.transaction_id.get().ok_or_else(|| {
+            SpannerError::Protocol("Active transaction missing transaction id".to_string())
+        })?;
         let req = ProtoRollbackRequest {
-            session: self.session_name.clone(),
-            transaction_id: Bytes::from(self.transaction_id.clone()),
+            session: session_name,
+            transaction_id: Bytes::from(tx_id.clone()),
         };
         let _: () = self
             .client
@@ -502,11 +684,137 @@ impl SpannerReadWriteTx {
         self.seqno.fetch_add(1, Ordering::SeqCst)
     }
 
-    fn tx_selector(&self) -> ProtoTransactionSelector {
-        ProtoTransactionSelector {
-            selector: Some(proto_transaction_selector::Selector::Id(Bytes::from(
-                self.transaction_id.clone(),
+    fn build_tx_options(&self) -> ProtoTransactionOptions {
+        build_proto_tx_options(
+            self.exclude_txn_from_change_streams,
+            &self.previous_transaction_id,
+        )
+    }
+
+    async fn ensure_session(&self, channel: &Channel) -> Result<String, SpannerError> {
+        if let Some(existing) = self.session_name.get() {
+            return Ok(existing.clone());
+        }
+        let resolved = self.client.ensure_mux_session(channel).await?;
+        let _ = self.session_name.set(resolved.clone());
+        Ok(self.session_name.get().cloned().unwrap_or(resolved))
+    }
+
+    async fn ensure_not_finished(&self) -> Result<(), SpannerError> {
+        let guard = self.state.lock().await;
+        match guard.lifecycle {
+            TxLifecycleState::Pending | TxLifecycleState::Active => Ok(()),
+            TxLifecycleState::Committed => Err(SpannerError::Gcp(GcpErrorInfo::new(
+                9,
+                "Transaction has already been committed",
             ))),
+            TxLifecycleState::RolledBack => Err(SpannerError::Gcp(GcpErrorInfo::new(
+                9,
+                "Transaction has already been rolled back",
+            ))),
+            TxLifecycleState::Aborted => Err(abort_error_from_state(guard.recorded_abort.as_ref())),
+        }
+    }
+
+    async fn prepare_statement_tx(&self) -> Result<PreparedTxExecution<'_>, SpannerError> {
+        let state = self.state.lock().await;
+        match state.lifecycle {
+            TxLifecycleState::Active => {
+                drop(state);
+                let channel = self.client.grpc_channel().await?;
+                let session_name = self.ensure_session(&channel).await?;
+                let tx_id = self.transaction_id.get().ok_or_else(|| {
+                    SpannerError::Protocol("Active transaction missing transaction id".to_string())
+                })?;
+                Ok(PreparedTxExecution::Existing {
+                    channel,
+                    session_name,
+                    selector: ProtoTransactionSelector {
+                        selector: Some(proto_transaction_selector::Selector::Id(Bytes::from(
+                            tx_id.clone(),
+                        ))),
+                    },
+                })
+            }
+            TxLifecycleState::Committed => Err(SpannerError::Gcp(GcpErrorInfo::new(
+                9,
+                "Transaction has already been committed",
+            ))),
+            TxLifecycleState::RolledBack => Err(SpannerError::Gcp(GcpErrorInfo::new(
+                9,
+                "Transaction has already been rolled back",
+            ))),
+            TxLifecycleState::Aborted => Err(abort_error_from_state(state.recorded_abort.as_ref())),
+            TxLifecycleState::Pending => {
+                drop(state);
+                let pending_guard = self.pending_begin_lock.lock().await;
+                let state = self.state.lock().await;
+                match state.lifecycle {
+                    TxLifecycleState::Active => {
+                        drop(state);
+                        drop(pending_guard);
+                        let channel = self.client.grpc_channel().await?;
+                        let session_name = self.ensure_session(&channel).await?;
+                        let tx_id = self.transaction_id.get().ok_or_else(|| {
+                            SpannerError::Protocol(
+                                "Active transaction missing transaction id".to_string(),
+                            )
+                        })?;
+                        Ok(PreparedTxExecution::Existing {
+                            channel,
+                            session_name,
+                            selector: ProtoTransactionSelector {
+                                selector: Some(proto_transaction_selector::Selector::Id(
+                                    Bytes::from(tx_id.clone()),
+                                )),
+                            },
+                        })
+                    }
+                    TxLifecycleState::Committed => Err(SpannerError::Gcp(GcpErrorInfo::new(
+                        9,
+                        "Transaction has already been committed",
+                    ))),
+                    TxLifecycleState::RolledBack => Err(SpannerError::Gcp(GcpErrorInfo::new(
+                        9,
+                        "Transaction has already been rolled back",
+                    ))),
+                    TxLifecycleState::Aborted => {
+                        Err(abort_error_from_state(state.recorded_abort.as_ref()))
+                    }
+                    TxLifecycleState::Pending => {
+                        drop(state);
+                        self.client.ensure_open()?;
+                        let channel = self.client.grpc_channel().await?;
+                        let session_name = self.ensure_session(&channel).await?;
+                        Ok(PreparedTxExecution::InlineBegin {
+                            _pending_guard: pending_guard,
+                            channel,
+                            session_name,
+                            selector: ProtoTransactionSelector {
+                                selector: Some(proto_transaction_selector::Selector::Begin(
+                                    self.build_tx_options(),
+                                )),
+                            },
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    async fn capture_inline_transaction(&self, tx_meta: Option<&ProtoTransaction>) {
+        let Some(meta) = tx_meta else {
+            return;
+        };
+        if let Some(token) = meta.precommit_token.as_ref() {
+            self.update_precommit_token(token).await;
+        }
+        if !meta.id.is_empty() {
+            let _ = self.transaction_id.set(meta.id.to_vec());
+            let mut guard = self.state.lock().await;
+            if guard.lifecycle == TxLifecycleState::Pending {
+                guard.lifecycle = TxLifecycleState::Active;
+            }
         }
     }
 
@@ -550,22 +858,6 @@ impl SpannerReadWriteTx {
             Some(prost_types::Struct { fields }),
             param_types,
         )
-    }
-
-    async fn ensure_active(&self) -> Result<(), SpannerError> {
-        let guard = self.state.lock().await;
-        match guard.lifecycle {
-            TxLifecycleState::Active => Ok(()),
-            TxLifecycleState::Committed => Err(SpannerError::Gcp(GcpErrorInfo::new(
-                9,
-                "Transaction has already been committed",
-            ))),
-            TxLifecycleState::RolledBack => Err(SpannerError::Gcp(GcpErrorInfo::new(
-                9,
-                "Transaction has already been rolled back",
-            ))),
-            TxLifecycleState::Aborted => Err(abort_error_from_state(guard.recorded_abort.as_ref())),
-        }
     }
 
     async fn update_precommit_token(&self, candidate: &ProtoMultiplexedSessionPrecommitToken) {
@@ -737,6 +1029,22 @@ impl SpannerClient {
         options: SpannerBeginTransactionOptions,
     ) -> Result<SpannerReadWriteTx, SpannerError> {
         SpannerReadWriteTx::begin(self, options).await
+    }
+}
+
+fn build_proto_tx_options(
+    exclude_txn_from_change_streams: bool,
+    previous_transaction_id: &Bytes,
+) -> ProtoTransactionOptions {
+    ProtoTransactionOptions {
+        exclude_txn_from_change_streams,
+        isolation_level: 0,
+        mode: Some(proto_transaction_options::Mode::ReadWrite(
+            proto_transaction_options::ReadWrite {
+                read_lock_mode: 0,
+                multiplexed_session_previous_transaction_id: previous_transaction_id.clone(),
+            },
+        )),
     }
 }
 
@@ -1238,7 +1546,7 @@ struct ProtoTransaction {
     precommit_token: Option<ProtoMultiplexedSessionPrecommitToken>,
 }
 
-#[derive(Clone, PartialEq, Message)]
+#[derive(Clone, PartialEq, Eq, Hash, Message)]
 struct ProtoTransactionOptions {
     #[prost(bool, tag = "5")]
     exclude_txn_from_change_streams: bool,
@@ -1279,7 +1587,7 @@ struct ProtoBeginTransactionRequest {
 
 #[derive(Clone, PartialEq, Message)]
 struct ProtoTransactionSelector {
-    #[prost(oneof = "proto_transaction_selector::Selector", tags = "2")]
+    #[prost(oneof = "proto_transaction_selector::Selector", tags = "2, 3")]
     selector: Option<proto_transaction_selector::Selector>,
 }
 
@@ -1290,6 +1598,8 @@ mod proto_transaction_selector {
     pub enum Selector {
         #[prost(bytes, tag = "2")]
         Id(Bytes),
+        #[prost(message, tag = "3")]
+        Begin(super::ProtoTransactionOptions),
     }
 }
 
@@ -1534,7 +1844,7 @@ struct ProtoCommitRequest {
     request_options: Option<ProtoRequestOptions>,
     #[prost(message, optional, tag = "9")]
     precommit_token: Option<ProtoMultiplexedSessionPrecommitToken>,
-    #[prost(oneof = "proto_commit_request::Transaction", tags = "2")]
+    #[prost(oneof = "proto_commit_request::Transaction", tags = "2, 3")]
     transaction: Option<proto_commit_request::Transaction>,
 }
 
@@ -1545,6 +1855,8 @@ mod proto_commit_request {
     pub enum Transaction {
         #[prost(bytes, tag = "2")]
         TransactionId(Bytes),
+        #[prost(message, tag = "3")]
+        SingleUseTransaction(super::ProtoTransactionOptions),
     }
 }
 
@@ -1578,4 +1890,587 @@ struct ProtoRollbackRequest {
     session: String,
     #[prost(bytes = "bytes", tag = "2")]
     transaction_id: Bytes,
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::convert::Infallible;
+    use std::sync::{Arc, Mutex};
+
+    use bytes::Bytes;
+    use http::{Request, Response, StatusCode};
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Incoming;
+    use hyper::server::conn::http2;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use prost::Message;
+    use tokio::net::TcpListener;
+
+    use super::{
+        BEGIN_TRANSACTION_PATH, COMMIT_PATH, CREATE_SESSION_PATH, EXECUTE_BATCH_DML_PATH,
+        EXECUTE_SQL_PATH, EXECUTE_STREAMING_SQL_PATH, ProtoBeginTransactionRequest,
+        ProtoCommitRequest, ProtoCommitResponse, ProtoCommitStats, ProtoExecuteBatchDmlRequest,
+        ProtoExecuteBatchDmlResponse, ProtoExecuteSqlRequest,
+        ProtoMultiplexedSessionPrecommitToken, ProtoPartialResultSet, ProtoResultSet,
+        ProtoResultSetMetadata, ProtoResultSetStats, ProtoRollbackRequest, ProtoRpcStatus,
+        ProtoSession, ProtoStructType, ProtoTransaction, ProtoType, ROLLBACK_PATH,
+        proto_result_set_stats, proto_struct_type, proto_transaction_selector,
+    };
+    use crate::client::{SpannerClient, SpannerClientConfig};
+
+    #[derive(Default)]
+    pub(crate) struct LazyWireState {
+        pub(super) create_session_calls: usize,
+        pub(super) begin_requests: Vec<ProtoBeginTransactionRequest>,
+        pub(super) sql_requests: Vec<ProtoExecuteSqlRequest>,
+        pub(super) batch_dml_requests: Vec<ProtoExecuteBatchDmlRequest>,
+        pub(super) commit_requests: Vec<ProtoCommitRequest>,
+        pub(super) rollback_requests: Vec<ProtoRollbackRequest>,
+        pub(super) next_tx_seq: usize,
+    }
+
+    impl LazyWireState {
+        pub(crate) fn begin_count(&self) -> usize {
+            self.begin_requests.len()
+        }
+
+        pub(crate) fn sql_selectors(&self) -> Vec<String> {
+            self.sql_requests
+                .iter()
+                .map(
+                    |r| match r.transaction.as_ref().and_then(|t| t.selector.as_ref()) {
+                        Some(proto_transaction_selector::Selector::Begin(_)) => "begin".to_string(),
+                        Some(proto_transaction_selector::Selector::Id(id)) => {
+                            format!("id:{}", String::from_utf8_lossy(id))
+                        }
+                        None => "none".to_string(),
+                    },
+                )
+                .collect()
+        }
+
+        pub(crate) fn batch_dml_selectors(&self) -> Vec<String> {
+            self.batch_dml_requests
+                .iter()
+                .map(
+                    |r| match r.transaction.as_ref().and_then(|t| t.selector.as_ref()) {
+                        Some(proto_transaction_selector::Selector::Begin(_)) => "begin".to_string(),
+                        Some(proto_transaction_selector::Selector::Id(id)) => {
+                            format!("id:{}", String::from_utf8_lossy(id))
+                        }
+                        None => "none".to_string(),
+                    },
+                )
+                .collect()
+        }
+
+        pub(crate) fn commit_count(&self) -> usize {
+            self.commit_requests.len()
+        }
+
+        pub(crate) fn rollback_count(&self) -> usize {
+            self.rollback_requests.len()
+        }
+    }
+
+    fn prost_lpm_frame<M: Message>(msg: &M) -> Vec<u8> {
+        let encoded = msg.encode_to_vec();
+        let len = encoded.len() as u32;
+        let mut out = Vec::with_capacity(5 + encoded.len());
+        out.push(0);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&encoded);
+        out
+    }
+
+    fn prost_grpc_ok(frames: Vec<Vec<u8>>) -> Response<Full<Bytes>> {
+        let payload = frames.into_iter().flatten().collect::<Vec<u8>>();
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/grpc")
+            .header("grpc-status", "0")
+            .body(Full::new(Bytes::from(payload)))
+            .expect("grpc ok")
+    }
+
+    fn prost_grpc_err(code: i32, message: &str) -> Response<Full<Bytes>> {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/grpc")
+            .header("grpc-status", code.to_string())
+            .header("grpc-message", message)
+            .body(Full::new(Bytes::new()))
+            .expect("grpc err")
+    }
+
+    pub(crate) async fn spawn_lazy_tx_wire_server(
+        state: Arc<Mutex<LazyWireState>>,
+    ) -> SpannerClient {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let state = Arc::clone(&state);
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let raw = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes().to_vec())
+                                .unwrap_or_default();
+                            let payload = if raw.len() >= 5 { &raw[5..] } else { &raw[..] };
+                            let mut guard = state.lock().unwrap();
+                            let resp = match path.as_str() {
+                                CREATE_SESSION_PATH => {
+                                    guard.create_session_calls += 1;
+                                    prost_grpc_ok(vec![prost_lpm_frame(&ProtoSession {
+                                        name:
+                                            "projects/p/instances/i/databases/d/sessions/mux-lazy"
+                                                .to_string(),
+                                        creator_role: String::new(),
+                                        multiplexed: true,
+                                    })])
+                                }
+                                BEGIN_TRANSACTION_PATH => {
+                                    let decoded = ProtoBeginTransactionRequest::decode(payload)
+                                        .expect("decode BeginTransactionRequest");
+                                    guard.begin_requests.push(decoded);
+                                    guard.next_tx_seq += 1;
+                                    let id =
+                                        Bytes::from(format!("tx-explicit-{}", guard.next_tx_seq));
+                                    prost_grpc_ok(vec![prost_lpm_frame(&ProtoTransaction {
+                                        id,
+                                        read_timestamp: None,
+                                        precommit_token: Some(
+                                            ProtoMultiplexedSessionPrecommitToken {
+                                                precommit_token: b"tok-explicit-1".to_vec().into(),
+                                                seq_num: 1,
+                                            },
+                                        ),
+                                    })])
+                                }
+                                EXECUTE_STREAMING_SQL_PATH => {
+                                    let decoded = ProtoExecuteSqlRequest::decode(payload)
+                                        .expect("decode ExecuteStreamingSqlRequest");
+                                    let inline_tx = if matches!(
+                                        decoded
+                                            .transaction
+                                            .as_ref()
+                                            .and_then(|t| t.selector.as_ref()),
+                                        Some(proto_transaction_selector::Selector::Begin(_))
+                                    ) {
+                                        guard.next_tx_seq += 1;
+                                        Some(ProtoTransaction {
+                                            id: Bytes::from(format!(
+                                                "tx-inline-{}",
+                                                guard.next_tx_seq
+                                            )),
+                                            read_timestamp: None,
+                                            precommit_token: Some(
+                                                ProtoMultiplexedSessionPrecommitToken {
+                                                    precommit_token: Bytes::from_static(
+                                                        b"tok-stream-begin",
+                                                    ),
+                                                    seq_num: 2,
+                                                },
+                                            ),
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    guard.sql_requests.push(decoded);
+                                    let frame = ProtoPartialResultSet {
+                                        metadata: Some(ProtoResultSetMetadata {
+                                            row_type: Some(ProtoStructType {
+                                                fields: vec![proto_struct_type::Field {
+                                                    name: "v".to_string(),
+                                                    r#type: Some(ProtoType {
+                                                        code: 2,
+                                                        array_element_type: None,
+                                                        struct_type: None,
+                                                        type_annotation: 0,
+                                                        proto_type_fqn: String::new(),
+                                                    }),
+                                                }],
+                                            }),
+                                            transaction: inline_tx.clone(),
+                                        }),
+                                        values: vec![prost_types::Value {
+                                            kind: Some(prost_types::value::Kind::StringValue(
+                                                "7".to_string(),
+                                            )),
+                                        }],
+                                        chunked_value: false,
+                                        resume_token: Bytes::new(),
+                                        stats: None,
+                                        precommit_token: if inline_tx.is_none() {
+                                            Some(ProtoMultiplexedSessionPrecommitToken {
+                                                precommit_token: Bytes::from_static(
+                                                    b"tok-stream-begin",
+                                                ),
+                                                seq_num: 2,
+                                            })
+                                        } else {
+                                            None
+                                        },
+                                        last: true,
+                                    };
+                                    prost_grpc_ok(vec![prost_lpm_frame(&frame)])
+                                }
+                                EXECUTE_SQL_PATH => {
+                                    let decoded = ProtoExecuteSqlRequest::decode(payload)
+                                        .expect("decode ExecuteSqlRequest");
+                                    let inline_tx = if matches!(
+                                        decoded
+                                            .transaction
+                                            .as_ref()
+                                            .and_then(|t| t.selector.as_ref()),
+                                        Some(proto_transaction_selector::Selector::Begin(_))
+                                    ) {
+                                        guard.next_tx_seq += 1;
+                                        Some(ProtoTransaction {
+                                            id: Bytes::from(format!(
+                                                "tx-inline-{}",
+                                                guard.next_tx_seq
+                                            )),
+                                            read_timestamp: None,
+                                            precommit_token: Some(
+                                                ProtoMultiplexedSessionPrecommitToken {
+                                                    precommit_token: Bytes::from_static(
+                                                        b"tok-dml-begin",
+                                                    ),
+                                                    seq_num: 1,
+                                                },
+                                            ),
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    guard.sql_requests.push(decoded);
+                                    let rs = ProtoResultSet {
+                                        metadata: inline_tx.map(|tx| ProtoResultSetMetadata {
+                                            row_type: None,
+                                            transaction: Some(tx),
+                                        }),
+                                        rows: Vec::new(),
+                                        stats: Some(ProtoResultSetStats {
+                                            row_count: Some(
+                                                proto_result_set_stats::RowCount::RowCountExact(2),
+                                            ),
+                                        }),
+                                        precommit_token: None,
+                                    };
+                                    prost_grpc_ok(vec![prost_lpm_frame(&rs)])
+                                }
+                                EXECUTE_BATCH_DML_PATH => {
+                                    let decoded = ProtoExecuteBatchDmlRequest::decode(payload)
+                                        .expect("decode ExecuteBatchDmlRequest");
+                                    let inline_tx = if matches!(
+                                        decoded
+                                            .transaction
+                                            .as_ref()
+                                            .and_then(|t| t.selector.as_ref()),
+                                        Some(proto_transaction_selector::Selector::Begin(_))
+                                    ) {
+                                        guard.next_tx_seq += 1;
+                                        Some(ProtoTransaction {
+                                            id: Bytes::from(format!(
+                                                "tx-inline-{}",
+                                                guard.next_tx_seq
+                                            )),
+                                            read_timestamp: None,
+                                            precommit_token: Some(
+                                                ProtoMultiplexedSessionPrecommitToken {
+                                                    precommit_token: Bytes::from_static(
+                                                        b"tok-batch-begin",
+                                                    ),
+                                                    seq_num: 1,
+                                                },
+                                            ),
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    let stmt_count = decoded.statements.len();
+                                    guard.batch_dml_requests.push(decoded);
+                                    let mut result_sets = Vec::with_capacity(stmt_count);
+                                    for idx in 0..stmt_count {
+                                        result_sets.push(ProtoResultSet {
+                                            metadata: if idx == 0 {
+                                                inline_tx.clone().map(|tx| ProtoResultSetMetadata {
+                                                    row_type: None,
+                                                    transaction: Some(tx),
+                                                })
+                                            } else {
+                                                None
+                                            },
+                                            rows: Vec::new(),
+                                            stats: Some(ProtoResultSetStats {
+                                                row_count: Some(
+                                                    proto_result_set_stats::RowCount::RowCountExact(
+                                                        1,
+                                                    ),
+                                                ),
+                                            }),
+                                            precommit_token: None,
+                                        });
+                                    }
+                                    prost_grpc_ok(vec![prost_lpm_frame(
+                                        &ProtoExecuteBatchDmlResponse {
+                                            result_sets,
+                                            status: Some(ProtoRpcStatus {
+                                                code: 0,
+                                                message: String::new(),
+                                                details: Vec::new(),
+                                            }),
+                                            precommit_token: None,
+                                        },
+                                    )])
+                                }
+                                COMMIT_PATH => {
+                                    let decoded = ProtoCommitRequest::decode(payload)
+                                        .expect("decode CommitRequest");
+                                    guard.commit_requests.push(decoded);
+                                    prost_grpc_ok(vec![prost_lpm_frame(&ProtoCommitResponse {
+                                        commit_timestamp: Some(prost_types::Timestamp {
+                                            seconds: 1_700_000_000,
+                                            nanos: 0,
+                                        }),
+                                        commit_stats: Some(ProtoCommitStats { mutation_count: 1 }),
+                                        multiplexed_session_retry: None,
+                                    })])
+                                }
+                                ROLLBACK_PATH => {
+                                    let decoded = ProtoRollbackRequest::decode(payload)
+                                        .expect("decode RollbackRequest");
+                                    guard.rollback_requests.push(decoded);
+                                    prost_grpc_ok(vec![prost_lpm_frame(&())])
+                                }
+                                _ => prost_grpc_err(12, "unimplemented"),
+                            };
+                            Ok::<_, Infallible>(resp)
+                        }
+                    });
+                    let _ = http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+        let mut cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+        cfg.endpoint = format!("http://{addr}");
+        SpannerClient::new(cfg).expect("client")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use bytes::Bytes;
+
+    use super::test_support::{LazyWireState, spawn_lazy_tx_wire_server};
+    use super::{
+        SpannerBeginTransactionOptions, SpannerReadWriteTx, proto_commit_request,
+        proto_transaction_selector,
+    };
+    use crate::client::SpannerError;
+    use crate::codec::{SpannerBatchDmlStatement, SpannerValue};
+
+    #[tokio::test]
+    async fn lazy_begin_defers_rpc_until_first_execute_sql_and_reuses_id_through_commit() {
+        let state = Arc::new(Mutex::new(LazyWireState::default()));
+        let client = spawn_lazy_tx_wire_server(Arc::clone(&state)).await;
+
+        let tx = SpannerReadWriteTx::new_lazy(
+            &client,
+            SpannerBeginTransactionOptions {
+                transaction_tag: Some("lazy-tag".to_string()),
+                previous_transaction_id: Some(b"prev-0".to_vec()),
+                exclude_txn_from_change_streams: true,
+                max_commit_delay_ms: Some(25),
+            },
+        );
+        assert!(tx.transaction_id().is_empty());
+        assert!(tx.session_name().is_empty());
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.create_session_calls, 0);
+            assert!(guard.begin_requests.is_empty());
+        }
+
+        let affected = tx
+            .execute_dml("UPDATE t SET v = 1 WHERE true", &[], Some("req-1"))
+            .await
+            .expect("first execute_dml");
+        assert_eq!(affected, 2);
+        assert_eq!(tx.transaction_id(), b"tx-inline-1");
+        assert_eq!(
+            tx.session_name(),
+            "projects/p/instances/i/databases/d/sessions/mux-lazy"
+        );
+
+        let qres = tx
+            .query("SELECT 7 AS v", &[], Some("req-2"))
+            .await
+            .expect("second query");
+        assert_eq!(qres.rows, vec![vec![SpannerValue::Int64(7)]]);
+
+        let commit_res = tx.commit(&[]).await.expect("commit");
+        assert_eq!(
+            commit_res.commit_timestamp_micros,
+            Some(1_700_000_000_000_000)
+        );
+
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.create_session_calls, 1);
+        assert!(guard.begin_requests.is_empty());
+        assert_eq!(guard.sql_requests.len(), 2);
+
+        let first_sel = guard.sql_requests[0]
+            .transaction
+            .as_ref()
+            .and_then(|t| t.selector.as_ref());
+        match first_sel {
+            Some(proto_transaction_selector::Selector::Begin(opts)) => {
+                assert!(opts.exclude_txn_from_change_streams);
+                assert_eq!(
+                    opts.mode,
+                    Some(super::proto_transaction_options::Mode::ReadWrite(
+                        super::proto_transaction_options::ReadWrite {
+                            read_lock_mode: 0,
+                            multiplexed_session_previous_transaction_id: Bytes::from_static(
+                                b"prev-0"
+                            ),
+                        },
+                    ))
+                );
+            }
+            other => panic!("expected inline Begin selector on first RPC, got {other:?}"),
+        }
+        assert_eq!(
+            guard.sql_requests[0]
+                .request_options
+                .as_ref()
+                .map(|r| r.transaction_tag.as_str()),
+            Some("lazy-tag")
+        );
+
+        assert_eq!(
+            guard.sql_requests[1]
+                .transaction
+                .as_ref()
+                .and_then(|t| t.selector.as_ref()),
+            Some(&proto_transaction_selector::Selector::Id(
+                Bytes::from_static(b"tx-inline-1")
+            ))
+        );
+        assert_eq!(guard.commit_requests.len(), 1);
+        assert_eq!(
+            guard.commit_requests[0].transaction,
+            Some(proto_commit_request::Transaction::TransactionId(
+                Bytes::from_static(b"tx-inline-1")
+            ))
+        );
+        assert_eq!(
+            guard.commit_requests[0]
+                .precommit_token
+                .as_ref()
+                .map(|t| t.precommit_token.as_ref()),
+            Some(b"tok-stream-begin".as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn lazy_begin_first_streaming_query_and_batch_dml_capture_id_for_rollback() {
+        let state = Arc::new(Mutex::new(LazyWireState::default()));
+        let client = spawn_lazy_tx_wire_server(Arc::clone(&state)).await;
+
+        let tx1 = SpannerReadWriteTx::new_lazy(&client, SpannerBeginTransactionOptions::default());
+        let qres = tx1.query("SELECT 7 AS v", &[], None).await.expect("query");
+        assert_eq!(qres.rows, vec![vec![SpannerValue::Int64(7)]]);
+        assert_eq!(tx1.transaction_id(), b"tx-inline-1");
+        tx1.rollback().await.expect("rollback");
+
+        let tx2 = SpannerReadWriteTx::new_lazy(&client, SpannerBeginTransactionOptions::default());
+        let counts = tx2
+            .execute_batch_dml(
+                &[SpannerBatchDmlStatement {
+                    sql: "UPDATE t SET v = 1 WHERE true".to_string(),
+                    params: Vec::new(),
+                }],
+                None,
+            )
+            .await
+            .expect("batch dml");
+        assert_eq!(counts, vec![1]);
+        assert_eq!(tx2.transaction_id(), b"tx-inline-2");
+        tx2.commit(&[]).await.expect("commit tx2");
+
+        let guard = state.lock().unwrap();
+        assert!(guard.begin_requests.is_empty());
+        assert_eq!(guard.rollback_requests.len(), 1);
+        assert_eq!(
+            guard.rollback_requests[0].transaction_id,
+            Bytes::from_static(b"tx-inline-1")
+        );
+        assert_eq!(guard.batch_dml_requests.len(), 1);
+        assert!(matches!(
+            guard.batch_dml_requests[0]
+                .transaction
+                .as_ref()
+                .and_then(|t| t.selector.as_ref()),
+            Some(proto_transaction_selector::Selector::Begin(_))
+        ));
+        assert_eq!(guard.commit_requests.len(), 1);
+        assert_eq!(
+            guard.commit_requests[0].transaction,
+            Some(proto_commit_request::Transaction::TransactionId(
+                Bytes::from_static(b"tx-inline-2")
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn lazy_begin_commit_and_rollback_without_statements_are_zero_rpc_noops() {
+        let state = Arc::new(Mutex::new(LazyWireState::default()));
+        let client = spawn_lazy_tx_wire_server(Arc::clone(&state)).await;
+
+        let tx_commit =
+            SpannerReadWriteTx::new_lazy(&client, SpannerBeginTransactionOptions::default());
+        let commit_res = tx_commit.commit(&[]).await.expect("noop commit");
+        assert_eq!(commit_res.commit_timestamp_micros, None);
+        assert_eq!(commit_res.mutation_count, Some(0));
+        assert_eq!(commit_res.retry_count, 0);
+        tx_commit
+            .rollback()
+            .await
+            .expect("rollback after commit is noop");
+        assert!(matches!(
+            tx_commit.execute_dml("UPDATE t SET v = 1", &[], None).await,
+            Err(SpannerError::Gcp(ref info)) if info.code == 9
+        ));
+
+        let tx_rb =
+            SpannerReadWriteTx::new_lazy(&client, SpannerBeginTransactionOptions::default());
+        tx_rb.rollback().await.expect("noop rollback");
+        tx_rb.rollback().await.expect("idempotent rollback");
+        assert!(matches!(
+            tx_rb.commit(&[]).await,
+            Err(SpannerError::Gcp(ref info)) if info.code == 9
+        ));
+
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.create_session_calls, 0);
+        assert!(guard.begin_requests.is_empty());
+        assert!(guard.sql_requests.is_empty());
+        assert!(guard.commit_requests.is_empty());
+        assert!(guard.rollback_requests.is_empty());
+    }
 }

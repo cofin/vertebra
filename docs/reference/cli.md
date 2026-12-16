@@ -43,20 +43,20 @@ vtb run [OPTIONS] [APP]
 | `--host` | `text` | `"127.0.0.1"` | Host to bind to |
 | `--port` | `integer` | `8000` | Port to bind to |
 | `--stream-queue-depth` | `integer` | - | Bounded per-stream response frame queue depth (minimum 1, default 64) |
-| `--log-level` | `text` | - | Log level (default: info) |
+| `--log-level` | `choice(trace | debug | info | warn | warning | error | critical)` | - | Log level (default: info) |
 | `--log-format` | `choice(auto | plain | json | rich)` | - | Log output format (auto, plain, json, or rich) |
-| `--access-log`, `--no-access-log` | `flag` | `False` | Enable or disable HTTP access logs |
+| `--access-log`, `--no-access-log` | `flag` | - | Enable or disable HTTP access logs |
 | `--access-log-format` | `text` | - | HTTP access log format |
 | `--asgi` | `flag` | `False` | Run in ASGI mode (disable native pipeline) |
 | `--interface` | `choice(auto | asgi | rsgi | wsgi)` | `"auto"` | Gateway protocol interface (auto, asgi, rsgi, or wsgi) |
 | `--loop` | `choice(auto | uvloop | winloop | rloop | zuvloop | asyncio)` | `"auto"` | Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio) |
-| `--with-workers`, `--no-workers` | `flag` | `False` | Co-locate background WorkerRunner lanes inside the server process |
+| `--with-workers`, `--no-workers` | `flag` | - | Co-locate background WorkerRunner lanes inside the server process |
 | `--queues` | `text` | - | Comma-separated queue lane names for co-located workers (e.g. default,embeddings) |
 | `--lane-concurrency` | `text` | - | Comma-separated lane=limit assignments (e.g. default=4,embeddings=1) |
 | `--workers` | `integer` | - | Number of worker processes |
 | `--threads` | `integer` | - | Number of threads per process |
 | `--topology` | `choice(auto | embedded | shm)` | - | Runtime topology (auto, embedded, or shm) |
-| `--jit`, `--no-jit` | `flag` | `False` | Enable or disable CPython experimental JIT (PYTHON_JIT) |
+| `--jit`, `--no-jit` | `flag` | - | Enable or disable CPython experimental JIT (PYTHON_JIT) |
 | `--config` | `path` | - | Path to application config |
 | `--drain-timeout` | `integer` | `5000` | Drain timeout in milliseconds |
 | `--shutdown-timeout` | `integer` | - | Shutdown timeout in milliseconds (default: max(30000, drain_timeout + 5000)) |
@@ -96,14 +96,14 @@ vtb dev [OPTIONS] [APP]
 | `--host` | `text` | `"127.0.0.1"` | Host to bind to |
 | `--port` | `integer` | `8000` | Port to bind to |
 | `--stream-queue-depth` | `integer` | - | Bounded per-stream response frame queue depth (minimum 1, default 64) |
-| `--log-level` | `text` | - | Log level (default: info) |
+| `--log-level` | `choice(trace | debug | info | warn | warning | error | critical)` | - | Log level (default: info) |
 | `--log-format` | `choice(auto | plain | json | rich)` | - | Log output format (auto, plain, json, or rich) |
-| `--access-log`, `--no-access-log` | `flag` | `False` | Enable or disable HTTP access logs |
+| `--access-log`, `--no-access-log` | `flag` | - | Enable or disable HTTP access logs |
 | `--access-log-format` | `text` | - | HTTP access log format |
 | `--asgi` | `flag` | `False` | Run in ASGI mode (disable native pipeline) |
 | `--interface` | `choice(auto | asgi | rsgi | wsgi)` | `"auto"` | Gateway protocol interface (auto, asgi, rsgi, or wsgi) |
 | `--loop` | `choice(auto | uvloop | winloop | rloop | zuvloop | asyncio)` | `"auto"` | Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio) |
-| `--with-workers`, `--no-workers` | `flag` | `False` | Co-locate background WorkerRunner lanes inside the server process |
+| `--with-workers`, `--no-workers` | `flag` | - | Co-locate background WorkerRunner lanes inside the server process |
 | `--queues` | `text` | - | Comma-separated queue lane names for co-located workers (e.g. default,embeddings) |
 | `--lane-concurrency` | `text` | - | Comma-separated lane=limit assignments (e.g. default=4,embeddings=1) |
 | `--no-reload` | `flag` | `False` | Disable file watching and auto-reload |

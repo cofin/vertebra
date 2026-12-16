@@ -107,19 +107,22 @@ impl SyncOracleCursor {
     }
 
     #[pyo3(
-        signature = (sql, params = None, *, out_binds = None),
-        text_signature = "($self, sql, params=(), *, out_binds=None)"
+        signature = (sql, params = None, *, out_binds = None, suspend_on_success = false),
+        text_signature = "($self, sql, params=(), *, out_binds=None, suspend_on_success=False)"
     )]
     pub fn execute<'py>(
         slf: &Bound<'py, Self>,
         sql: &str,
         params: Option<&Bound<'py, PyAny>>,
         out_binds: Option<&Bound<'py, PyAny>>,
+        suspend_on_success: bool,
     ) -> PyResult<Bound<'py, Self>> {
         let py = slf.py();
         let this = slf.get();
         this.core.begin_statement(py)?;
-        let prepared = this.core.prepare_execute(py, sql, params, out_binds)?;
+        let prepared = this
+            .core
+            .prepare_execute(py, sql, params, out_binds, suspend_on_success)?;
         this.run_prepared(py, prepared)?;
         Ok(slf.clone())
     }

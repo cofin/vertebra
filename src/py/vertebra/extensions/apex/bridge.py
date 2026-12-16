@@ -2,6 +2,7 @@
 
 import html
 import re
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Literal
 
@@ -174,17 +175,29 @@ class ApexOfflineSyncResult(msgspec.Struct, frozen=True, kw_only=True):
 class ApexOfflineSyncEngine:
     """Reconciles offline Oracle APEX mutations using Hybrid Logical Clocks and ETag checks."""
 
-    __slots__ = ("_clock", "_etags", "_item_watermarks", "_row_handler")
+    __slots__ = ("_clock", "_etags", "_item_watermarks", "_max_tracked_entries", "_row_handler")
 
     def __init__(
         self,
         *,
         row_handler: Callable[[ApexSessionContext, ApexOfflineMutation], Awaitable[bool]] | None = None,
+        max_tracked_entries: int = 10_000,
     ) -> None:
+        if max_tracked_entries < 1:
+            msg = "max_tracked_entries must be >= 1"
+            raise ValueError(msg)
         self._clock = HybridLogicalClock()
-        self._item_watermarks: dict[str, int] = {}
-        self._etags: dict[str, str] = {}
+        self._item_watermarks: OrderedDict[str, int] = OrderedDict()
+        self._etags: OrderedDict[str, str] = OrderedDict()
+        self._max_tracked_entries = max_tracked_entries
         self._row_handler = row_handler
+
+    def _record_bounded[T](self, mapping: OrderedDict[str, T], key: str, value: T) -> None:
+        if key in mapping:
+            mapping.move_to_end(key)
+        mapping[key] = value
+        while len(mapping) > self._max_tracked_entries:
+            mapping.popitem(last=False)
 
     @property
     def current_hlc(self) -> int:
@@ -193,12 +206,12 @@ class ApexOfflineSyncEngine:
 
     def register_etag(self, resource_key: str, etag: str) -> None:
         """Record the current server ETag for a region row or 26ai Duality View document."""
-        self._etags[resource_key] = etag
+        self._record_bounded(self._etags, resource_key, etag)
 
     def record_server_item_write(self, item_name: str, hlc_timestamp: int | None = None) -> int:
         """Record a server-side write watermark for ``item_name``."""
         ts = self._clock.tick() if hlc_timestamp is None else self._clock.receive(hlc_timestamp)
-        self._item_watermarks[item_name] = ts
+        self._record_bounded(self._item_watermarks, item_name, ts)
         return ts
 
     async def sync_batch(
@@ -214,44 +227,68 @@ class ApexOfflineSyncEngine:
         applied: list[str] = []
         conflicts: list[str] = []
         updated_items = dict(context.page_items)
+        accepted_items: list[tuple[str, str | None]] = []
 
         for mutation in ordered:
             self._clock.receive(mutation.hlc_timestamp)
+            resource_key = f"{mutation.region_id}:{mutation.item_name or mutation.mutation_id}"
             if mutation.etag is not None:
-                resource_key = f"{mutation.region_id}:{mutation.item_name or mutation.mutation_id}"
                 expected_etag = self._etags.get(resource_key)
                 if expected_etag is not None and expected_etag != mutation.etag:
                     conflicts.append(mutation.mutation_id)
                     continue
 
             if mutation.operation == "set_item" and mutation.item_name is not None:
-                watermark = self._item_watermarks.get(mutation.item_name, 0)
-                if mutation.hlc_timestamp < watermark:
+                watermark = self._item_watermarks.get(mutation.item_name)
+                if watermark is not None and mutation.hlc_timestamp <= watermark:
                     conflicts.append(mutation.mutation_id)
                     continue
-                self._item_watermarks[mutation.item_name] = mutation.hlc_timestamp
-                str_val = "" if mutation.value is None else str(mutation.value)
-                updated_items[mutation.item_name] = str_val
-                if live_state is not None:
-                    setattr(live_state, mutation.item_name.lower(), str_val)
+                self._record_bounded(self._item_watermarks, mutation.item_name, mutation.hlc_timestamp)
+                if mutation.value is None:
+                    updated_items.pop(mutation.item_name, None)
+                    accepted_items.append((mutation.item_name, None))
+                    if live_state is not None:
+                        setattr(live_state, mutation.item_name.lower(), "")
+                else:
+                    str_val = _serialize_item_value(mutation.value)
+                    updated_items[mutation.item_name] = str_val
+                    accepted_items.append((mutation.item_name, str_val))
+                    if live_state is not None:
+                        setattr(live_state, mutation.item_name.lower(), str_val)
                 applied.append(mutation.mutation_id)
             else:
-                if self._row_handler is not None:
-                    ok = await self._row_handler(context, mutation)
-                    if not ok:
-                        conflicts.append(mutation.mutation_id)
-                        continue
+                if self._row_handler is None:
+                    conflicts.append(mutation.mutation_id)
+                    continue
+                ok = await self._row_handler(context, mutation)
+                if not ok:
+                    conflicts.append(mutation.mutation_id)
+                    continue
                 applied.append(mutation.mutation_id)
 
+            if mutation.etag is not None or resource_key in self._etags:
+                next_etag = f"hlc:{mutation.hlc_timestamp}:{mutation.mutation_id}"
+                self._record_bounded(self._etags, resource_key, next_etag)
+
         new_context = msgspec.structs.replace(context, page_items=updated_items)
-        if pool is not None and applied:
+        if pool is not None and accepted_items:
+            statements: list[str] = []
+            binds: dict[str, Any] = {}
+            for idx, (item_name, item_val) in enumerate(accepted_items):
+                k_bind = f"item_k_{idx}"
+                v_bind = f"item_v_{idx}"
+                statements.append(f"APEX_UTIL.SET_SESSION_STATE(:{k_bind}, :{v_bind});")
+                binds[k_bind] = item_name
+                binds[v_bind] = item_val
+            body = "\n    ".join(statements)
+            plsql = f"BEGIN\n    {body}\nEND;"
             async with OracleSessionManager.acquire_scoped(
                 pool,
-                new_context,
+                context,
                 module="VertebraAPEX",
                 action="apex.offline_sync",
-            ):
-                pass
+            ) as conn:
+                await conn.execute(plsql, binds)
         return ApexOfflineSyncResult(
             applied_ids=tuple(applied),
             conflict_ids=tuple(conflicts),
@@ -341,3 +378,11 @@ class ApexFederatedQuery:
         if source.format != "parquet":
             return False
         return source.uri.startswith("file://") or "://" not in source.uri
+
+
+def _serialize_item_value(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (dict, list, tuple, bool)):
+        return encode_json(value)
+    return str(value)

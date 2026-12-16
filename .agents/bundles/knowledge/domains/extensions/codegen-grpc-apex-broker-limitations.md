@@ -36,7 +36,7 @@ sources:
     title: Global procedure registry, version hashing, and TS interface generator
   - id: codegen-protobuf
     resource: repo:src/py/vertebra/build/codegen/protobuf.py::ProtobufParser.parse
-    title: Regex proto3 parser, IR conversion, and stub generator
+    title: Balanced-brace proto3 parser, IR conversion, and stub generator
   - id: codegen-zod
     resource: repo:src/py/vertebra/build/codegen/zod.py::ZodGenerator._apply_constraints
     title: Zod schema emitter, regex escaping, and union rendering
@@ -139,7 +139,7 @@ sources:
 - `grpc_unary_route` and `grpc_stream_route` cap only outbound message size, map malformed `grpc-timeout` to `UNKNOWN`, and map `asyncio.CancelledError` to `UNAVAILABLE` [^grpc-routes].
 - `ApexOfflineSyncEngine.sync_batch` keeps watermarks and ETags in unbounded process memory, never updates `_etags`, and executes `async with OracleSessionManager.acquire_scoped(...): pass` without writing mutations to Oracle [^apex-bridge].
 - `ApexHandoffClaims.to_session_context` drops `roles`, `build_attach_plsql` ignores `workspace_id`, and `build_detach_plsql` skips VPD clearing when `context_clear_proc` is `None` [^apex-session].
-- `ApexGateway.execute_ords_rest` sends `Authorization: Bearer ` when `bearer_token` is empty, and `DualityViewMCPHandler` returns synthetic dicts when no `transport` is injected [^apex-gateway] [^apex-openapi].
+- `ApexGateway.execute_ords_rest` sends `Authorization: Bearer ` when `bearer_token` is empty, and requires `ords_base_url` or an absolute `service_alias` when no `ords_transport` is injected [^apex-gateway] [^apex-openapi].
 - `BrokerEngineDiscovery.ENGINE_MODULES` lists 6 native modules, while `_BaseBrokerTransport._DIALECT_TAGS` lists 9 tags (adding `bigquery`, `spanner`, `spangres`); neither includes `databricks`, `db2`, `mongodb`, `sybase`, `redis`, or `valkey` [^broker-engines] [^broker-transport].
 - `decode_dbrpc_request` does not verify `lease_slot` or `lease_generation`, `_BaseBrokerStream.close` and `aclose` never send `DBRPCOp.CLOSE`, and `SyncBrokerTransport.close` and `AsyncBrokerTransport.close` are no-ops [^broker-dbrpc] [^broker-stream] [^broker-transport].
 - `BrokerPlugin.on_app_init` overwrites fixed `db_broker` and `db_broker_plugin` keys regardless of `config.state_key` and registers no shutdown or unlink hook [^broker-plugin].
@@ -179,14 +179,12 @@ This chapter separates verified bugs and missing code gaps from intentional desi
   - `_primitive_schema` emits non-standard `{"type": "string", "format": "decimal"}` for `decimal.Decimal` (produced by `_extractor.py` [^codegen-extractor]).
   - `SchemaEmitter._collect_objects` uses `setdefault(node.name, node)`, silently dropping distinct structs that share a class name.
 - **Procedures (`procedures.py`)** [^codegen-procedures]:
-  - Bug: `ProcedureRegistry.get`, `get_all`, `get_version`, `__len__`, and `__contains__` read `_procedures` without acquiring `_lock`.
   - `get_version` hashes only `name`, `param.name`, `param.type_node.to_typescript()`, and `return_type.to_typescript()` (16-char SHA-256 hex prefix), ignoring `optional`, constraints, `is_async`, `mcp_*`, and `grpc_enabled`.
   - `ProcedureClientGenerator.generate_typescript_client` emits only `export interface ProcedureRpcClient` (no runtime stub, HTTP paths, or stream handling), sorts declared interfaces alphabetically instead of using `_dependency_order()`, and interpolates `param.name` raw without quoting non-identifiers.
   - `mcp_enabled` and `grpc_enabled` are stored as metadata only.
 - **Protobuf (`protobuf.py`)** [^codegen-protobuf]:
-  - `_PROTO_MESSAGE_RE`, `_PROTO_ENUM_RE`, and `_PROTO_SERVICE_RE` use `[^{}]*`, rejecting nested messages, nested enums, `oneof`, RPC bodies (`{ option ...; }`), and block options.
-  - `ProtobufParser.parse` ignores `syntax`, `edition`, and `import`, skips `option ` and `reserved `, strips package qualifiers via `.split(".")[-1]`, and defaults missing `package` to `"vertebra.v1"`.
-  - Lossy mappings: `_scalar_or_ref_to_ir` falls back to `string` for unknown types; `_resolve_runtime_field_type` falls back to `Any`; `map<K, V>` forces key type `string`; `load_runtime_types` drops forward-referenced message and enum map values to `Any`; `ProtobufGenerator._node_to_proto_type` ignores `format="integer"` (emitting Python `int` and `float` as `double`), emits no `enum` blocks, and degrades multi-variant unions to `"string"`.
+  - `ProtobufParser.parse` uses balanced `{ ... }` scanning for nested messages, nested enums (disambiguating colliding nested names as `Outer_Inner`), `oneof` (flattened as optional fields), RPC `{ option ...; }` bodies, and block options, raising `ValueError` on unbalanced braces; it still ignores `syntax`, `edition`, and `import`, skips `option`/`reserved`/`extensions` statements, and defaults missing `package` to `"vertebra.v1"`.
+  - Lossy mappings: `_scalar_or_ref_to_ir` falls back to `string` for unknown types; `_resolve_runtime_field_type` falls back to `Any`; `map<K, V>` forces key type `string`; `load_runtime_types` drops forward-referenced message and enum map values to `Any`; `ProtobufGenerator._node_to_proto_type` maps `format="integer"` to `int64` and other numbers to `double`, emits no `enum` blocks, and degrades multi-variant unions to `"string"`.
   - Client streaming is dropped: `ProtobufParser.parse` stores `client_streaming` on `ProtoMethodSpec` without wrapping client streams in `RouteMetadata`; `ProtobufGenerator.generate` emits `stream ` only on responses; `generate_python_stubs` emits only `subscription` or `mutation` `NotImplementedError` stubs.
   - `ProtobufGenerator.generate` skips duplicate pascalized `rpc_name` entries and passes empty `optional_fields` for synthetic messages; `_render_message` assigns sequential field tags by iteration order; `load_runtime_types` and `generate_python_stubs` move `optional`, `repeated`, and `map` fields after required fields.
 - **Zod, Valibot, and validator emitter (`zod.py`, `valibot.py`, `_emitter.py`)** [^codegen-zod] [^codegen-valibot] [^codegen-emitter]:
@@ -247,12 +245,13 @@ This chapter separates verified bugs and missing code gaps from intentional desi
 
 - **Islands, offline sync, and federation (`bridge.py`)** [^apex-bridge]:
   - `ApexIslandRegistry.render_island_html` overwrites duplicate `region_static_id` entries and embeds `session_id` and `app_user` into HTML `data-props`.
-  - Bug: `ApexOfflineSyncEngine.sync_batch` keeps `_item_watermarks` and `_etags` in unbounded per-process memory, falls back to `mutation_id` for the ETag lookup when `item_name` is `None`, skips conflict checks when `etag` is `None` or missing from `_etags`, never updates `_etags` after applying, accepts equal HLC timestamps (`< watermark` check), coerces `set_item` values to `str` (`None` becomes `""`), silently marks non-`set_item` mutations applied when `row_handler` is `None`, and executes `async with OracleSessionManager.acquire_scoped(...): pass` without writing mutations to Oracle.
+  - `ApexOfflineSyncEngine.sync_batch` bounds `_item_watermarks` and `_etags` to `max_tracked_entries` (`10_000` default) in per-process memory with FIFO/LRU eviction, updates `_etags` after accepted mutations, enforces `hlc_timestamp <= watermark` rejection, rejects non-`set_item` mutations when `row_handler` is `None`, and persists `set_item` mutations via `APEX_UTIL.SET_SESSION_STATE` inside `acquire_scoped`; when `mutation.etag` is `None` and the `resource_key` is unregistered, no ETag check is applied, and PL/SQL execution is verified only against in-memory `FakeOraclePool` doubles rather than a live Oracle APEX instance.
   - `ApexFederatedSource.format` allows `"parquet"`, `"vortex"`, `"arrow"`, `"postgres"`, and `"oracle"`, but `_is_local_datafusion_source` registers only `"arrow"` and local `"parquet"` (`file://` or no `://`). `vortex`, `postgres`, `oracle`, and remote parquet stay in `_logical_sources` only, and `build_federated_plan` returns empty `logical_plan`, `physical_plan`, and `plan` strings whenever any logical source exists.
 - **Gateway (`gateway.py`)** [^apex-gateway]:
   - `_PLSQL_PROC_RE` permits only 2 or 3 dot-separated segments of 1 to 64 characters (rejecting standalone procedures, DB links, and 128-byte Oracle identifiers); `_BIND_NAME_RE` caps bind names at 64 characters.
   - `execute_plsql_process` truncates `action` to 64 characters and discards OUT parameters, cursors, and commit control.
-  - Bug: `execute_ords_rest` sends `Authorization: Bearer ` even when `bearer_token` is `""`.
+  - `execute_ords_rest` strips `bearer_token` and omits the `Authorization` header when empty; ORDS REST transport calls were verified against `StubRequester` and local `WireServer`, not a live Oracle ORDS endpoint.
+  - Without an injected `ords_transport`, `execute_ords_rest` sends `POST` via `AsyncHttpClient(follow_redirects=False)` (or injected `http_client`), raises `UnsupportedBackendError` for relative `service_alias` values when `ords_base_url` is `None` or empty, wraps non-dict JSON responses as `{"data": decoded}`, and relies on callers invoking `await gateway.aclose()` to close internally created `AsyncHttpClient` instances.
   - `register_plsql_tool` and `register_ords_tool` skip A2A skill registration.
   - `register_page_tool` silently binds `_noop_page_tool_fn` if any of `policy`, `pool`, or `context` is `None`.
   - `register_skill` drops `requires_confirmation` for non-`Tool` inputs.
@@ -260,17 +259,14 @@ This chapter separates verified bugs and missing code gaps from intentional desi
   - `build_agent_card` emits one interface with no security or auth metadata.
   - `ApexPolicyEvaluator` bypasses `max_mutation_amount` when set to `0.0` or when `amount <= 0.0`.
 - **Duality Views and ORDS OpenAPI (`openapi.py`)** [^apex-openapi]:
-  - Without an injected `transport`, `DualityViewMCPHandler` and `ORDSMCPSynthesizer` return synthetic dicts instead of raising an error.
+  - Without an injected `transport`, `DualityViewMCPHandler` and `ORDSMCPSynthesizer` lazily instantiate `AsyncHttpClient(follow_redirects=False)` via `_DefaultAsyncHttpORDSTransport` (which uses `trust_env=True` by default and relies on `await handler.aclose()` / `await synthesizer.aclose()` to close internally created clients); `ApexOpenAPIGenerator.to_mcp_tools()` / `to_mcp_resources()` construct `ORDSMCPSynthesizer` transiently without returning a handle to `aclose()` when no `transport` is passed.
   - `DualityViewMCPHandler` implements only `GET` and `PUT` (no `POST`, `PATCH`, `DELETE`, or list/query), raises bare `RuntimeError` on HTTP status `>= 400`, skips `If-Match` when `etag` is falsy even with `etag_checked=True`, and interpolates `id` without URL-encoding.
   - `_dv_fn` omits `context`, dropping W3C trace injection on MCP tool calls.
   - `ORDSMCPSynthesizer.build_tools` sends no auth, custom, or trace headers, matches only `{param}` (not ORDS `:param`), skips URL-encoding of path params, omits empty JSON bodies, and never sets `requires_confirmation`; `build_resources` returns static metadata only.
   - `ApexOpenAPIGenerator.load_ords_openapi` parses only `application/json` `requestBody` objects with top-level `properties`, ignoring `$ref`, `allOf`/`oneOf`/`anyOf`, responses, security, servers, and pagination links.
 - **Sessions and handoff auth (`session.py`)** [^apex-session]:
   - `ApexSessionAuth.verify_handoff_token` accepts only HMAC-SHA256 hex signatures (no asymmetric keys, JWKS, `kid`, `iss`, `aud`, or `nbf`) and checks `claims.exp <= current_epoch` with zero clock skew leeway.
-  - Bug: `ApexHandoffClaims.to_session_context` drops `roles`.
-  - Bug: `OracleSessionManager.build_attach_plsql` ignores `context.workspace_id`.
-  - Bug: `OracleSessionManager.build_detach_plsql` skips VPD context clearing entirely when `context_clear_proc` is `None`.
-  - `acquire_scoped` does not clear `conn.module` or `CLIENT_INFO` on exit and suppresses eviction or close errors on detach failure.
+  - `acquire_scoped` does not clear `conn.module` or `CLIENT_INFO` on exit and suppresses eviction or close errors on detach failure; `workspace_id` attachment (`APEX_UTIL.SET_SECURITY_GROUP_ID`) and default VPD clearing (`DBMS_SESSION.CLEAR_CONTEXT`) were verified against in-memory `FakeOraclePool` connections rather than a live Oracle database.
 
 ### `extensions/broker`
 

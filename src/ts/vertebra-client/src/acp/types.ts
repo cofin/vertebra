@@ -283,7 +283,64 @@ export interface ACPPromptOptions {
 export type ACPWebSocketLike = Pick<
   WebSocket,
   "readyState" | "onopen" | "onclose" | "onerror" | "onmessage" | "send" | "close"
->;
+> & {
+  binaryType?: BinaryType;
+};
+
+export interface ACPReadTextFileParams {
+  sessionId: string;
+  path: string;
+  line?: number;
+  limit?: number;
+}
+
+export interface ACPWriteTextFileParams {
+  sessionId: string;
+  path: string;
+  content: string;
+}
+
+export interface ACPFilesystemHandler {
+  readTextFile?: (
+    params: ACPReadTextFileParams,
+  ) => string | { content: string } | Promise<string | { content: string }>;
+  writeTextFile?: (params: ACPWriteTextFileParams) => void | Promise<void>;
+}
+
+export interface ACPTerminalCreateParams {
+  sessionId: string;
+  command: string;
+  args?: string[];
+  cwd?: string;
+  env?: Array<{ name: string; value: string }>;
+  outputByteLimit?: number;
+}
+
+export interface ACPTerminalIdParams {
+  sessionId: string;
+  terminalId: string;
+}
+
+export interface ACPTerminalExitStatus {
+  exitCode?: number | null;
+  signal?: string | null;
+}
+
+export interface ACPTerminalOutputResult {
+  output: string;
+  truncated?: boolean;
+  exitStatus?: ACPTerminalExitStatus | null;
+}
+
+export interface ACPTerminalHandler {
+  create: (
+    params: ACPTerminalCreateParams,
+  ) => string | { terminalId: string } | Promise<string | { terminalId: string }>;
+  output: (params: ACPTerminalIdParams) => ACPTerminalOutputResult | Promise<ACPTerminalOutputResult>;
+  waitForExit: (params: ACPTerminalIdParams) => ACPTerminalExitStatus | Promise<ACPTerminalExitStatus>;
+  kill: (params: ACPTerminalIdParams) => void | Promise<void>;
+  release: (params: ACPTerminalIdParams) => void | Promise<void>;
+}
 
 export type ACPUpdateHandler = (update: ACPSessionUpdate, sessionId: string) => void | Promise<void>;
 
@@ -300,6 +357,10 @@ export interface ACPClientOptions {
   connectToken?: string | (() => string | Promise<string>);
   /** Query parameter name for single-use connect tokens. Defaults to `"connect_token"`. */
   connectTokenParam?: string;
+  /** Allowed HTTP origins (`https://...` or `http://...`) when `connectToken` is set. Defaults to same-origin when `globalThis.location` exists. */
+  allowedOrigins?: readonly string[];
+  /** Allow plaintext `ws://` with `connectToken` on loopback hosts (`localhost`, `127.0.0.1`, `[::1]`). */
+  allowInsecureLoopback?: boolean;
   /** Optional WebSocket subprotocols. */
   protocols?: string | string[];
   /** Client metadata advertised during `initialize`. */
@@ -314,6 +375,10 @@ export interface ACPClientOptions {
   onUpdate?: ACPUpdateHandler;
   /** Handler for server-initiated `session/request_permission` requests. Defaults to cancelled when omitted or on error. */
   onPermissionRequest?: ACPPermissionHandler;
+  /** Handler for server-initiated `fs/read_text_file` and `fs/write_text_file` RPC requests. */
+  filesystemHandler?: ACPFilesystemHandler;
+  /** Handler for server-initiated `terminal/*` RPC requests. */
+  terminalHandler?: ACPTerminalHandler;
   /** Optional callback invoked when the peer sends an invalid or unsupported JSON-RPC frame. */
   onProtocolError?: ACPProtocolErrorHandler;
   /** Optional callback invoked when the underlying WebSocket closes. */

@@ -230,10 +230,7 @@ class VertebraExtensionGroup(VertebraGroup):
         self._prepare(ctx)
         cmd = super().get_command(ctx, cmd_name)
         if cmd is None and self._app_load_error is not None:
-            raise CLIError(
-                f"Failed to load application {self._app_load_target!r}: {self._app_load_error}",
-                exit_code=EXIT_CONFIG_ERROR,
-            ) from self._app_load_error
+            raise _app_load_cli_error(self._app_load_target, self._app_load_error) from self._app_load_error
         return cmd
 
     def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
@@ -446,9 +443,11 @@ def enter_app_server_lifespan(
     resolved_app: Any = None
     resolved_path: str | None = app_path
     if isinstance(app_or_path, str):
+        cwd_str = str(Path.cwd().resolve())
+        if cwd_str not in sys.path:
+            sys.path.insert(0, cwd_str)
         resolved_path = app_or_path
-        with contextlib.suppress(Exception):
-            resolved_app, _ = resolve_app(app_or_path)
+        resolved_app, _ = resolve_app(app_or_path)
     else:
         resolved_app = app_or_path
 
@@ -633,6 +632,14 @@ def _resolve_context_env(ctx: click.Context) -> VertebraEnv | None:
     return None
 
 
+def _app_load_cli_error(target: str | None, exc: Exception) -> CLIError:
+    """Build a consistent ``CLIError`` for application discovery or import failures."""
+    return CLIError(
+        f"Failed to load application {target!r}: {exc}",
+        exit_code=EXIT_CONFIG_ERROR,
+    )
+
+
 def _require_context_env(ctx: click.Context) -> VertebraEnv:
     root_ctx = ctx.find_root()
     cmd_app_path = cast("str | None", ctx.meta.get("_vertebra_cmd_app_path"))
@@ -645,10 +652,7 @@ def _require_context_env(ctx: click.Context) -> VertebraEnv:
     except CLIError:
         raise
     except Exception as exc:
-        raise CLIError(
-            f"Failed to load application {app_path or resolved!r}: {exc}",
-            exit_code=EXIT_CONFIG_ERROR,
-        ) from exc
+        raise _app_load_cli_error(app_path or resolved, exc) from exc
     if cmd_app_path is None and cmd_app_dir is None:
         root_ctx.obj = env
     else:

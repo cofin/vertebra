@@ -1,7 +1,7 @@
 """Unit tests for AgentPlugin dual-host mounting, WebMCP manifest, and skill catalogs."""
 
 import asyncio
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,8 +18,10 @@ from vertebra._vertebra import Request as NativeRequest
 from vertebra.agent import (
     A2AConfig,
     AgentCard,
+    AgentMessage,
     AgentPlugin,
     AgentPluginConfig,
+    ModelDelta,
     Tool,
 )
 from vertebra.agent.a2a.service import A2AService
@@ -868,3 +870,67 @@ async def test_agent_plugin_mounts_gemini_live_bridge_on_native_vertebra() -> No
     async with AsyncTestClient(prebuilt_app) as client:
         resp = await client.get("/custom/live")
         assert resp.status_code == 426
+
+
+@pytest.mark.anyio
+async def test_agent_plugin_registers_deduplicated_runtime_shutdown_hook() -> None:
+    """AgentPlugin registers runtime.aclose once on native Vertebra, AppConfig, and host fallback."""
+
+    class TrackingProvider:
+        def __init__(self) -> None:
+            self.aclose_calls = 0
+
+        async def aclose(self) -> None:
+            self.aclose_calls += 1
+
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            yield ModelDelta(event_type="delta", text="")
+
+    native_provider = TrackingProvider()
+    native_plugin = AgentPlugin(
+        AgentPluginConfig(
+            mcp=None,
+            runtime=AgentRuntime(model_provider=native_provider),
+        )
+    )
+    native_app = Vertebra()
+    native_plugin.mount_native(native_app)
+    with pytest.raises(ImproperConfigurationError, match="Handler already registered"):
+        native_plugin.mount_native(native_app)
+    assert native_app._shutdown_hooks.count(native_plugin.runtime.aclose) == 1
+    await native_app.shutdown()
+    assert native_provider.aclose_calls == 1
+
+    config_provider = TrackingProvider()
+    config_plugin = AgentPlugin(
+        AgentPluginConfig(
+            mcp=None,
+            runtime=AgentRuntime(model_provider=config_provider),
+        )
+    )
+    config_app = Vertebra(plugins=[config_plugin])
+    assert config_app._shutdown_hooks.count(config_plugin.runtime.aclose) == 1
+    await config_app.shutdown()
+    assert config_provider.aclose_calls == 1
+
+    host_provider = TrackingProvider()
+    host_plugin = AgentPlugin(
+        AgentPluginConfig(
+            mcp=None,
+            runtime=AgentRuntime(model_provider=host_provider),
+        )
+    )
+    host_config = SimpleNamespace(on_shutdown=[], state={}, dependencies={}, route_handlers=[])
+    host_plugin.on_app_init(host_config)
+    host_plugin.on_app_init(host_config)
+    assert host_config.on_shutdown.count(host_plugin.runtime.aclose) == 1
+    for hook in host_config.on_shutdown:
+        await hook()
+    assert host_provider.aclose_calls == 1

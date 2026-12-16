@@ -1,6 +1,7 @@
 """Tests for the dev CLI command."""
 
 import importlib
+import logging
 import sys
 import types
 from types import SimpleNamespace
@@ -10,7 +11,8 @@ import pytest
 from click.testing import CliRunner
 
 from vertebra.cli import cli
-from vertebra.cli.errors import EXIT_CONFIG_ERROR
+from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE
+from vertebra.cli.logging_setup import configure_logging as real_configure_logging
 from vertebra.framework import Vertebra
 from vertebra.framework.di import Provider
 from vertebra.framework.queues import QueueConfig, QueueService
@@ -81,6 +83,9 @@ def dev_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: "Path") -> dict[str, A
     monkeypatch.setattr(dev_module, "_start_frontend_dev", lambda *args, **kwargs: (None, None))
     for key in ("VERTEBRA_LOG_LEVEL", "VERTEBRA_LOG_FORMAT", "VERTEBRA_ACCESS_LOG", "VERTEBRA_ACCESS_LOG_FORMAT"):
         monkeypatch.delenv(key, raising=False)
+    mod = types.ModuleType("sample_app")
+    mod.__dict__["app"] = Vertebra()
+    monkeypatch.setitem(sys.modules, "sample_app", mod)
     monkeypatch.chdir(tmp_path)
     return captured
 
@@ -231,3 +236,68 @@ def test_dev_notifies_listener_on_backend_only_apps(
     assert dev_launch["frontend"]["watch_codegen"] is False
     assert Path(dev_launch["env"]["VERTEBRA_DEV_CLIENT_DIR"]).name == "bundle"
     assert "VERTEBRA_STATIC_DIR" not in dev_launch["env"]
+
+
+@pytest.mark.parametrize(
+    ("args", "expect_box"),
+    [
+        pytest.param(["--log-format", "plain"], False, id="plain"),
+        pytest.param(["--log-format", "rich"], False, id="rich"),
+        pytest.param(["--log-format", "rich", "--verbose"], True, id="rich-verbose"),
+    ],
+)
+def test_dev_broken_app_import_exits_78(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    dev_launch: dict[str, Any],
+    args: list[str],
+    expect_box: bool,
+) -> None:
+    """Verify ``vtb dev`` exits ``78`` and logs root-cause diagnostics across plain and Rich formats."""
+    dev_module = importlib.import_module("vertebra.cli.dev")
+    monkeypatch.setattr(dev_module, "configure_logging", real_configure_logging)
+    monkeypatch.setenv("COLUMNS", "240")
+    root = logging.getLogger()
+    old_handlers = root.handlers[:]
+    old_level = root.level
+    try:
+        result = runner.invoke(cli, ["dev", "broken_dev_mod:app", *args])
+    finally:
+        root.handlers = old_handlers
+        root.level = old_level
+
+    assert result.exit_code == EXIT_STARTUP_FAILURE, result.output
+    assert "env" not in dev_launch
+    normalized = " ".join(result.output.split())
+    assert "Application startup failed: No module named 'broken_dev_mod'" in normalized
+    assert "Traceback (most recent call last)" in normalized
+    assert "ModuleNotFoundError: No module named 'broken_dev_mod'" in normalized
+    assert ("╭" in result.output and "╰" in result.output) is expect_box
+
+
+@pytest.mark.parametrize(
+    ("env_key", "env_val", "expected_msg"),
+    [
+        ("VERTEBRA_LOG_LEVEL", "verbose", "Unsupported log level"),
+        ("VERTEBRA_LOG_FORMAT", "yaml", "Unsupported log format"),
+    ],
+    ids=["invalid-log-level", "invalid-log-format"],
+)
+def test_dev_invalid_logging_env_exits_config_error(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    dev_launch: dict[str, Any],
+    env_key: str,
+    env_val: str,
+    expected_msg: str,
+) -> None:
+    """Verify invalid ``VERTEBRA_LOG_*`` env vars in ``vtb dev`` exit ``2`` with a ``CLIError``."""
+    dev_module = importlib.import_module("vertebra.cli.dev")
+    monkeypatch.setattr(dev_module, "configure_logging", real_configure_logging)
+    monkeypatch.setenv(env_key, env_val)
+
+    result = runner.invoke(cli, ["dev", "sample_app:app", "--no-banner"])
+
+    assert result.exit_code == EXIT_CONFIG_ERROR, result.output
+    assert expected_msg in " ".join(result.output.split())
+    assert "env" not in dev_launch

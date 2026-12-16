@@ -1,5 +1,6 @@
 """Zod 4 TypeScript validation schema generator with Litestar v2/v3 marker and JSON Schema support."""
 
+import re
 from collections.abc import Sequence
 
 from vertebra.build.codegen._emitter import _BaseValidatorEmitter
@@ -50,7 +51,7 @@ class ZodGenerator(_BaseValidatorEmitter):
 
     def _render_union(self, node: UnionType) -> str:
         values = [variant.value for variant in node.variants if isinstance(variant, LiteralType)]
-        if len(values) == len(node.variants) and all(isinstance(value, str) for value in values):
+        if values and len(values) == len(node.variants) and all(isinstance(value, str) for value in values):
             return f"z.enum({encode_json(values)})"
         return super()._render_union(node)
 
@@ -61,6 +62,6 @@ class ZodGenerator(_BaseValidatorEmitter):
             if method is not None:
                 result += f".{method}({encode_json(value)})"
             elif key == "pattern":
-                escaped = str(value).replace("\\", "\\\\").replace("/", "\\/")
+                escaped = re.sub(r"\\.|/", lambda m: r"\/" if m.group(0) == "/" else m.group(0), str(value))
                 result += f".regex(/{escaped}/)"
         return result

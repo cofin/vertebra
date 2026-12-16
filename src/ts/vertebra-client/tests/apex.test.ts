@@ -81,4 +81,51 @@ describe("ApexRegion, reactive islands, and offline sync outbox", () => {
     expect(batch[1]?.operation).toBe("duality_patch");
     expect(batch[1]?.hlcTimestamp).toBeGreaterThan(batch[0]?.hlcTimestamp ?? 0);
   });
+
+  it("produces monotonic bigint HLC timestamps and unique mutationIds at 2026 Unix timestamps", () => {
+    const outbox = new ApexOfflineOutbox(128);
+    const nowMs = 1_797_000_000_000;
+    const entries = Array.from({ length: 16 }, (_, idx) =>
+      outbox.enqueueRowMutation("orders_ig", "row_upsert", { row: idx }, { nowMs }),
+    );
+
+    const drained = outbox.drain();
+    expect(drained).toHaveLength(16);
+    const mutationIds = new Set(drained.map((entry) => entry.mutationId));
+    expect(mutationIds.size).toBe(16);
+
+    for (let i = 0; i < drained.length; i++) {
+      const entry = drained[i];
+      expect(typeof entry?.hlcTimestamp).toBe("bigint");
+      expect(entry?.hlcTimestamp).toBe((BigInt(nowMs) << 16n) | BigInt(i));
+      expect(entry?.mutationId).toBe(`orders_ig:row_upsert:${entry?.hlcTimestamp}`);
+      if (i > 0) {
+        const prev = entries[i - 1];
+        expect(entry && prev && entry.hlcTimestamp > prev.hlcTimestamp).toBe(true);
+      }
+    }
+
+    const itemEntry = outbox.enqueueItemMutation("orders_ig", "P12_TOTAL", "99", { nowMs });
+    expect(typeof itemEntry.hlcTimestamp).toBe("bigint");
+    expect(itemEntry.hlcTimestamp).toBe((BigInt(nowMs) << 16n) | 16n);
+    expect(itemEntry.mutationId).toBe(`orders_ig:P12_TOTAL:${itemEntry.hlcTimestamp}`);
+  });
+
+  it("rolls over wallMs and resets logicalCounter when exceeding 0xffff in the same millisecond", () => {
+    const total = 0x10002;
+    const outbox = new ApexOfflineOutbox(total + 4);
+    const nowMs = 1_797_000_000_000;
+
+    for (let i = 0; i < total; i++) {
+      outbox.enqueueRowMutation("orders_ig", "row_upsert", { i }, { nowMs });
+    }
+
+    const drained = outbox.drain();
+    expect(drained).toHaveLength(total);
+    expect(drained[0]?.hlcTimestamp).toBe((BigInt(nowMs) << 16n) | 0n);
+    expect(drained[0xffff]?.hlcTimestamp).toBe((BigInt(nowMs) << 16n) | 0xffffn);
+    expect(drained[0x10000]?.hlcTimestamp).toBe((BigInt(nowMs + 1) << 16n) | 0n);
+    expect(drained[0x10001]?.hlcTimestamp).toBe((BigInt(nowMs + 1) << 16n) | 1n);
+    expect(new Set(drained.map((entry) => entry.mutationId)).size).toBe(total);
+  });
 });

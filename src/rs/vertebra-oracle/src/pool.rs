@@ -1375,8 +1375,23 @@ impl_oracle_pool_pymethods!(
 
 #[cfg(test)]
 mod tests {
-    use super::is_fatal_transport;
+    use std::sync::Arc;
+
+    use super::{OraclePoolCore, OraclePoolOptions, is_fatal_transport};
+    use crate::client::{OracleWorkerHandle, WorkerCommand};
+    use crate::config::{OracleClientConfig, RawOracleOptions};
     use crate::errors::OracleError;
+
+    fn test_pool_core() -> OraclePoolCore {
+        let cfg = OracleClientConfig::validate(RawOracleOptions {
+            host: "localhost".to_owned(),
+            ..Default::default()
+        })
+        .expect("valid oracle config");
+        let opts = OraclePoolOptions::validate(cfg, 0, 2, 5.0, 2.0, 2.0, 60.0, 60.0, 0.0)
+            .expect("valid pool options");
+        OraclePoolCore::new(opts)
+    }
 
     #[test]
     fn fatal_transport_rule_matches_sqlstate_and_vendor_codes() {
@@ -1404,5 +1419,46 @@ mod tests {
             message: "ORA-00001: unique constraint violated".to_owned(),
         };
         assert!(!is_fatal_transport(&unique_violation));
+    }
+
+    #[test]
+    fn release_sync_invokes_reset_for_in_transaction_and_may_have_open_txn() {
+        let pool = test_pool_core();
+        let worker_tx =
+            Arc::new(OracleWorkerHandle::spawn(pool.options.config.clone()).expect("spawn worker"));
+        {
+            let mut guard = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .borrowed
+                .insert(worker_tx.id(), Arc::clone(&worker_tx));
+        }
+        worker_tx
+            .dispatch_sync(WorkerCommand::Begin)
+            .expect("begin marks worker in transaction");
+        assert!(worker_tx.is_in_transaction());
+        pool.release_sync(&worker_tx, None, false)
+            .expect("release rolls back in-transaction worker");
+        assert_eq!(worker_tx.reset_rollbacks(), 1);
+        assert!(!worker_tx.is_in_transaction());
+        assert!(!worker_tx.may_have_open_txn());
+
+        let worker_dirty = Arc::new(
+            OracleWorkerHandle::spawn(pool.options.config.clone()).expect("spawn second worker"),
+        );
+        {
+            let mut guard = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .borrowed
+                .insert(worker_dirty.id(), Arc::clone(&worker_dirty));
+        }
+        worker_dirty.mark_may_have_open_txn();
+        assert!(!worker_dirty.is_in_transaction());
+        assert!(worker_dirty.may_have_open_txn());
+        pool.release_sync(&worker_dirty, None, false)
+            .expect("release rolls back worker with may_have_open_txn");
+        assert_eq!(worker_dirty.reset_rollbacks(), 1);
+        assert!(!worker_dirty.may_have_open_txn());
+
+        pool.close_sync().expect("close pool");
     }
 }

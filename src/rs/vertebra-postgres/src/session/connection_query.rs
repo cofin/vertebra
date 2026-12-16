@@ -270,6 +270,141 @@ impl PostgresConnection {
         Ok(())
     }
 
+    pub(crate) fn reset_standalone_cancel_for_reuse(&self) {
+        self.standalone_cancel
+            .cancel_sent
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn in_standalone_exchange(&self) -> bool {
+        self.standalone_cancel
+            .in_exchange
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    async fn read_command_frame_with_deadline(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<Message, PostgresError> {
+        self.deadline_wire_started = true;
+        match crate::query::read_command_message(&mut self.stream, &mut self.read_buf, deadline)
+            .await
+        {
+            Ok(msg) => Ok(msg),
+            Err(crate::query::CommandIoOutcome::DeadlineExceeded) => {
+                self.deadline_timed_out = true;
+                if !self.defer_deadline_read_close {
+                    self.mark_closed();
+                }
+                Err(PostgresError::Operational(
+                    crate::query::COMMAND_IO_DEADLINE_EXCEEDED_MSG.to_string(),
+                ))
+            }
+            Err(crate::query::CommandIoOutcome::Other(err)) => {
+                self.mark_closed();
+                Err(err)
+            }
+        }
+    }
+
+    async fn read_loop_frame_cancellable(
+        &mut self,
+        cancel_ctx: Option<(&crate::pool::OneshotCancelToken, std::time::Duration)>,
+        cancel_drain_deadline: &mut Option<Instant>,
+    ) -> Result<Message, PostgresError> {
+        loop {
+            if cancel_drain_deadline.is_none()
+                && let Some((token, reset_timeout)) = cancel_ctx
+                && token.cancel_dispatched()
+            {
+                *cancel_drain_deadline = Some(Instant::now() + reset_timeout);
+            }
+            let effective_deadline = match (self.active_deadline, *cancel_drain_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if cancel_drain_deadline.is_none()
+                && let Some((token, reset_timeout)) = cancel_ctx
+            {
+                let notified = token.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if token.cancel_dispatched() {
+                    *cancel_drain_deadline = Some(Instant::now() + reset_timeout);
+                    continue;
+                }
+                return tokio::select! {
+                    frame_res = self.read_command_frame_with_deadline(effective_deadline) => {
+                        match frame_res {
+                            Ok(msg) => Ok(msg),
+                            Err(err) => {
+                                if cancel_drain_deadline.is_some() && self.deadline_timed_out {
+                                    self.mark_closed();
+                                }
+                                Err(err)
+                            }
+                        }
+                    }
+                    () = &mut notified => {
+                        *cancel_drain_deadline = Some(Instant::now() + reset_timeout);
+                        continue;
+                    }
+                };
+            }
+            return match self
+                .read_command_frame_with_deadline(effective_deadline)
+                .await
+            {
+                Ok(msg) => Ok(msg),
+                Err(err) => {
+                    if cancel_drain_deadline.is_some() && self.deadline_timed_out {
+                        self.mark_closed();
+                    }
+                    Err(err)
+                }
+            };
+        }
+    }
+
+    async fn write_command_buf_cancellable(
+        &mut self,
+        op_label: &str,
+        was_unnamed_pre_marked: bool,
+        cancel_ctx: Option<(&crate::pool::OneshotCancelToken, std::time::Duration)>,
+    ) -> Result<(), PostgresError> {
+        let Some((token, reset_timeout)) = cancel_ctx else {
+            return self
+                .write_command_buf(op_label, was_unnamed_pre_marked)
+                .await;
+        };
+        let mut deadline_fut = std::pin::pin!(async {
+            if !token.cancel_dispatched() {
+                let notified = token.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !token.cancel_dispatched() {
+                    notified.await;
+                }
+            }
+            tokio::time::sleep(reset_timeout).await;
+        });
+        let write_fut = self.write_command_buf(op_label, was_unnamed_pre_marked);
+        tokio::select! {
+            res = write_fut => res,
+            () = &mut deadline_fut => {
+                self.write_buf.clear();
+                self.deadline_timed_out = true;
+                self.deadline_write_uncertain = true;
+                self.mark_closed();
+                Err(PostgresError::Operational(format!(
+                    "{op_label} cancelled write timed out after {reset_timeout:?}"
+                )))
+            }
+        }
+    }
+
     async fn drive_extended_response_loop<S: ExtendedRowSink>(
         &mut self,
         mut collector: crate::extended::ExtendedQueryCollector,
@@ -277,9 +412,13 @@ impl PostgresConnection {
         mut row_ctx: Arc<crate::codecs::CodecContext>,
         mut pending_closes: Option<usize>,
         cfg: ExtendedLoopConfig,
+        cancel_ctx: Option<(&crate::pool::OneshotCancelToken, std::time::Duration)>,
     ) -> Result<ExtendedExchangeResult<S>, PostgresError> {
+        let mut cancel_drain_deadline: Option<Instant> = None;
         loop {
-            let msg = self.read_command_frame().await?;
+            let msg = self
+                .read_loop_frame_cancellable(cancel_ctx, &mut cancel_drain_deadline)
+                .await?;
 
             match msg {
                 Message::ParseComplete if cfg.expect_parse_and_describe => {
@@ -482,6 +621,7 @@ impl PostgresConnection {
                     capture_portal_columns: false,
                     unexpected_frame_label: "extended query",
                 },
+                None,
             )
             .await?;
         if let Some(desc) = done.description {
@@ -497,10 +637,29 @@ impl PostgresConnection {
         parameters: &[crate::extended::Parameter],
         parameter_oids: Option<&[u32]>,
     ) -> Result<crate::result::QueryResult, PostgresError> {
+        self.query_cancellable(sql, parameters, parameter_oids, None)
+            .await
+            .map(|opt| opt.expect("uncancellable query always yields a result"))
+    }
+
+    /// Execute a single-statement extended query with cooperative pre-wire fencing and bounded cancel drain.
+    pub(crate) async fn query_cancellable(
+        &mut self,
+        sql: &str,
+        parameters: &[crate::extended::Parameter],
+        parameter_oids: Option<&[u32]>,
+        cancel_ctx: Option<(&crate::pool::OneshotCancelToken, std::time::Duration)>,
+    ) -> Result<Option<crate::result::QueryResult>, PostgresError> {
         self.ensure_idle_query_ready("query", sql)?;
+        if cancel_ctx.is_some_and(|(token, _)| token.is_cancelled()) {
+            return Ok(None);
+        }
 
         let resolved =
             crate::metadata::resolve_parameter_metadata(self, parameters, parameter_oids).await?;
+        if cancel_ctx.is_some_and(|(token, _)| token.is_cancelled()) {
+            return Ok(None);
+        }
         let cache_enabled = self.statement_cache.capacity() > 0;
         let stmt_key = StatementKey::new(
             sql.to_owned(),
@@ -510,7 +669,12 @@ impl PostgresConnection {
 
         if cache_enabled && let Some(cached) = self.statement_cache.get_by_key(&stmt_key) {
             return self
-                .execute_cached_named_statement(&cached.name, &cached.description, &resolved)
+                .execute_cached_named_statement_inner(
+                    &cached.name,
+                    &cached.description,
+                    &resolved,
+                    cancel_ctx,
+                )
                 .await;
         }
 
@@ -539,8 +703,22 @@ impl PostgresConnection {
         )?;
 
         self.set_exchange_state(ExchangeState::InExtendedExchange);
-        self.write_command_buf("extended query", !cache_enabled && !prev_unnamed)
-            .await?;
+        if let Some((token, _)) = cancel_ctx
+            && !token.mark_on_wire()
+        {
+            self.write_buf.clear();
+            if !cache_enabled && !prev_unnamed {
+                self.unnamed_statement_valid = false;
+            }
+            self.set_exchange_state(ExchangeState::Idle);
+            return Ok(None);
+        }
+        self.write_command_buf_cancellable(
+            "extended query",
+            !cache_enabled && !prev_unnamed,
+            cancel_ctx,
+        )
+        .await?;
 
         let collector = crate::extended::ExtendedQueryCollector::new(
             resolved.parameters.len(),
@@ -562,6 +740,7 @@ impl PostgresConnection {
                     capture_portal_columns: true,
                     unexpected_frame_label: "extended query",
                 },
+                cancel_ctx,
             )
             .await?;
 
@@ -591,11 +770,14 @@ impl PostgresConnection {
         owned.mark_completed(done.status);
 
         self.deadline_wire_started = false;
-        if self.active_deadline.is_some_and(|dl| Instant::now() >= dl) {
+        if self.active_deadline.is_some_and(|dl| Instant::now() >= dl)
+            || cancel_ctx.is_some_and(|(token, _)| token.is_cancelled())
+        {
             return crate::extended::decode_completed_text_result_without_enrichment(
                 owned,
                 &self.type_catalog,
-            );
+            )
+            .map(Some);
         }
         match crate::metadata::normalize_materialized_result(self, owned).await {
             Err(PostgresError::AfterCompletion {
@@ -603,18 +785,20 @@ impl PostgresConnection {
             }) if self.deadline_timed_out && !self.deadline_wire_started => {
                 self.closed = false;
                 self.deadline_timed_out = false;
-                Ok(completed_result)
+                Ok(Some(completed_result))
             }
-            other => other,
+            Ok(res) => Ok(Some(res)),
+            Err(err) => Err(err),
         }
     }
 
-    async fn execute_cached_named_statement(
+    async fn execute_cached_named_statement_inner(
         &mut self,
         stmt_name: &str,
         description: &crate::extended::PreparedDescription,
         resolved: &crate::metadata::ResolvedParameters,
-    ) -> Result<crate::result::QueryResult, PostgresError> {
+        cancel_ctx: Option<(&crate::pool::OneshotCancelToken, std::time::Duration)>,
+    ) -> Result<Option<crate::result::QueryResult>, PostgresError> {
         let (effective_param_oids, param_formats, result_formats) =
             self.negotiate_described_formats(description, resolved);
 
@@ -642,7 +826,14 @@ impl PostgresConnection {
         frontend::sync(&mut self.write_buf);
 
         self.set_exchange_state(ExchangeState::InExtendedExchange);
-        self.write_command_buf("cached extended query", false)
+        if let Some((token, _)) = cancel_ctx
+            && !token.mark_on_wire()
+        {
+            self.write_buf.clear();
+            self.set_exchange_state(ExchangeState::Idle);
+            return Ok(None);
+        }
+        self.write_command_buf_cancellable("cached extended query", false, cancel_ctx)
             .await?;
 
         let known_columns = description.portal_columns(&result_formats);
@@ -665,9 +856,10 @@ impl PostgresConnection {
                     capture_portal_columns: false,
                     unexpected_frame_label: "cached extended query",
                 },
+                cancel_ctx,
             )
             .await?;
-        Ok(done.result)
+        Ok(Some(done.result))
     }
 
     /// Prepare a cached named-statement exchange for loop-driven non-blocking I/O on a plain socket.
@@ -954,11 +1146,15 @@ impl PostgresConnection {
     pub(crate) async fn finish_partial_loop_cached_query(
         &mut self,
         mut exchange: LoopCachedExchange,
+        cancel_ctx: Option<(&crate::pool::OneshotCancelToken, std::time::Duration)>,
     ) -> Result<(crate::result::QueryResult, bool), PostgresError> {
-        self.write_command_buf("cached extended query", false)
+        self.write_command_buf_cancellable("cached extended query", false, cancel_ctx)
             .await?;
+        let mut cancel_drain_deadline: Option<Instant> = None;
         loop {
-            let msg = self.read_command_frame().await?;
+            let msg = self
+                .read_loop_frame_cancellable(cancel_ctx, &mut cancel_drain_deadline)
+                .await?;
             if let Some(res) = self.apply_loop_cached_message(msg, &mut exchange)? {
                 return Ok((res, exchange.saw_session_change));
             }
@@ -1018,6 +1214,7 @@ impl PostgresConnection {
                     capture_portal_columns: false,
                     unexpected_frame_label: "warm extended query",
                 },
+                None,
             )
             .await?;
         Ok(done.result)

@@ -2,11 +2,13 @@
 
 import importlib
 import sys
+import types
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from click.testing import CliRunner
 
+from vertebra import Vertebra
 from vertebra.cli import cli
 
 if TYPE_CHECKING:
@@ -60,11 +62,18 @@ def test_dev_help_shows_options(runner: CliRunner, option: str) -> None:
     assert option in result.output, f"Expected {option!r} in help output"
 
 
+def _register_stub_app(monkeypatch: pytest.MonkeyPatch, module_name: str = "sample_app") -> None:
+    mod = types.ModuleType(module_name)
+    mod.__dict__["app"] = Vertebra()
+    monkeypatch.setitem(sys.modules, module_name, mod)
+
+
 def test_run_sets_topology_env(runner: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify ``vtb run`` sets ``VERTEBRA_TOPOLOGY`` and resolves workers."""
     run_module = importlib.import_module("vertebra.cli.run")
     launch_module = importlib.import_module("vertebra.cli.launch")
     captured: dict[str, Any] = {}
+    _register_stub_app(monkeypatch, "sample_app")
 
     def fake_build_server_command() -> list[str]:
         return ["vertebra-server"]
@@ -107,6 +116,7 @@ def test_dev_sets_vertebra_dev_env(runner: CliRunner, monkeypatch: pytest.Monkey
     """Verify ``vtb dev`` sets ``VERTEBRA_DEV=1`` and starts with a single worker."""
     dev_module = importlib.import_module("vertebra.cli.dev")
     captured: dict[str, Any] = {}
+    _register_stub_app(monkeypatch, "sample_app")
 
     def fake_build_server_command() -> list[str]:
         return ["vertebra-server"]
@@ -214,6 +224,7 @@ def launch(monkeypatch: pytest.MonkeyPatch, tmp_path: "Path") -> dict[str, Any]:
     )
     for key in _LOGGING_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
+    _register_stub_app(monkeypatch, "sample_app")
     monkeypatch.chdir(tmp_path)
     monkeypatch.syspath_prepend(str(tmp_path))
     return captured
@@ -570,3 +581,150 @@ def test_supervisor_failure_is_not_reported_as_startup_failure(
     assert result.exit_code != 78, result.output
     assert isinstance(result.exception, RuntimeError)
     assert "Application startup failed" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("command", "args"),
+    [("run", []), ("dev", ["--log-format", "plain"])],
+    ids=["run", "dev"],
+)
+@pytest.mark.parametrize(
+    ("mode", "source", "target_attr", "expected_detail"),
+    [
+        ("missing-module", None, "app", "No module named"),
+        ("missing-attr", "other = 1\n", "app", "has no attribute 'app'"),
+        (
+            "factory-raises",
+            "def create_app():\n    raise RuntimeError('factory boom')\n",
+            "create_app",
+            "factory boom",
+        ),
+        ("bad-syntax", "def broken(:\n", "app", "invalid syntax"),
+    ],
+    ids=["missing-module", "missing-attr", "factory-raises", "bad-syntax"],
+)
+def test_parent_import_and_factory_failures_exit_78(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: "Path",
+    launch: dict[str, Any],
+    command: str,
+    args: list[str],
+    mode: str,
+    source: str | None,
+    target_attr: str,
+    expected_detail: str,
+) -> None:
+    """Verify missing modules, missing attrs, syntax errors, and failing factories exit ``78`` cleanly."""
+    module_name = f"broken_{mode.replace('-', '_')}_{command}"
+    if source is not None:
+        (tmp_path / f"{module_name}.py").write_text(source, encoding="utf-8")
+    monkeypatch.delitem(sys.modules, module_name, raising=False)
+
+    result = runner.invoke(cli, [command, f"{module_name}:{target_attr}", *args])
+    sys.modules.pop(module_name, None)
+
+    assert result.exit_code == 78, result.output
+    assert launch["banners"] == []
+    assert "env" not in launch
+    assert result.output.count("Application startup failed:") == 1
+    assert result.output.count("Traceback (most recent call last)") == 1
+    assert expected_detail in result.output
+
+
+def test_run_stdio_broken_app_exits_78(runner: CliRunner, launch: dict[str, Any]) -> None:
+    """Verify ``vtb run --stdio`` converts broken app import errors into ``EXIT_STARTUP_FAILURE``."""
+    result = runner.invoke(cli, ["run", "broken_stdio_mod:app", "--stdio"])
+
+    assert result.exit_code == 78, result.output
+    assert "Failed to load application 'broken_stdio_mod:app'" in result.output
+    assert "No module named 'broken_stdio_mod'" in result.output
+    assert isinstance(result.exception, SystemExit)
+
+
+@pytest.mark.parametrize(
+    ("env_key", "env_val", "expected_msg"),
+    [
+        ("VERTEBRA_LOG_LEVEL", "verbose", "Unsupported log level"),
+        ("VERTEBRA_LOG_FORMAT", "yaml", "Unsupported log format"),
+    ],
+    ids=["invalid-log-level", "invalid-log-format"],
+)
+def test_run_invalid_logging_env_exits_config_error(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    launch: dict[str, Any],
+    env_key: str,
+    env_val: str,
+    expected_msg: str,
+) -> None:
+    """Verify invalid ``VERTEBRA_LOG_*`` env vars exit ``2`` with a ``CLIError``."""
+    monkeypatch.setenv(env_key, env_val)
+
+    result = runner.invoke(cli, ["run", "sample_app:app", "--no-banner"])
+
+    assert result.exit_code == 2, result.output
+    assert expected_msg in " ".join(result.output.split())
+    assert "env" not in launch
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "expected_msg"),
+    [
+        ("invalid.toml", "not = [valid toml\n", "Invalid config file"),
+        ("invalid.json", "{not-json", "Invalid config file"),
+        ("missing.toml", None, "does not exist"),
+        ("unsupported.yaml", "key: value\n", "Invalid config file"),
+    ],
+    ids=["invalid-toml", "invalid-json", "missing-file", "unsupported-ext"],
+)
+def test_run_invalid_config_file_exits_config_error(
+    runner: CliRunner,
+    tmp_path: "Path",
+    launch: dict[str, Any],
+    filename: str,
+    content: str | None,
+    expected_msg: str,
+) -> None:
+    """Verify invalid or unreadable ``--config`` files exit ``2`` with a ``CLIError``."""
+    config_file = tmp_path / filename
+    if content is not None:
+        config_file.write_text(content, encoding="utf-8")
+
+    result = runner.invoke(cli, ["run", "sample_app:app", "--no-banner", "--config", str(config_file)])
+
+    assert result.exit_code == 2, result.output
+    assert expected_msg in " ".join(result.output.split())
+    assert "env" not in launch
+
+
+def test_run_worker_only_passes_startup_summary_to_banner(
+    runner: CliRunner,
+    launch: dict[str, Any],
+) -> None:
+    """Verify ``vtb run --worker-only`` renders a populated ``StartupSummary``."""
+    result = runner.invoke(
+        cli,
+        ["run", "sample_app:app", "--worker-only", "--health-host", "127.0.0.1", "--health-port", "9191"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert len(launch["banners"]) == 1
+    summary = launch["banners"][0]["summary"]
+    assert summary is not None
+    assert summary.app_path == "sample_app:app"
+    assert summary.url == "http://127.0.0.1:9191"
+    assert summary.mode == "worker"
+    assert summary.topology == "worker"
+    assert summary.workers == 1
+    assert summary.threads == 1
+    assert summary.interface == "worker"
+    assert summary.loop == "auto"
+
+
+def test_subcommand_with_broken_app_exits_config_error(runner: CliRunner, launch: dict[str, Any]) -> None:
+    """Verify ``vtb --app broken:app info`` exits ``2`` with a concise application load error."""
+    result = runner.invoke(cli, ["--app", "broken_subcmd_mod:app", "info"])
+
+    assert result.exit_code == 2, result.output
+    assert "Failed to load application 'broken_subcmd_mod:app'" in " ".join(result.output.split())

@@ -1415,3 +1415,52 @@ async def test_a2a_native_mount_via_vertebra_plugins_publishes_card_and_register
         await app.shutdown()
 
     assert closes == [None]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("enable_rest", [True, False])
+async def test_a2a_enable_rest_toggle_controls_routes_and_card_interfaces(enable_rest: bool) -> None:
+    """enable_rest=False omits HTTP+JSON routes and interfaces even when http_json_path is set."""
+    service = A2AService(
+        A2AConfig(
+            path="/rpc",
+            agent_card_path="/card",
+            enable_rest=enable_rest,
+            agent_card=AgentCard(name="RestToggle"),
+        )
+    )
+    try:
+        handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest"))
+        bindings = handler.route_bindings()
+        rest_bindings = [route for route in bindings if route[1].startswith("/rest")]
+        assert ("POST", "/rpc") in bindings
+        if enable_rest:
+            assert ("POST", "/rest/message:send") in bindings
+        else:
+            assert rest_bindings == []
+
+        status, _, payload = await handler.handle_request("GET", "/card", headers, b"")
+        assert status == 200 and isinstance(payload, bytes)
+        card_document = decode_json(payload)
+        card = ParseDict(card_document, proto.AgentCard())
+        expected_interfaces = [("JSONRPC", "http://agent.test/rpc")]
+        if enable_rest:
+            expected_interfaces.append(("HTTP+JSON", "http://agent.test/rest"))
+        assert [(item.protocol_binding, item.url) for item in card.supported_interfaces] == expected_interfaces
+
+        alice = AgentContext(CallerIdentity(user_id="alice", tenant_id="red", auth_scheme="jwt"))
+        rpc_status, _, rpc_payload = await handler.handle_request(
+            "POST", "/rpc", headers, rpc("SendMessage", message), alice
+        )
+        assert rpc_status == 200 and isinstance(rpc_payload, bytes)
+        task_id = ParseDict(decode_json(rpc_payload)["result"], proto.SendMessageResponse()).task.id
+
+        rest_send_status, _, _ = await handler.handle_request(
+            "POST", "/rest/message:send", headers, encode_json_bytes(message), alice
+        )
+        rest_get_status, _, _ = await handler.handle_request("GET", f"/rest/tasks/{task_id}", headers, b"", alice)
+        expected_rest_status = 200 if enable_rest else 404
+        assert rest_send_status == expected_rest_status
+        assert rest_get_status == expected_rest_status
+    finally:
+        await service.aclose()

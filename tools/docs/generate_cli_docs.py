@@ -247,7 +247,7 @@ def _render_options_table(options: list[click.Option]) -> list[str]:
     for opt in options:
         flags = ", ".join(f"`{flag}`" for flag in [*opt.opts, *opt.secondary_opts])
         type_name = "`flag`" if opt.is_flag else f"`{_format_param_type(opt)}`"
-        default = _format_default(opt.default, is_flag=opt.is_flag)
+        default = _format_default(opt.default, is_flag=opt.is_flag, has_secondary=bool(opt.secondary_opts))
         description = _clean_single_line(opt.help or "")
         if opt.required:
             description = f"**Required.** {description}".strip()
@@ -264,14 +264,15 @@ def _format_param_type(param: click.Parameter) -> str:
     return str(type_name).lower()
 
 
-def _format_default(default: object, *, is_flag: bool) -> str:
+def _format_default(default: object, *, is_flag: bool, has_secondary: bool = False) -> str:
     """Format a Click parameter default while filtering Click 8.3+ Sentinel.UNSET objects."""
+    unset_default = "`False`" if is_flag and not has_secondary else "-"
     if default is None:
-        return "`False`" if is_flag else "-"
+        return unset_default
     type_name = type(default).__name__
     repr_text = repr(default)
     if "Sentinel" in type_name or "UNSET" in repr_text:
-        return "`False`" if is_flag else "-"
+        return unset_default
     if isinstance(default, bool):
         return f"`{default}`"
     if isinstance(default, (int, float)):

@@ -217,6 +217,8 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     """Infer default MCP ``ToolAnnotations`` hints from a route handler's HTTP methods."""
     cache_url: str | None = None
     """Optional `vertebra.cache` backend URL for distributed sessions, tasks, and SSE replay."""
+    continuation_signing_key: bytes | None = None
+    """Optional HMAC signing key (>= 32 bytes) for auto-wired shared MRTR continuations."""
     session_store: "MCPSessionStore | CacheMCPSessionStore | None" = None
     """Optional pre-configured MCP session store overriding `cache_url` and in-memory defaults."""
     task_store: "MCPTaskStore | None" = None
@@ -227,6 +229,8 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     def __post_init__(self) -> None:
         if self.cache_url is not None:
             parse_url_scheme(self.cache_url)
+        if self.continuation_signing_key is not None and len(self.continuation_signing_key) < 32:
+            raise ValueError("MCPConfig.continuation_signing_key must contain at least 32 bytes")
         if self.allowed_hosts:
             validate_allowed_host_patterns(self.allowed_hosts)
         if self.trust_proxy_identity and self.identity_source is None:

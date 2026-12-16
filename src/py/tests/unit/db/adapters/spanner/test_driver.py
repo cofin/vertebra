@@ -1,5 +1,7 @@
 """Unit tests for Google Cloud Spanner sync and async drivers, Arrow scans, embedders, and DataFusion."""
 
+import contextlib
+from collections.abc import Callable, Iterator
 from typing import Any, Literal
 
 import pyarrow as pa
@@ -13,6 +15,7 @@ from vertebra._spanner import (
     SyncSpannerClient,
 )
 from vertebra._vertebra import (
+    NotSupportedError,
     SpannerAbortedError,
     SpannerError,
 )
@@ -797,3 +800,165 @@ async def test_spanner_load_from_arrow_routes_c_data_interface_and_wire_commit(s
             assert list(mutations[0].insert_or_update.columns) == ["metric_id", "label"]
         finally:
             wire_driver.close()
+
+
+@contextlib.contextmanager
+def _lazy_wire_server() -> Iterator[tuple[str, str, Any, dict[str, list[Any]]]]:
+    """Wrap the in-process Spanner wire server to record Begin/Rollback and emit streaming inline tx metadata."""
+    with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, handler):
+        tracked: dict[str, list[Any]] = {
+            "begin_requests": [],
+            "rollback_requests": [],
+        }
+        orig_begin = handler._begin_transaction
+        orig_rollback = handler._rollback
+        orig_streaming = handler._execute_streaming_sql
+
+        def _wrapped_begin(request_bytes: bytes, context: Any) -> bytes:
+            req = handler._spanner_pb.BeginTransactionRequest.deserialize(request_bytes)
+            with handler.lock:
+                tracked["begin_requests"].append(req)
+            return bytes(orig_begin(request_bytes, context))
+
+        def _wrapped_rollback(request_bytes: bytes, context: Any) -> bytes:
+            req = handler._spanner_pb.RollbackRequest.deserialize(request_bytes)
+            with handler.lock:
+                tracked["rollback_requests"].append(req)
+            return bytes(orig_rollback(request_bytes, context))
+
+        def _wrapped_streaming(request_bytes: bytes, context: Any) -> Any:
+            pb = handler._spanner_pb
+            req = pb.ExecuteSqlRequest.deserialize(request_bytes)
+            selector = req.transaction._pb.WhichOneof("selector")
+            if selector != "begin":
+                yield from orig_streaming(request_bytes, context)
+                return
+            meta, values, row_count_exact = handler._handle_sql_common(req, context)
+            if meta is None:
+                meta = pb.ResultSetMetadata(transaction=pb.Transaction(id=b"tx-stream-1"))
+            else:
+                meta.transaction = pb.Transaction(id=b"tx-stream-1")
+            stats = pb.ResultSetStats(row_count_exact=row_count_exact) if row_count_exact is not None else None
+            chunk = pb.PartialResultSet(metadata=meta, stats=stats)
+            chunk._pb.values.extend(values)
+            yield bytes(pb.PartialResultSet.serialize(chunk))
+
+        handler._begin_transaction = _wrapped_begin
+        handler._rollback = _wrapped_rollback
+        handler._execute_streaming_sql = _wrapped_streaming
+        yield endpoint, admin_endpoint, handler, tracked
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("outcome", ["commit", "rollback"])
+async def test_spanner_driver_cursor_lazy_begin_lifecycle(
+    mode: Literal["sync", "async"],
+    outcome: Literal["commit", "rollback"],
+) -> None:
+    """Verify driver.cursor(lazy_begin=True) avoids BeginTransaction, sends inline begin, and commits or rolls back."""
+    driver_cls: Any = {"sync": SyncSpannerDriver, "async": AsyncSpannerDriver}[mode]
+    with _lazy_wire_server() as (endpoint, admin_endpoint, handler, tracked):
+        cfg = SpannerConfig(
+            project_id="p",
+            instance_id="i",
+            database_id="d",
+            endpoint=endpoint,
+            admin_endpoint=admin_endpoint,
+        )
+        driver = driver_cls(cfg)
+        cur = None
+        cur2 = None
+        noop_cur = None
+        try:
+            cur = driver.cursor(lazy_begin=True, transaction_tag="drv-lazy-tag")
+            assert handler.rpc_count == 0
+            assert tracked["begin_requests"] == []
+            assert driver.active_transaction is not None
+            assert driver.active_transaction.lazy_begin is True
+            assert driver.transaction_id == b""
+
+            await settle(mode, cur.execute("UPDATE t SET v = 1 WHERE true"))
+            assert cur.rowcount == 2
+            assert tracked["begin_requests"] == []
+            first_req = handler.sql_requests[-1]
+            assert first_req.transaction._pb.WhichOneof("selector") == "begin"
+            assert first_req.transaction.begin._pb.WhichOneof("mode") == "read_write"
+            assert first_req.request_options.transaction_tag == "drv-lazy-tag"
+            assert driver.transaction_id == b"tx-inline-1"
+
+            cur2 = driver.cursor(lazy_begin=True, request_tag="req-reuse")
+            await settle(mode, cur2.execute("SELECT @a AS a, 'x' AS b", {"a": 7}))
+            assert await settle(mode, cur2.fetchall()) == [(7, "x")]
+            follow_req = handler.sql_requests[-1]
+            assert follow_req.transaction._pb.WhichOneof("selector") == "id"
+            assert follow_req.transaction.id == b"tx-inline-1"
+            assert follow_req.request_options.request_tag == "req-reuse"
+            assert tracked["begin_requests"] == []
+
+            if outcome == "commit":
+                await settle(mode, driver.commit())
+                committed_tx = driver.active_transaction
+                assert committed_tx is None
+                assert handler.commit_requests[-1].transaction_id == b"tx-inline-1"
+            else:
+                await settle(mode, driver.rollback())
+                rolled_back_tx = driver.active_transaction
+                assert rolled_back_tx is None
+                assert tracked["rollback_requests"][-1].transaction_id == b"tx-inline-1"
+
+            rpc_before = handler.rpc_count
+            commits_before = len(handler.commit_requests)
+            rollbacks_before = len(tracked["rollback_requests"])
+            noop_cur = driver.cursor(lazy_begin=True)
+            noop_tx = driver.active_transaction
+            assert noop_tx is not None
+            if outcome == "commit":
+                await settle(mode, driver.commit())
+            else:
+                await settle(mode, driver.rollback())
+            cleared_tx = driver.active_transaction
+            assert cleared_tx is None
+            assert handler.rpc_count == rpc_before
+            assert len(handler.commit_requests) == commits_before
+            assert len(tracked["rollback_requests"]) == rollbacks_before
+            assert tracked["begin_requests"] == []
+        finally:
+            for c in (cur, cur2, noop_cur):
+                if c is not None:
+                    await settle(mode, c.close())
+            await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    "staleness_factory",
+    [
+        lambda: StalenessBound.max_staleness(5000),
+        lambda: StalenessBound.exact_staleness(1000),
+    ],
+    ids=["max-staleness", "exact-staleness"],
+)
+async def test_spanner_driver_cursor_lazy_begin_rejects_non_strong_staleness(
+    mode: Literal["sync", "async"],
+    staleness_factory: Callable[[], StalenessBound],
+) -> None:
+    """Verify driver.cursor(lazy_begin=True) rejects non-strong staleness bounds."""
+    driver_cls: Any = {"sync": SyncSpannerDriver, "async": AsyncSpannerDriver}[mode]
+    with _lazy_wire_server() as (endpoint, admin_endpoint, handler, _tracked):
+        cfg = SpannerConfig(
+            project_id="p",
+            instance_id="i",
+            database_id="d",
+            endpoint=endpoint,
+            admin_endpoint=admin_endpoint,
+        )
+        driver = driver_cls(cfg)
+        try:
+            with pytest.raises(NotSupportedError, match="lazy_begin"):
+                driver.cursor(staleness=staleness_factory(), lazy_begin=True)
+            assert driver.active_transaction is None
+            assert handler.rpc_count == 0
+        finally:
+            await settle(mode, driver.close())

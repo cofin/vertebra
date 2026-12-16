@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::time::Instant;
 use vertebra_core::gcp_auth::{
@@ -168,6 +169,17 @@ fn parse_canonical_u64_decimal(raw: &str) -> Result<u64, PostgresError> {
     Ok(parsed)
 }
 
+fn monotonic_deadline_from_unix(
+    now_instant: Instant,
+    now_unix_ms: u64,
+    expires_at_unix_ms: u64,
+) -> Instant {
+    const MAX_MONOTONIC_TTL: Duration = Duration::from_secs(100 * 365 * 86_400);
+    let remaining = Duration::from_millis(expires_at_unix_ms.saturating_sub(now_unix_ms));
+    let bounded = remaining.min(MAX_MONOTONIC_TTL);
+    now_instant.checked_add(bounded).unwrap_or(now_instant)
+}
+
 /// Resolved login token snapshot paired with scope provenance and refresh-skew enforcement.
 #[derive(Clone)]
 pub(crate) struct ScopedLoginSnapshot {
@@ -176,6 +188,7 @@ pub(crate) struct ScopedLoginSnapshot {
     pub declared_scopes: Option<Vec<String>>,
     pub refresh_skew_ms: u64,
     pub is_static: bool,
+    pub monotonic_expires_at: Instant,
     cache: Option<Arc<GcpTokenCache>>,
 }
 
@@ -203,12 +216,17 @@ impl fmt::Debug for ScopedLoginSnapshot {
             .field("declared_scopes", &self.declared_scopes)
             .field("refresh_skew_ms", &self.refresh_skew_ms)
             .field("is_static", &self.is_static)
+            .field("monotonic_expires_at", &self.monotonic_expires_at)
             .finish()
     }
 }
 
 impl ScopedLoginSnapshot {
-    /// Construct a [`ScopedLoginSnapshot`] from a [`GcpTokenSnapshot`].
+    /// Construct a [`ScopedLoginSnapshot`] from a [`GcpTokenSnapshot`] anchored at `(now_unix_ms, now_instant)`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal snapshot constructor pairing scope provenance with dual clock bounds"
+    )]
     pub(crate) fn new(
         snapshot: GcpTokenSnapshot,
         required_scopes: Vec<String>,
@@ -216,13 +234,24 @@ impl ScopedLoginSnapshot {
         refresh_skew_ms: u64,
         is_static: bool,
         cache: Option<Arc<GcpTokenCache>>,
+        now_unix_ms: u64,
+        now_instant: Instant,
     ) -> Self {
+        let monotonic_expires_at = cache
+            .as_ref()
+            .filter(|_| !is_static)
+            .and_then(|c| c.monotonic_deadline_for_generation(snapshot.generation))
+            .map(Instant::from_std)
+            .unwrap_or_else(|| {
+                monotonic_deadline_from_unix(now_instant, now_unix_ms, snapshot.expires_at_unix_ms)
+            });
         Self {
             snapshot,
             required_scopes,
             declared_scopes,
             refresh_skew_ms,
             is_static,
+            monotonic_expires_at,
             cache,
         }
     }
@@ -232,9 +261,23 @@ impl ScopedLoginSnapshot {
         self.snapshot.access_token.as_str()
     }
 
-    /// Verify that `now_ms + refresh_skew_ms < snapshot.expires_at_unix_ms` before transmitting credentials on the wire.
+    /// Verify both monotonic and wall-clock freshness before transmitting credentials on the wire.
     pub(crate) fn ensure_usable(&self, now_ms: u64) -> Result<(), PostgresError> {
-        if now_ms.saturating_add(self.refresh_skew_ms) < self.snapshot.expires_at_unix_ms {
+        self.ensure_usable_at(now_ms, Instant::now())
+    }
+
+    /// Verify freshness against explicit `(now_ms, now_instant)` bounds so clock skew cannot revive expired tokens.
+    pub(crate) fn ensure_usable_at(
+        &self,
+        now_ms: u64,
+        now_instant: Instant,
+    ) -> Result<(), PostgresError> {
+        let wall_fresh =
+            now_ms.saturating_add(self.refresh_skew_ms) < self.snapshot.expires_at_unix_ms;
+        let monotonic_fresh = now_instant
+            .checked_add(Duration::from_millis(self.refresh_skew_ms))
+            .is_some_and(|effective| effective < self.monotonic_expires_at);
+        if wall_fresh && monotonic_fresh {
             Ok(())
         } else {
             Err(PostgresError::Auth(format!(
@@ -374,6 +417,8 @@ impl ScopedTokenProvider {
                     skew_ms,
                     true,
                     Some(cache),
+                    now_ms,
+                    Instant::now(),
                 );
                 login_snap.ensure_usable(self.clock.now_unix_ms())?;
                 return Ok(login_snap);
@@ -478,6 +523,7 @@ impl ScopedTokenProvider {
                 .map_err(PostgresError::Auth)?
         };
 
+        let now_after_fetch = self.clock.now_unix_ms();
         let login_snap = ScopedLoginSnapshot::new(
             (*snap).clone(),
             effective_scopes.to_vec(),
@@ -485,8 +531,10 @@ impl ScopedTokenProvider {
             skew_ms,
             false,
             Some(cache),
+            now_after_fetch,
+            Instant::now(),
         );
-        login_snap.ensure_usable(self.clock.now_unix_ms())?;
+        login_snap.ensure_usable(now_after_fetch)?;
         Ok(login_snap)
     }
 }
@@ -699,5 +747,61 @@ mod tests {
         let snap2 = cache.get_or_refresh().await.expect("second refresh");
         assert_eq!(snap1.expires_at_unix_ms, 4_102_444_800_000);
         assert_eq!(snap2.expires_at_unix_ms, 4_102_444_800_000);
+    }
+
+    #[test]
+    fn scoped_login_snapshot_rejects_backward_wall_step_and_forward_jump() {
+        let base_unix_ms = 1_000_000_u64;
+        let ttl_ms = 3_600_000_u64;
+        let skew_ms = 300_000_u64;
+        let base_instant = Instant::now();
+        let snap = ScopedLoginSnapshot::new(
+            GcpTokenSnapshot {
+                access_token: "test-token-placeholder".to_string(),
+                expires_at_unix_ms: base_unix_ms + ttl_ms,
+                generation: 1,
+                quota_project_id: None,
+            },
+            vec![CLOUDSQL_LOGIN_SCOPE.to_string()],
+            None,
+            skew_ms,
+            true,
+            None,
+            base_unix_ms,
+            base_instant,
+        );
+
+        assert!(
+            snap.ensure_usable_at(
+                base_unix_ms + 1_000_000,
+                base_instant + Duration::from_millis(1_000_000),
+            )
+            .is_ok()
+        );
+
+        // Backward NTP wall-clock step cannot revive a token past monotonic skew/expiry.
+        assert!(matches!(
+            snap.ensure_usable_at(
+                base_unix_ms + 100_000,
+                base_instant + Duration::from_millis(3_350_000),
+            ),
+            Err(PostgresError::Auth(_))
+        ));
+        assert!(matches!(
+            snap.ensure_usable_at(
+                base_unix_ms,
+                base_instant + Duration::from_millis(3_700_000),
+            ),
+            Err(PostgresError::Auth(_))
+        ));
+
+        // Forward wall-clock jump still respects wall expiry even when monotonic clock barely moved.
+        assert!(matches!(
+            snap.ensure_usable_at(
+                base_unix_ms + 3_350_000,
+                base_instant + Duration::from_millis(10_000),
+            ),
+            Err(PostgresError::Auth(_))
+        ));
     }
 }

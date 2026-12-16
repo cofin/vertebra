@@ -10,18 +10,44 @@ from collections.abc import Callable, MutableMapping
 from pathlib import Path
 from typing import Any, cast
 
+from vertebra.cli.errors import EXIT_STARTUP_FAILURE
 from vertebra.cli.plugin_registry import enter_app_server_lifespan
 from vertebra.framework.app import Vertebra
 from vertebra.server.lanes import WorkerRunner
 from vertebra.server.platform import HealthProbeServer, LameDuckController, ZPagesRegistry
-from vertebra.server.worker import Worker
+from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.server.worker.runtime import loop_telemetry_enabled
 from vertebra.telemetry.otel import EventLoopMetricSample, EventLoopRecorder
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_app, import_optional
 
 __all__ = ("execute_worker_cli",)
 
 logger = logging.getLogger(__name__)
+
+
+def _run_with_worker_lifespan(app: Any, app_path: str, action: Callable[[], int]) -> int:
+    """Enter server lifespans and run a worker action, returning ``EXIT_STARTUP_FAILURE`` on startup errors."""
+    lifespan_entered = False
+    try:
+        with enter_app_server_lifespan(app, app_path=app_path):
+            lifespan_entered = True
+            try:
+                return action()
+            except (WorkerStartupError, ImproperConfigurationError) as exc:
+                cause = exc.__cause__ or exc
+                logger.error(
+                    "Worker startup failed for %r: %s",
+                    app_path,
+                    cause,
+                    exc_info=(type(cause), cause, cause.__traceback__),
+                )
+                return EXIT_STARTUP_FAILURE
+    except Exception as exc:
+        if lifespan_entered:
+            raise
+        logger.error("Worker startup failed during lifespan startup for %r: %s", app_path, exc, exc_info=True)
+        return EXIT_STARTUP_FAILURE
 
 
 def execute_worker_cli(
@@ -44,10 +70,17 @@ def execute_worker_cli(
     os.environ["LITESTAR_APP"] = app_path
     os.environ["VERTEBRA_APP"] = app_path
     try:
-        app = import_app(app_path)
+        try:
+            app = import_app(app_path)
+        except Exception as exc:
+            logger.error("Worker startup failed during import of %r: %s", app_path, exc, exc_info=True)
+            return EXIT_STARTUP_FAILURE
         if oneshot_job:
-            with enter_app_server_lifespan(app, app_path=app_path):
-                return asyncio.run(WorkerRunner.run_oneshot(app, oneshot_job, payload=payload))
+            return _run_with_worker_lifespan(
+                app,
+                app_path,
+                lambda: asyncio.run(WorkerRunner.run_oneshot(app, oneshot_job, payload=payload)),
+            )
 
         lanes = WorkerRunner.parse_lanes(queues, concurrency, drain_timeout_s=drain_timeout_s)
         initial_state = getattr(app, "state", None)
@@ -138,11 +171,13 @@ def execute_worker_cli(
                         stop_loop_telemetry()
             return 0
 
-        with enter_app_server_lifespan(app, app_path=app_path):
+        def _run_serve() -> int:
             try:
                 return asyncio.run(_serve_workers())
             except KeyboardInterrupt:
                 return 0
+
+        return _run_with_worker_lifespan(app, app_path, _run_serve)
     finally:
         if prev_litestar_app is None:
             os.environ.pop("LITESTAR_APP", None)

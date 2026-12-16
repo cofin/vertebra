@@ -4,7 +4,8 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use arrow_array::builder::{
-    BinaryBuilder, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder,
+    BinaryBuilder, BooleanBuilder, Date32Builder, Float32Builder, Float64Builder, Int32Builder,
+    Int64Builder, StringBuilder, TimestampMicrosecondBuilder,
 };
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
@@ -53,26 +54,217 @@ pub enum ArrowResultPayload {
 }
 
 enum ColumnBuilder {
+    Int32(Int32Builder),
     Int64(Int64Builder),
+    Float32(Float32Builder),
     Float64(Float64Builder),
     Boolean(BooleanBuilder),
     Utf8(StringBuilder),
     Binary(BinaryBuilder),
+    Date32(Date32Builder),
+    TimestampMicros(TimestampMicrosecondBuilder),
+}
+
+const fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+const fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+const fn days_from_civil(year: i32, month: u32, day: u32) -> i32 {
+    let y = (year as i64) - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + (doe as i64) - 719_468) as i32
+}
+
+fn parse_ymd_prefix(s: &str) -> Option<(i32, u32, u32, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i32 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    Some((year, month, day, &s[10..]))
+}
+
+fn parse_iso_date_days(s: &str) -> Option<i32> {
+    let trimmed = s.trim();
+    let (year, month, day, rest) = parse_ymd_prefix(trimmed)?;
+    if !rest.is_empty()
+        && !rest.starts_with('T')
+        && !rest.starts_with('t')
+        && !rest.starts_with(' ')
+    {
+        return None;
+    }
+    Some(days_from_civil(year, month, day))
+}
+
+fn parse_iso_timestamp_micros(s: &str) -> Option<i64> {
+    let trimmed = s.trim();
+    let (year, month, day, rest) = parse_ymd_prefix(trimmed)?;
+    let day_us = i64::from(days_from_civil(year, month, day)) * 86_400_000_000;
+    if rest.is_empty() {
+        return Some(day_us);
+    }
+    let time_part = rest
+        .strip_prefix('T')
+        .or_else(|| rest.strip_prefix('t'))
+        .or_else(|| rest.strip_prefix(' '))?;
+    if time_part.len() < 5 || time_part.as_bytes()[2] != b':' {
+        return None;
+    }
+    let hour: i64 = time_part[0..2].parse().ok()?;
+    let minute: i64 = time_part[3..5].parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
+        return None;
+    }
+    let mut after_hm = &time_part[5..];
+    let second: i64 = if let Some(sec_rest) = after_hm.strip_prefix(':') {
+        if sec_rest.len() < 2 {
+            return None;
+        }
+        let sec: i64 = sec_rest[0..2].parse().ok()?;
+        if !(0..=59).contains(&sec) {
+            return None;
+        }
+        after_hm = &sec_rest[2..];
+        sec
+    } else {
+        0
+    };
+
+    let mut micros: i64 = 0;
+    if let Some(frac_rest) = after_hm.strip_prefix('.') {
+        let digits_len = frac_rest
+            .as_bytes()
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits_len == 0 {
+            return None;
+        }
+        let mut scale = 100_000_i64;
+        for &b in frac_rest.as_bytes()[..digits_len].iter().take(6) {
+            micros += i64::from(b - b'0') * scale;
+            scale /= 10;
+        }
+        after_hm = &frac_rest[digits_len..];
+    }
+
+    let offset_us: i64 = if after_hm.is_empty() || after_hm.eq_ignore_ascii_case("z") {
+        0
+    } else {
+        let sign_mult = after_hm
+            .strip_prefix('+')
+            .map(|_| 1_i64)
+            .or_else(|| after_hm.strip_prefix('-').map(|_| -1_i64))?;
+        let tz = &after_hm[1..];
+        let (oh, om) = if let Some((h, m)) = tz.split_once(':') {
+            (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
+        } else if tz.len() == 4 {
+            (tz[0..2].parse::<i64>().ok()?, tz[2..4].parse::<i64>().ok()?)
+        } else if tz.len() == 2 {
+            (tz.parse::<i64>().ok()?, 0)
+        } else {
+            return None;
+        };
+        if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+            return None;
+        }
+        sign_mult * (oh * 3_600 + om * 60) * 1_000_000
+    };
+
+    let local_us = day_us + (hour * 3_600 + minute * 60 + second) * 1_000_000 + micros;
+    Some(local_us - offset_us)
 }
 
 impl ColumnBuilder {
+    fn normalize_data_type(data_type: &DataType) -> Result<DataType, SqliteClientError> {
+        match data_type {
+            DataType::Boolean
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Utf8
+            | DataType::Binary
+            | DataType::Date32 => Ok(data_type.clone()),
+            DataType::Int8 | DataType::Int16 => Ok(DataType::Int32),
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+                Ok(DataType::Int64)
+            }
+            DataType::LargeUtf8 | DataType::Utf8View => Ok(DataType::Utf8),
+            DataType::LargeBinary | DataType::BinaryView => Ok(DataType::Binary),
+            DataType::Timestamp(_, tz) => {
+                Ok(DataType::Timestamp(TimeUnit::Microsecond, tz.clone()))
+            }
+            other => Err(SqliteClientError::InvalidInput(format!(
+                "unsupported Arrow schema hint data type: {other}"
+            ))),
+        }
+    }
+
     fn new(data_type: &DataType, capacity: usize) -> Self {
         match data_type {
+            DataType::Int32 => Self::Int32(Int32Builder::with_capacity(capacity)),
             DataType::Int64 => Self::Int64(Int64Builder::with_capacity(capacity)),
+            DataType::Float32 => Self::Float32(Float32Builder::with_capacity(capacity)),
             DataType::Float64 => Self::Float64(Float64Builder::with_capacity(capacity)),
             DataType::Boolean => Self::Boolean(BooleanBuilder::with_capacity(capacity)),
             DataType::Binary => Self::Binary(BinaryBuilder::with_capacity(capacity, capacity * 32)),
+            DataType::Date32 => Self::Date32(Date32Builder::with_capacity(capacity)),
+            DataType::Timestamp(TimeUnit::Microsecond, tz) => Self::TimestampMicros(
+                TimestampMicrosecondBuilder::with_capacity(capacity).with_timezone_opt(tz.clone()),
+            ),
             _ => Self::Utf8(StringBuilder::with_capacity(capacity, capacity * 32)),
         }
     }
 
     fn append_value_ref(&mut self, val: ValueRef<'_>) -> Result<(), SqliteClientError> {
         match self {
+            Self::Int32(b) => match val {
+                ValueRef::Null => b.append_null(),
+                ValueRef::Integer(i) => {
+                    let v = i32::try_from(i).map_err(|e| {
+                        SqliteClientError::data(format!("integer `{i}` out of Int32 range: {e}"))
+                    })?;
+                    b.append_value(v);
+                }
+                ValueRef::Real(r) => b.append_value(r as i32),
+                ValueRef::Text(t) => {
+                    let s = std::str::from_utf8(t).map_err(|e| {
+                        SqliteClientError::data(format!("invalid UTF-8 for Int32: {e}"))
+                    })?;
+                    let i: i32 = s.trim().parse().map_err(|e| {
+                        SqliteClientError::data(format!("failed to parse Int32 `{s}`: {e}"))
+                    })?;
+                    b.append_value(i);
+                }
+                ValueRef::Blob(_) => b.append_null(),
+            },
             Self::Int64(b) => match val {
                 ValueRef::Null => b.append_null(),
                 ValueRef::Integer(i) => b.append_value(i),
@@ -85,6 +277,21 @@ impl ColumnBuilder {
                         SqliteClientError::data(format!("failed to parse integer `{s}`: {e}"))
                     })?;
                     b.append_value(i);
+                }
+                ValueRef::Blob(_) => b.append_null(),
+            },
+            Self::Float32(b) => match val {
+                ValueRef::Null => b.append_null(),
+                ValueRef::Integer(i) => b.append_value(i as f32),
+                ValueRef::Real(r) => b.append_value(r as f32),
+                ValueRef::Text(t) => {
+                    let s = std::str::from_utf8(t).map_err(|e| {
+                        SqliteClientError::data(format!("invalid UTF-8 for Float32: {e}"))
+                    })?;
+                    let f: f32 = s.trim().parse().map_err(|e| {
+                        SqliteClientError::data(format!("failed to parse Float32 `{s}`: {e}"))
+                    })?;
+                    b.append_value(f);
                 }
                 ValueRef::Blob(_) => b.append_null(),
             },
@@ -136,17 +343,62 @@ impl ColumnBuilder {
                 ValueRef::Integer(i) => b.append_value(i.to_le_bytes()),
                 ValueRef::Real(r) => b.append_value(r.to_le_bytes()),
             },
+            Self::Date32(b) => match val {
+                ValueRef::Null => b.append_null(),
+                ValueRef::Integer(i) => {
+                    let days = i32::try_from(i).map_err(|e| {
+                        SqliteClientError::data(format!("Date32 days `{i}` out of range: {e}"))
+                    })?;
+                    b.append_value(days);
+                }
+                ValueRef::Text(t) => {
+                    let s = std::str::from_utf8(t).map_err(|e| {
+                        SqliteClientError::data(format!("invalid UTF-8 for Date32: {e}"))
+                    })?;
+                    let days = parse_iso_date_days(s).ok_or_else(|| {
+                        SqliteClientError::data(format!("failed to parse Date32 `{s}`"))
+                    })?;
+                    b.append_value(days);
+                }
+                ValueRef::Real(_) | ValueRef::Blob(_) => {
+                    return Err(SqliteClientError::data(
+                        "cannot coerce non-date SQLite value to Date32",
+                    ));
+                }
+            },
+            Self::TimestampMicros(b) => match val {
+                ValueRef::Null => b.append_null(),
+                ValueRef::Integer(i) => b.append_value(i),
+                ValueRef::Text(t) => {
+                    let s = std::str::from_utf8(t).map_err(|e| {
+                        SqliteClientError::data(format!("invalid UTF-8 for Timestamp: {e}"))
+                    })?;
+                    let us = parse_iso_timestamp_micros(s).ok_or_else(|| {
+                        SqliteClientError::data(format!("failed to parse Timestamp `{s}`"))
+                    })?;
+                    b.append_value(us);
+                }
+                ValueRef::Real(_) | ValueRef::Blob(_) => {
+                    return Err(SqliteClientError::data(
+                        "cannot coerce non-timestamp SQLite value to Timestamp",
+                    ));
+                }
+            },
         }
         Ok(())
     }
 
     fn finish(&mut self) -> ArrayRef {
         match self {
+            Self::Int32(b) => Arc::new(b.finish()),
             Self::Int64(b) => Arc::new(b.finish()),
+            Self::Float32(b) => Arc::new(b.finish()),
             Self::Float64(b) => Arc::new(b.finish()),
             Self::Boolean(b) => Arc::new(b.finish()),
             Self::Utf8(b) => Arc::new(b.finish()),
             Self::Binary(b) => Arc::new(b.finish()),
+            Self::Date32(b) => Arc::new(b.finish()),
+            Self::TimestampMicros(b) => Arc::new(b.finish()),
         }
     }
 }
@@ -186,37 +438,56 @@ fn infer_value_data_type(val: ValueRef<'_>) -> Option<DataType> {
     }
 }
 
+fn lookup_schema_hint<'a>(
+    schema_hints: Option<&'a [(String, DataType)]>,
+    name: &str,
+) -> Option<&'a DataType> {
+    schema_hints?
+        .iter()
+        .rfind(|(col, _)| col == name)
+        .map(|(_, dt)| dt)
+}
+
 /// Execute a query and stream its results into a `VTBARROW` shared-memory region.
 pub fn execute_select_to_arrow(
     conn: &rusqlite::Connection,
     sql: &str,
     params: &BoundParams,
     batch_size: usize,
+    schema_hints: Option<&[(String, DataType)]>,
 ) -> Result<ArrowResultPayload, SqliteClientError> {
     let mut stmt = conn
         .prepare(sql)
         .map_err(SqliteClientError::from_rusqlite)?;
-    params.bind_to_stmt(&mut stmt)?;
+    if let Err(err) = params.bind_to_stmt(&mut stmt) {
+        stmt.clear_bindings();
+        return Err(err);
+    }
 
     let col_meta: Vec<(String, Option<DataType>)> = stmt
         .columns()
         .map(|col| {
-            (
-                col.name().to_string(),
-                infer_decl_data_type(col.decl_type()),
-            )
+            let name = col.name().to_string();
+            let resolved_dt = if let Some(hint) = lookup_schema_hint(schema_hints, &name) {
+                Some(ColumnBuilder::normalize_data_type(hint)?)
+            } else {
+                infer_decl_data_type(col.decl_type())
+            };
+            Ok((name, resolved_dt))
         })
-        .collect();
+        .collect::<Result<Vec<_>, SqliteClientError>>()?;
     let col_count = col_meta.len();
     let target_batch_size = if batch_size == 0 { 8192 } else { batch_size };
 
-    let mut rows = stmt.raw_query();
     let mut ipc_buffer = Vec::new();
-    let mut total_rows = 0;
-    let mut current_batch_len = 0;
+    let stream_res: Result<usize, SqliteClientError> = (|| {
+        let mut rows = stmt.raw_query();
+        let mut total_rows = 0;
+        let mut current_batch_len = 0;
 
-    let (schema, mut stream_writer, mut builders) =
-        if let Some(row) = rows.next().map_err(SqliteClientError::from_rusqlite)? {
+        let (schema, mut stream_writer, mut builders) = if let Some(row) =
+            rows.next().map_err(SqliteClientError::from_rusqlite)?
+        {
             let mut fields = Vec::with_capacity(col_count);
             for (idx, (name, decl_dt)) in col_meta.iter().enumerate() {
                 let dt = if let Some(dt) = decl_dt {
@@ -259,31 +530,7 @@ pub fn execute_select_to_arrow(
             (schema, writer, Vec::new())
         };
 
-    if current_batch_len >= target_batch_size && current_batch_len > 0 {
-        let arrays: Vec<ArrayRef> = builders.iter_mut().map(ColumnBuilder::finish).collect();
-        let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).map_err(|e| {
-            SqliteClientError::ShmArrow(format!("failed to construct RecordBatch: {e}"))
-        })?;
-        stream_writer.write(&batch).map_err(|e| {
-            SqliteClientError::ShmArrow(format!("failed to write Arrow RecordBatch: {e}"))
-        })?;
-        current_batch_len = 0;
-        builders = schema
-            .fields()
-            .iter()
-            .map(|f| ColumnBuilder::new(f.data_type(), target_batch_size))
-            .collect();
-    }
-
-    while let Some(row) = rows.next().map_err(SqliteClientError::from_rusqlite)? {
-        for (idx, builder) in builders.iter_mut().enumerate().take(col_count) {
-            let val_ref = row.get_ref(idx).map_err(SqliteClientError::from_rusqlite)?;
-            builder.append_value_ref(val_ref)?;
-        }
-        total_rows += 1;
-        current_batch_len += 1;
-
-        if current_batch_len >= target_batch_size {
+        if current_batch_len >= target_batch_size && current_batch_len > 0 {
             let arrays: Vec<ArrayRef> = builders.iter_mut().map(ColumnBuilder::finish).collect();
             let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).map_err(|e| {
                 SqliteClientError::ShmArrow(format!("failed to construct RecordBatch: {e}"))
@@ -298,26 +545,56 @@ pub fn execute_select_to_arrow(
                 .map(|f| ColumnBuilder::new(f.data_type(), target_batch_size))
                 .collect();
         }
-    }
 
-    if current_batch_len > 0 {
-        let arrays: Vec<ArrayRef> = builders.iter_mut().map(ColumnBuilder::finish).collect();
-        let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).map_err(|e| {
-            SqliteClientError::ShmArrow(format!("failed to construct RecordBatch: {e}"))
-        })?;
-        stream_writer.write(&batch).map_err(|e| {
-            SqliteClientError::ShmArrow(format!("failed to write Arrow RecordBatch: {e}"))
-        })?;
-    } else if total_rows == 0 {
-        let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
-        stream_writer.write(&empty_batch).map_err(|e| {
-            SqliteClientError::ShmArrow(format!("failed to write empty Arrow RecordBatch: {e}"))
-        })?;
-    }
+        while let Some(row) = rows.next().map_err(SqliteClientError::from_rusqlite)? {
+            for (idx, builder) in builders.iter_mut().enumerate().take(col_count) {
+                let val_ref = row.get_ref(idx).map_err(SqliteClientError::from_rusqlite)?;
+                builder.append_value_ref(val_ref)?;
+            }
+            total_rows += 1;
+            current_batch_len += 1;
 
-    stream_writer.finish().map_err(|e| {
-        SqliteClientError::ShmArrow(format!("failed to finalize Arrow IPC stream: {e}"))
-    })?;
+            if current_batch_len >= target_batch_size {
+                let arrays: Vec<ArrayRef> =
+                    builders.iter_mut().map(ColumnBuilder::finish).collect();
+                let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).map_err(|e| {
+                    SqliteClientError::ShmArrow(format!("failed to construct RecordBatch: {e}"))
+                })?;
+                stream_writer.write(&batch).map_err(|e| {
+                    SqliteClientError::ShmArrow(format!("failed to write Arrow RecordBatch: {e}"))
+                })?;
+                current_batch_len = 0;
+                builders = schema
+                    .fields()
+                    .iter()
+                    .map(|f| ColumnBuilder::new(f.data_type(), target_batch_size))
+                    .collect();
+            }
+        }
+
+        if current_batch_len > 0 {
+            let arrays: Vec<ArrayRef> = builders.iter_mut().map(ColumnBuilder::finish).collect();
+            let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).map_err(|e| {
+                SqliteClientError::ShmArrow(format!("failed to construct RecordBatch: {e}"))
+            })?;
+            stream_writer.write(&batch).map_err(|e| {
+                SqliteClientError::ShmArrow(format!("failed to write Arrow RecordBatch: {e}"))
+            })?;
+        } else if total_rows == 0 {
+            let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
+            stream_writer.write(&empty_batch).map_err(|e| {
+                SqliteClientError::ShmArrow(format!("failed to write empty Arrow RecordBatch: {e}"))
+            })?;
+        }
+
+        stream_writer.finish().map_err(|e| {
+            SqliteClientError::ShmArrow(format!("failed to finalize Arrow IPC stream: {e}"))
+        })?;
+
+        Ok(total_rows)
+    })();
+    stmt.clear_bindings();
+    let total_rows = stream_res?;
 
     let shm_name = next_shm_name("/vtb_sqlite", '_');
     let (norm_name, byte_len, region) = write_shm_arrow_region_unregistered(&shm_name, &ipc_buffer)
@@ -863,4 +1140,196 @@ pub fn execute_load_from_arrow(
     }
     let input = decode_arrow_ipc_or_vtbarrow(arrow_ipc_bytes)?;
     execute_load_from_arrow_input(conn, table_name, input, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn decode_payload(payload: ArrowResultPayload) -> (SchemaRef, Vec<RecordBatch>) {
+        match payload {
+            ArrowResultPayload::Shm { region, .. } => {
+                let input = decode_arrow_ipc_or_vtbarrow(unsafe { region.as_slice() })
+                    .expect("decode VTBARROW region");
+                let schema = input.schema();
+                let batches = input
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("collect Arrow batches");
+                (schema, batches)
+            }
+            ArrowResultPayload::Inline { ipc_bytes, .. } => {
+                let input = decode_arrow_ipc_or_vtbarrow(&ipc_bytes).expect("decode inline IPC");
+                let schema = input.schema();
+                let batches = input
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("collect Arrow batches");
+                (schema, batches)
+            }
+        }
+    }
+
+    #[test]
+    fn schema_hints_override_empty_and_all_null_columns() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open memory");
+        conn.execute_batch("CREATE TABLE expr_src (id INTEGER, raw_txt TEXT)")
+            .expect("create table");
+
+        let empty_hints = vec![
+            ("id".to_string(), DataType::Float64),
+            ("null_int".to_string(), DataType::Int64),
+            ("raw_txt".to_string(), DataType::Date32),
+        ];
+        let payload = execute_select_to_arrow(
+            &conn,
+            "SELECT id, NULL AS null_int, raw_txt FROM expr_src",
+            &BoundParams::Empty,
+            8192,
+            Some(&empty_hints),
+        )
+        .expect("empty select with hints");
+        let (schema, batches) = decode_payload(payload);
+        assert_eq!(schema.field(0).data_type(), &DataType::Float64);
+        assert_eq!(schema.field(1).data_type(), &DataType::Int64);
+        assert_eq!(schema.field(2).data_type(), &DataType::Date32);
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 0);
+
+        let tz: Arc<str> = Arc::from("UTC");
+        let null_hints = vec![
+            ("maybe_int".to_string(), DataType::Int64),
+            ("maybe_flag".to_string(), DataType::Boolean),
+            (
+                "maybe_ts".to_string(),
+                DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(&tz))),
+            ),
+        ];
+        let payload = execute_select_to_arrow(
+            &conn,
+            "SELECT NULL AS maybe_int, NULL AS maybe_flag, NULL AS maybe_ts",
+            &BoundParams::Empty,
+            8192,
+            Some(&null_hints),
+        )
+        .expect("all-null select with hints");
+        let (schema, batches) = decode_payload(payload);
+        assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+        assert_eq!(schema.field(1).data_type(), &DataType::Boolean);
+        assert_eq!(
+            schema.field(2).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, Some(tz))
+        );
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 1);
+        assert!(batches[0].column(0).is_null(0));
+        assert!(batches[0].column(1).is_null(0));
+        assert!(batches[0].column(2).is_null(0));
+    }
+
+    #[test]
+    fn schema_hints_coerce_mixed_type_expressions_and_dates() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open memory");
+        conn.execute_batch(
+            "CREATE TABLE mixed (idx INTEGER PRIMARY KEY, val, dt TEXT, ts TEXT);
+             INSERT INTO mixed VALUES (1, NULL, NULL, NULL);
+             INSERT INTO mixed VALUES (2, '42', '2026-01-15', '2026-01-15T12:30:45.125000Z');
+             INSERT INTO mixed VALUES (3, 7, '1970-01-01', '1970-01-01 00:00:01');
+             INSERT INTO mixed VALUES (4, 3.0, '2024-02-29', '2024-02-29T23:59:59+02:00');",
+        )
+        .expect("seed mixed");
+
+        let hints = vec![
+            ("mixed_num".to_string(), DataType::Int64),
+            ("dt".to_string(), DataType::Date32),
+            (
+                "ts".to_string(),
+                DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+            ),
+        ];
+        let payload = execute_select_to_arrow(
+            &conn,
+            "SELECT CASE WHEN idx = 1 THEN NULL ELSE val END AS mixed_num, dt, ts FROM mixed ORDER BY idx",
+            &BoundParams::Empty,
+            8192,
+            Some(&hints),
+        )
+        .expect("mixed select with hints");
+        let (schema, batches) = decode_payload(payload);
+        assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+        assert_eq!(schema.field(1).data_type(), &DataType::Date32);
+        assert_eq!(
+            schema.field(2).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")))
+        );
+
+        let batch = &batches[0];
+        let nums = batch.column(0).as_primitive::<Int64Type>();
+        assert!(nums.is_null(0));
+        assert_eq!(nums.value(1), 42);
+        assert_eq!(nums.value(2), 7);
+        assert_eq!(nums.value(3), 3);
+
+        let dates = batch.column(1).as_primitive::<Date32Type>();
+        assert!(dates.is_null(0));
+        assert_eq!(dates.value(1), days_from_civil(2026, 1, 15));
+        assert_eq!(dates.value(2), 0);
+        assert_eq!(dates.value(3), days_from_civil(2024, 2, 29));
+
+        let timestamps = batch.column(2).as_primitive::<TimestampMicrosecondType>();
+        assert!(timestamps.is_null(0));
+        assert_eq!(
+            timestamps.value(1),
+            i64::from(days_from_civil(2026, 1, 15)) * 86_400_000_000
+                + (12 * 3_600 + 30 * 60 + 45) * 1_000_000
+                + 125_000
+        );
+        assert_eq!(timestamps.value(2), 1_000_000);
+        assert_eq!(
+            timestamps.value(3),
+            i64::from(days_from_civil(2024, 2, 29)) * 86_400_000_000
+                + (21 * 3_600 + 59 * 60 + 59) * 1_000_000
+        );
+    }
+
+    #[test]
+    fn execute_select_to_arrow_rejects_unsupported_hint_and_resets_on_interrupt() {
+        let mut conn = rusqlite::Connection::open_in_memory().expect("open memory");
+        let bad_hints = vec![("v".to_string(), DataType::Null)];
+        let err = execute_select_to_arrow(
+            &conn,
+            "SELECT 1 AS v",
+            &BoundParams::Empty,
+            8192,
+            Some(&bad_hints),
+        )
+        .expect_err("unsupported hint type must fail");
+        assert!(matches!(err, SqliteClientError::InvalidInput(_)));
+
+        let should_interrupt = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&should_interrupt);
+        conn.progress_handler(1, Some(move || flag.load(Ordering::Relaxed)))
+            .expect("register progress handler");
+        let interrupted = execute_select_to_arrow(
+            &conn,
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT x FROM c",
+            &BoundParams::Empty,
+            8192,
+            None,
+        )
+        .expect_err("progress handler must interrupt Arrow query");
+        assert!(matches!(
+            interrupted,
+            SqliteClientError::Operational { code: Some(9), .. }
+        ));
+
+        should_interrupt.store(false, Ordering::Relaxed);
+        conn.progress_handler(0, None::<fn() -> bool>)
+            .expect("clear progress handler");
+
+        let payload =
+            execute_select_to_arrow(&conn, "SELECT 7 AS v", &BoundParams::Empty, 8192, None)
+                .expect("subsequent Arrow query after interrupt succeeds");
+        let (_, batches) = decode_payload(payload);
+        assert_eq!(batches[0].column(0).as_primitive::<Int64Type>().value(0), 7);
+    }
 }

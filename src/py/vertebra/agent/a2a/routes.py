@@ -82,7 +82,7 @@ class A2AHttpHandler:
         )
         self._rest_prefix = (
             None
-            if bindings is None or bindings.http_json_path is None
+            if not self.config.enable_rest or bindings is None or bindings.http_json_path is None
             else (self._route_path(bindings.http_json_path).rstrip("/"))
         )
         self._rest_lead = self._rest_prefix + "/" if self._rest_prefix is not None else None

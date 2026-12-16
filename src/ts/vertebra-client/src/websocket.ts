@@ -42,6 +42,9 @@ export interface WebSocketClientOptions {
   /** Bound ticket acquisition and the upgrade together. Managed connections default to 30 seconds. */
   connectTimeoutMs?: number;
   onConnectionChange?: (connected: boolean) => void;
+  onError?: (error: unknown) => void;
+  onClose?: (event: { code: number; reason: string }) => void;
+  onReconnectExhausted?: () => void;
   /** Enable binary frame mode instead of the JSON PubSub protocol. */
   onBinaryMessage?: (frame: WebSocketBinaryFrame) => void;
   /** Build the binary-mode liveness probe, sent each quiet heartbeat interval. The server must answer it. */
@@ -180,9 +183,9 @@ export class WebSocketClient {
     };
   }
 
-  /** Publish `data` to `topic` with an optional `idempotencyKey`. */
-  publish<T = unknown>(topic: string, data: T, idempotencyKey?: string): void {
-    this.sendFrame({
+  /** Publish `data` to `topic` with an optional `idempotencyKey`. Return `false` when disconnected or in binary mode. */
+  publish<T = unknown>(topic: string, data: T, idempotencyKey?: string): boolean {
+    return this.sendFrame({
       type: "publish",
       topic,
       channel: topic,
@@ -210,12 +213,16 @@ export class WebSocketClient {
           if (socket) this.attachSocket(attempt, socket);
           else this.endAttempt(attempt);
         })
-        .catch(() => this.failAttempt(attempt));
+        .catch((error: unknown) => {
+          if (this.attempt === attempt) this.options.onError?.(error);
+          this.failAttempt(attempt);
+        });
       return;
     }
     try {
       this.attachSocket(attempt, this.openBrowserSocket(this.options.protocols));
-    } catch {
+    } catch (error) {
+      this.options.onError?.(error);
       this.failAttempt(attempt);
     }
   }
@@ -245,14 +252,26 @@ export class WebSocketClient {
     if (this.options.getAuthTicket) {
       const ticket = await this.options.getAuthTicket(signal);
       signal.throwIfAborted();
-      if (typeof ticket !== "string" || !/^[A-Za-z0-9_-]{1,512}$/.test(ticket)) return null;
+      if (ticket === null) return null;
+      if (typeof ticket !== "string" || !/^[A-Za-z0-9_-]{1,512}$/.test(ticket)) {
+        if (this.attempt === attempt) {
+          this.options.onError?.(new TypeError("Invalid WebSocket auth ticket format"));
+        }
+        return null;
+      }
       const accepted = applicationProtocols(protocols);
       if (!accepted.includes(LIVESTATE_SUBPROTOCOL)) accepted.push(LIVESTATE_SUBPROTOCOL);
       protocols = [...accepted, `${TICKET_SUBPROTOCOL_PREFIX}${ticket}`];
     } else if (this.options.getAccessToken) {
       const token = await this.options.getAccessToken(signal);
       signal.throwIfAborted();
-      if (!token || !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) return null;
+      if (token === null) return null;
+      if (typeof token !== "string" || !token || !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) {
+        if (this.attempt === attempt) {
+          this.options.onError?.(new TypeError("Invalid WebSocket access token format"));
+        }
+        return null;
+      }
       headers.Authorization = `Bearer ${token}`;
     }
     if (this.options.connectSocket) {
@@ -304,9 +323,7 @@ export class WebSocketClient {
       this.lastInboundAt = Date.now();
       if (this.heartbeatTimeoutTimer !== null) this.resetHeartbeatTimeout(attempt);
       if (this.options.onBinaryMessage) {
-        if (event.data instanceof ArrayBuffer || ArrayBuffer.isView(event.data)) {
-          this.options.onBinaryMessage(event.data);
-        }
+        this.handleBinaryFrame(attempt, event.data);
       } else {
         this.handleIncomingMessage(event.data);
       }
@@ -317,11 +334,49 @@ export class WebSocketClient {
         this.options.onBinaryMessage ||
         this.options.getAuthTicket ||
         this.options.connectSocket;
-      if (this.endAttempt(attempt) && event.code !== 1000 && reconnect) this.scheduleReconnect();
+      if (
+        this.endAttempt(attempt, undefined, { code: event.code, reason: event.reason ?? "" }) &&
+        event.code !== 1000 &&
+        reconnect
+      ) {
+        this.scheduleReconnect();
+      }
     };
-    socket.onerror = null;
+    socket.onerror = (event) => {
+      if (this.attempt !== attempt) return;
+      this.options.onError?.(event);
+      this.failAttempt(attempt);
+    };
     if (socket.readyState === OPEN) onOpen();
     else if (socket.readyState === CLOSED) this.failAttempt(attempt);
+  }
+
+  private handleBinaryFrame(attempt: ConnectionAttempt, data: unknown): void {
+    const onBinaryMessage = this.options.onBinaryMessage;
+    if (!onBinaryMessage) return;
+    if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+      try {
+        onBinaryMessage(data);
+      } catch (error) {
+        this.options.onError?.(error);
+      }
+      return;
+    }
+    if (typeof Blob !== "undefined" && data instanceof Blob) {
+      void data.arrayBuffer().then(
+        (buffer) => {
+          if (this.attempt !== attempt || !this.connected) return;
+          try {
+            onBinaryMessage(buffer);
+          } catch (error) {
+            this.options.onError?.(error);
+          }
+        },
+        (error: unknown) => {
+          this.options.onError?.(error);
+        },
+      );
+    }
   }
 
   private clearTimeout(attempt: ConnectionAttempt): void {
@@ -331,7 +386,11 @@ export class WebSocketClient {
     }
   }
 
-  private endAttempt(attempt: ConnectionAttempt, closeCode?: number): boolean {
+  private endAttempt(
+    attempt: ConnectionAttempt,
+    closeCode?: number,
+    closeEvent?: { code: number; reason: string },
+  ): boolean {
     if (this.attempt !== attempt) return false;
     this.attempt = null;
     this.clearTimeout(attempt);
@@ -351,6 +410,11 @@ export class WebSocketClient {
     }
     attempt.controller.abort();
     if (wasConnected) this.options.onConnectionChange?.(false);
+    if (closeEvent) {
+      this.options.onClose?.(closeEvent);
+    } else if (socket && closeCode !== undefined) {
+      this.options.onClose?.({ code: closeCode, reason: "" });
+    }
     return true;
   }
 
@@ -364,6 +428,9 @@ export class WebSocketClient {
       this.reconnectPending = false;
       this.connect();
     });
+    if (!this.reconnectPending) {
+      this.options.onReconnectExhausted?.();
+    }
   }
 
   private sendSubscribeFrame(topic: string): void {
@@ -376,10 +443,12 @@ export class WebSocketClient {
     });
   }
 
-  private sendFrame(frame: PubSubWireFrame): void {
-    if (this.connected && this.ws?.readyState === OPEN && !this.options.onBinaryMessage) {
-      this.ws.send(JSON.stringify(frame));
+  private sendFrame(frame: PubSubWireFrame): boolean {
+    if (!this.connected || this.ws?.readyState !== OPEN || this.options.onBinaryMessage) {
+      return false;
     }
+    this.ws.send(JSON.stringify(frame));
+    return true;
   }
 
   private handleIncomingMessage(raw: unknown): void {
@@ -414,7 +483,11 @@ export class WebSocketClient {
       this.lastEventIds.set(topic, String(frame.eventId));
     }
     for (const cb of callbacks) {
-      cb(frame.data, frame);
+      try {
+        cb(frame.data, frame);
+      } catch (error) {
+        this.options.onError?.(error);
+      }
     }
   }
 

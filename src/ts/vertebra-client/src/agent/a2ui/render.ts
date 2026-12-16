@@ -1,3 +1,4 @@
+import { isSingleSlashRelative } from "../../internal/url";
 import { rpcObject } from "../json";
 import { resolveA2UIBinding } from "./pointer";
 import {
@@ -105,7 +106,7 @@ function sanitizeUrl(raw: unknown): string | null {
   if (!trimmed) {
     return null;
   }
-  if (trimmed.startsWith("/") || trimmed.startsWith("#")) {
+  if (isSingleSlashRelative(trimmed) || trimmed.startsWith("#")) {
     return trimmed;
   }
   try {

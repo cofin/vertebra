@@ -381,10 +381,11 @@ function createHeaderTrust(
   manifestBase: URL | null,
   trustedOrigins: readonly string[] | undefined,
 ): (endpoint: URL) => boolean {
-  if (manifestBase === null) {
-    return () => true;
+  const trusted = new Set<string>();
+  const baseOrigin = manifestBase?.origin ?? getGlobalLocationOrigin()?.origin;
+  if (baseOrigin !== undefined) {
+    trusted.add(baseOrigin);
   }
-  const trusted = new Set([manifestBase.origin]);
   for (const origin of trustedOrigins ?? []) {
     const parsed = parseHttpUrl(origin);
     if (parsed !== null) {

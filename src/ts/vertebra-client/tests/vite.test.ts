@@ -3,7 +3,7 @@ import vm from "node:vm";
 import type { Plugin, ViteDevServer } from "vite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type RouteRegistry, routeUrl, wsUrl } from "../src/router";
-import { type VitePluginOptions, vitePlugin } from "../src/vite/index";
+import { generateManifestTypes, type VitePluginOptions, vitePlugin } from "../src/vite/index";
 import { jsonResponse } from "./helpers";
 
 function evaluateEmittedModule(code: string): {
@@ -238,5 +238,87 @@ describe("Vite plugin adapter", () => {
     }
 
     httpServer.emit("close");
+  });
+
+  it("generates TypeScript declaration modules with route and websocket helper types", () => {
+    const populatedDts = generateManifestTypes(
+      {
+        routes: {
+          "users.get": { method: "GET", route: "/users/{id}" },
+        },
+        websocketRoutes: {
+          chat: { route: "/ws/chat/{room}" },
+        },
+      },
+      "virtual:custom-types",
+    );
+
+    expect(populatedDts).toContain('declare module "virtual:custom-types"');
+    expect(populatedDts).toContain('readonly "users.get": { readonly method: "GET"; readonly path: "/users/{id}" };');
+    expect(populatedDts).toContain('readonly "chat": { readonly method: "WS"; readonly path: "/ws/chat/{room}" };');
+    expect(populatedDts).toContain("export type VertebraRouteName = keyof typeof routes;");
+    expect(populatedDts).toContain("export type VertebraWebSocketRouteName = keyof typeof websocketRoutes;");
+
+    const emptyDts = generateManifestTypes({});
+    expect(emptyDts).toContain('declare module "virtual:vertebra-types"');
+    expect(emptyDts).toContain("Readonly<Record<never, { readonly method: string; readonly path: string }>>");
+  });
+
+  it("invalidates virtual module and emits HMR update when recovering after an initial load failure", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    const mockFetch = vi.mocked(fetch);
+    mockFetch
+      .mockRejectedValueOnce(new TypeError("connect ECONNREFUSED"))
+      .mockResolvedValueOnce(new Response("v1", { status: 200 }));
+
+    const fakeMod = { id: "\0virtual:vertebra-types" };
+    const getModuleById = vi.fn().mockReturnValue(fakeMod);
+    const invalidateModule = vi.fn();
+    const wsSend = vi.fn();
+    const httpServer = new EventEmitter();
+
+    const fakeServer = {
+      moduleGraph: { getModuleById, invalidateModule },
+      ws: { send: wsSend },
+      httpServer,
+    } as unknown as ViteDevServer;
+
+    const plugin = vitePlugin({ serverUrl: "http://localhost:8000", hmr: true, pollIntervalMs: 250 });
+    callPluginHook(plugin.configureServer as Plugin["configureServer"], {}, fakeServer);
+
+    const fallbackCode = await callPluginHook(plugin.load as Plugin["load"], {}, "\0virtual:vertebra-types", {
+      attributes: {},
+      rawId: "\0virtual:vertebra-types",
+    });
+    expect(evaluateEmittedModule(fallbackCode as string).routes).toEqual({});
+
+    await vi.advanceTimersByTimeAsync(250);
+    await vi.waitFor(() => expect(wsSend).toHaveBeenCalledTimes(1));
+
+    expect(getModuleById).toHaveBeenCalledWith("\0virtual:vertebra-types");
+    expect(invalidateModule).toHaveBeenCalledWith(fakeMod);
+    expect(wsSend).toHaveBeenCalledWith({
+      type: "custom",
+      event: "vertebra:types-update",
+      data: { version: "v1" },
+    });
+
+    httpServer.emit("close");
+  });
+
+  it("rejects load() when failOnError is true and manifest fetch fails", async () => {
+    const mockFetch = vi.mocked(fetch);
+    mockFetch.mockResolvedValueOnce(new Response("Service Unavailable", { status: 503 }));
+
+    const plugin = vitePlugin({ serverUrl: "http://localhost:8000", failOnError: true });
+
+    await expect(
+      callPluginHook(plugin.load as Plugin["load"], {}, "\0virtual:vertebra-types", {
+        attributes: {},
+        rawId: "\0virtual:vertebra-types",
+      }),
+    ).rejects.toThrow("Server returned 503");
   });
 });

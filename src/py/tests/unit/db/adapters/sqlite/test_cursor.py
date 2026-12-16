@@ -1217,3 +1217,86 @@ def test_sync_client_row_lists_have_exact_length(row_count: int) -> None:
         assert all(list(row) == ["id", "label"] for row in dicts)
     finally:
         client.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("uri", "table_name"),
+    [
+        pytest.param("file:mem_shared_py?mode=memory&cache=shared", "shared_py_named", id="named_file_uri"),
+        pytest.param("?mode=memory&cache=shared", "shared_py_bare", id="bare_query_uri"),
+        pytest.param("file::memory:?cache=shared", "shared_py_colon", id="colon_memory_uri"),
+    ],
+)
+async def test_sqlite_shared_in_memory_uri_shares_tables_across_clients(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    uri: str,
+    table_name: str,
+) -> None:
+    """Share tables across independent sync and async native clients on shared in-memory URIs without creating files."""
+    monkeypatch.chdir(tmp_path)
+    sync_a = SyncSQLiteClient(uri, wal_mode=True, max_readers=4)
+    async_b = AsyncSQLiteClient(uri, wal_mode=True, max_readers=4)
+    try:
+        assert sync_a.fetch_value("PRAGMA journal_mode") == "memory"
+        sync_a.execute(f"CREATE TABLE IF NOT EXISTS {table_name} (id INTEGER PRIMARY KEY, label TEXT)")
+        sync_a.execute(f"DELETE FROM {table_name}")
+        sync_a.execute(f"INSERT INTO {table_name} VALUES (?, ?)", (1, "alpha"))
+
+        rows_b, _ = await async_b.fetch_rows(f"SELECT id, label FROM {table_name} ORDER BY id")
+        assert rows_b == [(1, "alpha")]
+
+        await async_b.execute(f"INSERT INTO {table_name} VALUES (?, ?)", (2, "beta"))
+        rows_a, _ = sync_a.fetch_rows(f"SELECT id, label FROM {table_name} ORDER BY id")
+        assert rows_a == [(1, "alpha"), (2, "beta")]
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        await async_b.close()
+        sync_a.close()
+
+
+@pytest.mark.anyio
+async def test_async_cursor_cancelled_parameterized_fetch_reuses_clean_statement() -> None:
+    """Reset cached statement bindings and cursor state when an awaited parameterized fetch is cancelled."""
+    client = await _seeded_async_cursor_client()
+    sql = (
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < COALESCE(?3, 1)) "
+        "SELECT ?1 AS a, ?2 AS b, x FROM c"
+    )
+    try:
+        cursor = client.cursor()
+        started = asyncio.Event()
+
+        async def _run_endless() -> Any:
+            started.set()
+            return await cursor.execute(sql, (111, 222, 10_000_000))
+
+        task = asyncio.create_task(_run_endless())
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cursor.description is None
+        assert cursor.rowcount == -1
+
+        await asyncio.wait_for(cursor.execute(sql), 5.0)
+        assert await cursor.fetchall() == [(None, None, 1)]
+
+        started_fetch = asyncio.Event()
+
+        async def _run_fetch_rows() -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+            started_fetch.set()
+            return await client.fetch_rows(sql, (333, 444, 10_000_000))
+
+        fetch_task = asyncio.create_task(_run_fetch_rows())
+        await asyncio.wait_for(started_fetch.wait(), timeout=5.0)
+        fetch_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await fetch_task
+
+        rows, cols = await asyncio.wait_for(client.fetch_rows(sql), 5.0)
+        assert cols == ("a", "b", "x")
+        assert rows == [(None, None, 1)]
+    finally:
+        await client.close()

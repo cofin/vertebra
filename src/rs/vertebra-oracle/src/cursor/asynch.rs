@@ -140,20 +140,23 @@ impl AsyncOracleCursor {
     }
 
     #[pyo3(
-        signature = (sql, params = None, *, out_binds = None),
-        text_signature = "($self, sql, params=(), *, out_binds=None)"
+        signature = (sql, params = None, *, out_binds = None, suspend_on_success = false),
+        text_signature = "($self, sql, params=(), *, out_binds=None, suspend_on_success=False)"
     )]
     pub fn execute(
         slf: &Bound<'_, Self>,
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
         out_binds: Option<&Bound<'_, PyAny>>,
+        suspend_on_success: bool,
     ) -> PyResult<TaskAwaitable> {
         let py = slf.py();
         let this = slf.get();
         this.core.begin_statement(py)?;
         let guard = this.acquire_guard(py)?;
-        let prepared = this.core.prepare_execute(py, sql, params, out_binds)?;
+        let prepared = this
+            .core
+            .prepare_execute(py, sql, params, out_binds, suspend_on_success)?;
         let cursor_obj = slf.clone().into_any().unbind();
         this.spawn_reply_task(py, guard, prepared, move |_py, _out_binds| Ok(cursor_obj))
     }

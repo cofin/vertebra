@@ -12,22 +12,34 @@ import uuid
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
 from contextlib import aclosing
-from typing import Any, Literal
+from typing import Any, Final, Literal
 from urllib.parse import quote
 
 import msgspec
 
 from vertebra.agent.agents import AgentMessage
-from vertebra.agent.core.context import AgentContext
+from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.schema import ToolCall
 from vertebra.agent.core.sse import SseFrame, SseStreamBroker
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, resolve_stream_broker
 from vertebra.agent.core.stream_host import StreamHostMixin
-from vertebra.agent.runtime import AgentRuntime, AgentStreamFrame, TurnRequest, TurnResponse
+from vertebra.agent.runtime import (
+    GENERATION_OPTIONS_CONTEXT_KEY,
+    AgentRuntime,
+    AgentStreamFrame,
+    GenerationOptions,
+    TurnRequest,
+    TurnResponse,
+)
 from vertebra.agent.sessions import ANONYMOUS_OWNER, AgentSessionStore, MemorySessionStore
+from vertebra.cache import AsyncCacheStore, SyncCacheStore
+from vertebra.cache.keys import resolve_relative_key_prefix
+from vertebra.framework.queues.base import TaskDef
+from vertebra.framework.queues.service import QueueService
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.validation import FrozenDict
 
 __all__ = [
     "AgentChatController",
@@ -42,6 +54,7 @@ __all__ = [
 
 _TERMINAL_EVENTS = frozenset({"done", "error", "confirmation_required"})
 _PRIVATE_MESSAGE_FIELDS = ("provider_replay", "pending_agent", "pending_confirmation", "pending_approvals")
+_TURN_OWNER_KEY_PREFIX: Final = "vtb:agent:turn_owner:"
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -133,13 +146,17 @@ class AgentChatController(StreamHostMixin):
         base_path: str = "/agent",
         queue_service: Any = None,
         stream_broker: SseStreamBroker | None = None,
+        cache_store: SyncCacheStore | AsyncCacheStore | None = None,
+        turn_task_name: str = "vertebra.agent.turn",
         allow_client_dynamic_context: bool = False,
     ) -> None:
         self.runtime = runtime
         self.session_store = session_store if session_store is not None else MemorySessionStore()
         self.base_path = base_path.rstrip("/")
         self.queue_service = queue_service
+        self.turn_task_name = turn_task_name
         self.allow_client_dynamic_context = bool(allow_client_dynamic_context)
+        self._cache_store = cache_store
         self._configured_broker = stream_broker
         self._resolved_broker: SseStreamBroker | None = None
         self._native_mount = False
@@ -147,6 +164,8 @@ class AgentChatController(StreamHostMixin):
         self._queued_turns: dict[str, _QueuedTurn] = {}
         self._expiring_turns: deque[tuple[float, str]] = deque()
         self._background_tasks: set[asyncio.Task[None]] = set()
+        if isinstance(queue_service, QueueService) and self.turn_task_name not in queue_service.registered_tasks:
+            queue_service.register(TaskDef(name=self.turn_task_name, fn=self.execute_queued_turn, lane="agent"))
 
     @property
     def stream_broker(self) -> SseStreamBroker:
@@ -157,10 +176,12 @@ class AgentChatController(StreamHostMixin):
         """
         broker = self._resolved_broker
         if broker is None:
+            sync_cache = self._cache_store if isinstance(self._cache_store, SyncCacheStore) else None
             broker = self._resolved_broker = resolve_stream_broker(
                 self._configured_broker,
                 namespace="turn",
                 native_mount=self._native_mount and not self._python_streams,
+                cache_store=sync_cache,
             )
         return broker
 
@@ -220,56 +241,87 @@ class AgentChatController(StreamHostMixin):
         *,
         context: AgentContext | None = None,
     ) -> QueuedTurnTicket:
-        """Start a process-local background turn and return its stream ticket."""
+        """Enqueue a background turn through ``queue_service`` or a local task and return its stream ticket."""
         context = context or AgentContext.current()
         owner = self._resolve_owner(context)
         session_id = request.session_id or f"sess_{uuid.uuid4().hex[:12]}"
         turn_id = f"turn_{uuid.uuid4().hex[:12]}"
         self._prune_streams()
-        queued = _QueuedTurn(owner=owner)
-        self._queued_turns[turn_id] = queued
         broker = self.stream_broker
-        broker.open_topic(turn_id, owner_id=owner)
 
-        async def _background_task() -> None:
-            frame_idx = 0
+        if self.queue_service is not None:
+            owner_store = self._resolve_turn_owner_store(broker)
+            shared_broker = self._is_shared_stream_broker(broker)
+            if owner_store is not None:
+                await self._store_turn_owner(owner_store, turn_id, owner)
+            if owner_store is None or not shared_broker:
+                self._queued_turns[turn_id] = _QueuedTurn(owner=owner)
+                broker.open_topic(turn_id, owner_id=owner)
+            elif isinstance(broker, HubStreamBroker):
+                broker.open_topic(turn_id, owner_id=owner)
+
+            payload: dict[str, Any] = {
+                "turn_id": turn_id,
+                "session_id": session_id,
+                "owner": owner,
+                "request": msgspec.to_builtins(request),
+                "context": _serialize_context(context),
+            }
             try:
-                async with aclosing(
-                    self._stream_turn(request, owner, session_id, turn_id=turn_id, context=context)
-                ) as frames:
-                    async for frame in frames:
-                        frame_idx += 1
-                        terminal = frame.event in _TERMINAL_EVENTS
-                        if terminal:
-                            queued.terminal = frame
-                        broker.publish(turn_id, frame, terminal=terminal)
-            except (Exception, asyncio.CancelledError) as exc:
-                if queued.terminal is None:
-                    queued.terminal = AgentStreamFrame(
-                        turn_id=turn_id,
-                        event_type="error",
-                        agent_name=request.agent_name or "",
-                        text="Agent turn was cancelled"
-                        if isinstance(exc, asyncio.CancelledError)
-                        else "Agent turn failed",
-                    ).to_sse_frame(str(frame_idx + 1))
-                    broker.publish(turn_id, queued.terminal, terminal=True)
-                if isinstance(exc, asyncio.CancelledError):
-                    raise
-                _LOGGER.warning("Agent turn %s failed (%s)", turn_id, type(exc).__name__)
-            finally:
-                if self._replay_ttl_seconds is not None:
-                    queued.expires_at = time.monotonic() + self._replay_ttl_seconds
-                    self._expiring_turns.append((queued.expires_at, turn_id))
+                await self.queue_service.enqueue(self.turn_task_name, payload=payload)
+            except BaseException:
+                self._queued_turns.pop(turn_id, None)
+                if owner_store is not None:
+                    await self._delete_turn_owner(owner_store, turn_id)
+                raise
+        else:
+            queued = _QueuedTurn(owner=owner)
+            self._queued_turns[turn_id] = queued
+            broker.open_topic(turn_id, owner_id=owner)
 
-        task = asyncio.create_task(_background_task())
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+            async def _background_task() -> None:
+                await self._run_turn_to_broker(
+                    request,
+                    owner,
+                    session_id,
+                    turn_id=turn_id,
+                    context=context,
+                    queued=queued,
+                )
+
+            task = asyncio.create_task(_background_task())
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
 
         return QueuedTurnTicket(
             turn_id=turn_id,
             session_id=session_id,
             stream_url=f"{self.base_path}/turns/{turn_id}/stream",
+        )
+
+    async def execute_queued_turn(self, payload: Mapping[str, Any] | bytes | str) -> None:
+        """Execute a serialized queued turn payload and publish its SSE frames to the stream broker."""
+        raw = decode_json(payload) if isinstance(payload, (bytes, str)) else payload
+        if not isinstance(raw, Mapping):
+            raise ValueError("Queued turn payload must be a mapping or JSON object")
+        turn_id = str(raw["turn_id"])
+        session_id = str(raw["session_id"])
+        request = msgspec.convert(raw["request"], ChatRequest)
+        context = _deserialize_context(raw.get("context"))
+        owner = str(raw.get("owner") or self._resolve_owner(context))
+        self._prune_streams()
+        queued = self._queued_turns.get(turn_id)
+        if queued is None:
+            queued = _QueuedTurn(owner=owner)
+            self._queued_turns[turn_id] = queued
+        self.stream_broker.open_topic(turn_id, owner_id=owner)
+        await self._run_turn_to_broker(
+            request,
+            owner,
+            session_id,
+            turn_id=turn_id,
+            context=context,
+            queued=queued,
         )
 
     async def get_turn_stream(
@@ -286,10 +338,21 @@ class AgentChatController(StreamHostMixin):
         """
         self._prune_streams()
         owner = self._resolve_owner(context)
+        broker = self.stream_broker
         queued = self._queued_turns.get(turn_id)
-        if queued is None or queued.owner != owner:
-            raise SessionNotFoundError(f"Turn '{turn_id}' not found")
-        return await self.stream_broker.attach_async(
+        if queued is not None:
+            if queued.owner != owner:
+                raise SessionNotFoundError(f"Turn '{turn_id}' not found")
+        else:
+            if self.queue_service is None or not self._is_shared_stream_broker(broker):
+                raise SessionNotFoundError(f"Turn '{turn_id}' not found")
+            owner_store = self._resolve_turn_owner_store(broker)
+            if owner_store is None:
+                raise SessionNotFoundError(f"Turn '{turn_id}' not found")
+            stored_owner = await self._load_turn_owner(owner_store, turn_id)
+            if stored_owner is None or stored_owner != owner:
+                raise SessionNotFoundError(f"Turn '{turn_id}' not found")
+        return await broker.attach_async(
             turn_id,
             owner_id=owner,
             replay="cursor" if last_event_id else "retained",
@@ -508,6 +571,111 @@ class AgentChatController(StreamHostMixin):
         if terminal is not None:
             yield terminal
 
+    async def _run_turn_to_broker(
+        self,
+        request: ChatRequest,
+        owner: str,
+        session_id: str,
+        *,
+        turn_id: str,
+        context: AgentContext | None,
+        queued: "_QueuedTurn",
+    ) -> None:
+        broker = self.stream_broker
+        frame_idx = 0
+        try:
+            async with aclosing(
+                self._stream_turn(request, owner, session_id, turn_id=turn_id, context=context)
+            ) as frames:
+                async for frame in frames:
+                    frame_idx += 1
+                    terminal = frame.event in _TERMINAL_EVENTS
+                    if terminal:
+                        queued.terminal = frame
+                    broker.publish(turn_id, frame, terminal=terminal)
+        except (Exception, asyncio.CancelledError) as exc:
+            if queued.terminal is None:
+                queued.terminal = AgentStreamFrame(
+                    turn_id=turn_id,
+                    event_type="error",
+                    agent_name=request.agent_name or "",
+                    text="Agent turn was cancelled" if isinstance(exc, asyncio.CancelledError) else "Agent turn failed",
+                ).to_sse_frame(str(frame_idx + 1))
+                broker.publish(turn_id, queued.terminal, terminal=True)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            _LOGGER.warning("Agent turn %s failed (%s)", turn_id, type(exc).__name__)
+        finally:
+            if self._replay_ttl_seconds is not None:
+                queued.expires_at = time.monotonic() + self._replay_ttl_seconds
+                self._expiring_turns.append((queued.expires_at, turn_id))
+
+    def _resolve_turn_owner_store(self, broker: SseStreamBroker) -> SyncCacheStore | AsyncCacheStore | None:
+        if self._cache_store is not None:
+            return self._cache_store
+        if isinstance(broker, CacheSseStreamBroker):
+            return broker._store
+        if isinstance(broker, HubStreamBroker) and broker.shared_store is not None:
+            return broker.shared_store
+        return None
+
+    def _is_shared_stream_broker(self, broker: SseStreamBroker) -> bool:
+        return isinstance(broker, CacheSseStreamBroker) or (
+            isinstance(broker, HubStreamBroker) and (broker.shared_store is not None or self._cache_store is not None)
+        )
+
+    @staticmethod
+    def _turn_owner_key(store: SyncCacheStore | AsyncCacheStore, turn_id: str) -> str:
+        prefix = resolve_relative_key_prefix(store, _TURN_OWNER_KEY_PREFIX, owns_store=False)
+        return f"{prefix}{turn_id}"
+
+    async def _store_turn_owner(
+        self,
+        store: SyncCacheStore | AsyncCacheStore,
+        turn_id: str,
+        owner: str,
+    ) -> None:
+        key = self._turn_owner_key(store, turn_id)
+        value = owner.encode("utf-8")
+        ttl = self._replay_ttl_seconds
+        if isinstance(store, AsyncCacheStore):
+            await store.set(key, value, ttl=ttl)
+            return
+        if store.scheme in ("memory", "shm"):
+            store.set(key, value, ttl=ttl)
+            return
+        await asyncio.to_thread(store.set, key, value, ttl=ttl)
+
+    async def _delete_turn_owner(
+        self,
+        store: SyncCacheStore | AsyncCacheStore,
+        turn_id: str,
+    ) -> None:
+        key = self._turn_owner_key(store, turn_id)
+        if isinstance(store, AsyncCacheStore):
+            await store.delete(key)
+            return
+        if store.scheme in ("memory", "shm"):
+            store.delete(key)
+            return
+        await asyncio.to_thread(store.delete, key)
+
+    async def _load_turn_owner(
+        self,
+        store: SyncCacheStore | AsyncCacheStore,
+        turn_id: str,
+    ) -> str | None:
+        key = self._turn_owner_key(store, turn_id)
+        if isinstance(store, AsyncCacheStore):
+            raw = await store.get(key)
+        elif store.scheme in ("memory", "shm"):
+            raw = store.get(key)
+        else:
+            raw = await asyncio.to_thread(store.get, key)
+        if raw is None:
+            return None
+        return raw.decode("utf-8")
+
     def _prune_streams(self) -> None:
         """Close finished turn streams whose replay window has passed, oldest deadline first."""
         expiring = self._expiring_turns
@@ -526,6 +694,50 @@ class AgentChatController(StreamHostMixin):
             if owner:
                 return owner
         return ANONYMOUS_OWNER
+
+
+def _serialize_context(context: AgentContext | None) -> dict[str, Any] | None:
+    if context is None:
+        return None
+    data: dict[str, Any] = {
+        "identity": msgspec.to_builtins(context.identity),
+        "session_id": context.session_id,
+        "turn_id": context.turn_id,
+    }
+    if context.metadata:
+        data["metadata"] = msgspec.to_builtins(context.metadata)
+    if context.meta is not None:
+        data["meta"] = msgspec.to_builtins(dict(context.meta))
+    return data
+
+
+def _deserialize_context(raw: Any) -> AgentContext | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError("Queued turn context must be a mapping when provided")
+    raw_identity = raw.get("identity")
+    identity = msgspec.convert(raw_identity, CallerIdentity) if raw_identity is not None else CallerIdentity()
+    if type(identity.additional_claims) is not FrozenDict:
+        identity = msgspec.structs.replace(
+            identity,
+            additional_claims=FrozenDict(identity.additional_claims),
+        )
+    raw_metadata = raw.get("metadata")
+    metadata: dict[str, Any] | None = None
+    if isinstance(raw_metadata, Mapping):
+        metadata = dict(raw_metadata)
+        gen_opts = metadata.get(GENERATION_OPTIONS_CONTEXT_KEY)
+        if isinstance(gen_opts, Mapping):
+            metadata[GENERATION_OPTIONS_CONTEXT_KEY] = msgspec.convert(gen_opts, GenerationOptions)
+    raw_meta = raw.get("meta")
+    return AgentContext(
+        identity=identity,
+        session_id=raw.get("session_id"),
+        turn_id=raw.get("turn_id"),
+        metadata=metadata,
+        meta=dict(raw_meta) if isinstance(raw_meta, Mapping) else None,
+    )
 
 
 class _QueuedTurn(msgspec.Struct, kw_only=True):

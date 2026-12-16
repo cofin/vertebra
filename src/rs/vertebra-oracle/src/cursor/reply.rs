@@ -7,7 +7,7 @@ use vertebra_db::py_async::{TaskAwaitable, spawn_rust_db_task_with_attr};
 use vertebra_db::py_cursor::{build_description_7tuple, rows_to_tuples};
 
 use super::binds::{OracleOutBindVar, OutBindVars, has_out_binds, prepare_bind_args_and_out_binds};
-use super::{CursorState, cursor_not_found_err};
+use super::{CursorState, cursor_interface_err, cursor_not_found_err};
 use crate::client::{
     BindArgs, ORACLE_COMPLETION_DRAINER_ATTR, OracleWorkerHandle, OutBindSpec, OutBindsPayload,
     StatementFacts, StatementKind, WorkerCommand, WorkerReply, statement_facts,
@@ -226,17 +226,43 @@ pub(crate) fn prepare_execute(
     options: OracleValueOptions,
     lowercase: bool,
 ) -> PyResult<PreparedExecute> {
+    prepare_execute_with_suspend(py, sql, params, out_binds, options, lowercase, false)
+}
+
+/// Prepare a statement for worker dispatch with optional `suspend_on_success` sessionless suspension.
+pub(crate) fn prepare_execute_with_suspend(
+    py: Python<'_>,
+    sql: &str,
+    params: Option<&Bound<'_, PyAny>>,
+    out_binds: Option<&Bound<'_, PyAny>>,
+    options: OracleValueOptions,
+    lowercase: bool,
+    suspend_on_success: bool,
+) -> PyResult<PreparedExecute> {
+    let facts = statement_facts(sql);
+    if suspend_on_success && (facts.kind == StatementKind::Query || sql.trim().is_empty()) {
+        return Err(cursor_interface_err(
+            py,
+            "suspend_on_success=True is not supported on SELECT or query statements",
+        ));
+    }
     let (bind_args, out_spec, out_vars) =
         prepare_bind_args_and_out_binds(py, params, out_binds, options, false)?;
-    let facts = statement_facts(sql);
-    let cmd = build_execute_command(
+    let cmd = build_execute_command_with_suspend(
         sql.to_owned(),
         bind_args,
         out_spec.clone(),
         facts,
         options,
         lowercase,
+        suspend_on_success,
     );
+    if suspend_on_success && !matches!(cmd, WorkerCommand::Execute { .. }) {
+        return Err(cursor_interface_err(
+            py,
+            "suspend_on_success=True requires a DML or PL/SQL statement",
+        ));
+    }
     Ok(PreparedExecute {
         cmd,
         facts,
@@ -489,6 +515,7 @@ pub(super) fn store_reply(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn build_execute_command(
     sql: String,
     params: BindArgs,
@@ -497,6 +524,18 @@ pub(super) fn build_execute_command(
     options: OracleValueOptions,
     lowercase: bool,
 ) -> WorkerCommand {
+    build_execute_command_with_suspend(sql, params, out_binds, facts, options, lowercase, false)
+}
+
+pub(super) fn build_execute_command_with_suspend(
+    sql: String,
+    params: BindArgs,
+    out_binds: OutBindSpec,
+    facts: StatementFacts,
+    options: OracleValueOptions,
+    lowercase: bool,
+    suspend_on_success: bool,
+) -> WorkerCommand {
     if has_out_binds(&out_binds) {
         return WorkerCommand::Execute {
             sql,
@@ -504,6 +543,7 @@ pub(super) fn build_execute_command(
             out_binds,
             fetch_decimals: options.fetch_decimals,
             lowercase_column_names: lowercase,
+            suspend_on_success,
         };
     }
     match facts.kind {
@@ -521,6 +561,7 @@ pub(super) fn build_execute_command(
             out_binds: OutBindSpec::None,
             fetch_decimals: options.fetch_decimals,
             lowercase_column_names: lowercase,
+            suspend_on_success,
         },
     }
 }

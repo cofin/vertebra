@@ -17,6 +17,7 @@ from typing import Final
 import msgspec
 
 from vertebra.build.config import BuildConfig
+from vertebra.build.executor import build_node_path_env
 
 __all__ = (
     "DEFAULT_TSGO_VERSION",
@@ -52,10 +53,21 @@ TSGO_PLATFORMS: dict[tuple[str, str], str] = {
     ("linux", "aarch64"): "linux-arm64",
     ("win32", "amd64"): "win32-x64",
     ("win32", "x86_64"): "win32-x64",
+    ("win32", "arm64"): "win32-arm64",
+    ("win32", "aarch64"): "win32-arm64",
 }
 """Mapping from ``(sys.platform, normalized_machine)`` to ``tsgo`` platform artifact identifiers."""
 
-TSGO_CHECKSUMS: Final[dict[str, dict[str, str]]] = {}
+TSGO_CHECKSUMS: Final[dict[str, dict[str, str]]] = {
+    DEFAULT_TSGO_VERSION: {
+        "darwin-arm64": "80ace75f099e3ac1506b3c209cc39040115465769a721f3170d70a789e7ffc9c",
+        "darwin-x64": "e1f3eae08e6af0320750ae2fa995c453e3226a164a35a40994b943ba2cf7ea42",
+        "linux-x64": "b26b5cf69e62c9aed5e7c3448ee37cdaf77578316c2cc11ea04554106e644775",
+        "linux-arm64": "245c455214874fbde171542e69b4240bac9f7275c5e4c5dde96dc5e3d2a6dda6",
+        "win32-x64": "ee43980b921fe679e786b25e8d0be06eeffc014cfd228da9c4eefda2bbff9e99",
+        "win32-arm64": "375d2c911fcffa5a8a32d8e3a7ed2a9bde064ee8cef7ed03b6077dda9363428e",
+    },
+}
 """Pinned SHA-256 digests keyed by ``tsgo`` version and platform artifact identifier."""
 
 
@@ -309,12 +321,14 @@ def run_typecheck(
     tsconfig_path = resolve_tsconfig_path(root, effective_cfg.tsconfig)
     binary_path = resolve_tsgo_binary(effective_cfg, downloader=downloader, checksums=checksums)
     runner_cwd = frontend_root if frontend_root.is_dir() else root
+    env = build_node_path_env(frontend_root)
 
     argv = [str(binary_path), "--noEmit", "-p", str(tsconfig_path), *effective_cfg.extra_args]
     start = time.perf_counter()
     completed = subprocess.run(
         argv,
         cwd=runner_cwd,
+        env=env,
         capture_output=True,
         text=True,
         check=False,

@@ -1,6 +1,7 @@
 """Unit and loopback tests for PostgreSQL sync/async drivers, facades, and timezones."""
 
 import asyncio
+import gc
 import inspect
 import socket
 import struct
@@ -16,12 +17,14 @@ from unittest.mock import AsyncMock, Mock
 import msgspec
 import pytest
 
-from tests.unit.db._doubles import settle
+from tests.unit.db._doubles import AsyncRecordingBroker, settle
 from tests.unit.db.adapters.postgres._doubles.ports import (
     FakeAsyncPostgresClient,
+    FakeAsyncPostgresCursor,
     FakeAsyncPostgresPool,
     FakePostgresCluster,
     FakeSyncPostgresClient,
+    FakeSyncPostgresCursor,
     FakeSyncPostgresPool,
 )
 from tests.unit.db.adapters.postgres._doubles.wire import (
@@ -79,6 +82,7 @@ from vertebra.db.adapters.postgres.types import (
 from vertebra.db.adapters.redis import RedisConfig, SyncRedisDriver
 from vertebra.db.adapters.valkey import SyncValkeyDriver, ValkeyConfig
 from vertebra.db.arrow import read_arrow_shm, write_arrow_shm
+from vertebra.db.rls import AsyncTenantConnectionScope, SyncTenantConnectionScope, TenantScopeConfig
 from vertebra.typing import (
     ImproperConfigurationError,
     MissingDependencyError,
@@ -1475,5 +1479,251 @@ async def test_wire_projections_route_by_transaction(
             assert await settle(mode, driver.execute_tuples(sql, params, **options)) == rows
             fetch_rows.assert_called_with(sql, params, **options)
         await settle(mode, driver.commit())
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.parametrize("exit_mode", ["context_ok", "context_error", "close", "gc_finalizer"])
+def test_sync_postgres_cursor_checkout_lease_lifecycle(exit_mode: str) -> None:
+    """Sync unpinned pooled cursor acquires a checkout lease and releases it on close, exit, error, or GC."""
+    cluster = FakePostgresCluster()
+    cluster._conn.execute("CREATE TABLE cursor_lease_items (id INTEGER)")
+    broker = LeaseBroker(pool_size=1, max_overflow=0, stmt_capacity=4)
+    pool = FakeSyncPostgresPool(cluster, max_size=1)
+    driver = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=broker)
+    try:
+        with pytest.raises(InterfaceError, match="lazy_begin needs a session; this driver is pooled"):
+            driver.cursor(lazy_begin=True)
+        assert broker.stats().active_leases == 0
+
+        if exit_mode == "context_ok":
+            ctx_sync_cur: Any = driver.cursor()
+            with ctx_sync_cur as cur:
+                assert broker.stats().active_leases == 1
+                cur.execute("INSERT INTO cursor_lease_items VALUES ($1)", (1,))
+                cur.execute("SELECT id FROM cursor_lease_items")
+                assert cur.fetchall() == [(1,)]
+                assert broker.stats().active_leases == 1
+            assert broker.stats().active_leases == 0
+            assert broker.stats().total_acquired == 1
+            assert broker.stats().total_released == 1
+        elif exit_mode == "context_error":
+            err_sync_cur: Any = driver.cursor()
+            with pytest.raises(RuntimeError, match="cursor-abort"), err_sync_cur as cur:
+                assert broker.stats().active_leases == 1
+                cur.execute("SELECT 1")
+                raise RuntimeError("cursor-abort")
+            assert broker.stats().active_leases == 0
+            assert broker.stats().total_acquired == 1
+            assert broker.stats().total_released == 1
+        elif exit_mode == "close":
+            cur = driver.cursor()
+            assert broker.stats().active_leases == 1
+            cur.execute("SELECT 1 AS v")
+            assert cur.fetchall() == [(1,)]
+            cur.close()
+            cur.close()
+            assert broker.stats().active_leases == 0
+            assert broker.stats().total_acquired == 1
+            assert broker.stats().total_released == 1
+        else:
+
+            def _drop_unclosed_cursor() -> None:
+                temp_cur = driver.cursor()
+                assert broker.stats().active_leases == 1
+                temp_cur.execute("SELECT 1")
+
+            _drop_unclosed_cursor()
+            gc.collect()
+            assert broker.stats().active_leases == 0
+            assert broker.stats().total_acquired == 1
+            assert broker.stats().total_released == 1
+
+        next_cm: Any = driver.cursor()
+        with next_cm as next_cur:
+            assert broker.stats().active_leases == 1
+            next_cur.execute("SELECT 2")
+            assert next_cur.fetchall() == [(2,)]
+        assert broker.stats().active_leases == 0
+        assert broker.stats().total_acquired == 2
+        assert broker.stats().total_released == 2
+    finally:
+        driver.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("broker_kind", ["native", "async_transport"])
+@pytest.mark.parametrize(
+    "op_mode", ["execute", "execute_error", "executemany", "callproc", "context_ok", "context_error"]
+)
+async def test_async_postgres_cursor_deferred_checkout_lease_lifecycle(
+    broker_kind: str,
+    op_mode: str,
+) -> None:
+    """Async unpinned pooled cursor defers lease acquisition to async execution or __aenter__ and releases cleanly."""
+    cluster = FakePostgresCluster()
+    cluster._conn.execute("CREATE TABLE async_cursor_lease_items (id INTEGER PRIMARY KEY)")
+    cluster._conn.execute("INSERT INTO async_cursor_lease_items (id) VALUES (99)")
+    broker: Any = (
+        LeaseBroker(pool_size=1, max_overflow=0, stmt_capacity=4) if broker_kind == "native" else AsyncRecordingBroker()
+    )
+
+    class _CallprocAsyncPool(FakeAsyncPostgresPool):
+        def cursor(self, *, lazy_begin: bool = False) -> Any:
+            inner = super().cursor(lazy_begin=lazy_begin)
+            if op_mode != "callproc":
+                return inner
+
+            class _CallprocCursor:
+                def __init__(self, wrapped: Any) -> None:
+                    self._wrapped = wrapped
+
+                async def callproc(self, name: str, params: tuple[Any, ...] = ()) -> tuple[str, tuple[Any, ...]]:
+                    await self._wrapped.execute("SELECT 1")
+                    return name, params
+
+                async def close(self) -> None:
+                    await self._wrapped.close()
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._wrapped, name)
+
+            return _CallprocCursor(inner)
+
+    pool = _CallprocAsyncPool(cluster, max_size=1)
+    driver = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=broker)
+
+    def _lease_counts() -> tuple[int, int, int]:
+        if broker_kind == "native":
+            st = broker.stats()
+            return st.active_leases, st.total_acquired, st.total_released
+        acq = len(broker.acquire_calls)
+        rel = len(broker.release_calls)
+        return acq - rel, acq, rel
+
+    try:
+        with pytest.raises(InterfaceError, match="lazy_begin needs a session; this driver is pooled"):
+            driver.cursor(lazy_begin=True)
+        assert _lease_counts() == (0, 0, 0)
+
+        cur: Any = driver.cursor()
+        assert _lease_counts() == (0, 0, 0)
+
+        if op_mode == "execute":
+            await cur.execute("SELECT 7 AS v")
+            assert await cur.fetchall() == [(7,)]
+            assert _lease_counts() == (0, 1, 1)
+            await cur.close()
+        elif op_mode == "execute_error":
+            with pytest.raises(DatabaseError):
+                await cur.execute("INSERT INTO async_cursor_lease_items VALUES ($1)", (99,))
+            assert _lease_counts() == (0, 1, 1)
+        elif op_mode == "executemany":
+            await cur.executemany("INSERT INTO async_cursor_lease_items VALUES ($1)", [(1,), (2,)])
+            assert _lease_counts() == (0, 1, 1)
+            await cur.close()
+        elif op_mode == "callproc":
+            res = await cur.callproc("ping_proc", (42,))
+            assert res == ("ping_proc", (42,))
+            assert _lease_counts() == (0, 1, 1)
+            await cur.close()
+        elif op_mode == "context_ok":
+            async with cur as ctx_cur:
+                assert _lease_counts() == (1, 1, 0)
+                await ctx_cur.execute("INSERT INTO async_cursor_lease_items VALUES ($1)", (10,))
+                await ctx_cur.execute("SELECT id FROM async_cursor_lease_items ORDER BY id")
+                assert await ctx_cur.fetchall() == [(10,), (99,)]
+                assert _lease_counts() == (1, 1, 0)
+            assert _lease_counts() == (0, 1, 1)
+        else:
+            with pytest.raises(RuntimeError, match="async-cursor-abort"):
+                async with cur as ctx_cur:
+                    assert _lease_counts() == (1, 1, 0)
+                    await ctx_cur.execute("SELECT 1")
+                    raise RuntimeError("async-cursor-abort")
+            assert _lease_counts() == (0, 1, 1)
+
+        follow_cm: Any = driver.cursor()
+        async with follow_cm as follow_cur:
+            assert _lease_counts() == (1, 2, 1)
+            await follow_cur.execute("SELECT 9 AS v")
+            assert await follow_cur.fetchall() == [(9,)]
+        assert _lease_counts() == (0, 2, 2)
+    finally:
+        await driver.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("scope", ["unleased_pool", "transaction", "tenant_scope"])
+async def test_postgres_pinned_and_unleased_cursor_contracts(
+    mode: Literal["sync", "async"],
+    scope: str,
+) -> None:
+    """Unleased pooled cursors return raw native cursors and pinned sessions never double-lease pool_size=1."""
+    cluster = FakePostgresCluster()
+    cluster._conn.execute("CREATE TABLE scoped_cursor_items (id INTEGER)")
+    pool = FakeSyncPostgresPool(cluster, max_size=1) if mode == "sync" else FakeAsyncPostgresPool(cluster, max_size=1)
+
+    if scope == "unleased_pool":
+        driver: Any = (
+            SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=None)
+            if mode == "sync"
+            else AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=None)
+        )
+        try:
+            unleased_cur: Any = driver.cursor()
+            expected_type: type[Any] = FakeSyncPostgresCursor if mode == "sync" else FakeAsyncPostgresCursor
+            assert type(unleased_cur) is expected_type
+            await settle(mode, unleased_cur.execute("SELECT 11"))
+            assert await settle(mode, unleased_cur.fetchall()) == [(11,)]
+            await settle(mode, unleased_cur.close())
+            with pytest.raises(InterfaceError, match="lazy_begin needs a session; this driver is pooled"):
+                driver.cursor(lazy_begin=True)
+        finally:
+            await settle(mode, driver.close())
+        return
+
+    broker = LeaseBroker(pool_size=1, max_overflow=0, stmt_capacity=4)
+    driver = (
+        SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=broker)
+        if mode == "sync"
+        else AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=broker)
+    )
+    try:
+        if scope == "transaction":
+            cm: Any = driver.transaction()
+        else:
+            cfg = TenantScopeConfig(setting_name="app.tenant_id")
+            cm = (
+                SyncTenantConnectionScope(driver, "tenant-pool1", cfg)
+                if mode == "sync"
+                else AsyncTenantConnectionScope(driver, "tenant-pool1", cfg)
+            )
+        if mode == "sync":
+            with cm:
+                assert broker.stats().active_leases == 1
+                cur = driver.cursor(lazy_begin=True)
+                expected_type = FakeSyncPostgresCursor
+                assert type(cur) is expected_type
+                cur.execute("SELECT 12")
+                assert cur.fetchall() == [(12,)]
+                cur.close()
+                assert broker.stats().active_leases == 1
+                assert broker.stats().total_acquired == 1
+        else:
+            async with cm:
+                assert broker.stats().active_leases == 1
+                cur = driver.cursor(lazy_begin=True)
+                expected_type = FakeAsyncPostgresCursor
+                assert type(cur) is expected_type
+                await cur.execute("SELECT 12")
+                assert await cur.fetchall() == [(12,)]
+                await cur.close()
+                assert broker.stats().active_leases == 1
+                assert broker.stats().total_acquired == 1
+        assert broker.stats().active_leases == 0
+        assert broker.stats().total_acquired == 1
+        assert broker.stats().total_released == 1
     finally:
         await settle(mode, driver.close())

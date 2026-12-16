@@ -57,6 +57,9 @@ class SpannerEventQueueStore(BaseEventQueueStore[Any]):
         self._retention_days = max(1, retention_seconds // 86400)
         self._table_options = self._normalize_ddl_options(settings.get("table_options"), "table_options")
         self._index_options = self._normalize_ddl_options(settings.get("index_options"), "index_options")
+        dialect = self._dialect()
+        self._reject_spangres_ddl_options(dialect, "table_options", self._table_options)
+        self._reject_spangres_ddl_options(dialect, "index_options", self._index_options)
 
     def get_schema_targets(self) -> list[SchemaTarget]:
         """Return ordered ``SchemaTarget`` definitions for the Cloud Spanner event queue table."""
@@ -342,6 +345,7 @@ class SpannerEventQueueStore(BaseEventQueueStore[Any]):
         payload_type, metadata_type, timestamp_type = self._column_types()
         dialect = self._dialect()
         if dialect == "spangres":
+            self._reject_spangres_ddl_options(dialect, "table_options", self._table_options)
             return (
                 f"CREATE TABLE {table} ("
                 "shard_id BIGINT NOT NULL, "
@@ -381,7 +385,9 @@ class SpannerEventQueueStore(BaseEventQueueStore[Any]):
     def _index_ddl(self) -> str | None:
         table = validate_spanner_identifier(self.table_name, "queue_table")
         index_name = validate_spanner_identifier(self._index_name(), "queue_index")
-        if self._dialect() == "spangres":
+        dialect = self._dialect()
+        if dialect == "spangres":
+            self._reject_spangres_ddl_options(dialect, "index_options", self._index_options)
             return (
                 f"CREATE INDEX {index_name} ON {table}(channel, status, available_at) "
                 "INCLUDE (payload_json, metadata_json, created_at, expires_at)"
@@ -418,6 +424,16 @@ class SpannerEventQueueStore(BaseEventQueueStore[Any]):
             msg = f"Spanner events extension config '{key}' has unbalanced parentheses"
             raise ImproperConfigurationError(msg)
         return cleaned
+
+    @staticmethod
+    def _reject_spangres_ddl_options(
+        dialect: Literal["googlesql", "spangres"],
+        key: str,
+        value: str | None,
+    ) -> None:
+        if dialect == "spangres" and value and value.strip():
+            msg = f"Spanner events extension config '{key}' uses GoogleSQL OPTIONS and is not supported under spangres"
+            raise ImproperConfigurationError(msg)
 
     @staticmethod
     def _encode_payload_bytes(payload: Any) -> bytes:

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::Deserialize;
@@ -2161,4 +2161,71 @@ async fn impersonated_service_account_adc_delegates_collapse_conflict_and_metada
     let ambient_err = GcpTokenCache::from_options_result(&HashMap::new(), DEFAULT_GCP_SCOPES)
         .expect_err("malformed ambient impersonated_service_account must fail loud");
     assert!(ambient_err.contains("source_credentials"));
+}
+
+#[tokio::test]
+async fn gcp_token_cache_monotonic_deadline_rejects_backward_wall_clock_skew() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let _ = read_http_request(&mut stream).await;
+            let body = serde_json::json!({
+                "access_token": "test-token-placeholder",
+                "expires_in": 3600,
+                "token_type": "Bearer"
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let sa_json = serde_json::json!({
+        "type": "service_account",
+        "project_id": "demo-proj",
+        "private_key": TEST_RSA_PRIVATE_KEY_PEM,
+        "client_email": "sa@demo-proj.iam.gserviceaccount.com",
+        "token_uri": format!("http://{addr}/token")
+    })
+    .to_string();
+
+    let mut opts = HashMap::new();
+    opts.insert("service_account_key".to_string(), sa_json);
+    opts.insert("proxy_policy".to_string(), "direct".to_string());
+    opts.insert("refresh_skew_ms".to_string(), "300000".to_string());
+
+    let cache = GcpTokenCache::from_options(&opts, DEFAULT_GCP_SCOPES).expect("build cache");
+    let fetched_at = Instant::now();
+    let snap = cache.get_or_refresh().await.expect("initial token fetch");
+    assert_eq!(snap.access_token, "test-token-placeholder");
+
+    let cached_fresh = cache.get_cached_at(
+        snap.expires_at_unix_ms - 1_800_000,
+        fetched_at + Duration::from_secs(1_800),
+    );
+    assert!(cached_fresh.is_some());
+
+    // Backward NTP wall-clock jump (3,500s left on wall clock) must not revive a token
+    // whose monotonic clock has entered refresh skew or passed expiry.
+    let backward_skewed = cache.get_cached_at(
+        snap.expires_at_unix_ms - 3_500_000,
+        fetched_at + Duration::from_secs(3_350),
+    );
+    assert!(backward_skewed.is_none());
+    assert!(cache.needs_refresh_at(
+        snap.expires_at_unix_ms - 3_500_000,
+        fetched_at + Duration::from_secs(3_700),
+    ));
+
+    // Forward wall-clock jump must still invalidate even when monotonic clock barely advanced.
+    let forward_jumped = cache.get_cached_at(
+        snap.expires_at_unix_ms - 200_000,
+        fetched_at + Duration::from_secs(10),
+    );
+    assert!(forward_jumped.is_none());
 }

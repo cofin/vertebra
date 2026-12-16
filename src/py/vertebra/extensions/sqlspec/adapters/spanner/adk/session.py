@@ -32,6 +32,7 @@ from vertebra.extensions.sqlspec.adk import (
     returns_when_table_missing_async,
 )
 from vertebra.extensions.sqlspec.adk.session import _ADKSessionStoreCore
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -426,8 +427,11 @@ class _SpannerADKSessionMixin(_ADKSessionStoreCore):
     ) -> str:
         table = validate_spanner_identifier(session_table, "session_table")
         dialect = config_dialect(config)
+        validated_options = _SpannerADKSessionMixin._validate_ddl_option(
+            dialect, "session_table_options", table_options
+        )
         owner_col = f"{owner_id_ddl}, " if owner_id_ddl else ""
-        options_clause = f" OPTIONS ({table_options})" if table_options else ""
+        options_clause = f" OPTIONS ({validated_options})" if validated_options else ""
         ttl_clause = row_deletion_suffix(dialect, ttl_days, "create_time")
         if dialect == "spangres":
             shard_col = (
@@ -476,8 +480,9 @@ class _SpannerADKSessionMixin(_ADKSessionStoreCore):
         parent = validate_spanner_identifier(session_table, "session_table")
         table = validate_spanner_identifier(events_table, "events_table")
         dialect = config_dialect(config)
+        validated_options = _SpannerADKSessionMixin._validate_ddl_option(dialect, "events_table_options", table_options)
         ttl_days = _SpannerADKSessionMixin._event_ttl_days(config)
-        options_clause = f" OPTIONS ({table_options})" if table_options else ""
+        options_clause = f" OPTIONS ({validated_options})" if validated_options else ""
         if dialect == "spangres":
             shard_col = (
                 f"shard_id BIGINT GENERATED ALWAYS AS (mod(spanner.farm_fingerprint(session_id), {shard_count})) STORED, "
@@ -647,14 +652,40 @@ class _SpannerADKSessionMixin(_ADKSessionStoreCore):
         )
 
     @staticmethod
+    def _validate_ddl_option(
+        dialect: Literal["googlesql", "spangres"],
+        key: str,
+        value: Any,
+    ) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            msg = f"Spanner ADK extension config '{key}' must be a string"
+            raise ImproperConfigurationError(msg)
+        if not value.strip():
+            return None
+        if dialect == "spangres":
+            msg = f"Spanner ADK extension config '{key}' uses GoogleSQL OPTIONS and is not supported under spangres"
+            raise ImproperConfigurationError(msg)
+        return value
+
+    @staticmethod
     def _extract_session_store_options(config: Any) -> tuple[int, str | None, str | None, int | None]:
         adk = adk_settings(config)
+        dialect = config_dialect(config)
+        session_table_options = _SpannerADKSessionMixin._validate_ddl_option(
+            dialect, "session_table_options", adk.get("session_table_options")
+        )
+        events_table_options = _SpannerADKSessionMixin._validate_ddl_option(
+            dialect, "events_table_options", adk.get("events_table_options")
+        )
+        _SpannerADKSessionMixin._validate_ddl_option(dialect, "expires_index_options", adk.get("expires_index_options"))
         raw_shard = adk.get("shard_count")
         shard_count = int(raw_shard) if isinstance(raw_shard, int) and raw_shard > 0 else 0
         return (
             shard_count,
-            cast("str | None", adk.get("session_table_options")),
-            cast("str | None", adk.get("events_table_options")),
+            session_table_options,
+            events_table_options,
             retention_ttl_days(adk, "session_ttl_seconds"),
         )
 

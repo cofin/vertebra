@@ -62,21 +62,24 @@ def dev(
 
     APP is the application import string (e.g., myapp:app).
     """
-    effective_log_level, effective_log_format, effective_access_log, effective_access_log_format = (
-        resolve_logging_options(
-            log_level=log_level,
-            log_format=log_format,
-            access_log=access_log,
-            access_log_format=access_log_format,
+    try:
+        effective_log_level, effective_log_format, effective_access_log, effective_access_log_format = (
+            resolve_logging_options(
+                log_level=log_level,
+                log_format=log_format,
+                access_log=access_log,
+                access_log_format=access_log_format,
+            )
         )
-    )
-    configure_logging(
-        level=effective_log_level,
-        mode="dev",
-        log_format=effective_log_format,
-        rich_tracebacks=verbose,
-        tracebacks_show_locals=verbose,
-    )
+        configure_logging(
+            level=effective_log_level,
+            mode="dev",
+            log_format=effective_log_format,
+            rich_tracebacks=verbose,
+            tracebacks_show_locals=verbose,
+        )
+    except ValueError as exc:
+        raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
     resolved_app = resolve_cli_app_path(app)
     effective_with_workers, effective_queues, effective_lanes = resolve_worker_lanes(
         with_workers=with_workers,

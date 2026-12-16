@@ -2,22 +2,54 @@
 
 import os
 import secrets
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import msgspec
 
-from vertebra._vertebra import AsyncGcpTokenCache, AsyncHttpClient, GcpTokenSnapshot, ProviderStream
+from vertebra._vertebra import (
+    AsyncGcpTokenCache,
+    AsyncHttpClient,
+    GcpTokenSnapshot,
+    ProviderDeltaBatch,
+    ProviderStream,
+)
 from vertebra.agent.agents import DEFAULT_AGENT_MODEL, AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._http import ProviderHttpError, ProviderTransport, stream_batches
 from vertebra.agent.providers._stream import BatchStreamMixin
-from vertebra.agent.runtime import ModelDelta
+from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, ModelDelta
 from vertebra.utils.serializers import encode_json
 
 __all__ = ("GoogleGenAIProvider",)
+
+_GOOGLE_GENERATION_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ("temperature", "temperature", "temperature"),
+    ("max_tokens", "maxOutputTokens", "max_output_tokens"),
+    ("top_p", "topP", "top_p"),
+    ("top_k", "topK", "top_k"),
+)
+
+
+class _AsyncHopStream:
+    """Lazy ProviderStream adapter that refreshes auth headers on continuation hops."""
+
+    def __init__(self, opener: Callable[[], Awaitable[ProviderStream]]) -> None:
+        self._opener = opener
+        self._stream: ProviderStream | None = None
+        self.closed = False
+
+    async def next_batch(self) -> ProviderDeltaBatch:
+        if self._stream is None:
+            self._stream = await self._opener()
+        return await self._stream.next_batch()
+
+    def close(self) -> None:
+        self.closed = True
+        if self._stream is not None:
+            self._stream.close()
 
 
 class GoogleGenAIProvider(BatchStreamMixin):
@@ -37,11 +69,16 @@ class GoogleGenAIProvider(BatchStreamMixin):
         base_url: str | None = None,
         token_cache: AsyncGcpTokenCache | None = None,
         replay_scope: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        stop_sequences: Sequence[str] | None = None,
     ) -> None:
         if api_mode not in ("generate_content", "interactions"):
             raise ValueError("Unknown Gemini API mode")
         self.model = model if model is not None else ("gemini-4-neon" if thinking else DEFAULT_AGENT_MODEL)
-        self._thinking_level = ("HIGH" if thinking else "LOW") if model is None else None
+        self._thinking_level = "HIGH" if thinking else ("LOW" if model is None else None)
         if vertexai is None:
             env_vertex = os.getenv("GOOGLE_GENAI_USE_ENTERPRISE", os.getenv("GOOGLE_GENAI_USE_VERTEXAI", ""))
             vertexai = bool(project or location or env_vertex.lower() in ("true", "1"))
@@ -65,9 +102,18 @@ class GoogleGenAIProvider(BatchStreamMixin):
         self.provider_name = "gcp.vertex_ai" if vertexai else "gcp.gemini"
         self.operation = "generate_content"
         scope = replay_scope if replay_scope is not None else (secrets.token_hex(8) if client is not None else "")
-        self.replay_key = f"{self.provider_name}:{api_mode}:rest:{project or ''}:{location or ''}:{scope}"
+        self.replay_key = (
+            f"{self.provider_name}:{api_mode}:rest:{project or ''}:{location or ''}:{self.base_url or ''}:{scope}"
+        )
         self._token_cache = token_cache
         self._transport = ProviderTransport(client)
+        self._generation_defaults = GenerationOptions(
+            temperature=temperature,
+            max_tokens=max_tokens,
+            top_p=top_p,
+            top_k=top_k,
+            stop_sequences=tuple(stop_sequences) if stop_sequences is not None else None,
+        )
 
     async def stream_chat_batches(
         self,
@@ -82,41 +128,61 @@ class GoogleGenAIProvider(BatchStreamMixin):
             part for part in (system_instruction, *(msg.content for msg in messages if msg.role == "system")) if part
         )
         interactions = self.api_mode == "interactions"
+        options = self._generation_options(context)
         payload = (
-            self._interactions_payload(messages, tools, instruction)
+            self._interactions_payload(messages, tools, instruction, options)
             if interactions
-            else self._generate_content_payload(messages, tools, instruction)
+            else self._generate_content_payload(messages, tools, instruction, options)
         )
-        headers, snapshot = await self._auth_headers()
-        if interactions:
-            headers["Accept"] = "text/event-stream"
         url = self._url()
         dialect: Literal["gemini_interactions", "gemini_generate_content"] = (
             "gemini_interactions" if interactions else "gemini_generate_content"
         )
         token_field = "continuation_token" if interactions else "continuationToken"
-
-        def next_hop(token: str) -> ProviderStream:
-            return self._transport.open(url, headers=headers, payload={**payload, token_field: token}, dialect=dialect)
-
-        stream = self._transport.open(url, headers=headers, payload=payload, dialect=dialect)
-        batches = stream_batches(
-            stream,
+        incomplete_message = (
             "Gemini Interactions did not complete successfully"
             if interactions
-            else "Gemini GenerateContent did not complete successfully",
-            ModelDelta,
-            next_hop=next_hop,
-            merge_replay=self._merge_interactions_replay if interactions else self._merge_generate_content_replay,
+            else "Gemini GenerateContent did not complete successfully"
         )
-        try:
-            async with aclosing(batches):
-                async for batch in batches:
-                    yield batch
-        except ProviderHttpError as error:
-            if error.status_code == 401 and snapshot is not None and self._token_cache is not None:
-                self._token_cache.invalidate(snapshot.generation)
-            raise
+        merge_replay = self._merge_interactions_replay if interactions else self._merge_generate_content_replay
+        snapshot: GcpTokenSnapshot | None = None
+
+        async def open_stream(request_payload: dict[str, Any]) -> ProviderStream:
+            nonlocal snapshot
+            headers, snapshot = await self._auth_headers()
+            if interactions:
+                headers["Accept"] = "text/event-stream"
+            return self._transport.open(url, headers=headers, payload=request_payload, dialect=dialect)
+
+        def next_hop(token: str) -> ProviderStream:
+            return cast("ProviderStream", _AsyncHopStream(lambda: open_stream({**payload, token_field: token})))
+
+        yielded_any = False
+        retried = False
+        while True:
+            stream = await open_stream(payload)
+            batches = stream_batches(
+                stream,
+                incomplete_message,
+                ModelDelta,
+                next_hop=next_hop,
+                merge_replay=merge_replay,
+            )
+            try:
+                async with aclosing(batches):
+                    async for batch in batches:
+                        yielded_any = True
+                        yield batch
+            except ProviderHttpError as error:
+                if error.status_code == 401 and snapshot is not None and self._token_cache is not None:
+                    if not retried:
+                        self._token_cache.invalidate(snapshot.generation)
+                    if not retried and not yielded_any:
+                        retried = True
+                        continue
+                raise
+            else:
+                return
 
     async def aclose(self) -> None:
         """Release the internally owned HTTP client."""
@@ -158,8 +224,40 @@ class GoogleGenAIProvider(BatchStreamMixin):
             headers["x-goog-user-project"] = snapshot.quota_project_id
         return headers, snapshot
 
+    def _generation_options(self, context: AgentContext | None) -> GenerationOptions:
+        raw = context.metadata.get(GENERATION_OPTIONS_CONTEXT_KEY) if context is not None else None
+        if not isinstance(raw, GenerationOptions):
+            return self._generation_defaults
+        defaults = self._generation_defaults
+        return GenerationOptions(
+            temperature=raw.temperature if raw.temperature is not None else defaults.temperature,
+            max_tokens=raw.max_tokens if raw.max_tokens is not None else defaults.max_tokens,
+            top_p=raw.top_p if raw.top_p is not None else defaults.top_p,
+            top_k=raw.top_k if raw.top_k is not None else defaults.top_k,
+            stop_sequences=raw.stop_sequences if raw.stop_sequences is not None else defaults.stop_sequences,
+        )
+
+    def _build_generation_config(self, options: GenerationOptions, *, interactions: bool) -> dict[str, Any]:
+        config: dict[str, Any] = {}
+        if self._thinking_level is not None:
+            if interactions:
+                config["thinking_level"] = self._thinking_level.lower()
+            else:
+                config["thinkingConfig"] = {"thinkingLevel": self._thinking_level}
+        for attr, gc_key, ic_key in _GOOGLE_GENERATION_FIELDS:
+            value = getattr(options, attr)
+            if value is not None:
+                config[ic_key if interactions else gc_key] = value
+        if options.stop_sequences:
+            config["stop_sequences" if interactions else "stopSequences"] = list(options.stop_sequences)
+        return config
+
     def _generate_content_payload(
-        self, messages: Sequence[AgentMessage], tools: Sequence[Tool], instruction: str
+        self,
+        messages: Sequence[AgentMessage],
+        tools: Sequence[Tool],
+        instruction: str,
+        options: GenerationOptions,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"contents": self._generate_content_history(messages)}
         if instruction:
@@ -173,14 +271,15 @@ class GoogleGenAIProvider(BatchStreamMixin):
                     ]
                 }
             ]
-        config: dict[str, Any] = {}
-        if self._thinking_level is not None:
-            config["thinkingConfig"] = {"thinkingLevel": self._thinking_level}
-        payload["generationConfig"] = config
+        payload["generationConfig"] = self._build_generation_config(options, interactions=False)
         return payload
 
     def _interactions_payload(
-        self, messages: Sequence[AgentMessage], tools: Sequence[Tool], instruction: str
+        self,
+        messages: Sequence[AgentMessage],
+        tools: Sequence[Tool],
+        instruction: str,
+        options: GenerationOptions,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.model,
@@ -199,8 +298,8 @@ class GoogleGenAIProvider(BatchStreamMixin):
         }
         if instruction:
             payload["system_instruction"] = instruction
-        if self._thinking_level:
-            payload["generation_config"] = {"thinking_level": self._thinking_level.lower()}
+        if config := self._build_generation_config(options, interactions=True):
+            payload["generation_config"] = config
         return payload
 
     @staticmethod

@@ -95,6 +95,24 @@ impl Default for SqliteClientConfig {
     }
 }
 
+fn uri_query_has_param(path: &str, key: &str, expected_value: &str) -> bool {
+    let Some((_, query_and_frag)) = path.split_once('?') else {
+        return false;
+    };
+    let query = query_and_frag.split('#').next().unwrap_or(query_and_frag);
+    query.split('&').any(|pair| {
+        pair.split_once('=')
+            .is_some_and(|(k, v)| k == key && v == expected_value)
+    })
+}
+
+fn is_uri_memory_target(trimmed: &str) -> bool {
+    uri_query_has_param(trimmed, "mode", "memory")
+        || trimmed
+            .strip_prefix("file:")
+            .is_some_and(|rest| rest.split(['?', '#']).next() == Some(":memory:"))
+}
+
 impl SqliteClientConfig {
     /// Return whether this database targets plain unshared `:memory:`.
     #[must_use]
@@ -107,19 +125,23 @@ impl SqliteClientConfig {
     #[must_use]
     pub fn is_shared_in_memory(&self) -> bool {
         let trimmed = self.path.trim();
-        trimmed.starts_with("file:") && trimmed.contains("mode=memory")
+        is_uri_memory_target(trimmed) && uri_query_has_param(trimmed, "cache", "shared")
     }
 
-    /// Return whether this database is in-memory (plain or shared URI).
+    /// Return whether this database is in-memory (plain or URI).
     #[must_use]
     pub fn is_in_memory(&self) -> bool {
-        self.is_plain_in_memory() || self.is_shared_in_memory()
+        let trimmed = self.path.trim();
+        self.is_plain_in_memory() || is_uri_memory_target(trimmed)
     }
 
-    /// Return whether this database path is formatted as a SQLite URI (`file:...`).
+    /// Return whether this database path is formatted as a SQLite URI.
     #[must_use]
     pub fn is_uri(&self) -> bool {
-        self.path.trim().starts_with("file:")
+        let trimmed = self.path.trim();
+        trimmed.starts_with("file:")
+            || uri_query_has_param(trimmed, "mode", "memory")
+            || uri_query_has_param(trimmed, "cache", "shared")
     }
 
     /// Validate the configuration parameters.
@@ -137,8 +159,8 @@ impl SqliteClientConfig {
     pub fn initialization_pragmas(&self) -> Vec<String> {
         let mut pragmas = Vec::with_capacity(6);
 
-        // WAL mode is omitted for plain :memory: as in-memory databases cannot use WAL
-        if !self.is_plain_in_memory() {
+        // WAL mode is omitted for in-memory databases as they cannot use WAL.
+        if !self.is_in_memory() {
             if self.wal_mode {
                 pragmas.push("PRAGMA journal_mode = WAL".to_string());
             } else {
@@ -213,18 +235,59 @@ mod tests {
 
     #[test]
     fn test_uri_shared_memory_pragmas() {
-        let cfg = SqliteClientConfig {
-            path: "file:memdb1?mode=memory&cache=shared".to_string(),
+        for path in [
+            "file:memdb1?mode=memory&cache=shared",
+            "file::memory:?cache=shared",
+            "?mode=memory&cache=shared",
+            "memdb1?mode=memory&cache=shared",
+        ] {
+            let cfg = SqliteClientConfig {
+                path: path.to_string(),
+                wal_mode: true,
+                ..Default::default()
+            };
+            assert!(!cfg.is_plain_in_memory(), "path={path}");
+            assert!(cfg.is_shared_in_memory(), "path={path}");
+            assert!(cfg.is_in_memory(), "path={path}");
+            assert!(cfg.is_uri(), "path={path}");
+
+            let pragmas = cfg.initialization_pragmas();
+            assert!(
+                !pragmas.iter().any(|p| p.starts_with("PRAGMA journal_mode")),
+                "unexpected journal_mode pragma for in-memory URI {path}: {pragmas:?}"
+            );
+        }
+
+        let isolated = SqliteClientConfig {
+            path: "file:mem_iso?mode=memory".to_string(),
             wal_mode: true,
             ..Default::default()
         };
-        assert!(!cfg.is_plain_in_memory());
-        assert!(cfg.is_shared_in_memory());
-        assert!(cfg.is_in_memory());
-        assert!(cfg.is_uri());
+        assert!(!isolated.is_plain_in_memory());
+        assert!(!isolated.is_shared_in_memory());
+        assert!(isolated.is_in_memory());
+        assert!(isolated.is_uri());
+        assert!(
+            !isolated
+                .initialization_pragmas()
+                .iter()
+                .any(|p| p.starts_with("PRAGMA journal_mode"))
+        );
 
-        let pragmas = cfg.initialization_pragmas();
-        assert!(pragmas.contains(&"PRAGMA journal_mode = WAL".to_string()));
+        let disk_uri = SqliteClientConfig {
+            path: "file:/tmp/test_uri.db?cache=shared".to_string(),
+            wal_mode: true,
+            ..Default::default()
+        };
+        assert!(!disk_uri.is_plain_in_memory());
+        assert!(!disk_uri.is_shared_in_memory());
+        assert!(!disk_uri.is_in_memory());
+        assert!(disk_uri.is_uri());
+        assert!(
+            disk_uri
+                .initialization_pragmas()
+                .contains(&"PRAGMA journal_mode = WAL".to_string())
+        );
     }
 
     #[test]

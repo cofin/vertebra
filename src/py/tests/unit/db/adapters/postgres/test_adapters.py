@@ -515,7 +515,7 @@ async def test_cursor_query_matrix_and_error_classes(mode: Literal["sync", "asyn
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cursor_method_session_and_lazy_begin_contracts(mode: Literal["sync", "async"]) -> None:
-    """``driver.cursor()`` selects pinned session or pool without taking a lease and rejects pooled lazy_begin."""
+    """``driver.cursor()`` selects pinned session or pool, leases unpinned cursors when configured, and rejects pooled lazy_begin."""
     cluster = FakePostgresCluster()
     _seed_items_table(cluster)
     pool = _POOL_CLASSES[mode](cluster, max_size=2)
@@ -526,27 +526,29 @@ async def test_cursor_method_session_and_lazy_begin_contracts(mode: Literal["syn
         pool_cur = drv.cursor()
         await settle(mode, pool_cur.execute("SELECT 1 AS a"))
         assert await settle(mode, pool_cur.fetchall()) == [(1,)]
-        assert len(broker.acquire_calls) == 0
+        assert len(broker.acquire_calls) == 1
+        await settle(mode, pool_cur.close())
+        assert len(broker.release_calls) == 1
 
         with pytest.raises(InterfaceError, match="lazy_begin needs a session; this driver is pooled"):
             drv.cursor(lazy_begin=True)
-        assert len(broker.acquire_calls) == 0
+        assert len(broker.acquire_calls) == 1
 
         async with _enter_cm(mode, drv.transaction()):
-            assert len(broker.acquire_calls) == 1
+            assert len(broker.acquire_calls) == 2
             tx_cur = drv.cursor(lazy_begin=True)
             await settle(mode, tx_cur.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (10, "tx")))
-            assert len(broker.acquire_calls) == 1
-        assert len(broker.release_calls) == 1
+            assert len(broker.acquire_calls) == 2
+        assert len(broker.release_calls) == 2
 
         scope_cfg = TenantScopeConfig(setting_name="app.tenant_id")
         async with _enter_cm(mode, _TENANT_SCOPE_CLASSES[mode](drv, "tenant-cur", scope_cfg)):
-            assert len(broker.acquire_calls) == 2
+            assert len(broker.acquire_calls) == 3
             tenant_cur = drv.cursor(lazy_begin=True)
             await settle(mode, tenant_cur.execute("SELECT current_setting($1)", ("app.tenant_id",)))
             assert await settle(mode, tenant_cur.fetchall()) == [("tenant-cur",)]
-            assert len(broker.acquire_calls) == 2
-        assert len(broker.release_calls) == 2
+            assert len(broker.acquire_calls) == 3
+        assert len(broker.release_calls) == 3
     finally:
         await settle(mode, drv.close())
 

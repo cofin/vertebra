@@ -8,6 +8,7 @@ import os
 import runpy
 import subprocess
 import sys
+import types
 from collections.abc import AsyncIterator, Generator, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -38,11 +39,14 @@ from vertebra.cli.plugin_registry import (
     ensure_vertebra_integration,
 )
 from vertebra.cli.theme import Console
+from vertebra.cli.workers import execute_worker_cli
 from vertebra.extensions.litestar.plugin import VertebraPlugin
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.plugins import CLIPlugin as FrameworkCLIPlugin
 from vertebra.framework.plugins import CLIPluginProtocol as FrameworkCLIPluginProtocol
+from vertebra.framework.queues import QueueConfig, QueuePlugin
 from vertebra.server.dispatch.handlers import compile_handler_table
+from vertebra.server.lanes import WorkerRunner
 from vertebra.server.mounts.spec import resolve_mount_target
 from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.supervisor import _supervisor as supervisor_mod
@@ -162,9 +166,16 @@ def test_render_banner_without_log_level() -> None:
     assert len(output) > 0
 
 
+def _register_stub_demo_app(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = types.ModuleType("demo")
+    mod.__dict__["app"] = Vertebra()
+    monkeypatch.setitem(sys.modules, "demo", mod)
+
+
 def test_vtb_run_preserves_env_workers_topology_and_threads(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify omitting --workers, --topology, and --threads preserves VERTEBRA_* env vars."""
     captured: dict[str, Any] = {}
+    _register_stub_demo_app(monkeypatch)
 
     def fake_build_cmd() -> list[str]:
         return ["/bin/true"]
@@ -197,6 +208,7 @@ def test_vtb_run_preserves_env_workers_topology_and_threads(monkeypatch: pytest.
 def test_vtb_run_jit_flag_sets_python_jit_on_gil_and_skips_freethreaded(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify --jit configures PYTHON_JIT=1 on GIL builds and skips free-threaded builds."""
     captured: dict[str, Any] = {}
+    _register_stub_demo_app(monkeypatch)
 
     def fake_build_cmd() -> list[str]:
         return ["/bin/true"]
@@ -729,6 +741,176 @@ def test_supervisor_worker_startup_error_chains_cause_without_pre_raise_logging(
         for record in caplog.records
         if record.name == "vertebra.server.worker" and record.levelno >= logging.ERROR
     ] == []
+
+
+class _FailingServerLifespanContext:
+    """Context manager whose ``__enter__`` raises during server lifespan startup."""
+
+    def __enter__(self) -> None:
+        msg = "plugin lifespan boom"
+        raise RuntimeError(msg)
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+
+class _FailingServerLifespanPlugin:
+    """Plugin whose ``server_lifespan`` raises during startup."""
+
+    def server_lifespan(self, _app: Any) -> _FailingServerLifespanContext:
+        return _FailingServerLifespanContext()
+
+
+@pytest.mark.parametrize(
+    ("case", "oneshot_job", "expected_prefix", "expected_detail"),
+    [
+        (
+            "missing-module",
+            None,
+            "Worker startup failed during import of",
+            "No module named 'missing_worker_mod_xyz'",
+        ),
+        (
+            "missing-attr",
+            None,
+            "Worker startup failed during import of",
+            "has no attribute 'missing_app'",
+        ),
+        (
+            "failing-factory",
+            None,
+            "Worker startup failed during import of",
+            "factory boom",
+        ),
+        (
+            "lifespan-error-serve",
+            None,
+            "Worker startup failed during lifespan startup for",
+            "plugin lifespan boom",
+        ),
+        (
+            "lifespan-error-oneshot",
+            "sync_all",
+            "Worker startup failed during lifespan startup for",
+            "plugin lifespan boom",
+        ),
+        (
+            "worker-startup-error-serve",
+            None,
+            "Worker startup failed for",
+            "db down",
+        ),
+        (
+            "worker-startup-error-oneshot",
+            "sync_all",
+            "Worker startup failed for",
+            "queue init failed",
+        ),
+        (
+            "improper-configuration-serve",
+            None,
+            "Worker startup failed for",
+            "No QueueService configured",
+        ),
+    ],
+    ids=[
+        "missing-module",
+        "missing-attr",
+        "failing-factory",
+        "lifespan-error-serve",
+        "lifespan-error-oneshot",
+        "worker-startup-error-serve",
+        "worker-startup-error-oneshot",
+        "improper-configuration-serve",
+    ],
+)
+def test_execute_worker_cli_startup_failures_exit_78(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+    oneshot_job: str | None,
+    expected_prefix: str,
+    expected_detail: str,
+) -> None:
+    """Verify execute_worker_cli logs one root-cause error and returns 78 on import and startup failures."""
+    mod_name = f"_test_worker_cli_failure_{case.replace('-', '_')}"
+    mod: Any = types.ModuleType(mod_name)
+    app_target = f"{mod_name}:app"
+    run_until_stopped = False
+
+    if case == "missing-module":
+        app_target = "missing_worker_mod_xyz:app"
+    elif case == "missing-attr":
+        app_target = f"{mod_name}:missing_app"
+    elif case == "failing-factory":
+
+        def create_app() -> Vertebra:
+            msg = "factory boom"
+            raise RuntimeError(msg)
+
+        mod.create_app = create_app
+        app_target = f"{mod_name}:create_app"
+    elif case in {"lifespan-error-serve", "lifespan-error-oneshot"}:
+        mod.app = Vertebra(plugins=[_FailingServerLifespanPlugin()])
+    elif case == "worker-startup-error-serve":
+        mod.app = Vertebra(plugins=[QueuePlugin(QueueConfig(backend_url="memory://"), auto_register_tasks=False)])
+        run_until_stopped = True
+
+        async def _raise_worker_startup(self: WorkerRunner, **_kwargs: Any) -> None:
+            msg = "db down"
+            raise WorkerStartupError("/api", "lifespan") from RuntimeError(msg)
+
+        monkeypatch.setattr(WorkerRunner, "run", _raise_worker_startup)
+    elif case == "worker-startup-error-oneshot":
+        mod.app = Vertebra()
+
+        async def _raise_oneshot_startup(_app: Any, _job: str, *, payload: Any = None) -> int:
+            msg = "queue init failed"
+            raise WorkerStartupError("/", "lifespan") from RuntimeError(msg)
+
+        monkeypatch.setattr(WorkerRunner, "run_oneshot", staticmethod(_raise_oneshot_startup))
+    elif case == "improper-configuration-serve":
+        mod.app = Vertebra()
+
+    if case != "missing-module":
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    with caplog.at_level(logging.ERROR, logger="vertebra.cli.workers"):
+        code = execute_worker_cli(
+            app_target,
+            oneshot_job=oneshot_job,
+            run_until_stopped=run_until_stopped,
+        )
+
+    assert code == EXIT_STARTUP_FAILURE == 78
+    error_records = [
+        record for record in caplog.records if record.name == "vertebra.cli.workers" and record.levelno >= logging.ERROR
+    ]
+    assert len(error_records) == 1
+    message = error_records[0].getMessage()
+    assert expected_prefix in message
+    assert expected_detail in message
+    assert error_records[0].exc_info is not None
+
+
+@pytest.mark.parametrize("exc_type", [KeyError, ValueError], ids=["key-error", "value-error"])
+def test_execute_worker_cli_propagates_post_lifespan_oneshot_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    exc_type: type[Exception],
+) -> None:
+    """Verify post-lifespan KeyError and ValueError from oneshot execution propagate instead of returning 78."""
+    mod_name = f"_test_worker_cli_propagate_{exc_type.__name__.lower()}"
+    mod: Any = types.ModuleType(mod_name)
+    mod.app = Vertebra()
+    monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    async def _raise_err(_app: Any, _job: str, *, payload: Any = None) -> int:
+        raise exc_type("unknown job")
+
+    monkeypatch.setattr(WorkerRunner, "run_oneshot", staticmethod(_raise_err))
+
+    with pytest.raises(exc_type, match="unknown job"):
+        execute_worker_cli(f"{mod_name}:app", oneshot_job="missing_job")
 
 
 @pytest.mark.parametrize(
@@ -1499,6 +1681,7 @@ def test_vtb_run_and_litestar_run_shutdown_timeout_resolution_and_errors(
 ) -> None:
     """Verify vtb run and Litestar run derive shutdown_timeout_ms >= drain_timeout_ms and fail loudly on invalid pairs."""
     captured: list[tuple[int, int | None]] = []
+    _register_stub_demo_app(monkeypatch)
     monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
 
     def fake_supervisor(*, drain_timeout_ms: int, shutdown_timeout_ms: int | None, **_kwargs: Any) -> int:

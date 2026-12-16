@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HttpClient } from "../src/client/client";
+import { ClientError, TimeoutError } from "../src/client/errors";
 import {
   fnv1aFieldId,
   fnv1aStateId,
@@ -505,6 +506,273 @@ describe("LiveStateClient and HLC synchronization", () => {
     expect(fnv1aStateId("GameState").toString(16)).toBe("374157f8ddd4c9a8");
     expect(fnv1aFieldId("score").toString(16)).toBe("d22f9095");
   });
+
+  it("rolls over wallMs and resets logical to 0 in HybridLogicalClock tick() and receive() past 0xffff", () => {
+    const wall = 1_797_000_000_000n;
+    const clock = new HybridLogicalClock(wall, 0xffff);
+    const ticked = clock.tick(wall);
+    expect(ticked).toBe(((wall + 1n) << 16n) | 0n);
+    expect(clock.wallMs).toBe(wall + 1n);
+    expect(clock.logical).toBe(0);
+
+    const equalWall = new HybridLogicalClock(wall, 0xffff);
+    const eqRecv = equalWall.receive((wall << 16n) | 0xffffn, wall);
+    expect(eqRecv).toBe(((wall + 1n) << 16n) | 0n);
+
+    const behindWall = new HybridLogicalClock(wall - 10n, 3);
+    const remoteMax = ((wall + 5n) << 16n) | 0xffffn;
+    const aheadRecv = behindWall.receive(remoteMax, wall - 10n);
+    expect(aheadRecv).toBe(((wall + 6n) << 16n) | 0n);
+
+    const aheadLocal = new HybridLogicalClock(wall + 5n, 0xffff);
+    const localMaxRecv = aheadLocal.receive((wall << 16n) | 1n, wall);
+    expect(localMaxRecv).toBe(((wall + 6n) << 16n) | 0n);
+  });
+
+  it("deleteField() deletes local state, emits FieldDelete, queues offline, and skips notify when absent", () => {
+    const sent: StateDeltaMessage[] = [];
+    const client = new LiveStateClient<{ score: number; title?: string }>(
+      "GameState",
+      { score: 10, title: "lobby" },
+      { onSend: (d) => sent.push(d) },
+    );
+    const listener = vi.fn();
+    client.subscribe(listener);
+
+    const before = client.getSnapshot();
+    const deleted = client.deleteField("title", 5000n);
+    expect(deleted.opcode).toBe(StateOpcode.FieldDelete);
+    expect(deleted.stateId).toBe(client.stateId);
+    expect(deleted.fieldId).toBe(fnv1aFieldId("title"));
+    expect(deleted.timestampNs).toBe((5000n << 16n) | 0n);
+    expect(Object.hasOwn(client.getSnapshot(), "title")).toBe(false);
+    expect(client.getSnapshot()).not.toBe(before);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(sent).toEqual([deleted]);
+
+    const afterDelete = client.getSnapshot();
+    const absentDelta = client.deleteField("title", 5000n);
+    expect(absentDelta.opcode).toBe(StateOpcode.FieldDelete);
+    expect((absentDelta.timestampNs ?? 0n) > (deleted.timestampNs ?? 0n)).toBe(true);
+    expect(client.getSnapshot()).toBe(afterDelete);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    client.setConnected(false);
+    expect(client.isConnected()).toBe(false);
+    client.mutate("score", 99, 6000n);
+    const offlineDelete = client.deleteField("score", 6000n);
+    expect(client.pendingOfflineCount).toBe(1);
+    expect(Object.hasOwn(client.getSnapshot(), "score")).toBe(false);
+    const flushed = client.setConnected(true);
+    expect(client.isConnected()).toBe(true);
+    expect(flushed).toEqual([offlineDelete]);
+    expect(sent.at(-1)).toEqual(offlineDelete);
+  });
+
+  it("preserves per-field ObjectReplace and supports field-less whole-state ObjectReplace with LWW guards", () => {
+    const client = new LiveStateClient<Record<string, unknown>>("GameState", { score: 10, title: "lobby" });
+    const listener = vi.fn();
+    client.subscribe(listener);
+
+    const perFieldAccepted = client.applyServerDelta({
+      opcode: StateOpcode.ObjectReplace,
+      stateId: client.stateId,
+      fieldId: fnv1aFieldId("score"),
+      timestampNs: 100n,
+      value: 25,
+    });
+    expect(perFieldAccepted).toBe(true);
+    expect(client.getSnapshot()).toEqual({ score: 25, title: "lobby" });
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.ObjectReplace,
+        stateId: client.stateId,
+        value: { score: 99 },
+      }),
+    ).toBe(false);
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.ObjectReplace,
+        stateId: client.stateId,
+        timestampNs: 99n,
+        value: { score: 99 },
+      }),
+    ).toBe(false);
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.ObjectReplace,
+        stateId: client.stateId,
+        timestampNs: 200n,
+        value: ["not-a-record"],
+      }),
+    ).toBe(false);
+    expect(client.getSnapshot()).toEqual({ score: 25, title: "lobby" });
+
+    const wholeAccepted = client.applyServerDelta({
+      opcode: StateOpcode.ObjectReplace,
+      stateId: client.stateId,
+      timestampNs: 200n,
+      value: { score: 50, level: 2 },
+    });
+    expect(wholeAccepted).toBe(true);
+    expect(client.getSnapshot()).toEqual({ score: 50, level: 2 });
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    const settled = client.getSnapshot();
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.ObjectReplace,
+        stateId: client.stateId,
+        timestampNs: 200n,
+        value: { score: 50, level: 2 },
+      }),
+    ).toBe(true);
+    expect(client.getSnapshot()).toBe(settled);
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.FieldSet,
+        stateId: client.stateId,
+        fieldId: fnv1aFieldId("title"),
+        timestampNs: 150n,
+        value: "stale",
+      }),
+    ).toBe(false);
+    expect(client.getSnapshot()).toEqual({ score: 50, level: 2 });
+  });
+
+  it("callAction() sends monotonic ActionCall frames, resolves matching ActionResult, and handles offline queuing", async () => {
+    const sent: StateDeltaMessage[] = [];
+    const client = new LiveStateClient("GameState", { score: 0 }, { onSend: (d) => sent.push(d) });
+
+    const p1 = client.callAction<{ ok: boolean }>("award", { points: 5 });
+    const p2 = client.callAction<number>("award", { points: 10 });
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toEqual({
+      opcode: StateOpcode.ActionCall,
+      stateId: client.stateId,
+      fieldId: fnv1aFieldId("award"),
+      callId: 1n,
+      value: { points: 5 },
+    });
+    expect(sent[1]?.callId).toBe(2n);
+
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.ActionResult,
+        stateId: client.stateId,
+        callId: 999n,
+        value: { ok: false },
+      }),
+    ).toBe(false);
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.ActionResult,
+        stateId: client.stateId,
+        callId: 2n,
+        value: 15,
+      }),
+    ).toBe(true);
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.ActionResult,
+        stateId: client.stateId,
+        callId: 1n,
+        value: { ok: true },
+      }),
+    ).toBe(true);
+
+    await expect(p1).resolves.toEqual({ ok: true });
+    await expect(p2).resolves.toBe(15);
+
+    client.setConnected(false);
+    const p3 = client.callAction<string>("award", { points: 1 });
+    const p4 = client.callAction<string>("award", { points: 2 });
+    expect(client.pendingOfflineCount).toBe(2);
+    client.setConnected(true);
+    expect(sent).toHaveLength(4);
+    expect(sent[2]?.callId).toBe(3n);
+    expect(sent[3]?.callId).toBe(4n);
+    client.applyServerDeltas([
+      { opcode: StateOpcode.ActionResult, stateId: client.stateId, callId: 3n, value: "three" },
+      { opcode: StateOpcode.ActionResult, stateId: client.stateId, callId: 4n, value: "four" },
+    ]);
+    await expect(p3).resolves.toBe("three");
+    await expect(p4).resolves.toBe("four");
+  });
+
+  it.each([
+    { name: "string error payload", value: { error: "permission denied" }, expected: "permission denied" },
+    { name: "nested error object payload", value: { error: { message: "bad args" } }, expected: "bad args" },
+    { name: "ok=false payload", value: { ok: false, message: "rejected" }, expected: "rejected" },
+    { name: "Error instance payload", value: new Error("boom"), expected: "boom" },
+  ])("callAction() rejects on $name", async ({ value, expected }) => {
+    const sent: StateDeltaMessage[] = [];
+    const client = new LiveStateClient("GameState", { score: 0 }, { onSend: (d) => sent.push(d) });
+    const pending = client.callAction("run");
+    const callId = sent[0]?.callId;
+    client.applyServerDelta({
+      opcode: StateOpcode.ActionResult,
+      stateId: client.stateId,
+      callId,
+      value,
+    });
+    await expect(pending).rejects.toThrow(expected);
+    if (!(value instanceof Error)) {
+      await expect(pending).rejects.toBeInstanceOf(ClientError);
+    }
+  });
+
+  it("callAction() rejects on timeout and AbortSignal and cleans up pending state", async () => {
+    vi.useFakeTimers();
+    try {
+      const sent: StateDeltaMessage[] = [];
+      const client = new LiveStateClient("GameState", { score: 0 }, { onSend: (d) => sent.push(d) });
+
+      const timedOut = client.callAction("slow", undefined, { timeoutMs: 50 });
+      const timedOutAssertion = expect(timedOut).rejects.toBeInstanceOf(TimeoutError);
+      await vi.advanceTimersByTimeAsync(50);
+      await timedOutAssertion;
+      expect(
+        client.applyServerDelta({
+          opcode: StateOpcode.ActionResult,
+          stateId: client.stateId,
+          callId: sent[0]?.callId,
+          value: "late",
+        }),
+      ).toBe(false);
+
+      const preAborted = new AbortController();
+      preAborted.abort(new Error("already cancelled"));
+      await expect(client.callAction("ignored", undefined, { signal: preAborted.signal })).rejects.toThrow(
+        "already cancelled",
+      );
+      expect(sent).toHaveLength(1);
+
+      const controller = new AbortController();
+      const aborted = client.callAction("cancellable", undefined, {
+        timeoutMs: 1000,
+        signal: controller.signal,
+      });
+      const abortedAssertion = expect(aborted).rejects.toThrow("user cancelled");
+      controller.abort(new Error("user cancelled"));
+      await abortedAssertion;
+      expect(vi.getTimerCount()).toBe(0);
+      expect(
+        client.applyServerDelta({
+          opcode: StateOpcode.ActionResult,
+          stateId: client.stateId,
+          callId: sent[1]?.callId,
+          value: "late",
+        }),
+      ).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("LiveState ticket transport", () => {
@@ -967,5 +1235,68 @@ describe("LiveState ticket transport", () => {
     expect(onUnauthorized).not.toHaveBeenCalled();
     expect(LiveSocket.instances).toHaveLength(0);
     disposeUnauthorized();
+  });
+
+  it("wires isConnected(), onConnectionChange, onError, and callAction() over transport", async () => {
+    const connectionEvents: boolean[] = [];
+    const errors: unknown[] = [];
+    const live = new LiveStateClient("GameState", { score: 0 });
+    expect(live.isConnected()).toBe(true);
+
+    const inbound: StateDeltaMessage[] = [];
+    const dispose = live.connectTransport({
+      url: "wss://api.example.com/live/game",
+      topic: "game",
+      baseDelayMs: 10,
+      onConnectionChange: (connected) => connectionEvents.push(connected),
+      onError: (err) => errors.push(err),
+      codec: {
+        encode: (delta) => delta as unknown as ArrayBuffer,
+        decode: () => {
+          const next = inbound.shift();
+          if (next === undefined) throw new Error("decode failed");
+          return next;
+        },
+      },
+    });
+    expect(live.isConnected()).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(0);
+    const socket = LiveSocket.instances[0];
+    if (!socket) throw new Error("expected LiveState socket");
+    socket.open();
+    expect(live.isConnected()).toBe(true);
+    expect(connectionEvents).toEqual([true]);
+
+    const healthyListener = vi.fn();
+    live.subscribe(() => {
+      throw new Error("listener boom");
+    });
+    live.subscribe(healthyListener);
+
+    live.mutate("score", 7);
+    expect(healthyListener).toHaveBeenCalledWith({ score: 7 });
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as Error).message).toBe("listener boom");
+
+    const actionPromise = live.callAction<string>("doubleScore", { factor: 2 });
+    const actionFrame = (socket.sent as StateDeltaMessage[]).find((d) => d.opcode === StateOpcode.ActionCall);
+    expect(actionFrame?.fieldId).toBe(fnv1aFieldId("doubleScore"));
+    inbound.push({
+      opcode: StateOpcode.ActionResult,
+      stateId: live.stateId,
+      callId: actionFrame?.callId,
+      value: "done",
+    });
+    socket.receive(new ArrayBuffer(1));
+    await expect(actionPromise).resolves.toBe("done");
+
+    socket.receive(new ArrayBuffer(1));
+    expect(errors).toHaveLength(2);
+    expect((errors[1] as Error).message).toBe("decode failed");
+
+    dispose();
+    expect(live.isConnected()).toBe(false);
+    expect(connectionEvents).toEqual([true, false]);
   });
 });

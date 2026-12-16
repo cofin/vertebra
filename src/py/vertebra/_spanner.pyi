@@ -366,6 +366,7 @@ class SyncSpannerClient:
         previous_transaction_id: bytes | None = None,
         exclude_txn_from_change_streams: bool = False,
         max_commit_delay_ms: int | None = None,
+        lazy_begin: bool = False,
     ) -> SyncSpannerReadWriteTransaction:
         """Open a stateful synchronous interactive ReadWrite transaction handle."""
     def cursor(
@@ -508,8 +509,17 @@ class AsyncSpannerClient:
         previous_transaction_id: bytes | None = None,
         exclude_txn_from_change_streams: bool = False,
         max_commit_delay_ms: int | None = None,
+        lazy_begin: bool = False,
     ) -> Awaitable[AsyncSpannerReadWriteTransaction]:
         """Open a stateful asynchronous interactive ReadWrite transaction handle."""
+    def lazy_read_write_transaction(
+        self,
+        transaction_tag: str | None = None,
+        previous_transaction_id: bytes | None = None,
+        exclude_txn_from_change_streams: bool = False,
+        max_commit_delay_ms: int | None = None,
+    ) -> AsyncSpannerReadWriteTransaction:
+        """Create a stateful asynchronous lazy ReadWrite transaction handle without network I/O."""
     def cursor(
         self,
         *,

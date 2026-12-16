@@ -210,6 +210,14 @@ class FormField(msgspec.Struct, frozen=True):
     """Choice options when ``field_type == "select"``."""
     id: str | None = None
     """Optional explicit UAX #31 identifier."""
+    disabled: bool = False
+    """Whether user interaction with the field is disabled."""
+    min: int | float | str | None = None
+    """Optional minimum value or date/number constraint."""
+    max: int | float | str | None = None
+    """Optional maximum value or date/number constraint."""
+    pattern: str | None = None
+    """Optional regular-expression validation pattern."""
 
     def __post_init__(self) -> None:
         """Validate field name, optional ID, and immutable options tuple."""
@@ -717,6 +725,14 @@ def _serialize_form_field(field: FormField) -> dict[str, Any]:
         out["placeholder"] = _to_wire_value(field.placeholder)
     if field.required:
         out["required"] = True
+    if field.disabled:
+        out["disabled"] = True
+    if field.min is not None:
+        out["min"] = field.min
+    if field.max is not None:
+        out["max"] = field.max
+    if field.pattern is not None:
+        out["pattern"] = field.pattern
     if field.options:
         out["options"] = list(field.options)
     return out

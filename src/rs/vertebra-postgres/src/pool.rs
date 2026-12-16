@@ -376,7 +376,141 @@ impl PostgresPool {
 
         Ok(lease)
     }
+}
 
+pub(crate) fn is_lease_clean_idle(lease: &PooledConnection, had_ambient: bool) -> bool {
+    !had_ambient
+        && !lease.is_closed()
+        && lease.exchange_state == ExchangeState::Idle
+        && lease.transaction_status == crate::session::TransactionStatus::Idle
+        && lease.open_portals.is_empty()
+}
+
+pub(crate) async fn return_untouched_oneshot_lease(lease: PooledConnection, had_ambient: bool) {
+    if is_lease_clean_idle(&lease, had_ambient) {
+        lease.return_clean();
+    } else {
+        let mut lease = lease;
+        lease.mark_retire();
+        let _ = lease.release().await;
+    }
+}
+
+#[derive(Debug, Default)]
+struct CancelDoneSignal {
+    done: AtomicBool,
+    notify: Notify,
+}
+
+#[derive(Debug, Default)]
+struct OneshotCancelState {
+    handle: Option<crate::session::PostgresCancelHandle>,
+    on_wire: bool,
+    cancelled: bool,
+    cancel_dispatched: bool,
+}
+
+/// Cooperative cancellation token for pooled one-shot queries.
+#[derive(Debug, Default)]
+pub struct OneshotCancelToken {
+    state: Mutex<OneshotCancelState>,
+    cancelled: AtomicBool,
+    notify: Notify,
+    done: Arc<CancelDoneSignal>,
+}
+
+impl OneshotCancelToken {
+    /// Create a new uncancelled pooled one-shot cancellation token.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return `true` once cancellation has been requested on this token.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn register_handle(&self, handle: crate::session::PostgresCancelHandle) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.cancelled || self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        guard.handle = Some(handle);
+        guard.on_wire = false;
+        true
+    }
+
+    pub(crate) fn mark_on_wire(&self) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.cancelled || self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        guard.on_wire = true;
+        true
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.handle = None;
+        guard.on_wire = false;
+    }
+
+    pub(crate) fn cancel_dispatched(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cancel_dispatched
+    }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    /// Request cancellation, spawning an out-of-band `CancelRequest` if frames have reached the wire.
+    pub fn cancel(&self) {
+        let handle = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            self.cancelled.store(true, Ordering::Release);
+            guard.cancelled = true;
+            if guard.on_wire && !guard.cancel_dispatched {
+                guard.cancel_dispatched = true;
+                self.done.done.store(false, Ordering::Release);
+                guard.handle.take()
+            } else {
+                None
+            }
+        };
+        self.notify.notify_waiters();
+        if let Some(handle) = handle {
+            let done = Arc::clone(&self.done);
+            let task = async move {
+                let _ = handle.cancel_with_disposition().await;
+                done.done.store(true, Ordering::Release);
+                done.notify.notify_waiters();
+            };
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(task);
+            } else {
+                vertebra_db::py_async::db_runtime_handle().spawn(task);
+            }
+        }
+    }
+
+    pub(crate) async fn wait_cancel_dispatched(&self, deadline: Instant) -> bool {
+        if !self.cancel_dispatched() {
+            return true;
+        }
+        let notified = self.done.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.done.done.load(Ordering::Acquire) {
+            return true;
+        }
+        tokio::time::timeout_at(deadline, notified).await.is_ok()
+    }
+}
+
+impl PostgresPool {
     /// Execute a single extended query directly on a pooled connection, returning it straight to
     /// the idle queue without `DISCARD ALL` when it completes cleanly in `Idle` state with a
     /// non-session-mutating command tag.
@@ -387,29 +521,167 @@ impl PostgresPool {
         parameter_oids: Option<&[u32]>,
         budget: crate::session::CommandBudget,
     ) -> Result<crate::result::QueryResult, PostgresError> {
+        self.query_oneshot_cancellable(sql, parameters, parameter_oids, budget, None)
+            .await?
+            .ok_or_else(|| {
+                PostgresError::Interface(
+                    "pooled oneshot query was cancelled before wire submission".to_string(),
+                )
+            })
+    }
+
+    /// Execute a single extended query directly on a pooled connection with cooperative out-of-band
+    /// cancellation (`CancelRequest`) and bounded `ReadyForQuery` drain without retiring healthy sockets.
+    pub async fn query_oneshot_cancellable(
+        self: &Arc<Self>,
+        sql: &str,
+        parameters: &[crate::extended::Parameter],
+        parameter_oids: Option<&[u32]>,
+        budget: crate::session::CommandBudget,
+        cancel_token: Option<&OneshotCancelToken>,
+    ) -> Result<Option<crate::result::QueryResult>, PostgresError> {
+        if cancel_token.is_some_and(OneshotCancelToken::is_cancelled) {
+            return Ok(None);
+        }
         let mut lease = self.acquire().await?;
-        let (res, timed_out) = {
+        let had_ambient = lease.transaction_status != crate::session::TransactionStatus::Idle
+            || !lease.open_portals.is_empty()
+            || !lease.notifications.is_empty();
+        let initial_params_len = lease.parameters.len();
+        let initial_params_hash = hash_parameters(&lease.parameters);
+        if let Some(token) = cancel_token
+            && !token.register_handle(lease.postgres_cancel_handle())
+        {
+            return_untouched_oneshot_lease(lease, had_ambient).await;
+            return Ok(None);
+        }
+
+        let reset_timeout = self.options.reset_timeout;
+        let (res, timed_out, wire_started, write_uncertain) = {
             let mut dl_guard = lease.enter_session_command_deadline(budget.deadline());
-            let res = dl_guard.query(sql, parameters, parameter_oids).await;
-            (res, dl_guard.timed_out())
+            let res = dl_guard
+                .query_cancellable(
+                    sql,
+                    parameters,
+                    parameter_oids,
+                    cancel_token.map(|token| (token, reset_timeout)),
+                )
+                .await;
+            (
+                res,
+                dl_guard.timed_out(),
+                dl_guard.wire_started(),
+                dl_guard.write_uncertain(),
+            )
         };
+        let cancel_dispatched = if let Some(token) = cancel_token {
+            token.clear();
+            token.cancel_dispatched()
+        } else {
+            false
+        };
+
         match res {
-            Ok(query_result) => {
+            Ok(None) => {
+                return_untouched_oneshot_lease(lease, had_ambient).await;
+                Ok(None)
+            }
+            Ok(Some(query_result)) => {
+                if cancel_dispatched {
+                    let wait_ok = match cancel_token {
+                        Some(token) => {
+                            token
+                                .wait_cancel_dispatched(Instant::now() + reset_timeout)
+                                .await
+                        }
+                        None => true,
+                    };
+                    if wait_ok && is_lease_clean_idle(&lease, had_ambient) {
+                        lease.reset_standalone_cancel_for_reuse();
+                    } else {
+                        lease.mark_retire();
+                    }
+                    let _ = lease.release().await;
+                    return Ok(Some(query_result));
+                }
+                let parameter_status_unchanged = lease.parameters.len() == initial_params_len
+                    && hash_parameters(&lease.parameters) == initial_params_hash;
                 let is_clean = !timed_out
-                    && !lease.is_closed()
-                    && lease.exchange_state == ExchangeState::Idle
-                    && lease.transaction_status == crate::session::TransactionStatus::Idle
-                    && lease.open_portals.is_empty()
+                    && is_lease_clean_idle(&lease, had_ambient)
+                    && lease.notifications.is_empty()
+                    && parameter_status_unchanged
                     && is_clean_oneshot_query(sql, &query_result.command_tag);
                 if is_clean {
                     lease.return_clean();
                 } else {
+                    if timed_out || lease.is_closed() {
+                        lease.mark_retire();
+                    }
                     let _ = lease.release().await;
                 }
-                Ok(query_result)
+                Ok(Some(query_result))
             }
             Err(err) => {
-                if timed_out || lease.is_closed() {
+                if write_uncertain {
+                    lease.mark_retire();
+                    let _ = lease.release().await;
+                    return Err(err);
+                }
+                if timed_out {
+                    if cancel_dispatched {
+                        if let Some(token) = cancel_token {
+                            let _ = token
+                                .wait_cancel_dispatched(Instant::now() + reset_timeout)
+                                .await;
+                        }
+                        lease.mark_retire();
+                        let _ = lease.release().await;
+                        return Err(err);
+                    }
+                    if !wire_started {
+                        return_untouched_oneshot_lease(lease, had_ambient).await;
+                        return Err(err);
+                    }
+                    let reset_deadline = Instant::now() + reset_timeout;
+                    let cancel_handle = lease.postgres_cancel_handle();
+                    let _ = cancel_handle.cancel_until(reset_deadline).await;
+                    let drained = if !lease.is_closed()
+                        && (lease.exchange_state != ExchangeState::Idle
+                            || lease.in_standalone_exchange())
+                    {
+                        lease
+                            .drain_to_ready_for_query_until(Some(reset_deadline))
+                            .await
+                            .is_ok()
+                    } else {
+                        !lease.is_closed()
+                    };
+                    if drained && is_lease_clean_idle(&lease, had_ambient) {
+                        lease.reset_standalone_cancel_for_reuse();
+                    } else {
+                        lease.mark_retire();
+                    }
+                    let _ = lease.release().await;
+                    return Err(err);
+                }
+
+                let cancel_wait_ok = if cancel_dispatched {
+                    match cancel_token {
+                        Some(token) => {
+                            token
+                                .wait_cancel_dispatched(Instant::now() + reset_timeout)
+                                .await
+                        }
+                        None => true,
+                    }
+                } else {
+                    true
+                };
+                if cancel_wait_ok && is_lease_clean_idle(&lease, had_ambient) {
+                    if cancel_dispatched {
+                        lease.reset_standalone_cancel_for_reuse();
+                    }
+                } else {
                     lease.mark_retire();
                 }
                 let _ = lease.release().await;
@@ -1052,6 +1324,13 @@ impl Drop for PooledConnection {
     }
 }
 
+fn hash_parameters(params: &std::collections::BTreeMap<String, String>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    params.hash(&mut hasher);
+    hasher.finish()
+}
+
 fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
@@ -1059,6 +1338,194 @@ fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+fn skip_sql_space_and_comments(bytes: &[u8], mut idx: usize) -> usize {
+    let len = bytes.len();
+    while idx < len {
+        if bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+            continue;
+        }
+        if idx + 1 < len && bytes[idx] == b'-' && bytes[idx + 1] == b'-' {
+            idx += 2;
+            while idx < len && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            continue;
+        }
+        if idx + 1 < len && bytes[idx] == b'/' && bytes[idx + 1] == b'*' {
+            idx += 2;
+            let mut depth = 1usize;
+            while idx < len && depth > 0 {
+                if idx + 1 < len && bytes[idx] == b'/' && bytes[idx + 1] == b'*' {
+                    depth += 1;
+                    idx += 2;
+                } else if idx + 1 < len && bytes[idx] == b'*' && bytes[idx + 1] == b'/' {
+                    depth -= 1;
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    idx
+}
+
+fn dollar_quote_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start).copied() != Some(b'$') {
+        return None;
+    }
+    let mut idx = start + 1;
+    if idx < bytes.len() && bytes[idx] == b'$' {
+        return Some(idx + 1);
+    }
+    let first = bytes.get(idx).copied()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    idx += 1;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b'$' {
+            return Some(idx + 1);
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn skip_quoted_or_comment(bytes: &[u8], idx: usize) -> Option<usize> {
+    let len = bytes.len();
+    if idx >= len {
+        return None;
+    }
+    if idx + 1 < len
+        && ((bytes[idx] == b'-' && bytes[idx + 1] == b'-')
+            || (bytes[idx] == b'/' && bytes[idx + 1] == b'*'))
+    {
+        return Some(skip_sql_space_and_comments(bytes, idx));
+    }
+    if bytes[idx] == b'\'' {
+        let backslash_escape = idx > 0
+            && (bytes[idx - 1] == b'e' || bytes[idx - 1] == b'E')
+            && (idx == 1 || !is_ident_byte(bytes[idx - 2]));
+        let mut i = idx + 1;
+        while i < len {
+            if backslash_escape && bytes[i] == b'\\' {
+                i = (i + 2).min(len);
+            } else if bytes[i] == b'\'' {
+                if i + 1 < len && bytes[i + 1] == b'\'' {
+                    i += 2;
+                } else {
+                    return Some(i + 1);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        return Some(len);
+    }
+    if bytes[idx] == b'"' {
+        let mut i = idx + 1;
+        while i < len {
+            if bytes[i] == b'"' {
+                if i + 1 < len && bytes[i + 1] == b'"' {
+                    i += 2;
+                } else {
+                    return Some(i + 1);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        return Some(len);
+    }
+    if let Some(tag_end) = dollar_quote_tag_end(bytes, idx) {
+        let tag = &bytes[idx..tag_end];
+        let mut i = tag_end;
+        while i + tag.len() <= len {
+            if &bytes[i..i + tag.len()] == tag {
+                return Some(i + tag.len());
+            }
+            i += 1;
+        }
+        return Some(len);
+    }
+    None
+}
+
+fn is_disallowed_leading_keyword(word: &[u8]) -> bool {
+    word.eq_ignore_ascii_case(b"SET")
+        || word.eq_ignore_ascii_case(b"RESET")
+        || word.eq_ignore_ascii_case(b"LISTEN")
+        || word.eq_ignore_ascii_case(b"UNLISTEN")
+        || word.eq_ignore_ascii_case(b"PREPARE")
+        || word.eq_ignore_ascii_case(b"DEALLOCATE")
+        || word.eq_ignore_ascii_case(b"DISCARD")
+        || word.eq_ignore_ascii_case(b"NOTIFY")
+        || word.eq_ignore_ascii_case(b"BEGIN")
+}
+
+fn has_disallowed_sql_structure(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut idx = skip_sql_space_and_comments(bytes, 0);
+
+    if idx < len && is_ident_byte(bytes[idx]) {
+        let word_start = idx;
+        while idx < len && is_ident_byte(bytes[idx]) {
+            idx += 1;
+        }
+        let first_word = &bytes[word_start..idx];
+        if is_disallowed_leading_keyword(first_word) {
+            return true;
+        }
+        if first_word.eq_ignore_ascii_case(b"START") {
+            let next_start = skip_sql_space_and_comments(bytes, idx);
+            let mut next_end = next_start;
+            while next_end < len && is_ident_byte(bytes[next_end]) {
+                next_end += 1;
+            }
+            if bytes[next_start..next_end].eq_ignore_ascii_case(b"TRANSACTION") {
+                return true;
+            }
+        }
+    } else if idx < len && bytes[idx] == b';' {
+        let after = skip_sql_space_and_comments(bytes, idx + 1);
+        if after < len {
+            return true;
+        }
+    }
+
+    let mut scan = 0usize;
+    while scan < len {
+        if let Some(next) = skip_quoted_or_comment(bytes, scan) {
+            scan = next;
+            continue;
+        }
+        if bytes[scan] == b';' {
+            let after = skip_sql_space_and_comments(bytes, scan + 1);
+            if after < len {
+                return true;
+            }
+            scan = after;
+            continue;
+        }
+        scan += 1;
+    }
+
+    false
 }
 
 pub(crate) fn is_clean_oneshot_query(sql: &str, command_tag: &str) -> bool {
@@ -1075,10 +1542,15 @@ pub(crate) fn is_clean_oneshot_query(sql: &str, command_tag: &str) -> bool {
         return false;
     }
     let bytes = sql.as_bytes();
-    !contains_ascii_icase(bytes, b"set_config")
-        && !contains_ascii_icase(bytes, b"advisory")
-        && !contains_ascii_icase(bytes, b"temp")
-        && !contains_ascii_icase(bytes, b"unlogged")
+    if contains_ascii_icase(bytes, b"set_config")
+        || contains_ascii_icase(bytes, b"pg_advisory_")
+        || contains_ascii_icase(bytes, b"advisory")
+        || contains_ascii_icase(bytes, b"temp")
+        || contains_ascii_icase(bytes, b"unlogged")
+    {
+        return false;
+    }
+    !has_disallowed_sql_structure(sql)
 }
 
 fn check_connection_idle_alive(conn: &mut PostgresConnection) -> bool {
@@ -1211,6 +1683,577 @@ mod tests {
         assert_eq!(pool.stats().borrowed, 1);
         lease.release().await.unwrap();
         assert_eq!(pool.stats().idle, 1);
+
+        pool.close(Duration::from_secs(2)).await.unwrap();
+        server.abort();
+    }
+
+    #[derive(Default)]
+    struct CancelServerState {
+        next_pid: i32,
+        cancel_packets: Vec<(i32, i32)>,
+        slow_waiters: std::collections::HashMap<i32, Arc<Notify>>,
+    }
+
+    fn auth_ok_for_pid(pid: i32, secret: i32) -> Vec<u8> {
+        let mut key_body = Vec::with_capacity(8);
+        key_body.extend_from_slice(&pid.to_be_bytes());
+        key_body.extend_from_slice(&secret.to_be_bytes());
+        let mut out = Vec::new();
+        out.extend_from_slice(&frame(b'R', &0i32.to_be_bytes()));
+        out.extend_from_slice(&frame(b'S', b"client_encoding\0UTF8\0"));
+        out.extend_from_slice(&frame(b'S', b"DateStyle\0ISO, MDY\0"));
+        out.extend_from_slice(&frame(b'S', b"TimeZone\0UTC\0"));
+        out.extend_from_slice(&frame(b'K', &key_body));
+        out.extend_from_slice(&frame(b'Z', b"I"));
+        out
+    }
+
+    fn pid_extended_response(pid: i32, warm: bool) -> Vec<u8> {
+        let mut col = Vec::new();
+        col.extend_from_slice(&1i16.to_be_bytes());
+        col.extend_from_slice(b"pid\0");
+        col.extend_from_slice(&0i32.to_be_bytes());
+        col.extend_from_slice(&0i16.to_be_bytes());
+        col.extend_from_slice(&23i32.to_be_bytes());
+        col.extend_from_slice(&4i16.to_be_bytes());
+        col.extend_from_slice(&(-1i32).to_be_bytes());
+        col.extend_from_slice(&i16::from(warm).to_be_bytes());
+
+        let mut out = Vec::new();
+        if warm {
+            let mut row = Vec::new();
+            row.extend_from_slice(&1i16.to_be_bytes());
+            row.extend_from_slice(&4i32.to_be_bytes());
+            row.extend_from_slice(&pid.to_be_bytes());
+            out.extend_from_slice(&frame(b'2', b""));
+            out.extend_from_slice(&frame(b'D', &row));
+            out.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            out.extend_from_slice(&frame(b'Z', b"I"));
+        } else {
+            let pid_str = pid.to_string();
+            let pid_bytes = pid_str.as_bytes();
+            let mut row = Vec::new();
+            row.extend_from_slice(&1i16.to_be_bytes());
+            row.extend_from_slice(&(pid_bytes.len() as i32).to_be_bytes());
+            row.extend_from_slice(pid_bytes);
+            out.extend_from_slice(&frame(b'1', b""));
+            out.extend_from_slice(&frame(b't', &0i16.to_be_bytes()));
+            out.extend_from_slice(&frame(b'T', &col));
+            out.extend_from_slice(&frame(b'2', b""));
+            out.extend_from_slice(&frame(b'T', &col));
+            out.extend_from_slice(&frame(b'D', &row));
+            out.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            out.extend_from_slice(&frame(b'3', b""));
+            out.extend_from_slice(&frame(b'Z', b"I"));
+        }
+        out
+    }
+
+    fn cancel_error_57014() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&frame(
+            b'E',
+            b"SERROR\0VERROR\0C57014\0Mcanceling statement due to user request\0\0",
+        ));
+        out.extend_from_slice(&frame(b'Z', b"I"));
+        out
+    }
+
+    async fn serve_cancel_test_backend(
+        listener: TcpListener,
+        state: Arc<Mutex<CancelServerState>>,
+        slow_started: Arc<Notify>,
+        stall_on_cancel: bool,
+    ) {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let state = Arc::clone(&state);
+            let slow_started = Arc::clone(&slow_started);
+            tokio::spawn(async move {
+                let mut len_buf = [0u8; 4];
+                if sock.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let len = i32::from_be_bytes(len_buf) as usize;
+                let mut body = vec![0u8; len - 4];
+                if sock.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                if len >= 16
+                    && i32::from_be_bytes([body[0], body[1], body[2], body[3]]) == 80_877_102
+                {
+                    let pid = i32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                    let key = i32::from_be_bytes([body[8], body[9], body[10], body[11]]);
+                    let waiter = {
+                        let mut guard = state.lock().unwrap();
+                        guard.cancel_packets.push((pid, key));
+                        guard.slow_waiters.remove(&pid)
+                    };
+                    if let Some(notify) = waiter {
+                        notify.notify_waiters();
+                    }
+                    return;
+                }
+
+                let (pid, secret) = {
+                    let mut guard = state.lock().unwrap();
+                    guard.next_pid += 1;
+                    let pid = 100 + guard.next_pid;
+                    (pid, 9000 + pid)
+                };
+                if sock.write_all(&auth_ok_for_pid(pid, secret)).await.is_err() {
+                    return;
+                }
+                loop {
+                    let mut group = Vec::new();
+                    loop {
+                        let mut hdr = [0u8; 5];
+                        if sock.read_exact(&mut hdr).await.is_err() {
+                            return;
+                        }
+                        let tag = hdr[0];
+                        let flen = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                        let mut fbody = vec![0u8; flen - 4];
+                        if sock.read_exact(&mut fbody).await.is_err() {
+                            return;
+                        }
+                        group.push((tag, fbody));
+                        if matches!(tag, b'S' | b'Q' | b'X') {
+                            break;
+                        }
+                    }
+                    let (last_tag, _) = group.last().unwrap();
+                    if *last_tag == b'X' {
+                        break;
+                    }
+                    if *last_tag == b'Q' {
+                        let mut resp = Vec::new();
+                        resp.extend_from_slice(&frame(b'C', b"DISCARD ALL\0"));
+                        resp.extend_from_slice(&frame(b'Z', b"I"));
+                        if sock.write_all(&resp).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let has_sleep = group.iter().any(|(tag, fbody)| {
+                        *tag == b'P' && fbody.windows(8).any(|w| w == b"pg_sleep")
+                    });
+                    if has_sleep {
+                        let wait = Arc::new(Notify::new());
+                        let notified = wait.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        {
+                            let mut guard = state.lock().unwrap();
+                            guard.slow_waiters.insert(pid, Arc::clone(&wait));
+                        }
+                        slow_started.notify_waiters();
+                        let _ = tokio::time::timeout(Duration::from_secs(3), notified).await;
+                        if stall_on_cancel {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            break;
+                        }
+                        if sock.write_all(&cancel_error_57014()).await.is_err() {
+                            break;
+                        }
+                    } else {
+                        let warm = !group.iter().any(|(tag, _)| *tag == b'P');
+                        if sock
+                            .write_all(&pid_extended_response(pid, warm))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn query_oneshot_cancel_sends_cancel_request_and_reuses_backend_pid() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(CancelServerState::default()));
+        let slow_started = Arc::new(Notify::new());
+        let server = tokio::spawn(serve_cancel_test_backend(
+            listener,
+            Arc::clone(&state),
+            Arc::clone(&slow_started),
+            false,
+        ));
+
+        let mut raw = RawPostgresOptions::new("127.0.0.1", "postgres", "appdb");
+        raw.port = i64::from(port);
+        raw.sslmode = "disable".to_string();
+        let cfg = PostgresConfig::validate(raw).unwrap();
+        let opts = PostgresPoolOptions {
+            min_size: 0,
+            max_size: 1,
+            acquire_timeout: Duration::from_secs(2),
+            reset_timeout: Duration::from_secs(1),
+            close_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let pool = PostgresPool::new(cfg, opts).unwrap();
+
+        let first = pool
+            .query_oneshot(
+                "SELECT pg_backend_pid() AS pid",
+                &[],
+                None,
+                crate::session::CommandBudget::untimed(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.rows[0][0], crate::result::PgValue::Int4(101));
+
+        for expected_cancels in [1usize, 2usize] {
+            let token = Arc::new(OneshotCancelToken::new());
+            let pool_q = Arc::clone(&pool);
+            let token_q = Arc::clone(&token);
+            let notified = slow_started.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let q_task = tokio::spawn(async move {
+                pool_q
+                    .query_oneshot_cancellable(
+                        "SELECT pg_sleep(10)",
+                        &[],
+                        None,
+                        crate::session::CommandBudget::untimed(),
+                        Some(&token_q),
+                    )
+                    .await
+            });
+            notified.await;
+            token.cancel();
+            let err = q_task.await.unwrap().unwrap_err();
+            assert_eq!(err.sqlstate(), Some("57014"));
+            assert_eq!(pool.stats().retired, 0);
+            assert_eq!(pool.stats().idle, 1);
+            assert_eq!(state.lock().unwrap().cancel_packets.len(), expected_cancels);
+            assert_eq!(state.lock().unwrap().cancel_packets[0], (101, 9101));
+        }
+
+        let reused = pool
+            .query_oneshot(
+                "SELECT pg_backend_pid() AS pid",
+                &[],
+                None,
+                crate::session::CommandBudget::untimed(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reused.rows[0][0], crate::result::PgValue::Int4(101));
+
+        let pre_token = OneshotCancelToken::new();
+        pre_token.cancel();
+        let pre_res = pool
+            .query_oneshot_cancellable(
+                "SELECT pg_backend_pid() AS pid",
+                &[],
+                None,
+                crate::session::CommandBudget::untimed(),
+                Some(&pre_token),
+            )
+            .await
+            .unwrap();
+        assert!(pre_res.is_none());
+        assert_eq!(state.lock().unwrap().cancel_packets.len(), 2);
+
+        pool.close(Duration::from_secs(2)).await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn query_oneshot_cancel_drain_timeout_retires_socket_and_restores_capacity() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(CancelServerState::default()));
+        let slow_started = Arc::new(Notify::new());
+        let server = tokio::spawn(serve_cancel_test_backend(
+            listener,
+            Arc::clone(&state),
+            Arc::clone(&slow_started),
+            true,
+        ));
+
+        let mut raw = RawPostgresOptions::new("127.0.0.1", "postgres", "appdb");
+        raw.port = i64::from(port);
+        raw.sslmode = "disable".to_string();
+        let cfg = PostgresConfig::validate(raw).unwrap();
+        let opts = PostgresPoolOptions {
+            min_size: 0,
+            max_size: 1,
+            acquire_timeout: Duration::from_secs(2),
+            reset_timeout: Duration::from_millis(80),
+            close_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let pool = PostgresPool::new(cfg, opts).unwrap();
+
+        let first = pool
+            .query_oneshot(
+                "SELECT pg_backend_pid() AS pid",
+                &[],
+                None,
+                crate::session::CommandBudget::untimed(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.rows[0][0], crate::result::PgValue::Int4(101));
+
+        let token = Arc::new(OneshotCancelToken::new());
+        let pool_q = Arc::clone(&pool);
+        let token_q = Arc::clone(&token);
+        let notified = slow_started.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let q_task = tokio::spawn(async move {
+            pool_q
+                .query_oneshot_cancellable(
+                    "SELECT pg_sleep(10)",
+                    &[],
+                    None,
+                    crate::session::CommandBudget::untimed(),
+                    Some(&token_q),
+                )
+                .await
+        });
+        notified.await;
+        token.cancel();
+        let err = q_task.await.unwrap().unwrap_err();
+        assert!(matches!(err, PostgresError::Operational(_)), "{err:?}");
+        assert_eq!(state.lock().unwrap().cancel_packets, vec![(101, 9101)]);
+        assert_eq!(pool.stats().retired, 1);
+        assert_eq!(pool.stats().idle, 0);
+
+        let replacement = pool
+            .query_oneshot(
+                "SELECT pg_backend_pid() AS pid",
+                &[],
+                None,
+                crate::session::CommandBudget::untimed(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replacement.rows[0][0], crate::result::PgValue::Int4(102));
+
+        pool.close(Duration::from_secs(2)).await.unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn clean_oneshot_query_rejects_session_mutators_and_multi_statement_sql() {
+        for (sql, tag, expected_clean) in [
+            ("SELECT 1", "SELECT 1", true),
+            ("SELECT 1;", "SELECT 1", true),
+            ("SELECT ';' FROM t", "SELECT 1", true),
+            ("SELECT 1 -- ; SET a = 1\n", "SELECT 1", true),
+            ("SELECT 1 /* ; SET a = 1 */", "SELECT 1", true),
+            ("SELECT /* outer /* ; */ */ 1", "SELECT 1", true),
+            ("SELECT $q$;$q$", "SELECT 1", true),
+            ("SELECT $$a;b$$", "SELECT 1", true),
+            ("SELECT E'\\';'", "SELECT 1", true),
+            ("SELECT 'a'';b'", "SELECT 1", true),
+            ("SELECT \"a;b\" FROM t", "SELECT 1", true),
+            ("UPDATE t SET v = 1", "UPDATE 2", true),
+            (
+                "INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET v = 1",
+                "INSERT 0 1",
+                true,
+            ),
+            ("SELECT * FROM settings", "SELECT 1", true),
+            ("SELECT begin_at FROM events", "SELECT 1", true),
+            ("SELECT 1; SELECT 2", "SELECT 1", false),
+            ("SELECT 1; SET search_path = public", "SELECT 1", false),
+            ("SELECT 1;;", "SELECT 1", false),
+            ("; SELECT 1", "SELECT 1", false),
+            ("SELECT 1; /* c */ SELECT 2", "SELECT 1", false),
+            ("SET application_name = 'x'", "SELECT 1", false),
+            ("  /* c */ SET TimeZone = 'UTC'", "SELECT 1", false),
+            ("RESET ALL", "SELECT 1", false),
+            ("LISTEN events", "SELECT 1", false),
+            ("UNLISTEN *", "SELECT 1", false),
+            ("PREPARE p AS SELECT 1", "SELECT 1", false),
+            ("DEALLOCATE p", "SELECT 1", false),
+            ("DISCARD ALL", "SELECT 1", false),
+            ("NOTIFY events, 'hi'", "SELECT 1", false),
+            ("BEGIN", "SELECT 1", false),
+            ("BEGIN;", "SELECT 1", false),
+            ("START TRANSACTION", "SELECT 1", false),
+            ("START\n/* c */ TRANSACTION", "SELECT 1", false),
+            ("SELECT set_config('app.x', '1', false)", "SELECT 1", false),
+            ("SELECT pg_advisory_lock(1)", "SELECT 1", false),
+            ("SELECT advisory_fn()", "SELECT 1", false),
+            ("CREATE TEMP TABLE t (id int)", "SELECT 1", false),
+            ("CREATE UNLOGGED TABLE t (id int)", "SELECT 1", false),
+        ] {
+            assert_eq!(
+                is_clean_oneshot_query(sql, tag),
+                expected_clean,
+                "unexpected cleanliness for `{sql}` ({tag})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn query_oneshot_resets_pool_on_session_mutators_notifications_and_param_status() {
+        #[derive(Default)]
+        struct ResetTrackState {
+            discard_count: usize,
+            next_pid: i32,
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(ResetTrackState::default()));
+        let state_srv = Arc::clone(&state);
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let state_conn = Arc::clone(&state_srv);
+                tokio::spawn(async move {
+                    let mut len_buf = [0u8; 4];
+                    if sock.read_exact(&mut len_buf).await.is_err() {
+                        return;
+                    }
+                    let len = i32::from_be_bytes(len_buf) as usize;
+                    let mut body = vec![0u8; len - 4];
+                    if sock.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let pid = {
+                        let mut guard = state_conn.lock().unwrap();
+                        guard.next_pid += 1;
+                        500 + guard.next_pid
+                    };
+                    if sock
+                        .write_all(&auth_ok_for_pid(pid, 9500 + pid))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    loop {
+                        let mut group = Vec::new();
+                        loop {
+                            let mut hdr = [0u8; 5];
+                            if sock.read_exact(&mut hdr).await.is_err() {
+                                return;
+                            }
+                            let tag = hdr[0];
+                            let flen =
+                                i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                            let mut fbody = vec![0u8; flen - 4];
+                            if sock.read_exact(&mut fbody).await.is_err() {
+                                return;
+                            }
+                            group.push((tag, fbody));
+                            if matches!(tag, b'S' | b'Q' | b'X') {
+                                break;
+                            }
+                        }
+                        let (last_tag, last_body) = group.last().unwrap();
+                        if *last_tag == b'X' {
+                            break;
+                        }
+                        if *last_tag == b'Q' {
+                            let q_sql = String::from_utf8_lossy(last_body);
+                            if q_sql.contains("DISCARD ALL") {
+                                state_conn.lock().unwrap().discard_count += 1;
+                            }
+                            let mut resp = Vec::new();
+                            resp.extend_from_slice(&frame(b'C', b"DISCARD ALL\0"));
+                            resp.extend_from_slice(&frame(b'Z', b"I"));
+                            if sock.write_all(&resp).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        let parse_sql = group
+                            .iter()
+                            .find(|(tag, _)| *tag == b'P')
+                            .and_then(|(_, fbody)| {
+                                let after_stmt = fbody.iter().position(|&b| b == 0)? + 1;
+                                let sql_end = fbody[after_stmt..].iter().position(|&b| b == 0)?;
+                                Some(
+                                    String::from_utf8_lossy(
+                                        &fbody[after_stmt..after_stmt + sql_end],
+                                    )
+                                    .into_owned(),
+                                )
+                            })
+                            .unwrap_or_default();
+                        let warm = !group.iter().any(|(tag, _)| *tag == b'P');
+                        let mut resp = Vec::new();
+                        if parse_sql == "SELECT 1 AS emit_notify" {
+                            let mut nbody = Vec::new();
+                            nbody.extend_from_slice(&pid.to_be_bytes());
+                            nbody.extend_from_slice(b"events\0payload\0");
+                            resp.extend_from_slice(&frame(b'A', &nbody));
+                        } else if parse_sql == "SELECT 1 AS emit_param_status" {
+                            resp.extend_from_slice(&frame(b'S', b"TimeZone\0America/New_York\0"));
+                        }
+                        resp.extend_from_slice(&pid_extended_response(pid, warm));
+                        if sock.write_all(&resp).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut raw = RawPostgresOptions::new("127.0.0.1", "postgres", "appdb");
+        raw.port = i64::from(port);
+        raw.sslmode = "disable".to_string();
+        let cfg = PostgresConfig::validate(raw).unwrap();
+        let opts = PostgresPoolOptions {
+            min_size: 0,
+            max_size: 1,
+            acquire_timeout: Duration::from_secs(2),
+            reset_timeout: Duration::from_secs(2),
+            close_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let pool = PostgresPool::new(cfg, opts).unwrap();
+
+        pool.query_oneshot(
+            "SELECT 1",
+            &[],
+            None,
+            crate::session::CommandBudget::untimed(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.lock().unwrap().discard_count, 0);
+
+        for (idx, mutating_sql) in [
+            "SET application_name = 'x'",
+            "LISTEN events",
+            "PREPARE p AS SELECT 1",
+            "SELECT 1; SELECT 2",
+            "SELECT 1 AS emit_notify",
+            "SELECT 1 AS emit_param_status",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            pool.query_oneshot(
+                mutating_sql,
+                &[],
+                None,
+                crate::session::CommandBudget::untimed(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                state.lock().unwrap().discard_count,
+                idx + 1,
+                "expected DISCARD ALL for `{mutating_sql}`"
+            );
+        }
 
         pool.close(Duration::from_secs(2)).await.unwrap();
         server.abort();
