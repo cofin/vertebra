@@ -6,7 +6,7 @@ title: "MSSQL Rust client reset_session() hook and _mssql.pyi stubs (#473)"
 description: "Arm TDS RESETCONNECTION on pooled session reuse, expose reset_session() on MssqlClient and PyO3 SyncMSSQLClient/AsyncMSSQLClient, and update _mssql.pyi for reset_session() and nextset()."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b663cba5b
 sources:
   - id: mssql-transport
     resource: "repo:src/rs/vertebra-mssql/src/transport.rs::MssqlSession"
@@ -42,6 +42,8 @@ tags:
   - tds
   - pyo3
   - stubs
+completed_at: 2026-12-16T19:13:38Z
+blocked_reason: null
 ---
 
 # Task ch06:t02 — MSSQL Rust client reset_session() hook and _mssql.pyi stubs (#473)

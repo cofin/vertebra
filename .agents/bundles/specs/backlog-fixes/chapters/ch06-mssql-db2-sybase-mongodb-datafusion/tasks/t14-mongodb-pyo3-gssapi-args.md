@@ -6,7 +6,7 @@ title: "MongoDB PyO3 GSSAPI client arguments and constructors (#482)"
 description: "Thread gssapi_service_name, gssapi_service_realm, and gssapi_canonicalize_host_name through ClientArgs, SyncMongoDBClient, and AsyncMongoDBClient."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b663cba5b
 sources:
   - id: mongo-config-rs
     resource: "repo:src/rs/vertebra-mongodb/src/config.rs::MongoClientConfig"
@@ -37,6 +37,8 @@ tags:
   - gssapi
   - pyo3
   - rust
+completed_at: 2026-12-16T19:18:11Z
+blocked_reason: null
 ---
 
 # Task ch06:t14 — MongoDB PyO3 GSSAPI client arguments and constructors (#482)
@@ -71,3 +73,9 @@ Thread `gssapi_service_name`, `gssapi_service_realm`, and `gssapi_canonicalize_h
 
 - `SyncMongoDBClient` and `AsyncMongoDBClient` accept and validate all three GSSAPI properties without breaking positional callers.
 - `cargo clippy`, `make dev-ext EXT=mongodb`, and `test_core.py` pass cleanly.
+
+## Notes & Discoveries
+
+- `stubtest` on `vertebra._mongodb` (and therefore full `make lint`) still reports missing `GSSAPI_AUTH_COMPILED` and the three `gssapi_*` constructor parameters on `SyncMongoDBClient.__new__` / `AsyncMongoDBClient.__new__` because `src/py/vertebra/_mongodb.pyi` is owned by `ch06:t15`.
+- `GSSAPI_AUTH_COMPILED` is `False` in the default `make dev-ext EXT=mongodb` debug build (without `--features gssapi-auth`), so the compiled-GSSAPI constructor path was not executed at runtime in this run.
+- `UV_CACHE_DIR=/tmp/uv-cache` was used in the sandbox environment so `uv run` / `maturin develop` could write cache locks.

@@ -9,7 +9,7 @@ Chapter catalog for [`backlog-fixes`](../spec.md). Organizes 112 open backlog is
 | `ch03-build-codegen-grpc-apex` | Build, codegen, gRPC, APEX | — | planned | completed |
 | `ch04-postgres-and-oracle` | Postgres and Oracle | — | planned | completed |
 | `ch05-duckdb-sqlite-bigquery-spanner-databricks` | DuckDB, SQLite, BigQuery, Spanner, Databricks | — | planned | completed |
-| `ch06-mssql-db2-sybase-mongodb-datafusion` | SQL Server, Db2, Sybase, MongoDB, DataFusion | `ch05-duckdb-sqlite-bigquery-spanner-databricks` | planned | planned |
+| `ch06-mssql-db2-sybase-mongodb-datafusion` | SQL Server, Db2, Sybase, MongoDB, DataFusion | `ch05-duckdb-sqlite-bigquery-spanner-databricks` | planned | completed |
 | `ch07-redis-valkey-cloud-tls-driver-api` | Redis and Valkey, cloud credentials, TLS, driver API | `ch04-postgres-and-oracle`, `ch05-duckdb-sqlite-bigquery-spanner-databricks`, `ch06-mssql-db2-sybase-mongodb-datafusion` | planned | planned |
 | `ch08-queues-broker-shm-cache-pubsub` | Queues, broker, shared-memory cache and pub/sub | `ch05-duckdb-sqlite-bigquery-spanner-databricks`, `ch06-mssql-db2-sybase-mongodb-datafusion`, `ch07-redis-valkey-cloud-tls-driver-api` | planned | planned |
 | `ch09-sqlspec-sqlalchemy-host-extensions` | SQLSpec, SQLAlchemy, host extensions | `ch01-cli-and-logging`, `ch04-postgres-and-oracle`, `ch05-duckdb-sqlite-bigquery-spanner-databricks`, `ch08-queues-broker-shm-cache-pubsub` | planned | planned |

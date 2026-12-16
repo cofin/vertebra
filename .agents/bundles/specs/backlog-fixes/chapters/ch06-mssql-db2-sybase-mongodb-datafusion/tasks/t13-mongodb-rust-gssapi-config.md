@@ -6,7 +6,7 @@ title: "MongoDB Rust gssapi-auth Cargo feature and credential config (#482)"
 description: "Add optional gssapi-auth Cargo feature, GSSAPI_AUTH_COMPILED flag, and GSSAPI mechanism properties (service_name, service_realm, canonicalize_host_name) to MongoClientConfig."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b663cba5b
 sources:
   - id: mongo-config-rs
     resource: "repo:src/rs/vertebra-mongodb/src/config.rs::MongoClientConfig"
@@ -38,6 +38,8 @@ tags:
   - gssapi
   - kerberos
   - rust
+completed_at: 2026-12-16T19:12:24Z
+blocked_reason: null
 ---
 
 # Task ch06:t13 — MongoDB Rust gssapi-auth Cargo feature and credential config (#482)
@@ -78,3 +80,11 @@ Enable optional Kerberos `GSSAPI` authentication in `vertebra-mongodb` following
 - `vertebra-mongodb` exposes `gssapi-auth` and `GSSAPI_AUTH_COMPILED` cleanly without breaking default builds.
 - `MongoClientConfig` validates and maps `GSSAPI` service-name, realm, and hostname canonicalization properties into `Credential`.
 - Rust and `test_bson.py` suites pass cleanly.
+
+## Notes & Discoveries
+
+- `src/rs/vertebra-mongodb/src/py_client_args.rs` already includes `..MongoClientConfig::default()`, so adding `gssapi_service_name`, `gssapi_service_realm`, and `gssapi_canonicalize_host_name` to `MongoClientConfig` compiles cleanly without editing `py_client_args.rs`.
+- Verify with this task's scoped verification command (`cargo fmt`, `cargo clippy -p vertebra-mongodb --all-targets -- -D warnings`, `cargo test -p vertebra-mongodb`, `make dev-ext EXT=mongodb`, and `pytest src/py/tests/unit/db/adapters/mongodb/test_bson.py`); defer `mypy.stubtest vertebra._mongodb` to `ch06:t15`, which owns `src/py/vertebra/_mongodb.pyi`.
+- `--features gssapi-auth` could not be compiled in this offline sandbox because `cross-krb5` is not in the local Cargo cache (`cargo check -p vertebra-mongodb --features gssapi-auth --offline` failed with missing `cross-krb5`); `#[cfg(feature = "gssapi-auth")]` arms were checked against `mongodb` `3.10.2` (`AuthMechanism::Gssapi`, `Credential`, `GssapiProperties::from_credential`).
+- Adding `gssapi-auth = ["mongodb/gssapi-auth"]` to `src/rs/vertebra-mongodb/Cargo.toml` caused Cargo to update `src/rs/Cargo.lock` during workspace resolution.
+- `make dev-ext EXT=mongodb` and `uv run --no-sync` commands used `UV_CACHE_DIR=/tmp/uv-cache` because the default `~/.cache/uv` path is read-only inside the sandbox.

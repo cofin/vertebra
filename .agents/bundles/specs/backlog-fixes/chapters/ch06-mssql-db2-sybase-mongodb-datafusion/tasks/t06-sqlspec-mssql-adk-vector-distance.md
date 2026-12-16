@@ -6,7 +6,7 @@ title: "SQLSpec MSSQL 2025 VECTOR(N) and VECTOR_DISTANCE ADK memory (#474)"
 description: "Support SQL Server 2025 VECTOR(N) embedding storage and VECTOR_DISTANCE('cosine', ...) ranking in MSSQLSyncADKMemoryStore and MSSQLAsyncADKMemoryStore."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b663cba5b
 sources:
   - id: sqlspec-mssql-memory
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/mssql/adk/memory.py::_MSSQLADKMemorySQLMixin"
@@ -36,6 +36,8 @@ tags:
   - sqlspec
   - vectors
   - adk
+completed_at: 2026-12-16T19:49:52Z
+blocked_reason: null
 ---
 
 # Task ch06:t06 — SQLSpec MSSQL 2025 VECTOR(N) and VECTOR_DISTANCE ADK memory (#474)
@@ -78,3 +80,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/mssql/ad
 - SQL Server 2025 `VECTOR(N)` and `VECTOR_DISTANCE` work across both sync and async ADK memory stores.
 - Dimension mismatches and unconfigured vector searches fail with `ImproperConfigurationError`.
 - `ruff`, `mypy`, and `test_mssql.py` pass cleanly.
+
+## Notes & Discoveries
+
+- `sqlspec.extensions.adk.memory.store._ADKMemoryStoreCommon` pre-declares `_vector_dimensions: int` in its `__slots__` (defaulting to `768`). To preserve the `("_json_column_type", "_native_json", "_vector_dimensions", "_vector_distance_type")` `__slots__` contract on `MSSQLSyncADKMemoryStore` and `MSSQLAsyncADKMemoryStore` without triggering mypy base-class attribute invariance errors on `_MSSQLADKMemorySQLMixin`, `_init_common` writes `int | None` via `cast("Any", self)._vector_dimensions` and `_configured_vector_dimensions()` reads it via `getattr(self, "_vector_dimensions", None)`.
+- Verified against `_MSSQLADKScriptedConn` and `_MSSQLADKAsyncScriptedConn` doubles; live SQL Server 2025 `VECTOR(N)` execution was not run in this unit suite, and `search_entries` continues projecting the 12 core columns (returning `"embedding": None` on decoded `StoredMemory` rows).

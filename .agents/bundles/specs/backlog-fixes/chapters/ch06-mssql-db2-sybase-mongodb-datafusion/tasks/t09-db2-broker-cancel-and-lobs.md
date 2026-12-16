@@ -6,7 +6,7 @@ title: "Db2 broker DbRpcOp::Cancel and progressive LOB handling (#542)"
 description: "Wire Db2BrokerBackend DbRpcOp::Cancel to active DRDA interrupt handles and materialize Db2CellValue::Lob values cleanly instead of returning DbRpcScalar::Null."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on: []
@@ -26,7 +26,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b663cba5b
 sources:
   - id: db2-broker
     resource: "repo:src/rs/vertebra-db2/src/broker.rs::Db2BrokerBackend"
@@ -36,6 +36,8 @@ tags:
   - broker
   - lob
   - rust
+completed_at: 2026-12-16T19:06:06Z
+blocked_reason: null
 ---
 
 # Task ch06:t09 — Db2 broker DbRpcOp::Cancel and progressive LOB handling (#542)

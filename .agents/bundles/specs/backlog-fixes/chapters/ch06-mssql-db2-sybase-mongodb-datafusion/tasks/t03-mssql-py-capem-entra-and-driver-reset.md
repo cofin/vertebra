@@ -6,7 +6,7 @@ title: "MSSQL Python ca_pem normalization, Entra URL/config forwarding, and curs
 description: "Accept str or bytes ca_pem and Entra credential query/override parameters in MSSQLConfig, forward them into AzureEntraTokenProvider and FEDAUTH, and add reset_session/nextset on MSSQL drivers."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -32,7 +32,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b663cba5b
 sources:
   - id: mssql-config-py
     resource: "repo:src/py/vertebra/db/adapters/mssql/config.py::MSSQLConfig"
@@ -42,6 +42,8 @@ tags:
   - entra
   - tls
   - config
+completed_at: 2026-12-16T19:21:25Z
+blocked_reason: null
 ---
 
 # Task ch06:t03 — MSSQL Python ca_pem normalization, Entra URL/config forwarding, and cursor nextset (#473)

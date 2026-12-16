@@ -6,7 +6,7 @@ title: "SQLSpec MSSQL SESSION_CONTEXT tenant enforcement and vector helpers (#47
 description: "Implement sp_set_session_context tenant enforcement (apply_tenant_predicate) on MSSQLSyncDriver/MSSQLAsyncDriver and SQL Server 2025 VECTOR_DISTANCE helpers in mssql/core.py."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b663cba5b
 sources:
   - id: sqlspec-mssql-driver
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/mssql/driver.py::MSSQLSyncDriver"
@@ -41,6 +41,8 @@ tags:
   - sqlspec
   - tenancy
   - vectors
+completed_at: 2026-12-16T19:41:29Z
+blocked_reason: null
 ---
 
 # Task ch06:t05 — SQLSpec MSSQL SESSION_CONTEXT tenant enforcement and vector helpers (#474)

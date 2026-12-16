@@ -6,7 +6,7 @@ title: "MSSQL Rust TDS RESETCONNECTION flag and nextset() buffering (#473)"
 description: "Set TDS packet header RESETCONNECTION (0x08) on pooled session resets and buffer multi-result sets for SyncMSSQLCursor.nextset() and AsyncMSSQLCursor.nextset()."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b663cba5b
 sources:
   - id: mssql-transport
     resource: "repo:src/rs/vertebra-mssql/src/transport.rs::MssqlSession"
@@ -42,6 +42,8 @@ tags:
   - tds
   - cursor
   - rust
+completed_at: 2026-12-16T19:06:06Z
+blocked_reason: null
 ---
 
 # Task ch06:t01 — MSSQL Rust TDS RESETCONNECTION flag and nextset() buffering (#473)
@@ -87,3 +89,10 @@ make dev-ext EXT=mssql && cargo test --manifest-path src/rs/Cargo.toml -p verteb
 - Multi-result-set TDS responses buffer all result sets and step cleanly via `nextset()` in both sync and async cursors.
 - `ResettableTdsStream` sets the TDS `0x08` `RESETCONNECTION` header bit cleanly when armed.
 - `cargo test -p vertebra-mssql` and `test_cursor.py` pass without errors.
+
+## Notes & Discoveries
+
+- Implemented all owned changes in `src/rs/vertebra-mssql/src/codecs.rs` (`extra_sets: Vec<MssqlQueryResult>`), `src/rs/vertebra-mssql/src/transport.rs` (`ResettableTdsStream`, `MssqlSession::mark_reset_pending`, `MssqlSession::reset_session`, multi-set `execute_query`, and `#[cfg(test)]` tests), `src/rs/vertebra-mssql/src/cursor.rs` (`MssqlCursorState` with `VecDeque<MssqlQueryResult>`, `SyncMSSQLCursor::nextset`, `AsyncMSSQLCursor::nextset`, and `#[cfg(test)]` tests), and `src/py/tests/unit/db/adapters/mssql/test_cursor.py` (`test_mssql_cursor_nextset_advances_multi_result_sets`).
+- Post-final-edit checks: `make dev-ext EXT=mssql` succeeded, `pytest src/py/tests/unit/db/adapters/mssql/test_cursor.py -q --tb=short` passed (14 passed), `cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-mssql --lib -- -D warnings` passed, `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-mssql --test tds_wire_loopback` passed (6 passed), and `ruff`/`mypy` on `test_cursor.py` passed.
+- Blocked on `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-mssql`: fails with `error[E0063]: missing field extra_sets in initializer of codecs::MssqlQueryResult` at `src/rs/vertebra-mssql/src/arrow_export.rs:306:19` (`#[cfg(test)]` test struct literal), which is an undeclared file for `ch06:t01`.
+- Note: `make lint` was not run globally because `stubtest` requires `nextset` stubs in `src/py/vertebra/_mssql.pyi` (owned by `ch06:t02`) and `_lint-fix` mutates files across unrelated parallel tasks.

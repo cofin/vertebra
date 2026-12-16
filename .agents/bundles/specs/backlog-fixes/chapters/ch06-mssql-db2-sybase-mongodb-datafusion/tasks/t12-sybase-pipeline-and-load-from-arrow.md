@@ -6,7 +6,7 @@ title: "Sybase pipeline() and load_from_arrow bulk ingestion (#479)"
 description: "Implement SyncSybasePipeline and AsyncSybasePipeline and implement load_from_arrow on SyncSybaseDriver and AsyncSybaseDriver via batched parameterized inserts."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -31,7 +31,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b663cba5b
 sources:
   - id: sybase-driver
     resource: "repo:src/py/vertebra/db/adapters/sybase/driver.py::SyncSybaseDriver"
@@ -41,6 +41,8 @@ tags:
   - pipeline
   - arrow
   - python
+completed_at: 2026-12-16T15:54:05Z
+blocked_reason: null
 ---
 
 # Task ch06:t12 — Sybase pipeline() and load_from_arrow bulk ingestion (#479)
@@ -84,3 +86,9 @@ uv run --no-sync ruff check src/py/vertebra/db/adapters/sybase/pipeline.py src/p
 - Both `SyncSybaseDriver` and `AsyncSybaseDriver` satisfy `SyncPipelineCapable` / `AsyncPipelineCapable`.
 - `load_from_arrow` ingests Arrow payloads via `execute_many` with identifier validation and returns inserted row counts.
 - `ruff`, `mypy`, and `test_driver.py` pass with zero errors.
+
+## Notes & Discoveries
+
+- `SyncSybasePipeline` and `AsyncSybasePipeline` open outer transactions or `SAVE TRANSACTION <name>` savepoints lazily on first flush (`results()` or exit) and skip explicit savepoint release on clean nested exit because T-SQL/Sybase ASE releases savepoints on outer commit.
+- `load_from_arrow` streams `pyarrow.RecordBatchReader`, `pyarrow.Table`, `__arrow_c_stream__`, `pyarrow.RecordBatch`, `ArrowCursor`, IPC bytes, and row sequences into parameterized `INSERT INTO ... VALUES (...)` batches via `execute_many`.
+- Unit tests in `src/py/tests/unit/db/adapters/sybase/test_driver.py` use `_FakeSyncClient` / `_FakeAsyncClient` doubles (no live Sybase ASE server). Repo-wide `make lint-py` hits an unrelated pre-existing `PERF401` error in `src/py/tests/unit/db/adapters/datafusion/test_datafusion.py:375`; all Sybase target files pass `ruff check`, `ruff format --check`, `mypy`, `pyright`, and `pytest`.

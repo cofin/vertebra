@@ -6,7 +6,7 @@ title: "Databricks Thrift Cloud Fetch URL refresh and timeout transience (#542)"
 description: "Refresh expired presigned Cloud Fetch URLs in thrift_fetch.rs on 403/404 and classify Thrift network timeouts as transient DatabricksError::Timeout."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b663cba5b
 sources:
   - id: dbx-thrift-fetch
     resource: "repo:src/rs/vertebra-databricks/src/thrift_fetch.rs::fetch_all_inner"
@@ -39,6 +39,8 @@ tags:
   - thrift
   - cloud-fetch
   - rust
+completed_at: 2026-12-16T15:43:19Z
+blocked_reason: null
 ---
 
 # Task ch06:t08 — Databricks Thrift Cloud Fetch URL refresh and timeout transience (#542)
@@ -81,3 +83,9 @@ Refresh expired presigned Cloud Fetch URLs (`403`/`404`) during Thrift result fe
 - Expired Thrift Cloud Fetch presigned URLs refresh automatically once via `FetchResults` and fail cleanly if still expired.
 - Thrift network timeouts map to transient exceptions.
 - `cargo test -p vertebra-databricks` and `cargo clippy` pass with zero warnings.
+
+## Notes & Discoveries
+
+- Serialized `FetchResults(FetchOrientation::First)` -> `FetchResults(FetchOrientation::Next)` link-refresh scans behind a per-fetch `tokio::sync::Mutex` so concurrent `PRESIGNED_PREFETCH_CONCURRENCY` link expirations do not interleave the stateful HiveServer2 operation cursor; when `closed_by_server` is true, expired links propagate `PRESIGNED_LINK_EXPIRED` without issuing a failing `FetchResults` RPC.
+- `call_with_timeout` in `src/rs/vertebra-databricks/src/thrift_client.rs` was made `pub` (within `_databricks` crate) so integration tests can verify `reqwest::Error::is_timeout()` directly alongside `TOperationState::TimedOut`.
+- `make lint` was not run across the full polyglot workspace because sibling `ch06` tasks are being edited concurrently in other crates; scoped `cargo fmt --all -- --check`, `cargo clippy -p vertebra-databricks --all-targets -- -D warnings`, `cargo test -p vertebra-databricks`, `make dev-ext EXT=databricks`, `mypy.stubtest vertebra._databricks`, and `pytest src/py/tests/unit/db/adapters/databricks/` all passed.

@@ -6,7 +6,7 @@ title: "Databricks Thrift i32 overflow error handling and orientation encoding (
 description: "Replace i32::try_from(...).expect(...) panics in BinaryWriter with Result<(), DatabricksError> and add FetchOrientation support to encode_fetch_results_req."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on: []
@@ -38,7 +38,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b663cba5b
 sources:
   - id: dbx-thrift-proto
     resource: "repo:src/rs/vertebra-databricks/src/thrift_proto.rs::BinaryWriter"
@@ -48,6 +48,8 @@ tags:
   - thrift
   - rust
   - protocol
+completed_at: 2026-12-16T15:32:36Z
+blocked_reason: null
 ---
 
 # Task ch06:t07 — Databricks Thrift i32 overflow error handling and orientation encoding (#542)
