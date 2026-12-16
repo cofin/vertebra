@@ -6,7 +6,7 @@ title: "Persist and decode job metadata in SQLite and PostgreSQL queue stores (#
 description: "Add metadata columns, migrations, enqueue bindings, and select projections in Sync/Async SQLite and PostgreSQL queue stores."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: sqlite-queue
     resource: "repo:src/py/vertebra/db/adapters/sqlite/queue.py::_BaseSQLiteQueueStore"
@@ -43,6 +43,8 @@ tags:
   - postgres
   - metadata
   - issue-488
+completed_at: 2026-12-16T21:25:20Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

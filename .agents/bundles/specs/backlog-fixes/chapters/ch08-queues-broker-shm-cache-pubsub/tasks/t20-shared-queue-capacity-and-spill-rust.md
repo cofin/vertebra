@@ -6,7 +6,7 @@ title: "Expose configurable SharedQueue capacity, slot_bytes, and payload spill 
 description: "Add capacity, slot_bytes, and spill_dir settings to QueueBackendSettings and support transparent oversized payload spill in SharedQueue."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: queues-base
     resource: "repo:src/py/vertebra/framework/queues/base.py::QueueBackendSettings"
@@ -44,6 +44,8 @@ tags:
   - pyo3
   - spill
   - issue-494
+completed_at: 2026-12-16T22:31:04Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -99,4 +101,7 @@ Scope boundaries:
 
 ## Notes & Discoveries
 
-- Spill pointers fit within the minimum `slot_bytes` header footprint so `SharedQueue` never allocates spill objects for inline payloads `<= slot_bytes`.
+- Spill pointers fit within the minimum `slot_bytes` header footprint (`64` bytes) so `SharedQueue` never allocates spill objects for inline payloads `<= slot_bytes`.
+- `RingSlotMeta` and `RecordSlotMeta` reuse their existing padding fields as `flags` (`0` inline, `1` spilled) while preserving struct size and alignment.
+- `SharedQueue::new` enforces `capacity > 0` and `slot_bytes > 0` unconditionally, and rejects `slot_bytes < 64` at construction when `spill_dir` is set (and on oversized `push`/`put_record`/`cas_record` calls when `slot_bytes < 64`), preserving existing `slot_bytes=16` bounds tests (`src/py/tests/unit/extensions/litestar/test_queues.py::test_shm_queue_ring_bounds_and_futex_wait_wake`).
+- `make lint` (`_lint-fix`) was not run across unrelated uncommitted `ch08` files; scoped read-only checks (`pyright`, `ruff`, `mypy`, `stubtest vertebra._vertebra`, `cargo fmt --check`, `cargo clippy -p vertebra-py --all-targets -- -D warnings`, `cargo test ... queue_ring`, and `pytest src/py/tests/unit/framework/test_queue_backends_and_channels.py`) all passed after the final edit. In `test_queues.py -k shm`, `test_shm_queue_ring_bounds_and_futex_wait_wake` passed and 1 pre-existing unrelated test (`test_framework_shm_queue_backend_cross_handle_persistence[asyncio]`) failed on `heartbeat(...) is True` vs `QueueHeartbeatResult`.

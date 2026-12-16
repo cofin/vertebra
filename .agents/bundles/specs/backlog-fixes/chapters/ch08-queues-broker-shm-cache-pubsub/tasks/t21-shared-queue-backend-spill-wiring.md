@@ -6,7 +6,7 @@ title: "Wire SharedQueueBackend capacity, slot_bytes, and payload spill (#494)"
 description: "Configure SharedQueueBackend capacity, slot_bytes, and spill_dir from QueueConfig/QueueBackendSettings and shm:// URL query parameters."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: shm-backend
     resource: "repo:src/py/vertebra/framework/queues/backends/core.py::SharedQueueBackend"
@@ -39,6 +39,8 @@ tags:
   - shm
   - spill
   - issue-494
+completed_at: 2026-12-16T22:37:04Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

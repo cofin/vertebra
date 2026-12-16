@@ -6,7 +6,7 @@ title: "Implement cooperative cancel requests and QueueHeartbeatResult in SQL an
 description: "Add heartbeat -> QueueHeartbeatResult and request_cancel/cancel_task(include_running=True) support in _SqlQueueBackendBase and MemoryQueueBackend."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: sql-backend
     resource: "repo:src/py/vertebra/framework/queues/backends/sql.py::_SqlQueueBackendBase"
@@ -42,6 +42,8 @@ tags:
   - memory
   - sql-backend
   - issue-489
+completed_at: 2026-12-16T21:51:49Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

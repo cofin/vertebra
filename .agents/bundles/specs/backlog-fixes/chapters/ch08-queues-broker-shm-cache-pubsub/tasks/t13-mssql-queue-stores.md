@@ -6,7 +6,7 @@ title: "Implement SQL Server (MSSQL) native SQL queue stores (#490)"
 description: "Add SyncMSSQLQueueStore and AsyncMSSQLQueueStore using UPDLOCK/READPAST/ROWLOCK claims, MERGE leases, metadata, and cancel_requested."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: sql-queue
     resource: "repo:src/py/vertebra/db/driver/sql_queue.py::SqlQueueDialect"
@@ -39,6 +39,8 @@ tags:
   - queues
   - mssql
   - issue-490
+completed_at: 2026-12-16T21:37:38Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

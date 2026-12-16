@@ -21,8 +21,8 @@ chapters:
   - ch10-framework-server-security-storage
   - ch11-typescript-client
   - ch12-packaging-and-docs
-current_chapter: ch08-queues-broker-shm-cache-pubsub
-current_task: ch08:t01
+current_chapter: ch09-sqlspec-sqlalchemy-host-extensions
+current_task: ch09:t01
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 1
@@ -222,17 +222,17 @@ Checklist status: `[0/4 document groups planned]`
 
 ### Chapters
 
-- [x] [376eb7e] `ch01-cli-and-logging` — CLI logging configuration, formatter `extra=` fields, worker/native records, exit codes, and logging tests/docs (`#436`–`#441`)
-- [x] [376eb7e] `ch02-agent-protocols` — ACP, MCP, A2A, providers, A2UI, and WorkflowEngine fixes and capabilities (`#442`–`#449`, `#543`–`#545`)
-- [x] [376eb7e] `ch03-build-codegen-grpc-apex` — Build tooling, codegen, gRPC compression/deadlines/errors, and Oracle APEX/ORDS fixes (`#451`, `#452`, `#463`, `#546`–`#548`)
-- [x] [376eb7e] `ch04-postgres-and-oracle` — PostgreSQL and Oracle native driver, pool reset, SEPS, sessionless TX, and AQ fixes (`#453`–`#462`)
-- [x] [376eb7e] `ch05-duckdb-sqlite-bigquery-spanner-databricks` — DuckDB, SQLite, BigQuery, Spanner, and Databricks driver/SQLSpec/DB-API features (`#464`–`#472`, `#480`, `#541`)
-- [x] [376eb7e] `ch06-mssql-db2-sybase-mongodb-datafusion` — SQL Server, Db2, Sybase, MongoDB, DataFusion, and Thrift Cloud Fetch fixes (`#473`, `#474`, `#478`, `#479`, `#481`–`#483`, `#542`)
-- [x] [376eb7e] `ch07-redis-valkey-cloud-tls-driver-api` — Redis, Valkey, Google Cloud/AWS credentials, `TlsProfile`, cursor context managers, and error transience (`#450`, `#476`, `#477`, `#484`–`#487`, `#538`–`#540`)
-- [ ] `ch08-queues-broker-shm-cache-pubsub` — Queue stores/backends, SHM broker capsules/routing/DBRPC, cache invalidation/codec, and SHM pub/sub (`#475`, `#488`–`#499`, `#511`, `#512`, `#549`)
+- [x] [6b7e9f9] `ch01-cli-and-logging` — CLI logging configuration, formatter `extra=` fields, worker/native records, exit codes, and logging tests/docs (`#436`–`#441`)
+- [x] [6b7e9f9] `ch02-agent-protocols` — ACP, MCP, A2A, providers, A2UI, and WorkflowEngine fixes and capabilities (`#442`–`#449`, `#543`–`#545`)
+- [x] [6b7e9f9] `ch03-build-codegen-grpc-apex` — Build tooling, codegen, gRPC compression/deadlines/errors, and Oracle APEX/ORDS fixes (`#451`, `#452`, `#463`, `#546`–`#548`)
+- [x] [6b7e9f9] `ch04-postgres-and-oracle` — PostgreSQL and Oracle native driver, pool reset, SEPS, sessionless TX, and AQ fixes (`#453`–`#462`)
+- [x] [6b7e9f9] `ch05-duckdb-sqlite-bigquery-spanner-databricks` — DuckDB, SQLite, BigQuery, Spanner, and Databricks driver/SQLSpec/DB-API features (`#464`–`#472`, `#480`, `#541`)
+- [x] [6b7e9f9] `ch06-mssql-db2-sybase-mongodb-datafusion` — SQL Server, Db2, Sybase, MongoDB, DataFusion, and Thrift Cloud Fetch fixes (`#473`, `#474`, `#478`, `#479`, `#481`–`#483`, `#542`)
+- [x] [6b7e9f9] `ch07-redis-valkey-cloud-tls-driver-api` — Redis, Valkey, Google Cloud/AWS credentials, `TlsProfile`, cursor context managers, and error transience (`#450`, `#476`, `#477`, `#484`–`#487`, `#538`–`#540`)
+- [x] [6b7e9f9] `ch08-queues-broker-shm-cache-pubsub` — Queue stores/backends, SHM broker capsules/routing/DBRPC, cache invalidation/codec, and SHM pub/sub (`#475`, `#488`–`#499`, `#511`, `#512`, `#549`)
 - [ ] `ch09-sqlspec-sqlalchemy-host-extensions` — SQLSpec routing/proxy parity/lambdas, SQLAlchemy dialects, FastAPI/Starlette/Flask/Litestar/Django extensions, and email (`#500`–`#510`)
 - [ ] `ch10-framework-server-security-storage` — Security rate-limit/CSRF/session, multi-app plugins/stores, server streaming/middleware/guards/heap, routing, and storage (`#513`–`#523`, `#525`–`#528`)
-- [x] [376eb7e] `ch11-typescript-client` — `@vertebra/client` HTTP, SSE/WS, APEX/LiveState, AgentStream/A2UI/WebMCP, ACP, and HTMX/Vite/framework adapter fixes (`#532`–`#537`)
+- [x] [6b7e9f9] `ch11-typescript-client` — `@vertebra/client` HTTP, SSE/WS, APEX/LiveState, AgentStream/A2UI/WebMCP, ACP, and HTMX/Vite/framework adapter fixes (`#532`–`#537`)
 - [ ] `ch12-packaging-and-docs` — Move framework-free data extensions into `vertebra-core` (`#552`), update wheel/import boundary tests, sync limitation chapters (`#529`), and update shared docs
 
 ### Stacked PR & Verification Checkpoint

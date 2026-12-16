@@ -6,7 +6,7 @@ title: "Implement MySQL and MariaDB native SQL queue stores (#475)"
 description: "Add SyncMySQLQueueStore and AsyncMySQLQueueStore using FOR UPDATE SKIP LOCKED claims, leases, unique keys, metadata, and cancel_requested."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: sql-queue
     resource: "repo:src/py/vertebra/db/driver/sql_queue.py::SqlQueueDialect"
@@ -43,6 +43,8 @@ tags:
   - mysql
   - mariadb
   - issue-475
+completed_at: 2026-12-16T21:38:44Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -94,3 +96,6 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Live MySQL/MariaDB server conformance execution requires Docker (`make db-conformance ENGINE=mysql`); flag this for `ch12` limitations/test notes if unchanged.
+- `SyncMySQLQueueStore` and `AsyncMySQLQueueStore` override `_maintenance_sql` (direct `ORDER BY ... LIMIT ?` instead of self-referential `IN (SELECT ... LIMIT ?)`) and `_reap_stale_sql` (evaluating `status`/`last_error`/`error`/`completed_at_ms` before mutating `attempt`) for MySQL 8+/MariaDB 10.6+ SQL semantics.
+- Unit tests in `src/py/tests/unit/db/adapters/mysql/test_queue.py` (10 passed) and full `src/py/tests/unit/db/adapters/mysql/` (345 passed) verified via fake recording/transactional drivers; live MySQL/MariaDB server SQL execution remains unverified in this run.
+- Repo-wide `make lint-py` reported two `TRY300` errors in concurrent worker file `src/py/vertebra/db/adapters/mongodb/queue.py`; all scoped `ruff`, `mypy`, `pyright`, `check_extras.py`, and `check_package_metadata.py` checks passed on MySQL queue files.

@@ -6,7 +6,7 @@ title: "Implement MSSQLQueueBackend and register mssql:// URLs (#490)"
 description: "Add MSSQLQueueBackend over Sync/AsyncMSSQLQueueStore and register mssql and sqlserver in queue backend factory and exports."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: enqueue-factory
     resource: "repo:src/py/vertebra/framework/queues/service/enqueue.py::build_backend"
@@ -42,6 +42,8 @@ tags:
   - mssql
   - backend
   - issue-490
+completed_at: 2026-12-16T22:02:46Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

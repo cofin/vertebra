@@ -6,7 +6,7 @@ title: "Implement MongoDB native queue stores using findOneAndUpdate (#492)"
 description: "Add SyncMongoDBQueueStore and AsyncMongoDBQueueStore supporting atomic findOneAndUpdate claims, leases, unique keys, metadata, and cancel requests."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: capabilities
     resource: "repo:src/py/vertebra/db/driver/capabilities.py::SyncQueueStore"
@@ -39,6 +39,8 @@ tags:
   - queues
   - mongodb
   - issue-492
+completed_at: 2026-12-16T21:39:25Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

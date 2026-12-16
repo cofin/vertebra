@@ -6,7 +6,7 @@ title: "Support synchronous enqueue on async-only queue backends (#493)"
 description: "Bridge enqueue_sync_with_options onto a dedicated worker loop when a backend is async-only and add SharedQueueBackend.enqueue_sync."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: enqueue-svc
     resource: "repo:src/py/vertebra/framework/queues/service/enqueue.py::enqueue_sync_with_options"
@@ -42,6 +42,8 @@ tags:
   - sync-enqueue
   - async-bridge
   - issue-493
+completed_at: 2026-12-16T22:20:56Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -93,3 +95,6 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - `SharedQueueBackend` uses synchronous PyO3 `SharedQueue` primitives internally, so `enqueue_sync` avoids event-loop dispatch entirely.
+- `_enqueue_via_store` checks `sync_store`, `_sync_store`, and `store` for a synchronous `enqueue` callable before bridging `backend.enqueue(envelope)` via `_run_enqueue_coro_sync`, which runs `asyncio.run(...)` directly when no loop is active on the caller thread and offloads to a single-worker `ThreadPoolExecutor` when the caller thread has an active loop.
+- Caveat: async-only backends bridged by `_run_enqueue_coro_sync` execute on a fresh `asyncio` loop, so `backend.enqueue` implementations must not capture primitives bound to a different running event loop.
+- Repo-wide `make lint-py` hit 23 pre-existing `mypy` errors in 4 unrelated/pre-existing test lines (`test_sql_queue_base.py`, `oracle/test_queue.py`, `test_queues.py`, and pre-existing lines 351/504/2779 in `test_queue_backends_and_channels.py`), while Ruff, targeted Mypy, Pyright on the modified source files and `test_queue_task_api_and_di.py`, and all 221 targeted tests passed.

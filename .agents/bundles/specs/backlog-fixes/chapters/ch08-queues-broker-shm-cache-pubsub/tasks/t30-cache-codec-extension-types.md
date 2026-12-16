@@ -6,7 +6,7 @@ title: "Extend the extension cache MessagePack codec with set, frozenset, Path, 
 description: "Add tagged MessagePack Ext encoders and decoders for set, frozenset, pathlib.Path, and enum.Enum in extensions/alchemy/cache.py."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on: []
@@ -23,7 +23,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: alchemy-cache
     resource: "repo:src/py/vertebra/extensions/alchemy/cache.py::_encode_msgpack_column_value"
@@ -34,6 +34,8 @@ tags:
   - alchemy
   - serialization
   - issue-511
+completed_at: 2026-12-16T21:18:39Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

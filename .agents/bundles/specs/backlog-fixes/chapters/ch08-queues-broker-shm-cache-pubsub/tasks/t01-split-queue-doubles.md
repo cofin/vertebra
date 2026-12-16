@@ -6,7 +6,7 @@ title: "Split the queue test doubles module into focused RESP and store doubles 
 description: "Refactor src/py/tests/unit/framework/_queue_doubles.py into _queue_resp_doubles.py and _queue_store_doubles.py while keeping _queue_doubles.py as a re-export barrel."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on: []
@@ -27,7 +27,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: queue-doubles
     resource: "repo:src/py/tests/unit/framework/_queue_doubles.py"
@@ -37,6 +37,8 @@ tags:
   - testing
   - refactor
   - issue-512
+completed_at: 2026-12-16T21:16:17Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

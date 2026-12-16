@@ -6,7 +6,7 @@ title: "Support multi-URL primary and read-replica routing in BrokerHost and Dat
 description: "Allow BrokerHost, DatabaseRegistry, and _BaseBrokerTransport to register primary plus named replica pool URLs and route lease acquisition hints."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: broker-host
     resource: "repo:src/py/vertebra/extensions/broker/host.py::BrokerHost"
@@ -47,6 +47,8 @@ tags:
   - read-replica
   - registry
   - issue-499
+completed_at: 2026-12-16T22:48:34Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -99,3 +101,6 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - `ch09` (`#500`) builds SQLSpec read-replica routing on top of these `DatabaseRegistry` and broker routing primitives.
+- `DatabaseRegistry(broker=host)` accepts a `BrokerHost` directly (extracting `host.transport` for driver lease compatibility with `CommonDriverMixin._classify_driver_broker` and storing `host` in `registry.broker_host`), a broker transport, a `LeaseBroker`, or `None`.
+- Note on `src/py/tests/unit/db/test_registry.py`: 6 pre-existing `__all__` assertions (`test_databricks_adapter_lazy_exports_and_registry_dispatch`, `test_mongodb_registry_url_dispatch`, `test_db2_registry_url_dispatch`) fail on the branch because `ch06` added `*Pipeline` exports to those adapters' `__all__` without updating `test_registry.py`; left untouched as out-of-scope for `ch08:t28`. All 63 remaining tests in `test_registry.py` (including all 3 parametrized `register_pool` cases) and all 46 tests in `test_lease_broker.py` pass.
+- Shared `.agents/bundles/knowledge/` chapters were left untouched per `ch08` Non-Goals (`ch12` owns shared docs and limitation updates).

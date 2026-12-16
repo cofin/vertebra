@@ -6,7 +6,7 @@ title: "Expose configurable partitions and tracked segments on PyO3 LeaseBroker 
 description: "Add max_partitions and max_tracked_segments parameters and properties to LeaseBroker in vertebra-py and _vertebra.pyi."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: pyo3-broker
     resource: "repo:src/rs/vertebra-py/src/broker.rs::LeaseBroker"
@@ -40,6 +40,8 @@ tags:
   - pyo3
   - partitions
   - issue-496
+completed_at: 2026-12-16T22:38:13Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

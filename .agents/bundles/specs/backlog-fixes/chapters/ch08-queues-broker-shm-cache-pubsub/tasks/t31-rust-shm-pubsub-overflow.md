@@ -6,7 +6,7 @@ title: "Support SHM pub/sub channel overflow framing above 256 bytes in vertebra
 description: "Add compact overflow-region SHM pubsub pointer framing in ipc.rs and decode/unlink it in PubSubBroker.spawn_shm_channel_forwarder while preserving inline <= 256B fast path."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on: []
@@ -27,7 +27,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: rust-ipc
     resource: "repo:src/rs/vertebra-core/src/ipc.rs::encode_pubsub_message"
@@ -44,6 +44,8 @@ tags:
   - rust
   - ipc
   - issue-498
+completed_at: 2026-12-16T21:20:04Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

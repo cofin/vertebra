@@ -6,7 +6,7 @@ title: "Implement request_cancel and renew_claims across sql_queue, PostgreSQL, 
 description: "Add default cancel_requested column and cooperative request_cancel/renew_claims support in BaseSyncSqlQueueStore, BaseAsyncSqlQueueStore, PostgreSQL, and Oracle queue stores."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -33,7 +33,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: sql-queue
     resource: "repo:src/py/vertebra/db/driver/sql_queue.py::BaseSyncSqlQueueStore"
@@ -50,6 +50,8 @@ tags:
   - postgres
   - oracle
   - issue-489
+completed_at: 2026-12-16T21:32:50Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -108,3 +110,5 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - `oracle/queue.py` previously required opting into `cancel_request_column="cancel_requested"`, causing default Oracle stores to omit cooperative cancellation.
+- Updated `BaseSyncSqlQueueStore`, `BaseAsyncSqlQueueStore`, PostgreSQL, and Oracle queue stores to implement `request_cancel` and `renew_claims -> QueueHeartbeatResult` and clear `cancel_requested` on claim/nack/release/ack/reap_stale.
+- Caveat: PostgreSQL and Oracle queue unit suites exercise SQL generation and row decoding against fake drivers; live PostgreSQL/Oracle container integration tests were not executed in this task (reserved for end-of-chapter/conformance verification), and shared `.agents/bundles/knowledge/**` limitation updates are deferred to `ch12` per chapter `Non-Goals`.

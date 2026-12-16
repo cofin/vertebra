@@ -6,7 +6,7 @@ title: "Implement DuckDB native SQL queue stores (#491)"
 description: "Add SyncDuckDBQueueStore and AsyncDuckDBQueueStore supporting in-memory and file-backed DuckDB queue lifecycle, metadata, and cooperative cancellation."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: sql-queue
     resource: "repo:src/py/vertebra/db/driver/sql_queue.py::SqlQueueDialect"
@@ -39,6 +39,8 @@ tags:
   - queues
   - duckdb
   - issue-491
+completed_at: 2026-12-16T21:38:56Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

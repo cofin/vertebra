@@ -6,7 +6,7 @@ title: "Wire configurable pool partitions and tracked segments through BrokerCon
 description: "Add max_partitions and max_tracked_segments to BrokerConfig with validation and pass them through _BaseBrokerTransport initialization."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: broker-config
     resource: "repo:src/py/vertebra/extensions/broker/_config.py::BrokerConfig"
@@ -41,6 +41,8 @@ tags:
   - config
   - partitions
   - issue-496
+completed_at: 2026-12-16T22:40:40Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

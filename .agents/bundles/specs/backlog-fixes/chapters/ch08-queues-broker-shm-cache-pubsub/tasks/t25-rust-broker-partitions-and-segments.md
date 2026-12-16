@@ -6,7 +6,7 @@ title: "Make broker pool partitions and tracked SHM segments configurable in ver
 description: "Parameterize ShmLeaseTable partition directory capacity and runtime owned-segment tracking limits in vertebra-core with validated bounds."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on: []
@@ -31,7 +31,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: rust-broker-mod
     resource: "repo:src/rs/vertebra-core/src/broker/mod.rs::ShmLeaseHeader"
@@ -48,6 +48,8 @@ tags:
   - shm
   - partitions
   - issue-496
+completed_at: 2026-12-16T21:22:05Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

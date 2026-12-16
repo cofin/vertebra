@@ -17,7 +17,7 @@ parent_prd: null
 plan_revision: 1
 plan_commit: "468b320"
 state_revision: 1
-last_reviewed_commit: 376eb7ec5
+last_reviewed_commit: 6b7e9f984
 created_at: "2026-12-15T22:25:00Z"
 tags:
   - postgres

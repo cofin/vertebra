@@ -6,7 +6,7 @@ title: "Add job metadata contract to TaskEnvelope, TaskRecord, sql_queue, and re
 description: "Add metadata fields to TaskEnvelope and TaskRecord, decode JSON metadata alongside QueueExtraColumn in sql_queue.py, and persist metadata JSON in RESPQueueStoreBase."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: queues-base
     resource: "repo:src/py/vertebra/framework/queues/base.py::TaskEnvelope"
@@ -47,6 +47,8 @@ tags:
   - sql-queue
   - resp-queue
   - issue-488
+completed_at: 2026-12-16T21:21:37Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -106,3 +108,5 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - `TaskEnvelope` uses `array_like=True` and `kw_only=True`; placing `metadata` last preserves positional tuple compatibility.
+- Added `has_metadata_column: bool = True` to `SqlQueueDialect` so `_BaseSqlQueueStore._select_entry_columns()` includes `metadata` by default while allowing dialects without a `metadata` column (`has_metadata_column=False`) to omit it cleanly.
+- Verified with `UV_CACHE_DIR=/tmp/uv-cache` using scoped `ruff check`, `ruff format --check`, `mypy`, `pyright`, and `pytest` (parallel workers are editing other files, so global `make lint` was not run).

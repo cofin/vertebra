@@ -6,7 +6,7 @@ title: "Follow Rust SHM invalidation ring in SyncCacheStore and AsyncCacheStore 
 description: "Attach LeaseBroker invalidation transport and drain SharedCache.drain_invalidations on L1 lookups so cross-handle writes, deletes, prefix deletes, and clears evict stale L1 entries."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -32,7 +32,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: cache-sync
     resource: "repo:src/py/vertebra/cache/_sync.py::SyncCacheStore"
@@ -48,6 +48,8 @@ tags:
   - shm
   - invalidation
   - issue-497
+completed_at: 2026-12-16T22:59:27Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -110,3 +112,6 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Keeping `vertebra.cache` imports below `framework` (`db.registry` is rank 3, `cache` is rank 4) preserves `test_import_boundaries.py`.
+- `DatabaseRegistry.default_broker()` can be monkeypatched to `None` in isolated unit tests, so `_init_common` guards `attach_lease_table` on `self._broker is not None`.
+- Because `vtb:cache:inv` is a single destructive channel on the `LeaseBroker` table, `_fanout_shm_frames_locked` forwards drained frames to any live sibling handle sharing `self._broker` or `self._shm_name` (not only matching `(shm_name, key_prefix)`), preventing a sibling in another namespace from starving same-segment handles when draining.
+- `test_import_boundaries.py::test_underscore_modules_private_to_directory` currently reports a pre-existing violation in `src/py/vertebra/extensions/alchemy/cache.py:28` (outside `ch08:t29` scope); all cache and layer-ordering boundary tests pass.

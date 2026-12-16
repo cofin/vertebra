@@ -6,7 +6,7 @@ title: "Add RESP request_cancel/renew_claims, SQLite QueueHeartbeatResult, and W
 description: "Implement request_cancel and renew_claims in RESPQueueStoreBase, return QueueHeartbeatResult from SQLiteQueueBackend.heartbeat, and prefer renew_claims in WorkerRunner."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -37,7 +37,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 6b7e9f984
 sources:
   - id: resp-queue
     resource: "repo:src/py/vertebra/db/driver/resp_queue.py::RESPQueueStoreBase"
@@ -55,6 +55,8 @@ tags:
   - sqlite
   - runner
   - issue-489
+completed_at: 2026-12-16T21:41:59Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

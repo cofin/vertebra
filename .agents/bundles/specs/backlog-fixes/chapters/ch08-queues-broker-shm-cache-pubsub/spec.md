@@ -6,7 +6,7 @@ chapter_id: ch08-queues-broker-shm-cache-pubsub
 title: "Queues, Broker, SHM Cache, and Pub/Sub"
 description: "Resolve backlog issues #475, #488-#499, #511, #512, and #549 across queue stores/backends, SharedQueue spill, SHM broker capsules/partitions/DBRPC/routing, SHM cache invalidation, cache codec types, and SHM pub/sub."
 status: draft
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch05-duckdb-sqlite-bigquery-spanner-databricks
@@ -16,7 +16,7 @@ replan_trigger: null
 has_chapters: false
 chapters: []
 current_chapter: ch08-queues-broker-shm-cache-pubsub
-current_task: ch08:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -24,7 +24,7 @@ parent_prd: null
 plan_revision: 1
 plan_commit: "468b320"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 6b7e9f984
 created_at: "2026-12-15T22:30:00Z"
 tags:
   - queues
@@ -200,38 +200,38 @@ Checklist status: `[0/1 chapter doc note planned]`
 
 ### Tasks
 
-- [ ] `ch08:t01` — Split `_queue_doubles.py` into focused RESP and store double modules (`#512`)
-- [ ] `ch08:t02` — Add `metadata` contract to `TaskEnvelope`, `TaskRecord`, `sql_queue.py`, and `resp_queue.py` (`#488`)
-- [ ] `ch08:t03` — Persist and decode job `metadata` in SQLite and PostgreSQL queue stores (`#488`)
-- [ ] `ch08:t04` — Persist and decode job `metadata` in Oracle and Spanner queue stores (`#488`)
-- [ ] `ch08:t05` — Round-trip job `metadata` across SQL, memory, and RESP stream queue backends (`#488`)
-- [ ] `ch08:t06` — Add `request_cancel` and `renew_claims` across `sql_queue.py`, PostgreSQL, and Oracle (`#489`)
-- [ ] `ch08:t07` — Add `request_cancel` and `renew_claims` across Spanner queue stores (`#489`)
-- [ ] `ch08:t08` — Add `request_cancel`/`renew_claims` to RESP store, `QueueHeartbeatResult` to `SQLiteQueueBackend`, and `renew_claims` support in `WorkerRunner` (`#489`)
-- [ ] `ch08:t09` — Implement cooperative cancel requests and `QueueHeartbeatResult` in SQL and memory backends (`#489`)
-- [ ] `ch08:t10` — Implement cooperative cancel requests in RESP/SHM backends and SHM `metadata` round-trip (`#488`, `#489`)
-- [ ] `ch08:t11` — Implement `SyncMySQLQueueStore` and `AsyncMySQLQueueStore` (`#475`)
-- [ ] `ch08:t12` — Implement `MySQLQueueBackend` and register `mysql://`/`mariadb://` (`#475`)
-- [ ] `ch08:t13` — Implement `SyncMSSQLQueueStore` and `AsyncMSSQLQueueStore` (`#490`)
-- [ ] `ch08:t14` — Implement `MSSQLQueueBackend` and register `mssql://` (`#490`)
-- [ ] `ch08:t15` — Implement `SyncDuckDBQueueStore` and `AsyncDuckDBQueueStore` (`#491`)
-- [ ] `ch08:t16` — Implement `DuckDBQueueBackend` and register `duckdb://` (`#491`)
-- [ ] `ch08:t17` — Implement `SyncMongoDBQueueStore` and `AsyncMongoDBQueueStore` (`#492`)
-- [ ] `ch08:t18` — Implement `MongoDBQueueBackend` and register `mongodb://`/`mongodb+srv://` (`#492`)
-- [ ] `ch08:t19` — Bridge synchronous `enqueue()` safely on async-only backends and `SharedQueueBackend` (`#493`)
-- [ ] `ch08:t20` — Expose configurable `SharedQueue` `capacity`/`slot_bytes` bounds, payload spill, and `QueueBackendSettings.kind` literals in Rust and Python (`#494`)
-- [ ] `ch08:t21` — Wire `SharedQueueBackend` `capacity`, `slot_bytes`, and large-payload spill (`#494`)
-- [ ] `ch08:t22` — Load `vertebra._db2` and `vertebra._sybase` capsules and dialect tags (`#495`)
-- [ ] `ch08:t23` — Validate DBRPC `lease_slot`/`lease_generation`, emit `DBRPCOp.CLOSE`, and reject unknown dialects (`#549`)
-- [ ] `ch08:t24` — Wire `BrokerPlugin` state keys/shutdown/unlink, transport `close()`, and `reclaim_worker` counters (`#549`)
-- [ ] `ch08:t25` — Make broker pool partition and tracked SHM segment limits configurable in `vertebra-core` (`#496`)
-- [ ] `ch08:t26` — Expose configurable partition and segment tracking limits on PyO3 `LeaseBroker` (`#496`)
-- [ ] `ch08:t27` — Wire partition and segment tracking limits through `BrokerConfig` and `_BaseBrokerTransport` (`#496`)
-- [ ] `ch08:t28` — Add multi-URL primary and named replica routing in `BrokerHost`, `DatabaseRegistry`, and `_BaseBrokerTransport` (`#499`)
-- [ ] `ch08:t29` — Follow Rust SHM invalidation ring in `SyncCacheStore` and `AsyncCacheStore` L1 caches (`#497`)
-- [ ] `ch08:t30` — Add MessagePack `Ext` codecs for `set`, `frozenset`, `Path`, and `Enum` in `extensions/alchemy/cache.py` (`#511`)
-- [ ] `ch08:t31` — Support overflow SHM framing for `SHM_PUBSUB_CHANNEL` messages above 256 bytes in `vertebra-core` and `vertebra-http` (`#498`)
-- [ ] `ch08:t32` — Lift the 256-byte SHM `pubsub_publish` cap in PyO3 `broker.rs` and verify large payloads (`#498`)
+- [x] [6b7e9f9] `ch08:t01` — Split `_queue_doubles.py` into focused RESP and store double modules (`#512`)
+- [x] [6b7e9f9] `ch08:t02` — Add `metadata` contract to `TaskEnvelope`, `TaskRecord`, `sql_queue.py`, and `resp_queue.py` (`#488`)
+- [x] [6b7e9f9] `ch08:t03` — Persist and decode job `metadata` in SQLite and PostgreSQL queue stores (`#488`)
+- [x] [6b7e9f9] `ch08:t04` — Persist and decode job `metadata` in Oracle and Spanner queue stores (`#488`)
+- [x] [6b7e9f9] `ch08:t05` — Round-trip job `metadata` across SQL, memory, and RESP stream queue backends (`#488`)
+- [x] [6b7e9f9] `ch08:t06` — Add `request_cancel` and `renew_claims` across `sql_queue.py`, PostgreSQL, and Oracle (`#489`)
+- [x] [6b7e9f9] `ch08:t07` — Add `request_cancel` and `renew_claims` across Spanner queue stores (`#489`)
+- [x] [6b7e9f9] `ch08:t08` — Add `request_cancel`/`renew_claims` to RESP store, `QueueHeartbeatResult` to `SQLiteQueueBackend`, and `renew_claims` support in `WorkerRunner` (`#489`)
+- [x] [6b7e9f9] `ch08:t09` — Implement cooperative cancel requests and `QueueHeartbeatResult` in SQL and memory backends (`#489`)
+- [x] [6b7e9f9] `ch08:t10` — Implement cooperative cancel requests in RESP/SHM backends and SHM `metadata` round-trip (`#488`, `#489`)
+- [x] [6b7e9f9] `ch08:t11` — Implement `SyncMySQLQueueStore` and `AsyncMySQLQueueStore` (`#475`)
+- [x] [6b7e9f9] `ch08:t12` — Implement `MySQLQueueBackend` and register `mysql://`/`mariadb://` (`#475`)
+- [x] [6b7e9f9] `ch08:t13` — Implement `SyncMSSQLQueueStore` and `AsyncMSSQLQueueStore` (`#490`)
+- [x] [6b7e9f9] `ch08:t14` — Implement `MSSQLQueueBackend` and register `mssql://` (`#490`)
+- [x] [6b7e9f9] `ch08:t15` — Implement `SyncDuckDBQueueStore` and `AsyncDuckDBQueueStore` (`#491`)
+- [x] [6b7e9f9] `ch08:t16` — Implement `DuckDBQueueBackend` and register `duckdb://` (`#491`)
+- [x] [6b7e9f9] `ch08:t17` — Implement `SyncMongoDBQueueStore` and `AsyncMongoDBQueueStore` (`#492`)
+- [x] [6b7e9f9] `ch08:t18` — Implement `MongoDBQueueBackend` and register `mongodb://`/`mongodb+srv://` (`#492`)
+- [x] [6b7e9f9] `ch08:t19` — Bridge synchronous `enqueue()` safely on async-only backends and `SharedQueueBackend` (`#493`)
+- [x] [6b7e9f9] `ch08:t20` — Expose configurable `SharedQueue` `capacity`/`slot_bytes` bounds, payload spill, and `QueueBackendSettings.kind` literals in Rust and Python (`#494`)
+- [x] [6b7e9f9] `ch08:t21` — Wire `SharedQueueBackend` `capacity`, `slot_bytes`, and large-payload spill (`#494`)
+- [x] [6b7e9f9] `ch08:t22` — Load `vertebra._db2` and `vertebra._sybase` capsules and dialect tags (`#495`)
+- [x] [6b7e9f9] `ch08:t23` — Validate DBRPC `lease_slot`/`lease_generation`, emit `DBRPCOp.CLOSE`, and reject unknown dialects (`#549`)
+- [x] [6b7e9f9] `ch08:t24` — Wire `BrokerPlugin` state keys/shutdown/unlink, transport `close()`, and `reclaim_worker` counters (`#549`)
+- [x] [6b7e9f9] `ch08:t25` — Make broker pool partition and tracked SHM segment limits configurable in `vertebra-core` (`#496`)
+- [x] [6b7e9f9] `ch08:t26` — Expose configurable partition and segment tracking limits on PyO3 `LeaseBroker` (`#496`)
+- [x] [6b7e9f9] `ch08:t27` — Wire partition and segment tracking limits through `BrokerConfig` and `_BaseBrokerTransport` (`#496`)
+- [x] [6b7e9f9] `ch08:t28` — Add multi-URL primary and named replica routing in `BrokerHost`, `DatabaseRegistry`, and `_BaseBrokerTransport` (`#499`)
+- [x] [6b7e9f9] `ch08:t29` — Follow Rust SHM invalidation ring in `SyncCacheStore` and `AsyncCacheStore` L1 caches (`#497`)
+- [x] [6b7e9f9] `ch08:t30` — Add MessagePack `Ext` codecs for `set`, `frozenset`, `Path`, and `Enum` in `extensions/alchemy/cache.py` (`#511`)
+- [x] [6b7e9f9] `ch08:t31` — Support overflow SHM framing for `SHM_PUBSUB_CHANNEL` messages above 256 bytes in `vertebra-core` and `vertebra-http` (`#498`)
+- [x] [6b7e9f9] `ch08:t32` — Lift the 256-byte SHM `pubsub_publish` cap in PyO3 `broker.rs` and verify large payloads (`#498`)
 
 ### Chapter Verification Checkpoint
 
