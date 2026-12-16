@@ -1,8 +1,12 @@
 """Unit tests for the Python-to-Rust Pub/Sub publish bridge across Embedded and SHM modes."""
 
+import importlib
+import mmap
+import os
 import struct
 from collections.abc import Buffer, Callable
-from typing import Any, cast
+from pathlib import Path
+from typing import Any, Final, cast
 
 import pytest
 
@@ -10,8 +14,13 @@ import vertebra._vertebra as _native
 from vertebra._vertebra import LeaseBroker, init_transport
 from vertebra.server.channels import pubsub_publish
 
-_SHM_PUBSUB_CHANNEL = "__vtb_pubsub__"
-_CHAN_MAX_PAYLOAD_BYTES = 256
+_SHM_PUBSUB_CHANNEL: Final[str] = "__vtb_pubsub__"
+_CHAN_MAX_PAYLOAD_BYTES: Final[int] = 256
+_MAX_PUBSUB_MESSAGE_BYTES: Final[int] = 16 * 1024 * 1024
+_U16_MAX: Final[int] = 65535
+_SHM_PUBSUB_OVERFLOW_MAGIC: Final[bytes] = b"\xff\xffVPSO"
+_SHM_PUBSUB_OVERFLOW_HEADER_BYTES: Final[int] = len(_SHM_PUBSUB_OVERFLOW_MAGIC) + 4 + 2
+_POSIXSHMEM: Final = importlib.import_module("_posixshmem")
 
 
 def _native_pubsub_publish() -> Callable[[str, Buffer | str, str | None], int | None]:
@@ -28,6 +37,36 @@ def _decode_shm_pubsub_frame(raw: bytes) -> tuple[str, str | None, bytes]:
     topic = raw[4:topic_end].decode("utf-8")
     key = raw[topic_end:key_end].decode("utf-8") if key_len > 0 else None
     return topic, key, raw[key_end:]
+
+
+def _decode_shm_pubsub_channel_frame(raw: bytes) -> tuple[bool, str, str | None, bytes]:
+    if not raw.startswith(_SHM_PUBSUB_OVERFLOW_MAGIC):
+        topic, key, body = _decode_shm_pubsub_frame(raw)
+        return False, topic, key, body
+
+    assert len(raw) >= _SHM_PUBSUB_OVERFLOW_HEADER_BYTES
+    magic_len = len(_SHM_PUBSUB_OVERFLOW_MAGIC)
+    encoded_len, name_len = struct.unpack("<IH", raw[magic_len:_SHM_PUBSUB_OVERFLOW_HEADER_BYTES])
+    assert len(raw) == _SHM_PUBSUB_OVERFLOW_HEADER_BYTES + name_len
+    name = raw[_SHM_PUBSUB_OVERFLOW_HEADER_BYTES:].decode("utf-8")
+
+    if name.startswith("/tmp/vtb-"):
+        path = Path(name)
+        try:
+            encoded = path.read_bytes()[:encoded_len]
+        finally:
+            path.unlink(missing_ok=True)
+    else:
+        fd = _POSIXSHMEM.shm_open(name, os.O_RDONLY, mode=0o600)
+        try:
+            with mmap.mmap(fd, encoded_len, prot=mmap.PROT_READ) as mapped:
+                encoded = bytes(mapped)
+        finally:
+            os.close(fd)
+            _POSIXSHMEM.shm_unlink(name)
+
+    topic, key, body = _decode_shm_pubsub_frame(encoded)
+    return True, topic, key, body
 
 
 @pytest.mark.parametrize("via_channels_wrapper", [False, True])
@@ -72,36 +111,100 @@ def test_pubsub_publish_shm_mode_frames_and_delivers_payloads(
 
 
 @pytest.mark.parametrize(
-    ("topic", "payload", "idempotency_key", "should_raise"),
+    ("topic", "payload", "expected_bytes", "idempotency_key", "expect_overflow"),
     [
-        ("t", b"x" * (_CHAN_MAX_PAYLOAD_BYTES - 5), None, False),
-        ("t", b"x" * (_CHAN_MAX_PAYLOAD_BYTES - 4), None, True),
-        ("orders", "p" * 300, None, True),
-        ("t", b"x" * (_CHAN_MAX_PAYLOAD_BYTES - 10), "long-key", True),
+        ("t", b"x" * (_CHAN_MAX_PAYLOAD_BYTES - 5), b"x" * (_CHAN_MAX_PAYLOAD_BYTES - 5), None, False),
+        (
+            "t",
+            b"x" * (_CHAN_MAX_PAYLOAD_BYTES - 13),
+            b"x" * (_CHAN_MAX_PAYLOAD_BYTES - 13),
+            "idem-key",
+            False,
+        ),
+        ("t", b"x" * (_CHAN_MAX_PAYLOAD_BYTES - 4), b"x" * (_CHAN_MAX_PAYLOAD_BYTES - 4), None, True),
+        ("orders", "p" * 300, b"p" * 300, "idem-300", True),
+        ("orders", b"a" * 4096, b"a" * 4096, None, True),
+        ("orders", bytearray(b"b" * 65536), b"b" * 65536, "idem-64k", True),
     ],
 )
-def test_pubsub_publish_shm_mode_enforces_256_byte_frame_limit(
+def test_pubsub_publish_shm_mode_inline_and_overflow_frames(
     monkeypatch: pytest.MonkeyPatch,
     topic: str,
-    payload: bytes | str,
+    payload: Buffer | str,
+    expected_bytes: bytes,
     idempotency_key: str | None,
-    should_raise: bool,
+    expect_overflow: bool,
 ) -> None:
-    """Verify SHM mode raises ``ValueError`` whenever the encoded frame exceeds 256 bytes."""
+    """Verify SHM mode keeps <= 256 B frames inline and overflows larger payloads up to 16 MiB."""
     broker = LeaseBroker(pool_size=2, max_overflow=1, stmt_capacity=8)
     assert broker.shm_fd is not None
     monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "shm")
     monkeypatch.setenv("VERTEBRA_BROKER_SHM_FD", str(broker.shm_fd))
     monkeypatch.setenv("VERTEBRA_BROKER_SHM_SIZE", str(broker.shm_size))
 
-    if should_raise:
-        with pytest.raises(ValueError, match="256"):
-            pubsub_publish(topic, payload, idempotency_key)
-        assert broker.drain_channel(_SHM_PUBSUB_CHANNEL) == []
+    assert pubsub_publish(topic, payload, idempotency_key) is None
+    frames = broker.drain_channel(_SHM_PUBSUB_CHANNEL)
+    assert len(frames) == 1
+    channel_name, raw_payload, _ts, lease_id = frames[0]
+    assert channel_name == _SHM_PUBSUB_CHANNEL
+    assert lease_id is None
+    if not expect_overflow:
+        assert not raw_payload.startswith(_SHM_PUBSUB_OVERFLOW_MAGIC)
+        assert len(raw_payload) <= _CHAN_MAX_PAYLOAD_BYTES
+
+    is_overflow, decoded_topic, decoded_key, decoded_body = _decode_shm_pubsub_channel_frame(raw_payload)
+    assert is_overflow is expect_overflow
+    assert decoded_topic == topic
+    assert decoded_key == idempotency_key
+    assert decoded_body == expected_bytes
+
+
+@pytest.mark.parametrize(
+    ("topic", "payload", "idempotency_key"),
+    [
+        ("t", b"x" * (_MAX_PUBSUB_MESSAGE_BYTES - 4), None),
+        ("t", b"x" * (_MAX_PUBSUB_MESSAGE_BYTES - 10), "long-key"),
+        ("x" * (_U16_MAX + 1), b"ok", None),
+        ("t", b"ok", "k" * (_U16_MAX + 1)),
+    ],
+)
+@pytest.mark.parametrize("with_broker", [True, False])
+def test_pubsub_publish_shm_mode_rejects_oversized_messages_and_fields(
+    monkeypatch: pytest.MonkeyPatch,
+    with_broker: bool,
+    topic: str,
+    payload: bytes,
+    idempotency_key: str | None,
+) -> None:
+    """Verify SHM mode rejects messages above 16 MiB or fields above u16::MAX with ValueError."""
+    monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "shm")
+    broker: LeaseBroker | None = None
+    if with_broker:
+        broker = LeaseBroker(pool_size=2, max_overflow=1, stmt_capacity=8)
+        assert broker.shm_fd is not None
+        monkeypatch.setenv("VERTEBRA_BROKER_SHM_FD", str(broker.shm_fd))
+        monkeypatch.setenv("VERTEBRA_BROKER_SHM_SIZE", str(broker.shm_size))
     else:
-        assert pubsub_publish(topic, payload, idempotency_key) is None
-        frames = broker.drain_channel(_SHM_PUBSUB_CHANNEL)
-        assert len(frames) == 1
+        monkeypatch.delenv("VERTEBRA_BROKER_SHM_FD", raising=False)
+        monkeypatch.delenv("VERTEBRA_BROKER_SHM_SIZE", raising=False)
+
+    with pytest.raises(ValueError):
+        pubsub_publish(topic, payload, idempotency_key)
+    if broker is not None:
+        assert broker.drain_channel(_SHM_PUBSUB_CHANNEL) == []
+
+
+@pytest.mark.parametrize("payload", ["p" * 300, b"a" * 4096, b"b" * 65536])
+def test_pubsub_publish_shm_mode_without_broker_fd_skips_overflow_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+    payload: bytes | str,
+) -> None:
+    """Verify SHM mode without VERTEBRA_BROKER_SHM_FD validates payloads without allocating SHM."""
+    monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "shm")
+    monkeypatch.delenv("VERTEBRA_BROKER_SHM_FD", raising=False)
+    monkeypatch.delenv("VERTEBRA_BROKER_SHM_SIZE", raising=False)
+
+    assert pubsub_publish("orders", payload, "no-broker-key") is None
 
 
 @pytest.mark.parametrize("payload", ["embedded-text", b"x" * 512])

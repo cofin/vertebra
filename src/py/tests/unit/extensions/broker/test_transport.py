@@ -20,6 +20,7 @@ from vertebra._vertebra import (
     DatabaseError,
     DataError,
     InterfaceError,
+    LeaseBroker,
     StatementCache,
     stable_hash64,
 )
@@ -43,6 +44,7 @@ from vertebra.extensions.broker import (
     PoolMetrics,
     SyncBrokerTransport,
 )
+from vertebra.extensions.broker import _stream as broker_stream_mod
 from vertebra.extensions.broker import transport as broker_transport_mod
 from vertebra.extensions.broker.dbrpc import (
     DBRPC_HEADER_STRUCT,
@@ -54,6 +56,7 @@ from vertebra.extensions.broker.dbrpc import (
 from vertebra.framework.di import DIContext, Provider
 from vertebra.server.platform import ZPagesConfig, ZPagesPlugin, ZPagesRegistry
 from vertebra.telemetry.otel import DbPoolRecorder
+from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_msgpack_bytes
 
 if TYPE_CHECKING:
@@ -197,8 +200,13 @@ def test_broker_plugin_vertebra_app_config_persists_di_and_state(state_key: str,
 
         assert app.plugins.get(BrokerPlugin) is plugin
         assert app.state[state_key] is plugin.transport
-        assert app.state["db_broker"] is plugin.transport
-        assert app.state["db_broker_plugin"] is plugin
+        assert app.state[f"{state_key}_plugin"] is plugin
+        if state_key == "db_broker":
+            assert app.state["db_broker"] is plugin.transport
+            assert app.state["db_broker_plugin"] is plugin
+        else:
+            assert "db_broker" not in app.state
+            assert "db_broker_plugin" not in app.state
         assert isinstance(app.state[metrics_key], BrokerMetrics)
 
         assert state_key in app.dependencies
@@ -258,9 +266,10 @@ def test_broker_plugin_host_framework_attribute_state_and_zpages() -> None:
         returned = plugin.on_app_init(mock_host_app)
 
         assert returned is mock_host_app
-        assert mock_host_app.state.db_broker is plugin.transport
-        assert mock_host_app.state.db_broker_plugin is plugin
+        assert not hasattr(mock_host_app.state, "db_broker")
+        assert not hasattr(mock_host_app.state, "db_broker_plugin")
         assert mock_host_app.state.custom_broker is plugin.transport
+        assert mock_host_app.state.custom_broker_plugin is plugin
         assert isinstance(mock_host_app.state.custom_metrics, BrokerMetrics)
         assert mock_host_app.dependencies["custom_broker"]() is plugin.transport
         assert isinstance(mock_host_app.dependencies["custom_metrics"](), BrokerMetrics)
@@ -325,6 +334,86 @@ def test_broker_dialect_tags_cover_all_nine_sql_dialects(dialect: str) -> None:
     assert cached_plan.compiled_sql == f"compiled_{dialect}"
     assert compiled_count == 1
     transport.close()
+
+
+@pytest.mark.parametrize(
+    ("module_name", "expected_tag", "dialects", "other_dialect"),
+    [
+        ("vertebra._db2", 15, ("db2",), "sybase"),
+        ("vertebra._sybase", 16, ("sybase", "ase"), "db2"),
+    ],
+)
+def test_broker_engine_discovery_loads_db2_and_sybase_capsules(
+    module_name: str,
+    expected_tag: int,
+    dialects: tuple[str, ...],
+    other_dialect: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Db2 and Sybase capsules register, skip cleanly when absent, and resolve distinct dialect tags."""
+    assert module_name in BrokerEngineDiscovery.ENGINE_MODULES
+
+    registered = BrokerEngineDiscovery.register_installed()
+    assert expected_tag in registered
+    assert expected_tag in BrokerEngineRegistry.registered_tags()
+
+    monkeypatch.setattr(
+        "vertebra.extensions.broker.engines.import_optional",
+        lambda name: None if name == module_name else import_optional(name),
+    )
+    partial_registered = BrokerEngineDiscovery.register_installed()
+    assert expected_tag not in partial_registered
+
+    transport = SyncBrokerTransport(BrokerConfig())
+    try:
+        for dialect in dialects:
+            assert SyncBrokerTransport._DIALECT_TAGS[dialect] == expected_tag
+            dialect_sql = f"SELECT * FROM events_{dialect} WHERE tenant_id = :tenant_id"
+            compiled_calls = 0
+
+            def _compile_target(_raw: str, target: str = dialect) -> tuple[str, tuple[str, ...]]:
+                nonlocal compiled_calls
+                compiled_calls += 1
+                return (f"compiled_{target}", ("tenant_id",))
+
+            plan = transport.get_or_compile_statement(dialect, dialect_sql, _compile_target)
+            assert plan.compiled_sql == f"compiled_{dialect}"
+            assert compiled_calls == 1
+
+            cached = transport.get_or_compile_statement(dialect, dialect_sql, _compile_target)
+            assert cached.compiled_sql == f"compiled_{dialect}"
+            assert compiled_calls == 1
+
+        shared_sql = "SELECT * FROM shared_events WHERE tenant_id = :tenant_id"
+        primary_dialect = dialects[0]
+        primary_calls = 0
+
+        def _compile_primary(_raw: str) -> tuple[str, tuple[str, ...]]:
+            nonlocal primary_calls
+            primary_calls += 1
+            return (f"compiled_{primary_dialect}", ("tenant_id",))
+
+        primary_plan = transport.get_or_compile_statement(primary_dialect, shared_sql, _compile_primary)
+        assert primary_plan.compiled_sql == f"compiled_{primary_dialect}"
+        assert primary_calls == 1
+
+        for alias in dialects[1:]:
+            alias_plan = transport.get_or_compile_statement(alias, shared_sql, _compile_primary)
+            assert alias_plan.compiled_sql == f"compiled_{primary_dialect}"
+            assert primary_calls == 1
+
+        other_calls = 0
+
+        def _compile_other(_raw: str) -> tuple[str, tuple[str, ...]]:
+            nonlocal other_calls
+            other_calls += 1
+            return (f"compiled_{other_dialect}", ("tenant_id",))
+
+        other_plan = transport.get_or_compile_statement(other_dialect, shared_sql, _compile_other)
+        assert other_plan.compiled_sql == f"compiled_{other_dialect}"
+        assert other_calls == 1
+    finally:
+        transport.close()
 
 
 @pytest.mark.anyio
@@ -545,6 +634,42 @@ def test_encode_dbrpc_request_rejects_invalid_version_or_op(version: int, op: in
     )
     with pytest.raises(ValueError):
         encode_dbrpc_request(req)
+
+
+@pytest.mark.parametrize(
+    ("hdr_slot", "hdr_gen", "body_slot", "body_gen"),
+    [
+        (1, 7, 2, 7),
+        (1, 7, 1, 8),
+        (0, 1, 9, 9),
+    ],
+    ids=["lease-slot-mismatch", "lease-generation-mismatch", "both-mismatch"],
+)
+def test_decode_dbrpc_request_rejects_lease_metadata_mismatch(
+    hdr_slot: int,
+    hdr_gen: int,
+    body_slot: int,
+    body_gen: int,
+) -> None:
+    """Verify decode_dbrpc_request rejects mismatched lease_slot or lease_generation between header and body."""
+    body_req = DBRPCRequest(
+        version=DBRPC_VERSION,
+        op=int(DBRPCOp.EXECUTE),
+        request_id=42,
+        lease_slot=body_slot,
+        lease_generation=body_gen,
+        sql="SELECT 1",
+    )
+    mismatched_hdr = DBRPC_HEADER_STRUCT.pack(
+        DBRPC_VERSION,
+        int(DBRPCOp.EXECUTE),
+        42,
+        hdr_slot,
+        hdr_gen,
+    )
+    frame = mismatched_hdr + encode_msgpack_bytes(body_req)
+    with pytest.raises(ValueError, match="dbrpc header metadata does not match body payload"):
+        decode_dbrpc_request(frame)
 
 
 def test_dbrpc_struct_gc_configuration() -> None:
@@ -1030,3 +1155,400 @@ async def test_broker_plugin_and_zpages_plugin_order_independent_composition(bro
     finally:
         lease.release()
         await app.shutdown()
+
+
+@pytest.mark.parametrize("bad_dialect", ["unknown", "", "redis", "nonexistent_sql"])
+def test_get_or_compile_statement_rejects_unknown_dialect(bad_dialect: str) -> None:
+    """Verify get_or_compile_statement raises ValueError for unsupported dialects without caching under tag 0."""
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    compiled_calls = 0
+
+    def _compile(sql: str) -> tuple[str, tuple[str, ...]]:
+        nonlocal compiled_calls
+        compiled_calls += 1
+        return (sql, ())
+
+    try:
+        with pytest.raises(ValueError, match="unsupported broker statement dialect"):
+            transport.get_or_compile_statement(bad_dialect, "SELECT 1", _compile)
+        assert compiled_calls == 0
+        assert transport.metrics().statement_cache_misses == 0
+        assert transport._stmt_cache.lookup(0, b"SELECT 1") is None
+
+        upper_plan = transport.get_or_compile_statement("PostgreSQL", "SELECT 1", _compile)
+        assert upper_plan.sql_hash == stable_hash64(b"\x01SELECT 1")
+        assert compiled_calls == 1
+
+        cached_plan = transport.get_or_compile_statement("postgresql", "SELECT 1", _compile)
+        assert cached_plan.sql_hash == upper_plan.sql_hash
+        assert compiled_calls == 1
+    finally:
+        transport.close()
+
+
+@pytest.mark.anyio
+async def test_broker_streams_emit_close_once_for_started_native_streams_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SyncBrokerStream.close and AsyncBrokerStream.aclose emit DBRPCOp.CLOSE once only for started non-cancelled streams."""
+    BrokerEngineDiscovery.register_installed()
+    real_execute = BrokerEngineRegistry.execute
+    recorded_close_ops: list[tuple[int, int, DBRPCHeader, DBRPCRequest]] = []
+    recorded_cancel_ops: list[int] = []
+
+    def _spy_execute(dialect_tag: int, engine_pool_id: int, frame: bytes) -> bytes:
+        hdr, req = decode_dbrpc_request(frame)
+        if hdr.op == int(DBRPCOp.CLOSE):
+            recorded_close_ops.append((dialect_tag, engine_pool_id, hdr, req))
+        elif hdr.op == int(DBRPCOp.CANCEL):
+            recorded_cancel_ops.append(hdr.request_id)
+        return real_execute(dialect_tag, engine_pool_id, frame)
+
+    monkeypatch.setattr(broker_stream_mod, "BrokerEngineRegistry", SimpleNamespace(execute=_spy_execute))
+
+    pool_id = BrokerEngineRegistry.open_pool(6, ":memory:", 2)
+    sync_close_pool_id = BrokerEngineRegistry.open_pool(6, ":memory:", 2)
+    async_close_pool_id = BrokerEngineRegistry.open_pool(6, ":memory:", 2)
+    sync_transport = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    async_transport = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    try:
+        sync_lease = sync_transport.acquire(worker_id=92001)
+        sync_stream = sync_transport.stream_dbrpc(
+            6,
+            sync_close_pool_id,
+            "SELECT i FROM range(0, 5) AS t(i)",
+            lease=sync_lease,
+            chunk_size=2,
+        )
+        first_sync = next(sync_stream)
+        assert first_sync.status == 0
+        assert first_sync.rowcount == 5
+        sync_stream.close()
+        sync_stream.close()
+        assert len(recorded_close_ops) == 1
+        assert recorded_close_ops[0][0] == 6
+        assert recorded_close_ops[0][1] == sync_close_pool_id
+        assert recorded_close_ops[0][2].lease_slot == sync_lease.slot_index
+        assert recorded_close_ops[0][2].lease_generation == sync_lease.generation
+        assert recorded_close_ops[0][2].op == int(DBRPCOp.CLOSE)
+
+        unstarted_sync = sync_transport.stream_dbrpc(6, pool_id, "SELECT 1", lease=sync_lease)
+        unstarted_sync.close()
+        assert len(recorded_close_ops) == 1
+
+        chunk_only_sync = sync_transport.stream_dbrpc(
+            6,
+            None,
+            chunk_source=[DBRPCResponse(request_id=1, status=0, rows=((1,),))],
+            lease=sync_lease,
+        )
+        assert next(chunk_only_sync).rows == ((1,),)
+        chunk_only_sync.close()
+        assert len(recorded_close_ops) == 1
+
+        cancelled_sync = sync_transport.stream_dbrpc(
+            6,
+            pool_id,
+            "SELECT i FROM range(0, 5) AS t(i)",
+            lease=sync_lease,
+            chunk_size=2,
+        )
+        next(cancelled_sync)
+        cancelled_sync.cancel()
+        cancelled_sync.close()
+        assert len(recorded_cancel_ops) == 1
+        assert len(recorded_close_ops) == 1
+        sync_transport.dispose_quarantined(sync_lease)
+
+        async_lease = await async_transport.acquire(worker_id=92002)
+        async_stream = async_transport.stream_dbrpc(
+            6,
+            async_close_pool_id,
+            "SELECT i FROM range(0, 5) AS t(i)",
+            lease=async_lease,
+            chunk_size=2,
+        )
+        first_async = await anext(async_stream)
+        assert first_async.status == 0
+        assert first_async.rowcount == 5
+        await async_stream.aclose()
+        await async_stream.aclose()
+        assert len(recorded_close_ops) == 2
+        assert recorded_close_ops[1][1] == async_close_pool_id
+        assert recorded_close_ops[1][2].lease_slot == async_lease.slot_index
+        assert recorded_close_ops[1][2].lease_generation == async_lease.generation
+
+        unstarted_async = async_transport.stream_dbrpc(6, pool_id, "SELECT 1", lease=async_lease)
+        await unstarted_async.aclose()
+        assert len(recorded_close_ops) == 2
+
+        chunk_only_async = async_transport.stream_dbrpc(
+            6,
+            None,
+            chunk_source=[DBRPCResponse(request_id=2, status=0, rows=((2,),))],
+            lease=async_lease,
+        )
+        assert (await anext(chunk_only_async)).rows == ((2,),)
+        await chunk_only_async.aclose()
+        assert len(recorded_close_ops) == 2
+
+        cancelled_async = async_transport.stream_dbrpc(
+            6,
+            pool_id,
+            "SELECT i FROM range(0, 5) AS t(i)",
+            lease=async_lease,
+            chunk_size=2,
+        )
+        await anext(cancelled_async)
+        await cancelled_async.cancel()
+        await cancelled_async.aclose()
+        assert len(recorded_cancel_ops) == 2
+        assert len(recorded_close_ops) == 2
+        await async_transport.dispose_quarantined(async_lease)
+    finally:
+        BrokerEngineRegistry.close_pool(6, pool_id)
+        BrokerEngineRegistry.close_pool(6, sync_close_pool_id)
+        BrokerEngineRegistry.close_pool(6, async_close_pool_id)
+        sync_transport.close()
+        await async_transport.close()
+
+
+@pytest.mark.parametrize(
+    ("first_key", "second_key"),
+    [
+        ("db_broker", "analytics_broker"),
+        ("primary_broker", "analytics_broker"),
+        ("primary_broker", "db_broker"),
+    ],
+)
+@pytest.mark.anyio
+async def test_broker_plugin_multiple_instances_preserve_distinct_state_keys(
+    first_key: str,
+    second_key: str,
+) -> None:
+    """Verify multiple BrokerPlugin instances isolate state and plugin keys without overwriting each other."""
+    first_metrics = f"{first_key}_metrics"
+    second_metrics = f"{second_key}_metrics"
+    first_plugin = BrokerPlugin(
+        BrokerConfig(pool_size=2, max_overflow=0, state_key=first_key, metrics_state_key=first_metrics),
+        name="primary",
+    )
+    second_plugin = BrokerPlugin(
+        BrokerConfig(pool_size=2, max_overflow=0, state_key=second_key, metrics_state_key=second_metrics),
+        name="analytics",
+    )
+    app = Vertebra(plugins=[first_plugin, second_plugin])
+    try:
+        assert app.state[first_key] is first_plugin.transport
+        assert app.state[f"{first_key}_plugin"] is first_plugin
+        assert app.state[second_key] is second_plugin.transport
+        assert app.state[f"{second_key}_plugin"] is second_plugin
+        assert isinstance(app.state[first_metrics], BrokerMetrics)
+        assert isinstance(app.state[second_metrics], BrokerMetrics)
+        if "db_broker" not in (first_key, second_key):
+            assert "db_broker" not in app.state
+            assert "db_broker_plugin" not in app.state
+
+        host_app = SimpleNamespace(state=SimpleNamespace(), dependencies={})
+        first_plugin.on_app_init(host_app)
+        second_plugin.on_app_init(host_app)
+        assert getattr(host_app.state, first_key) is first_plugin.transport
+        assert getattr(host_app.state, f"{first_key}_plugin") is first_plugin
+        assert getattr(host_app.state, second_key) is second_plugin.transport
+        assert getattr(host_app.state, f"{second_key}_plugin") is second_plugin
+        if "db_broker" not in (first_key, second_key):
+            assert not hasattr(host_app.state, "db_broker")
+            assert not hasattr(host_app.state, "db_broker_plugin")
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync-plugin", "async-plugin"])
+@pytest.mark.anyio
+async def test_broker_plugin_on_shutdown_unlinks_owned_and_closes_transport(async_mode: bool) -> None:
+    """Verify BrokerPlugin registers on_shutdown cleanup that unlinks owned segments and closes transports."""
+    shm_name = unique_shm_name("plugshut")
+    owner_plugin = BrokerPlugin(
+        BrokerConfig(pool_size=2, max_overflow=0, shm_name=shm_name),
+        name="owner",
+        async_mode=async_mode,
+    )
+    owner_app = Vertebra(plugins=[owner_plugin])
+    assert owner_plugin.transport.created is True
+    assert len(owner_app._shutdown_hooks) >= 1
+
+    worker_plugin = BrokerPlugin(
+        BrokerConfig(pool_size=2, max_overflow=0, shm_name=shm_name, role="worker"),
+        name="worker",
+        async_mode=async_mode,
+    )
+    worker_app = Vertebra(plugins=[worker_plugin])
+    assert worker_plugin.transport.created is False
+
+    owner_lease = (
+        await owner_plugin.transport.acquire(worker_id=95001)
+        if isinstance(owner_plugin.transport, AsyncBrokerTransport)
+        else owner_plugin.transport.acquire(worker_id=95001)
+    )
+    assert owner_lease.lease_id in owner_plugin.transport._active_leases
+
+    await worker_app.shutdown()
+    assert worker_plugin.transport._closed is True
+    assert worker_plugin.transport._active_leases == {}
+    assert worker_plugin.transport._pinned_sessions == {}
+    assert owner_plugin.transport.unlink() is True
+
+    owner_app2 = Vertebra(
+        plugins=[
+            BrokerPlugin(
+                BrokerConfig(pool_size=2, max_overflow=0, shm_name=unique_shm_name("plugown")),
+                name="owned",
+                async_mode=async_mode,
+            )
+        ]
+    )
+    owned_transport = owner_app2.state["db_broker"]
+    await owner_app2.shutdown()
+    assert owned_transport._closed is True
+    assert owned_transport.unlink() is False
+    await owner_app.shutdown()
+    assert owner_plugin.transport._closed is True
+    assert owner_plugin.transport._active_leases == {}
+
+
+@pytest.mark.anyio
+async def test_sync_and_async_broker_transport_close_cleanup_and_idempotency() -> None:
+    """Verify SyncBrokerTransport.close and AsyncBrokerTransport.aclose cancel watchers, clear state, and tolerate pre-unlink."""
+    sync_name = unique_shm_name("synccls")
+    sync_transport = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, shm_name=sync_name))
+    sync_lease = sync_transport.pin_session("sync-sess", bind_key="sync-sess")
+    assert sync_lease.lease_id in sync_transport._active_leases
+    assert "sync-sess" in sync_transport._pinned_sessions
+    assert sync_transport.unlink() is True
+    sync_transport.close()
+    sync_transport.close()
+    assert sync_transport._closed is True
+    assert sync_transport._active_leases == {}
+    assert sync_transport._pinned_sessions == {}
+
+    async_name = unique_shm_name("asynccls")
+    async_transport = AsyncBrokerTransport(
+        BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=5000, shm_name=async_name)
+    )
+    held = await async_transport.pin_session("async-sess", bind_key="async-sess")
+    assert held.lease_id in async_transport._active_leases
+    assert "async-sess" in async_transport._pinned_sessions
+
+    waiter_task = asyncio.create_task(async_transport.acquire(worker_id=95010, timeout_ms=5000))
+    for _ in range(100):
+        with async_transport._waiter_lock:
+            has_waiter = any(
+                bool(q.waiters) and q.watcher_task is not None
+                for lq in async_transport._waiter_queues.values()
+                for q in lq.values()
+            )
+        if has_waiter:
+            break
+        await asyncio.sleep(0.005)
+    assert has_waiter is True
+
+    with async_transport._waiter_lock:
+        watcher_tasks = [
+            q.watcher_task
+            for lq in async_transport._waiter_queues.values()
+            for q in lq.values()
+            if q.watcher_task is not None
+        ]
+    assert len(watcher_tasks) == 1
+
+    await async_transport.aclose()
+    await async_transport.aclose()
+    await async_transport.close()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(waiter_task, timeout=1.0)
+    assert watcher_tasks[0].done() is True
+    assert async_transport._closed is True
+    assert async_transport._active_leases == {}
+    assert async_transport._pinned_sessions == {}
+    assert len(async_transport._waiter_queues) == 0
+    assert async_transport.unlink() is False
+
+
+@pytest.mark.parametrize(
+    ("max_partitions", "max_tracked_segments"),
+    [
+        (0, None),
+        (-1, None),
+        (4097, None),
+        (64, 0),
+        (64, -1),
+    ],
+)
+def test_broker_config_partition_and_tracked_segment_bounds_validation(
+    max_partitions: int,
+    max_tracked_segments: int | None,
+) -> None:
+    """Verify BrokerConfig rejects out-of-range max_partitions and max_tracked_segments."""
+    with pytest.raises(ValueError):
+        BrokerConfig(max_partitions=max_partitions, max_tracked_segments=max_tracked_segments)
+
+
+@pytest.mark.parametrize("max_partitions", [4, 96])
+@pytest.mark.parametrize("named", [False, True], ids=["anonymous", "named"])
+def test_broker_transport_enforces_configured_partition_cap(max_partitions: int, named: bool) -> None:
+    """Verify SyncBrokerTransport forwards max_partitions and enforces the configured cap."""
+    shm_name = unique_shm_name(f"p{max_partitions}") if named else None
+    transport = SyncBrokerTransport(
+        BrokerConfig(pool_size=2, max_overflow=0, max_partitions=max_partitions, shm_name=shm_name)
+    )
+    worker: SyncBrokerTransport | None = None
+    try:
+        assert transport._native.max_partitions == max_partitions
+        for idx in range(max_partitions):
+            transport.register_partition(f"pool-{idx}", pool_size=1, max_overflow=0)
+        with pytest.raises(BrokerAttachError):
+            transport.register_partition(f"pool-{max_partitions}", pool_size=1, max_overflow=0)
+
+        if shm_name is not None:
+            worker = SyncBrokerTransport(
+                BrokerConfig(
+                    pool_size=2,
+                    max_overflow=0,
+                    max_partitions=max_partitions,
+                    shm_name=shm_name,
+                    role="worker",
+                )
+            )
+            assert worker.created is False
+            assert worker._native.max_partitions == max_partitions
+    finally:
+        if worker is not None:
+            worker.close()
+        if shm_name is not None:
+            transport.unlink()
+        transport.close()
+
+
+@pytest.mark.parametrize("max_tracked_segments", [16, 128])
+@pytest.mark.parametrize("named", [False, True], ids=["anonymous", "named"])
+def test_broker_transport_forwards_max_tracked_segments(max_tracked_segments: int, named: bool) -> None:
+    """Verify SyncBrokerTransport forwards max_tracked_segments to LeaseBroker."""
+    prev_tracked = LeaseBroker.max_tracked_segments()
+    shm_name = unique_shm_name(f"tr{max_tracked_segments}") if named else None
+    transport = SyncBrokerTransport(
+        BrokerConfig(
+            pool_size=2,
+            max_overflow=0,
+            max_partitions=8,
+            max_tracked_segments=max_tracked_segments,
+            shm_name=shm_name,
+        )
+    )
+    try:
+        assert LeaseBroker.max_tracked_segments() == max_tracked_segments
+    finally:
+        if shm_name is not None:
+            transport.unlink()
+        transport.close()
+        LeaseBroker(pool_size=1, max_overflow=0, max_tracked_segments=prev_tracked)

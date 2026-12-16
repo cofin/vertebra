@@ -3,7 +3,9 @@ use super::layout::{
     ArenaEntry, CacheSlotSnapshot, SHM_CACHE_MAX_BUSY_RETRIES, SHM_CACHE_MAX_KEY_BYTES,
     SHM_CACHE_MAX_VALUE_BYTES, SHM_CACHE_PROBE_STEPS, SharedCacheStats, VAL_FLAG_ARENA,
 };
-use crate::broker::{BrokerError, CLOCK_REF_BIT, ShmLeaseTable, monotonic_now_ns};
+use crate::broker::{
+    BrokerError, CHAN_MAX_PAYLOAD_BYTES, CLOCK_REF_BIT, ShmLeaseTable, monotonic_now_ns,
+};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -897,7 +899,12 @@ impl SharedCache {
             }
         }
         if count > 0 {
-            self.publish_invalidation(prefix);
+            let max_prefix = CHAN_MAX_PAYLOAD_BYTES.saturating_sub(1);
+            let prefix_len = prefix.len().min(max_prefix);
+            let mut frame = [0u8; CHAN_MAX_PAYLOAD_BYTES];
+            frame[0] = 0xFF;
+            frame[1..=prefix_len].copy_from_slice(&prefix[..prefix_len]);
+            self.publish_invalidation(&frame[..=prefix_len]);
         }
         count
     }

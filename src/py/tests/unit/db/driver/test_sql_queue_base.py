@@ -6,19 +6,30 @@ from contextlib import closing
 from typing import Any, Literal
 from unittest.mock import AsyncMock, Mock
 
+import msgspec
 import pytest
 
 from tests.unit.db._doubles import settle
-from vertebra.db.driver.capabilities import QueueEntry, QueueExtraColumn
+from vertebra.db.driver.capabilities import (
+    AsyncQueueCancelRequestCapable,
+    QueueEntry,
+    QueueExtraColumn,
+    QueueHeartbeatResult,
+    SyncQueueCancelRequestCapable,
+)
 from vertebra.db.driver.sql_queue import (
     BaseAsyncSqlQueueStore,
     BaseSyncSqlQueueStore,
     SqlQueueDialect,
     _BaseSqlQueueStore,
     normalize_job_ids,
+    parse_metadata,
     resolve_companion_table,
     row_to_queue_entry,
+    serialize_metadata,
 )
+from vertebra.framework.queues.base import TaskEnvelope, TaskRecord
+from vertebra.utils.serializers import decode_json, encode_json
 
 
 def test_dialect_binds_and_limits() -> None:
@@ -57,6 +68,7 @@ def test_companions_and_row_mapping() -> None:
             "MAX_RETRIES": 4,
             "HEADERS": '{"key":1}',
             "LAST_ERROR": "err",
+            "METADATA": '{"trace":"t1","account":"from-json","nested":{"count":2}}',
             "TENANT": "tenant",
         },
         id_column="task_id",
@@ -72,8 +84,78 @@ def test_companions_and_row_mapping() -> None:
         max_attempts=4,
         headers={"key": "1"},
         error="err",
-        metadata={"account": "tenant"},
+        metadata={"trace": "t1", "account": "tenant", "nested": {"count": 2}},
     )
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        (None, {}),
+        ("", {}),
+        (b"", {}),
+        ({}, {}),
+        ('{"env": "prod", "tags": ["a", "b"], "count": 3}', {"env": "prod", "tags": ["a", "b"], "count": 3}),
+        (b'{"flag": true, "nested": {"k": "v"}}', {"flag": True, "nested": {"k": "v"}}),
+        (memoryview(b'{"source": "buf"}'), {"source": "buf"}),
+        ({"already": "dict", "n": 1}, {"already": "dict", "n": 1}),
+    ],
+)
+def test_metadata_serialization_and_parsing(raw_value: Any, expected: dict[str, Any]) -> None:
+    assert parse_metadata(raw_value) == expected
+    serialized = serialize_metadata(expected)
+    if not expected:
+        assert serialized is None
+    else:
+        assert serialized is not None
+        assert parse_metadata(serialized) == expected
+
+
+@pytest.mark.parametrize(
+    ("payload_metadata", "expected_metadata"),
+    [
+        (None, {}),
+        ({"trace": "abc", "nested": {"attempt": 1}}, {"trace": "abc", "nested": {"attempt": 1}}),
+    ],
+)
+def test_task_envelope_and_record_metadata_and_array_compat(
+    payload_metadata: dict[str, Any] | None,
+    expected_metadata: dict[str, Any],
+) -> None:
+    envelope_kwargs: dict[str, Any] = {"task_id": "t-1", "task_name": "jobs.run", "lane": "io"}
+    record_kwargs: dict[str, Any] = {"task_id": "t-1", "task_name": "jobs.run", "status": "queued"}
+    if payload_metadata is not None:
+        envelope_kwargs["metadata"] = payload_metadata
+        record_kwargs["metadata"] = payload_metadata
+    envelope = TaskEnvelope(**envelope_kwargs)
+    record = TaskRecord(**record_kwargs, envelope=envelope)
+    assert envelope.metadata == expected_metadata
+    assert record.metadata == expected_metadata
+    decoded_envelope = msgspec.msgpack.decode(msgspec.msgpack.encode(envelope), type=TaskEnvelope)
+    assert decoded_envelope.metadata == expected_metadata
+    decoded_record = decode_json(encode_json(record), type=TaskRecord)
+    assert decoded_record.metadata == expected_metadata
+
+    legacy_15_tuple = [
+        "t-legacy",
+        "jobs.legacy",
+        "io",
+        [],
+        {},
+        1,
+        3,
+        0.0,
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+        None,
+    ]
+    legacy_decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(legacy_15_tuple), type=TaskEnvelope)
+    assert legacy_decoded.task_id == "t-legacy"
+    assert legacy_decoded.metadata == {}
 
 
 class _TestStore(_BaseSqlQueueStore):
@@ -111,12 +193,13 @@ CREATE TABLE jobs (
   status TEXT DEFAULT 'claimed', worker_id TEXT DEFAULT 'worker', attempt INT DEFAULT 1,
   max_attempts INT DEFAULT 2, priority INT, lease_until_ms INT, scheduled_at_ms INT, heartbeat_at_ms INT,
   expires_at_ms INT, completed_at_ms INT, created_at_ms INT, updated_at_ms INT,
-  headers TEXT, result BLOB, error TEXT, last_error TEXT, tenant TEXT DEFAULT 'acme'
+  headers TEXT, metadata TEXT, cancel_requested INT DEFAULT 0, result BLOB, error TEXT, last_error TEXT, tenant TEXT DEFAULT 'acme'
 );
 CREATE TABLE vertebra_queue_unique_keys (unique_key TEXT, job_id TEXT, task_name TEXT, created_at_ms INT, expires_at_ms INT);
 CREATE TABLE locks (lease_name TEXT, holder_id TEXT);
 INSERT INTO jobs (job_id) VALUES ('a'), ('b'), ('c'), ('d'), ('e'), ('f');
 UPDATE jobs SET expires_at_ms=2000 WHERE job_id='f';
+UPDATE jobs SET metadata='{"region":"us-east","tenant":"ignored"}' WHERE job_id='b';
 INSERT INTO vertebra_queue_unique_keys VALUES ('keep','a','task',1,NULL), ('expire','b','task',2,1500);
 INSERT INTO locks VALUES ('cron','worker');
 """
@@ -176,7 +259,7 @@ async def test_shared_queue_operations(
             2,
             "retry",
             1500,
-            {"tenant": "acme"},
+            {"region": "us-east", "tenant": "acme"},
         )
         assert await settle(mode, store.next_due_delay(["io"])) == 0.5
         assert await settle(mode, store.promote_scheduled(limit=1, now_ms=1499)) == 0
@@ -214,3 +297,116 @@ async def test_shared_queue_operations(
         else:
             await store.aclose()
             driver.close.assert_awaited_once_with()
+
+
+def test_base_sql_store_without_metadata_column(monkeypatch: pytest.MonkeyPatch) -> None:
+    dialect = SqlQueueDialect("legacy", "qmark", has_metadata_column=False)
+    monkeypatch.setattr(_SyncStore, "_sql_dialect", dialect, raising=False)
+    legacy_schema = """
+    CREATE TABLE jobs (
+      job_id TEXT PRIMARY KEY, queue TEXT DEFAULT 'io', task_name TEXT DEFAULT 'task', payload BLOB,
+      status TEXT DEFAULT 'claimed', worker_id TEXT DEFAULT 'worker', attempt INT DEFAULT 1,
+      max_attempts INT DEFAULT 2, priority INT, lease_until_ms INT, scheduled_at_ms INT, heartbeat_at_ms INT,
+      expires_at_ms INT, completed_at_ms INT, created_at_ms INT, updated_at_ms INT,
+      headers TEXT, result BLOB, error TEXT, last_error TEXT, tenant TEXT DEFAULT 'legacy'
+    );
+    INSERT INTO jobs (job_id) VALUES ('legacy-1');
+    """
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript(legacy_schema)
+        driver = Mock()
+        driver.select_one_or_none.side_effect = lambda sql, params: next(
+            (dict(row) for row in db.execute(sql, params)), None
+        )
+        store_type: type[Any] = _SyncStore
+        store = store_type(driver)
+        assert "metadata" not in store._select_entry_columns()
+        entry = store.get_entry("legacy-1")
+        assert entry is not None
+        assert entry.metadata == {"tenant": "legacy"}
+        plain = row_to_queue_entry(
+            {
+                "job_id": "legacy-2",
+                "queue": "io",
+                "task_name": "task",
+                "payload": b"",
+                "attempt": 1,
+                "max_attempts": 2,
+            }
+        )
+        assert plain.metadata == {}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("supports_returning", [False, True])
+@pytest.mark.parametrize("style", ["qmark", "at", "colon"])
+async def test_shared_queue_cancel_request_and_renew_claims(
+    mode: Literal["sync", "async"],
+    supports_returning: bool,
+    style: Literal["qmark", "at", "colon"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dialect = SqlQueueDialect(
+        "test",
+        style,
+        named_params=style != "qmark",
+        lease_key_column="lease_name",
+        lease_owner_column="holder_id",
+        supports_returning=supports_returning,
+    )
+    store_type: type[Any] = _SyncStore if mode == "sync" else _AsyncStore
+    protocol_cls = SyncQueueCancelRequestCapable if mode == "sync" else AsyncQueueCancelRequestCapable
+    monkeypatch.setattr(store_type, "_sql_dialect", dialect, raising=False)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript(_SCHEMA)
+        db.execute("UPDATE jobs SET status = 'ready', worker_id = NULL WHERE job_id = 'd'")
+        driver = Mock() if mode == "sync" else AsyncMock()
+        driver.execute.side_effect = lambda sql, params: db.execute(sql, params).rowcount
+        driver.select.side_effect = lambda sql, params: [dict(row) for row in db.execute(sql, params)]
+        driver.select_one_or_none.side_effect = lambda sql, params: next(
+            (dict(row) for row in db.execute(sql, params)), None
+        )
+        store = store_type(driver)
+        cancel_capable: object = store
+        assert isinstance(cancel_capable, protocol_cls)
+
+        assert (
+            await settle(mode, store.renew_claims([], worker_id="worker", lease_seconds=30.0)) == QueueHeartbeatResult()
+        )
+        assert not driver.mock_calls
+
+        assert await settle(mode, store.request_cancel("a")) is True
+        assert await settle(mode, store.request_cancel("d")) is False
+        assert await settle(mode, store.request_cancel("missing")) is False
+
+        renewal = await settle(
+            mode,
+            store.renew_claims(["a", "b", "d", "missing"], worker_id="worker", lease_seconds=30.0),
+        )
+        assert renewal == QueueHeartbeatResult(
+            touched_job_ids=frozenset({"a", "b"}),
+            missed_job_ids=frozenset({"d", "missing"}),
+            cancel_requested_job_ids=frozenset({"a"}),
+        )
+
+        all_missed = await settle(
+            mode,
+            store.renew_claims(["d", "missing"], worker_id="worker", lease_seconds=30.0),
+        )
+        assert all_missed == QueueHeartbeatResult(
+            touched_job_ids=frozenset(),
+            missed_job_ids=frozenset({"d", "missing"}),
+            cancel_requested_job_ids=frozenset(),
+        )
+
+        assert await settle(mode, store.release("a", attempt=1, worker_id="worker")) is True
+        flag_after_release = db.execute("SELECT cancel_requested FROM jobs WHERE job_id = 'a'").fetchone()[0]
+        assert flag_after_release == 0
+
+        assert await settle(mode, store.request_cancel("b")) is True
+        assert await settle(mode, store.ack("b", attempt=1, worker_id="worker")) is True
+        flag_after_ack = db.execute("SELECT cancel_requested FROM jobs WHERE job_id = 'b'").fetchone()[0]
+        assert flag_after_ack == 0

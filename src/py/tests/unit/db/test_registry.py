@@ -42,6 +42,7 @@ from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQL
 from vertebra.db.adapters.sybase import SybaseConfig
 from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver, ValkeyConfig
 from vertebra.db.registry import BROKER_NAME_ENV, SCHEME_REGISTRY, DatabaseRegistry
+from vertebra.extensions.broker import BrokerConfig, BrokerHost
 from vertebra.typing import reset_dependency_cache
 
 
@@ -597,9 +598,11 @@ def test_mongodb_registry_url_dispatch(
         assert adapter_mod.__all__ == (
             "AsyncMongoDBDriver",
             "AsyncMongoDBPipeline",
+            "AsyncMongoDBQueueStore",
             "MongoDBConfig",
             "SyncMongoDBDriver",
             "SyncMongoDBPipeline",
+            "SyncMongoDBQueueStore",
             "bson_size",
             "bson_type_name",
             "decode_bson",
@@ -720,3 +723,93 @@ def test_sybase_adapter_scheme_dispatch_and_tls_defaults(
         assert isinstance(reg.get_driver("ase"), async_cls)
     finally:
         reset_dependency_cache("vertebra._sybase")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("replica_mode", "expected_names"),
+    [
+        ("mapping", ("ro1", "ro2")),
+        ("sequence", ("0", "1")),
+        ("empty", ()),
+    ],
+)
+async def test_database_registry_register_pool_routes_through_shared_broker_host(
+    tmp_path: Path,
+    replica_mode: str,
+    expected_names: tuple[str, ...],
+) -> None:
+    """Verify DatabaseRegistry.register_pool routes primary, named, and round-robin read drivers via BrokerHost."""
+    primary_url = f"sqlite:///{tmp_path / 'primary.db'}"
+    replicas: dict[str, str] | list[str]
+    if replica_mode == "mapping":
+        replicas = {
+            "ro1": f"sqlite:///{tmp_path / 'ro1.db'}",
+            "ro2": f"sqlite:///{tmp_path / 'ro2.db'}",
+        }
+    elif replica_mode == "sequence":
+        replicas = [
+            f"sqlite:///{tmp_path / 'seq0.db'}",
+            f"sqlite:///{tmp_path / 'seq1.db'}",
+        ]
+    else:
+        replicas = []
+
+    host = BrokerHost(BrokerConfig(pool_size=4, max_overflow=0, acquire_timeout_ms=500))
+    host.start()
+    registry = DatabaseRegistry(broker=host)
+    try:
+        registry.register_pool("app", primary_url, replicas=replicas)
+        transport = host.transport
+        assert registry.broker_host is host
+        assert registry.broker is transport
+
+        assert registry.resolve_pool_route("app") == "app"
+        assert registry.resolve_pool_route("app", role="primary") == "app"
+
+        sync_primary = registry.get_sync_driver("app", role="primary")
+        async_primary = registry.get_driver("app", role="primary")
+        assert isinstance(sync_primary, SyncSQLiteDriver)
+        assert isinstance(async_primary, AsyncSQLiteDriver)
+        assert sync_primary.broker is host.transport
+        assert async_primary.broker is host.transport
+        assert sync_primary.config.database == str(tmp_path / "primary.db")
+
+        if expected_names:
+            first_name, second_name = expected_names
+            assert registry.resolve_pool_route("app", replica_name=second_name) == f"app:replica:{second_name}"
+
+            sync_named = registry.get_sync_driver("app", role="read", replica_name=second_name)
+            async_named = registry.get_driver("app", replica_name=second_name)
+            assert isinstance(sync_named, SyncSQLiteDriver)
+            assert isinstance(async_named, AsyncSQLiteDriver)
+            assert sync_named is not sync_primary
+            assert sync_named.broker is host.transport
+            expected_file = "ro2.db" if replica_mode == "mapping" else "seq1.db"
+            assert sync_named.config.database == str(tmp_path / expected_file)
+
+            assert registry.resolve_pool_route("app", role="read") == f"app:replica:{first_name}"
+            assert registry.resolve_pool_route("app", role="read") == f"app:replica:{second_name}"
+            assert registry.resolve_pool_route("app", role="read") == f"app:replica:{first_name}"
+
+            rr_sync = registry.get_sync_driver("app", role="read")
+            assert rr_sync is sync_named
+            pools = transport.metrics().pools
+            assert "app" in pools
+            assert f"app:replica:{first_name}" in pools
+            assert f"app:replica:{second_name}" in pools
+        else:
+            assert registry.resolve_pool_route("app", role="read") == "app"
+            assert registry.get_sync_driver("app", role="read") is sync_primary
+            assert registry.get_driver("app", role="read") is async_primary
+
+        with pytest.raises(KeyError):
+            registry.resolve_pool_route("app", role="read", replica_name="missing")
+        with pytest.raises(KeyError):
+            registry.get_sync_driver("app", role="read", replica_name="missing")
+        with pytest.raises(ValueError):
+            registry.resolve_pool_route("app", role=cast("Any", "invalid"))
+
+        await registry.aclose()
+    finally:
+        host.stop(timeout=2.0)

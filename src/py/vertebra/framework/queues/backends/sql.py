@@ -3,11 +3,12 @@
 import asyncio
 import inspect
 import time
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import msgspec
 
-from vertebra.db.driver.capabilities import AsyncQueueReleaseCapable, QueueEntry
+from vertebra.db.driver.capabilities import AsyncQueueReleaseCapable, QueueEntry, QueueHeartbeatResult
 from vertebra.framework.queues.base import (
     CronLease,
     DeadLetterEntry,
@@ -22,7 +23,7 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Sequence
+    from collections.abc import Awaitable
 
     from vertebra.db.driver.capabilities import AsyncQueueStore
 
@@ -61,6 +62,7 @@ def envelope_to_queue_entry(envelope: TaskEnvelope) -> QueueEntry:
         headers=headers,
         priority=envelope.priority,
         expires_at_ms=exp_ms,
+        metadata=dict(envelope.metadata),
     )
 
 
@@ -79,10 +81,18 @@ def decode_entry_envelope(
     except (msgspec.DecodeError, msgspec.ValidationError) as exc:
         msg = f"Failed to decode queue payload for job {entry.job_id!r} (task {entry.task_name!r}): {exc}"
         raise msgspec.DecodeError(msg) from exc
+    replacements: dict[str, Any] = {}
     if receipt_handle is not None:
-        return msgspec.structs.replace(env, attempt=attempt, receipt_handle=receipt_handle)
-    if attempt_override is not None:
-        return msgspec.structs.replace(env, attempt=attempt)
+        replacements["attempt"] = attempt
+        replacements["receipt_handle"] = receipt_handle
+    elif attempt_override is not None:
+        replacements["attempt"] = attempt
+    if entry.metadata:
+        merged_metadata = {**env.metadata, **entry.metadata} if env.metadata else dict(entry.metadata)
+        if merged_metadata != env.metadata:
+            replacements["metadata"] = merged_metadata
+    if replacements:
+        return msgspec.structs.replace(env, **replacements)
     return env
 
 
@@ -200,6 +210,41 @@ class _SqlQueueBackendBase:
                 attempt=envelope.attempt,
                 worker_id=self._claim_id,
             )
+        )
+
+    async def heartbeat(
+        self,
+        envelope_or_ids: TaskEnvelope | Sequence[str],
+        *,
+        worker_id: str | None = None,
+        lease_seconds: float | None = None,
+    ) -> QueueHeartbeatResult:
+        """Extend visibility leases for active claimed tasks and report cancel requests."""
+        store = self._require_store()
+        task_ids: Sequence[str] = (
+            (envelope_or_ids.task_id,) if isinstance(envelope_or_ids, TaskEnvelope) else envelope_or_ids
+        )
+        effective_worker_id = worker_id or self._claim_id
+        effective_lease = lease_seconds if lease_seconds is not None else self._config.visibility_timeout_seconds
+        renew_fn = getattr(store, "renew_claims", None)
+        if callable(renew_fn):
+            res = renew_fn(task_ids, worker_id=effective_worker_id, lease_seconds=effective_lease)
+            return cast("QueueHeartbeatResult", await res if inspect.isawaitable(res) else res)
+        unique_ids = tuple(tid for tid in dict.fromkeys(task_ids) if tid)
+        if not unique_ids:
+            return QueueHeartbeatResult()
+        hb_fn: Any = getattr(store, "heartbeat", None)
+        if not callable(hb_fn):
+            return QueueHeartbeatResult(missed_job_ids=frozenset(unique_ids))
+        hb_res: Any = hb_fn(unique_ids, worker_id=effective_worker_id, lease_seconds=effective_lease)
+        touched_count = int(await hb_res if inspect.isawaitable(hb_res) else hb_res)
+        if touched_count <= 0:
+            return QueueHeartbeatResult(missed_job_ids=frozenset(unique_ids))
+        if touched_count >= len(unique_ids):
+            return QueueHeartbeatResult(touched_job_ids=frozenset(unique_ids))
+        return QueueHeartbeatResult(
+            touched_job_ids=frozenset(unique_ids[:touched_count]),
+            missed_job_ids=frozenset(unique_ids[touched_count:]),
         )
 
     async def release(self, envelope: TaskEnvelope, *, delay_seconds: float | None = None) -> bool:
@@ -405,17 +450,33 @@ class _SqlQueueBackendBase:
         counts["total"] = total
         return counts
 
-    async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
-        """Cancel a task in the backing native queue store when supported."""
+    async def request_cancel(self, task_id: str) -> bool:
+        """Flag an active claimed task as cancel-requested in the backing store."""
         store = self._require_store()
-        cancel_fn = getattr(store, "cancel_task", None)
-        if callable(cancel_fn):
-            res = cancel_fn(task_id, include_running=include_running)
-            return bool(await res if inspect.isawaitable(res) else res)
         req_cancel_fn = getattr(store, "request_cancel", None)
         if callable(req_cancel_fn):
             res = req_cancel_fn(task_id)
             return bool(await res if inspect.isawaitable(res) else res)
+        return False
+
+    async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
+        """Cancel a queued task, or request cooperative cancellation for a running task."""
+        store = self._require_store()
+        cancel_task_fn = getattr(store, "cancel_task", None)
+        if callable(cancel_task_fn):
+            res = cancel_task_fn(task_id, include_running=include_running)
+            if bool(await res if inspect.isawaitable(res) else res):
+                return True
+            if include_running:
+                return await self.request_cancel(task_id)
+            return False
+        cancel_fn = getattr(store, "cancel", None)
+        if callable(cancel_fn):
+            res = cancel_fn(task_id)
+            if bool(await res if inspect.isawaitable(res) else res):
+                return True
+        if include_running:
+            return await self.request_cancel(task_id)
         return False
 
     async def retry_task(self, task_id: str) -> TaskEnvelope | None:
@@ -543,4 +604,5 @@ def _entry_to_task_record(entry: QueueEntry, *, status_override: str | None = No
         result=decode_queue_result(entry.result),
         error=entry.error,
         envelope=env,
+        metadata=dict(env.metadata),
     )

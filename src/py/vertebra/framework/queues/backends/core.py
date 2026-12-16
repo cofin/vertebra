@@ -4,9 +4,11 @@ import asyncio
 import time
 import urllib.parse
 import uuid
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Sequence
+from typing import Any, cast
 
 from vertebra._vertebra import SharedQueue
+from vertebra.db.driver.capabilities import QueueHeartbeatResult
 from vertebra.framework.queues.backends.memory import MemoryQueueBackend
 from vertebra.framework.queues.backends.oracle import OracleQueueBackend
 from vertebra.framework.queues.backends.postgres import PostgreSQLQueueBackend
@@ -34,9 +36,6 @@ from vertebra.framework.queues.base import (
 )
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-
 __all__ = (
     "MemoryQueueBackend",
     "OracleQueueBackend",
@@ -59,6 +58,7 @@ class SharedQueueBackend:
         "_ring",
         "_ring_name",
         "_slot_bytes",
+        "_spill_dir",
         "_visibility_timeout_seconds",
     )
 
@@ -67,18 +67,27 @@ class SharedQueueBackend:
         config: QueueConfig | QueueBackendSettings | None = None,
         *,
         ring_name: str | None = None,
-        capacity: int = 4096,
-        slot_bytes: int = 8192,
+        capacity: int | None = None,
+        slot_bytes: int | None = None,
+        spill_dir: str | None = None,
     ) -> None:
         """Initialize the shared-memory queue backend with cross-process ring storage."""
         self._config = config or QueueBackendSettings(kind="shm")
         self._ring_name = self._resolve_ring_name(self._config, ring_name)
-        self._capacity = capacity
-        self._slot_bytes = slot_bytes
+        resolved_capacity, resolved_slot_bytes, resolved_spill_dir = self._resolve_ring_settings(
+            self._config,
+            capacity=capacity,
+            slot_bytes=slot_bytes,
+            spill_dir=spill_dir,
+        )
+        self._capacity = resolved_capacity
+        self._slot_bytes = resolved_slot_bytes
+        self._spill_dir = resolved_spill_dir
         self._ring: SharedQueue | None = SharedQueue(
             self._ring_name,
             capacity=self._capacity,
             slot_bytes=self._slot_bytes,
+            spill_dir=self._spill_dir,
         )
         self._visibility_timeout_seconds = self._config.visibility_timeout_seconds
 
@@ -88,6 +97,21 @@ class SharedQueueBackend:
         return self._ring_name
 
     @property
+    def capacity(self) -> int:
+        """Configured ring and record slot capacity."""
+        return self._capacity
+
+    @property
+    def slot_bytes(self) -> int:
+        """Configured inline payload byte limit per ring and record slot."""
+        return self._slot_bytes
+
+    @property
+    def spill_dir(self) -> str | None:
+        """Configured directory path for oversized payload spill files, if any."""
+        return self._spill_dir
+
+    @property
     def ring(self) -> SharedQueue:
         """Active SharedQueue handle, reopening automatically if closed."""
         if self._ring is None:
@@ -95,6 +119,7 @@ class SharedQueueBackend:
                 self._ring_name,
                 capacity=self._capacity,
                 slot_bytes=self._slot_bytes,
+                spill_dir=self._spill_dir,
             )
         return self._ring
 
@@ -103,8 +128,8 @@ class SharedQueueBackend:
         """Claimed task visibility lease duration in seconds."""
         return self._visibility_timeout_seconds
 
-    async def enqueue(self, envelope: TaskEnvelope) -> TaskEnvelope:
-        """Enqueue an envelope into cross-process SHM storage, waking waiters when due."""
+    def enqueue_sync(self, envelope: TaskEnvelope) -> TaskEnvelope:
+        """Synchronously enqueue an envelope into cross-process SHM storage, waking waiters when due."""
         ring = self.ring
         if envelope.idempotency_key:
             reserved = ring.cas_record(
@@ -123,6 +148,10 @@ class SharedQueueBackend:
         if not is_scheduled:
             self._emit_wakeup()
         return envelope
+
+    async def enqueue(self, envelope: TaskEnvelope) -> TaskEnvelope:
+        """Enqueue an envelope into cross-process SHM storage, waking waiters when due."""
+        return self.enqueue_sync(envelope)
 
     async def dequeue(
         self,
@@ -217,28 +246,99 @@ class SharedQueueBackend:
 
     async def heartbeat(
         self,
-        envelope: TaskEnvelope,
+        envelope_or_ids: TaskEnvelope | Sequence[str],
         *,
         lease_seconds: float | None = None,
-    ) -> bool:
-        """Extend visibility lease in SHM when receipt_handle still owns the task."""
-        if not envelope.receipt_handle:
-            return False
+    ) -> QueueHeartbeatResult:
+        """Extend visibility leases in SHM and report active, missed, and cancel-requested tasks."""
         ttl = self._visibility_timeout_seconds if lease_seconds is None else lease_seconds
+        if isinstance(envelope_or_ids, TaskEnvelope):
+            task_id = envelope_or_ids.task_id
+            if not envelope_or_ids.receipt_handle:
+                return QueueHeartbeatResult(missed_job_ids=frozenset({task_id}))
 
-        def extend(data: object) -> bool:
-            if (
-                not isinstance(data, dict)
-                or data.get("status") != "in_flight"
-                or data.get("receipt_handle") != envelope.receipt_handle
-            ):
+            def extend_owned(data: object) -> bool:
+                if (
+                    not isinstance(data, dict)
+                    or data.get("status") != "in_flight"
+                    or data.get("receipt_handle") != envelope_or_ids.receipt_handle
+                ):
+                    return False
+                data["locked_until"] = time.time() + ttl
+                return True
+
+            updated = cas_record_update(
+                self.ring,
+                f"task:{task_id}",
+                decode=decode_json,
+                encode=encode_json_bytes,
+                mutate=extend_owned,
+            )
+            if updated is None:
+                return QueueHeartbeatResult(missed_job_ids=frozenset({task_id}))
+            cancelled = frozenset({task_id}) if bool(updated.get("cancel_requested")) else frozenset()
+            return QueueHeartbeatResult(
+                touched_job_ids=frozenset({task_id}),
+                cancel_requested_job_ids=cancelled,
+            )
+
+        task_ids: tuple[str, ...] = (
+            (envelope_or_ids,)
+            if isinstance(envelope_or_ids, str)
+            else tuple(dict.fromkeys(str(tid) for tid in envelope_or_ids if tid))
+        )
+        if not task_ids:
+            return QueueHeartbeatResult()
+
+        touched: set[str] = set()
+        missed: set[str] = set()
+        cancel_requested: set[str] = set()
+        for tid in task_ids:
+
+            def extend_active(data: object) -> bool:
+                if not isinstance(data, dict) or data.get("status") != "in_flight":
+                    return False
+                data["locked_until"] = time.time() + ttl
+                return True
+
+            updated = cas_record_update(
+                self.ring,
+                f"task:{tid}",
+                decode=decode_json,
+                encode=encode_json_bytes,
+                mutate=extend_active,
+            )
+            if updated is None:
+                missed.add(tid)
+            else:
+                touched.add(tid)
+                if bool(updated.get("cancel_requested")):
+                    cancel_requested.add(tid)
+
+        return QueueHeartbeatResult(
+            touched_job_ids=frozenset(touched),
+            missed_job_ids=frozenset(missed),
+            cancel_requested_job_ids=frozenset(cancel_requested),
+        )
+
+    async def request_cancel(self, task_id: str) -> bool:
+        """Flag an in-flight SHM task as cancel-requested via atomic CAS update."""
+        if not task_id:
+            return False
+
+        def mark_cancel(data: object) -> bool:
+            if not isinstance(data, dict) or data.get("status") != "in_flight":
                 return False
-            data["locked_until"] = time.time() + ttl
+            data["cancel_requested"] = True
             return True
 
         return (
             cas_record_update(
-                self.ring, f"task:{envelope.task_id}", decode=decode_json, encode=encode_json_bytes, mutate=extend
+                self.ring,
+                f"task:{task_id}",
+                decode=decode_json,
+                encode=encode_json_bytes,
+                mutate=mark_cancel,
             )
             is not None
         )
@@ -294,6 +394,7 @@ class SharedQueueBackend:
             priority=envelope.priority,
             queue=envelope.queue,
             expires_at=envelope.expires_at,
+            metadata=dict(envelope.metadata),
         )
         new_status = "scheduled" if has_delay else "ready"
         new_payload = self._envelope_to_dict(
@@ -370,6 +471,7 @@ class SharedQueueBackend:
             priority=envelope.priority,
             queue=envelope.queue,
             expires_at=envelope.expires_at,
+            metadata=dict(envelope.metadata),
         )
         new_status = "scheduled" if has_delay else "ready"
         new_payload = self._envelope_to_dict(
@@ -476,6 +578,7 @@ class SharedQueueBackend:
             priority=int(env_dict.get("priority", 0)),
             queue=env_dict.get("queue"),
             expires_at=env_dict.get("expires_at"),
+            metadata=dict(env_dict.get("metadata") or {}),
         )
         payload = self._envelope_to_dict(replayed_env, status="ready", seq=time.time_ns())
         ring.put_record(f"task:{replayed_env.task_id}", encode_json_bytes(payload))
@@ -690,10 +793,18 @@ class SharedQueueBackend:
         data = decode_json(raw)
         if not isinstance(data, dict):
             return False
-        allowed = {"ready", "scheduled", "in_flight"} if include_running else {"ready", "scheduled"}
-        if data.get("status") not in allowed:
-            return False
-        if not ring.cas_record(rec_key, raw, None):
+        status_val = data.get("status")
+        if status_val == "in_flight":
+            if not include_running:
+                return False
+            await self.request_cancel(task_id)
+            latest_raw = ring.get_record(rec_key)
+            if latest_raw is None or not ring.cas_record(rec_key, latest_raw, None):
+                return False
+        elif status_val in {"ready", "scheduled"}:
+            if not ring.cas_record(rec_key, raw, None):
+                return False
+        else:
             return False
         self.store_result(
             TaskResultRecord(
@@ -813,11 +924,121 @@ class SharedQueueBackend:
                 if segment:
                     return segment
             return "vertebra-framework-queue"
-        if config.backend_url.startswith("shm://"):
-            segment = config.backend_url.removeprefix("shm://").strip("/").replace("/", "-")
+        parsed = urllib.parse.urlparse(config.backend_url)
+        if parsed.scheme.lower() == "shm":
+            segment = f"{parsed.netloc}{parsed.path}".strip("/").replace("/", "-")
             if segment:
                 return segment
         return config.stream_prefix or "vertebra-framework-queue"
+
+    @classmethod
+    def _resolve_ring_settings(
+        cls,
+        config: QueueConfig | QueueBackendSettings,
+        *,
+        capacity: int | None,
+        slot_bytes: int | None,
+        spill_dir: str | None,
+    ) -> tuple[int, int, str | None]:
+        url = config.dsn if isinstance(config, QueueBackendSettings) else config.backend_url
+        query_capacity, query_slot_bytes, query_spill_dir = cls._parse_shm_query_params(url)
+
+        settings_capacity = config.capacity if isinstance(config, QueueBackendSettings) else None
+        settings_slot_bytes = config.slot_bytes if isinstance(config, QueueBackendSettings) else None
+        settings_spill_dir = config.spill_dir if isinstance(config, QueueBackendSettings) else None
+
+        resolved_capacity = (
+            capacity
+            if capacity is not None
+            else (
+                settings_capacity
+                if settings_capacity is not None
+                else (query_capacity if query_capacity is not None else _SHM_DEFAULT_CAPACITY)
+            )
+        )
+        resolved_slot_bytes = (
+            slot_bytes
+            if slot_bytes is not None
+            else (
+                settings_slot_bytes
+                if settings_slot_bytes is not None
+                else (query_slot_bytes if query_slot_bytes is not None else _SHM_DEFAULT_SLOT_BYTES)
+            )
+        )
+        resolved_spill_dir = (
+            spill_dir
+            if spill_dir is not None
+            else (settings_spill_dir if settings_spill_dir is not None else query_spill_dir)
+        )
+
+        cls._validate_positive_int(resolved_capacity, "capacity")
+        cls._validate_positive_int(resolved_slot_bytes, "slot_bytes")
+        if resolved_spill_dir is not None and (not resolved_spill_dir or "\x00" in resolved_spill_dir):
+            msg = "spill_dir must be non-empty and contain no NUL bytes"
+            raise ValueError(msg)
+        return resolved_capacity, resolved_slot_bytes, resolved_spill_dir
+
+    @classmethod
+    def _parse_shm_query_params(cls, url: str | None) -> tuple[int | None, int | None, str | None]:
+        if not url:
+            return None, None, None
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme.lower() not in ("", "shm"):
+            return None, None, None
+        if parsed.fragment:
+            msg = f"shm:// URLs do not accept a fragment: {url!r}"
+            raise ValueError(msg)
+        if not parsed.query:
+            return None, None, None
+
+        raw_params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+        query_capacity: int | None = None
+        query_slot_bytes: int | None = None
+        query_spill_dir: str | None = None
+
+        for key, values in raw_params.items():
+            if key not in _SHM_ALLOWED_QUERY_PARAMS:
+                msg = f"Unsupported shm:// query parameter: {key!r}"
+                raise ValueError(msg)
+            if len(values) != 1:
+                msg = f"Duplicate shm:// query parameter: {key!r}"
+                raise ValueError(msg)
+            raw_val = values[0]
+            if key == "spill_dir":
+                if not raw_val or "\x00" in raw_val:
+                    msg = f"Invalid spill_dir value in shm:// query parameter: {raw_val!r}"
+                    raise ValueError(msg)
+                query_spill_dir = raw_val
+            else:
+                parsed_int = cls._parse_positive_int_query(key, raw_val)
+                if key == "capacity":
+                    query_capacity = parsed_int
+                else:
+                    query_slot_bytes = parsed_int
+
+        return query_capacity, query_slot_bytes, query_spill_dir
+
+    @staticmethod
+    def _parse_positive_int_query(name: str, raw_value: str) -> int:
+        stripped = raw_value.strip()
+        if not stripped or "_" in stripped or not stripped.isascii():
+            msg = f"Invalid integer value for shm:// query parameter {name!r}: {raw_value!r}"
+            raise ValueError(msg)
+        try:
+            value = int(stripped, 10)
+        except ValueError as exc:
+            msg = f"Invalid integer value for shm:// query parameter {name!r}: {raw_value!r}"
+            raise ValueError(msg) from exc
+        if value <= 0:
+            msg = f"shm:// query parameter {name!r} must be a positive integer, got {value}"
+            raise ValueError(msg)
+        return value
+
+    @staticmethod
+    def _validate_positive_int(value: int, name: str) -> None:
+        if isinstance(value, bool) or value <= 0:
+            msg = f"{name} must be a positive integer, got {value!r}"
+            raise ValueError(msg)
 
     @staticmethod
     def _envelope_to_dict(
@@ -827,6 +1048,7 @@ class SharedQueueBackend:
         seq: int,
         locked_until: float | None = None,
         expires_at: float | None = None,
+        cancel_requested: bool = False,
     ) -> dict[str, Any]:
         return {
             "task_id": envelope.task_id,
@@ -847,6 +1069,8 @@ class SharedQueueBackend:
             "seq": seq,
             "locked_until": locked_until,
             "expires_at": expires_at if expires_at is not None else envelope.expires_at,
+            "metadata": dict(envelope.metadata),
+            "cancel_requested": cancel_requested,
         }
 
     @staticmethod
@@ -871,6 +1095,7 @@ class SharedQueueBackend:
             priority=int(data.get("priority", 0)),
             queue=data.get("queue"),
             expires_at=data.get("expires_at"),
+            metadata=dict(data.get("metadata") or {}),
         )
 
     @classmethod
@@ -892,6 +1117,7 @@ class SharedQueueBackend:
             expires_at=env.expires_at,
             idempotency_key=env.idempotency_key,
             envelope=env,
+            metadata=dict(data.get("metadata") or {}),
         )
 
     @classmethod
@@ -915,7 +1141,11 @@ class SharedQueueBackend:
             idempotency_key=env.idempotency_key,
             error=f"{err_type}: {err_msg}" if err_msg else err_type,
             envelope=env,
+            metadata=dict(env.metadata),
         )
 
 
 _VALID_LANES: frozenset[str] = frozenset({"cpu", "io", "agent"})
+_SHM_DEFAULT_CAPACITY: int = 4096
+_SHM_DEFAULT_SLOT_BYTES: int = 8192
+_SHM_ALLOWED_QUERY_PARAMS: frozenset[str] = frozenset({"capacity", "slot_bytes", "spill_dir"})

@@ -11,10 +11,13 @@ from vertebra.db.adapters.postgres import (
     SyncPostgresQueueStore,
 )
 from vertebra.db.driver.capabilities import (
+    AsyncQueueCancelRequestCapable,
     AsyncQueueReleaseCapable,
     AsyncQueueStore,
     QueueEntry,
+    QueueHeartbeatResult,
     QueueReservation,
+    SyncQueueCancelRequestCapable,
     SyncQueueReleaseCapable,
     SyncQueueStore,
 )
@@ -116,6 +119,12 @@ _QUEUE_STORE_PROTOCOLS: dict[Literal["sync", "async"], type[Any]] = {
 _QUEUE_RELEASE_PROTOCOLS: dict[Literal["sync", "async"], type[Any]] = {
     "sync": SyncQueueReleaseCapable,
     "async": AsyncQueueReleaseCapable,
+}
+
+
+_QUEUE_CANCEL_PROTOCOLS: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": SyncQueueCancelRequestCapable,
+    "async": AsyncQueueCancelRequestCapable,
 }
 
 
@@ -487,3 +496,183 @@ async def test_postgres_queue_store_fences_ack_nack_and_release_on_worker_id(mod
 
     drv.affected_rows = 0
     assert await settle(mode, store.release("j1", attempt=2, worker_id="w-other")) is False
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_postgres_queue_store_metadata_ddl_bind_and_decode(mode: Literal["sync", "async"]) -> None:
+    """Verify Postgres queue stores migrate metadata JSONB, bind serialized metadata, and decode text/dict rows."""
+    drv = _QUEUE_DRIVER_FAKES[mode]()
+    store = _QUEUE_STORE_CLASSES[mode](drv)
+
+    await settle(mode, store.ensure_schema())
+    ddl_sql = " ".join(" ".join(call[0] for call in drv.executed).split())
+    assert "metadata JSONB" in ddl_sql
+    assert "ALTER TABLE vertebra_queue_jobs ADD COLUMN IF NOT EXISTS metadata JSONB;" in ddl_sql
+
+    nested_metadata = {"tenant": "acme", "nested": {"flags": [1, 2], "active": True}}
+    await settle(
+        mode,
+        store.enqueue(
+            QueueEntry(
+                job_id="pg-meta-1",
+                queue="default",
+                task_name="tasks.meta",
+                payload=b"{}",
+                metadata=nested_metadata,
+            )
+        ),
+    )
+    insert_sql, insert_params = drv.executed[-1]
+    assert "metadata" in insert_sql
+    assert "$21::jsonb" in insert_sql
+    assert insert_params[20] is not None
+    assert '"tenant":"acme"' in insert_params[20]
+
+    await settle(
+        mode,
+        store.enqueue(
+            QueueEntry(
+                job_id="pg-meta-empty",
+                queue="default",
+                task_name="tasks.empty",
+                payload=b"{}",
+            )
+        ),
+    )
+    _, empty_params = drv.executed[-1]
+    assert empty_params[20] is None
+
+    drv.select_rows = [
+        {
+            "job_id": "pg-meta-1",
+            "queue": "default",
+            "task_name": "tasks.meta",
+            "payload": b"{}",
+            "attempt": 1,
+            "max_attempts": 3,
+            "lease_until_ms": 1000,
+            "scheduled_at_ms": None,
+            "headers": "{}",
+            "metadata": '{"tenant":"acme","nested":{"flags":[1,2],"active":true}}',
+        }
+    ]
+    claimed = await settle(mode, store.claim(["default"], worker_id="w-1"))
+    assert "u.metadata" in drv.executed[-1][0]
+    assert claimed[0].metadata == nested_metadata
+
+    drv.select_rows = [
+        {
+            "job_id": "pg-meta-2",
+            "queue": "default",
+            "task_name": "tasks.meta",
+            "payload": b"{}",
+            "attempt": 1,
+            "max_attempts": 3,
+            "lease_until_ms": 0,
+            "scheduled_at_ms": None,
+            "headers": None,
+            "metadata": nested_metadata,
+        }
+    ]
+    fetched = await settle(mode, store.get_entry("pg-meta-2"))
+    assert "metadata" in drv.executed[-1][0]
+    assert fetched is not None
+    assert fetched.metadata == nested_metadata
+
+    drv.select_rows = [
+        {
+            "job_id": "pg-meta-empty",
+            "queue": "default",
+            "task_name": "tasks.empty",
+            "payload": b"{}",
+            "attempt": 1,
+            "max_attempts": 3,
+            "lease_until_ms": 0,
+            "scheduled_at_ms": None,
+            "headers": None,
+            "metadata": None,
+        }
+    ]
+    fetched_empty = await settle(mode, store.get_entry("pg-meta-empty"))
+    assert fetched_empty is not None
+    assert fetched_empty.metadata == {}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_postgres_queue_store_request_cancel_and_renew_claims(mode: Literal["sync", "async"]) -> None:
+    """Verify PostgreSQL queue stores persist cancel_requested, expose request_cancel, and return QueueHeartbeatResult."""
+    drv = _QUEUE_DRIVER_FAKES[mode]()
+    store = _QUEUE_STORE_CLASSES[mode](cast("Any", drv), table_name="billing.jobs")
+    assert isinstance(store, _QUEUE_CANCEL_PROTOCOLS[mode])
+
+    await settle(mode, store.ensure_schema())
+    ddl_sql = " ".join(" ".join(call[0] for call in drv.executed).split())
+    assert "cancel_requested BOOLEAN NOT NULL DEFAULT FALSE" in ddl_sql
+    assert (
+        "ALTER TABLE billing.jobs ADD COLUMN IF NOT EXISTS cancel_requested BOOLEAN NOT NULL DEFAULT FALSE;" in ddl_sql
+    )
+
+    drv.executed.clear()
+    drv.select_rows = []
+    await settle(mode, store.claim(["default"], worker_id="w-1", lease_seconds=30.0))
+    assert "cancel_requested = FALSE" in drv.executed[-1][0]
+
+    await settle(mode, store.claim_job("pg-c1", worker_id="w-1", lease_seconds=30.0))
+    assert "cancel_requested = FALSE" in drv.executed[-1][0]
+
+    assert await settle(mode, store.ack("pg-c1", attempt=1, worker_id="w-1")) is True
+    assert "cancel_requested = FALSE" in drv.executed[-1][0]
+
+    assert await settle(mode, store.release("pg-c1", attempt=1, worker_id="w-1")) is True
+    assert "cancel_requested = FALSE" in drv.executed[-1][0]
+
+    drv.select_rows = [
+        {
+            "job_id": "pg-c1",
+            "queue": "default",
+            "task_name": "tasks.run",
+            "payload": b"{}",
+            "attempt": 1,
+            "max_attempts": 3,
+            "lease_until_ms": 1000,
+            "worker_id": "w-1",
+        }
+    ]
+    assert await settle(mode, store.nack("pg-c1", attempt=1, error="err", retry_delay_s=5.0, worker_id="w-1")) is True
+    assert "cancel_requested = FALSE" in drv.executed[-1][0]
+
+    drv.affected_rows = 1
+    assert await settle(mode, store.request_cancel("pg-c1")) is True
+    cancel_sql, cancel_params = drv.executed[-1]
+    assert cancel_sql == (
+        "UPDATE billing.jobs SET cancel_requested = TRUE, updated_at_ms = $2 WHERE job_id = $1 AND status = 'claimed'"
+    )
+    assert cancel_params[0] == "pg-c1"
+
+    drv.affected_rows = 0
+    assert await settle(mode, store.request_cancel("pg-missing")) is False
+
+    executed_before = len(drv.executed)
+    assert await settle(mode, store.renew_claims([], worker_id="w-1", lease_seconds=30.0)) == QueueHeartbeatResult()
+    assert len(drv.executed) == executed_before
+
+    drv.select_rows = [
+        {"job_id": "pg-c1", "cancel_requested": True},
+        {"job_id": "pg-c2", "cancel_requested": False},
+    ]
+    renewal = await settle(mode, store.renew_claims(["pg-c1", "pg-c2", "pg-c3"], worker_id="w-1", lease_seconds=30.0))
+    assert renewal == QueueHeartbeatResult(
+        touched_job_ids=frozenset({"pg-c1", "pg-c2"}),
+        missed_job_ids=frozenset({"pg-c3"}),
+        cancel_requested_job_ids=frozenset({"pg-c1"}),
+    )
+    renew_sql, renew_params = drv.executed[-1]
+    assert renew_sql.startswith("UPDATE billing.jobs SET lease_until_ms = $1, heartbeat_at_ms = $2, updated_at_ms = $2")
+    assert (
+        "WHERE job_id = ANY($3) AND worker_id = $4 AND status = 'claimed' RETURNING job_id, cancel_requested"
+        in renew_sql
+    )
+    assert renew_params[2] == ["pg-c1", "pg-c2", "pg-c3"]
+    assert renew_params[3] == "w-1"

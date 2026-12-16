@@ -749,9 +749,12 @@ class WorkerRunner:
         queue_service = self._queue_service
         backend = queue_service.backend
         store = getattr(backend, "store", None) or getattr(backend, "_store", None)
-        store_hb: Callable[..., Any] | None = getattr(store, "heartbeat", None) if store is not None else None
-        if not callable(store_hb):
-            store_hb = None
+        store_renew: Callable[..., Any] | None = getattr(store, "renew_claims", None) if store is not None else None
+        if callable(store_renew):
+            store_hb: Callable[..., Any] | None = store_renew
+        else:
+            raw_store_hb: Callable[..., Any] | None = getattr(store, "heartbeat", None) if store is not None else None
+            store_hb = raw_store_hb if callable(raw_store_hb) else None
         backend_hb: Callable[..., Any] | None = getattr(backend, "heartbeat", None) if store_hb is None else None
         if not callable(backend_hb):
             backend_hb = None
@@ -927,12 +930,16 @@ def _invoke_backend_heartbeat(
     params = list(sig.parameters.values())
     if params and params[0].name == "task_ids":
         return heartbeat_fn([env.task_id], worker_id=worker_id, lease_seconds=lease_seconds)
+    if params and params[0].name == "envelope_or_ids" and "worker_id" in sig.parameters:
+        return heartbeat_fn(env, worker_id=worker_id, lease_seconds=lease_seconds)
     return heartbeat_fn(env, lease_seconds=lease_seconds)
 
 
 def _detect_heartbeat_claim_loss(result: Any, task_id: str) -> tuple[bool, str]:
-    if result is False or result == 0:
-        return True, "Worker lost visibility claim"
+    if isinstance(result, bool):
+        return (False, "") if result else (True, "Worker lost visibility claim")
+    if isinstance(result, int):
+        return (True, "Worker lost visibility claim") if result <= 0 else (False, "")
     missed = getattr(result, "missed_job_ids", None)
     if missed is not None and task_id in missed:
         return True, "Worker lost visibility claim"

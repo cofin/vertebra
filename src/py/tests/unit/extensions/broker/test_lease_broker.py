@@ -27,6 +27,7 @@ from vertebra.extensions.broker import (
     AsyncBrokerTransport,
     BrokerAttachError,
     BrokerConfig,
+    BrokerHost,
     BrokerSegmentInUseError,
     LeaseQuarantinedError,
     SyncBrokerTransport,
@@ -942,3 +943,251 @@ def test_lease_broker_acquire_fastpath_contention_and_zero_timeout(use_partition
     if partition is not None:
         with pytest.raises(ValueError):
             broker.acquire_in(partition=999, worker_pid=pid, ttl_ns=0, timeout_ms=100, bind_key_hash=0)
+
+
+@pytest.mark.parametrize(
+    ("max_partitions", "register_count", "expect_overflow_error"),
+    [
+        (4, 4, True),
+        (96, 80, False),
+    ],
+)
+def test_lease_broker_configurable_max_partitions(
+    max_partitions: int,
+    register_count: int,
+    expect_overflow_error: bool,
+) -> None:
+    """Verify LeaseBroker enforces custom max_partitions bounds and supports > 64 partitions."""
+    broker = LeaseBroker(pool_size=4, max_partitions=max_partitions)
+    assert broker.max_partitions == max_partitions
+    for idx in range(register_count):
+        part_id = broker.register_partition(pool_key_hash=100_000 + idx, pool_size=1, max_overflow=0)
+        assert part_id == idx
+    assert broker.partition_count() == register_count
+    if expect_overflow_error:
+        with pytest.raises(RuntimeError):
+            broker.register_partition(pool_key_hash=200_000, pool_size=1, max_overflow=0)
+
+
+@pytest.mark.parametrize(
+    ("kwargs"),
+    [
+        {"max_partitions": 0},
+        {"max_partitions": 4097},
+        {"max_tracked_segments": 0},
+        {"max_tracked_segments": 4097},
+    ],
+)
+def test_lease_broker_invalid_partition_and_tracked_segment_bounds(kwargs: dict[str, int]) -> None:
+    """Verify invalid max_partitions and max_tracked_segments inputs raise ValueError."""
+    name = unique_shm_name("bnd-inv")
+    with pytest.raises(ValueError):
+        LeaseBroker(pool_size=4, **kwargs)
+    with pytest.raises(ValueError):
+        LeaseBroker.create_named(name, pool_size=4, **kwargs)
+    with pytest.raises(ValueError):
+        LeaseBroker.open_or_create_named(name, pool_size=4, **kwargs)
+    if "max_partitions" in kwargs:
+        with pytest.raises(ValueError):
+            LeaseBroker.open_named(name, max_partitions=kwargs["max_partitions"])
+
+
+@pytest.mark.parametrize(
+    ("max_partitions", "max_tracked_segments"),
+    [
+        (4, 32),
+        (96, 512),
+    ],
+)
+def test_lease_broker_named_honors_custom_bounds(
+    max_partitions: int,
+    max_tracked_segments: int,
+) -> None:
+    """Verify create_named, open_or_create_named, and open_named honor custom bounds."""
+    prev_tracked = LeaseBroker.max_tracked_segments()
+    created_name = unique_shm_name("bnd-cr")
+    attached_name = unique_shm_name("bnd-oc")
+    try:
+        created = LeaseBroker.create_named(
+            created_name,
+            pool_size=4,
+            max_overflow=1,
+            stmt_capacity=16,
+            max_partitions=max_partitions,
+            max_tracked_segments=max_tracked_segments,
+        )
+        try:
+            assert created.max_partitions == max_partitions
+            assert LeaseBroker.max_tracked_segments() == max_tracked_segments
+            opened = LeaseBroker.open_named(
+                created_name,
+                pool_size=4,
+                max_overflow=1,
+                stmt_capacity=16,
+                max_partitions=max_partitions,
+            )
+            assert opened.max_partitions == max_partitions
+            with pytest.raises(FileExistsError):
+                LeaseBroker.open_named(created_name, max_partitions=max_partitions + 1)
+        finally:
+            created.unlink()
+
+        broker1, was_created1 = LeaseBroker.open_or_create_named(
+            attached_name,
+            pool_size=4,
+            max_overflow=1,
+            stmt_capacity=16,
+            max_partitions=max_partitions,
+            max_tracked_segments=max_tracked_segments,
+        )
+        try:
+            assert was_created1 is True
+            assert broker1.max_partitions == max_partitions
+            assert LeaseBroker.max_tracked_segments() == max_tracked_segments
+            broker2, was_created2 = LeaseBroker.open_or_create_named(
+                attached_name,
+                pool_size=4,
+                max_overflow=1,
+                stmt_capacity=16,
+                max_partitions=max_partitions,
+                max_tracked_segments=max_tracked_segments,
+            )
+            assert was_created2 is False
+            assert broker2.max_partitions == max_partitions
+            with pytest.raises(FileExistsError):
+                LeaseBroker.open_or_create_named(
+                    attached_name,
+                    pool_size=4,
+                    max_overflow=1,
+                    stmt_capacity=16,
+                    max_partitions=max_partitions + 1,
+                )
+        finally:
+            broker1.unlink()
+    finally:
+        LeaseBroker(pool_size=1, max_overflow=0, max_tracked_segments=prev_tracked)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("replica_input", "expected_replica_names"),
+    [
+        ("mapping", ("ro1", "ro2")),
+        ("sequence", ("0", "1")),
+        ("empty", ()),
+    ],
+)
+async def test_broker_host_multi_url_pool_routing_and_shutdown(
+    tmp_path: Any,
+    replica_input: str,
+    expected_replica_names: tuple[str, ...],
+) -> None:
+    """Verify BrokerHost.open_multi_url_pool routes primary/replica leases and closes all pools on stop."""
+    primary_dsn = f"duckdb:///{tmp_path / 'primary.duckdb'}"
+    replica_dsns: dict[str, str] | list[str]
+    if replica_input == "mapping":
+        replica_dsns = {
+            "ro1": f"duckdb:///{tmp_path / 'ro1.duckdb'}",
+            "ro2": f"duckdb:///{tmp_path / 'ro2.duckdb'}",
+        }
+    elif replica_input == "sequence":
+        replica_dsns = [
+            f"duckdb:///{tmp_path / 'seq0.duckdb'}",
+            f"duckdb:///{tmp_path / 'seq1.duckdb'}",
+        ]
+    else:
+        replica_dsns = []
+
+    host = BrokerHost(BrokerConfig(pool_size=4, max_overflow=0, acquire_timeout_ms=500))
+    host.start()
+    try:
+        pool_ids = host.open_multi_url_pool(
+            "orders",
+            6,
+            primary_url=primary_dsn,
+            replica_urls=replica_dsns,
+            max_size=2,
+            replica_max_size=3,
+        )
+        expected_keys = ["orders", *(f"orders:replica:{name}" for name in expected_replica_names)]
+        assert list(pool_ids.keys()) == expected_keys
+        assert len(set(pool_ids.values())) == len(expected_keys)
+
+        primary_lease = host.transport.acquire(bind_key="orders", role="primary")
+        assert primary_lease.bind_key == "orders"
+        assert primary_lease.pool_name == "orders"
+        primary_lease.release()
+
+        default_lease = host.transport.acquire(bind_key="orders")
+        assert default_lease.bind_key == "orders"
+        default_lease.release()
+
+        if expected_replica_names:
+            first_name, second_name = expected_replica_names
+            named_lease = host.transport.acquire(bind_key="orders", role="read", replica_name=second_name)
+            assert named_lease.bind_key == f"orders:replica:{second_name}"
+            assert named_lease.pool_name == f"orders:replica:{second_name}"
+            named_lease.release()
+
+            rr1 = host.transport.acquire(bind_key="orders", role="read")
+            rr2 = host.transport.acquire(bind_key="orders", role="read")
+            rr3 = host.transport.acquire(bind_key="orders", role="read")
+            assert rr1.bind_key == f"orders:replica:{first_name}"
+            assert rr2.bind_key == f"orders:replica:{second_name}"
+            assert rr3.bind_key == f"orders:replica:{first_name}"
+            rr1.release()
+            rr2.release()
+            rr3.release()
+        else:
+            fallback_lease = host.transport.acquire(bind_key="orders", role="read")
+            assert fallback_lease.bind_key == "orders"
+            assert fallback_lease.pool_name == "orders"
+            fallback_lease.release()
+
+        with pytest.raises(KeyError):
+            host.transport.acquire(bind_key="orders", role="read", replica_name="missing-replica")
+        with pytest.raises(ValueError):
+            host.transport.resolve_route_bind_key("orders", role="analytics")
+
+        async_transport = AsyncBrokerTransport(
+            BrokerConfig(pool_size=4, max_overflow=0, acquire_timeout_ms=500),
+            native=host.transport._native,
+        )
+        async_transport.register_pool_routes(
+            "orders",
+            primary_url=primary_dsn,
+            replica_urls=replica_dsns,
+        )
+        async_lease = await async_transport.acquire(bind_key="orders", role="read")
+        expected_async_key = f"orders:replica:{expected_replica_names[0]}" if expected_replica_names else "orders"
+        assert async_lease.bind_key == expected_async_key
+        await async_lease.release()
+
+        report = host.stop(timeout=5.0)
+        assert report.completed is True
+        assert report.pool_close_errors == 0
+        assert report.closed_pools == len(expected_keys)
+    finally:
+        if host.started:
+            host.stop(timeout=2.0)
+
+
+def test_broker_host_open_multi_url_pool_closes_opened_pools_on_failure(tmp_path: Any) -> None:
+    """Verify open_multi_url_pool cleans up primary pool when opening a replica URL fails."""
+    host = BrokerHost(BrokerConfig(pool_size=4, max_overflow=0, acquire_timeout_ms=500))
+    host.start()
+    try:
+        with pytest.raises(RuntimeError):
+            host.open_multi_url_pool(
+                "broken",
+                6,
+                primary_url=f"duckdb:///{tmp_path / 'primary.duckdb'}",
+                replica_urls={"bad": "invalid://localhost/db"},
+            )
+        report = host.stop(timeout=2.0)
+        assert report.completed is True
+        assert report.closed_pools == 0
+        assert report.pool_close_errors == 0
+    finally:
+        if host.started:
+            host.stop(timeout=2.0)

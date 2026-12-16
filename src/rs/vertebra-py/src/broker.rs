@@ -11,10 +11,10 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyByteArray, PyBytes, PyCapsule, PyString};
 use vertebra_core::broker::{
-    BrokerError, LeaseGrant as RsLeaseGrant, LeaseTableStats, PartitionStats as RsPartitionStats,
-    PoolPartitionSpec, SHM_CACHE_MAX_KEY_BYTES, SharedCache as RsSharedCache,
-    SharedCacheStats as RsSharedCacheStats, ShmLeaseTable, ShmStatementCache,
-    StatementCacheStats as RsStatementCacheStats, StatementPlanEntry,
+    BrokerError, LeaseGrant as RsLeaseGrant, LeaseTableStats, MAX_CONFIGURABLE_PARTITIONS,
+    PartitionStats as RsPartitionStats, PoolPartitionSpec, SHM_CACHE_MAX_KEY_BYTES,
+    SharedCache as RsSharedCache, SharedCacheStats as RsSharedCacheStats, ShmLeaseTable,
+    ShmStatementCache, StatementCacheStats as RsStatementCacheStats, StatementPlanEntry,
 };
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::{BROKER_ENGINE_CAPSULE_NAME, BrokerEngineCapsule, ForeignEngineCapsule};
@@ -199,6 +199,42 @@ fn shm_pubsub_message(
     .map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
+/// Validate SHM pub/sub topic, key, and total encoded length against the ingress frame limits.
+fn validate_shm_pubsub_limits(
+    topic: &str,
+    payload_len: usize,
+    idempotency_key: Option<&str>,
+) -> PyResult<()> {
+    let topic_len = topic.len();
+    let key_len = idempotency_key.map_or(0, str::len);
+    if topic_len > usize::from(u16::MAX) {
+        return Err(PyValueError::new_err(format!(
+            "SHM {}",
+            vertebra_core::ipc::PubSubMessageError::FieldTooLong(topic_len)
+        )));
+    }
+    if key_len > usize::from(u16::MAX) {
+        return Err(PyValueError::new_err(format!(
+            "SHM {}",
+            vertebra_core::ipc::PubSubMessageError::FieldTooLong(key_len)
+        )));
+    }
+    let total = 4usize
+        .saturating_add(topic_len)
+        .saturating_add(key_len)
+        .saturating_add(payload_len);
+    if total > vertebra_core::ipc::MAX_PUBSUB_MESSAGE_BYTES {
+        return Err(PyValueError::new_err(format!(
+            "SHM {}",
+            vertebra_core::ipc::PubSubMessageError::TooLarge {
+                len: total,
+                max: vertebra_core::ipc::MAX_PUBSUB_MESSAGE_BYTES,
+            }
+        )));
+    }
+    Ok(())
+}
+
 fn pubsub_publish_bytes(
     py: Python<'_>,
     topic: &str,
@@ -224,25 +260,25 @@ fn pubsub_publish_bytes(
     }
 
     if is_shm || std::env::var_os("VERTEBRA_BROKER_SHM_FD").is_some() {
-        let frame = vertebra_core::ipc::encode_pubsub_message(
-            topic,
-            payload,
-            idempotency_key,
-            vertebra_core::broker::CHAN_MAX_PAYLOAD_BYTES,
-        )
-        .map_err(|err| PyValueError::new_err(format!("SHM {err}")))?;
         #[cfg(unix)]
         if let Some(table) = resolve_env_lease_table()? {
-            table.publish_channel(
+            let frame = vertebra_core::ipc::encode_shm_pubsub_channel_frame(
+                topic,
+                payload,
+                idempotency_key,
+            )
+            .map_err(|err| PyValueError::new_err(format!("SHM {err}")))?;
+            if !table.publish_channel(
                 vertebra_core::bridge::SHM_PUBSUB_CHANNEL,
                 &frame,
                 vertebra_core::broker::monotonic_now_ns(),
                 None,
-            );
+            ) {
+                vertebra_core::ipc::unlink_shm_pubsub_overflow_frame(&frame);
+            }
             return Ok(None);
         }
-        #[cfg(not(unix))]
-        let _ = frame;
+        validate_shm_pubsub_limits(topic, payload.len(), idempotency_key)?;
         return Ok(None);
     }
 
@@ -298,6 +334,17 @@ fn broker_err_to_py(err: BrokerError) -> PyErr {
             pyo3::exceptions::PyRuntimeError::new_err(err.to_string())
         }
     }
+}
+
+fn configure_max_tracked_segments(limit: Option<usize>) -> PyResult<()> {
+    if let Some(limit) = limit {
+        vertebra_core::cleanup::set_max_tracked_segments(limit).map_err(|max| {
+            PyValueError::new_err(format!(
+                "max_tracked_segments must be between 1 and {max}, got {limit}"
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 #[pyclass(frozen, immutable_type, from_py_object)]
@@ -674,20 +721,37 @@ impl LeaseBroker {
 #[pymethods]
 impl LeaseBroker {
     #[new]
-    #[pyo3(signature = (pool_size=20, max_overflow=10, stmt_capacity=512))]
-    pub fn new(pool_size: u32, max_overflow: u32, stmt_capacity: u32) -> PyResult<Self> {
-        let eff_stmt =
-            ShmLeaseTable::validate_capacities(pool_size, max_overflow, stmt_capacity, false)
-                .map_err(broker_err_to_py)?;
-        let req_size =
-            ShmLeaseTable::required_size_with_statements(pool_size, max_overflow, eff_stmt);
+    #[pyo3(signature = (pool_size=20, max_overflow=10, stmt_capacity=512, max_partitions=64, max_tracked_segments=None))]
+    pub fn new(
+        pool_size: u32,
+        max_overflow: u32,
+        stmt_capacity: u32,
+        max_partitions: u32,
+        max_tracked_segments: Option<usize>,
+    ) -> PyResult<Self> {
+        let eff_stmt = ShmLeaseTable::validate_capacities_with_partitions(
+            pool_size,
+            max_overflow,
+            stmt_capacity,
+            max_partitions,
+            false,
+        )
+        .map_err(broker_err_to_py)?;
+        configure_max_tracked_segments(max_tracked_segments)?;
+        let req_size = ShmLeaseTable::required_size_with_partitions(
+            pool_size,
+            max_overflow,
+            eff_stmt,
+            max_partitions,
+        );
         let region = ShmRegion::create(req_size)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        let table = ShmLeaseTable::init_in_region_with_statements(
+        let table = ShmLeaseTable::init_in_region_with_partitions(
             region,
             pool_size,
             max_overflow,
             eff_stmt,
+            max_partitions,
         )
         .map_err(broker_err_to_py)?;
         Ok(Self {
@@ -696,23 +760,35 @@ impl LeaseBroker {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (name, pool_size=20, max_overflow=10, stmt_capacity=512))]
+    #[pyo3(signature = (name, pool_size=20, max_overflow=10, stmt_capacity=512, max_partitions=64, max_tracked_segments=None))]
     pub fn create_named(
         py: Python<'_>,
         name: &str,
         pool_size: u32,
         max_overflow: u32,
         stmt_capacity: u32,
+        max_partitions: u32,
+        max_tracked_segments: Option<usize>,
     ) -> PyResult<Self> {
         #[cfg(unix)]
         {
+            ShmLeaseTable::validate_capacities_with_partitions(
+                pool_size,
+                max_overflow,
+                stmt_capacity,
+                max_partitions,
+                true,
+            )
+            .map_err(broker_err_to_py)?;
+            configure_max_tracked_segments(max_tracked_segments)?;
             let table = py
                 .detach(|| {
-                    ShmLeaseTable::create_with_statements(
+                    ShmLeaseTable::create_with_partitions(
                         name,
                         pool_size,
                         max_overflow,
                         stmt_capacity,
+                        max_partitions,
                     )
                 })
                 .map_err(broker_err_to_py)?
@@ -723,7 +799,15 @@ impl LeaseBroker {
         }
         #[cfg(not(unix))]
         {
-            let _ = (py, name, pool_size, max_overflow, stmt_capacity);
+            let _ = (
+                py,
+                name,
+                pool_size,
+                max_overflow,
+                stmt_capacity,
+                max_partitions,
+                max_tracked_segments,
+            );
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
                 "named SHM regions only supported on Unix",
             ))
@@ -731,23 +815,30 @@ impl LeaseBroker {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (name, pool_size=None, max_overflow=None, stmt_capacity=None))]
+    #[pyo3(signature = (name, pool_size=None, max_overflow=None, stmt_capacity=None, max_partitions=None))]
     pub fn open_named(
         py: Python<'_>,
         name: &str,
         pool_size: Option<u32>,
         max_overflow: Option<u32>,
         stmt_capacity: Option<u32>,
+        max_partitions: Option<u32>,
     ) -> PyResult<Self> {
         #[cfg(unix)]
         {
+            if let Some(parts) = max_partitions
+                && (parts == 0 || parts > MAX_CONFIGURABLE_PARTITIONS)
+            {
+                return Err(broker_err_to_py(BrokerError::InvalidCapacity));
+            }
             let table = py
                 .detach(|| {
-                    ShmLeaseTable::open_with_statements(
+                    ShmLeaseTable::open_with_partitions(
                         name,
                         pool_size,
                         max_overflow,
                         stmt_capacity,
+                        max_partitions,
                     )
                 })
                 .map_err(broker_err_to_py)?
@@ -758,7 +849,14 @@ impl LeaseBroker {
         }
         #[cfg(not(unix))]
         {
-            let _ = (py, name, pool_size, max_overflow, stmt_capacity);
+            let _ = (
+                py,
+                name,
+                pool_size,
+                max_overflow,
+                stmt_capacity,
+                max_partitions,
+            );
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
                 "named SHM regions only supported on Unix",
             ))
@@ -766,23 +864,35 @@ impl LeaseBroker {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (name, pool_size=20, max_overflow=10, stmt_capacity=512))]
+    #[pyo3(signature = (name, pool_size=20, max_overflow=10, stmt_capacity=512, max_partitions=64, max_tracked_segments=None))]
     pub fn open_or_create_named(
         py: Python<'_>,
         name: &str,
         pool_size: u32,
         max_overflow: u32,
         stmt_capacity: u32,
+        max_partitions: u32,
+        max_tracked_segments: Option<usize>,
     ) -> PyResult<(Self, bool)> {
         #[cfg(unix)]
         {
+            ShmLeaseTable::validate_capacities_with_partitions(
+                pool_size,
+                max_overflow,
+                stmt_capacity,
+                max_partitions,
+                true,
+            )
+            .map_err(broker_err_to_py)?;
+            configure_max_tracked_segments(max_tracked_segments)?;
             let (table, _, created) = py
                 .detach(|| {
-                    ShmLeaseTable::open_or_create_with_statements(
+                    ShmLeaseTable::open_or_create_with_partitions(
                         name,
                         pool_size,
                         max_overflow,
                         stmt_capacity,
+                        max_partitions,
                     )
                 })
                 .map_err(broker_err_to_py)?;
@@ -795,7 +905,15 @@ impl LeaseBroker {
         }
         #[cfg(not(unix))]
         {
-            let _ = (py, name, pool_size, max_overflow, stmt_capacity);
+            let _ = (
+                py,
+                name,
+                pool_size,
+                max_overflow,
+                stmt_capacity,
+                max_partitions,
+                max_tracked_segments,
+            );
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
                 "named SHM regions only supported on Unix",
             ))
@@ -1183,6 +1301,16 @@ impl LeaseBroker {
     #[getter]
     pub fn total_capacity(&self) -> u32 {
         self.table.total_capacity()
+    }
+
+    #[getter]
+    pub fn max_partitions(&self) -> u32 {
+        self.table.max_partitions()
+    }
+
+    #[staticmethod]
+    pub fn max_tracked_segments() -> usize {
+        vertebra_core::cleanup::max_tracked_segments()
     }
 
     #[getter]
@@ -1842,6 +1970,38 @@ mod tests {
             assert!(err.is_instance_of::<PyValueError>(py));
             assert!(err.to_string().contains("byte limit"), "{err}");
             assert!(shm_pubsub_message("t", b"x", Some("k")).is_ok());
+        });
+    }
+
+    #[test]
+    fn validate_shm_pubsub_limits_enforces_reader_and_field_bounds() {
+        Python::attach(|py| {
+            assert!(
+                validate_shm_pubsub_limits(
+                    "t",
+                    vertebra_core::ipc::MAX_PUBSUB_MESSAGE_BYTES - 5,
+                    None
+                )
+                .is_ok()
+            );
+
+            let over_msg = validate_shm_pubsub_limits(
+                "t",
+                vertebra_core::ipc::MAX_PUBSUB_MESSAGE_BYTES - 4,
+                None,
+            )
+            .expect_err("over MAX_PUBSUB_MESSAGE_BYTES");
+            assert!(over_msg.is_instance_of::<PyValueError>(py));
+            assert!(over_msg.to_string().contains("byte limit"), "{over_msg}");
+
+            let long_field = "x".repeat(usize::from(u16::MAX) + 1);
+            let over_topic =
+                validate_shm_pubsub_limits(&long_field, 1, None).expect_err("topic over u16::MAX");
+            assert!(over_topic.is_instance_of::<PyValueError>(py));
+
+            let over_key = validate_shm_pubsub_limits("t", 1, Some(&long_field))
+                .expect_err("idempotency key over u16::MAX");
+            assert!(over_key.is_instance_of::<PyValueError>(py));
         });
     }
 

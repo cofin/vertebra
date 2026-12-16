@@ -15,6 +15,7 @@ from vertebra.db.driver.capabilities import (
     AsyncQueueReleaseCapable,
     AsyncQueueStore,
     QueueEntry,
+    QueueHeartbeatResult,
     QueueReservation,
     SyncQueueCancelRequestCapable,
     SyncQueueReleaseCapable,
@@ -714,3 +715,156 @@ async def test_sqlite_queue_store_auxiliary_methods_and_validation(mode: Literal
             await settle(mode, store.purge_terminal(older_than_seconds=-5.0))
     finally:
         await settle(mode, store.close() if mode == "sync" else store.aclose())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_queue_store_metadata_persistence_and_migration(mode: Literal["sync", "async"]) -> None:
+    """Verify SQLite queue stores persist nested JSON metadata, store NULL for empty metadata, and migrate legacy schemas."""
+    driver = _DRIVER_CLASSES[mode](SQLiteConfig(path=":memory:"))
+    store = _STORE_CLASSES[mode](driver)
+    try:
+        await settle(
+            mode,
+            driver.execute_script(
+                """
+                CREATE TABLE vertebra_queue_jobs (
+                    task_id TEXT PRIMARY KEY,
+                    lane TEXT NOT NULL,
+                    queue TEXT NOT NULL,
+                    task_name TEXT NOT NULL,
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'ready',
+                    payload BLOB NOT NULL,
+                    idempotency_key TEXT,
+                    attempt INTEGER NOT NULL DEFAULT 0,
+                    max_retries INTEGER NOT NULL DEFAULT 3,
+                    scheduled_at_ms INTEGER,
+                    expires_at_ms INTEGER,
+                    lease_until_ms INTEGER NOT NULL DEFAULT 0,
+                    worker_id TEXT,
+                    heartbeat_at_ms INTEGER,
+                    result BLOB,
+                    error TEXT,
+                    headers TEXT,
+                    cancel_requested INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    completed_at_ms INTEGER
+                );
+                """
+            ),
+        )
+        await settle(mode, store.ensure_schema())
+        await settle(mode, store.ensure_schema())
+
+        columns = await settle(mode, driver.select("PRAGMA table_info(vertebra_queue_jobs)"))
+        assert any(col["name"] == "metadata" for col in columns)
+
+        nested_metadata = {
+            "trace": {"id": "tr-488", "attempt_tags": ["fast", "sqlite"]},
+            "count": 3,
+            "enabled": True,
+        }
+        await settle(
+            mode,
+            store.enqueue(
+                QueueEntry(
+                    job_id="meta-single",
+                    queue="default",
+                    task_name="tasks.meta",
+                    payload=b"{}",
+                    headers={"idempotency_key": "idem-meta-488"},
+                    metadata=nested_metadata,
+                )
+            ),
+        )
+        await settle(
+            mode,
+            store.enqueue_many(
+                [
+                    QueueEntry(
+                        job_id="meta-batch",
+                        queue="default",
+                        task_name="tasks.meta_batch",
+                        payload=b"{}",
+                        metadata={"batch": {"index": 1}},
+                    ),
+                    QueueEntry(
+                        job_id="meta-empty",
+                        queue="default",
+                        task_name="tasks.empty",
+                        payload=b"{}",
+                    ),
+                ]
+            ),
+        )
+
+        raw_empty = await settle(
+            mode,
+            driver.select_one("SELECT metadata FROM vertebra_queue_jobs WHERE task_id = ?", ("meta-empty",)),
+        )
+        assert raw_empty["metadata"] is None
+
+        fetched_single = await settle(mode, store.get_entry("meta-single"))
+        assert fetched_single is not None
+        assert fetched_single.metadata == nested_metadata
+
+        by_key = await settle(mode, store.get_entry_by_key("idem-meta-488", queue="default"))
+        assert by_key is not None
+        assert by_key.metadata == nested_metadata
+
+        listed = await settle(mode, store.list_entries("default", limit=10))
+        by_id = {entry.job_id: entry for entry in listed}
+        assert by_id["meta-single"].metadata == nested_metadata
+        assert by_id["meta-batch"].metadata == {"batch": {"index": 1}}
+        assert by_id["meta-empty"].metadata == {}
+
+        task_row = await settle(mode, store.get_task("meta-single"))
+        assert task_row is not None
+        assert task_row["metadata"] == nested_metadata
+
+        empty_task_row = await settle(mode, store.get_task("meta-empty"))
+        assert empty_task_row is not None
+        assert empty_task_row["metadata"] == {}
+
+        claimed = await settle(mode, store.claim(["default"], limit=10, worker_id="w-meta"))
+        claimed_by_id = {entry.job_id: entry for entry in claimed}
+        assert claimed_by_id["meta-single"].metadata == nested_metadata
+        assert claimed_by_id["meta-batch"].metadata == {"batch": {"index": 1}}
+        assert claimed_by_id["meta-empty"].metadata == {}
+    finally:
+        await settle(mode, store.close() if mode == "sync" else store.aclose())
+
+
+@pytest.mark.anyio
+async def test_sqlite_queue_backend_heartbeat_returns_result_and_cancel_requested(tmp_path: "Path") -> None:
+    """Verify SQLiteQueueBackend.heartbeat returns QueueHeartbeatResult and cancel_task falls back cleanly."""
+    backend = SQLiteQueueBackend(dsn=f"sqlite:///{tmp_path / 'hb_cancel.db'}", auto_create_schema=True)
+    try:
+        await backend.enqueue(_make_envelope("hb-cancel", "t.cancel"))
+        await backend.enqueue(_make_envelope("hb-keep", "t.keep"))
+        claimed = await backend.dequeue(["io"], batch_size=2)
+        assert {env.task_id for env in claimed} == {"hb-cancel", "hb-keep"}
+        env_by_id = {env.task_id: env for env in claimed}
+
+        single_res = await backend.heartbeat(env_by_id["hb-cancel"])
+        assert single_res == QueueHeartbeatResult(touched_job_ids=frozenset({"hb-cancel"}))
+
+        store = await backend._ensure_ready()
+        assert await store.request_cancel("hb-cancel") is True
+
+        batch_res = await backend.heartbeat(["hb-cancel", "hb-keep", "hb-missing"])
+        assert batch_res == QueueHeartbeatResult(
+            touched_job_ids=frozenset({"hb-cancel", "hb-keep"}),
+            missed_job_ids=frozenset({"hb-missing"}),
+            cancel_requested_job_ids=frozenset({"hb-cancel"}),
+        )
+
+        assert await backend.cancel_task("hb-keep", include_running=False) is False
+        assert await backend.cancel_task("hb-keep", include_running=True) is True
+        keep_task = await backend.get_task("hb-keep")
+        assert keep_task is not None
+        assert keep_task["status"] == "cancelled"
+    finally:
+        await backend.close()

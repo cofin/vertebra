@@ -242,6 +242,7 @@ class TaskEnvelope(msgspec.Struct, frozen=True, kw_only=True, array_like=True):
     priority: int = 0
     queue: str | None = None
     expires_at: float | None = None
+    metadata: dict[str, Any] = msgspec.field(default_factory=dict)
 
 
 class DeadLetterEntry(msgspec.Struct, frozen=True, kw_only=True, array_like=True):
@@ -284,6 +285,7 @@ class TaskRecord(msgspec.Struct, frozen=True, kw_only=True):
     result: Any = None
     error: str | None = None
     envelope: TaskEnvelope | None = None
+    metadata: dict[str, Any] = msgspec.field(default_factory=dict)
 
     @property
     def id(self) -> str:
@@ -343,6 +345,13 @@ class QueueBackendSettings(msgspec.Struct, frozen=True):
     kind: Literal[
         "postgres",
         "postgresql",
+        "mysql",
+        "mariadb",
+        "mssql",
+        "sqlserver",
+        "duckdb",
+        "mongodb",
+        "mongodb+srv",
         "oracle",
         "redis",
         "valkey",
@@ -382,6 +391,15 @@ class QueueBackendSettings(msgspec.Struct, frozen=True):
 
     on_drain: Callable[[], Awaitable[None] | None] | None = None
     """Optional sync or async callback invoked once when a worker begins lame-duck drain."""
+
+    capacity: int | None = None
+    """Optional ring and record slot capacity for shared-memory queue backends."""
+
+    slot_bytes: int | None = None
+    """Optional inline slot byte limit for shared-memory queue backends."""
+
+    spill_dir: str | None = None
+    """Optional directory path for oversized shared-memory payload spill files."""
 
     @property
     def backend_url(self) -> str:

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from vertebra._vertebra import SharedCache
+from vertebra._vertebra import LeaseBroker, SharedCache
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.cache.keys import _ENVELOPE_MAGIC, _decode_envelope, _encode_envelope
 from vertebra.typing import MissingDependencyError, reset_dependency_cache
@@ -1370,3 +1370,158 @@ async def test_injected_cache_does_not_retain_failed_writes_or_expired_reads() -
     with pytest.raises(ConnectionError):
         await cache.set("b", b"2")
     assert not cache.l1_snapshot()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_shm_l1_invalidation_ring_across_handles(mode: str) -> None:
+    """Mutations in one ``shm://`` handle evict stale L1 entries in sibling handles across lookups."""
+    broker = LeaseBroker(16, 4)
+    with _shm_segment("vtb-shm-l1-inv") as seg:
+        url = f"shm://{seg}"
+        if mode == "sync":
+            store_a: Any = SyncCacheStore(url, l1_url="memory://", key_prefix="ns-a:", broker=broker)
+            store_b: Any = SyncCacheStore(url, l1_url="memory://", key_prefix="ns-a:", broker=broker)
+            other_ns: Any = SyncCacheStore(url, l1_url="memory://", key_prefix="ns-b:", broker=broker)
+        else:
+            store_a = AsyncCacheStore(url, l1_url="memory://", key_prefix="ns-a:", broker=broker)
+            store_b = AsyncCacheStore(url, l1_url="memory://", key_prefix="ns-a:", broker=broker)
+            other_ns = AsyncCacheStore(url, l1_url="memory://", key_prefix="ns-b:", broker=broker)
+
+        async def _call(obj: Any, method: str, *args: Any, **kwargs: Any) -> Any:
+            fn = getattr(obj, method)
+            result = fn(*args, **kwargs)
+            if mode == "async":
+                return await result
+            return result
+
+        try:
+            await _call(store_a, "set", "k1", b"v1")
+            await _call(store_a, "set", "k2", b"v2")
+            await _call(store_a, "set", "user:", b"root")
+            await _call(store_a, "set", "user:1", b"u1")
+            await _call(store_a, "set", "user:2", b"u2")
+            await _call(store_a, "set", "other:1", b"o1")
+            await _call(store_a, "incr", "counter", 1)
+
+            await _call(other_ns, "set", "k1", b"other-v1")
+            await _call(other_ns, "set", "user:1", b"other-u1")
+            await _call(other_ns, "set", "other:1", b"other-o1")
+
+            assert await _call(
+                store_b, "get_many", ["k1", "k2", "user:", "user:1", "user:2", "other:1", "counter"]
+            ) == {
+                "k1": b"v1",
+                "k2": b"v2",
+                "user:": b"root",
+                "user:1": b"u1",
+                "user:2": b"u2",
+                "other:1": b"o1",
+                "counter": b"1",
+            }
+            assert await _call(other_ns, "get_many", ["k1", "user:1", "other:1"]) == {
+                "k1": b"other-v1",
+                "user:1": b"other-u1",
+                "other:1": b"other-o1",
+            }
+
+            await _call(store_a, "set", "k1", b"v1-updated")
+            assert await _call(store_a, "get", "k1") == b"v1-updated"
+            assert await _call(store_b, "get", "k1") == b"v1-updated"
+            assert await _call(other_ns, "get", "k1") == b"other-v1"
+
+            await _call(store_a, "set", "user:", b"root-updated")
+            assert await _call(store_b, "get", "user:") == b"root-updated"
+            l1_hit = store_b._l1._state.get_with_expiry("user:1", record_stats=False)
+            assert l1_hit is not None and l1_hit[0] == b"u1"
+
+            assert await _call(store_a, "delete", "k2") is True
+            assert await _call(store_a, "has", "k2") is False
+            assert await _call(store_b, "has", "k2") is False
+            assert await _call(store_b, "get", "k2") is None
+
+            assert await _call(store_a, "incr", "counter", 4) == 5
+            assert await _call(store_b, "get_many", ["counter", "other:1"]) == {
+                "counter": b"5",
+                "other:1": b"o1",
+            }
+
+            assert await _call(store_a, "delete_prefix", "user:") == 3
+            assert await _call(other_ns, "get", "user:1") == b"other-u1"
+            assert await _call(store_b, "get", "user:1") is None
+            assert await _call(store_b, "get", "user:2") is None
+            assert await _call(store_b, "get", "user:") is None
+            assert await _call(store_b, "get", "other:1") == b"o1"
+
+            await _call(store_a, "clear")
+            assert await _call(other_ns, "get", "other:1") == b"other-o1"
+            assert await _call(store_b, "get", "other:1") is None
+            assert await _call(store_b, "has", "counter") is False
+
+            await _call(store_b, "set", "local-check", b"val")
+            assert await _call(store_b, "get", "local-check") == b"val"
+            store_b.invalidate_l1(["local-check"])
+            assert store_b._l1._state.get_with_expiry("local-check", record_stats=False) is None
+
+            raw_handle = SharedCache(seg, capacity_bytes=65536, max_entries=2048)
+            try:
+                raw_handle.attach_lease_table(broker)
+                await _call(store_b, "set", "clear-all", b"live")
+                assert await _call(store_b, "get", "clear-all") == b"live"
+                raw_handle.drain_invalidations()
+                raw_handle.clear()
+                assert await _call(store_b, "get", "clear-all") is None
+            finally:
+                raw_handle.close()
+        finally:
+            if mode == "sync":
+                other_ns.close()
+                store_b.close()
+                store_a.close()
+            else:
+                await other_ns.aclose()
+                await store_b.aclose()
+                await store_a.aclose()
+
+
+def test_shm_invalidation_wire_frames_distinguish_key_prefix_and_clear() -> None:
+    """Rust ``SharedCache`` distinguishes exact key ``user:`` from prefix ``user:`` and ``clear()``."""
+    broker = LeaseBroker(8, 2)
+    with _shm_segment("vtb-shm-wire") as seg:
+        cache = SharedCache(seg, capacity_bytes=65536, max_entries=64)
+        try:
+            cache.attach_lease_table(broker)
+            assert cache.set(b"ns:user:", b"exact") is True
+            assert cache.set(b"ns:user:1", b"child") is True
+            assert cache.invalidate_prefix(b"ns:user:") == 2
+            assert cache.set(b"ns:temp", b"1") is True
+            cache.clear()
+            assert cache.drain_invalidations() == [
+                b"ns:user:",
+                b"ns:user:1",
+                b"\xffns:user:",
+                b"ns:temp",
+                b"",
+            ]
+        finally:
+            cache.close()
+
+
+@pytest.mark.anyio
+async def test_shm_l1_default_broker_and_from_sync_invalidation() -> None:
+    """Default ``LeaseBroker`` attachment evicts stale L1 entries across sync and async handles."""
+    with _shm_segment("vtb-shm-def-broker") as seg:
+        url = f"shm://{seg}"
+        sync_a = SyncCacheStore(url, l1_url="memory://")
+        async_from_sync = AsyncCacheStore.from_sync(sync_a)
+        sync_b = SyncCacheStore(url, l1_url="memory://")
+        try:
+            sync_a.set("item", b"v1")
+            assert sync_b.get("item") == b"v1"
+            await async_from_sync.set("item", b"v2")
+            assert sync_b.get("item") == b"v2"
+            assert await async_from_sync.get("item") == b"v2"
+        finally:
+            sync_b.close()
+            await async_from_sync.aclose()
+            sync_a.close()

@@ -7,10 +7,13 @@ from typing import TYPE_CHECKING, Any, Final
 
 from vertebra.db.driver.capabilities import (
     AsyncNotificationSource,
+    AsyncQueueCancelRequestCapable,
     AsyncQueueStore,
     QueueEntry,
+    QueueHeartbeatResult,
     QueueReservation,
     SyncNotificationSource,
+    SyncQueueCancelRequestCapable,
     SyncQueueStore,
 )
 from vertebra.utils.serializers import decode_json, encode_json
@@ -85,6 +88,7 @@ for i = 3, #KEYS do
                 data.status = 'claimed'
                 data.worker_id = worker_id
                 data.lease_until_ms = lease_until_ms
+                data.cancel_requested = false
                 data.updated_at_ms = now_ms
                 local updated = cjson.encode(data)
                 redis.call('HSET', jobs_key, job_id, updated)
@@ -123,6 +127,7 @@ if comp_ms == nil or comp_ms == cjson.null then
 end
 data.status = 'completed'
 data.lease_until_ms = 0
+data.cancel_requested = false
 data.completed_at_ms = comp_ms
 data.updated_at_ms = now_ms
 redis.call('HSET', jobs_key, job_id, cjson.encode(data))
@@ -160,6 +165,7 @@ redis.call('ZREM', claimed_key, job_id)
 data.error = error_msg
 data.lease_until_ms = 0
 data.worker_id = cjson.null
+data.cancel_requested = false
 data.updated_at_ms = now_ms
 if tonumber(data.attempt) >= tonumber(data.max_attempts) or retry_delay_ms == '' then
     local comp_ms = data.completed_at_ms
@@ -215,6 +221,7 @@ redis.call('ZREM', claimed_key, job_id)
 data.status = 'ready'
 data.lease_until_ms = 0
 data.worker_id = cjson.null
+data.cancel_requested = false
 data.updated_at_ms = now_ms
 local delay_val = tonumber(delay_ms)
 if delay_val and delay_val > 0 then
@@ -256,6 +263,52 @@ end
 return touched
 """
 
+_STORE_REQUEST_CANCEL_LUA: Final[str] = """
+local jobs_key = KEYS[1]
+local job_id = ARGV[1]
+local now_ms = tonumber(ARGV[2])
+local raw = redis.call('HGET', jobs_key, job_id)
+if not raw then
+    return 0
+end
+local data = cjson.decode(raw)
+if data.status ~= 'claimed' then
+    return 0
+end
+data.cancel_requested = true
+data.updated_at_ms = now_ms
+redis.call('HSET', jobs_key, job_id, cjson.encode(data))
+return 1
+"""
+
+_STORE_RENEW_CLAIMS_LUA: Final[str] = """
+local jobs_key = KEYS[1]
+local claimed_key = KEYS[2]
+local worker_id = ARGV[1]
+local lease_until_ms = tonumber(ARGV[2])
+local now_ms = tonumber(ARGV[3])
+local touched_ids = {}
+local cancel_requested_ids = {}
+for i = 4, #ARGV do
+    local job_id = ARGV[i]
+    local raw = redis.call('HGET', jobs_key, job_id)
+    if raw then
+        local data = cjson.decode(raw)
+        if data.status == 'claimed' and data.worker_id == worker_id then
+            data.lease_until_ms = lease_until_ms
+            data.updated_at_ms = now_ms
+            redis.call('HSET', jobs_key, job_id, cjson.encode(data))
+            redis.call('ZADD', claimed_key, lease_until_ms, job_id)
+            table.insert(touched_ids, job_id)
+            if data.cancel_requested == true then
+                table.insert(cancel_requested_ids, job_id)
+            end
+        end
+    end
+end
+return {touched_ids, cancel_requested_ids}
+"""
+
 _STORE_REAP_STALE_LUA: Final[str] = """
 local jobs_key = KEYS[1]
 local claimed_key = KEYS[2]
@@ -273,6 +326,7 @@ for _, job_id in ipairs(stale) do
         if data.status == 'claimed' then
             data.worker_id = cjson.null
             data.lease_until_ms = 0
+            data.cancel_requested = false
             data.updated_at_ms = now_ms
             if tonumber(data.attempt) >= tonumber(data.max_attempts) then
                 local comp_ms = data.completed_at_ms
@@ -711,6 +765,8 @@ class RESPQueueStoreBase[NotificationSourceT: SyncNotificationSource | AsyncNoti
             "heartbeat_at_ms": entry.heartbeat_at_ms,
             "result_b64": base64.b64encode(entry.result).decode("ascii") if entry.result is not None else None,
             "error": entry.error,
+            "metadata": dict(entry.metadata) if entry.metadata else {},
+            "cancel_requested": False,
             "created_at_ms": now_ms,
             "updated_at_ms": now_ms,
         }
@@ -809,8 +865,22 @@ class RESPQueueStoreBase[NotificationSourceT: SyncNotificationSource | AsyncNoti
             return None
         return max(0.0, (min_sched - now_ms) / 1000.0)
 
+    def _build_renew_claims_result(self, requested_ids: "Sequence[str]", raw: Any) -> QueueHeartbeatResult:
+        touched_raw: Sequence[Any] = ()
+        cancelled_raw: Sequence[Any] = ()
+        if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+            touched_raw = raw[0] or ()
+            cancelled_raw = raw[1] or ()
+        touched = frozenset(_decode_str(jid) for jid in touched_raw)
+        cancel_requested = frozenset(_decode_str(jid) for jid in cancelled_raw)
+        return QueueHeartbeatResult(
+            touched_job_ids=touched,
+            missed_job_ids=frozenset(requested_ids) - touched,
+            cancel_requested_job_ids=cancel_requested,
+        )
 
-class SyncRESPQueueStore(RESPQueueStoreBase[SyncNotificationSource], SyncQueueStore):
+
+class SyncRESPQueueStore(RESPQueueStoreBase[SyncNotificationSource], SyncQueueStore, SyncQueueCancelRequestCapable):
     """Synchronous RESP queue store implementing the full SyncQueueStore capability protocol."""
 
     __slots__ = ()
@@ -924,6 +994,38 @@ class SyncRESPQueueStore(RESPQueueStoreBase[SyncNotificationSource], SyncQueueSt
             args=[worker_id, str(lease_until_ms), str(now_ms), *job_ids],
         )
         return int(res or 0)
+
+    def request_cancel(self, job_id: str) -> bool:
+        """Flag an active claimed job as cancel-requested without clearing its worker lease."""
+        if not job_id:
+            return False
+        now_ms = int(time.time() * 1000)
+        res = self._driver.eval_script(
+            _STORE_REQUEST_CANCEL_LUA,
+            keys=[self._jobs_key],
+            args=[job_id, str(now_ms)],
+        )
+        return int(res or 0) > 0
+
+    def renew_claims(
+        self,
+        job_ids: "Sequence[str]",
+        *,
+        worker_id: str,
+        lease_seconds: float,
+    ) -> QueueHeartbeatResult:
+        """Renew leases for job_ids and report renewed, missed, and cancel-requested jobs."""
+        ids = _normalize_job_ids(job_ids)
+        if not ids:
+            return QueueHeartbeatResult()
+        now_ms = int(time.time() * 1000)
+        lease_until_ms = now_ms + int(lease_seconds * 1000)
+        res = self._driver.eval_script(
+            _STORE_RENEW_CLAIMS_LUA,
+            keys=[self._jobs_key, self._claimed_key],
+            args=[worker_id, str(lease_until_ms), str(now_ms), *ids],
+        )
+        return self._build_renew_claims_result(ids, res)
 
     def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
         """Reap abandoned in-flight claims back into ready status."""
@@ -1148,7 +1250,7 @@ class SyncRESPQueueStore(RESPQueueStoreBase[SyncNotificationSource], SyncQueueSt
         self._driver.close()
 
 
-class AsyncRESPQueueStore(RESPQueueStoreBase[AsyncNotificationSource], AsyncQueueStore):
+class AsyncRESPQueueStore(RESPQueueStoreBase[AsyncNotificationSource], AsyncQueueStore, AsyncQueueCancelRequestCapable):
     """Asynchronous RESP queue store implementing the full AsyncQueueStore capability protocol."""
 
     __slots__ = ()
@@ -1262,6 +1364,38 @@ class AsyncRESPQueueStore(RESPQueueStoreBase[AsyncNotificationSource], AsyncQueu
             args=[worker_id, str(lease_until_ms), str(now_ms), *job_ids],
         )
         return int(res or 0)
+
+    async def request_cancel(self, job_id: str) -> bool:
+        """Flag an active claimed job as cancel-requested without clearing its worker lease."""
+        if not job_id:
+            return False
+        now_ms = int(time.time() * 1000)
+        res = await self._driver.eval_script(
+            _STORE_REQUEST_CANCEL_LUA,
+            keys=[self._jobs_key],
+            args=[job_id, str(now_ms)],
+        )
+        return int(res or 0) > 0
+
+    async def renew_claims(
+        self,
+        job_ids: "Sequence[str]",
+        *,
+        worker_id: str,
+        lease_seconds: float,
+    ) -> QueueHeartbeatResult:
+        """Renew leases for job_ids and report renewed, missed, and cancel-requested jobs."""
+        ids = _normalize_job_ids(job_ids)
+        if not ids:
+            return QueueHeartbeatResult()
+        now_ms = int(time.time() * 1000)
+        lease_until_ms = now_ms + int(lease_seconds * 1000)
+        res = await self._driver.eval_script(
+            _STORE_RENEW_CLAIMS_LUA,
+            keys=[self._jobs_key, self._claimed_key],
+            args=[worker_id, str(lease_until_ms), str(now_ms), *ids],
+        )
+        return self._build_renew_claims_result(ids, res)
 
     async def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
         """Reap abandoned in-flight claims back into ready status."""
@@ -1486,6 +1620,14 @@ class AsyncRESPQueueStore(RESPQueueStoreBase[AsyncNotificationSource], AsyncQueu
         await self._driver.close()
 
 
+def _normalize_job_ids(job_ids: "Sequence[str]") -> list[str]:
+    if isinstance(job_ids, str):
+        return [job_ids] if job_ids else []
+    ids = dict.fromkeys(job_ids)
+    ids.pop("", None)
+    return list(ids)
+
+
 def _decode_str(raw: Any) -> str:
     if isinstance(raw, bytes):
         return raw.decode("utf-8")
@@ -1503,6 +1645,12 @@ def _parse_headers_map(raw: Any) -> dict[str, str]:
     if not isinstance(raw, dict):
         return {}
     return {str(k): str(v) for k, v in raw.items()}
+
+
+def _parse_metadata_map(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): v for k, v in raw.items()}
 
 
 def _record_to_entry(rec: dict[str, Any]) -> QueueEntry:
@@ -1531,6 +1679,7 @@ def _record_to_entry(rec: dict[str, Any]) -> QueueEntry:
         heartbeat_at_ms=int(hb) if hb is not None else None,
         result=result,
         error=str(rec["error"]) if rec.get("error") is not None else None,
+        metadata=_parse_metadata_map(rec.get("metadata")),
     )
 
 

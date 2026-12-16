@@ -39,6 +39,8 @@ from vertebra.db.adapters.spanner._queue_sql import (
     _build_null_heartbeat_dml,
     _build_overdue_select,
     _build_reap_stale_dml,
+    _build_renew_claims_dml,
+    _build_request_cancel_dml,
     _build_reservation_for_update,
     _build_reset_identity,
     _build_touch_heartbeat_dml,
@@ -58,13 +60,14 @@ from vertebra.db.adapters.spanner._queue_sql import (
     _build_reschedule_job as _build_reschedule_job,
 )
 from vertebra.db.adapters.spanner.farmhash import farm_fingerprint64
-from vertebra.db.driver.capabilities import QueueEntry, QueueReservation
+from vertebra.db.driver.capabilities import QueueEntry, QueueHeartbeatResult, QueueReservation
 from vertebra.db.driver.sql_queue import (
     BaseAsyncSqlQueueStore,
     BaseSyncSqlQueueStore,
     SqlQueueDialect,
     SqlStatement,
     _BaseSqlQueueStore,
+    normalize_job_ids,
     row_to_reservation,
     serialize_headers,
     validate_positive_limit,
@@ -446,6 +449,40 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
             for jid in job_ids
         ]
 
+    def _request_cancel_sql(self, job_id: str) -> SqlStatement:
+        return _build_request_cancel_dml(
+            self._table_name,
+            shard_id=self._shard_for(job_id),
+            task_id=job_id,
+            is_pg=self._is_pg,
+        )
+
+    def _renew_claims_sql(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> SqlStatement:
+        return _build_renew_claims_dml(
+            self._table_name,
+            task_ids=list(job_ids),
+            worker_id=worker_id,
+            locked_until=time.time() + float(lease_seconds),
+            is_pg=self._is_pg,
+        )
+
+    @staticmethod
+    def _build_heartbeat_result(
+        requested_ids: Sequence[str], rows: Sequence[Mapping[str, Any]]
+    ) -> QueueHeartbeatResult:
+        touched: set[str] = set()
+        cancel_requested: set[str] = set()
+        for row in rows:
+            tid = str(row["task_id"])
+            touched.add(tid)
+            if bool(row.get("cancel_requested")):
+                cancel_requested.add(tid)
+        return QueueHeartbeatResult(
+            touched_job_ids=frozenset(touched),
+            missed_job_ids=frozenset(requested_ids) - touched,
+            cancel_requested_job_ids=frozenset(cancel_requested),
+        )
+
     def _render(
         self, template: str, params: dict[str, Any], *, pg_order: tuple[str, ...] | None = None
     ) -> tuple[str, Any]:
@@ -695,6 +732,22 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
                 )
             )
         )
+
+    def request_cancel(self, job_id: str) -> bool:
+        """Flag an active running job as cancel-requested while leaving its worker claim intact."""
+        return bool(self._driver.execute(*self._request_cancel_sql(job_id)) > 0)
+
+    def renew_claims(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> QueueHeartbeatResult:
+        """Renew leases for ``job_ids`` owned by ``worker_id`` and return renewed, missed, and cancel-requested IDs."""
+        ids = normalize_job_ids(job_ids)
+        if not ids:
+            return QueueHeartbeatResult()
+
+        def _tx_renew(tx: "SyncSpannerTransaction") -> list[dict[str, Any]]:
+            return tx.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
+
+        rows = self._driver.run_in_transaction(_tx_renew)
+        return self._build_heartbeat_result(ids, rows)
 
     def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
         """Reap expired ``running`` claims back into ``pending`` status."""
@@ -1185,6 +1238,24 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
             self._plan_heartbeat_batch(job_ids, worker_id=worker_id, lease_seconds=lease_seconds)
         )
         return int(sum(counts))
+
+    async def request_cancel(self, job_id: str) -> bool:
+        """Flag an active running job asynchronously as cancel-requested while leaving its worker claim intact."""
+        return bool(await self._driver.execute(*self._request_cancel_sql(job_id)) > 0)
+
+    async def renew_claims(
+        self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
+    ) -> QueueHeartbeatResult:
+        """Renew leases asynchronously for ``job_ids`` owned by ``worker_id`` and report cancel requests."""
+        ids = normalize_job_ids(job_ids)
+        if not ids:
+            return QueueHeartbeatResult()
+
+        async def _tx_renew(tx: "AsyncSpannerTransaction") -> list[dict[str, Any]]:
+            return await tx.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
+
+        rows = await self._driver.run_in_transaction(_tx_renew)
+        return self._build_heartbeat_result(ids, rows)
 
     async def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
         """Reap expired ``running`` claims back into ``pending`` status asynchronously."""

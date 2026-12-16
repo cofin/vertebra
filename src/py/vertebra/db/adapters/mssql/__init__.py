@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     )
     from vertebra.db.adapters.mssql.driver import AsyncMSSQLDriver, SyncMSSQLDriver
     from vertebra.db.adapters.mssql.pipeline import AsyncMSSQLPipeline, SyncMSSQLPipeline
+    from vertebra.db.adapters.mssql.queue import AsyncMSSQLQueueStore, SyncMSSQLQueueStore
     from vertebra.db.arrow import ArrowCursor
     from vertebra.db.cloud import AzureEntraTokenProvider
 
@@ -21,11 +22,13 @@ __all__ = (
     "ArrowCursor",
     "AsyncMSSQLDriver",
     "AsyncMSSQLPipeline",
+    "AsyncMSSQLQueueStore",
     "AzureEntraTokenProvider",
     "MSSQLConfig",
     "MSSQLCore",
     "SyncMSSQLDriver",
     "SyncMSSQLPipeline",
+    "SyncMSSQLQueueStore",
     "rewrite_mssql_placeholders",
 )
 
@@ -34,6 +37,7 @@ __lazy_modules__ = [
     "vertebra.db.adapters.mssql.core",
     "vertebra.db.adapters.mssql.driver",
     "vertebra.db.adapters.mssql.pipeline",
+    "vertebra.db.adapters.mssql.queue",
     "vertebra.db.arrow",
     "vertebra.db.cloud.azure",
 ]
@@ -43,11 +47,13 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "ArrowCursor": ("vertebra.db.arrow", "ArrowCursor"),
     "AsyncMSSQLDriver": ("vertebra.db.adapters.mssql.driver", "AsyncMSSQLDriver"),
     "AsyncMSSQLPipeline": ("vertebra.db.adapters.mssql.pipeline", "AsyncMSSQLPipeline"),
+    "AsyncMSSQLQueueStore": ("vertebra.db.adapters.mssql.queue", "AsyncMSSQLQueueStore"),
     "AzureEntraTokenProvider": ("vertebra.db.cloud.azure", "AzureEntraTokenProvider"),
     "MSSQLConfig": ("vertebra.db.adapters.mssql.config", "MSSQLConfig"),
     "MSSQLCore": ("vertebra.db.adapters.mssql.core", "MSSQLCore"),
     "SyncMSSQLDriver": ("vertebra.db.adapters.mssql.driver", "SyncMSSQLDriver"),
     "SyncMSSQLPipeline": ("vertebra.db.adapters.mssql.pipeline", "SyncMSSQLPipeline"),
+    "SyncMSSQLQueueStore": ("vertebra.db.adapters.mssql.queue", "SyncMSSQLQueueStore"),
     "rewrite_mssql_placeholders": ("vertebra.db.adapters.mssql.core", "rewrite_mssql_placeholders"),
 }
 

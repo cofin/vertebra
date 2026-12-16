@@ -9,6 +9,7 @@ import types
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Literal, cast
 from unittest.mock import Mock, call
 
@@ -26,8 +27,22 @@ from tests.unit.framework._queue_doubles import (
     InMemoryAsyncRESPQueueStoreDriver,
     InMemoryRESPQueueStoreDriver,
     StatefulAsyncQueueStore,
+    create_backend_by_url,
 )
 from vertebra._vertebra import ConnectionFailure, OperationalError, ProgrammingError, SharedQueue
+from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
+from vertebra.db.adapters.duckdb.queue import AsyncDuckDBQueueStore, SyncDuckDBQueueStore
+from vertebra.db.adapters.mongodb import (
+    AsyncMongoDBDriver,
+    AsyncMongoDBQueueStore,
+    MongoDBConfig,
+    SyncMongoDBDriver,
+    SyncMongoDBQueueStore,
+)
+from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
+from vertebra.db.adapters.mssql.queue import AsyncMSSQLQueueStore, SyncMSSQLQueueStore
+from vertebra.db.adapters.mysql import AsyncMySQLDriver, MySQLConfig, SyncMySQLDriver
+from vertebra.db.adapters.mysql.queue import AsyncMySQLQueueStore, SyncMySQLQueueStore
 from vertebra.db.adapters.oracle.queue import AsyncOracleQueueStore, SyncOracleQueueStore
 from vertebra.db.adapters.postgres import PostgreSQLConfig
 from vertebra.db.adapters.postgres.queue import AsyncPostgresQueueStore, SyncPostgresQueueStore
@@ -39,14 +54,18 @@ from vertebra.db.adapters.redis.queue import (
     SyncRedisQueueStore as DirectSyncRedisQueueStore,
 )
 from vertebra.db.driver import AsyncQueueStore, QueueEntry, QueueReservation, SyncQueueStore
-from vertebra.db.driver.capabilities import AsyncQueueReleaseCapable, SyncQueueReleaseCapable
+from vertebra.db.driver.capabilities import AsyncQueueReleaseCapable, QueueHeartbeatResult, SyncQueueReleaseCapable
 from vertebra.db.driver.resp_queue import AsyncRESPQueueStore, SyncRESPQueueStore
 from vertebra.extensions.litestar.queues.backend import StoreQueueBackend, StoreQueueBackendConfig
 from vertebra.extensions.litestar.queues.shm_backend import SharedQueueBackendConfig
 from vertebra.framework.queues import (
     AsyncRESPStreamClient,
     DeadLetterEntry,
+    DuckDBQueueBackend,
     MemoryQueueBackend,
+    MongoDBQueueBackend,
+    MSSQLQueueBackend,
+    MySQLQueueBackend,
     OracleQueueBackend,
     PostgreSQLQueueBackend,
     QueueBackendSettings,
@@ -56,6 +75,7 @@ from vertebra.framework.queues import (
     SharedQueueBackend,
     SpannerQueueBackend,
     TaskEnvelope,
+    TaskRecord,
     TaskResultRecord,
     ValkeyQueueBackend,
     task,
@@ -63,6 +83,7 @@ from vertebra.framework.queues import (
 from vertebra.framework.queues.backends.core import (
     ValkeyQueueBackend as BackendsValkeyQueueBackend,
 )
+from vertebra.framework.queues.backends.duckdb import DUCKDB_QUEUE_DDL
 from vertebra.framework.queues.backends.shm import (
     cas_delete_fenced_record,
     cas_record_update,
@@ -75,9 +96,11 @@ from vertebra.framework.queues.backends.valkey import (
 from vertebra.framework.queues.backends.valkey import (
     ValkeyQueueBackend as DirectValkeyQueueBackend,
 )
+from vertebra.framework.queues.service.enqueue import build_backend, enqueue_sync_with_options
 from vertebra.typing import (
     ImproperConfigurationError,
     MissingDependencyError,
+    UnsupportedBackendError,
     reset_dependency_cache,
 )
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -213,6 +236,311 @@ async def test_postgres_queue_backend_requires_native_postgres_and_store(
         assert "executor" not in str(cfg_exc.value).lower()
     finally:
         reset_dependency_cache("vertebra._postgres")
+
+
+@pytest.mark.parametrize("url", ["mysql://user:pw@localhost/db", "mariadb://user:pw@localhost/db"])
+def test_mysql_queue_backend_requires_native_module_and_builds_from_url(
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+) -> None:
+    """MySQLQueueBackend validates vertebra._mysql presence and resolves mysql:// and mariadb:// URLs via build_backend."""
+    monkeypatch.setitem(sys.modules, "vertebra._mysql", None)
+    reset_dependency_cache("vertebra._mysql")
+    try:
+        with pytest.raises(MissingDependencyError) as exc_info:
+            MySQLQueueBackend(QueueConfig(backend_url=url))
+        assert exc_info.value.package == "vertebra-core[mysql]"
+        assert exc_info.value.install_package == "vertebra-core[mysql]"
+
+        with pytest.raises(MissingDependencyError) as build_exc:
+            build_backend(QueueConfig(backend_url=url))
+        assert build_exc.value.package == "vertebra-core[mysql]"
+
+        monkeypatch.setitem(sys.modules, "vertebra._mysql", types.ModuleType("vertebra._mysql"))
+        reset_dependency_cache("vertebra._mysql")
+        backend = build_backend(QueueConfig(backend_url=url))
+        assert isinstance(backend, MySQLQueueBackend)
+        assert isinstance(backend.store, AsyncMySQLQueueStore)
+        assert isinstance(backend.sync_store, SyncMySQLQueueStore)
+        assert backend.store._driver.config.dsn == url
+        assert backend.sync_store._driver.config.dsn == url
+    finally:
+        reset_dependency_cache("vertebra._mysql")
+
+
+@pytest.mark.parametrize("bare_url", ["", "mysql://", "mariadb://", "memory://"])
+def test_mysql_queue_backend_rejects_bare_or_memory_urls(
+    monkeypatch: pytest.MonkeyPatch,
+    bare_url: str,
+) -> None:
+    """MySQLQueueBackend rejects empty, bare scheme, and memory:// DSNs when constructed without drivers or stores."""
+    monkeypatch.setitem(sys.modules, "vertebra._mysql", types.ModuleType("vertebra._mysql"))
+    reset_dependency_cache("vertebra._mysql")
+    try:
+        with pytest.raises(ImproperConfigurationError):
+            MySQLQueueBackend(QueueConfig(backend_url=bare_url))
+    finally:
+        reset_dependency_cache("vertebra._mysql")
+
+
+@pytest.mark.parametrize("url", ["mysql://user:pw@localhost/db", "mariadb://user:pw@localhost/db"])
+def test_mysql_queue_backend_accepts_injected_drivers_and_stores(
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+) -> None:
+    """MySQLQueueBackend binds injected drivers, stores, and MySQLConfig without requiring vertebra._mysql."""
+    monkeypatch.setitem(sys.modules, "vertebra._mysql", None)
+    reset_dependency_cache("vertebra._mysql")
+    try:
+        cfg = MySQLConfig.from_url(url)
+        async_driver = AsyncMySQLDriver(cfg)
+        sync_driver = SyncMySQLDriver(cfg)
+        via_drivers = MySQLQueueBackend(
+            QueueConfig(backend_url=url),
+            mysql_config=cfg,
+            driver=async_driver,
+            sync_driver=sync_driver,
+        )
+        assert via_drivers.mysql_config is cfg
+        assert isinstance(via_drivers.store, AsyncMySQLQueueStore)
+        assert isinstance(via_drivers.sync_store, SyncMySQLQueueStore)
+        assert via_drivers.store._driver is async_driver
+        assert via_drivers.sync_store._driver is sync_driver
+
+        store = StatefulAsyncQueueStore()
+        sync_marker: Any = object()
+        via_stores = MySQLQueueBackend(
+            QueueConfig(backend_url=url),
+            store=cast("Any", store),
+            sync_store=sync_marker,
+        )
+        assert via_stores.store is cast("Any", store)
+        assert via_stores.sync_store is sync_marker
+
+        kind = "mariadb" if url.startswith("mariadb://") else "mysql"
+        via_settings = build_backend(QueueBackendSettings(kind=cast("Any", kind), store=store, sync_store=sync_marker))
+        assert isinstance(via_settings, MySQLQueueBackend)
+        assert via_settings.store is cast("Any", store)
+        assert via_settings.sync_store is sync_marker
+    finally:
+        reset_dependency_cache("vertebra._mysql")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("url", ["mysql://user:pw@localhost/db", "mariadb://user:pw@localhost/db"])
+async def test_mysql_queue_backend_lifecycle_operations(url: str) -> None:
+    """MySQLQueueBackend supports enqueue, dequeue, ack, nack, and cancel_task over its queue store."""
+    store = StatefulAsyncQueueStore()
+    cfg = QueueConfig(backend_url=url, consumer_name="mysql-worker-1")
+    backend = MySQLQueueBackend(cfg, store=cast("Any", store))
+
+    ack_env = TaskEnvelope(
+        task_id="mysql-ack-1",
+        task_name="billing.charge",
+        lane="io",
+        args=(100,),
+        max_retries=2,
+    )
+    await backend.enqueue(ack_env)
+    claimed = await backend.dequeue(["io"], batch_size=1)
+    assert len(claimed) == 1
+    assert claimed[0].task_id == "mysql-ack-1"
+    assert await backend.ack(claimed[0]) is True
+    completed_rec = await backend.get_task("mysql-ack-1")
+    assert isinstance(completed_rec, TaskRecord)
+    assert completed_rec.status == "completed"
+
+    retry_env = TaskEnvelope(
+        task_id="mysql-nack-1",
+        task_name="billing.notify",
+        lane="io",
+        max_retries=2,
+    )
+    await backend.enqueue(retry_env)
+    first_claim = await backend.dequeue(["io"], batch_size=1)
+    assert len(first_claim) == 1
+    assert await backend.nack(first_claim[0], error="transient", delay_seconds=0.001) is None
+    await asyncio.sleep(0.005)
+    second_claim = await backend.dequeue(["io"], batch_size=1)
+    assert len(second_claim) == 1
+    assert second_claim[0].attempt == 2
+    dlq_entry = await backend.nack(second_claim[0], error="permanent", send_to_dlq=True)
+    assert isinstance(dlq_entry, DeadLetterEntry)
+    assert dlq_entry.dlq_id == "mysql-nack-1"
+
+    cancel_env = TaskEnvelope(
+        task_id="mysql-cancel-1",
+        task_name="billing.cleanup",
+        lane="io",
+        max_retries=2,
+    )
+    await backend.enqueue(cancel_env)
+    assert await backend.cancel_task("mysql-cancel-1") is True
+    assert await store.get_entry_status("mysql-cancel-1") == "cancelled"
+    assert await backend.dequeue(["io"], batch_size=1) == []
+
+    service = QueueService(cfg, backend=backend)
+
+    def mysql_ping(val: int) -> int:
+        return val + 5
+
+    service.register(task(name="mysql_ping", lane="io")(mysql_ping))
+    await service.enqueue("mysql_ping", 37)
+    assert await service.drain_once(("io",)) == [42]
+    await service.close()
+
+
+@pytest.mark.parametrize("url", ["mssql://sa:pw@localhost/db", "sqlserver://sa:pw@localhost/db"])
+def test_mssql_queue_backend_requires_native_module_and_builds_from_url(
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+) -> None:
+    """MSSQLQueueBackend validates vertebra._mssql presence and resolves mssql:// and sqlserver:// URLs via build_backend."""
+    with monkeypatch.context() as missing_ctx:
+        missing_ctx.setitem(sys.modules, "vertebra._mssql", None)
+        reset_dependency_cache("vertebra._mssql")
+        try:
+            with pytest.raises(MissingDependencyError) as exc_info:
+                MSSQLQueueBackend(QueueConfig(backend_url=url))
+            assert exc_info.value.package == "vertebra-core[mssql]"
+            assert exc_info.value.install_package == "vertebra-core[mssql]"
+
+            with pytest.raises(MissingDependencyError) as build_exc:
+                build_backend(QueueConfig(backend_url=url))
+            assert build_exc.value.package == "vertebra-core[mssql]"
+        finally:
+            reset_dependency_cache("vertebra._mssql")
+
+    reset_dependency_cache("vertebra._mssql")
+    try:
+        backend = build_backend(QueueConfig(backend_url=url))
+        assert isinstance(backend, MSSQLQueueBackend)
+        assert isinstance(backend.store, AsyncMSSQLQueueStore)
+        assert isinstance(backend.sync_store, SyncMSSQLQueueStore)
+        assert backend.store._driver.config.dsn == url
+        assert backend.sync_store._driver.config.dsn == url
+    finally:
+        reset_dependency_cache("vertebra._mssql")
+
+
+@pytest.mark.parametrize("bare_url", ["", "mssql://", "sqlserver://", "memory://"])
+def test_mssql_queue_backend_rejects_bare_or_memory_urls(
+    bare_url: str,
+) -> None:
+    """MSSQLQueueBackend rejects empty, bare scheme, and memory:// DSNs when constructed without drivers or stores."""
+    reset_dependency_cache("vertebra._mssql")
+    try:
+        with pytest.raises(ImproperConfigurationError):
+            MSSQLQueueBackend(QueueConfig(backend_url=bare_url))
+    finally:
+        reset_dependency_cache("vertebra._mssql")
+
+
+@pytest.mark.parametrize("url", ["mssql://sa:pw@localhost/db", "sqlserver://sa:pw@localhost/db"])
+def test_mssql_queue_backend_accepts_injected_drivers_and_stores(
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+) -> None:
+    """MSSQLQueueBackend binds injected drivers, stores, and MSSQLConfig without requiring vertebra._mssql."""
+    monkeypatch.setitem(sys.modules, "vertebra._mssql", None)
+    reset_dependency_cache("vertebra._mssql")
+    try:
+        cfg = MSSQLConfig.from_url(url)
+        async_driver = AsyncMSSQLDriver(cfg, client=cast("Any", object()))
+        sync_driver = SyncMSSQLDriver(cfg, client=cast("Any", object()))
+        via_drivers = MSSQLQueueBackend(
+            QueueConfig(backend_url=url),
+            mssql_config=cfg,
+            driver=async_driver,
+            sync_driver=sync_driver,
+        )
+        assert via_drivers.mssql_config is cfg
+        assert isinstance(via_drivers.store, AsyncMSSQLQueueStore)
+        assert isinstance(via_drivers.sync_store, SyncMSSQLQueueStore)
+        assert via_drivers.store._driver is async_driver
+        assert via_drivers.sync_store._driver is sync_driver
+
+        store = StatefulAsyncQueueStore()
+        sync_marker: Any = object()
+        via_stores = MSSQLQueueBackend(
+            QueueConfig(backend_url=url),
+            store=cast("Any", store),
+            sync_store=sync_marker,
+        )
+        assert via_stores.store is cast("Any", store)
+        assert via_stores.sync_store is sync_marker
+
+        kind = "sqlserver" if url.startswith("sqlserver://") else "mssql"
+        via_settings = build_backend(QueueBackendSettings(kind=cast("Any", kind), store=store, sync_store=sync_marker))
+        assert isinstance(via_settings, MSSQLQueueBackend)
+        assert via_settings.store is cast("Any", store)
+        assert via_settings.sync_store is sync_marker
+    finally:
+        reset_dependency_cache("vertebra._mssql")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("url", ["mssql://sa:pw@localhost/db", "sqlserver://sa:pw@localhost/db"])
+async def test_mssql_queue_backend_lifecycle_operations(url: str) -> None:
+    """MSSQLQueueBackend supports enqueue, dequeue, ack, nack, and cancel_task over its queue store."""
+    store = StatefulAsyncQueueStore()
+    cfg = QueueConfig(backend_url=url, consumer_name="mssql-worker-1")
+    backend = MSSQLQueueBackend(cfg, store=cast("Any", store))
+
+    ack_env = TaskEnvelope(
+        task_id="mssql-ack-1",
+        task_name="billing.charge",
+        lane="io",
+        args=(100,),
+        max_retries=2,
+    )
+    await backend.enqueue(ack_env)
+    claimed = await backend.dequeue(["io"], batch_size=1)
+    assert len(claimed) == 1
+    assert claimed[0].task_id == "mssql-ack-1"
+    assert await backend.ack(claimed[0]) is True
+    completed_rec = await backend.get_task("mssql-ack-1")
+    assert isinstance(completed_rec, TaskRecord)
+    assert completed_rec.status == "completed"
+
+    retry_env = TaskEnvelope(
+        task_id="mssql-nack-1",
+        task_name="billing.notify",
+        lane="io",
+        max_retries=2,
+    )
+    await backend.enqueue(retry_env)
+    first_claim = await backend.dequeue(["io"], batch_size=1)
+    assert len(first_claim) == 1
+    assert await backend.nack(first_claim[0], error="transient", delay_seconds=0.001) is None
+    await asyncio.sleep(0.005)
+    second_claim = await backend.dequeue(["io"], batch_size=1)
+    assert len(second_claim) == 1
+    assert second_claim[0].attempt == 2
+    dlq_entry = await backend.nack(second_claim[0], error="permanent", send_to_dlq=True)
+    assert isinstance(dlq_entry, DeadLetterEntry)
+    assert dlq_entry.dlq_id == "mssql-nack-1"
+
+    cancel_env = TaskEnvelope(
+        task_id="mssql-cancel-1",
+        task_name="billing.cleanup",
+        lane="io",
+        max_retries=2,
+    )
+    await backend.enqueue(cancel_env)
+    assert await backend.cancel_task("mssql-cancel-1") is True
+    assert await store.get_entry_status("mssql-cancel-1") == "cancelled"
+    assert await backend.dequeue(["io"], batch_size=1) == []
+
+    service = QueueService(cfg, backend=backend)
+
+    def mssql_ping(val: int) -> int:
+        return val + 5
+
+    service.register(task(name="mssql_ping", lane="io")(mssql_ping))
+    await service.enqueue("mssql_ping", 37)
+    assert await service.drain_once(("io",)) == [42]
+    await service.close()
 
 
 def test_redis_queue_backend_requires_redis_and_host(
@@ -1813,3 +2141,1208 @@ def test_queue_service_coerce_task_record_single_pass_buffer_and_str(
     fallback_record = QueueService._coerce_task_record(raw_non_json)
     assert fallback_record.envelope is None
     assert fallback_record.result == b"opaque-binary-result"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "backend_url",
+    [
+        "memory://",
+        "postgres://fake",
+        "oracle://fake",
+        "redis://127.0.0.1:6379/0",
+        "valkey://127.0.0.1:6379/0",
+    ],
+)
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        None,
+        {"tenant": "acme", "trace": {"id": 42}, "tags": ["billing", "urgent"]},
+    ],
+    ids=["omitted", "populated"],
+)
+async def test_queue_backends_roundtrip_job_metadata(
+    backend_url: str,
+    metadata: dict[str, Any] | None,
+) -> None:
+    """Job metadata survives enqueue, get_task, list_tasks, dequeue, DLQ, and replay across backends."""
+    backend = create_backend_by_url(backend_url, QueueConfig(backend_url=backend_url))
+    expected_metadata = dict(metadata) if metadata is not None else {}
+    envelope_kwargs: dict[str, Any] = {
+        "task_id": f"meta-job-{uuid.uuid4().hex[:8]}",
+        "task_name": "billing.reconcile",
+        "lane": "io",
+        "args": ("acct-1",),
+        "max_retries": 2,
+    }
+    if metadata is not None:
+        envelope_kwargs["metadata"] = metadata
+    envelope = TaskEnvelope(**envelope_kwargs)
+
+    try:
+        enqueued = await backend.enqueue(envelope)
+        assert enqueued.metadata == expected_metadata
+
+        before_claim = await backend.get_task(envelope.task_id)
+        assert isinstance(before_claim, TaskRecord)
+        assert before_claim.metadata == expected_metadata
+        assert before_claim.envelope is not None
+        assert before_claim.envelope.metadata == expected_metadata
+
+        listed_items, listed_total = await backend.list_tasks(task_name="billing.reconcile")
+        assert listed_total == 1
+        assert listed_items[0].metadata == expected_metadata
+        assert listed_items[0].envelope is not None
+        assert listed_items[0].envelope.metadata == expected_metadata
+
+        claimed = await backend.dequeue(["io"], batch_size=1)
+        assert len(claimed) == 1
+        assert claimed[0].metadata == expected_metadata
+
+        during_claim = await backend.get_task(envelope.task_id)
+        assert isinstance(during_claim, TaskRecord)
+        assert during_claim.metadata == expected_metadata
+
+        dlq_entry = await backend.nack(claimed[0], error="downstream failure", send_to_dlq=True)
+        assert dlq_entry is not None
+        assert dlq_entry.envelope.metadata == expected_metadata
+
+        dlq_record = await backend.get_task(envelope.task_id)
+        assert isinstance(dlq_record, TaskRecord)
+        assert dlq_record.metadata == expected_metadata
+
+        dlq_items, dlq_total = await backend.list_tasks(status="dead_letter")
+        assert dlq_total == 1
+        assert dlq_items[0].status == "dead_letter"
+        assert dlq_items[0].metadata == expected_metadata
+
+        replayed = await backend.replay_dlq(dlq_entry.dlq_id)
+        assert replayed is not None
+        assert replayed.metadata == expected_metadata
+
+        reclaimed = await backend.dequeue(["io"], batch_size=1)
+        assert len(reclaimed) == 1
+        assert reclaimed[0].metadata == expected_metadata
+        assert await backend.ack(reclaimed[0])
+    finally:
+        await backend.close()
+
+
+@pytest.mark.anyio
+async def test_memory_queue_backend_preserves_metadata_across_release_and_retry() -> None:
+    """MemoryQueueBackend isolates TaskRecord.metadata copies and preserves metadata on release and retry."""
+    backend = MemoryQueueBackend(QueueConfig(consumer_name="mem-meta-worker"))
+    source_metadata: dict[str, Any] = {"tenant": "beta", "attempt_tag": "initial"}
+    envelope = TaskEnvelope(
+        task_id="mem-meta-1",
+        task_name="jobs.sync",
+        lane="io",
+        max_retries=3,
+        metadata=source_metadata,
+    )
+    backend.enqueue_sync(envelope)
+    source_metadata["mutated"] = True
+
+    initial_record = await backend.get_task("mem-meta-1")
+    assert initial_record is not None
+    assert initial_record.metadata == {"tenant": "beta", "attempt_tag": "initial"}
+
+    claimed = await backend.dequeue(["io"], batch_size=1)
+    assert len(claimed) == 1
+    assert await backend.release(claimed[0])
+
+    released_record = await backend.get_task("mem-meta-1")
+    assert released_record is not None
+    assert released_record.status == "ready"
+    assert released_record.metadata == {"tenant": "beta", "attempt_tag": "initial"}
+
+    reclaimed = await backend.dequeue(["io"], batch_size=1)
+    assert len(reclaimed) == 1
+    assert await backend.nack(reclaimed[0], error="transient") is None
+
+    retry_record = await backend.get_task("mem-meta-1")
+    assert retry_record is not None
+    assert retry_record.status == "ready"
+    assert retry_record.attempt == 2
+    assert retry_record.metadata == {"tenant": "beta", "attempt_tag": "initial"}
+
+    final_claim = await backend.dequeue(["io"], batch_size=1)
+    assert len(final_claim) == 1
+    assert final_claim[0].metadata == {"tenant": "beta", "attempt_tag": "initial"}
+    assert await backend.ack(final_claim[0])
+
+
+@pytest.mark.parametrize(
+    ("envelope_metadata", "entry_metadata", "expected_metadata"),
+    [
+        ({}, {}, {}),
+        ({"region": "us-east"}, {}, {"region": "us-east"}),
+        ({}, {"tenant": "acme", "priority_tier": "gold"}, {"tenant": "acme", "priority_tier": "gold"}),
+        ({"region": "us-east"}, {"region": "eu-west", "tenant": "acme"}, {"region": "eu-west", "tenant": "acme"}),
+    ],
+    ids=["both-empty", "envelope-only", "store-only", "store-overlay"],
+)
+def test_sql_queue_metadata_conversion_and_store_merge(
+    envelope_metadata: dict[str, Any],
+    entry_metadata: dict[str, Any],
+    expected_metadata: dict[str, Any],
+) -> None:
+    """SQL queue entry/envelope/record helpers copy and merge metadata cleanly."""
+    envelope = TaskEnvelope(
+        task_id="sql-meta-1",
+        task_name="orders.process",
+        lane="io",
+        metadata=envelope_metadata,
+    )
+    converted = sql_queue_mod.envelope_to_queue_entry(envelope)
+    assert converted.metadata == envelope_metadata
+
+    stored_entry = msgspec.structs.replace(converted, metadata=entry_metadata)
+    decoded = sql_queue_mod.decode_entry_envelope(stored_entry, receipt_handle="sql-meta-1:1")
+    assert decoded.metadata == expected_metadata
+    assert decoded.receipt_handle == "sql-meta-1:1"
+
+    record = sql_queue_mod._entry_to_task_record(stored_entry)
+    assert record.metadata == expected_metadata
+    assert record.envelope is not None
+    assert record.envelope.metadata == expected_metadata
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        None,
+        {},
+        {"tenant": "acme", "trace": {"id": 42, "nested": ["a", "b"]}},
+    ],
+    ids=["omitted", "empty", "nested"],
+)
+async def test_shm_queue_backend_roundtrip_job_metadata(metadata: dict[str, Any] | None) -> None:
+    """SharedQueueBackend persists and restores TaskEnvelope/TaskRecord metadata across lifecycle operations."""
+    ring_name = f"vtb-test-shm-meta-{uuid.uuid4().hex[:8]}"
+    backend = SharedQueueBackend(QueueConfig(backend_url=f"shm://{ring_name}", consumer_name="shm-meta-worker"))
+    expected_metadata = dict(metadata) if metadata is not None else {}
+    envelope_kwargs: dict[str, Any] = {
+        "task_id": f"shm-meta-{uuid.uuid4().hex[:8]}",
+        "task_name": "billing.reconcile",
+        "lane": "io",
+        "max_retries": 2,
+    }
+    if metadata is not None:
+        envelope_kwargs["metadata"] = metadata
+    envelope = TaskEnvelope(**envelope_kwargs)
+
+    try:
+        enqueued = await backend.enqueue(envelope)
+        assert enqueued.metadata == expected_metadata
+
+        before_claim = await backend.get_task(envelope.task_id)
+        assert before_claim is not None
+        assert before_claim.metadata == expected_metadata
+        assert before_claim.envelope is not None
+        assert before_claim.envelope.metadata == expected_metadata
+
+        listed_items, listed_total = await backend.list_tasks(task_name="billing.reconcile")
+        assert listed_total == 1
+        assert listed_items[0].metadata == expected_metadata
+        assert listed_items[0].envelope is not None
+        assert listed_items[0].envelope.metadata == expected_metadata
+
+        claimed = await backend.dequeue(["io"], batch_size=1)
+        assert len(claimed) == 1
+        assert claimed[0].metadata == expected_metadata
+
+        assert await backend.release(claimed[0]) is True
+        released_rec = await backend.get_task(envelope.task_id)
+        assert released_rec is not None
+        assert released_rec.metadata == expected_metadata
+
+        reclaimed = await backend.dequeue(["io"], batch_size=1)
+        assert len(reclaimed) == 1
+        assert reclaimed[0].metadata == expected_metadata
+
+        assert await backend.nack(reclaimed[0], error="transient") is None
+        retried = await backend.dequeue(["io"], batch_size=1)
+        assert len(retried) == 1
+        assert retried[0].metadata == expected_metadata
+
+        dlq_entry = await backend.nack(retried[0], error="fatal", send_to_dlq=True)
+        assert dlq_entry is not None
+        assert dlq_entry.envelope.metadata == expected_metadata
+
+        dlq_record = await backend.get_task(envelope.task_id)
+        assert dlq_record is not None
+        assert dlq_record.metadata == expected_metadata
+
+        replayed = await backend.replay_dlq(dlq_entry.dlq_id)
+        assert replayed is not None
+        assert replayed.metadata == expected_metadata
+
+        final_claim = await backend.dequeue(["io"], batch_size=1)
+        assert len(final_claim) == 1
+        assert final_claim[0].metadata == expected_metadata
+        assert await backend.ack(final_claim[0]) is True
+    finally:
+        await backend.close()
+        SharedQueue.unlink(ring_name)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "backend_kind",
+    ["redis", "valkey", "shm"],
+    ids=["redis", "valkey", "shm"],
+)
+async def test_resp_and_shm_request_cancel_and_heartbeat_result(
+    backend_kind: Literal["redis", "valkey", "shm"],
+) -> None:
+    """RESP and SHM backends support request_cancel, QueueHeartbeatResult, and flag cleanup on settlement."""
+    ring_name: str | None = None
+    if backend_kind == "redis":
+        backend: Any = RedisQueueBackend(
+            QueueConfig(backend_url="redis://127.0.0.1:6379/0", stream_prefix=f"vtb:q:{uuid.uuid4().hex[:6]}"),
+            client=FakeRedisStreamClient(),
+        )
+    elif backend_kind == "valkey":
+        backend = ValkeyQueueBackend(
+            QueueConfig(backend_url="valkey://127.0.0.1:6379/0", stream_prefix=f"vtb:q:{uuid.uuid4().hex[:6]}"),
+            client=FakeRedisStreamClient(),
+        )
+    else:
+        ring_name = f"vtb-test-shm-cancel-{uuid.uuid4().hex[:8]}"
+        backend = SharedQueueBackend(QueueConfig(backend_url=f"shm://{ring_name}", consumer_name="shm-cancel-worker"))
+
+    try:
+        assert await backend.request_cancel("nonexistent-task") is False
+
+        cancel_env = TaskEnvelope(
+            task_id=f"cancel-{uuid.uuid4().hex[:8]}",
+            task_name="work.cancel",
+            lane="io",
+            max_retries=3,
+        )
+        keep_env = TaskEnvelope(
+            task_id=f"keep-{uuid.uuid4().hex[:8]}",
+            task_name="work.keep",
+            lane="io",
+            max_retries=3,
+        )
+        await backend.enqueue(cancel_env)
+        await backend.enqueue(keep_env)
+        if backend_kind == "shm":
+            assert await backend.request_cancel(cancel_env.task_id) is False
+
+        claimed = await backend.dequeue(["io"], batch_size=2)
+        assert {env.task_id for env in claimed} == {cancel_env.task_id, keep_env.task_id}
+        by_id = {env.task_id: env for env in claimed}
+
+        initial_hb = await backend.heartbeat(by_id[cancel_env.task_id])
+        assert initial_hb == QueueHeartbeatResult(touched_job_ids=frozenset({cancel_env.task_id}))
+
+        assert await backend.request_cancel(cancel_env.task_id) is True
+
+        single_hb = await backend.heartbeat(by_id[cancel_env.task_id])
+        assert single_hb == QueueHeartbeatResult(
+            touched_job_ids=frozenset({cancel_env.task_id}),
+            cancel_requested_job_ids=frozenset({cancel_env.task_id}),
+        )
+
+        batch_hb = await backend.heartbeat([cancel_env.task_id, keep_env.task_id, "missing-task"])
+        assert batch_hb == QueueHeartbeatResult(
+            touched_job_ids=frozenset({cancel_env.task_id, keep_env.task_id}),
+            missed_job_ids=frozenset({"missing-task"}),
+            cancel_requested_job_ids=frozenset({cancel_env.task_id}),
+        )
+
+        await asyncio.sleep(0.002)
+        assert await backend.release(by_id[cancel_env.task_id]) is True
+        reclaimed_after_release = await backend.dequeue(["io"], batch_size=1)
+        assert [env.task_id for env in reclaimed_after_release] == [cancel_env.task_id]
+        after_release_hb = await backend.heartbeat(reclaimed_after_release[0])
+        assert after_release_hb == QueueHeartbeatResult(touched_job_ids=frozenset({cancel_env.task_id}))
+
+        assert await backend.request_cancel(cancel_env.task_id) is True
+        await asyncio.sleep(0.002)
+        assert await backend.nack(reclaimed_after_release[0], error="retryable", delay_seconds=0.0) is None
+        reclaimed_after_nack = await backend.dequeue(["io"], batch_size=1)
+        assert [env.task_id for env in reclaimed_after_nack] == [cancel_env.task_id]
+        after_nack_hb = await backend.heartbeat(reclaimed_after_nack[0])
+        assert after_nack_hb == QueueHeartbeatResult(touched_job_ids=frozenset({cancel_env.task_id}))
+
+        assert await backend.request_cancel(cancel_env.task_id) is True
+        assert await backend.ack(reclaimed_after_nack[0]) is True
+        assert await backend.request_cancel(cancel_env.task_id) is False
+        after_ack_hb = await backend.heartbeat(reclaimed_after_nack[0])
+        assert after_ack_hb == QueueHeartbeatResult(missed_job_ids=frozenset({cancel_env.task_id}))
+
+        if backend_kind == "shm":
+            assert await backend.cancel_task(keep_env.task_id, include_running=False) is False
+        assert await backend.cancel_task(keep_env.task_id, include_running=True) is True
+        cancelled_rec = await backend.get_task(keep_env.task_id)
+        assert cancelled_rec is not None
+        assert cancelled_rec.status == "cancelled"
+        if backend_kind in ("redis", "valkey"):
+            cancelled_hb = await backend.heartbeat(by_id[keep_env.task_id])
+            assert keep_env.task_id in cancelled_hb.cancel_requested_job_ids
+    finally:
+        await backend.close()
+        if ring_name is not None:
+            SharedQueue.unlink(ring_name)
+
+
+@pytest.mark.anyio
+async def test_resp_backend_request_cancel_forwards_to_resp_queue_store() -> None:
+    """RESPStreamQueueBackend forwards request_cancel and heartbeat to a bound RESPQueueStoreBase."""
+    store = AsyncRESPQueueStore(InMemoryAsyncRESPQueueStoreDriver())
+    await store.enqueue(
+        QueueEntry(
+            job_id="resp-store-cancel-1",
+            queue="io",
+            task_name="work.store",
+            payload=b"{}",
+        )
+    )
+    claimed = await store.claim(["io"], limit=1, worker_id="w-store", lease_seconds=30.0)
+    assert len(claimed) == 1
+
+    settings = QueueBackendSettings(kind="redis", store=store)
+    backend = RedisQueueBackend(settings, client=FakeRedisStreamClient())
+    backend._claim_id = "w-store"
+    try:
+        assert await backend.request_cancel("resp-store-cancel-1") is True
+        hb = await backend.heartbeat(["resp-store-cancel-1", "resp-store-missing"])
+        assert hb == QueueHeartbeatResult(
+            touched_job_ids=frozenset({"resp-store-cancel-1"}),
+            missed_job_ids=frozenset({"resp-store-missing"}),
+            cancel_requested_job_ids=frozenset({"resp-store-cancel-1"}),
+        )
+    finally:
+        await backend.close()
+        await store.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("target", ["memory", "file"], ids=["memory", "file"])
+async def test_duckdb_queue_backend_end_to_end_lifecycle(
+    target: Literal["memory", "file"],
+    tmp_path: Path,
+) -> None:
+    """DuckDBQueueBackend builds from duckdb:// URLs, shares :memory: across sync/async, and runs full lifecycle."""
+    assert "CREATE TABLE IF NOT EXISTS vertebra_queue_jobs" in DUCKDB_QUEUE_DDL
+    db_file = tmp_path / "q.duckdb"
+    url = "duckdb:///:memory:" if target == "memory" else f"duckdb:///{db_file}"
+    backend = build_backend(QueueConfig(backend_url=url, consumer_name="duckdb-worker-1"))
+    assert isinstance(backend, DuckDBQueueBackend)
+    try:
+        sync_env = TaskEnvelope(
+            task_id="duck-sync-1",
+            task_name="jobs.sync",
+            lane="io",
+            max_retries=2,
+            metadata={"tenant": "acme", "nested": {"step": 1}},
+        )
+        enqueued_sync = backend.enqueue_sync(sync_env)
+        assert enqueued_sync.task_id == "duck-sync-1"
+
+        claimed_sync = await backend.dequeue(["io"], batch_size=1)
+        assert len(claimed_sync) == 1
+        assert claimed_sync[0].task_id == "duck-sync-1"
+        assert claimed_sync[0].metadata == {"tenant": "acme", "nested": {"step": 1}}
+
+        assert await backend.request_cancel("duck-sync-1") is True
+        hb = await backend.heartbeat(claimed_sync[0])
+        assert hb == QueueHeartbeatResult(
+            touched_job_ids=frozenset({"duck-sync-1"}),
+            cancel_requested_job_ids=frozenset({"duck-sync-1"}),
+        )
+        assert await backend.ack(claimed_sync[0]) is True
+
+        completed_rec = await backend.get_task("duck-sync-1")
+        assert isinstance(completed_rec, TaskRecord)
+        assert completed_rec.status == "completed"
+        assert completed_rec.metadata == {"tenant": "acme", "nested": {"step": 1}}
+
+        async_env = TaskEnvelope(
+            task_id="duck-async-1",
+            task_name="jobs.async",
+            lane="io",
+            max_retries=2,
+            metadata={"tenant": "globex", "tags": ["urgent"]},
+        )
+        await backend.enqueue(async_env)
+        first_claim = await backend.dequeue(["io"], batch_size=1)
+        assert len(first_claim) == 1
+        assert first_claim[0].metadata == {"tenant": "globex", "tags": ["urgent"]}
+
+        assert await backend.nack(first_claim[0], error=RuntimeError("transient"), delay_seconds=0.0) is None
+        second_claim = await backend.dequeue(["io"], batch_size=1)
+        assert len(second_claim) == 1
+        assert second_claim[0].attempt == 2
+        assert second_claim[0].metadata == {"tenant": "globex", "tags": ["urgent"]}
+
+        dlq_entry = await backend.nack(second_claim[0], error="permanent", send_to_dlq=True)
+        assert isinstance(dlq_entry, DeadLetterEntry)
+        assert dlq_entry.dlq_id == "duck-async-1"
+        assert len(await backend.list_dlq()) == 1
+
+        replayed = await backend.replay_dlq("duck-async-1")
+        assert replayed is not None
+        assert replayed.attempt == 1
+        reclaimed = await backend.dequeue(["io"], batch_size=1)
+        assert len(reclaimed) == 1
+        assert await backend.ack(reclaimed[0]) is True
+    finally:
+        await backend.close()
+
+    if target == "file":
+        assert db_file.exists()
+
+
+@pytest.mark.anyio
+async def test_duckdb_queue_backend_settings_injection_and_native_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DuckDBQueueBackend validates vertebra._duckdb, unpacks QueueBackendSettings, and preserves caller resources."""
+    with monkeypatch.context() as missing_ctx:
+        missing_ctx.setitem(sys.modules, "vertebra._duckdb", None)
+        reset_dependency_cache("vertebra._duckdb")
+        try:
+            with pytest.raises(MissingDependencyError) as exc_info:
+                DuckDBQueueBackend(QueueConfig(backend_url="duckdb:///:memory:"))
+            assert exc_info.value.package == "vertebra-core[duckdb]"
+            assert exc_info.value.install_package == "vertebra-core[duckdb]"
+        finally:
+            reset_dependency_cache("vertebra._duckdb")
+
+    reset_dependency_cache("vertebra._duckdb")
+    with pytest.raises(ImproperConfigurationError):
+        DuckDBQueueBackend(QueueConfig(backend_url="postgres://localhost/db"))
+
+    cfg = DuckDBConfig(database=":memory:")
+    async_driver = AsyncDuckDBDriver(cfg)
+    sync_driver = SyncDuckDBDriver(cfg, _client=async_driver._require_client().to_sync())
+    try:
+        via_drivers = DuckDBQueueBackend(
+            QueueConfig(backend_url="duckdb:///:memory:"),
+            duckdb_config=cfg,
+            driver=async_driver,
+            sync_driver=sync_driver,
+        )
+        assert via_drivers.duckdb_config is cfg
+        assert isinstance(via_drivers.store, AsyncDuckDBQueueStore)
+        assert isinstance(via_drivers.sync_store, SyncDuckDBQueueStore)
+        assert via_drivers.store._driver is async_driver
+        assert via_drivers.sync_store._driver is sync_driver
+
+        await via_drivers.enqueue(TaskEnvelope(task_id="drv-1", task_name="t.drv", lane="io"))
+        await via_drivers.close()
+        assert async_driver.closed is False
+        assert sync_driver.closed is False
+        assert await via_drivers.store.get_entry("drv-1") is not None
+
+        async_store = AsyncDuckDBQueueStore(async_driver)
+        sync_store = SyncDuckDBQueueStore(sync_driver)
+        via_settings = build_backend(
+            QueueBackendSettings(
+                kind=cast("Any", "duckdb"),
+                store=async_store,
+                sync_store=sync_store,
+            )
+        )
+        assert isinstance(via_settings, DuckDBQueueBackend)
+        assert via_settings.store is async_store
+        assert via_settings.sync_store is sync_store
+        await via_settings.close()
+        assert async_driver.closed is False
+    finally:
+        await async_driver.close()
+        sync_driver._closed = True
+        sync_driver._bind_client(None)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("url", ["mongodb://localhost:27017/app", "mongodb+srv://cluster.example/app"])
+async def test_mongodb_queue_backend_requires_native_module_and_builds_from_url(
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+) -> None:
+    """MongoDBQueueBackend validates vertebra._mongodb presence and resolves mongodb:// and mongodb+srv:// URLs."""
+    with monkeypatch.context() as missing_ctx:
+        missing_ctx.setitem(sys.modules, "vertebra._mongodb", None)
+        reset_dependency_cache("vertebra._mongodb")
+        try:
+            with pytest.raises(MissingDependencyError) as exc_info:
+                MongoDBQueueBackend(QueueConfig(backend_url=url))
+            assert exc_info.value.package == "vertebra-core[mongodb]"
+            assert exc_info.value.install_package == "vertebra-core[mongodb]"
+
+            with pytest.raises(MissingDependencyError) as build_exc:
+                build_backend(QueueConfig(backend_url=url))
+            assert build_exc.value.package == "vertebra-core[mongodb]"
+        finally:
+            reset_dependency_cache("vertebra._mongodb")
+
+    reset_dependency_cache("vertebra._mongodb")
+    backend = build_backend(QueueConfig(backend_url=url))
+    try:
+        assert isinstance(backend, MongoDBQueueBackend)
+        assert isinstance(backend.store, AsyncMongoDBQueueStore)
+        assert isinstance(backend.sync_store, SyncMongoDBQueueStore)
+        assert backend.store._driver.config.url == url
+        assert backend.sync_store._driver.config.url == url
+        assert backend.store._driver.config.database == "app"
+    finally:
+        await backend.close()
+        reset_dependency_cache("vertebra._mongodb")
+
+
+@pytest.mark.parametrize("bare_url", ["", "mongodb://", "mongodb+srv://", "memory://"])
+def test_mongodb_queue_backend_rejects_bare_or_memory_urls(bare_url: str) -> None:
+    """MongoDBQueueBackend rejects empty, bare scheme, and memory:// DSNs when constructed without drivers or stores."""
+    reset_dependency_cache("vertebra._mongodb")
+    try:
+        with pytest.raises(ImproperConfigurationError):
+            MongoDBQueueBackend(QueueConfig(backend_url=bare_url))
+    finally:
+        reset_dependency_cache("vertebra._mongodb")
+
+
+@pytest.mark.parametrize("url", ["mongodb://localhost:27017/app", "mongodb+srv://cluster.example/app"])
+def test_mongodb_queue_backend_accepts_injected_drivers_and_stores(
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+) -> None:
+    """MongoDBQueueBackend binds injected drivers, stores, and MongoDBConfig without requiring vertebra._mongodb."""
+    with monkeypatch.context() as missing_ctx:
+        missing_ctx.setitem(sys.modules, "vertebra._mongodb", None)
+        reset_dependency_cache("vertebra._mongodb")
+        try:
+            cfg = MongoDBConfig.from_url(url)
+            async_driver = AsyncMongoDBDriver(cfg)
+            sync_driver = SyncMongoDBDriver(cfg)
+            via_drivers = MongoDBQueueBackend(
+                QueueConfig(backend_url=url),
+                mongodb_config=cfg,
+                driver=async_driver,
+                sync_driver=sync_driver,
+            )
+            assert via_drivers.mongodb_config is cfg
+            assert isinstance(via_drivers.store, AsyncMongoDBQueueStore)
+            assert isinstance(via_drivers.sync_store, SyncMongoDBQueueStore)
+            assert via_drivers.store._driver is async_driver
+            assert via_drivers.sync_store._driver is sync_driver
+
+            store = StatefulAsyncQueueStore()
+            sync_marker: Any = object()
+            via_stores = MongoDBQueueBackend(
+                QueueConfig(backend_url=url),
+                store=cast("Any", store),
+                sync_store=sync_marker,
+            )
+            assert via_stores.store is cast("Any", store)
+            assert via_stores.sync_store is sync_marker
+
+            via_settings = build_backend(
+                QueueBackendSettings(kind=cast("Any", "mongodb"), store=store, sync_store=sync_marker)
+            )
+            assert isinstance(via_settings, MongoDBQueueBackend)
+            assert via_settings.store is cast("Any", store)
+            assert via_settings.sync_store is sync_marker
+        finally:
+            reset_dependency_cache("vertebra._mongodb")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("url", ["mongodb://localhost:27017/app", "mongodb+srv://cluster.example/app"])
+async def test_mongodb_queue_backend_lifecycle_operations(url: str) -> None:
+    """MongoDBQueueBackend supports enqueue, dequeue, ack, nack, and cancel_task over its queue store."""
+    store = StatefulAsyncQueueStore()
+    cfg = QueueConfig(backend_url=url, consumer_name="mongodb-worker-1")
+    backend = MongoDBQueueBackend(cfg, store=cast("Any", store))
+
+    ack_env = TaskEnvelope(
+        task_id="mongodb-ack-1",
+        task_name="billing.charge",
+        lane="io",
+        args=(100,),
+        max_retries=2,
+    )
+    await backend.enqueue(ack_env)
+    claimed = await backend.dequeue(["io"], batch_size=1)
+    assert len(claimed) == 1
+    assert claimed[0].task_id == "mongodb-ack-1"
+    assert await backend.ack(claimed[0]) is True
+    completed_rec = await backend.get_task("mongodb-ack-1")
+    assert isinstance(completed_rec, TaskRecord)
+    assert completed_rec.status == "completed"
+
+    retry_env = TaskEnvelope(
+        task_id="mongodb-nack-1",
+        task_name="billing.notify",
+        lane="io",
+        max_retries=2,
+    )
+    await backend.enqueue(retry_env)
+    first_claim = await backend.dequeue(["io"], batch_size=1)
+    assert len(first_claim) == 1
+    assert await backend.nack(first_claim[0], error="transient", delay_seconds=0.001) is None
+    await asyncio.sleep(0.005)
+    second_claim = await backend.dequeue(["io"], batch_size=1)
+    assert len(second_claim) == 1
+    assert second_claim[0].attempt == 2
+    dlq_entry = await backend.nack(second_claim[0], error="permanent", send_to_dlq=True)
+    assert isinstance(dlq_entry, DeadLetterEntry)
+    assert dlq_entry.dlq_id == "mongodb-nack-1"
+
+    cancel_env = TaskEnvelope(
+        task_id="mongodb-cancel-1",
+        task_name="billing.cleanup",
+        lane="io",
+        max_retries=2,
+    )
+    await backend.enqueue(cancel_env)
+    assert await backend.cancel_task("mongodb-cancel-1") is True
+    assert await store.get_entry_status("mongodb-cancel-1") == "cancelled"
+    assert await backend.dequeue(["io"], batch_size=1) == []
+
+    service = QueueService(cfg, backend=backend)
+
+    def mongodb_ping(val: int) -> int:
+        return val + 5
+
+    service.register(task(name="mongodb_ping", lane="io")(mongodb_ping))
+    await service.enqueue("mongodb_ping", 37)
+    assert await service.drain_once(("io",)) == [42]
+    await service.close()
+
+
+@pytest.mark.anyio
+async def test_shared_queue_backend_enqueue_sync_roundtrip() -> None:
+    """SharedQueueBackend.enqueue_sync inserts tasks into SHM and deduplicates by idempotency key."""
+    ring_name = f"vtb-test-shm-sync-{uuid.uuid4().hex[:8]}"
+    backend = SharedQueueBackend(QueueConfig(backend_url=f"shm://{ring_name}", consumer_name="shm-sync-worker"))
+    first = TaskEnvelope(
+        task_id=f"shm-sync-1-{uuid.uuid4().hex[:6]}",
+        task_name="billing.sync",
+        lane="io",
+        idempotency_key="idem-sync-1",
+    )
+    duplicate = TaskEnvelope(
+        task_id=f"shm-sync-2-{uuid.uuid4().hex[:6]}",
+        task_name="billing.sync",
+        lane="io",
+        idempotency_key="idem-sync-1",
+    )
+
+    try:
+        assert backend.enqueue_sync(first) == first
+        assert backend.enqueue_sync(duplicate) == duplicate
+        claimed = await backend.dequeue(["io"], batch_size=2)
+        assert [item.task_id for item in claimed] == [first.task_id]
+        assert await backend.ack(claimed[0]) is True
+    finally:
+        await backend.close()
+        SharedQueue.unlink(ring_name)
+
+
+class _AsyncOnlyQueueBackend:
+    """Minimal async-only QueueBackend exposing no enqueue_sync or sync_store."""
+
+    def __init__(self, *, fail_with: Exception | None = None) -> None:
+        self.items: list[TaskEnvelope] = []
+        self.fail_with = fail_with
+        self.reserved: dict[str, str] = {}
+        self.rollbacks: list[tuple[str, str | None]] = []
+
+    def reserve_identity_sync(self, key: str, owner_id: str, *, ttl_seconds: float | None = None) -> bool:
+        del ttl_seconds
+        if key in self.reserved:
+            return False
+        self.reserved[key] = owner_id
+        return True
+
+    def reset_identity_sync(self, key: str, *, expected_task_id: str | None = None) -> bool:
+        self.rollbacks.append((key, expected_task_id))
+        if expected_task_id is None or self.reserved.get(key) == expected_task_id:
+            self.reserved.pop(key, None)
+            return True
+        return False
+
+    async def enqueue(self, envelope: TaskEnvelope) -> TaskEnvelope:
+        await asyncio.sleep(0)
+        if self.fail_with is not None:
+            raise self.fail_with
+        updated = msgspec.structs.replace(envelope, metadata={**envelope.metadata, "bridged": True})
+        self.items.append(updated)
+        return updated
+
+    async def dequeue(
+        self,
+        lanes: Any,
+        *,
+        batch_size: int = 1,
+        timeout_seconds: float = 0.0,
+    ) -> list[TaskEnvelope]:
+        del timeout_seconds
+        claimed = [env for env in self.items if env.lane in lanes][:batch_size]
+        claimed_ids = {env.task_id for env in claimed}
+        self.items = [env for env in self.items if env.task_id not in claimed_ids]
+        return claimed
+
+    async def ack(self, envelope: TaskEnvelope) -> bool:
+        del envelope
+        return True
+
+    async def nack(
+        self,
+        envelope: TaskEnvelope,
+        *,
+        error: Exception | str,
+        delay_seconds: float | None = None,
+        send_to_dlq: bool = False,
+    ) -> DeadLetterEntry | None:
+        del envelope, error, delay_seconds, send_to_dlq
+        return None
+
+    async def promote_scheduled(self, *, now: float | None = None, batch_size: int = 100) -> int:
+        del now, batch_size
+        return 0
+
+    async def list_dlq(self, *, limit: int = 100) -> list[DeadLetterEntry]:
+        del limit
+        return []
+
+    async def replay_dlq(self, dlq_id: str) -> TaskEnvelope | None:
+        del dlq_id
+        return None
+
+    async def acquire_lease(
+        self,
+        lease_key: str,
+        owner_id: str,
+        ttl_seconds: float,
+        *,
+        slot: str | None = None,
+    ) -> bool:
+        del lease_key, owner_id, ttl_seconds, slot
+        return True
+
+    async def release_lease(self, lease_key: str, owner_id: str) -> bool:
+        del lease_key, owner_id
+        return True
+
+    async def close(self) -> None:
+        return None
+
+
+@pytest.mark.parametrize("inside_loop", [False, True], ids=["outside-loop", "inside-running-loop"])
+def test_enqueue_sync_with_options_bridges_async_only_backend(inside_loop: bool) -> None:
+    """enqueue_sync_with_options runs async-only backend.enqueue with or without a running loop."""
+    backend = _AsyncOnlyQueueBackend()
+    service = QueueService(backend=cast("Any", backend))
+
+    @task(name="async_only.work", lane="io")
+    async def async_only_work(value: int) -> int:
+        return value
+
+    service.register(async_only_work)
+
+    def _run_sync() -> TaskEnvelope:
+        return enqueue_sync_with_options(service, "async_only.work", (7,), {}, options={})
+
+    if inside_loop:
+
+        async def _caller() -> TaskEnvelope:
+            return _run_sync()
+
+        enqueued = asyncio.run(_caller())
+    else:
+        enqueued = _run_sync()
+
+    assert len(backend.items) == 1
+    assert enqueued == backend.items[0]
+    assert enqueued.metadata.get("bridged") is True
+
+
+@pytest.mark.parametrize("inside_loop", [False, True], ids=["outside-loop", "inside-running-loop"])
+def test_enqueue_sync_with_options_rolls_back_reservation_on_async_error(inside_loop: bool) -> None:
+    """Async backend enqueue failures propagate cleanly and roll back sync identity reservations."""
+    backend = _AsyncOnlyQueueBackend(fail_with=RuntimeError("async backend failure"))
+    service = QueueService(backend=cast("Any", backend))
+
+    @task(name="async_only.unique", lane="io", unique_by="task")
+    async def async_only_unique() -> None:
+        return None
+
+    service.register(async_only_unique)
+
+    def _run_sync() -> TaskEnvelope:
+        return enqueue_sync_with_options(
+            service,
+            "async_only.unique",
+            (),
+            {},
+            options={"key": "order-99"},
+        )
+
+    with pytest.raises(RuntimeError, match="async backend failure"):
+        if inside_loop:
+
+            async def _caller() -> TaskEnvelope:
+                return _run_sync()
+
+            asyncio.run(_caller())
+        else:
+            _run_sync()
+
+    assert backend.reserved == {}
+    assert len(backend.rollbacks) == 1
+    assert backend.rollbacks[0][0].startswith("vtb:u:v1:task:")
+
+
+def test_enqueue_sync_with_options_uses_sync_store_and_rejects_unbridgeable_backend() -> None:
+    """_enqueue_via_store prefers _sync_store.enqueue and raises UnsupportedBackendError when no enqueue exists."""
+    recorded: list[Any] = []
+
+    class _SyncStoreOnly:
+        def enqueue(self, entry: Any) -> str:
+            recorded.append(entry)
+            return str(entry.job_id)
+
+    class _PrivateSyncStoreBackend:
+        def __init__(self) -> None:
+            self._sync_store = _SyncStoreOnly()
+
+    service_sync_store = QueueService(backend=cast("Any", _PrivateSyncStoreBackend()))
+
+    @task(name="sync_store.work", lane="io")
+    async def sync_store_work() -> None:
+        return None
+
+    service_sync_store.register(sync_store_work)
+    enqueued = enqueue_sync_with_options(service_sync_store, "sync_store.work", (), {}, options={})
+    assert len(recorded) == 1
+    assert recorded[0].job_id == enqueued.task_id
+
+    class _NoEnqueueBackend:
+        pass
+
+    service_missing = QueueService(backend=cast("Any", _NoEnqueueBackend()))
+    service_missing.register(sync_store_work)
+    with pytest.raises(UnsupportedBackendError, match="does not support synchronous enqueue"):
+        enqueue_sync_with_options(service_missing, "sync_store.work", (), {}, options={})
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "mysql",
+        "mariadb",
+        "mssql",
+        "sqlserver",
+        "duckdb",
+        "mongodb",
+        "mongodb+srv",
+    ],
+)
+def test_queue_backend_settings_accepts_extended_kinds_and_shm_options(
+    kind: Literal[
+        "mysql",
+        "mariadb",
+        "mssql",
+        "sqlserver",
+        "duckdb",
+        "mongodb",
+        "mongodb+srv",
+    ],
+) -> None:
+    """QueueBackendSettings validates newly registered backend kinds and optional SHM fields."""
+    settings = msgspec.convert({"kind": kind}, type=QueueBackendSettings)
+    assert settings.kind == kind
+    assert settings.backend_url == f"{kind}://"
+    assert settings.capacity is None
+    assert settings.slot_bytes is None
+    assert settings.spill_dir is None
+
+    shm_settings = QueueBackendSettings(
+        kind="shm",
+        capacity=128,
+        slot_bytes=512,
+        spill_dir="/tmp/vtb-queue-spill",
+    )
+    assert shm_settings.capacity == 128
+    assert shm_settings.slot_bytes == 512
+    assert shm_settings.spill_dir == "/tmp/vtb-queue-spill"
+
+
+@pytest.mark.parametrize("use_spill_dir", [False, True], ids=["shm-overflow", "file-spill"])
+def test_shared_queue_custom_bounds_and_oversized_payload_spill(
+    tmp_path: Path,
+    use_spill_dir: bool,
+) -> None:
+    """SharedQueue round-trips payloads exceeding slot_bytes via SHM overflow or spill_dir."""
+    ring_name = f"vtb-test-shm-spill-{uuid.uuid4().hex[:8]}"
+    spill_dir = str(tmp_path / "spill") if use_spill_dir else None
+    ring = SharedQueue(ring_name, capacity=8, slot_bytes=256, spill_dir=spill_dir)
+    small_payload = b"inline-fast-path"
+    large_payload = b"L" * 24_576
+    updated_payload = b"U" * 32_768
+
+    try:
+        assert ring.capacity == 8
+        assert ring.slot_bytes == 256
+        assert ring.spill_dir == spill_dir
+
+        assert ring.push(small_payload) == 1
+        if spill_dir is not None:
+            assert not Path(spill_dir).exists()
+        assert ring.pop() == small_payload
+
+        assert ring.push(large_payload) == 1
+        if spill_dir is not None:
+            assert len(list(Path(spill_dir).iterdir())) == 1
+        assert ring.pop() == large_payload
+        if spill_dir is not None:
+            assert list(Path(spill_dir).iterdir()) == []
+
+        assert ring.put_record("task:big", large_payload) is True
+        assert ring.get_record("task:big") == large_payload
+        assert ring.list_records("task:") == [("task:big", large_payload)]
+        assert ring.cas_record("task:big", large_payload, updated_payload) is True
+        assert ring.get_record("task:big") == updated_payload
+        if spill_dir is not None:
+            assert len(list(Path(spill_dir).iterdir())) == 1
+        assert ring.cas_record("task:big", updated_payload, None) is True
+        assert ring.get_record("task:big") is None
+        if spill_dir is not None:
+            assert list(Path(spill_dir).iterdir()) == []
+    finally:
+        ring.close()
+        SharedQueue.unlink(ring_name)
+
+
+@pytest.mark.parametrize(
+    ("capacity", "slot_bytes", "spill_dir"),
+    [
+        (0, 64, None),
+        (-1, 64, None),
+        (4, 0, None),
+        (4, -8, None),
+        (4, 32, "/tmp/vtb-spill-invalid"),
+    ],
+    ids=["zero-cap", "neg-cap", "zero-slot", "neg-slot", "small-spill-slot"],
+)
+def test_shared_queue_invalid_bounds_raise_value_error(
+    capacity: int,
+    slot_bytes: int,
+    spill_dir: str | None,
+) -> None:
+    """SharedQueue rejects non-positive capacity/slot_bytes and undersized spill slots."""
+    with pytest.raises(ValueError):
+        SharedQueue(
+            f"vtb-test-shm-invalid-{uuid.uuid4().hex[:8]}",
+            capacity=capacity,
+            slot_bytes=slot_bytes,
+            spill_dir=spill_dir,
+        )
+
+
+@pytest.mark.parametrize(
+    "case", ["url-query", "url-spill-dir", "settings-fields", "settings-over-url", "kwargs-override"]
+)
+def test_shared_queue_backend_resolves_bounds_and_precedence(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    """SharedQueueBackend resolves capacity, slot_bytes, and spill_dir by precedence."""
+    ring_name = f"vtb-test-shm-cfg-{uuid.uuid4().hex[:8]}"
+    spill_a = str(tmp_path / "spill-a")
+    spill_b = str(tmp_path / "spill-b")
+    backend: SharedQueueBackend | None = None
+
+    try:
+        if case == "url-query":
+            built = build_backend(QueueConfig(backend_url=f"shm://{ring_name}?capacity=64&slot_bytes=512"))
+            assert isinstance(built, SharedQueueBackend)
+            backend = built
+            expected_cap, expected_slot, expected_spill = 64, 512, None
+        elif case == "url-spill-dir":
+            built = build_backend(
+                QueueConfig(backend_url=f"shm://{ring_name}?capacity=32&slot_bytes=256&spill_dir={spill_a}")
+            )
+            assert isinstance(built, SharedQueueBackend)
+            backend = built
+            expected_cap, expected_slot, expected_spill = 32, 256, spill_a
+        elif case == "settings-fields":
+            built = build_backend(
+                QueueBackendSettings(
+                    kind="shm",
+                    dsn=f"shm://{ring_name}",
+                    capacity=64,
+                    slot_bytes=512,
+                    spill_dir=spill_a,
+                )
+            )
+            assert isinstance(built, SharedQueueBackend)
+            backend = built
+            expected_cap, expected_slot, expected_spill = 64, 512, spill_a
+        elif case == "settings-over-url":
+            built = build_backend(
+                QueueBackendSettings(
+                    kind="shm",
+                    dsn=f"shm://{ring_name}?capacity=16&slot_bytes=256&spill_dir={spill_a}",
+                    capacity=128,
+                )
+            )
+            assert isinstance(built, SharedQueueBackend)
+            backend = built
+            expected_cap, expected_slot, expected_spill = 128, 256, spill_a
+        else:
+            backend = SharedQueueBackend(
+                QueueBackendSettings(
+                    kind="shm",
+                    dsn=f"shm://{ring_name}?capacity=16&slot_bytes=256&spill_dir={spill_a}",
+                    capacity=128,
+                    slot_bytes=512,
+                    spill_dir=spill_a,
+                ),
+                capacity=256,
+                slot_bytes=1024,
+                spill_dir=spill_b,
+            )
+            expected_cap, expected_slot, expected_spill = 256, 1024, spill_b
+
+        assert backend.ring_name == ring_name
+        assert backend.capacity == expected_cap
+        assert backend.slot_bytes == expected_slot
+        assert backend.spill_dir == expected_spill
+        assert backend.ring.capacity == expected_cap
+        assert backend.ring.slot_bytes == expected_slot
+        assert backend.ring.spill_dir == expected_spill
+    finally:
+        if backend is not None and backend._ring is not None:
+            backend._ring.close()
+        SharedQueue.unlink(ring_name)
+
+
+@pytest.mark.parametrize(
+    ("query_or_mode", "kwargs"),
+    [
+        ("?capacity=abc", {}),
+        ("?capacity=0", {}),
+        ("?capacity=-4", {}),
+        ("?slot_bytes=0", {}),
+        ("?slot_bytes=bad", {}),
+        ("?capacity", {}),
+        ("?capacity=8&capacity=16", {}),
+        ("?unknown=1", {}),
+        ("?spill_dir=", {}),
+        ("#frag", {}),
+        ("settings-zero-cap", {}),
+        ("settings-neg-slot", {}),
+        ("kwarg-zero-cap", {"capacity": 0}),
+        ("kwarg-neg-slot", {"slot_bytes": -1}),
+        ("kwarg-undersized-spill", {"slot_bytes": 32, "spill_dir": "/tmp/vtb-spill-bad"}),
+    ],
+)
+def test_shared_queue_backend_rejects_invalid_bounds_and_queries(
+    query_or_mode: str,
+    kwargs: dict[str, Any],
+) -> None:
+    """SharedQueueBackend raises ValueError for invalid shm:// query strings or non-positive bounds."""
+    ring_name = f"vtb-test-shm-bad-{uuid.uuid4().hex[:8]}"
+    try:
+        with pytest.raises(ValueError):
+            if query_or_mode == "settings-zero-cap":
+                SharedQueueBackend(QueueBackendSettings(kind="shm", dsn=f"shm://{ring_name}", capacity=0))
+            elif query_or_mode == "settings-neg-slot":
+                SharedQueueBackend(QueueBackendSettings(kind="shm", dsn=f"shm://{ring_name}", slot_bytes=-8))
+            elif query_or_mode.startswith("kwarg-"):
+                SharedQueueBackend(QueueConfig(backend_url=f"shm://{ring_name}"), **kwargs)
+            else:
+                SharedQueueBackend(QueueConfig(backend_url=f"shm://{ring_name}{query_or_mode}"))
+    finally:
+        SharedQueue.unlink(ring_name)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["url-shm-overflow", "settings-file-spill"])
+async def test_shared_queue_backend_roundtrips_oversized_payload_with_spill(
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    """SharedQueueBackend round-trips payloads exceeding 8192 bytes across enqueue, dequeue, ack, and get_task."""
+    ring_name = f"vtb-test-shm-big-{uuid.uuid4().hex[:8]}"
+    spill_dir = str(tmp_path / "spill") if mode == "settings-file-spill" else None
+    config: QueueConfig | QueueBackendSettings
+    if mode == "url-shm-overflow":
+        config = QueueConfig(
+            backend_url=f"shm://{ring_name}?capacity=16&slot_bytes=256",
+            consumer_name="shm-big-worker",
+        )
+    else:
+        config = QueueBackendSettings(
+            kind="shm",
+            dsn=f"shm://{ring_name}",
+            consumer_name="shm-big-worker",
+            capacity=16,
+            slot_bytes=256,
+            spill_dir=spill_dir,
+        )
+
+    built = build_backend(config)
+    assert isinstance(built, SharedQueueBackend)
+    large_blob = "X" * 32_768
+    large_result = "R" * 16_384
+
+    try:
+        assert built.capacity == 16
+        assert built.slot_bytes == 256
+        assert built.spill_dir == spill_dir
+
+        envelope = TaskEnvelope(
+            task_id="shm-oversized-1",
+            task_name="jobs.process_blob",
+            lane="io",
+            kwargs={"blob": large_blob},
+            metadata={"payload_bytes": len(large_blob)},
+        )
+        await built.enqueue(envelope)
+
+        queued_rec = await built.get_task("shm-oversized-1")
+        assert queued_rec is not None
+        assert queued_rec.envelope is not None
+        assert queued_rec.envelope.kwargs["blob"] == large_blob
+        assert queued_rec.metadata["payload_bytes"] == 32_768
+
+        claimed = await built.dequeue(["io"], batch_size=1)
+        assert len(claimed) == 1
+        assert claimed[0].task_id == "shm-oversized-1"
+        assert claimed[0].kwargs["blob"] == large_blob
+        assert claimed[0].receipt_handle is not None
+
+        built.store_result(
+            TaskResultRecord(
+                task_id="shm-oversized-1",
+                status="completed",
+                result=large_result,
+                completed_at=time.time(),
+            )
+        )
+        assert await built.ack(claimed[0]) is True
+
+        completed_rec = await built.get_task("shm-oversized-1")
+        assert completed_rec is not None
+        assert completed_rec.status == "completed"
+        assert completed_rec.result == large_result
+
+        await built.close()
+        reopened = built.ring
+        assert reopened.capacity == 16
+        assert reopened.slot_bytes == 256
+        assert reopened.spill_dir == spill_dir
+    finally:
+        await built.close()
+        built.unlink()

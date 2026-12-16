@@ -214,6 +214,73 @@ async fn pubsub_broker_forwards_shm_lease_table_channel_frames_to_subscribers() 
         .expect("forwarder join");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn pubsub_broker_forwards_shm_overflow_channel_frames_to_subscribers() {
+    use tokio_util::sync::CancellationToken;
+    use vertebra_core::bridge::SHM_PUBSUB_CHANNEL;
+    use vertebra_core::broker::{CHAN_MAX_PAYLOAD_BYTES, ShmLeaseTable};
+    use vertebra_core::ipc::{decode_shm_pubsub_channel_frame, encode_shm_pubsub_channel_frame};
+    use vertebra_core::shm::ShmRegion;
+
+    let size = ShmLeaseTable::required_size_with_statements(4, 2, 16);
+    let region = ShmRegion::create(size).expect("shm region");
+    let lease_table =
+        Arc::new(ShmLeaseTable::init_in_region_with_statements(region, 4, 2, 16).unwrap());
+
+    let sse_hub = Arc::new(SseHub::new(32, Duration::from_secs(30)));
+    let broker = Arc::new(PubSubBroker::new(0, 32, Some(Arc::clone(&sse_hub)), None));
+
+    let mut raw_rx = broker.subscribe_raw("orders");
+    let sse_resp = sse_hub
+        .try_subscribe_response_with_guard("orders", None, None)
+        .expect("subscribe");
+    let shutdown = CancellationToken::new();
+    let forwarder = broker.spawn_shm_channel_forwarder(Arc::clone(&lease_table), shutdown.clone());
+
+    let large_json = format!("{{\"id\":99,\"blob\":\"{}\"}}", "x".repeat(4096));
+    let frame = encode_shm_pubsub_channel_frame("orders", large_json.as_bytes(), Some("ovf-1"))
+        .expect("encode overflow frame");
+    assert!(frame.len() <= CHAN_MAX_PAYLOAD_BYTES);
+
+    let dup_frame = encode_shm_pubsub_channel_frame("orders", large_json.as_bytes(), Some("ovf-1"))
+        .expect("encode duplicate overflow frame");
+
+    assert!(lease_table.publish_channel(SHM_PUBSUB_CHANNEL, &frame, 1, None));
+    assert!(lease_table.publish_channel(SHM_PUBSUB_CHANNEL, &dup_frame, 2, None));
+
+    let msg = tokio::time::timeout(Duration::from_secs(2), raw_rx.recv())
+        .await
+        .expect("timed out waiting for forwarded overflow frame")
+        .unwrap();
+    assert_eq!(msg.as_ref(), large_json.as_bytes());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), raw_rx.recv())
+            .await
+            .is_err()
+    );
+
+    let mut body = sse_resp.into_body();
+    let sse_frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+        .await
+        .expect("timed out waiting for forwarded overflow SSE frame")
+        .expect("sse frame")
+        .expect("infallible")
+        .into_data()
+        .expect("data");
+    let expected_sse = format!("id: 1\r\nevent: orders\r\ndata: {large_json}\r\n\r\n");
+    assert_eq!(sse_frame.as_ref(), expected_sse.as_bytes());
+
+    assert_eq!(decode_shm_pubsub_channel_frame(&frame), None);
+    assert_eq!(decode_shm_pubsub_channel_frame(&dup_frame), None);
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), forwarder)
+        .await
+        .expect("forwarder shutdown timeout")
+        .expect("forwarder join");
+}
+
 #[tokio::test]
 async fn private_topics_skip_pattern_and_sse_fanout() {
     use tokio::sync::broadcast::error::TryRecvError;

@@ -9,6 +9,7 @@ import os
 import secrets
 import sys
 import threading
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast, overload
 from urllib.parse import urlparse
 
@@ -157,15 +158,51 @@ BROKER_NAME_ENV: Final = "VERTEBRA_BROKER_SHM_NAME"
 """Environment variable naming the shared-memory broker segment a process tree shares."""
 
 
+class _RegistryPoolRoute:
+    """Primary and read-replica routing state for a registered database pool."""
+
+    __slots__ = ("cursor", "primary_alias", "primary_config", "replica_aliases", "replica_configs", "replica_order")
+
+    def __init__(
+        self,
+        primary_alias: str,
+        primary_config: AnyDatabaseConfig | BaseDatabaseConfig,
+        replica_aliases: dict[str, str],
+        replica_configs: dict[str, AnyDatabaseConfig | BaseDatabaseConfig],
+        replica_order: tuple[str, ...],
+    ) -> None:
+        self.primary_alias = primary_alias
+        self.primary_config = primary_config
+        self.replica_aliases = replica_aliases
+        self.replica_configs = replica_configs
+        self.replica_order = replica_order
+        self.cursor = 0
+
+
+def _config_url_hint(
+    raw: AnyDatabaseConfig | BaseDatabaseConfig | str,
+    cfg: AnyDatabaseConfig | BaseDatabaseConfig,
+) -> str:
+    """Extract a stable URL or DSN hint from raw pool input or its parsed config."""
+    if isinstance(raw, str):
+        return raw
+    url = getattr(cfg, "url", None)
+    if url:
+        return str(url)
+    return str(getattr(cfg, "effective_direct_dsn", "") or "")
+
+
 class DatabaseRegistry:
     """Named registry of configured database, cache, analytics, and cloud dialer instances."""
 
     __slots__ = (
         "_broker",
+        "_broker_host",
         "_configs",
         "_drivers",
         "_key_locks",
         "_lock",
+        "_pool_routes",
         "_shared_async_drivers",
         "_shared_dialers",
         "_shared_sync_drivers",
@@ -176,10 +213,23 @@ class DatabaseRegistry:
     _DEFAULT_BROKER: ClassVar[Any] = None
     _CLASS_LOCK: ClassVar[threading.RLock] = threading.RLock()
 
-    def __init__(self, *, broker: Any = None) -> None:
+    def __init__(self, *, broker: Any = None, broker_host: Any = None) -> None:
+        resolved_host = broker_host
+        resolved_broker = broker
+        if (
+            resolved_broker is not None
+            and resolved_host is None
+            and hasattr(resolved_broker, "open_multi_url_pool")
+            and hasattr(resolved_broker, "transport")
+        ):
+            resolved_host = resolved_broker
+            resolved_broker = resolved_broker.transport
+        elif resolved_broker is None and resolved_host is not None and hasattr(resolved_host, "transport"):
+            resolved_broker = resolved_host.transport
         self._configs: dict[str, AnyDatabaseConfig | BaseDatabaseConfig] = {}
         self._drivers: dict[str, AnyDatabaseDriver] = {}
         self._sync_drivers: dict[str, AnySyncDatabaseDriver] = {}
+        self._pool_routes: dict[str, _RegistryPoolRoute] = {}
         self._shared_sync_drivers: dict[tuple[Any, ...], AnySyncDatabaseDriver] = {}
         self._shared_async_drivers: dict[tuple[Any, ...], AnyDatabaseDriver] = {}
         self._shared_dialers: dict[
@@ -187,8 +237,19 @@ class DatabaseRegistry:
             SyncCloudSQLDialer | AsyncCloudSQLDialer | SyncAlloyDBDialer | AsyncAlloyDBDialer,
         ] = {}
         self._key_locks: dict[tuple[Any, ...], threading.Lock] = {}
-        self._broker = broker
+        self._broker = resolved_broker
+        self._broker_host = resolved_host
         self._lock = threading.RLock()
+
+    @property
+    def broker(self) -> Any:
+        """Return the broker transport or native LeaseBroker attached to this registry."""
+        return self._broker
+
+    @property
+    def broker_host(self) -> Any:
+        """Return the optional BrokerHost attached to this registry."""
+        return self._broker_host
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -262,10 +323,120 @@ class DatabaseRegistry:
         """Register a database alias from a typed config or URL."""
         config = self.parse_url(config_or_url) if isinstance(config_or_url, str) else config_or_url
         with self._lock:
+            previous_route = self._pool_routes.pop(name, None)
+            if previous_route is not None:
+                for alias in previous_route.replica_aliases.values():
+                    self._configs.pop(alias, None)
+                    self._drivers.pop(alias, None)
+                    self._sync_drivers.pop(alias, None)
             self._configs[name] = config
             self._drivers.pop(name, None)
             self._sync_drivers.pop(name, None)
         return config
+
+    def register_pool(
+        self,
+        name: str,
+        primary: AnyDatabaseConfig | BaseDatabaseConfig | str,
+        *,
+        replicas: Mapping[str, AnyDatabaseConfig | BaseDatabaseConfig | str]
+        | Sequence[AnyDatabaseConfig | BaseDatabaseConfig | str] = (),
+    ) -> None:
+        """Register a primary database pool and optional named read replicas under ``name``."""
+        if not name:
+            raise ValueError("Pool name must not be empty")
+        primary_cfg = self.parse_url(primary) if isinstance(primary, str) else primary
+        primary_url = _config_url_hint(primary, primary_cfg)
+
+        if isinstance(replicas, Mapping):
+            raw_replicas = [(str(rname), target) for rname, target in replicas.items()]
+        elif isinstance(replicas, str):
+            raw_replicas = [("0", replicas)]
+        else:
+            raw_replicas = [(str(idx), target) for idx, target in enumerate(replicas)]
+
+        replica_aliases: dict[str, str] = {}
+        replica_configs: dict[str, AnyDatabaseConfig | BaseDatabaseConfig] = {}
+        replica_urls: dict[str, str] = {}
+        replica_order: list[str] = []
+        for replica_name, target in raw_replicas:
+            if not replica_name:
+                raise ValueError("Replica name must not be empty")
+            if replica_name in replica_aliases:
+                raise ValueError(f"Duplicate replica name {replica_name!r} for pool {name!r}")
+            rcfg = self.parse_url(target) if isinstance(target, str) else target
+            alias = f"{name}:replica:{replica_name}"
+            replica_aliases[replica_name] = alias
+            replica_configs[replica_name] = rcfg
+            replica_urls[replica_name] = _config_url_hint(target, rcfg)
+            replica_order.append(replica_name)
+
+        with self._lock:
+            previous_route = self._pool_routes.pop(name, None)
+            if previous_route is not None:
+                for old_alias in previous_route.replica_aliases.values():
+                    self._configs.pop(old_alias, None)
+                    self._drivers.pop(old_alias, None)
+                    self._sync_drivers.pop(old_alias, None)
+            self._configs[name] = primary_cfg
+            self._drivers.pop(name, None)
+            self._sync_drivers.pop(name, None)
+            for replica_name in replica_order:
+                alias = replica_aliases[replica_name]
+                self._configs[alias] = replica_configs[replica_name]
+                self._drivers.pop(alias, None)
+                self._sync_drivers.pop(alias, None)
+            self._pool_routes[name] = _RegistryPoolRoute(
+                primary_alias=name,
+                primary_config=primary_cfg,
+                replica_aliases=replica_aliases,
+                replica_configs=replica_configs,
+                replica_order=tuple(replica_order),
+            )
+            broker = self._broker
+
+        register_routes = getattr(broker, "register_pool_routes", None)
+        if callable(register_routes):
+            register_routes(name, primary_url=primary_url, replica_urls=replica_urls)
+
+    def resolve_pool_route(
+        self,
+        name: str = "default",
+        *,
+        role: Literal["primary", "read"] = "primary",
+        replica_name: str | None = None,
+    ) -> str:
+        """Resolve the target alias for ``name`` given ``role`` and optional ``replica_name``."""
+        if role not in ("primary", "read"):
+            msg = f"Unsupported pool role: {role!r}"
+            raise ValueError(msg)
+        with self._lock:
+            route = self._pool_routes.get(name)
+            if route is None and name not in self._configs:
+                msg = f"Database alias {name!r} is not registered"
+                raise KeyError(msg)
+            broker = self._broker
+            resolve_bind_key = getattr(broker, "resolve_route_bind_key", None)
+            if replica_name is not None:
+                if route is None or replica_name not in route.replica_aliases:
+                    msg = f"Unknown replica {replica_name!r} for pool {name!r}"
+                    raise KeyError(msg)
+                if callable(resolve_bind_key):
+                    return str(resolve_bind_key(name, role=role, replica_name=replica_name))
+                return route.replica_aliases[replica_name]
+            if role == "primary":
+                if callable(resolve_bind_key) and route is not None:
+                    return str(resolve_bind_key(name, role="primary"))
+                return name
+            if route is not None and route.replica_order:
+                if callable(resolve_bind_key):
+                    return str(resolve_bind_key(name, role="read"))
+                selected = route.replica_order[route.cursor % len(route.replica_order)]
+                route.cursor += 1
+                return route.replica_aliases[selected]
+            if callable(resolve_bind_key) and route is not None:
+                return str(resolve_bind_key(name, role="read"))
+            return name
 
     def get_config(self, name: str = "default") -> AnyDatabaseConfig | BaseDatabaseConfig:
         """Retrieve a registered configuration by alias."""
@@ -275,24 +446,46 @@ class DatabaseRegistry:
                 raise KeyError(msg)
             return self._configs[name]
 
-    def get_driver(self, name: str = "default") -> AnyDatabaseDriver:
-        """Lazily instantiate and return the asynchronous driver for the given alias."""
+    def get_driver(
+        self,
+        name: str = "default",
+        *,
+        role: Literal["primary", "read"] = "primary",
+        replica_name: str | None = None,
+    ) -> AnyDatabaseDriver:
+        """Lazily instantiate and return the asynchronous driver for the given alias or pool route."""
         with self._lock:
-            if name in self._drivers:
-                return self._drivers[name]
-            config = self.get_config(name)
+            target = (
+                name
+                if role == "primary" and replica_name is None
+                else self.resolve_pool_route(name, role=role, replica_name=replica_name)
+            )
+            if target in self._drivers:
+                return self._drivers[target]
+            config = self.get_config(target)
             driver = self._build_async_driver(config)
-            self._drivers[name] = driver
+            self._drivers[target] = driver
             return driver
 
-    def get_sync_driver(self, name: str = "default") -> AnySyncDatabaseDriver:
-        """Lazily instantiate and return the synchronous driver for the given alias."""
+    def get_sync_driver(
+        self,
+        name: str = "default",
+        *,
+        role: Literal["primary", "read"] = "primary",
+        replica_name: str | None = None,
+    ) -> AnySyncDatabaseDriver:
+        """Lazily instantiate and return the synchronous driver for the given alias or pool route."""
         with self._lock:
-            if name in self._sync_drivers:
-                return self._sync_drivers[name]
-            config = self.get_config(name)
+            target = (
+                name
+                if role == "primary" and replica_name is None
+                else self.resolve_pool_route(name, role=role, replica_name=replica_name)
+            )
+            if target in self._sync_drivers:
+                return self._sync_drivers[target]
+            config = self.get_config(target)
             driver = self._build_sync_driver(config)
-            self._sync_drivers[name] = driver
+            self._sync_drivers[target] = driver
             return driver
 
     async def aclose(self) -> None:

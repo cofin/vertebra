@@ -486,8 +486,8 @@ def test_sync_oracle_queue_store_writes_and_returns_extra_columns() -> None:
     )
     insert_sql, insert_params = drv.executed[-1]
     assert insert_sql.startswith("INSERT INTO billing.jobs (job_id, ")
-    assert "updated_at_ms, execution_id, tenant_code) VALUES (" in insert_sql
-    assert insert_sql.endswith(":updated_at_ms, :x0, :x1)")
+    assert "updated_at_ms, execution_id, tenant_code, cancel_requested) VALUES (" in insert_sql
+    assert insert_sql.endswith(":updated_at_ms, :x0, :x1, 0)")
     assert insert_params["x0"] == "exec-1"
     assert insert_params["x1"] == "acme"
     assert "dropped" not in insert_params.values()
@@ -601,9 +601,9 @@ def test_sync_oracle_queue_store_cancel_request_flag_and_renew_claims() -> None:
 
 
 def test_sync_oracle_queue_store_renew_claims_without_cancel_request_column() -> None:
-    """Verify renew_claims still reports renewed and missed jobs when no cancel-request column is configured."""
+    """Verify explicit cancel_request_column=None disables request_cancel while renew_claims reports renewed/missed."""
     drv = _FakeSyncOracleDriver()
-    store = SyncOracleQueueStore(cast("Any", drv))
+    store = SyncOracleQueueStore(cast("Any", drv), cancel_request_column=None)
     assert store.cancel_request_column is None
 
     store.ensure_schema()
@@ -618,6 +618,64 @@ def test_sync_oracle_queue_store_renew_claims_without_cancel_request_column() ->
     assert renewal.missed_job_ids == {"ora-n2"}
     assert renewal.cancel_requested_job_ids == frozenset()
     assert drv.executed[-1][0].endswith("RETURNING job_id INTO :out_job_id")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_queue_store_enables_cancel_requested_by_default_and_clears_flag(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify default Oracle queue stores enable cancel_requested, clear it on lifecycle writes, and allow custom names."""
+    driver_cls: Any = {"sync": _FakeSyncOracleDriver, "async": _FakeAsyncOracleDriver}[mode]
+    store_cls: Any = {"sync": SyncOracleQueueStore, "async": AsyncOracleQueueStore}[mode]
+    protocol_cls = SyncQueueCancelRequestCapable if mode == "sync" else AsyncQueueCancelRequestCapable
+
+    drv = driver_cls()
+    store = store_cls(cast("Any", drv), table_name="billing.jobs")
+    cancel_capable: object = store
+    assert isinstance(cancel_capable, protocol_cls)
+    assert store.cancel_request_column == "cancel_requested"
+
+    await settle(mode, store.ensure_schema())
+    ddl_sql = "\n".join(call[0] for call in drv.executed)
+    assert "cancel_requested NUMBER(1) DEFAULT 0 NOT NULL" in ddl_sql
+    assert "ALTER TABLE billing.jobs ADD (cancel_requested NUMBER(1) DEFAULT 0 NOT NULL)" in ddl_sql
+
+    drv.select_rows = [
+        {
+            "JOB_ID": "ora-d1",
+            "QUEUE": "exports",
+            "TASK_NAME": "tasks.export",
+            "PAYLOAD": b"{}",
+            "ATTEMPT": 1,
+            "MAX_ATTEMPTS": 3,
+            "STATUS": "ready",
+            "LEASE_UNTIL_MS": 0,
+            "WORKER_ID": "ora-w1",
+        }
+    ]
+    await settle(mode, store.claim(["exports"], worker_id="ora-w1"))
+    assert any("cancel_requested = 0" in sql for sql, _ in drv.executed if sql.startswith("UPDATE billing.jobs"))
+
+    assert await settle(mode, store.ack("ora-d1", attempt=1, worker_id="ora-w1")) is True
+    assert "cancel_requested = 0" in drv.executed[-1][0]
+
+    assert await settle(mode, store.release("ora-d1", attempt=1, worker_id="ora-w1")) is True
+    assert "cancel_requested = 0" in drv.executed[-1][0]
+
+    assert (
+        await settle(mode, store.nack("ora-d1", attempt=1, error="boom", retry_delay_s=2.0, worker_id="ora-w1")) is True
+    )
+    assert "cancel_requested = 0" in drv.executed[-1][0]
+
+    assert await settle(mode, store.reap_stale()) == 1
+    assert "cancel_requested = 0" in drv.executed[-1][0]
+
+    custom_drv = driver_cls()
+    custom_store = store_cls(cast("Any", custom_drv), table_name="billing.jobs", cancel_request_column="stop_flag")
+    assert custom_store.cancel_request_column == "stop_flag"
+    assert await settle(mode, custom_store.request_cancel("ora-d1")) is True
+    assert custom_drv.executed[-1][0].startswith("UPDATE billing.jobs SET stop_flag = 1")
 
 
 @pytest.mark.anyio
@@ -663,3 +721,88 @@ async def test_async_oracle_queue_store_extra_columns_and_cancel_request() -> No
     assert drv.executed[-1][0].endswith("RETURNING job_id, cancel_requested INTO :out_job_id, :out_cancel")
 
     assert await store.renew_claims([], worker_id="ora-w1", lease_seconds=30.0) == QueueHeartbeatResult()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_queue_store_persists_and_decodes_metadata(mode: Literal["sync", "async"]) -> None:
+    """Verify Oracle queue stores persist metadata CLOB, default NULL to {}, and overlay extra columns."""
+    driver_cls: Any = {"sync": _FakeSyncOracleDriver, "async": _FakeAsyncOracleDriver}[mode]
+    store_cls: Any = {"sync": SyncOracleQueueStore, "async": AsyncOracleQueueStore}[mode]
+
+    drv = driver_cls()
+    store = store_cls(
+        cast("Any", drv),
+        table_name="billing.jobs",
+        extra_columns=(QueueExtraColumn("execution_id"), QueueExtraColumn("tenant_code", source="tenant")),
+    )
+    await settle(mode, store.ensure_schema())
+    assert any("metadata CLOB" in call[0] for call in drv.executed)
+    assert any(call[0] == "ALTER TABLE billing.jobs ADD (metadata CLOB)" for call in drv.executed)
+
+    await settle(
+        mode,
+        store.enqueue(
+            QueueEntry(
+                job_id="ora-meta-1",
+                queue="exports",
+                task_name="tasks.export",
+                payload=b"{}",
+                metadata={"execution_id": "exec-1", "tenant": "acme", "trace": {"id": 42}},
+            )
+        ),
+    )
+    _, insert_params = drv.executed[-1]
+    assert insert_params["metadata"] == '{"execution_id":"exec-1","tenant":"acme","trace":{"id":42}}'
+    assert insert_params["x0"] == "exec-1"
+    assert insert_params["x1"] == "acme"
+
+    await settle(
+        mode,
+        store.enqueue(QueueEntry(job_id="ora-meta-2", queue="exports", task_name="tasks.export", payload=b"{}")),
+    )
+    assert drv.executed[-1][1]["metadata"] is None
+
+    drv.select_rows = [
+        {
+            "JOB_ID": "ora-meta-1",
+            "QUEUE": "exports",
+            "TASK_NAME": "tasks.export",
+            "PAYLOAD": b"{}",
+            "ATTEMPT": 1,
+            "MAX_ATTEMPTS": 3,
+            "STATUS": "ready",
+            "LEASE_UNTIL_MS": 0,
+            "HEADERS": None,
+            "METADATA": '{"execution_id":"stale","trace":{"id":42},"flags":["a","b"]}',
+            "EXECUTION_ID": "exec-override",
+            "TENANT_CODE": "acme",
+        }
+    ]
+    fetched = await settle(mode, store.get_entry("ora-meta-1"))
+    assert fetched is not None
+    assert fetched.metadata == {
+        "execution_id": "exec-override",
+        "tenant": "acme",
+        "trace": {"id": 42},
+        "flags": ["a", "b"],
+    }
+
+    plain_store = store_cls(cast("Any", drv), table_name="billing.jobs")
+    drv.select_rows = [
+        {
+            "JOB_ID": "ora-meta-2",
+            "QUEUE": "exports",
+            "TASK_NAME": "tasks.export",
+            "PAYLOAD": b"{}",
+            "ATTEMPT": 1,
+            "MAX_ATTEMPTS": 3,
+            "STATUS": "ready",
+            "LEASE_UNTIL_MS": 0,
+            "HEADERS": None,
+            "METADATA": None,
+        }
+    ]
+    null_entry = await settle(mode, plain_store.get_entry("ora-meta-2"))
+    assert null_entry is not None
+    assert null_entry.metadata == {}

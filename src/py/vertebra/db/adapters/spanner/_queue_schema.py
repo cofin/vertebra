@@ -26,6 +26,7 @@ SPANNER_QUEUE_STORE_DDL_GOOGLESQL: Final[tuple[str, ...]] = (
         idempotency_key STRING(256),
         traceparent STRING(256),
         headers STRING(MAX),
+        metadata STRING(MAX),
         last_error STRING(MAX),
         priority INT64,
         expires_at_ms INT64,
@@ -34,6 +35,7 @@ SPANNER_QUEUE_STORE_DDL_GOOGLESQL: Final[tuple[str, ...]] = (
         heartbeat_at_ms INT64,
         result STRING(MAX),
         error STRING(MAX),
+        cancel_requested BOOL NOT NULL DEFAULT (FALSE),
         expires_at TIMESTAMP
     ) PRIMARY KEY (shard_id, task_id),
     ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))
@@ -52,6 +54,7 @@ SPANNER_QUEUE_STORE_DDL_GOOGLESQL: Final[tuple[str, ...]] = (
         idempotency_key,
         traceparent,
         headers,
+        metadata,
         last_error,
         priority,
         expires_at_ms,
@@ -59,7 +62,8 @@ SPANNER_QUEUE_STORE_DDL_GOOGLESQL: Final[tuple[str, ...]] = (
         worker_id,
         heartbeat_at_ms,
         result,
-        error
+        error,
+        cancel_requested
     )
     """,
     """
@@ -115,6 +119,7 @@ SPANNER_QUEUE_STORE_DDL_SPANGRES: Final[tuple[str, ...]] = (
         idempotency_key VARCHAR(256),
         traceparent VARCHAR(256),
         headers TEXT,
+        metadata TEXT,
         last_error TEXT,
         priority BIGINT,
         expires_at_ms BIGINT,
@@ -123,6 +128,7 @@ SPANNER_QUEUE_STORE_DDL_SPANGRES: Final[tuple[str, ...]] = (
         heartbeat_at_ms BIGINT,
         result TEXT,
         error TEXT,
+        cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
         expires_at TIMESTAMPTZ,
         PRIMARY KEY (shard_id, task_id)
     ) TTL INTERVAL '0 days' ON expires_at
@@ -141,6 +147,7 @@ SPANNER_QUEUE_STORE_DDL_SPANGRES: Final[tuple[str, ...]] = (
         idempotency_key,
         traceparent,
         headers,
+        metadata,
         last_error,
         priority,
         expires_at_ms,
@@ -148,7 +155,8 @@ SPANNER_QUEUE_STORE_DDL_SPANGRES: Final[tuple[str, ...]] = (
         worker_id,
         heartbeat_at_ms,
         result,
-        error
+        error,
+        cancel_requested
     )
     WHERE status IS NOT NULL
     """,

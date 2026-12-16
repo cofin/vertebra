@@ -18,6 +18,8 @@ class BrokerEngineDiscovery:
         "vertebra._mssql",
         "vertebra._duckdb",
         "vertebra._sqlite",
+        "vertebra._db2",
+        "vertebra._sybase",
     )
 
     @classmethod

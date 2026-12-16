@@ -1,8 +1,8 @@
 use super::ShmLeaseTable;
 use crate::broker::{
-    BrokerError, LeaseTableStats, MAX_POOL_PARTITIONS, NO_PARTITION, ReclaimedLease, ReleaseKind,
-    SLOT_STATE_CLAIMING, SLOT_STATE_OVERFLOW, SLOT_STATE_PRIMARY, SLOT_STATE_QUARANTINED,
-    SLOT_STATE_RECLAIMING, pack_state_pid, unpack_state_pid,
+    BrokerError, LeaseTableStats, NO_PARTITION, ReclaimedLease, ReleaseKind, SLOT_STATE_CLAIMING,
+    SLOT_STATE_OVERFLOW, SLOT_STATE_PRIMARY, SLOT_STATE_QUARANTINED, SLOT_STATE_RECLAIMING,
+    pack_state_pid, unpack_state_pid,
 };
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -113,8 +113,8 @@ impl ShmLeaseTable {
             let hdr = self.header();
             hdr.total_quarantined.fetch_add(1, Ordering::Relaxed);
             let part_id = slot.partition_id.load(Ordering::Acquire);
-            if part_id < MAX_POOL_PARTITIONS as u32 {
-                let entry = &hdr.partitions[part_id as usize];
+            if part_id < hdr.max_partitions {
+                let entry = &self.partitions_slice()[part_id as usize];
                 entry.quarantined.fetch_add(1, Ordering::AcqRel);
                 entry.total_quarantined.fetch_add(1, Ordering::Relaxed);
             }
@@ -240,8 +240,8 @@ impl ShmLeaseTable {
                     }
                     let next_gen = slot.generation.fetch_add(1, Ordering::AcqRel) + 1;
                     let part = slot.partition_id.load(Ordering::Acquire);
-                    let pool_id = if part < MAX_POOL_PARTITIONS as u32 {
-                        let entry = &hdr.partitions[part as usize];
+                    let pool_id = if part < hdr.max_partitions {
+                        let entry = &self.partitions_slice()[part as usize];
                         entry.quarantined.fetch_add(1, Ordering::AcqRel);
                         entry.total_quarantined.fetch_add(1, Ordering::Relaxed);
                         entry.total_reclaimed.fetch_add(1, Ordering::Relaxed);
@@ -278,8 +278,8 @@ impl ShmLeaseTable {
                 {
                     let next_gen = slot.generation.fetch_add(1, Ordering::AcqRel) + 1;
                     let part = slot.partition_id.load(Ordering::Acquire);
-                    let pool_id = if part < MAX_POOL_PARTITIONS as u32 {
-                        let entry = &hdr.partitions[part as usize];
+                    let pool_id = if part < hdr.max_partitions {
+                        let entry = &self.partitions_slice()[part as usize];
                         entry.quarantined.fetch_add(1, Ordering::AcqRel);
                         entry.total_quarantined.fetch_add(1, Ordering::Relaxed);
                         entry.total_reclaimed.fetch_add(1, Ordering::Relaxed);
@@ -348,8 +348,8 @@ impl ShmLeaseTable {
                         .compare_exchange(reaper_raw, 0, Ordering::AcqRel, Ordering::Acquire)
                         .expect("exclusive SLOT_STATE_RECLAIMING ownership in reclaim_worker");
                     hdr.active_leases.0.fetch_sub(1, Ordering::SeqCst);
-                    if part_id < MAX_POOL_PARTITIONS as u32 {
-                        let entry = &hdr.partitions[part_id as usize];
+                    if part_id < hdr.max_partitions {
+                        let entry = &self.partitions_slice()[part_id as usize];
                         entry.active_leases.fetch_sub(1, Ordering::SeqCst);
                         entry.total_reclaimed.fetch_add(1, Ordering::Relaxed);
                     }

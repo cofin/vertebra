@@ -15,7 +15,15 @@ pub const PUBSUB_STREAM_ID: u64 = u64::MAX - 1;
 /// Largest encoded `PUBSUB_STREAM_ID` message; ingress readers drop larger reassembled messages.
 pub const MAX_PUBSUB_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Why [`encode_pubsub_message`] refused a publication.
+/// Magic header identifying an out-of-line SHM pub/sub channel overflow pointer frame.
+///
+/// The leading `[0xFF, 0xFF]` matches a `topic_len == u16::MAX` inline frame, which cannot
+/// fit inside [`crate::broker::CHAN_MAX_PAYLOAD_BYTES`] (`256` bytes), keeping `topic=""`
+/// (`[0x00, 0x00]`) and all valid inline frames unambiguous.
+pub const SHM_PUBSUB_OVERFLOW_MAGIC: &[u8] = b"\xff\xffVPSO";
+const SHM_PUBSUB_OVERFLOW_HEADER_BYTES: usize = SHM_PUBSUB_OVERFLOW_MAGIC.len() + 4 + 2;
+
+/// Why [`encode_pubsub_message`] or [`encode_shm_pubsub_channel_frame`] refused a publication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PubSubMessageError {
     /// The topic or idempotency key is longer than `u16::MAX` bytes.
@@ -29,6 +37,9 @@ pub enum PubSubMessageError {
         /// Transport limit the message exceeded.
         max: usize,
     },
+    /// Creating the one-shot shared-memory overflow segment failed.
+    #[error("pubsub overflow shared-memory allocation failed")]
+    OverflowFailed,
 }
 
 /// Encode `[topic_len: u16 LE][key_len: u16 LE][topic][key][payload]` for a pub/sub transport.
@@ -84,6 +95,116 @@ pub fn decode_pubsub_message(raw: &[u8]) -> Option<(&str, &[u8], Option<&str>)> 
         Some(std::str::from_utf8(key_bytes).ok()?)
     };
     Some((topic, &raw[key_end..], key))
+}
+
+/// Encode a pub/sub message for the shared-memory broker channel (`<= 256` B inline or overflow).
+///
+/// Messages whose encoded length fits in [`crate::broker::CHAN_MAX_PAYLOAD_BYTES`] are returned
+/// inline with zero overflow shared-memory allocation. Larger payloads up to
+/// [`MAX_PUBSUB_MESSAGE_BYTES`] are written into a one-shot overflow region via
+/// [`crate::shm::ShmRegion::create_overflow_region`] and referenced by a compact pointer frame.
+pub fn encode_shm_pubsub_channel_frame(
+    topic: &str,
+    payload: &[u8],
+    idempotency_key: Option<&str>,
+) -> Result<Vec<u8>, PubSubMessageError> {
+    let encoded = encode_pubsub_message(topic, payload, idempotency_key, MAX_PUBSUB_MESSAGE_BYTES)?;
+    if encoded.len() <= crate::broker::CHAN_MAX_PAYLOAD_BYTES {
+        return Ok(encoded);
+    }
+
+    #[cfg(unix)]
+    {
+        let (name, mut region) = crate::shm::ShmRegion::create_overflow_region("ps", encoded.len())
+            .map_err(|_| PubSubMessageError::OverflowFailed)?;
+        let name_bytes = name.as_bytes();
+        let frame_len = SHM_PUBSUB_OVERFLOW_HEADER_BYTES.saturating_add(name_bytes.len());
+        if name_bytes.is_empty()
+            || name_bytes.len() > u16::MAX as usize
+            || frame_len > crate::broker::CHAN_MAX_PAYLOAD_BYTES
+            || encoded.len() > u32::MAX as usize
+        {
+            let _ = crate::shm::shm_unlink_named(&name);
+            return Err(PubSubMessageError::TooLarge {
+                len: frame_len,
+                max: crate::broker::CHAN_MAX_PAYLOAD_BYTES,
+            });
+        }
+        // SAFETY: `region` was just created exclusively with at least `encoded.len()` bytes.
+        unsafe {
+            region.as_mut_slice()[..encoded.len()].copy_from_slice(&encoded);
+        }
+        let mut frame = Vec::with_capacity(frame_len);
+        frame.extend_from_slice(SHM_PUBSUB_OVERFLOW_MAGIC);
+        frame.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        frame.extend_from_slice(name_bytes);
+        Ok(frame)
+    }
+
+    #[cfg(not(unix))]
+    {
+        Err(PubSubMessageError::TooLarge {
+            len: encoded.len(),
+            max: crate::broker::CHAN_MAX_PAYLOAD_BYTES,
+        })
+    }
+}
+
+fn parse_shm_pubsub_overflow_frame(raw: &[u8]) -> Option<(usize, &str)> {
+    if !raw.starts_with(SHM_PUBSUB_OVERFLOW_MAGIC) || raw.len() < SHM_PUBSUB_OVERFLOW_HEADER_BYTES {
+        return None;
+    }
+    let magic_len = SHM_PUBSUB_OVERFLOW_MAGIC.len();
+    let len = u32::from_le_bytes(raw[magic_len..magic_len + 4].try_into().ok()?) as usize;
+    let name_len = u16::from_le_bytes(raw[magic_len + 4..magic_len + 6].try_into().ok()?) as usize;
+    if len == 0 || len > MAX_PUBSUB_MESSAGE_BYTES || name_len == 0 {
+        return None;
+    }
+    if raw.len() != SHM_PUBSUB_OVERFLOW_HEADER_BYTES.saturating_add(name_len) {
+        return None;
+    }
+    let name = std::str::from_utf8(&raw[SHM_PUBSUB_OVERFLOW_HEADER_BYTES..]).ok()?;
+    Some((len, name))
+}
+
+/// Decode either an inline or overflow SHM pub/sub channel frame into `(topic, payload, key)`.
+///
+/// Overflow segments are unlinked immediately after opening so one-shot backing regions are not
+/// leaked even if the payload fails validation.
+pub fn decode_shm_pubsub_channel_frame(raw: &[u8]) -> Option<(String, Vec<u8>, Option<String>)> {
+    if raw.starts_with(SHM_PUBSUB_OVERFLOW_MAGIC) {
+        #[cfg(unix)]
+        {
+            let (len, name) = parse_shm_pubsub_overflow_frame(raw)?;
+            let region_res = crate::shm::ShmRegion::open_named(name, len);
+            let _ = crate::shm::shm_unlink_named(name);
+            let region = region_res.ok()?;
+            // SAFETY: `open_named` mapped at least `len` bytes for the overflow region.
+            let bytes = unsafe { &region.as_slice()[..len] };
+            let (topic, payload, key) = decode_pubsub_message(bytes)?;
+            return Some((topic.to_owned(), payload.to_vec(), key.map(str::to_owned)));
+        }
+        #[cfg(not(unix))]
+        {
+            return None;
+        }
+    }
+
+    let (topic, payload, key) = decode_pubsub_message(raw)?;
+    Some((topic.to_owned(), payload.to_vec(), key.map(str::to_owned)))
+}
+
+/// Unlink a one-shot overflow SHM segment referenced by a channel frame after a failed publish.
+///
+/// No-op for inline frames or malformed slices.
+pub fn unlink_shm_pubsub_overflow_frame(raw: &[u8]) {
+    #[cfg(unix)]
+    if let Some((_, name)) = parse_shm_pubsub_overflow_frame(raw) {
+        let _ = crate::shm::shm_unlink_named(name);
+    }
+    #[cfg(not(unix))]
+    let _ = raw;
 }
 
 #[cfg(test)]
@@ -150,5 +271,101 @@ mod tests {
         for raw in malformed {
             assert_eq!(decode_pubsub_message(raw), None);
         }
+    }
+
+    #[test]
+    fn shm_pubsub_channel_frame_preserves_inline_fast_path_up_to_256_bytes() {
+        let exact_inline_payload = vec![b'z'; crate::broker::CHAN_MAX_PAYLOAD_BYTES - 5];
+        let cases: [(&str, &[u8], Option<&str>); 3] = [
+            ("", b"empty-topic", None),
+            ("orders.created", b"{\"id\":1}", Some("k-1")),
+            ("t", &exact_inline_payload, None),
+        ];
+        for (topic, payload, key) in cases {
+            let expected =
+                encode_pubsub_message(topic, payload, key, crate::broker::CHAN_MAX_PAYLOAD_BYTES)
+                    .unwrap();
+            let frame = encode_shm_pubsub_channel_frame(topic, payload, key).unwrap();
+            assert_eq!(frame, expected);
+            assert!(!frame.starts_with(SHM_PUBSUB_OVERFLOW_MAGIC));
+            assert_eq!(
+                decode_shm_pubsub_channel_frame(&frame),
+                Some((topic.to_owned(), payload.to_vec(), key.map(str::to_owned),))
+            );
+            unlink_shm_pubsub_overflow_frame(&frame);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shm_pubsub_channel_frame_overflow_round_trips_and_unlinks_segment() {
+        let boundary_payload: Vec<u8> = (0..(crate::broker::CHAN_MAX_PAYLOAD_BYTES - 4))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let one_kib: Vec<u8> = (0..1024).map(|i| (i % 239) as u8).collect();
+        let sixty_four_kib: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+
+        let cases: [(&str, &[u8], Option<&str>); 3] = [
+            ("t", &boundary_payload, None),
+            ("orders.bulk", &one_kib, Some("idem-1k")),
+            ("", &sixty_four_kib, None),
+        ];
+
+        for (topic, payload, key) in cases {
+            let frame = encode_shm_pubsub_channel_frame(topic, payload, key).unwrap();
+            assert!(frame.len() <= crate::broker::CHAN_MAX_PAYLOAD_BYTES);
+            assert!(frame.starts_with(SHM_PUBSUB_OVERFLOW_MAGIC));
+            let (encoded_len, region_name) = parse_shm_pubsub_overflow_frame(&frame).unwrap();
+            let region_name = region_name.to_owned();
+            assert_eq!(
+                encoded_len,
+                4 + topic.len() + key.map_or(0, str::len) + payload.len()
+            );
+
+            let decoded = decode_shm_pubsub_channel_frame(&frame);
+            assert_eq!(
+                decoded,
+                Some((topic.to_owned(), payload.to_vec(), key.map(str::to_owned),))
+            );
+
+            assert!(crate::shm::ShmRegion::open_named(&region_name, encoded_len).is_err());
+            assert_eq!(decode_shm_pubsub_channel_frame(&frame), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shm_pubsub_channel_frame_unlink_cleans_up_and_rejects_malformed_frames() {
+        let payload = vec![b'p'; 1024];
+        let frame = encode_shm_pubsub_channel_frame("orders", &payload, Some("k")).unwrap();
+        let (encoded_len, name) = parse_shm_pubsub_overflow_frame(&frame).unwrap();
+        let name = name.to_owned();
+        assert!(crate::shm::ShmRegion::open_named(&name, encoded_len).is_ok());
+        unlink_shm_pubsub_overflow_frame(&frame);
+        assert!(crate::shm::ShmRegion::open_named(&name, encoded_len).is_err());
+        assert_eq!(decode_shm_pubsub_channel_frame(&frame), None);
+
+        unlink_shm_pubsub_overflow_frame(&[]);
+        unlink_shm_pubsub_overflow_frame(SHM_PUBSUB_OVERFLOW_MAGIC);
+
+        let too_big = vec![0_u8; MAX_PUBSUB_MESSAGE_BYTES];
+        assert!(matches!(
+            encode_shm_pubsub_channel_frame("t", &too_big, None),
+            Err(PubSubMessageError::TooLarge { .. })
+        ));
+
+        let mut bad_zero_len = Vec::new();
+        bad_zero_len.extend_from_slice(SHM_PUBSUB_OVERFLOW_MAGIC);
+        bad_zero_len.extend_from_slice(&0_u32.to_le_bytes());
+        bad_zero_len.extend_from_slice(&4_u16.to_le_bytes());
+        bad_zero_len.extend_from_slice(b"/bad");
+        assert_eq!(decode_shm_pubsub_channel_frame(&bad_zero_len), None);
+
+        let mut bad_utf8 = Vec::new();
+        bad_utf8.extend_from_slice(SHM_PUBSUB_OVERFLOW_MAGIC);
+        bad_utf8.extend_from_slice(&512_u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&2_u16.to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+        assert_eq!(decode_shm_pubsub_channel_frame(&bad_utf8), None);
     }
 }

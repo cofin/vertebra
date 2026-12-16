@@ -8,11 +8,15 @@ from typing import Any, ClassVar, Literal
 
 import msgspec
 
+from vertebra.db.driver import NotSupportedError
 from vertebra.db.driver.capabilities import (
+    AsyncQueueCancelRequestCapable,
     AsyncQueueStore,
     QueueEntry,
     QueueExtraColumn,
+    QueueHeartbeatResult,
     QueueReservation,
+    SyncQueueCancelRequestCapable,
     SyncQueueStore,
 )
 from vertebra.utils.serializers import decode_json, encode_json
@@ -25,11 +29,13 @@ __all__ = (
     "SqlStatement",
     "normalize_job_ids",
     "parse_headers",
+    "parse_metadata",
     "parse_table_identifier",
     "resolve_companion_table",
     "row_to_queue_entry",
     "row_to_reservation",
     "serialize_headers",
+    "serialize_metadata",
     "to_optional_bytes",
     "to_optional_int",
     "validate_positive_limit",
@@ -58,6 +64,33 @@ def parse_headers(val: Any) -> dict[str, str]:
     return {}
 
 
+def serialize_metadata(metadata: Mapping[str, Any] | None) -> str | None:
+    """Encode dictionary metadata to a JSON string, or ``None`` when empty."""
+    if not metadata:
+        return None
+    return encode_json(dict(metadata))
+
+
+def parse_metadata(val: Any) -> dict[str, Any]:
+    """Decode a raw database metadata value into a string-keyed dictionary."""
+    if val is None:
+        return {}
+    if isinstance(val, Mapping):
+        return {str(k): v for k, v in val.items()}
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        raw = bytes(val)
+        if not raw:
+            return {}
+        parsed = decode_json(raw)
+        return {str(k): v for k, v in parsed.items()} if isinstance(parsed, dict) else {}
+    if isinstance(val, str):
+        if not val:
+            return {}
+        parsed = decode_json(val)
+        return {str(k): v for k, v in parsed.items()} if isinstance(parsed, dict) else {}
+    return {}
+
+
 def to_optional_bytes(val: Any) -> bytes | None:
     """Convert a raw binary or string database value to optional bytes."""
     if val is None:
@@ -72,6 +105,16 @@ def to_optional_bytes(val: Any) -> bytes | None:
 def to_optional_int(val: Any) -> int | None:
     """Convert a raw numeric database value to optional int."""
     return int(val) if val is not None else None
+
+
+def _is_truthy_flag(val: Any) -> bool:
+    if val is None or isinstance(val, bool):
+        return bool(val)
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        return val.strip().lower() not in {"", "0", "false", "f", "no", "n"}
+    return bool(val)
 
 
 def row_to_reservation(row: Mapping[str, Any]) -> QueueReservation:
@@ -133,6 +176,10 @@ def row_to_queue_entry(
     error = row.get("error")
     if error is None:
         error = row.get("last_error")
+    raw_metadata = row.get("metadata") if "metadata" in row else row.get("METADATA")
+    merged_metadata = parse_metadata(raw_metadata)
+    if extra_columns:
+        merged_metadata.update({column.key: row.get(column.name.lower()) for column in extra_columns})
     return QueueEntry(
         job_id=str(row[id_column]),
         queue=str(row["queue"]),
@@ -150,7 +197,7 @@ def row_to_queue_entry(
         heartbeat_at_ms=to_optional_int(row.get("heartbeat_at_ms")),
         result=to_optional_bytes(row.get("result")),
         error=str(error) if error is not None else None,
-        metadata={column.key: row.get(column.name.lower()) for column in extra_columns},
+        metadata=merged_metadata,
     )
 
 
@@ -173,6 +220,9 @@ class SqlQueueDialect(msgspec.Struct, frozen=True, gc=False):
     limit_style: Literal["limit", "fetch_next"] = "limit"
     supports_returning: bool = False
     has_dlq_table: bool = False
+    has_metadata_column: bool = True
+    has_cancel_request_column: bool = True
+    boolean_cancel_flag: bool = False
 
     def param(self, index: int, name: str) -> str:
         """Render one placeholder using a one-based positional index."""
@@ -281,20 +331,34 @@ class _BaseSqlQueueStore:
         return int(time.time() * 1000)
 
     def _select_entry_columns(self) -> str:
-        return (
+        columns = (
             f"{self._sql_dialect.id_column}, queue, task_name, payload, attempt, max_attempts, "
             "lease_until_ms, scheduled_at_ms, headers, priority, expires_at_ms, "
             "completed_at_ms, worker_id, heartbeat_at_ms, result, error, last_error"
         )
+        if self._sql_dialect.has_metadata_column:
+            return f"{columns}, metadata"
+        return columns
 
     def _decode_entry(self, row: Mapping[str, Any]) -> QueueEntry:
         return row_to_queue_entry(row, id_column=self._sql_dialect.id_column)
 
+    def _cancel_request_column_name(self) -> str | None:
+        return "cancel_requested" if self._sql_dialect.has_cancel_request_column else None
+
+    def _cancel_true_literal(self) -> str:
+        return "TRUE" if self._sql_dialect.boolean_cancel_flag else "1"
+
+    def _cancel_false_literal(self) -> str:
+        return "FALSE" if self._sql_dialect.boolean_cancel_flag else "0"
+
     def _claim_update(
         self, changes: str, job_id: str, attempt: int, worker_id: str | None, **values: Any
     ) -> SqlStatement:
+        cancel_col = self._cancel_request_column_name()
+        cancel_clear = f", {cancel_col} = {self._cancel_false_literal()}" if cancel_col is not None else ""
         sql = (
-            f"UPDATE {self._table_name} SET {changes}, lease_until_ms = 0, worker_id = NULL, updated_at_ms = :now_ms "
+            f"UPDATE {self._table_name} SET {changes}{cancel_clear}, lease_until_ms = 0, worker_id = NULL, updated_at_ms = :now_ms "
             f"WHERE {self._sql_dialect.id_column} = :job_id AND attempt = :attempt AND status = 'claimed'"
         )
         if worker_id is not None:
@@ -361,7 +425,59 @@ class _BaseSqlQueueStore:
         )
         return sql, d.bind(pairs)
 
+    def _request_cancel_sql(self, job_id: str) -> SqlStatement:
+        cancel_col = self._cancel_request_column_name()
+        if cancel_col is None:
+            msg = f"{type(self).__name__} does not configure a cancel_requested column"
+            raise NotSupportedError(msg)
+        return self._sql_dialect.statement(
+            f"UPDATE {self._table_name} SET {cancel_col} = {self._cancel_true_literal()}, updated_at_ms = :now_ms "
+            f"WHERE {self._sql_dialect.id_column} = :job_id AND status = 'claimed'",
+            job_id=job_id,
+            now_ms=self._now_ms(),
+        )
+
+    def _renew_claims_sql(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> SqlStatement:
+        sql, params = self._heartbeat_sql(job_ids, worker_id=worker_id, lease_seconds=lease_seconds)
+        cancel_col = self._cancel_request_column_name()
+        returning = (
+            f"{self._sql_dialect.id_column}, {cancel_col}" if cancel_col is not None else self._sql_dialect.id_column
+        )
+        return f"{sql} RETURNING {returning}", params
+
+    def _renew_claims_select_sql(self, job_ids: Sequence[str], *, worker_id: str) -> SqlStatement:
+        d = self._sql_dialect
+        cancel_col = self._cancel_request_column_name()
+        columns = f"{d.id_column}, {cancel_col}" if cancel_col is not None else d.id_column
+        ids, jobs = d.in_clause(d.id_column, job_ids, start_index=1, name_prefix="j")
+        pairs: _Pairs = [*jobs, ("worker_id", worker_id)]
+        sql = (
+            f"SELECT {columns} FROM {self._table_name} "
+            f"WHERE {ids} AND worker_id = {d.param(len(pairs), 'worker_id')} AND status = 'claimed'"
+        )
+        return sql, d.bind(pairs)
+
+    def _renewal_result(self, job_ids: Sequence[str], rows: Sequence[Mapping[str, Any]]) -> QueueHeartbeatResult:
+        id_key = self._sql_dialect.id_column.lower()
+        cancel_col = self._cancel_request_column_name()
+        flag_key = cancel_col.lower() if cancel_col is not None else None
+        touched: set[str] = set()
+        cancel_requested: set[str] = set()
+        for row in rows:
+            lowered = {k.lower(): v for k, v in row.items()}
+            job_id = str(lowered[id_key])
+            touched.add(job_id)
+            if flag_key is not None and _is_truthy_flag(lowered.get(flag_key)):
+                cancel_requested.add(job_id)
+        return QueueHeartbeatResult(
+            touched_job_ids=frozenset(touched),
+            missed_job_ids=frozenset(job_ids) - touched,
+            cancel_requested_job_ids=frozenset(cancel_requested),
+        )
+
     def _reap_stale_sql(self) -> SqlStatement:
+        cancel_col = self._cancel_request_column_name()
+        cancel_clear = f", {cancel_col} = {self._cancel_false_literal()}" if cancel_col is not None else ""
         return self._sql_dialect.statement(
             f"""
             UPDATE {self._table_name}
@@ -370,7 +486,7 @@ class _BaseSqlQueueStore:
                 last_error = CASE WHEN attempt >= max_attempts THEN COALESCE(last_error, 'Visibility lease expired') ELSE last_error END,
                 error = CASE WHEN attempt >= max_attempts THEN COALESCE(error, last_error, 'Visibility lease expired') ELSE error END,
                 completed_at_ms = CASE WHEN attempt >= max_attempts THEN :now_ms ELSE completed_at_ms END,
-                worker_id = NULL, lease_until_ms = 0, updated_at_ms = :now_ms
+                worker_id = NULL, lease_until_ms = 0{cancel_clear}, updated_at_ms = :now_ms
             WHERE status = 'claimed' AND lease_until_ms <= :now_ms
             """,
             now_ms=self._now_ms(),
@@ -532,7 +648,7 @@ class _BaseSqlQueueStore:
         )
 
 
-class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore):
+class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore, SyncQueueCancelRequestCapable):
     """Execute common synchronous queue operations with adapter-specific SQL hooks."""
 
     __slots__ = ()
@@ -583,6 +699,26 @@ class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore):
             return 0
         sql, params = self._heartbeat_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds)
         return int(self._driver.execute(sql, params))
+
+    def request_cancel(self, job_id: str) -> bool:
+        """Flag a claimed job as cancel-requested without clearing its worker lease."""
+        return bool(self._driver.execute(*self._request_cancel_sql(job_id)) > 0)
+
+    def renew_claims(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> QueueHeartbeatResult:
+        """Renew leases for ``job_ids`` and report renewed, missed, and cancel-requested jobs."""
+        ids = normalize_job_ids(job_ids)
+        if not ids:
+            return QueueHeartbeatResult()
+        if self._sql_dialect.supports_returning:
+            rows = self._driver.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
+            return self._renewal_result(ids, rows)
+        affected = int(
+            self._driver.execute(*self._heartbeat_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
+        )
+        if affected <= 0:
+            return QueueHeartbeatResult(missed_job_ids=frozenset(ids))
+        rows = self._driver.select(*self._renew_claims_select_sql(ids, worker_id=worker_id))
+        return self._renewal_result(ids, rows)
 
     def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
         """Retry or dead-letter claims whose stored lease deadline has passed."""
@@ -689,7 +825,7 @@ class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore):
         self._driver.close()
 
 
-class BaseAsyncSqlQueueStore(_BaseSqlQueueStore, AsyncQueueStore):
+class BaseAsyncSqlQueueStore(_BaseSqlQueueStore, AsyncQueueStore, AsyncQueueCancelRequestCapable):
     """Execute common asynchronous queue operations with adapter-specific SQL hooks."""
 
     __slots__ = ()
@@ -740,6 +876,30 @@ class BaseAsyncSqlQueueStore(_BaseSqlQueueStore, AsyncQueueStore):
             return 0
         sql, params = self._heartbeat_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds)
         return int(await self._driver.execute(sql, params))
+
+    async def request_cancel(self, job_id: str) -> bool:
+        """Flag a claimed job as cancel-requested without clearing its worker lease."""
+        return bool((await self._driver.execute(*self._request_cancel_sql(job_id))) > 0)
+
+    async def renew_claims(
+        self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
+    ) -> QueueHeartbeatResult:
+        """Renew leases for ``job_ids`` and report renewed, missed, and cancel-requested jobs."""
+        ids = normalize_job_ids(job_ids)
+        if not ids:
+            return QueueHeartbeatResult()
+        if self._sql_dialect.supports_returning:
+            rows = await self._driver.select(
+                *self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds)
+            )
+            return self._renewal_result(ids, rows)
+        affected = int(
+            await self._driver.execute(*self._heartbeat_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
+        )
+        if affected <= 0:
+            return QueueHeartbeatResult(missed_job_ids=frozenset(ids))
+        rows = await self._driver.select(*self._renew_claims_select_sql(ids, worker_id=worker_id))
+        return self._renewal_result(ids, rows)
 
     async def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
         """Retry or dead-letter claims whose stored lease deadline has passed."""

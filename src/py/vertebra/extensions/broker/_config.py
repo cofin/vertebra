@@ -36,6 +36,15 @@ class BrokerConfig(msgspec.Struct, frozen=True, gc=False):
     metrics_state_key: str = "db_broker_metrics"
     socket_path: str | None = None
     attach_secret: bytes | str | None = None
+    max_partitions: int = 64
+    max_tracked_segments: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate partition and tracked-segment bounds."""
+        if not 1 <= self.max_partitions <= 4096:
+            raise ValueError(f"max_partitions must be between 1 and 4096, got {self.max_partitions}")
+        if self.max_tracked_segments is not None and self.max_tracked_segments < 1:
+            raise ValueError(f"max_tracked_segments must be >= 1, got {self.max_tracked_segments}")
 
     def __repr__(self) -> str:
         """Return diagnostic string with attach credentials redacted."""
@@ -45,7 +54,8 @@ class BrokerConfig(msgspec.Struct, frozen=True, gc=False):
             f"lease_ttl_ms={self.lease_ttl_ms}, acquire_timeout_ms={self.acquire_timeout_ms}, "
             f"statement_cache_capacity={self.statement_cache_capacity}, "
             f"shm_name={self.shm_name!r}, role={self.role!r}, "
-            f"socket_path={self.socket_path!r}, attach_secret={secret_repr})"
+            f"socket_path={self.socket_path!r}, attach_secret={secret_repr}, "
+            f"max_partitions={self.max_partitions}, max_tracked_segments={self.max_tracked_segments!r})"
         )
 
 

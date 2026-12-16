@@ -16,6 +16,10 @@ if TYPE_CHECKING:
         AsyncDuckDBPipeline,
         SyncDuckDBPipeline,
     )
+    from vertebra.db.adapters.duckdb.queue import (
+        AsyncDuckDBQueueStore,
+        SyncDuckDBQueueStore,
+    )
     from vertebra.db.arrow import (
         ArrowCursor,
         read_arrow_shm,
@@ -27,11 +31,13 @@ __all__ = (
     "ArrowCursor",
     "AsyncDuckDBDriver",
     "AsyncDuckDBPipeline",
+    "AsyncDuckDBQueueStore",
     "DuckDBConfig",
     "DuckDBCore",
     "DuckDBSecretConfig",
     "SyncDuckDBDriver",
     "SyncDuckDBPipeline",
+    "SyncDuckDBQueueStore",
     "duckdb_bootstrap_statements",
     "read_arrow_shm",
     "write_arrow_shm",
@@ -42,6 +48,7 @@ __lazy_modules__ = [
     "vertebra.db.adapters.duckdb.core",
     "vertebra.db.adapters.duckdb.driver",
     "vertebra.db.adapters.duckdb.pipeline",
+    "vertebra.db.adapters.duckdb.queue",
     "vertebra.db.arrow",
 ]
 
@@ -50,11 +57,13 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "ArrowCursor": ("vertebra.db.arrow", "ArrowCursor"),
     "AsyncDuckDBDriver": ("vertebra.db.adapters.duckdb.driver", "AsyncDuckDBDriver"),
     "AsyncDuckDBPipeline": ("vertebra.db.adapters.duckdb.pipeline", "AsyncDuckDBPipeline"),
+    "AsyncDuckDBQueueStore": ("vertebra.db.adapters.duckdb.queue", "AsyncDuckDBQueueStore"),
     "DuckDBConfig": ("vertebra.db.adapters.duckdb.config", "DuckDBConfig"),
     "DuckDBCore": ("vertebra.db.adapters.duckdb.core", "DuckDBCore"),
     "DuckDBSecretConfig": ("vertebra.db.adapters.duckdb.config", "DuckDBSecretConfig"),
     "SyncDuckDBDriver": ("vertebra.db.adapters.duckdb.driver", "SyncDuckDBDriver"),
     "SyncDuckDBPipeline": ("vertebra.db.adapters.duckdb.pipeline", "SyncDuckDBPipeline"),
+    "SyncDuckDBQueueStore": ("vertebra.db.adapters.duckdb.queue", "SyncDuckDBQueueStore"),
     "duckdb_bootstrap_statements": ("vertebra.db.adapters.duckdb.config", "duckdb_bootstrap_statements"),
     "read_arrow_shm": ("vertebra.db.arrow", "read_arrow_shm"),
     "write_arrow_shm": ("vertebra.db.arrow", "write_arrow_shm"),

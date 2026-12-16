@@ -3,10 +3,12 @@
 import dataclasses
 import datetime as dt
 import decimal
+import enum
 import importlib
 import importlib.util
 import time
 import uuid
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import attrs
@@ -23,7 +25,21 @@ from advanced_alchemy.service import (
     SQLAlchemyAsyncRepositoryService,
     SQLAlchemySyncRepositoryService,
 )
-from sqlalchemy import Date, DateTime, Integer, Numeric, String, Time, Uuid, create_engine, literal, select
+from sqlalchemy import (
+    Date,
+    DateTime,
+    Integer,
+    Interval,
+    Numeric,
+    PickleType,
+    String,
+    Time,
+    Uuid,
+    create_engine,
+    literal,
+    select,
+)
+from sqlalchemy import Enum as SaEnum
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -48,8 +64,6 @@ from vertebra.extensions.alchemy import (
 from vertebra.utils.serializers import encode_msgpack_bytes
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from tests.unit.conftest import Resp3FakeServer
 
 
@@ -95,6 +109,55 @@ class _DomainRecordDto(msgspec.Struct, frozen=True, gc=False):
     event_date: dt.date
     event_time: dt.time
     amount: decimal.Decimal
+
+
+class _SampleColorEnum(enum.Enum):
+    RED = "red"
+    BLUE = "blue"
+
+
+class _SampleCodeIntEnum(enum.IntEnum):
+    OK = 200
+    CREATED = 201
+
+
+class _SampleRoleStrEnum(enum.StrEnum):
+    ADMIN = "admin"
+    VIEWER = "viewer"
+
+
+class _SampleDateEnum(enum.Enum):
+    LAUNCH = dt.date(2026, 4, 15)
+
+
+class _OuterEnumScope:
+    class NestedMode(enum.Enum):
+        FAST = 1
+        SAFE = 2
+
+
+class _CachedExtensionRecord(_DomainCacheBase):
+    __tablename__ = "cached_extension_records"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tags: Mapped[set[str]] = mapped_column(PickleType)
+    frozen_tags: Mapped[frozenset[int]] = mapped_column(PickleType)
+    artifact_path: Mapped[Path] = mapped_column(PickleType)
+    color: Mapped[_SampleColorEnum] = mapped_column(SaEnum(_SampleColorEnum))
+    status_code: Mapped[_SampleCodeIntEnum] = mapped_column(PickleType)
+    role: Mapped[_SampleRoleStrEnum] = mapped_column(PickleType)
+    duration: Mapped[dt.timedelta] = mapped_column(Interval)
+
+
+class _ExtensionRecordDto(msgspec.Struct, frozen=True, gc=False):
+    id: int
+    tags: set[str]
+    frozen_tags: frozenset[int]
+    artifact_path: Path
+    color: _SampleColorEnum
+    status_code: _SampleCodeIntEnum
+    role: _SampleRoleStrEnum
+    duration: dt.timedelta
 
 
 @pydantic.dataclasses.dataclass
@@ -431,13 +494,182 @@ def test_msgspec_model_deserializer_msgpack_skips_dict_marker_scan() -> None:
     assert decoded == {"payload": literal_marker}
 
 
-@pytest.mark.parametrize("ext_code", [6, 42, 127])
+@pytest.mark.parametrize("ext_code", [11, 42, 127])
 def test_msgspec_model_deserializer_rejects_unknown_msgpack_ext_code(ext_code: int) -> None:
     """Unknown MessagePack extension codes raise cleanly during deserialization."""
     encoded = encode_msgpack_bytes({"bad": msgspec.msgpack.Ext(ext_code, b"payload")})
 
     with pytest.raises((NotImplementedError, msgspec.DecodeError)):
         msgspec_model_deserializer(encoded, None, format="msgpack")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_ext_code"),
+    [
+        (set(), 6),
+        ({"alpha", "beta"}, 6),
+        (
+            {
+                uuid.UUID("12345678-1234-5678-1234-567812345678"),
+                _SampleColorEnum.RED,
+                _SampleCodeIntEnum.CREATED,
+                _SampleRoleStrEnum.ADMIN,
+                Path("/var/cache/item.bin"),
+                dt.timedelta(days=1, seconds=5, microseconds=42),
+                frozenset({10, 20}),
+            },
+            6,
+        ),
+        (frozenset(), 7),
+        (frozenset({1, 2, 3}), 7),
+        (
+            frozenset(
+                {
+                    _OuterEnumScope.NestedMode.SAFE,
+                    _SampleDateEnum.LAUNCH,
+                    Path("relative/nested/file.txt"),
+                    dt.datetime(2026, 4, 15, 9, 30, tzinfo=dt.UTC),
+                }
+            ),
+            7,
+        ),
+        (Path("/tmp/vertebra/cache.msgpack"), 8),
+        (Path("relative/sub/dir"), 8),
+        (_SampleColorEnum.BLUE, 9),
+        (_SampleCodeIntEnum.OK, 9),
+        (_SampleRoleStrEnum.VIEWER, 9),
+        (_SampleDateEnum.LAUNCH, 9),
+        (_OuterEnumScope.NestedMode.FAST, 9),
+        (dt.timedelta(0), 10),
+        (dt.timedelta(days=3, seconds=45, microseconds=678901), 10),
+        (dt.timedelta(days=-2, seconds=12, microseconds=345), 10),
+    ],
+)
+def test_msgpack_column_codec_extension_types_roundtrip(
+    value: object,
+    expected_ext_code: int,
+) -> None:
+    """MessagePack column codec round-trips sets, frozensets, paths, enums, timedeltas, and nested values."""
+    encoded_ext = alchemy_cache_mod._encode_msgpack_column_value(value)
+    assert isinstance(encoded_ext, msgspec.msgpack.Ext)
+    assert encoded_ext.code == expected_ext_code
+
+    decoded = alchemy_cache_mod._decode_msgpack_ext(encoded_ext.code, memoryview(encoded_ext.data))
+    assert type(decoded) is type(value)
+    assert decoded == value
+
+    wire = msgspec.msgpack.encode(encoded_ext)
+    unpacked = msgspec.msgpack.decode(wire, ext_hook=alchemy_cache_mod._decode_msgpack_ext)
+    assert type(unpacked) is type(value)
+    assert unpacked == value
+
+
+def test_msgpack_column_codec_pure_path_restores_as_path() -> None:
+    """PurePosixPath encodes via _EXT_PATH and restores cleanly as pathlib.Path."""
+    pure = PurePosixPath("/opt/vertebra/data")
+    encoded_ext = alchemy_cache_mod._encode_msgpack_column_value(pure)
+    assert isinstance(encoded_ext, msgspec.msgpack.Ext)
+    assert encoded_ext.code == 8
+
+    decoded = alchemy_cache_mod._decode_msgpack_ext(encoded_ext.code, memoryview(encoded_ext.data))
+    assert isinstance(decoded, Path)
+    assert decoded == Path("/opt/vertebra/data")
+
+
+@pytest.mark.parametrize("fmt", ["msgpack", "json"])
+def test_msgspec_model_serializer_extension_types_orm_and_nested_roundtrip(
+    fmt: Literal["msgpack", "json"],
+) -> None:
+    """Serializer/deserializer preserves set, frozenset, Path, Enum, timedelta, and nested values."""
+    record = _CachedExtensionRecord(
+        id=99,
+        tags={"cache", "msgpack"},
+        frozen_tags=frozenset({7, 11}),
+        artifact_path=Path("/var/lib/vertebra/cache.bin"),
+        color=_SampleColorEnum.RED,
+        status_code=_SampleCodeIntEnum.CREATED,
+        role=_SampleRoleStrEnum.ADMIN,
+        duration=dt.timedelta(days=2, seconds=30, microseconds=123456),
+    )
+    encoded_record = msgspec_model_serializer(record, format=fmt)
+    decoded_model = msgspec_model_deserializer(encoded_record, _CachedExtensionRecord, format=fmt)
+    assert isinstance(decoded_model, _CachedExtensionRecord)
+    assert decoded_model.id == 99
+    assert type(decoded_model.tags) is set
+    assert decoded_model.tags == {"cache", "msgpack"}
+    assert type(decoded_model.frozen_tags) is frozenset
+    assert decoded_model.frozen_tags == frozenset({7, 11})
+    assert isinstance(decoded_model.artifact_path, Path)
+    assert decoded_model.artifact_path == Path("/var/lib/vertebra/cache.bin")
+    assert type(decoded_model.color) is _SampleColorEnum
+    assert decoded_model.color is _SampleColorEnum.RED
+    assert type(decoded_model.status_code) is _SampleCodeIntEnum
+    assert decoded_model.status_code is _SampleCodeIntEnum.CREATED
+    assert type(decoded_model.role) is _SampleRoleStrEnum
+    assert decoded_model.role is _SampleRoleStrEnum.ADMIN
+    assert type(decoded_model.duration) is dt.timedelta
+    assert decoded_model.duration == dt.timedelta(days=2, seconds=30, microseconds=123456)
+
+    decoded_dto = msgspec_model_deserializer(encoded_record, _ExtensionRecordDto, format=fmt)
+    assert decoded_dto == _ExtensionRecordDto(
+        id=99,
+        tags={"cache", "msgpack"},
+        frozen_tags=frozenset({7, 11}),
+        artifact_path=Path("/var/lib/vertebra/cache.bin"),
+        color=_SampleColorEnum.RED,
+        status_code=_SampleCodeIntEnum.CREATED,
+        role=_SampleRoleStrEnum.ADMIN,
+        duration=dt.timedelta(days=2, seconds=30, microseconds=123456),
+    )
+
+    nested_payload = {
+        "mixed_set": {
+            _SampleColorEnum.BLUE,
+            _SampleCodeIntEnum.OK,
+            _SampleRoleStrEnum.VIEWER,
+            Path("/tmp/nested"),
+            dt.timedelta(seconds=9, microseconds=5),
+            frozenset({uuid.UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")}),
+        },
+        "nested_list": [
+            frozenset({_OuterEnumScope.NestedMode.SAFE, _SampleDateEnum.LAUNCH}),
+            Path("rel/path"),
+            dt.timedelta(days=-1, seconds=3600),
+        ],
+    }
+    encoded_nested = msgspec_model_serializer(nested_payload, format=fmt)
+    decoded_nested = msgspec_model_deserializer(encoded_nested, None, format=fmt)
+    assert decoded_nested == nested_payload
+    assert isinstance(decoded_nested, dict)
+    assert type(decoded_nested["mixed_set"]) is set
+    assert isinstance(decoded_nested["nested_list"], list)
+    assert type(decoded_nested["nested_list"][0]) is frozenset
+    assert isinstance(decoded_nested["nested_list"][1], Path)
+    assert type(decoded_nested["nested_list"][2]) is dt.timedelta
+
+
+@pytest.mark.parametrize(
+    ("target_path", "member_value"),
+    [
+        ("nonexistent.module.for_test:MissingEnum", 1),
+        ("tests.unit.extensions.alchemy.test_cache:MissingEnum", 1),
+        ("builtins:int", 1),
+        ("vertebra.extensions.alchemy.cache:SyncCacheRegion", 1),
+        ("missing_colon", 1),
+        (":NoModule", 1),
+        ("tests.unit.extensions.alchemy.test_cache:", 1),
+        ("tests.unit.extensions.alchemy.test_cache:fn.<locals>.LocalEnum", 1),
+        ("tests.unit.extensions.alchemy.test_cache:_SampleCodeIntEnum", 999),
+    ],
+)
+def test_decode_enum_rejects_invalid_or_non_enum_targets(target_path: str, member_value: object) -> None:
+    """Enum decoders validate module/qualname targets and reject non-importable or non-Enum classes."""
+    msgpack_payload = msgspec.msgpack.encode((target_path, member_value))
+    with pytest.raises(ValueError):
+        alchemy_cache_mod._decode_msgpack_ext(9, memoryview(msgpack_payload))
+
+    with pytest.raises(ValueError):
+        alchemy_cache_mod._decode_column_value({"__vtb_enum__": [target_path, member_value]})
 
 
 @pytest.mark.anyio

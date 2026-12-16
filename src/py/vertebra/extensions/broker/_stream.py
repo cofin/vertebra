@@ -62,6 +62,7 @@ class _BaseBrokerStream:
         self._started = False
         self._exhausted = False
         self._cancelled = False
+        self._closed = False
 
     @property
     def cancelled(self) -> bool:
@@ -143,6 +144,25 @@ class _BaseBrokerStream:
         if self._lease is not None and not self._lease.quarantined:
             self._transport._quarantine_impl(self._lease)
 
+    def _close_impl(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._started and not self._cancelled and self._engine_pool_id is not None and self._dialect_tag > 0:
+            with contextlib.suppress(Exception):
+                req = DBRPCRequest(
+                    version=DBRPC_VERSION,
+                    op=int(DBRPCOp.CLOSE),
+                    request_id=self._request_id,
+                    lease_slot=self._lease.slot_index if self._lease is not None else 0,
+                    lease_generation=self._lease.generation if self._lease is not None else 0,
+                )
+                BrokerEngineRegistry.execute(
+                    self._dialect_tag,
+                    self._engine_pool_id,
+                    encode_dbrpc_request(req),
+                )
+
     def _detach_chunk_iter(self) -> "Iterator[DBRPCResponse | bytes | str] | None":
         self._exhausted = True
         chunk_iter = self._chunk_iter
@@ -200,6 +220,7 @@ class SyncBrokerStream(_BaseBrokerStream):
         if callable(close_fn):
             with contextlib.suppress(Exception):
                 close_fn()
+        self._close_impl()
 
     def __enter__(self) -> "SyncBrokerStream":
         return self
@@ -259,6 +280,7 @@ class AsyncBrokerStream(_BaseBrokerStream):
     async def aclose(self) -> None:
         """Mark the stream exhausted and release chunk resources idempotently."""
         await self._close_chunk_iter_async()
+        await SyncPool.default().submit_async(self._close_impl)
 
     async def __aenter__(self) -> "AsyncBrokerStream":
         return self

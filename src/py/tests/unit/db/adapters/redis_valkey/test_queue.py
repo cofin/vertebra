@@ -25,8 +25,13 @@ from vertebra.db.adapters.valkey.queue import (
 from vertebra.db.driver import (
     AsyncQueueStore,
     QueueEntry,
+    QueueHeartbeatResult,
     QueueReservation,
     SyncQueueStore,
+)
+from vertebra.db.driver.capabilities import (
+    AsyncQueueCancelRequestCapable,
+    SyncQueueCancelRequestCapable,
 )
 from vertebra.framework.queues import QueueConfig, ValkeyQueueBackend
 from vertebra.typing import (
@@ -141,6 +146,7 @@ class _ValkeyInMemoryRESPDriver:
                         data["status"] = "claimed"
                         data["worker_id"] = worker_id
                         data["lease_until_ms"] = lease_until_s
+                        data["cancel_requested"] = False
                         data["updated_at_ms"] = now_ms_val
                         encoded = encode_json(data)
                         self.hashes[jobs_key][jid] = encoded
@@ -162,6 +168,7 @@ class _ValkeyInMemoryRESPDriver:
                 comp_ms = now_ms
             data["status"] = "completed"
             data["lease_until_ms"] = 0
+            data["cancel_requested"] = False
             data["completed_at_ms"] = comp_ms
             data["updated_at_ms"] = now_ms
             self.hashes[jobs_key][jid] = encode_json(data)
@@ -190,6 +197,7 @@ class _ValkeyInMemoryRESPDriver:
             data["error"] = error_msg
             data["lease_until_ms"] = 0
             data["worker_id"] = None
+            data["cancel_requested"] = False
             data["updated_at_ms"] = now_ms
             if int(data["attempt"]) >= int(data["max_attempts"]) or delay_ms_s == "":
                 comp_ms = data.get("completed_at_ms") or now_ms
@@ -407,6 +415,94 @@ class _ValkeyInMemoryRESPDriver:
                 return 1
             return 0
 
+        if script is resp_scripts_mod._STORE_RELEASE_LUA:
+            jobs_key, claimed_key, sched_key = keys
+            jid, attempt, delay_ms_s, now_ms, tag = (
+                str(args[0]),
+                int(args[1]),
+                str(args[2]),
+                int(args[3]),
+                str(args[4]),
+            )
+            worker_id = str(args[5]) if len(args) > 5 else ""
+            raw = self.hashes[jobs_key].get(jid)
+            if not raw:
+                return 0
+            data = decode_json(raw.encode("utf-8"))
+            if data.get("status") != "claimed" or int(data["attempt"]) != attempt:
+                return 0
+            if worker_id and data.get("worker_id") != worker_id:
+                return 0
+            self.zsets[claimed_key].pop(jid, None)
+            data["status"] = "ready"
+            data["lease_until_ms"] = 0
+            data["worker_id"] = None
+            data["cancel_requested"] = False
+            data["updated_at_ms"] = now_ms
+            delay_val = int(delay_ms_s) if delay_ms_s else 0
+            if delay_val > 0:
+                sched = now_ms + delay_val
+                data["scheduled_at_ms"] = sched
+                self.zsets[sched_key][jid] = float(sched)
+            else:
+                data["scheduled_at_ms"] = None
+                prio = int(data.get("priority") or 0)
+                seq = int(data.get("seq") or 0)
+                self.zsets[f"{tag}:ready:{data['queue']}"][jid] = float((-prio * 1_000_000) + seq)
+            self.hashes[jobs_key][jid] = encode_json(data)
+            return 1
+
+        if script is resp_scripts_mod._STORE_HEARTBEAT_LUA:
+            jobs_key, claimed_key = keys
+            worker_id, lease_until_ms, now_ms = str(args[0]), int(args[1]), int(args[2])
+            touched = 0
+            for jid in (str(a) for a in args[3:]):
+                raw = self.hashes[jobs_key].get(jid)
+                if not raw:
+                    continue
+                data = decode_json(raw.encode("utf-8"))
+                if data.get("status") == "claimed" and data.get("worker_id") == worker_id:
+                    data["lease_until_ms"] = lease_until_ms
+                    data["updated_at_ms"] = now_ms
+                    self.hashes[jobs_key][jid] = encode_json(data)
+                    self.zsets[claimed_key][jid] = float(lease_until_ms)
+                    touched += 1
+            return touched
+
+        if script is resp_scripts_mod._STORE_REQUEST_CANCEL_LUA:
+            jobs_key = keys[0]
+            jid, now_ms = str(args[0]), int(args[1])
+            raw = self.hashes[jobs_key].get(jid)
+            if not raw:
+                return 0
+            data = decode_json(raw.encode("utf-8"))
+            if data.get("status") != "claimed":
+                return 0
+            data["cancel_requested"] = True
+            data["updated_at_ms"] = now_ms
+            self.hashes[jobs_key][jid] = encode_json(data)
+            return 1
+
+        if script is resp_scripts_mod._STORE_RENEW_CLAIMS_LUA:
+            jobs_key, claimed_key = keys
+            worker_id, lease_until_ms, now_ms = str(args[0]), int(args[1]), int(args[2])
+            touched_ids: list[str] = []
+            cancel_requested_ids: list[str] = []
+            for jid in (str(a) for a in args[3:]):
+                raw = self.hashes[jobs_key].get(jid)
+                if not raw:
+                    continue
+                data = decode_json(raw.encode("utf-8"))
+                if data.get("status") == "claimed" and data.get("worker_id") == worker_id:
+                    data["lease_until_ms"] = lease_until_ms
+                    data["updated_at_ms"] = now_ms
+                    self.hashes[jobs_key][jid] = encode_json(data)
+                    self.zsets[claimed_key][jid] = float(lease_until_ms)
+                    touched_ids.append(jid)
+                    if data.get("cancel_requested") is True:
+                        cancel_requested_ids.append(jid)
+            return [touched_ids, cancel_requested_ids]
+
         msg = "Unknown Lua script"
         raise NotImplementedError(msg)
 
@@ -549,3 +645,131 @@ async def test_valkey_queue_store_full_lifecycle(mode: Literal["sync", "async"])
     else:
         store.close()
         assert fake_driver.closed is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_resp_queue_store_metadata_roundtrip_and_legacy_default(mode: Literal["sync", "async"]) -> None:
+    """Verify Sync/AsyncRESPQueueStore round-trip metadata and default missing metadata to {}."""
+    driver = _ValkeyInMemoryRESPDriver() if mode == "sync" else _ValkeyInMemoryAsyncRESPDriver()
+    store: Any = (
+        resp_store_mod.SyncRESPQueueStore(cast("Any", driver), key_prefix=f"test:{mode}:resp-meta")
+        if mode == "sync"
+        else resp_store_mod.AsyncRESPQueueStore(cast("Any", driver), key_prefix=f"test:{mode}:resp-meta")
+    )
+    meta = {"tenant": "acme", "flags": ["fast", "retry"], "nested": {"depth": 2}}
+    await settle(
+        mode,
+        store.enqueue(
+            QueueEntry(
+                job_id="meta-1",
+                queue="default",
+                task_name="tasks.meta",
+                payload=b"{}",
+                metadata=meta,
+            )
+        ),
+    )
+    await settle(
+        mode,
+        store.enqueue(
+            QueueEntry(
+                job_id="meta-empty",
+                queue="default",
+                task_name="tasks.empty",
+                payload=b"{}",
+            )
+        ),
+    )
+
+    fetched = await settle(mode, store.get_entry("meta-1"))
+    assert fetched is not None
+    assert fetched.metadata == meta
+    fetched_empty = await settle(mode, store.get_entry("meta-empty"))
+    assert fetched_empty is not None
+    assert fetched_empty.metadata == {}
+
+    sync_drv = driver if isinstance(driver, _ValkeyInMemoryRESPDriver) else driver._sync
+    legacy_raw = decode_json(sync_drv.hashes[store._jobs_key]["meta-empty"].encode("utf-8"))
+    legacy_raw.pop("metadata", None)
+    sync_drv.hashes[store._jobs_key]["meta-empty"] = encode_json(legacy_raw)
+    legacy_entry = await settle(mode, store.get_entry("meta-empty"))
+    assert legacy_entry is not None
+    assert legacy_entry.metadata == {}
+
+    listed = await settle(mode, store.list_entries(queue="default"))
+    assert [entry.metadata for entry in listed] == [meta, {}]
+    claimed = await settle(mode, store.claim(["default"], limit=2, worker_id="w-meta"))
+    assert [entry.metadata for entry in claimed] == [meta, {}]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_resp_queue_store_request_cancel_and_renew_claims(mode: Literal["sync", "async"]) -> None:
+    """Verify Sync/AsyncRESPQueueStore request_cancel, renew_claims, and cancel flag clearing."""
+    driver = _ValkeyInMemoryRESPDriver() if mode == "sync" else _ValkeyInMemoryAsyncRESPDriver()
+    store: Any = (
+        resp_store_mod.SyncRESPQueueStore(cast("Any", driver), key_prefix=f"test:{mode}:resp-cancel")
+        if mode == "sync"
+        else resp_store_mod.AsyncRESPQueueStore(cast("Any", driver), key_prefix=f"test:{mode}:resp-cancel")
+    )
+    expected_proto = SyncQueueCancelRequestCapable if mode == "sync" else AsyncQueueCancelRequestCapable
+    proto_target: object = store
+    assert isinstance(proto_target, expected_proto)
+
+    await settle(
+        mode,
+        store.enqueue(QueueEntry(job_id="rc-ready", queue="q-ready", task_name="t.ready", payload=b"{}")),
+    )
+    await settle(
+        mode,
+        store.enqueue(QueueEntry(job_id="rc-cancel", queue="q-w1", task_name="t.cancel", payload=b"{}")),
+    )
+    await settle(
+        mode,
+        store.enqueue(QueueEntry(job_id="rc-keep", queue="q-w1", task_name="t.keep", payload=b"{}")),
+    )
+    await settle(
+        mode,
+        store.enqueue(QueueEntry(job_id="rc-other", queue="q-w2", task_name="t.other", payload=b"{}")),
+    )
+
+    assert await settle(mode, store.request_cancel("rc-ready")) is False
+    assert await settle(mode, store.request_cancel("missing")) is False
+    assert await settle(mode, store.renew_claims([], worker_id="w-1", lease_seconds=30.0)) == QueueHeartbeatResult()
+
+    assert len(await settle(mode, store.claim(["q-w1"], limit=2, worker_id="w-1"))) == 2
+    assert len(await settle(mode, store.claim(["q-w2"], limit=1, worker_id="w-2"))) == 1
+    assert await settle(mode, store.request_cancel("rc-cancel")) is True
+
+    renewed = await settle(
+        mode,
+        store.renew_claims(["rc-cancel", "rc-keep", "rc-other", "missing"], worker_id="w-1", lease_seconds=60.0),
+    )
+    assert renewed == QueueHeartbeatResult(
+        touched_job_ids=frozenset({"rc-cancel", "rc-keep"}),
+        missed_job_ids=frozenset({"rc-other", "missing"}),
+        cancel_requested_job_ids=frozenset({"rc-cancel"}),
+    )
+    assert await settle(mode, store.heartbeat(["rc-cancel", "rc-keep"], worker_id="w-1", lease_seconds=60.0)) == 2
+
+    assert await settle(mode, store.release("rc-cancel", attempt=1, worker_id="w-1")) is True
+    assert len(await settle(mode, store.claim(["q-w1"], limit=1, worker_id="w-1"))) == 1
+    reclaimed_res = await settle(mode, store.renew_claims(["rc-cancel"], worker_id="w-1", lease_seconds=60.0))
+    assert reclaimed_res.cancel_requested_job_ids == frozenset()
+
+    assert await settle(mode, store.request_cancel("rc-cancel")) is True
+    assert (
+        await settle(mode, store.nack("rc-cancel", attempt=1, error="retry", retry_delay_s=0.0, worker_id="w-1"))
+        is True
+    )
+    assert len(await settle(mode, store.claim(["q-w1"], limit=1, worker_id="w-1"))) == 1
+    retried_res = await settle(mode, store.renew_claims(["rc-cancel"], worker_id="w-1", lease_seconds=60.0))
+    assert retried_res.cancel_requested_job_ids == frozenset()
+
+    assert await settle(mode, store.request_cancel("rc-keep")) is True
+    assert await settle(mode, store.ack("rc-keep", attempt=1, worker_id="w-1")) is True
+    assert await settle(mode, store.request_cancel("rc-keep")) is False
+    sync_drv = driver if isinstance(driver, _ValkeyInMemoryRESPDriver) else driver._sync
+    acked_record = decode_json(sync_drv.hashes[store._jobs_key]["rc-keep"].encode("utf-8"))
+    assert acked_record["cancel_requested"] is False
