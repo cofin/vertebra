@@ -386,13 +386,6 @@ class _BaseDBAPIConnection[TDriver]:
         factory = cast("Callable[..., Any]", self._driver_cursor)
         return factory(*args, **kwargs)
 
-    def _begin_routed_cursor(self, *args: Any, **kwargs: Any) -> Any:
-        """Begin a transaction when inactive and return a native cursor without ``lazy_begin``."""
-        factory = cast("Callable[..., Any]", self._driver_cursor)
-        if not self._in_transaction:
-            self.begin()
-        return factory(*args, **kwargs)
-
     def _session_routed_cursor(self) -> Any:
         """Return a lazy-begin cursor on a pinned session, raising if no session is active."""
         factory = cast("Callable[..., Any]", self._driver_cursor)

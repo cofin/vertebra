@@ -161,13 +161,15 @@ async def test_duckdb_uuid_decimal_and_datetime_parameters_round_trip(mode: str)
     sample_uuid = UUID("12345678-1234-5678-1234-567812345678")
     sample_decimal = Decimal("12345.67")
     sample_dt = datetime(2026, 4, 15, 10, 30, 45, tzinfo=UTC)
+    sample_naive_dt = sample_dt.replace(tzinfo=None)
     if mode == "sync":
         cfg = DuckDBSyncConfig(database=":memory:", share_pool=False)
         try:
             with cfg.provide_session() as session:
                 assert UUID(str(session.select_value("select ?::uuid", sample_uuid))) == sample_uuid
                 assert session.select_value("select ?::decimal(10,2)", sample_decimal) == sample_decimal
-                assert session.select_value("select ?::timestamp", sample_dt) == sample_dt
+                assert session.select_value("select ?::timestamp", sample_dt) == sample_naive_dt
+                assert session.select_value("select ?::timestamptz", sample_dt) == sample_dt
         finally:
             cfg.close()
     else:
@@ -176,7 +178,8 @@ async def test_duckdb_uuid_decimal_and_datetime_parameters_round_trip(mode: str)
             async with acfg.provide_session() as session:
                 assert UUID(str(await session.select_value("select ?::uuid", sample_uuid))) == sample_uuid
                 assert await session.select_value("select ?::decimal(10,2)", sample_decimal) == sample_decimal
-                assert await session.select_value("select ?::timestamp", sample_dt) == sample_dt
+                assert await session.select_value("select ?::timestamp", sample_dt) == sample_naive_dt
+                assert await session.select_value("select ?::timestamptz", sample_dt) == sample_dt
         finally:
             await acfg.close()
 

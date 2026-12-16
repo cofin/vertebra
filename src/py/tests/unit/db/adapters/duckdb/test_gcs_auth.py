@@ -229,12 +229,14 @@ async def test_gcs_bearer_secret_provider_from_config_error_and_sync_driver_reje
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("http_code", [401, 403])
+@pytest.mark.parametrize("failures_before_success", [1, 2])
 async def test_duckdb_driver_401_and_403_invalidates_gcs_bearer_secret_providers(
     token_server: _MockTokenServer,
     tmp_path: Path,
     http_code: int,
+    failures_before_success: int,
 ) -> None:
-    """Verify a 401 or 403 rejection invalidates the applied secret and leaves a fresh one applied before the error propagates."""
+    """Verify 401/403 invalidates the secret, recovers on a single transient retry, and raises on persistent failure."""
     native_duckdb = pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
     adc_path = tmp_path / "adc_401.json"
     adc_path.write_text(
@@ -254,13 +256,16 @@ async def test_duckdb_driver_401_and_403_invalidates_gcs_bearer_secret_providers
     class _SyncClientFaultProxy:
         def __init__(self, inner: Any) -> None:
             self._inner = inner
-            self.fail_select = True
+            self.remaining_faults = failures_before_success
+            self.attempts = 0
 
         def __getattr__(self, name: str) -> Any:
             return getattr(self._inner, name)
 
         def _maybe_raise_fault(self) -> None:
-            if self.fail_select:
+            self.attempts += 1
+            if self.remaining_faults > 0:
+                self.remaining_faults -= 1
                 msg = f"HTTP Error: GCS request rejected (HTTP {http_code})"
                 raise RuntimeError(msg)
 
@@ -311,13 +316,16 @@ async def test_duckdb_driver_401_and_403_invalidates_gcs_bearer_secret_providers
     class _AsyncClientFaultProxy:
         def __init__(self, inner: Any) -> None:
             self._inner = inner
-            self.fail_select = True
+            self.remaining_faults = failures_before_success
+            self.attempts = 0
 
         def __getattr__(self, name: str) -> Any:
             return getattr(self._inner, name)
 
         def _maybe_raise_fault(self) -> None:
-            if self.fail_select:
+            self.attempts += 1
+            if self.remaining_faults > 0:
+                self.remaining_faults -= 1
                 msg = f"HTTP Error: GCS request rejected (HTTP {http_code})"
                 raise RuntimeError(msg)
 
@@ -374,11 +382,14 @@ async def test_duckdb_driver_401_and_403_invalidates_gcs_bearer_secret_providers
     try:
         assert sync_provider.generation == 1
         assert sync_provider.needs_refresh() is False
-        with pytest.raises(RuntimeError, match=f"HTTP {http_code}"):
-            sync_driver.select("SELECT 1 AS v")
+        if failures_before_success == 1:
+            assert sync_driver.select("SELECT 1 AS v") == [{"v": 1}]
+        else:
+            with pytest.raises(RuntimeError, match=f"HTTP {http_code}"):
+                sync_driver.select("SELECT 1 AS v")
+        assert sync_proxy.attempts == 2
         assert sync_provider.needs_refresh() is False
         assert sync_provider.generation == 2
-        sync_proxy.fail_select = False
         assert sync_driver.select("SELECT 1 AS v") == [{"v": 1}]
         assert sync_provider.generation == 2
         assert sync_provider.needs_refresh() is False
@@ -392,11 +403,14 @@ async def test_duckdb_driver_401_and_403_invalidates_gcs_bearer_secret_providers
         _client=cast("Any", async_proxy),
     )
     try:
-        with pytest.raises(RuntimeError, match=f"HTTP {http_code}"):
-            await async_driver.select("SELECT 1 AS v")
+        if failures_before_success == 1:
+            assert await async_driver.select("SELECT 1 AS v") == [{"v": 1}]
+        else:
+            with pytest.raises(RuntimeError, match=f"HTTP {http_code}"):
+                await async_driver.select("SELECT 1 AS v")
+        assert async_proxy.attempts == 2
         assert async_provider.generation == 2
         assert async_provider.needs_refresh() is False
-        async_proxy.fail_select = False
         assert await async_driver.select("SELECT 1 AS v") == [{"v": 1}]
         assert async_provider.generation == 2
         assert async_provider.needs_refresh() is False

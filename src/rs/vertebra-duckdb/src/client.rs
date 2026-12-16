@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyList, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
 use vertebra_db::py_async::{
     TaskAwaitable, WireResult, raw_status, spawn_blocking_completion,
     spawn_blocking_completion_with_cancel, spawn_rust_db_task_with_attr,
@@ -12,11 +12,12 @@ use vertebra_db::wire_encode::WireOutputFormat;
 
 use crate::DUCKDB_COMPLETION_DRAINER_ATTR;
 use crate::cursor::{
-    AsyncDuckDBCursor, JsonDecodeMode, SyncDuckDBCursor, outcome_to_dicts, outcome_to_dml,
-    outcome_to_rows, outcome_to_structs, outcome_to_value,
+    AsyncDuckDBCursor, JsonDecodeMode, SyncDuckDBCursor, cell_to_py, names_to_py_tuple,
+    outcome_to_dicts, outcome_to_dml, outcome_to_rows, outcome_to_structs, outcome_to_value,
+    row_to_py_tuple,
 };
 use crate::errors::DuckDBClientError;
-use crate::inner::{DuckDBInner, StatementOutcome};
+use crate::inner::{DuckDBInner, PointColumnMode, PointQueryResult, StatementOutcome};
 use crate::values::{
     arrow_result_payload_to_py_cursor, extract_bound_params, extract_bulk_load_source,
     extract_parameter_sets, shm_payloads_to_py_list,
@@ -62,7 +63,7 @@ impl WireQuery {
         let (format, payload) = match self {
             Self::Rows(format) => (
                 format,
-                encode_duck_rows(columns, &outcome.rows, outcome.json_col_flags, format).map(Some),
+                encode_duck_rows(columns, &outcome.rows, &outcome.column_hints, format).map(Some),
             ),
             Self::JsonValue => (
                 WireOutputFormat::JsonBytes,
@@ -75,6 +76,45 @@ impl WireQuery {
             row_count,
         }
     }
+}
+
+fn point_outcome_to_dict(py: Python<'_>, outcome: PointQueryResult) -> PyResult<Py<PyAny>> {
+    let Some(row) = outcome.row else {
+        return Ok(py.None());
+    };
+    let dict = PyDict::new(py);
+    for (idx, (name, value)) in outcome.columns.iter().zip(row.iter()).enumerate() {
+        dict.set_item(
+            PyString::intern(py, name.as_str()),
+            cell_to_py(py, &outcome.column_hints, idx, value)?,
+        )?;
+    }
+    Ok(dict.into_any().unbind())
+}
+
+fn point_outcome_to_row<'py>(
+    py: Python<'py>,
+    outcome: PointQueryResult,
+) -> PyResult<(Option<Bound<'py, PyTuple>>, Bound<'py, PyTuple>)> {
+    let names = names_to_py_tuple(py, &outcome.columns)?;
+    let row = match outcome.row {
+        Some(values) => Some(row_to_py_tuple(py, values, &outcome.column_hints)?),
+        None => None,
+    };
+    Ok((row, names))
+}
+
+fn point_outcome_to_value(py: Python<'_>, outcome: PointQueryResult) -> PyResult<Py<PyAny>> {
+    let rows = outcome.row.into_iter().collect();
+    outcome_to_value(
+        py,
+        StatementOutcome {
+            columns: Some(outcome.columns),
+            column_hints: outcome.column_hints,
+            rows,
+            rowcount: -1,
+        },
+    )
 }
 
 macro_rules! impl_duckdb_client_pymethods {
@@ -348,6 +388,21 @@ impl SyncDuckDBClient {
         py.detach(move || inner.run_statement(sql_owned, bound, &cancel_flag))
             .map_err(|e| e.into_py_err(py))
     }
+
+    fn run_point_once(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        column_mode: PointColumnMode,
+    ) -> PyResult<PointQueryResult> {
+        let bound = extract_bound_params(params).map_err(|e| e.into_py_err(py))?;
+        let inner = Arc::clone(&self.inner);
+        let sql_owned = sql.to_string();
+        let cancel_flag = inner.register_cancel_flag();
+        py.detach(move || inner.run_point_statement(sql_owned, bound, &cancel_flag, column_mode))
+            .map_err(|e| e.into_py_err(py))
+    }
 }
 
 impl_duckdb_client_pymethods!(SyncDuckDBClient, SyncDuckDBCursor, Py<PyAny>, {
@@ -545,6 +600,28 @@ impl_duckdb_client_pymethods!(SyncDuckDBClient, SyncDuckDBCursor, Py<PyAny>, {
         outcome_to_dicts(py, outcome)
     }
 
+    #[pyo3(signature = (sql, params = None))]
+    pub fn fetch_point_dict(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let outcome = self.run_point_once(py, sql, params, PointColumnMode::OnHit)?;
+        point_outcome_to_dict(py, outcome)
+    }
+
+    #[pyo3(signature = (sql, params = None))]
+    pub fn fetch_point_row<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<(Option<Bound<'py, PyTuple>>, Bound<'py, PyTuple>)> {
+        let outcome = self.run_point_once(py, sql, params, PointColumnMode::Always)?;
+        point_outcome_to_row(py, outcome)
+    }
+
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
     pub fn fetch_value(
         &self,
@@ -552,8 +629,8 @@ impl_duckdb_client_pymethods!(SyncDuckDBClient, SyncDuckDBCursor, Py<PyAny>, {
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let outcome = self.run_once(py, sql, params)?;
-        outcome_to_value(py, outcome)
+        let outcome = self.run_point_once(py, sql, params, PointColumnMode::None)?;
+        point_outcome_to_value(py, outcome)
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
@@ -674,6 +751,28 @@ impl AsyncDuckDBClient {
         self.spawn_cancellable(
             py,
             move |inner, cancel_flag| inner.run_statement(sql_owned, bound, &cancel_flag),
+            map_ok,
+        )
+    }
+
+    fn spawn_point_call<'py, M>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        column_mode: PointColumnMode,
+        map_ok: M,
+    ) -> PyResult<Bound<'py, TaskAwaitable>>
+    where
+        M: FnOnce(Python<'_>, PointQueryResult) -> PyResult<Py<PyAny>> + Send + 'static,
+    {
+        let bound = extract_bound_params(params).map_err(|e| e.into_py_err(py))?;
+        let sql_owned = sql.to_string();
+        self.spawn_cancellable(
+            py,
+            move |inner, cancel_flag| {
+                inner.run_point_statement(sql_owned, bound, &cancel_flag, column_mode)
+            },
             map_ok,
         )
     }
@@ -901,6 +1000,35 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, AsyncWire<'p
         })
     }
 
+    #[pyo3(signature = (sql, params = None))]
+    pub fn fetch_point_dict<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        self.spawn_point_call(
+            py,
+            sql,
+            params,
+            PointColumnMode::OnHit,
+            point_outcome_to_dict,
+        )
+    }
+
+    #[pyo3(signature = (sql, params = None))]
+    pub fn fetch_point_row<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        self.spawn_point_call(py, sql, params, PointColumnMode::Always, |py, outcome| {
+            let (row, names) = point_outcome_to_row(py, outcome)?;
+            Ok((row, names).into_pyobject(py)?.into_any().unbind())
+        })
+    }
+
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
     pub fn fetch_value<'py>(
         &self,
@@ -908,7 +1036,13 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, AsyncWire<'p
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        self.spawn_single_call(py, sql, params, outcome_to_value)
+        self.spawn_point_call(
+            py,
+            sql,
+            params,
+            PointColumnMode::None,
+            point_outcome_to_value,
+        )
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]

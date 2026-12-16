@@ -924,7 +924,7 @@ async def test_bigquery_driver_cursor_omits_create_session_when_falsy(
         def close(self) -> None:
             return None
 
-    client = _MinimalClient()
+    client: Any = _MinimalClient()
     cfg = BigQueryConfig(project_id="test-proj")
     driver: Any = SyncBigQueryDriver(cfg, client=client) if mode == "sync" else AsyncBigQueryDriver(cfg, client=client)
     try:

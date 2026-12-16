@@ -93,12 +93,7 @@ def _normalize_sessionless_txid(transaction_id: str | bytes | None, *, required:
         if required:
             raise InterfaceError("Oracle sessionless transaction_id is required")
         return None
-    if isinstance(transaction_id, str):
-        resolved = transaction_id.encode("utf-8")
-    elif isinstance(transaction_id, bytes):
-        resolved = transaction_id
-    else:
-        raise InterfaceError("Oracle sessionless transaction_id must be str or bytes")
+    resolved = transaction_id.encode("utf-8") if isinstance(transaction_id, str) else transaction_id
     if not 1 <= len(resolved) <= _SESSIONLESS_TXID_MAX_BYTES:
         raise InterfaceError("Oracle sessionless transaction_id must contain 1..64 bytes")
     return resolved

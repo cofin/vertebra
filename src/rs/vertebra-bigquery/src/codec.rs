@@ -1334,15 +1334,11 @@ pub fn requires_jobs_insert_sql(sql: &str) -> bool {
         }
         return false;
     }
-    if upper.starts_with("BEGIN")
+    upper.starts_with("BEGIN")
         && upper != "BEGIN"
         && upper != "BEGIN;"
         && upper.contains(';')
         && (upper.ends_with("END") || upper.ends_with("END;"))
-    {
-        return true;
-    }
-    false
 }
 
 #[cfg(test)]

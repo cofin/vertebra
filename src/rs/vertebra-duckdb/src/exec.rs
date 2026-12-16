@@ -6,6 +6,7 @@ use arrow_array::RecordBatch;
 use arrow_ipc::reader::{FileReader, StreamReader};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
+use duckdb::core::LogicalTypeId;
 use duckdb::types::Value as DuckValue;
 use duckdb::{CachedStatement, Connection, Statement, params_from_iter};
 use vertebra_db::arrow_ffi::{ArrowFfiInput, project_record_batch, resolve_column_indices};
@@ -14,7 +15,7 @@ use vertebra_db::py_broker::next_shm_name;
 
 use crate::errors::DuckDBClientError;
 use crate::inner::{
-    ArrowResultPayload, BoundParams, BulkLoadSource, QueryResultSet, ShmArrowPayload,
+    ArrowResultPayload, BoundParams, BulkLoadSource, ColumnHint, QueryResultSet, ShmArrowPayload,
     TxBulkLoadSource,
 };
 use crate::sql::validate_sql_identifier;
@@ -175,20 +176,29 @@ fn collect_rows(
     let col_count = schema.fields().len();
     let mut columns = Vec::with_capacity(col_count);
     let mut null_columns = Vec::with_capacity(col_count);
-    let mut json_col_flags = Vec::new();
+    let mut column_hints = Vec::new();
     for (idx, field) in schema.fields().iter().enumerate() {
         columns.push(field.name().clone());
         null_columns.push(matches!(field.data_type(), DataType::Null));
-        if matches!(
+        let logical_type = stmt.column_logical_type(idx);
+        let hint = if matches!(
             field.data_type(),
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-        ) && stmt
-            .column_logical_type(idx)
+        ) && logical_type
             .get_alias()
             .is_some_and(|alias| alias.eq_ignore_ascii_case("JSON"))
         {
-            json_col_flags.resize(col_count, false);
-            json_col_flags[idx] = true;
+            ColumnHint::Json
+        } else {
+            match logical_type.id() {
+                LogicalTypeId::Uuid => ColumnHint::Uuid,
+                LogicalTypeId::TimestampTZ => ColumnHint::TimestampTz,
+                _ => ColumnHint::Plain,
+            }
+        };
+        if hint != ColumnHint::Plain {
+            column_hints.resize(col_count, ColumnHint::Plain);
+            column_hints[idx] = hint;
         }
     }
 
@@ -214,7 +224,7 @@ fn collect_rows(
 
     Ok(QueryResultSet {
         columns,
-        json_col_flags,
+        column_hints,
         rows: out_rows,
     })
 }

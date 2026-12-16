@@ -144,6 +144,8 @@ class SpannerDriverFeatures(TypedDict):
     """Convert UUID strings/bytes into Python ``uuid.UUID`` objects."""
     enable_batch_write_api: NotRequired[bool]
     """Enable Spanner BatchWrite RPC support for mutation batches."""
+    lazy_begin: NotRequired[bool]
+    """Defer Spanner ``ReadWrite`` transaction ``BeginTransaction`` until first statement execution."""
 
 
 class SpannerSyncConnectionContext(_SyncConnectionBase):
@@ -255,6 +257,7 @@ class SpannerSyncSessionContext:
         "_connection",
         "_driver",
         "_kwargs",
+        "_lazy_begin",
         "_read_only",
         "_snapshot_ctx",
         "_staleness",
@@ -270,6 +273,7 @@ class SpannerSyncSessionContext:
         transaction: bool = False,
         staleness: "StalenessBound | None" = None,
         read_only: bool | None = None,
+        lazy_begin: bool = False,
         **kwargs: Any,
     ) -> None:
         self._config = config
@@ -278,6 +282,7 @@ class SpannerSyncSessionContext:
         self._transaction = bool(transaction)
         self._staleness = staleness
         self._read_only = read_only
+        self._lazy_begin = bool(lazy_begin)
         self._kwargs = kwargs
         self._conn_ctx: SpannerSyncConnectionContext | None = None
         self._connection: Any = None
@@ -297,6 +302,8 @@ class SpannerSyncSessionContext:
             in_tx_flag = False
             active_snapshot: Any = None
 
+            effective_lazy_begin = bool(self._lazy_begin or features.get("lazy_begin", False))
+
             if not self._transaction:
                 use_snapshot = (
                     bool(self._read_only) if self._read_only is not None else (effective_staleness is not None)
@@ -313,10 +320,15 @@ class SpannerSyncSessionContext:
                             active_snapshot = snap_ctx
                 else:
                     effective_staleness = None
+                effective_lazy_begin = False
             else:
                 begin_fn = getattr(self._connection, "begin", None)
                 if callable(begin_fn):
-                    begin_fn()
+                    if effective_lazy_begin:
+                        if _accepts_kwarg(begin_fn, "lazy_begin"):
+                            begin_fn(lazy_begin=True)
+                    else:
+                        begin_fn()
                 in_tx_flag = True
                 effective_staleness = None
 
@@ -333,6 +345,7 @@ class SpannerSyncSessionContext:
                 staleness=effective_staleness,
                 active_snapshot=active_snapshot,
                 storage_backend=storage,
+                lazy_begin=effective_lazy_begin,
             )
             self._driver = self._config._prepare_driver(driver)
         except BaseException as exc:
@@ -450,9 +463,9 @@ class SpannerAsyncSessionContext:
         "_connection",
         "_driver",
         "_kwargs",
+        "_lazy_begin",
         "_read_only",
         "_snapshot_ctx",
-        "_snapshot_is_async",
         "_staleness",
         "_statement_config",
         "_transaction",
@@ -466,6 +479,7 @@ class SpannerAsyncSessionContext:
         transaction: bool = False,
         staleness: "StalenessBound | None" = None,
         read_only: bool | None = None,
+        lazy_begin: bool = False,
         **kwargs: Any,
     ) -> None:
         self._config = config
@@ -474,11 +488,11 @@ class SpannerAsyncSessionContext:
         self._transaction = bool(transaction)
         self._staleness = staleness
         self._read_only = read_only
+        self._lazy_begin = bool(lazy_begin)
         self._kwargs = kwargs
         self._conn_ctx: SpannerAsyncConnectionContext | None = None
         self._connection: Any = None
         self._snapshot_ctx: Any = None
-        self._snapshot_is_async: bool = False
         self._driver: SpannerAsyncDriver | None = None
 
     async def __aenter__(self) -> "SpannerAsyncDriver":
@@ -493,6 +507,7 @@ class SpannerAsyncSessionContext:
             read_only_flag = False
             in_tx_flag = False
             active_snapshot: Any = None
+            effective_lazy_begin = bool(self._lazy_begin or features.get("lazy_begin", False))
 
             if not self._transaction:
                 use_snapshot = (
@@ -505,22 +520,20 @@ class SpannerAsyncSessionContext:
                         snap_ctx: Any = cast("Any", snapshot_fn)(effective_staleness, multi_use=True)
                         if hasattr(snap_ctx, "__aenter__"):
                             self._snapshot_ctx = snap_ctx
-                            self._snapshot_is_async = True
                             active_snapshot = await snap_ctx.__aenter__()
-                        elif hasattr(snap_ctx, "__enter__"):
-                            self._snapshot_ctx = snap_ctx
-                            self._snapshot_is_async = False
-                            active_snapshot = snap_ctx.__enter__()
                         else:
                             active_snapshot = snap_ctx
                 else:
                     effective_staleness = None
+                effective_lazy_begin = False
             else:
-                begin_fn = getattr(self._connection, "begin", None)
+                begin_fn: Any = getattr(self._connection, "begin", None)
                 if callable(begin_fn):
-                    res = begin_fn()
-                    if inspect.isawaitable(res):
-                        await res
+                    if effective_lazy_begin:
+                        if _accepts_kwarg(begin_fn, "lazy_begin"):
+                            await cast("Any", begin_fn)(lazy_begin=True)
+                    else:
+                        await cast("Any", begin_fn)()
                 in_tx_flag = True
                 effective_staleness = None
 
@@ -537,6 +550,7 @@ class SpannerAsyncSessionContext:
                 staleness=effective_staleness,
                 active_snapshot=active_snapshot,
                 storage_backend=storage,
+                lazy_begin=effective_lazy_begin,
             )
             self._driver = self._config._prepare_driver(driver)
         except BaseException as exc:
@@ -561,7 +575,6 @@ class SpannerAsyncSessionContext:
         conn_ctx = self._conn_ctx
         conn = self._connection
         snap_ctx = self._snapshot_ctx
-        snap_is_async = self._snapshot_is_async
         primary_exc: BaseException | None = exc_val
         suppressed: bool | None = None
         try:
@@ -627,11 +640,8 @@ class SpannerAsyncSessionContext:
             rel_tb = primary_exc.__traceback__ if primary_exc is not None else exc_tb
             if snap_ctx is not None:
                 try:
-                    if snap_is_async:
-                        with CancelScope(shield=True):
-                            await snap_ctx.__aexit__(rel_type, rel_val, rel_tb)
-                    else:
-                        snap_ctx.__exit__(rel_type, rel_val, rel_tb)
+                    with CancelScope(shield=True):
+                        await snap_ctx.__aexit__(rel_type, rel_val, rel_tb)
                 except BaseException as snap_exc:
                     _logger.debug("Spanner async snapshot close failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, snap_exc, "Spanner async snapshot close failed")
@@ -648,7 +658,6 @@ class SpannerAsyncSessionContext:
                     )
         finally:
             self._snapshot_ctx = None
-            self._snapshot_is_async = False
             self._connection = None
             self._conn_ctx = None
             self._driver = None
@@ -701,6 +710,15 @@ async def _rollback_connection_async(conn: Any, *, force: bool = False) -> None:
                 await res
 
 
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    """Return whether ``fn`` accepts keyword parameter ``name`` or ``**kwargs``."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
 def _clear_driver_tx_state(driver: Any) -> None:
     """Clear active transaction flags on an exited SQLSpec Spanner driver."""
     if driver is None:
@@ -709,3 +727,5 @@ def _clear_driver_tx_state(driver: Any) -> None:
         driver._in_transaction = False
     if hasattr(driver, "_session_managed_tx"):
         driver._session_managed_tx = False
+    if hasattr(driver, "_lazy_begin"):
+        driver._lazy_begin = False

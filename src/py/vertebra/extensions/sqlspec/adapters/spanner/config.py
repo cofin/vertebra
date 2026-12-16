@@ -113,6 +113,7 @@ class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](_Ada
             "events_backend",
             "json_deserializer",
             "json_serializer",
+            "lazy_begin",
             "on_connection_create",
             "reset_session_on_release",
             "statement_cache_size",
@@ -643,6 +644,7 @@ class SpannerSyncConfig(
         transaction: bool = False,
         staleness: StalenessBound | None = None,
         read_only: bool | None = None,
+        lazy_begin: bool = False,
         **kwargs: Any,
     ) -> AbstractContextManager[SpannerSyncDriver]:
         """Yield an isolated ``SpannerSyncDriver`` for autocommit, ReadOnly snapshot, or ReadWrite transaction."""
@@ -655,6 +657,7 @@ class SpannerSyncConfig(
             transaction=transaction,
             staleness=staleness,
             read_only=read_only,
+            lazy_begin=lazy_begin,
             **kwargs,
         )
 
@@ -747,6 +750,7 @@ class SpannerAsyncConfig(
         transaction: bool = False,
         staleness: StalenessBound | None = None,
         read_only: bool | None = None,
+        lazy_begin: bool = False,
         **kwargs: Any,
     ) -> AbstractAsyncContextManager[SpannerAsyncDriver]:
         """Yield an isolated ``SpannerAsyncDriver`` for autocommit, ReadOnly snapshot, or ReadWrite transaction."""
@@ -759,6 +763,7 @@ class SpannerAsyncConfig(
             transaction=transaction,
             staleness=staleness,
             read_only=read_only,
+            lazy_begin=lazy_begin,
             **kwargs,
         )
 
@@ -788,11 +793,13 @@ class SpannerAsyncConfig(
         self._cached_sync_core = None
 
     def _adapt_async_connection(self, conn: Any) -> Any:
-        """Wrap synchronous Spanner drivers in an async thread-offloading proxy when supplied to async config."""
-        if isinstance(conn, SpannerConnection):
-            return _SyncSpannerAsyncProxy(conn.driver)
-        if isinstance(conn, SyncSpannerDriver):
-            return _SyncSpannerAsyncProxy(conn)
+        """Reject synchronous Spanner drivers or wrappers on async configs."""
+        if isinstance(conn, (SyncSpannerDriver, SpannerConnection)):
+            msg = (
+                f"{type(self).__name__} requires an AsyncSpannerDriver or native async connection; "
+                f"got {type(conn).__name__}"
+            )
+            raise ImproperConfigurationError(msg)
         return conn
 
     def _resolve_core_driver(self) -> Any:
@@ -839,262 +846,3 @@ class SpangresAsyncConfig(SpannerAsyncConfig):
         kwargs.setdefault("dialect", "spangres")
         super().__init__(*args, **kwargs)
         self._dialect_value = "spangres"
-
-
-class _SyncSnapshotAsyncProxy:
-    """Async adapter delegating ``SyncSpannerSnapshot`` operations via ``asyncio.to_thread``."""
-
-    __slots__ = ("_snapshot",)
-
-    def __init__(self, snapshot: Any) -> None:
-        self._snapshot = snapshot
-
-    @property
-    def staleness(self) -> Any:
-        """Return the underlying snapshot staleness bound."""
-        return getattr(self._snapshot, "staleness", None)
-
-    async def __aenter__(self) -> "_SyncSnapshotAsyncProxy":
-        enter = getattr(self._snapshot, "__enter__", None)
-        if callable(enter):
-            await asyncio.to_thread(enter)
-        return self
-
-    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        exit_fn = getattr(self._snapshot, "__exit__", None)
-        if callable(exit_fn):
-            await asyncio.to_thread(exit_fn, exc_type, exc, tb)
-
-    async def query(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> list[Any]:
-        """Execute a read-only query on a worker thread."""
-        return list(await asyncio.to_thread(self._snapshot.query, sql, parameters, **kwargs))
-
-    async def select(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> list[Any]:
-        """Execute a read-only select on a worker thread."""
-        return list(await asyncio.to_thread(self._snapshot.select, sql, parameters, **kwargs))
-
-    async def select_to_arrow(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Execute an Arrow query on a worker thread."""
-        return await asyncio.to_thread(self._snapshot.select_to_arrow, sql, parameters, **kwargs)
-
-
-class _SyncSpannerAsyncProxy:
-    """Async core-driver proxy offloading ``SyncSpannerDriver`` calls via ``asyncio.to_thread``."""
-
-    __slots__ = ("_sync",)
-
-    def __init__(self, sync_driver: SyncSpannerDriver) -> None:
-        self._sync = sync_driver
-
-    @property
-    def config(self) -> SpannerConfig:
-        """Return the underlying ``SpannerConfig``."""
-        return self._sync.config
-
-    @property
-    def dialect(self) -> Literal["googlesql", "spangres"]:
-        """Return the Spanner dialect literal from the synchronous driver."""
-        return self._sync.dialect
-
-    @property
-    def spanner_dialect(self) -> Literal["googlesql", "spangres"]:
-        """Return the normalized Spanner dialect literal."""
-        return normalize_spanner_dialect(self._sync.config.dialect)
-
-    @property
-    def project_id(self) -> str:
-        """Return the Google Cloud project ID."""
-        return self._sync.project_id
-
-    @property
-    def instance_id(self) -> str:
-        """Return the Cloud Spanner instance ID."""
-        return self._sync.instance_id
-
-    @property
-    def database_id(self) -> str:
-        """Return the Cloud Spanner database ID."""
-        return self._sync.database_id
-
-    @property
-    def last_commit_stats(self) -> dict[str, Any]:
-        """Return commit statistics recorded on the synchronous driver."""
-        return dict(getattr(self._sync, "last_commit_stats", {}) or {})
-
-    @property
-    def active_transaction(self) -> Any:
-        """Return the active interactive transaction on the synchronous driver, if any."""
-        return getattr(self._sync, "active_transaction", None)
-
-    @property
-    def transaction_id(self) -> bytes | None:
-        """Return the active transaction identifier bytes on the synchronous driver, if any."""
-        return getattr(self._sync, "transaction_id", None)
-
-    def snapshot(
-        self,
-        staleness: StalenessBound | None = None,
-        *,
-        multi_use: bool = True,
-    ) -> _SyncSnapshotAsyncProxy:
-        """Open a thread-offloaded async snapshot wrapper over ``SyncSpannerSnapshot``."""
-        return _SyncSnapshotAsyncProxy(self._sync.snapshot(staleness, multi_use=multi_use))
-
-    async def connect(self) -> "_SyncSpannerAsyncProxy":
-        """Connect the underlying synchronous driver on a worker thread."""
-        await asyncio.to_thread(self._sync.connect)
-        return self
-
-    async def close(self) -> None:
-        """Close the underlying synchronous driver on a worker thread."""
-        await asyncio.to_thread(self._sync.close)
-
-    async def begin(self, **kwargs: Any) -> None:
-        """Begin a transaction on the synchronous driver on a worker thread."""
-        await asyncio.to_thread(self._sync.begin, **kwargs)
-
-    async def commit(self) -> None:
-        """Commit the active transaction on a worker thread."""
-        await asyncio.to_thread(self._sync.commit)
-
-    async def rollback(self) -> None:
-        """Roll back the active transaction on a worker thread."""
-        await asyncio.to_thread(self._sync.rollback)
-
-    async def execute(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> int:
-        """Execute DML or DDL on the synchronous driver via ``asyncio.to_thread``."""
-        return int(await asyncio.to_thread(self._sync.execute, sql, parameters, **kwargs))
-
-    async def execute_many(
-        self,
-        sql: str,
-        parameter_sets: Sequence[Sequence[Any] | Mapping[str, Any]],
-        **kwargs: Any,
-    ) -> int:
-        """Execute parameterized batch DML on a worker thread."""
-        return int(await asyncio.to_thread(self._sync.execute_many, sql, parameter_sets, **kwargs))
-
-    async def execute_batch_dml(
-        self,
-        statements: Sequence[tuple[str, Mapping[str, Any] | Sequence[Any] | None] | Mapping[str, Any]],
-        **kwargs: Any,
-    ) -> list[int]:
-        """Execute batch DML on a worker thread."""
-        return list(await asyncio.to_thread(self._sync.execute_batch_dml, statements, **kwargs))
-
-    async def execute_partitioned_dml(
-        self,
-        sql: str,
-        parameters: Mapping[str, Any] | Sequence[Any] | None = None,
-        **kwargs: Any,
-    ) -> int:
-        """Execute partitioned DML on a worker thread."""
-        return int(await asyncio.to_thread(self._sync.execute_partitioned_dml, sql, parameters, **kwargs))
-
-    async def execute_script(
-        self,
-        sql: str,
-        parameters: Mapping[str, Any] | Sequence[Any] | None = None,
-    ) -> int:
-        """Execute a SQL script on a worker thread."""
-        return int(await asyncio.to_thread(self._sync.execute_script, sql, parameters))
-
-    async def execute_with_description(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        staleness: StalenessBound | None = None,
-        **kwargs: Any,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Execute a query returning rows and column names on a worker thread."""
-        if staleness is not None:
-            return await asyncio.to_thread(
-                self._sync.execute_with_description, sql, parameters, staleness=staleness, **kwargs
-            )
-        return await asyncio.to_thread(self._sync.execute_with_description, sql, parameters, **kwargs)
-
-    async def select(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        staleness: StalenessBound | None = None,
-        **kwargs: Any,
-    ) -> list[Any]:
-        """Execute a select query on a worker thread."""
-        if staleness is not None:
-            return list(
-                await asyncio.to_thread(
-                    self._sync.select,
-                    sql,
-                    parameters,
-                    schema_type=schema_type,
-                    staleness=staleness,
-                    **kwargs,
-                )
-            )
-        return list(await asyncio.to_thread(self._sync.select, sql, parameters, schema_type=schema_type, **kwargs))
-
-    async def update_ddl(self, statements: Sequence[str] | str) -> str:
-        """Execute Spanner DDL statements on a worker thread."""
-        return str(await asyncio.to_thread(self._sync.update_ddl, statements))
-
-    async def select_to_arrow(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Execute an Arrow read on a worker thread."""
-        return await asyncio.to_thread(self._sync.select_to_arrow, sql, parameters, **kwargs)
-
-    async def load_from_arrow(
-        self,
-        table_name: str,
-        data: Any,
-        **kwargs: Any,
-    ) -> int:
-        """Load Arrow records on a worker thread."""
-        return int(await asyncio.to_thread(self._sync.load_from_arrow, table_name, data, **kwargs))
-
-    async def apply_mutations(
-        self,
-        mutations: Sequence[Any],
-        **kwargs: Any,
-    ) -> dict[str, Any]:
-        """Apply Spanner mutations on a worker thread."""
-        return dict(await asyncio.to_thread(self._sync.apply_mutations, mutations, **kwargs))
-
-    async def batch_write(
-        self,
-        mutation_groups: Sequence[Any],
-        **kwargs: Any,
-    ) -> list[dict[str, Any]]:
-        """Execute BatchWrite on a worker thread."""
-        return list(await asyncio.to_thread(self._sync.batch_write, mutation_groups, **kwargs))
-
-    async def run_in_transaction(self, fn: Any, **kwargs: Any) -> Any:
-        """Run a synchronous transaction callback on a worker thread."""
-        return await asyncio.to_thread(cast("Any", self._sync.run_in_transaction), fn, **kwargs)

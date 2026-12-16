@@ -56,6 +56,8 @@ class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
     _fetch_dicts: Callable[..., Any]
     _fetch_json_bytes: Callable[..., Any]
     _fetch_msgpack_bytes: Callable[..., Any]
+    _fetch_point_dict: Callable[..., Any]
+    _fetch_point_row: Callable[..., Any]
     _fetch_raw_json_value: Callable[..., Any]
     _fetch_rows: Callable[..., Any]
     _fetch_structs: Callable[..., Any]
@@ -66,6 +68,20 @@ class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
     _select_to_arrow: Callable[..., Any]
     _stream_arrow_batches: Callable[..., Any]
 
+    if TYPE_CHECKING:
+
+        def _fallback_fetch_point_dict(
+            self,
+            sql: str,
+            parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        ) -> Any: ...
+
+        def _fallback_fetch_point_row(
+            self,
+            sql: str,
+            parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        ) -> Any: ...
+
     def _bind_calls(
         self,
         client: "SyncDuckDBClient | AsyncDuckDBClient | None",
@@ -75,15 +91,20 @@ class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
         self._client = client
         if client is None:
             self._fetch_dicts = self._fetch_rows = self._fetch_value = self._fetch_structs = _raise_closed
+            self._fetch_point_dict = self._fetch_point_row = _raise_closed
             self._fetch_json_bytes = self._fetch_msgpack_bytes = self._fetch_raw_json_value = _raise_closed
             self._run_dml = self._run_many = _raise_closed
             self._select_to_arrow = self._stream_arrow_batches = self._load_from_arrow = _raise_closed
             return
+        fetch_point_dict = getattr(client, "fetch_point_dict", None)
+        fetch_point_row = getattr(client, "fetch_point_row", None)
         if not self._dynamic_secrets:
             self._fetch_dicts = client.fetch_dicts
             self._fetch_rows = client.fetch_rows
             self._fetch_value = client.fetch_value
             self._fetch_structs = client.fetch_structs
+            self._fetch_point_dict = fetch_point_dict if callable(fetch_point_dict) else self._fallback_fetch_point_dict
+            self._fetch_point_row = fetch_point_row if callable(fetch_point_row) else self._fallback_fetch_point_row
             self._fetch_json_bytes = client.fetch_json_bytes
             self._fetch_msgpack_bytes = client.fetch_msgpack_bytes
             self._fetch_raw_json_value = client.fetch_raw_json_value
@@ -97,6 +118,10 @@ class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
         self._fetch_rows = wrap(client.fetch_rows)
         self._fetch_value = wrap(client.fetch_value)
         self._fetch_structs = wrap(client.fetch_structs)
+        self._fetch_point_dict = (
+            wrap(fetch_point_dict) if callable(fetch_point_dict) else self._fallback_fetch_point_dict
+        )
+        self._fetch_point_row = wrap(fetch_point_row) if callable(fetch_point_row) else self._fallback_fetch_point_row
         self._fetch_json_bytes = wrap(client.fetch_json_bytes)
         self._fetch_msgpack_bytes = wrap(client.fetch_msgpack_bytes)
         self._fetch_raw_json_value = wrap(client.fetch_raw_json_value)
@@ -276,6 +301,8 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
         "_fetch_dicts",
         "_fetch_json_bytes",
         "_fetch_msgpack_bytes",
+        "_fetch_point_dict",
+        "_fetch_point_row",
         "_fetch_raw_json_value",
         "_fetch_rows",
         "_fetch_structs",
@@ -533,6 +560,38 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
         rows, cols = self._fetch_rows(sql, parameters)
         return self.hydrate_rows(rows, cols, schema_type)
 
+    def _fallback_fetch_point_dict(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Fallback single-dict fetch for custom `_client` doubles omitting `fetch_point_dict`."""
+        rows: list[dict[str, Any]] = self._fetch_dicts(sql, parameters)
+        return rows[0] if rows else None
+
+    def _fallback_fetch_point_row(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> tuple[tuple[Any, ...] | None, tuple[str, ...]]:
+        """Fallback single-row fetch for custom `_client` doubles omitting `fetch_point_row`."""
+        rows, cols = self._fetch_rows(sql, parameters)
+        return (rows[0] if rows else None), cols
+
+    def _select_point(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[Any] | None,
+    ) -> Any | None:
+        """Fetch and optionally hydrate a single row via point-select fast paths or full-row fallback."""
+        if schema_type is None or schema_type is dict:
+            return self._fetch_point_dict(sql, parameters)
+        raw_row, cols = self._fetch_point_row(sql, parameters)
+        if raw_row is None:
+            return None
+        return self.hydrate_rows((raw_row,), cols, schema_type)[0]
+
     def select_one(
         self,
         sql: str,
@@ -542,15 +601,11 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
         **kwargs: Any,
     ) -> Any:
         """Execute a query and return the first row, raising `NotFoundError` when 0 rows match."""
-        if schema_type is None or schema_type is dict:
-            rows = self._fetch_dicts(sql, parameters)
-        else:
-            raw_rows, cols = self._fetch_rows(sql, parameters)
-            rows = self.hydrate_rows(raw_rows, cols, schema_type)
-        if not rows:
+        row = self._select_point(sql, parameters, schema_type)
+        if row is None:
             msg = "Query returned no rows"
             raise NotFoundError(msg)
-        return rows[0]
+        return row
 
     def select_one_or_none(
         self,
@@ -561,12 +616,7 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
         **kwargs: Any,
     ) -> Any | None:
         """Execute a query and return the first row or `None` when empty."""
-        if schema_type is None or schema_type is dict:
-            rows = self._fetch_dicts(sql, parameters)
-        else:
-            raw_rows, cols = self._fetch_rows(sql, parameters)
-            rows = self.hydrate_rows(raw_rows, cols, schema_type)
-        return rows[0] if rows else None
+        return self._select_point(sql, parameters, schema_type)
 
     def select_value(
         self,
@@ -709,29 +759,32 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
         self._open_cursor = _open_cursor_with_secrets
 
     def _wrap_secret_call(self, fn: Callable[..., Any]) -> Callable[..., Any]:
-        """Wrap a synchronous native client call with dynamic-secret refresh and rejection invalidation."""
+        """Wrap a synchronous native client call with dynamic-secret refresh and single 401/403 retry."""
 
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
             self._refresh_dynamic_secrets(force=False)
             try:
                 return fn(*args, **kwargs)
             except Exception as exc:
-                self._on_native_error(exc)
-                raise
+                if not self._on_native_error(exc):
+                    raise
+                return fn(*args, **kwargs)
 
         return _wrapped
 
-    def _on_native_error(self, exc: BaseException) -> None:
-        """Invalidate rejected dynamic secrets and refresh them before the error propagates."""
+    def _on_native_error(self, exc: BaseException) -> bool:
+        """Invalidate rejected dynamic secrets and refresh them; return `True` if refreshed."""
         if not self._dynamic_secrets:
-            return
+            return False
         if not DuckDBCore.invalidate_rejected_credentials(exc, self._dynamic_secrets, self._secret_generations):
-            return
+            return False
         try:
             self._refresh_dynamic_secrets(force=True)
         except Exception as refresh_exc:
             _logger.debug("DuckDB sync secret refresh after credential rejection failed", exc_info=True)
             exc.add_note(f"DuckDB secret refresh after credential rejection failed: {refresh_exc}")
+            return False
+        return True
 
     def _refresh_dynamic_secrets(self, *, force: bool = False) -> None:
         if not self._dynamic_secrets or self._closed or self._client is None:
@@ -780,6 +833,8 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         "_fetch_dicts",
         "_fetch_json_bytes",
         "_fetch_msgpack_bytes",
+        "_fetch_point_dict",
+        "_fetch_point_row",
         "_fetch_raw_json_value",
         "_fetch_rows",
         "_fetch_structs",
@@ -1036,6 +1091,38 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         rows, cols = await self._fetch_rows(sql, parameters)
         return self.hydrate_rows(rows, cols, schema_type)
 
+    async def _fallback_fetch_point_dict(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Fallback async single-dict fetch for custom `_client` doubles omitting `fetch_point_dict`."""
+        rows: list[dict[str, Any]] = await self._fetch_dicts(sql, parameters)
+        return rows[0] if rows else None
+
+    async def _fallback_fetch_point_row(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> tuple[tuple[Any, ...] | None, tuple[str, ...]]:
+        """Fallback async single-row fetch for custom `_client` doubles omitting `fetch_point_row`."""
+        rows, cols = await self._fetch_rows(sql, parameters)
+        return (rows[0] if rows else None), cols
+
+    async def _select_point(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[Any] | None,
+    ) -> Any | None:
+        """Fetch and optionally hydrate a single row asynchronously via point-select fast paths or fallback."""
+        if schema_type is None or schema_type is dict:
+            return await self._fetch_point_dict(sql, parameters)
+        raw_row, cols = await self._fetch_point_row(sql, parameters)
+        if raw_row is None:
+            return None
+        return self.hydrate_rows((raw_row,), cols, schema_type)[0]
+
     async def select_one(
         self,
         sql: str,
@@ -1045,15 +1132,11 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         **kwargs: Any,
     ) -> Any:
         """Execute a query asynchronously and return the first row, raising `NotFoundError` when 0 rows match."""
-        if schema_type is None or schema_type is dict:
-            rows = await self._fetch_dicts(sql, parameters)
-        else:
-            raw_rows, cols = await self._fetch_rows(sql, parameters)
-            rows = self.hydrate_rows(raw_rows, cols, schema_type)
-        if not rows:
+        row = await self._select_point(sql, parameters, schema_type)
+        if row is None:
             msg = "Query returned no rows"
             raise NotFoundError(msg)
-        return rows[0]
+        return row
 
     async def select_one_or_none(
         self,
@@ -1064,12 +1147,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         **kwargs: Any,
     ) -> Any | None:
         """Execute a query asynchronously and return the first row or `None` when empty."""
-        if schema_type is None or schema_type is dict:
-            rows = await self._fetch_dicts(sql, parameters)
-        else:
-            raw_rows, cols = await self._fetch_rows(sql, parameters)
-            rows = self.hydrate_rows(raw_rows, cols, schema_type)
-        return rows[0] if rows else None
+        return await self._select_point(sql, parameters, schema_type)
 
     async def select_value(
         self,
@@ -1201,29 +1279,32 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         self._bind_calls(client, self._wrap_secret_call)
 
     def _wrap_secret_call(self, fn: Callable[..., Any]) -> Callable[..., Any]:
-        """Wrap an asynchronous native client call with dynamic-secret refresh and rejection invalidation."""
+        """Wrap an asynchronous native client call with dynamic-secret refresh and single 401/403 retry."""
 
         async def _wrapped(*args: Any, **kwargs: Any) -> Any:
             await self._refresh_dynamic_secrets(force=not self._initial_secrets_applied)
             try:
                 return await fn(*args, **kwargs)
             except Exception as exc:
-                await self._on_native_error(exc)
-                raise
+                if not await self._on_native_error(exc):
+                    raise
+                return await fn(*args, **kwargs)
 
         return _wrapped
 
-    async def _on_native_error(self, exc: BaseException) -> None:
-        """Invalidate rejected dynamic secrets and refresh them before the error propagates."""
+    async def _on_native_error(self, exc: BaseException) -> bool:
+        """Invalidate rejected dynamic secrets and refresh them; return `True` if refreshed."""
         if not self._dynamic_secrets:
-            return
+            return False
         if not DuckDBCore.invalidate_rejected_credentials(exc, self._dynamic_secrets, self._secret_generations):
-            return
+            return False
         try:
             await self._refresh_dynamic_secrets(force=True)
         except Exception as refresh_exc:
             _logger.debug("DuckDB async secret refresh after credential rejection failed", exc_info=True)
             exc.add_note(f"DuckDB secret refresh after credential rejection failed: {refresh_exc}")
+            return False
+        return True
 
     async def _cleanup_failed_startup_client(self) -> None:
         client = self._client

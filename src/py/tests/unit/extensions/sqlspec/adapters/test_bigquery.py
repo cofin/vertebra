@@ -2085,7 +2085,8 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
 ) -> None:
     """Session-enabled BigQuery SQLSpec drivers emit DECLARE once per session and SET on tenant switches."""
     requests_log: list[dict[str, Any]] = []
-    state = {"session_counter": 0, "job_sessions": {}}
+    session_counter = 0
+    job_sessions: dict[str, str] = {}
 
     class _SessionAwareHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -2094,7 +2095,7 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
         def do_GET(self) -> None:
             requests_log.append({"method": "GET", "path": self.path, "body": {}})
             job_id = self.path.split("/queries/", 1)[-1].split("?", 1)[0]
-            sid = state["job_sessions"].get(job_id)
+            sid = job_sessions.get(job_id)
             resp: dict[str, Any] = {
                 "jobComplete": True,
                 "jobReference": {"projectId": "test-proj", "jobId": job_id, "location": "US"},
@@ -2120,12 +2121,13 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
             for prop in conn_props:
                 if prop.get("key") == "session_id":
                     session_id = prop.get("value")
+            nonlocal session_counter
             if create_session and not session_id:
-                state["session_counter"] += 1
-                session_id = f"bq-session-{state['session_counter']}"
+                session_counter += 1
+                session_id = f"bq-session-{session_counter}"
             job_id = f"job-{len(requests_log)}"
             if session_id:
-                state["job_sessions"][job_id] = session_id
+                job_sessions[job_id] = session_id
             resp: dict[str, Any] = {
                 "jobComplete": True,
                 "jobReference": {"projectId": "test-proj", "jobId": job_id, "location": "US"},

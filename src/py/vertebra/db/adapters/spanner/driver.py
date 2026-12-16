@@ -27,6 +27,10 @@ from vertebra.db.adapters.spanner.mutations import (
     MutationGroup,
     StalenessBound,
 )
+from vertebra.db.adapters.spanner.pipeline import (
+    AsyncSpannerPipeline,
+    SyncSpannerPipeline,
+)
 from vertebra.db.adapters.spanner.transactions import (
     AsyncSpannerSnapshot,
     AsyncSpannerTransaction,
@@ -127,6 +131,12 @@ class _SpannerDriverBase[ClientT](CommonDriverMixin[SpannerConfig]):
     ) -> TxT | None:
         """Return the currently active interactive `ReadWrite` transaction, if any."""
         return self._active_transaction
+
+    @property
+    def in_transaction(self) -> bool:
+        """Return `True` when an interactive `ReadWrite` transaction is active on this driver."""
+        tx: Any = self._active_transaction
+        return tx is not None and bool(getattr(tx, "is_active", True))
 
     @property
     def transaction_id(self) -> bytes | None:
@@ -518,6 +528,23 @@ class SyncSpannerDriver(
     ) -> SyncSpannerSnapshot:
         """Create a lock-free `ReadOnly` `SyncSpannerSnapshot` bound to `staleness`."""
         return SyncSpannerSnapshot(self, staleness or StalenessBound.strong())
+
+    def pipeline(
+        self,
+        *,
+        transaction: bool = True,
+        transaction_tag: str | None = None,
+        max_commit_delay_ms: int | None = None,
+        exclude_txn_from_change_streams: bool = False,
+    ) -> SyncSpannerPipeline:
+        """Create a synchronous Cloud Spanner pipeline coalescing contiguous DML via `execute_batch_dml`."""
+        return SyncSpannerPipeline(
+            self,
+            transaction=transaction,
+            transaction_tag=transaction_tag,
+            max_commit_delay_ms=max_commit_delay_ms,
+            exclude_txn_from_change_streams=exclude_txn_from_change_streams,
+        )
 
     def cursor(
         self,
@@ -1504,6 +1531,23 @@ class AsyncSpannerDriver(
     ) -> AsyncSpannerSnapshot:
         """Create a lock-free `ReadOnly` `AsyncSpannerSnapshot` bound to `staleness`."""
         return AsyncSpannerSnapshot(self, staleness or StalenessBound.strong())
+
+    def pipeline(
+        self,
+        *,
+        transaction: bool = True,
+        transaction_tag: str | None = None,
+        max_commit_delay_ms: int | None = None,
+        exclude_txn_from_change_streams: bool = False,
+    ) -> AsyncSpannerPipeline:
+        """Create an asynchronous Cloud Spanner pipeline coalescing contiguous DML via `execute_batch_dml`."""
+        return AsyncSpannerPipeline(
+            self,
+            transaction=transaction,
+            transaction_tag=transaction_tag,
+            max_commit_delay_ms=max_commit_delay_ms,
+            exclude_txn_from_change_streams=exclude_txn_from_change_streams,
+        )
 
     def cursor(
         self,

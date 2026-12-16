@@ -6,10 +6,12 @@ use vertebra_db::wire_encode::{
     write_json_cell,
 };
 
+use crate::inner::ColumnHint;
+
 pub(crate) struct DuckRowsWireEncoder<'a> {
     columns: &'a [String],
     rows: &'a [Vec<DuckValue>],
-    json_col_flags: Vec<bool>,
+    column_hints: &'a [ColumnHint],
 }
 
 impl RowWireEncoder for DuckRowsWireEncoder<'_> {
@@ -24,7 +26,7 @@ impl RowWireEncoder for DuckRowsWireEncoder<'_> {
     fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
         for (idx, value) in self.rows[row_idx].iter().enumerate() {
             if let DuckValue::Text(text) = value
-                && self.json_col_flags.get(idx) == Some(&true)
+                && self.column_hints.get(idx) == Some(&ColumnHint::Json)
             {
                 // DuckDB accepts extensions to JSON such as NaN.
                 sink.write_cell(idx, WireCell::JsonText(text.as_bytes()))?;
@@ -39,14 +41,14 @@ impl RowWireEncoder for DuckRowsWireEncoder<'_> {
 pub(crate) fn encode_duck_rows(
     columns: &[String],
     rows: &[Vec<DuckValue>],
-    json_col_flags: Vec<bool>,
+    column_hints: &[ColumnHint],
     format: WireOutputFormat,
 ) -> Result<Vec<u8>, String> {
     encode_rows(
         &DuckRowsWireEncoder {
             columns,
             rows,
-            json_col_flags,
+            column_hints,
         },
         format,
     )
@@ -250,13 +252,7 @@ mod tests {
         )
         .unwrap();
         let encode = |format| {
-            encode_duck_rows(
-                &result.columns,
-                &result.rows,
-                result.json_col_flags.clone(),
-                format,
-            )
-            .unwrap()
+            encode_duck_rows(&result.columns, &result.rows, &result.column_hints, format).unwrap()
         };
         assert_eq!(
             String::from_utf8(encode(JsonBytes)).unwrap(),
@@ -271,12 +267,9 @@ mod tests {
         assert!(mp.starts_with(b"\x91\x8f\xa1b\xc3\xa1i\xff\xa1u\x03"));
         assert!(mp.windows(8).any(|part| part == b"\xa3bin\xc4\x03ab"));
         assert!(mp.windows(6).any(|part| part == b"\xa1j\x81\xa1x\x01"));
+        assert_eq!(encode_duck_rows(&[], &[], &[], JsonBytes).unwrap(), b"[]");
         assert_eq!(
-            encode_duck_rows(&[], &[], vec![], JsonBytes).unwrap(),
-            b"[]"
-        );
-        assert_eq!(
-            encode_duck_rows(&[], &[], vec![], MsgPackBytes).unwrap(),
+            encode_duck_rows(&[], &[], &[], MsgPackBytes).unwrap(),
             [0x90]
         );
     }
@@ -302,7 +295,7 @@ mod tests {
         );
         let rows = vec![vec![DuckValue::Text("true,false".into())]];
         for format in [JsonBytes, MsgPackBytes] {
-            assert!(encode_duck_rows(&["j".into()], &rows, vec![true], format).is_err());
+            assert!(encode_duck_rows(&["j".into()], &rows, &[ColumnHint::Json], format).is_err());
         }
         assert!(extract_raw_json_value(rows, 1).is_err());
     }

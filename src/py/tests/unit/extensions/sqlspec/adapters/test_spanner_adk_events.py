@@ -17,9 +17,10 @@ from sqlspec.migrations.runner import SyncMigrationRunner
 
 from tests.unit.db.adapters.spanner._doubles import (
     ClosableFakeSpannerClient,
+    FakeAsyncSpannerClient,
 )
 from tests.unit.extensions.sqlspec.adapters._doubles import StoreFakeSpannerClient
-from vertebra.db.adapters.spanner import SpannerConfig, SyncSpannerDriver
+from vertebra.db.adapters.spanner import AsyncSpannerDriver, SpannerConfig, SyncSpannerDriver
 from vertebra.extensions.sqlspec.adapters.spanner import (
     SpangresAsyncConfig,
     SpangresSyncConfig,
@@ -216,13 +217,13 @@ def test_spanner_sync_stores_adk_memory_artifact_kv_and_event_queue() -> None:
 @pytest.mark.anyio
 async def test_spanner_async_config_and_async_stores() -> None:
     """Verify SpannerAsyncConfig and all 5 async SQLSpec Spanner stores."""
-    core_driver = SyncSpannerDriver(
+    core_driver = AsyncSpannerDriver(
         SpannerConfig(
             project_id="test-proj",
             instance_id="test-inst",
             database_id="stores-async-db",
         ),
-        client=StoreFakeSpannerClient(),
+        client=FakeAsyncSpannerClient(StoreFakeSpannerClient()),
     )
     config = SpannerAsyncConfig(
         project_id="test-proj",
@@ -337,9 +338,11 @@ def test_spanner_adk_config_and_missing_dependency() -> None:
 async def test_spanner_adk_state_deltas_sql_ranking_and_owner_scoped_delete(is_async_mode: bool) -> None:
     """Verify app/user state delta merging, SQL-native vector/FTS/RRF ranking, and owner-scoped deletion."""
     client = StoreFakeSpannerClient()
-    core = SyncSpannerDriver(
-        SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="spanner-adk-db"),
-        client=client,
+    spanner_cfg = SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="spanner-adk-db")
+    core: SyncSpannerDriver | AsyncSpannerDriver = (
+        AsyncSpannerDriver(spanner_cfg, client=FakeAsyncSpannerClient(client))
+        if is_async_mode
+        else SyncSpannerDriver(spanner_cfg, client=client)
     )
     adk_ext: SpannerADKConfig = {
         "memory_use_fts": True,
@@ -620,7 +623,10 @@ async def test_spanner_adk_state_deltas_sql_ranking_and_owner_scoped_delete(is_a
             for sql in client.executed_queries
         )
     finally:
-        core.close()
+        if isinstance(core, AsyncSpannerDriver):
+            await core.close()
+        else:
+            core.close()
 
 
 @pytest.mark.anyio
@@ -646,10 +652,11 @@ async def test_spanner_adk_dialect_sql_shapes_and_missing_table_tolerance(
             self.executed_queries: list[str] = []
 
     client = _MissingTableClient()
-    core = SyncSpannerDriver(
-        SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="missing-db", dialect=dialect),
-        client=client,
+    missing_cfg = SpannerConfig(
+        project_id="test-proj", instance_id="test-inst", database_id="missing-db", dialect=dialect
     )
+    core = SyncSpannerDriver(missing_cfg, client=client)
+    async_core = AsyncSpannerDriver(missing_cfg, client=FakeAsyncSpannerClient(client))
     try:
         cfg_cls = SpangresSyncConfig if dialect == "spangres" else SpannerSyncConfig
         async_cfg_cls = SpangresAsyncConfig if dialect == "spangres" else SpannerAsyncConfig
@@ -665,7 +672,7 @@ async def test_spanner_adk_dialect_sql_shapes_and_missing_table_tolerance(
             project_id="test-proj",
             instance_id="test-inst",
             database_id="missing-db",
-            connection_instance=core,
+            connection_instance=async_core,
             share_pool=False,
             extension_config={"adk": {"use_fts": True}},
         )
@@ -694,6 +701,7 @@ async def test_spanner_adk_dialect_sql_shapes_and_missing_table_tolerance(
             assert any("@app_name" in sql for sql in client.executed_queries)
     finally:
         core.close()
+        await async_core.close()
 
 
 class _ReconcileFakeSpannerClient(StoreFakeSpannerClient):
@@ -853,9 +861,13 @@ async def test_spanner_reconcile_and_downgrade_litestar_events_adk(
 ) -> None:
     """Verify Spanner GoogleSQL and Spangres reconcile, idempotent companion indexes, and reverse-order drops."""
     client = _ReconcileFakeSpannerClient()
-    core = SyncSpannerDriver(
-        SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="reconcile-db", dialect=dialect),
-        client=client,
+    reconcile_cfg = SpannerConfig(
+        project_id="test-proj", instance_id="test-inst", database_id="reconcile-db", dialect=dialect
+    )
+    core: SyncSpannerDriver | AsyncSpannerDriver = (
+        AsyncSpannerDriver(reconcile_cfg, client=FakeAsyncSpannerClient(client))
+        if is_async_mode
+        else SyncSpannerDriver(reconcile_cfg, client=client)
     )
     ext_cfg: dict[str, Any] = {
         "litestar": {"session_table": "vtb_sessions"},
@@ -992,7 +1004,10 @@ async def test_spanner_reconcile_and_downgrade_litestar_events_adk(
         )
         assert drop_stmts == expected_drops
     finally:
-        core.close()
+        if isinstance(core, AsyncSpannerDriver):
+            await core.close()
+        else:
+            core.close()
 
 
 def test_spanner_add_extension_migrations_runner_discovery_and_errors(tmp_path: Path) -> None:

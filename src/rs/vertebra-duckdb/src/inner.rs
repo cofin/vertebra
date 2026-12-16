@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
-use arrow_schema::Schema;
+use arrow_schema::{DataType, Schema};
+use duckdb::core::LogicalTypeId;
 use duckdb::types::Value as DuckValue;
-use duckdb::{AccessMode, Config, Connection, InterruptHandle};
+use duckdb::{AccessMode, Config, Connection, InterruptHandle, Statement, params_from_iter};
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
 use vertebra_db::duckdb::DuckdbConfig;
@@ -58,15 +59,49 @@ impl BoundParams {
     }
 }
 
+/// Per-column decoding hint derived from DuckDB logical types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnHint {
+    Plain,
+    Json,
+    Uuid,
+    TimestampTz,
+}
+
 /// Result row representation returned from worker threads before GIL re-acquisition.
 #[derive(Clone, Debug)]
 pub struct QueryResultSet {
     /// Ordered column names.
     pub columns: Vec<String>,
-    /// Logical JSON columns. Empty for results without JSON.
-    pub json_col_flags: Vec<bool>,
+    /// Per-column logical type hints. Empty when every column is `ColumnHint::Plain`.
+    pub column_hints: Vec<ColumnHint>,
     /// Row values aligned with `columns`.
     pub rows: Vec<Vec<DuckValue>>,
+}
+
+/// Ordered column names and values for a single point-select row.
+pub type PointRow = (Vec<String>, Vec<DuckValue>);
+
+/// Column collection policy for point-select execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointColumnMode {
+    /// Do not collect column names.
+    None,
+    /// Collect column names only when a row is returned.
+    OnHit,
+    /// Collect column names even on a 0-row miss.
+    Always,
+}
+
+/// Single-row result returned by point-select execution before GIL re-acquisition.
+#[derive(Clone, Debug)]
+pub struct PointQueryResult {
+    /// Ordered column names.
+    pub columns: Vec<String>,
+    /// Per-column logical type hints. Empty when every column is `ColumnHint::Plain`.
+    pub column_hints: Vec<ColumnHint>,
+    /// First row values when present, or `None` on a 0-row miss.
+    pub row: Option<Vec<DuckValue>>,
 }
 
 /// Facts derived from one SQL text, scanned once and cached per pool.
@@ -127,8 +162,8 @@ impl StatementFacts {
 pub struct StatementOutcome {
     /// Ordered column names, or `None` when the statement produces no result set.
     pub columns: Option<Vec<String>>,
-    /// Logical JSON columns. Empty for results without JSON.
-    pub json_col_flags: Vec<bool>,
+    /// Per-column logical type hints. Empty when every column is `ColumnHint::Plain`.
+    pub column_hints: Vec<ColumnHint>,
     /// Row values aligned with `columns`.
     pub rows: Vec<Vec<DuckValue>>,
     /// Changed-row count, or `-1` for a non-mutating result set.
@@ -1105,7 +1140,7 @@ impl DuckDBInner {
             let changed = self.execute_with_facts(sql, params, cancel_flag, &facts)?;
             return Ok(StatementOutcome {
                 columns: None,
-                json_col_flags: Vec::new(),
+                column_hints: Vec::new(),
                 rows: Vec::new(),
                 rowcount: changed,
             });
@@ -1118,7 +1153,7 @@ impl DuckDBInner {
         };
         Ok(StatementOutcome {
             columns: Some(result.columns),
-            json_col_flags: result.json_col_flags,
+            column_hints: result.column_hints,
             rows: result.rows,
             rowcount,
         })
@@ -1134,7 +1169,7 @@ impl DuckDBInner {
         let total = self.execute_many_sql(sql, param_sets, cancel_flag)?;
         Ok(StatementOutcome {
             columns: None,
-            json_col_flags: Vec::new(),
+            column_hints: Vec::new(),
             rows: Vec::new(),
             rowcount: total,
         })
@@ -1316,6 +1351,64 @@ impl DuckDBInner {
     ) -> Result<QueryResultSet, DuckDBClientError> {
         let facts = self.checked_statement_facts(&sql)?;
         self.query_with_facts(sql, params, cancel_flag, &facts)
+    }
+
+    pub fn query_point_sql(
+        &self,
+        sql: String,
+        params: BoundParams,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<Option<PointRow>, DuckDBClientError> {
+        let facts = self.checked_statement_facts(&sql)?;
+        if !facts.returns_rows {
+            self.execute_with_facts(sql, params, cancel_flag, &facts)?;
+            return Ok(None);
+        }
+        let outcome = self.with_statement(
+            sql,
+            params,
+            cancel_flag,
+            &facts,
+            |conn, sql, params, use_cache| {
+                query_point_on_conn(
+                    conn,
+                    sql,
+                    params,
+                    cancel_flag,
+                    use_cache,
+                    PointColumnMode::OnHit,
+                    false,
+                )
+            },
+        )?;
+        Ok(outcome.row.map(|row| (outcome.columns, row)))
+    }
+
+    pub fn run_point_statement(
+        &self,
+        sql: String,
+        params: BoundParams,
+        cancel_flag: &Arc<AtomicBool>,
+        column_mode: PointColumnMode,
+    ) -> Result<PointQueryResult, DuckDBClientError> {
+        let facts = self.checked_statement_facts(&sql)?;
+        if !facts.returns_rows {
+            self.execute_with_facts(sql, params, cancel_flag, &facts)?;
+            return Ok(PointQueryResult {
+                columns: Vec::new(),
+                column_hints: Vec::new(),
+                row: None,
+            });
+        }
+        self.with_statement(
+            sql,
+            params,
+            cancel_flag,
+            &facts,
+            |conn, sql, params, use_cache| {
+                query_point_on_conn(conn, sql, params, cancel_flag, use_cache, column_mode, true)
+            },
+        )
     }
 
     pub fn query_arrow_payload(
@@ -1723,11 +1816,190 @@ fn apply_session_bootstrap(
     Ok(())
 }
 
+fn resolve_point_params<'a>(
+    stmt: &Statement<'_>,
+    params: &'a BoundParams,
+) -> Result<Vec<&'a DuckValue>, DuckDBClientError> {
+    let expected = stmt.parameter_count();
+    match params {
+        BoundParams::Empty => {
+            if expected != 0 {
+                return Err(DuckDBClientError::Programming(format!(
+                    "Statement expects {expected} parameters, but none were supplied"
+                )));
+            }
+            Ok(Vec::new())
+        }
+        BoundParams::Positional(values) => {
+            if expected == 0 && values.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut has_explicit_indices = true;
+            let mut resolved = Vec::with_capacity(expected);
+            for idx in 1..=expected {
+                if let Ok(name) = stmt.parameter_name(idx)
+                    && let Ok(parsed_pos) = name.parse::<usize>()
+                    && parsed_pos >= 1
+                    && parsed_pos <= values.len()
+                {
+                    resolved.push(&values[parsed_pos - 1]);
+                } else {
+                    has_explicit_indices = false;
+                    break;
+                }
+            }
+            if has_explicit_indices && resolved.len() == expected {
+                return Ok(resolved);
+            }
+            if values.len() != expected {
+                return Err(DuckDBClientError::Programming(format!(
+                    "Invalid parameter count: passed {}, expected {expected}",
+                    values.len()
+                )));
+            }
+            Ok(values.iter().collect())
+        }
+        BoundParams::Named(map) => {
+            let mut ordered = Vec::with_capacity(expected);
+            for idx in 1..=expected {
+                let raw_name = stmt
+                    .parameter_name(idx)
+                    .map_err(DuckDBClientError::from_duckdb)?;
+                let clean = raw_name
+                    .strip_prefix('$')
+                    .or_else(|| raw_name.strip_prefix(':'))
+                    .unwrap_or(&raw_name);
+                let val = map
+                    .get(clean)
+                    .or_else(|| map.get(&format!("${clean}")))
+                    .or_else(|| map.get(&format!(":{clean}")))
+                    .ok_or_else(|| {
+                        DuckDBClientError::Programming(format!(
+                            "Missing named parameter {clean:?} for statement"
+                        ))
+                    })?;
+                ordered.push(val);
+            }
+            Ok(ordered)
+        }
+    }
+}
+
+fn query_point_on_conn(
+    conn: &mut Connection,
+    sql: &str,
+    params: &BoundParams,
+    cancel_flag: &Arc<AtomicBool>,
+    use_statement_cache: bool,
+    column_mode: PointColumnMode,
+    collect_hints: bool,
+) -> Result<PointQueryResult, DuckDBClientError> {
+    if use_statement_cache {
+        let mut stmt = conn
+            .prepare_cached(sql)
+            .map_err(DuckDBClientError::from_duckdb)?;
+        let res = collect_point_row(&mut stmt, params, cancel_flag, column_mode, collect_hints);
+        if res.is_err() {
+            stmt.discard();
+        }
+        res
+    } else {
+        let mut stmt = conn.prepare(sql).map_err(DuckDBClientError::from_duckdb)?;
+        collect_point_row(&mut stmt, params, cancel_flag, column_mode, collect_hints)
+    }
+}
+
+fn collect_point_row(
+    stmt: &mut Statement<'_>,
+    params: &BoundParams,
+    cancel_flag: &Arc<AtomicBool>,
+    column_mode: PointColumnMode,
+    collect_hints: bool,
+) -> Result<PointQueryResult, DuckDBClientError> {
+    let ordered = resolve_point_params(stmt, params)?;
+    stmt.execute(params_from_iter(ordered))
+        .map_err(DuckDBClientError::from_duckdb)?;
+
+    let schema = stmt.schema();
+    let fields = schema.fields();
+    let col_count = fields.len();
+    let mut rows = stmt.raw_query();
+    let first_row = match rows.next().map_err(DuckDBClientError::from_duckdb)? {
+        Some(row) => {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err(DuckDBClientError::QueryTimeout(
+                    "DuckDB query interrupted while fetching rows".to_string(),
+                ));
+            }
+            let mut row_vals = Vec::with_capacity(col_count);
+            for (idx, field) in fields.iter().enumerate() {
+                let val: DuckValue = if matches!(field.data_type(), DataType::Null) {
+                    DuckValue::Null
+                } else {
+                    row.get(idx).map_err(DuckDBClientError::from_duckdb)?
+                };
+                row_vals.push(val);
+            }
+            Some(row_vals)
+        }
+        None => None,
+    };
+    drop(rows);
+
+    let need_columns = match column_mode {
+        PointColumnMode::None => false,
+        PointColumnMode::OnHit => first_row.is_some(),
+        PointColumnMode::Always => true,
+    };
+    let mut columns = if need_columns {
+        Vec::with_capacity(col_count)
+    } else {
+        Vec::new()
+    };
+    let mut column_hints = Vec::new();
+    let need_hints = collect_hints && first_row.is_some();
+    if need_columns || need_hints {
+        for (idx, field) in fields.iter().enumerate() {
+            if need_columns {
+                columns.push(field.name().clone());
+            }
+            if need_hints {
+                let logical_type = stmt.column_logical_type(idx);
+                let hint = if matches!(
+                    field.data_type(),
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ) && logical_type
+                    .get_alias()
+                    .is_some_and(|alias| alias.eq_ignore_ascii_case("JSON"))
+                {
+                    ColumnHint::Json
+                } else {
+                    match logical_type.id() {
+                        LogicalTypeId::Uuid => ColumnHint::Uuid,
+                        LogicalTypeId::TimestampTZ => ColumnHint::TimestampTz,
+                        _ => ColumnHint::Plain,
+                    }
+                };
+                if hint != ColumnHint::Plain {
+                    column_hints.resize(col_count, ColumnHint::Plain);
+                    column_hints[idx] = hint;
+                }
+            }
+        }
+    }
+
+    Ok(PointQueryResult {
+        columns,
+        column_hints,
+        row: first_row,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::exec::parse_arrow_ipc_batches;
-    use arrow_schema::{DataType, Field};
+    use arrow_schema::Field;
     use vertebra_db::arrow_shm::ShmArrowFrameHeader;
 
     fn make_pool(max_connections: usize) -> Arc<DuckDBInner> {
@@ -2874,5 +3146,105 @@ mod tests {
                 .expect("SELECT 1 after interrupt must succeed");
             assert_eq!(follow.rows, vec![vec![DuckValue::Int(1)]]);
         }
+    }
+
+    #[test]
+    fn test_query_point_sql_hit_miss_params_and_read_only() {
+        let pool = make_pool(2);
+        let flag = Arc::new(AtomicBool::new(false));
+        run(
+            &pool,
+            "CREATE TABLE pt_users (id INTEGER PRIMARY KEY, name VARCHAR, note VARCHAR)",
+            BoundParams::Empty,
+        );
+        run(
+            &pool,
+            "INSERT INTO pt_users VALUES (1, 'alice', NULL), (2, 'bob', 'vip')",
+            BoundParams::Empty,
+        );
+
+        let sql_pos = "SELECT id, name, note FROM pt_users WHERE id = ?".to_string();
+        let hit = pool
+            .query_point_sql(
+                sql_pos.clone(),
+                BoundParams::Positional(vec![DuckValue::Int(1)]),
+                &flag,
+            )
+            .expect("positional point select should succeed")
+            .expect("row id=1 should exist");
+        assert_eq!(hit.0, vec!["id", "name", "note"]);
+        assert_eq!(
+            hit.1,
+            vec![
+                DuckValue::Int(1),
+                DuckValue::Text("alice".to_string()),
+                DuckValue::Null,
+            ]
+        );
+
+        let miss = pool
+            .query_point_sql(
+                sql_pos,
+                BoundParams::Positional(vec![DuckValue::Int(999)]),
+                &flag,
+            )
+            .expect("0-row miss should succeed");
+        assert!(miss.is_none());
+
+        let mut named = HashMap::new();
+        named.insert("id".to_string(), DuckValue::Int(2));
+        let named_hit = pool
+            .query_point_sql(
+                "SELECT id, name FROM pt_users WHERE id = :id".to_string(),
+                BoundParams::Named(named),
+                &flag,
+            )
+            .expect("named point select should succeed")
+            .expect("row id=2 should exist");
+        assert_eq!(named_hit.0, vec!["id", "name"]);
+        assert_eq!(
+            named_hit.1,
+            vec![DuckValue::Int(2), DuckValue::Text("bob".to_string())]
+        );
+
+        for expected in [0_i64, 0_i64] {
+            let first = pool
+                .query_point_sql(
+                    "SELECT i FROM range(10) t(i) ORDER BY i".to_string(),
+                    BoundParams::Empty,
+                    &flag,
+                )
+                .expect("multi-row point select should stop cleanly after first row")
+                .expect("range(10) should yield a first row");
+            assert_eq!(first.1, vec![DuckValue::BigInt(expected)]);
+        }
+
+        let nul_err = pool
+            .query_point_sql("SELECT 1\0".to_string(), BoundParams::Empty, &flag)
+            .expect_err("NUL byte must be rejected");
+        assert!(matches!(nul_err, DuckDBClientError::InvalidInput(_)));
+
+        let tmp = tempfile::NamedTempFile::new().expect("temp file path");
+        let path = tmp.path().to_str().expect("utf8 path").to_string();
+        drop(tmp);
+        {
+            let rw = DuckDBInner::open(
+                &path, false, 1, None, None, None, false, false, false, None, None, None,
+            )
+            .expect("rw file db should open");
+            run(&rw, "CREATE TABLE ro_pt (id INT)", BoundParams::Empty);
+        }
+        let ro = DuckDBInner::open(
+            &path, true, 1, None, None, None, false, false, false, None, None, None,
+        )
+        .expect("ro file db should open");
+        let ro_err = ro
+            .query_point_sql(
+                "INSERT INTO ro_pt VALUES (1) RETURNING id".to_string(),
+                BoundParams::Empty,
+                &flag,
+            )
+            .expect_err("mutating statement in read-only mode must fail");
+        assert!(matches!(ro_err, DuckDBClientError::Programming(_)));
     }
 }

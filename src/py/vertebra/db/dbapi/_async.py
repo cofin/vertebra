@@ -61,18 +61,6 @@ class AsyncSQLDriverProtocol(Protocol):
         """Roll back the active asynchronous transaction."""
         ...
 
-    async def __aenter__(self) -> Self:
-        """Enter asynchronous connection context."""
-        self._require_open()
-        return self
-
-    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """Exit asynchronous connection context, committing or rolling back transaction."""
-        if exc_type is not None:
-            await self.rollback()
-        else:
-            await self.commit()
-
     async def close(self) -> None:
         """Close the underlying asynchronous driver."""
         ...

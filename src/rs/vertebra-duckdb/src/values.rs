@@ -2,7 +2,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use duckdb::types::{TimeUnit as DuckTimeUnit, Value as DuckValue};
+use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple,
 };
@@ -350,7 +352,11 @@ pub(crate) fn extract_bulk_load_source(
     })
 }
 
-pub(crate) fn duck_value_to_py(py: Python<'_>, val: &DuckValue) -> PyResult<Py<PyAny>> {
+pub(crate) fn duck_value_to_py(
+    py: Python<'_>,
+    val: &DuckValue,
+    tz_aware: bool,
+) -> PyResult<Py<PyAny>> {
     match val {
         DuckValue::Null => Ok(py.None()),
         DuckValue::Boolean(b) => Ok(PyBool::new(py, *b).to_owned().into_any().unbind()),
@@ -397,21 +403,42 @@ pub(crate) fn duck_value_to_py(py: Python<'_>, val: &DuckValue) -> PyResult<Py<P
             Ok(time_obj.unbind())
         }
         DuckValue::Timestamp(unit, raw) => {
+            static TIMEDELTA_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+            static EPOCH_NAIVE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+            static EPOCH_UTC: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
             let micros = match unit {
-                DuckTimeUnit::Second => raw.saturating_mul(1_000_000),
-                DuckTimeUnit::Millisecond => raw.saturating_mul(1_000),
-                DuckTimeUnit::Microsecond => *raw,
-                DuckTimeUnit::Nanosecond => raw / 1_000,
+                DuckTimeUnit::Second => i128::from(*raw) * 1_000_000,
+                DuckTimeUnit::Millisecond => i128::from(*raw) * 1_000,
+                DuckTimeUnit::Microsecond => i128::from(*raw),
+                DuckTimeUnit::Nanosecond => i128::from(*raw).div_euclid(1_000),
             };
-            let dt_mod = py.import("datetime")?;
-            let utc = dt_mod.getattr("timezone")?.getattr("utc")?;
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("tzinfo", utc)?;
-            let epoch = dt_mod
-                .getattr("datetime")?
-                .call((1970, 1, 1), Some(&kwargs))?;
-            let delta = dt_mod.getattr("timedelta")?.call1((0, 0, micros))?;
-            let ts_obj = epoch.call_method1("__add__", (delta,))?;
+            let total_secs = micros.div_euclid(1_000_000);
+            let rem_micros = micros.rem_euclid(1_000_000) as i64;
+            let days = i64::try_from(total_secs.div_euclid(86_400))
+                .map_err(|_| PyOverflowError::new_err("DuckDB timestamp out of range"))?;
+            let secs = total_secs.rem_euclid(86_400) as i64;
+
+            let timedelta_cls = TIMEDELTA_CLS.import(py, "datetime", "timedelta")?;
+            let epoch = if tz_aware {
+                EPOCH_UTC.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+                    let dt_mod = py.import("datetime")?;
+                    let utc = dt_mod.getattr("timezone")?.getattr("utc")?;
+                    let kwargs = PyDict::new(py);
+                    kwargs.set_item("tzinfo", utc)?;
+                    Ok(dt_mod
+                        .getattr("datetime")?
+                        .call((1970, 1, 1), Some(&kwargs))?
+                        .unbind())
+                })?
+            } else {
+                EPOCH_NAIVE.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+                    let dt_mod = py.import("datetime")?;
+                    Ok(dt_mod.getattr("datetime")?.call1((1970, 1, 1))?.unbind())
+                })?
+            };
+            let delta = timedelta_cls.call1((days, secs, rem_micros))?;
+            let ts_obj = epoch.bind(py).call_method1("__add__", (delta,))?;
             Ok(ts_obj.unbind())
         }
         DuckValue::Interval {
@@ -430,27 +457,27 @@ pub(crate) fn duck_value_to_py(py: Python<'_>, val: &DuckValue) -> PyResult<Py<P
         DuckValue::List(items) | DuckValue::Array(items) => {
             let py_list = PyList::empty(py);
             for item in items {
-                py_list.append(duck_value_to_py(py, item)?)?;
+                py_list.append(duck_value_to_py(py, item, false)?)?;
             }
             Ok(py_list.into_any().unbind())
         }
         DuckValue::Struct(fields) => {
             let py_dict = PyDict::new(py);
             for (k, v) in fields.iter() {
-                py_dict.set_item(k, duck_value_to_py(py, v)?)?;
+                py_dict.set_item(k, duck_value_to_py(py, v, false)?)?;
             }
             Ok(py_dict.into_any().unbind())
         }
         DuckValue::Map(entries) => {
             let py_dict = PyDict::new(py);
             for (k, v) in entries.iter() {
-                let py_k = duck_value_to_py(py, k)?;
-                let py_v = duck_value_to_py(py, v)?;
+                let py_k = duck_value_to_py(py, k, false)?;
+                let py_v = duck_value_to_py(py, v, false)?;
                 py_dict.set_item(py_k, py_v)?;
             }
             Ok(py_dict.into_any().unbind())
         }
-        DuckValue::Union(inner) => duck_value_to_py(py, inner),
+        DuckValue::Union(inner) => duck_value_to_py(py, inner, tz_aware),
         _ => Ok(format!("{val:?}").into_pyobject(py)?.into_any().unbind()),
     }
 }

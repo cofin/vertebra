@@ -308,6 +308,7 @@ class BigQueryToolClient:
         self,
         *,
         session_id: str | None = None,
+        create_session: bool = False,
         destination_table: str | None = None,
         write_disposition: str | None = None,
         maximum_bytes_billed: int | None = None,
@@ -321,6 +322,7 @@ class BigQueryToolClient:
         return BigQueryToolCursor(
             self,
             session_id=session_id,
+            create_session=create_session,
             destination_table=destination_table,
             write_disposition=write_disposition,
             maximum_bytes_billed=maximum_bytes_billed,
@@ -344,6 +346,7 @@ class BigQueryToolCursor:
         client: BigQueryToolClient,
         *,
         session_id: str | None = None,
+        create_session: bool = False,
         destination_table: str | None = None,
         write_disposition: str | None = None,
         maximum_bytes_billed: int | None = None,
@@ -355,6 +358,7 @@ class BigQueryToolCursor:
     ) -> None:
         self._client = client
         self._session_id = session_id
+        self._create_session = create_session
         self._destination_table = destination_table
         self._write_disposition = write_disposition
         self._maximum_bytes_billed = maximum_bytes_billed
@@ -380,6 +384,7 @@ class BigQueryToolCursor:
             effective_sql,
             params_json,
             session_id=self._session_id,
+            create_session=self._create_session,
             destination_table=self._destination_table,
             write_disposition=self._write_disposition,
             maximum_bytes_billed=self._maximum_bytes_billed,
@@ -547,6 +552,7 @@ class AsyncBigQueryToolClient:
         self,
         *,
         session_id: str | None = None,
+        create_session: bool = False,
         destination_table: str | None = None,
         write_disposition: str | None = None,
         maximum_bytes_billed: int | None = None,
@@ -560,6 +566,7 @@ class AsyncBigQueryToolClient:
         return AsyncBigQueryToolCursor(
             self.client.cursor(
                 session_id=session_id,
+                create_session=create_session,
                 destination_table=destination_table,
                 write_disposition=write_disposition,
                 maximum_bytes_billed=maximum_bytes_billed,

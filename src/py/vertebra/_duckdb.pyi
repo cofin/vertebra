@@ -187,6 +187,18 @@ class SyncDuckDBClient:
         params: Sequence[Any] | Mapping[str, Any] | None = (),
     ) -> list[dict[str, Any]]:
         """Run one statement and return each row as a dictionary keyed by column name."""
+    def fetch_point_dict(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Run one statement and return the first row as a dictionary, or `None` when empty."""
+    def fetch_point_row(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> tuple[tuple[Any, ...] | None, tuple[str, ...]]:
+        """Run one statement and return `(first_row, column_names)` with `None` when empty."""
     def fetch_value(
         self,
         sql: str,
@@ -408,6 +420,18 @@ class AsyncDuckDBClient:
         params: Sequence[Any] | Mapping[str, Any] | None = (),
     ) -> Awaitable[list[dict[str, Any]]]:
         """Run one statement asynchronously and return each row as a dictionary keyed by column name."""
+    def fetch_point_dict(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Awaitable[dict[str, Any] | None]:
+        """Run one statement asynchronously and return the first row as a dictionary, or `None` when empty."""
+    def fetch_point_row(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Awaitable[tuple[tuple[Any, ...] | None, tuple[str, ...]]]:
+        """Run one statement asynchronously and return `(first_row, column_names)` with `None` when empty."""
     def fetch_value(
         self,
         sql: str,

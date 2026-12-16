@@ -156,9 +156,11 @@ def test_duckdb_native_cursor_rich_binds_match_client_execute() -> None:
         assert rows[0] == rows[1]
         assert rows == client.cursor().execute(select_sql).fetchall()
         assert rows[1][0] == params[0]
-        assert rows[1][1].replace(tzinfo=None) == params[1]
+        assert rows[1][1] == params[1]
+        assert rows[1][1].tzinfo is None
         assert rows[1][2] == params[2]
-        assert str(rows[1][3]) == str(params[3])
+        assert isinstance(rows[1][3], uuid.UUID)
+        assert rows[1][3] == params[3]
 
 
 @pytest.mark.parametrize(
@@ -944,7 +946,7 @@ async def test_duckdb_async_single_call_one_awaitable() -> None:
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "method",
-    ["fetch_rows", "fetch_dicts", "fetch_value", "execute_dml"],
+    ["fetch_rows", "fetch_dicts", "fetch_point_dict", "fetch_point_row", "fetch_value", "execute_dml"],
 )
 async def test_duckdb_async_single_call_bind_error_raises_at_call(method: str) -> None:
     """Parameter conversion errors raise `InterfaceError` synchronously at the call, before any await."""
@@ -956,7 +958,7 @@ async def test_duckdb_async_single_call_bind_error_raises_at_call(method: str) -
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "method",
-    ["fetch_rows", "fetch_dicts", "fetch_value", "execute_dml"],
+    ["fetch_rows", "fetch_dicts", "fetch_point_dict", "fetch_point_row", "fetch_value", "execute_dml"],
 )
 async def test_duckdb_async_single_call_engine_error_raises_on_await(method: str) -> None:
     """An engine error does not raise when building the awaitable and raises the cursor's error class on await."""
@@ -1104,3 +1106,216 @@ async def test_duckdb_async_cursor_cancelled_execute_clears_result() -> None:
         assert cursor.description is None
         await asyncio.wait_for(cursor.execute("SELECT 7 AS n"), 10)
         assert await cursor.fetchall() == [(7,)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("sql", "expected", "expected_type", "expected_tz"),
+    [
+        (
+            "SELECT TIMESTAMP '2024-05-06 07:08:09.123456' AS v",
+            datetime.datetime(2024, 5, 6, 7, 8, 9, 123456),
+            datetime.datetime,
+            None,
+        ),
+        (
+            "SELECT CAST('2024-05-06 07:08:09' AS TIMESTAMP_S) AS v",
+            datetime.datetime(2024, 5, 6, 7, 8, 9),
+            datetime.datetime,
+            None,
+        ),
+        (
+            "SELECT CAST('2024-05-06 07:08:09.123' AS TIMESTAMP_MS) AS v",
+            datetime.datetime(2024, 5, 6, 7, 8, 9, 123000),
+            datetime.datetime,
+            None,
+        ),
+        (
+            "SELECT CAST('2024-05-06 07:08:09.123456789' AS TIMESTAMP_NS) AS v",
+            datetime.datetime(2024, 5, 6, 7, 8, 9, 123456),
+            datetime.datetime,
+            None,
+        ),
+        (
+            "SELECT TIMESTAMPTZ '2024-05-06 07:08:09.123456+00' AS v",
+            datetime.datetime(2024, 5, 6, 7, 8, 9, 123456, tzinfo=datetime.UTC),
+            datetime.datetime,
+            datetime.UTC,
+        ),
+        (
+            "SELECT TIMESTAMP '1969-12-31 23:59:59.123456' AS v",
+            datetime.datetime(1969, 12, 31, 23, 59, 59, 123456),
+            datetime.datetime,
+            None,
+        ),
+        (
+            "SELECT CAST('1969-12-31 23:59:59' AS TIMESTAMP_S) AS v",
+            datetime.datetime(1969, 12, 31, 23, 59, 59),
+            datetime.datetime,
+            None,
+        ),
+        (
+            "SELECT CAST('1969-12-31 23:59:59.500' AS TIMESTAMP_MS) AS v",
+            datetime.datetime(1969, 12, 31, 23, 59, 59, 500000),
+            datetime.datetime,
+            None,
+        ),
+        (
+            "SELECT CAST('1969-12-31 23:59:59.123456789' AS TIMESTAMP_NS) AS v",
+            datetime.datetime(1969, 12, 31, 23, 59, 59, 123456),
+            datetime.datetime,
+            None,
+        ),
+        (
+            "SELECT TIMESTAMPTZ '1969-12-31 23:59:59.123456+00' AS v",
+            datetime.datetime(1969, 12, 31, 23, 59, 59, 123456, tzinfo=datetime.UTC),
+            datetime.datetime,
+            datetime.UTC,
+        ),
+        (
+            "SELECT '12345678-1234-5678-1234-567812345678'::UUID AS v",
+            uuid.UUID("12345678-1234-5678-1234-567812345678"),
+            uuid.UUID,
+            None,
+        ),
+    ],
+    ids=[
+        "timestamp",
+        "timestamp_s",
+        "timestamp_ms",
+        "timestamp_ns",
+        "timestamptz",
+        "pre_1970_timestamp",
+        "pre_1970_timestamp_s",
+        "pre_1970_timestamp_ms",
+        "pre_1970_timestamp_ns",
+        "pre_1970_timestamptz",
+        "uuid",
+    ],
+)
+async def test_duckdb_native_timestamp_units_and_uuid_decoding(
+    mode: Literal["sync", "async"],
+    sql: str,
+    expected: datetime.datetime | uuid.UUID,
+    expected_type: type[Any],
+    expected_tz: datetime.tzinfo | None,
+) -> None:
+    """TIMESTAMP unit variants, pre-1970 timestamps, TIMESTAMPTZ, and UUID decode to exact Python types."""
+    client: Any = SyncDuckDBClient(":memory:") if mode == "sync" else AsyncDuckDBClient(":memory:")
+    try:
+        cursor = client.cursor()
+        try:
+            await settle(mode, cursor.execute(sql))
+            cursor_rows = await settle(mode, cursor.fetchall())
+        finally:
+            await settle(mode, cursor.close())
+        rows, names = await settle(mode, client.fetch_rows(sql))
+        dicts = await settle(mode, client.fetch_dicts(sql))
+        scalar = await settle(mode, client.fetch_value(sql))
+        assert names == ("v",)
+        for val in (cursor_rows[0][0], rows[0][0], dicts[0]["v"], scalar):
+            assert isinstance(val, expected_type)
+            assert val == expected
+            if isinstance(val, datetime.datetime):
+                assert val.tzinfo is expected_tz
+    finally:
+        await settle(mode, client.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_native_null_timestamp_and_uuid_decode_to_none(mode: Literal["sync", "async"]) -> None:
+    """NULL values in TIMESTAMP, TIMESTAMPTZ, and UUID columns decode to `None`."""
+    sql = "SELECT NULL::TIMESTAMP AS ts, NULL::TIMESTAMPTZ AS tz, NULL::UUID AS u"
+    client: Any = SyncDuckDBClient(":memory:") if mode == "sync" else AsyncDuckDBClient(":memory:")
+    try:
+        cursor = client.cursor()
+        try:
+            await settle(mode, cursor.execute(sql))
+            cursor_rows = await settle(mode, cursor.fetchall())
+        finally:
+            await settle(mode, cursor.close())
+        rows, _ = await settle(mode, client.fetch_rows(sql))
+        dicts = await settle(mode, client.fetch_dicts(sql))
+        assert cursor_rows == [(None, None, None)]
+        assert rows == [(None, None, None)]
+        assert dicts == [{"ts": None, "tz": None, "u": None}]
+    finally:
+        await settle(mode, client.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_point_select_hit_miss_nulls_and_params(mode: Literal["sync", "async"], tmp_path: Any) -> None:
+    """Point-select methods handle hits, 0-row misses, NULLs, bound parameters, NUL bytes, and read-only checks."""
+    client: Any = SyncDuckDBClient(":memory:") if mode == "sync" else AsyncDuckDBClient(":memory:")
+    try:
+        await settle(
+            mode, client.execute("CREATE TABLE pt_items (id INTEGER PRIMARY KEY, label VARCHAR, note VARCHAR)")
+        )
+        await settle(mode, client.execute("INSERT INTO pt_items VALUES (1, 'alpha', NULL), (2, 'beta', 'ok')"))
+
+        hit_dict = await settle(
+            mode, client.fetch_point_dict("SELECT id, label, note FROM pt_items WHERE id = ?", (1,))
+        )
+        assert hit_dict == {"id": 1, "label": "alpha", "note": None}
+
+        hit_row, hit_cols = await settle(
+            mode, client.fetch_point_row("SELECT id, label, note FROM pt_items WHERE id = :id", {"id": 2})
+        )
+        assert hit_row == (2, "beta", "ok")
+        assert hit_cols == ("id", "label", "note")
+
+        assert await settle(mode, client.fetch_value("SELECT note FROM pt_items WHERE id = ?", (1,))) is None
+        assert await settle(mode, client.fetch_value("SELECT label FROM pt_items WHERE id = :id", {"id": 2})) == "beta"
+
+        assert await settle(mode, client.fetch_point_dict("SELECT id FROM pt_items WHERE id = ?", (999,))) is None
+        miss_row, miss_cols = await settle(
+            mode, client.fetch_point_row("SELECT id, label FROM pt_items WHERE id = ?", (999,))
+        )
+        assert miss_row is None
+        assert miss_cols == ("id", "label")
+
+        with pytest.raises(NotFoundError):
+            await settle(mode, client.fetch_value("SELECT id FROM pt_items WHERE id = ?", (999,)))
+
+        assert await settle(mode, client.fetch_point_dict("SELECT NULL AS n")) == {"n": None}
+        null_row, null_cols = await settle(mode, client.fetch_point_row("SELECT NULL AS n"))
+        assert null_row == (None,)
+        assert null_cols == ("n",)
+        assert await settle(mode, client.fetch_value("SELECT NULL")) is None
+
+        assert await settle(mode, client.fetch_point_dict("SELECT 1 AS a, 2 AS a")) == {"a": 2}
+        for _ in range(3):
+            multi_row, multi_cols = await settle(
+                mode, client.fetch_point_row("SELECT i AS id FROM range(5) t(i) ORDER BY i")
+            )
+            assert multi_row == (0,)
+            assert multi_cols == ("id",)
+
+        assert await settle(mode, client.fetch_point_dict("CREATE TABLE pt_ddl (id INTEGER)")) is None
+        ddl_row, ddl_cols = await settle(mode, client.fetch_point_row("CREATE TABLE pt_ddl2 (id INTEGER)"))
+        assert (ddl_row, ddl_cols) == (None, ())
+        assert await settle(mode, client.fetch_value("SELECT count(*) FROM pt_ddl")) == 0
+        assert await settle(mode, client.fetch_value("SELECT count(*) FROM pt_ddl2")) == 0
+
+        for method in ("fetch_point_dict", "fetch_point_row", "fetch_value"):
+            with pytest.raises(InterfaceError):
+                await settle(mode, getattr(client, method)("SELECT 1\0"))
+    finally:
+        await settle(mode, client.close())
+
+    db_path = str(tmp_path / "ro_point.duckdb")
+    with SyncDuckDBClient(db_path) as rw_client:
+        rw_client.execute("CREATE TABLE ro_items (id INTEGER)")
+
+    ro_client: Any = (
+        SyncDuckDBClient(db_path, read_only=True) if mode == "sync" else AsyncDuckDBClient(db_path, read_only=True)
+    )
+    try:
+        for method in ("fetch_point_dict", "fetch_point_row", "fetch_value"):
+            with pytest.raises(DatabaseError):
+                await settle(mode, getattr(ro_client, method)("INSERT INTO ro_items VALUES (1) RETURNING id"))
+    finally:
+        await settle(mode, ro_client.close())

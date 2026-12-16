@@ -520,8 +520,13 @@ async def test_spanner_driver_on_native_cursor_matrix(mode: Literal["sync", "asy
                 assert handler.sql_requests[-1].transaction.id == b"tx-wire-1"
                 with pytest.raises(NotSupportedError):
                     await settle(mode, driver.execute("CREATE TABLE t2 (id INT64) PRIMARY KEY (id)"))
-                with pytest.raises(NotSupportedError):
-                    driver.cursor(lazy_begin=True)
+                reused_cursor = driver.cursor(lazy_begin=True)
+                try:
+                    await settle(mode, reused_cursor.execute("SELECT 1 AS a, 'x' AS b"))
+                    assert await settle(mode, reused_cursor.fetchall()) == [(1, "x")]
+                    assert handler.sql_requests[-1].transaction.id == b"tx-wire-1"
+                finally:
+                    await settle(mode, reused_cursor.close())
 
             def _sync_tx_body(tx: SyncSpannerTransaction) -> tuple[int, list[Any], Any, Any]:
                 dml_count = tx.execute("UPDATE t SET v = 1 WHERE true")
