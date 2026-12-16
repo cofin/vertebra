@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ClientService, injectMutation, injectQuery } from "../src/angular/index";
+import { HttpClient } from "../src/client/client";
 import { routeUrl } from "../src/router";
-import { jsonResponse, routes } from "./helpers";
+import { createDeferred, jsonResponse, routes } from "./helpers";
 
 type MockReadonlySignal<T> = () => T;
 
@@ -13,18 +13,60 @@ interface MockWritableSignal<T> {
 }
 
 const angularRuntime = vi.hoisted(() => {
+  class MockInjectionToken<T> {
+    readonly _desc: string;
+    readonly _brand?: T;
+
+    constructor(desc: string) {
+      this._desc = desc;
+    }
+  }
+
+  class MockDestroyRef {
+    private readonly callbacks: Array<() => void> = [];
+
+    onDestroy(cb: () => void): () => void {
+      this.callbacks.push(cb);
+      return () => {
+        const index = this.callbacks.indexOf(cb);
+        if (index !== -1) {
+          this.callbacks.splice(index, 1);
+        }
+      };
+    }
+
+    triggerDestroy(): void {
+      for (const cb of [...this.callbacks]) {
+        cb();
+      }
+      this.callbacks.length = 0;
+    }
+  }
+
   let serviceInstance: unknown = null;
   let activeEffect: (() => void) | null = null;
   let trackingEnabled = true;
+  const providers = new Map<unknown, unknown>();
+  let destroyRef: MockDestroyRef = new MockDestroyRef();
 
   return {
+    InjectionToken: MockInjectionToken,
+    DestroyRef: MockDestroyRef,
     reset() {
       serviceInstance = null;
       activeEffect = null;
       trackingEnabled = true;
+      providers.clear();
+      destroyRef = new MockDestroyRef();
     },
     setService(instance: unknown) {
       serviceInstance = instance;
+    },
+    registerProvider(provider: { provide: unknown; useValue: unknown }) {
+      providers.set(provider.provide, provider.useValue);
+    },
+    destroyScope() {
+      destroyRef.triggerDestroy();
     },
     Injectable(options: unknown) {
       return (ctor: unknown) => {
@@ -32,9 +74,25 @@ const angularRuntime = vi.hoisted(() => {
       };
     },
     decorated: null as { options: unknown; ctor: unknown } | null,
-    inject<T>(token: new () => T): T {
+    inject<T>(token: unknown, options?: { optional?: boolean }): T | null {
+      if (token === MockDestroyRef) {
+        return destroyRef as unknown as T;
+      }
+      if (token instanceof MockInjectionToken) {
+        if (providers.has(token)) {
+          return providers.get(token) as T;
+        }
+        if (options?.optional) {
+          return null;
+        }
+        throw new Error(`No provider for ${token._desc}`);
+      }
+      if (providers.has(token)) {
+        return providers.get(token) as T;
+      }
       if (!serviceInstance) {
-        serviceInstance = new token();
+        const Ctor = token as new () => T;
+        serviceInstance = new Ctor();
       }
       return serviceInstance as T;
     },
@@ -64,18 +122,35 @@ const angularRuntime = vi.hoisted(() => {
 
       return read;
     },
-    effect(fn: () => void) {
+    effect(fn: (onCleanup: (cleanupFn: () => void) => void) => void) {
+      let cleanups: Array<() => void> = [];
+      let destroyed = false;
+      const runCleanups = () => {
+        for (const cleanup of cleanups) {
+          cleanup();
+        }
+        cleanups = [];
+      };
       const runner = () => {
+        if (destroyed) return;
+        runCleanups();
         const prevEffect = activeEffect;
         activeEffect = runner;
         try {
-          fn();
+          fn((cleanupFn) => {
+            cleanups.push(cleanupFn);
+          });
         } finally {
           activeEffect = prevEffect;
         }
       };
       runner();
-      return { destroy: () => undefined };
+      return {
+        destroy: () => {
+          destroyed = true;
+          runCleanups();
+        },
+      };
     },
     untracked<T>(fn: () => T): T {
       const prev = trackingEnabled;
@@ -91,11 +166,15 @@ const angularRuntime = vi.hoisted(() => {
 
 vi.mock("@angular/core", () => ({
   Injectable: angularRuntime.Injectable,
+  InjectionToken: angularRuntime.InjectionToken,
+  DestroyRef: angularRuntime.DestroyRef,
   inject: angularRuntime.inject,
   signal: angularRuntime.signal,
   effect: angularRuntime.effect,
   untracked: angularRuntime.untracked,
 }));
+
+import { ClientService, injectMutation, injectQuery, provideVertebra, VERTEBRA_CLIENT } from "../src/angular/index";
 
 describe("Angular adapter", () => {
   it("registers ClientService as a root provider", () => {
@@ -177,5 +256,105 @@ describe("Angular adapter", () => {
     await expect(mutation.mutate({ name: "" })).rejects.toThrow("Bad payload");
     expect(mutation.loading()).toBe(false);
     expect(mutation.error()).toBeInstanceOf(Error);
+  });
+
+  it("supports provideVertebra(), optional input, enabled() signal transitions, AbortSignal cleanup, and injectMutation data/reset", async () => {
+    const mockFetch = vi.mocked(fetch);
+    const customClient = new HttpClient({
+      baseURL: "http://api.test",
+      retry: { maxAttempts: 0 },
+    });
+    const provider = provideVertebra(customClient);
+    expect(provider.provide).toBe(VERTEBRA_CLIENT);
+    expect(provider.useValue).toBe(customClient);
+    angularRuntime.registerProvider(provider);
+
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ items: ["a"] }))
+      .mockResolvedValueOnce(jsonResponse({ items: ["b"] }));
+
+    const enabled = angularRuntime.signal(false);
+    const optionalQuery = injectQuery<undefined, { items: string[] }>("GET", "/items", undefined, {
+      enabled,
+      headers: { "X-Angular": "1" },
+    });
+
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(optionalQuery.loading()).toBe(false);
+
+    enabled.set(true);
+    await vi.waitFor(() => expect(optionalQuery.data()).toEqual({ items: ["a"] }));
+    expect(mockFetch).toHaveBeenLastCalledWith(
+      "http://api.test/items",
+      expect.objectContaining({
+        headers: expect.objectContaining({ "x-angular": "1" }),
+      }),
+    );
+
+    await optionalQuery.refresh();
+    expect(optionalQuery.data()).toEqual({ items: ["b"] });
+
+    mockFetch.mockReset();
+    const firstPending = createDeferred<Response>();
+    const secondPending = createDeferred<Response>();
+    const signals: AbortSignal[] = [];
+    mockFetch
+      .mockImplementationOnce((_url, init) => {
+        if (init?.signal) signals.push(init.signal);
+        return firstPending.promise;
+      })
+      .mockImplementationOnce((_url, init) => {
+        if (init?.signal) signals.push(init.signal);
+        return secondPending.promise;
+      });
+
+    const page = angularRuntime.signal(1);
+    const queryWithAbort = injectQuery<{ page: number }, { page: number }>("GET", "/pages", () => ({ page: page() }), {
+      enabled,
+    });
+
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    expect(signals[0]?.aborted).toBe(false);
+
+    page.set(2);
+    await vi.waitFor(() => expect(signals).toHaveLength(2));
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(false);
+    firstPending.reject(new DOMException("Aborted", "AbortError"));
+
+    angularRuntime.destroyScope();
+    expect(signals[1]?.aborted).toBe(true);
+    secondPending.reject(new DOMException("Aborted", "AbortError"));
+    await vi.waitFor(() => expect(queryWithAbort.loading()).toBe(false));
+    expect(queryWithAbort.error()).toBeNull();
+
+    mockFetch.mockReset();
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ id: 44, name: "Ng" }, 201))
+      .mockResolvedValueOnce(jsonResponse({ message: "Denied" }, 403));
+
+    const onSuccess = vi.fn();
+    const onError = vi.fn();
+    const mutation = injectMutation<{ name: string }, { id: number; name: string }>(
+      routes["users.create"].method,
+      routeUrl(routes, "users.create"),
+      { onSuccess, onError },
+    );
+    expect(mutation.data()).toBeNull();
+
+    const created = await mutation.mutate({ name: "Ng" });
+    expect(created).toEqual({ id: 44, name: "Ng" });
+    expect(mutation.data()).toEqual({ id: 44, name: "Ng" });
+    expect(onSuccess).toHaveBeenCalledWith({ id: 44, name: "Ng" });
+
+    mutation.reset();
+    expect(mutation.data()).toBeNull();
+    expect(mutation.error()).toBeNull();
+    expect(mutation.loading()).toBe(false);
+
+    await expect(mutation.mutate({ name: "Bad" })).rejects.toThrow("Denied");
+    expect(onError).toHaveBeenCalledWith(expect.any(Error));
+    mutation.reset();
+    expect(mutation.error()).toBeNull();
   });
 });

@@ -1182,7 +1182,7 @@ describe("initHtmx", () => {
     const postHeaders: Record<string, string> = {};
     doc.dispatchEvent(
       new CustomEvent("htmx:configRequest", {
-        detail: { verb: "POST", headers: postHeaders },
+        detail: { verb: "POST", path: "http://api.test/items", headers: postHeaders },
       }),
     );
     expect(postHeaders["X-Vertebra-Token"]).toBe("test-token-placeholder");
@@ -1191,7 +1191,7 @@ describe("initHtmx", () => {
     const getHeaders: Record<string, string> = {};
     doc.dispatchEvent(
       new CustomEvent("htmx:configRequest", {
-        detail: { verb: "GET", headers: getHeaders },
+        detail: { verb: "GET", path: "http://api.test/items", headers: getHeaders },
       }),
     );
     expect(getHeaders["X-Vertebra-Token"]).toBe("test-token-placeholder");

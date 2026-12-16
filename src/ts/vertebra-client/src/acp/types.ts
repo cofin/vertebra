@@ -350,9 +350,25 @@ export type ACPPermissionHandler = (
 
 export type ACPProtocolErrorHandler = (error: ACPClientError) => void;
 
+export type ACPTransportMode = "websocket" | "http" | "auto";
+
 export interface ACPClientOptions {
-  /** WebSocket endpoint URL (e.g., `wss://example.com/acp` or `/acp`). */
+  /** WebSocket or HTTP endpoint URL (e.g., `wss://example.com/acp`, `https://example.com/acp`, or `/acp`). */
   url: string;
+  /** Transport mode: `"websocket"` (default), `"http"` (Streamable HTTP + SSE), or `"auto"` (WS with HTTP fallback). */
+  transport?: ACPTransportMode;
+  /** Optional explicit HTTP endpoint URL when using `"http"` or `"auto"` fallback. */
+  httpUrl?: string;
+  /** Additional HTTP headers sent on Streamable HTTP `POST`, `GET`, and `DELETE` requests. */
+  headers?: Record<string, string>;
+  /** Custom Fetch implementation for Streamable HTTP requests. */
+  fetch?: typeof fetch;
+  /** Automatically reconnect unexpected WebSocket or HTTP GET SSE closures. */
+  autoReconnect?: boolean;
+  /** Maximum reconnect attempts when `autoReconnect` is enabled. Defaults to 20. */
+  maxReconnectAttempts?: number;
+  /** Optional callback invoked after a connection re-establishes on reconnect. */
+  onReconnect?: () => void;
   /** Optional single-use WebSocket connect token or async token factory appended as a query parameter. */
   connectToken?: string | (() => string | Promise<string>);
   /** Query parameter name for single-use connect tokens. Defaults to `"connect_token"`. */
@@ -381,7 +397,7 @@ export interface ACPClientOptions {
   terminalHandler?: ACPTerminalHandler;
   /** Optional callback invoked when the peer sends an invalid or unsupported JSON-RPC frame. */
   onProtocolError?: ACPProtocolErrorHandler;
-  /** Optional callback invoked when the underlying WebSocket closes. */
+  /** Optional callback invoked when the underlying WebSocket or HTTP session closes. */
   onClose?: (event: { code: number; reason: string }) => void;
   /** Optional custom WebSocket factory for testing or non-browser runtimes. */
   webSocketFactory?: (url: string, protocols?: string | string[]) => ACPWebSocketLike;
@@ -404,6 +420,7 @@ export interface PendingRequest {
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
   cleanupAbort?: () => void;
+  abort?: () => void;
 }
 
 export type RequestId = string | number;

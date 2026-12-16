@@ -5,9 +5,12 @@ import {
   ACP_RESOURCE_NOT_FOUND,
   ACPClient,
   ACPClientError,
+  type ACPFilesystemHandler,
   type ACPPermissionOutcome,
   type ACPPermissionRequest,
   type ACPSessionUpdate,
+  type ACPTerminalHandler,
+  type ACPTransportMode,
   type ACPWebSocketLike,
 } from "../src/acp";
 import {
@@ -17,8 +20,12 @@ import {
   extractRpcError,
   validateConnectTokenTarget,
 } from "../src/acp/parsers";
-import type { ACPFilesystemHandler, ACPTerminalHandler } from "../src/acp/types";
-import { ACPClient as RootACPClient } from "../src/index";
+import {
+  ACPClient as RootACPClient,
+  type ACPFilesystemHandler as RootACPFilesystemHandler,
+  type ACPTerminalHandler as RootACPTerminalHandler,
+  type ACPTransportMode as RootACPTransportMode,
+} from "../src/index";
 import { createDeferred } from "./helpers";
 
 class FakeWebSocket implements ACPWebSocketLike {
@@ -1321,5 +1328,399 @@ describe("ACPClient", () => {
     expect(ws.sentFrames.length).toBe(sentCountBeforePreAbort);
 
     client.close();
+  });
+
+  it("supports Streamable HTTP POST/GET SSE/DELETE lifecycle and SSE POST responses", async () => {
+    const modeCheck: ACPTransportMode = "http";
+    const rootModeCheck: RootACPTransportMode = modeCheck;
+    const fsCheck: ACPFilesystemHandler | RootACPFilesystemHandler = {};
+    const termCheck: ACPTerminalHandler | RootACPTerminalHandler | undefined = undefined;
+    expect([rootModeCheck, fsCheck, termCheck]).toHaveLength(3);
+
+    const encoder = new TextEncoder();
+    let getController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let getAborted = false;
+    const requests: Array<{ url: string; method: string; headers: Record<string, string>; body: string | null }> = [];
+
+    const handleMockPost = (rpc: Record<string, unknown>): Response => {
+      if (rpc.id === undefined) {
+        return new Response(null, { status: 202, headers: { "acp-session-id": "acp-http-sess-1" } });
+      }
+      if (rpc.method === "initialize") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json", "acp-session-id": "acp-http-sess-1" },
+          },
+        );
+      }
+      if (rpc.method === "session/new") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { sessionId: "acp-s1" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (rpc.method === "session/prompt") {
+        const sseBody = [
+          `id: evt-p1\nevent: message\ndata: ${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: "acp-s1",
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi " } },
+            },
+          })}\n\n`,
+          `id: evt-p2\nevent: message\ndata: ${JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: { stopReason: "end_turn" },
+          })}\n\n`,
+        ].join("");
+        return new Response(sseBody, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headersObj = Object.fromEntries(new Headers(init?.headers).entries());
+      const body = typeof init?.body === "string" ? init.body : null;
+      requests.push({ url, method, headers: headersObj, body });
+
+      if (method === "GET") {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            getController = controller;
+          },
+        });
+        init?.signal?.addEventListener(
+          "abort",
+          () => {
+            getAborted = true;
+            try {
+              getController?.close();
+            } catch {
+              // Stream already closed.
+            }
+          },
+          { once: true },
+        );
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream", "acp-session-id": "acp-http-sess-1" },
+        });
+      }
+      if (method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      return handleMockPost(JSON.parse(body ?? "{}") as Record<string, unknown>);
+    };
+
+    const updates: string[] = [];
+    const client = new RootACPClient("https://agent.example.com/acp", {
+      transport: "http",
+      headers: { Authorization: "Bearer test-token-placeholder" },
+      fetch: mockFetch,
+      onUpdate: (update) => {
+        if (update.sessionUpdate === "agent_message_chunk" && update.content && !Array.isArray(update.content)) {
+          updates.push(update.content.text ?? "");
+        }
+      },
+    });
+
+    const init = await client.initialize();
+    expect(init.protocolVersion).toBe(ACP_PROTOCOL_VERSION);
+    expect(client.isConnected).toBe(true);
+
+    expect(requests[0]).toMatchObject({
+      url: "https://agent.example.com/acp",
+      method: "POST",
+      headers: {
+        authorization: "Bearer test-token-placeholder",
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+    });
+    expect(requests[0]?.headers["acp-session-id"]).toBeUndefined();
+
+    await vi.waitFor(() => {
+      expect(requests.some((req) => req.method === "GET")).toBe(true);
+    });
+    const getReq = requests.find((req) => req.method === "GET");
+    expect(getReq?.headers).toMatchObject({
+      authorization: "Bearer test-token-placeholder",
+      accept: "text/event-stream",
+      "acp-session-id": "acp-http-sess-1",
+    });
+
+    getController?.enqueue(
+      encoder.encode(
+        `id: evt-1\nevent: message\ndata: ${JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "acp-s1",
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "sse-" } },
+          },
+        })}\n\n`,
+      ),
+    );
+    await vi.waitFor(() => {
+      expect(updates).toEqual(["sse-"]);
+    });
+
+    const session = await client.newSession("/workspace");
+    expect(session.sessionId).toBe("acp-s1");
+    expect(requests[requests.length - 1]?.headers["acp-session-id"]).toBe("acp-http-sess-1");
+
+    const promptResult = await client.prompt("acp-s1", "hello");
+    expect(promptResult.stopReason).toBe("end_turn");
+    expect(updates).toEqual(["sse-", "hi "]);
+
+    await client.cancel("acp-s1");
+    const cancelReq = requests[requests.length - 1];
+    expect(cancelReq?.method).toBe("POST");
+    expect(cancelReq?.headers["acp-session-id"]).toBe("acp-http-sess-1");
+    expect(JSON.parse(cancelReq?.body ?? "{}")).toEqual({
+      jsonrpc: "2.0",
+      method: "session/cancel",
+      params: { sessionId: "acp-s1" },
+    });
+
+    client.close();
+    await flushMicrotasks();
+
+    expect(getAborted).toBe(true);
+    expect(client.isClosed).toBe(true);
+    const deleteReq = requests[requests.length - 1];
+    expect(deleteReq).toMatchObject({
+      url: "https://agent.example.com/acp",
+      method: "DELETE",
+      headers: {
+        authorization: "Bearer test-token-placeholder",
+        "acp-session-id": "acp-http-sess-1",
+      },
+    });
+  });
+
+  it("falls back to Streamable HTTP in auto mode only for HTTP-capable targets", async () => {
+    const methods: string[] = [];
+    const onClose = vi.fn();
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      methods.push(`${method}:${url}`);
+      if (method === "GET") {
+        return new Response(new ReadableStream(), { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      if (method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: 1 } }), {
+        status: 200,
+        headers: { "content-type": "application/json", "acp-session-id": "auto-sess-1" },
+      });
+    };
+
+    const client = new ACPClient("https://agent.example.com/acp", {
+      transport: "auto",
+      fetch: mockFetch,
+      onClose,
+      webSocketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        queueMicrotask(() => ws.simulateClose(1006, "Upgrade Required"));
+        return ws;
+      },
+    });
+
+    const init = await client.initialize();
+    expect(init.protocolVersion).toBe(1);
+    expect(client.isConnected).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(methods).toContain("POST:https://agent.example.com/acp");
+    expect(methods).toContain("GET:https://agent.example.com/acp");
+    client.close();
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    const wsOnlyClient = new ACPClient("wss://agent.example.com/acp", {
+      transport: "auto",
+      fetch: mockFetch,
+      webSocketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        queueMicrotask(() => ws.simulateClose(1006, "WS failed"));
+        return ws;
+      },
+    });
+    await expect(wsOnlyClient.connect()).rejects.toBeInstanceOf(ACPClientError);
+    expect(wsOnlyClient.isClosed).toBe(true);
+  });
+
+  it("reconnects unexpected WebSocket and HTTP SSE closures with Last-Event-ID and maxReconnectAttempts", async () => {
+    vi.useFakeTimers();
+
+    const sockets: FakeWebSocket[] = [];
+    const wsOnReconnect = vi.fn();
+    const wsOnClose = vi.fn();
+    const wsClient = new ACPClient("wss://agent.example.com/acp", {
+      autoReconnect: true,
+      maxReconnectAttempts: 2,
+      onReconnect: wsOnReconnect,
+      onClose: wsOnClose,
+      webSocketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    const firstConnect = wsClient.connect();
+    await vi.runAllTicks();
+    sockets[0]?.simulateOpen();
+    await firstConnect;
+    expect(wsClient.isConnected).toBe(true);
+    expect(wsOnReconnect).not.toHaveBeenCalled();
+
+    sockets[0]?.simulateClose(1006, "Dropped");
+    expect(wsClient.isConnected).toBe(false);
+    expect(wsClient.isClosed).toBe(false);
+    expect(wsOnClose).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sockets).toHaveLength(2);
+    sockets[1]?.simulateOpen();
+    await flushMicrotasks();
+    expect(wsClient.isConnected).toBe(true);
+    expect(wsOnReconnect).toHaveBeenCalledTimes(1);
+
+    sockets[1]?.simulateClose(1006, "Dropped again");
+    expect(wsClient.isClosed).toBe(false);
+    expect(sockets).toHaveLength(2);
+    const manualReconnect = wsClient.connect();
+    expect(sockets).toHaveLength(3);
+    sockets[2]?.simulateOpen();
+    await manualReconnect;
+    expect(wsClient.isConnected).toBe(true);
+    expect(wsOnReconnect).toHaveBeenCalledTimes(2);
+
+    sockets[2]?.simulateClose(1006, "Gone");
+    await vi.advanceTimersByTimeAsync(1000);
+    sockets[3]?.simulateClose(1006, "Retry 1 failed");
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(2000);
+    sockets[4]?.simulateClose(1006, "Retry 2 failed");
+    await flushMicrotasks();
+    expect(wsClient.isClosed).toBe(true);
+    expect(wsOnClose).toHaveBeenCalledTimes(1);
+
+    const encoder = new TextEncoder();
+    const sseGetHeaders: Array<Record<string, string>> = [];
+    let getAttempt = 0;
+    const httpUpdates: string[] = [];
+    const httpOnReconnect = vi.fn();
+
+    const httpFetch: typeof fetch = async (_input, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headersObj: Record<string, string> = {};
+      if (init?.headers) {
+        for (const [k, v] of new Headers(init.headers).entries()) {
+          headersObj[k] = v;
+        }
+      }
+      if (method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      if (method === "POST") {
+        const rpc = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: 1 } }), {
+          status: 200,
+          headers: { "content-type": "application/json", "acp-session-id": "http-reconn-1" },
+        });
+      }
+      sseGetHeaders.push(headersObj);
+      getAttempt += 1;
+      if (getAttempt === 1) {
+        const stream1 = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `id: evt-10\nevent: message\ndata: ${JSON.stringify({
+                  jsonrpc: "2.0",
+                  method: "session/update",
+                  params: {
+                    sessionId: "s1",
+                    update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "first" } },
+                  },
+                })}\n\n`,
+              ),
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream1, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      const stream2 = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `id: evt-11\nevent: message\ndata: ${JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "s1",
+                  update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "second" } },
+                },
+              })}\n\n`,
+            ),
+          );
+          init?.signal?.addEventListener("abort", () => {
+            try {
+              controller.close();
+            } catch {
+              // Stream already closed.
+            }
+          });
+        },
+      });
+      return new Response(stream2, { status: 200, headers: { "content-type": "text/event-stream" } });
+    };
+
+    const httpClient = new ACPClient("https://agent.example.com/acp", {
+      transport: "http",
+      autoReconnect: true,
+      maxReconnectAttempts: 3,
+      fetch: httpFetch,
+      onReconnect: httpOnReconnect,
+      onUpdate: (update) => {
+        if (update.sessionUpdate === "agent_message_chunk" && update.content && !Array.isArray(update.content)) {
+          httpUpdates.push(update.content.text ?? "");
+        }
+      },
+    });
+
+    await httpClient.initialize();
+    await vi.runAllTicks();
+    await flushMicrotasks();
+    expect(httpUpdates).toEqual(["first"]);
+    expect(httpOnReconnect).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await flushMicrotasks();
+    expect(sseGetHeaders).toHaveLength(2);
+    expect(sseGetHeaders[1]?.["acp-session-id"]).toBe("http-reconn-1");
+    expect(sseGetHeaders[1]?.["last-event-id"]).toBe("evt-10");
+    expect(httpOnReconnect).toHaveBeenCalledTimes(1);
+    expect(httpUpdates).toEqual(["first", "second"]);
+
+    httpClient.close();
   });
 });

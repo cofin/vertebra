@@ -1,27 +1,43 @@
-import { derived, get } from "svelte/store";
+import { derived, get, writable } from "svelte/store";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { HttpClient } from "../src/client/client";
 import { routeUrl } from "../src/router";
 import { createDeferred, jsonResponse, routes } from "./helpers";
 
-const svelteContext = vi.hoisted(() => new Map<symbol, unknown>());
+const svelteRuntime = vi.hoisted(() => ({
+  context: new Map<symbol, unknown>(),
+  destroyCallbacks: [] as Array<() => void>,
+  allowLifecycle: true,
+  reset() {
+    this.context.clear();
+    this.destroyCallbacks.length = 0;
+    this.allowLifecycle = true;
+  },
+}));
 
 vi.mock("svelte", () => ({
   setContext: (key: symbol, value: unknown) => {
-    svelteContext.set(key, value);
+    svelteRuntime.context.set(key, value);
   },
-  getContext: <T>(key: symbol): T | undefined => svelteContext.get(key) as T | undefined,
+  getContext: <T>(key: symbol): T | undefined => svelteRuntime.context.get(key) as T | undefined,
+  onDestroy: (fn: () => void) => {
+    if (!svelteRuntime.allowLifecycle) {
+      throw new Error("Function called outside component initialization");
+    }
+    svelteRuntime.destroyCallbacks.push(fn);
+  },
 }));
 
 import * as svelteAdapter from "../src/svelte/index";
 
 describe("Svelte adapter", () => {
   beforeEach(() => {
-    svelteContext.clear();
+    svelteRuntime.reset();
     vi.stubGlobal("fetch", vi.fn());
   });
 
   afterEach(() => {
-    svelteContext.clear();
+    svelteRuntime.reset();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -145,5 +161,132 @@ describe("Svelte adapter", () => {
     stopCombined();
 
     unsub();
+  });
+
+  it("tracks Readable input and enabled stores, aborts on re-fetch/destroy/onDestroy, and exposes data/reset on createMutation", async () => {
+    const mockFetch = vi.mocked(fetch);
+    const customClient = new HttpClient({
+      baseURL: "http://api.test",
+      retry: { maxAttempts: 0 },
+    });
+    expect(svelteAdapter.setClient(customClient)).toBe(customClient);
+    expect(svelteAdapter.getClient()).toBe(customClient);
+
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ id: 1, page: 1 }))
+      .mockResolvedValueOnce(jsonResponse({ id: 1, page: 2 }));
+
+    const inputStore = writable({ page: 1 });
+    const enabledStore = writable(false);
+    const query = svelteAdapter.createQuery<{ page: number }, { id: number; page: number }>(
+      "GET",
+      "/items",
+      inputStore,
+      {
+        enabled: enabledStore,
+        headers: { "X-Svelte": "1" },
+      },
+    );
+
+    expect(mockFetch).not.toHaveBeenCalled();
+
+    enabledStore.set(true);
+    await vi.waitFor(() => expect(get(query.data)).toEqual({ id: 1, page: 1 }));
+    expect(mockFetch).toHaveBeenLastCalledWith(
+      "http://api.test/items?page=1",
+      expect.objectContaining({
+        headers: expect.objectContaining({ "x-svelte": "1" }),
+      }),
+    );
+
+    inputStore.set({ page: 2 });
+    await vi.waitFor(() => expect(get(query.data)).toEqual({ id: 1, page: 2 }));
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    enabledStore.set(false);
+    inputStore.set({ page: 3 });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    query.destroy();
+    enabledStore.set(true);
+    inputStore.set({ page: 4 });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    mockFetch.mockReset();
+    const firstPending = createDeferred<Response>();
+    const secondPending = createDeferred<Response>();
+    const signals: AbortSignal[] = [];
+    mockFetch
+      .mockImplementationOnce((_url, init) => {
+        if (init?.signal) signals.push(init.signal);
+        return firstPending.promise;
+      })
+      .mockImplementationOnce((_url, init) => {
+        if (init?.signal) signals.push(init.signal);
+        return secondPending.promise;
+      });
+
+    svelteRuntime.allowLifecycle = false;
+    const manualQuery = svelteAdapter.createQuery<undefined, { ok: boolean }>("GET", "/live");
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    expect(signals[0]?.aborted).toBe(false);
+
+    const nextRefresh = manualQuery.refresh();
+    await vi.waitFor(() => expect(signals).toHaveLength(2));
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(false);
+
+    manualQuery.destroy();
+    expect(signals[1]?.aborted).toBe(true);
+    expect(get(manualQuery.loading)).toBe(false);
+    firstPending.reject(new DOMException("Aborted", "AbortError"));
+    secondPending.reject(new DOMException("Aborted", "AbortError"));
+    await nextRefresh;
+
+    mockFetch.mockReset();
+    const thirdPending = createDeferred<Response>();
+    const componentSignals: AbortSignal[] = [];
+    mockFetch.mockImplementationOnce((_url, init) => {
+      if (init?.signal) componentSignals.push(init.signal);
+      return thirdPending.promise;
+    });
+
+    svelteRuntime.allowLifecycle = true;
+    const componentQuery = svelteAdapter.createQuery<undefined, { ok: boolean }>("GET", "/component");
+    await vi.waitFor(() => expect(componentSignals).toHaveLength(1));
+    for (const cb of svelteRuntime.destroyCallbacks) {
+      cb();
+    }
+    expect(componentSignals[0]?.aborted).toBe(true);
+    expect(get(componentQuery.loading)).toBe(false);
+    thirdPending.reject(new DOMException("Aborted", "AbortError"));
+
+    mockFetch.mockReset();
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ id: 55, name: "Created" }, 201))
+      .mockResolvedValueOnce(jsonResponse({ message: "Boom" }, 500));
+
+    const onSuccess = vi.fn();
+    const onError = vi.fn();
+    const mutation = svelteAdapter.createMutation<{ name: string }, { id: number; name: string }>(
+      routes["users.create"].method,
+      routeUrl(routes, "users.create"),
+      { onSuccess, onError },
+    );
+
+    expect(get(mutation.data)).toBeNull();
+    await mutation.mutate({ name: "Created" });
+    expect(get(mutation.data)).toEqual({ id: 55, name: "Created" });
+    expect(onSuccess).toHaveBeenCalledWith({ id: 55, name: "Created" });
+
+    mutation.reset();
+    expect(get(mutation.data)).toBeNull();
+    expect(get(mutation.error)).toBeNull();
+    expect(get(mutation.loading)).toBe(false);
+
+    await expect(mutation.mutate({ name: "Fail" })).rejects.toThrow("Boom");
+    expect(onError).toHaveBeenCalledWith(expect.any(Error));
+    mutation.reset();
+    expect(get(mutation.error)).toBeNull();
   });
 });

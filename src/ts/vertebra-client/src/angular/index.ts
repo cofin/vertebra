@@ -1,13 +1,54 @@
-import { effect, Injectable, inject, signal, untracked } from "@angular/core";
+import {
+  DestroyRef,
+  effect,
+  Injectable,
+  InjectionToken,
+  inject,
+  signal,
+  untracked,
+  type ValueProvider,
+} from "@angular/core";
 import { HttpClient } from "../client/client";
-import type { ClientConfig } from "../client/types";
-import { createSequencedRunner, runTrackedMutation } from "../internal/async_runner";
+import type { ClientCallOptions, ClientConfig } from "../client/types";
+import { combineSignals } from "../internal/abort";
+import { createSequencedRunner, toError } from "../internal/async_runner";
+
+export const VERTEBRA_CLIENT = new InjectionToken<HttpClient>("VERTEBRA_CLIENT");
+
+export interface AngularQueryOptions extends ClientCallOptions {
+  enabled?: () => boolean;
+}
+
+export interface AngularMutationOptions<TOutput = unknown> extends ClientCallOptions {
+  onSuccess?: (data: TOutput) => void;
+  onError?: (err: Error) => void;
+}
+
+function pickCallOptions(options?: ClientCallOptions, signalOverride?: AbortSignal): ClientCallOptions | undefined {
+  const result: ClientCallOptions = {};
+  if (signalOverride !== undefined) {
+    result.signal = signalOverride;
+  } else if (options?.signal !== undefined) {
+    result.signal = options.signal;
+  }
+  if (options?.headers !== undefined) result.headers = options.headers;
+  if (options?.timeout !== undefined) result.timeout = options.timeout;
+  if (options?.retry !== undefined) result.retry = options.retry;
+  if (options?.retryUnauthorized !== undefined) result.retryUnauthorized = options.retryUnauthorized;
+  if (options?.requireBearer !== undefined) result.requireBearer = options.requireBearer;
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+export function provideVertebra(configOrClient: ClientConfig | HttpClient): ValueProvider {
+  const client = configOrClient instanceof HttpClient ? configOrClient : new HttpClient(configOrClient);
+  return { provide: VERTEBRA_CLIENT, useValue: client };
+}
 
 export class ClientService {
   private client: HttpClient | null = null;
 
-  init(config: ClientConfig) {
-    this.client = new HttpClient(config);
+  init(configOrClient: ClientConfig | HttpClient) {
+    this.client = configOrClient instanceof HttpClient ? configOrClient : new HttpClient(configOrClient);
   }
 
   getClient(): HttpClient {
@@ -20,68 +61,152 @@ export class ClientService {
 
 Injectable({ providedIn: "root" })(ClientService);
 
+function resolveClient(): HttpClient {
+  const tokenClient = inject(VERTEBRA_CLIENT, { optional: true });
+  if (tokenClient) {
+    return tokenClient;
+  }
+  const service = inject(ClientService, { optional: true });
+  if (service) {
+    return service.getClient();
+  }
+  throw new Error("Vertebra client not provided. Call provideVertebra() or ClientService.init()");
+}
+
 /**
  * Angular signal-based query.
  */
 export function injectQuery<TInput = unknown, TOutput = unknown>(
   method: string,
   path: string,
-  input: () => TInput,
-  options: { enabled?: () => boolean } = {},
+  input?: () => TInput,
+  options: AngularQueryOptions = {},
 ) {
-  const service = inject(ClientService);
+  const client = resolveClient();
+  const destroyRef = inject(DestroyRef, { optional: true });
   const data = signal<TOutput | null>(null);
   const loading = signal(false);
   const error = signal<Error | null>(null);
+  let activeController: AbortController | null = null;
+  let lastController: AbortController | null = null;
+  let destroyed = false;
 
-  const fetch = createSequencedRunner<TOutput>(
-    () => service.getClient().call<TInput, TOutput>(method, path, input()),
+  const execute = createSequencedRunner<TOutput>(
+    async () => {
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      lastController = controller;
+      const { signal: callSignal, cleanup } = combineSignals(controller.signal, options.signal);
+      const callOptions = pickCallOptions(options, callSignal);
+      try {
+        return await client.call<TInput, TOutput>(method, path, input?.(), callOptions);
+      } finally {
+        cleanup?.();
+        if (activeController === controller) {
+          activeController = null;
+        }
+      }
+    },
     {
       onStart: () => {
+        if (destroyed) return;
         loading.set(true);
         error.set(null);
       },
-      onSuccess: (result) => data.set(result),
-      onError: (err) => error.set(err),
-      onFinish: () => loading.set(false),
+      onSuccess: (result) => {
+        if (destroyed) return;
+        data.set(result);
+      },
+      onError: (err) => {
+        if (destroyed || lastController?.signal.aborted) return;
+        error.set(err);
+      },
+      onFinish: () => {
+        loading.set(false);
+      },
     },
-    () => !options.enabled || options.enabled(),
+    () => !destroyed && (!options.enabled || options.enabled()),
   );
 
-  // Run effect when input changes
-  effect(() => {
-    input();
-    untracked(() => fetch());
+  const effectRef = effect((onCleanup) => {
+    input?.();
+    options.enabled?.();
+    onCleanup(() => {
+      activeController?.abort();
+      activeController = null;
+    });
+    untracked(() => {
+      void execute();
+    });
+  });
+
+  destroyRef?.onDestroy(() => {
+    destroyed = true;
+    activeController?.abort();
+    activeController = null;
+    effectRef.destroy();
   });
 
   return {
     data: data.asReadonly(),
     loading: loading.asReadonly(),
     error: error.asReadonly(),
-    refresh: fetch,
+    refresh: execute,
   };
 }
 
 /**
  * Angular signal-based mutation.
  */
-export function injectMutation<TInput = unknown, TOutput = unknown>(method: string, path: string) {
-  const service = inject(ClientService);
+export function injectMutation<TInput = unknown, TOutput = unknown>(
+  method: string,
+  path: string,
+  options: AngularMutationOptions<TOutput> = {},
+) {
+  const client = resolveClient();
+  const data = signal<TOutput | null>(null);
   const loading = signal(false);
   const error = signal<Error | null>(null);
+  let mutationSeq = 0;
+  const callOptions = pickCallOptions(options);
 
-  const mutate = (input?: TInput) =>
-    runTrackedMutation(
-      () => service.getClient().call<TInput, TOutput>(method, path, input),
-      (isLoading, err) => {
-        loading.set(isLoading);
-        error.set(err);
-      },
-    );
+  const reset = (): void => {
+    mutationSeq += 1;
+    data.set(null);
+    loading.set(false);
+    error.set(null);
+  };
+
+  const mutate = async (input?: TInput): Promise<TOutput> => {
+    const seq = ++mutationSeq;
+    loading.set(true);
+    error.set(null);
+    try {
+      const result = await client.call<TInput, TOutput>(method, path, input, callOptions);
+      if (seq === mutationSeq) {
+        data.set(result);
+        loading.set(false);
+        error.set(null);
+      }
+      options.onSuccess?.(result);
+      return result;
+    } catch (err: unknown) {
+      const normalized = toError(err);
+      if (seq === mutationSeq) {
+        loading.set(false);
+        error.set(normalized);
+      }
+      options.onError?.(normalized);
+      throw err;
+    }
+  };
 
   return {
     mutate,
+    data: data.asReadonly(),
     loading: loading.asReadonly(),
     error: error.asReadonly(),
+    reset,
   };
 }
