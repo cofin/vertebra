@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:bb-executor
+    at: "2026-12-16T00:19:00Z"
+    commit: 00e80cd8
   - by: agent:flow-docs
     at: '2026-12-13T15:48:03Z'
     commit: 30416beb
@@ -138,6 +141,7 @@ sources:
 <!-- truth: start -->
 - `vertebra-server` loads `ServerConfig::from_env`, validates HTTP/3 prerequisites (`validate_http3`), terminates TCP/TLS and optional UDP HTTP/3 QUIC (`--features http3`), and runs a fixed-order ingress pipeline across `response::handle_with_peer_shard` and `response::handle_buffered`.
 - `Alt-Svc` is emitted only when `ServerState::http3_port` holds a live bound QUIC port; `Topology::Embedded` registers `_vertebra` via `pyo3::append_to_inittab!(pymodule_init)` before CPython startup so Rust and Python share `BRIDGE`.
+- `ServerConfig::from_env` reads `VERTEBRA_SERVER_HEADER` into `server_header: Option<http::HeaderValue>` (`None` by default; `dispatch_request` calls `apply_server_header` only when no `Server` header is already present) and `VERTEBRA_H1_PIPELINE_FLUSH` into `h1_pipeline_flush: bool` (`false` by default) [^src-vertebra-http-src-config-rs][^src-vertebra-http-src-response-rs].
 - Rust ingress and Python use `vertebra_core::router` through the native router and PyO3 `Router`. Matching collapses repeated slashes and folds trailing slashes while `raw_path` retains the original bytes [^router-core][^router-ffi].
 - `build_ingress_route_table` flattens isolated eager Vertebra mounts. Overlaps and lazy targets retain worker routing. Parameterized prefixes populate `scope["path_params"]` [^flat-routing].
 - `WellKnownDiscoveryCache` honors explicit ETags and otherwise quotes the SHA-256 digest. `DISCOVERY_HANDLER_ID` routes worker-owned documents to Python [^cache-discovery][^fallback-discovery].
@@ -162,7 +166,7 @@ The `vertebra-server` binary ([`main.rs`](../../../../../src/rs/vertebra-http/sr
 ## Accept Loop & Connection Lifecycle (`server.rs`)
 
 - **Listener & `ServerState`**: [`run_with_listener`](../../../../../src/rs/vertebra-http/src/server.rs)[^src-vertebra-http-src-server-rs] / `run_with_listener_state` validates HTTP/3, binds TCP (`SO_REUSEADDR`, Unix `SO_REUSEPORT`, `TCP_NODELAY`, backlog 2,048), and shares one `ServerState` holding the router, dispatcher, config, batcher shards, health/profile/z-pages/discovery caches, SSE/WS/PubSub registries, compiled offloads, and optional `http3_port`.
-- **HTTP/1.1, h2c & TLS**: Cleartext defaults directly to Hyper `http1::Builder` (`max_buf_size(65_536)`, `pipeline_flush(false)`, `header_read_timeout` 10 s) without `MSG_PEEK`; enabling `VERTEBRA_H2C` peeks for `h2c` prior knowledge. TLS ([`tls.rs`](../../../../../src/rs/vertebra-http/src/tls.rs)[^src-vertebra-http-src-tls-rs]) uses `rustls` ring provider with ALPN `h2`/`http/1.1` and optional/required mTLS (`WebPkiClientVerifier`).
+- **HTTP/1.1, h2c & TLS**: Cleartext defaults directly to Hyper `http1::Builder` (`max_buf_size(65_536)`, `pipeline_flush(state.config.h1_pipeline_flush)`, `header_read_timeout` 10 s) without `MSG_PEEK`; enabling `VERTEBRA_H2C` peeks for `h2c` prior knowledge via `configure_auto_builder(&state.config, state.config.h1_pipeline_flush)`. TLS ([`tls.rs`](../../../../../src/rs/vertebra-http/src/tls.rs)[^src-vertebra-http-src-tls-rs]) uses `rustls` ring provider with ALPN `h2`/`http/1.1` and optional/required mTLS (`WebPkiClientVerifier`), keeping `pipeline_flush(true)` in `configure_auto_builder`.
 - **HTTP/3 & WebTransport**: Under `--features http3` + TLS, binds UDP with `quinn::Endpoint`, records `state.http3_port`, and serves `http3::serve_http3_with_bridge` (body pre-buffering, RFC 9114 hop-by-hop header stripping, `response::handle_buffered`, and extended `CONNECT` WebTransport bidirectional/unidirectional streams and datagrams via [`webtransport.rs`](../../../../../src/rs/vertebra-http/src/webtransport.rs)[^src-vertebra-http-src-webtransport-rs] in `Embedded` mode and [`wt_shm.rs`](../../../../../src/rs/vertebra-http/src/wt_shm.rs)[^src-vertebra-http-src-webtransport-rs] in `Shm` mode).
 - **Graceful Drain**: `GracefulShutdown` watches TLS/h2c/AutoBuilder tasks while `h1_drain_tx` drains upgradeable HTTP/1.1 connections up to `drain_timeout` (15 s), then closes SSE/WS registries, shuts down QUIC, and flushes `AccessLogger` (2 s).
 
@@ -182,7 +186,7 @@ The `vertebra-server` binary ([`main.rs`](../../../../../src/rs/vertebra-http/sr
 10. **Admission**: Acquires a `BackpressureController` permit (`503`/`429` with `retry-after: 1` on rejection).
 11. **Route Lookup**: `Router::lookup_method` returns `HandlerId`, `404`, or `405` with `allow`.
 12. **Body Validation & Batching**: Fast-paths empty bodies; collects bounded bodies and decompresses `gzip`/`deflate`/`br`/`zstd` (`413` on overflow), validates multipart limits (`413`/`400`) and `max_grpc_message_size`, compact-encodes headers, and enqueues on a `RequestBatcher` shard.
-13. **Response Offloads & Logging**: Applies CORS headers and RFC 9110 `Accept-Encoding` response compression (`negotiate_accept_encoding` / `rank_accepted_encodings` in `compression.rs` and `assets/index.rs`, mirrored in Python by `vertebra.framework.routing.negotiation::{accepts_encoding,negotiate_encoding,rank_accepted_encodings}`) with `Vary`, updates the circuit breaker, writes `AccessLogEntry` via `AsyncLogCore`, and attaches `Alt-Svc` only if `http3_port` is live.
+13. **Response Offloads & Logging**: Applies CORS headers and RFC 9110 `Accept-Encoding` response compression (`negotiate_accept_encoding` / `rank_accepted_encodings` in `compression.rs` and `assets/index.rs`, mirrored in Python by `vertebra.framework.routing.negotiation::{accepts_encoding,negotiate_encoding,rank_accepted_encodings}`) with `Vary`, updates the circuit breaker, then `dispatch_request` calls `apply_server_header(resp.headers_mut(), state.server_header.as_ref())` (injecting `Server` only when absent), attaches `Alt-Svc` if `http3_port` is live, and writes `AccessLogEntry` via `AsyncLogCore`.
 
 ## Native Routing (`routing.rs`)
 
@@ -197,6 +201,7 @@ The `vertebra-server` binary ([`main.rs`](../../../../../src/rs/vertebra-http/sr
 |---|---|---|
 | `VERTEBRA_HOST`, `VERTEBRA_PORT` | `bind` | `127.0.0.1:8000` |
 | `VERTEBRA_REUSE_PORT`, `VERTEBRA_DEV`, `VERTEBRA_H2C` | `reuse_port`, `dev_mode`, `enable_h2c_prior_knowledge` | `false` (`reuse_port` auto-enabled for multi-worker `Embedded`) |
+| `VERTEBRA_SERVER_HEADER`, `VERTEBRA_H1_PIPELINE_FLUSH` | `server_header`, `h1_pipeline_flush` | `None` (invalid `HeaderValue` warns and stays `None`), `false` (`1`/`true` enables HTTP/1.1 flush) |
 | `VERTEBRA_OFFLOAD_CONFIG` | CORS, compression, static, OpenAPI, discovery, limits, access log, profile JSON | auto-extracted from `app.state` |
 | `VERTEBRA_MAX_BODY_SIZE`, `VERTEBRA_MAX_DECOMPRESSED_SIZE` | `payload_limits` | `10 MiB`, `32 MiB` |
 | `VERTEBRA_MULTIPART_MAX_{FIELDS,FILE_SIZE,TOTAL_SIZE}` | `multipart_limits` | `128`, `16 MiB`, `32 MiB` |

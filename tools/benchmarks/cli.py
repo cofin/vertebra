@@ -27,13 +27,16 @@ from tools.benchmarks.runner import (
 from tools.benchmarks.scenarios import (
     DATA_SCENARIOS,
     DEFAULT_SCENARIOS,
+    FORTUNE_SCENARIOS,
     FULL_SCENARIOS,
     GRPC_NATIVE_SCENARIOS,
     GRPC_SCENARIOS,
+    HTTP_ARENA_DB_SCENARIOS,
     MULTIWORKER_SCENARIOS,
     QUICK_SCENARIOS,
     SCENARIOS,
     STORAGE_SCENARIOS,
+    TFB_FULL_SCENARIOS,
 )
 from tools.benchmarks.store import BenchmarkStore
 from tools.benchmarks.targets import (
@@ -45,6 +48,7 @@ from tools.benchmarks.targets import (
     FRAMEWORK_TARGETS,
     FREETHREADED_TARGETS,
     GRPC_TARGETS,
+    PG_ABLATION_TARGETS,
     VERTEBRA_TARGETS,
     Topology,
 )
@@ -181,7 +185,7 @@ def cli() -> None:
     "--targets",
     "target_spec",
     default="vtb",
-    help="Target spec: all, vtb, baselines, freethreaded, data, data-baselines, frameworks, grpc, or names",
+    help="Target spec: all, vtb, baselines, freethreaded, data, data-baselines, pg-ablation, frameworks, grpc, or names",
 )
 @click.option("-d", "--duration", default=10, type=int, help="Duration per scenario in seconds")
 @click.option("-c", "--concurrency", default=128, type=int, help="Default concurrency level")
@@ -362,8 +366,9 @@ def list_scenarios() -> None:
     active_console.print(table)
     active_console.print(
         f"\nPresets: quick={QUICK_SCENARIOS}, default={DEFAULT_SCENARIOS}, "
-        f"data={DATA_SCENARIOS}, storage={STORAGE_SCENARIOS}, "
-        f"grpc={GRPC_SCENARIOS}, grpc-native={GRPC_NATIVE_SCENARIOS}"
+        f"data={DATA_SCENARIOS}, fortunes={FORTUNE_SCENARIOS}, "
+        f"http_arena_db={HTTP_ARENA_DB_SCENARIOS}, tfb_full={TFB_FULL_SCENARIOS}, "
+        f"storage={STORAGE_SCENARIOS}, grpc={GRPC_SCENARIOS}, grpc-native={GRPC_NATIVE_SCENARIOS}"
     )
 
 
@@ -498,6 +503,10 @@ def _resolve_scenarios(preset: str) -> list[str]:
         "full": FULL_SCENARIOS,
         "multiworker": MULTIWORKER_SCENARIOS,
         "data": DATA_SCENARIOS,
+        "fortunes": FORTUNE_SCENARIOS,
+        "async_db": ["async_db"],
+        "http_arena_db": HTTP_ARENA_DB_SCENARIOS,
+        "tfb_full": TFB_FULL_SCENARIOS,
         "storage": STORAGE_SCENARIOS,
         "grpc": GRPC_SCENARIOS,
         "grpc-native": GRPC_NATIVE_SCENARIOS,
@@ -522,6 +531,7 @@ def _resolve_targets(target_spec: str) -> list[str]:
         "data": DATA_TARGETS,
         "data-baselines": DATA_BASELINE_TARGETS,
         "data-freethreaded": DATA_FREETHREADED_TARGETS,
+        "pg-ablation": PG_ABLATION_TARGETS,
         "frameworks": FRAMEWORK_TARGETS,
         "grpc": GRPC_TARGETS,
     }

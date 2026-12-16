@@ -1,0 +1,83 @@
+{
+  "framework": "vertebra",
+  "tests": [
+    {
+      "default": {
+        "json_url": "/json",
+        "plaintext_url": "/plaintext",
+        "db_url": "/db",
+        "query_url": "/queries?queries=",
+        "fortune_url": "/fortunes",
+        "update_url": "/updates?queries=",
+        "cached_query_url": "/cached-queries?count=",
+        "port": 8080,
+        "approach": "Realistic",
+        "classification": "Micro",
+        "database": "Postgres",
+        "framework": "vertebra",
+        "language": "Python",
+        "flavor": "Python3",
+        "orm": "Raw",
+        "platform": "vertebra",
+        "webserver": "None",
+        "os": "Linux",
+        "database_os": "Linux",
+        "display_name": "vertebra",
+        "notes": "Native Vertebra HTTP runtime with vertebra-postgres and SHM LeaseBroker",
+        "versus": ""
+      }
+    },
+    {
+      "vertebra-ft": {
+        "json_url": "/json",
+        "plaintext_url": "/plaintext",
+        "db_url": "/db",
+        "query_url": "/queries?queries=",
+        "fortune_url": "/fortunes",
+        "update_url": "/updates?queries=",
+        "cached_query_url": "/cached-queries?count=",
+        "port": 8080,
+        "approach": "Realistic",
+        "classification": "Micro",
+        "database": "Postgres",
+        "framework": "vertebra",
+        "language": "Python",
+        "flavor": "Python3",
+        "orm": "Raw",
+        "platform": "vertebra",
+        "webserver": "None",
+        "os": "Linux",
+        "database_os": "Linux",
+        "display_name": "vertebra-ft",
+        "notes": "Free-threaded Python 3.14t/3.15t single-process multi-thread Vertebra runtime with vertebra-postgres",
+        "versus": "vertebra"
+      }
+    },
+    {
+      "vertebra-sqlspec": {
+        "json_url": "/json",
+        "plaintext_url": "/plaintext",
+        "db_url": "/db",
+        "query_url": "/queries?queries=",
+        "fortune_url": "/fortunes",
+        "update_url": "/updates?queries=",
+        "cached_query_url": "/cached-queries?count=",
+        "port": 8080,
+        "approach": "Realistic",
+        "classification": "Micro",
+        "database": "Postgres",
+        "framework": "vertebra",
+        "language": "Python",
+        "flavor": "Python3",
+        "orm": "Micro",
+        "platform": "vertebra",
+        "webserver": "None",
+        "os": "Linux",
+        "database_os": "Linux",
+        "display_name": "vertebra-sqlspec",
+        "notes": "Vertebra HTTP runtime with SQLSpec PostgresAsyncConfig and SHM LeaseBroker",
+        "versus": "vertebra"
+      }
+    }
+  ]
+}

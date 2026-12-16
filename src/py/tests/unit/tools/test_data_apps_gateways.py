@@ -6,8 +6,10 @@ import sys
 from typing import Any
 
 import pytest
+import tools.benchmarks.apps.data_asgi as data_asgi_mod
+import tools.benchmarks.apps.data_rsgi as data_rsgi_mod
+import tools.benchmarks.apps.data_wsgi as data_wsgi_mod
 from tools.benchmarks.apps._data_backend import (
-    JSON_HELLO_PAYLOAD,
     WORLD_ROW_COUNT,
     DataBackend,
     DataBackendConfig,
@@ -70,7 +72,7 @@ class _FakeRSGIProtocol:
         self.body = body
 
 
-def _make_memory_backend(*, strict_free_threading: bool = False) -> DataBackend:
+def _make_memory_backend(*, strict_free_threading: bool = False, server_header: str = "") -> DataBackend:
     """Create an isolated in-memory DataBackend for offline unit tests."""
     return DataBackend(
         DataBackendConfig(
@@ -79,6 +81,7 @@ def _make_memory_backend(*, strict_free_threading: bool = False) -> DataBackend:
             storage_backend="memory",
             storage_bucket="vertebra-gateway-test",
             strict_free_threading=strict_free_threading,
+            server_header=server_header,
         )
     )
 
@@ -178,7 +181,7 @@ def test_rsgi_data_routes_and_object_storage() -> None:
     async def _run() -> None:
         json_res = await _call_rsgi(app, "/json")
         assert json_res.status == 200
-        assert json_res.body == JSON_HELLO_PAYLOAD
+        assert json_res.body == b'{"message":"Hello, World!"}'
 
         db_res = await _call_rsgi(app, "/db")
         assert db_res.status == 200
@@ -295,7 +298,7 @@ def test_asgi_lifespan_and_data_routes() -> None:
         status, headers, body = await _call_asgi_http(app, "/json")
         assert status == 200
         assert headers[b"content-type"] == b"application/json"
-        assert body == JSON_HELLO_PAYLOAD
+        assert body == b'{"message":"Hello, World!"}'
 
         status, _, body = await _call_asgi_http(app, "/db")
         assert status == 200
@@ -377,7 +380,7 @@ def test_wsgi_data_routes_and_object_storage() -> None:
     status, headers, body = _call_wsgi(app, "/json")
     assert status == "200 OK"
     assert headers["content-type"] == "application/json"
-    assert body == JSON_HELLO_PAYLOAD
+    assert body == b'{"message":"Hello, World!"}'
 
     status, _, body = _call_wsgi(app, "/db")
     assert status == "200 OK"
@@ -494,3 +497,129 @@ def test_vertebra_gateway_factories_accept_custom_backend(
             assert body == b"injected-payload"
     finally:
         backend.close()
+
+
+def _invoke_gateway(
+    gateway: str,
+    app: Any,
+    path: str,
+    *,
+    query_string: str = "",
+) -> tuple[int, dict[str, str], bytes]:
+    """Invoke an RSGI, ASGI, or WSGI benchmark app and return normalized status, headers, and body."""
+    if gateway == "rsgi":
+        rsgi_res = asyncio.run(_call_rsgi(app, path, query_string=query_string))
+        assert rsgi_res.status is not None
+        return rsgi_res.status, {k.lower(): v for k, v in rsgi_res.headers}, rsgi_res.body
+    if gateway == "asgi":
+        status, raw_headers, body = asyncio.run(_call_asgi_http(app, path, query_string=query_string.encode("ascii")))
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in raw_headers.items()}
+        return status, headers, body
+    status_str, headers, body = _call_wsgi(app, path, query_string=query_string)
+    return int(status_str.split(" ", 1)[0]), headers, body
+
+
+@pytest.mark.parametrize("gateway", ["rsgi", "asgi", "wsgi"])
+def test_gateways_plaintext_fortunes_async_db_and_server_header(
+    gateway: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify /plaintext, /fortunes, /async-db, dynamic /json, and Server header across gateways."""
+    factories = {
+        "rsgi": (create_rsgi_data_app, data_rsgi_mod),
+        "asgi": (create_asgi_data_app, data_asgi_mod),
+        "wsgi": (create_wsgi_data_app, data_wsgi_mod),
+    }
+    factory, module = factories[gateway]
+
+    default_backend = _make_memory_backend()
+    try:
+        app = factory(default_backend)
+
+        status, headers, body = _invoke_gateway(gateway, app, "/plaintext")
+        assert status == 200
+        assert headers["content-type"] == "text/plain"
+        assert body == b"Hello, World!"
+        assert "server" not in headers
+
+        status, headers, body = _invoke_gateway(gateway, app, "/fortunes")
+        assert status == 200
+        assert headers["content-type"] == "text/html; charset=utf-8"
+        html_body = body.decode("utf-8")
+        assert "Additional fortune added at request time." in html_body
+        assert "フレームワークのベンチマーク" in html_body
+        assert "<script>" not in html_body
+        assert "&lt;script&gt;alert(&quot;This should not be displayed&quot;);&lt;/script&gt;" in html_body
+
+        status, headers, body = _invoke_gateway(gateway, app, "/async-db")
+        assert status == 200
+        assert headers["content-type"] == "application/json"
+        default_payload = decode_json(body)
+        assert set(default_payload.keys()) == {"items", "count"}
+        assert default_payload["count"] == len(default_payload["items"]) == 50
+        item = default_payload["items"][0]
+        assert set(item.keys()) == {"id", "name", "category", "price", "quantity", "active", "tags", "rating"}
+        assert isinstance(item["tags"], list)
+        assert set(item["rating"].keys()) == {"score", "count"}
+
+        _, _, filtered_body = _invoke_gateway(gateway, app, "/async-db", query_string="min=10&max=50&limit=5")
+        filtered_payload = decode_json(filtered_body)
+        assert 0 < filtered_payload["count"] == len(filtered_payload["items"]) <= 5
+        assert all(10 <= row["price"] <= 50 for row in filtered_payload["items"])
+
+        _, _, fallback_body = _invoke_gateway(
+            gateway, app, "/async-db", query_string="min_price=10&max_price=50&limit=3"
+        )
+        fallback_payload = decode_json(fallback_body)
+        assert 0 < fallback_payload["count"] == len(fallback_payload["items"]) <= 3
+        assert all(10 <= row["price"] <= 50 for row in fallback_payload["items"])
+
+        assert decode_json(_invoke_gateway(gateway, app, "/async-db", query_string="limit=0")[2])["count"] == 1
+        assert decode_json(_invoke_gateway(gateway, app, "/async-db", query_string="limit=-3")[2])["count"] == 1
+        assert decode_json(_invoke_gateway(gateway, app, "/async-db", query_string="limit=999")[2])["count"] == 50
+        assert (
+            decode_json(_invoke_gateway(gateway, app, "/async-db", query_string="min=bad&max=nope&limit=bad")[2])[
+                "count"
+            ]
+            == 50
+        )
+        assert decode_json(_invoke_gateway(gateway, app, "/async-db", query_string="min=500&max=10")[2]) == {
+            "items": [],
+            "count": 0,
+        }
+    finally:
+        default_backend.close()
+
+    headed_backend = _make_memory_backend(server_header="vertebra-gw/1.0")
+    try:
+        headed_app = factory(headed_backend)
+        calls = 0
+
+        def fake_encode_json_hello() -> bytes:
+            nonlocal calls
+            calls += 1
+            return f'{{"message":"gw-{calls}"}}'.encode()
+
+        monkeypatch.setattr(module, "encode_json_hello", fake_encode_json_hello)
+        status1, headers1, body1 = _invoke_gateway(gateway, headed_app, "/json")
+        status2, headers2, body2 = _invoke_gateway(gateway, headed_app, "/json")
+        assert status1 == 200
+        assert status2 == 200
+        assert calls == 2
+        assert body1 == b'{"message":"gw-1"}'
+        assert body2 == b'{"message":"gw-2"}'
+        assert headers1["server"] == "vertebra-gw/1.0"
+        assert headers2["server"] == "vertebra-gw/1.0"
+
+        for route_path, expected_status in (
+            ("/plaintext", 200),
+            ("/fortunes", 200),
+            ("/async-db", 200),
+            ("/health", 200),
+            ("/unknown", 404),
+        ):
+            route_status, route_headers, _ = _invoke_gateway(gateway, headed_app, route_path)
+            assert route_status == expected_status
+            assert route_headers["server"] == "vertebra-gw/1.0"
+    finally:
+        headed_backend.close()

@@ -1,0 +1,16 @@
+specs: v2
+
+reviewers:
+  - cofin
+
+framework:
+  website: https://cofin.github.io/vertebra/
+  github: cofin/vertebra
+  version: "0.12.0"
+  engines:
+    - vertebra
+
+language:
+  engines:
+    vertebra:
+      command: VERTEBRA_ACCESS_LOG=0 vtb run server:app --host 0.0.0.0 --port 3000 --workers $(nproc) --no-banner

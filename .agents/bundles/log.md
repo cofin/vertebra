@@ -2,6 +2,8 @@
 
 ## 2026-12-15
 
+- 2026-12-15 `archive`: external-benchmarks-suite (External Benchmarks Suite & PostgreSQL Driver Ablation Matrix) — 15 task(s) closed; removed from specs/
+- 2026-12-15 `sync`: Closed 0 task(s), recorded 15 commit(s), freed 0 claim(s), updated 5 file(s).
 - 2026-12-15 `archive`: python-module-layout (Python Package Layout Reorganization) — 20 task(s) closed; removed from specs/
 - 2026-12-15 `review`: Completed 5-angle review on feat/dunder-stuff (conformance, merges-and-roots, tests-and-boundaries, docs-okf-changelog, simplify); resolved stale knowledge paths and driver/test cleanups in 2a841519.
 - 2026-12-15 `sync`: Closed 0 task(s), recorded 0 commit(s), freed 0 claim(s), updated 1 file(s).

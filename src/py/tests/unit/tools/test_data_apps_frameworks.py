@@ -9,7 +9,6 @@ from typing import Any
 import pytest
 import tools.benchmarks.apps.data_frameworks as data_frameworks
 from tools.benchmarks.apps._data_backend import (
-    JSON_HELLO_PAYLOAD,
     WORLD_ROW_COUNT,
     DataBackend,
     DataBackendConfig,
@@ -102,7 +101,7 @@ def _assert_standardized_responses(
     """Assert TechEmpower and object-storage routes via a framework-neutral invoker."""
     status, body = invoke("GET", "/json", b"", b"")
     assert status == 200
-    assert body == JSON_HELLO_PAYLOAD
+    assert body == b'{"message":"Hello, World!"}'
 
     status, body = invoke("GET", "/db", b"", b"")
     assert status == 200
@@ -159,7 +158,7 @@ def _extract_spikard_handlers(app: Any) -> dict[str, Callable[..., Any]]:
 
 
 def test_module_imports_cleanly_without_optional_frameworks() -> None:
-    """Verify data_frameworks imports cleanly and exposes all 6 baseline identifiers."""
+    """Verify data_frameworks imports cleanly and exposes all 8 baseline identifiers."""
     reloaded = importlib.reload(data_frameworks)
     assert reloaded.SUPPORTED_FRAMEWORK_BASELINES == (
         "django_bolt",
@@ -410,6 +409,18 @@ def test_django_bolt_routes_with_stub_api(monkeypatch: pytest.MonkeyPatch) -> No
             return int(resp.status_code), raw
 
         _assert_standardized_responses(lambda m, p, q, b: asyncio.run(_invoke_bolt_async(m, p, q, b)))
+
+        calls = 0
+
+        def fake_encode_json_hello() -> bytes:
+            nonlocal calls
+            calls += 1
+            return f'{{"message":"bolt-{calls}"}}'.encode()
+
+        monkeypatch.setattr(data_frameworks, "encode_json_hello", fake_encode_json_hello)
+        assert asyncio.run(_invoke_bolt_async("GET", "/json", b"", b"")) == (200, b'{"message":"bolt-1"}')
+        assert asyncio.run(_invoke_bolt_async("GET", "/json", b"", b"")) == (200, b'{"message":"bolt-2"}')
+        assert calls == 2
     finally:
         backend.close()
 
@@ -505,5 +516,82 @@ def test_blacksheep_routes_with_stub_app(monkeypatch: pytest.MonkeyPatch) -> Non
             return int(resp.status), resp.content.body
 
         _assert_standardized_responses(lambda m, p, q, b: asyncio.run(_invoke_bs_async(m, p, q, b)))
+
+        calls = 0
+
+        def fake_encode_json_hello() -> bytes:
+            nonlocal calls
+            calls += 1
+            return f'{{"message":"blacksheep-{calls}"}}'.encode()
+
+        monkeypatch.setattr(data_frameworks, "encode_json_hello", fake_encode_json_hello)
+        assert asyncio.run(_invoke_bs_async("GET", "/json", b"", b"")) == (200, b'{"message":"blacksheep-1"}')
+        assert asyncio.run(_invoke_bs_async("GET", "/json", b"", b"")) == (200, b'{"message":"blacksheep-2"}')
+        assert calls == 2
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("framework", ["litestar", "fastapi", "django", "django_wsgi", "flask"])
+def test_framework_baselines_call_encode_json_hello_dynamically(
+    framework: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify framework baseline /json handlers invoke encode_json_hello() per request."""
+    backend = DataBackend(DataBackendConfig(db_backend="memory", storage_backend="memory"))
+    calls = 0
+
+    def fake_encode_json_hello() -> bytes:
+        nonlocal calls
+        calls += 1
+        return f'{{"message":"{framework}-{calls}"}}'.encode()
+
+    monkeypatch.setattr(data_frameworks, "encode_json_hello", fake_encode_json_hello)
+    try:
+        app = _FRAMEWORK_FACTORIES[framework](backend)
+        if framework in {"litestar", "fastapi", "django"}:
+            status1, body1 = asyncio.run(_call_asgi(app, "GET", "/json"))
+            status2, body2 = asyncio.run(_call_asgi(app, "GET", "/json"))
+        elif framework == "django_wsgi":
+
+            def _call_django_wsgi() -> tuple[int, bytes]:
+                captured_status = "500 Error"
+
+                def _start_response(status: str, _headers: list[tuple[str, str]], _exc_info: Any = None) -> None:
+                    nonlocal captured_status
+                    captured_status = status
+
+                environ = {
+                    "REQUEST_METHOD": "GET",
+                    "PATH_INFO": "/json",
+                    "QUERY_STRING": "",
+                    "SERVER_NAME": "127.0.0.1",
+                    "SERVER_PORT": "8151",
+                    "wsgi.version": (1, 0),
+                    "wsgi.url_scheme": "http",
+                    "wsgi.input": io.BytesIO(b""),
+                    "wsgi.errors": io.StringIO(),
+                    "wsgi.multithread": False,
+                    "wsgi.multiprocess": False,
+                    "wsgi.run_once": False,
+                    "CONTENT_LENGTH": "0",
+                }
+                chunks = list(app(environ, _start_response))
+                return int(captured_status.split(" ", 1)[0]), b"".join(chunks)
+
+            status1, body1 = _call_django_wsgi()
+            status2, body2 = _call_django_wsgi()
+        else:
+            client = app.test_client()
+            resp1 = client.open("/json", method="GET")
+            resp2 = client.open("/json", method="GET")
+            status1, body1 = resp1.status_code, resp1.get_data()
+            status2, body2 = resp2.status_code, resp2.get_data()
+
+        assert status1 == 200
+        assert status2 == 200
+        assert calls == 2
+        assert body1 == f'{{"message":"{framework}-1"}}'.encode()
+        assert body2 == f'{{"message":"{framework}-2"}}'.encode()
     finally:
         backend.close()

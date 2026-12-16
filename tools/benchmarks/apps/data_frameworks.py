@@ -16,9 +16,9 @@ from collections.abc import Callable
 from typing import Annotated, Any, Final
 
 from tools.benchmarks.apps._data_backend import (
-    JSON_HELLO_PAYLOAD,
     DataBackend,
     clamp_query_count,
+    encode_json_hello,
     get_default_backend,
 )
 from vertebra.utils.module_loader import import_optional
@@ -73,7 +73,7 @@ class _DataEndpointBundle:
         resp = self._make_response
 
         async def json_endpoint() -> Any:
-            return resp(JSON_HELLO_PAYLOAD, 200, _JSON_MEDIA_TYPE)
+            return resp(encode_json_hello(), 200, _JSON_MEDIA_TYPE)
 
         async def db_endpoint() -> Any:
             return resp(encode_json_bytes(await backend.get_world()), 200, _JSON_MEDIA_TYPE)
@@ -269,7 +269,7 @@ def create_flask_app(backend: DataBackend | None = None) -> Any:
     app.add_url_rule(
         "/json",
         "json_endpoint",
-        lambda: response_cls(JSON_HELLO_PAYLOAD, status=200, mimetype=_JSON_MEDIA_TYPE),
+        lambda: response_cls(encode_json_hello(), status=200, mimetype=_JSON_MEDIA_TYPE),
     )
     app.add_url_rule(
         "/db",
@@ -406,7 +406,7 @@ def _create_django_interface_app(backend: DataBackend | None, *, is_async: bool)
         django_iface = _require_framework("django.core.asgi", "django", "bench-comparators")
 
         async def json_view(_request: Any) -> Any:
-            return http_response(JSON_HELLO_PAYLOAD, status=200, content_type=_JSON_MEDIA_TYPE)
+            return http_response(encode_json_hello(), status=200, content_type=_JSON_MEDIA_TYPE)
 
         async def db_view(_request: Any) -> Any:
             return http_response(
@@ -468,7 +468,7 @@ def _create_django_interface_app(backend: DataBackend | None, *, is_async: bool)
 
         urls = [
             django_urls.path(
-                "json", lambda _r: http_response(JSON_HELLO_PAYLOAD, status=200, content_type=_JSON_MEDIA_TYPE)
+                "json", lambda _r: http_response(encode_json_hello(), status=200, content_type=_JSON_MEDIA_TYPE)
             ),
             django_urls.path(
                 "db",

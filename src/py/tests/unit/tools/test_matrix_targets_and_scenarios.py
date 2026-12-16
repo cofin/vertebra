@@ -5,13 +5,16 @@ from tools.benchmarks import targets as bench_targets
 from tools.benchmarks.scenarios import (
     DATA_SCENARIOS,
     DEFAULT_SCENARIOS,
+    FORTUNE_SCENARIOS,
     FULL_SCENARIOS,
     GRPC_NATIVE_SCENARIOS,
     GRPC_SCENARIOS,
+    HTTP_ARENA_DB_SCENARIOS,
     MULTIWORKER_SCENARIOS,
     QUICK_SCENARIOS,
     SCENARIOS,
     STORAGE_SCENARIOS,
+    TFB_FULL_SCENARIOS,
 )
 from tools.benchmarks.targets import (
     ALL_TARGETS,
@@ -22,6 +25,7 @@ from tools.benchmarks.targets import (
     FRAMEWORK_TARGETS,
     FREETHREADED_TARGETS,
     GRPC_TARGETS,
+    PG_ABLATION_TARGETS,
     VERTEBRA_TARGETS,
     Topology,
     apply_shm_broker_dsn,
@@ -323,3 +327,124 @@ def test_target_category_groups_do_not_pollute_static_groups() -> None:
     assert "--processes" in ALL_TARGETS["django-bolt-data"].cmd
     assert ALL_TARGETS["spikard-data"].transport == "rust-spikard"
     assert ALL_TARGETS["flask-vtb-data"].transport == "wsgi"
+
+
+@pytest.mark.parametrize(
+    ("name", "port", "broker_mode", "pool_size", "adapter", "env_adapter", "env_flavor", "is_broker"),
+    [
+        ("vtb-data-shm-asyncpg-4w", 8171, "per_worker", 10, "asyncpg", "asyncpg", "upstream", False),
+        ("vtb-data-shm-psycopg-4w", 8172, "per_worker", 10, "psycopg", "psycopg", "upstream", False),
+        (
+            "vtb-data-sqlspec-asyncpg-4w",
+            8173,
+            "per_worker",
+            10,
+            "sqlspec-upstream",
+            "sqlspec",
+            "upstream_asyncpg",
+            False,
+        ),
+        (
+            "vtb-data-sqlspec-asyncpg-shm-broker-4w",
+            8174,
+            "shm_broker",
+            40,
+            "sqlspec-asyncpg-shm",
+            "sqlspec",
+            "upstream_asyncpg",
+            True,
+        ),
+        (
+            "vtb-data-sqlspec-psycopg-shm-broker-4w",
+            8175,
+            "shm_broker",
+            40,
+            "sqlspec-psycopg-shm",
+            "sqlspec",
+            "upstream_psycopg",
+            True,
+        ),
+    ],
+)
+def test_pg_ablation_targets_ports_and_dsn(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    port: int,
+    broker_mode: str,
+    pool_size: int,
+    adapter: str,
+    env_adapter: str,
+    env_flavor: str,
+    is_broker: bool,
+) -> None:
+    """Verify each of the 5 SHM Postgres ablation targets (8171-8175) and clean proxy DSNs."""
+    clean_dsn = "postgres://user:test-token-placeholder@127.0.0.1:5432/bench"
+    monkeypatch.setenv("VTB_BENCH_DB_DSN", clean_dsn)
+
+    target = ALL_TARGETS[name]
+    assert target.port == port
+    assert target.topology is Topology.SHM
+    assert target.workers == 4
+    assert target.pool_size == pool_size
+    assert target.broker_mode == broker_mode
+    assert target.category == "pg-ablation"
+    assert target.adapter == adapter
+    assert name in PG_ABLATION_TARGETS
+
+    env = target.env
+    assert env["VTB_BENCH_DB_ADAPTER"] == env_adapter
+    assert env["VTB_BENCH_DB_ADAPTER_FLAVOR"] == env_flavor
+    assert env["VTB_BENCH_BROKER_MODE"] == broker_mode
+    if is_broker:
+        assert env["VTB_BENCH_DB_DSN"] == clean_dsn
+        assert "?shm_broker=true" not in env["VTB_BENCH_DB_DSN"]
+    else:
+        assert "VTB_BENCH_DB_DSN" not in env
+
+
+def test_pg_ablation_groups_and_presets() -> None:
+    """Verify pg-ablation target group membership and HttpArena/TFB scenario presets."""
+    assert len(PG_ABLATION_TARGETS) == len(set(PG_ABLATION_TARGETS))
+    assert set(PG_ABLATION_TARGETS).issubset(set(ALL_TARGETS))
+    assert {
+        "vtb-data-shm-native-4w",
+        "vtb-data-shm-native-4w-broker",
+        "vtb-data-sqlspec-native-4w",
+        "vtb-data-sqlspec-shm-4w-broker",
+        "vtb-data-aa-native-4w",
+        "vtb-data-aa-shm-4w-broker",
+        "granian-asgi-data-stdlib",
+        "granian-asgi-data-sqlspec",
+        "granian-asgi-data-aa",
+    }.issubset(set(PG_ABLATION_TARGETS))
+
+    static_groups = set(VERTEBRA_TARGETS) | set(BASELINE_TARGETS) | set(FREETHREADED_TARGETS)
+    assert static_groups.isdisjoint(set(PG_ABLATION_TARGETS))
+
+    assert SCENARIOS["fortunes"].path == "/fortunes"
+    assert SCENARIOS["fortunes"].method == "GET"
+    assert SCENARIOS["fortunes"].protocol == "http1"
+    assert SCENARIOS["fortunes"].driver == "oha"
+    assert SCENARIOS["async_db"].path == "/async-db?min=10&max=50&limit=50"
+    assert SCENARIOS["async_db"].method == "GET"
+    assert SCENARIOS["async_db"].protocol == "http1"
+    assert SCENARIOS["async_db"].driver == "oha"
+
+    assert FORTUNE_SCENARIOS == ["fortunes"]
+    assert HTTP_ARENA_DB_SCENARIOS == ["json", "async_db", "fortunes"]
+    assert TFB_FULL_SCENARIOS == [
+        "plaintext",
+        "json",
+        "db",
+        "queries_1",
+        "queries_5",
+        "queries_10",
+        "queries_20",
+        "fortunes",
+        "updates_5",
+        "updates_20",
+        "cached_queries_10",
+        "cached_queries_100",
+    ]
+    for preset in (FORTUNE_SCENARIOS, HTTP_ARENA_DB_SCENARIOS, TFB_FULL_SCENARIOS):
+        assert all(key in SCENARIOS for key in preset)

@@ -420,10 +420,10 @@ _lint-fix: ts-lint
 	@echo "${INFO} Linting and fixing Rust (Fmt & Clippy)..."
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cd src/rs && cargo fmt --all)
-	@(cd src/rs && cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings)
+	@(cd src/rs && (cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings || cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings))
 	@echo "${INFO} Running type checks (Mypy & Pyright)..."
 	@uv run --no-sync mypy
-	@uv run --no-sync pyright
+	@uv run --no-sync pyright --threads
 	@echo "${INFO} Checking optional extras parity and package metadata..."
 	@uv run --no-sync python tools/scripts/check_extras.py
 	@uv run --no-sync python tools/scripts/check_package_metadata.py
@@ -443,7 +443,7 @@ lint-py:                                            ## Check Python lint, format
 	@uv run --no-sync ruff check $(PY_LINT_PATHS)
 	@uv run --no-sync ruff format --check $(PY_LINT_PATHS)
 	@uv run --no-sync mypy
-	@uv run --no-sync pyright
+	@uv run --no-sync pyright --threads
 	@uv run --no-sync python tools/scripts/check_extras.py
 	@uv run --no-sync python tools/scripts/check_package_metadata.py
 
@@ -672,6 +672,22 @@ postgres-bench-check:                               ## Verify Criterion postgres
 	@PYTHONPATH="$(CURDIR)/src/py" cargo test --manifest-path src/rs/Cargo.toml -p vertebra-postgres --bench postgres_native --locked
 	@uv run --no-sync pytest src/py/tests/unit/tools/test_postgres_benchmarks.py -q
 	@echo "${OK} PostgreSQL benchmark checks passed"
+
+.PHONY: bench-pg-ablation
+bench-pg-ablation: build                            ## Run PostgreSQL SHM ablation benchmarks (use BENCH_ARGS= to customize)
+	@echo "${INFO} Running PostgreSQL SHM ablation benchmarks..."
+	@uv run --no-sync --group bench --group postgres-bench python -m tools.benchmarks run -t pg-ablation -s http_arena_db $${BENCH_ARGS:-}
+	@echo "${OK} PostgreSQL SHM ablation benchmarks complete"
+
+.PHONY: bench-external-check
+bench-external-check:                               ## Run per-entry mypy and offline contract tests for external benchmark submissions
+	@echo "${INFO} Type-checking external benchmark submission entries..."
+	@for dir in $$(find tools/benchmarks/external -name '*.py' -not -path '*/.*' -exec dirname {} \; | sort -u); do \
+		uv run --no-sync mypy "$$dir"/*.py; \
+	done
+	@echo "${INFO} Running offline external benchmark driver and submission tests..."
+	@uv run --no-sync pytest src/py/tests/unit/tools/test_external_bench_drivers.py src/py/tests/unit/tools/test_external_benchmark_submissions.py -q --tb=short
+	@echo "${OK} External benchmark checks passed"
 
 # =============================================================================
 # Release

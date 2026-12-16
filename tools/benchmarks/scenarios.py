@@ -72,6 +72,14 @@ SCENARIOS: dict[str, Scenario] = {
         path="/db",
         description="TechEmpower single database query",
     ),
+    "fortunes": Scenario(
+        path="/fortunes",
+        description="TechEmpower / HttpArena Fortunes HTML template",
+    ),
+    "async_db": Scenario(
+        path="/async-db?min=10&max=50&limit=50",
+        description="HttpArena pooled async PostgreSQL items query",
+    ),
     "queries_1": Scenario(
         path="/queries?queries=1",
         description="TechEmpower 1 database query",
@@ -165,6 +173,22 @@ DATA_SCENARIOS: list[str] = [
     "queries_5",
     "queries_10",
     "queries_20",
+    "updates_5",
+    "updates_20",
+    "cached_queries_10",
+    "cached_queries_100",
+]
+FORTUNE_SCENARIOS: list[str] = ["fortunes"]
+HTTP_ARENA_DB_SCENARIOS: list[str] = ["json", "async_db", "fortunes"]
+TFB_FULL_SCENARIOS: list[str] = [
+    "plaintext",
+    "json",
+    "db",
+    "queries_1",
+    "queries_5",
+    "queries_10",
+    "queries_20",
+    "fortunes",
     "updates_5",
     "updates_20",
     "cached_queries_10",

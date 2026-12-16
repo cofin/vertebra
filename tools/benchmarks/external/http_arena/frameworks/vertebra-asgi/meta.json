@@ -1,0 +1,29 @@
+{
+  "display_name": "Vertebra ASGI",
+  "language": "Python",
+  "engine": "vertebra-http",
+  "type": "engine",
+  "description": "Raw ASGI 3.0 benchmark entry for Vertebra's Rust HTTP runtime with asyncpg PostgreSQL pooling.",
+  "repo": "https://github.com/cofin/vertebra",
+  "enabled": true,
+  "spec": [
+    "h1"
+  ],
+  "maintainers": [
+    "cofin"
+  ],
+  "tests": [
+    "baseline",
+    "limited-conn",
+    "async",
+    "latency-1m",
+    "latency-10k",
+    "json",
+    "json-comp",
+    "json-tls",
+    "8gbit",
+    "static-tls",
+    "async-db",
+    "fortunes"
+  ]
+}

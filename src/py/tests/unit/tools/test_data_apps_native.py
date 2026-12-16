@@ -6,9 +6,9 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import tools.benchmarks.apps.data_native as data_native_mod
 from tools.benchmarks.apps._data_backend import (
     FORBIDDEN_STORAGE_BACKENDS,
-    JSON_HELLO_PAYLOAD,
     WORLD_ROW_COUNT,
     DataBackend,
     DataBackendConfig,
@@ -293,7 +293,7 @@ def test_create_native_data_app_routes_and_handlers() -> None:
 
             json_resp = route_map[("GET", "/json")]()
             assert json_resp.status == 200
-            assert json_resp.body == JSON_HELLO_PAYLOAD
+            assert json_resp.body == b'{"message":"Hello, World!"}'
 
             health_resp = route_map[("GET", "/health")]()
             assert health_resp.status == 200
@@ -470,3 +470,121 @@ def test_seed_pg_native_sync_rolls_back_and_preserves_primary_error() -> None:
         _seed_pg_native_sync(cast("Any", _FailingSeedDriver()))
 
     assert events == ["begin", "execute:SELECT", "execute:CREATE", "execute:INSERT", "rollback"]
+
+
+def _native_headers(resp: Any) -> dict[bytes, bytes]:
+    """Normalize ``vertebra._vertebra.Response`` header tuples into a lowercase bytes map."""
+    return {bytes(k).lower(): bytes(v) for k, v in resp.headers}
+
+
+def test_native_plaintext_fortunes_async_db_and_server_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify /plaintext, /fortunes, /async-db, dynamic /json, and optional Server header on native app."""
+
+    async def _run() -> None:
+        default_backend = DataBackend(DataBackendConfig(db_backend="memory", storage_backend="memory"))
+        try:
+            default_app = create_native_data_app(default_backend)
+            default_routes = {(route.method, route.path): route.handler for route in default_app.routes}
+            assert {("GET", "/plaintext"), ("GET", "/fortunes"), ("GET", "/async-db")}.issubset(
+                set(default_routes.keys())
+            )
+
+            plaintext_resp = default_routes[("GET", "/plaintext")]()
+            assert plaintext_resp.status == 200
+            assert plaintext_resp.body == b"Hello, World!"
+            assert _native_headers(plaintext_resp)[b"content-type"] == b"text/plain"
+            assert b"server" not in _native_headers(plaintext_resp)
+
+            fortunes_resp = await default_routes[("GET", "/fortunes")]()
+            assert fortunes_resp.status == 200
+            assert _native_headers(fortunes_resp)[b"content-type"] == b"text/html; charset=utf-8"
+            html_body = fortunes_resp.body.decode("utf-8")
+            assert "Additional fortune added at request time." in html_body
+            assert "フレームワークのベンチマーク" in html_body
+            assert "<script>" not in html_body
+            assert "&lt;script&gt;alert(&quot;This should not be displayed&quot;);&lt;/script&gt;" in html_body
+
+            async_db_default = await default_routes[("GET", "/async-db")]()
+            assert async_db_default.status == 200
+            assert _native_headers(async_db_default)[b"content-type"] == b"application/json"
+            payload = decode_json(async_db_default.body)
+            assert set(payload.keys()) == {"items", "count"}
+            assert payload["count"] == len(payload["items"]) == 50
+            first_item = payload["items"][0]
+            assert set(first_item.keys()) == {
+                "id",
+                "name",
+                "category",
+                "price",
+                "quantity",
+                "active",
+                "tags",
+                "rating",
+            }
+            assert isinstance(first_item["tags"], list)
+            assert isinstance(first_item["active"], bool)
+            assert set(first_item["rating"].keys()) == {"score", "count"}
+            assert isinstance(first_item["rating"]["score"], float)
+            assert isinstance(first_item["rating"]["count"], int)
+
+            filtered_resp = await default_routes[("GET", "/async-db")](min="10", max="50", limit="5")
+            filtered_data = decode_json(filtered_resp.body)
+            assert 0 < filtered_data["count"] == len(filtered_data["items"]) <= 5
+            assert all(10 <= item["price"] <= 50 for item in filtered_data["items"])
+
+            fallback_resp = await default_routes[("GET", "/async-db")](min_price="10", max_price="50", limit="3")
+            fallback_data = decode_json(fallback_resp.body)
+            assert 0 < fallback_data["count"] == len(fallback_data["items"]) <= 3
+            assert all(10 <= item["price"] <= 50 for item in fallback_data["items"])
+
+            low_clamp = decode_json((await default_routes[("GET", "/async-db")](limit="0")).body)
+            assert low_clamp["count"] == len(low_clamp["items"]) == 1
+            neg_clamp = decode_json((await default_routes[("GET", "/async-db")](limit="-7")).body)
+            assert neg_clamp["count"] == len(neg_clamp["items"]) == 1
+            high_clamp = decode_json((await default_routes[("GET", "/async-db")](limit="999")).body)
+            assert high_clamp["count"] == len(high_clamp["items"]) == 50
+            bad_params = decode_json(
+                (await default_routes[("GET", "/async-db")](min="bad", max="nope", limit="xyz")).body
+            )
+            assert bad_params["count"] == len(bad_params["items"]) == 50
+            empty_range = decode_json((await default_routes[("GET", "/async-db")](min="500", max="10")).body)
+            assert empty_range == {"items": [], "count": 0}
+        finally:
+            default_backend.close()
+
+        cfg = load_backend_config({"VTB_BENCH_SERVER_HEADER": "vertebra-bench/1.0"})
+        assert cfg.server_header == "vertebra-bench/1.0"
+        headed_backend = DataBackend(cfg)
+        try:
+            headed_app = create_native_data_app(headed_backend)
+            headed_routes = {(route.method, route.path): route.handler for route in headed_app.routes}
+
+            calls = 0
+
+            def fake_encode_json_hello() -> bytes:
+                nonlocal calls
+                calls += 1
+                return f'{{"message":"Hello #{calls}"}}'.encode()
+
+            monkeypatch.setattr(data_native_mod, "encode_json_hello", fake_encode_json_hello)
+            first_json = headed_routes[("GET", "/json")]()
+            second_json = headed_routes[("GET", "/json")]()
+            assert calls == 2
+            assert first_json.body == b'{"message":"Hello #1"}'
+            assert second_json.body == b'{"message":"Hello #2"}'
+            assert _native_headers(first_json)[b"server"] == b"vertebra-bench/1.0"
+
+            for method, path, kwargs in (
+                ("GET", "/plaintext", {}),
+                ("GET", "/health", {}),
+                ("GET", "/object/{key}", {"key": "missing"}),
+            ):
+                resp = headed_routes[(method, path)](**kwargs)
+                resolved = await resp if asyncio.iscoroutine(resp) else resp
+                assert _native_headers(resolved)[b"server"] == b"vertebra-bench/1.0"
+            assert _native_headers(await headed_routes[("GET", "/fortunes")]())[b"server"] == b"vertebra-bench/1.0"
+            assert _native_headers(await headed_routes[("GET", "/async-db")]())[b"server"] == b"vertebra-bench/1.0"
+        finally:
+            headed_backend.close()
+
+    asyncio.run(_run())
