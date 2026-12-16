@@ -3,6 +3,7 @@
 //! `google-cloud-spanner` Rust client.
 
 use std::collections::HashMap;
+use std::io::BufReader;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -22,6 +23,7 @@ use google_cloud_spanner::transaction::ReadWriteTransaction;
 use tokio::sync::{OnceCell, RwLock};
 use tonic::transport::Channel;
 use url::Url;
+use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 use vertebra_db::arrow_ffi::{
     ArrowFfiInput, project_record_batch, resolve_column_indices, unpack_dictionary_batch,
@@ -88,6 +90,13 @@ pub struct SpannerClientConfig {
     pub token_cache: Option<SharedGcpTokenCacheHandle>,
     /// Optional custom PEM root certificate bundle for non-googleapis `https://` endpoints.
     pub ca_pem: Option<Vec<u8>>,
+    /// TLS profile applied to the DatabaseAdmin REST client (`compatible` or `strict`).
+    pub tls_profile: TlsProfile,
+}
+
+/// Parse a Spanner `tls_profile` string (`"compatible"` or `"strict"`).
+pub fn parse_tls_profile(value: &str) -> Result<TlsProfile, SpannerError> {
+    TlsProfile::parse(value).map_err(|e| SpannerError::InvalidArgument(e.to_string()))
 }
 
 impl SpannerClientConfig {
@@ -106,6 +115,7 @@ impl SpannerClientConfig {
             auth_options: HashMap::new(),
             token_cache: None,
             ca_pem: None,
+            tls_profile: TlsProfile::Compatible,
         }
     }
 
@@ -162,6 +172,52 @@ fn endpoint_is_googleapis(endpoint: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn parse_ca_pem_bundle(pem: &[u8]) -> Result<Vec<reqwest::Certificate>, SpannerError> {
+    let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|e| {
+        SpannerError::InvalidArgument(format!("invalid Spanner ca_pem certificate: {e}"))
+    })?;
+    if certs.is_empty() {
+        return Err(SpannerError::InvalidArgument(
+            "invalid Spanner ca_pem certificate: no PEM certificate blocks found".to_string(),
+        ));
+    }
+    Ok(certs)
+}
+
+fn build_strict_tls_config(ca_pem: Option<&[u8]>) -> Result<rustls::ClientConfig, SpannerError> {
+    install_rustls_provider();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+    if let Some(pem) = ca_pem {
+        let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut BufReader::new(pem))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| {
+                    SpannerError::InvalidArgument(format!(
+                        "invalid Spanner ca_pem certificate: {e}"
+                    ))
+                })?;
+        if certs.is_empty() {
+            return Err(SpannerError::InvalidArgument(
+                "invalid Spanner ca_pem certificate: no PEM certificate blocks found".to_string(),
+            ));
+        }
+        let (added, _) = roots.add_parsable_certificates(certs);
+        if added == 0 {
+            return Err(SpannerError::InvalidArgument(
+                "invalid Spanner ca_pem certificate: no valid X.509 certificates found".to_string(),
+            ));
+        }
+    }
+    let provider = Arc::new(TlsProfile::Strict.crypto_provider());
+    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(TlsProfile::Strict.protocol_versions())
+        .map_err(|e| SpannerError::Protocol(format!("invalid Spanner TLS profile config: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(tls_config)
+}
+
 fn validate_spanner_config(config: &SpannerClientConfig) -> Result<(), SpannerError> {
     if config.database.trim().is_empty() {
         return Err(SpannerError::InvalidArgument(
@@ -169,7 +225,29 @@ fn validate_spanner_config(config: &SpannerClientConfig) -> Result<(), SpannerEr
         ));
     }
     let endpoint = config.effective_endpoint();
-    if config.ca_pem.is_some() {
+    if config.tls_profile == TlsProfile::Strict {
+        if endpoint.starts_with("http://") {
+            return Err(SpannerError::InvalidArgument(
+                "Spanner tls_profile='strict' requires https:// endpoints and cannot be used with cleartext http:// endpoint".to_string(),
+            ));
+        }
+        if let Some(ref admin_ep) = config.admin_endpoint {
+            let trimmed = admin_ep.trim();
+            if !trimmed.is_empty()
+                && (trimmed
+                    .get(..7)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+                    || Url::parse(trimmed)
+                        .ok()
+                        .is_some_and(|u| u.scheme() == "http"))
+            {
+                return Err(SpannerError::InvalidArgument(
+                    "Spanner tls_profile='strict' requires https:// endpoints and cannot be used with cleartext http:// admin_endpoint".to_string(),
+                ));
+            }
+        }
+    }
+    if let Some(ref pem) = config.ca_pem {
         if endpoint_is_googleapis(&endpoint) {
             return Err(SpannerError::InvalidArgument(
                 "SpannerClientConfig.ca_pem applies only to non-googleapis endpoints (Spanner Omni or private test servers); Cloud Spanner uses the system trust store".to_string(),
@@ -183,6 +261,7 @@ fn validate_spanner_config(config: &SpannerClientConfig) -> Result<(), SpannerEr
                 "ca_pem requires an https:// endpoint".to_string(),
             ));
         }
+        let _ = parse_ca_pem_bundle(pem)?;
     }
     Ok(())
 }
@@ -245,6 +324,7 @@ pub struct SpannerClient {
     official: Arc<RwLock<Option<Arc<Spanner>>>>,
     database_client: Arc<RwLock<Option<Arc<DatabaseClient>>>>,
     admin_client: Arc<RwLock<Option<Arc<DatabaseAdmin>>>>,
+    admin_http_client: Arc<RwLock<Option<reqwest::Client>>>,
     pub(crate) grpc_channel: Arc<OnceCell<Channel>>,
     pub(crate) mux_session: Arc<OnceCell<String>>,
     closed: Arc<AtomicBool>,
@@ -320,6 +400,7 @@ impl SpannerClient {
             official: Arc::new(RwLock::new(None)),
             database_client: Arc::new(RwLock::new(None)),
             admin_client: Arc::new(RwLock::new(None)),
+            admin_http_client: Arc::new(RwLock::new(None)),
             grpc_channel: Arc::new(OnceCell::new()),
             mux_session: Arc::new(OnceCell::new()),
             closed: Arc::new(AtomicBool::new(false)),
@@ -345,6 +426,7 @@ impl SpannerClient {
             official: Arc::new(RwLock::new(None)),
             database_client: Arc::new(RwLock::new(None)),
             admin_client: Arc::new(RwLock::new(None)),
+            admin_http_client: Arc::new(RwLock::new(None)),
             grpc_channel: Arc::new(OnceCell::new()),
             mux_session: Arc::new(OnceCell::new()),
             closed: Arc::new(AtomicBool::new(false)),
@@ -361,6 +443,9 @@ impl SpannerClient {
             *guard = None;
         }
         if let Ok(mut guard) = self.admin_client.try_write() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.admin_http_client.try_write() {
             *guard = None;
         }
     }
@@ -1280,24 +1365,149 @@ impl SpannerClient {
         Ok(out)
     }
 
-    /// Execute batched DDL statements via `DatabaseAdmin::update_database_ddl` and poll `get_operation`
-    /// until `done == true` or `config.ddl_timeout` elapses.
-    pub async fn update_database_ddl(&self, statements: &[String]) -> Result<String, SpannerError> {
+    async fn admin_http_client(
+        &self,
+        pem: Option<&[u8]>,
+        admin_ep: &str,
+    ) -> Result<reqwest::Client, SpannerError> {
         self.ensure_open()?;
-        if statements.is_empty() {
-            return Ok(String::new());
+        if let Some(client) = self.admin_http_client.read().await.as_ref() {
+            return Ok(client.clone());
         }
-        let admin = self.database_admin().await?;
-        let deadline = Instant::now() + self.config.ddl_timeout;
-        let timeout_ms = self.config.ddl_timeout.as_millis() as u64;
-        let mut op = admin
-            .update_database_ddl()
-            .set_database(&self.config.database)
-            .set_statements(statements.to_vec())
-            .send()
-            .await
-            .map_err(|e| SpannerError::Protocol(format!("UpdateDatabaseDdl failed: {e}")))?;
+        let mut guard = self.admin_http_client.write().await;
+        self.ensure_open()?;
+        if let Some(client) = guard.as_ref() {
+            return Ok(client.clone());
+        }
+        install_rustls_provider();
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120));
+        if vertebra_core::util::url_is_loopback(admin_ep) || admin_ep.starts_with("http://") {
+            builder = builder.no_proxy();
+        }
+        match self.config.tls_profile {
+            TlsProfile::Compatible => {
+                if let Some(pem) = pem {
+                    for cert in parse_ca_pem_bundle(pem)? {
+                        builder = builder.add_root_certificate(cert);
+                    }
+                }
+            }
+            TlsProfile::Strict => {
+                let tls_config = build_strict_tls_config(pem)?;
+                builder = builder.tls_backend_preconfigured(tls_config);
+            }
+        }
+        let client = builder.build().map_err(|e| {
+            if pem.is_some() {
+                SpannerError::InvalidArgument(format!("invalid Spanner ca_pem certificate: {e}"))
+            } else {
+                SpannerError::Protocol(format!(
+                    "failed to build Spanner DatabaseAdmin HTTP client: {e}"
+                ))
+            }
+        })?;
+        self.ensure_open()?;
+        *guard = Some(client.clone());
+        Ok(client)
+    }
 
+    async fn dispatch_admin_http_once(
+        &self,
+        http: &reqwest::Client,
+        method: reqwest::Method,
+        url: &str,
+        body: Option<&serde_json::Value>,
+        snapshot: Option<&vertebra_core::gcp_auth::GcpTokenSnapshot>,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let mut req = http
+            .request(method, url)
+            .header("x-goog-request-params", &self.routing_header_value);
+        if let Some(snap) = snapshot {
+            req = req.bearer_auth(&snap.access_token);
+            if let Some(ref qp) = snap.quota_project_id
+                && !qp.is_empty()
+            {
+                req = req.header("x-goog-user-project", qp.as_str());
+            } else if let Some(qp) = self
+                .config
+                .auth_options
+                .get("quota_project_id")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                req = req.header("x-goog-user-project", qp);
+            }
+        } else if let Some(qp) = self
+            .config
+            .auth_options
+            .get("quota_project_id")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            req = req.header("x-goog-user-project", qp);
+        }
+        if let Some(json_body) = body {
+            req = req.json(json_body);
+        }
+        req.send().await
+    }
+
+    async fn send_admin_rest_json(
+        &self,
+        http: &reqwest::Client,
+        method: reqwest::Method,
+        url: &str,
+        body: Option<&serde_json::Value>,
+        op_context: &str,
+    ) -> Result<google_cloud_longrunning::model::Operation, SpannerError> {
+        let mut snapshot = None;
+        if let Some(ref cache) = self.token_cache {
+            snapshot = Some(cache.get_or_refresh().await.map_err(SpannerError::Auth)?);
+        }
+        let mut resp = self
+            .dispatch_admin_http_once(http, method.clone(), url, body, snapshot.as_deref())
+            .await
+            .map_err(|e| SpannerError::Protocol(format!("{op_context} failed: {e}")))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+            && let (Some(cache), Some(snap)) = (&self.token_cache, &snapshot)
+        {
+            cache.invalidate(snap.generation);
+            let refreshed = cache.get_or_refresh().await.map_err(SpannerError::Auth)?;
+            resp = self
+                .dispatch_admin_http_once(http, method, url, body, Some(&refreshed))
+                .await
+                .map_err(|e| SpannerError::Protocol(format!("{op_context} failed: {e}")))?;
+        }
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| SpannerError::Protocol(format!("{op_context} failed: {e}")))?;
+        if !status.is_success() {
+            return Err(SpannerError::Protocol(format!(
+                "{op_context} failed: HTTP {} ({text})",
+                status.as_u16()
+            )));
+        }
+        serde_json::from_str::<google_cloud_longrunning::model::Operation>(&text).map_err(|e| {
+            SpannerError::Protocol(format!("{op_context} failed: invalid operation JSON: {e}"))
+        })
+    }
+
+    async fn poll_ddl_operation<F, Fut>(
+        mut op: google_cloud_longrunning::model::Operation,
+        deadline: Instant,
+        timeout_ms: u64,
+        mut fetch_op: F,
+    ) -> Result<String, SpannerError>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<
+                Output = Result<google_cloud_longrunning::model::Operation, SpannerError>,
+            >,
+    {
         let mut backoff = Duration::from_millis(100);
         loop {
             if op.done {
@@ -1320,16 +1530,73 @@ impl SpannerClient {
             let sleep_for = backoff.min(deadline.saturating_duration_since(now));
             tokio::time::sleep(sleep_for).await;
             backoff = (backoff * 2).min(Duration::from_secs(5));
-            let op_name = op.name.clone();
-            op = admin
-                .get_operation()
-                .set_name(&op_name)
-                .send()
-                .await
-                .map_err(|e| {
-                    SpannerError::Protocol(format!("GetOperation({op_name}) failed: {e}"))
-                })?;
+            op = fetch_op(op.name).await?;
         }
+    }
+
+    /// Execute batched DDL statements via `DatabaseAdmin::update_database_ddl` and poll `get_operation`
+    /// until `done == true` or `config.ddl_timeout` elapses.
+    pub async fn update_database_ddl(&self, statements: &[String]) -> Result<String, SpannerError> {
+        self.ensure_open()?;
+        if statements.is_empty() {
+            return Ok(String::new());
+        }
+        let deadline = Instant::now() + self.config.ddl_timeout;
+        let timeout_ms = self.config.ddl_timeout.as_millis() as u64;
+        if self.injected_admin.is_none()
+            && (self.config.ca_pem.is_some() || self.config.tls_profile == TlsProfile::Strict)
+        {
+            let admin_ep = self.effective_admin_endpoint()?;
+            let http = self
+                .admin_http_client(self.config.ca_pem.as_deref(), &admin_ep)
+                .await?;
+            let database = self.config.database.trim_start_matches('/');
+            let ddl_url = format!("{admin_ep}/v1/{database}/ddl");
+            let payload = serde_json::json!({ "statements": statements });
+            let op = self
+                .send_admin_rest_json(
+                    &http,
+                    reqwest::Method::PATCH,
+                    &ddl_url,
+                    Some(&payload),
+                    "UpdateDatabaseDdl",
+                )
+                .await?;
+            return Self::poll_ddl_operation(op, deadline, timeout_ms, |op_name| {
+                let op_path = op_name.trim_start_matches('/');
+                let op_url = format!("{admin_ep}/v1/{op_path}");
+                let http = &http;
+                async move {
+                    let context = format!("GetOperation({op_name})");
+                    self.send_admin_rest_json(http, reqwest::Method::GET, &op_url, None, &context)
+                        .await
+                }
+            })
+            .await;
+        }
+        let admin = self.database_admin().await?;
+        let op = admin
+            .update_database_ddl()
+            .set_database(&self.config.database)
+            .set_statements(statements.to_vec())
+            .send()
+            .await
+            .map_err(|e| SpannerError::Protocol(format!("UpdateDatabaseDdl failed: {e}")))?;
+
+        Self::poll_ddl_operation(op, deadline, timeout_ms, |op_name| {
+            let admin = &admin;
+            async move {
+                admin
+                    .get_operation()
+                    .set_name(&op_name)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        SpannerError::Protocol(format!("GetOperation({op_name}) failed: {e}"))
+                    })
+            }
+        })
+        .await
     }
 }
 

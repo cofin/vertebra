@@ -9,7 +9,7 @@ use super::aws_subject_token::{
     AwsImdsCredentials, build_aws_sigv4_subject_token, parse_aws_region_from_az,
 };
 use super::cache::ServiceAccountJwtClaims;
-use super::source::{extract_subject_token, url_is_link_local_metadata};
+use super::source::{extract_subject_token, load_certificate_material, url_is_link_local_metadata};
 use super::{
     AWS_IMDSV2_TTL_SECONDS, DEFAULT_GCP_SCOPES, DEFAULT_OAUTH_TOKEN_URI, DEFAULT_TOKEN_TTL_MS,
     ExternalSubjectTokenSource, GCLOUD_CLI_TIMEOUT, GcpAuthSource, GcpTokenCache,
@@ -507,9 +507,31 @@ impl GcpTokenCache {
             client_id,
             client_secret,
         } = sts_req;
-        let subject_token = self
-            .fetch_external_subject_token(credential_source, audience, now_unix_ms)
-            .await?;
+        let (subject_token, mtls_client) = match credential_source {
+            ExternalSubjectTokenSource::Certificate {
+                cert_path,
+                key_path,
+                trust_chain_path,
+            } => {
+                let parsed_url = url::Url::parse(token_url).map_err(|e| {
+                    format!("invalid external_account token_url '{token_url}': {e}")
+                })?;
+                if parsed_url.scheme() != "https" {
+                    return Err(format!(
+                        "external_account certificate credential_source requires https token_url, got '{token_url}'"
+                    ));
+                }
+                let material =
+                    load_certificate_material(cert_path, key_path, trust_chain_path.as_deref())?;
+                let client = build_certificate_mtls_client(material.identity, token_url)?;
+                (material.subject_token, Some(client))
+            }
+            other => (
+                self.fetch_external_subject_token(other, audience, now_unix_ms)
+                    .await?,
+                None,
+            ),
+        };
 
         let sts_scope = if for_impersonation {
             DEFAULT_GCP_SCOPES.join(" ")
@@ -538,8 +560,8 @@ impl GcpTokenCache {
             form_ser.finish()
         };
 
-        let mut req = self
-            .client
+        let http_client = mtls_client.as_ref().unwrap_or(&self.client);
+        let mut req = http_client
             .post(token_url)
             .header("Content-Type", "application/x-www-form-urlencoded")
             .body(form_body);
@@ -784,8 +806,41 @@ impl GcpTokenCache {
                     now_unix_ms,
                 )
             }
+            ExternalSubjectTokenSource::Certificate {
+                cert_path,
+                key_path,
+                trust_chain_path,
+            } => load_certificate_material(cert_path, key_path, trust_chain_path.as_deref())
+                .map(|mat| mat.subject_token),
         }
     }
+}
+
+fn build_certificate_mtls_client(
+    identity: reqwest::Identity,
+    token_url: &str,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .identity(identity);
+    if url_is_loopback(token_url) {
+        builder = builder.no_proxy();
+        if let Ok(ca_path) = std::env::var("VERTEBRA_GCP_STS_TEST_CA_PEM_PATH") {
+            let trimmed = ca_path.trim();
+            if !trimmed.is_empty() {
+                let ca_pem = std::fs::read(trimmed)
+                    .map_err(|e| format!("failed to read test STS CA PEM '{trimmed}': {e}"))?;
+                let certs = reqwest::Certificate::from_pem_bundle(&ca_pem)
+                    .map_err(|e| format!("invalid test STS CA PEM '{trimmed}': {e}"))?;
+                for cert in certs {
+                    builder = builder.add_root_certificate(cert);
+                }
+            }
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| format!("failed to build external_account mTLS HTTP client: {e}"))
 }
 
 static GCP_HTTP2_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();

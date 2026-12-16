@@ -1,14 +1,17 @@
 """Configuration structs for the Google Cloud Spanner driver."""
 
 import os
-from typing import Any, ClassVar, Final, Literal, Self
+from typing import Any, ClassVar, Final, Literal, Self, cast
 from urllib.parse import parse_qs, urlparse
+
+import msgspec
 
 from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
 from vertebra.db.driver._common import (
     SPANGRES_DIALECT_TAG,
     SPANNER_GOOGLESQL_DIALECT_TAG,
     BaseDatabaseConfig,
+    normalize_tls_profile,
 )
 from vertebra.typing import (
     ImproperConfigurationError,
@@ -111,8 +114,23 @@ class SpannerConfig(BaseDatabaseConfig, frozen=True):
     ca_pem: bytes | None = None
     """PEM root certificates for a non-googleapis `https://` endpoint (Spanner Omni or a private test server). Rejected for `*.googleapis.com` endpoints, which use the system trust store, and for `http://` endpoints."""
 
+    tls_profile: Literal["compatible", "strict"] = "compatible"
+    """TLS profile applied to the DatabaseAdmin REST client (`"compatible"` or `"strict"`)."""
+
     broker: Any = None
     """Optional shared-memory `LeaseBroker` instance."""
+
+    def __post_init__(self) -> None:
+        """Normalize and validate `tls_profile` against `endpoint` and `admin_endpoint`."""
+        normalized = cast("Literal['compatible', 'strict']", normalize_tls_profile(self.tls_profile))
+        if normalized == "strict":
+            if self.endpoint.strip().lower().startswith("http://"):
+                msg = "SpannerConfig.tls_profile='strict' requires an https:// endpoint; http:// is not allowed"
+                raise ImproperConfigurationError(msg)
+            if self.admin_endpoint is not None and self.admin_endpoint.strip().lower().startswith("http://"):
+                msg = "SpannerConfig.tls_profile='strict' requires an https:// admin_endpoint; http:// is not allowed"
+                raise ImproperConfigurationError(msg)
+        msgspec.structs.force_setattr(self, "tls_profile", normalized)
 
     @property
     def database_uri(self) -> str:
@@ -227,6 +245,8 @@ class SpannerConfig(BaseDatabaseConfig, frozen=True):
             kwargs["access_token"] = query_params["access_token"][-1]
         if "use_gcloud_cli" in query_params:
             kwargs["use_gcloud_cli"] = query_params["use_gcloud_cli"][-1].lower() in {"1", "true", "yes"}
+        if "tls_profile" in query_params:
+            kwargs["tls_profile"] = query_params["tls_profile"][-1]
 
         kwargs.update(overrides)
         return cls(**kwargs)
@@ -249,6 +269,8 @@ class SpannerConfig(BaseDatabaseConfig, frozen=True):
             self.dialect,
             self.endpoint,
         )
+        if self.tls_profile != "compatible":
+            base_key = (*base_key, self.tls_profile)
         if self.token_cache is None:
             return base_key
         return (

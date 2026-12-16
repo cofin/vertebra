@@ -1300,3 +1300,60 @@ async def test_async_cursor_cancelled_parameterized_fetch_reuses_clean_statement
         assert rows == [(None, None, 1)]
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize("raise_exc", [False, True])
+def test_sync_cursor_context_manager(raise_exc: bool) -> None:
+    """Close `SyncSQLiteCursor` on `with` exit and propagate exceptions."""
+    client = _seeded_cursor_client()
+    try:
+        cursor = client.cursor()
+        if raise_exc:
+            with pytest.raises(RuntimeError, match="sync boom"), cursor as entered:
+                assert entered is cursor
+                assert entered.execute("SELECT 1 AS a").fetchall() == [(1,)]
+                raise RuntimeError("sync boom")
+        else:
+            with cursor as entered:
+                assert entered is cursor
+                assert entered.execute("SELECT 1 AS a").fetchall() == [(1,)]
+
+        assert cursor.description is None
+        assert cursor.rowcount == -1
+        with pytest.raises(InterfaceError, match="cursor is closed"):
+            cursor.execute("SELECT 1")
+        with client.cursor() as follow_up:
+            assert follow_up.execute("SELECT count(*) FROM items").fetchall() == [(0,)]
+    finally:
+        client.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("raise_exc", [False, True])
+async def test_async_cursor_context_manager(raise_exc: bool) -> None:
+    """Close `AsyncSQLiteCursor` on `async with` exit and propagate exceptions."""
+    client = await _seeded_async_cursor_client()
+    try:
+        cursor = client.cursor()
+        if raise_exc:
+            with pytest.raises(RuntimeError, match="async boom"):
+                async with cursor as entered:
+                    assert entered is cursor
+                    await entered.execute("SELECT 1 AS a")
+                    assert await entered.fetchall() == [(1,)]
+                    raise RuntimeError("async boom")
+        else:
+            async with cursor as entered:
+                assert entered is cursor
+                await entered.execute("SELECT 1 AS a")
+                assert await entered.fetchall() == [(1,)]
+
+        assert cursor.description is None
+        assert cursor.rowcount == -1
+        with pytest.raises(InterfaceError, match="cursor is closed"):
+            cursor.execute("SELECT 1")
+        async with client.cursor() as follow_up:
+            await follow_up.execute("SELECT count(*) FROM items")
+            assert await follow_up.fetchall() == [(0,)]
+    finally:
+        await client.close()

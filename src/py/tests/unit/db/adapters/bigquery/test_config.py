@@ -5,7 +5,7 @@ import gc
 import importlib
 import sys
 import weakref
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
@@ -326,3 +326,78 @@ def test_bigquery_config_pool_key_isolates_distinct_token_caches() -> None:
     assert cfg_a1.pool_key() == cfg_a2.pool_key()
     assert cfg_a1.pool_key() != cfg_b.pool_key()
     assert cfg_a1.pool_key() != cfg_none.pool_key()
+
+
+@pytest.mark.parametrize(
+    ("raw_profile", "expected"),
+    [
+        ("compatible", "compatible"),
+        ("COMPATIBLE", "compatible"),
+        ("strict", "strict"),
+        (" Strict ", "strict"),
+    ],
+)
+def test_bigquery_config_tls_profile_normalization_and_dsn(raw_profile: str, expected: str) -> None:
+    """BigQueryConfig normalizes tls_profile from kwargs and DSN and reflects non-default values in pool_key."""
+    default_cfg = BigQueryConfig(project_id="proj-a")
+    assert default_cfg.tls_profile == "compatible"
+
+    kw_cfg = BigQueryConfig(project_id="proj-a", tls_profile=cast("Any", raw_profile))
+    assert kw_cfg.tls_profile == expected
+
+    dsn_cfg = BigQueryConfig.from_dsn(f"bigquery://proj-a/ds_a?tls_profile={raw_profile.strip()}")
+    assert dsn_cfg.tls_profile == expected
+
+    if expected == "strict":
+        assert kw_cfg.pool_key() != default_cfg.pool_key()
+        assert kw_cfg.pool_key()[-1] == "strict"
+    else:
+        assert kw_cfg.pool_key() == default_cfg.pool_key()
+
+
+@pytest.mark.parametrize("bad_profile", ["legacy", "tls13", ""])
+def test_bigquery_config_tls_profile_rejects_invalid_values(bad_profile: str) -> None:
+    """BigQueryConfig rejects unknown tls_profile values."""
+    with pytest.raises(ImproperConfigurationError, match="invalid TLS profile"):
+        BigQueryConfig(project_id="proj-a", tls_profile=cast("Any", bad_profile))
+
+
+@pytest.mark.parametrize(
+    ("rest_endpoint", "storage_endpoint", "match"),
+    [
+        ("http://127.0.0.1:9050", "https://bigquerystorage.googleapis.com:443", "rest_endpoint"),
+        ("https://bigquery.googleapis.com", "http://127.0.0.1:9051", "storage_endpoint"),
+    ],
+)
+def test_bigquery_config_strict_tls_profile_rejects_cleartext_endpoints(
+    rest_endpoint: str,
+    storage_endpoint: str,
+    match: str,
+) -> None:
+    """BigQueryConfig rejects tls_profile='strict' when either endpoint uses cleartext http://."""
+    with pytest.raises(ImproperConfigurationError, match=match):
+        BigQueryConfig(
+            project_id="proj-a",
+            rest_endpoint=rest_endpoint,
+            storage_endpoint=storage_endpoint,
+            tls_profile="strict",
+        )
+
+
+@pytest.mark.parametrize("tls_profile", ["compatible", "strict"])
+def test_bigquery_core_forwards_tls_profile_to_native_clients(tls_profile: str) -> None:
+    """BigQueryCore forwards tls_profile into native SyncBigQueryClient and AsyncBigQueryClient."""
+    cfg = BigQueryConfig(
+        project_id="proj-a",
+        dataset_id="ds_a",
+        access_token="tok-a",
+        tls_profile=cast("Any", tls_profile),
+    )
+    sync_client = BigQueryCore.create_sync_rust_client(cfg)
+    async_client = BigQueryCore.create_async_rust_client(cfg)
+    try:
+        assert sync_client.tls_profile == tls_profile
+        assert async_client.tls_profile == tls_profile
+    finally:
+        sync_client.close()
+        async_client.close()

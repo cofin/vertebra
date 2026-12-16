@@ -7,6 +7,7 @@ use _postgres::config::{
     ChannelBindingPolicy, PostgresConfig, RawPostgresOptions, parse_strict_sslmode,
 };
 use _postgres::errors::{PostgresError, ServerError};
+use _postgres::parse_postgres_broker_dsn;
 use _postgres::protocol::TERMINATE_FRAME;
 use _postgres::session::{BackendKey, SessionHandle, TransactionStatus};
 use tokio::io::AsyncReadExt;
@@ -566,4 +567,32 @@ async fn startup_session_gucs_and_tcp_keepalive_and_unix_domain_socket() {
         unix_task.await.unwrap();
         let _ = std::fs::remove_file(&sock_path);
     }
+}
+
+#[test]
+fn parse_postgres_broker_dsn_sslmode_defaults_and_overrides() {
+    let default_cfg = parse_postgres_broker_dsn("postgresql://user@db.example.com/app")
+        .expect("default TCP broker DSN must parse");
+    assert_eq!(default_cfg.host, "db.example.com");
+    assert_eq!(default_cfg.user, "user");
+    assert_eq!(default_cfg.database, "app");
+    assert_eq!(default_cfg.unix_socket, None);
+    assert_eq!(default_cfg.sslmode, TlsMode::VerifyFull);
+
+    let prefer_cfg =
+        parse_postgres_broker_dsn("postgresql://user@db.example.com/app?sslmode=prefer")
+            .expect("explicit sslmode=prefer broker DSN must parse");
+    assert_eq!(prefer_cfg.sslmode, TlsMode::Prefer);
+
+    let unix_cfg = parse_postgres_broker_dsn("postgresql://user@/app?host=/var/run/postgresql")
+        .expect("unix socket broker DSN must default sslmode to disable");
+    assert_eq!(unix_cfg.unix_socket.as_deref(), Some("/var/run/postgresql"));
+    assert_eq!(unix_cfg.sslmode, TlsMode::Disable);
+}
+
+#[test]
+fn postgres_error_transience_distinguishes_transport_from_protocol_and_config() {
+    assert!(PostgresError::Transport("eof".to_string()).is_transient());
+    assert!(!PostgresError::Protocol("bad frame".to_string()).is_transient());
+    assert!(!PostgresError::Config("bad port".to_string()).is_transient());
 }

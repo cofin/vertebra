@@ -452,6 +452,7 @@ class AsyncAlloyDBDialer(_BaseAlloyDBDialer):
         *,
         oauth2_token: str | None = None,
         ssl_context: ssl.SSLContext | None = None,
+        timeout: float = 10.0,
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         """Establish an asynchronous TLS 1.3 mTLS connection to AlloyDB and perform MetadataExchange with retry backoff."""
         resolved_token = await self._resolve_async_token(
@@ -461,22 +462,23 @@ class AsyncAlloyDBDialer(_BaseAlloyDBDialer):
         ctx = self._resolve_ssl_context(ssl_context)
 
         async def _dial() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-            reader, writer = await asyncio.open_connection(host, self.port, ssl=ctx)
-            try:
-                req_frame = self.build_handshake_frame(resolved_token)
-                writer.write(req_frame)
-                await writer.drain()
-                header = await reader.readexactly(4)
-                (body_len,) = struct.unpack(">I", header)
-                body = await reader.readexactly(body_len)
-                self.decode_metadata_exchange_response(header + body)
-            except BaseException:
-                writer.close()
-                with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
-                    await writer.wait_closed()
-                raise
-            else:
-                return reader, writer
+            async with asyncio.timeout(timeout):
+                reader, writer = await asyncio.open_connection(host, self.port, ssl=ctx)
+                try:
+                    req_frame = self.build_handshake_frame(resolved_token)
+                    writer.write(req_frame)
+                    await writer.drain()
+                    header = await reader.readexactly(4)
+                    (body_len,) = struct.unpack(">I", header)
+                    body = await reader.readexactly(body_len)
+                    self.decode_metadata_exchange_response(header + body)
+                except BaseException:
+                    writer.close()
+                    with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+                        await writer.wait_closed()
+                    raise
+                else:
+                    return reader, writer
 
         return await self._run_with_retry_async("connect", _dial)
 
@@ -739,18 +741,20 @@ class AsyncCloudSQLDialer(_BaseCloudSQLDialer):
         host: str | None = None,
         *,
         ssl_context: ssl.SSLContext | None = None,
+        timeout: float = 10.0,
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         """Establish an asynchronous TLS 1.3 mTLS connection to Cloud SQL with transient backoff retries."""
         target_host = host or "127.0.0.1"
         ctx = self._resolve_ssl_context(ssl_context)
 
         async def _dial() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-            return await asyncio.open_connection(
-                target_host,
-                self.port,
-                ssl=ctx,
-                server_hostname=self._uri.expected_server_cn,
-            )
+            async with asyncio.timeout(timeout):
+                return await asyncio.open_connection(
+                    target_host,
+                    self.port,
+                    ssl=ctx,
+                    server_hostname=self._uri.expected_server_cn,
+                )
 
         return await self._run_with_retry_async("connect", _dial)
 

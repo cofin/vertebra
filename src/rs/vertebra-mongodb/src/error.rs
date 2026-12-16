@@ -177,13 +177,12 @@ impl MongoError {
     /// Whether the error represents a transient condition safe for retry.
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::ConnectionFailure { .. }
-            | Self::Cancelled { .. }
-            | Self::WriteConflict { .. } => true,
+            Self::ConnectionFailure { .. } | Self::WriteConflict { .. } => true,
             Self::Operational { is_transient, .. } => *is_transient,
             Self::ImproperConfiguration { .. }
             | Self::AuthFailure { .. }
             | Self::DuplicateKey { .. }
+            | Self::Cancelled { .. }
             | Self::NotFound { .. }
             | Self::NotSupported { .. }
             | Self::Programming { .. }
@@ -414,9 +413,9 @@ mod tests {
             (11000, "DuplicateKey", false),
             (11001, "DuplicateKey", false),
             (12582, "DuplicateKey", false),
-            (50, "Cancelled", true),
-            (11601, "Cancelled", true),
-            (11602, "Cancelled", true),
+            (50, "Cancelled", false),
+            (11601, "Cancelled", false),
+            (11602, "Cancelled", false),
             (112, "WriteConflict", true),
             (26, "NotFound", false),
             (115, "NotSupported", false),
@@ -497,7 +496,7 @@ mod tests {
                     },
                     &types.query_cancelled,
                     Some(50),
-                    true,
+                    false,
                 ),
                 (
                     MongoError::ConnectionFailure {

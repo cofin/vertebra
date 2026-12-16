@@ -88,7 +88,8 @@ def test_storage_provider_configs_to_url_and_options(tmp_path: Path) -> None:
     http_cfg = HTTPConfig(url="https://cdn.example.com/files", headers={"X-Token": "abc"})
     http_url, http_opts = http_cfg.to_url_and_options()
     assert http_url == "https://cdn.example.com/files"
-    assert list(http_opts) == ["headers"]
+    assert set(http_opts) == {"tls_profile", "headers"}
+    assert http_opts["tls_profile"] == "compatible"
     assert decode_json(http_opts["headers"]) == {"X-Token": "abc"}
 
     mem_cfg = MemoryConfig(namespace="unit")
@@ -429,6 +430,7 @@ def test_azure_config_sas_and_entra_options_roundtrip() -> None:
         "tenant_id": "tenant-id-placeholder",
         "client_id": "client-id-placeholder",
         "client_secret": "test-token-placeholder",
+        "tls_profile": "compatible",
     }
     SyncObjectStore(entra_cfg)
     AsyncObjectStore(entra_cfg)
@@ -660,3 +662,166 @@ def test_local_uri_with_remote_host_rejected_without_creating_directory(
     with pytest.raises(ImproperConfigurationError, match="remote host"):
         SyncObjectStore("local://rel_dir/sub")
     assert not (tmp_path / "rel_dir").exists()
+
+
+@pytest.mark.parametrize(
+    ("factory", "raw_profile", "expected_profile"),
+    [
+        (lambda p: S3Config(bucket="b", tls_profile=p), "compatible", "compatible"),
+        (lambda p: S3Config(bucket="b", tls_profile=p), " STRICT ", "strict"),
+        (lambda p: GCSConfig(bucket="b", tls_profile=p), "Compatible", "compatible"),
+        (lambda p: GCSConfig(bucket="b", tls_profile=p), "strict", "strict"),
+        (lambda p: AzureConfig(container="c", account="acct", tls_profile=p), "COMPATIBLE", "compatible"),
+        (lambda p: AzureConfig(container="c", account="acct", tls_profile=p), "\tStrict\n", "strict"),
+        (lambda p: R2Config(bucket="b", account_id="acct", tls_profile=p), "compatible", "compatible"),
+        (lambda p: R2Config(bucket="b", account_id="acct", tls_profile=p), "strict", "strict"),
+        (lambda p: OCIConfig(bucket="b", namespace="ns", tls_profile=p), "compatible", "compatible"),
+        (lambda p: OCIConfig(bucket="b", namespace="ns", tls_profile=p), "strict", "strict"),
+        (lambda p: HTTPConfig(url="https://cdn.example.com/assets", tls_profile=p), "compatible", "compatible"),
+        (lambda p: HTTPConfig(url="https://cdn.example.com/assets", tls_profile=p), "strict", "strict"),
+    ],
+)
+def test_remote_storage_configs_normalize_tls_profile(
+    factory: Callable[[Any], Any],
+    raw_profile: str,
+    expected_profile: str,
+) -> None:
+    """All remote storage configs normalize tls_profile and emit it in to_url_and_options()."""
+    cfg = factory(raw_profile)
+    assert cfg.tls_profile == expected_profile
+    _, opts = cfg.to_url_and_options()
+    assert opts["tls_profile"] == expected_profile
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda p: S3Config(bucket="b", tls_profile=p),
+        lambda p: GCSConfig(bucket="b", tls_profile=p),
+        lambda p: AzureConfig(container="c", account="acct", tls_profile=p),
+        lambda p: R2Config(bucket="b", account_id="acct", tls_profile=p),
+        lambda p: OCIConfig(bucket="b", namespace="ns", tls_profile=p),
+        lambda p: HTTPConfig(url="https://cdn.example.com/assets", tls_profile=p),
+    ],
+)
+@pytest.mark.parametrize("bad_profile", ["", "   ", "tls1.3", "modern", 123])
+def test_remote_storage_configs_reject_invalid_tls_profile(
+    factory: Callable[[Any], Any],
+    bad_profile: Any,
+) -> None:
+    """All remote storage configs reject invalid tls_profile values with ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError, match="invalid TLS profile"):
+        factory(bad_profile)
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: S3Config(bucket="b", allow_http=True, tls_profile="strict"),
+        lambda: S3Config(bucket="b", endpoint="http://127.0.0.1:4566", tls_profile="strict"),
+        lambda: GCSConfig(bucket="b", allow_http=True, tls_profile="strict"),
+        lambda: GCSConfig(bucket="b", endpoint="http://127.0.0.1:4443", tls_profile="strict"),
+        lambda: AzureConfig(container="c", account="acct", use_emulator=True, tls_profile="strict"),
+        lambda: AzureConfig(container="c", account="acct", endpoint="http://127.0.0.1:4577/acct", tls_profile="strict"),
+        lambda: R2Config(bucket="b", account_id="acct", allow_http=True, tls_profile="strict"),
+        lambda: R2Config(bucket="b", account_id="acct", endpoint="http://127.0.0.1:9", tls_profile="strict"),
+        lambda: OCIConfig(bucket="b", namespace="ns", endpoint="http://127.0.0.1:9", tls_profile="strict"),
+        lambda: HTTPConfig(url="http://127.0.0.1:9/assets", tls_profile="strict"),
+    ],
+)
+def test_remote_storage_configs_reject_strict_with_http_or_allow_http(factory: Callable[[], Any]) -> None:
+    """All remote storage configs reject tls_profile='strict' when allow_http=True or an http:// URL is configured."""
+    with pytest.raises(ImproperConfigurationError, match="tls_profile='strict'"):
+        factory()
+
+
+def test_gcs_config_rejects_strict_with_http_emulator_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GCSConfig.to_url_and_options rejects tls_profile='strict' when STORAGE_EMULATOR_HOST resolves to http://."""
+    monkeypatch.setenv("STORAGE_EMULATOR_HOST", "127.0.0.1:4443")
+    cfg = GCSConfig(bucket="local-dev", tls_profile="strict")
+    with pytest.raises(ImproperConfigurationError, match="tls_profile='strict'"):
+        cfg.to_url_and_options()
+
+
+@pytest.mark.parametrize(
+    ("url", "options"),
+    [
+        ("https://cdn.example.com/assets", {"tls_profile": "strict"}),
+        (
+            "s3://analytics",
+            {
+                "region": "us-east-1",
+                "access_key_id": "ak",
+                "secret_access_key": "sk",
+                "endpoint": "https://s3.example.com",
+                "tls_profile": "strict",
+            },
+        ),
+        (
+            "r2://assets",
+            {
+                "account_id": "acct123",
+                "access_key_id": "ak",
+                "secret_access_key": "sk",
+                "tls_profile": "strict",
+            },
+        ),
+        (
+            "gs://ml-artifacts",
+            {
+                "skip_signature": "true",
+                "endpoint": "https://storage.googleapis.com",
+                "tls_profile": "strict",
+            },
+        ),
+        (
+            "az://lake",
+            {
+                "account": "acct",
+                "sas_token": "sv=2024-01-01&sig=test",
+                "endpoint": "https://acct.blob.core.windows.net",
+                "tls_profile": "strict",
+            },
+        ),
+        (
+            "oci://models@mytenancy",
+            {
+                "namespace": "mytenancy",
+                "region": "us-ashburn-1",
+                "endpoint": "https://objectstorage.us-ashburn-1.oraclecloud.com",
+                "tls_profile": "strict",
+            },
+        ),
+    ],
+)
+def test_object_store_accepts_strict_tls_profile_on_https(url: str, options: dict[str, str]) -> None:
+    """SyncObjectStore constructs remote stores configured with tls_profile='strict' over https://."""
+    store = SyncObjectStore(url, options=options)
+    assert store.scheme
+
+
+@pytest.mark.parametrize(
+    ("url", "options"),
+    [
+        ("http://127.0.0.1:9/assets", {"tls_profile": "strict"}),
+        ("https://cdn.example.com/assets", {"allow_http": "true", "tls_profile": "strict"}),
+        ("https://cdn.example.com/assets", {"tls_profile": "invalid-profile"}),
+        (
+            "s3://analytics",
+            {"access_key_id": "ak", "secret_access_key": "sk", "allow_http": "true", "tls_profile": "strict"},
+        ),
+        (
+            "az://lake",
+            {
+                "account": "acct",
+                "sas_token": "sv=2024-01-01&sig=test",
+                "endpoint": "http://127.0.0.1:4577/acct",
+                "tls_profile": "strict",
+            },
+        ),
+    ],
+)
+def test_object_store_rejects_invalid_or_insecure_tls_profile(url: str, options: dict[str, str]) -> None:
+    """SyncObjectStore rejects invalid tls_profile strings and strict mode combined with http:// or allow_http."""
+    with pytest.raises(ImproperConfigurationError):
+        SyncObjectStore(url, options=options)

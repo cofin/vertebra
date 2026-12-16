@@ -1,9 +1,18 @@
 use std::collections::HashMap;
+use std::io::BufReader;
+use std::sync::Arc;
 use std::time::Duration;
 
+use futures::TryStreamExt;
+use http_body_util::{BodyDataStream, StreamBody};
+use object_store::client::{
+    ClientConfigKey, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpResponseBody,
+    HttpService,
+};
 use object_store::path::Path as StorePath;
 use object_store::{Attribute, AttributeValue, Attributes, ClientOptions};
 use url::Url;
+use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
 use vertebra_core::util::url_is_local_endpoint;
 
@@ -108,9 +117,287 @@ impl object_store::client::HttpService for GcsKmsHttpService {
     }
 }
 
+fn map_http_client_error(
+    err: impl std::error::Error + Send + Sync + 'static,
+) -> object_store::Error {
+    object_store::Error::Generic {
+        store: "HTTP client",
+        source: Box::new(err),
+    }
+}
+
+fn parse_client_bool(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes" | "y"
+    )
+}
+
+fn parse_client_duration(raw: &str) -> Option<Duration> {
+    let mut total = Duration::ZERO;
+    let mut matched = false;
+    for token in raw.split_whitespace() {
+        let split_idx = token.find(|c: char| !c.is_ascii_digit())?;
+        let (num_str, unit) = token.split_at(split_idx);
+        let value: u64 = num_str.parse().ok()?;
+        let part = match unit {
+            "ns" => Duration::from_nanos(value),
+            "us" | "µs" => Duration::from_micros(value),
+            "ms" => Duration::from_millis(value),
+            "s" => Duration::from_secs(value),
+            "m" => Duration::from_secs(value.checked_mul(60)?),
+            "h" => Duration::from_secs(value.checked_mul(3_600)?),
+            "d" => Duration::from_secs(value.checked_mul(86_400)?),
+            _ => return None,
+        };
+        total = total.checked_add(part)?;
+        matched = true;
+    }
+    matched.then_some(total)
+}
+
+pub(super) fn validate_tls_profile_endpoint(
+    tls_profile: TlsProfile,
+    allow_http: bool,
+    endpoint: Option<&str>,
+) -> Result<(), StorageError> {
+    if tls_profile != TlsProfile::Strict {
+        return Ok(());
+    }
+    if allow_http {
+        return Err(StorageError::InvalidInput(
+            "tls_profile='strict' cannot be combined with allow_http=true".to_string(),
+        ));
+    }
+    if endpoint.is_some_and(|ep| ep.trim().to_ascii_lowercase().starts_with("http://")) {
+        return Err(StorageError::InvalidInput(
+            "tls_profile='strict' requires an https:// endpoint; http:// is not allowed"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct TlsProfileConnector {
+    pub(super) tls_profile: TlsProfile,
+}
+
+impl TlsProfileConnector {
+    pub(super) const fn new(tls_profile: TlsProfile) -> Self {
+        Self { tls_profile }
+    }
+}
+
+fn build_strict_reqwest_client(options: &ClientOptions) -> object_store::Result<reqwest::Client> {
+    if options
+        .get_config_value(&ClientConfigKey::AllowInvalidCertificates)
+        .is_some_and(|v| parse_client_bool(&v))
+    {
+        return Err(object_store::Error::Generic {
+            store: "HTTP client",
+            source: "tls_profile='strict' cannot be combined with allow_invalid_certificates=true"
+                .into(),
+        });
+    }
+
+    let mut builder = reqwest::ClientBuilder::new();
+    match options.get_config_value(&ClientConfigKey::UserAgent) {
+        Some(ua) => builder = builder.user_agent(ua),
+        None => {
+            builder = builder.user_agent(concat!("vertebra-storage/", env!("CARGO_PKG_VERSION")));
+        }
+    }
+    if let Some(headers) = options.get_default_headers() {
+        builder = builder.default_headers(headers.clone());
+    }
+
+    let mut extra_roots = Vec::new();
+    if let Some(proxy_url) = options.get_config_value(&ClientConfigKey::ProxyUrl) {
+        let mut proxy = reqwest::Proxy::all(&proxy_url).map_err(map_http_client_error)?;
+        if let Some(cert_pem) = options.get_config_value(&ClientConfigKey::ProxyCaCertificate) {
+            let certs = rustls_pemfile::certs(&mut BufReader::new(cert_pem.as_bytes()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_http_client_error)?;
+            extra_roots.extend(certs);
+        }
+        if let Some(excludes) = options.get_config_value(&ClientConfigKey::ProxyExcludes) {
+            proxy = proxy.no_proxy(reqwest::NoProxy::from_string(&excludes));
+        }
+        builder = builder.proxy(proxy);
+    }
+
+    if let Some(timeout) = options
+        .get_config_value(&ClientConfigKey::Timeout)
+        .and_then(|v| parse_client_duration(&v))
+    {
+        builder = builder.timeout(timeout);
+    }
+    if let Some(connect_timeout) = options
+        .get_config_value(&ClientConfigKey::ConnectTimeout)
+        .and_then(|v| parse_client_duration(&v))
+    {
+        builder = builder.connect_timeout(connect_timeout);
+    }
+    if let Some(idle_timeout) = options
+        .get_config_value(&ClientConfigKey::PoolIdleTimeout)
+        .and_then(|v| parse_client_duration(&v))
+    {
+        builder = builder.pool_idle_timeout(idle_timeout);
+    }
+    if let Some(max_idle) = options
+        .get_config_value(&ClientConfigKey::PoolMaxIdlePerHost)
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        builder = builder.pool_max_idle_per_host(max_idle);
+    }
+    if let Some(interval) = options
+        .get_config_value(&ClientConfigKey::Http2KeepAliveInterval)
+        .and_then(|v| parse_client_duration(&v))
+    {
+        builder = builder.http2_keep_alive_interval(interval);
+    }
+    if let Some(timeout) = options
+        .get_config_value(&ClientConfigKey::Http2KeepAliveTimeout)
+        .and_then(|v| parse_client_duration(&v))
+    {
+        builder = builder.http2_keep_alive_timeout(timeout);
+    }
+    if options
+        .get_config_value(&ClientConfigKey::Http2KeepAliveWhileIdle)
+        .is_some_and(|v| parse_client_bool(&v))
+    {
+        builder = builder.http2_keep_alive_while_idle(true);
+    }
+    if let Some(max_frame) = options
+        .get_config_value(&ClientConfigKey::Http2MaxFrameSize)
+        .and_then(|v| v.trim().parse::<u32>().ok())
+    {
+        builder = builder.http2_max_frame_size(Some(max_frame));
+    }
+
+    let http1_only = options
+        .get_config_value(&ClientConfigKey::Http1Only)
+        .is_some_and(|v| parse_client_bool(&v));
+    let http2_only = options
+        .get_config_value(&ClientConfigKey::Http2Only)
+        .is_some_and(|v| parse_client_bool(&v));
+    let alpn_protocols = if http2_only {
+        builder = builder.http2_prior_knowledge();
+        vec![b"h2".to_vec()]
+    } else if http1_only {
+        builder = builder.http1_only();
+        vec![b"http/1.1".to_vec()]
+    } else {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    };
+
+    let allow_http = options
+        .get_config_value(&ClientConfigKey::AllowHttp)
+        .is_some_and(|v| parse_client_bool(&v));
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+    if !extra_roots.is_empty() {
+        roots.add_parsable_certificates(extra_roots);
+    }
+    let provider = Arc::new(TlsProfile::Strict.crypto_provider());
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(TlsProfile::Strict.protocol_versions())
+        .map_err(map_http_client_error)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls_config.alpn_protocols = alpn_protocols;
+
+    builder
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate()
+        .https_only(!allow_http)
+        .tls_backend_preconfigured(tls_config)
+        .build()
+        .map_err(map_http_client_error)
+}
+
+#[derive(Debug, Clone)]
+struct StrictReqwestService {
+    client: reqwest::Client,
+}
+
+fn classify_reqwest_error(err: reqwest::Error) -> HttpError {
+    let kind = if err.is_timeout() {
+        HttpErrorKind::Timeout
+    } else if err.is_connect() {
+        HttpErrorKind::Connect
+    } else if err.is_decode() {
+        HttpErrorKind::Decode
+    } else {
+        HttpErrorKind::Unknown
+    };
+    HttpError::new(kind, err.without_url())
+}
+
+#[async_trait::async_trait]
+impl HttpService for StrictReqwestService {
+    async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let (parts, body) = req.into_parts();
+        let url: reqwest::Url = parts
+            .uri
+            .to_string()
+            .parse()
+            .map_err(|e| HttpError::new(HttpErrorKind::Request, e))?;
+        let mut out_req = reqwest::Request::new(parts.method, url);
+        *out_req.headers_mut() = parts.headers;
+        *out_req.body_mut() = Some(match body.as_bytes() {
+            Some(bytes) => reqwest::Body::from(bytes.clone()),
+            None => reqwest::Body::wrap_stream(BodyDataStream::new(body)),
+        });
+
+        let resp = self
+            .client
+            .execute(out_req)
+            .await
+            .map_err(classify_reqwest_error)?;
+        let status = resp.status();
+        let version = resp.version();
+        let headers = resp.headers().clone();
+        let stream = resp
+            .bytes_stream()
+            .map_ok(hyper::body::Frame::data)
+            .map_err(classify_reqwest_error);
+        let resp_body = HttpResponseBody::new(StreamBody::new(stream));
+        let mut http_resp = http::Response::new(resp_body);
+        *http_resp.status_mut() = status;
+        *http_resp.version_mut() = version;
+        *http_resp.headers_mut() = headers;
+        Ok(http_resp)
+    }
+}
+
+impl object_store::client::HttpConnector for TlsProfileConnector {
+    fn connect(
+        &self,
+        options: &ClientOptions,
+    ) -> object_store::Result<object_store::client::HttpClient> {
+        match self.tls_profile {
+            TlsProfile::Compatible => {
+                object_store::client::ReqwestConnector::default().connect(options)
+            }
+            TlsProfile::Strict => {
+                let client = build_strict_reqwest_client(options)?;
+                Ok(object_store::client::HttpClient::new(
+                    StrictReqwestService { client },
+                ))
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct GcsKmsHttpConnector {
     pub(super) default_kms_key: Option<http::HeaderValue>,
+    pub(super) tls_profile: TlsProfile,
 }
 
 impl object_store::client::HttpConnector for GcsKmsHttpConnector {
@@ -118,7 +405,7 @@ impl object_store::client::HttpConnector for GcsKmsHttpConnector {
         &self,
         options: &ClientOptions,
     ) -> object_store::Result<object_store::client::HttpClient> {
-        let inner = object_store::client::ReqwestConnector::default().connect(options)?;
+        let inner = TlsProfileConnector::new(self.tls_profile).connect(options)?;
         Ok(object_store::client::HttpClient::new(GcsKmsHttpService {
             inner,
             default_kms_key: self.default_kms_key.clone(),
@@ -387,6 +674,7 @@ pub enum BackendConfig {
         endpoint: Option<String>,
         proxy_url: Option<String>,
         allow_http: bool,
+        tls_profile: TlsProfile,
     },
     Gcs {
         bucket: String,
@@ -401,6 +689,7 @@ pub enum BackendConfig {
         allow_http: bool,
         skip_signature: bool,
         allow_ambient_adc: bool,
+        tls_profile: TlsProfile,
     },
     Azure {
         container: String,
@@ -412,6 +701,7 @@ pub enum BackendConfig {
         client_secret: Option<String>,
         endpoint: Option<String>,
         allow_http: bool,
+        tls_profile: TlsProfile,
     },
     Oci {
         bucket: String,
@@ -419,6 +709,7 @@ pub enum BackendConfig {
         region: String,
         endpoint: Option<String>,
         credentials: Option<OciCavageCredentials>,
+        tls_profile: TlsProfile,
     },
     R2 {
         bucket: String,
@@ -428,11 +719,13 @@ pub enum BackendConfig {
         jurisdiction: Option<String>,
         endpoint: Option<String>,
         allow_http: bool,
+        tls_profile: TlsProfile,
     },
     Http {
         url: String,
         allow_http: bool,
         headers: HashMap<String, String>,
+        tls_profile: TlsProfile,
     },
 }
 
@@ -505,4 +798,61 @@ pub(super) fn parse_azure_sas_query_pairs(
         ));
     }
     Ok(pairs)
+}
+
+#[cfg(test)]
+mod tests {
+    use object_store::client::HttpConnector;
+
+    use super::*;
+
+    #[test]
+    fn tls_profile_connector_builds_strict_client_and_preserves_options() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::HeaderName::from_static("x-test-header"),
+            http::HeaderValue::from_static("strict-ok"),
+        );
+        let opts = build_http_client_options(
+            false,
+            Some("https://storage.example.com"),
+            Some(headers),
+            Some("http://127.0.0.1:8888"),
+        );
+        let connector = TlsProfileConnector::new(TlsProfile::Strict);
+        assert!(connector.connect(&opts).is_ok());
+
+        let gcs_connector = GcsKmsHttpConnector {
+            default_kms_key: None,
+            tls_profile: TlsProfile::Strict,
+        };
+        assert!(gcs_connector.connect(&opts).is_ok());
+
+        let insecure_opts = opts.with_config(ClientConfigKey::AllowInvalidCertificates, "true");
+        assert!(connector.connect(&insecure_opts).is_err());
+    }
+
+    #[test]
+    fn validate_tls_profile_endpoint_rejects_strict_with_http() {
+        assert!(
+            validate_tls_profile_endpoint(TlsProfile::Compatible, true, Some("http://127.0.0.1:9"))
+                .is_ok()
+        );
+        assert!(
+            validate_tls_profile_endpoint(TlsProfile::Strict, false, Some("https://example.com"))
+                .is_ok()
+        );
+        assert!(
+            validate_tls_profile_endpoint(TlsProfile::Strict, true, Some("https://example.com"))
+                .is_err()
+        );
+        assert!(
+            validate_tls_profile_endpoint(TlsProfile::Strict, false, Some("http://127.0.0.1:9"))
+                .is_err()
+        );
+        assert!(
+            validate_tls_profile_endpoint(TlsProfile::Strict, false, Some("  HTTP://127.0.0.1:9 "))
+                .is_err()
+        );
+    }
 }

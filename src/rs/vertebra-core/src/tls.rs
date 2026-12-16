@@ -10,7 +10,7 @@ pub enum TlsProfile {
     /// TLS 1.2 and TLS 1.3 with the default key exchange groups of the TLS library.
     #[default]
     Compatible,
-    /// TLS 1.3 only, with key exchange limited to `X25519MLKEM768` and then `SECP384R1`.
+    /// TLS 1.3 only, with key exchange limited to `X25519MLKEM768`, `SECP384R1MLKEM1024`, and then `SECP384R1`.
     Strict,
 }
 
@@ -54,13 +54,17 @@ impl TlsProfile {
     ///
     /// `Compatible` returns the unmodified `aws-lc-rs` default provider. `Strict` keeps the
     /// default cipher suites and signature algorithms and replaces the key exchange groups
-    /// with `X25519MLKEM768` followed by `SECP384R1`.
+    /// with `X25519MLKEM768`, `SECP384R1MLKEM1024`, and then `SECP384R1`.
     pub fn crypto_provider(self) -> rustls::crypto::CryptoProvider {
         use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 
         let mut provider = default_provider();
         if self == Self::Strict {
-            provider.kx_groups = vec![kx_group::X25519MLKEM768, kx_group::SECP384R1];
+            provider.kx_groups = vec![
+                kx_group::X25519MLKEM768,
+                kx_group::SECP384R1MLKEM1024,
+                kx_group::SECP384R1,
+            ];
         }
         provider
     }
@@ -129,7 +133,14 @@ mod tests {
             .iter()
             .map(|group| group.name())
             .collect();
-        assert_eq!(groups, [NamedGroup::X25519MLKEM768, NamedGroup::secp384r1]);
+        assert_eq!(
+            groups,
+            [
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::secp384r1MLKEM1024,
+                NamedGroup::secp384r1,
+            ]
+        );
 
         let versions: Vec<rustls::ProtocolVersion> = TlsProfile::Strict
             .protocol_versions()

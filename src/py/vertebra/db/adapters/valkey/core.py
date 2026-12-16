@@ -336,10 +336,13 @@ def _build_valkey_client_config(mod: Any, config: Any) -> Any:
         cluster_nodes=cluster_nodes_list or None,
         sentinel_service_name=config.effective_sentinel_master_name,
         sentinel_nodes=sentinel_nodes_list or None,
+        sentinel_username=config.sentinel_username,
+        sentinel_password=config.sentinel_password,
         pool_max_size=config.max_connections,
         tls_profile=config.tls_profile,
         protocol_resp3=(config.protocol == 3),
         enable_capa_redirect=(config.topology == "cluster" or config.cluster_enabled),
+        shared_pubsub_socket=config.shared_pubsub_socket,
     )
 
 

@@ -256,6 +256,14 @@ class SyncDuckDBCursor:
     def close(self) -> None:
         """Close the cursor and drop its buffered rows."""
 
+    def __enter__(self) -> SyncDuckDBCursor: ...
+    def __exit__(
+        self,
+        _exc_type: Any = None,
+        _exc_val: Any = None,
+        _exc_tb: Any = None,
+    ) -> bool: ...
+
 @final
 class AsyncDuckDBClient:
     """Asynchronous native DuckDB 2.0 client bridged via AsyncCompletionQueue and Notifier."""
@@ -490,3 +498,11 @@ class AsyncDuckDBCursor:
 
     def close(self) -> Awaitable[None]:
         """Close the cursor and drop its buffered rows."""
+
+    def __aenter__(self) -> Awaitable[AsyncDuckDBCursor]: ...
+    def __aexit__(
+        self,
+        _exc_type: Any = None,
+        _exc_val: Any = None,
+        _exc_tb: Any = None,
+    ) -> Awaitable[bool]: ...

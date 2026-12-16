@@ -841,7 +841,7 @@ impl SyncValkeyClient {
     }
 
     pub fn listener(&self) -> SyncValkeyListener {
-        SyncValkeyListener::from_config(Arc::clone(&self.engine.config))
+        SyncValkeyListener::from_engine(Arc::clone(&self.engine))
     }
 }
 
@@ -1672,7 +1672,7 @@ impl AsyncValkeyClient {
     }
 
     pub fn listener(&self) -> AsyncValkeyListener {
-        AsyncValkeyListener::from_config(Arc::clone(&self.engine.config))
+        AsyncValkeyListener::from_engine(Arc::clone(&self.engine))
     }
 }
 

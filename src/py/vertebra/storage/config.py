@@ -10,7 +10,7 @@ from urllib.parse import unquote, urlsplit
 import msgspec
 
 from vertebra._vertebra import AsyncGcpTokenCache, GoogleCloudAuthError, SyncGcpTokenCache
-from vertebra.typing import MissingDependencyError
+from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -41,6 +41,31 @@ _EXPLICIT_GCS_CREDENTIAL_KEYS: Final[tuple[str, ...]] = (
     "application_credentials_path",
     "application_credentials",
 )
+
+_VALID_TLS_PROFILES: Final[frozenset[str]] = frozenset({"compatible", "strict"})
+
+
+def _normalize_tls_profile(
+    cls_name: str,
+    value: object,
+    *,
+    allow_http: bool = False,
+    endpoint: str | None = None,
+) -> Literal["compatible", "strict"]:
+    """Validate and normalize a storage configuration `tls_profile` value."""
+    normalized = value.strip().lower() if isinstance(value, str) else ""
+    if normalized not in _VALID_TLS_PROFILES:
+        msg = f"invalid TLS profile {value!r}: expected `compatible` or `strict`"
+        raise ImproperConfigurationError(msg)
+    if normalized == "strict":
+        if allow_http:
+            msg = f"{cls_name}.tls_profile='strict' cannot be combined with allow_http=True"
+            raise ImproperConfigurationError(msg)
+        if endpoint is not None and endpoint.strip().lower().startswith("http://"):
+            msg = f"{cls_name}.tls_profile='strict' requires an https:// endpoint; http:// is not allowed"
+            raise ImproperConfigurationError(msg)
+        return "strict"
+    return "compatible"
 
 
 class LocalConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -78,10 +103,25 @@ class S3Config(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """When True, address buckets using virtual-hosted-style URLs (`<bucket>.s3.<region>.amazonaws.com`)."""
     allow_http: bool = False
     """When True, permit unencrypted `http://` endpoints for local emulators."""
+    tls_profile: Literal["compatible", "strict"] = "compatible"
+    """TLS profile for outbound HTTPS storage connections (`"compatible"` or `"strict"`)."""
+
+    def __post_init__(self) -> None:
+        """Validate and normalize `tls_profile`."""
+        msgspec.structs.force_setattr(
+            self,
+            "tls_profile",
+            _normalize_tls_profile(
+                type(self).__name__,
+                self.tls_profile,
+                allow_http=self.allow_http,
+                endpoint=self.endpoint,
+            ),
+        )
 
     def to_url_and_options(self) -> tuple[str, dict[str, str]]:
         """Convert configuration into a canonical URL and options dictionary."""
-        opts: dict[str, str] = {"region": self.region}
+        opts: dict[str, str] = {"region": self.region, "tls_profile": self.tls_profile}
         if self.endpoint:
             opts["endpoint"] = self.endpoint
         if self.access_key_id:
@@ -128,12 +168,28 @@ class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional Google Cloud quota project ID forwarded as `x-goog-user-project`."""
     kms_key_name: str | None = None
     """Optional Cloud KMS key resource name for customer-managed encryption (CMEK) on GCS writes."""
+    tls_profile: Literal["compatible", "strict"] = "compatible"
+    """TLS profile for outbound HTTPS storage connections (`"compatible"` or `"strict"`)."""
+
+    def __post_init__(self) -> None:
+        """Validate and normalize `tls_profile`."""
+        msgspec.structs.force_setattr(
+            self,
+            "tls_profile",
+            _normalize_tls_profile(
+                type(self).__name__,
+                self.tls_profile,
+                allow_http=self.allow_http,
+                endpoint=self.endpoint,
+            ),
+        )
 
     def to_url_and_options(self) -> tuple[str, dict[str, str]]:
         """Convert configuration into a canonical URL and options dictionary."""
         opts: dict[str, str] = {
             "refresh_skew_ms": str(max(0, int(self.refresh_skew_seconds * 1000))),
             "iam_endpoint": self.iam_endpoint,
+            "tls_profile": self.tls_profile,
         }
         if self.service_account_path:
             opts["service_account_path"] = self.service_account_path
@@ -160,6 +216,14 @@ class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             )
         if resolved_endpoint:
             opts["endpoint"] = resolved_endpoint
+
+        if self.tls_profile == "strict":
+            _normalize_tls_profile(
+                type(self).__name__,
+                self.tls_profile,
+                allow_http=self.allow_http,
+                endpoint=resolved_endpoint,
+            )
 
         if self.allow_http or (resolved_endpoint is not None and resolved_endpoint.startswith("http://")):
             opts["allow_http"] = "true"
@@ -357,10 +421,29 @@ class AzureConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional custom Azure Blob endpoint URL."""
     use_emulator: bool = False
     """When True, connect to the local Azurite emulator endpoint."""
+    tls_profile: Literal["compatible", "strict"] = "compatible"
+    """TLS profile for outbound HTTPS storage connections (`"compatible"` or `"strict"`)."""
+
+    def __post_init__(self) -> None:
+        """Validate and normalize `tls_profile`."""
+        effective_endpoint = (
+            self.endpoint
+            if self.endpoint is not None
+            else (f"http://127.0.0.1:4577/{self.account}" if self.use_emulator else None)
+        )
+        msgspec.structs.force_setattr(
+            self,
+            "tls_profile",
+            _normalize_tls_profile(
+                type(self).__name__,
+                self.tls_profile,
+                endpoint=effective_endpoint,
+            ),
+        )
 
     def to_url_and_options(self) -> tuple[str, dict[str, str]]:
         """Convert configuration into a canonical URL and options dictionary."""
-        opts: dict[str, str] = {"account": self.account}
+        opts: dict[str, str] = {"account": self.account, "tls_profile": self.tls_profile}
         if self.access_key:
             opts["access_key"] = self.access_key
         if self.sas_token is not None:
@@ -403,12 +486,27 @@ class OCIConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional full OCI Pre-Authenticated Request base URL prefix ending in `/o/`."""
     endpoint: str | None = None
     """Optional custom OCI Object Storage REST v2 endpoint URL."""
+    tls_profile: Literal["compatible", "strict"] = "compatible"
+    """TLS profile for outbound HTTPS storage connections (`"compatible"` or `"strict"`)."""
+
+    def __post_init__(self) -> None:
+        """Validate and normalize `tls_profile`."""
+        msgspec.structs.force_setattr(
+            self,
+            "tls_profile",
+            _normalize_tls_profile(
+                type(self).__name__,
+                self.tls_profile,
+                endpoint=self.endpoint,
+            ),
+        )
 
     def to_url_and_options(self) -> tuple[str, dict[str, str]]:
         """Convert configuration into a canonical URL and options dictionary."""
         opts: dict[str, str] = {
             "namespace": self.namespace,
             "region": self.region,
+            "tls_profile": self.tls_profile,
         }
         if self.tenancy_ocid is not None:
             opts["tenancy_ocid"] = self.tenancy_ocid
@@ -455,6 +553,21 @@ class R2Config(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional explicit R2 endpoint URL override."""
     allow_http: bool = False
     """When True, permit unencrypted `http://` connections for local testing."""
+    tls_profile: Literal["compatible", "strict"] = "compatible"
+    """TLS profile for outbound HTTPS storage connections (`"compatible"` or `"strict"`)."""
+
+    def __post_init__(self) -> None:
+        """Validate and normalize `tls_profile`."""
+        msgspec.structs.force_setattr(
+            self,
+            "tls_profile",
+            _normalize_tls_profile(
+                type(self).__name__,
+                self.tls_profile,
+                allow_http=self.allow_http,
+                endpoint=self.endpoint,
+            ),
+        )
 
     @staticmethod
     def chunk_uniform_parts(data: Buffer, part_size: int = 8 * 1024 * 1024) -> list[bytes]:
@@ -478,6 +591,7 @@ class R2Config(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         opts: dict[str, str] = {
             "account_id": self.account_id,
             "endpoint": self.resolved_endpoint(),
+            "tls_profile": self.tls_profile,
         }
         if self.access_key_id:
             opts["access_key_id"] = self.access_key_id
@@ -499,15 +613,30 @@ class HTTPConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Base `http://` or `https://` origin URL for the HTTP/WebDAV store."""
     headers: dict[str, str] | None = None
     """Optional static HTTP headers included on every outbound storage request."""
+    tls_profile: Literal["compatible", "strict"] = "compatible"
+    """TLS profile for outbound HTTPS storage connections (`"compatible"` or `"strict"`)."""
+
+    def __post_init__(self) -> None:
+        """Validate and normalize `tls_profile`."""
+        msgspec.structs.force_setattr(
+            self,
+            "tls_profile",
+            _normalize_tls_profile(
+                type(self).__name__,
+                self.tls_profile,
+                endpoint=self.url,
+            ),
+        )
 
     def to_url_and_options(self) -> tuple[str, dict[str, str]]:
         """Convert configuration into a canonical URL and options dictionary.
 
         Custom headers travel as one JSON object under the `headers` option.
         """
-        if not self.headers:
-            return self.url, {}
-        return self.url, {"headers": encode_json(self.headers)}
+        opts: dict[str, str] = {"tls_profile": self.tls_profile}
+        if self.headers:
+            opts["headers"] = encode_json(self.headers)
+        return self.url, opts
 
 
 class MemoryConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):

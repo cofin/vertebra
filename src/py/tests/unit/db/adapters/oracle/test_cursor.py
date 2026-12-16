@@ -90,6 +90,37 @@ def test_sync_cursor_creation_options_and_validation(vector_return_format: str) 
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("raise_exc", [False, True])
+async def test_async_cursor_context_manager_closes_and_propagates_exceptions(raise_exc: bool) -> None:
+    """Verify AsyncOracleCursor async context manager yields self, closes on exit, and propagates exceptions."""
+    client = _oracle.AsyncOracleClient(
+        host="127.0.0.1",
+        port=_reserve_closed_local_port(),
+        service_name="FREEPDB1",
+        user="hr",
+        password="test-token-placeholder",
+        connect_timeout=0.5,
+    )
+    try:
+        cur = client.cursor()
+        assert isinstance(cur, _oracle.AsyncOracleCursor)
+        if raise_exc:
+            with pytest.raises(RuntimeError, match="boom"):
+                async with cur as entered:
+                    assert entered is cur
+                    raise RuntimeError("boom")
+        else:
+            async with cur as entered:
+                assert entered is cur
+
+        with pytest.raises(InterfaceError, match="closed"):
+            await cur.fetchone()
+        assert await cur.__aexit__(None, None, None) is False
+    finally:
+        await client.close()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_cursor_closed_bind_validation_and_session_flag(mode: Literal["sync", "async"]) -> None:
     """Verify sync and async OracleCursor closed errors, bind InterfaceError mapping, and session flag tracking."""

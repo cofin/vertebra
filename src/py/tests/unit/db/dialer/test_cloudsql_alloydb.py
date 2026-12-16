@@ -1,6 +1,8 @@
 """Unit tests for Cloud SQL and AlloyDB zero-sidecar mTLS dialers."""
 
+import asyncio
 import contextlib
+import inspect
 import socket
 import ssl
 import struct
@@ -818,3 +820,92 @@ async def test_cloudsql_and_alloydb_dialers_unwrap_gcp_token_snapshot(monkeypatc
     await async_alloy_connect.connect("127.0.0.1", ssl_context=cast("Any", _FakeSslCtx()))
     assert async_alloy_connect._cached_token == "snap-oauth-token-xyz"
     assert AsyncAlloyDBDialer.decode_metadata_exchange(sent_frames[-1])["oauth2_token"] == "snap-oauth-token-xyz"
+
+
+@pytest.mark.parametrize(
+    ("sync_cls", "async_cls"),
+    [
+        (SyncCloudSQLDialer, AsyncCloudSQLDialer),
+        (SyncAlloyDBDialer, AsyncAlloyDBDialer),
+    ],
+)
+def test_gcp_sync_and_async_dialer_connect_signature_parity(sync_cls: type[Any], async_cls: type[Any]) -> None:
+    """Verify AsyncCloudSQLDialer.connect and AsyncAlloyDBDialer.connect match sync connect parameters and defaults."""
+    sync_params = inspect.signature(sync_cls.connect).parameters
+    async_params = inspect.signature(async_cls.connect).parameters
+    assert list(sync_params) == list(async_params)
+    for name, sync_param in sync_params.items():
+        async_param = async_params[name]
+        assert async_param.kind == sync_param.kind
+        assert async_param.default == sync_param.default
+    assert async_params["timeout"].default == 10.0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("dialer_kind", "hang_phase"),
+    [
+        ("cloudsql", "open_connection"),
+        ("alloydb", "open_connection"),
+        ("alloydb", "metadata_exchange"),
+    ],
+)
+async def test_async_gcp_dialers_enforce_connect_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    dialer_kind: str,
+    hang_phase: str,
+) -> None:
+    """Verify AsyncCloudSQLDialer and AsyncAlloyDBDialer enforce `timeout` on connection and handshake I/O."""
+    cert_pem, key_pem = _generate_test_tls_credentials()
+    writer_ref: list[FakeWriter] = []
+
+    class _HangingReader:
+        async def readexactly(self, _n: int) -> bytes:
+            await asyncio.sleep(5.0)
+            return b""
+
+    async def _hanging_open_connection(*_args: Any, **_kwargs: Any) -> tuple[Any, FakeWriter]:
+        if hang_phase == "open_connection":
+            await asyncio.sleep(5.0)
+        writer = FakeWriter()
+        writer_ref.append(writer)
+        return _HangingReader(), writer
+
+    monkeypatch.setattr("asyncio.open_connection", _hanging_open_connection)
+
+    if dialer_kind == "cloudsql":
+        dialer: AsyncCloudSQLDialer | AsyncAlloyDBDialer = AsyncCloudSQLDialer(
+            CloudSQLConfig(
+                instance_connection_name="my-proj:us-central1:my-pg",
+                connector_retry_count=0,
+            )
+        )
+        dialer._cached_cert_bundle = EphemeralCertBundle(
+            ca_cert_pem=cert_pem,
+            client_cert_pem=cert_pem,
+            private_key_pem=key_pem,
+        )
+    else:
+        dialer = AsyncAlloyDBDialer(
+            AlloyDBConfig(
+                instance_uri="projects/p1/locations/us-central1/clusters/c1/instances/i1",
+                connector_retry_count=0,
+            )
+        )
+        dialer._cached_cert_bundle = EphemeralCertBundle(
+            ca_cert_pem=cert_pem,
+            client_cert_pem=cert_pem,
+            private_key_pem=key_pem,
+        )
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        if isinstance(dialer, AsyncCloudSQLDialer):
+            await dialer.connect("127.0.0.1", timeout=0.05)
+        else:
+            await dialer.connect("127.0.0.1", oauth2_token="test-token-placeholder", timeout=0.05)
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0
+    if hang_phase == "metadata_exchange":
+        assert len(writer_ref) == 1
+        assert writer_ref[0].close_calls == 1

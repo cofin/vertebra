@@ -1108,6 +1108,24 @@ impl SyncPostgresCursor {
     pub fn close(&self) {
         self.lock_state().close();
     }
+
+    /// Enter a synchronous context-manager scope returning this `SyncPostgresCursor`.
+    pub fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    /// Close the cursor when leaving a `with` block without suppressing exceptions.
+    #[pyo3(signature = (exc_type = None, exc_val = None, exc_tb = None))]
+    pub fn __exit__(
+        &self,
+        exc_type: Option<&Bound<'_, PyAny>>,
+        exc_val: Option<&Bound<'_, PyAny>>,
+        exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> bool {
+        let _ = (exc_type, exc_val, exc_tb);
+        self.close();
+        false
+    }
 }
 
 fn lock_cursor_state(
@@ -2279,6 +2297,25 @@ impl AsyncPostgresCursor {
     pub fn close(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
         lock_cursor_state(&self.state).close();
         ready_ok(py, py.None())
+    }
+
+    /// Enter an `async with` scope resolving to this `AsyncPostgresCursor`.
+    pub fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
+        ready_ok(py, slf.into_any())
+    }
+
+    /// Close the cursor when leaving `async with` without suppressing exceptions.
+    #[pyo3(signature = (exc_type = None, exc_val = None, exc_tb = None))]
+    pub fn __aexit__(
+        &self,
+        py: Python<'_>,
+        exc_type: Option<&Bound<'_, PyAny>>,
+        exc_val: Option<&Bound<'_, PyAny>>,
+        exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<ReadyAwaitable>> {
+        let _ = (exc_type, exc_val, exc_tb);
+        let _ = self.close(py)?;
+        ready_ok(py, PyBool::new(py, false).to_owned().into_any().unbind())
     }
 }
 

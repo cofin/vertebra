@@ -1,12 +1,20 @@
 """Native AsyncHttpClient and SyncHttpClient behavior against a loopback server."""
 
 import asyncio
+import datetime
 import socket
+import ssl
+import tempfile
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 from tests.unit._wire import StubRequester, SyncStubRequester, WireRequest, WireResponse, WireServer
 from vertebra.utils.http_client import (
@@ -284,8 +292,176 @@ async def test_stub_requester_satisfies_protocols() -> None:
         ({"timeout_s": 0.0}, "timeout_s"),
         ({"address_policy": "internal"}, "address_policy"),
         ({"ca_certificates": b"not a pem"}, "certificate"),
+        ({"tls_profile": "modern"}, "TLS profile"),
+        ({"tls_profile": "modern", "ca_certificates": b"not a pem"}, "TLS profile"),
     ],
 )
 def test_invalid_configuration_raises_value_error(kwargs: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         AsyncHttpClient(**kwargs)
+
+
+@pytest.mark.parametrize("bad_profile", ["", "   ", "modern", "tls1.3", "strict-ish"])
+def test_invalid_tls_profile_raises_value_error_for_sync_and_async(bad_profile: str) -> None:
+    """Reject unknown tls_profile names on both AsyncHttpClient and SyncHttpClient."""
+    with pytest.raises(ValueError, match="TLS profile"):
+        AsyncHttpClient(tls_profile=bad_profile)
+    with pytest.raises(ValueError, match="TLS profile"):
+        SyncHttpClient(tls_profile=bad_profile)
+
+
+@pytest.mark.parametrize(
+    ("raw_profile", "expected"),
+    [
+        ("compatible", "compatible"),
+        ("strict", "strict"),
+        ("STRICT", "strict"),
+        (" Compatible ", "compatible"),
+    ],
+)
+def test_tls_profile_getter_normalizes_and_survives_conversion(raw_profile: str, expected: str) -> None:
+    """Expose normalized tls_profile on both client types and across conversions."""
+    assert AsyncHttpClient().tls_profile == "compatible"
+    assert SyncHttpClient().tls_profile == "compatible"
+    async_client = AsyncHttpClient(tls_profile=raw_profile)
+    sync_client = SyncHttpClient(tls_profile=raw_profile)
+    assert async_client.tls_profile == expected
+    assert async_client.to_sync().tls_profile == expected
+    assert sync_client.tls_profile == expected
+    assert sync_client.to_async().tls_profile == expected
+
+
+def _generate_localhost_tls_material() -> tuple[bytes, bytes, bytes]:
+    """Generate a test CA certificate and a CA-signed localhost server certificate and key."""
+    now = datetime.datetime.now(datetime.UTC)
+    ca_key = ec.generate_private_key(ec.SECP384R1())
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Vertebra Test CA")])
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=False,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+
+    leaf_key = ec.generate_private_key(ec.SECP384R1())
+    leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    leaf_cert = (
+        x509.CertificateBuilder()
+        .subject_name(leaf_name)
+        .issuer_name(ca_name)
+        .public_key(leaf_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+        .add_extension(
+            x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]),
+            critical=False,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+
+    ca_pem = ca_cert.public_bytes(serialization.Encoding.PEM)
+    leaf_pem = leaf_cert.public_bytes(serialization.Encoding.PEM)
+    leaf_key_pem = leaf_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    return ca_pem, leaf_pem, leaf_key_pem
+
+
+class _TlsTestServer:
+    """Minimal asyncio TLS HTTP/1.1 loopback server bounded to a protocol version range."""
+
+    def __init__(
+        self, cert_pem: bytes, key_pem: bytes, *, min_version: ssl.TLSVersion, max_version: ssl.TLSVersion
+    ) -> None:
+        self._ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self._ctx.minimum_version = min_version
+        self._ctx.maximum_version = max_version
+        with tempfile.TemporaryDirectory(prefix="vtb-http-tls-") as tmpdir:
+            cert_path = Path(tmpdir) / "cert.pem"
+            key_path = Path(tmpdir) / "key.pem"
+            cert_path.write_bytes(cert_pem)
+            key_path.write_bytes(key_pem)
+            self._ctx.load_cert_chain(str(cert_path), str(key_path))
+        self._server: asyncio.Server | None = None
+        self.port = 0
+
+    async def __aenter__(self) -> "_TlsTestServer":
+        self._server = await asyncio.start_server(self._serve, "127.0.0.1", 0, ssl=self._ctx)
+        self.port = self._server.sockets[0].getsockname()[1]
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+
+    async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+            await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError, ssl.SSLError):
+            return
+        finally:
+            writer.close()
+
+
+@pytest.mark.parametrize(
+    ("tls_profile", "min_version", "max_version", "use_ca", "expect_ok"),
+    [
+        ("compatible", ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_2, True, True),
+        ("strict", ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_2, True, False),
+        ("strict", ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_3, True, True),
+        ("strict", ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_3, False, False),
+    ],
+)
+async def test_tls_profile_enforcement_and_ca_certificates(
+    tls_profile: str,
+    min_version: ssl.TLSVersion,
+    max_version: ssl.TLSVersion,
+    use_ca: bool,
+    expect_ok: bool,
+) -> None:
+    """Verify tls_profile='strict' rejects TLS 1.2 servers and honors custom ca_certificates."""
+    ca_pem, leaf_pem, leaf_key_pem = _generate_localhost_tls_material()
+    ca = ca_pem if use_ca else None
+    async with _TlsTestServer(leaf_pem, leaf_key_pem, min_version=min_version, max_version=max_version) as server:
+        url = f"https://localhost:{server.port}/"
+        async_client = AsyncHttpClient(trust_env=False, ca_certificates=ca, tls_profile=tls_profile)
+        sync_client = SyncHttpClient(trust_env=False, ca_certificates=ca, tls_profile=tls_profile)
+        if expect_ok:
+            async_resp = await async_client.request("GET", url)
+            assert async_resp.status == 200
+            assert async_resp.content == b"ok"
+            sync_resp = await asyncio.to_thread(sync_client.request, "GET", url)
+            assert sync_resp.status == 200
+            assert sync_resp.content == b"ok"
+        else:
+            with pytest.raises(HttpConnectError):
+                await async_client.request("GET", url)
+            with pytest.raises(HttpConnectError):
+                await asyncio.to_thread(sync_client.request, "GET", url)

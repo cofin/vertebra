@@ -71,6 +71,7 @@ impl ValkeyClientConfig {
         iam_token_provider = None,
         protocol_resp3 = true,
         enable_capa_redirect = true,
+        shared_pubsub_socket = false,
     ))]
     pub fn new(
         py: Python<'_>,
@@ -111,6 +112,7 @@ impl ValkeyClientConfig {
         iam_token_provider: Option<Bound<'_, PyAny>>,
         protocol_resp3: bool,
         enable_capa_redirect: bool,
+        shared_pubsub_socket: bool,
     ) -> PyResult<Self> {
         let iam_enabled = iam_auth_enabled.unwrap_or(enable_gcp_memorystore_iam);
         let chosen_provider = token_provider.as_ref().or(iam_token_provider.as_ref());
@@ -156,6 +158,7 @@ impl ValkeyClientConfig {
             protocol_resp3,
             enable_capa_redirect,
         )
+        .and_then(|cfg| cfg.with_shared_pubsub_socket(shared_pubsub_socket))
         .map_err(|e| e.to_py_err(py))?;
         Ok(Self {
             inner: Arc::new(inner),
@@ -267,6 +270,11 @@ impl ValkeyClientConfig {
     #[getter]
     pub fn pool_max_size(&self) -> usize {
         self.inner.pool_max_size
+    }
+
+    #[getter]
+    pub fn shared_pubsub_socket(&self) -> bool {
+        self.inner.shared_pubsub_socket
     }
 
     pub fn __repr__(&self) -> String {

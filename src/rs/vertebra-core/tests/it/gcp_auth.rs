@@ -10,7 +10,8 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use vertebra_core::gcp_auth::{
-    DEFAULT_GCP_SCOPES, DEFAULT_REFRESH_SKEW_MS, GcpAuthSource, GcpTokenCache, ProxyPolicy,
+    DEFAULT_GCP_SCOPES, DEFAULT_REFRESH_SKEW_MS, ExternalSubjectTokenSource, GcpAuthSource,
+    GcpTokenCache, ProxyPolicy, parse_external_account_json,
 };
 use vertebra_core::gcp_identity::{
     DEFAULT_ID_TOKEN_REFRESH_SKEW_MS, DEFAULT_MAX_ID_TOKEN_AUDIENCES, GcpIdTokenCache,
@@ -2228,4 +2229,715 @@ async fn gcp_token_cache_monotonic_deadline_rejects_backward_wall_clock_skew() {
         fetched_at + Duration::from_secs(10),
     );
     assert!(forward_jumped.is_none());
+}
+
+async fn read_http_request_async<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> String {
+    let mut buf = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 4096];
+    let mut expected_total: Option<usize> = None;
+    loop {
+        let n = stream.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if expected_total.is_none()
+            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let header_end = pos + 4;
+            let headers_str = String::from_utf8_lossy(&buf[..header_end]);
+            let content_len = headers_str
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            expected_total = Some(header_end + content_len);
+        }
+        if let Some(total) = expected_total
+            && buf.len() >= total
+        {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn pem_cert_body_b64(pem: &str) -> String {
+    pem.lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty() && !line.starts_with("-----BEGIN ") && !line.starts_with("-----END ")
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+#[tokio::test]
+async fn external_account_certificate_mtls_sts_exchange_and_validation() {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+
+    let ca_key = rcgen::KeyPair::generate().expect("ca key");
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("ca params");
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Vertebra WIF Root CA");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("ca self_signed");
+    let ca_issuer = rcgen::Issuer::new(ca_params, &ca_key);
+
+    let inter_key = rcgen::KeyPair::generate().expect("inter key");
+    let mut inter_params =
+        rcgen::CertificateParams::new(Vec::<String>::new()).expect("inter params");
+    inter_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    inter_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Vertebra WIF Intermediate CA");
+    let inter_cert = inter_params
+        .signed_by(&inter_key, &ca_issuer)
+        .expect("inter signed");
+    let inter_issuer = rcgen::Issuer::new(inter_params, &inter_key);
+
+    let server_key = rcgen::KeyPair::generate().expect("server key");
+    let server_params =
+        rcgen::CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .expect("server params");
+    let server_cert = server_params
+        .signed_by(&server_key, &ca_issuer)
+        .expect("server signed");
+
+    let client_key = rcgen::KeyPair::generate().expect("client key");
+    let mut client_params =
+        rcgen::CertificateParams::new(Vec::<String>::new()).expect("client params");
+    client_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "workload-leaf");
+    client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let client_cert = client_params
+        .signed_by(&client_key, &inter_issuer)
+        .expect("client signed");
+
+    let direct_client_key = rcgen::KeyPair::generate().expect("direct client key");
+    let mut direct_client_params =
+        rcgen::CertificateParams::new(Vec::<String>::new()).expect("direct client params");
+    direct_client_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "workload-direct-leaf");
+    direct_client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let direct_client_cert = direct_client_params
+        .signed_by(&direct_client_key, &ca_issuer)
+        .expect("direct client signed");
+
+    let mut client_roots = rustls::RootCertStore::empty();
+    client_roots
+        .add(ca_cert.der().clone())
+        .expect("add root ca");
+    let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(client_roots),
+        Arc::clone(&provider),
+    )
+    .build()
+    .expect("client verifier");
+    let server_key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(server_key.serialize_der().into());
+    let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(vec![server_cert.der().clone()], server_key_der)
+        .expect("server config");
+    server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let sts_url = format!("https://127.0.0.1:{}/sts/token", addr.port());
+
+    let mtls_calls = Arc::new(AtomicUsize::new(0));
+    let captured_subject_tokens: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_peer_leaf_ders: Arc<std::sync::Mutex<Vec<Vec<u8>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let calls_srv = Arc::clone(&mtls_calls);
+    let tokens_srv = Arc::clone(&captured_subject_tokens);
+    let peers_srv = Arc::clone(&captured_peer_leaf_ders);
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let calls = Arc::clone(&calls_srv);
+            let tokens = Arc::clone(&tokens_srv);
+            let peers = Arc::clone(&peers_srv);
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let peer_leaf = tls
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|certs| certs.first())
+                    .map(|c| c.as_ref().to_vec())
+                    .expect("verified client cert must be present");
+                peers.lock().expect("lock").push(peer_leaf);
+
+                let req = read_http_request_async(&mut tls).await;
+                let first_line = req.lines().next().unwrap_or("");
+                let (_headers, body) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+                if first_line.starts_with("POST /sts/token ") {
+                    let seq = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    let form: HashMap<String, String> =
+                        url::form_urlencoded::parse(body.as_bytes())
+                            .into_owned()
+                            .collect();
+                    tokens.lock().expect("lock").push((
+                        form.get("subject_token").cloned().unwrap_or_default(),
+                        form.get("subject_token_type").cloned().unwrap_or_default(),
+                    ));
+                    let json = serde_json::json!({
+                        "access_token": format!("cert-mtls-sts-token-{seq}"),
+                        "expires_in": 3600,
+                        "token_type": "Bearer"
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server_ca_path = dir.path().join("server_ca.pem");
+    std::fs::write(&server_ca_path, ca_cert.pem()).expect("write server ca");
+
+    let cert_path = dir.path().join("workload.crt");
+    let key_path = dir.path().join("workload.key");
+    let trust_chain_path = dir.path().join("trust_chain.pem");
+    std::fs::write(&cert_path, client_cert.pem()).expect("write leaf cert");
+    std::fs::write(&key_path, client_key.serialize_pem()).expect("write leaf key");
+    std::fs::write(&trust_chain_path, inter_cert.pem()).expect("write trust chain");
+
+    let cert_cfg_path = dir.path().join("certificate_config.json");
+    std::fs::write(
+        &cert_cfg_path,
+        serde_json::json!({
+            "version": 1,
+            "cert_configs": {
+                "workload": {
+                    "cert_path": cert_path.to_string_lossy(),
+                    "key_path": key_path.to_string_lossy()
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write certificate_config.json");
+
+    let cert_adc_json = serde_json::json!({
+        "type": "external_account",
+        "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/x509-pool/providers/x509-prov",
+        "subject_token_type": "urn:ietf:params:oauth:token-type:mtls",
+        "token_url": sts_url,
+        "credential_source": {
+            "certificate": {
+                "certificate_config_location": cert_cfg_path.to_string_lossy(),
+                "trust_chain_path": trust_chain_path.to_string_lossy()
+            }
+        }
+    })
+    .to_string();
+
+    let parsed = parse_external_account_json(&cert_adc_json, None, None, None, Vec::new())
+        .expect("parse certificate external_account");
+    match &parsed {
+        GcpAuthSource::ExternalAccount {
+            credential_source:
+                ExternalSubjectTokenSource::Certificate {
+                    cert_path: cp,
+                    key_path: kp,
+                    trust_chain_path: tc,
+                },
+            ..
+        } => {
+            assert_eq!(cp, &cert_path);
+            assert_eq!(kp, &key_path);
+            assert_eq!(tc.as_ref(), Some(&trust_chain_path));
+        }
+        other => panic!("expected Certificate external_account source, got {other:?}"),
+    }
+
+    let direct_cert_path = dir.path().join("direct_workload.crt");
+    let direct_key_path = dir.path().join("direct_workload.key");
+    std::fs::write(&direct_cert_path, direct_client_cert.pem()).expect("write direct cert");
+    std::fs::write(&direct_key_path, direct_client_key.serialize_pem()).expect("write direct key");
+    let default_cfg_path = dir.path().join("default_certificate_config.json");
+    std::fs::write(
+        &default_cfg_path,
+        serde_json::json!({
+            "version": 1,
+            "cert_configs": {
+                "workload": {
+                    "cert_path": direct_cert_path.to_string_lossy(),
+                    "key_path": direct_key_path.to_string_lossy()
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write default certificate_config.json");
+
+    {
+        let lock = ENV_MUTATION_LOCK.lock().await;
+        let ca_path_str = server_ca_path.to_string_lossy().into_owned();
+        let default_cfg_str = default_cfg_path.to_string_lossy().into_owned();
+        let _guard = EnvVarGuard::set(
+            &lock,
+            &[
+                (
+                    "VERTEBRA_GCP_STS_TEST_CA_PEM_PATH",
+                    Some(ca_path_str.as_str()),
+                ),
+                (
+                    "GOOGLE_API_CERTIFICATE_CONFIG",
+                    Some(default_cfg_str.as_str()),
+                ),
+            ],
+        );
+
+        let mut opts = HashMap::new();
+        opts.insert("external_account_json".to_string(), cert_adc_json.clone());
+        opts.insert("allow_ambient_adc".to_string(), "false".to_string());
+        let cache = GcpTokenCache::from_options_result(&opts, DEFAULT_GCP_SCOPES)
+            .expect("build certificate token cache");
+        let snap = cache.get_or_refresh().await.expect("mTLS STS exchange");
+        assert_eq!(snap.access_token, "cert-mtls-sts-token-1");
+
+        let default_adc_json = serde_json::json!({
+            "type": "external_account",
+            "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/x509-pool/providers/x509-prov",
+            "subject_token_type": "urn:ietf:params:oauth:token-type:mtls",
+            "token_url": sts_url,
+            "credential_source": {
+                "certificate": {
+                    "use_default_certificate_config": true
+                }
+            }
+        })
+        .to_string();
+        let mut default_opts = HashMap::new();
+        default_opts.insert("external_account_json".to_string(), default_adc_json);
+        default_opts.insert("allow_ambient_adc".to_string(), "false".to_string());
+        let default_cache = GcpTokenCache::from_options_result(&default_opts, DEFAULT_GCP_SCOPES)
+            .expect("build default certificate config cache");
+        let default_snap = default_cache
+            .get_or_refresh()
+            .await
+            .expect("default config mTLS STS exchange");
+        assert_eq!(default_snap.access_token, "cert-mtls-sts-token-2");
+    }
+
+    assert_eq!(mtls_calls.load(Ordering::SeqCst), 2);
+    {
+        let peers = captured_peer_leaf_ders.lock().expect("lock");
+        assert_eq!(peers[0], client_cert.der().as_ref());
+        assert_eq!(peers[1], direct_client_cert.der().as_ref());
+
+        let tokens = captured_subject_tokens.lock().expect("lock");
+        assert_eq!(tokens[0].1, "urn:ietf:params:oauth:token-type:mtls");
+        let chain_0: Vec<String> =
+            serde_json::from_str(&tokens[0].0).expect("subject_token JSON array");
+        assert_eq!(
+            chain_0,
+            vec![
+                pem_cert_body_b64(&client_cert.pem()),
+                pem_cert_body_b64(&inter_cert.pem()),
+            ]
+        );
+        let chain_1: Vec<String> =
+            serde_json::from_str(&tokens[1].0).expect("subject_token JSON array");
+        assert_eq!(chain_1, vec![pem_cert_body_b64(&direct_client_cert.pem())]);
+    }
+
+    let malformed_trust_chain = dir.path().join("malformed_trust_chain.pem");
+    std::fs::write(&malformed_trust_chain, "not-a-pem-certificate").expect("write bad pem");
+    let truncated_trust_chain = dir.path().join("truncated_trust_chain.pem");
+    std::fs::write(
+        &truncated_trust_chain,
+        "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0B\n",
+    )
+    .expect("write truncated pem");
+    let bad_b64_trust_chain = dir.path().join("bad_b64_trust_chain.pem");
+    std::fs::write(
+        &bad_b64_trust_chain,
+        "-----BEGIN CERTIFICATE-----\nnot!valid!b64!\n-----END CERTIFICATE-----\n",
+    )
+    .expect("write bad b64 pem");
+    let bad_cfg_json = dir.path().join("malformed_cert_config.json");
+    std::fs::write(&bad_cfg_json, "{not valid json").expect("write bad cert cfg");
+    let missing_workload_cfg = dir.path().join("missing_workload_cert_config.json");
+    std::fs::write(
+        &missing_workload_cfg,
+        r#"{"version": 1, "cert_configs": {}}"#,
+    )
+    .expect("write missing workload cfg");
+    let bad_key_path = dir.path().join("bad.key");
+    std::fs::write(
+        &bad_key_path,
+        "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+    )
+    .expect("write bad key");
+    let bad_key_cfg = dir.path().join("bad_key_cert_config.json");
+    std::fs::write(
+        &bad_key_cfg,
+        serde_json::json!({
+            "cert_configs": {
+                "workload": {
+                    "cert_path": cert_path.to_string_lossy(),
+                    "key_path": bad_key_path.to_string_lossy()
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write bad key cfg");
+
+    let bad_cases: Vec<(&str, serde_json::Value)> = vec![
+        (
+            "non-loopback http token_url",
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:mtls",
+                "token_url": "http://sts.mtls.example.com/v1/token",
+                "credential_source": {
+                    "certificate": {
+                        "certificate_config_location": cert_cfg_path.to_string_lossy()
+                    }
+                }
+            }),
+        ),
+        (
+            "missing certificate_config_location",
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:mtls",
+                "token_url": sts_url,
+                "credential_source": {
+                    "certificate": {}
+                }
+            }),
+        ),
+        (
+            "empty certificate_config_location",
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:mtls",
+                "token_url": sts_url,
+                "credential_source": {
+                    "certificate": {
+                        "certificate_config_location": "   "
+                    }
+                }
+            }),
+        ),
+        (
+            "both certificate_config_location and use_default_certificate_config",
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:mtls",
+                "token_url": sts_url,
+                "credential_source": {
+                    "certificate": {
+                        "certificate_config_location": cert_cfg_path.to_string_lossy(),
+                        "use_default_certificate_config": true
+                    }
+                }
+            }),
+        ),
+        (
+            "missing certificate_config.json file",
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:mtls",
+                "token_url": sts_url,
+                "credential_source": {
+                    "certificate": {
+                        "certificate_config_location": dir.path().join("missing_cfg.json").to_string_lossy()
+                    }
+                }
+            }),
+        ),
+        (
+            "malformed certificate_config.json",
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:mtls",
+                "token_url": sts_url,
+                "credential_source": {
+                    "certificate": {
+                        "certificate_config_location": bad_cfg_json.to_string_lossy()
+                    }
+                }
+            }),
+        ),
+        (
+            "missing cert_configs.workload",
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:mtls",
+                "token_url": sts_url,
+                "credential_source": {
+                    "certificate": {
+                        "certificate_config_location": missing_workload_cfg.to_string_lossy()
+                    }
+                }
+            }),
+        ),
+        (
+            "unreadable private key PEM",
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:mtls",
+                "token_url": sts_url,
+                "credential_source": {
+                    "certificate": {
+                        "certificate_config_location": bad_key_cfg.to_string_lossy()
+                    }
+                }
+            }),
+        ),
+        (
+            "missing trust_chain_path file",
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:mtls",
+                "token_url": sts_url,
+                "credential_source": {
+                    "certificate": {
+                        "certificate_config_location": cert_cfg_path.to_string_lossy(),
+                        "trust_chain_path": dir.path().join("missing_trust_chain.pem").to_string_lossy()
+                    }
+                }
+            }),
+        ),
+        (
+            "empty trust_chain_path",
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:mtls",
+                "token_url": sts_url,
+                "credential_source": {
+                    "certificate": {
+                        "certificate_config_location": cert_cfg_path.to_string_lossy(),
+                        "trust_chain_path": "  "
+                    }
+                }
+            }),
+        ),
+        (
+            "malformed trust_chain_path PEM without CERTIFICATE",
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:mtls",
+                "token_url": sts_url,
+                "credential_source": {
+                    "certificate": {
+                        "certificate_config_location": cert_cfg_path.to_string_lossy(),
+                        "trust_chain_path": malformed_trust_chain.to_string_lossy()
+                    }
+                }
+            }),
+        ),
+        (
+            "truncated trust_chain_path PEM",
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:mtls",
+                "token_url": sts_url,
+                "credential_source": {
+                    "certificate": {
+                        "certificate_config_location": cert_cfg_path.to_string_lossy(),
+                        "trust_chain_path": truncated_trust_chain.to_string_lossy()
+                    }
+                }
+            }),
+        ),
+        (
+            "invalid base64 trust_chain_path PEM",
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:mtls",
+                "token_url": sts_url,
+                "credential_source": {
+                    "certificate": {
+                        "certificate_config_location": cert_cfg_path.to_string_lossy(),
+                        "trust_chain_path": bad_b64_trust_chain.to_string_lossy()
+                    }
+                }
+            }),
+        ),
+    ];
+
+    for (label, payload) in bad_cases {
+        let err = parse_external_account_json(&payload.to_string(), None, None, None, Vec::new())
+            .expect_err(&format!("expected failure for {label}"));
+        assert!(!err.is_empty(), "expected non-empty error for {label}");
+    }
+
+    let http_loopback_cert_json = serde_json::json!({
+        "type": "external_account",
+        "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+        "subject_token_type": "urn:ietf:params:oauth:token-type:mtls",
+        "token_url": format!("http://127.0.0.1:{}/sts/token", addr.port()),
+        "credential_source": {
+            "certificate": {
+                "certificate_config_location": cert_cfg_path.to_string_lossy(),
+                "trust_chain_path": trust_chain_path.to_string_lossy()
+            }
+        }
+    })
+    .to_string();
+    let mut http_loopback_opts = HashMap::new();
+    http_loopback_opts.insert("external_account_json".to_string(), http_loopback_cert_json);
+    http_loopback_opts.insert("allow_ambient_adc".to_string(), "false".to_string());
+    let http_loopback_cache =
+        GcpTokenCache::from_options_result(&http_loopback_opts, DEFAULT_GCP_SCOPES)
+            .expect("loopback http URL passes parser");
+    let http_err = http_loopback_cache
+        .get_or_refresh()
+        .await
+        .expect_err("certificate STS exchange must refuse unsigned http token_url");
+    assert!(http_err.contains("requires https token_url"));
+}
+
+#[tokio::test]
+async fn external_account_non_aws1_environment_ids_and_rejections() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+    let captured_subject_tokens: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tokens_srv = Arc::clone(&captured_subject_tokens);
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let tokens = Arc::clone(&tokens_srv);
+            tokio::spawn(async move {
+                let req = read_http_request(&mut stream).await;
+                let first_line = req.lines().next().unwrap_or("");
+                let (_headers, body) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+                if first_line.starts_with("POST /sts/token ") {
+                    let form: HashMap<String, String> =
+                        url::form_urlencoded::parse(body.as_bytes())
+                            .into_owned()
+                            .collect();
+                    tokens
+                        .lock()
+                        .expect("lock")
+                        .push(form.get("subject_token").cloned().unwrap_or_default());
+                    let json = serde_json::json!({
+                        "access_token": "aws2-sts-federated-token",
+                        "expires_in": 3600,
+                        "token_type": "Bearer"
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    for env_id in ["aws2", "aws10"] {
+        let aws_adc_json = serde_json::json!({
+            "type": "external_account",
+            "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/aws-pool/providers/aws-prov",
+            "subject_token_type": "urn:ietf:params:aws:token-type:aws4_request",
+            "token_url": format!("{base_url}/sts/token"),
+            "credential_source": {
+                "environment_id": env_id,
+                "regional_cred_verification_url": "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15"
+            }
+        })
+        .to_string();
+
+        let lock = ENV_MUTATION_LOCK.lock().await;
+        let _guard = EnvVarGuard::set(
+            &lock,
+            &[
+                ("AWS_REGION", Some("us-west-2")),
+                ("AWS_ACCESS_KEY_ID", Some("AKIATESTAWS2ENV12")),
+                ("AWS_SECRET_ACCESS_KEY", Some("test-secret-access-key-aws2")),
+                ("AWS_SESSION_TOKEN", None),
+            ],
+        );
+        let mut opts = HashMap::new();
+        opts.insert("external_account_json".to_string(), aws_adc_json);
+        opts.insert("allow_ambient_adc".to_string(), "false".to_string());
+        let cache = GcpTokenCache::from_options_result(&opts, DEFAULT_GCP_SCOPES)
+            .unwrap_or_else(|err| panic!("{env_id} must parse cleanly: {err}"));
+        let snap = cache
+            .get_or_refresh()
+            .await
+            .unwrap_or_else(|err| panic!("{env_id} STS exchange failed: {err}"));
+        assert_eq!(snap.access_token, "aws2-sts-federated-token");
+    }
+
+    let tokens = captured_subject_tokens.lock().expect("lock");
+    assert_eq!(tokens.len(), 2);
+    for tok in tokens.iter() {
+        let payload: serde_json::Value =
+            serde_json::from_str(tok).expect("aws2 subject_token JSON");
+        assert_eq!(
+            payload["url"],
+            "https://sts.us-west-2.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15"
+        );
+    }
+
+    for invalid_env_id in ["aws0", "aws01", "aws", "aws1a", "azure1", "gcp1"] {
+        let bad_json = serde_json::json!({
+            "type": "external_account",
+            "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+            "subject_token_type": "urn:ietf:params:aws:token-type:aws4_request",
+            "token_url": format!("{base_url}/sts/token"),
+            "credential_source": {
+                "environment_id": invalid_env_id,
+                "regional_cred_verification_url": "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15"
+            }
+        })
+        .to_string();
+        let err = parse_external_account_json(&bad_json, None, None, None, Vec::new()).expect_err(
+            &format!("expected rejection for environment_id {invalid_env_id}"),
+        );
+        assert!(
+            err.contains("unsupported external_account environment_id"),
+            "unexpected error for {invalid_env_id}: {err}"
+        );
+    }
 }

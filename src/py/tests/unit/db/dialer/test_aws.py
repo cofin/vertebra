@@ -1,9 +1,11 @@
 """Unit tests for AWS RDS, Aurora DSQL, and cross-cloud TLS dialers."""
 
 import contextlib
+import shlex
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -905,3 +907,71 @@ def test_aws_rds_dialer_resolves_engine_before_default_username(
     assert dialer.token_provider.username == expected_user
     signed = dialer.token_provider.resolve_sync()
     assert parse_qs(urlsplit(f"https://{signed}").query)["DBUser"] == [expected_user]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("dialer_cls", "endpoint_host", "is_async"),
+    [
+        (SyncAWSRDSDialer, "orders.c9akciq32.us-east-1.rds.amazonaws.com", False),
+        (AsyncAWSRDSDialer, "orders.c9akciq32.us-east-1.rds.amazonaws.com", True),
+        (SyncAWSAuroraDSQLDialer, "abc123def456.dsql.us-east-1.on.aws", False),
+        (AsyncAWSAuroraDSQLDialer, "abc123def456.dsql.us-east-1.on.aws", True),
+    ],
+)
+async def test_aws_dialers_credential_process_opt_in_and_sso_endpoint_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    dialer_cls: Any,
+    endpoint_host: str,
+    is_async: bool,
+) -> None:
+    """Verify AWS RDS and Aurora DSQL dialers default `allow_credential_process=False` and forward opt-in/`sso_endpoint`."""
+    for key in (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    script_path = tmp_path / "dialer_cred_helper.py"
+    script_path.write_text(
+        "import json\n"
+        "print(json.dumps({\n"
+        "  'Version': 1,\n"
+        "  'AccessKeyId': 'ASIADIALERPROCKEY',\n"
+        "  'SecretAccessKey': 'test-token-placeholder-dialer-sk',\n"
+        "  'SessionToken': 'test-token-placeholder-dialer-sess',\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script_path))}"
+    config_file = tmp_path / "config"
+    config_file.write_text(f"[default]\nregion = us-east-1\ncredential_process = {cmd}\n", encoding="utf-8")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config_file))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-creds"))
+
+    blocked = dialer_cls(endpoint_host, clock=lambda: 1_794_873_600.0)
+    assert blocked.token_provider.allow_credential_process is False
+    with pytest.raises(ImproperConfigurationError, match="allow_credential_process"):
+        if is_async:
+            await blocked.resolve_token()
+        else:
+            blocked.resolve_token()
+
+    allowed = dialer_cls(
+        endpoint_host,
+        allow_credential_process=True,
+        sso_endpoint="http://127.0.0.1:9090/",
+        clock=lambda: 1_794_873_600.0,
+    )
+    assert allowed.token_provider.allow_credential_process is True
+    assert allowed.token_provider.sso_endpoint == "http://127.0.0.1:9090"
+    token = await allowed.resolve_token() if is_async else allowed.resolve_token()
+    qs = parse_qs(urlsplit(f"https://{token}").query)
+    assert qs["X-Amz-Credential"][0].startswith("ASIADIALERPROCKEY/")
+
+    with pytest.raises(ImproperConfigurationError, match="HTTPS"):
+        dialer_cls(endpoint_host, sso_endpoint="http://sso.evil.example")

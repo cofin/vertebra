@@ -540,14 +540,14 @@ def test_http_config_encodes_headers_under_json_headers_option() -> None:
     """HTTPConfig.to_url_and_options encodes custom headers under the `headers` JSON option."""
     empty_url, empty_opts = HTTPConfig(url="https://cdn.example.com/assets").to_url_and_options()
     assert empty_url == "https://cdn.example.com/assets"
-    assert empty_opts == {}
+    assert empty_opts == {"tls_profile": "compatible"}
 
     url, opts = HTTPConfig(
         url="https://cdn.example.com/assets",
         headers={"Authorization": "Bearer tok", "X-Env": "prod"},
     ).to_url_and_options()
     assert url == "https://cdn.example.com/assets"
-    assert list(opts) == ["headers"]
+    assert set(opts) == {"headers", "tls_profile"}
     assert decode_json(opts["headers"]) == {"Authorization": "Bearer tok", "X-Env": "prod"}
     store = SyncObjectStore(
         HTTPConfig(url="https://cdn.example.com/assets", headers={"Authorization": "Bearer tok", "X-Env": "prod"})

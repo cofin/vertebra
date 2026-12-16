@@ -462,6 +462,36 @@ async def test_async_cursor_state_errors_raise_at_call(mysql_server: MySQLWireTe
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("raise_exc", [False, True])
+async def test_async_cursor_context_manager_closes_and_propagates(
+    mysql_server: MySQLWireTestServer,
+    raise_exc: bool,
+) -> None:
+    """Verify AsyncMySQLCursor async context manager closes on exit and propagates exceptions."""
+    client = AsyncMySQLClient(mysql_server.dsn)
+    try:
+        entered: AsyncMySQLCursor | None = None
+        if raise_exc:
+            with pytest.raises(RuntimeError, match="boom"):
+                async with client.cursor() as cur:
+                    entered = cur
+                    await cur.execute("SELECT 1 AS a")
+                    assert await cur.fetchone() == (1,)
+                    raise RuntimeError("boom")
+        else:
+            async with client.cursor() as cur:
+                entered = cur
+                await cur.execute("SELECT 1 AS a")
+                assert await cur.fetchone() == (1,)
+
+        assert entered is not None
+        with pytest.raises(InterfaceError):
+            await entered.execute("SELECT 1")
+    finally:
+        await client.close()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("params", [(), [], {}])
 async def test_async_cursor_empty_container_matches_no_parameters(
     mysql_server: MySQLWireTestServer,

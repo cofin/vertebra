@@ -364,6 +364,21 @@ impl SyncSQLiteCursor {
     pub fn close(&self) {
         self.state.lock().close();
     }
+
+    pub fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type = None, _exc_val = None, _exc_tb = None))]
+    pub fn __exit__(
+        &self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> bool {
+        self.close();
+        false
+    }
 }
 
 /// In-flight marker of one async cursor statement.
@@ -632,5 +647,20 @@ impl AsyncSQLiteCursor {
     pub fn close(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
         self.state.lock().close();
         ready_ok(py, py.None())
+    }
+
+    pub fn __aenter__(slf: &Bound<'_, Self>) -> PyResult<Py<ReadyAwaitable>> {
+        ready_ok(slf.py(), slf.clone().into_any().unbind())
+    }
+
+    #[pyo3(signature = (_exc_type = None, _exc_val = None, _exc_tb = None))]
+    pub fn __aexit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<ReadyAwaitable>> {
+        self.close(py)
     }
 }

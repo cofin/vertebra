@@ -13,6 +13,7 @@ use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
+use vertebra_core::TlsProfile;
 use vertebra_core::outbound::provider::{Dialect, ProviderStreamHandle, ProviderStreamOptions};
 use vertebra_core::outbound::{
     AddressPolicy, BodyChunks, BufferedResponse, OutboundClient, OutboundClientConfig,
@@ -129,10 +130,13 @@ fn build_config(
     ca_certificates: Option<Vec<u8>>,
     address_policy: &str,
     user_agent: Option<String>,
+    tls_profile: &str,
 ) -> PyResult<OutboundClientConfig> {
     if max_connections == 0 {
         return Err(PyValueError::new_err("max_connections must be positive"));
     }
+    let tls_profile =
+        TlsProfile::parse(tls_profile).map_err(|err| PyValueError::new_err(err.to_string()))?;
     Ok(OutboundClientConfig {
         http2,
         http2_prior_knowledge,
@@ -157,6 +161,7 @@ fn build_config(
             PyValueError::new_err("address_policy must be \"any\", \"public\", or \"private\"")
         })?,
         user_agent,
+        tls_profile,
     })
 }
 
@@ -618,9 +623,9 @@ macro_rules! client_methods {
             pool_idle_timeout_s=90.0, pool_timeout_s=10.0, connect_timeout_s=10.0, read_timeout_s=120.0,
             timeout_s=None, http2_keep_alive_interval_s=Some(30.0), follow_redirects=false, max_redirects=5,
             max_response_bytes=67_108_864, default_headers=None, trust_env=true, ca_certificates=None,
-            address_policy="any", user_agent=None
+            address_policy="any", user_agent=None, tls_profile="compatible"
         ))]
-        #[pyo3(text_signature = "(*, http2=True, http2_prior_knowledge=False, max_connections=256, pool_max_idle_per_host=32, pool_idle_timeout_s=90.0, pool_timeout_s=10.0, connect_timeout_s=10.0, read_timeout_s=120.0, timeout_s=None, http2_keep_alive_interval_s=30.0, follow_redirects=False, max_redirects=5, max_response_bytes=67108864, default_headers=None, trust_env=True, ca_certificates=None, address_policy=\"any\", user_agent=None)")]
+        #[pyo3(text_signature = "(*, http2=True, http2_prior_knowledge=False, max_connections=256, pool_max_idle_per_host=32, pool_idle_timeout_s=90.0, pool_timeout_s=10.0, connect_timeout_s=10.0, read_timeout_s=120.0, timeout_s=None, http2_keep_alive_interval_s=30.0, follow_redirects=False, max_redirects=5, max_response_bytes=67108864, default_headers=None, trust_env=True, ca_certificates=None, address_policy=\"any\", user_agent=None, tls_profile=\"compatible\")")]
         fn new(
             py: Python<'_>,
             http2: bool,
@@ -641,6 +646,7 @@ macro_rules! client_methods {
             ca_certificates: Option<Vec<u8>>,
             address_policy: &str,
             user_agent: Option<String>,
+            tls_profile: &str,
         ) -> PyResult<Self> {
             let config = build_config(
                 http2,
@@ -661,6 +667,7 @@ macro_rules! client_methods {
                 ca_certificates,
                 address_policy,
                 user_agent,
+                tls_profile,
             )?;
             Ok(Self {
                 inner: new_client(py, config)?,
@@ -675,6 +682,11 @@ macro_rules! client_methods {
         #[getter]
         fn address_policy(&self) -> &'static str {
             self.inner.address_policy().as_str()
+        }
+
+        #[getter]
+        fn tls_profile(&self) -> &'static str {
+            self.inner.tls_profile().as_str()
         }
 
         #[getter]

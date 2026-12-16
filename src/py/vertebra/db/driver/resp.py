@@ -175,6 +175,8 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
     sentinel_service_name: str | None = None
     sentinel_master_name: str | None = None
     sentinel_nodes: tuple[tuple[str, int] | str, ...] = ()
+    sentinel_username: str | None = None
+    sentinel_password: str | None = None
     cluster_enabled: bool = False
     cluster_nodes: tuple[tuple[str, int] | str, ...] = ()
     max_redirections: int = 5
@@ -191,6 +193,7 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
     max_connections: int = 32
     tls_profile: Literal["compatible", "strict"] = "compatible"
     """TLS profile for TLS connections; `strict` allows only TLS 1.3 with `X25519MLKEM768` or `SECP384R1` key exchange and needs a `rediss://` or `valkeys://` URL."""
+    shared_pubsub_socket: bool = False
     broker: Any = None
 
     def __post_init__(self) -> None:
@@ -231,6 +234,26 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
             msgspec.structs.force_setattr(
                 self, "iam_token_provider", self.iam_token_provider.with_default_scope(AZURE_REDIS_SCOPE)
             )
+        if self.sentinel_username and not self.sentinel_password:
+            raise ImproperConfigurationError(
+                f"{cls_name}.sentinel_username requires sentinel_password to be configured"
+            )
+        if self.shared_pubsub_socket and self.protocol != 3:
+            raise ImproperConfigurationError(f"{cls_name}.shared_pubsub_socket requires RESP3 (protocol=3)")
+
+    def __repr__(self) -> str:
+        """Return a redacted representation that omits passwords and token secrets."""
+        provider = self.token_provider if self.token_provider is not None else self.iam_token_provider
+        provider_name = type(provider).__name__ if provider is not None else None
+        return (
+            f"{type(self).__name__}(url={self._redact_url(self.url)!r}, username={self.username!r}, "
+            f"password={'***' if self.password is not None else None!r}, "
+            f"protocol={self.protocol!r}, topology={self.topology!r}, "
+            f"sentinel_username={self.sentinel_username!r}, "
+            f"sentinel_password={'***' if self.sentinel_password is not None else None!r}, "
+            f"enable_gcp_iam_auth={self.enable_gcp_iam_auth!r}, "
+            f"token_provider={provider_name!r})"
+        )
 
     @property
     def effective_cache_capacity(self) -> int:
@@ -311,22 +334,25 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
         memorystore_id = getattr(self, "memorystore_instance_id", None) or ""
         default_tracking = self.dialect == "valkey"
         db_provider = self.effective_database_token_provider
+        has_sentinel_creds = bool(self.sentinel_username) or self.sentinel_password is not None
         if (
             not self.username
             and self.protocol == 3
             and self.topology == "standalone"
             and not self.effective_sentinel_master_name
             and not self.sentinel_nodes
+            and not has_sentinel_creds
             and not self.effective_cluster_enabled
             and not self.cluster_nodes
             and self.effective_tracking_enabled is default_tracking
             and not self.client_tracking_prefixes
             and not self.effective_iam_enabled
             and not memorystore_id
+            and not self.shared_pubsub_socket
             and db_provider is None
         ):
             return (self.dialect, self.url)
-        base_key = (
+        base_key: tuple[Any, ...] = (
             self.dialect,
             self.url,
             self.username or "",
@@ -341,6 +367,10 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
             self.effective_iam_enabled,
             memorystore_id,
         )
+        if has_sentinel_creds:
+            base_key = (*base_key, self.sentinel_username or "", self.sentinel_password is not None)
+        if self.shared_pubsub_socket:
+            base_key = (*base_key, self.shared_pubsub_socket)
         if db_provider is None:
             return base_key
         try:
@@ -651,6 +681,8 @@ class _RESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _RESPClientShape](Common
             "ConfigT",
             self._config_cls(
                 url=f"{scheme}://{sentinel_host}:{p}/0",
+                username=self.config.sentinel_username,
+                password=self.config.sentinel_password,
                 client_name=self.config.client_name,
                 protocol=self.config.protocol,
                 topology="standalone",
@@ -681,6 +713,8 @@ class _RESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _RESPClientShape](Common
             sentinel_master_name=None,
             sentinel_service_name=None,
             sentinel_nodes=(),
+            sentinel_username=None,
+            sentinel_password=None,
         )
         return updated_config, client_config
 

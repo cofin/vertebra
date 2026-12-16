@@ -572,6 +572,21 @@ impl SyncDuckDBCursor {
     pub fn close(&self) {
         self.state().close();
     }
+
+    pub fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type = None, _exc_val = None, _exc_tb = None))]
+    pub fn __exit__(
+        &self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> bool {
+        self.close();
+        false
+    }
 }
 
 /// In-flight marker of one async cursor statement.
@@ -840,5 +855,22 @@ impl AsyncDuckDBCursor {
     pub fn close(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
         self.state().close();
         ready_ok(py, py.None())
+    }
+
+    pub fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
+        ready_ok(py, slf.into_any())
+    }
+
+    #[pyo3(signature = (_exc_type = None, _exc_val = None, _exc_tb = None))]
+    pub fn __aexit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<ReadyAwaitable>> {
+        let _ = self.close(py)?;
+        let ret = false.into_pyobject(py)?.to_owned().into_any().unbind();
+        ready_ok(py, ret)
     }
 }

@@ -81,6 +81,8 @@ def build_redis_client_kwargs(
         "topology": config.topology,
         "sentinel_master_name": config.effective_sentinel_master_name,
         "sentinel_nodes": _normalize_nodes(config.sentinel_nodes),
+        "sentinel_username": config.sentinel_username,
+        "sentinel_password": config.sentinel_password,
         "cluster_nodes": _normalize_nodes(config.cluster_nodes),
         "max_redirections": config.max_redirections,
         "enable_client_side_caching": config.enable_client_side_caching,
@@ -91,6 +93,7 @@ def build_redis_client_kwargs(
         "token_cache_capsule": None,
         "max_connections": config.max_connections,
         "tls_profile": config.tls_profile,
+        "shared_pubsub_socket": config.shared_pubsub_socket,
     }
 
 

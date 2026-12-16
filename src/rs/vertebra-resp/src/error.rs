@@ -143,6 +143,8 @@ pub struct RespError {
     pub kind: RespErrorKind,
     pub message: String,
     pub code: Option<String>,
+    pub sqlstate: Option<String>,
+    pub vendor_code: Option<i64>,
 }
 
 impl RespError {
@@ -152,7 +154,17 @@ impl RespError {
             kind,
             message: message.into(),
             code,
+            sqlstate: None,
+            vendor_code: None,
         }
+    }
+
+    /// Attach optional DBAPI-compatible `sqlstate` and `vendor_code` metadata.
+    #[must_use]
+    pub fn with_db_metadata(mut self, sqlstate: Option<String>, vendor_code: Option<i64>) -> Self {
+        self.sqlstate = sqlstate;
+        self.vendor_code = vendor_code;
+        self
     }
 
     #[must_use]
@@ -218,6 +230,8 @@ impl RespError {
             kind,
             message: trimmed.to_string(),
             code,
+            sqlstate: None,
+            vendor_code: None,
         }
     }
 
@@ -264,7 +278,14 @@ impl RespError {
             RespErrorKind::NotSupported => &types.not_supported,
             RespErrorKind::GoogleCloudAuth { .. } => &types.google_cloud_auth,
         };
-        instantiate_db_exc(py, ty, &self.message, None, None, self.kind.is_transient())
+        instantiate_db_exc(
+            py,
+            ty,
+            &self.message,
+            self.sqlstate.as_deref(),
+            self.vendor_code,
+            self.kind.is_transient(),
+        )
     }
 }
 
@@ -278,5 +299,21 @@ impl From<std::io::Error> for RespError {
 impl From<RespError> for PyErr {
     fn from(err: RespError) -> Self {
         Python::attach(|py| err.to_py_err(py))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resp_error_carries_optional_sqlstate_and_vendor_code() {
+        let base = RespError::operational("boom", true);
+        assert_eq!(base.sqlstate, None);
+        assert_eq!(base.vendor_code, None);
+
+        let enriched = base.with_db_metadata(Some("08006".to_string()), Some(540));
+        assert_eq!(enriched.sqlstate.as_deref(), Some("08006"));
+        assert_eq!(enriched.vendor_code, Some(540));
     }
 }

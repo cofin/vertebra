@@ -2,6 +2,7 @@
 //! (`BigQueryRead` -> `VTBARROW` `ShmRegion` & `BigQueryWrite.AppendRows`) client engine.
 
 use std::collections::HashMap;
+use std::io::BufReader;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -15,6 +16,7 @@ use google_cloud_bigquery::write::stream_type::{BufferedStream, CommittedStream,
 use google_cloud_gax::retry_policy::RetryPolicyExt as _;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
+use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 use vertebra_core::id::uuid4_str;
 use vertebra_core::shm::ShmRegion;
@@ -87,6 +89,13 @@ pub struct BigQueryClientConfig {
     pub pool_size: usize,
     /// PEM roots added to the REST (`jobs.query`/`jobs.insert`) client. The Storage Read/Write gRPC clients use the system trust store plus bundled roots and ignore this value.
     pub ca_pem: Option<Vec<u8>>,
+    /// TLS profile applied to the REST (`jobs.query`/`jobs.insert`) client. The Storage Read/Write gRPC clients use the pinned `google-cloud-bigquery` builder and ignore this value.
+    pub tls_profile: TlsProfile,
+}
+
+/// Parse a BigQuery `tls_profile` string (`"compatible"` or `"strict"`).
+pub fn parse_tls_profile(value: &str) -> Result<TlsProfile, BigQueryError> {
+    TlsProfile::parse(value).map_err(|e| BigQueryError::InvalidArgument(e.to_string()))
 }
 
 impl BigQueryClientConfig {
@@ -106,6 +115,7 @@ impl BigQueryClientConfig {
             token_cache: None,
             pool_size: 4,
             ca_pem: None,
+            tls_profile: TlsProfile::Compatible,
         }
     }
 
@@ -132,6 +142,83 @@ impl BigQueryClientConfig {
         }
         format!("http://{trimmed}")
     }
+}
+
+fn build_strict_tls_config(ca_pem: Option<&[u8]>) -> Result<rustls::ClientConfig, BigQueryError> {
+    install_rustls_provider();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+    if let Some(pem) = ca_pem {
+        let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut BufReader::new(pem))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| {
+                    BigQueryError::InvalidArgument(format!(
+                        "invalid BigQuery ca_pem certificate: {e}"
+                    ))
+                })?;
+        if certs.is_empty() {
+            return Err(BigQueryError::InvalidArgument(
+                "invalid BigQuery ca_pem certificate: no PEM certificate blocks found".into(),
+            ));
+        }
+        let (added, _) = roots.add_parsable_certificates(certs);
+        if added == 0 {
+            return Err(BigQueryError::InvalidArgument(
+                "invalid BigQuery ca_pem certificate: no valid X.509 certificates found".into(),
+            ));
+        }
+    }
+    let provider = Arc::new(TlsProfile::Strict.crypto_provider());
+    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(TlsProfile::Strict.protocol_versions())
+        .map_err(|e| BigQueryError::Http(format!("invalid BigQuery TLS profile config: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(tls_config)
+}
+
+fn build_rest_http_client(
+    config: &BigQueryClientConfig,
+    no_proxy: bool,
+) -> Result<reqwest::Client, BigQueryError> {
+    let mut builder = reqwest::Client::builder()
+        .pool_max_idle_per_host(config.pool_size.max(1))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120));
+
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+
+    match config.tls_profile {
+        TlsProfile::Compatible => {
+            if let Some(ref pem) = config.ca_pem {
+                let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|e| {
+                    BigQueryError::InvalidArgument(format!(
+                        "invalid BigQuery ca_pem certificate: {e}"
+                    ))
+                })?;
+                if certs.is_empty() {
+                    return Err(BigQueryError::InvalidArgument(
+                        "invalid BigQuery ca_pem certificate: no PEM certificate blocks found"
+                            .into(),
+                    ));
+                }
+                for cert in certs {
+                    builder = builder.add_root_certificate(cert);
+                }
+            }
+        }
+        TlsProfile::Strict => {
+            let tls_config = build_strict_tls_config(config.ca_pem.as_deref())?;
+            builder = builder.tls_backend_preconfigured(tls_config);
+        }
+    }
+
+    builder
+        .build()
+        .map_err(|e| BigQueryError::Http(e.to_string()))
 }
 
 /// Pure-Rust Google Cloud BigQuery client over REST v2 and Storage Read/Write API v1.
@@ -165,32 +252,16 @@ impl BigQueryClient {
         let is_cleartext =
             rest_endpoint.starts_with("http://") || storage_endpoint.starts_with("http://");
 
-        let mut builder = reqwest::Client::builder()
-            .pool_max_idle_per_host(config.pool_size.max(1))
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120));
-
-        if is_cleartext {
-            builder = builder.no_proxy();
+        if config.tls_profile == TlsProfile::Strict && is_cleartext {
+            return Err(BigQueryError::InvalidArgument(
+                "BigQuery tls_profile='strict' requires https:// endpoints and cannot be used with cleartext http:// rest_endpoint or storage_endpoint".to_string(),
+            ));
         }
 
-        if let Some(ref pem) = config.ca_pem {
-            let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|e| {
-                BigQueryError::InvalidArgument(format!("invalid BigQuery ca_pem certificate: {e}"))
-            })?;
-            if certs.is_empty() {
-                return Err(BigQueryError::InvalidArgument(
-                    "invalid BigQuery ca_pem certificate: no PEM certificate blocks found".into(),
-                ));
-            }
-            for cert in certs {
-                builder = builder.add_root_certificate(cert);
-            }
-        }
-
-        let http_client = builder
-            .build()
-            .map_err(|e| BigQueryError::Http(e.to_string()))?;
+        let no_proxy = is_cleartext
+            || vertebra_core::util::url_is_loopback(&rest_endpoint)
+            || vertebra_core::util::url_is_loopback(&storage_endpoint);
+        let http_client = build_rest_http_client(&config, no_proxy)?;
 
         let mut auth_opts = config.auth_options.clone();
         if is_cleartext {

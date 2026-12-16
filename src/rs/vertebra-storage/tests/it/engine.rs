@@ -1231,6 +1231,7 @@ async fn test_atomic_rename_support_and_atomic_only_guard() {
         region: "us-ashburn-1".to_string(),
         endpoint: Some("http://127.0.0.1:9".to_string()),
         credentials: None,
+        tls_profile: vertebra_core::TlsProfile::Compatible,
     };
     let s3_cfg = BackendConfig::S3 {
         bucket: "b".to_string(),
@@ -1242,6 +1243,7 @@ async fn test_atomic_rename_support_and_atomic_only_guard() {
         endpoint: Some("http://127.0.0.1:9".to_string()),
         proxy_url: None,
         allow_http: true,
+        tls_profile: vertebra_core::TlsProfile::Compatible,
     };
     let r2_cfg = BackendConfig::R2 {
         bucket: "b".to_string(),
@@ -1251,6 +1253,7 @@ async fn test_atomic_rename_support_and_atomic_only_guard() {
         jurisdiction: None,
         endpoint: Some("http://127.0.0.1:9".to_string()),
         allow_http: true,
+        tls_profile: vertebra_core::TlsProfile::Compatible,
     };
     let gcs_cfg = BackendConfig::Gcs {
         bucket: "b".to_string(),
@@ -1265,6 +1268,7 @@ async fn test_atomic_rename_support_and_atomic_only_guard() {
         allow_http: true,
         skip_signature: true,
         allow_ambient_adc: false,
+        tls_profile: vertebra_core::TlsProfile::Compatible,
     };
     let azure_cfg = BackendConfig::Azure {
         container: "c".to_string(),
@@ -1276,11 +1280,13 @@ async fn test_atomic_rename_support_and_atomic_only_guard() {
         client_secret: None,
         endpoint: Some("http://127.0.0.1:9/acct".to_string()),
         allow_http: true,
+        tls_profile: vertebra_core::TlsProfile::Compatible,
     };
     let http_cfg = BackendConfig::Http {
         url: "http://127.0.0.1:9".to_string(),
         allow_http: true,
         headers: HashMap::new(),
+        tls_profile: vertebra_core::TlsProfile::Compatible,
     };
 
     assert!(mem_cfg.supports_atomic_rename());
@@ -1473,4 +1479,212 @@ async fn test_get_file_sync_durability_and_cleanup_on_stream_error() {
     assert!(matches!(err, _storage::store::StorageError::ObjectStore(_)));
     assert!(!fail_target.exists());
     assert!(leftover_part_files(&fail_dir).is_empty());
+}
+
+#[test]
+fn test_from_url_tls_profile_validation_across_remote_backends() {
+    use _storage::store::StorageError;
+
+    let cases = [
+        (
+            "s3://analytics",
+            HashMap::from([
+                ("region".to_string(), "us-east-1".to_string()),
+                ("access_key_id".to_string(), "ak".to_string()),
+                ("secret_access_key".to_string(), "sk".to_string()),
+                ("endpoint".to_string(), "https://s3.example.com".to_string()),
+            ]),
+        ),
+        (
+            "r2://assets",
+            HashMap::from([
+                ("account_id".to_string(), "acct123".to_string()),
+                ("access_key_id".to_string(), "ak".to_string()),
+                ("secret_access_key".to_string(), "sk".to_string()),
+            ]),
+        ),
+        (
+            "oci://models@mytenancy",
+            HashMap::from([
+                ("namespace".to_string(), "mytenancy".to_string()),
+                ("region".to_string(), "us-ashburn-1".to_string()),
+                (
+                    "endpoint".to_string(),
+                    "https://objectstorage.us-ashburn-1.oraclecloud.com".to_string(),
+                ),
+            ]),
+        ),
+        (
+            "gs://ml-artifacts",
+            HashMap::from([
+                ("skip_signature".to_string(), "true".to_string()),
+                (
+                    "endpoint".to_string(),
+                    "https://storage.googleapis.com".to_string(),
+                ),
+            ]),
+        ),
+        (
+            "az://lake",
+            HashMap::from([
+                ("account".to_string(), "acct".to_string()),
+                (
+                    "sas_token".to_string(),
+                    "sv=2024-01-01&sig=test".to_string(),
+                ),
+                (
+                    "endpoint".to_string(),
+                    "https://acct.blob.core.windows.net".to_string(),
+                ),
+            ]),
+        ),
+        ("https://cdn.example.com/files", HashMap::new()),
+    ];
+
+    for (url, base_opts) in &cases {
+        for raw_profile in ["compatible", "STRICT", "  Strict "] {
+            let mut opts = base_opts.clone();
+            opts.insert("tls_profile".to_string(), raw_profile.to_string());
+            let eng = ObjectStoreEngine::from_url(url, Some(&opts))
+                .unwrap_or_else(|e| panic!("expected {url} with {raw_profile:?} to succeed: {e}"));
+            assert!(!eng.scheme().is_empty());
+        }
+
+        let mut bad_opts = base_opts.clone();
+        bad_opts.insert("tls_profile".to_string(), "tls1.3".to_string());
+        let err = match ObjectStoreEngine::from_url(url, Some(&bad_opts)) {
+            Ok(_) => panic!("invalid tls_profile must be rejected for {url}"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, StorageError::InvalidInput(_)));
+    }
+
+    let strict_allow_http_cases = [
+        (
+            "s3://analytics",
+            HashMap::from([
+                ("access_key_id".to_string(), "ak".to_string()),
+                ("secret_access_key".to_string(), "sk".to_string()),
+                ("allow_http".to_string(), "true".to_string()),
+                ("tls_profile".to_string(), "strict".to_string()),
+            ]),
+        ),
+        (
+            "r2://assets",
+            HashMap::from([
+                ("account_id".to_string(), "acct123".to_string()),
+                ("access_key_id".to_string(), "ak".to_string()),
+                ("secret_access_key".to_string(), "sk".to_string()),
+                ("endpoint".to_string(), "http://127.0.0.1:9".to_string()),
+                ("tls_profile".to_string(), "strict".to_string()),
+            ]),
+        ),
+        (
+            "oci://models@mytenancy",
+            HashMap::from([
+                ("endpoint".to_string(), "http://127.0.0.1:9".to_string()),
+                ("tls_profile".to_string(), "strict".to_string()),
+            ]),
+        ),
+        (
+            "gs://ml-artifacts",
+            HashMap::from([
+                ("skip_signature".to_string(), "true".to_string()),
+                ("endpoint".to_string(), "http://127.0.0.1:9".to_string()),
+                ("allow_http".to_string(), "true".to_string()),
+                ("tls_profile".to_string(), "strict".to_string()),
+            ]),
+        ),
+        (
+            "az://lake",
+            HashMap::from([
+                ("account".to_string(), "acct".to_string()),
+                (
+                    "sas_token".to_string(),
+                    "sv=2024-01-01&sig=test".to_string(),
+                ),
+                (
+                    "endpoint".to_string(),
+                    "http://127.0.0.1:9/acct".to_string(),
+                ),
+                ("tls_profile".to_string(), "strict".to_string()),
+            ]),
+        ),
+        (
+            "http://127.0.0.1:9/files",
+            HashMap::from([("tls_profile".to_string(), "strict".to_string())]),
+        ),
+    ];
+
+    for (url, opts) in strict_allow_http_cases {
+        let err = match ObjectStoreEngine::from_url(url, Some(&opts)) {
+            Ok(_) => panic!("strict profile with http/allow_http must fail for {url}"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, StorageError::InvalidInput(_)));
+    }
+}
+
+#[tokio::test]
+async fn test_strict_tls_profile_rejects_tls12_local_endpoint() {
+    use std::sync::Arc;
+
+    use _storage::store::StorageError;
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use vertebra_core::TlsProfile;
+
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+            .expect("generate self-signed cert");
+    let cert_der = certified.cert.der().clone();
+    let key_der = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .expect("tls1.2 server config")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der.into())
+        .expect("server cert");
+
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tls12 listener");
+    let addr = listener.local_addr().expect("listener addr");
+
+    let accept_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept tcp");
+        acceptor
+            .accept(stream)
+            .await
+            .expect_err("tls12 server must reject tls13-only client")
+    });
+
+    let http_engine = ObjectStoreEngine::new(BackendConfig::Http {
+        url: format!("https://127.0.0.1:{}", addr.port()),
+        allow_http: false,
+        headers: HashMap::new(),
+        tls_profile: TlsProfile::Strict,
+    })
+    .expect("build strict http engine");
+
+    let client_err = http_engine
+        .get("probe.txt")
+        .await
+        .expect_err("strict client must reject TLS 1.2 endpoint");
+    assert!(matches!(client_err, StorageError::ObjectStore(_)));
+
+    let server_err = accept_task.await.expect("server accept task");
+    let server_msg = server_err.to_string().to_ascii_lowercase();
+    assert!(
+        server_msg.contains("tls")
+            || server_msg.contains("protocol")
+            || server_msg.contains("version")
+            || server_msg.contains("handshake")
+            || server_msg.contains("peer"),
+        "unexpected server error: {server_msg}"
+    );
 }

@@ -100,6 +100,9 @@ DEFAULT_CONNECTOR_RETRY_MAX_DELAY: Final[float] = 5.0
 logger = logging.getLogger("vertebra.db.cloud")
 
 _MAX_CREDENTIAL_RESPONSE_BYTES: Final[int] = 1024 * 1024
+_DEFAULT_CREDENTIAL_HTTP_RETRIES: Final[int] = 2
+_DEFAULT_CREDENTIAL_RETRY_DELAY_SECONDS: Final[float] = 0.05
+_DEFAULT_CREDENTIAL_RETRY_MAX_DELAY_SECONDS: Final[float] = 0.25
 _AWS_IPV6_METADATA_NETWORK: Final[ipaddress.IPv6Network] = ipaddress.IPv6Network("fd00:ec2::/32")
 
 _SYSTEM_RANDOM: Final[secrets.SystemRandom] = secrets.SystemRandom()
@@ -187,14 +190,15 @@ _PERMANENT_NATIVE_ERROR_TYPES: Final[tuple[type[BaseException], ...]] = (
 
 
 class TokenSnapshot(msgspec.Struct, frozen=True, gc=False):
-    """Cached cloud database authentication token and its expiration epoch timestamp."""
+    """Cached cloud database authentication token, expiration timestamp, and optional mint timestamp."""
 
     token: str
     expires_at: float
+    issued_at: float | None = None
 
     def __repr__(self) -> str:
         """Return a redacted representation that omits the cached token secret."""
-        return f"TokenSnapshot(token='<redacted>', expires_at={self.expires_at!r})"
+        return f"TokenSnapshot(token='<redacted>', expires_at={self.expires_at!r}, issued_at={self.issued_at!r})"
 
 
 @runtime_checkable
@@ -232,15 +236,24 @@ class _TokenCacheSlot:
         self.snapshot: TokenSnapshot | None = None
 
     def fresh_token(self, now: float, refresh_margin_seconds: float) -> str | None:
-        """Return the cached token when it stays valid beyond the refresh margin."""
+        """Return the cached token when it stays valid beyond the clamped refresh margin."""
         with self.state_lock:
             snap = self.snapshot
-        if snap is not None and now + refresh_margin_seconds < snap.expires_at:
+        if snap is None:
+            return None
+        if snap.issued_at is None:
+            effective_margin = refresh_margin_seconds
+        else:
+            initial_ttl = max(0.0, snap.expires_at - snap.issued_at)
+            effective_margin = min(refresh_margin_seconds, initial_ttl * 0.5)
+        if now + effective_margin < snap.expires_at:
             return snap.token
         return None
 
-    def store(self, snapshot: TokenSnapshot) -> None:
-        """Replace the cached token snapshot."""
+    def store(self, snapshot: TokenSnapshot, now: float | None = None) -> None:
+        """Replace the cached token snapshot, populating `issued_at` once when omitted."""
+        if snapshot.issued_at is None and now is not None:
+            snapshot = TokenSnapshot(token=snapshot.token, expires_at=snapshot.expires_at, issued_at=now)
         with self.state_lock:
             self.snapshot = snapshot
 
@@ -301,7 +314,7 @@ def _resolve_snapshot_sync(
             if cached is not None:
                 return cached
         snapshot = fetch_fn(now)
-        slot.store(snapshot)
+        slot.store(snapshot, now=now)
         return snapshot.token
 
 
@@ -328,7 +341,7 @@ async def _resolve_snapshot_async(
             if cached is not None:
                 return cached
         snapshot = await fetch_fn(now)
-        slot.store(snapshot)
+        slot.store(snapshot, now=now)
         return snapshot.token
 
 
@@ -485,18 +498,39 @@ def _read_credential_response(
     timeout: float,
     bypass_proxy: bool,
     endpoint_label: str,
+    max_retries: int = _DEFAULT_CREDENTIAL_HTTP_RETRIES,
+    retry_delay: float = _DEFAULT_CREDENTIAL_RETRY_DELAY_SECONDS,
+    retry_max_delay: float = _DEFAULT_CREDENTIAL_RETRY_MAX_DELAY_SECONDS,
 ) -> bytes:
-    """Send one credential HTTP request that refuses redirects and reads at most the response size cap."""
+    """Send a credential HTTP request with bounded transient retries, refusing redirects and oversized bodies."""
     handlers: list[urllib.request.BaseHandler] = [_RefuseRedirectHandler(endpoint_label)]
     if bypass_proxy:
         handlers.append(urllib.request.ProxyHandler({}))
     opener = urllib.request.build_opener(*handlers)
-    with opener.open(req, timeout=timeout) as resp:
-        raw_bytes = bytes(resp.read(_MAX_CREDENTIAL_RESPONSE_BYTES + 1))
-    if len(raw_bytes) > _MAX_CREDENTIAL_RESPONSE_BYTES:
-        msg = f"{endpoint_label} response exceeds the {_MAX_CREDENTIAL_RESPONSE_BYTES}-byte limit"
-        raise _CredentialResponseRejectedError(msg)
-    return raw_bytes
+    attempt = 0
+    while True:
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw_bytes = bytes(resp.read(_MAX_CREDENTIAL_RESPONSE_BYTES + 1))
+        except _CredentialResponseRejectedError:
+            raise
+        except urllib.error.HTTPError as exc:
+            if attempt >= max_retries or exc.code not in _TRANSIENT_HTTP_STATUS_CODES:
+                raise
+            exc.close()
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if attempt >= max_retries or not is_transient_connector_error(exc):
+                raise
+        else:
+            if len(raw_bytes) > _MAX_CREDENTIAL_RESPONSE_BYTES:
+                msg = f"{endpoint_label} response exceeds the {_MAX_CREDENTIAL_RESPONSE_BYTES}-byte limit"
+                raise _CredentialResponseRejectedError(msg)
+            return raw_bytes
+
+        delay = calculate_connector_backoff_seconds(attempt, retry_delay, retry_max_delay)
+        if delay > 0.0:
+            time.sleep(delay)
+        attempt += 1
 
 
 def validate_connector_retry_config(

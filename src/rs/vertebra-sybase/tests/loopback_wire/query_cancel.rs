@@ -247,6 +247,7 @@ async fn attention_cancels_delayed_query_and_allows_next_select_one() {
         .unwrap_err();
     assert_eq!(err.kind, SybaseErrorKind::QueryCancelled);
     assert_eq!(err.sqlstate.as_deref(), Some("57014"));
+    assert!(!err.is_transient);
 
     let _ = cancel_task.await;
 

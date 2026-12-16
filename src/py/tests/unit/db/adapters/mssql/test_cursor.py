@@ -658,3 +658,32 @@ async def test_mssql_cursor_nextset_advances_multi_result_sets(mode: Literal["sy
     finally:
         await settle(mode, client.close())
         server.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("raise_exc", [False, True])
+async def test_async_cursor_context_manager_closes_and_propagates_exceptions(raise_exc: bool) -> None:
+    """Verify `AsyncMSSQLCursor` async context manager yields self, closes on exit, and propagates exceptions."""
+    server = _LoopbackTdsServer()
+    client = mssql_native.AsyncMSSQLClient(server.dsn)
+    try:
+        cursor = client.cursor()
+        if raise_exc:
+            with pytest.raises(RuntimeError, match="boom"):
+                async with cursor as entered:
+                    assert entered is cursor
+                    assert await entered.execute("SELECT 1 AS a, N'x' AS b") is cursor
+                    assert await entered.fetchall() == [(1, "x")]
+                    raise RuntimeError("boom")
+        else:
+            async with cursor as entered:
+                assert entered is cursor
+                assert await entered.execute("SELECT 1 AS a, N'x' AS b") is cursor
+                assert await entered.fetchall() == [(1, "x")]
+
+        with pytest.raises(InterfaceError):
+            await cursor.fetchone()
+        assert await cursor.__aexit__(None, None, None) is False
+    finally:
+        await client.close()
+        server.close()

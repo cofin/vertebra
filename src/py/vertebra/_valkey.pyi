@@ -77,6 +77,7 @@ class ValkeyClientConfig:
         iam_token_provider: Any | None = None,
         protocol_resp3: bool = True,
         enable_capa_redirect: bool = True,
+        shared_pubsub_socket: bool = False,
     ) -> ValkeyClientConfig:
         """Construct a validated `ValkeyClientConfig` instance."""
 
@@ -159,6 +160,10 @@ class ValkeyClientConfig:
     @property
     def pool_max_size(self) -> int:
         """Maximum idle connections per node bucket."""
+
+    @property
+    def shared_pubsub_socket(self) -> bool:
+        """Whether RESP3 shared-socket Pub/Sub multiplexing is enabled."""
 
     def __repr__(self) -> str:
         """Return redacted diagnostic representation."""

@@ -6,6 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyList;
 use tokio::sync::Notify;
 use vertebra_db::py_async::{TaskAwaitable, block_on_db, spawn_rust_db_task_with_attr_and_cancel};
+use vertebra_resp::client::RespEngine;
 use vertebra_resp::config::{RespConfig, await_pending_python_token};
 use vertebra_resp::error::RespError;
 pub use vertebra_resp::pubsub::{
@@ -65,9 +66,17 @@ pub struct SyncValkeyListener {
 }
 
 impl SyncValkeyListener {
-    pub(crate) fn from_config(config: Arc<RespConfig>) -> Self {
+    #[must_use]
+    pub fn from_config(config: Arc<RespConfig>) -> Self {
         Self {
             core: RespListenerCore::new(config),
+        }
+    }
+
+    #[must_use]
+    pub fn from_engine(engine: Arc<RespEngine>) -> Self {
+        Self {
+            core: RespListenerCore::from_engine(engine),
         }
     }
 
@@ -205,9 +214,17 @@ pub struct AsyncValkeyListener {
 }
 
 impl AsyncValkeyListener {
-    pub(crate) fn from_config(config: Arc<RespConfig>) -> Self {
+    #[must_use]
+    pub fn from_config(config: Arc<RespConfig>) -> Self {
         Self {
             core: RespListenerCore::new(config),
+        }
+    }
+
+    #[must_use]
+    pub fn from_engine(engine: Arc<RespEngine>) -> Self {
+        Self {
+            core: RespListenerCore::from_engine(engine),
         }
     }
 

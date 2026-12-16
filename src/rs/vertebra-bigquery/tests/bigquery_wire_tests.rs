@@ -17,13 +17,14 @@ use _bigquery::client::{
     ArrowAppendPlan, BigQueryArrowCompression, BigQueryCellValue, BigQueryClient,
     BigQueryClientConfig, BigQueryError, BigQueryParamValue, BigQueryQueryOptions,
     BigQueryQueryParameter, BigQueryWriteMode, DEFAULT_BIGQUERY_STORAGE_ENDPOINT,
-    MAX_APPEND_ROWS_CHUNK_BYTES,
+    MAX_APPEND_ROWS_CHUNK_BYTES, parse_tls_profile,
 };
 use google_cloud_bigquery::client::Read;
 use google_cloud_bigquery::model;
 use google_cloud_gax::options::RequestOptions;
 use google_cloud_gax::response::Response as GaxResponse;
 use google_cloud_gax::streaming::ResponseStream;
+use vertebra_core::TlsProfile;
 use vertebra_db::arrow_shm::{ARROW_IPC_EOS_MARKER, ShmArrowFrameHeader};
 
 fn build_mock_arrow_ipc_stream(schema_payload: &[u8], batch_payloads: &[(&[u8], i64)]) -> Vec<u8> {
@@ -190,6 +191,7 @@ async fn test_bigquery_rest_fastpath_parameters_and_nested_row_decoding() {
         token_cache: None,
         pool_size: 2,
         ca_pem: None,
+        tls_profile: TlsProfile::Compatible,
     };
 
     let client = BigQueryClient::new(cfg).expect("client");
@@ -1023,4 +1025,211 @@ async fn bigquery_client_precomputes_routing_headers_and_endpoints() {
             .any(|(k, v)| k == "x-goog-user-project" && v == "billing-proj"),
         "missing x-goog-user-project header in {hdrs:?}"
     );
+}
+
+async fn spawn_tls_bigquery_rest_server(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> (
+    std::net::SocketAddr,
+    Vec<u8>,
+    tokio::sync::oneshot::Receiver<Result<Option<rustls::ProtocolVersion>, String>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+            .expect("self-signed cert");
+    let ca_pem = certified.cert.pem().into_bytes();
+    let cert_der = certified.cert.der().clone();
+    let key_der =
+        rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .expect("tls versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .expect("server config");
+    tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+
+    let task = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        match acceptor.accept(stream).await {
+            Ok(tls_stream) => {
+                let version = tls_stream.get_ref().1.protocol_version();
+                let _ = tx.send(Ok(version));
+                let io = TokioIo::new(tls_stream);
+                let svc = service_fn(move |req: Request<Incoming>| async move {
+                    let _ = req.into_body().collect().await;
+                    let resp_json = json!({
+                        "jobComplete": true,
+                        "schema": {"fields": [{"name": "n", "type": "INT64", "mode": "NULLABLE"}]},
+                        "rows": [{"f": [{"v": "7"}]}],
+                        "totalRows": "1"
+                    });
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(resp_json.to_string())))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(io, svc)
+                .await;
+            }
+            Err(err) => {
+                let _ = tx.send(Err(err.to_string()));
+            }
+        }
+    });
+
+    (addr, ca_pem, rx, task)
+}
+
+#[tokio::test]
+async fn test_tls_profile_strict_succeeds_on_tls13_and_rejects_tls12_and_http() {
+    let (addr, ca_pem, rx, task) = spawn_tls_bigquery_rest_server(&[&rustls::version::TLS13]).await;
+    let mut cfg = BigQueryClientConfig::new("p1");
+    assert_eq!(cfg.tls_profile, TlsProfile::Compatible);
+    cfg.rest_endpoint = format!("https://127.0.0.1:{}", addr.port());
+    cfg.ca_pem = Some(ca_pem);
+    cfg.tls_profile = TlsProfile::Strict;
+    cfg.auth_options.insert(
+        "access_token".to_string(),
+        "test-token-placeholder".to_string(),
+    );
+    let client = BigQueryClient::new(cfg).expect("strict TLS 1.3 client");
+    let res = client
+        .query("SELECT 7", &[], None)
+        .await
+        .expect("TLS 1.3 query succeeds");
+    assert_eq!(res.rows, vec![vec![BigQueryCellValue::Int64(7)]]);
+    assert_eq!(
+        rx.await
+            .expect("server handshake result")
+            .expect("TLS 1.3 handshake"),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    drop(client);
+    task.await.expect("server task");
+
+    let (addr12, ca_pem12, rx12, task12) =
+        spawn_tls_bigquery_rest_server(&[&rustls::version::TLS12]).await;
+    let mut strict_12_cfg = BigQueryClientConfig::new("p1");
+    strict_12_cfg.rest_endpoint = format!("https://127.0.0.1:{}", addr12.port());
+    strict_12_cfg.ca_pem = Some(ca_pem12.clone());
+    strict_12_cfg.tls_profile = TlsProfile::Strict;
+    strict_12_cfg.auth_options.insert(
+        "access_token".to_string(),
+        "test-token-placeholder".to_string(),
+    );
+    let strict_12_client = BigQueryClient::new(strict_12_cfg).expect("strict client builds");
+    let err = strict_12_client
+        .query("SELECT 7", &[], None)
+        .await
+        .expect_err("strict profile must reject TLS 1.2-only server");
+    assert!(
+        matches!(err, BigQueryError::Http(_)),
+        "expected BigQueryError::Http on TLS 1.2 rejection, got {err:?}"
+    );
+    assert!(
+        rx12.await.expect("server handshake result").is_err(),
+        "server should observe failed TLS 1.2 handshake under strict profile"
+    );
+    drop(strict_12_client);
+    task12.await.expect("server task");
+
+    let (addr12_compat, ca_pem12_compat, rx12_compat, task12_compat) =
+        spawn_tls_bigquery_rest_server(&[&rustls::version::TLS12]).await;
+    let mut compat_12_cfg = BigQueryClientConfig::new("p1");
+    compat_12_cfg.rest_endpoint = format!("https://127.0.0.1:{}", addr12_compat.port());
+    compat_12_cfg.ca_pem = Some(ca_pem12_compat);
+    compat_12_cfg.tls_profile = TlsProfile::Compatible;
+    compat_12_cfg.auth_options.insert(
+        "access_token".to_string(),
+        "test-token-placeholder".to_string(),
+    );
+    let compat_12_client = BigQueryClient::new(compat_12_cfg).expect("compatible client builds");
+    let compat_res = compat_12_client
+        .query("SELECT 7", &[], None)
+        .await
+        .expect("compatible profile accepts TLS 1.2");
+    assert_eq!(compat_res.rows, vec![vec![BigQueryCellValue::Int64(7)]]);
+    assert_eq!(
+        rx12_compat
+            .await
+            .expect("server handshake result")
+            .expect("TLS 1.2 handshake"),
+        Some(rustls::ProtocolVersion::TLSv1_2)
+    );
+    drop(compat_12_client);
+    task12_compat.await.expect("server task");
+
+    let mut http_rest_cfg = BigQueryClientConfig::new("p1");
+    http_rest_cfg.rest_endpoint = "http://127.0.0.1:8080".to_string();
+    http_rest_cfg.tls_profile = TlsProfile::Strict;
+    let err = match BigQueryClient::new(http_rest_cfg) {
+        Ok(_) => panic!("strict profile must reject http:// rest_endpoint"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, BigQueryError::InvalidArgument(ref msg) if msg.contains("strict")),
+        "unexpected error: {err:?}"
+    );
+
+    let mut http_storage_cfg = BigQueryClientConfig::new("p1");
+    http_storage_cfg.rest_endpoint = "https://bigquery.googleapis.com".to_string();
+    http_storage_cfg.storage_endpoint = "http://127.0.0.1:9090".to_string();
+    http_storage_cfg.tls_profile = TlsProfile::Strict;
+    let err = match BigQueryClient::new(http_storage_cfg) {
+        Ok(_) => panic!("strict profile must reject http:// storage_endpoint"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, BigQueryError::InvalidArgument(ref msg) if msg.contains("strict")),
+        "unexpected error: {err:?}"
+    );
+
+    let mut invalid_pem_strict_cfg = BigQueryClientConfig::new("p1");
+    invalid_pem_strict_cfg.tls_profile = TlsProfile::Strict;
+    invalid_pem_strict_cfg.ca_pem = Some(b"not-a-valid-pem-certificate".to_vec());
+    let err = match BigQueryClient::new(invalid_pem_strict_cfg) {
+        Ok(_) => panic!("strict profile must reject invalid ca_pem"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, BigQueryError::InvalidArgument(ref msg) if msg.contains("ca_pem")),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn test_parse_tls_profile_valid_and_invalid() {
+    assert_eq!(
+        parse_tls_profile("compatible").unwrap(),
+        TlsProfile::Compatible
+    );
+    assert_eq!(parse_tls_profile("Strict").unwrap(), TlsProfile::Strict);
+    assert_eq!(
+        parse_tls_profile("  STRICT \n").unwrap(),
+        TlsProfile::Strict
+    );
+
+    for raw in ["", "   ", "modern", "tls1.3", "strict-ish"] {
+        let err = parse_tls_profile(raw).expect_err("invalid tls_profile must fail");
+        assert!(
+            matches!(err, BigQueryError::InvalidArgument(ref msg) if msg.contains("compatible") && msg.contains("strict")),
+            "unexpected error for {raw:?}: {err:?}"
+        );
+    }
 }

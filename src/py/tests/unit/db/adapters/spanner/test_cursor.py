@@ -913,3 +913,41 @@ async def test_client_cursor_lazy_begin_commit_rollback_and_close_cleanup(
             assert len(tracked["rollback_requests"]) == rollbacks_before + 1
         finally:
             client.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("raise_exc", [False, True])
+async def test_async_cursor_context_manager_closes_and_propagates(raise_exc: bool) -> None:
+    """Verify AsyncSpannerCursor async context manager closes on exit and propagates exceptions."""
+    with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, _handler):
+        client = AsyncSpannerClient(
+            database="projects/p/instances/i/databases/d",
+            endpoint=endpoint,
+            admin_endpoint=admin_endpoint,
+        )
+        try:
+            cur: AsyncSpannerCursor | None = None
+            if raise_exc:
+                with pytest.raises(RuntimeError, match="boom"):
+                    async with client.cursor() as entered:
+                        cur = entered
+                        assert isinstance(cur, AsyncSpannerCursor)
+                        assert await cur.execute("SELECT 1 AS a, 'x' AS b") is cur
+                        assert await cur.fetchall() == [(1, "x")]
+                        msg = "boom"
+                        raise RuntimeError(msg)
+            else:
+                async with client.cursor() as entered:
+                    cur = entered
+                    assert isinstance(cur, AsyncSpannerCursor)
+                    assert await cur.execute("SELECT 1 AS a, 'x' AS b") is cur
+                    assert await cur.fetchall() == [(1, "x")]
+
+            assert cur is not None
+            with pytest.raises(InterfaceError):
+                await cur.execute("SELECT 1")
+            with pytest.raises(InterfaceError):
+                cur.fetchone()
+            await cur.close()
+        finally:
+            client.close()

@@ -2,6 +2,7 @@
 
 import asyncio
 import collections
+import contextlib
 import functools
 import hashlib
 import importlib
@@ -48,6 +49,7 @@ from vertebra.db.adapters.valkey import (
 )
 from vertebra.db.cloud import AZURE_REDIS_SCOPE, AzureEntraTokenProvider
 from vertebra.db.driver import RESP3Error as DriverRESP3Error
+from vertebra.db.driver.resp import BaseRESPConfig
 from vertebra.db.driver.resp import ClusterRedirect as SharedClusterRedirect
 from vertebra.db.driver.resp import RESP3Error as SharedRESP3Error
 from vertebra.extensions.litestar.store import MemoryStore
@@ -1902,3 +1904,536 @@ async def test_async_redis_notify_detach_reader_propagates_unexpected_errors() -
     source._loop = cast("Any", _FailingRemoveReaderLoop(TypeError("unexpected remove_reader bug")))
     with pytest.raises(TypeError, match="unexpected remove_reader bug"):
         await source.aclose()
+
+
+def _read_resp_array(conn: socket.socket, buf: bytearray) -> list[bytes] | None:
+    """Read and decode a single RESP multibulk array frame from a blocking TCP socket."""
+    while True:
+        newline_idx = buf.find(b"\r\n")
+        if newline_idx != -1:
+            header = bytes(buf[:newline_idx])
+            if not header.startswith(b"*"):
+                raise ValueError(f"Expected RESP array header, got {header!r}")
+            count = int(header[1:])
+            pos = newline_idx + 2
+            parts: list[bytes] = []
+            complete = True
+            for _ in range(count):
+                len_end = buf.find(b"\r\n", pos)
+                if len_end == -1:
+                    complete = False
+                    break
+                bulk_header = bytes(buf[pos:len_end])
+                if not bulk_header.startswith(b"$"):
+                    raise ValueError(f"Expected bulk string header, got {bulk_header!r}")
+                length = int(bulk_header[1:])
+                val_start = len_end + 2
+                val_end = val_start + length
+                if len(buf) < val_end + 2:
+                    complete = False
+                    break
+                parts.append(bytes(buf[val_start:val_end]))
+                pos = val_end + 2
+            if complete:
+                del buf[:pos]
+                return parts
+        chunk = conn.recv(4096)
+        if not chunk:
+            return None
+        buf.extend(chunk)
+
+
+@contextlib.contextmanager
+def _tcp_resp_server(on_client: Callable[[socket.socket, threading.Event], None]) -> Any:
+    """Run a threaded loopback TCP server invoking `on_client` per accepted socket."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    listener.settimeout(0.05)
+    port = int(listener.getsockname()[1])
+    stop_event = threading.Event()
+
+    def _serve() -> None:
+        workers: list[threading.Thread] = []
+        while not stop_event.is_set():
+            try:
+                conn, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            worker = threading.Thread(target=on_client, args=(conn, stop_event), daemon=True)
+            worker.start()
+            workers.append(worker)
+        for worker in workers:
+            worker.join(timeout=1.0)
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    try:
+        yield port
+    finally:
+        stop_event.set()
+        with contextlib.suppress(OSError):
+            listener.close()
+        thread.join(timeout=2.0)
+
+
+@contextlib.contextmanager
+def _sentinel_primary_server() -> Any:
+    """Run a local RESP primary socket server supporting HELLO, CLIENT, PING, ROLE, SET, and GET."""
+    values: dict[bytes, bytes] = {}
+    lock = threading.Lock()
+
+    def _handle_client(conn: socket.socket, stop_event: threading.Event) -> None:
+        conn.settimeout(1.0)
+        buf = bytearray()
+        try:
+            while not stop_event.is_set():
+                try:
+                    args = _read_resp_array(conn, buf)
+                except TimeoutError:
+                    continue
+                if args is None:
+                    break
+                cmd = args[0].decode("ascii", errors="replace").upper()
+                if cmd == "HELLO":
+                    conn.sendall(b"%2\r\n+server\r\n+redis\r\n+proto\r\n:3\r\n")
+                elif cmd == "CLIENT":
+                    if len(args) >= 2 and args[1].upper() == b"ID":
+                        conn.sendall(b":42\r\n")
+                    else:
+                        conn.sendall(b"+OK\r\n")
+                elif cmd == "SUBSCRIBE" and len(args) >= 2:
+                    channel = args[1]
+                    conn.sendall(
+                        b"*3\r\n$9\r\nsubscribe\r\n$"
+                        + str(len(channel)).encode("ascii")
+                        + b"\r\n"
+                        + channel
+                        + b"\r\n:1\r\n"
+                    )
+                elif cmd == "PING":
+                    conn.sendall(b"+PONG\r\n")
+                elif cmd == "ROLE":
+                    conn.sendall(b"*1\r\n$6\r\nmaster\r\n")
+                elif cmd == "SET" and len(args) >= 3:
+                    with lock:
+                        values[args[1]] = args[2]
+                    conn.sendall(b"+OK\r\n")
+                elif cmd == "GET" and len(args) >= 2:
+                    with lock:
+                        val = values.get(args[1])
+                    if val is None:
+                        conn.sendall(b"$-1\r\n")
+                    else:
+                        conn.sendall(b"$" + str(len(val)).encode("ascii") + b"\r\n" + val + b"\r\n")
+                else:
+                    conn.sendall(b"-ERR unknown command\r\n")
+        finally:
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    with _tcp_resp_server(_handle_client) as port:
+        yield port
+
+
+@contextlib.contextmanager
+def _sentinel_auth_server(
+    *,
+    primary_port: int,
+    expected_username: str | None,
+    expected_password: str,
+    master_name: str = "mymaster",
+) -> Any:
+    """Run a local RESP Sentinel socket server validating AUTH/HELLO credentials."""
+    seen_commands: list[list[bytes]] = []
+    lock = threading.Lock()
+
+    def _handle_client(conn: socket.socket, stop_event: threading.Event) -> None:
+        conn.settimeout(1.0)
+        buf = bytearray()
+        authenticated = False
+        try:
+            while not stop_event.is_set():
+                try:
+                    args = _read_resp_array(conn, buf)
+                except TimeoutError:
+                    continue
+                if args is None:
+                    break
+                with lock:
+                    seen_commands.append(args)
+                cmd = args[0].decode("ascii", errors="replace").upper()
+                if cmd == "HELLO":
+                    expected_user = (expected_username or "default").encode("utf-8")
+                    if (
+                        len(args) >= 5
+                        and args[2].upper() == b"AUTH"
+                        and args[3] == expected_user
+                        and args[4] == expected_password.encode("utf-8")
+                    ):
+                        authenticated = True
+                        conn.sendall(b"%2\r\n+server\r\n+redis\r\n+proto\r\n:3\r\n")
+                    else:
+                        conn.sendall(b"-WRONGPASS invalid username-password pair\r\n")
+                elif cmd == "AUTH":
+                    expected_args = (
+                        [b"AUTH", expected_username.encode("utf-8"), expected_password.encode("utf-8")]
+                        if expected_username
+                        else [b"AUTH", expected_password.encode("utf-8")]
+                    )
+                    if [args[0].upper(), *args[1:]] == expected_args:
+                        authenticated = True
+                        conn.sendall(b"+OK\r\n")
+                    else:
+                        conn.sendall(b"-WRONGPASS invalid username-password pair\r\n")
+                elif cmd == "SENTINEL":
+                    if not authenticated:
+                        conn.sendall(b"-NOAUTH Authentication required.\r\n")
+                    elif (
+                        len(args) >= 3
+                        and args[1].lower() == b"get-master-addr-by-name"
+                        and args[2] == master_name.encode()
+                    ):
+                        port_bytes = str(primary_port).encode("ascii")
+                        conn.sendall(
+                            b"*2\r\n$9\r\n127.0.0.1\r\n$"
+                            + str(len(port_bytes)).encode("ascii")
+                            + b"\r\n"
+                            + port_bytes
+                            + b"\r\n"
+                        )
+                    else:
+                        conn.sendall(b"$-1\r\n")
+                elif cmd == "PING":
+                    conn.sendall(b"+PONG\r\n")
+                else:
+                    conn.sendall(b"-ERR unsupported sentinel command\r\n")
+        finally:
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    with _tcp_resp_server(_handle_client) as port:
+        yield port, seen_commands
+
+
+@pytest.mark.parametrize("config_cls", [BaseRESPConfig, RedisConfig, ValkeyConfig])
+@pytest.mark.parametrize(
+    ("sentinel_username", "sentinel_password"),
+    [
+        (None, "test-token-placeholder"),
+        ("sentinel-user", "test-token-placeholder"),
+        ("", None),
+    ],
+    ids=["password-only", "acl-user-and-pass", "empty-user-unset"],
+)
+def test_resp_config_accepts_sentinel_credentials_and_redacts_repr(
+    config_cls: type[BaseRESPConfig],
+    sentinel_username: str | None,
+    sentinel_password: str | None,
+) -> None:
+    """BaseRESPConfig, RedisConfig, and ValkeyConfig accept Sentinel creds, fingerprint pool_key, and redact repr."""
+    scheme = "valkey" if config_cls is ValkeyConfig else "redis"
+    cfg = config_cls(
+        url=f"{scheme}://localhost:6379/0",
+        topology="sentinel",
+        sentinel_master_name="mymaster",
+        sentinel_username=sentinel_username,
+        sentinel_password=sentinel_password,
+    )
+    assert cfg.sentinel_username == sentinel_username
+    assert cfg.sentinel_password == sentinel_password
+    rendered = repr(cfg)
+    assert "test-token-placeholder" not in rendered
+
+    key = cfg.pool_key()
+    assert "test-token-placeholder" not in repr(key)
+    if sentinel_username or sentinel_password is not None:
+        assert key[-2:] == (sentinel_username or "", sentinel_password is not None)
+    else:
+        assert len(key) == 13
+
+
+@pytest.mark.parametrize("config_cls", [BaseRESPConfig, RedisConfig, ValkeyConfig])
+@pytest.mark.parametrize("sentinel_password", [None, ""])
+def test_resp_config_rejects_sentinel_username_without_password(
+    config_cls: type[BaseRESPConfig],
+    sentinel_password: str | None,
+) -> None:
+    """BaseRESPConfig, RedisConfig, and ValkeyConfig reject non-empty sentinel_username without sentinel_password."""
+    with pytest.raises(ImproperConfigurationError, match="sentinel_username requires sentinel_password"):
+        config_cls(
+            topology="sentinel",
+            sentinel_master_name="mymaster",
+            sentinel_username="sentinel-user",
+            sentinel_password=sentinel_password,
+        )
+
+
+@pytest.mark.parametrize("client_cls_name", ["SyncRedisClient", "AsyncRedisClient"])
+@pytest.mark.parametrize("sentinel_password", [None, ""])
+def test_native_redis_client_rejects_sentinel_username_without_password(
+    client_cls_name: str,
+    sentinel_password: str | None,
+) -> None:
+    """SyncRedisClient and AsyncRedisClient reject non-empty sentinel_username without sentinel_password."""
+    client_cls = getattr(native_redis, client_cls_name)
+    with pytest.raises(ImproperConfigurationError, match="sentinel_username requires sentinel_password"):
+        client_cls(
+            "redis://127.0.0.1:6379/0",
+            topology="sentinel",
+            sentinel_master_name="mymaster",
+            sentinel_nodes=[("127.0.0.1", 26379)],
+            sentinel_username="sentinel-user",
+            sentinel_password=sentinel_password,
+        )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("client_cls_name", ["SyncRedisClient", "AsyncRedisClient"])
+@pytest.mark.parametrize("protocol", [3, 2], ids=["resp3", "resp2"])
+@pytest.mark.parametrize(
+    ("sentinel_username", "sentinel_password"),
+    [
+        (None, "test-token-placeholder"),
+        ("sentinel-user", "test-token-placeholder"),
+    ],
+    ids=["password-only", "acl-user-and-pass"],
+)
+async def test_native_redis_client_authenticates_against_local_sentinel_socket(
+    resp3_server: "Resp3FakeServer",
+    client_cls_name: str,
+    protocol: int,
+    sentinel_username: str | None,
+    sentinel_password: str,
+) -> None:
+    """SyncRedisClient and AsyncRedisClient authenticate to Sentinel with forwarded credentials and reach primary."""
+    with _sentinel_auth_server(
+        primary_port=resp3_server.port,
+        expected_username=sentinel_username,
+        expected_password=sentinel_password,
+    ) as (sentinel_port, seen_commands):
+        client_cls = getattr(native_redis, client_cls_name)
+        client = client_cls(
+            "redis://127.0.0.1:6379/0",
+            protocol=protocol,
+            topology="sentinel",
+            sentinel_master_name="mymaster",
+            sentinel_nodes=[("127.0.0.1", sentinel_port)],
+            sentinel_username=sentinel_username,
+            sentinel_password=sentinel_password,
+        )
+        try:
+            if client_cls_name == "SyncRedisClient":
+                client.connect()
+                assert client.set("sentinel-auth-key", f"ok-{protocol}") is True
+                assert client.get("sentinel-auth-key") == f"ok-{protocol}".encode()
+            else:
+                await client.connect()
+                assert await client.set("sentinel-auth-key", f"ok-{protocol}") is True
+                assert await client.get("sentinel-auth-key") == f"ok-{protocol}".encode()
+        finally:
+            client.close()
+
+        assert any(cmd[0].upper() == b"SENTINEL" for cmd in seen_commands)
+        if protocol == 3:
+            expected_user = (sentinel_username or "default").encode("utf-8")
+            assert any(
+                cmd[0].upper() == b"HELLO"
+                and len(cmd) >= 5
+                and cmd[3] == expected_user
+                and cmd[4] == sentinel_password.encode("utf-8")
+                for cmd in seen_commands
+            )
+        else:
+            expected_auth = (
+                [b"AUTH", sentinel_username.encode("utf-8"), sentinel_password.encode("utf-8")]
+                if sentinel_username
+                else [b"AUTH", sentinel_password.encode("utf-8")]
+            )
+            assert any([cmd[0].upper(), *cmd[1:]] == expected_auth for cmd in seen_commands)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("client_cls_name", ["SyncRedisClient", "AsyncRedisClient"])
+async def test_native_redis_client_sentinel_wrong_password_fails(
+    resp3_server: "Resp3FakeServer",
+    client_cls_name: str,
+) -> None:
+    """SyncRedisClient and AsyncRedisClient fail Sentinel discovery when Sentinel rejects forwarded credentials."""
+    with _sentinel_auth_server(
+        primary_port=resp3_server.port,
+        expected_username="sentinel-user",
+        expected_password="test-token-placeholder",
+    ) as (sentinel_port, _seen_commands):
+        client_cls = getattr(native_redis, client_cls_name)
+        client = client_cls(
+            "redis://127.0.0.1:6379/0",
+            topology="sentinel",
+            sentinel_master_name="mymaster",
+            sentinel_nodes=[("127.0.0.1", sentinel_port)],
+            sentinel_username="sentinel-user",
+            sentinel_password="wrong-token-placeholder",
+        )
+        try:
+            with pytest.raises(DatabaseError, match="WRONGPASS"):
+                if client_cls_name == "SyncRedisClient":
+                    client.connect()
+                else:
+                    await client.connect()
+        finally:
+            client.close()
+
+
+@pytest.mark.parametrize("dialect", ["redis", "valkey"])
+def test_resp_adapters_forward_sentinel_credentials_to_native_configs(
+    dialect: Literal["redis", "valkey"],
+) -> None:
+    """build_redis_client_kwargs and _build_valkey_client_config forward sentinel_username and sentinel_password."""
+    if dialect == "redis":
+        cfg = RedisConfig(
+            url="redis://127.0.0.1:6379/0",
+            topology="sentinel",
+            sentinel_master_name="mymaster",
+            sentinel_nodes=(("127.0.0.1", 26379),),
+            sentinel_username="sentinel-user",
+            sentinel_password="test-token-placeholder",
+        )
+        kwargs = redis_core_mod.build_redis_client_kwargs(cfg)
+        assert kwargs["sentinel_username"] == "sentinel-user"
+        assert kwargs["sentinel_password"] == "test-token-placeholder"
+        return
+
+    valkey_cfg = ValkeyConfig(
+        url="valkey://127.0.0.1:6379/0",
+        topology="sentinel",
+        sentinel_master_name="mymaster",
+        sentinel_nodes=(("127.0.0.1", 26379),),
+        sentinel_username="sentinel-user",
+        sentinel_password="test-token-placeholder",
+    )
+    native_cfg = valkey_core_mod._build_valkey_client_config(native_valkey, valkey_cfg)
+    assert isinstance(native_cfg, native_valkey.ValkeyClientConfig)
+    assert native_cfg.sentinel_service_name == "mymaster"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("dialect", ["redis", "valkey"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("protocol", [3, 2], ids=["resp3", "resp2"])
+@pytest.mark.parametrize(
+    ("sentinel_username", "sentinel_password"),
+    [
+        (None, "test-token-placeholder"),
+        ("sentinel-user", "test-token-placeholder"),
+    ],
+    ids=["password-only", "acl-user-and-pass"],
+)
+async def test_resp_drivers_forward_sentinel_credentials_to_native_handshake(
+    dialect: Literal["redis", "valkey"],
+    mode: Literal["sync", "async"],
+    protocol: Literal[2, 3],
+    sentinel_username: str | None,
+    sentinel_password: str,
+) -> None:
+    """Sync and Async Redis/Valkey drivers pass Sentinel credentials into native Sentinel handshakes."""
+    with (
+        _sentinel_primary_server() as primary_port,
+        _sentinel_auth_server(
+            primary_port=primary_port,
+            expected_username=sentinel_username,
+            expected_password=sentinel_password,
+        ) as (sentinel_port, seen_commands),
+    ):
+        driver: SyncRedisDriver | AsyncRedisDriver | SyncValkeyDriver | AsyncValkeyDriver
+        if dialect == "redis":
+            redis_cfg = RedisConfig(
+                url="redis://127.0.0.1:6379/0",
+                protocol=protocol,
+                topology="sentinel",
+                sentinel_master_name="mymaster",
+                sentinel_nodes=(("127.0.0.1", sentinel_port),),
+                sentinel_username=sentinel_username,
+                sentinel_password=sentinel_password,
+            )
+            driver = SyncRedisDriver(redis_cfg) if mode == "sync" else AsyncRedisDriver(redis_cfg)
+        else:
+            valkey_cfg = ValkeyConfig(
+                url="valkey://127.0.0.1:6379/0",
+                protocol=protocol,
+                topology="sentinel",
+                sentinel_master_name="mymaster",
+                sentinel_nodes=(("127.0.0.1", sentinel_port),),
+                sentinel_username=sentinel_username,
+                sentinel_password=sentinel_password,
+            )
+            driver = SyncValkeyDriver(valkey_cfg) if mode == "sync" else AsyncValkeyDriver(valkey_cfg)
+
+        key = f"sentinel-driver-{dialect}-{mode}-{protocol}"
+        try:
+            await settle(mode, driver.set(key, b"sentinel-ok"))
+            assert await settle(mode, driver.get(key)) == b"sentinel-ok"
+        finally:
+            await settle(mode, driver.close())
+
+        assert any(cmd[0].upper() == b"SENTINEL" for cmd in seen_commands)
+        if protocol == 3:
+            expected_user = (sentinel_username or "default").encode("utf-8")
+            assert any(
+                cmd[0].upper() == b"HELLO"
+                and len(cmd) >= 5
+                and cmd[3] == expected_user
+                and cmd[4] == sentinel_password.encode("utf-8")
+                for cmd in seen_commands
+            )
+        else:
+            expected_auth = (
+                [b"AUTH", sentinel_username.encode("utf-8"), sentinel_password.encode("utf-8")]
+                if sentinel_username
+                else [b"AUTH", sentinel_password.encode("utf-8")]
+            )
+            assert any([cmd[0].upper(), *cmd[1:]] == expected_auth for cmd in seen_commands)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("dialect", ["redis", "valkey"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_resp_drivers_sentinel_wrong_password_fails(
+    resp3_server: "Resp3FakeServer",
+    dialect: Literal["redis", "valkey"],
+    mode: Literal["sync", "async"],
+) -> None:
+    """Sync and Async Redis/Valkey drivers surface WRONGPASS when Sentinel rejects forwarded credentials."""
+    with _sentinel_auth_server(
+        primary_port=resp3_server.port,
+        expected_username="sentinel-user",
+        expected_password="test-token-placeholder",
+    ) as (sentinel_port, _seen_commands):
+        driver: SyncRedisDriver | AsyncRedisDriver | SyncValkeyDriver | AsyncValkeyDriver
+        if dialect == "redis":
+            redis_cfg = RedisConfig(
+                url="redis://127.0.0.1:6379/0",
+                topology="sentinel",
+                sentinel_master_name="mymaster",
+                sentinel_nodes=(("127.0.0.1", sentinel_port),),
+                sentinel_username="sentinel-user",
+                sentinel_password="wrong-token-placeholder",
+            )
+            driver = SyncRedisDriver(redis_cfg) if mode == "sync" else AsyncRedisDriver(redis_cfg)
+        else:
+            valkey_cfg = ValkeyConfig(
+                url="valkey://127.0.0.1:6379/0",
+                topology="sentinel",
+                sentinel_master_name="mymaster",
+                sentinel_nodes=(("127.0.0.1", sentinel_port),),
+                sentinel_username="sentinel-user",
+                sentinel_password="wrong-token-placeholder",
+            )
+            driver = SyncValkeyDriver(valkey_cfg) if mode == "sync" else AsyncValkeyDriver(valkey_cfg)
+
+        try:
+            with pytest.raises(DatabaseError, match="WRONGPASS"):
+                await settle(mode, driver.get("sentinel-wrong-pass"))
+        finally:
+            await settle(mode, driver.close())
