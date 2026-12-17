@@ -2,9 +2,7 @@
 
 import os
 import platform
-import socket
-import struct
-from collections.abc import Generator, Iterator, Mapping
+from collections.abc import Generator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -22,23 +20,20 @@ from vertebra.db.adapters.redis import RedisConfig, SyncRedisDriver
 from vertebra.db.adapters.sybase import SybaseConfig
 from vertebra.db.adapters.valkey import SyncValkeyDriver, ValkeyConfig
 from vertebra.extensions.sqlspec import OracleAsyncConfig, PostgresAsyncConfig
-from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import import_optional
-from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
-    from pytest_databases._service import DockerService
     from pytest_databases.docker.db2 import Db2Service
     from pytest_databases.docker.mariadb import MariaDBService
     from pytest_databases.docker.mongodb import MongoDBService
     from pytest_databases.docker.mssql import MSSQLService
-    from pytest_databases.docker.mysql import MySQLService
+    from pytest_databases.docker.mysql import MySQLReplicationService, MySQLService
     from pytest_databases.docker.oracle import OracleService
-    from pytest_databases.docker.postgres import PostgresService
+    from pytest_databases.docker.pgbouncer import PgBouncerService
+    from pytest_databases.docker.postgres import PostgresReplicationService, PostgresService
     from pytest_databases.docker.redis import RedisService
     from pytest_databases.docker.sybase import SybaseService
     from pytest_databases.docker.valkey import ValkeyService
-    from pytest_databases.types import PostgresServiceProtocol, PostgresXdistIsolationLevel, ServiceContainer
+    from pytest_databases.types import PostgresServiceProtocol, PostgresXdistIsolationLevel
 
 _ZERO_SKIP_ENV = "VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS"
 _INTEGRATION_ROOT = Path(__file__).resolve().parent
@@ -181,19 +176,14 @@ def pytest_terminal_summary(terminalreporter: Any, exitstatus: int, config: pyte
 
 
 @pytest.fixture(scope="session")
-def postgres_command() -> list[str]:
-    """Run ephemeral test PostgreSQL containers with non-durable settings for faster DDL and inserts."""
-    return [
-        "postgres",
-        "-c",
-        "fsync=off",
-        "-c",
-        "synchronous_commit=off",
-        "-c",
-        "full_page_writes=off",
-        "-c",
-        "checkpoint_timeout=1h",
-    ]
+def postgres_gucs() -> dict[str, str]:
+    """Run ephemeral test PostgreSQL containers with non-durable GUCs for faster DDL and inserts."""
+    return {
+        "fsync": "off",
+        "synchronous_commit": "off",
+        "full_page_writes": "off",
+        "checkpoint_timeout": "1h",
+    }
 
 
 @pytest.fixture(scope="session")
@@ -245,179 +235,74 @@ def vtb_postgres_18_config(postgres_18_service: "PostgresService") -> PostgreSQL
 
 
 @pytest.fixture
-def vtb_pgvector_config(pgvector_18_service: "PostgresService") -> PostgreSQLConfig:
-    """Return a PostgreSQLConfig wired to the pgvector PostgreSQL 18 container."""
-    return _postgres_config_from_service(pgvector_18_service)
+def vtb_postgres_19_config(postgres_19_service: "PostgresService") -> PostgreSQLConfig:
+    """Return a PostgreSQLConfig wired to PostgreSQL 19."""
+    return _postgres_config_from_service(postgres_19_service)
 
 
-@pytest.fixture(scope="session")
-def vtb_postgres_logical_config(
-    docker_service: "DockerService",
-    postgres_host: str,
-    postgres_user: str,
-    postgres_password: str,
-) -> Iterator[PostgreSQLConfig]:
-    """Start a PostgreSQL 18 container configured with ``wal_level=logical`` for live CDC tests."""
-    pg_helpers = import_optional("pytest_databases.docker.postgres")
-    net_helpers = import_optional("pytest_databases.helpers")
-    if pg_helpers is None or net_helpers is None:
-        msg = "pytest-databases PostgreSQL helpers are required for Docker logical replication tests"
-        raise ImproperConfigurationError(msg)
-    exec_psql = pg_helpers.exec_psql
-    tcp_port_open = net_helpers.tcp_port_open
-    validate_identifier(postgres_user, "postgres_user", allow_dots=False)
-    image = os.environ.get("VERTEBRA_CONFORMANCE_POSTGRES_LOGICAL_IMAGE", "postgres:18")
-    database = "vertebra_logical"
-
-    def _ready(service: "ServiceContainer") -> bool:
-        exit_code, output = exec_psql(
-            service.container,
-            user=postgres_user,
-            password=postgres_password,
-            database="postgres",
-            sql="SHOW wal_level",
-            tuples_only=True,
-        )
-        return (
-            exit_code == 0
-            and output.decode("utf-8", errors="ignore").strip() == "logical"
-            and bool(tcp_port_open(service.host, service.port))
-        )
-
-    with docker_service.run(
-        image=image,
-        container_port=5432,
-        name="postgres_logical",
-        container_host=postgres_host,
-        command=[
-            "postgres",
-            "-c",
-            "wal_level=logical",
-            "-c",
-            "max_replication_slots=8",
-            "-c",
-            "max_wal_senders=8",
-            "-c",
-            "fsync=off",
-            "-c",
-            "synchronous_commit=off",
-            "-c",
-            "full_page_writes=off",
-            "-c",
-            "checkpoint_timeout=1h",
-        ],
-        env={
-            "POSTGRES_USER": postgres_user,
-            "POSTGRES_PASSWORD": postgres_password,
-            "POSTGRES_DB": database,
-        },
-        check=_ready,
-        timeout=60,
-        pause=0.5,
-    ) as service:
-        dsn = (
-            f"postgresql://{postgres_user}:{postgres_password}@{service.host}:{service.port}/{database}?sslmode=disable"
-        )
-        yield PostgreSQLConfig(dsn=dsn)
+@pytest.fixture
+def vtb_pgvector_config(pgvector_service: "PostgresService") -> PostgreSQLConfig:
+    """Return a PostgreSQLConfig wired to the default pgvector PostgreSQL container."""
+    return _postgres_config_from_service(pgvector_service)
 
 
-def _container_bridge_host_and_port(service: "PostgresService") -> tuple[str, int]:
-    """Resolve an internal container bridge address when available, else host and port."""
-    container = getattr(service, "container", None)
-    attrs = getattr(container, "attrs", None)
-    if isinstance(attrs, Mapping):
-        net = attrs.get("NetworkSettings")
-        if isinstance(net, Mapping):
-            ip_addr = net.get("IPAddress")
-            if isinstance(ip_addr, str) and ip_addr:
-                return ip_addr, 5432
-            networks = net.get("Networks")
-            if isinstance(networks, Mapping):
-                for entry in networks.values():
-                    if isinstance(entry, Mapping):
-                        net_ip = entry.get("IPAddress")
-                        if isinstance(net_ip, str) and net_ip:
-                            return net_ip, 5432
-    return service.host, int(service.port)
+@pytest.fixture
+def vtb_postgres_logical_config(postgres_logical_service: "PostgresService") -> PostgreSQLConfig:
+    """Return a PostgreSQLConfig wired to the pytest-databases logical replication PostgreSQL service."""
+    dsn = (
+        f"postgresql://{postgres_logical_service.user}:{postgres_logical_service.password}"
+        f"@{postgres_logical_service.host}:{postgres_logical_service.port}"
+        f"/{postgres_logical_service.database}?sslmode=disable"
+    )
+    return PostgreSQLConfig(dsn=dsn)
 
 
-def _run_pgbouncer_service(
+@pytest.fixture
+def vtb_postgres_replication_configs(
+    postgres_replication_service: "PostgresReplicationService",
+) -> tuple[PostgreSQLConfig, PostgreSQLConfig]:
+    """Return ``(primary, replica)`` PostgreSQL configs wired to ``postgres_replication_service``."""
+    return (
+        _postgres_config_from_service(postgres_replication_service.primary),
+        _postgres_config_from_service(postgres_replication_service.replica),
+    )
+
+
+def _pgbouncer_config_pair_from_service(
+    service: "PgBouncerService",
     pool_mode: PoolerMode,
-    docker_service: "DockerService",
-    postgres_18_service: "PostgresService",
-) -> Iterator[tuple[PostgreSQLConfig, PostgreSQLConfig]]:
-    """Start a PgBouncer container in the requested mode fronting ``postgres_18_service``."""
-    net_helpers = import_optional("pytest_databases.helpers")
-    if net_helpers is None:
-        msg = "pytest-databases helpers are required for Docker PgBouncer tests"
-        raise ImproperConfigurationError(msg)
-    tcp_port_open = net_helpers.tcp_port_open
-    image = os.environ.get("VERTEBRA_CONFORMANCE_PGBOUNCER_IMAGE", "edoburu/pgbouncer:v1.26.0-p0")
-    direct_config = _postgres_config_from_service(postgres_18_service)
-    pg_host, pg_port = _container_bridge_host_and_port(postgres_18_service)
-
-    def _pgbouncer_ready(service: "ServiceContainer") -> bool:
-        if not tcp_port_open(service.host, service.port):
-            return False
-        try:
-            with socket.create_connection((service.host, int(service.port)), timeout=1.0) as sock:
-                sock.settimeout(1.0)
-                sock.sendall(struct.pack("!II", 8, 80877103))
-                return sock.recv(1) in (b"N", b"S")
-        except OSError:
-            return False
-
-    with docker_service.run(
-        image=image,
-        container_port=5432,
-        name=f"pgbouncer_{pool_mode}",
-        env={
-            "DB_HOST": pg_host,
-            "DB_PORT": str(pg_port),
-            "DB_USER": postgres_18_service.user,
-            "DB_PASSWORD": postgres_18_service.password,
-            "DB_NAME": postgres_18_service.database,
-            "AUTH_TYPE": "plain",
-            "POOL_MODE": pool_mode,
-            "LISTEN_PORT": "5432",
-            "MAX_CLIENT_CONN": "64",
-            "DEFAULT_POOL_SIZE": "16",
-        },
-        check=_pgbouncer_ready,
-        timeout=45,
-        pause=0.5,
-    ) as service:
-        pooler_dsn = (
-            f"postgresql://{postgres_18_service.user}:{postgres_18_service.password}"
-            f"@{service.host}:{service.port}/{postgres_18_service.database}?sslmode=disable"
-        )
-        yield (
-            PostgreSQLConfig(
-                dsn=pooler_dsn,
-                direct_dsn=direct_config.dsn,
-                pooler_mode=pool_mode,
-                pgbouncer=pool_mode == "transaction",
-            ),
-            direct_config,
-        )
+) -> tuple[PostgreSQLConfig, PostgreSQLConfig]:
+    """Build pooled and direct PostgreSQL configs from a ``pytest-databases`` PgBouncer service."""
+    direct_config = _postgres_config_from_service(service.upstream)
+    pooler_dsn = (
+        f"postgresql://{service.user}:{service.password}"
+        f"@{service.host}:{service.port}/{service.database}?sslmode=disable"
+    )
+    return (
+        PostgreSQLConfig(
+            dsn=pooler_dsn,
+            direct_dsn=direct_config.dsn,
+            pooler_mode=pool_mode,
+            pgbouncer=pool_mode == "transaction",
+        ),
+        direct_config,
+    )
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def vtb_pgbouncer_transaction_config(
-    docker_service: "DockerService",
-    postgres_18_service: "PostgresService",
-) -> Iterator[tuple[PostgreSQLConfig, PostgreSQLConfig]]:
-    """Start a PgBouncer transaction-pooling container fronting ``postgres_18_service``."""
-    yield from _run_pgbouncer_service("transaction", docker_service, postgres_18_service)
+    pgbouncer_transaction_service: "PgBouncerService",
+) -> tuple[PostgreSQLConfig, PostgreSQLConfig]:
+    """Return pooled and direct PostgreSQL configs wired to ``pgbouncer_transaction_service``."""
+    return _pgbouncer_config_pair_from_service(pgbouncer_transaction_service, "transaction")
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def vtb_pgbouncer_statement_config(
-    docker_service: "DockerService",
-    postgres_18_service: "PostgresService",
-) -> Iterator[tuple[PostgreSQLConfig, PostgreSQLConfig]]:
-    """Start a PgBouncer statement-pooling container fronting ``postgres_18_service``."""
-    yield from _run_pgbouncer_service("statement", docker_service, postgres_18_service)
+    pgbouncer_statement_service: "PgBouncerService",
+) -> tuple[PostgreSQLConfig, PostgreSQLConfig]:
+    """Return pooled and direct PostgreSQL configs wired to ``pgbouncer_statement_service``."""
+    return _pgbouncer_config_pair_from_service(pgbouncer_statement_service, "statement")
 
 
 @pytest.fixture
@@ -426,14 +311,27 @@ def vtb_postgres_driver(vtb_postgres_config: PostgreSQLConfig) -> SyncPostgreSQL
     return SyncPostgreSQLDriver(vtb_postgres_config)
 
 
+def _mysql_config_from_service(service: "MySQLService | MariaDBService") -> MySQLConfig:
+    """Build a ``MySQLConfig`` from a ``pytest-databases`` MySQL or MariaDB service."""
+    return MySQLConfig.from_url(f"mysql://{service.user}:{service.password}@{service.host}:{service.port}/{service.db}")
+
+
 @pytest.fixture
 def vtb_mysql_config(request: pytest.FixtureRequest) -> MySQLConfig:
     """Return a MySQLConfig wired to the version-selected pytest-databases MySQLService container."""
     fixture_name = ServiceVersionMatrix.fixture_name("mysql", os.environ)
     mysql_service: MySQLService = request.getfixturevalue(fixture_name)
-    return MySQLConfig.from_url(
-        f"mysql://{mysql_service.user}:{mysql_service.password}"
-        f"@{mysql_service.host}:{mysql_service.port}/{mysql_service.db}"
+    return _mysql_config_from_service(mysql_service)
+
+
+@pytest.fixture
+def vtb_mysql_replication_configs(
+    mysql_replication_service: "MySQLReplicationService",
+) -> tuple[MySQLConfig, MySQLConfig]:
+    """Return ``(primary, replica)`` MySQL configs wired to ``mysql_replication_service``."""
+    return (
+        _mysql_config_from_service(mysql_replication_service.primary),
+        _mysql_config_from_service(mysql_replication_service.replica),
     )
 
 
@@ -448,10 +346,7 @@ def vtb_mariadb_config(request: pytest.FixtureRequest) -> MySQLConfig:
     """Return a MySQLConfig wired to the version-selected pytest-databases MariaDBService container."""
     fixture_name = ServiceVersionMatrix.fixture_name("mariadb", os.environ)
     mariadb_service: MariaDBService = request.getfixturevalue(fixture_name)
-    return MySQLConfig.from_url(
-        f"mysql://{mariadb_service.user}:{mariadb_service.password}"
-        f"@{mariadb_service.host}:{mariadb_service.port}/{mariadb_service.db}"
-    )
+    return _mysql_config_from_service(mariadb_service)
 
 
 @pytest.fixture(scope="session")
@@ -462,12 +357,6 @@ def oracle_26ai_image() -> str:
         or os.environ.get("ORACLE_26AI_IMAGE", "").strip()
         or "ghcr.io/gvenzl/oracle-free:23-slim-faststart"
     )
-
-
-@pytest.fixture(scope="session")
-def oracle_23ai_image(oracle_26ai_image: str) -> str:
-    """Align ``oracle_23ai_image`` with ``oracle_26ai_image`` across pytest-databases versions."""
-    return oracle_26ai_image
 
 
 @pytest.fixture

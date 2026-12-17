@@ -153,6 +153,7 @@ class ServiceVersionMatrix:
             "8.4": "mysql_84_service",
             "9.6": "mysql_96_service",
             "9.7": "mysql_97_service",
+            "26.10": "mysql_2610_service",
         },
         "mariadb": {
             "11.3": "mariadb_113_service",
@@ -161,6 +162,7 @@ class ServiceVersionMatrix:
             "12.2": "mariadb_122_service",
             "12.3": "mariadb_123_service",
             "13.0": "mariadb_130_service",
+            "13.1": "mariadb_131_service",
         },
         "mssql": {
             "2022": "mssql_2022_service",

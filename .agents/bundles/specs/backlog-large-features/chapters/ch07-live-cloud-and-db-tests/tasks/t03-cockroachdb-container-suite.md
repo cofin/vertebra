@@ -12,8 +12,8 @@ verification_strategy: integration_acceptance
 depends_on:
   - "ch07:t01"
 read_set:
-  - "src/py/tests/integration/conftest.py:29-46"
-  - "src/py/tests/integration/conftest.py:565-581"
+  - "src/py/tests/integration/conftest.py:24-40"
+  - "src/py/tests/integration/conftest.py:455-472"
   - "src/py/vertebra/db/adapters/postgres/config.py:100-125"
   - "src/py/tests/integration/db/test_postgres_command_deadlines.py:16-50"
 files:
@@ -56,7 +56,7 @@ Scope boundaries:
 
 ## Bounded Read Manifest
 
-- `src/py/tests/integration/conftest.py:29-46`, `565-581` — `TYPE_CHECKING` imports and tail fixture pattern [^integration-conftest]
+- `src/py/tests/integration/conftest.py:24-40`, `455-472` — `TYPE_CHECKING` imports and tail fixture pattern [^integration-conftest]
 - `src/py/vertebra/db/adapters/postgres/config.py:100-125` — `cockroach_cluster` validation and DSN handling [^pg-config]
 - `src/py/tests/integration/db/test_postgres_command_deadlines.py:16-50` — `driver_engine` marker and Docker fixture error-handling pattern
 

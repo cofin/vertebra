@@ -247,7 +247,7 @@ async def test_live_postgres_wire_projection(request: pytest.FixtureRequest, mod
         doc: msgspec.Raw
         id: uuid.UUID
 
-    config = _live_postgres_config(request, _POSTGRES_DSN_ENV, "vtb_postgres_18_config")
+    config = _live_postgres_config(request, _POSTGRES_DSN_ENV, "vtb_postgres_config")
     driver = (SyncPostgreSQLDriver if mode == "sync" else AsyncPostgreSQLDriver)(config)
     key = uuid.uuid4()
     doc = {"nested": [True, None, 3]}

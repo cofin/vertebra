@@ -169,7 +169,7 @@ jobs:
 
           run_postgres = all_dbs or os.environ["F_DB_PG"] == "true"
           run_oracle = all_dbs or os.environ["F_DB_ORACLE"] == "true"
-          pg_matrix = ["14", "18"] if (is_main or run_full) else ["18"]
+          pg_matrix = ["14", "19"] if (is_main or run_full) else ["19"]
 
           db_rows = []
           if all_dbs or os.environ["F_DB_DS"] == "true":
@@ -868,13 +868,13 @@ jobs:
           VERTEBRA_CONFORMANCE_ENGINES: postgres
           VERTEBRA_CONFORMANCE_POSTGRES_VERSION: ${{ matrix.pg_version }}
         run: uv run --no-sync pytest src/py/tests/integration/db/test_driver_conformance.py -v
-      - name: Run live replication, feature, deadline, queue, and pool-sharing suites (PG18)
-        if: matrix.pg_version == '18'
+      - name: Run live replication, feature, deadline, queue, and pool-sharing suites (PG19)
+        if: matrix.pg_version == '19'
         env:
           VERTEBRA_CONFORMANCE_DOCKER: "1"
           VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS: "1"
           VERTEBRA_CONFORMANCE_ENGINES: postgres
-          VERTEBRA_CONFORMANCE_POSTGRES_VERSION: "18"
+          VERTEBRA_CONFORMANCE_POSTGRES_VERSION: "19"
         run: uv run --no-sync pytest src/py/tests/integration/db/test_postgres_replication_live.py src/py/tests/integration/db/test_postgres_native_features_live.py src/py/tests/integration/db/test_postgres_command_deadlines.py src/py/tests/integration/db/test_postgres_queue_live.py src/py/tests/integration/extensions/test_multiprocess_pool_sharing.py -k "postgres or not docker" -v
 
   test-db-conformance:
