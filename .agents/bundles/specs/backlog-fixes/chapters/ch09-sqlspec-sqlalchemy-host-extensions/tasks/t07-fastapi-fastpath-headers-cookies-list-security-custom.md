@@ -6,7 +6,7 @@ title: "Expand FastAPI fast path for headers, cookies, list queries, security de
 description: "Compile Header, Cookie, and repeated/list Query extractors, FastAPI security dependencies (including SecurityScopes), and custom route handler wrappers on DirectRouteDispatcher and CompiledDependantPlan."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -30,7 +30,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e6d18d3b0
 sources:
   - id: fastapi-fastpath
     resource: "repo:src/py/vertebra/extensions/fastapi/fastpath.py::DirectRouteDispatcher"
@@ -40,6 +40,8 @@ tags:
   - fastpath
   - dependencies
   - security
+completed_at: 2026-12-17T00:18:27Z
+blocked_reason: null
 ---
 
 # Task ch09:t07 — Expand FastAPI fast path for headers, cookies, list queries, security deps, and custom handlers (#504)
@@ -95,3 +97,6 @@ uv run --no-sync ruff check src/py/vertebra/extensions/fastapi/dependencies.py s
 ## Notes & Discoveries
 
 - Verified against `.agents/bundles/knowledge/domains/framework/framework-extension-limitations.md` and `src/py/tests/unit/extensions/fastapi/test_plugin.py:1297-1372` (`ch12` updates limitation docs afterward).
+- FastAPI 0.168.0 `get_request_handler` asserts `fastapi_middleware_astack`, `fastapi_inner_astack`, and `fastapi_function_astack` exist in `request.scope` and uses `Dependant.http_connection_param_name` (rather than `request_param_name`) for `HTTPBearer`/`APIKeyHeader`/`OAuth2PasswordBearer`; `Dependant` also omits `cache_key`, so dependency cache keys include sorted deduplicated OAuth scopes.
+- Custom `APIRoute` handler wrappers (`compiled.custom_route_handler`) inject missing `fastapi_*_astack` contexts around `handler(request)` and resolve `dependency_overrides` through the route's `dependency_overrides_provider` (`app`), not an external `dependency_overrides` dict passed solely to `dispatch_handler_direct`.
+- Scoped `ruff check`, `ruff format --check`, `mypy`, `pyright`, and `pytest src/py/tests/unit/extensions/fastapi/test_plugin.py` (116 passed) ran cleanly after final code edits; repo-wide `make lint` was skipped to avoid touching concurrent `ch09` worker edits in the shared workspace.

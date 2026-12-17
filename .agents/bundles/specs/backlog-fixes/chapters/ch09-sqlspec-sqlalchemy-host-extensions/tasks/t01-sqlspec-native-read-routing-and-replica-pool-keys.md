@@ -6,7 +6,7 @@ title: "Add read routing and replica pool keys in native SQLSpecPlugin (#500)"
 description: "Add replica_pool_key registration/lifespan handling, configurable read/write routing helpers, and sticky-primary-after-write semantics to vertebra.extensions.sqlspec.native.SQLSpecPlugin."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e6d18d3b0
 sources:
   - id: sqlspec-native
     resource: "repo:src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin"
@@ -39,6 +39,8 @@ tags:
   - read-routing
   - replicas
   - di
+completed_at: 2026-12-17T00:13:24Z
+blocked_reason: null
 ---
 
 # Task ch09:t01 — Add read routing and replica pool keys in native SQLSpecPlugin (#500)
@@ -76,7 +78,7 @@ Add read-replica pool key registration (`replica_pool_key`) and opt-in request-s
 
 - `_validate_multi_config` must reject duplicate `replica_pool_key` values across configs with `ImproperConfigurationError` naming `replica_pool_key` and `bind_key`.
 - When `binding.config` has no replicas (`has_replicas is False`) or `supports_pooling is False` (`NoPool*Config`), `replica_pool_key` falls back cleanly to `state.get(binding.pool_key)` (`None` for no-pool configs) and `provide_replica_session` / `provide_routing_session` fall back to primary without committing replica-only sessions.
-- With routing off, `SQLSpecPlugin.on_app_init(AppConfig())` leaves `config.middleware`, `config.before_send`, and `config.after_exception` empty and does not register `"db_routing"`, keeping `test_plugin_registers_no_app_hooks_and_holds_no_lock` and `test_native_sqlspec_plugin.py:678` passing.
+- With routing off, `SQLSpecPlugin.on_app_init(AppConfig())` leaves `config.middleware`, `config.before_send`, and `config.after_exception` empty and does not register `"db_routing"`, keeping `test_plugin_registers_no_app_hooks_and_holds_no_lock` and `src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py:678` passing.
 - Keep `litestar` and `sqlspec.extensions.litestar` absent from `native.py` imports so the existing Litestar isolation test continues passing.
 
 ## Public-Seam Test Blueprint

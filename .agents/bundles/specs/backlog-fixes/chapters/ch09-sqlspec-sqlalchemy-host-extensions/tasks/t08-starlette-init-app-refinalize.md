@@ -6,7 +6,7 @@ title: "Re-finalize Starlette routes and middleware on VertebraPlugin.init_app (
 description: "Update Starlette VertebraPlugin.init_app so repeated invocations re-finalize compiled routes, fastpath dispatcher, and offload plan without duplicating middleware or mounted routes."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on: []
@@ -23,7 +23,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e6d18d3b0
 sources:
   - id: starlette-plugin
     resource: "repo:src/py/vertebra/extensions/starlette/plugin.py::VertebraPlugin"
@@ -32,6 +32,8 @@ tags:
   - starlette
   - plugin
   - fastpath
+completed_at: 2026-12-17T00:09:04Z
+blocked_reason: null
 ---
 
 # Task ch09:t08 — Re-finalize Starlette routes and middleware on VertebraPlugin.init_app (#505)

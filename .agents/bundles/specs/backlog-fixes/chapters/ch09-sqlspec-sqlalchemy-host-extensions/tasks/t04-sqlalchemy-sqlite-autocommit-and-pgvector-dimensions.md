@@ -6,7 +6,7 @@ title: "Support AUTOCOMMIT on SQLite dialect and preserve PgVector dimensions (#
 description: "Add AUTOCOMMIT isolation-level support on SyncSQLiteDialect/AsyncSQLiteDialect and implement adapt() on slotted PgVector (and sibling slotted vector types) so SQLAlchemy type adaptation preserves dimensions."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on: []
@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e6d18d3b0
 sources:
   - id: sa-sqlite
     resource: "repo:src/py/vertebra/extensions/sqlalchemy/dialects/sqlite.py::_SQLiteDialectMixin"
@@ -40,6 +40,8 @@ tags:
   - sqlalchemy
   - sqlite
   - pgvector
+completed_at: 2026-12-17T00:13:46Z
+blocked_reason: null
 ---
 
 # Task ch09:t04 — Support AUTOCOMMIT on SQLite dialect and preserve PgVector dimensions (#502)

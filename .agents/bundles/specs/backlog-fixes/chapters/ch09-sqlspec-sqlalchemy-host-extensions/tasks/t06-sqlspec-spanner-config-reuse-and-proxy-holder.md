@@ -6,7 +6,7 @@ title: "Stop Spanner session StatementConfig churn and strip proxy cache holders
 description: "Align Spanner dialect once at config creation so SpannerSyncDriver/SpannerAsyncDriver reuse StatementConfig across sessions, and copy driver_features minus _statement_cache_holder in Proxy*Config."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -35,7 +35,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e6d18d3b0
 sources:
   - id: sqlspec-spanner-driver
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/spanner/driver.py::SpannerSyncDriver"
@@ -48,6 +48,8 @@ tags:
   - spanner
   - proxy
   - cache-holder
+completed_at: 2026-12-17T00:38:11Z
+blocked_reason: null
 ---
 
 # Task ch09:t06 — Stop Spanner session StatementConfig churn and strip proxy cache holders (#503 part 2)

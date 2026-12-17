@@ -6,7 +6,7 @@ title: "Enforce proxy vs native driver parity and add side-by-side tests (#501 p
 description: "Update ProxySyncDriver, ProxyAsyncDriver, and proxy/_common.py to match native SQLSpec driver row shapes, metadata, Arrow results, rowcounts, and exceptions, with side-by-side parity tests."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: e6d18d3b0
 sources:
   - id: sqlspec-proxy
     resource: "repo:src/py/vertebra/extensions/sqlspec/proxy/_sync.py::ProxySyncDriver"
@@ -39,6 +39,8 @@ tags:
   - sqlspec
   - proxy
   - parity
+completed_at: 2026-12-17T00:23:50Z
+blocked_reason: null
 ---
 
 # Task ch09:t03 — Enforce proxy vs native driver parity and add side-by-side tests (#501 part 2)
@@ -89,3 +91,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/proxy/_common.py 
 ## Notes & Discoveries
 
 - Depends on `ch09:t02` so provider response metadata and exception payloads are normalized before proxy validation.
+- `_SQLSPEC_ERROR_MAP` dynamically registers every `SQLSpecError` subclass in `sqlspec.exceptions` (except `StackExecutionError`, which decodes JSON payloads and falls back to plain-text), and `_build_mapped_error` falls back to `SQLSpecError.__init__` via `__new__` for multi-argument subclasses (`SQLFileParseError`, `SQLFragmentNotFoundError`, `SQLSlotError`, `SQLStatementNotFoundError`) plus `ValueError`/`TypeError`.
+- `make lint` was skipped in favor of scoped `ruff format --check`, `ruff check`, `mypy`, `pyright`, `test_import_boundaries.py`, and `test_proxy.py` so sibling uncommitted `ch09` worker edits in the shared workspace remain untouched.
