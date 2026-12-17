@@ -517,9 +517,9 @@ def test_logging_config_configure_stdlib_preserves_named_user_handlers() -> None
         root.level = old_level
 
 
-@pytest.mark.parametrize("logger_name", ["django", "django.server"])
+@pytest.mark.parametrize("logger_name", ["django", "django.server", "pyasn1"])
 def test_logging_config_configure_stdlib_ignores_django_default_handlers(logger_name: str) -> None:
-    """Verify configure_stdlib(preserve_user_handlers=True) ignores default Django handlers."""
+    """Verify configure_stdlib(preserve_user_handlers=True) ignores library default handlers."""
     root = logging.getLogger()
     old_handlers = root.handlers[:]
     old_level = root.level

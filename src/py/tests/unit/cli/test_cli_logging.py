@@ -493,13 +493,14 @@ def test_configure_logging_preserves_named_user_logger_handlers() -> None:
         pytest.param("vertebra.worker.0", lambda: logging.StreamHandler(io.StringIO()), id="internal-vertebra-logger"),
         pytest.param("django", lambda: logging.StreamHandler(io.StringIO()), id="django-root-logger"),
         pytest.param("django.server", lambda: logging.StreamHandler(io.StringIO()), id="django-server-logger"),
+        pytest.param("pyasn1", lambda: logging.StreamHandler(io.StringIO()), id="pyasn1-logger"),
     ],
 )
 def test_configure_logging_ignores_null_and_internal_named_handlers(
     logger_name: str,
     handler_factory: Any,
 ) -> None:
-    """Verify ``preserve_user_handlers=True`` ignores ``NullHandler``, ``vertebra.*``, and ``django*`` handlers."""
+    """Verify ``preserve_user_handlers=True`` ignores ``NullHandler``, internal, and library default handlers."""
     root = logging.getLogger()
     root.handlers = []
     root.setLevel(logging.ERROR)

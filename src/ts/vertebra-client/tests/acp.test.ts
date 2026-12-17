@@ -1872,14 +1872,14 @@ describe("ACPClient", () => {
     await sseClient.initialize();
     await flushMicrotasks();
 
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersToNextTimerAsync();
     await flushMicrotasks();
     expect(getAttempt).toBe(2);
     expect(sseClient.isConnected).toBe(false);
     expect(sseClient.isClosed).toBe(false);
     expect(sseOnReconnect).not.toHaveBeenCalled();
 
-    await vi.advanceTimersByTimeAsync(2000);
+    await vi.advanceTimersToNextTimerAsync();
     await flushMicrotasks();
     expect(getAttempt).toBe(3);
     expect(sseClient.isConnected).toBe(true);
@@ -1913,7 +1913,7 @@ describe("ACPClient", () => {
     await expect(manualConnect).rejects.toBeInstanceOf(ACPClientError);
     expect(wsClient.isClosed).toBe(false);
 
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersToNextTimerAsync();
     expect(sockets).toHaveLength(3);
     sockets[2]?.simulateOpen();
     await flushMicrotasks();

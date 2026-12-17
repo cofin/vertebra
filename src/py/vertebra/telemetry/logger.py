@@ -546,8 +546,8 @@ def _has_user_handlers(root: logging.Logger) -> bool:
     for entry in list(logging.Logger.manager.loggerDict.values()):
         if not isinstance(entry, logging.Logger):
             continue
-        if entry.name in {"vertebra", "litestar", "django"} or entry.name.startswith(
-            ("vertebra.", "litestar.", "django.", "_pytest")
+        if entry.name in {"vertebra", "litestar", "django", "pyasn1"} or entry.name.startswith(
+            ("vertebra.", "litestar.", "django.", "pyasn1.", "_pytest")
         ):
             continue
         if any(_is_user_handler(handler) for handler in entry.handlers):
