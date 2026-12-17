@@ -27,7 +27,7 @@ parent_prd: null
 plan_revision: 2
 plan_commit: "64b3c27"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 7d76117f3
 created_at: "2026-12-16T01:29:07Z"
 tags:
   - embeddings
@@ -171,17 +171,17 @@ Checklist status: `[6/6 document groups complete]`
 
 ### Tasks
 
-- [x] `"ch07:t01"` — `#415`: Expand `ConformanceGate.SUPPORTED_ENGINES`, register `live_*` markers in `pyproject.toml`, and update `test_conformance_gate.py` (`tasks/t01-conformance-gate-and-live-markers.md`)
-- [x] `"ch07:t02"` — `#396`: Add opt-in `test_gcp_embeddings_live.py` (`VertexEmbedder`, `GeminiEmbedder`, multimodal, OIDC) and offline env-config unit tests (`tasks/t02-live-gcp-embeddings-suite.md`)
-- [x] `"ch07:t03"` — `#415`: Wire `vtb_cockroachdb_config` in `conftest.py` and add `test_cockroachdb_live.py` (`--cluster`, `cockroach_restart`, `RESET ALL`) (`tasks/t03-cockroachdb-container-suite.md`)
-- [x] `"ch07:t04"` — `#415`: Add opt-in `test_gcp_cloud_db_live.py` (Cloud SQL `:3307`, AlloyDB `:5433`, BigQuery, Spanner) and offline env-config unit tests (`tasks/t04-gcp-cloud-db-live-suite.md`)
-- [x] `"ch07:t05"` — `#415`: Add opt-in `test_multicloud_and_named_instance_live.py` (AWS RDS/DSQL, Azure Entra/`FEDAUTH`, MSSQL `[MC-SQLR]`), update `Makefile`, and update `ci-full.yml` (`tasks/t05-multicloud-mssql-browser-and-ci.md`)
-- [x] `"ch07:t06"` — Sync frontend bundler (`#397`) and WASI 0.2 (`#398`) OKF knowledge and limitation chapters (`tasks/t06-sync-frontend-wasm-okf-docs.md`)
-- [x] `"ch07:t07"` — Sync Windows SHM (`#418`), TTL cache eviction (`#419`), and pinned broker capsule (`#417`) OKF chapters (`tasks/t07-sync-shm-broker-okf-docs.md`)
-- [x] `"ch07:t08"` — Sync `pgoutput` v2 (`#400`), multi-engine CDC (`#416`), CockroachDB, and cloud dialer (`#415`) OKF chapters (`tasks/t08-sync-cdc-postgres-dialers-okf-docs.md`)
-- [x] `"ch07:t09"` — Sync SQLAlchemy dialect (`#401`–`#412`) and SQLSpec adapter (`#409`–`#414`) OKF chapters (`tasks/t09-sync-sqlalchemy-sqlspec-okf-docs.md`)
-- [x] `"ch07:t10"` — Sync Django backend (`#402`–`#407`) and cross-driver unverified-path limitation chapters (`tasks/t10-sync-django-driver-limitations-okf-docs.md`)
-- [x] `"ch07:t11"` — Sync `embeddings-limitations.md` (`#396`) and `polyglot-test-matrix.md` (`#415`), and run final OKF, review, wheel, and lint checks (`tasks/t11-sync-embeddings-test-matrix-and-validate.md`)
+- [x] [7d76117] `"ch07:t01"` — `#415`: Expand `ConformanceGate.SUPPORTED_ENGINES`, register `live_*` markers in `pyproject.toml`, and update `test_conformance_gate.py` (`tasks/t01-conformance-gate-and-live-markers.md`)
+- [x] [7d76117] `"ch07:t02"` — `#396`: Add opt-in `test_gcp_embeddings_live.py` (`VertexEmbedder`, `GeminiEmbedder`, multimodal, OIDC) and offline env-config unit tests (`tasks/t02-live-gcp-embeddings-suite.md`)
+- [x] [7d76117] `"ch07:t03"` — `#415`: Wire `vtb_cockroachdb_config` in `conftest.py` and add `test_cockroachdb_live.py` (`--cluster`, `cockroach_restart`, `RESET ALL`) (`tasks/t03-cockroachdb-container-suite.md`)
+- [x] [7d76117] `"ch07:t04"` — `#415`: Add opt-in `test_gcp_cloud_db_live.py` (Cloud SQL `:3307`, AlloyDB `:5433`, BigQuery, Spanner) and offline env-config unit tests (`tasks/t04-gcp-cloud-db-live-suite.md`)
+- [x] [7d76117] `"ch07:t05"` — `#415`: Add opt-in `test_multicloud_and_named_instance_live.py` (AWS RDS/DSQL, Azure Entra/`FEDAUTH`, MSSQL `[MC-SQLR]`), update `Makefile`, and update `ci-full.yml` (`tasks/t05-multicloud-mssql-browser-and-ci.md`)
+- [x] [7d76117] `"ch07:t06"` — Sync frontend bundler (`#397`) and WASI 0.2 (`#398`) OKF knowledge and limitation chapters (`tasks/t06-sync-frontend-wasm-okf-docs.md`)
+- [x] [7d76117] `"ch07:t07"` — Sync Windows SHM (`#418`), TTL cache eviction (`#419`), and pinned broker capsule (`#417`) OKF chapters (`tasks/t07-sync-shm-broker-okf-docs.md`)
+- [x] [7d76117] `"ch07:t08"` — Sync `pgoutput` v2 (`#400`), multi-engine CDC (`#416`), CockroachDB, and cloud dialer (`#415`) OKF chapters (`tasks/t08-sync-cdc-postgres-dialers-okf-docs.md`)
+- [x] [7d76117] `"ch07:t09"` — Sync SQLAlchemy dialect (`#401`–`#412`) and SQLSpec adapter (`#409`–`#414`) OKF chapters (`tasks/t09-sync-sqlalchemy-sqlspec-okf-docs.md`)
+- [x] [7d76117] `"ch07:t10"` — Sync Django backend (`#402`–`#407`) and cross-driver unverified-path limitation chapters (`tasks/t10-sync-django-driver-limitations-okf-docs.md`)
+- [x] [7d76117] `"ch07:t11"` — Sync `embeddings-limitations.md` (`#396`) and `polyglot-test-matrix.md` (`#415`), and run final OKF, review, wheel, and lint checks (`tasks/t11-sync-embeddings-test-matrix-and-validate.md`)
 
 ### Chapter Verification Checkpoint
 

@@ -25,7 +25,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 7d76117f3
 sources:
   - id: sa-limits
     resource: "repo:.agents/bundles/knowledge/domains/extensions/sqlalchemy-limitations.md"

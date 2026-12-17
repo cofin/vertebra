@@ -33,7 +33,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 7d76117f3
 sources:
   - id: embeddings-limits
     resource: "repo:.agents/bundles/knowledge/domains/agent/embeddings-limitations.md"

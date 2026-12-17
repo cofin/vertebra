@@ -25,7 +25,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 7d76117f3
 sources:
   - id: gcp-dialers
     resource: "repo:src/py/vertebra/db/cloud/gcp.py::SyncCloudSQLDialer"

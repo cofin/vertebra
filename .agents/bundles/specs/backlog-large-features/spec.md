@@ -23,7 +23,7 @@ planning_degraded_reason: null
 plan_revision: 2
 plan_commit: "64b3c27"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 7d76117f3
 created_at: "2026-12-16T01:04:14Z"
 tags:
   - backlog
@@ -214,13 +214,13 @@ Checklist status: `[4/4 document groups complete]`
 
 ### Chapters
 
-- [x] [9262f37] `ch01-bundler-and-wasi` — Native Bundler Import Resolution and WASI 0.2 Linking (`#397`, `#398`)
-- [x] [9262f37] `ch02-shm-and-windows-ipc` — Windows SHM Transport and TTL-Aware SHM Cache Eviction (`#418`, `#419`)
-- [x] [9262f37] `ch03-broker-and-change-streams` — Postgres pgoutput v2, Change Streams, and Broker Capsules (`#400`, `#416`, `#417`)
-- [x] [9262f37] `ch04-sqlalchemy-dialects` — SQLAlchemy Dialects for DuckDB, BigQuery, Spanner, Db2, Sybase, and Databricks (`#401`, `#403`, `#405`, `#408`, `#410`, `#412`)
-- [x] [9262f37] `ch05-django-backends` — Django Backends for DuckDB, BigQuery, Spanner, and SQL Server (`#402`, `#404`, `#406`, `#407`)
-- [x] [9262f37] `ch06-sqlspec-adapters` — SQLSpec Adapters for Db2, Sybase, Databricks, and DataFusion (`#409`, `#411`, `#413`, `#414`)
-- [x] `ch07-live-cloud-and-db-tests` — Live Google Cloud Embeddings and Cloud/Multi-Engine Database Runs (`#396`, `#415` `Refs`)
+- [x] [7d76117] `ch01-bundler-and-wasi` — Native Bundler Import Resolution and WASI 0.2 Linking (`#397`, `#398`)
+- [x] [7d76117] `ch02-shm-and-windows-ipc` — Windows SHM Transport and TTL-Aware SHM Cache Eviction (`#418`, `#419`)
+- [x] [7d76117] `ch03-broker-and-change-streams` — Postgres pgoutput v2, Change Streams, and Broker Capsules (`#400`, `#416`, `#417`)
+- [x] [7d76117] `ch04-sqlalchemy-dialects` — SQLAlchemy Dialects for DuckDB, BigQuery, Spanner, Db2, Sybase, and Databricks (`#401`, `#403`, `#405`, `#408`, `#410`, `#412`)
+- [x] [7d76117] `ch05-django-backends` — Django Backends for DuckDB, BigQuery, Spanner, and SQL Server (`#402`, `#404`, `#406`, `#407`)
+- [x] [7d76117] `ch06-sqlspec-adapters` — SQLSpec Adapters for Db2, Sybase, Databricks, and DataFusion (`#409`, `#411`, `#413`, `#414`)
+- [x] [7d76117] `ch07-live-cloud-and-db-tests` — Live Google Cloud Embeddings and Cloud/Multi-Engine Database Runs (`#396`, `#415` `Refs`)
 
 ### Stacked PR & Verification Checkpoint
 
