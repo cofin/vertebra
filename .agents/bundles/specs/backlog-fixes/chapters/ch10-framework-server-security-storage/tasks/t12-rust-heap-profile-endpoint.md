@@ -6,7 +6,7 @@ title: "Expose opt-in, auth-guarded /debug/pprof/heap in vertebra-http (#522)"
 description: "Replace the 404 stub on /debug/pprof/heap in ProfileEndpoint and intercepts.rs with opt-in Bearer-guarded heap snapshot capture and zero runtime overhead when disabled."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -27,7 +27,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: http-profile
     resource: "repo:src/rs/vertebra-http/src/profile.rs::ProfileEndpoint"
@@ -41,6 +41,8 @@ tags:
   - profiling
   - diagnostics
   - issue-522
+completed_at: 2026-12-17T00:58:49Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -94,3 +96,6 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Note for `ch12` (`#529`): Update `.agents/bundles/knowledge/domains/server/server-runtime-limitations.md` line 167 (`ProfileEndpoint (/debug/pprof/*) returns 404 Not Found for /debug/pprof/heap`) once `ch10:t12` and `ch10:t13` land.
+- `#[cfg(target_os = "macos")]` `mach_task_basic_info` path was checked against `libc` `0.2.191` headers on disk, not compiled or run on a macOS host.
+- Unfiltered `cargo test -p vertebra-http` ran into concurrent `router::test_invalid_mount_prefix_syntax_is_rejected` (`tests/it/router.rs:566`, affected by `ch10:t14` custom path param changes in `vertebra-core`); all `vertebra-http` `--lib`, `--bin vertebra-server`, and `--test it -- assets_and_observability server` suites pass.
+- Global `make lint` was skipped to avoid touching concurrent `ch10` workers' in-flight Python/Rust edits; scoped `cargo fmt --all -- --check` and `cargo clippy -p vertebra-http --all-targets` passed cleanly.

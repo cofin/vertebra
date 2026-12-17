@@ -6,7 +6,7 @@ title: "Fix guard exception routing, nested fallback handling, and contextvars p
 description: "Ensure guard exceptions route through configured exception handlers and before_send, prevent nested exception fallback re-entry loops, and propagate contextvars cleanly into dispatched handlers and background tasks."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: dispatch-guards
     resource: "repo:src/py/vertebra/server/dispatch/guards.py::_enforce_guards_sync"
@@ -45,6 +45,8 @@ tags:
   - exceptions
   - contextvars
   - issue-521
+completed_at: 2026-12-17T01:24:10Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -100,3 +102,7 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Keep worker middleware pipeline handling in `batch.py` untouched (`ch10:t09`).
+- `_enforce_guards_sync` / `_enforce_guards_async` now pass `seed_ctx` (`req_ctx` with `app_ctx` fallback) into security context and snapshot resolution so app-scoped security providers resolve consistently when `req_ctx` is absent.
+- `handle_exception_sync` / `handle_exception_async` guard against re-entrant exception dispatch via `_IN_EXCEPTION_DISPATCH` and catch coercion/rendering failures in `_finalize_exception_response`, degrading via `_safe_fallback_500` while preserving one-time `after_exception` and `before_send` execution.
+- `background.py` captures `contextvars.copy_context()` in `_schedule_coros`, `_run_or_schedule_coro`, `_run_background_tasks_sync`, `_run_background_tasks_async`, and `_run_background_tail_async` and executes each deferred task in an isolated context copy (using `asyncio.create_task(..., context=...)` for awaitables) so request `ContextVar` values remain visible without leaking across requests or worker threads.
+- Shared `.agents/bundles/knowledge/` limitation updates remain deferred to `ch12-packaging-and-docs` per the root spec; `uv` required `UV_CACHE_DIR=/tmp/uv-cache` in the read-only sandbox.

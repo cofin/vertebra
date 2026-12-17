@@ -6,7 +6,7 @@ title: "Wire tracemalloc heap snapshot payload in ZPagesRegistry and worker disp
 description: "Add opt-in tracemalloc Python heap snapshot capture to ZPagesRegistry and dispatch /debug/pprof/heap requests from vertebra-http through ZPAGES_HANDLER_ID with zero overhead when disabled."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -19,16 +19,17 @@ read_set:
   - "src/py/tests/unit/server/test_platform.py:1-140"
 files:
   - src/py/vertebra/server/platform.py
-  - src/py/vertebra/server/dispatch/batch.py
+  - src/py/vertebra/server/worker/runner.py
 tests:
   - src/py/tests/unit/server/test_platform.py
+  - src/py/tests/unit/server/test_worker.py
 estimated_loc: 115
 plan_revision: 1
 plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: zpages-reg
     resource: "repo:src/py/vertebra/server/platform.py::ZPagesRegistry"
@@ -41,6 +42,8 @@ tags:
   - profiling
   - diagnostics
   - issue-522
+completed_at: 2026-12-17T01:27:00Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -80,3 +83,8 @@ Scope boundaries:
 - `ZPagesRegistry` and worker `ZPAGES_HANDLER_ID` dispatch serve structured Python heap snapshots on `/debug/pprof/heap`.
 - `tracemalloc` stays inactive by default (`0` runtime overhead when profiling is disabled).
 - Ruff, Mypy, and `test_platform.py` pass.
+
+## Notes & Discoveries
+
+- Worker `_ZPAGES_HANDLER_ID` dispatch executes in `Worker._handle_zpage_request` (`src/py/vertebra/server/worker/runner.py`), which now forwards `req.query` alongside `req.path` to `ZPagesRegistry.handle_zpage(path, query=query)`.
+- Added `ZPagesRegistry.get_heap_payload` and `enable_heap_capture: bool = False` on `ZPagesRegistry` and `ZPagesConfig` so `tracemalloc` remains inactive by default with zero overhead until enabled via `?capture=1` or configuration.

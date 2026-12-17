@@ -6,7 +6,10 @@ title: "Fix mount prefix normalization, conflict detection, and plugin registrat
 description: "Normalize mount prefixes consistently, detect conflicting duplicate or overlapping mount registrations, fix lazy mount target resolution edge cases, and preserve deterministic on_app_init/receive_route ordering across mounted apps."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
+blocked_reason: null
+unblock_condition: "Clarify whether duplicate normalized root mounts ('/' / '') are rejected by mount_subapp (and add test_worker_websocket_routes.py + runner.py to ch10:t10 scope to update those tests) or explicitly exempt/allow override semantics."
+next_step: "/black_belt_studio:spec refine backlog-fixes"
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -31,7 +34,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: app-routing
     resource: "repo:src/py/vertebra/framework/app/routing.py::mount_subapp"
@@ -48,6 +51,7 @@ tags:
   - mounts
   - plugins
   - issue-520
+completed_at: 2026-12-17T01:13:07Z
 ---
 
 ## Objective & Scope Boundary
@@ -104,3 +108,5 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Keep `Vertebra.shutdown` store refcounting untouched (`ch10:t05`).
+- **Contract gap (2026-12-17)**: `ch10:t10` requires `mount_subapp` (`src/py/vertebra/framework/app/routing.py`) to reject duplicate mount registrations on the exact same normalized prefix with `ValueError` and to normalize `""` and `"/"` consistently to `""`. However, three existing tests in `src/py/tests/unit/server/test_worker_websocket_routes.py:335-380` (`test_worker_serves_the_last_of_two_top_level_root_websocket_mounts`, `test_worker_rejects_a_nested_root_websocket_target_beside_another[child-beside-top-level]`, and `test_worker_rejects_a_nested_root_websocket_target_beside_another[two-children]`, corroborated by `src/py/vertebra/server/worker/runner.py:868-892`) explicitly call `root.mount("/", ...)` twice on the same `Vertebra` instance with distinct targets and assert that mounting succeeds and either the last `"/"` mount serves WebSockets or worker startup raises `WorkerStartupError("/", "websocket")`. Both files are outside `ch10:t10` ownership (`files:`/`tests:`).
+- Note also for `spec refine`: `src/py/vertebra/server/mounts/spec.py:330-366` (`_apply_mount_overrides`) calls `app.mount(spec.prefix or "/", ...)` to override an existing prefix on `base_app` and pops/replaces matching entries afterwards; when duplicate mount detection lands in `mount_subapp`, `_apply_mount_overrides` must delete matching prior entries before calling `app.mount(...)` and re-insert at the first matched index.

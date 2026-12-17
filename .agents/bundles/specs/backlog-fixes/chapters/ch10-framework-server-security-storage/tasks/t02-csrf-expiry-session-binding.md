@@ -6,7 +6,7 @@ title: "Add optional TTL expiry and session-ID binding to CSRF tokens (#514)"
 description: "Embed issued-at timestamps and optional session binding in CsrfMiddleware tokens, enforce expiry and binding in verify_tokens, and wire session-bound tokens in SecurityPlugin."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: csrf-config
     resource: "repo:src/py/vertebra/framework/security/config.py::CsrfConfig"
@@ -45,6 +45,8 @@ tags:
   - csrf
   - sessions
   - issue-514
+completed_at: 2026-12-17T00:59:59Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

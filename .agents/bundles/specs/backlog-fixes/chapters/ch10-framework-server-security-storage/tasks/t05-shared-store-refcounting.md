@@ -6,7 +6,7 @@ title: "Reference-count shared stores across multiple Vertebra apps (#516)"
 description: "Track store acquisition counts across Vertebra applications in framework/app/core.py and framework/stores.py so shutting down one app does not close a store still used by another live app."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on: []
@@ -26,7 +26,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: app-core
     resource: "repo:src/py/vertebra/framework/app/core.py::Vertebra.shutdown"
@@ -39,6 +39,8 @@ tags:
   - stores
   - lifecycle
   - issue-516
+completed_at: 2026-12-17T00:53:52Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

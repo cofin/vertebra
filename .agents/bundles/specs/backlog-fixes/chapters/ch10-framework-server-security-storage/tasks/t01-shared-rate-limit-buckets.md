@@ -6,7 +6,7 @@ title: "Support shared vertebra.cache URLs for default rate-limit buckets (#513)
 description: "Add RateLimitConfig.store_url, CacheRateLimitStore backed by AsyncCacheStore, and SecurityPlugin resolution so default rate-limit buckets share quotas across workers."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -30,7 +30,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: rl-config
     resource: "repo:src/py/vertebra/framework/security/config.py::RateLimitConfig"
@@ -46,6 +46,8 @@ tags:
   - rate-limit
   - cache
   - issue-513
+completed_at: 2026-12-17T00:54:30Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -104,3 +106,5 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Note for `ch12` (`#529`): Update `.agents/bundles/knowledge/domains/framework/plugin-limitations.md` to document `RateLimitConfig.store_url` shared default buckets alongside `RateLimitStore`.
+- Verified `CacheRateLimitStore` and `SecurityPlugin` `store_url` paths over `memory://` and `shm://`; live `redis://` and `valkey://` servers were not exercised in unit tests (per chapter non-goals).
+- Note: `test_plugin.py::test_security_plugin_token_cookies_properties_di_and_lazy_config_imports` currently fails on `sessions.py` importing `vertebra.framework.stores` (`ch10:t03` scope); `rate_limit.py` itself does not import `vertebra.framework.stores`.
