@@ -910,6 +910,9 @@ impl MySQLClientCore {
     }
 
     /// Out-of-band query cancellation (`KILL QUERY <conn_id>`) over a dedicated control connection.
+    ///
+    /// Treats MySQL/MariaDB error 1094 (`ER_NO_SUCH_THREAD`) as an idempotent no-op (`Ok(false)`)
+    /// because the target session has already been closed or evicted by the server.
     pub async fn cancel_query_by_id(&self, target_conn_id: u32) -> Result<bool, MySQLError> {
         if target_conn_id == 0 {
             return Ok(false);
@@ -921,8 +924,11 @@ impl MySQLClientCore {
             .await
             .map_err(MySQLError::from);
         let _ = control_conn.disconnect().await;
-        kill_res?;
-        Ok(true)
+        match kill_res {
+            Ok(()) => Ok(true),
+            Err(err) if err.errno == Some(1094) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn cancel_active_query(&self) -> Result<bool, MySQLError> {
@@ -930,7 +936,16 @@ impl MySQLClientCore {
         if conn_id == 0 {
             return Ok(false);
         }
-        self.cancel_query_by_id(conn_id).await
+        let cancelled = self.cancel_query_by_id(conn_id).await?;
+        if !cancelled {
+            let _ = self.active_connection_id.compare_exchange(
+                conn_id,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        Ok(cancelled)
     }
 
     pub async fn close(&self) -> Result<(), MySQLError> {
@@ -2376,6 +2391,13 @@ mod tests {
             let cancelled = cancel_handle.await.expect("join").expect("cancel");
             assert!(cancelled);
             assert!(server.kill_query_count() >= 1);
+
+            // Unknown or evicted thread id (ER_NO_SUCH_THREAD / 1094) is an idempotent no-op.
+            assert!(!core.cancel_query_by_id(999_999).await.expect("unknown id"));
+            core.active_connection_id.store(999_999, Ordering::Release);
+            assert!(!core.cancel_active_query().await.expect("stale active id"));
+            assert_eq!(core.connection_id(), None);
+            assert!(!core.cancel_active_query().await.expect("cleared id"));
 
             core.close().await.expect("close");
         });

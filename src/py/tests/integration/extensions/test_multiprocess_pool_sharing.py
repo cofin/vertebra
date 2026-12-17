@@ -449,6 +449,8 @@ def _start_host_with_plugin(
 def test_multiprocess_duckdb_pool_sharing_sigkill_rollback_and_eviction(tmp_path: Path) -> None:
     """Verify 4 spawned workers share one DuckDB BrokerHost pool via UDS and recover cleanly on SIGKILL."""
     BrokerEngineDiscovery.register_installed()
+    if _DIALECT_DUCKDB not in BrokerEngineRegistry.registered_tags():
+        pytest.skip("broker engine capsule for duckdb is not installed")
     db_path = tmp_path / "shared_workers.duckdb"
     dsn = f"duckdb:///{db_path}"
 
@@ -658,6 +660,8 @@ def test_multiprocess_embedded_pool_sharing_isolation_and_sigkill_rollback(
 ) -> None:
     """Verify multiprocess pool_size > 1 transaction isolation and SIGKILL rollback for DuckDB and SQLite."""
     BrokerEngineDiscovery.register_installed()
+    if dialect_tag not in BrokerEngineRegistry.registered_tags():
+        pytest.skip(f"broker engine capsule for {engine} is not installed")
     db_path = tmp_path / f"shared_{engine}_{pool_size}.db"
     dsn = f"duckdb:///{db_path}" if engine == "duckdb" else str(db_path)
 
@@ -874,6 +878,8 @@ def test_docker_multiprocess_pool_sharing(request: pytest.FixtureRequest, engine
     """Verify 4 spawned workers share one live PostgreSQL or MySQL BrokerHost pool and recover on SIGKILL."""
     BrokerEngineDiscovery.register_installed()
     cfg, table_name, dialect_tag, insert_sql = _resolve_live_engine_config(request, engine)
+    if dialect_tag not in BrokerEngineRegistry.registered_tags():
+        pytest.skip(f"broker engine capsule for {engine} is not installed")
     app_tag = f"vtb-mp-{engine}-{pool_size}-{os.getpid()}"
     sep = "&" if "?" in cfg.dsn else "?"
     dsn = f"{cfg.dsn}{sep}application_name={app_tag}" if engine == "postgres" else cfg.dsn
