@@ -1,5 +1,6 @@
 """OAuth authorization proxy and ASGI endpoints."""
 
+import functools
 import hmac
 import logging
 import math
@@ -10,9 +11,10 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlencode, urlsplit
 
+import anyio
 import msgspec
 
-from vertebra._vertebra import Request
+from vertebra._vertebra import AsyncHttpClient, Request
 from vertebra.agent.mcp.auth import MCPAuthError, OAuthServerMetadata
 from vertebra.agent.mcp.models import MCPHttpResponse
 from vertebra.agent.mcp.oauth_proxy.models import (
@@ -98,6 +100,7 @@ class OAuthProxy:
         "_lock",
         "_metadata_path",
         "_owns_cache_store",
+        "_owns_client",
         "_preregistered_clients",
         "_refresh_tokens",
         "_relative_key_prefix",
@@ -117,6 +120,7 @@ class OAuthProxy:
         cache_key_prefix: str = "vtb:oauth:",
     ) -> None:
         self._config = config
+        self._owns_client = client is None
         self._client, self._uses_native_client = _build_requester(
             client,
             allow_insecure_localhost=config.allow_insecure_localhost,
@@ -250,16 +254,24 @@ class OAuthProxy:
         return tuple(dict.fromkeys(paths))
 
     async def aclose(self) -> None:
-        """Close any cache store owned by this proxy."""
-        if not self._owns_cache_store or self._cache_store is None:
-            return
-        store = self._cache_store
-        self._cache_store = None
-        self._owns_cache_store = False
-        if isinstance(store, AsyncCacheStore):
-            await store.aclose()
-        else:
-            store.close()
+        """Close any cache store and native HTTP client owned by this proxy."""
+        store = self._cache_store if self._owns_cache_store else None
+        if self._owns_cache_store:
+            self._cache_store = None
+            self._owns_cache_store = False
+        client = self._client if self._owns_client and self._uses_native_client else None
+        self._owns_client = False
+        try:
+            if store is not None:
+                if isinstance(store, AsyncCacheStore):
+                    await store.aclose()
+                elif store.scheme in ("memory", "shm"):
+                    store.close()
+                else:
+                    await anyio.to_thread.run_sync(store.close)
+        finally:
+            if isinstance(client, AsyncHttpClient):
+                client.close()
 
     async def resolve_client(self, client_id: str) -> RegisteredOAuthClient:
         """Resolve a preregistered, dynamically registered, or CIMD OAuth client.
@@ -1359,7 +1371,9 @@ class OAuthProxy:
             return None
         if isinstance(store, AsyncCacheStore):
             return await store.get(key)
-        return store.get(key)
+        if store.scheme in ("memory", "shm"):
+            return store.get(key)
+        return await anyio.to_thread.run_sync(store.get, key)
 
     async def _cache_set(self, key: str, value: bytes, *, ttl: float | None = None) -> None:
         store = self._cache_store
@@ -1368,7 +1382,10 @@ class OAuthProxy:
         if isinstance(store, AsyncCacheStore):
             await store.set(key, value, ttl=ttl)
             return
-        store.set(key, value, ttl=ttl)
+        if store.scheme in ("memory", "shm"):
+            store.set(key, value, ttl=ttl)
+            return
+        await anyio.to_thread.run_sync(functools.partial(store.set, key, value, ttl=ttl))
 
     async def _cache_add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
         store = self._cache_store
@@ -1376,7 +1393,9 @@ class OAuthProxy:
             return False
         if isinstance(store, AsyncCacheStore):
             return await store.add(key, value, ttl=ttl)
-        return store.add(key, value, ttl=ttl)
+        if store.scheme in ("memory", "shm"):
+            return store.add(key, value, ttl=ttl)
+        return await anyio.to_thread.run_sync(functools.partial(store.add, key, value, ttl=ttl))
 
     async def _cache_delete(self, key: str) -> bool:
         store = self._cache_store
@@ -1384,7 +1403,9 @@ class OAuthProxy:
             return False
         if isinstance(store, AsyncCacheStore):
             return await store.delete(key)
-        return store.delete(key)
+        if store.scheme in ("memory", "shm"):
+            return store.delete(key)
+        return await anyio.to_thread.run_sync(store.delete, key)
 
     async def _best_effort_cache_delete(self, key: str) -> None:
         try:
@@ -1412,7 +1433,7 @@ class OAuthProxy:
             await self._best_effort_cache_delete(record_key)
             return None
         claim_key = f"{record_key}:consumed"
-        if not await self._cache_add(claim_key, b"1", ttl=remaining_ttl):
+        if not await self._cache_add(claim_key, b"1", ttl=max(1.0, remaining_ttl)):
             return None
         await self._best_effort_cache_delete(record_key)
         return record

@@ -515,3 +515,47 @@ def test_logging_config_configure_stdlib_preserves_named_user_handlers() -> None
             installed.close()
         root.handlers = old_handlers
         root.level = old_level
+
+
+@pytest.mark.parametrize("logger_name", ["django", "django.server"])
+def test_logging_config_configure_stdlib_ignores_django_default_handlers(logger_name: str) -> None:
+    """Verify configure_stdlib(preserve_user_handlers=True) ignores default Django handlers."""
+    root = logging.getLogger()
+    old_handlers = root.handlers[:]
+    old_level = root.level
+    root.handlers = []
+    root.setLevel(logging.ERROR)
+
+    django_logger = logging.getLogger(logger_name)
+    django_handler = logging.StreamHandler(io.StringIO())
+    django_logger.addHandler(django_handler)
+    cfg = LoggingConfig(level="DEBUG", log_format="plain")
+    installed: LogHandler | None = None
+    try:
+        installed = cfg.configure_stdlib(preserve_user_handlers=True)
+        assert installed is not None
+        assert installed in root.handlers
+        assert root.level == logging.DEBUG
+    finally:
+        django_logger.removeHandler(django_handler)
+        if installed is not None:
+            root.removeHandler(installed)
+            installed.close()
+        root.handlers = old_handlers
+        root.level = old_level
+
+
+@pytest.mark.parametrize(
+    ("level_name", "expected_prefix"),
+    [
+        pytest.param("FATAL", "CRITICAL -", id="fatal"),
+        pytest.param("NOTSET", "NOTSET -", id="notset"),
+        pytest.param("TRACE", "TRACE -", id="trace"),
+        pytest.param("WARN", "WARNING -", id="warn"),
+    ],
+)
+def test_callable_log_formatter_accepts_fatal_and_notset_levels(level_name: str, expected_prefix: str) -> None:
+    """Verify _CallableLogFormatter handles FATAL, NOTSET, TRACE, and WARN event levels."""
+    formatter = logger_mod._CallableLogFormatter("%(levelname)s - %(message)s")
+    rendered = formatter({"level": level_name, "message": "hello"})
+    assert rendered == f"{expected_prefix} hello"

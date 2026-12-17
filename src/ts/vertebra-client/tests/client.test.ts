@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import manifest from "../package.json";
 import { HttpClient } from "../src/client/client";
-import { TimeoutError } from "../src/client/errors";
+import { TimeoutError, ValidationError } from "../src/client/errors";
 import { computeBackoffDelay } from "../src/client/retry";
 import { HotReloadClient } from "../src/hmr/index";
 import { initHtmx } from "../src/htmx/index";
@@ -703,6 +703,21 @@ describe("HttpClient", () => {
       payload: { error: "Legacy failure" },
       expected: "Legacy failure",
     },
+    {
+      name: "non-string truthy detail falling back to title",
+      payload: { detail: { code: "E_INVALID" }, title: "Validation Failed", status: 400 },
+      expected: "Validation Failed",
+    },
+    {
+      name: "numeric detail falling back to message",
+      payload: { detail: 42, message: "Bad input", status: 400 },
+      expected: "Bad input",
+    },
+    {
+      name: "array detail falling back to error",
+      payload: { detail: ["ignored"], error: "Fallback error", status: 400 },
+      expected: "Fallback error",
+    },
   ])("decodes $name in throwParsedError", async ({ payload, expected }) => {
     const noRetry = new HttpClient({ baseURL: "http://api.test", retry: { maxAttempts: 0 } });
     vi.mocked(fetch).mockResolvedValueOnce(
@@ -713,6 +728,41 @@ describe("HttpClient", () => {
     );
 
     await expect(noRetry.call("GET", "/fail")).rejects.toThrow(expected);
+  });
+
+  it.each([
+    {
+      name: "array field_errors",
+      payload: { detail: "Invalid payload", field_errors: ["bad"] },
+      expectedFields: {},
+    },
+    {
+      name: "string errors",
+      payload: { detail: "Invalid payload", errors: "invalid" },
+      expectedFields: {},
+    },
+    {
+      name: "plain object field_errors",
+      payload: { detail: "Invalid payload", field_errors: { email: ["required"] } },
+      expectedFields: { email: ["required"] },
+    },
+  ])("validates fieldErrors shape for 422 $name", async ({ payload, expectedFields }) => {
+    const noRetry = new HttpClient({ baseURL: "http://api.test", retry: { maxAttempts: 0 } });
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response(JSON.stringify(payload), {
+        status: 422,
+        headers: { "Content-Type": "application/problem+json" },
+      }),
+    );
+
+    let caught: unknown;
+    try {
+      await noRetry.call("POST", "/validate");
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ValidationError);
+    expect((caught as ValidationError).fieldErrors).toEqual(expectedFields);
   });
 
   it.each(["get", "head"])(
@@ -868,7 +918,8 @@ describe("HttpClient", () => {
       });
       lateClient.subscribe("stale", () => undefined);
       lateClient.dispose();
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await import("../src/websocket");
+      await Promise.resolve();
       expect(connectLate).not.toHaveBeenCalled();
 
       lateClient.subscribe("fresh", () => undefined);

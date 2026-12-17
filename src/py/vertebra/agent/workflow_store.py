@@ -76,15 +76,16 @@ _LIST_RUNS = "SELECT run_id FROM workflow_runs WHERE owner_id = ? ORDER BY updat
 _PRUNE_OUTPUTS = (
     "DELETE FROM workflow_step_outputs WHERE (owner_id, run_id) IN ("
     "SELECT owner_id, run_id FROM workflow_runs "
-    "WHERE (expires_at_ms IS NOT NULL AND expires_at_ms <= ?1) OR updated_at_ms <= ?2)"
+    "WHERE (expires_at_ms IS NOT NULL AND expires_at_ms <= ?1) OR (updated_at_ms > 0 AND updated_at_ms <= ?2))"
 )
 _PRUNE_PLANS = (
     "DELETE FROM workflow_plans WHERE (owner_id, run_id) IN ("
     "SELECT owner_id, run_id FROM workflow_runs "
-    "WHERE (expires_at_ms IS NOT NULL AND expires_at_ms <= ?1) OR updated_at_ms <= ?2)"
+    "WHERE (expires_at_ms IS NOT NULL AND expires_at_ms <= ?1) OR (updated_at_ms > 0 AND updated_at_ms <= ?2))"
 )
 _PRUNE_RUNS = (
-    "DELETE FROM workflow_runs WHERE (expires_at_ms IS NOT NULL AND expires_at_ms <= ?1) OR updated_at_ms <= ?2"
+    "DELETE FROM workflow_runs WHERE (expires_at_ms IS NOT NULL AND expires_at_ms <= ?1) "
+    "OR (updated_at_ms > 0 AND updated_at_ms <= ?2)"
 )
 
 
@@ -414,6 +415,9 @@ class SQLiteWorkflowCheckpointStore:
             )
         if "expires_at_ms" not in columns:
             await self._add_column(client, "ALTER TABLE workflow_runs ADD COLUMN expires_at_ms INTEGER")
+        now_ms = int(self._clock() * 1000)
+        if now_ms > 0:
+            await client.execute("UPDATE workflow_runs SET updated_at_ms = ? WHERE updated_at_ms = 0", (now_ms,))
 
     @staticmethod
     async def _add_column(client: "AsyncSQLiteClient", sql: str) -> None:

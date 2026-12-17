@@ -12,7 +12,7 @@ import secrets
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from copy import deepcopy
 from functools import partial
 from typing import Any, Final, Literal, Protocol, cast, runtime_checkable
@@ -351,6 +351,7 @@ class AgentRuntime:
             return
         self._closed = True
         seen: set[int] = set()
+        unique_providers: list[_AsyncClosableProvider | _SyncClosableProvider] = []
         for provider in (self.model_provider, *self.model_providers.values()):
             if provider is None:
                 continue
@@ -358,10 +359,14 @@ class AgentRuntime:
             if provider_id in seen:
                 continue
             seen.add(provider_id)
-            if isinstance(provider, _AsyncClosableProvider):
-                await provider.aclose()
-            elif isinstance(provider, _SyncClosableProvider):
-                provider.close()
+            if isinstance(provider, (_AsyncClosableProvider, _SyncClosableProvider)):
+                unique_providers.append(provider)
+        async with AsyncExitStack() as stack:
+            for closable in reversed(unique_providers):
+                if isinstance(closable, _AsyncClosableProvider):
+                    stack.push_async_callback(closable.aclose)
+                else:
+                    stack.callback(closable.close)
 
     async def run_turn(
         self,

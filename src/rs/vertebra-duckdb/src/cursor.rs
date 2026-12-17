@@ -226,7 +226,7 @@ impl JsonDecodeMode {
         }
     }
 
-    fn cell(
+    pub(crate) fn cell(
         self,
         py: Python<'_>,
         column_hints: &[ColumnHint],

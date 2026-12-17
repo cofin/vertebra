@@ -270,9 +270,7 @@ export class ACPClient {
     try {
       await promise;
     } catch (error) {
-      if (this.state === "connecting") {
-        this.state = wasReconnecting ? "reconnecting" : "closed";
-      }
+      this.handleConnectFailure(wasReconnecting, error, signal);
       throw error;
     } finally {
       if (this.connectPromise === promise) {
@@ -296,9 +294,7 @@ export class ACPClient {
       if (this.tryFallbackToHttp(wasReconnecting, error, signal)) {
         return;
       }
-      if (this.state === "connecting") {
-        this.state = wasReconnecting ? "reconnecting" : "closed";
-      }
+      this.handleConnectFailure(wasReconnecting, error, signal);
       throw error;
     } finally {
       this.isReconnectingAttempt = false;
@@ -306,6 +302,27 @@ export class ACPClient {
         this.connectPromise = null;
       }
     }
+  }
+
+  private handleConnectFailure(wasReconnecting: boolean, error: unknown, signal?: AbortSignal): void {
+    if (this.state !== "connecting") {
+      return;
+    }
+    if (wasReconnecting && this.autoReconnect && !this.manuallyClosed && !signal?.aborted) {
+      const reason = error instanceof Error ? error.message : "ACP reconnect failed";
+      if (this.scheduleReconnect(1006, reason)) {
+        return;
+      }
+      this.state = "closed";
+      this.failAllPending(
+        error instanceof ACPClientError
+          ? error
+          : new ACPClientError("ACP reconnect exhausted", { code: ACP_REQUEST_CANCELLED }),
+      );
+      this.emitCloseOnce({ code: 1006, reason });
+      return;
+    }
+    this.state = "closed";
   }
 
   private tryFallbackToHttp(wasReconnecting: boolean, error: unknown, signal?: AbortSignal): boolean {
@@ -638,13 +655,25 @@ export class ACPClient {
       if (token) {
         targetUrl = appendQueryParameter(targetUrl, this.connectTokenParam, token);
       }
+    } else {
+      targetUrl = this.resolveSocketUrl(targetUrl);
     }
 
     if (signal?.aborted) {
       throw new ACPClientError("ACP WebSocket connection aborted", { code: ACP_REQUEST_CANCELLED });
     }
 
-    const socket = this.createSocket(targetUrl);
+    let socket: ACPWebSocketLike;
+    try {
+      socket = this.createSocket(targetUrl);
+    } catch (error) {
+      if (error instanceof ACPClientError) {
+        throw error;
+      }
+      throw new ACPClientError(error instanceof Error ? error.message : String(error), {
+        code: ACP_REQUEST_CANCELLED,
+      });
+    }
     try {
       socket.binaryType = "arraybuffer";
     } catch {
@@ -1026,6 +1055,32 @@ export class ACPClient {
     return trimmed.startsWith("/");
   }
 
+  private resolveSocketUrl(rawUrl: string): string {
+    const trimmed = rawUrl.trim();
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith("http://")) {
+      return `ws://${trimmed.slice(7)}`;
+    }
+    if (lower.startsWith("https://")) {
+      return `wss://${trimmed.slice(8)}`;
+    }
+    const base = globalThis.location?.href;
+    if (base && trimmed.startsWith("/")) {
+      try {
+        const resolved = new URL(trimmed, base);
+        if (resolved.protocol === "http:") {
+          resolved.protocol = "ws:";
+        } else if (resolved.protocol === "https:") {
+          resolved.protocol = "wss:";
+        }
+        return resolved.toString();
+      } catch {
+        return rawUrl;
+      }
+    }
+    return rawUrl;
+  }
+
   private resolveHttpUrl(): string {
     const raw = this.httpUrlOption && this.httpUrlOption.length > 0 ? this.httpUrlOption : this.url;
     const base = globalThis.location?.href;
@@ -1153,15 +1208,32 @@ export class ACPClient {
         }),
         signal: controller.signal,
       });
+    } catch (error) {
+      if (this.httpSseAbortController === controller) {
+        this.httpSseAbortController = null;
+      }
+      throw error;
     } finally {
       signal?.removeEventListener("abort", onExternalAbort);
     }
 
     if (controller.signal.aborted || this.manuallyClosed || this.state === "closed") {
+      if (this.httpSseAbortController === controller) {
+        this.httpSseAbortController = null;
+      }
       throw new ACPClientError("ACP HTTP SSE connection aborted", { code: ACP_REQUEST_CANCELLED });
     }
     if (!response.ok) {
+      if (this.httpSseAbortController === controller) {
+        this.httpSseAbortController = null;
+      }
       throw await this.parseHttpErrorResponse(response);
+    }
+    if (!response.body) {
+      if (this.httpSseAbortController === controller) {
+        this.httpSseAbortController = null;
+      }
+      throw new ACPClientError("ACP HTTP SSE stream has no response body", { code: JSONRPC_INTERNAL_ERROR });
     }
     this.state = "open";
     this.hasOpenedOnce = true;

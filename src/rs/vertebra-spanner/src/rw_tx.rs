@@ -551,9 +551,14 @@ impl SpannerReadWriteTx {
         let mut pending_mutations = proto_mutations;
 
         loop {
+            let attempt_mutations = if is_pending {
+                pending_mutations.clone()
+            } else {
+                std::mem::take(&mut pending_mutations)
+            };
             let req = ProtoCommitRequest {
                 session: session_name.clone(),
-                mutations: std::mem::take(&mut pending_mutations),
+                mutations: attempt_mutations,
                 return_commit_stats: true,
                 max_commit_delay: self.max_commit_delay_ms.map(ms_to_proto_duration),
                 request_options: self.build_request_options(None),
@@ -600,7 +605,6 @@ impl SpannerReadWriteTx {
                     current_token = guard.precommit_token.clone().or(Some(retry_token));
                 }
                 retry_count += 1;
-                pending_mutations.clear();
                 continue;
             }
 
@@ -1915,7 +1919,8 @@ pub(crate) mod test_support {
         ProtoMultiplexedSessionPrecommitToken, ProtoPartialResultSet, ProtoResultSet,
         ProtoResultSetMetadata, ProtoResultSetStats, ProtoRollbackRequest, ProtoRpcStatus,
         ProtoSession, ProtoStructType, ProtoTransaction, ProtoType, ROLLBACK_PATH,
-        proto_result_set_stats, proto_struct_type, proto_transaction_selector,
+        proto_commit_response, proto_result_set_stats, proto_struct_type,
+        proto_transaction_selector,
     };
     use crate::client::{SpannerClient, SpannerClientConfig};
 
@@ -1928,6 +1933,7 @@ pub(crate) mod test_support {
         pub(super) commit_requests: Vec<ProtoCommitRequest>,
         pub(super) rollback_requests: Vec<ProtoRollbackRequest>,
         pub(super) next_tx_seq: usize,
+        pub(super) commit_precommit_retries: usize,
     }
 
     impl LazyWireState {
@@ -2237,14 +2243,34 @@ pub(crate) mod test_support {
                                     let decoded = ProtoCommitRequest::decode(payload)
                                         .expect("decode CommitRequest");
                                     guard.commit_requests.push(decoded);
-                                    prost_grpc_ok(vec![prost_lpm_frame(&ProtoCommitResponse {
-                                        commit_timestamp: Some(prost_types::Timestamp {
-                                            seconds: 1_700_000_000,
-                                            nanos: 0,
-                                        }),
-                                        commit_stats: Some(ProtoCommitStats { mutation_count: 1 }),
-                                        multiplexed_session_retry: None,
-                                    })])
+                                    if guard.commit_precommit_retries > 0 {
+                                        guard.commit_precommit_retries -= 1;
+                                        prost_grpc_ok(vec![prost_lpm_frame(&ProtoCommitResponse {
+                                            commit_timestamp: None,
+                                            commit_stats: None,
+                                            multiplexed_session_retry: Some(
+                                                proto_commit_response::MultiplexedSessionRetry::PrecommitToken(
+                                                    ProtoMultiplexedSessionPrecommitToken {
+                                                        precommit_token: Bytes::from_static(
+                                                            b"tok-commit-retry",
+                                                        ),
+                                                        seq_num: 9,
+                                                    },
+                                                ),
+                                            ),
+                                        })])
+                                    } else {
+                                        prost_grpc_ok(vec![prost_lpm_frame(&ProtoCommitResponse {
+                                            commit_timestamp: Some(prost_types::Timestamp {
+                                                seconds: 1_700_000_000,
+                                                nanos: 0,
+                                            }),
+                                            commit_stats: Some(ProtoCommitStats {
+                                                mutation_count: 1,
+                                            }),
+                                            multiplexed_session_retry: None,
+                                        })])
+                                    }
                                 }
                                 ROLLBACK_PATH => {
                                     let decoded = ProtoRollbackRequest::decode(payload)
@@ -2472,5 +2498,55 @@ mod tests {
         assert!(guard.sql_requests.is_empty());
         assert!(guard.commit_requests.is_empty());
         assert!(guard.rollback_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pending_lazy_commit_preserves_mutations_on_precommit_retry() {
+        use crate::codec::SpannerMutation;
+
+        let state = Arc::new(Mutex::new(LazyWireState {
+            commit_precommit_retries: 1,
+            ..Default::default()
+        }));
+        let client = spawn_lazy_tx_wire_server(Arc::clone(&state)).await;
+
+        let pending_tx =
+            SpannerReadWriteTx::new_lazy(&client, SpannerBeginTransactionOptions::default());
+        let mutation = SpannerMutation::Delete {
+            table: "t".to_string(),
+            keys: Vec::new(),
+            all: true,
+        };
+        let res = pending_tx
+            .commit(std::slice::from_ref(&mutation))
+            .await
+            .expect("pending lazy commit with precommit retry");
+        assert_eq!(res.retry_count, 1);
+
+        {
+            let mut guard = state.lock().unwrap();
+            assert_eq!(guard.commit_requests.len(), 2);
+            assert_eq!(guard.commit_requests[0].mutations.len(), 1);
+            assert_eq!(guard.commit_requests[1].mutations.len(), 1);
+            guard.commit_requests.clear();
+            guard.commit_precommit_retries = 1;
+        }
+
+        let active_tx =
+            SpannerReadWriteTx::new_lazy(&client, SpannerBeginTransactionOptions::default());
+        active_tx
+            .execute_dml("UPDATE t SET v = 1", &[], None)
+            .await
+            .expect("activate tx");
+        let active_res = active_tx
+            .commit(std::slice::from_ref(&mutation))
+            .await
+            .expect("active commit with precommit retry");
+        assert_eq!(active_res.retry_count, 1);
+
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.commit_requests.len(), 2);
+        assert_eq!(guard.commit_requests[0].mutations.len(), 1);
+        assert!(guard.commit_requests[1].mutations.is_empty());
     }
 }

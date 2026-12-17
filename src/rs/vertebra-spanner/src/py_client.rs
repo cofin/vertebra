@@ -352,24 +352,28 @@ macro_rules! impl_spanner_client_pymethods {
                     transaction_tag.clone(),
                     lazy_begin,
                 )?;
-                let source = if lazy_begin {
+                let (source, owns_tx) = if lazy_begin {
                     self.inner
                         .ensure_open()
                         .map_err(|e| spanner_error_to_py(py, e))?;
-                    CursorSource::ReadWriteTx(Box::new(SpannerReadWriteTx::new_lazy(
-                        &self.inner,
-                        SpannerBeginTransactionOptions {
-                            transaction_tag,
-                            ..Default::default()
-                        },
-                    )))
+                    (
+                        CursorSource::ReadWriteTx(Box::new(SpannerReadWriteTx::new_lazy(
+                            &self.inner,
+                            SpannerBeginTransactionOptions {
+                                transaction_tag,
+                                ..Default::default()
+                            },
+                        ))),
+                        true,
+                    )
                 } else {
-                    CursorSource::Client(Arc::clone(&self.inner))
+                    (CursorSource::Client(Arc::clone(&self.inner)), false)
                 };
                 Ok($cursor::new(
                     source,
                     options,
                     param_encoder,
+                    owns_tx,
                 ))
             }
 
@@ -406,6 +410,7 @@ macro_rules! impl_spanner_rw_tx_pymethods {
                     CursorSource::ReadWriteTx(Box::new(self.inner.clone())),
                     options,
                     param_encoder,
+                    false,
                 )
             }
 

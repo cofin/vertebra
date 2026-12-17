@@ -548,10 +548,12 @@ def test_databricks_adapter_lazy_exports_and_registry_dispatch(
         assert adapter_mod.__all__ == (
             "DATABRICKS_DIALECT_TAG",
             "AsyncDatabricksDriver",
+            "AsyncDatabricksPipeline",
             "DatabricksConfig",
             "DatabricksCore",
             "DatabricksTokenProvider",
             "SyncDatabricksDriver",
+            "SyncDatabricksPipeline",
         )
         assert SCHEME_REGISTRY["databricks"] is DatabricksConfig
 

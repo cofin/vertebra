@@ -84,20 +84,23 @@ class _LoopbackOAuthServer:
 
 
 class _FaultInjectingDuckDBClient:
-    """Fail the next dictionary fetch and delegate every other call to the real client."""
+    """Fail configured dictionary fetches and delegate every other call to the real client."""
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
         self.fail_with_status: int | None = None
+        self.remaining_failures: int = 1
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
     def fetch_dicts(self, sql: str, params: Any = None) -> Any:
         """Return the native result or awaitable unless the request was rejected."""
-        if self.fail_with_status is not None:
+        if self.fail_with_status is not None and self.remaining_failures > 0:
             status = self.fail_with_status
-            self.fail_with_status = None
+            self.remaining_failures -= 1
+            if self.remaining_failures == 0:
+                self.fail_with_status = None
             msg = f"HTTP Error: Unable to connect to URL (HTTP {status})"
             raise RuntimeError(msg)
         return self._inner.fetch_dicts(sql, params)
@@ -311,8 +314,8 @@ async def test_duckdb_loopback_gcs_bearer_secret_rotation_on_auth_rejection(
             assert oauth_server.token_calls == 1
             assert driver.select("SELECT name FROM duckdb_secrets() WHERE name = 'gcs_lake'") == [{"name": "gcs_lake"}]
             proxy.fail_with_status = status_code
-            with pytest.raises(RuntimeError, match=f"HTTP {status_code}"):
-                driver.select("SELECT 1 AS ok")
+            proxy.remaining_failures = 1
+            assert driver.select("SELECT 1 AS ok") == [{"ok": 1}]
             assert provider.generation == 2
             assert oauth_server.token_calls == 2
             assert provider.needs_refresh() is False
@@ -321,6 +324,13 @@ async def test_duckdb_loopback_gcs_bearer_secret_rotation_on_auth_rejection(
             assert provider.generation == 2
             assert oauth_server.token_calls == 2
             assert provider.needs_refresh() is False
+
+            proxy.fail_with_status = status_code
+            proxy.remaining_failures = 2
+            with pytest.raises(RuntimeError, match=f"HTTP {status_code}"):
+                driver.select("SELECT 1 AS ok")
+            assert provider.generation == 3
+            assert oauth_server.token_calls == 3
         finally:
             driver.close()
     else:
@@ -349,8 +359,8 @@ async def test_duckdb_loopback_gcs_bearer_secret_rotation_on_auth_rejection(
             assert async_provider.generation == 1
             assert oauth_server.token_calls == 1
             async_proxy.fail_with_status = status_code
-            with pytest.raises(RuntimeError, match=f"HTTP {status_code}"):
-                await async_driver.select("SELECT 1 AS ok")
+            async_proxy.remaining_failures = 1
+            assert await async_driver.select("SELECT 1 AS ok") == [{"ok": 1}]
             assert async_provider.generation == 2
             assert oauth_server.token_calls == 2
             assert async_provider.needs_refresh() is False
@@ -359,6 +369,13 @@ async def test_duckdb_loopback_gcs_bearer_secret_rotation_on_auth_rejection(
             assert async_provider.generation == 2
             assert oauth_server.token_calls == 2
             assert async_provider.needs_refresh() is False
+
+            async_proxy.fail_with_status = status_code
+            async_proxy.remaining_failures = 2
+            with pytest.raises(RuntimeError, match=f"HTTP {status_code}"):
+                await async_driver.select("SELECT 1 AS ok")
+            assert async_provider.generation == 3
+            assert oauth_server.token_calls == 3
         finally:
             await async_driver.close()
 

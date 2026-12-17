@@ -958,6 +958,7 @@ fn _postgres(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("GIL_USED", GIL_USED)?;
     m.add_function(wrap_pyfunction!(broker_engine_capsule, m)?)?;
     m.add_function(wrap_pyfunction!(bind_plan::compile_binds, m)?)?;
+    m.add_function(wrap_pyfunction!(bind_plan::plan_param_count, m)?)?;
     sync_client::SyncPostgresClient::register(m)?;
     async_client::AsyncPostgresClient::register(m)?;
     python_pool::register(m)?;

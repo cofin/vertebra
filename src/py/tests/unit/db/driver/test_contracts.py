@@ -820,6 +820,9 @@ async def test_cloud_dbapi_preserves_statement_autocommit(engine: str) -> None:
     sync_conn = SyncDBAPIConnection(url, driver=sync_driver, broker=None, share_pool=False)
     async_conn = AsyncDBAPIConnection(url, driver=async_driver, broker=None, share_pool=False)
     try:
+        assert sync_conn.autocommit is async_conn.autocommit is False
+        sync_conn.autocommit = True
+        async_conn.autocommit = True
         adapted = SQLAlchemyAsyncConnection(AsyncSQLAlchemyDBAPI(dialect=engine), cast("Any", async_conn))
         if _HAS_SQLALCHEMY_GCP:
             sync_dialect = getattr(dialects, f"Sync{dialect_name}Dialect")()
@@ -845,11 +848,9 @@ async def test_cloud_dbapi_preserves_statement_autocommit(engine: str) -> None:
         assert sync_driver.select_value("SELECT COUNT(*) FROM cloud_items") == 3
         assert await async_driver.select_value("SELECT COUNT(*) FROM cloud_items") == 3
         assert sync_conn.autocommit is async_conn.autocommit is True
-        with pytest.raises(NotSupportedError, match="autocommit"):
-            sync_conn.autocommit = False
-        with pytest.raises(NotSupportedError, match="autocommit"):
-            async_conn.autocommit = False
-        assert sync_conn.autocommit is async_conn.autocommit is True
+        sync_conn.autocommit = False
+        async_conn.autocommit = False
+        assert sync_conn.autocommit is async_conn.autocommit is False
     finally:
         sync_conn.close()
         await async_conn.close()

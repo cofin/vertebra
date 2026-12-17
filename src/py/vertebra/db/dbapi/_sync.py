@@ -516,7 +516,10 @@ class SyncDBAPIConnection(_BaseDBAPIConnection[SyncSQLDriverProtocol]):
             if self._in_transaction:
                 self.commit()
             return
-        if not self._in_transaction and self._driver is not None and hasattr(self._driver, "begin"):
+        if self._transaction_open():
+            self._in_transaction = True
+            return
+        if self._driver is not None and hasattr(self._driver, "begin"):
             self._driver.begin()
             self._in_transaction = True
 

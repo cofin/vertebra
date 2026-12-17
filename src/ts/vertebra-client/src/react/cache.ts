@@ -192,6 +192,7 @@ export class QueryCache {
         if (current?.promise === promise) {
           current.promise = undefined;
           if (retainError && !signal?.aborted) {
+            current.settledPromise = undefined;
             current.settledError = promise;
             current.errorTimestamp = Date.now();
             current.epoch = activeEpoch;

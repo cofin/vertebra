@@ -3,6 +3,7 @@
 import io
 import logging
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
+import msgspec
 import pytest
 from rich.logging import RichHandler
 
@@ -489,13 +491,15 @@ def test_configure_logging_preserves_named_user_logger_handlers() -> None:
     [
         pytest.param("myapp.null", logging.NullHandler, id="named-null-handler"),
         pytest.param("vertebra.worker.0", lambda: logging.StreamHandler(io.StringIO()), id="internal-vertebra-logger"),
+        pytest.param("django", lambda: logging.StreamHandler(io.StringIO()), id="django-root-logger"),
+        pytest.param("django.server", lambda: logging.StreamHandler(io.StringIO()), id="django-server-logger"),
     ],
 )
 def test_configure_logging_ignores_null_and_internal_named_handlers(
     logger_name: str,
     handler_factory: Any,
 ) -> None:
-    """Verify ``preserve_user_handlers=True`` ignores ``NullHandler`` and internal ``vertebra.*`` handlers."""
+    """Verify ``preserve_user_handlers=True`` ignores ``NullHandler``, ``vertebra.*``, and ``django*`` handlers."""
     root = logging.getLogger()
     root.handlers = []
     root.setLevel(logging.ERROR)
@@ -652,6 +656,39 @@ def test_configure_logging_from_env_rejects_invalid_values(
 
 
 @pytest.mark.parametrize(
+    "env",
+    [
+        pytest.param(
+            {
+                "VERTEBRA_RICH_TRACEBACKS": "",
+                "VERTEBRA_TRACEBACKS_SHOW_LOCALS": "   ",
+                "VERTEBRA_LOG_LEVEL": "",
+                "VERTEBRA_LOG_FORMAT": "   ",
+            },
+            id="empty-and-whitespace",
+        ),
+    ],
+)
+def test_configure_logging_from_env_treats_blank_values_as_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+) -> None:
+    """Verify ``configure_logging_from_env()`` treats empty or whitespace env vars as defaults."""
+    monkeypatch.setenv("VERTEBRA_DEV", "1")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    root = logging.getLogger()
+    root.handlers = []
+    configure_logging_from_env(preserve_user_handlers=False)
+    assert len(root.handlers) == 1
+    handler = root.handlers[0]
+    assert isinstance(handler, RichHandler)
+    assert handler.rich_tracebacks is False
+    assert handler.tracebacks_show_locals is False
+    assert root.level == logging.INFO
+
+
+@pytest.mark.parametrize(
     ("kwargs", "match"),
     [
         pytest.param({"log_format": "yaml"}, "Unsupported log format", id="invalid-format-yaml"),
@@ -798,19 +835,51 @@ def test_vertebra_server_json_logs_on_clean_startup_and_shutdown(tmp_path: Path)
         stderr=subprocess.PIPE,
         text=True,
     )
+    initial_stderr = ""
     try:
+        assert proc.stderr is not None
+        stderr_fd = proc.stderr.fileno()
+        captured = bytearray()
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            ready, _, _ = select.select([stderr_fd], [], [], min(0.15, remaining))
+            if ready:
+                chunk = os.read(stderr_fd, 4096)
+                if not chunk:
+                    break
+                captured.extend(chunk)
+                lines = captured.decode("utf-8", errors="replace").splitlines()
+                if any(_line_is_startup_json(line) for line in lines):
+                    time.sleep(0.05)
+                    break
             if proc.poll() is not None:
                 break
-            time.sleep(0.15)
+        initial_stderr = captured.decode("utf-8", errors="replace")
         if proc.poll() is None:
             proc.send_signal(signal.SIGTERM)
-        _, stderr = proc.communicate(timeout=10)
+        _, tail_stderr = proc.communicate(timeout=10)
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+    stderr = initial_stderr + tail_stderr
     assert proc.returncode == 0, stderr
     entries = _assert_all_stderr_lines_json(stderr)
     assert any(entry.get("level") == "INFO" for entry in entries)
+
+
+def _line_is_startup_json(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    try:
+        parsed = decode_json(stripped)
+    except msgspec.DecodeError:
+        return False
+    return (
+        isinstance(parsed, dict)
+        and parsed.get("level") == "INFO"
+        and isinstance(parsed.get("fields"), dict)
+        and parsed["fields"].get("message") == "vertebra-server starting"
+    )

@@ -46,7 +46,7 @@ _VALID_COPY_FILE_FORMATS: Final[frozenset[str]] = frozenset(
 )
 
 
-class _PreparedDatabricksArrowLoad(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class _PreparedDatabricksArrowLoad(msgspec.Struct, frozen=True, kw_only=True):
     """Normalized ingestion plan for Databricks staged ``COPY INTO`` or batched ``INSERT INTO``."""
 
     rows: tuple[tuple[Any, ...], ...]
@@ -57,6 +57,7 @@ class _PreparedDatabricksArrowLoad(msgspec.Struct, frozen=True, gc=False, kw_onl
     compression: str = "ZSTD"
     copy_sql: str | None = None
     cursor: ArrowCursor | None = None
+    owns_cursor: bool = False
 
 
 def _format_sql_kv_options(options: Mapping[str, Any]) -> str:
@@ -291,12 +292,15 @@ class _DatabricksDriverBase(CommonDriverMixin[DatabricksConfig]):
         normalized_cols = tuple(str(col) for col in cols)
         normalized_rows = tuple(tuple(row) for row in rows)
         if effective_staging_uri is not None:
+            owns_cursor = False
             if isinstance(stage_source, ArrowCursor):
                 cursor = stage_source
             elif stage_source is not None and import_optional("pyarrow") is not None:
                 cursor = ArrowCursor(write_arrow_shm(stage_source), used_shm=True)
+                owns_cursor = True
             else:
                 cursor = ArrowCursor.from_rows(normalized_rows, columns=normalized_cols, threshold_rows=1)
+                owns_cursor = True
             stage_format = "parquet" if raw_format.lower() in {"arrow", "ipc", "arrow-ipc"} else raw_format.lower()
             copy_sql = _build_copy_into_sql(
                 table_name,
@@ -314,6 +318,7 @@ class _DatabricksDriverBase(CommonDriverMixin[DatabricksConfig]):
                 compression=compression,
                 copy_sql=copy_sql,
                 cursor=cursor,
+                owns_cursor=owns_cursor,
             )
         return _PreparedDatabricksArrowLoad(rows=normalized_rows, columns=normalized_cols)
 
@@ -807,19 +812,23 @@ class SyncDatabricksDriver(_DatabricksDriverBase, SyncDatabaseDriver[DatabricksC
         )
         if plan is None:
             return 0
-        if plan.staging_uri is not None and plan.copy_sql is not None and plan.cursor is not None:
-            ObjectStoreStaging.write_cursor_sync(
-                plan.cursor,
-                destination_uri=plan.staging_uri,
-                store=plan.store,
-                format=plan.stage_format,
-                compression=plan.compression,
-            )
-            self.execute(plan.copy_sql, catalog=catalog, schema=schema, **extra)
+        try:
+            if plan.staging_uri is not None and plan.copy_sql is not None and plan.cursor is not None:
+                ObjectStoreStaging.write_cursor_sync(
+                    plan.cursor,
+                    destination_uri=plan.staging_uri,
+                    store=plan.store,
+                    format=plan.stage_format,
+                    compression=plan.compression,
+                )
+                self.execute(plan.copy_sql, catalog=catalog, schema=schema, **extra)
+                return len(plan.rows)
+            for sql, flat_params in self._build_insert_batches(table_name, plan, batch_size):
+                self.execute(sql, flat_params, catalog=catalog, schema=schema, **extra)
             return len(plan.rows)
-        for sql, flat_params in self._build_insert_batches(table_name, plan, batch_size):
-            self.execute(sql, flat_params, catalog=catalog, schema=schema, **extra)
-        return len(plan.rows)
+        finally:
+            if plan.owns_cursor and plan.cursor is not None:
+                plan.cursor.close()
 
     def cancel(self, statement_id: str | None = None) -> None:
         """Cancel an in-flight statement, or act as a no-op when no client is initialized."""
@@ -1318,19 +1327,23 @@ class AsyncDatabricksDriver(_DatabricksDriverBase, AsyncDatabaseDriver[Databrick
         )
         if plan is None:
             return 0
-        if plan.staging_uri is not None and plan.copy_sql is not None and plan.cursor is not None:
-            await ObjectStoreStaging.write_cursor_async(
-                plan.cursor,
-                destination_uri=plan.staging_uri,
-                store=plan.store,
-                format=plan.stage_format,
-                compression=plan.compression,
-            )
-            await self.execute(plan.copy_sql, catalog=catalog, schema=schema, **extra)
+        try:
+            if plan.staging_uri is not None and plan.copy_sql is not None and plan.cursor is not None:
+                await ObjectStoreStaging.write_cursor_async(
+                    plan.cursor,
+                    destination_uri=plan.staging_uri,
+                    store=plan.store,
+                    format=plan.stage_format,
+                    compression=plan.compression,
+                )
+                await self.execute(plan.copy_sql, catalog=catalog, schema=schema, **extra)
+                return len(plan.rows)
+            for sql, flat_params in self._build_insert_batches(table_name, plan, batch_size):
+                await self.execute(sql, flat_params, catalog=catalog, schema=schema, **extra)
             return len(plan.rows)
-        for sql, flat_params in self._build_insert_batches(table_name, plan, batch_size):
-            await self.execute(sql, flat_params, catalog=catalog, schema=schema, **extra)
-        return len(plan.rows)
+        finally:
+            if plan.owns_cursor and plan.cursor is not None:
+                plan.cursor.close()
 
     async def cancel(self, statement_id: str | None = None) -> None:
         """Cancel an in-flight statement asynchronously, or act as a no-op when no client is initialized."""

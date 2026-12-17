@@ -49,15 +49,21 @@ export async function throwParsedError(response: Response): Promise<never> {
 
   try {
     const data: unknown = await response.json();
-    if (data && typeof data === "object") {
+    if (data && typeof data === "object" && !Array.isArray(data)) {
       const record = data as Record<string, unknown>;
-      const candidate = record.detail || record.title || record.message || record.error;
-      if (typeof candidate === "string" && candidate.length > 0) {
+      const candidate = [record.detail, record.title, record.message, record.error].find(
+        (value): value is string => typeof value === "string" && value.length > 0,
+      );
+      if (candidate !== undefined) {
         message = candidate;
       } else if (response.statusText) {
         message = response.statusText;
       }
-      fieldErrors = (record.field_errors || record.errors || {}) as Record<string, string[]>;
+      const rawFieldErrors = record.field_errors || record.errors;
+      fieldErrors =
+        rawFieldErrors !== null && typeof rawFieldErrors === "object" && !Array.isArray(rawFieldErrors)
+          ? (rawFieldErrors as Record<string, string[]>)
+          : {};
     } else if (response.statusText) {
       message = response.statusText;
     }

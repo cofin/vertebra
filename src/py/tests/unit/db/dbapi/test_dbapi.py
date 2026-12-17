@@ -2061,3 +2061,154 @@ async def test_dbapi_close_ownership_of_built_driver(
 def test_dbapi_package_exception_names_are_native_classes(dbapi_name: str, native_name: str) -> None:
     """Verify each PEP 249 error name on vertebra.db.dbapi binds directly to the native vertebra._vertebra class."""
     assert getattr(vertebra_dbapi, dbapi_name) is getattr(vertebra_native, native_name)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_dbapi_begin_skips_driver_begin_when_lazy_transaction_already_open(mode: str) -> None:
+    """Sync and async DBAPI begin() syncs _in_transaction without nested begin() if driver.in_transaction is True."""
+
+    class _LazyTxDriver:
+        dialect = "spanner"
+
+        def __init__(self) -> None:
+            self.in_transaction = False
+            self.begin_calls = 0
+            self.commit_calls = 0
+            self.rollback_calls = 0
+
+        def cursor(self, *, lazy_begin: bool = False) -> Any:
+            if lazy_begin:
+                self.in_transaction = True
+            return object()
+
+        def begin(self) -> Any:
+            self.begin_calls += 1
+            if mode == "async":
+
+                async def _coro() -> None:
+                    raise AssertionError("driver.begin() must not be called when transaction is already open")
+
+                return _coro()
+            raise AssertionError("driver.begin() must not be called when transaction is already open")
+
+        def commit(self) -> Any:
+            self.commit_calls += 1
+            self.in_transaction = False
+            if mode == "async":
+
+                async def _coro() -> None:
+                    return None
+
+                return _coro()
+            return None
+
+        def rollback(self) -> Any:
+            self.rollback_calls += 1
+            self.in_transaction = False
+            if mode == "async":
+
+                async def _coro() -> None:
+                    return None
+
+                return _coro()
+            return None
+
+        def close(self) -> Any:
+            if mode == "async":
+
+                async def _coro() -> None:
+                    return None
+
+                return _coro()
+            return None
+
+    drv = _LazyTxDriver()
+    if mode == "sync":
+        conn = SyncDBAPIConnection("spanner://projects/p/instances/i/databases/d", driver=drv, share_pool=False)
+        try:
+            assert not conn.autocommit
+            _ = conn.cursor()
+            assert drv.in_transaction
+            before_in_tx = conn._in_transaction
+            conn.begin()
+            assert (before_in_tx, conn._in_transaction, drv.begin_calls) == (False, True, 0)
+        finally:
+            conn.close()
+        return
+
+    async_conn = AsyncDBAPIConnection("spanner://projects/p/instances/i/databases/d", driver=drv, share_pool=False)
+    try:
+        assert async_conn.autocommit is False
+        drv.in_transaction = True
+        await async_conn.begin()
+        assert async_conn._in_transaction is True
+        assert drv.begin_calls == 0
+    finally:
+        await async_conn.close()
+
+
+@pytest.mark.anyio
+async def test_deferred_begin_async_cursor_resets_stale_cursor_on_new_transaction() -> None:
+    """Reusing a _DeferredBeginAsyncCursor after commit() closes the stale native cursor and opens a new one."""
+
+    class _RawCursor:
+        def __init__(self, tx_id: int) -> None:
+            self.tx_id = tx_id
+            self.closed = False
+            self.executed: list[tuple[str, int]] = []
+
+        async def execute(self, sql: str) -> "_RawCursor":
+            self.executed.append((sql, self.tx_id))
+            return self
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class _BeginRoutedDriver:
+        dialect = "bigquery"
+
+        def __init__(self) -> None:
+            self.tx_seq = 0
+            self.in_transaction = False
+            self.created_cursors: list[_RawCursor] = []
+
+        def cursor(self, **_kwargs: Any) -> _RawCursor:
+            cur = _RawCursor(self.tx_seq)
+            self.created_cursors.append(cur)
+            return cur
+
+        async def begin(self) -> None:
+            self.tx_seq += 1
+            self.in_transaction = True
+
+        async def commit(self) -> None:
+            self.in_transaction = False
+
+        async def rollback(self) -> None:
+            self.in_transaction = False
+
+        async def close(self) -> None:
+            return None
+
+    drv = _BeginRoutedDriver()
+    conn = AsyncDBAPIConnection("bigquery://test-proj/test_ds", driver=drv, share_pool=False)
+    try:
+        assert conn.autocommit is False
+        cur = conn.cursor()
+        await cur.execute("SELECT 1")
+        assert len(drv.created_cursors) == 1
+        first_raw = drv.created_cursors[0]
+        assert first_raw.executed == [("SELECT 1", 1)]
+        closed_before = first_raw.closed
+
+        await conn.commit()
+        await cur.execute("SELECT 2")
+        assert (closed_before, first_raw.closed) == (False, True)
+        assert len(drv.created_cursors) == 2
+        second_raw = drv.created_cursors[1]
+        assert second_raw.executed == [("SELECT 2", 2)]
+        assert cur._cursor is second_raw
+        await cur.close()
+    finally:
+        await conn.close()

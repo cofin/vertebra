@@ -76,7 +76,7 @@ __all__ = (
 logger = logging.getLogger(__name__)
 
 
-class ACPConnectionStateSnapshot(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ACPConnectionStateSnapshot(msgspec.Struct, frozen=True, kw_only=True):
     """Immutable snapshot of ACP connection initialization and authentication state."""
 
     initialized: bool = False
@@ -163,6 +163,23 @@ class ACPService:
         """Return the current state snapshot for a connection built by this service."""
         conn_state = self._connection_states.get(connection)
         return conn_state.snapshot() if conn_state is not None else None
+
+    def restore_connection_state(
+        self,
+        connection: ACPConnection,
+        snapshot: ACPConnectionStateSnapshot,
+    ) -> bool:
+        """Refresh mutable connection state fields for an existing connection from a shared snapshot."""
+        conn_state = self._connection_states.get(connection)
+        if conn_state is None:
+            return False
+        conn_state.initialized = snapshot.initialized
+        conn_state.authenticated = snapshot.authenticated or conn_state.context.identity.is_authenticated
+        conn_state.client_capabilities = snapshot.client_capabilities
+        conn_state.client_info = snapshot.client_info
+        if snapshot.connection_id is not None:
+            conn_state.connection_id = snapshot.connection_id
+        return True
 
     async def serve_connection(
         self,

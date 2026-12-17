@@ -1698,7 +1698,7 @@ def test_bigquery_native_cursor_invalid_query_maps_to_sql_parsing_error(mode: st
 
 def test_bigquery_dbapi_cursor_is_native() -> None:
     """BigQuery DB-API connect().cursor() returns SyncBigQueryCursor."""
-    conn = connect("bigquery://proj/ds?rest_endpoint=http://127.0.0.1:9050")
+    conn = connect("bigquery://proj/ds?rest_endpoint=http://127.0.0.1:9050", autocommit=True)
     cursor = conn.cursor()
     try:
         assert isinstance(cursor, SyncBigQueryCursor)
@@ -2086,7 +2086,6 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
     """Session-enabled BigQuery SQLSpec drivers emit DECLARE once per session and SET on tenant switches."""
     requests_log: list[dict[str, Any]] = []
     session_counter = 0
-    job_sessions: dict[str, str] = {}
 
     class _SessionAwareHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -2095,7 +2094,6 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
         def do_GET(self) -> None:
             requests_log.append({"method": "GET", "path": self.path, "body": {}})
             job_id = self.path.split("/queries/", 1)[-1].split("?", 1)[0]
-            sid = job_sessions.get(job_id)
             resp: dict[str, Any] = {
                 "jobComplete": True,
                 "jobReference": {"projectId": "test-proj", "jobId": job_id, "location": "US"},
@@ -2104,8 +2102,6 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
                 "totalRows": "0",
                 "numDmlAffectedRows": "1",
             }
-            if sid:
-                resp["sessionInfo"] = {"sessionId": sid}
             self._send_json(200, resp)
 
         def do_POST(self) -> None:
@@ -2126,8 +2122,6 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
                 session_counter += 1
                 session_id = f"bq-session-{session_counter}"
             job_id = f"job-{len(requests_log)}"
-            if session_id:
-                job_sessions[job_id] = session_id
             resp: dict[str, Any] = {
                 "jobComplete": True,
                 "jobReference": {"projectId": "test-proj", "jobId": job_id, "location": "US"},
@@ -2135,7 +2129,10 @@ async def test_bigquery_session_mode_propagates_tenant_id_and_reuses_session(
                 "cacheHit": False,
             }
             if session_id:
-                resp["sessionInfo"] = {"sessionId": session_id}
+                if self.path.rstrip("/").endswith("/jobs"):
+                    resp["statistics"] = {"sessionInfo": {"sessionId": session_id}}
+                else:
+                    resp["sessionInfo"] = {"sessionId": session_id}
             if sql.lstrip().upper().startswith("SELECT"):
                 resp["schema"] = {
                     "fields": [
@@ -2312,3 +2309,65 @@ async def test_bigquery_session_disabled_config_rejects_tenant_id(mode: Literal[
     with pytest.raises(NotSupportedError, match="Tenant session enforcement is unsupported for BigQuery"):
         await settle(mode, driver.select("SELECT 1", tenant_id="tenant-a"))
     assert engine.executed_sql == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bigquery_pending_tenant_id_cleared_on_prepare_and_cursor_open_errors(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exceptions during prepare_statement or with_cursor setup must clear _pending_tenant_id."""
+    from vertebra.extensions.sqlspec.adapters.bigquery import driver as bq_driver_mod
+
+    engine = InMemoryBigQueryEngine()
+    core: Any = SimulatedSyncCoreDriver(engine) if mode == "sync" else SimulatedAsyncCoreDriver(engine)
+    driver: Any = (
+        BigQuerySyncDriver(core, driver_features={"session_enabled": True})
+        if mode == "sync"
+        else BigQueryAsyncDriver(core, driver_features={"session_enabled": True})
+    )
+
+    base_cls: type[Any] = BaseSyncDriver if mode == "sync" else BaseAsyncDriver
+
+    def _fail_prepare(*_args: Any, **_kwargs: Any) -> NoReturn:
+        raise ValueError("prepare boom")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(base_cls, "prepare_statement", _fail_prepare)
+        with pytest.raises(ValueError, match="prepare boom"):
+            driver.prepare_statement("SELECT 1", kwargs={"tenant_id": "tenant-leaked"})
+        assert driver._pending_tenant_id is None
+
+    bad_driver: Any = (
+        BigQuerySyncDriver(core, driver_features={"session_enabled": True, "tenant_session_key": "123bad"})
+        if mode == "sync"
+        else BigQueryAsyncDriver(core, driver_features={"session_enabled": True, "tenant_session_key": "123bad"})
+    )
+    bad_driver._pending_tenant_id = "tenant-leaked"
+    with pytest.raises(ImproperConfigurationError, match="Invalid BigQuery tenant_session_key"):
+        if mode == "sync":
+            with bad_driver.with_cursor(core):
+                pass
+        else:
+            async with bad_driver.with_cursor(core):
+                pass
+    assert bad_driver._pending_tenant_id is None
+
+    def _fail_open_cursor(*_args: Any, **_kwargs: Any) -> NoReturn:
+        raise RuntimeError("open cursor boom")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bq_driver_mod, "_open_cursor", _fail_open_cursor)
+        driver._pending_tenant_id = "tenant-leaked"
+        with pytest.raises(RuntimeError, match="open cursor boom"):
+            if mode == "sync":
+                with driver.with_cursor(core):
+                    pass
+            else:
+                async with driver.with_cursor(core):
+                    pass
+        assert driver._pending_tenant_id is None
+
+    await settle(mode, driver.select("SELECT 1 AS ok"))
+    assert not any("tenant_id" in sql for sql in engine.executed_sql)

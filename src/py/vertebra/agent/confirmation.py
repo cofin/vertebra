@@ -61,7 +61,7 @@ class ConfirmationTicket(msgspec.Struct, frozen=True, kw_only=True):
         return cast("dict[str, Any]", to_json_builtins(self))
 
 
-class _StoredConfirmationRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class _StoredConfirmationRecord(msgspec.Struct, frozen=True, kw_only=True):
     """Serialized confirmation ticket envelope persisted by a ConfirmationTicketStore."""
 
     ticket: ConfirmationTicket
@@ -81,6 +81,10 @@ class ConfirmationTicketStore(Protocol):
 
     def claim_consumed(self, token: str, ttl_seconds: float) -> bool:
         """Atomically claim single-use consumption for ``token``, returning True on the first claim."""
+        ...
+
+    def release_consumed(self, token: str) -> bool:
+        """Release a previously claimed single-use consumption marker for ``token``."""
         ...
 
     def delete(self, token: str) -> bool:
@@ -123,6 +127,10 @@ class CacheConfirmationStore:
     def claim_consumed(self, token: str, ttl_seconds: float) -> bool:
         """Atomically claim single-use consumption using ``SyncCacheStore.add``."""
         return self._store.add(self._consumed_key(token), b"1", ttl=ttl_seconds)
+
+    def release_consumed(self, token: str) -> bool:
+        """Release a claimed single-use consumption marker for ``token``."""
+        return self._store.delete(self._consumed_key(token))
 
     def delete(self, token: str) -> bool:
         """Delete the stored ticket record for ``token``."""
@@ -407,10 +415,17 @@ class ConfirmationGate:
                 validated.append((token, record))
             if self._store is not None:
                 claimed: list[tuple[str, _StoredConfirmationRecord]] = []
-                for token, record in validated:
-                    if not self._store.claim_consumed(token, self._remaining_ttl_locked(record.ticket, now_ms)):
-                        return False
-                    claimed.append((token, record))
+                try:
+                    for token, record in validated:
+                        if not self._store.claim_consumed(token, self._remaining_ttl_locked(record.ticket, now_ms)):
+                            for claimed_token, _ in reversed(claimed):
+                                self._store.release_consumed(claimed_token)
+                            return False
+                        claimed.append((token, record))
+                except Exception:
+                    for claimed_token, _ in reversed(claimed):
+                        self._store.release_consumed(claimed_token)
+                    raise
                 validated = claimed
             for token, record in validated:
                 consumed_ticket = msgspec.structs.replace(record.ticket, status="consumed")

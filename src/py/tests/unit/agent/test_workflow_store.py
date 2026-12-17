@@ -9,7 +9,17 @@ from typing import Any
 import anyio
 import pytest
 
-from vertebra.agent import workflow_store
+from vertebra.agent import (
+    AgentContext,
+    CallerIdentity,
+    Tool,
+    WorkflowAction,
+    WorkflowEngine,
+    WorkflowPlan,
+    WorkflowPlanCheckpoint,
+    WorkflowPlanStep,
+    workflow_store,
+)
 from vertebra.agent.workflow_store import (
     MemoryWorkflowCheckpointStore,
     SQLiteWorkflowCheckpointStore,
@@ -408,14 +418,85 @@ async def test_sqlite_store_migrates_legacy_table_without_metadata_columns(tmp_p
     )
     await legacy.close()
 
-    store = SQLiteWorkflowCheckpointStore(path)
+    now = [1_000.0]
+    store = SQLiteWorkflowCheckpointStore(path, clock=lambda: now[0])
     try:
         loaded = await store.load("owner", "legacy-run")
         assert loaded == StoredCheckpoint(revision=1, state=b"a", outputs={"s1": b"b"})
         assert await store.list_runs("owner") == ("legacy-run",)
+        assert await store.prune_expired(max_age_seconds=60.0, now_ms=1_030_000) == 0
+        now[0] += 50.0
         assert await store.compare_and_swap("owner", "fresh-run", None, b"new")
-        assert await store.prune_expired(max_age_seconds=60.0, now_ms=100_000) == 1
+        assert await store.prune_expired(max_age_seconds=60.0, now_ms=1_065_000) == 1
         assert await store.list_runs("owner") == ("fresh-run",)
+
+        client = await store._ready_client()
+        await client.execute("UPDATE workflow_runs SET updated_at_ms = 0 WHERE run_id = ?", ("fresh-run",))
+        assert await store.prune_expired(max_age_seconds=60.0, now_ms=2_000_000) == 0
+        assert await store.list_runs("owner") == ("fresh-run",)
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.anyio
+async def test_workflow_engine_resumes_migrated_legacy_sqlite_run(tmp_path: Path) -> None:
+    """Verify WorkflowEngine.resume_plan preserves and completes a migrated legacy SQLite run."""
+    path = tmp_path / "legacy-resume.db"
+    context = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+    actions = {"step_op": WorkflowAction(tool=Tool(lambda: "done", name="step_op"), version="1", side_effecting=False)}
+    plan = WorkflowPlan(name="legacy_plan", steps=(WorkflowPlanStep(id="s1", action="step_op"),))
+    checkpoint = WorkflowPlanCheckpoint(
+        run_id="legacy-resume-1",
+        workflow_name=plan.name,
+        plan=plan,
+        action_versions={"s1": "1"},
+        status="running",
+    )
+    state_blob, _, plan_blob = checkpoint.to_stored()
+    assert plan_blob is not None
+
+    native = ensure_module("vertebra._sqlite")
+    legacy = native.AsyncSQLiteClient(path=str(path), wal_mode=True, busy_timeout_ms=250)
+    await legacy.execute_script(
+        """
+        CREATE TABLE workflow_runs (
+            owner_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            state BLOB NOT NULL,
+            PRIMARY KEY (owner_id, run_id)
+        ) WITHOUT ROWID;
+        CREATE TABLE workflow_plans (
+            owner_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            plan BLOB NOT NULL,
+            PRIMARY KEY (owner_id, run_id)
+        ) WITHOUT ROWID;
+        CREATE TABLE workflow_step_outputs (
+            owner_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            step_id TEXT NOT NULL,
+            output BLOB NOT NULL,
+            PRIMARY KEY (owner_id, run_id, step_id)
+        ) WITHOUT ROWID;
+        """
+    )
+    await legacy.execute(
+        "INSERT INTO workflow_runs (owner_id, run_id, revision, state) VALUES (?, ?, 1, ?)",
+        ("acme:alice", "legacy-resume-1", state_blob),
+    )
+    await legacy.execute(
+        "INSERT INTO workflow_plans (owner_id, run_id, plan) VALUES (?, ?, ?)",
+        ("acme:alice", "legacy-resume-1", plan_blob),
+    )
+    await legacy.close()
+
+    store = SQLiteWorkflowCheckpointStore(path)
+    try:
+        engine = WorkflowEngine(store_ttl_seconds=60)
+        resumed = await engine.resume_plan("legacy-resume-1", actions=actions, store=store, context=context)
+        assert resumed.status == "completed"
+        assert resumed.node_outputs == {"s1": "done"}
     finally:
         await store.aclose()
 

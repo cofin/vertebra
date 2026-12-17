@@ -1360,3 +1360,48 @@ async def test_driver_execute_many_forwards_parameter_oids_and_timeout(is_async:
         release.set()
         await settle(mode, driver.close())
         thread.join(timeout=5.0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    ("sql", "parameter_oids", "expected_exc"),
+    [
+        ("SELECT 1", (), None),
+        ("SELECT 1", (23,), DataError),
+        ("INSERT INTO t VALUES (%s, %s)", (23, 25), None),
+        ("INSERT INTO t VALUES (%s, %s)", (23,), DataError),
+        ("INSERT INTO t VALUES (%s, %s)", (23, 25, 20), DataError),
+        ("INSERT INTO t VALUES ($1, $2)", (23, 25), None),
+        ("INSERT INTO t VALUES ($1, $2)", (23,), DataError),
+        ("INSERT INTO t VALUES ($1, $2)", (23, 25, 20), DataError),
+        ("INSERT INTO t VALUES (%(a)s, %(b)s, %(a)s)", (23, 25), None),
+        ("INSERT INTO t VALUES (%(a)s, %(b)s)", (23,), DataError),
+        ("INSERT INTO t VALUES (%(a)s, %(b)s)", (23, 25, 20), DataError),
+        ("SELECT %(unclosed", (23,), ProgrammingError),
+        ("SELECT %()s", (23,), ProgrammingError),
+        ("SELECT $0", (23,), ProgrammingError),
+        ("SELECT %s, $1", (23, 25), ProgrammingError),
+    ],
+)
+async def test_driver_empty_execute_many_validates_all_placeholder_styles(
+    is_async: bool,
+    sql: str,
+    parameter_oids: tuple[int, ...],
+    expected_exc: type[BaseException] | None,
+) -> None:
+    """Verify empty execute_many validates parameter_oids across all placeholder styles and malformed SQL."""
+    mode: Literal["sync", "async"] = "async" if is_async else "sync"
+    driver: Any = (
+        AsyncPostgreSQLDriver(PostgreSQLConfig(dsn="postgresql://postgres@127.0.0.1:1/appdb"))
+        if is_async
+        else SyncPostgreSQLDriver(PostgreSQLConfig(dsn="postgresql://postgres@127.0.0.1:1/appdb"))
+    )
+    try:
+        if expected_exc is None:
+            assert await settle(mode, driver.execute_many(sql, [], parameter_oids=parameter_oids)) == 0
+        else:
+            with pytest.raises(expected_exc):
+                await settle(mode, driver.execute_many(sql, [], parameter_oids=parameter_oids))
+    finally:
+        await settle(mode, driver.close())

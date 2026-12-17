@@ -14,8 +14,6 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyT
 #[cfg(unix)]
 use pyo3::types::{PyWeakrefMethods, PyWeakrefReference};
 #[cfg(unix)]
-use vertebra_db::CancelHandle;
-#[cfg(unix)]
 use vertebra_db::py_async::db_runtime_handle;
 use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, WireResult, block_on_db, raw_status, ready_err, ready_ok,
@@ -722,15 +720,17 @@ async fn run_executemany_cancellable(
             }
             let mut lease = pool.acquire().await?;
             let had_ambient = lease.transaction_status != TransactionStatus::Idle
-                || !lease.open_portals.is_empty();
+                || !lease.open_portals.is_empty()
+                || !lease.notifications.is_empty();
             let reset_timeout = pool.options().reset_timeout;
             let mut total_rows: i64 = 0;
+            let mut any_batch_executed = false;
             for params in &param_batches {
                 if !ctrl
                     .pool_token()
                     .register_handle(lease.postgres_cancel_handle())
                 {
-                    return_untouched_oneshot_lease(lease, had_ambient).await;
+                    release_executemany_lease(lease, any_batch_executed, had_ambient).await;
                     return Ok(None);
                 }
                 let (res, timed_out, wire_started, write_uncertain) = {
@@ -750,14 +750,16 @@ async fn run_executemany_cancellable(
                         dl_guard.write_uncertain(),
                     )
                 };
+                any_batch_executed |= wire_started;
                 ctrl.pool_token().clear();
                 let cancel_dispatched = ctrl.pool_token().cancel_dispatched();
                 match res {
                     Ok(None) => {
-                        return_untouched_oneshot_lease(lease, had_ambient).await;
+                        release_executemany_lease(lease, any_batch_executed, had_ambient).await;
                         return Ok(None);
                     }
                     Ok(Some(query_result)) => {
+                        any_batch_executed = true;
                         if cancel_dispatched {
                             let wait_ok = ctrl
                                 .pool_token()
@@ -792,7 +794,8 @@ async fn run_executemany_cancellable(
                                     .await;
                                 lease.mark_retire();
                             } else if !wire_started {
-                                return_untouched_oneshot_lease(lease, had_ambient).await;
+                                release_executemany_lease(lease, any_batch_executed, had_ambient)
+                                    .await;
                                 return Err(err);
                             } else {
                                 let reset_deadline = tokio::time::Instant::now() + reset_timeout;
@@ -840,6 +843,18 @@ async fn run_executemany_cancellable(
             let _ = lease.release().await;
             Ok(Some(total_rows))
         }
+    }
+}
+
+async fn release_executemany_lease(
+    lease: PooledConnection,
+    any_batch_executed: bool,
+    had_ambient: bool,
+) {
+    if any_batch_executed {
+        let _ = lease.release().await;
+    } else {
+        return_untouched_oneshot_lease(lease, had_ambient).await;
     }
 }
 
@@ -1415,11 +1430,12 @@ fn detach_lease_reader_on_loop(
 fn cancel_and_drain_loop_lease(mut lease: PooledConnection) {
     let cancel_handle = lease.postgres_cancel_handle();
     let reset_timeout = lease.pool().options().reset_timeout;
-    let had_ambient =
-        lease.transaction_status != TransactionStatus::Idle || !lease.open_portals.is_empty();
+    let had_ambient = lease.transaction_status != TransactionStatus::Idle
+        || !lease.open_portals.is_empty()
+        || !lease.notifications.is_empty();
     db_runtime_handle().spawn(async move {
         let reset_deadline = tokio::time::Instant::now() + reset_timeout;
-        let _ = cancel_handle.cancel().await;
+        let _ = cancel_handle.cancel_until(reset_deadline).await;
         let drained = if !lease.is_closed()
             && (lease.exchange_state != ExchangeState::Idle || lease.in_standalone_exchange())
         {

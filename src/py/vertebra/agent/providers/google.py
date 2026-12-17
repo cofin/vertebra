@@ -12,6 +12,7 @@ from vertebra._vertebra import (
     AsyncGcpTokenCache,
     AsyncHttpClient,
     GcpTokenSnapshot,
+    HttpClientError,
     ProviderDeltaBatch,
     ProviderStream,
 )
@@ -41,9 +42,18 @@ class _AsyncHopStream:
         self._stream: ProviderStream | None = None
         self.closed = False
 
+    def _is_closed(self) -> bool:
+        return self.closed
+
     async def next_batch(self) -> ProviderDeltaBatch:
+        if self._is_closed():
+            raise HttpClientError("Provider stream is closed")
         if self._stream is None:
-            self._stream = await self._opener()
+            opened = await self._opener()
+            if self._is_closed():
+                opened.close()
+                raise HttpClientError("Provider stream is closed")
+            self._stream = opened
         return await self._stream.next_batch()
 
     def close(self) -> None:

@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from click import Command
 from tools.docs.generate_cli_docs import (
     DEFAULT_OUTPUT_PATH,
     ensure_native_stub_module,
@@ -185,3 +186,14 @@ def test_cli_docs_check_matches_committed_reference() -> None:
     repo_root = Path(__file__).resolve().parents[5]
     reference_path = repo_root / DEFAULT_OUTPUT_PATH
     assert cli_docs_main(["--check", "--output", str(reference_path)]) == 0
+
+
+def test_render_cli_reference_ignores_singleton_cli_mutations(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify render_cli_reference builds a fresh CLI group immune to singleton vertebra.cli.cli mutations."""
+    cli_mod = importlib.import_module("vertebra.cli")
+    monkeypatch.setitem(cli_mod.cli.commands, "seed-data", Command(name="seed-data", help="Mutated command"))
+    monkeypatch.setitem(cli_mod.cli.commands, "sqlspec", Command(name="sqlspec", help="Mutated command"))
+    markdown = render_cli_reference()
+    assert "#### `vtb seed-data`" not in markdown
+    assert "#### `vtb sqlspec`" not in markdown
+    assert "#### `vtb run`" in markdown

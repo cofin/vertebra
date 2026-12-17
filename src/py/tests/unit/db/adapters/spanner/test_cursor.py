@@ -840,3 +840,76 @@ async def test_read_write_transaction_lazy_begin_and_zero_rpc_noop(
             assert tracked["begin_requests"] == []
         finally:
             client.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_client_cursor_lazy_begin_commit_rollback_and_close_cleanup(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Standalone lazy_begin cursors expose commit/rollback, reject non-owned cursors, and roll back on close."""
+    with _lazy_spanner_wire_server() as (endpoint, admin_endpoint, handler, tracked):
+        client_cls: Any = {"sync": SyncSpannerClient, "async": AsyncSpannerClient}[mode]
+        client = client_cls(
+            database="projects/p/instances/i/databases/d",
+            endpoint=endpoint,
+            admin_endpoint=admin_endpoint,
+        )
+        try:
+            autocommit_cur = client.cursor()
+            with pytest.raises(NotSupportedError):
+                await settle(mode, autocommit_cur.commit())
+            with pytest.raises(NotSupportedError):
+                await settle(mode, autocommit_cur.rollback())
+            await settle(mode, autocommit_cur.close())
+
+            tx = await settle(mode, client.begin_read_write_transaction(lazy_begin=True))
+            borrowed_cur = tx.cursor()
+            with pytest.raises(NotSupportedError):
+                await settle(mode, borrowed_cur.commit())
+            with pytest.raises(NotSupportedError):
+                await settle(mode, borrowed_cur.rollback())
+            await settle(mode, borrowed_cur.close())
+            await settle(mode, tx.rollback())
+
+            rpc_baseline = handler.rpc_count
+            noop_commit_cur = client.cursor(lazy_begin=True)
+            await settle(mode, noop_commit_cur.commit())
+            await settle(mode, noop_commit_cur.close())
+
+            noop_rb_cur = client.cursor(lazy_begin=True)
+            await settle(mode, noop_rb_cur.rollback())
+            await settle(mode, noop_rb_cur.close())
+            assert handler.rpc_count == rpc_baseline
+
+            commit_cur = client.cursor(lazy_begin=True)
+            await settle(mode, commit_cur.execute("UPDATE t SET v = 1 WHERE true"))
+            commits_before = len(handler.commit_requests)
+            rollbacks_before = len(tracked["rollback_requests"])
+            await settle(mode, commit_cur.commit())
+            assert len(handler.commit_requests) == commits_before + 1
+            await settle(mode, commit_cur.close())
+            assert len(tracked["rollback_requests"]) == rollbacks_before
+
+            with pytest.raises(InterfaceError):
+                await settle(mode, commit_cur.commit())
+            with pytest.raises(InterfaceError):
+                await settle(mode, commit_cur.rollback())
+
+            rb_cur = client.cursor(lazy_begin=True)
+            await settle(mode, rb_cur.execute("UPDATE t SET v = 1 WHERE true"))
+            rollbacks_before = len(tracked["rollback_requests"])
+            await settle(mode, rb_cur.rollback())
+            assert len(tracked["rollback_requests"]) == rollbacks_before + 1
+            await settle(mode, rb_cur.close())
+            assert len(tracked["rollback_requests"]) == rollbacks_before + 1
+
+            close_cur = client.cursor(lazy_begin=True)
+            await settle(mode, close_cur.execute("UPDATE t SET v = 1 WHERE true"))
+            rollbacks_before = len(tracked["rollback_requests"])
+            await settle(mode, close_cur.close())
+            assert len(tracked["rollback_requests"]) == rollbacks_before + 1
+            await settle(mode, close_cur.close())
+            assert len(tracked["rollback_requests"]) == rollbacks_before + 1
+        finally:
+            client.close()

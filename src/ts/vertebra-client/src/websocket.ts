@@ -66,6 +66,8 @@ type TopicCallback<T = unknown> = (data: T, frame: PubSubWireFrame<T>) => void;
 interface ConnectionAttempt {
   controller: AbortController;
   timeout: ReturnType<typeof setTimeout> | null;
+  frameDecodeQueue: Promise<void>;
+  pendingFrameDecodes: number;
 }
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
@@ -200,7 +202,12 @@ export class WebSocketClient {
     if (this.attempt || this.reconnectPending) return;
 
     this.manuallyClosed = false;
-    const attempt: ConnectionAttempt = { controller: new AbortController(), timeout: null };
+    const attempt: ConnectionAttempt = {
+      controller: new AbortController(),
+      timeout: null,
+      frameDecodeQueue: Promise.resolve(),
+      pendingFrameDecodes: 0,
+    };
     this.attempt = attempt;
     const managed = this.options.getAuthTicket || this.options.connectSocket;
     const timeoutMs = this.options.connectTimeoutMs ?? (managed ? DEFAULT_CONNECT_TIMEOUT_MS : undefined);
@@ -329,15 +336,10 @@ export class WebSocketClient {
       }
     };
     socket.onclose = (event) => {
-      const reconnect =
-        this.subscriptions.size > 0 ||
-        this.options.onBinaryMessage ||
-        this.options.getAuthTicket ||
-        this.options.connectSocket;
       if (
         this.endAttempt(attempt, undefined, { code: event.code, reason: event.reason ?? "" }) &&
         event.code !== 1000 &&
-        reconnect
+        this.shouldAutoReconnect()
       ) {
         this.scheduleReconnect();
       }
@@ -354,29 +356,48 @@ export class WebSocketClient {
   private handleBinaryFrame(attempt: ConnectionAttempt, data: unknown): void {
     const onBinaryMessage = this.options.onBinaryMessage;
     if (!onBinaryMessage) return;
-    if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+    const isBuffer = data instanceof ArrayBuffer || ArrayBuffer.isView(data);
+    const isBlob = typeof Blob !== "undefined" && data instanceof Blob;
+    if (!isBuffer && !isBlob) return;
+    if (!isBlob && attempt.pendingFrameDecodes === 0) {
       try {
-        onBinaryMessage(data);
+        onBinaryMessage(data as WebSocketBinaryFrame);
       } catch (error) {
         this.options.onError?.(error);
       }
       return;
     }
-    if (typeof Blob !== "undefined" && data instanceof Blob) {
-      void data.arrayBuffer().then(
-        (buffer) => {
-          if (this.attempt !== attempt || !this.connected) return;
-          try {
-            onBinaryMessage(buffer);
-          } catch (error) {
+    const run = async (): Promise<void> => {
+      if (this.attempt !== attempt || !this.connected) return;
+      if (isBlob) {
+        let buffer: ArrayBuffer;
+        try {
+          buffer = await data.arrayBuffer();
+        } catch (error) {
+          if (this.attempt === attempt && this.connected) {
             this.options.onError?.(error);
           }
-        },
-        (error: unknown) => {
+          return;
+        }
+        if (this.attempt !== attempt || !this.connected) return;
+        try {
+          onBinaryMessage(buffer);
+        } catch (error) {
           this.options.onError?.(error);
-        },
-      );
-    }
+        }
+        return;
+      }
+      try {
+        onBinaryMessage(data as WebSocketBinaryFrame);
+      } catch (error) {
+        this.options.onError?.(error);
+      }
+    };
+    const chained = attempt.pendingFrameDecodes > 0 ? attempt.frameDecodeQueue.then(run) : run();
+    attempt.pendingFrameDecodes += 1;
+    attempt.frameDecodeQueue = chained.finally(() => {
+      attempt.pendingFrameDecodes -= 1;
+    });
   }
 
   private clearTimeout(attempt: ConnectionAttempt): void {
@@ -418,8 +439,19 @@ export class WebSocketClient {
     return true;
   }
 
+  private shouldAutoReconnect(): boolean {
+    return Boolean(
+      this.subscriptions.size > 0 ||
+        this.options.onBinaryMessage ||
+        this.options.getAuthTicket ||
+        this.options.connectSocket,
+    );
+  }
+
   private failAttempt(attempt: ConnectionAttempt): void {
-    if (this.endAttempt(attempt, 1000)) this.scheduleReconnect();
+    if (this.endAttempt(attempt, 1000) && this.shouldAutoReconnect()) {
+      this.scheduleReconnect();
+    }
   }
 
   private scheduleReconnect(): void {

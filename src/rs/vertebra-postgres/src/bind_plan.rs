@@ -826,6 +826,17 @@ pub fn compile_binds(
     Ok((plan.sql.to_string(), ordered.unbind()))
 }
 
+/// Return the expected parameter count for `sql` using the cached PostgreSQL bind plan compiler.
+#[pyfunction]
+#[pyo3(signature = (sql,))]
+pub fn plan_param_count(py: Python<'_>, sql: &str) -> PyResult<usize> {
+    let plan = plan_for(sql).map_err(|err| match err {
+        PostgresError::Interface(msg) => programming_err(py, &msg),
+        other => postgres_error_to_py(py, other),
+    })?;
+    Ok(plan.param_count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1135,6 +1146,17 @@ mod tests {
                 set_err.value(py).to_string(),
                 "Unsupported parameters container type: set"
             );
+
+            assert_eq!(plan_param_count(py, "SELECT 1").unwrap(), 0);
+            assert_eq!(plan_param_count(py, "SELECT %s, %s").unwrap(), 2);
+            assert_eq!(plan_param_count(py, "SELECT $1, $3").unwrap(), 3);
+            assert_eq!(
+                plan_param_count(py, "SELECT %(a)s, %(b)s, %(a)s").unwrap(),
+                2
+            );
+            assert!(plan_param_count(py, "SELECT %(unclosed").is_err());
+            assert!(plan_param_count(py, "SELECT $0").is_err());
+            assert!(plan_param_count(py, "SELECT %s, $1").is_err());
         });
     }
 }

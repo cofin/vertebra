@@ -122,6 +122,15 @@ class _DeferredBeginAsyncCursor:
             raise InterfaceError("Cannot operate on a closed connection.")
         if not self._conn.autocommit and not self._conn._in_transaction:
             await self._conn.begin()
+            if self._cursor is not None:
+                try:
+                    close_fn = getattr(self._cursor, "close", None)
+                    if callable(close_fn):
+                        res = close_fn()
+                        if inspect.isawaitable(res):
+                            await res
+                finally:
+                    self._cursor = None
         if self._cursor is None:
             raw = self._factory()
             if inspect.isawaitable(raw):
@@ -264,7 +273,10 @@ class AsyncDBAPIConnection(_BaseDBAPIConnection[AsyncSQLDriverProtocol]):
             if self._in_transaction:
                 await self.commit()
             return
-        if not self._in_transaction and self._driver is not None and hasattr(self._driver, "begin"):
+        if self._transaction_open():
+            self._in_transaction = True
+            return
+        if self._driver is not None and hasattr(self._driver, "begin"):
             await self._driver.begin()
             self._in_transaction = True
 

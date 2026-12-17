@@ -14,7 +14,6 @@ use crate::DUCKDB_COMPLETION_DRAINER_ATTR;
 use crate::cursor::{
     AsyncDuckDBCursor, JsonDecodeMode, SyncDuckDBCursor, cell_to_py, names_to_py_tuple,
     outcome_to_dicts, outcome_to_dml, outcome_to_rows, outcome_to_structs, outcome_to_value,
-    row_to_py_tuple,
 };
 use crate::errors::DuckDBClientError;
 use crate::inner::{DuckDBInner, PointColumnMode, PointQueryResult, StatementOutcome};
@@ -98,7 +97,16 @@ fn point_outcome_to_row<'py>(
 ) -> PyResult<(Option<Bound<'py, PyTuple>>, Bound<'py, PyTuple>)> {
     let names = names_to_py_tuple(py, &outcome.columns)?;
     let row = match outcome.row {
-        Some(values) => Some(row_to_py_tuple(py, values, &outcome.column_hints)?),
+        Some(values) => {
+            let cells = values
+                .iter()
+                .enumerate()
+                .map(|(idx, value)| {
+                    JsonDecodeMode::Decode.cell(py, &outcome.column_hints, idx, value)
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            Some(PyTuple::new(py, cells)?)
+        }
         None => None,
     };
     Ok((row, names))

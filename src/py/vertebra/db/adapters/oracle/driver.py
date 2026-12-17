@@ -25,7 +25,13 @@ from vertebra.db.arrow import (
     _table_to_rows_and_cols,
     is_arrow_bulk_input,
 )
-from vertebra.db.driver import AsyncDatabaseDriver, InterfaceError, NotificationEvent, SyncDatabaseDriver
+from vertebra.db.driver import (
+    AsyncDatabaseDriver,
+    InterfaceError,
+    NotFoundError,
+    NotificationEvent,
+    SyncDatabaseDriver,
+)
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.rls import TenantScopeConfig
 from vertebra.typing import ImproperConfigurationError
@@ -112,6 +118,14 @@ def _call_client_hook(client: Any, method_name: str, *args: Any, **kwargs: Any) 
     if not callable(method):
         raise InterfaceError(f"Underlying Oracle client does not support {method_name}()")
     return method(*args, **kwargs)
+
+
+def _has_out_bind_vars(parameters: Sequence[Any] | Mapping[str, Any] | None) -> bool:
+    """Return True when `parameters` includes at least one `OracleOutBindVar` placeholder."""
+    if parameters is None or isinstance(parameters, (str, bytes, bytearray)):
+        return False
+    values = parameters.values() if isinstance(parameters, Mapping) else parameters
+    return any(callable(getattr(v, "setvalue", None)) and hasattr(v, "type_code") for v in values)
 
 
 class _OraclePoolShape(Protocol):
@@ -1245,6 +1259,7 @@ class SyncOracleDriver(
                 )
             finally:
                 self._capture_piggyback(active_client)
+            OracleCore.track_session_context_sql(self._session_context, sql, parameters)
             self._pop_pinned_entry()
             self._in_transaction = False
             self._tx_events.append("SUSPEND_SESSIONLESS")
@@ -1270,6 +1285,7 @@ class SyncOracleDriver(
                 )
             finally:
                 self._capture_piggyback(self._client)
+            OracleCore.track_session_context_sql(self._session_context, sql, parameters)
             self._in_transaction = False
             self._tx_events.append("SUSPEND_SESSIONLESS")
             self._last_out_binds = result.out_binds
@@ -1296,6 +1312,7 @@ class SyncOracleDriver(
         finally:
             self._capture_piggyback(lease)
             self._release_pool_client(lease, discard=discard)
+        OracleCore.track_session_context_sql(self._session_context, sql, parameters)
         self._in_transaction = False
         self._tx_events.append("SUSPEND_SESSIONLESS")
         self._last_out_binds = result.out_binds
@@ -1333,9 +1350,10 @@ class SyncOracleDriver(
     ) -> list[tuple[Any, ...]]:
         """Execute a query or `DML ... RETURNING ... INTO` statement and return positional tuples."""
         out_binds = kwargs.get("out_binds")
-        if out_binds is None:
-            self._last_out_binds = None
-        rows: list[tuple[Any, ...]] = self._single_call(_FETCH_ROWS, sql, parameters, out_binds)[0]
+        if out_binds is not None or _has_out_bind_vars(parameters):
+            return self._execute_query_with_out_binds(sql, parameters, out_binds)[0]
+        self._last_out_binds = None
+        rows: list[tuple[Any, ...]] = self._single_call(_FETCH_ROWS, sql, parameters, None)[0]
         return rows
 
     def execute_with_description(
@@ -1346,11 +1364,10 @@ class SyncOracleDriver(
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute SQL and return `(rows, column_names)` with configured column-casing and cell coercion."""
         out_binds = kwargs.get("out_binds")
-        if out_binds is None:
-            self._last_out_binds = None
-        result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = self._single_call(
-            _FETCH_ROWS, sql, parameters, out_binds
-        )
+        if out_binds is not None or _has_out_bind_vars(parameters):
+            return self._execute_query_with_out_binds(sql, parameters, out_binds)
+        self._last_out_binds = None
+        result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = self._single_call(_FETCH_ROWS, sql, parameters, None)
         return result
 
     def select(
@@ -1363,12 +1380,16 @@ class SyncOracleDriver(
     ) -> list[Any]:
         """Execute a `SELECT` or `DML ... RETURNING` query and hydrate dictionaries or `schema_type` instances."""
         out_binds = kwargs.get("out_binds")
-        if out_binds is None:
-            self._last_out_binds = None
+        if out_binds is not None or _has_out_bind_vars(parameters):
+            rows, names = self._execute_query_with_out_binds(sql, parameters, out_binds)
+            if schema_type is None:
+                return [dict(zip(names, row, strict=False)) for row in rows] if rows and names else []
+            return _hydrate_rows_with_schema(rows, names, schema_type) if rows else []
+        self._last_out_binds = None
         if schema_type is None:
-            dicts: list[Any] = self._single_call(_FETCH_DICTS, sql, parameters, out_binds)
+            dicts: list[Any] = self._single_call(_FETCH_DICTS, sql, parameters, None)
             return dicts
-        rows, names = self._single_call(_FETCH_ROWS, sql, parameters, out_binds)
+        rows, names = self._single_call(_FETCH_ROWS, sql, parameters, None)
         return _hydrate_rows_with_schema(rows, names, schema_type) if rows else []
 
     def select_value(
@@ -1381,9 +1402,17 @@ class SyncOracleDriver(
     ) -> Any:
         """Execute a query and return the first scalar column, raising `NotFoundError` when 0 rows match."""
         out_binds = kwargs.get("out_binds")
-        if out_binds is None:
-            self._last_out_binds = None
-        value = self._single_call(_FETCH_VALUE, sql, parameters, out_binds)
+        if out_binds is not None or _has_out_bind_vars(parameters):
+            rows, _ = self._execute_query_with_out_binds(sql, parameters, out_binds)
+            if not rows:
+                msg = "Query returned no rows"
+                raise NotFoundError(msg)
+            value = rows[0][0] if rows[0] else None
+            if value_type is not None and value is not None:
+                return to_value_type(value, value_type)
+            return value
+        self._last_out_binds = None
+        value = self._single_call(_FETCH_VALUE, sql, parameters, None)
         if value_type is not None and value is not None:
             return to_value_type(value, value_type)
         return value
@@ -1525,6 +1554,23 @@ class SyncOracleDriver(
         source = SyncOracleNotificationSource(self, config)
         source.subscribe(channels)
         yield from source.listen()
+
+    def _execute_query_with_out_binds(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None,
+        out_binds: Any,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        """Execute a query via cursor so fresh `out_binds` are captured onto `_last_out_binds`."""
+        self._last_out_binds = None
+        with self.checkout_cursor() as cur:
+            cur.execute(sql, parameters, out_binds=out_binds)
+            self._last_out_binds = cur.out_binds
+            if getattr(cur, "touches_session_context", False):
+                OracleCore.track_session_context_sql(self._session_context, sql, parameters)
+            rows = cur.fetchall()
+            names = tuple(str(col[0]) for col in cur.description) if cur.description else ()
+            return rows, names
 
     def _single_call(
         self,
@@ -2339,6 +2385,7 @@ class AsyncOracleDriver(
                 )
             finally:
                 self._capture_piggyback(active_client)
+            OracleCore.track_session_context_sql(self._session_context, sql, parameters)
             self._pop_pinned_entry()
             self._in_transaction = False
             self._tx_events.append("SUSPEND_SESSIONLESS")
@@ -2364,6 +2411,7 @@ class AsyncOracleDriver(
                 )
             finally:
                 self._capture_piggyback(self._client)
+            OracleCore.track_session_context_sql(self._session_context, sql, parameters)
             self._in_transaction = False
             self._tx_events.append("SUSPEND_SESSIONLESS")
             self._last_out_binds = result.out_binds
@@ -2390,6 +2438,7 @@ class AsyncOracleDriver(
         finally:
             self._capture_piggyback(lease)
             await self._release_pool_client(lease, discard=discard)
+        OracleCore.track_session_context_sql(self._session_context, sql, parameters)
         self._in_transaction = False
         self._tx_events.append("SUSPEND_SESSIONLESS")
         self._last_out_binds = result.out_binds
@@ -2428,9 +2477,10 @@ class AsyncOracleDriver(
     ) -> list[tuple[Any, ...]]:
         """Execute a query or `DML ... RETURNING ... INTO` statement and return positional tuples."""
         out_binds = kwargs.get("out_binds")
-        if out_binds is None:
-            self._last_out_binds = None
-        rows, _ = await self._single_call(_FETCH_ROWS, sql, parameters, out_binds)
+        if out_binds is not None or _has_out_bind_vars(parameters):
+            return (await self._execute_query_with_out_binds(sql, parameters, out_binds))[0]
+        self._last_out_binds = None
+        rows, _ = await self._single_call(_FETCH_ROWS, sql, parameters, None)
         result: list[tuple[Any, ...]] = rows
         return result
 
@@ -2442,10 +2492,11 @@ class AsyncOracleDriver(
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute SQL asynchronously and return `(rows, column_names)`."""
         out_binds = kwargs.get("out_binds")
-        if out_binds is None:
-            self._last_out_binds = None
+        if out_binds is not None or _has_out_bind_vars(parameters):
+            return await self._execute_query_with_out_binds(sql, parameters, out_binds)
+        self._last_out_binds = None
         result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = await self._single_call(
-            _FETCH_ROWS, sql, parameters, out_binds
+            _FETCH_ROWS, sql, parameters, None
         )
         return result
 
@@ -2459,12 +2510,16 @@ class AsyncOracleDriver(
     ) -> list[Any]:
         """Execute a `SELECT` or `DML ... RETURNING` query asynchronously and hydrate rows."""
         out_binds = kwargs.get("out_binds")
-        if out_binds is None:
-            self._last_out_binds = None
+        if out_binds is not None or _has_out_bind_vars(parameters):
+            rows, names = await self._execute_query_with_out_binds(sql, parameters, out_binds)
+            if schema_type is None:
+                return [dict(zip(names, row, strict=False)) for row in rows] if rows and names else []
+            return _hydrate_rows_with_schema(rows, names, schema_type) if rows else []
+        self._last_out_binds = None
         if schema_type is None:
-            dicts: list[Any] = await self._single_call(_FETCH_DICTS, sql, parameters, out_binds)
+            dicts: list[Any] = await self._single_call(_FETCH_DICTS, sql, parameters, None)
             return dicts
-        rows, names = await self._single_call(_FETCH_ROWS, sql, parameters, out_binds)
+        rows, names = await self._single_call(_FETCH_ROWS, sql, parameters, None)
         return _hydrate_rows_with_schema(rows, names, schema_type) if rows else []
 
     async def select_value(
@@ -2477,9 +2532,17 @@ class AsyncOracleDriver(
     ) -> Any:
         """Execute a query and return the first scalar column, raising `NotFoundError` when 0 rows match."""
         out_binds = kwargs.get("out_binds")
-        if out_binds is None:
-            self._last_out_binds = None
-        value = await self._single_call(_FETCH_VALUE, sql, parameters, out_binds)
+        if out_binds is not None or _has_out_bind_vars(parameters):
+            rows, _ = await self._execute_query_with_out_binds(sql, parameters, out_binds)
+            if not rows:
+                msg = "Query returned no rows"
+                raise NotFoundError(msg)
+            value = rows[0][0] if rows[0] else None
+            if value_type is not None and value is not None:
+                return to_value_type(value, value_type)
+            return value
+        self._last_out_binds = None
+        value = await self._single_call(_FETCH_VALUE, sql, parameters, None)
         if value_type is not None and value is not None:
             return to_value_type(value, value_type)
         return value
@@ -2636,6 +2699,23 @@ class AsyncOracleDriver(
                 yield event
         finally:
             await source.close()
+
+    async def _execute_query_with_out_binds(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None,
+        out_binds: Any,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        """Execute an async query via cursor so fresh `out_binds` are captured onto `_last_out_binds`."""
+        self._last_out_binds = None
+        async with self.checkout_cursor() as cur:
+            await cur.execute(sql, parameters, out_binds=out_binds)
+            self._last_out_binds = cur.out_binds
+            if getattr(cur, "touches_session_context", False):
+                OracleCore.track_session_context_sql(self._session_context, sql, parameters)
+            rows = await cur.fetchall()
+            names = tuple(str(col[0]) for col in cur.description) if cur.description else ()
+            return rows, names
 
     def _single_call(
         self,

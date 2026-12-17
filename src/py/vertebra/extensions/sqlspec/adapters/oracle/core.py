@@ -1,6 +1,7 @@
 """Oracle SQLSpec core helpers, exception mapping, compilation, version caching, and PL/SQL utilities."""
 
 import contextlib
+import inspect
 import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -67,6 +68,7 @@ __all__ = (
     "OracleVersionCache",
     "apply_oracle_session_attrs",
     "apply_oracle_transaction_priority",
+    "apply_oracle_transaction_priority_async",
     "build_duality_etag_update_sql",
     "build_oracle_checkout_operations",
     "build_oracle_release_operations",
@@ -635,6 +637,19 @@ def normalize_oracle_transaction_priority(value: Any) -> Any:
     raise ImproperConfigurationError(msg)
 
 
+def _set_transaction_priority_attr(connection: Any, resolved: Any) -> None:
+    try:
+        connection.transaction_priority = resolved
+    except AttributeError as exc:
+        msg = "Oracle transaction priority is not supported by the underlying native Oracle connection"
+        raise DialectNotSupportedError(msg) from exc
+    except Exception as exc:
+        mapped = map_oracle_exception(exc)
+        if mapped is not None:
+            raise mapped from exc
+        raise
+
+
 def apply_oracle_transaction_priority(connection: Any, priority: Any) -> None:
     """Apply Oracle 26ai transaction priority to the underlying connection or driver."""
     resolved = normalize_oracle_transaction_priority(priority)
@@ -650,16 +665,27 @@ def apply_oracle_transaction_priority(connection: Any, priority: Any) -> None:
                 raise mapped from exc
             raise
         return
-    try:
-        connection.transaction_priority = resolved
-    except AttributeError as exc:
-        msg = "Oracle transaction priority is not supported by the underlying native Oracle connection"
-        raise DialectNotSupportedError(msg) from exc
-    except Exception as exc:
-        mapped = map_oracle_exception(exc)
-        if mapped is not None:
-            raise mapped from exc
-        raise
+    _set_transaction_priority_attr(connection, resolved)
+
+
+async def apply_oracle_transaction_priority_async(connection: Any, priority: Any) -> None:
+    """Asynchronously apply Oracle 26ai transaction priority to the underlying connection or driver."""
+    resolved = normalize_oracle_transaction_priority(priority)
+    if resolved is None:
+        return
+    setter = getattr(connection, "set_transaction_priority", None)
+    if callable(setter):
+        try:
+            res = setter(resolved)
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:
+            mapped = map_oracle_exception(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+        return
+    _set_transaction_priority_attr(connection, resolved)
 
 
 def extract_duality_view_etag(row_or_doc: Mapping[str, Any] | str | bytes) -> str | None:

@@ -480,8 +480,13 @@ class _CallableLogFormatter(logging.Formatter):
         """Format a structured event dictionary or logging.LogRecord into a string."""
         if isinstance(record, logging.LogRecord):
             return self.format(record)
-        level_name = str(record.get("level", "INFO")).upper()
-        level_no = _resolve_log_level(level_name)
+        level_name = str(record.get("level", "INFO")).strip().upper()
+        if level_name == "TRACE":
+            level_no = TRACE_LEVEL
+        elif level_name == "WARN":
+            level_no = logging.WARNING
+        else:
+            level_no = int(logging.getLevelNamesMapping().get(level_name, logging.INFO))
         log_record = logging.LogRecord(
             name=str(record.get("logger", "vertebra")),
             level=level_no,
@@ -541,7 +546,9 @@ def _has_user_handlers(root: logging.Logger) -> bool:
     for entry in list(logging.Logger.manager.loggerDict.values()):
         if not isinstance(entry, logging.Logger):
             continue
-        if entry.name in {"vertebra", "litestar"} or entry.name.startswith(("vertebra.", "litestar.", "_pytest")):
+        if entry.name in {"vertebra", "litestar", "django"} or entry.name.startswith(
+            ("vertebra.", "litestar.", "django.", "_pytest")
+        ):
             continue
         if any(_is_user_handler(handler) for handler in entry.handlers):
             return True

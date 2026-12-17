@@ -22,7 +22,7 @@ from vertebra.agent.acp.routes import ACPMount
 from vertebra.agent.acp.service import ACPConnectionStateSnapshot, ACPService
 from vertebra.agent.acp.sessions import MemoryACPSessionIndex
 from vertebra.agent.agents import Agent, AgentMessage
-from vertebra.agent.core.context import CallerIdentity
+from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.identity import CallableIdentitySource, IdentityRequest
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.core.sse import SseStreamBroker
@@ -1106,3 +1106,109 @@ async def test_acp_mount_shared_http_sessions_delete_and_ttl_expiry_reject_on_bo
 
             del_gone = await client.delete("/acp", headers=session_headers)
             assert del_gone.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_acp_mount_shared_http_session_refreshes_local_conn_state_across_workers(tmp_path: Path) -> None:
+    """Worker A refreshes its cached local session state from the shared store after Worker B authenticates."""
+    cache_url = f"sqlite:///{tmp_path / 'acp_auth.sqlite'}"
+    shared_store = MemorySessionStore()
+    shared_index = MemoryACPSessionIndex()
+    provider = _CountingProvider()
+
+    class _StaticAuthHandler:
+        async def authenticate(
+            self,
+            method_id: str,
+            params: Mapping[str, Any],
+            context: AgentContext,
+        ) -> CallerIdentity | None:
+            _ = (method_id, params)
+            return context.identity
+
+    def _build_auth_worker() -> tuple[Vertebra, ACPMount]:
+        service = ACPService(
+            runtime=AgentRuntime(agent=Agent(name="auth-http-acp"), model_provider=provider),
+            config=ACPConfig(
+                path="/acp",
+                agent_name="auth-http-acp",
+                enable_http_transport=True,
+                require_authentication=True,
+                cache_url=cache_url,
+                identity_source=CallableIdentitySource(resolver=_resolve_test_user),
+            ),
+            session_store=shared_store,
+            session_index=shared_index,
+            auth_handler=_StaticAuthHandler(),
+        )
+        mount = ACPMount(service)
+        app = Vertebra()
+        app.mount("/acp", mount, protocol="asgi")
+        return app, mount
+
+    app_a, mount_a = _build_auth_worker()
+    app_b, mount_b = _build_auth_worker()
+    alice_headers = {"X-Test-User": "alice"}
+
+    async with AsyncTestClient(app_a) as client_a, AsyncTestClient(app_b) as client_b:
+        init_resp = await client_a.post(
+            "/acp",
+            headers=alice_headers,
+            content=encode_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": 1,
+                        "clientInfo": {"name": "client-v1", "version": "1.0.0"},
+                    },
+                }
+            ),
+        )
+        assert init_resp.status_code == 200
+        http_session_id = init_resp.headers["acp-session-id"]
+        session_headers = {**alice_headers, "ACP-Session-Id": http_session_id}
+
+        local_conn_a = mount_a._http_sessions[http_session_id].connection
+        mount_a.service._connection_states[local_conn_a].authenticated = False
+
+        auth_resp = await client_b.post(
+            "/acp",
+            headers=session_headers,
+            content=encode_json({"jsonrpc": "2.0", "id": 2, "method": "authenticate", "params": {"methodId": "test"}}),
+        )
+        assert auth_resp.status_code == 200
+        assert auth_resp.json()["result"] == {"authenticated": True}
+        assert http_session_id in mount_b._http_sessions
+
+        reinit_b = await client_b.post(
+            "/acp",
+            headers=session_headers,
+            content=encode_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": 1,
+                        "clientInfo": {"name": "client-v2", "version": "2.0.0"},
+                        "clientCapabilities": {"terminal": True},
+                    },
+                }
+            ),
+        )
+        assert reinit_b.status_code == 200
+
+        new_resp = await client_a.post(
+            "/acp",
+            headers=session_headers,
+            content=encode_json({"jsonrpc": "2.0", "id": 4, "method": "session/new", "params": {"cwd": "/repo"}}),
+        )
+        assert new_resp.status_code == 200
+        assert "sessionId" in new_resp.json()["result"]
+        refreshed_state = mount_a.service.get_connection_state(local_conn_a)
+        assert refreshed_state is not None
+        assert refreshed_state.authenticated is True
+        assert refreshed_state.client_capabilities.terminal is True
+        assert refreshed_state.client_info == ACPImplementationInfo(name="client-v2", version="2.0.0")

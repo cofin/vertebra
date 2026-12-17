@@ -1536,6 +1536,8 @@ def test_replication_ddl_pre_dial_option_and_pooler_validations() -> None:
                 "sslmode": "disable",
                 "channel_binding": "disable",
             }
+            with pytest.raises(InterfaceError, match="temporary"):
+                await AsyncPostgresReplication.create_replication_slot(base_cfg, "vtb_slot", temporary=True)
             with pytest.raises(ValueError):
                 await AsyncPostgresReplication.create_publication(
                     base_cfg, "vtb_pub", tables=["public.items"], all_tables=True
@@ -1604,6 +1606,8 @@ def test_create_replication_slot_wire_lifecycle(
                 channel_binding="disable",
             )
             try:
+                if temporary:
+                    await client.connect()
                 if expect_exc is not None:
                     with pytest.raises(expect_exc):
                         await AsyncPostgresReplication.create_replication_slot(
@@ -1620,6 +1624,12 @@ def test_create_replication_slot_wire_lifecycle(
                         plugin=plugin,
                         temporary=temporary,
                         if_not_exists=if_not_exists,
+                    )
+                    expected_live_before_close = 1 if temporary else 0
+                    assert await asyncio.to_thread(
+                        srv.wait_for_live_connections,
+                        expected_live_before_close,
+                        timeout=2.0,
                     )
             finally:
                 await client.close()

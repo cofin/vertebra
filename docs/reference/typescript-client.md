@@ -278,7 +278,7 @@ Import ACP primitives from `@vertebra/client` or `@vertebra/client/acp`:
 
 | Export | Kind | Description |
 | --- | --- | --- |
-| `ACPClient`, `ACPClientError` | Class | WebSocket ACP client (`protocolVersion: 1`) and protocol error preserving `code` and `data`. |
+| `ACPClient`, `ACPClientError` | Class | WebSocket and Streamable HTTP ACP client (`protocolVersion: 1`) and protocol error preserving `code` and `data`. |
 | `ACP_PROTOCOL_VERSION`, `ACP_DEFAULT_CONNECT_TOKEN_PARAM` | Const | Wire version (`1`) and single-use connect-token query parameter (`"connect_token"`). |
 | `ACP_AUTH_REQUIRED`, `ACP_RESOURCE_NOT_FOUND`, `ACP_REQUEST_CANCELLED`, `ACP_UNSUPPORTED_PROTOCOL_VERSION` | Const | JSON-RPC error codes (`-32000`, `-32002`, `-32800`, `-32022`). |
 | `ACPClientOptions`, `ACPTransportMode`, `ACPWebSocketLike`, `ACPProtocolErrorHandler` | Type | Endpoint, transport mode, connect token, custom WebSocket, and malformed-frame handler options. |

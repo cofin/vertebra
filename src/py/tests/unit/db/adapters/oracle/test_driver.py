@@ -2747,15 +2747,19 @@ async def test_oracle_driver_out_binds_preserved_when_supplied_and_reset_when_no
     mode: Literal["sync", "async"],
     method_name: str,
 ) -> None:
-    """Verify query methods preserve out_binds when supplied and reset to None only when out_binds is None."""
+    """Verify query methods capture fresh out_binds when supplied and reset to None when absent."""
     stub: _StubSyncOracleClient | _StubAsyncOracleClient = (
         _StubSyncOracleClient() if mode == "sync" else _StubAsyncOracleClient()
     )
     stub.queued_results.extend(
         [
             _oracle.OracleQueryResult([], [], rowcount=1, out_binds={"out": 99}),
-            _oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(1,)], rowcount=1),
+            _oracle.OracleQueryResult(
+                [_oracle.OracleColumn("A", "NUMBER")], [(1,)], rowcount=1, out_binds={"out": 123}
+            ),
             _oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(2,)], rowcount=1),
+            _oracle.OracleQueryResult([], [], rowcount=1, out_binds={"out": 77}),
+            _oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(3,)], rowcount=1),
         ]
     )
     driver: SyncOracleDriver | AsyncOracleDriver = (
@@ -2768,10 +2772,20 @@ async def test_oracle_driver_out_binds_preserved_when_supplied_and_reset_when_no
 
     call = getattr(driver, method_name)
     await settle(mode, call("SELECT 1 AS a FROM dual", out_binds={"out": "NUMBER"}))
-    assert driver.out_binds == {"out": 99}
+    captured: Any = driver.out_binds
+    assert captured == {"out": 123}
 
-    await settle(mode, call("SELECT 2 AS a FROM dual"))
-    assert driver.out_binds is None
+    await settle(mode, call("SELECT 2 AS a FROM dual", out_binds={"out": "NUMBER"}))
+    cleared: Any = driver.out_binds
+    assert cleared is None
+
+    assert await settle(mode, driver.execute("BEGIN :out := 77; END;", {"out": out_var})) == 1
+    refreshed: Any = driver.out_binds
+    assert refreshed == {"out": 77}
+
+    await settle(mode, call("SELECT 3 AS a FROM dual"))
+    final_out_binds: Any = driver.out_binds
+    assert final_out_binds is None
     await settle(mode, driver.close())
 
 
@@ -3032,7 +3046,15 @@ async def test_oracle_native_client_sessionless_and_priority_validation(mode: Li
         assert bool(client.in_transaction) is True
 
         await settle(mode, client.set_transaction_priority("medium"))
-        await settle(mode, client.rollback())
+        with pytest.raises(ConnectionFailure):
+            await settle(mode, client.commit())
+        with pytest.raises(ConnectionFailure):
+            await settle(mode, client.rollback())
+        await settle(mode, client.suspend_sessionless_transaction())
+        assert bool(client.in_transaction) is False
+
+        await settle(mode, client.begin_sessionless_transaction(b"tx-noop-commit", defer_round_trip=True))
+        await settle(mode, client.commit())
         assert bool(client.in_transaction) is False
 
         for bad_txid in ("", b"", "x" * 65):
@@ -3194,3 +3216,45 @@ async def test_oracle_driver_suspend_on_success_preserves_pinned_lease_on_error(
 
     await settle(mode, driver.close())
     await settle(mode, pool.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_driver_suspend_on_success_tracks_session_context(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify execute_dml(..., suspend_on_success=True) updates session context tracking."""
+    stub_client: _SessionlessSyncClient | _SessionlessAsyncClient = (
+        _SessionlessSyncClient() if mode == "sync" else _SessionlessAsyncClient()
+    )
+    stub_client.queued_results.extend(
+        [
+            _oracle.OracleQueryResult([], [], rowcount=1),
+            _oracle.OracleQueryResult([], [], rowcount=1),
+        ]
+    )
+    driver: SyncOracleDriver | AsyncOracleDriver = (
+        SyncOracleDriver(client=stub_client) if mode == "sync" else AsyncOracleDriver(client=stub_client)
+    )
+
+    await settle(mode, driver.begin_sessionless_transaction(b"tx-ctx-1"))
+    await settle(
+        mode,
+        driver.execute(
+            "BEGIN DBMS_SESSION.SET_IDENTIFIER(:identifier); END;",
+            {"identifier": "tenant-42"},
+            suspend_on_success=True,
+        ),
+    )
+    assert driver._session_context[("USERENV", "CLIENT_IDENTIFIER")] == "tenant-42"
+
+    await settle(mode, driver.begin_sessionless_transaction(b"tx-ctx-2"))
+    await settle(
+        mode,
+        driver.execute(
+            "BEGIN DBMS_SESSION.CLEAR_IDENTIFIER; END;",
+            suspend_on_success=True,
+        ),
+    )
+    assert ("USERENV", "CLIENT_IDENTIFIER") not in driver._session_context
+    await settle(mode, driver.close())

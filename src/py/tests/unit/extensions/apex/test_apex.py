@@ -1083,3 +1083,68 @@ async def test_apex_gateway_execute_ords_rest_bearer_header_guard(
     headers = dict(stub.calls[0][2])
     assert headers.get("Authorization") == expected_auth
     await gateway.aclose()
+
+
+@pytest.mark.anyio
+async def test_apex_offline_sync_engine_retries_after_oracle_execute_failure() -> None:
+    """Verify transient Oracle SQL failures leave watermarks, ETags, and live_state unmutated for retry."""
+
+    class FlakyOracleConn(FakeOracleConn):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_offline_sync = True
+
+        async def execute(
+            self,
+            statement: str,
+            parameters: dict[str, Any] | list[Any] | None = None,
+        ) -> None:
+            if self.fail_offline_sync and "APEX_UTIL.SET_SESSION_STATE" in statement:
+                self.fail_offline_sync = False
+                raise RuntimeError("transient ORA-00054")
+            await super().execute(statement, parameters)
+
+    class FlakyOraclePool(FakeOraclePool):
+        def __init__(self) -> None:
+            self.conn = FlakyOracleConn()
+
+    class _OfflineLiveState(LiveState):
+        p12_status: str = "DRAFT"
+
+    pool = FlakyOraclePool()
+    engine = ApexOfflineSyncEngine()
+    engine.register_etag("orders_ig:P12_STATUS", "etag-v1")
+    ctx = ApexSessionContext(
+        app_id=105,
+        page_id=12,
+        session_id=987654321,
+        app_user="CODY.FINCHER",
+        page_items={"P12_STATUS": "DRAFT"},
+    )
+    live = _OfflineLiveState(p12_status="DRAFT")
+    mutations = [
+        ApexOfflineMutation(
+            mutation_id="mut-retry-1",
+            region_id="orders_ig",
+            operation="set_item",
+            hlc_timestamp=500,
+            item_name="P12_STATUS",
+            value="SUBMITTED",
+            etag="etag-v1",
+        )
+    ]
+
+    with pytest.raises(RuntimeError, match="transient ORA-00054"):
+        await engine.sync_batch(ctx, mutations, pool=pool, live_state=live)
+
+    assert "P12_STATUS" not in engine._item_watermarks
+    assert engine._etags["orders_ig:P12_STATUS"] == "etag-v1"
+    assert live.p12_status == "DRAFT"
+
+    retried = await engine.sync_batch(ctx, mutations, pool=pool, live_state=live)
+    assert retried.applied_ids == ("mut-retry-1",)
+    assert retried.conflict_ids == ()
+    assert retried.updated_context.page_items["P12_STATUS"] == "SUBMITTED"
+    assert live.p12_status == "SUBMITTED"
+    assert engine._item_watermarks["P12_STATUS"] == 500
+    assert engine._etags["orders_ig:P12_STATUS"] == "hlc:500:mut-retry-1"

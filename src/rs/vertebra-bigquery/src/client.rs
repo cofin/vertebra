@@ -902,6 +902,13 @@ impl BigQueryClient {
             .map(str::to_string)
             .or_else(|| self.config.location.clone());
 
+        let insert_session_id = resp
+            .get("sessionInfo")
+            .or_else(|| resp.get("statistics").and_then(|s| s.get("sessionInfo")))
+            .and_then(|si| si.get("sessionId"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
         let Some(ref jid) = job_id else {
             return decode_single_query_response(&resp);
         };
@@ -912,7 +919,13 @@ impl BigQueryClient {
             .send_rest_json(reqwest::Method::GET, &query_results_url, None)
             .await
         {
-            Ok(qresp) => self.collect_query_response_pages(qresp, timeout_ms).await,
+            Ok(qresp) => {
+                let mut result = self.collect_query_response_pages(qresp, timeout_ms).await?;
+                if result.session_id.is_none() {
+                    result.session_id = insert_session_id;
+                }
+                Ok(result)
+            }
             Err(BigQueryError::Api { status: 404, .. }) => decode_single_query_response(&resp),
             Err(e) => Err(e),
         }

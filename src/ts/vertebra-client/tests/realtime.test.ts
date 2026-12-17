@@ -1168,11 +1168,15 @@ describe("SseClient & WebSocketClient", () => {
       },
     );
 
-    it("WebSocketClient decodes Blob binary frames and returns false from publish in binary mode", async () => {
-      const received: ArrayBuffer[] = [];
+    it("WebSocketClient decodes Blob binary frames in FIFO order and returns false from publish in binary mode", async () => {
+      const received: number[][] = [];
       const client = new WebSocketClient("wss://api.example.com/bin", {
         onBinaryMessage: (frame) => {
-          if (frame instanceof ArrayBuffer) received.push(frame);
+          const view =
+            frame instanceof ArrayBuffer
+              ? new Uint8Array(frame)
+              : new Uint8Array(frame.buffer, frame.byteOffset, frame.byteLength);
+          received.push(Array.from(view));
         },
       });
 
@@ -1187,7 +1191,28 @@ describe("SseClient & WebSocketClient", () => {
       const blob = new Blob([bytes]);
       ws.simulateBinary(blob);
       await vi.waitFor(() => expect(received).toHaveLength(1));
-      expect(Array.from(new Uint8Array(received[0] as ArrayBuffer))).toEqual([10, 20, 30, 40]);
+      expect(received[0]).toEqual([10, 20, 30, 40]);
+
+      received.length = 0;
+      const slowBlob = new Blob([new Uint8Array([1])]);
+      const fastBlob = new Blob([new Uint8Array([2])]);
+      let releaseSlowBlob!: (buffer: ArrayBuffer) => void;
+      vi.spyOn(slowBlob, "arrayBuffer").mockImplementation(
+        () =>
+          new Promise<ArrayBuffer>((resolve) => {
+            releaseSlowBlob = resolve;
+          }),
+      );
+
+      ws.simulateBinary(slowBlob);
+      ws.simulateBinary(fastBlob);
+      ws.simulateBinary(new Uint8Array([3]));
+      await Promise.resolve();
+      expect(received).toHaveLength(0);
+
+      releaseSlowBlob(new Uint8Array([1]).buffer);
+      await vi.waitFor(() => expect(received).toHaveLength(3));
+      expect(received).toEqual([[1], [2], [3]]);
       client.close();
     });
   });

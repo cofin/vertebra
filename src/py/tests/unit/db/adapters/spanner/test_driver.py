@@ -1363,3 +1363,113 @@ async def test_spanner_pipeline_sqlspec_execute_stack_integration(
         assert driver.in_transaction is False
     finally:
         await settle(mode, driver.close())
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("INSERT INTO t (id) VALUES (1)", True),
+        ("  -- lead\n@{FORCE_INDEX=idx} /* c */ UPDATE t SET v = 1 WHERE true", True),
+        ("DELETE FROM t WHERE id = @id", True),
+        ("WITH cte AS (SELECT 1 AS id) INSERT INTO t (id) SELECT id FROM cte", True),
+        (
+            "@{OPTIMIZER_VERSION=1} WITH RECURSIVE c(id) AS (SELECT 1), \"update\" AS (SELECT ')' AS p, $$RETURNING$$ AS q) DELETE FROM t WHERE id IN (SELECT id FROM c)",
+            True,
+        ),
+        ("UPDATE t SET note = 'THEN RETURN id RETURNING *' WHERE id = 1", True),
+        ("SELECT 1", False),
+        ("WITH cte AS (SELECT 1) SELECT * FROM cte", False),
+        ("WITH cte AS (INSERT INTO t (id) VALUES (1) RETURNING id) SELECT * FROM cte", False),
+        ("@{LOCK_SCANNED_RANGES=exclusive} CREATE TABLE t2 (id INT64) PRIMARY KEY (id)", False),
+        ("ALTER TABLE t ADD COLUMN c STRING(MAX)", False),
+        ("DROP INDEX idx", False),
+        ("INSERT INTO t (id) VALUES (1) THEN RETURN id", False),
+        ("UPDATE t SET v = 1 WHERE true THEN RETURN v", False),
+        ("DELETE FROM t WHERE id = 1 RETURNING id", False),
+        ("WITH cte AS (SELECT 1 AS id) INSERT INTO t (id) SELECT id FROM cte THEN RETURN id", False),
+    ],
+)
+def test_spanner_pipeline_batch_dml_classifier(sql: str, expected: bool) -> None:
+    """Positive batch-DML classifier accepts only non-returning top-level DML and excludes selects, returning DML, and hinted DDL."""
+    from vertebra.db.adapters.spanner.pipeline import _is_batch_dml_eligible
+
+    assert _is_batch_dml_eligible(sql) is expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_spanner_pipeline_excludes_select_returning_dml_and_hinted_ddl_from_batch_dml(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Pipeline runs SELECT, THEN RETURN/RETURNING, and hinted DDL outside execute_batch_dml while batching plain DML."""
+    from vertebra.db.adapters.spanner.pipeline import _partition_pipeline_ops
+
+    ops = [
+        ("execute", "INSERT INTO t (id) VALUES (@a)", {"a": 1}, None),
+        ("execute", "WITH c AS (SELECT 2 AS id) INSERT INTO t (id) SELECT id FROM c", None, None),
+        ("execute", "SELECT 1", None, None),
+        ("execute", "INSERT INTO t (id) VALUES (@a)", {"a": 3}, None),
+        ("execute", "UPDATE t SET v = 1 WHERE id = @a THEN RETURN id", {"a": 3}, None),
+        ("execute", "DELETE FROM t WHERE id = @a RETURNING id", {"a": 4}, None),
+        ("execute", "@{OPTIMIZER_VERSION=1} CREATE TABLE extra (id INT64) PRIMARY KEY (id)", None, None),
+        ("execute", "UPDATE t SET note = 'RETURNING' WHERE id = @a", {"a": 5}, None),
+        ("execute", "DELETE FROM t WHERE id = @a", {"a": 6}, None),
+    ]
+    steps = _partition_pipeline_ops(ops, batch_dml=True)
+    assert [(kind, first if kind != "batch_dml" else [s for s, _ in first]) for kind, first, _, _ in steps] == [
+        (
+            "batch_dml",
+            ["INSERT INTO t (id) VALUES (@a)", "WITH c AS (SELECT 2 AS id) INSERT INTO t (id) SELECT id FROM c"],
+        ),
+        ("execute", "SELECT 1"),
+        ("execute", "INSERT INTO t (id) VALUES (@a)"),
+        ("execute", "UPDATE t SET v = 1 WHERE id = @a THEN RETURN id"),
+        ("execute", "DELETE FROM t WHERE id = @a RETURNING id"),
+        ("execute", "@{OPTIMIZER_VERSION=1} CREATE TABLE extra (id INT64) PRIMARY KEY (id)"),
+        ("batch_dml", ["UPDATE t SET note = 'RETURNING' WHERE id = @a", "DELETE FROM t WHERE id = @a"]),
+    ]
+
+    driver, rec = _make_recording_spanner_driver(mode)
+    try:
+        await settle(
+            mode,
+            driver.update_ddl(["CREATE TABLE items (id INT64 NOT NULL, label STRING(128)) PRIMARY KEY (id)"]),
+        )
+        if mode == "sync":
+            with driver.pipeline() as pipe:
+                pipe.execute("INSERT INTO items (id, label) VALUES (1, 'a')")
+                pipe.execute("INSERT INTO items (id, label) VALUES (2, 'b')")
+                pipe.execute("SELECT id, label FROM items ORDER BY id")
+                pipe.execute("INSERT INTO items (id, label) VALUES (3, 'c') RETURNING id")
+                pipe.execute("UPDATE items SET label = 'd' WHERE id = 1")
+                pipe.execute("DELETE FROM items WHERE id = 2")
+                _ = pipe.results()
+        else:
+            async with driver.pipeline() as pipe:
+                pipe.execute("INSERT INTO items (id, label) VALUES (1, 'a')")
+                pipe.execute("INSERT INTO items (id, label) VALUES (2, 'b')")
+                pipe.execute("SELECT id, label FROM items ORDER BY id")
+                pipe.execute("INSERT INTO items (id, label) VALUES (3, 'c') RETURNING id")
+                pipe.execute("UPDATE items SET label = 'd' WHERE id = 1")
+                pipe.execute("DELETE FROM items WHERE id = 2")
+                _ = await pipe.results()
+
+        assert rec.dml_calls == [
+            (
+                "tx_batch_dml",
+                [
+                    "INSERT INTO items (id, label) VALUES (1, 'a')",
+                    "INSERT INTO items (id, label) VALUES (2, 'b')",
+                ],
+            ),
+            ("tx_dml", "INSERT INTO items (id, label) VALUES (3, 'c') RETURNING id"),
+            (
+                "tx_batch_dml",
+                [
+                    "UPDATE items SET label = 'd' WHERE id = 1",
+                    "DELETE FROM items WHERE id = 2",
+                ],
+            ),
+        ]
+    finally:
+        await settle(mode, driver.close())

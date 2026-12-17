@@ -608,7 +608,8 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
                 if raw_q:
                     raw_ev = raw_q.popleft()
                 else:
-                    if self._pump_thread is None or not self._pump_thread.is_alive():
+                    self._raise_pending_pump_error()
+                    if self._pump_thread is None or self._pump_done or not self._pump_thread.is_alive():
                         self._pump_done = False
                         self._pump_error = None
                         self._pump_thread = threading.Thread(
@@ -627,16 +628,14 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
                             if remaining <= 0:
                                 break
                             self._cond.wait(timeout=remaining)
-                    if self._pump_error is not None:
-                        err = self._pump_error
-                        self._pump_error = None
-                        raise err
+                    self._raise_pending_pump_error()
                     if raw_q:
                         raw_ev = raw_q.popleft()
             if raw_ev is None:
                 return None
             msg = _decode_aq_event(raw_ev.channel or norm_channel, raw_ev.payload)
-            self._unacked[msg.event_id] = (norm_channel, msg)
+            with self._cond:
+                self._unacked[msg.event_id] = (norm_channel, msg)
             return msg
 
         table_ref = oracle_table_ref(self._queue.table_name)
@@ -654,18 +653,22 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
             return None
         row, ev_id = claimed
         msg = _row_to_oracle_event_message(row, ev_id, norm_channel)
-        self._unacked[msg.event_id] = (norm_channel, msg)
+        with self._cond:
+            self._unacked[msg.event_id] = (norm_channel, msg)
         return msg
 
     def ack(self, event_id: str) -> None:
         """Acknowledge an Oracle event message."""
-        entry = self._unacked.pop(event_id, None)
+        with self._cond:
+            entry = self._unacked.get(event_id)
         if self._source is not None:
             if entry is None:
                 return
             tx_session = _resolve_aq_tx_session(self._aq_session, self._source)
             if tx_session is not None:
                 tx_session.commit()
+            with self._cond:
+                self._unacked.pop(event_id, None)
             return
         table_ref = oracle_table_ref(self._queue.table_name)
         try:
@@ -677,10 +680,13 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
         except Exception as exc:
             if not is_oracle_table_missing(exc):
                 raise
+        with self._cond:
+            self._unacked.pop(event_id, None)
 
     def nack(self, event_id: str) -> None:
         """Return an unacknowledged Oracle event message for redelivery."""
-        entry = self._unacked.pop(event_id, None)
+        with self._cond:
+            entry = self._unacked.get(event_id)
         if entry is None:
             return
         channel, msg = entry
@@ -688,15 +694,21 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
             tx_session = _resolve_aq_tx_session(self._aq_session, self._source)
             if tx_session is not None:
                 tx_session.rollback()
+                with self._cond:
+                    self._unacked.pop(event_id, None)
                 return
             encoded = _encode_aq_frame(msg.event_id, msg.payload, msg.metadata, attempts=msg.attempts + 1)
             publish_fn = getattr(self._source, "publish", None)
             if callable(publish_fn):
                 publish_fn(channel, encoded)
+                with self._cond:
+                    self._unacked.pop(event_id, None)
                 return
             publish_aq_fn = getattr(self._source, "publish_aq", None)
             if callable(publish_aq_fn):
                 publish_aq_fn(channel, encoded)
+            with self._cond:
+                self._unacked.pop(event_id, None)
             return
         table_ref = oracle_table_ref(self._queue.table_name)
         backoff = _nack_backoff_seconds(self._queue, msg.attempts)
@@ -719,6 +731,8 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
         except Exception as exc:
             if not is_oracle_table_missing(exc):
                 raise
+        with self._cond:
+            self._unacked.pop(event_id, None)
 
     def shutdown(self) -> None:
         """Close owned Oracle notification sources and clear buffered messages."""
@@ -736,6 +750,12 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
                 self._raw_queues.clear()
                 self._unacked.clear()
 
+    def _raise_pending_pump_error(self) -> None:
+        if self._pump_error is not None:
+            err = self._pump_error
+            self._pump_error = None
+            raise err
+
     def _ensure_source(self) -> SyncOracleNotificationSource:
         if self._source is not None:
             return self._source
@@ -748,6 +768,7 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
         return self._source
 
     def _pump_sync_stream(self, source: SyncOracleNotificationSource) -> None:
+        current = threading.current_thread()
         try:
             for raw_ev in source.listen():
                 if self._closed:
@@ -759,11 +780,13 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
         except BaseException as exc:
             _logger.debug("Oracle sync event pump raised exception", exc_info=True)
             with self._cond:
-                self._pump_error = exc
+                if self._pump_thread is current:
+                    self._pump_error = exc
                 self._cond.notify_all()
         finally:
             with self._cond:
-                self._pump_done = True
+                if self._pump_thread is current:
+                    self._pump_done = True
                 self._cond.notify_all()
 
     def _claim_table_row_sync(self, table_ref: str, norm_channel: str) -> tuple[Any, str] | None:
@@ -939,7 +962,7 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
 
     async def ack(self, event_id: str) -> None:
         """Asynchronously acknowledge an Oracle event message."""
-        entry = self._unacked.pop(event_id, None)
+        entry = self._unacked.get(event_id)
         if self._source is not None:
             if entry is None:
                 return
@@ -948,6 +971,7 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
                 res = tx_session.commit()
                 if inspect.isawaitable(res):
                     await res
+            self._unacked.pop(event_id, None)
             return
         table_ref = oracle_table_ref(self._queue.table_name)
         try:
@@ -959,10 +983,11 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
         except Exception as exc:
             if not is_oracle_table_missing(exc):
                 raise
+        self._unacked.pop(event_id, None)
 
     async def nack(self, event_id: str) -> None:
         """Asynchronously return an unacknowledged Oracle event message."""
-        entry = self._unacked.pop(event_id, None)
+        entry = self._unacked.get(event_id)
         if entry is None:
             return
         channel, msg = entry
@@ -972,6 +997,7 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
                 res = tx_session.rollback()
                 if inspect.isawaitable(res):
                     await res
+                self._unacked.pop(event_id, None)
                 return
             encoded = _encode_aq_frame(msg.event_id, msg.payload, msg.metadata, attempts=msg.attempts + 1)
             publish_fn = getattr(self._source, "publish", None)
@@ -979,12 +1005,14 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
                 res = publish_fn(channel, encoded)
                 if inspect.isawaitable(res):
                     await res
+                self._unacked.pop(event_id, None)
                 return
             publish_aq_fn = getattr(self._source, "publish_aq", None)
             if callable(publish_aq_fn):
                 res = publish_aq_fn(channel, encoded)
                 if inspect.isawaitable(res):
                     await res
+            self._unacked.pop(event_id, None)
             return
         table_ref = oracle_table_ref(self._queue.table_name)
         backoff = _nack_backoff_seconds(self._queue, msg.attempts)
@@ -1007,6 +1035,7 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
         except Exception as exc:
             if not is_oracle_table_missing(exc):
                 raise
+        self._unacked.pop(event_id, None)
 
     async def shutdown(self) -> None:
         """Asynchronously close owned Oracle notification sources and clear buffered work."""

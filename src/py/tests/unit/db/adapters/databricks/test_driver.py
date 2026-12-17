@@ -1384,3 +1384,75 @@ async def test_load_from_arrow_stages_parquet_and_executes_copy_into(
         ),
         f"COPY INTO events FROM '{file_uri}' FILEFORMAT = PARQUET",
     ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_load_from_arrow_closes_owned_staging_cursor_and_enables_gc(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``load_from_arrow`` enables GC on ``_PreparedDatabricksArrowLoad`` and closes only owned staging cursors."""
+    from vertebra.db.adapters.databricks import driver as databricks_driver_mod
+    from vertebra.db.arrow import ArrowCursor
+    from vertebra.db.staging import ObjectStoreStaging
+
+    assert databricks_driver_mod._PreparedDatabricksArrowLoad.__struct_config__.gc is True
+
+    fake: Any = _FakeSyncClient() if mode == "sync" else _FakeAsyncClient()
+    driver = _make_driver(mode, client=fake)
+    mem_store = SyncObjectStore("memory://")
+    mem_uri = "memory://stage-bucket/owned-close.parquet"
+
+    closed_cursors: list[ArrowCursor] = []
+    orig_close = ArrowCursor.close
+
+    def _tracking_close(self: ArrowCursor) -> bool:
+        closed_cursors.append(self)
+        return orig_close(self)
+
+    monkeypatch.setattr(ArrowCursor, "close", _tracking_close)
+
+    table = pa.table({"id": pa.array([1, 2], type=pa.int64())})
+    inserted = await settle(
+        mode,
+        driver.load_from_arrow("events", table, staging_uri=mem_uri, store=mem_store),
+    )
+    assert inserted == 2
+    assert len(closed_cursors) == 1
+    assert closed_cursors[0]._released is True
+
+    closed_cursors.clear()
+
+    def _fail_write_sync(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("staging failure")
+
+    async def _fail_write_async(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("staging failure")
+
+    monkeypatch.setattr(ObjectStoreStaging, "write_cursor_sync", _fail_write_sync)
+    monkeypatch.setattr(ObjectStoreStaging, "write_cursor_async", _fail_write_async)
+
+    with pytest.raises(RuntimeError, match="staging failure"):
+        await settle(
+            mode,
+            driver.load_from_arrow("events", [(3,), (4,)], columns=("id",), staging_uri=mem_uri, store=mem_store),
+        )
+    assert len(closed_cursors) == 1
+    assert closed_cursors[0]._released is True
+
+    monkeypatch.undo()
+    monkeypatch.setattr(ArrowCursor, "close", _tracking_close)
+    closed_cursors.clear()
+
+    caller_cursor = ArrowCursor.from_rows([(5,)], columns=("id",), threshold_rows=1)
+    try:
+        inserted_caller = await settle(
+            mode,
+            driver.load_from_arrow("events", caller_cursor, staging_uri=mem_uri, store=mem_store),
+        )
+        assert inserted_caller == 1
+        assert closed_cursors == []
+        assert caller_cursor._released is False
+    finally:
+        orig_close(caller_cursor)

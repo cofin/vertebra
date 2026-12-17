@@ -181,10 +181,10 @@ def _make_stub_getattr(
 
 
 def _load_default_cli_group() -> click.Group:
-    """Import vertebra.cli.cli while providing a lightweight native module placeholder in pure-Python environments."""
+    """Build a fresh default CLI group while providing a lightweight native module placeholder in pure-Python environments."""
     ensure_native_stub_module()
     cli_mod = importlib.import_module("vertebra.cli")
-    return cast("click.Group", cli_mod.cli)
+    return cast("click.Group", cli_mod._build_cli())
 
 
 def _collect_leaf_commands(group: click.Group, prefix: str) -> list[tuple[str, click.Command]]:

@@ -2154,3 +2154,49 @@ async def test_duckdb_driver_point_select_fallback_and_secret_retry(
             await settle(mode, driver.select_one("SELECT id, name FROM pt_retry WHERE id = ?", (99,)))
     finally:
         await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_select_one_decodes_json_with_schema_type(mode: Literal["sync", "async"]) -> None:
+    """Point-select fast path (`select_one` / `select_one_or_none`) decodes JSON columns for `schema_type`."""
+
+    class _JsonDocRow(msgspec.Struct):
+        id: int
+        payload: dict[str, Any] | None
+
+    driver: Any = SyncDuckDBDriver() if mode == "sync" else AsyncDuckDBDriver()
+    try:
+        await settle(mode, driver.execute("CREATE TABLE pt_json_docs (id INTEGER, payload JSON)"))
+        await settle(
+            mode, driver.execute_dml("INSERT INTO pt_json_docs VALUES (?, ?)", (1, '{"tags": ["a", "b"], "n": 2}'))
+        )
+        await settle(mode, driver.execute_dml("INSERT INTO pt_json_docs VALUES (?, ?)", (2, None)))
+
+        one = await settle(
+            mode,
+            driver.select_one("SELECT id, payload FROM pt_json_docs WHERE id = ?", (1,), schema_type=_JsonDocRow),
+        )
+        assert one == _JsonDocRow(id=1, payload={"tags": ["a", "b"], "n": 2})
+
+        opt_hit = await settle(
+            mode,
+            driver.select_one_or_none(
+                "SELECT id, payload FROM pt_json_docs WHERE id = ?",
+                (2,),
+                schema_type=_JsonDocRow,
+            ),
+        )
+        assert opt_hit == _JsonDocRow(id=2, payload=None)
+
+        opt_miss = await settle(
+            mode,
+            driver.select_one_or_none(
+                "SELECT id, payload FROM pt_json_docs WHERE id = ?",
+                (99,),
+                schema_type=_JsonDocRow,
+            ),
+        )
+        assert opt_miss is None
+    finally:
+        await settle(mode, driver.close())

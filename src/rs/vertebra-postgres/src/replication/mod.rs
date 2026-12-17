@@ -42,7 +42,8 @@ use crate::protocol::{
 };
 use crate::result::{PgValue, TransactionStatus};
 use crate::session::{
-    CommandBudget, ExchangeState, PostgresConnection, establish_standalone_connection,
+    CommandBudget, ExchangeState, PostgresConnection, SessionHandle,
+    establish_standalone_connection,
 };
 use crate::types::TypeCatalog;
 use postgres_protocol::message::backend::Message;
@@ -153,6 +154,10 @@ impl PostgresReplicationConnection {
 
     /// Create a logical PostgreSQL replication slot over a standalone non-pooled SQL connection.
     ///
+    /// Rejects `temporary = true` because PostgreSQL drops temporary replication slots immediately
+    /// when the creating connection disconnects; use [`Self::create_replication_slot_on_session`]
+    /// on a persistent session instead.
+    ///
     /// When `if_not_exists` is `true`, probes `pg_replication_slots` first and returns `Ok(())` if
     /// an identical logical slot with `plugin` already exists in the current database.
     pub async fn create_replication_slot(
@@ -165,42 +170,51 @@ impl PostgresReplicationConnection {
         ensure_session_capable_pooler(config)?;
         validate_replication_identifier(slot, "slot")?;
         validate_replication_identifier(plugin, "plugin")?;
+        if temporary {
+            return Err(PostgresError::Interface(
+                "temporary PostgreSQL replication slots cannot be created on a standalone ephemeral connection because PostgreSQL drops them immediately on disconnect; pass an open AsyncPostgresClient or set temporary=False"
+                    .to_owned(),
+            ));
+        }
 
         let mut conn = establish_standalone_connection(config, false).await?;
-        let outcome = async {
-            if if_not_exists
-                && let Some(row) = query_slot_row(&mut conn, config.connect_timeout, slot).await?
-            {
-                verify_existing_logical_slot(row, slot, plugin)?;
-                return Ok(());
-            }
-            let params = [
-                Parameter::new(PgValue::Text(slot.to_owned())),
-                Parameter::new(PgValue::Text(plugin.to_owned())),
-                Parameter::new(PgValue::Bool(temporary)),
-            ];
-            let param_oids = [NAME_OID, NAME_OID, BOOL_OID];
-            let budget =
-                CommandBudget::from_deadline(Some(Instant::now() + config.connect_timeout));
-            match conn
-                .query_with_deadline(CREATE_LOGICAL_SLOT_SQL, &params, Some(&param_oids), budget)
-                .await
-            {
-                Ok(_) => Ok(()),
-                Err(PostgresError::Server(srv)) if if_not_exists && srv.sqlstate == "42710" => {
-                    if let Some(row) =
-                        query_slot_row(&mut conn, config.connect_timeout, slot).await?
-                    {
-                        verify_existing_logical_slot(row, slot, plugin)?;
-                    }
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            }
-        }
+        let mut target = SlotExecutor::Standalone(&mut conn);
+        let outcome = run_create_replication_slot(
+            &mut target,
+            config.connect_timeout,
+            slot,
+            plugin,
+            false,
+            if_not_exists,
+        )
         .await;
         close_connection_bounded(&mut conn, config.connect_timeout).await;
         outcome
+    }
+
+    /// Create a logical PostgreSQL replication slot on a caller-owned persistent [`SessionHandle`].
+    pub(crate) async fn create_replication_slot_on_session(
+        session: &SessionHandle,
+        slot: &str,
+        plugin: &str,
+        temporary: bool,
+        if_not_exists: bool,
+    ) -> Result<(), PostgresError> {
+        let config = session.config();
+        ensure_session_capable_pooler(config)?;
+        validate_replication_identifier(slot, "slot")?;
+        validate_replication_identifier(plugin, "plugin")?;
+
+        let mut target = SlotExecutor::Session(session);
+        run_create_replication_slot(
+            &mut target,
+            config.connect_timeout,
+            slot,
+            plugin,
+            temporary,
+            if_not_exists,
+        )
+        .await
     }
 
     /// Drop a PostgreSQL replication slot over a standalone non-pooled SQL connection.
@@ -221,7 +235,7 @@ impl PostgresReplicationConnection {
             let deadline = Instant::now() + config.connect_timeout;
             if if_exists || wait {
                 loop {
-                    let existing = query_slot_active(&mut conn, config.connect_timeout, slot).await?;
+                    let existing = query_slot_active(&mut conn, deadline, slot).await?;
                     match existing {
                         None => {
                             if if_exists {
@@ -251,8 +265,7 @@ impl PostgresReplicationConnection {
             loop {
                 let params = [Parameter::new(PgValue::Text(slot.to_owned()))];
                 let param_oids = [NAME_OID];
-                let budget =
-                    CommandBudget::from_deadline(Some(Instant::now() + config.connect_timeout));
+                let budget = CommandBudget::from_deadline(Some(deadline));
                 match conn
                     .query_with_deadline(
                         DROP_REPLICATION_SLOT_SQL,
@@ -1043,15 +1056,77 @@ pub(crate) fn build_drop_publication_sql(
     ))
 }
 
-async fn query_slot_row(
-    conn: &mut PostgresConnection,
+enum SlotExecutor<'a> {
+    Standalone(&'a mut PostgresConnection),
+    Session(&'a SessionHandle),
+}
+
+impl SlotExecutor<'_> {
+    async fn query_with_deadline(
+        &mut self,
+        sql: &str,
+        params: &[Parameter],
+        param_oids: Option<&[u32]>,
+        budget: CommandBudget,
+    ) -> Result<crate::result::QueryResult, PostgresError> {
+        match self {
+            Self::Standalone(conn) => {
+                conn.query_with_deadline(sql, params, param_oids, budget)
+                    .await
+            }
+            Self::Session(session) => {
+                session
+                    .query_with_deadline(sql, params, param_oids, budget)
+                    .await
+            }
+        }
+    }
+}
+
+async fn run_create_replication_slot(
+    target: &mut SlotExecutor<'_>,
     timeout: Duration,
+    slot: &str,
+    plugin: &str,
+    temporary: bool,
+    if_not_exists: bool,
+) -> Result<(), PostgresError> {
+    let deadline = Instant::now() + timeout;
+    if if_not_exists && let Some(row) = query_slot_row(target, deadline, slot).await? {
+        verify_existing_logical_slot(row, slot, plugin)?;
+        return Ok(());
+    }
+    let params = [
+        Parameter::new(PgValue::Text(slot.to_owned())),
+        Parameter::new(PgValue::Text(plugin.to_owned())),
+        Parameter::new(PgValue::Bool(temporary)),
+    ];
+    let param_oids = [NAME_OID, NAME_OID, BOOL_OID];
+    let budget = CommandBudget::from_deadline(Some(deadline));
+    match target
+        .query_with_deadline(CREATE_LOGICAL_SLOT_SQL, &params, Some(&param_oids), budget)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(PostgresError::Server(srv)) if if_not_exists && srv.sqlstate == "42710" => {
+            if let Some(row) = query_slot_row(target, deadline, slot).await? {
+                verify_existing_logical_slot(row, slot, plugin)?;
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn query_slot_row(
+    target: &mut SlotExecutor<'_>,
+    deadline: Instant,
     slot: &str,
 ) -> Result<Option<Vec<PgValue>>, PostgresError> {
     let params = [Parameter::new(PgValue::Text(slot.to_owned()))];
     let param_oids = [TEXT_OID];
-    let budget = CommandBudget::from_deadline(Some(Instant::now() + timeout));
-    let mut res = conn
+    let budget = CommandBudget::from_deadline(Some(deadline));
+    let mut res = target
         .query_with_deadline(SLOT_EXISTS_SQL, &params, Some(&param_oids), budget)
         .await?;
     if res.rows.len() > 1 {
@@ -1065,12 +1140,12 @@ async fn query_slot_row(
 
 async fn query_slot_active(
     conn: &mut PostgresConnection,
-    timeout: Duration,
+    deadline: Instant,
     slot: &str,
 ) -> Result<Option<bool>, PostgresError> {
     let params = [Parameter::new(PgValue::Text(slot.to_owned()))];
     let param_oids = [TEXT_OID];
-    let budget = CommandBudget::from_deadline(Some(Instant::now() + timeout));
+    let budget = CommandBudget::from_deadline(Some(deadline));
     let res = conn
         .query_with_deadline(DROP_SLOT_EXISTS_SQL, &params, Some(&param_oids), budget)
         .await?;
@@ -1325,6 +1400,13 @@ mod ddl_tests {
             assert!(matches!(
                 PostgresReplicationConnection::drop_replication_slot(&cfg, "", false, false).await,
                 Err(PostgresError::Data(_))
+            ));
+            assert!(matches!(
+                PostgresReplicationConnection::create_replication_slot(
+                    &cfg, "vtb_slot", "pgoutput", true, false,
+                )
+                .await,
+                Err(PostgresError::Interface(_))
             ));
         });
     }

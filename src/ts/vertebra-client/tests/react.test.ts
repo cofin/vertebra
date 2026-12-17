@@ -809,4 +809,23 @@ describe("React adapter", () => {
       });
     });
   });
+
+  it("clears settledPromise when recording settledError on failed revalidation", async () => {
+    const cache = new reactAdapter.QueryCache({ retainError: true });
+    const key = reactAdapter.QueryCache.stableKey("GET", "/items", undefined);
+
+    const initial = await cache.getOrCreate(key, 60_000, async () => ({ items: [1] }));
+    expect(initial).toEqual({ items: [1] });
+    expect(cache.get(key, 60_000)?.data).toEqual({ items: [1] });
+
+    cache.invalidate(key);
+    await expect(
+      cache.getOrCreate(key, 60_000, async () => {
+        throw new Error("revalidation failed");
+      }),
+    ).rejects.toThrow("revalidation failed");
+
+    expect(cache.get(key, 60_000)).toBeUndefined();
+    await expect(cache.getOrCreate(key, 60_000, async () => ({ items: [2] }))).rejects.toThrow("revalidation failed");
+  });
 });

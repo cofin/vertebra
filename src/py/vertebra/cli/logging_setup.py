@@ -14,6 +14,7 @@ from rich.logging import RichHandler
 
 from vertebra.telemetry.logger import (
     VALID_LOG_FORMATS,
+    _has_user_handlers,
     _parse_strict_bool,
     _resolve_log_level,
 )
@@ -175,25 +176,6 @@ def configure_logging(
     root.addHandler(handler)
 
 
-def _is_user_handler(handler: logging.Handler) -> bool:
-    """Return True for non-null handlers not owned by pytest capture machinery."""
-    return not isinstance(handler, logging.NullHandler) and not type(handler).__module__.startswith("_pytest")
-
-
-def _has_user_handlers(root: logging.Logger) -> bool:
-    """Return True when root or any non-internal named logger carries a user handler."""
-    if any(_is_user_handler(handler) for handler in root.handlers):
-        return True
-    for entry in list(logging.Logger.manager.loggerDict.values()):
-        if not isinstance(entry, logging.Logger):
-            continue
-        if entry.name in {"vertebra", "litestar"} or entry.name.startswith(("vertebra.", "litestar.", "_pytest")):
-            continue
-        if any(_is_user_handler(handler) for handler in entry.handlers):
-            return True
-    return False
-
-
 def configure_logging_from_env(*, preserve_user_handlers: bool = True) -> None:
     """Configure the root logger from ``VERTEBRA_LOG_*`` environment variables.
 
@@ -208,21 +190,29 @@ def configure_logging_from_env(*, preserve_user_handlers: bool = True) -> None:
     """
     dev = os.environ.get("VERTEBRA_DEV", "").strip().lower() in _DEV_ENV_VALUES
     rich_tracebacks = _parse_strict_bool(
-        os.environ.get("VERTEBRA_RICH_TRACEBACKS", False),
+        _env_or_default("VERTEBRA_RICH_TRACEBACKS", "false"),
         field="VERTEBRA_RICH_TRACEBACKS",
     )
     tracebacks_show_locals = _parse_strict_bool(
-        os.environ.get("VERTEBRA_TRACEBACKS_SHOW_LOCALS", False),
+        _env_or_default("VERTEBRA_TRACEBACKS_SHOW_LOCALS", "false"),
         field="VERTEBRA_TRACEBACKS_SHOW_LOCALS",
     )
     configure_logging(
-        level=os.environ.get("VERTEBRA_LOG_LEVEL", "info"),
+        level=_env_or_default("VERTEBRA_LOG_LEVEL", "info"),
         mode="dev" if dev else "prod",
-        log_format=os.environ.get("VERTEBRA_LOG_FORMAT", "auto"),
+        log_format=_env_or_default("VERTEBRA_LOG_FORMAT", "auto"),
         tracebacks_show_locals=tracebacks_show_locals,
         rich_tracebacks=rich_tracebacks,
         preserve_user_handlers=preserve_user_handlers,
     )
+
+
+def _env_or_default(name: str, default: str) -> str:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    stripped = raw.strip()
+    return stripped or default
 
 
 class _RichExtraFormatter(logging.Formatter):

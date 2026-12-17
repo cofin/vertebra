@@ -1723,4 +1723,202 @@ describe("ACPClient", () => {
 
     httpClient.close();
   });
+
+  it("normalizes HTTP/relative URLs for auto sockets, falls back on createSocket errors, and keeps connectToken guards strict", async () => {
+    const socketUrls: string[] = [];
+    const fetchSpy = vi.fn<typeof fetch>(async (_input, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "GET") {
+        return new Response(new ReadableStream(), { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      if (method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: 1 } }), {
+        status: 200,
+        headers: { "content-type": "application/json", "acp-session-id": "auto-sync-err" },
+      });
+    });
+
+    const httpsAutoClient = new ACPClient("https://agent.example.com/acp", {
+      transport: "auto",
+      fetch: fetchSpy,
+      webSocketFactory: (url) => {
+        socketUrls.push(url);
+        throw new SyntaxError("WebSocket rejected synchronously");
+      },
+    });
+    const initResult = await httpsAutoClient.initialize();
+    expect(initResult.protocolVersion).toBe(1);
+    expect(socketUrls).toEqual(["wss://agent.example.com/acp"]);
+    expect(httpsAutoClient.isConnected).toBe(true);
+    httpsAutoClient.close();
+
+    vi.stubGlobal("location", {
+      href: "https://app.example.com/workspace",
+      origin: "https://app.example.com",
+    });
+    const relativeSocketUrls: string[] = [];
+    const relativeAutoClient = new ACPClient("/acp", {
+      transport: "auto",
+      fetch: fetchSpy,
+      webSocketFactory: (url) => {
+        relativeSocketUrls.push(url);
+        throw new DOMException("WS unavailable", "SecurityError");
+      },
+    });
+    await relativeAutoClient.connect();
+    expect(relativeSocketUrls).toEqual(["wss://app.example.com/acp"]);
+    expect(relativeAutoClient.isConnected).toBe(true);
+    relativeAutoClient.close();
+
+    const guardedFetch = vi.fn<typeof fetch>();
+    const badOriginClient = new ACPClient("https://other.example.com/acp", {
+      transport: "auto",
+      connectToken: "wsct.secret",
+      fetch: guardedFetch,
+      webSocketFactory: () => new FakeWebSocket("wss://other.example.com/acp"),
+    });
+    await expect(badOriginClient.connect()).rejects.toThrow(TypeError);
+    expect(guardedFetch).not.toHaveBeenCalled();
+
+    const insecureHttpClient = new ACPClient("http://agent.example.com/acp", {
+      transport: "auto",
+      connectToken: "wsct.secret",
+      allowedOrigins: ["http://agent.example.com"],
+      fetch: guardedFetch,
+      webSocketFactory: () => new FakeWebSocket("ws://agent.example.com/acp"),
+    });
+    await expect(insecureHttpClient.connect()).rejects.toThrow(TypeError);
+    expect(guardedFetch).not.toHaveBeenCalled();
+  });
+
+  it("retries HTTP SSE reconnect when 200 OK has response.body === null and reschedules failed manual connect during reconnect", async () => {
+    vi.useFakeTimers();
+
+    const encoder = new TextEncoder();
+    let getAttempt = 0;
+    const sseOnReconnect = vi.fn();
+    const sseOnClose = vi.fn();
+    const sseUpdates: string[] = [];
+
+    const sseFetch: typeof fetch = async (_input, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      if (method === "POST") {
+        const rpc = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: 1 } }), {
+          status: 200,
+          headers: { "content-type": "application/json", "acp-session-id": "http-null-body" },
+        });
+      }
+      getAttempt += 1;
+      if (getAttempt === 1) {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.close();
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      if (getAttempt === 2) {
+        return new Response(null, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      const stream3 = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `id: evt-3\nevent: message\ndata: ${JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "s1",
+                  update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered" } },
+                },
+              })}\n\n`,
+            ),
+          );
+          init?.signal?.addEventListener("abort", () => {
+            try {
+              controller.close();
+            } catch {
+              // Stream already closed.
+            }
+          });
+        },
+      });
+      return new Response(stream3, { status: 200, headers: { "content-type": "text/event-stream" } });
+    };
+
+    const sseClient = new ACPClient("https://agent.example.com/acp", {
+      transport: "http",
+      autoReconnect: true,
+      maxReconnectAttempts: 3,
+      fetch: sseFetch,
+      onReconnect: sseOnReconnect,
+      onClose: sseOnClose,
+      onUpdate: (update) => {
+        if (update.sessionUpdate === "agent_message_chunk" && update.content && !Array.isArray(update.content)) {
+          sseUpdates.push(update.content.text ?? "");
+        }
+      },
+    });
+
+    await sseClient.initialize();
+    await flushMicrotasks();
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await flushMicrotasks();
+    expect(getAttempt).toBe(2);
+    expect(sseClient.isConnected).toBe(false);
+    expect(sseClient.isClosed).toBe(false);
+    expect(sseOnReconnect).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(2000);
+    await flushMicrotasks();
+    expect(getAttempt).toBe(3);
+    expect(sseClient.isConnected).toBe(true);
+    expect(sseOnReconnect).toHaveBeenCalledTimes(1);
+    expect(sseUpdates).toEqual(["recovered"]);
+    sseClient.close();
+
+    const sockets: FakeWebSocket[] = [];
+    const onReconnect = vi.fn();
+    const wsClient = new ACPClient("wss://agent.example.com/acp", {
+      autoReconnect: true,
+      maxReconnectAttempts: 2,
+      onReconnect,
+      webSocketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    const first = wsClient.connect();
+    sockets[0]?.simulateOpen();
+    await first;
+
+    sockets[0]?.simulateClose(1006, "Dropped");
+    expect(wsClient.isClosed).toBe(false);
+
+    const manualConnect = wsClient.connect();
+    expect(sockets).toHaveLength(2);
+    sockets[1]?.simulateClose(1006, "Manual retry failed");
+    await expect(manualConnect).rejects.toBeInstanceOf(ACPClientError);
+    expect(wsClient.isClosed).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sockets).toHaveLength(3);
+    sockets[2]?.simulateOpen();
+    await flushMicrotasks();
+    expect(wsClient.isConnected).toBe(true);
+    expect(onReconnect).toHaveBeenCalledTimes(1);
+    wsClient.close();
+  });
 });

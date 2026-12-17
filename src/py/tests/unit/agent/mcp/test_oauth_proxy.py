@@ -2138,3 +2138,102 @@ async def test_client_credentials_requires_redirect_uris_for_public_or_interacti
                 ),
             ),
         )
+
+
+@pytest.mark.anyio
+async def test_oauth_proxy_aclose_closes_owned_native_client_only_and_offloads_sync_cache(
+    tmp_path: Path,
+) -> None:
+    """aclose() closes an owned AsyncHttpClient even when cache close fails, leaving injected clients open."""
+
+    def _is_closed(client: AsyncHttpClient) -> bool:
+        return client.closed
+
+    class _FailingCloseSyncStore(SyncCacheStore):
+        def close(self) -> None:
+            super().close()
+            raise RuntimeError("cache close boom")
+
+    owned_proxy = OAuthProxy(_proxy_config(), clock=_Clock())
+    assert owned_proxy._uses_native_client is True
+    assert type(owned_proxy._client) is AsyncHttpClient
+    assert _is_closed(owned_proxy._client) is False
+    await owned_proxy.aclose()
+    assert _is_closed(owned_proxy._client) is True
+
+    injected_client = AsyncHttpClient(follow_redirects=False, trust_env=False)
+    try:
+        borrowed_proxy = OAuthProxy(_proxy_config(), client=injected_client, clock=_Clock())
+        await borrowed_proxy.aclose()
+        assert _is_closed(injected_client) is False
+    finally:
+        injected_client.close()
+
+    failing_store = _FailingCloseSyncStore(f"sqlite:///{tmp_path / 'fail.db'}", key_prefix="vtb:oauth:")
+    broken_cache_proxy = OAuthProxy(_proxy_config(), cache_store=failing_store, clock=_Clock())
+    broken_cache_proxy._owns_cache_store = True
+    with pytest.raises(RuntimeError, match="cache close boom"):
+        await broken_cache_proxy.aclose()
+    assert type(broken_cache_proxy._client) is AsyncHttpClient
+    assert _is_closed(broken_cache_proxy._client) is True
+
+
+@pytest.mark.anyio
+async def test_oauth_proxy_consume_cached_record_clamps_subsecond_claim_ttl(
+    tmp_path: Path,
+) -> None:
+    """_consume_cached_record clamps :consumed claim TTL to >= 1.0s and offloads non-memory SyncCacheStore."""
+    clock = _Clock()
+    seen_ttls: list[float | None] = []
+
+    class _RecordingSyncCacheStore(SyncCacheStore):
+        def add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
+            seen_ttls.append(ttl)
+            return super().add(key, value, ttl=ttl)
+
+    store = _RecordingSyncCacheStore("sqlite:///" + str(tmp_path / "ttl.db"), key_prefix="vtb:oauth:", _clock=clock)
+    proxy = OAuthProxy(
+        _proxy_config(code_ttl_seconds=10.0),
+        client=_MockTransport(_upstream_token_handler()),
+        clock=clock,
+        cache_store=store,
+    )
+    try:
+        reg_resp = await proxy.handle_request(
+            "POST",
+            "/oauth/register",
+            body=encode_json_bytes({"redirect_uris": [CLIENT_REDIRECT]}),
+        )
+        client_id = decode_json(reg_resp.body)["client_id"]
+        verifier = generate_pkce_verifier()
+        auth_resp = await proxy.handle_request(
+            "GET",
+            "/oauth/authorize",
+            query_string=(
+                f"response_type=code&client_id={client_id}&redirect_uri={CLIENT_REDIRECT}"
+                f"&code_challenge={derive_pkce_challenge(verifier)}&code_challenge_method=S256"
+            ),
+        )
+        upstream_state = parse_qs(urlsplit(auth_resp.headers["Location"]).query)["state"][0]
+        cb_resp = await proxy.handle_request(
+            "GET",
+            "/oauth/callback",
+            query_string=f"code=upstream-code-1&state={upstream_state}",
+        )
+        proxy_code = parse_qs(urlsplit(cb_resp.headers["Location"]).query)["code"][0]
+
+        clock.now += 9.75
+        tok_resp = await proxy.handle_request(
+            "POST",
+            "/oauth/token",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+            body=(
+                f"grant_type=authorization_code&client_id={client_id}"
+                f"&code={proxy_code}&redirect_uri={CLIENT_REDIRECT}&code_verifier={verifier}"
+            ).encode(),
+        )
+        assert tok_resp.status == 200
+        assert seen_ttls[-1] == 1.0
+    finally:
+        await proxy.aclose()
+        store.close()

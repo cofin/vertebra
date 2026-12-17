@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Date32Builder, Float32Builder, Float64Builder, Int32Builder,
-    Int64Builder, StringBuilder, TimestampMicrosecondBuilder,
+    Int64Builder, StringBuilder, TimestampMicrosecondBuilder, TimestampMillisecondBuilder,
+    TimestampNanosecondBuilder, TimestampSecondBuilder,
 };
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
@@ -62,7 +63,10 @@ enum ColumnBuilder {
     Utf8(StringBuilder),
     Binary(BinaryBuilder),
     Date32(Date32Builder),
+    TimestampSeconds(TimestampSecondBuilder),
+    TimestampMillis(TimestampMillisecondBuilder),
     TimestampMicros(TimestampMicrosecondBuilder),
+    TimestampNanos(TimestampNanosecondBuilder),
 }
 
 const fn is_leap_year(year: i32) -> bool {
@@ -95,14 +99,28 @@ const fn days_from_civil(year: i32, month: u32, day: u32) -> i32 {
     (era * 146_097 + (doe as i64) - 719_468) as i32
 }
 
+fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc = 0_u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
 fn parse_ymd_prefix(s: &str) -> Option<(i32, u32, u32, &str)> {
     let bytes = s.as_bytes();
     if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
     }
-    let year: i32 = s[0..4].parse().ok()?;
-    let month: u32 = s[5..7].parse().ok()?;
-    let day: u32 = s[8..10].parse().ok()?;
+    let year = i32::try_from(parse_ascii_u32(&bytes[0..4])?).ok()?;
+    let month = parse_ascii_u32(&bytes[5..7])?;
+    let day = parse_ascii_u32(&bytes[8..10])?;
     if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
         return None;
     }
@@ -133,20 +151,22 @@ fn parse_iso_timestamp_micros(s: &str) -> Option<i64> {
         .strip_prefix('T')
         .or_else(|| rest.strip_prefix('t'))
         .or_else(|| rest.strip_prefix(' '))?;
-    if time_part.len() < 5 || time_part.as_bytes()[2] != b':' {
+    let tb = time_part.as_bytes();
+    if tb.len() < 5 || tb[2] != b':' {
         return None;
     }
-    let hour: i64 = time_part[0..2].parse().ok()?;
-    let minute: i64 = time_part[3..5].parse().ok()?;
+    let hour = i64::from(parse_ascii_u32(&tb[0..2])?);
+    let minute = i64::from(parse_ascii_u32(&tb[3..5])?);
     if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
         return None;
     }
     let mut after_hm = &time_part[5..];
     let second: i64 = if let Some(sec_rest) = after_hm.strip_prefix(':') {
-        if sec_rest.len() < 2 {
+        let sb = sec_rest.as_bytes();
+        if sb.len() < 2 {
             return None;
         }
-        let sec: i64 = sec_rest[0..2].parse().ok()?;
+        let sec = i64::from(parse_ascii_u32(&sb[0..2])?);
         if !(0..=59).contains(&sec) {
             return None;
         }
@@ -181,13 +201,22 @@ fn parse_iso_timestamp_micros(s: &str) -> Option<i64> {
             .strip_prefix('+')
             .map(|_| 1_i64)
             .or_else(|| after_hm.strip_prefix('-').map(|_| -1_i64))?;
-        let tz = &after_hm[1..];
-        let (oh, om) = if let Some((h, m)) = tz.split_once(':') {
-            (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
-        } else if tz.len() == 4 {
-            (tz[0..2].parse::<i64>().ok()?, tz[2..4].parse::<i64>().ok()?)
-        } else if tz.len() == 2 {
-            (tz.parse::<i64>().ok()?, 0)
+        let tz_bytes = &after_hm.as_bytes()[1..];
+        let (oh, om) = if let Some(colon) = tz_bytes.iter().position(|&b| b == b':') {
+            if colon == 0 || colon + 1 >= tz_bytes.len() {
+                return None;
+            }
+            (
+                i64::from(parse_ascii_u32(&tz_bytes[..colon])?),
+                i64::from(parse_ascii_u32(&tz_bytes[colon + 1..])?),
+            )
+        } else if tz_bytes.len() == 4 {
+            (
+                i64::from(parse_ascii_u32(&tz_bytes[0..2])?),
+                i64::from(parse_ascii_u32(&tz_bytes[2..4])?),
+            )
+        } else if tz_bytes.len() == 2 {
+            (i64::from(parse_ascii_u32(tz_bytes)?), 0)
         } else {
             return None;
         };
@@ -201,6 +230,36 @@ fn parse_iso_timestamp_micros(s: &str) -> Option<i64> {
     Some(local_us - offset_us)
 }
 
+fn parse_sqlite_timestamp(
+    val: ValueRef<'_>,
+    unit: TimeUnit,
+) -> Result<Option<i64>, SqliteClientError> {
+    match val {
+        ValueRef::Null => Ok(None),
+        ValueRef::Integer(i) => Ok(Some(i)),
+        ValueRef::Text(t) => {
+            let s = std::str::from_utf8(t).map_err(|e| {
+                SqliteClientError::data(format!("invalid UTF-8 for Timestamp: {e}"))
+            })?;
+            let us = parse_iso_timestamp_micros(s).ok_or_else(|| {
+                SqliteClientError::data(format!("failed to parse Timestamp `{s}`"))
+            })?;
+            let scaled = match unit {
+                TimeUnit::Second => us.div_euclid(1_000_000),
+                TimeUnit::Millisecond => us.div_euclid(1_000),
+                TimeUnit::Microsecond => us,
+                TimeUnit::Nanosecond => us.checked_mul(1_000).ok_or_else(|| {
+                    SqliteClientError::data(format!("Timestamp `{s}` overflows Nanosecond range"))
+                })?,
+            };
+            Ok(Some(scaled))
+        }
+        ValueRef::Real(_) | ValueRef::Blob(_) => Err(SqliteClientError::data(
+            "cannot coerce non-timestamp SQLite value to Timestamp",
+        )),
+    }
+}
+
 impl ColumnBuilder {
     fn normalize_data_type(data_type: &DataType) -> Result<DataType, SqliteClientError> {
         match data_type {
@@ -211,16 +270,14 @@ impl ColumnBuilder {
             | DataType::Float64
             | DataType::Utf8
             | DataType::Binary
-            | DataType::Date32 => Ok(data_type.clone()),
+            | DataType::Date32
+            | DataType::Timestamp(_, _) => Ok(data_type.clone()),
             DataType::Int8 | DataType::Int16 => Ok(DataType::Int32),
             DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
                 Ok(DataType::Int64)
             }
             DataType::LargeUtf8 | DataType::Utf8View => Ok(DataType::Utf8),
             DataType::LargeBinary | DataType::BinaryView => Ok(DataType::Binary),
-            DataType::Timestamp(_, tz) => {
-                Ok(DataType::Timestamp(TimeUnit::Microsecond, tz.clone()))
-            }
             other => Err(SqliteClientError::InvalidInput(format!(
                 "unsupported Arrow schema hint data type: {other}"
             ))),
@@ -236,8 +293,17 @@ impl ColumnBuilder {
             DataType::Boolean => Self::Boolean(BooleanBuilder::with_capacity(capacity)),
             DataType::Binary => Self::Binary(BinaryBuilder::with_capacity(capacity, capacity * 32)),
             DataType::Date32 => Self::Date32(Date32Builder::with_capacity(capacity)),
+            DataType::Timestamp(TimeUnit::Second, tz) => Self::TimestampSeconds(
+                TimestampSecondBuilder::with_capacity(capacity).with_timezone_opt(tz.clone()),
+            ),
+            DataType::Timestamp(TimeUnit::Millisecond, tz) => Self::TimestampMillis(
+                TimestampMillisecondBuilder::with_capacity(capacity).with_timezone_opt(tz.clone()),
+            ),
             DataType::Timestamp(TimeUnit::Microsecond, tz) => Self::TimestampMicros(
                 TimestampMicrosecondBuilder::with_capacity(capacity).with_timezone_opt(tz.clone()),
+            ),
+            DataType::Timestamp(TimeUnit::Nanosecond, tz) => Self::TimestampNanos(
+                TimestampNanosecondBuilder::with_capacity(capacity).with_timezone_opt(tz.clone()),
             ),
             _ => Self::Utf8(StringBuilder::with_capacity(capacity, capacity * 32)),
         }
@@ -366,23 +432,21 @@ impl ColumnBuilder {
                     ));
                 }
             },
-            Self::TimestampMicros(b) => match val {
-                ValueRef::Null => b.append_null(),
-                ValueRef::Integer(i) => b.append_value(i),
-                ValueRef::Text(t) => {
-                    let s = std::str::from_utf8(t).map_err(|e| {
-                        SqliteClientError::data(format!("invalid UTF-8 for Timestamp: {e}"))
-                    })?;
-                    let us = parse_iso_timestamp_micros(s).ok_or_else(|| {
-                        SqliteClientError::data(format!("failed to parse Timestamp `{s}`"))
-                    })?;
-                    b.append_value(us);
-                }
-                ValueRef::Real(_) | ValueRef::Blob(_) => {
-                    return Err(SqliteClientError::data(
-                        "cannot coerce non-timestamp SQLite value to Timestamp",
-                    ));
-                }
+            Self::TimestampSeconds(b) => match parse_sqlite_timestamp(val, TimeUnit::Second)? {
+                Some(v) => b.append_value(v),
+                None => b.append_null(),
+            },
+            Self::TimestampMillis(b) => match parse_sqlite_timestamp(val, TimeUnit::Millisecond)? {
+                Some(v) => b.append_value(v),
+                None => b.append_null(),
+            },
+            Self::TimestampMicros(b) => match parse_sqlite_timestamp(val, TimeUnit::Microsecond)? {
+                Some(v) => b.append_value(v),
+                None => b.append_null(),
+            },
+            Self::TimestampNanos(b) => match parse_sqlite_timestamp(val, TimeUnit::Nanosecond)? {
+                Some(v) => b.append_value(v),
+                None => b.append_null(),
             },
         }
         Ok(())
@@ -398,7 +462,10 @@ impl ColumnBuilder {
             Self::Utf8(b) => Arc::new(b.finish()),
             Self::Binary(b) => Arc::new(b.finish()),
             Self::Date32(b) => Arc::new(b.finish()),
+            Self::TimestampSeconds(b) => Arc::new(b.finish()),
+            Self::TimestampMillis(b) => Arc::new(b.finish()),
             Self::TimestampMicros(b) => Arc::new(b.finish()),
+            Self::TimestampNanos(b) => Arc::new(b.finish()),
         }
     }
 }
@@ -1150,6 +1217,7 @@ mod tests {
     fn decode_payload(payload: ArrowResultPayload) -> (SchemaRef, Vec<RecordBatch>) {
         match payload {
             ArrowResultPayload::Shm { region, .. } => {
+                // SAFETY: `region` holds an immutable VTBARROW payload written by `execute_select_to_arrow` and stays mapped for this call.
                 let input = decode_arrow_ipc_or_vtbarrow(unsafe { region.as_slice() })
                     .expect("decode VTBARROW region");
                 let schema = input.schema();
@@ -1331,5 +1399,134 @@ mod tests {
                 .expect("subsequent Arrow query after interrupt succeeds");
         let (_, batches) = decode_payload(payload);
         assert_eq!(batches[0].column(0).as_primitive::<Int64Type>().value(0), 7);
+    }
+
+    #[test]
+    fn malformed_multibyte_utf8_dates_and_timestamps_return_data_error_without_panicking() {
+        let malformed = [
+            "2026-01-1€",
+            "2026-01-01T12:0€",
+            "2026-01-01T12:00:0€",
+            "2026-01-01T12:00:00+0€",
+            "2026-01-01T12:00:00+01:0€",
+        ];
+        for sample in malformed {
+            assert_eq!(
+                parse_iso_timestamp_micros(sample),
+                None,
+                "timestamp {sample}"
+            );
+        }
+        assert_eq!(parse_iso_date_days("2026-01-1€"), None);
+
+        let conn = rusqlite::Connection::open_in_memory().expect("open memory");
+        let date_err = execute_select_to_arrow(
+            &conn,
+            "SELECT '2026-01-1€' AS dt",
+            &BoundParams::Empty,
+            8192,
+            Some(&[("dt".to_string(), DataType::Date32)]),
+        )
+        .expect_err("malformed UTF-8 date must fail with Data error");
+        assert!(matches!(date_err, SqliteClientError::Data { .. }));
+
+        for ts_sample in malformed {
+            let ts_err = execute_select_to_arrow(
+                &conn,
+                "SELECT ? AS ts",
+                &BoundParams::Positional(vec![SqliteValue::Text(ts_sample.to_string())]),
+                8192,
+                Some(&[(
+                    "ts".to_string(),
+                    DataType::Timestamp(TimeUnit::Microsecond, None),
+                )]),
+            )
+            .expect_err("malformed UTF-8 timestamp must fail with Data error");
+            assert!(matches!(ts_err, SqliteClientError::Data { .. }));
+        }
+    }
+
+    #[test]
+    fn schema_hints_preserve_non_microsecond_timestamp_units() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open memory");
+        conn.execute_batch(
+            "CREATE TABLE ts_units (ts_s TEXT, ts_ms TEXT, ts_ns TEXT, ts_int INTEGER);
+             INSERT INTO ts_units VALUES ('1970-01-01T00:00:02Z', '1970-01-01T00:00:02.125Z', '1970-01-01T00:00:02.125000Z', 42);",
+        )
+        .expect("seed ts_units");
+
+        let tz: Arc<str> = Arc::from("UTC");
+        let hints = vec![
+            (
+                "ts_s".to_string(),
+                DataType::Timestamp(TimeUnit::Second, Some(Arc::clone(&tz))),
+            ),
+            (
+                "ts_ms".to_string(),
+                DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::clone(&tz))),
+            ),
+            (
+                "ts_ns".to_string(),
+                DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::clone(&tz))),
+            ),
+            (
+                "ts_int".to_string(),
+                DataType::Timestamp(TimeUnit::Second, None),
+            ),
+        ];
+        let payload = execute_select_to_arrow(
+            &conn,
+            "SELECT ts_s, ts_ms, ts_ns, ts_int FROM ts_units",
+            &BoundParams::Empty,
+            8192,
+            Some(&hints),
+        )
+        .expect("select timestamp units");
+        let (schema, batches) = decode_payload(payload);
+        assert_eq!(
+            schema.field(0).data_type(),
+            &DataType::Timestamp(TimeUnit::Second, Some(Arc::clone(&tz)))
+        );
+        assert_eq!(
+            schema.field(1).data_type(),
+            &DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::clone(&tz)))
+        );
+        assert_eq!(
+            schema.field(2).data_type(),
+            &DataType::Timestamp(TimeUnit::Nanosecond, Some(tz))
+        );
+        assert_eq!(
+            schema.field(3).data_type(),
+            &DataType::Timestamp(TimeUnit::Second, None)
+        );
+        let batch = &batches[0];
+        assert_eq!(
+            batch
+                .column(0)
+                .as_primitive::<TimestampSecondType>()
+                .value(0),
+            2
+        );
+        assert_eq!(
+            batch
+                .column(1)
+                .as_primitive::<TimestampMillisecondType>()
+                .value(0),
+            2_125
+        );
+        assert_eq!(
+            batch
+                .column(2)
+                .as_primitive::<TimestampNanosecondType>()
+                .value(0),
+            2_125_000_000
+        );
+        assert_eq!(
+            batch
+                .column(3)
+                .as_primitive::<TimestampSecondType>()
+                .value(0),
+            42
+        );
     }
 }

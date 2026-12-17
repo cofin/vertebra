@@ -1046,3 +1046,56 @@ async def test_turn_request_generation_options_propagate_on_forked_context(
         assert received.metadata["trace"] == "keep"
         assert received.cancellation_token is caller_context.cancellation_token
         assert GENERATION_OPTIONS_CONTEXT_KEY not in caller_context.metadata
+
+
+@pytest.mark.anyio
+async def test_agent_runtime_aclose_closes_remaining_providers_after_failure() -> None:
+    """AgentRuntime.aclose closes all unique providers even when an earlier close raises."""
+
+    class FailingAsyncProvider:
+        def __init__(self) -> None:
+            self.aclose_calls = 0
+
+        async def aclose(self) -> None:
+            self.aclose_calls += 1
+            raise RuntimeError("primary close failed")
+
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            yield ModelDelta(event_type="delta", text="")
+
+    class HealthySyncProvider:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            yield ModelDelta(event_type="delta", text="")
+
+    failing = FailingAsyncProvider()
+    healthy = HealthySyncProvider()
+    runtime = AgentRuntime(model_provider=failing, model_providers={"secondary": healthy})
+
+    with pytest.raises(RuntimeError, match="primary close failed"):
+        await runtime.aclose()
+
+    assert failing.aclose_calls == 1
+    assert healthy.close_calls == 1
+    await runtime.aclose()
+    assert failing.aclose_calls == 1
+    assert healthy.close_calls == 1

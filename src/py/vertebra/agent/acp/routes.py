@@ -681,28 +681,44 @@ class ACPMount:
             return None
 
         cache_key = _http_session_cache_key(session_token)
-        if session is not None:
-            touched = await self._http_session_store.touch(cache_key)
-            if not touched:
-                await self._evict_local_http_session(session_token)
-                return None
-            return session
-
         raw = await self._http_session_store.get(cache_key)
         if raw is None:
+            if session is not None:
+                await self._evict_local_http_session(session_token)
             return None
 
         try:
             record = decode_json(raw, type=_SharedHttpSessionRecord)
         except msgspec.DecodeError:
             await self._http_session_store.delete(cache_key)
-            self._sse_broker.close_session(session_token)
+            if session is not None:
+                await self._evict_local_http_session(session_token)
+            else:
+                self._sse_broker.close_session(session_token)
             return None
 
         if record.owner_key != owner_key:
             return None
 
-        await self._http_session_store.touch(cache_key)
+        touched = await self._http_session_store.touch(cache_key)
+        if not touched:
+            if session is not None:
+                await self._evict_local_http_session(session_token)
+            else:
+                self._sse_broker.close_session(session_token)
+            return None
+
+        if session is not None:
+            snapshot = ACPConnectionStateSnapshot(
+                initialized=record.initialized,
+                authenticated=record.authenticated,
+                client_capabilities=record.client_capabilities,
+                client_info=record.client_info,
+                connection_id=record.connection_id,
+            )
+            self.service.restore_connection_state(session.connection, snapshot)
+            return session
+
         return self._materialize_shared_http_session(session_token, record, context)
 
     def _build_state_change_callback(
@@ -942,7 +958,7 @@ class _EmptyFrameIterator:
         raise StopAsyncIteration
 
 
-class _SharedHttpSessionRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class _SharedHttpSessionRecord(msgspec.Struct, frozen=True, kw_only=True):
     """JSON-serializable Streamable HTTP session record persisted in shared cache storage."""
 
     owner_key: str | None = None

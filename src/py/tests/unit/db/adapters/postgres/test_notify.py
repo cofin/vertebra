@@ -12,7 +12,7 @@ import time
 from collections.abc import Awaitable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 from urllib.parse import urlparse
 
@@ -2307,3 +2307,125 @@ def test_sync_notification_source_subscribe_waits_for_listen_readiness(phase: st
             concrete_port.close()
 
         assert srv.wait_for_live_connections(0, timeout=2.0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_notification_source_skips_redundant_subscribe_after_startup_reconciliation(
+    is_async: bool,
+) -> None:
+    """Verify subscribe() after waiting on startup reconciliation skips duplicate listener.subscribe calls."""
+    if not is_async:
+        entered_open = threading.Event()
+        release_open = threading.Event()
+        subscribe_calls: list[tuple[str, ...]] = []
+
+        class _FakeSyncListener:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def subscribe(self, channels: Sequence[str]) -> None:
+                subscribe_calls.append(tuple(channels))
+
+            def unsubscribe(self, channels: Sequence[str]) -> None:
+                _ = channels
+
+            def next(self, timeout: float | None = None) -> Any:
+                _ = timeout
+                return None
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _FakeSyncDriver:
+            def __init__(self) -> None:
+                self.config = PostgreSQLConfig(dsn="postgresql://postgres@127.0.0.1:1/appdb")
+
+            def _open_sync_notification_listener(
+                self,
+                channels: Sequence[str],
+                *,
+                queue_capacity: int = 1024,
+                reconnect: bool = False,
+            ) -> _FakeSyncListener:
+                _ = channels, queue_capacity, reconnect
+                entered_open.set()
+                assert release_open.wait(timeout=3.0)
+                return _FakeSyncListener()
+
+            def _publish_notification_sync(self, channel: str, payload: str) -> None:
+                _ = channel, payload
+
+        source = SyncPostgresNotificationSource(cast("Any", _FakeSyncDriver()), queue_capacity=16)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            listen_fut = pool.submit(lambda: list(source.listen()))
+            assert entered_open.wait(timeout=3.0)
+            sub_fut = pool.submit(source.subscribe, ["orders"])
+            time.sleep(0.05)
+            assert not sub_fut.done()
+            release_open.set()
+            sub_fut.result(timeout=3.0)
+            source.close()
+            listen_fut.result(timeout=3.0)
+
+        assert subscribe_calls == [("orders",)]
+        return
+
+    entered_open_async = asyncio.Event()
+    release_open_async = asyncio.Event()
+    async_subscribe_calls: list[tuple[str, ...]] = []
+
+    class _FakeAsyncListener:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def subscribe(self, channels: Sequence[str]) -> None:
+            async_subscribe_calls.append(tuple(channels))
+
+        async def unsubscribe(self, channels: Sequence[str]) -> None:
+            _ = channels
+
+        async def next(self, timeout: float | None = None) -> Any:
+            _ = timeout
+            await asyncio.sleep(0.01)
+            return None
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    class _FakeAsyncDriver:
+        def __init__(self) -> None:
+            self.config = PostgreSQLConfig(dsn="postgresql://postgres@127.0.0.1:1/appdb")
+
+        async def _open_notification_listener(
+            self,
+            channels: Sequence[str],
+            *,
+            queue_capacity: int = 1024,
+            reconnect: bool = False,
+        ) -> _FakeAsyncListener:
+            _ = channels, queue_capacity, reconnect
+            entered_open_async.set()
+            await release_open_async.wait()
+            return _FakeAsyncListener()
+
+        async def _publish_notification(self, channel: str, payload: str) -> None:
+            _ = channel, payload
+
+    async_source = AsyncPostgresNotificationSource(cast("Any", _FakeAsyncDriver()), queue_capacity=16)
+
+    async def _consume() -> None:
+        async for _ in async_source.listen():
+            break
+
+    listen_task = asyncio.create_task(_consume())
+    await asyncio.wait_for(entered_open_async.wait(), timeout=3.0)
+    sub_task = asyncio.create_task(async_source.subscribe(["orders"]))
+    await asyncio.sleep(0)
+    assert not sub_task.done()
+    release_open_async.set()
+    await asyncio.wait_for(sub_task, timeout=3.0)
+    await async_source.aclose()
+    await asyncio.wait_for(listen_task, timeout=3.0)
+
+    assert async_subscribe_calls == [("orders",)]

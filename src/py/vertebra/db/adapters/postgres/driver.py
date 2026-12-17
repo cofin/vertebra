@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast
 
 from anyio import CancelScope
 
-from vertebra._vertebra import DataError, InterfaceError, ProgrammingError, RawJsonResponse, RawMsgPackResponse
+from vertebra._vertebra import DataError, InterfaceError, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.postgres.arrow import load_arrow_async, load_arrow_sync
 from vertebra.db.adapters.postgres.change_stream import (
     AsyncPostgresChangeStreamSource,
@@ -135,14 +135,10 @@ def _validate_empty_execute_many_options(sql: str, *, timeout: Any, parameter_oi
             if oid < 0 or oid > _U32_MAX:
                 msg = "parameter_oid is outside 0..=4294967295"
                 raise DataError(msg)
-        try:
-            PostgreSQLCore.resolve_native_module().compile_binds(sql, (None,) * len(oid_items))
-        except ProgrammingError as exc:
-            msg = str(exc)
-            if msg.startswith(("SQL has ", "SQL references ", "Positional parameters ")):
-                raise DataError(msg) from exc
-            if msg.startswith("Cannot mix"):
-                raise
+        param_count = PostgreSQLCore.resolve_native_module().plan_param_count(sql)
+        if len(oid_items) != param_count:
+            msg = f"parameter_oids length {len(oid_items)} does not match SQL parameter count {param_count}"
+            raise DataError(msg)
 
 
 class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):

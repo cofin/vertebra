@@ -898,6 +898,9 @@ def test_confirmation_gate_shared_store_claim_blocks_replay_when_record_write_la
         def claim_consumed(self, token: str, ttl_seconds: float) -> bool:
             return self.inner.claim_consumed(token, ttl_seconds)
 
+        def release_consumed(self, token: str) -> bool:
+            return self.inner.release_consumed(token)
+
         def delete(self, token: str) -> bool:
             return self.inner.delete(token)
 
@@ -928,5 +931,32 @@ def test_confirmation_gate_shared_store_claim_blocks_replay_when_record_write_la
 
         _run_gate_threads(worker, thread_count)
         assert wins == [1] * rounds
+    finally:
+        cache.close()
+
+
+def test_confirmation_gate_consume_call_approvals_rolls_back_claimed_tokens_on_failure() -> None:
+    """Failing claim_consumed mid-batch releases earlier claimed tokens so they remain unburned."""
+    cache = SyncCacheStore("memory://", key_prefix="vtb:confirm:")
+    try:
+        store = CacheConfirmationStore(cache)
+        gate = ConfirmationGate(ttl_seconds=60.0, store=store)
+        ticket_1 = gate.request_confirmation("op", "c1", {"id": 1})
+        ticket_2 = gate.request_confirmation("op", "c2", {"id": 2})
+        assert gate.approve(ticket_1.token) is True
+        assert gate.approve(ticket_2.token) is True
+
+        assert store.claim_consumed(ticket_2.token, 60.0) is True
+        assert (
+            gate.consume_call_approvals(
+                [
+                    (ticket_1.token, "op", {"id": 1}, None),
+                    (ticket_2.token, "op", {"id": 2}, None),
+                ]
+            )
+            is False
+        )
+        assert gate.consume_call_approval(ticket_1.token, tool_name="op", arguments={"id": 1}) is True
+        assert gate.consume_call_approval(ticket_1.token, tool_name="op", arguments={"id": 1}) is False
     finally:
         cache.close()

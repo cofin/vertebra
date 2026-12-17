@@ -182,7 +182,11 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
     ) -> SQL:
         """Prepare a BigQuery SQL statement, staging ``tenant_id`` when session mode is active."""
         self._consume_tenant_id(kwargs)
-        return super().prepare_statement(statement, parameters, statement_config=statement_config, kwargs=kwargs)
+        try:
+            return super().prepare_statement(statement, parameters, statement_config=statement_config, kwargs=kwargs)
+        except BaseException:
+            self._pending_tenant_id = None
+            raise
 
     def _apply_pending_tenant_sync(self, cursor: Any, connection: Any) -> None:
         """Emit session-scoped ``DECLARE`` or ``SET`` for pending ``tenant_id`` on ``cursor``."""
@@ -196,18 +200,20 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
     @contextmanager
     def with_cursor(self, connection: Any) -> Generator[Any]:
         """Yield a native BigQuery cursor, applying pending tenant session state and closing on exit."""
-        pending_tenant = self._pending_tenant_id
-        create_session = pending_tenant is not None and not getattr(connection, "session_id", None)
-        if pending_tenant is not None:
-            self._resolve_tenant_session_key()
-        cursor = _open_cursor(connection, create_session=create_session)
+        cursor: Any = None
         try:
+            pending_tenant = self._pending_tenant_id
+            create_session = pending_tenant is not None and not getattr(connection, "session_id", None)
+            if pending_tenant is not None:
+                self._resolve_tenant_session_key()
+            cursor = _open_cursor(connection, create_session=create_session)
             if pending_tenant is not None:
                 self._apply_pending_tenant_sync(cursor, connection)
             yield cursor
         finally:
             self._pending_tenant_id = None
-            cursor.close()
+            if cursor is not None:
+                cursor.close()
 
     def dispatch_execute(self, cursor: Any, statement: SQL) -> ExecutionResult:
         """Execute a compiled BigQuery statement through the native cursor."""
@@ -593,7 +599,11 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
     ) -> SQL:
         """Prepare a BigQuery SQL statement, staging ``tenant_id`` when session mode is active."""
         self._consume_tenant_id(kwargs)
-        return super().prepare_statement(statement, parameters, statement_config=statement_config, kwargs=kwargs)
+        try:
+            return super().prepare_statement(statement, parameters, statement_config=statement_config, kwargs=kwargs)
+        except BaseException:
+            self._pending_tenant_id = None
+            raise
 
     async def _apply_pending_tenant_async(self, cursor: Any, connection: Any) -> None:
         """Asynchronously emit session-scoped ``DECLARE`` or ``SET`` for pending ``tenant_id``."""
@@ -607,18 +617,20 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
     @asynccontextmanager
     async def with_cursor(self, connection: Any) -> AsyncGenerator[Any]:
         """Yield an async native BigQuery cursor, applying pending tenant session state and closing on exit."""
-        pending_tenant = self._pending_tenant_id
-        create_session = pending_tenant is not None and not getattr(connection, "session_id", None)
-        if pending_tenant is not None:
-            self._resolve_tenant_session_key()
-        cursor = _open_cursor(connection, create_session=create_session)
+        cursor: Any = None
         try:
+            pending_tenant = self._pending_tenant_id
+            create_session = pending_tenant is not None and not getattr(connection, "session_id", None)
+            if pending_tenant is not None:
+                self._resolve_tenant_session_key()
+            cursor = _open_cursor(connection, create_session=create_session)
             if pending_tenant is not None:
                 await self._apply_pending_tenant_async(cursor, connection)
             yield cursor
         finally:
             self._pending_tenant_id = None
-            await cursor.close()
+            if cursor is not None:
+                await cursor.close()
 
     async def dispatch_execute(self, cursor: Any, statement: SQL) -> ExecutionResult:
         """Execute a compiled BigQuery statement asynchronously through the native cursor."""

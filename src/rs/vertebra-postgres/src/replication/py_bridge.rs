@@ -598,7 +598,7 @@ impl AsyncPostgresReplication {
         self.spawn_aclose_inner(py)
     }
 
-    /// Create a logical PostgreSQL replication slot over a standalone direct/session connection.
+    /// Create a logical PostgreSQL replication slot over a standalone connection or persistent client.
     #[staticmethod]
     #[pyo3(signature = (config, slot, *, plugin = "pgoutput", temporary = false, if_not_exists = false))]
     pub fn create_replication_slot<'py>(
@@ -614,6 +614,35 @@ impl AsyncPostgresReplication {
         validate_replication_identifier(plugin, "plugin")
             .map_err(|e| postgres_error_to_py(py, e))?;
         let plugin = plugin.to_owned();
+        if temporary {
+            if let Ok(client) = config.cast::<AsyncPostgresClient>() {
+                let session = Arc::clone(&client.borrow().session);
+                let awaitable = spawn_rust_db_task_with_attr(
+                    py,
+                    async move {
+                        PostgresReplicationConnection::create_replication_slot_on_session(
+                            &session,
+                            &slot,
+                            &plugin,
+                            true,
+                            if_not_exists,
+                        )
+                        .await
+                    },
+                    |py, ()| Ok(py.None()),
+                    postgres_error_to_py,
+                    POSTGRES_COMPLETION_DRAINER_ATTR,
+                )?;
+                return Bound::new(py, awaitable);
+            }
+            return Err(postgres_error_to_py(
+                py,
+                PostgresError::Interface(
+                    "temporary PostgreSQL replication slots require a persistent AsyncPostgresClient session because PostgreSQL drops them immediately on disconnect"
+                        .to_owned(),
+                ),
+            ));
+        }
         let awaitable = spawn_rust_db_task_with_attr(
             py,
             async move {
@@ -621,7 +650,7 @@ impl AsyncPostgresReplication {
                     &pg_config,
                     &slot,
                     &plugin,
-                    temporary,
+                    false,
                     if_not_exists,
                 )
                 .await

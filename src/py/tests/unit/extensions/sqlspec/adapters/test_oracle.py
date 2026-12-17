@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import subprocess
 import sys
+import threading
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
@@ -662,8 +663,10 @@ async def test_oracle_26ai_sessionless_transaction_priority_and_unsupported_erro
 
     async_conn = _FakeAsyncOracleSessionlessClient()
     async_driver = SQLSpecOracleAsyncDriver(async_conn)
-    async_driver.set_transaction_priority("MEDIUM")
+    await async_driver.set_transaction_priority("MEDIUM")
     assert async_conn.transaction_priority == "MEDIUM"
+    with pytest.raises(ImproperConfigurationError):
+        await async_driver.set_transaction_priority("CRITICAL")
 
     async with async_driver.sessionless_transaction("async-tx-1", timeout=30) as txid:
         assert txid == b"async-tx-1"
@@ -2216,7 +2219,8 @@ async def test_oracle_sqlspec_detects_native_suspend_on_success_and_priority(is_
     assert _execute_accepts_suspend_on_success(async_driver) is True
     assert callable(getattr(async_driver, "set_transaction_priority", None))
     await async_driver.set_transaction_priority("MEDIUM")
-    assert async_stub._sessionless_sync.priorities == ["MEDIUM"]
+    await sqlspec_async_driver.set_transaction_priority("HIGH")
+    assert async_stub._sessionless_sync.priorities == ["MEDIUM", "HIGH"]
 
     async_txid = await sqlspec_async_driver.begin_sessionless_transaction("tx-real-async")
     assert async_txid == b"tx-real-async"
@@ -2728,3 +2732,123 @@ async def test_oracle_aq_events_ack_commit_and_nack_rollback_or_reenqueue(is_asy
         await async_aq_c2.ack(d2.event_id)
     finally:
         await async_aq_c2.shutdown()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_oracle_events_preserve_unacked_on_transient_failure_and_restart_pump(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+) -> None:
+    """Verify ack/nack preserve _unacked on transient failure and sync dequeue restarts finished pumps."""
+    if not is_async:
+        cfg = OracleSyncConfig(dsn="oracle://scott:tiger@localhost:1521/FREEPDB1", share_pool=False)
+        tx_source = _TxAQSyncSource(transactional=True, expose_publish=True)
+        backend = OracleSyncEventsBackend(cfg, source=cast("Any", tx_source))
+        try:
+            assert backend.dequeue("orders", poll_interval=0.05) is None
+            keep_alive = threading.Event()
+            alive_pump = threading.Thread(target=keep_alive.wait, args=(2.0,), daemon=True)
+            alive_pump.start()
+            with backend._cond:
+                backend._pump_thread = alive_pump
+                backend._pump_done = True
+            try:
+                ev_race = backend.publish("orders", {"step": "race"})
+                msg_race = backend.dequeue("orders", poll_interval=0.2)
+                assert msg_race is not None and msg_race.event_id == ev_race
+                backend.ack(ev_race)
+            finally:
+                keep_alive.set()
+                alive_pump.join(timeout=1.0)
+
+            ev1 = backend.publish("orders", {"step": 1})
+            msg1 = backend.dequeue("orders", poll_interval=0.2)
+            assert msg1 is not None and msg1.event_id == ev1
+
+            orig_commit = tx_source.session.commit
+            fail_once = {"commit": True, "rollback": True}
+
+            def _flaky_commit() -> None:
+                if fail_once["commit"]:
+                    fail_once["commit"] = False
+                    raise RuntimeError("transient commit error")
+                orig_commit()
+
+            monkeypatch.setattr(tx_source.session, "commit", _flaky_commit)
+            with pytest.raises(RuntimeError, match="transient commit error"):
+                backend.ack(ev1)
+            assert tx_source.commits == 1
+            backend.ack(ev1)
+            assert tx_source.commits == 2
+            backend.ack(ev1)
+            assert tx_source.commits == 2
+
+            ev2 = backend.publish("orders", {"step": 2})
+            msg2 = backend.dequeue("orders", poll_interval=0.2)
+            assert msg2 is not None and msg2.event_id == ev2
+
+            orig_rollback = tx_source.session.rollback
+
+            def _flaky_rollback() -> None:
+                if fail_once["rollback"]:
+                    fail_once["rollback"] = False
+                    raise RuntimeError("transient rollback error")
+                orig_rollback()
+
+            monkeypatch.setattr(tx_source.session, "rollback", _flaky_rollback)
+            with pytest.raises(RuntimeError, match="transient rollback error"):
+                backend.nack(ev2)
+            assert tx_source.rollbacks == 0
+            backend.nack(ev2)
+            assert tx_source.rollbacks == 1
+        finally:
+            backend.shutdown()
+        return
+
+    async_cfg = OracleAsyncConfig(dsn="oracle://scott:tiger@localhost:1521/FREEPDB1", share_pool=False)
+    async_source = _TxAQAsyncSource(transactional=True, expose_publish=True)
+    async_backend = OracleAsyncEventsBackend(async_cfg, source=cast("Any", async_source))
+    try:
+        ev1 = await async_backend.publish("orders", {"step": 1})
+        msg1 = await async_backend.dequeue("orders", poll_interval=0.2)
+        assert msg1 is not None and msg1.event_id == ev1
+
+        orig_commit_async = async_source.session.commit
+        fail_once_async = {"commit": True, "rollback": True}
+
+        async def _flaky_commit_async() -> None:
+            if fail_once_async["commit"]:
+                fail_once_async["commit"] = False
+                raise RuntimeError("transient async commit error")
+            await orig_commit_async()
+
+        monkeypatch.setattr(async_source.session, "commit", _flaky_commit_async)
+        with pytest.raises(RuntimeError, match="transient async commit error"):
+            await async_backend.ack(ev1)
+        assert async_source.commits == 0
+        await async_backend.ack(ev1)
+        assert async_source.commits == 1
+        await async_backend.ack(ev1)
+        assert async_source.commits == 1
+
+        ev2 = await async_backend.publish("orders", {"step": 2})
+        msg2 = await async_backend.dequeue("orders", poll_interval=0.2)
+        assert msg2 is not None and msg2.event_id == ev2
+
+        orig_rollback_async = async_source.session.rollback
+
+        async def _flaky_rollback_async() -> None:
+            if fail_once_async["rollback"]:
+                fail_once_async["rollback"] = False
+                raise RuntimeError("transient async rollback error")
+            await orig_rollback_async()
+
+        monkeypatch.setattr(async_source.session, "rollback", _flaky_rollback_async)
+        with pytest.raises(RuntimeError, match="transient async rollback error"):
+            await async_backend.nack(ev2)
+        assert async_source.rollbacks == 0
+        await async_backend.nack(ev2)
+        assert async_source.rollbacks == 1
+    finally:
+        await async_backend.shutdown()

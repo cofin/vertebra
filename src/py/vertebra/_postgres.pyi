@@ -1443,6 +1443,7 @@ __all__ = [
     "__version__",
     "broker_engine_capsule",
     "compile_binds",
+    "plan_param_count",
 ]
 
 def broker_engine_capsule() -> object: ...
@@ -1450,3 +1451,4 @@ def compile_binds(
     sql: str,
     parameters: Sequence[Any] | Mapping[str, Any] | None = None,
 ) -> tuple[str, tuple[Any, ...]]: ...
+def plan_param_count(sql: str) -> int: ...

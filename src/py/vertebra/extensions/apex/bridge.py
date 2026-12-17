@@ -228,33 +228,36 @@ class ApexOfflineSyncEngine:
         conflicts: list[str] = []
         updated_items = dict(context.page_items)
         accepted_items: list[tuple[str, str | None]] = []
+        staged_watermarks: OrderedDict[str, int] = OrderedDict(self._item_watermarks)
+        staged_etags: OrderedDict[str, str] = OrderedDict(self._etags)
+        staged_live_updates: dict[str, str] = {}
 
         for mutation in ordered:
             self._clock.receive(mutation.hlc_timestamp)
             resource_key = f"{mutation.region_id}:{mutation.item_name or mutation.mutation_id}"
             if mutation.etag is not None:
-                expected_etag = self._etags.get(resource_key)
+                expected_etag = staged_etags.get(resource_key)
                 if expected_etag is not None and expected_etag != mutation.etag:
                     conflicts.append(mutation.mutation_id)
                     continue
 
             if mutation.operation == "set_item" and mutation.item_name is not None:
-                watermark = self._item_watermarks.get(mutation.item_name)
+                watermark = staged_watermarks.get(mutation.item_name)
                 if watermark is not None and mutation.hlc_timestamp <= watermark:
                     conflicts.append(mutation.mutation_id)
                     continue
-                self._record_bounded(self._item_watermarks, mutation.item_name, mutation.hlc_timestamp)
+                self._record_bounded(staged_watermarks, mutation.item_name, mutation.hlc_timestamp)
                 if mutation.value is None:
                     updated_items.pop(mutation.item_name, None)
                     accepted_items.append((mutation.item_name, None))
                     if live_state is not None:
-                        setattr(live_state, mutation.item_name.lower(), "")
+                        staged_live_updates[mutation.item_name.lower()] = ""
                 else:
                     str_val = _serialize_item_value(mutation.value)
                     updated_items[mutation.item_name] = str_val
                     accepted_items.append((mutation.item_name, str_val))
                     if live_state is not None:
-                        setattr(live_state, mutation.item_name.lower(), str_val)
+                        staged_live_updates[mutation.item_name.lower()] = str_val
                 applied.append(mutation.mutation_id)
             else:
                 if self._row_handler is None:
@@ -266,9 +269,9 @@ class ApexOfflineSyncEngine:
                     continue
                 applied.append(mutation.mutation_id)
 
-            if mutation.etag is not None or resource_key in self._etags:
+            if mutation.etag is not None or resource_key in staged_etags:
                 next_etag = f"hlc:{mutation.hlc_timestamp}:{mutation.mutation_id}"
-                self._record_bounded(self._etags, resource_key, next_etag)
+                self._record_bounded(staged_etags, resource_key, next_etag)
 
         new_context = msgspec.structs.replace(context, page_items=updated_items)
         if pool is not None and accepted_items:
@@ -289,6 +292,11 @@ class ApexOfflineSyncEngine:
                 action="apex.offline_sync",
             ) as conn:
                 await conn.execute(plsql, binds)
+        self._item_watermarks = staged_watermarks
+        self._etags = staged_etags
+        if live_state is not None:
+            for attr_name, attr_value in staged_live_updates.items():
+                setattr(live_state, attr_name, attr_value)
         return ApexOfflineSyncResult(
             applied_ids=tuple(applied),
             conflict_ids=tuple(conflicts),

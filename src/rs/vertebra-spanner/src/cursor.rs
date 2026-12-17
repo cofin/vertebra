@@ -691,6 +691,7 @@ struct SpannerCursorCore {
     source: CursorSource,
     options: CursorRpcOptions,
     param_encoder: Option<Py<PyAny>>,
+    owns_tx: bool,
     state: Arc<Mutex<CursorState>>,
 }
 
@@ -699,12 +700,38 @@ impl SpannerCursorCore {
         source: CursorSource,
         options: CursorRpcOptions,
         param_encoder: Option<Py<PyAny>>,
+        owns_tx: bool,
     ) -> Self {
         Self {
             source,
             options,
             param_encoder,
+            owns_tx,
             state: Arc::new(Mutex::new(CursorState::new())),
+        }
+    }
+
+    fn owned_tx(&self) -> Option<&SpannerReadWriteTx> {
+        if !self.owns_tx {
+            return None;
+        }
+        match &self.source {
+            CursorSource::ReadWriteTx(tx) => Some(tx),
+            CursorSource::Client(_) => None,
+        }
+    }
+
+    fn owned_tx_or_err(&self, py: Python<'_>) -> PyResult<&SpannerReadWriteTx> {
+        match (&self.source, self.owns_tx) {
+            (CursorSource::ReadWriteTx(tx), true) => Ok(tx),
+            (CursorSource::ReadWriteTx(_), false) => Err(cursor_not_supported_err(
+                py,
+                "Spanner cursor does not own its transaction; call commit/rollback on the transaction handle",
+            )),
+            (CursorSource::Client(_), _) => Err(cursor_not_supported_err(
+                py,
+                "Spanner cursor does not own a transaction; call commit/rollback on a lazy_begin cursor",
+            )),
         }
     }
 
@@ -853,9 +880,10 @@ impl SyncSpannerCursor {
         source: CursorSource,
         options: CursorRpcOptions,
         param_encoder: Option<Py<PyAny>>,
+        owns_tx: bool,
     ) -> Self {
         Self {
-            core: SpannerCursorCore::new(source, options, param_encoder),
+            core: SpannerCursorCore::new(source, options, param_encoder, owns_tx),
             execute_lock: Mutex::new(()),
         }
     }
@@ -955,8 +983,36 @@ impl SyncSpannerCursor {
         self.core.fetchall(py)
     }
 
-    fn close(&self) {
+    fn commit(&self, py: Python<'_>) -> PyResult<()> {
+        self.core.state().ensure_open(py)?;
+        let tx = self.core.owned_tx_or_err(py)?.clone();
+        let execute_lock = &self.execute_lock;
+        py.detach(move || {
+            let _serial = execute_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            block_on_db(tx.commit(&[]))
+        })
+        .map_err(|e| spanner_error_to_py(py, e))?;
+        Ok(())
+    }
+
+    fn rollback(&self, py: Python<'_>) -> PyResult<()> {
+        self.core.state().ensure_open(py)?;
+        let tx = self.core.owned_tx_or_err(py)?.clone();
+        let execute_lock = &self.execute_lock;
+        py.detach(move || {
+            let _serial = execute_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            block_on_db(tx.rollback())
+        })
+        .map_err(|e| spanner_error_to_py(py, e))?;
+        Ok(())
+    }
+
+    fn close(&self, py: Python<'_>) {
         self.core.close();
+        if let Some(tx) = self.core.owned_tx() {
+            let tx = tx.clone();
+            let _ = py.detach(move || block_on_db(tx.rollback()));
+        }
     }
 
     fn __enter__<'py>(slf: Bound<'py, Self>) -> Bound<'py, Self> {
@@ -966,11 +1022,12 @@ impl SyncSpannerCursor {
     #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
     fn __exit__(
         &self,
+        py: Python<'_>,
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc_value: Option<&Bound<'_, PyAny>>,
         _traceback: Option<&Bound<'_, PyAny>>,
     ) -> bool {
-        self.core.close();
+        self.close(py);
         false
     }
 }
@@ -993,9 +1050,10 @@ impl AsyncSpannerCursor {
         source: CursorSource,
         options: CursorRpcOptions,
         param_encoder: Option<Py<PyAny>>,
+        owns_tx: bool,
     ) -> Self {
         Self {
-            core: SpannerCursorCore::new(source, options, param_encoder),
+            core: SpannerCursorCore::new(source, options, param_encoder, owns_tx),
             executing: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -1117,9 +1175,71 @@ impl AsyncSpannerCursor {
         ready_ok(py, rows.into_any())
     }
 
-    fn close(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
+    fn commit(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+        self.core.state().ensure_open(py)?;
+        let tx = self.core.owned_tx_or_err(py)?.clone();
+        let guard = self.begin_statement(py)?;
+        spawn_rust_db_task_with_attr(
+            py,
+            async move {
+                match tx.commit(&[]).await {
+                    Ok(_) => Ok(guard),
+                    Err(err) => Err((err, guard)),
+                }
+            },
+            |py, guard: BufferedExecutingGuard<CursorState>| {
+                guard.settle_with(|_| Ok(()))?;
+                Ok(py.None())
+            },
+            |py, (err, guard): (SpannerError, BufferedExecutingGuard<CursorState>)| {
+                guard.clear_and_settle();
+                spanner_error_to_py(py, err)
+            },
+            SPANNER_COMPLETION_DRAINER_ATTR,
+        )
+    }
+
+    fn rollback(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+        self.core.state().ensure_open(py)?;
+        let tx = self.core.owned_tx_or_err(py)?.clone();
+        let guard = self.begin_statement(py)?;
+        spawn_rust_db_task_with_attr(
+            py,
+            async move {
+                match tx.rollback().await {
+                    Ok(()) => Ok(guard),
+                    Err(err) => Err((err, guard)),
+                }
+            },
+            |py, guard: BufferedExecutingGuard<CursorState>| {
+                guard.settle_with(|_| Ok(()))?;
+                Ok(py.None())
+            },
+            |py, (err, guard): (SpannerError, BufferedExecutingGuard<CursorState>)| {
+                guard.clear_and_settle();
+                spanner_error_to_py(py, err)
+            },
+            SPANNER_COMPLETION_DRAINER_ATTR,
+        )
+    }
+
+    fn close(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.core.close();
-        ready_ok(py, py.None())
+        if let Some(tx) = self.core.owned_tx() {
+            let tx = tx.clone();
+            let task = spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    let _ = tx.rollback().await;
+                    Ok::<(), SpannerError>(())
+                },
+                |py, ()| Ok(py.None()),
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )?;
+            return Ok(Py::new(py, task)?.into_any());
+        }
+        Ok(ready_ok(py, py.None())?.into_any())
     }
 }
 

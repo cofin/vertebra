@@ -3,10 +3,11 @@
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, cast
 
+import anyio
 import pytest
 
 from tests.unit._wire import WireRequest, WireResponse, WireServer
-from vertebra._vertebra import AsyncHttpClient, GcpTokenSnapshot, ProviderHttpError
+from vertebra._vertebra import AsyncHttpClient, GcpTokenSnapshot, HttpClientError, ProviderHttpError
 from vertebra.agent import (
     Agent,
     AgentMessage,
@@ -18,6 +19,7 @@ from vertebra.agent import (
 )
 from vertebra.agent.agents import ProviderReplay
 from vertebra.agent.core.context import AgentContext
+from vertebra.agent.providers.google import _AsyncHopStream
 from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json
@@ -780,3 +782,59 @@ async def test_google_generation_options_override_defaults(
         }
         assert capture.requests[2]["generation_config"]["temperature"] == 0.3
         assert capture.requests[2]["generation_config"]["max_output_tokens"] == 200
+
+
+@pytest.mark.anyio
+async def test_async_hop_stream_closes_opened_stream_if_closed_before_or_during_open() -> None:
+    """_AsyncHopStream closes any late-opened stream when closed before or during _opener()."""
+
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def next_batch(self) -> Any:
+            raise AssertionError("should not be called")
+
+    pre_closed_opener_calls = 0
+
+    async def _never_called() -> Any:
+        nonlocal pre_closed_opener_calls
+        pre_closed_opener_calls += 1
+        return _FakeStream()
+
+    pre_closed = _AsyncHopStream(_never_called)
+    pre_closed.close()
+    with pytest.raises(HttpClientError, match="Provider stream is closed"):
+        await pre_closed.next_batch()
+    assert pre_closed_opener_calls == 0
+
+    opened_event = anyio.Event()
+    release_event = anyio.Event()
+    late_stream = _FakeStream()
+
+    async def _slow_opener() -> Any:
+        opened_event.set()
+        await release_event.wait()
+        return late_stream
+
+    hop = _AsyncHopStream(_slow_opener)
+    caught: list[HttpClientError] = []
+
+    async def _consumer() -> None:
+        try:
+            await hop.next_batch()
+        except HttpClientError as exc:
+            caught.append(exc)
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(_consumer)
+        await opened_event.wait()
+        hop.close()
+        release_event.set()
+
+    assert len(caught) == 1
+    assert "Provider stream is closed" in str(caught[0])
+    assert late_stream.closed is True

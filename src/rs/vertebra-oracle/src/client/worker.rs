@@ -414,6 +414,7 @@ struct WorkerSession {
     may_have_open_txn: bool,
     pending_sessionless: Option<PendingSessionless>,
     pending_txn_priority: Option<String>,
+    applied_txn_priority: Option<&'static str>,
     closed: Arc<AtomicBool>,
     break_handle: Arc<OracleBreakHandle>,
     pending_session_attrs: Arc<Mutex<Option<OracleSessionAttrs>>>,
@@ -459,6 +460,7 @@ impl WorkerSession {
             self.may_have_open_txn = false;
             self.pending_sessionless = None;
             self.pending_txn_priority = None;
+            self.applied_txn_priority = None;
         }
     }
 
@@ -469,6 +471,12 @@ impl WorkerSession {
     }
 
     fn run_rollback(&mut self) -> Result<WorkerReply, OracleError> {
+        if matches!(
+            self.pending_sessionless,
+            Some(PendingSessionless::Resume { .. })
+        ) {
+            let _ = self.ensure_connected_and_flush_attrs()?;
+        }
         let res = self.conn.as_ref().map(|conn| conn.rollback());
         if let Some(Err(e)) = res {
             return Err(self.map_call_err(&e));
@@ -519,6 +527,10 @@ impl WorkerSession {
                 .map(|conn| Self::execute_txn_priority(conn, &level));
             if let Some(Err(e)) = res {
                 return Err(self.map_call_err(&e));
+            }
+            if res.is_some() {
+                let normalized = normalize_transaction_priority(&level)?;
+                self.applied_txn_priority = (normalized != "DEFAULT").then_some(normalized);
             }
         }
         Ok(())
@@ -688,6 +700,12 @@ impl WorkerSession {
                 Ok(WorkerReply::Unit)
             }
             WorkerCommand::Commit => {
+                if matches!(
+                    self.pending_sessionless,
+                    Some(PendingSessionless::Resume { .. })
+                ) {
+                    let _ = self.ensure_connected_and_flush_attrs()?;
+                }
                 let res = self.conn.as_ref().map(|conn| conn.commit());
                 if let Some(Err(e)) = res {
                     return Err(self.map_call_err(&e));
@@ -700,15 +718,23 @@ impl WorkerSession {
             }
             WorkerCommand::Rollback => self.run_rollback(),
             WorkerCommand::ResetIfDirty => {
+                self.pending_txn_priority = None;
                 if self.in_transaction.load(Ordering::Acquire) || self.may_have_open_txn {
                     #[cfg(test)]
                     {
                         self.reset_rollbacks += 1;
                     }
-                    self.run_rollback()
-                } else {
-                    Ok(WorkerReply::Unit)
+                    self.run_rollback()?;
                 }
+                if self.applied_txn_priority.is_some() {
+                    if let Some(ref conn) = self.conn
+                        && let Err(e) = Self::execute_txn_priority(conn, "DEFAULT")
+                    {
+                        return Err(self.map_call_err(&e));
+                    }
+                    self.applied_txn_priority = None;
+                }
+                Ok(WorkerReply::Unit)
             }
             WorkerCommand::BeginSessionless {
                 txid,
@@ -806,6 +832,7 @@ impl WorkerSession {
                     if let Err(e) = res {
                         return Err(self.map_call_err(&e));
                     }
+                    self.applied_txn_priority = (normalized != "DEFAULT").then_some(normalized);
                 } else {
                     self.pending_txn_priority = Some(normalized.to_owned());
                 }
@@ -1183,6 +1210,7 @@ impl WorkerSession {
                 self.may_have_open_txn = false;
                 self.pending_sessionless = None;
                 self.pending_txn_priority = None;
+                self.applied_txn_priority = None;
                 self.closed.store(true, Ordering::Release);
                 Ok(WorkerReply::Unit)
             }
@@ -1599,6 +1627,7 @@ impl OracleWorkerHandle {
             may_have_open_txn: false,
             pending_sessionless: None,
             pending_txn_priority: None,
+            applied_txn_priority: None,
             closed: closed_clone,
             break_handle: break_clone,
             pending_session_attrs: pending_clone,
@@ -2209,10 +2238,13 @@ impl OracleWorkerHandle {
             ));
         }
         let reply = queue.pop_timeout(timeout);
-        self.break_handle.end_operation();
         match reply {
-            Some(Ok(_)) => Ok(()),
+            Some(Ok(_)) => {
+                self.break_handle.end_operation();
+                Ok(())
+            }
             Some(Err(err)) => {
+                self.break_handle.end_operation();
                 let _ = self.close_sync();
                 Err(err)
             }
@@ -2268,8 +2300,8 @@ impl Drop for OracleWorkerHandle {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
 
@@ -2750,8 +2782,20 @@ mod tests {
             .expect("reset after suspend does not roll back");
         assert_eq!(worker.reset_rollbacks(), 0);
 
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind port");
+        let closed_port = closed_listener.local_addr().expect("local addr").port();
+        drop(closed_listener);
+        let closed_cfg = OracleClientConfig::validate(RawOracleOptions {
+            host: "127.0.0.1".to_owned(),
+            port: i32::from(closed_port),
+            connect_timeout: 0.5,
+            ..Default::default()
+        })
+        .expect("valid closed-port oracle config");
+        let resume_worker = OracleWorkerHandle::spawn(closed_cfg).expect("zero-I/O worker spawn");
+
         let custom_txid = b"custom-sessionless-tx-1".to_vec();
-        let resumed_reply = worker
+        let resumed_reply = resume_worker
             .dispatch_sync(WorkerCommand::ResumeSessionless {
                 txid: custom_txid.clone(),
                 timeout: 0,
@@ -2762,9 +2806,12 @@ mod tests {
             WorkerReply::Bytes(b) => assert_eq!(b, custom_txid),
             _ => panic!("expected Bytes reply"),
         }
-        assert!(worker.is_in_transaction());
+        assert!(resume_worker.is_in_transaction());
         {
-            let session = worker.session.lock().unwrap_or_else(|e| e.into_inner());
+            let session = resume_worker
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             assert_eq!(
                 session.pending_sessionless,
                 Some(PendingSessionless::Resume {
@@ -2773,14 +2820,42 @@ mod tests {
                 })
             );
         }
-        worker
-            .dispatch_sync(WorkerCommand::Rollback)
-            .expect("rollback clears deferred resume");
-        assert!(!worker.is_in_transaction());
+        let commit_res = resume_worker.dispatch_sync(WorkerCommand::Commit);
+        assert!(
+            commit_res.is_err(),
+            "commit with deferred resume must attempt server attach instead of no-op"
+        );
+        let rollback_res = resume_worker.dispatch_sync(WorkerCommand::Rollback);
+        assert!(
+            rollback_res.is_err(),
+            "rollback with deferred resume must attempt server attach instead of no-op"
+        );
+        resume_worker
+            .dispatch_sync(WorkerCommand::SuspendSessionless)
+            .expect("suspend clears deferred resume when unconnected");
+        assert!(!resume_worker.is_in_transaction());
         {
-            let session = worker.session.lock().unwrap_or_else(|e| e.into_inner());
+            let session = resume_worker
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             assert_eq!(session.pending_sessionless, None);
         }
+        resume_worker.close_sync().expect("close resume worker");
+
+        let begin_worker = spawn_unconnected_worker();
+        begin_worker
+            .dispatch_sync(WorkerCommand::BeginSessionless {
+                txid: Some(b"tx-start-noop".to_vec()),
+                timeout: 60,
+                defer_round_trip: true,
+            })
+            .expect("deferred begin succeeds");
+        begin_worker
+            .dispatch_sync(WorkerCommand::Commit)
+            .expect("commit with deferred begin remains a local no-op when unconnected");
+        assert!(!begin_worker.is_in_transaction());
+        begin_worker.close_sync().expect("close begin worker");
 
         worker
             .dispatch_sync(WorkerCommand::SetTransactionPriority(" medium ".to_owned()))
@@ -2788,6 +2863,14 @@ mod tests {
         {
             let session = worker.session.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(session.pending_txn_priority.as_deref(), Some("MEDIUM"));
+        }
+        worker
+            .reset_with_timeout(Duration::from_secs(2))
+            .expect("ResetIfDirty clears staged transaction priority");
+        {
+            let session = worker.session.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(session.pending_txn_priority, None);
+            assert_eq!(session.applied_txn_priority, None);
         }
 
         for bad_txid in [Vec::new(), vec![b'x'; 65]] {
@@ -2818,5 +2901,72 @@ mod tests {
         assert!(matches!(bad_prio_res, Err(OracleError::Config(_))));
 
         worker.close_sync().expect("close worker");
+    }
+
+    #[test]
+    fn reset_with_timeout_fires_break_handle_before_closing_on_timeout() {
+        use std::sync::Condvar;
+
+        let worker = Arc::new(spawn_unconnected_worker());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let cb_fired = Arc::new(AtomicBool::new(false));
+
+        let gate_cb = Arc::clone(&gate);
+        let fired_cb = Arc::clone(&cb_fired);
+        worker.break_handle.set_callback(Some(Arc::new(move || {
+            fired_cb.store(true, Ordering::SeqCst);
+            let (lock, cvar) = &*gate_cb;
+            let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *released = true;
+            cvar.notify_all();
+        })));
+
+        let session_lock_ready = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_holder = Arc::clone(&worker);
+        let ready_holder = Arc::clone(&session_lock_ready);
+        let gate_holder = Arc::clone(&gate);
+        let holder = thread::spawn(move || {
+            let _session_guard = worker_holder
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            {
+                let (lock, cvar) = &*ready_holder;
+                let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *ready = true;
+                cvar.notify_all();
+            }
+            let (lock, cvar) = &*gate_holder;
+            let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*released {
+                let (next, res) = cvar
+                    .wait_timeout(released, Duration::from_secs(2))
+                    .unwrap_or_else(|e| e.into_inner());
+                released = next;
+                if res.timed_out() {
+                    break;
+                }
+            }
+        });
+
+        {
+            let (lock, cvar) = &*session_lock_ready;
+            let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*ready {
+                ready = cvar.wait(ready).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        let err = worker
+            .reset_with_timeout(Duration::from_millis(20))
+            .expect_err("reset must time out while session mutex is held");
+        assert!(matches!(err, OracleError::Transport { .. }));
+        assert!(
+            cb_fired.load(Ordering::SeqCst),
+            "close_sync must see break_handle armed on timeout and invoke callback"
+        );
+        assert!(worker.is_closed());
+        assert!(!worker.break_handle.in_flight.load(Ordering::Acquire));
+        holder.join().expect("holder thread joined");
     }
 }
