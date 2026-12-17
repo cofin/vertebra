@@ -166,7 +166,7 @@ _DUCKDB_TYPES_DDL = (
     "val_bool BOOLEAN, "
     "val_text VARCHAR, "
     "val_bytes BLOB, "
-    "val_ts TIMESTAMP, "
+    "val_ts TIMESTAMPTZ, "
     "val_json VARCHAR"
     ")"
 )
