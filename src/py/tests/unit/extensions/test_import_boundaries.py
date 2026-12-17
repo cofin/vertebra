@@ -17,6 +17,8 @@ import ast
 import functools
 import importlib.util
 import inspect
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -57,7 +59,20 @@ def _is_forbidden_adapter_core_import(target: str, adapter_name: str) -> bool:
 
 @pytest.mark.parametrize(
     "adapter_name",
-    ["postgres", "oracle", "sqlite", "mysql", "mssql", "duckdb", "spanner", "bigquery"],
+    [
+        "postgres",
+        "oracle",
+        "sqlite",
+        "mysql",
+        "mssql",
+        "duckdb",
+        "spanner",
+        "bigquery",
+        "db2",
+        "sybase",
+        "databricks",
+        "datafusion",
+    ],
 )
 def test_isolated_adapter_core_has_no_driver_or_sibling_imports(adapter_name: str) -> None:
     """Adapter core modules import neither vertebra.extensions.sqlspec.driver nor sibling adapters."""
@@ -91,7 +106,20 @@ def test_isolated_adapter_core_has_no_driver_or_sibling_imports(adapter_name: st
 
 @pytest.mark.parametrize(
     "adapter_name",
-    ["postgres", "oracle", "sqlite", "mysql", "mssql", "duckdb", "bigquery", "spanner"],
+    [
+        "postgres",
+        "oracle",
+        "sqlite",
+        "mysql",
+        "mssql",
+        "duckdb",
+        "bigquery",
+        "spanner",
+        "db2",
+        "sybase",
+        "databricks",
+        "datafusion",
+    ],
 )
 def test_core_adapter_data_dictionaries_have_no_sqlspec_adapters_imports(adapter_name: str) -> None:
     """Data dictionary modules avoid importing from `sqlspec.adapters`."""
@@ -563,3 +591,33 @@ def test_native_sqlspec_import_closure_has_no_litestar_modules() -> None:
             )
 
     assert sorted(set(violations)) == []
+
+
+@pytest.mark.parametrize(
+    ("adapter_name", "config_symbol"),
+    [
+        ("db2", "DB2SyncConfig"),
+        ("sybase", "SybaseSyncConfig"),
+        ("databricks", "DatabricksSyncConfig"),
+        ("datafusion", "DataFusionSyncConfig"),
+    ],
+)
+def test_new_sqlspec_adapter_configs_import_without_server_or_litestar(
+    adapter_name: str,
+    config_symbol: str,
+) -> None:
+    """Verify new SQLSpec adapter configs import cleanly when framework, server, and Litestar are blocked."""
+    script = (
+        "import importlib, sys; "
+        "sys.modules['vertebra.framework'] = None; "
+        "sys.modules['vertebra.server'] = None; "
+        "sys.modules['litestar'] = None; "
+        f"mod = importlib.import_module('vertebra.extensions.sqlspec.adapters.{adapter_name}'); "
+        f"cls = getattr(mod, '{config_symbol}'); "
+        "assert cls is not None; "
+        "assert 'vertebra.framework' not in {k for k, v in sys.modules.items() if v is not None}; "
+        "assert 'vertebra.server' not in {k for k, v in sys.modules.items() if v is not None}; "
+        "assert 'litestar' not in {k for k, v in sys.modules.items() if v is not None}"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
+    assert proc.returncode == 0, f"{adapter_name} import failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"

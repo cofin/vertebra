@@ -38,8 +38,11 @@ from sqlspec.utils.adapters import resolve_adapter_name, resolve_extension_store
 from vertebra._vertebra import (
     BigQueryError,
     BigQueryRowError,
+    ConnectionFailure,
     GoogleCloudAuthError,
     NotSupportedError,
+    QueryCancelledError,
+    SerializationFailure,
     SpannerAbortedError,
     SpannerError,
 )
@@ -207,6 +210,79 @@ def _spanner_exception_cases() -> tuple[tuple[BaseException, type[Exception] | N
     )
 
 
+def _db2_exception_cases() -> tuple[tuple[BaseException, type[Exception] | None], ...]:
+    """Return IBM Db2 SQLSTATE, SQLCODE, and native error translation cases."""
+    return (
+        (NotSupportedError("unsupported feature"), DialectNotSupportedError),
+        (QueryCancelledError("query cancelled"), OperationCancelledError),
+        (SerializationFailure("serialization conflict"), SerializationConflictError),
+        (ConnectionFailure("connection lost"), DatabaseConnectionError),
+        (_StubCodeError("duplicate key", sqlstate="23505"), UniqueViolationError),
+        (_StubCodeError("foreign key violation", sqlstate="23503"), ForeignKeyViolationError),
+        (_StubCodeError("null value", sqlstate="23502"), NotNullViolationError),
+        (_StubCodeError("check constraint", sqlstate="23513"), CheckViolationError),
+        (RuntimeError("SQL0911N reason code 2"), DeadlockError),
+        (RuntimeError("SQL0911N reason code 68"), QueryTimeoutError),
+        (RuntimeError("SQL0204N undefined object"), NotFoundError),
+        (ValueError("plain"), None),
+    )
+
+
+def _sybase_exception_cases() -> tuple[tuple[BaseException, type[Exception] | None], ...]:
+    """Return SAP ASE / Sybase error number and native error translation cases."""
+    return (
+        (NotSupportedError("unsupported feature"), DialectNotSupportedError),
+        (QueryCancelledError("query cancelled"), OperationCancelledError),
+        (SerializationFailure("serialization conflict"), SerializationConflictError),
+        (ConnectionFailure("connection lost"), DatabaseConnectionError),
+        (_StubCodeError("duplicate index row", errno=2601), UniqueViolationError),
+        (_StubCodeError("foreign key conflict", errno=547), ForeignKeyViolationError),
+        (_StubCodeError("CHECK constraint conflict", errno=547), CheckViolationError),
+        (_StubCodeError("column does not allow nulls", errno=233), NotNullViolationError),
+        (_StubCodeError("deadlock victim", errno=1205), DeadlockError),
+        (_StubCodeError("lock timeout", errno=1222), QueryTimeoutError),
+        (_StubCodeError("table not found", errno=208), NotFoundError),
+        (_StubCodeError("login failed", errno=4002), PermissionDeniedError),
+        (ValueError("plain"), None),
+    )
+
+
+def _databricks_exception_cases() -> tuple[tuple[BaseException, type[Exception] | None], ...]:
+    """Return Databricks error class, HTTP status, and native error translation cases."""
+    return (
+        (NotSupportedError("unsupported feature"), DialectNotSupportedError),
+        (QueryCancelledError("query cancelled"), OperationCancelledError),
+        (SerializationFailure("serialization conflict"), SerializationConflictError),
+        (ConnectionFailure("connection lost"), DatabaseConnectionError),
+        (RuntimeError("PARSE_SYNTAX_ERROR near FROM"), SQLParsingError),
+        (RuntimeError("TABLE_OR_VIEW_NOT_FOUND missing_tbl"), NotFoundError),
+        (RuntimeError("CONCURRENT_APPEND on delta table"), SerializationConflictError),
+        (_HttpStatusError("forbidden", status_code=403), PermissionDeniedError),
+        (_HttpStatusError("missing", status_code=404), NotFoundError),
+        (_HttpStatusError("gateway timeout", status_code=504), QueryTimeoutError),
+        (_HttpStatusError("conflict", status_code=409), IntegrityError),
+        (_HttpStatusError("rate limited", status_code=429), OperationalError),
+        (_HttpStatusError("syntax error", status_code=400), SQLParsingError),
+        (_HttpStatusError("bad input", status_code=400), DataError),
+        (ValueError("plain"), None),
+    )
+
+
+def _datafusion_exception_cases() -> tuple[tuple[BaseException, type[Exception] | None], ...]:
+    """Return Apache DataFusion native and message error translation cases."""
+    return (
+        (NotSupportedError("unsupported feature"), DialectNotSupportedError),
+        (QueryCancelledError("query cancelled"), OperationCancelledError),
+        (SerializationFailure("serialization conflict"), SerializationConflictError),
+        (ConnectionFailure("connection lost"), DatabaseConnectionError),
+        (RuntimeError("Table 'missing' does not exist"), NotFoundError),
+        (RuntimeError("SQL parser error: expected identifier"), SQLParsingError),
+        (RuntimeError("Arrow error: cannot cast utf8 to int64"), DataError),
+        (RuntimeError("table already exists"), UniqueViolationError),
+        (ValueError("plain"), None),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ADKStoreContract:
     """Declarative ADK store class names resolved through sync and async configs."""
@@ -275,6 +351,7 @@ class AdapterContractCase:
         "downgrade_drops",
     )
     extra_lazy_exports: tuple[tuple[str, str], ...] = ()
+    optional_package_override: str | None = None
 
     @property
     def module_path(self) -> str:
@@ -284,7 +361,7 @@ class AdapterContractCase:
     @property
     def optional_package(self) -> str:
         """Return the optional native driver extension module name for this engine."""
-        return f"vertebra._{self.engine}"
+        return self.optional_package_override or f"vertebra._{self.engine}"
 
     @property
     def migration_spec(self) -> str:
@@ -714,6 +791,137 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
             ("SpannerConnectionBatch", "core"),
         ),
     ),
+    "db2": AdapterContractCase(
+        engine="db2",
+        prefix="DB2",
+        adapter_name="vertebra_db2",
+        dialect="db2",
+        wrong_adapter_engine="sqlite",
+        sync_config_kwargs={"url": "db2://db2inst1:pw@127.0.0.1:50000/appdb"},
+        async_config_kwargs={"url": "db2://db2inst1:pw@127.0.0.1:50000/appdb"},
+        exception_cases_factory=_db2_exception_cases,
+        adk_stores=ADKStoreContract(
+            sync_session="DB2SyncADKStore",
+            async_session="DB2AsyncADKStore",
+            sync_memory="DB2SyncADKMemoryStore",
+            async_memory="DB2AsyncADKMemoryStore",
+            sync_artifact="DB2SyncADKArtifactStore",
+            async_artifact="DB2AsyncADKArtifactStore",
+        ),
+        reconcile_variants=(
+            ReconcileVariantExpectation(
+                extension_config={
+                    "litestar": {"session_table": "app.vtb_sessions"},
+                    "events": {"queue_table": "app.vtb_events"},
+                },
+                expected_events_schema="APP",
+                expected_events_table="VTB_EVENTS",
+                expected_litestar_schema="APP",
+                expected_litestar_table="VTB_SESSIONS",
+                events_drop_substrings=("BEGIN", "DROP TABLE"),
+                litestar_drop_substrings=("BEGIN", "DROP TABLE"),
+                litestar_companion_name="IX_VTB_SESSIONS_EXP",
+                litestar_companion_ddl_substrings=("CREATE INDEX IX_VTB_SESSIONS_EXP",),
+            ),
+        ),
+    ),
+    "sybase": AdapterContractCase(
+        engine="sybase",
+        prefix="Sybase",
+        adapter_name="vertebra_sybase",
+        dialect="sybase",
+        wrong_adapter_engine="sqlite",
+        sync_config_kwargs={"url": "sybase://sa:pw@127.0.0.1:5000/appdb"},
+        async_config_kwargs={"url": "sybase://sa:pw@127.0.0.1:5000/appdb"},
+        exception_cases_factory=_sybase_exception_cases,
+        adk_stores=ADKStoreContract(
+            sync_session="SybaseSyncADKStore",
+            async_session="SybaseAsyncADKStore",
+            sync_memory="SybaseSyncADKMemoryStore",
+            async_memory="SybaseAsyncADKMemoryStore",
+            sync_artifact="SybaseSyncADKArtifactStore",
+            async_artifact="SybaseAsyncADKArtifactStore",
+        ),
+        reconcile_variants=(
+            ReconcileVariantExpectation(
+                extension_config={
+                    "litestar": {"session_table": "app.vtb_sessions"},
+                    "events": {"queue_table": "app.vtb_events"},
+                },
+                expected_events_schema="app",
+                expected_events_table="vtb_events",
+                expected_litestar_schema="app",
+                expected_litestar_table="vtb_sessions",
+                events_drop_substrings=("IF OBJECT_ID", "DROP TABLE"),
+                litestar_drop_substrings=("IF OBJECT_ID", "DROP TABLE"),
+                events_companion_statement_substrings=("dbo.sysindexes",),
+                litestar_companion_name="IX_vtb_sessions_expires_at",
+                litestar_companion_ddl_substrings=("dbo.sysindexes", "CREATE INDEX IX_vtb_sessions_expires_at"),
+                litestar_companion_ddl_forbidden=("WHERE expires_at IS NOT NULL",),
+            ),
+        ),
+    ),
+    "databricks": AdapterContractCase(
+        engine="databricks",
+        prefix="Databricks",
+        adapter_name="vertebra_databricks",
+        dialect="databricks",
+        wrong_adapter_engine="sqlite",
+        sync_config_kwargs={
+            "host": "adb-1.azuredatabricks.net",
+            "http_path": "/sql/1.0/warehouses/abc123",
+            "token": "dapi-test",
+        },
+        async_config_kwargs={
+            "host": "adb-1.azuredatabricks.net",
+            "http_path": "/sql/1.0/warehouses/abc123",
+            "token": "dapi-test",
+        },
+        exception_cases_factory=_databricks_exception_cases,
+        adk_stores=ADKStoreContract(
+            sync_session="DatabricksSyncADKStore",
+            async_session="DatabricksAsyncADKStore",
+            sync_memory="DatabricksSyncADKMemoryStore",
+            async_memory="DatabricksAsyncADKMemoryStore",
+            sync_artifact="DatabricksSyncADKArtifactStore",
+            async_artifact="DatabricksAsyncADKArtifactStore",
+        ),
+        reconcile_variants=(
+            ReconcileVariantExpectation(
+                expected_drop_count=1,
+                events_companion_statement_substrings=None,
+                events_companion_index_count=0,
+                litestar_companion_index_count=0,
+            ),
+        ),
+    ),
+    "datafusion": AdapterContractCase(
+        engine="datafusion",
+        prefix="DataFusion",
+        adapter_name="vertebra_datafusion",
+        dialect="datafusion",
+        wrong_adapter_engine="sqlite",
+        optional_package_override="datafusion",
+        sync_config_kwargs={},
+        async_config_kwargs={},
+        exception_cases_factory=_datafusion_exception_cases,
+        adk_stores=ADKStoreContract(
+            sync_session="DataFusionSyncADKStore",
+            async_session="DataFusionAsyncADKStore",
+            sync_memory="DataFusionSyncADKMemoryStore",
+            async_memory="DataFusionAsyncADKMemoryStore",
+            sync_artifact="DataFusionSyncADKArtifactStore",
+            async_artifact="DataFusionAsyncADKArtifactStore",
+        ),
+        reconcile_variants=(
+            ReconcileVariantExpectation(
+                expected_drop_count=1,
+                events_companion_statement_substrings=None,
+                events_companion_index_count=0,
+                litestar_companion_index_count=0,
+            ),
+        ),
+    ),
 }
 
 ENGINES: tuple[str, ...] = tuple(ENGINE_CASES)
@@ -732,6 +940,10 @@ def _get_case(engine: str) -> AdapterContractCase:
         ("mysql", "mysql", ParameterStyle.QMARK),
         ("mssql", "tsql", ParameterStyle.QMARK),
         ("bigquery", "bigquery", ParameterStyle.NAMED_AT),
+        ("db2", "db2", ParameterStyle.QMARK),
+        ("sybase", "sybase", ParameterStyle.QMARK),
+        ("databricks", "databricks", ParameterStyle.QMARK),
+        ("datafusion", "postgres", ParameterStyle.NUMERIC),
     ],
 )
 def test_adapter_statement_config_isolates_codecs(engine: str, dialect: str, style: ParameterStyle) -> None:
