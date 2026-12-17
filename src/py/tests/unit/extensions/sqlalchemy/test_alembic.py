@@ -1,6 +1,5 @@
 """Unit tests for SQLAlchemy Alembic impls, column comparators, and DDL operations."""
 
-import importlib.util
 from typing import Any, cast
 
 import pytest
@@ -33,46 +32,25 @@ from vertebra.extensions.sqlalchemy import (
 )
 from vertebra.extensions.sqlalchemy.alembic import (
     BigQueryAlembicImpl,
+    DatabricksAlembicImpl,
+    DB2AlembicImpl,
     DuckDBAlembicImpl,
     SpangresAlembicImpl,
     SpannerAlembicImpl,
+    SybaseAlembicImpl,
     compare_column_types,
     render_item,
 )
 from vertebra.extensions.sqlalchemy.dialects import (
+    SyncBigQueryDialect,
+    SyncDatabricksDialect,
+    SyncDB2Dialect,
+    SyncDuckDBDialect,
     SyncMSSQLDialect,
+    SyncSpangresDialect,
+    SyncSpannerDialect,
+    SyncSybaseDialect,
 )
-
-_HAS_DUCKDB_ENGINE = importlib.util.find_spec("duckdb_engine") is not None
-_HAS_SQLALCHEMY_GCP = (
-    importlib.util.find_spec("sqlalchemy_bigquery") is not None
-    and importlib.util.find_spec("google.cloud.sqlalchemy_spanner") is not None
-)
-SyncDuckDBDialect: Any = None
-if _HAS_DUCKDB_ENGINE:
-    from vertebra.extensions.sqlalchemy.dialects import (
-        SyncDuckDBDialect as _SyncDuckDBDialect,
-    )
-
-    SyncDuckDBDialect = _SyncDuckDBDialect
-
-SyncBigQueryDialect: Any = None
-SyncSpangresDialect: Any = None
-SyncSpannerDialect: Any = None
-if _HAS_SQLALCHEMY_GCP:
-    from vertebra.extensions.sqlalchemy.dialects import (
-        SyncBigQueryDialect as _SyncBigQueryDialect,
-    )
-    from vertebra.extensions.sqlalchemy.dialects import (
-        SyncSpangresDialect as _SyncSpangresDialect,
-    )
-    from vertebra.extensions.sqlalchemy.dialects import (
-        SyncSpannerDialect as _SyncSpannerDialect,
-    )
-
-    SyncBigQueryDialect = _SyncBigQueryDialect
-    SyncSpangresDialect = _SyncSpangresDialect
-    SyncSpannerDialect = _SyncSpannerDialect
 
 
 @pytest.fixture(autouse=True)
@@ -220,13 +198,27 @@ def test_alembic_operations_and_render_python_code() -> None:
     assert "op.drop_view('items_v')" in rendered
 
 
-@pytest.mark.skipif(
-    not _HAS_DUCKDB_ENGINE,
-    reason="optional DuckDB SQLAlchemy dialect (duckdb_engine) is not installed",
+@pytest.mark.parametrize(
+    ("dialect_cls", "expected_impl", "expected_transactional_ddl"),
+    [
+        (SyncDuckDBDialect, DuckDBAlembicImpl, True),
+        (SyncBigQueryDialect, BigQueryAlembicImpl, False),
+        (SyncSpannerDialect, SpannerAlembicImpl, False),
+        (SyncSpangresDialect, SpangresAlembicImpl, False),
+        (SyncDB2Dialect, DB2AlembicImpl, True),
+        (SyncSybaseDialect, SybaseAlembicImpl, True),
+        (SyncDatabricksDialect, DatabricksAlembicImpl, False),
+    ],
 )
-def test_alembic_impl_dialect_resolution_duckdb() -> None:
-    """Verify DefaultImpl.get_by_dialect resolves the custom DuckDB Alembic impl."""
-    assert DefaultImpl.get_by_dialect(SyncDuckDBDialect()) is DuckDBAlembicImpl
+def test_alembic_impl_dialect_resolution(
+    dialect_cls: type[Any],
+    expected_impl: type[DefaultImpl],
+    expected_transactional_ddl: bool,
+) -> None:
+    """Verify DefaultImpl.get_by_dialect resolves custom Vertebra Alembic impls."""
+    resolved = DefaultImpl.get_by_dialect(cast("Any", dialect_cls)())
+    assert resolved is expected_impl
+    assert resolved.transactional_ddl is expected_transactional_ddl
 
 
 def test_alembic_duckdb_vector_reflection_comparison() -> None:
@@ -242,11 +234,8 @@ def test_alembic_duckdb_vector_reflection_comparison() -> None:
             _ = kw
             return self._spec
 
-    class _DuckDBDialectStub:
-        name = "duckdb"
-
     class _AutogenContextStub:
-        dialect = SyncDuckDBDialect() if _HAS_DUCKDB_ENGINE else _DuckDBDialectStub()
+        dialect = SyncDuckDBDialect()
 
     autogen_ctx = cast("Any", _AutogenContextStub())
 
@@ -328,14 +317,3 @@ def test_alembic_duckdb_vector_reflection_comparison() -> None:
         Column("embedding", non_vector_meta),
     )
     assert non_vector_op.modify_type is non_vector_meta
-
-
-@pytest.mark.skipif(
-    not _HAS_SQLALCHEMY_GCP,
-    reason="optional GCP SQLAlchemy dialects (sqlalchemy_bigquery, google.cloud.sqlalchemy_spanner) are not installed",
-)
-def test_alembic_impl_dialect_resolution_gcp() -> None:
-    """Verify DefaultImpl.get_by_dialect resolves custom BigQuery, Spanner, and Spangres Alembic impls."""
-    assert DefaultImpl.get_by_dialect(SyncBigQueryDialect()) is BigQueryAlembicImpl
-    assert DefaultImpl.get_by_dialect(SyncSpannerDialect()) is SpannerAlembicImpl
-    assert DefaultImpl.get_by_dialect(cast("Any", SyncSpangresDialect)()) is SpangresAlembicImpl

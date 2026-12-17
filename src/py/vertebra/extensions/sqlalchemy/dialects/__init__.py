@@ -19,6 +19,14 @@ if TYPE_CHECKING:
         AsyncBigQueryDialect,
         SyncBigQueryDialect,
     )
+    from vertebra.extensions.sqlalchemy.dialects.databricks import (
+        AsyncDatabricksDialect,
+        SyncDatabricksDialect,
+    )
+    from vertebra.extensions.sqlalchemy.dialects.db2 import (
+        AsyncDB2Dialect,
+        SyncDB2Dialect,
+    )
     from vertebra.extensions.sqlalchemy.dialects.duckdb import (
         AsyncDuckDBDialect,
         SyncDuckDBDialect,
@@ -49,12 +57,18 @@ if TYPE_CHECKING:
         AsyncSQLiteDialect,
         SyncSQLiteDialect,
     )
+    from vertebra.extensions.sqlalchemy.dialects.sybase import (
+        AsyncSybaseDialect,
+        SyncSybaseDialect,
+    )
 
 __all__ = (
     "ALL_DIALECT_SCHEMES",
     "DIALECT_DESCRIPTORS",
     "DIALECT_SCHEMES",
     "AsyncBigQueryDialect",
+    "AsyncDB2Dialect",
+    "AsyncDatabricksDialect",
     "AsyncDuckDBDialect",
     "AsyncExecutionContext",
     "AsyncMSSQLDialect",
@@ -64,8 +78,11 @@ __all__ = (
     "AsyncSQLiteDialect",
     "AsyncSpangresDialect",
     "AsyncSpannerDialect",
+    "AsyncSybaseDialect",
     "NullPool",
     "SyncBigQueryDialect",
+    "SyncDB2Dialect",
+    "SyncDatabricksDialect",
     "SyncDuckDBDialect",
     "SyncExecutionContext",
     "SyncMSSQLDialect",
@@ -75,6 +92,7 @@ __all__ = (
     "SyncSQLiteDialect",
     "SyncSpangresDialect",
     "SyncSpannerDialect",
+    "SyncSybaseDialect",
     "_AsyncDialectMixin",
     "_SyncDialectMixin",
     "register_sqlalchemy_dialects",
@@ -121,10 +139,24 @@ ALL_DIALECT_SCHEMES: tuple[str, ...] = (
     "spangres+vtb",
     "spangres+vertebra_async",
     "spangres+vtb_async",
+    "db2+vertebra",
+    "db2+vtb",
+    "db2+vertebra_async",
+    "db2+vtb_async",
+    "sybase+vertebra",
+    "sybase+vtb",
+    "sybase+vertebra_async",
+    "sybase+vtb_async",
+    "databricks+vertebra",
+    "databricks+vtb",
+    "databricks+vertebra_async",
+    "databricks+vtb_async",
 )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AsyncBigQueryDialect": ("vertebra.extensions.sqlalchemy.dialects.bigquery", "AsyncBigQueryDialect"),
+    "AsyncDB2Dialect": ("vertebra.extensions.sqlalchemy.dialects.db2", "AsyncDB2Dialect"),
+    "AsyncDatabricksDialect": ("vertebra.extensions.sqlalchemy.dialects.databricks", "AsyncDatabricksDialect"),
     "AsyncDuckDBDialect": ("vertebra.extensions.sqlalchemy.dialects.duckdb", "AsyncDuckDBDialect"),
     "AsyncExecutionContext": ("vertebra.extensions.sqlalchemy.dialects._base", "AsyncExecutionContext"),
     "AsyncMSSQLDialect": ("vertebra.extensions.sqlalchemy.dialects.mssql", "AsyncMSSQLDialect"),
@@ -134,7 +166,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AsyncSQLiteDialect": ("vertebra.extensions.sqlalchemy.dialects.sqlite", "AsyncSQLiteDialect"),
     "AsyncSpangresDialect": ("vertebra.extensions.sqlalchemy.dialects.spanner", "AsyncSpangresDialect"),
     "AsyncSpannerDialect": ("vertebra.extensions.sqlalchemy.dialects.spanner", "AsyncSpannerDialect"),
+    "AsyncSybaseDialect": ("vertebra.extensions.sqlalchemy.dialects.sybase", "AsyncSybaseDialect"),
     "SyncBigQueryDialect": ("vertebra.extensions.sqlalchemy.dialects.bigquery", "SyncBigQueryDialect"),
+    "SyncDB2Dialect": ("vertebra.extensions.sqlalchemy.dialects.db2", "SyncDB2Dialect"),
+    "SyncDatabricksDialect": ("vertebra.extensions.sqlalchemy.dialects.databricks", "SyncDatabricksDialect"),
     "SyncDuckDBDialect": ("vertebra.extensions.sqlalchemy.dialects.duckdb", "SyncDuckDBDialect"),
     "SyncExecutionContext": ("vertebra.extensions.sqlalchemy.dialects._base", "SyncExecutionContext"),
     "SyncMSSQLDialect": ("vertebra.extensions.sqlalchemy.dialects.mssql", "SyncMSSQLDialect"),
@@ -144,6 +179,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SyncSQLiteDialect": ("vertebra.extensions.sqlalchemy.dialects.sqlite", "SyncSQLiteDialect"),
     "SyncSpangresDialect": ("vertebra.extensions.sqlalchemy.dialects.spanner", "SyncSpangresDialect"),
     "SyncSpannerDialect": ("vertebra.extensions.sqlalchemy.dialects.spanner", "SyncSpannerDialect"),
+    "SyncSybaseDialect": ("vertebra.extensions.sqlalchemy.dialects.sybase", "SyncSybaseDialect"),
     "_AsyncDialectMixin": ("vertebra.extensions.sqlalchemy.dialects._base", "_AsyncDialectMixin"),
     "_SyncDialectMixin": ("vertebra.extensions.sqlalchemy.dialects._base", "_SyncDialectMixin"),
 }
@@ -185,11 +221,23 @@ _DIALECT_REGISTRATIONS: tuple[tuple[str, str, str], ...] = (
     ("spangres.vertebra", "vertebra.extensions.sqlalchemy.dialects.spanner", "SyncSpangresDialect"),
     ("spangres.vtb_async", "vertebra.extensions.sqlalchemy.dialects.spanner", "AsyncSpangresDialect"),
     ("spangres.vertebra_async", "vertebra.extensions.sqlalchemy.dialects.spanner", "AsyncSpangresDialect"),
+    ("db2.vtb", "vertebra.extensions.sqlalchemy.dialects.db2", "SyncDB2Dialect"),
+    ("db2.vertebra", "vertebra.extensions.sqlalchemy.dialects.db2", "SyncDB2Dialect"),
+    ("db2.vtb_async", "vertebra.extensions.sqlalchemy.dialects.db2", "AsyncDB2Dialect"),
+    ("db2.vertebra_async", "vertebra.extensions.sqlalchemy.dialects.db2", "AsyncDB2Dialect"),
+    ("sybase.vtb", "vertebra.extensions.sqlalchemy.dialects.sybase", "SyncSybaseDialect"),
+    ("sybase.vertebra", "vertebra.extensions.sqlalchemy.dialects.sybase", "SyncSybaseDialect"),
+    ("sybase.vtb_async", "vertebra.extensions.sqlalchemy.dialects.sybase", "AsyncSybaseDialect"),
+    ("sybase.vertebra_async", "vertebra.extensions.sqlalchemy.dialects.sybase", "AsyncSybaseDialect"),
+    ("databricks.vtb", "vertebra.extensions.sqlalchemy.dialects.databricks", "SyncDatabricksDialect"),
+    ("databricks.vertebra", "vertebra.extensions.sqlalchemy.dialects.databricks", "SyncDatabricksDialect"),
+    ("databricks.vtb_async", "vertebra.extensions.sqlalchemy.dialects.databricks", "AsyncDatabricksDialect"),
+    ("databricks.vertebra_async", "vertebra.extensions.sqlalchemy.dialects.databricks", "AsyncDatabricksDialect"),
 )
 
 
 def register_sqlalchemy_dialects() -> None:
-    """Register all 36 Vertebra dialect variants into SQLAlchemy's dialect registry."""
+    """Register all 48 Vertebra dialect variants into SQLAlchemy's dialect registry."""
     for name, mod, cls_name in _DIALECT_REGISTRATIONS:
         registry.register(name, mod, cls_name)
 

@@ -95,6 +95,7 @@ import vertebra.extensions.fastapi as fastapi_ext
 import vertebra.extensions.flask as flask_ext
 import vertebra.extensions.litestar as litestar_ext
 import vertebra.extensions.sqlalchemy as sa_ext_mod
+import vertebra.extensions.sqlalchemy.dialects as sa_dialects_mod
 import vertebra.extensions.sqlspec as sqlspec_ext
 import vertebra.extensions.starlette as starlette_ext
 import vertebra.framework.email as email_mod
@@ -122,6 +123,7 @@ from vertebra.extensions.alchemy import (
     create_alchemy_plugin,
     create_async_alchemy_config,
     create_sync_alchemy_config,
+    normalize_alchemy_url,
 )
 from vertebra.extensions.alchemy.storage import register_storage_backend
 from vertebra.extensions.litestar import (
@@ -140,7 +142,7 @@ from vertebra.extensions.sqlalchemy.dialects import (
 )
 from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.storage import SyncObjectStore
-from vertebra.typing import MissingDependencyError
+from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 
 
 def test_canonical_extension_exports() -> None:
@@ -202,7 +204,7 @@ def test_canonical_extension_exports() -> None:
     assert OffloadPlan is not None
     assert ObjectStoreBackend is not None
     assert set(ALL_DIALECT_SCHEMES) == set(DIALECT_DESCRIPTORS)
-    assert len(ALL_DIALECT_SCHEMES) == 36
+    assert len(ALL_DIALECT_SCHEMES) == 48
 
 
 def test_alchemy_generic_configs_and_attachment_storage() -> None:
@@ -796,7 +798,7 @@ for mod_name in (
     sys.modules[mod_name] = None
 
 import vertebra.extensions.alchemy as alchemy_pkg
-from vertebra.typing import MissingDependencyError
+from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 
 try:
     getattr(alchemy_pkg, {symbol_name!r})
@@ -824,7 +826,7 @@ for mod_name in (
 
 import vertebra.extensions.alchemy.broker as broker_mod
 from vertebra.extensions.alchemy.broker import SyncSessionBroker
-from vertebra.typing import MissingDependencyError
+from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 
 assert "BrokerPlugin" in broker_mod.__all__
 assert "BrokerPlugin" in dir(broker_mod)
@@ -1125,7 +1127,7 @@ def test_make_host_binder_chained_base_slots_post_bind_and_missing_dep(
     assert issubclass(child_cls, primary_cls)
     assert child_cls.__module__ == "vertebra.tests.synthetic_host_bind"
     assert child_cls.__doc__ == "Child impl doc."
-    assert child_cls.__slots__ == ()
+    assert getattr(child_cls, "__slots__", None) == ()
     assert registered == [primary_cls]
 
     with pytest.raises(MissingDependencyError, match="nonexistent-host-pkg"):
@@ -1325,3 +1327,202 @@ def test_alchemy_audit_bool_cache_and_sqlspec_arrow_compatibility() -> None:
     replayed_reader = materialized_result.get_data()
     assert isinstance(replayed_reader, pa.RecordBatchReader)
     assert replayed_reader.read_all().to_pylist() == expected_rows
+
+
+@pytest.mark.parametrize(
+    ("symbol_name", "module_path", "schemes"),
+    [
+        pytest.param(
+            "SyncDB2Dialect",
+            "vertebra.extensions.sqlalchemy.dialects.db2",
+            ("db2+vertebra", "db2+vtb"),
+            id="sync-db2",
+        ),
+        pytest.param(
+            "AsyncDB2Dialect",
+            "vertebra.extensions.sqlalchemy.dialects.db2",
+            ("db2+vertebra_async", "db2+vtb_async"),
+            id="async-db2",
+        ),
+        pytest.param(
+            "SyncSybaseDialect",
+            "vertebra.extensions.sqlalchemy.dialects.sybase",
+            ("sybase+vertebra", "sybase+vtb"),
+            id="sync-sybase",
+        ),
+        pytest.param(
+            "AsyncSybaseDialect",
+            "vertebra.extensions.sqlalchemy.dialects.sybase",
+            ("sybase+vertebra_async", "sybase+vtb_async"),
+            id="async-sybase",
+        ),
+        pytest.param(
+            "SyncDatabricksDialect",
+            "vertebra.extensions.sqlalchemy.dialects.databricks",
+            ("databricks+vertebra", "databricks+vtb"),
+            id="sync-databricks",
+        ),
+        pytest.param(
+            "AsyncDatabricksDialect",
+            "vertebra.extensions.sqlalchemy.dialects.databricks",
+            ("databricks+vertebra_async", "databricks+vtb_async"),
+            id="async-databricks",
+        ),
+    ],
+)
+def test_db2_sybase_databricks_dialect_lazy_exports_and_registry(
+    symbol_name: str,
+    module_path: str,
+    schemes: tuple[str, ...],
+) -> None:
+    """Verify Db2, Sybase, and Databricks dialects resolve lazily and map cleanly in DIALECT_DESCRIPTORS."""
+    assert symbol_name in sa_dialects_mod.__all__
+    assert symbol_name in sa_ext_mod.__all__
+    dialect_from_dialects = getattr(sa_dialects_mod, symbol_name)
+    dialect_from_sqlalchemy = getattr(sa_ext_mod, symbol_name)
+    canonical_cls = getattr(importlib.import_module(module_path), symbol_name)
+
+    assert dialect_from_dialects is canonical_cls
+    assert dialect_from_sqlalchemy is canonical_cls
+    for scheme in schemes:
+        assert scheme in ALL_DIALECT_SCHEMES
+        assert DIALECT_DESCRIPTORS[scheme] is canonical_cls
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "is_async", "expected_url"),
+    [
+        pytest.param(
+            "db2://user:test-token-placeholder@db2.example.com:50000/sample",
+            False,
+            "db2+vtb://user:test-token-placeholder@db2.example.com:50000/sample",
+            id="db2-sync",
+        ),
+        pytest.param(
+            "db2://user:test-token-placeholder@db2.example.com:50000/sample",
+            True,
+            "db2+vtb_async://user:test-token-placeholder@db2.example.com:50000/sample",
+            id="db2-async",
+        ),
+        pytest.param(
+            "db2s://user:test-token-placeholder@db2.example.com:50001/sample",
+            True,
+            "db2+vtb_async://user:test-token-placeholder@db2.example.com:50001/sample?tls=true",
+            id="db2s-implicit-tls",
+        ),
+        pytest.param(
+            "db2s://user:test-token-placeholder@db2.example.com:50001/sample?schema=app#frag",
+            False,
+            "db2+vtb://user:test-token-placeholder@db2.example.com:50001/sample?schema=app&tls=true#frag",
+            id="db2s-implicit-tls-existing-query-and-fragment",
+        ),
+        pytest.param(
+            "db2s://user:test-token-placeholder@db2.example.com:50001/sample?tls=true",
+            True,
+            "db2+vtb_async://user:test-token-placeholder@db2.example.com:50001/sample?tls=true",
+            id="db2s-explicit-tls-preserved",
+        ),
+        pytest.param(
+            "db2s://user:test-token-placeholder@db2.example.com:50001/sample?ssl=true",
+            True,
+            "db2+vtb_async://user:test-token-placeholder@db2.example.com:50001/sample?ssl=true",
+            id="db2s-explicit-ssl-preserved",
+        ),
+        pytest.param(
+            "db2s://user:test-token-placeholder@db2.example.com:50001/sample?security=ssl",
+            True,
+            "db2+vtb_async://user:test-token-placeholder@db2.example.com:50001/sample?security=ssl",
+            id="db2s-explicit-security-preserved",
+        ),
+        pytest.param(
+            "sybase://sa:test-token-placeholder@ase.example.com:5000/master",
+            False,
+            "sybase+vtb://sa:test-token-placeholder@ase.example.com:5000/master",
+            id="sybase-sync",
+        ),
+        pytest.param(
+            "sybase://sa:test-token-placeholder@ase.example.com:5000/master",
+            True,
+            "sybase+vtb_async://sa:test-token-placeholder@ase.example.com:5000/master",
+            id="sybase-async",
+        ),
+        pytest.param(
+            "sybases://sa:test-token-placeholder@ase.example.com:5001/master",
+            True,
+            "sybase+vtb_async://sa:test-token-placeholder@ase.example.com:5001/master?tls_mode=verify-full",
+            id="sybases-implicit-tls-mode",
+        ),
+        pytest.param(
+            "sybases://sa:test-token-placeholder@ase.example.com:5001/master?charset=utf8",
+            False,
+            "sybase+vtb://sa:test-token-placeholder@ase.example.com:5001/master?charset=utf8&tls_mode=verify-full",
+            id="sybases-implicit-tls-mode-with-query",
+        ),
+        pytest.param(
+            "sybases://sa:test-token-placeholder@ase.example.com:5001/master?tls_mode=require",
+            True,
+            "sybase+vtb_async://sa:test-token-placeholder@ase.example.com:5001/master?tls_mode=require",
+            id="sybases-explicit-tls-mode-preserved",
+        ),
+        pytest.param(
+            "sybases://sa:test-token-placeholder@ase.example.com:5001/master?sslmode=verify-ca",
+            True,
+            "sybase+vtb_async://sa:test-token-placeholder@ase.example.com:5001/master?sslmode=verify-ca",
+            id="sybases-explicit-sslmode-preserved",
+        ),
+        pytest.param(
+            "databricks://token:test-token-placeholder@adb-123.azuredatabricks.net/sql/1.0/warehouses/abc",
+            False,
+            "databricks+vtb://token:test-token-placeholder@adb-123.azuredatabricks.net/sql/1.0/warehouses/abc",
+            id="databricks-sync",
+        ),
+        pytest.param(
+            "db2s://host/db",
+            True,
+            "db2+vtb_async://host/db?tls=true",
+            id="db2s-default-tls-preservation",
+        ),
+        pytest.param(
+            "db2s://host/db?SSL=true",
+            True,
+            "db2+vtb_async://host/db?SSL=true",
+            id="db2s-uppercase-ssl-preserved",
+        ),
+        pytest.param(
+            "databricks://token:test-token-placeholder@adb-123.azuredatabricks.net/sql/1.0/warehouses/abc",
+            True,
+            "databricks+vtb_async://token:test-token-placeholder@adb-123.azuredatabricks.net/sql/1.0/warehouses/abc",
+            id="databricks-async",
+        ),
+    ],
+)
+def test_normalize_alchemy_url_db2_sybase_databricks(
+    raw_url: str,
+    is_async: bool,
+    expected_url: str,
+) -> None:
+    """Verify normalize_alchemy_url rewrites Db2, Sybase, and Databricks shorthand URLs and preserves implicit TLS."""
+    assert normalize_alchemy_url(raw_url, is_async=is_async) == expected_url
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "is_async"),
+    [
+        pytest.param("db2s://host/db?tls=false", True, id="db2s-tls-false"),
+        pytest.param("db2s://host/db?TLS=false", True, id="db2s-uppercase-tls-false"),
+        pytest.param("db2s://host/db?tls=0", False, id="db2s-tls-zero"),
+        pytest.param("db2s://host/db?ssl=false", True, id="db2s-ssl-false"),
+        pytest.param("db2s://host/db?SSL=0", True, id="db2s-uppercase-ssl-zero"),
+        pytest.param("db2s://host/db?security=none", True, id="db2s-security-none"),
+        pytest.param("db2s://host/db?SECURITY=NONE", False, id="db2s-uppercase-security-none"),
+        pytest.param("sybases://host/db?tls_mode=disable", True, id="sybases-tls-mode-disable"),
+        pytest.param("sybases://host/db?SSLMODE=DISABLE", False, id="sybases-uppercase-sslmode-disable"),
+    ],
+)
+def test_normalize_alchemy_url_rejects_tls_downgrade_on_secure_schemes(
+    raw_url: str,
+    is_async: bool,
+) -> None:
+    """Verify normalize_alchemy_url raises ImproperConfigurationError when db2s:// or sybases:// disables TLS."""
+    with pytest.raises(ImproperConfigurationError, match="require TLS"):
+        normalize_alchemy_url(raw_url, is_async=is_async)

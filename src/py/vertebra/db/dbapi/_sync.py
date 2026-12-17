@@ -956,6 +956,62 @@ _SUPPORTED_CONNECT_ARGS_BY_DIALECT: Final[dict[str, frozenset[str]]] = {
             "dsn",
         }
     ),
+    "db2": frozenset(
+        {
+            "dsn",
+            "host",
+            "port",
+            "database",
+            "user",
+            "password",
+            "application_name",
+            "current_schema",
+            "security",
+            "secmec",
+            "tls_enabled",
+            "tls_profile",
+            "trust_server_certificate",
+            "ca_pem",
+            "server_name",
+            "krb_token",
+            "krb_principal",
+            "token_provider",
+            "connect_timeout_ms",
+            "query_timeout_ms",
+            "pool_min_size",
+            "pool_max_size",
+            "acquire_timeout",
+            "statement_cache_size",
+            "fetch_batch_size",
+            "lob_chunk_size",
+            "enable_lowercase_column_names",
+        }
+    ),
+    "sybase": frozenset(
+        {
+            "dsn",
+            "host",
+            "port",
+            "database",
+            "user",
+            "password",
+            "application_name",
+            "charset",
+            "packet_size",
+            "tls_mode",
+            "tls_profile",
+            "password_encryption",
+            "ca_pem",
+            "client_cert_pem",
+            "client_key_pem",
+            "server_name",
+            "connect_timeout_ms",
+            "query_timeout_ms",
+            "statement_cache_capacity",
+            "enable_lowercase_column_names",
+            "allow_plaintext_login",
+        }
+    ),
 }
 
 _SCHEME_ALIASES: Final[dict[str, str]] = {
@@ -965,6 +1021,8 @@ _SCHEME_ALIASES: Final[dict[str, str]] = {
     "bq": "bigquery",
     "spanner+googlesql": "spanner",
     "spanner+spangres": "spangres",
+    "db2s": "db2",
+    "sybases": "sybase",
 }
 
 _POOL_ROUTED_DIALECTS: Final[frozenset[str]] = frozenset({"postgres"})

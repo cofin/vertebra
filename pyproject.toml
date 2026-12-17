@@ -78,6 +78,18 @@ vtb = "vertebra:main_cli"
 "spangres.vtb" = "vertebra.extensions.sqlalchemy.dialects.spanner:SyncSpangresDialect"
 "spangres.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.spanner:AsyncSpangresDialect"
 "spangres.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.spanner:AsyncSpangresDialect"
+"db2.vertebra" = "vertebra.extensions.sqlalchemy.dialects.db2:SyncDB2Dialect"
+"db2.vtb" = "vertebra.extensions.sqlalchemy.dialects.db2:SyncDB2Dialect"
+"db2.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.db2:AsyncDB2Dialect"
+"db2.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.db2:AsyncDB2Dialect"
+"sybase.vertebra" = "vertebra.extensions.sqlalchemy.dialects.sybase:SyncSybaseDialect"
+"sybase.vtb" = "vertebra.extensions.sqlalchemy.dialects.sybase:SyncSybaseDialect"
+"sybase.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.sybase:AsyncSybaseDialect"
+"sybase.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.sybase:AsyncSybaseDialect"
+"databricks.vertebra" = "vertebra.extensions.sqlalchemy.dialects.databricks:SyncDatabricksDialect"
+"databricks.vtb" = "vertebra.extensions.sqlalchemy.dialects.databricks:SyncDatabricksDialect"
+"databricks.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.databricks:AsyncDatabricksDialect"
+"databricks.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.databricks:AsyncDatabricksDialect"
 
 [project.optional-dependencies]
 arrow = [
@@ -229,9 +241,6 @@ test = [
     "advanced-alchemy>=1.13.0b5",
     "sqlalchemy>=2.1.0",
     "alembic>=1.18.0",
-    "duckdb-engine; python_version < '3.14'",
-    "sqlalchemy-bigquery; python_version < '3.14'",
-    "sqlalchemy-spanner; python_version < '3.14'",
     "protobuf>=5.0",
     "pyarrow>=18.0.0",
     "pandas>=2.2",
@@ -536,10 +545,6 @@ module = [
     "rloop",
     "zuvloop",
     "concurrent.interpreters",
-    "sqlalchemy_bigquery",
-    "sqlalchemy_bigquery.*",
-    "google.cloud.sqlalchemy_spanner",
-    "google.cloud.sqlalchemy_spanner.*",
     "google.protobuf.*",
     "google.rpc",
     "google.rpc.*",

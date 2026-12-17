@@ -1,7 +1,6 @@
 """Unit tests for SQLAlchemy Vector, StructuredJSON, and Oracle JSONB column types."""
 
 import array
-import importlib.util
 import warnings
 from typing import Any, cast
 
@@ -56,45 +55,14 @@ from vertebra.extensions.sqlalchemy.dialects import (
     AsyncMySQLDialect,
     AsyncOracleDialect,
     AsyncPostgreSQLDialect,
+    AsyncSpangresDialect,
+    SyncBigQueryDialect,
+    SyncDuckDBDialect,
     SyncMSSQLDialect,
+    SyncSpangresDialect,
+    SyncSpannerDialect,
 )
 from vertebra.extensions.sqlalchemy.dialects.postgresql import _PGVectorCast
-
-_HAS_DUCKDB_ENGINE = importlib.util.find_spec("duckdb_engine") is not None
-_HAS_SQLALCHEMY_GCP = (
-    importlib.util.find_spec("sqlalchemy_bigquery") is not None
-    and importlib.util.find_spec("google.cloud.sqlalchemy_spanner") is not None
-)
-SyncDuckDBDialect: Any = None
-if _HAS_DUCKDB_ENGINE:
-    from vertebra.extensions.sqlalchemy.dialects import (
-        SyncDuckDBDialect as _SyncDuckDBDialect,
-    )
-
-    SyncDuckDBDialect = _SyncDuckDBDialect
-
-AsyncSpangresDialect: Any = None
-SyncBigQueryDialect: Any = None
-SyncSpangresDialect: Any = None
-SyncSpannerDialect: Any = None
-if _HAS_SQLALCHEMY_GCP:
-    from vertebra.extensions.sqlalchemy.dialects import (
-        AsyncSpangresDialect as _AsyncSpangresDialect,
-    )
-    from vertebra.extensions.sqlalchemy.dialects import (
-        SyncBigQueryDialect as _SyncBigQueryDialect,
-    )
-    from vertebra.extensions.sqlalchemy.dialects import (
-        SyncSpangresDialect as _SyncSpangresDialect,
-    )
-    from vertebra.extensions.sqlalchemy.dialects import (
-        SyncSpannerDialect as _SyncSpannerDialect,
-    )
-
-    AsyncSpangresDialect = _AsyncSpangresDialect
-    SyncBigQueryDialect = _SyncBigQueryDialect
-    SyncSpangresDialect = _SyncSpangresDialect
-    SyncSpannerDialect = _SyncSpannerDialect
 
 
 def test_vector_and_msgspec_json_types_across_dialects() -> None:
@@ -158,8 +126,6 @@ def test_vector_comparator_compiles_in_select_where_and_order_by(
     expected_order_token: str,
 ) -> None:
     """Verify Vector.Comparator expressions compile in where() and order_by() across all vector dialects."""
-    if dialect_cls is None:
-        pytest.skip("optional SQLAlchemy dialect package not installed")
     for vector_type in (
         Vector(3),
         PgVector(3),
@@ -268,9 +234,6 @@ def test_pgvector_type_descriptor_and_adapt_overrides() -> None:
     assert isinstance(generic_adapted, UserDefinedType)
 
 
-@pytest.mark.skipif(
-    not _HAS_DUCKDB_ENGINE, reason="optional DuckDB SQLAlchemy dialect (duckdb_engine) is not installed"
-)
 def test_vector_duckdb_ddl_distance_and_live_execution() -> None:
     """Verify DuckDB Vector FLOAT[N]/FLOAT[] DDL, distance SQL compilation, and live in-memory queries."""
     meta = MetaData()
@@ -339,7 +302,7 @@ def test_vector_duckdb_ddl_distance_and_live_execution() -> None:
             dialect=duck_dialect
         )
 
-    engine = create_engine("duckdb:///:memory:")
+    engine = create_engine("duckdb+vtb:///:memory:")
     live_meta = MetaData()
     items = Table(
         "duck_vectors",
@@ -422,7 +385,6 @@ def test_vector_duckdb_ddl_distance_and_live_execution() -> None:
         engine.dispose()
 
 
-@pytest.mark.skipif(not _HAS_SQLALCHEMY_GCP, reason="sqlalchemy GCP dialects require Python < 3.14")
 @pytest.mark.parametrize("dialect_cls", [SyncSpangresDialect, AsyncSpangresDialect])
 def test_vector_spangres_ddl_compilation(dialect_cls: type[Any]) -> None:
     """Verify CreateTable compiles Vector(768) and Vector() cleanly on sync and async Spangres dialects."""
@@ -444,12 +406,10 @@ def test_msgspec_json_dialect_impls_and_sqlite_jsonb_roundtrip() -> None:
     assert mssql_impl.compile(dialect=mssql_dialect) == "NVARCHAR(max)"
     assert isinstance(mjson.load_dialect_impl(SyncOracleDialect()), sa_oracle.JSON)
     assert isinstance(mjson.load_dialect_impl(SyncMySQLDialect()), SAJSON)
-    if _HAS_SQLALCHEMY_GCP:
-        assert isinstance(mjson.load_dialect_impl(cast("Any", SyncSpangresDialect)()), sa_postgresql.JSONB)
-        assert type(mjson.load_dialect_impl(SyncBigQueryDialect())) is SAJSON
-        assert type(mjson.load_dialect_impl(SyncSpannerDialect())) is SAJSON
-    if _HAS_DUCKDB_ENGINE:
-        assert type(mjson.load_dialect_impl(SyncDuckDBDialect())) is SAJSON
+    assert isinstance(mjson.load_dialect_impl(cast("Any", SyncSpangresDialect)()), sa_postgresql.JSONB)
+    assert type(mjson.load_dialect_impl(SyncBigQueryDialect())) is SAJSON
+    assert type(mjson.load_dialect_impl(SyncSpannerDialect())) is SAJSON
+    assert isinstance(mjson.load_dialect_impl(SyncDuckDBDialect()), SAJSON)
 
     assert mjson.process_bind_param("hello", SyncSQLiteDialect()) == '"hello"'
     assert mjson.process_result_value(memoryview(b'{"k": 2}'), SyncSQLiteDialect()) == {"k": 2}
