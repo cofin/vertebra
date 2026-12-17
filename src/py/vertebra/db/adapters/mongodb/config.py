@@ -276,7 +276,7 @@ def normalize_gssapi_canonicalize_host_name(value: str | bool | None) -> str | N
     if value is None:
         return None
     if isinstance(value, bool):
-        return "forward" if value else "none"
+        return "forwardAndReverse" if value else "none"
     if "\x00" in value:
         msg = "gssapi_canonicalize_host_name must not contain NUL bytes"
         raise ImproperConfigurationError(msg)
@@ -299,7 +299,7 @@ _CANONICALIZE_HOST_NAME_MAP: Final[dict[str, str]] = {
     "none": "none",
     "forward": "forward",
     "forwardandreverse": "forwardAndReverse",
-    "true": "forward",
+    "true": "forwardAndReverse",
     "false": "none",
 }
 _BOOL_TRUE_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes"})

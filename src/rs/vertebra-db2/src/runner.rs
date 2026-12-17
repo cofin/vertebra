@@ -280,6 +280,54 @@ fn decode_utf16be_to_string(bytes: &[u8], col_name: &str) -> Result<String, Db2E
     })
 }
 
+trait LobChunkSource {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, Db2Error>;
+    async fn close(self) -> Result<(), Db2Error>;
+}
+
+impl LobChunkSource for justybase_db2::Db2LobReader<'_, '_> {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, Db2Error> {
+        justybase_db2::Db2LobReader::next_chunk(self)
+            .await
+            .map_err(Db2Error::from)
+    }
+
+    async fn close(self) -> Result<(), Db2Error> {
+        justybase_db2::Db2LobReader::close(self)
+            .await
+            .map_err(Db2Error::from)
+    }
+}
+
+async fn read_bounded_lob_bytes<R: LobChunkSource>(
+    mut lob_reader: R,
+    capacity: usize,
+    col_name: &str,
+    max_lob_bytes: usize,
+) -> Result<Vec<u8>, Db2Error> {
+    let mut raw = Vec::with_capacity(capacity);
+    loop {
+        match lob_reader.next_chunk().await {
+            Ok(Some(chunk)) => {
+                if raw.len().saturating_add(chunk.len()) > max_lob_bytes {
+                    let _ = lob_reader.close().await;
+                    return Err(Db2Error::data(format!(
+                        "Db2 progressive LOB in column `{col_name}` exceeded broker cap ({max_lob_bytes} bytes)"
+                    )));
+                }
+                raw.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                let _ = lob_reader.close().await;
+                return Err(err);
+            }
+        }
+    }
+    lob_reader.close().await?;
+    Ok(raw)
+}
+
 async fn materialize_lob_cell(
     reader: &mut justybase_db2::Db2RowReader<'_>,
     lob: &justybase_db2::Db2LobValue,
@@ -293,17 +341,8 @@ async fn materialize_lob_cell(
         )));
     }
     let capacity = usize::try_from(lob.byte_length).unwrap_or(max_lob_bytes);
-    let mut raw = Vec::with_capacity(capacity);
-    let mut lob_reader = reader.open_lob(lob).await.map_err(Db2Error::from)?;
-    while let Some(chunk) = lob_reader.next_chunk().await.map_err(Db2Error::from)? {
-        if raw.len().saturating_add(chunk.len()) > max_lob_bytes {
-            return Err(Db2Error::data(format!(
-                "Db2 progressive LOB in column `{col_name}` exceeded broker cap ({max_lob_bytes} bytes)"
-            )));
-        }
-        raw.extend_from_slice(&chunk);
-    }
-    lob_reader.close().await.map_err(Db2Error::from)?;
+    let lob_reader = reader.open_lob(lob).await.map_err(Db2Error::from)?;
+    let raw = read_bounded_lob_bytes(lob_reader, capacity, col_name, max_lob_bytes).await?;
     match lob.encoding {
         justybase_db2::Db2LobEncoding::Binary => Ok(Db2CellValue::Bytes(raw)),
         justybase_db2::Db2LobEncoding::Utf8 => {
@@ -839,5 +878,67 @@ mod tests {
                 .kind,
             Db2ErrorKind::Data
         );
+    }
+
+    #[tokio::test]
+    async fn test_read_bounded_lob_bytes_closes_reader_on_oversized_chunk_and_error() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FakeLobReader {
+            chunks: VecDeque<Result<Option<Vec<u8>>, Db2Error>>,
+            closed: Arc<AtomicBool>,
+            close_result: Result<(), Db2Error>,
+        }
+
+        impl LobChunkSource for FakeLobReader {
+            async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, Db2Error> {
+                self.chunks.pop_front().unwrap_or(Ok(None))
+            }
+
+            async fn close(self) -> Result<(), Db2Error> {
+                self.closed.store(true, Ordering::Release);
+                self.close_result
+            }
+        }
+
+        let oversized_closed = Arc::new(AtomicBool::new(false));
+        let oversized = FakeLobReader {
+            chunks: VecDeque::from([Ok(Some(vec![1, 2, 3])), Ok(Some(vec![4, 5, 6]))]),
+            closed: Arc::clone(&oversized_closed),
+            close_result: Ok(()),
+        };
+        let err = read_bounded_lob_bytes(oversized, 4, "payload", 4)
+            .await
+            .expect_err("oversized LOB must fail");
+        assert_eq!(err.kind, Db2ErrorKind::Data);
+        assert!(oversized_closed.load(Ordering::Acquire));
+
+        let next_err_closed = Arc::new(AtomicBool::new(false));
+        let next_err = FakeLobReader {
+            chunks: VecDeque::from([
+                Ok(Some(vec![1, 2])),
+                Err(Db2Error::internal("chunk stream failed")),
+            ]),
+            closed: Arc::clone(&next_err_closed),
+            close_result: Ok(()),
+        };
+        let err = read_bounded_lob_bytes(next_err, 4, "payload", 8)
+            .await
+            .expect_err("next_chunk error must propagate");
+        assert_eq!(err.kind, Db2ErrorKind::Internal);
+        assert!(next_err_closed.load(Ordering::Acquire));
+
+        let ok_closed = Arc::new(AtomicBool::new(false));
+        let ok_reader = FakeLobReader {
+            chunks: VecDeque::from([Ok(Some(vec![1, 2])), Ok(Some(vec![3, 4])), Ok(None)]),
+            closed: Arc::clone(&ok_closed),
+            close_result: Ok(()),
+        };
+        let bytes = read_bounded_lob_bytes(ok_reader, 4, "payload", 4)
+            .await
+            .expect("bounded LOB succeeds");
+        assert_eq!(bytes, vec![1, 2, 3, 4]);
+        assert!(ok_closed.load(Ordering::Acquire));
     }
 }

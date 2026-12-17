@@ -1,5 +1,6 @@
 """Apache DataFusion session builder, source registration, and plan formatting helpers."""
 
+import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -203,7 +204,7 @@ class DataFusionCore:
             if not scheme:
                 msg = f"Invalid URI {registration.uri!r} for table {registration.name!r}"
                 raise ImproperConfigurationError(msg)
-            if scheme == "file":
+            if scheme in {"file", "local"}:
                 DataFusionCore.resolve_local_path(cleaned_uri)
                 return
             if scheme in REMOTE_OBJECT_STORE_SCHEMES:
@@ -218,10 +219,11 @@ class DataFusionCore:
 
     @staticmethod
     def resolve_local_path(uri: str) -> str:
-        """Convert a ``file://`` URI or filesystem path into a normalized local path string."""
+        """Convert a ``file://`` or ``local://`` URI or filesystem path into a normalized local path string."""
         parsed = urlparse(uri)
-        if parsed.scheme == "file":
-            if parsed.netloc and parsed.netloc != "localhost":
+        scheme = parsed.scheme.lower()
+        if scheme in {"file", "local"}:
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
                 msg = f"Unsupported non-local file URI host {parsed.netloc!r} in {uri!r}"
                 raise ImproperConfigurationError(msg)
             return str(Path(unquote(parsed.path)))
@@ -300,7 +302,11 @@ class DataFusionCore:
             return
 
         cleaned = registration.uri.strip()
-        target = DataFusionCore.resolve_local_path(cleaned) if urlparse(cleaned).scheme == "file" else cleaned
+        target = (
+            DataFusionCore.resolve_local_path(cleaned)
+            if urlparse(cleaned).scheme.lower() in {"file", "local"}
+            else cleaned
+        )
         local_reg = TableRegistration(name=registration.name, uri=target, format=registration.format)
         DataFusionCore._register_local_path_source(ctx, local_reg)
 
@@ -321,13 +327,24 @@ class DataFusionCore:
         if not cleaned_key:
             msg = f"Object key must not be empty for table {name!r}"
             raise ImproperConfigurationError(msg)
+        decoded_key = DataFusionCore._validate_store_key(name, key, cleaned_key)
         base = store.url.rstrip("/")
         uri = f"{store.url}{cleaned_key}" if store.url.endswith("://") else f"{base}/{cleaned_key}"
         reg = TableRegistration(name=name, uri=uri, format=file_format)
-        if store.scheme in {"file", "local"} or uri.startswith("file://"):
-            local_path = DataFusionCore.resolve_local_path(uri)
+        store_scheme = str(getattr(store, "scheme", "")).lower()
+        url_scheme = urlparse(store.url).scheme.lower()
+        if store_scheme in {"file", "local"} or url_scheme in {"file", "local"}:
+            root_real = os.path.realpath(DataFusionCore.resolve_local_path(store.url))
+            target_real = os.path.realpath(os.path.join(root_real, decoded_key))
+            try:
+                in_root = os.path.commonpath([root_real, target_real]) == root_real
+            except ValueError:
+                in_root = False
+            if not in_root or target_real == root_real:
+                msg = f"Path traversal outside storage root rejected for table {name!r}: {key!r}"
+                raise ImproperConfigurationError(msg)
             if ctx is not None:
-                local_reg = TableRegistration(name=name, uri=local_path, format=file_format)
+                local_reg = TableRegistration(name=name, uri=target_real, format=file_format)
                 arrow_table = DataFusionCore._register_local_path_source(ctx, local_reg)
                 return reg, arrow_table
             return reg, None
@@ -348,6 +365,32 @@ class DataFusionCore:
         if ctx is not None:
             DataFusionCore.register_arrow_source(ctx, name, arrow_table)
         return reg, arrow_table
+
+    @staticmethod
+    def _validate_store_key(name: str, raw_key: str, cleaned_key: str) -> str:
+        """Validate an object-store key against NUL bytes and parent traversal across URL-decoded forms."""
+        candidate = cleaned_key
+        first_decoded: str | None = None
+        for _ in range(10):
+            if "\x00" in candidate:
+                msg = f"Object key for table {name!r} must not contain NUL bytes"
+                raise ImproperConfigurationError(msg)
+            if ".." in re.split(r"[/\\]", candidate):
+                msg = f"Path traversal outside storage root rejected for table {name!r}: {raw_key!r}"
+                raise ImproperConfigurationError(msg)
+            next_decoded = unquote(candidate)
+            if first_decoded is None:
+                first_decoded = next_decoded
+            if next_decoded == candidate:
+                break
+            candidate = next_decoded
+        if "\x00" in candidate:
+            msg = f"Object key for table {name!r} must not contain NUL bytes"
+            raise ImproperConfigurationError(msg)
+        if ".." in re.split(r"[/\\]", candidate):
+            msg = f"Path traversal outside storage root rejected for table {name!r}: {raw_key!r}"
+            raise ImproperConfigurationError(msg)
+        return first_decoded if first_decoded is not None else cleaned_key
 
     @staticmethod
     def register_store_parquet(

@@ -8,6 +8,7 @@ from vertebra._vertebra import NotSupportedError
 from vertebra.db.adapters.mongodb.config import (
     MongoDBConfig,
     is_documentdb_host,
+    normalize_gssapi_canonicalize_host_name,
     redact_mongodb_url,
 )
 from vertebra.db.adapters.mongodb.core import build_mongodb_client_kwargs
@@ -243,7 +244,7 @@ def test_mongodb_config_pool_key_stability_and_callable_unshareable() -> None:
             ),
             "custom",
             "CORP.NET",
-            "forward",
+            "forwardAndReverse",
         ),
         (
             lambda: MongoDBConfig(
@@ -289,13 +290,51 @@ def test_mongodb_config_gssapi_options_pool_key_and_kwargs(
 def test_mongodb_config_gssapi_canonicalize_pool_key_equivalence() -> None:
     """Equivalent boolean and string canonicalization modes share a pool_key."""
     bool_true = MongoDBConfig(auth_mechanism="GSSAPI", gssapi_canonicalize_host_name=True)
+    str_true = MongoDBConfig(auth_mechanism="GSSAPI", gssapi_canonicalize_host_name="true")
     str_forward = MongoDBConfig(auth_mechanism="GSSAPI", gssapi_canonicalize_host_name="forward")
+    str_forward_reverse = MongoDBConfig(
+        auth_mechanism="GSSAPI",
+        gssapi_canonicalize_host_name="forwardAndReverse",
+    )
     bool_false = MongoDBConfig(auth_mechanism="GSSAPI", gssapi_canonicalize_host_name=False)
+    str_false = MongoDBConfig(auth_mechanism="GSSAPI", gssapi_canonicalize_host_name="false")
     str_none = MongoDBConfig(auth_mechanism="GSSAPI", gssapi_canonicalize_host_name="none")
 
-    assert bool_true.pool_key() == str_forward.pool_key()
+    assert bool_true.pool_key() == str_forward_reverse.pool_key()
+    assert str_true.pool_key() == str_forward_reverse.pool_key()
+    assert bool_true.pool_key() != str_forward.pool_key()
     assert bool_false.pool_key() == str_none.pool_key()
+    assert str_false.pool_key() == str_none.pool_key()
     assert bool_true.pool_key() != bool_false.pool_key()
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        (None, None),
+        (True, "forwardAndReverse"),
+        ("true", "forwardAndReverse"),
+        ("TRUE", "forwardAndReverse"),
+        ("forward", "forward"),
+        ("FORWARD", "forward"),
+        ("forwardAndReverse", "forwardAndReverse"),
+        ("forwardandreverse", "forwardAndReverse"),
+        (False, "none"),
+        ("false", "none"),
+        ("FALSE", "none"),
+        ("none", "none"),
+        ("NONE", "none"),
+    ],
+)
+def test_normalize_gssapi_canonicalize_host_name_contract(
+    raw_value: str | bool | None,
+    expected: str | None,
+) -> None:
+    """Boolean true and string 'true' map to 'forwardAndReverse' while preserving explicit modes."""
+    assert normalize_gssapi_canonicalize_host_name(raw_value) == expected
+    cfg = MongoDBConfig(auth_mechanism="GSSAPI", gssapi_canonicalize_host_name=raw_value)
+    kwargs = build_mongodb_client_kwargs(cfg)
+    assert kwargs["gssapi_canonicalize_host_name"] == expected
 
 
 @pytest.mark.parametrize(

@@ -602,3 +602,122 @@ def test_datafusion_resolve_remote_store_ephemeral_cleanup(monkeypatch: pytest.M
             storage_options={"region": "us-west-2"},
         )
     assert recorded["closed"] is True
+
+
+@pytest.mark.parametrize("uri_style", ["local_triple_slash", "local_localhost", "local_upper_scheme"])
+@pytest.mark.parametrize("fmt", ["parquet", "csv", "ndjson"])
+def test_datafusion_local_scheme_supported_across_helpers(
+    tmp_path: Path,
+    uri_style: str,
+    fmt: Literal["parquet", "csv", "ndjson"],
+) -> None:
+    """Verify local:// URIs work across resolve_local_path, validate_table_registration, register_file_source, and register_store_source."""
+    rows = [{"id": 1, "label": "local-a"}, {"id": 2, "label": "local-b"}]
+    payload = _encode_dataset_payload(rows, fmt)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    file_path = data_dir / f"items.{fmt}"
+    file_path.write_bytes(payload)
+
+    posix_path = file_path.as_posix()
+    root_posix = data_dir.as_posix()
+    if uri_style == "local_triple_slash":
+        file_uri = f"local://{posix_path}"
+        store_uri = f"local://{root_posix}"
+    elif uri_style == "local_localhost":
+        file_uri = f"local://localhost{posix_path}"
+        store_uri = f"local://localhost{root_posix}"
+    else:
+        file_uri = f"LOCAL://{posix_path}"
+        store_uri = f"LOCAL://{root_posix}"
+
+    assert DataFusionCore.resolve_local_path(file_uri) == str(file_path)
+    reg = TableRegistration(name="local_items", uri=file_uri, format=fmt)
+    DataFusionCore.validate_table_registration(reg)
+
+    ctx = None if datafusion is not None else _DeterministicSessionContext()
+    engine = DataFusionEngine(DataFusionConfig(), ctx=ctx)
+    engine.register_table(reg)
+    assert engine.execute_dicts("SELECT * FROM local_items") == rows
+
+    store = SyncObjectStore(store_uri)
+    try:
+        store_reg = engine.register_store_source("local_store_items", store, f"items.{fmt}", format=fmt)
+        assert store_reg.format == fmt
+        assert engine.execute_dicts("SELECT * FROM local_store_items") == rows
+    finally:
+        store.close()
+
+
+def test_datafusion_local_scheme_rejects_remote_host() -> None:
+    """Verify local:// URIs with non-localhost authorities are rejected."""
+    with pytest.raises(ImproperConfigurationError, match="non-local file URI host"):
+        DataFusionCore.resolve_local_path("local://remote-host/tmp/items.parquet")
+    with pytest.raises(ImproperConfigurationError, match="non-local file URI host"):
+        DataFusionCore.validate_table_registration(
+            TableRegistration(name="bad_local", uri="local://remote-host/tmp/items.parquet", format="parquet")
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        "../outside.parquet",
+        "nested/../../outside.parquet",
+        "%2e%2e/outside.parquet",
+        "%2E%2E/outside.parquet",
+        "nested/%2e%2e/%2e%2e/outside.parquet",
+        "%252e%252e/outside.parquet",
+        "..\\outside.parquet",
+        "%2e%2e%5coutside.parquet",
+        "%2fetc%2fpasswd",
+        "nested/bad\x00.parquet",
+        "nested/bad%00.parquet",
+        ".",
+    ],
+)
+@pytest.mark.parametrize("store_scheme", ["file", "local"])
+def test_datafusion_register_store_source_rejects_path_traversal(
+    tmp_path: Path,
+    store_scheme: str,
+    bad_key: str,
+) -> None:
+    """Verify register_store_source rejects path traversal, encoded dots, NUL bytes, and root escapes."""
+    root_dir = tmp_path / "root"
+    root_dir.mkdir(parents=True, exist_ok=True)
+    outside_file = tmp_path / "outside.parquet"
+    outside_file.write_bytes(_encode_dataset_payload([{"id": 99}], "parquet"))
+
+    store = (
+        SyncObjectStore(LocalConfig(root=root_dir))
+        if store_scheme == "file"
+        else SyncObjectStore(f"local://{root_dir.as_posix()}")
+    )
+    try:
+        ctx = None if datafusion is not None else _DeterministicSessionContext()
+        engine = DataFusionEngine(DataFusionConfig(), ctx=ctx)
+        with pytest.raises(ValueError):
+            engine.register_store_source("escaped_tbl", store, bad_key, format="parquet")
+    finally:
+        store.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink creation")
+def test_datafusion_register_store_source_rejects_symlink_escape(tmp_path: Path) -> None:
+    """Verify register_store_source rejects symlinks inside local root that resolve outside the root."""
+    root_dir = tmp_path / "root"
+    root_dir.mkdir(parents=True, exist_ok=True)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(parents=True, exist_ok=True)
+    outside_file = outside_dir / "secret.parquet"
+    outside_file.write_bytes(_encode_dataset_payload([{"id": 42}], "parquet"))
+    (root_dir / "escape").symlink_to(outside_dir)
+
+    store = SyncObjectStore(LocalConfig(root=root_dir))
+    try:
+        ctx = None if datafusion is not None else _DeterministicSessionContext()
+        engine = DataFusionEngine(DataFusionConfig(), ctx=ctx)
+        with pytest.raises(ImproperConfigurationError, match="Path traversal"):
+            engine.register_store_source("symlink_tbl", store, "escape/secret.parquet", format="parquet")
+    finally:
+        store.close()

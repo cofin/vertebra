@@ -1668,6 +1668,96 @@ def test_mssql_sqlspec_explicit_token_provider_takes_precedence() -> None:
     assert cfg.aad_token is None
 
 
+@pytest.mark.parametrize("config_cls", [MSSQLSyncConfig, MSSQLAsyncConfig])
+@pytest.mark.parametrize(
+    ("url", "dict_kwargs", "expected_attrs", "expected_aad_token"),
+    [
+        (
+            "mssql://127.0.0.1:1433/master?authentication=ActiveDirectoryServicePrincipal&tenant_id=url-tenant&client_id=url-client",
+            {"client_secret": "test-token-placeholder"},
+            {
+                "tenant_id": "url-tenant",
+                "client_id": "url-client",
+                "client_secret": "test-token-placeholder",
+            },
+            None,
+        ),
+        (
+            "mssql://127.0.0.1:1433/master?authentication=ActiveDirectoryServicePrincipal&tenant_id=url-tenant&client_id=url-client&scope=https://custom.scope/.default",
+            {"client_id": "override-client", "client_secret": "test-token-placeholder"},
+            {
+                "tenant_id": "url-tenant",
+                "client_id": "override-client",
+                "client_secret": "test-token-placeholder",
+                "scope": "https://custom.scope/.default",
+            },
+            None,
+        ),
+        (
+            "mssql://127.0.0.1:1433/master?tenant_id=url-tenant&authority_host=https://login.microsoftonline.us",
+            {"fedauth": "ActiveDirectoryWorkloadIdentity", "client_id": "wi-client"},
+            {
+                "tenant_id": "url-tenant",
+                "client_id": "wi-client",
+                "authority_host": "https://login.microsoftonline.us",
+            },
+            None,
+        ),
+        (
+            "mssql://127.0.0.1:1433/master?aad_token=test-token-placeholder&tenant_id=url-tenant",
+            {"client_id": "dict-client"},
+            {"tenant_id": "url-tenant", "client_id": "dict-client"},
+            "test-token-placeholder",
+        ),
+    ],
+    ids=[
+        "url-tenant-client-with-dict-secret",
+        "dict-client-overrides-url-client-preserving-tenant-and-scope",
+        "url-tenant-authority-with-dict-fedauth-and-client",
+        "url-aad-token-and-tenant-with-dict-client",
+    ],
+)
+def test_mssql_sqlspec_merges_url_entra_params_with_dict_kwargs(
+    config_cls: type[Any],
+    url: str,
+    dict_kwargs: dict[str, Any],
+    expected_attrs: dict[str, Any],
+    expected_aad_token: str | None,
+) -> None:
+    """Entra URL query params are preserved and overridden selectively by dict kwargs."""
+    cfg = config_cls(
+        connection_config={"url": url, **dict_kwargs},
+        share_pool=False,
+    )
+    driver_cfg = cfg.driver_config
+    assert driver_cfg.aad_token == expected_aad_token
+    assert isinstance(driver_cfg.token_provider, SQLSpecMSSQLAzureEntraTokenProvider)
+    for attr, expected_val in expected_attrs.items():
+        assert getattr(driver_cfg.token_provider, attr) == expected_val
+
+
+def test_mssql_sqlspec_url_entra_conflict_and_overrides_merge() -> None:
+    """Conflicting URL and dict Entra auth modes fail, while `overrides` merges cleanly with URL params."""
+    with pytest.raises(ImproperConfigurationError, match="Conflicting MSSQL authentication and fedauth modes"):
+        build_mssql_connection_config(
+            connection_config={
+                "url": "mssql://127.0.0.1:1433/master?fedauth=ActiveDirectoryDefault",
+                "authentication": "ActiveDirectoryServicePrincipal",
+            }
+        )
+
+    merged_cfg = build_mssql_connection_config(
+        connection_config={
+            "url": "mssql://127.0.0.1:1433/master?tenant_id=url-tenant&client_id=url-client",
+        },
+        overrides={"client_id": "override-client", "client_secret": "test-token-placeholder"},
+    )
+    assert isinstance(merged_cfg.token_provider, SQLSpecMSSQLAzureEntraTokenProvider)
+    assert merged_cfg.token_provider.tenant_id == "url-tenant"
+    assert merged_cfg.token_provider.client_id == "override-client"
+    assert merged_cfg.token_provider.client_secret == "test-token-placeholder"
+
+
 @pytest.mark.parametrize(
     "ca_pem_value",
     [

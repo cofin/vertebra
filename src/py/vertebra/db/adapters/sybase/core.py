@@ -90,6 +90,7 @@ class SybaseCore:
             "query_timeout_ms": max(1, int(config.query_timeout_ms)),
             "statement_cache_capacity": max(0, int(config.statement_cache_capacity)),
             "enable_lowercase_column_names": config.enable_lowercase_column_names,
+            "allow_plaintext_login": config.allow_plaintext_login,
         }
 
 

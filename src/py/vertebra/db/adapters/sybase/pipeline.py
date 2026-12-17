@@ -92,11 +92,11 @@ class SyncSybasePipeline(_SybasePipelineBase["SyncSybaseDriver"]):
         if self._failed or not self._queue:
             self._queue.clear()
             return []
-        self._ensure_tx_started()
         ops = list(self._queue)
         self._queue.clear()
         out: list[Any] = []
         try:
+            self._ensure_tx_started()
             for kind, sql, parameters in ops:
                 if kind == "execute":
                     out.append(self._driver.execute(sql, parameters))
@@ -104,7 +104,8 @@ class SyncSybasePipeline(_SybasePipelineBase["SyncSybaseDriver"]):
                     out.append(self._driver.select(sql, parameters))
         except BaseException:
             self._failed = True
-            self._rollback_active()
+            if self._tx_active:
+                self._rollback_active()
             raise
         return out
 
@@ -184,11 +185,11 @@ class AsyncSybasePipeline(_SybasePipelineBase["AsyncSybaseDriver"]):
         if self._failed or not self._queue:
             self._queue.clear()
             return []
-        await self._ensure_tx_started()
         ops = list(self._queue)
         self._queue.clear()
         out: list[Any] = []
         try:
+            await self._ensure_tx_started()
             for kind, sql, parameters in ops:
                 if kind == "execute":
                     out.append(await self._driver.execute(sql, parameters))
@@ -196,8 +197,9 @@ class AsyncSybasePipeline(_SybasePipelineBase["AsyncSybaseDriver"]):
                     out.append(await self._driver.select(sql, parameters))
         except BaseException:
             self._failed = True
-            with CancelScope(shield=True):
-                await self._rollback_active()
+            if self._tx_active:
+                with CancelScope(shield=True):
+                    await self._rollback_active()
             raise
         return out
 

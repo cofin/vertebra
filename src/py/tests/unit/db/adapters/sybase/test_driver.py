@@ -57,10 +57,14 @@ class _FakeSyncClient:
         fail_close: bool = False,
         empty_results: bool = False,
         fail_sql: str | None = None,
+        fail_begin: bool = False,
+        fail_savepoint: bool = False,
     ) -> None:
         self.fail_close = fail_close
         self.empty_results = empty_results
         self.fail_sql = fail_sql
+        self.fail_begin = fail_begin
+        self.fail_savepoint = fail_savepoint
         self.calls: list[tuple[str, Any]] = []
         self.lease_releasers: list[Callable[[], None]] = []
         self.close_count = 0
@@ -182,6 +186,9 @@ class _FakeSyncClient:
     def begin(self, isolation_level: str | None = None) -> None:
         """Record begin call."""
         self.calls.append(("begin", isolation_level))
+        if self.fail_begin:
+            msg = "begin failed"
+            raise OperationalError(msg)
         self._in_transaction = True
 
     def commit(self) -> None:
@@ -197,6 +204,9 @@ class _FakeSyncClient:
     def savepoint(self, name: str) -> None:
         """Record savepoint call."""
         self.calls.append(("savepoint", name))
+        if self.fail_savepoint:
+            msg = "savepoint failed"
+            raise OperationalError(msg)
 
     def rollback_to_savepoint(self, name: str) -> None:
         """Record rollback_to_savepoint call."""
@@ -242,9 +252,17 @@ class _FakeAsyncClient:
         fail_close: bool = False,
         empty_results: bool = False,
         fail_sql: str | None = None,
+        fail_begin: bool = False,
+        fail_savepoint: bool = False,
         rollback_hook: Callable[[], None] | None = None,
     ) -> None:
-        self._inner = _FakeSyncClient(fail_close=fail_close, empty_results=empty_results, fail_sql=fail_sql)
+        self._inner = _FakeSyncClient(
+            fail_close=fail_close,
+            empty_results=empty_results,
+            fail_sql=fail_sql,
+            fail_begin=fail_begin,
+            fail_savepoint=fail_savepoint,
+        )
         self._rollback_hook = rollback_hook
 
     @property
@@ -859,3 +877,85 @@ def test_native_sybase_client_enable_lowercase_column_names(
     """Native Sybase clients default enable_lowercase_column_names to False and let kwargs override DSN."""
     client = client_cls(**kwargs) if dsn is None else client_cls(dsn, **kwargs)
     assert client.enable_lowercase_column_names is expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("flush_via_exit", [False, True])
+async def test_pipeline_clears_queue_sets_failed_and_skips_rollback_when_tx_start_fails(
+    mode: Literal["sync", "async"],
+    nested: bool,
+    flush_via_exit: bool,
+) -> None:
+    """When _ensure_tx_started raises, pipeline clears its queue, marks _failed, and skips rollback."""
+    fake: Any = (
+        _FakeSyncClient(fail_begin=not nested, fail_savepoint=nested)
+        if mode == "sync"
+        else _FakeAsyncClient(fail_begin=not nested, fail_savepoint=nested)
+    )
+    driver = _make_driver(mode, client=fake)
+    if nested:
+        await settle(mode, driver.begin())
+        fake.calls.clear()
+
+    expected_msg = "savepoint failed" if nested else "begin failed"
+    pipe: Any = driver.pipeline()
+    if mode == "sync":
+        with pytest.raises(OperationalError, match=expected_msg), pipe:
+            pipe.execute("INSERT INTO items VALUES (?)", [1])
+            pipe.select("SELECT id FROM items")
+            if not flush_via_exit:
+                pipe.results()
+        assert pipe.results() == []
+    else:
+        with pytest.raises(OperationalError, match=expected_msg):
+            async with pipe:
+                pipe.execute("INSERT INTO items VALUES (?)", [1])
+                pipe.select("SELECT id FROM items")
+                if not flush_via_exit:
+                    await pipe.results()
+        assert await pipe.results() == []
+
+    assert pipe._queue == []
+    assert pipe._failed is True
+    assert pipe._tx_active is False
+    recorded_names = [name for name, _ in fake.calls]
+    assert recorded_names == (["savepoint"] if nested else ["begin"])
+
+
+@pytest.mark.parametrize("client_cls", [SyncSybaseClient, AsyncSybaseClient])
+@pytest.mark.parametrize(
+    ("dsn", "kwargs", "expected"),
+    [
+        pytest.param(None, {}, False, id="default-opt-out"),
+        pytest.param(None, {"allow_plaintext_login": True}, True, id="explicit-true-kwarg"),
+        pytest.param(
+            "sybase://sa@127.0.0.1:5000/master?allow_plaintext_login=true",
+            {},
+            True,
+            id="dsn-query-param",
+        ),
+        pytest.param(
+            "sybase://sa@127.0.0.1:5000/master?allow_plaintext_login=true",
+            {"allow_plaintext_login": None},
+            True,
+            id="none-kwarg-preserves-dsn",
+        ),
+        pytest.param(
+            "sybase://sa@127.0.0.1:5000/master?allow_plaintext_login=true",
+            {"allow_plaintext_login": False},
+            False,
+            id="kwarg-overrides-dsn",
+        ),
+    ],
+)
+def test_native_sybase_client_allow_plaintext_login(
+    client_cls: type[SyncSybaseClient | AsyncSybaseClient],
+    dsn: str | None,
+    kwargs: dict[str, Any],
+    expected: bool,
+) -> None:
+    """Native Sybase clients default allow_plaintext_login to False and let kwargs override DSN."""
+    client = client_cls(**kwargs) if dsn is None else client_cls(dsn, **kwargs)
+    assert client.allow_plaintext_login is expected

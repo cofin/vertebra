@@ -15,7 +15,7 @@ __all__ = (
 )
 
 
-class _QueuedDB2Operation(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class _QueuedDB2Operation(msgspec.Struct, frozen=True, kw_only=True):
     """Single queued statement inside an IBM Db2 query pipeline."""
 
     kind: Literal["execute", "select"]

@@ -27,7 +27,7 @@ class _MongoDBDriverProtocol(Protocol):
     def _validate_raw_command(command: object) -> None: ...
 
 
-class _RunCommandOp(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class _RunCommandOp(msgspec.Struct, frozen=True, kw_only=True):
     """Queued MongoDB database command operation."""
 
     command: Mapping[str, Any]
@@ -41,7 +41,7 @@ class _RunRawCommandOp(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     database: str | None = None
 
 
-class _FindOp(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class _FindOp(msgspec.Struct, frozen=True, kw_only=True):
     """Queued MongoDB find query operation."""
 
     collection: str
@@ -55,7 +55,7 @@ class _FindOp(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     batch_size: int | None = None
 
 
-class _AggregateOp(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class _AggregateOp(msgspec.Struct, frozen=True, kw_only=True):
     """Queued MongoDB aggregation pipeline operation."""
 
     collection: str | None

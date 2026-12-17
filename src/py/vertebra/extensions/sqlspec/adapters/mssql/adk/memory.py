@@ -74,6 +74,7 @@ class _MSSQLADKMemorySQLMixin(_ADKMemoryStoreCore):
     _owner_id_column_name: str | None
     _native_json: bool | None
     _json_column_type: str | None
+    _mssql_vector_dimensions: int | None
     _vector_distance_type: str
 
     def _quote_table(self, name: str) -> str:
@@ -88,14 +89,13 @@ class _MSSQLADKMemorySQLMixin(_ADKMemoryStoreCore):
     def _init_common(self, config: Any) -> None:
         self._json_serializer, self._json_deserializer = resolve_mssql_json_codecs(config)
         self._native_json, self._json_column_type = resolve_json_init(config)
-        vector_dimensions, self._vector_distance_type = resolve_vector_config(config)
-        cast("Any", self)._vector_dimensions = vector_dimensions
+        self._mssql_vector_dimensions, self._vector_distance_type = resolve_vector_config(config)
         adk_cfg = adk_settings(config)
         if "memory_use_fts" not in adk_cfg and "use_fts" in adk_cfg:
             self._use_fts = bool(adk_cfg["use_fts"])
 
     def _configured_vector_dimensions(self) -> int | None:
-        return cast("int | None", getattr(self, "_vector_dimensions", None))
+        return self._mssql_vector_dimensions
 
     def _build_memory_table_ddl(self) -> str:
         json_col_type = self._json_column_type or JSON_FALLBACK_TYPE
@@ -315,7 +315,7 @@ class _MSSQLADKMemorySQLMixin(_ADKMemoryStoreCore):
 class MSSQLSyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterSyncADKMemoryStore):
     """Synchronous SQL Server ADK memory store with ``UPDLOCK, HOLDLOCK`` deduplication and ``LIKE`` search."""
 
-    __slots__ = ("_json_column_type", "_native_json", "_vector_dimensions", "_vector_distance_type")
+    __slots__ = ("_json_column_type", "_mssql_vector_dimensions", "_native_json", "_vector_distance_type")
 
     def __init__(self, config: "MSSQLSyncConfig", *, read_config: "MSSQLSyncConfig | None" = None) -> None:
         """Initialize the synchronous SQL Server ADK memory store."""
@@ -383,7 +383,7 @@ class MSSQLSyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
 class MSSQLAsyncADKMemoryStore(_MSSQLADKMemorySQLMixin, AdapterAsyncADKMemoryStore):
     """Asynchronous SQL Server ADK memory store."""
 
-    __slots__ = ("_json_column_type", "_native_json", "_vector_dimensions", "_vector_distance_type")
+    __slots__ = ("_json_column_type", "_mssql_vector_dimensions", "_native_json", "_vector_distance_type")
 
     def __init__(self, config: "MSSQLAsyncConfig", *, read_config: "MSSQLAsyncConfig | None" = None) -> None:
         """Initialize the asynchronous SQL Server ADK memory store."""

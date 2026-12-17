@@ -5,6 +5,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Final, Literal
+from urllib.parse import parse_qsl, urlparse
 
 from sqlspec.core import (
     DriverParameterProfile,
@@ -456,11 +457,13 @@ def build_connection_config(
                 merged.setdefault(str(extra_key), extra_val)
 
     odbc_parsed = _merge_odbc_connection_string(merged)
-    _extract_entra_auth_config(merged, odbc_parsed)
 
     raw_url = merged.pop("url", None)
     raw_dsn = merged.pop("dsn", None)
     url = raw_url or raw_dsn
+    url_query_params = _parse_url_query_params(url)
+
+    _extract_entra_auth_config(merged, odbc_parsed, url_query_params)
 
     _normalize_mssql_aliases_and_timeouts(merged)
     _apply_mssql_driver_features(merged, driver_features)
@@ -741,14 +744,34 @@ def _pop_case_insensitive(mapping: dict[str, Any], target_key: str) -> tuple[boo
     return found, value
 
 
-def _extract_entra_auth_config(merged: dict[str, Any], odbc_parsed: Mapping[str, str] | None = None) -> None:
+def _parse_url_query_params(url: Any) -> dict[str, str]:
+    """Extract lowercase-keyed query parameters from a URL or DSN string when present."""
+    if not isinstance(url, str):
+        return {}
+    cleaned = url.strip()
+    if not cleaned:
+        return {}
+    parsed = urlparse(cleaned)
+    if not parsed.query:
+        return {}
+    return {key.strip().lower(): value for key, value in parse_qsl(parsed.query, keep_blank_values=True)}
+
+
+def _extract_entra_auth_config(
+    merged: dict[str, Any],
+    odbc_parsed: Mapping[str, str] | None = None,
+    url_query_params: Mapping[str, str] | None = None,
+) -> None:
     """Validate Entra modes, reject ROPC, and forward non-ROPC credentials to `aad_token` or `token_provider`."""
     odbc_map = odbc_parsed or {}
+    url_map = url_query_params or {}
 
     provider_kwargs: dict[str, Any] = {}
     for key in _ENTRA_PROVIDER_FIELD_KEYS:
         if key in odbc_map:
             provider_kwargs[key] = odbc_map[key]
+        if key in url_map:
+            provider_kwargs[key] = url_map[key]
         found, val = _pop_case_insensitive(merged, key)
         if found:
             if val is not None:
@@ -760,6 +783,8 @@ def _extract_entra_auth_config(merged: dict[str, Any], odbc_parsed: Mapping[str,
     for key in _ENTRA_AUTH_MODE_KEYS:
         if key in odbc_map:
             auth_modes[key] = odbc_map[key]
+        if key in url_map:
+            auth_modes[key] = url_map[key]
         found, val = _pop_case_insensitive(merged, key)
         if found:
             if val is not None:
@@ -770,6 +795,9 @@ def _extract_entra_auth_config(merged: dict[str, Any], odbc_parsed: Mapping[str,
     odbc_aad = odbc_map.get("aad_token")
     odbc_access = odbc_map.get("access_token")
     odbc_token = odbc_aad if odbc_aad is not None else odbc_access
+    url_aad = url_map.get("aad_token")
+    url_access = url_map.get("access_token")
+    url_token = url_aad if url_aad is not None else url_access
     found_aad, merged_aad = _pop_case_insensitive(merged, "aad_token")
     found_access, merged_access = _pop_case_insensitive(merged, "access_token")
     if found_aad and merged_aad is not None:
@@ -778,6 +806,8 @@ def _extract_entra_auth_config(merged: dict[str, Any], odbc_parsed: Mapping[str,
         resolved_token = merged_access
     elif found_aad or found_access:
         resolved_token = None
+    elif url_token is not None:
+        resolved_token = url_token
     else:
         resolved_token = odbc_token
 
@@ -825,6 +855,8 @@ def _extract_entra_auth_config(merged: dict[str, Any], odbc_parsed: Mapping[str,
     if merged.get("token_provider") is None:
         if resolved_token is not None:
             merged["aad_token"] = resolved_token
+        elif found_aad or found_access:
+            merged["aad_token"] = None
         if entra_auth_requested or provider_kwargs:
             merged["token_provider"] = AzureEntraTokenProvider(**provider_kwargs)
 

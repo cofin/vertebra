@@ -103,6 +103,9 @@ impl MssqlClient {
         let result = async {
             let mut guard = self.session.lock().await;
             if guard.as_ref().is_none_or(MssqlSession::is_broken) {
+                if let Some(stale) = guard.take() {
+                    let _ = stale.close().await;
+                }
                 let fresh = MssqlSession::connect(&self.config).await?;
                 if let Ok(mut cancel_guard) = self.active_cancel.lock() {
                     *cancel_guard = Some(fresh.mssql_cancel_handle());
@@ -111,8 +114,16 @@ impl MssqlClient {
                 self.reset_pending.store(false, Ordering::Release);
             } else if self.reset_pending.swap(false, Ordering::AcqRel)
                 && let Some(sess) = guard.as_mut()
+                && sess.reset_session().await.is_err()
             {
-                sess.mark_reset_pending();
+                if let Some(stale) = guard.take() {
+                    let _ = stale.close().await;
+                }
+                let fresh = MssqlSession::connect(&self.config).await?;
+                if let Ok(mut cancel_guard) = self.active_cancel.lock() {
+                    *cancel_guard = Some(fresh.mssql_cancel_handle());
+                }
+                *guard = Some(fresh);
             }
             let sess = guard.as_mut().expect("session initialized");
             if let Ok(mut cancel_guard) = self.active_cancel.lock() {
@@ -142,19 +153,27 @@ impl MssqlClient {
         self.with_session(|_| Box::pin(async { Ok(()) })).await
     }
 
-    /// Arm TDS `RESETCONNECTION` (`0x08`) on the next wire request and clear tracked transaction state.
+    /// Reset session state by clearing tracked transaction state and resetting (or recycling on
+    /// reset failure) the active wire session.
     pub async fn reset_session(&self) -> Result<(), MssqlError> {
         self.ensure_open()?;
         let mut guard = self.session.lock().await;
         if let Some(sess) = guard.as_mut() {
             if sess.is_broken() {
-                *guard = None;
+                if let Some(stale) = guard.take() {
+                    let _ = stale.close().await;
+                }
                 self.in_transaction.store(false, Ordering::Release);
                 self.reset_pending.store(true, Ordering::Release);
             } else {
-                sess.reset_session().await?;
+                let reset_res = sess.reset_session().await;
                 self.in_transaction.store(false, Ordering::Release);
                 self.reset_pending.store(false, Ordering::Release);
+                if reset_res.is_err()
+                    && let Some(stale) = guard.take()
+                {
+                    let _ = stale.close().await;
+                }
             }
         } else {
             self.in_transaction.store(false, Ordering::Release);

@@ -88,25 +88,57 @@ const TDS_STATUS_EOM: u8 = 0x01;
 const TDS_STATUS_RESETCONNECTION: u8 = 0x08;
 
 /// Stream wrapper that ORs the TDS `RESETCONNECTION` (`0x08`) status bit onto packet 0 of the
-/// next outgoing `SQLBatch` (`0x01`) or `RPCRequest` (`0x03`) message when armed.
+/// next outgoing `SQLBatch` (`0x01`) or `RPCRequest` (`0x03`) message when armed and framing is
+/// enabled.
 pub struct ResettableTdsStream<S = TransportStream> {
     inner: S,
     reset_next_packet: Arc<AtomicBool>,
+    framing_enabled: Arc<AtomicBool>,
+    reset_framing_pending: Arc<AtomicBool>,
     in_packet_remaining: usize,
     awaiting_continuation: bool,
     patch_byte_one: bool,
 }
 
 impl<S> ResettableTdsStream<S> {
-    /// Wrap `inner` with a shared `reset_next_packet` flag.
+    /// Wrap `inner` with a shared `reset_next_packet` flag and active TDS packet framing.
     pub fn new(inner: S, reset_next_packet: Arc<AtomicBool>) -> Self {
+        Self::with_framing(
+            inner,
+            reset_next_packet,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    /// Wrap `inner` with shared control flags governing TDS header patching and framing resets.
+    pub fn with_framing(
+        inner: S,
+        reset_next_packet: Arc<AtomicBool>,
+        framing_enabled: Arc<AtomicBool>,
+        reset_framing_pending: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             inner,
             reset_next_packet,
+            framing_enabled,
+            reset_framing_pending,
             in_packet_remaining: 0,
             awaiting_continuation: false,
             patch_byte_one: false,
         }
+    }
+
+    /// Return `true` when TDS packet framing and `RESETCONNECTION` header patching are active.
+    pub fn is_framing_enabled(&self) -> bool {
+        self.framing_enabled.load(Ordering::Acquire)
+    }
+
+    /// Clear accumulated TDS packet framing state so the next write starts at a packet boundary.
+    pub fn reset_framing(&mut self) {
+        self.in_packet_remaining = 0;
+        self.awaiting_continuation = false;
+        self.patch_byte_one = false;
     }
 
     fn advance_framing(&mut self, buf: &[u8], written_len: usize) {
@@ -157,7 +189,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ResettableTdsStream<S> {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        if buf.is_empty() {
+        if this.reset_framing_pending.swap(false, Ordering::AcqRel) {
+            this.reset_framing();
+        }
+        if !this.framing_enabled.load(Ordering::Acquire) || buf.is_empty() {
             return Pin::new(&mut this.inner).poll_write(cx, buf);
         }
 
@@ -229,6 +264,7 @@ pub struct MssqlSession {
     client: TiberiusClient<Compat<ResettableTdsStream<TransportStream>>>,
     cancel_state: Arc<MssqlCancelState>,
     reset_next_packet: Arc<AtomicBool>,
+    tds_header_patching_enabled: bool,
     broken: bool,
     in_transaction: bool,
     routed: bool,
@@ -295,9 +331,17 @@ impl MssqlSession {
                 }
             };
             let pre_encrypted = stream.is_tls();
+            let tiberius_owns_tls = config.encryption.tiberius_owns_tls(pre_encrypted);
             let tib_cfg = config.to_tiberius_config(&target_host, target_port, pre_encrypted);
             let reset_next_packet = Arc::new(AtomicBool::new(false));
-            let resettable = ResettableTdsStream::new(stream, Arc::clone(&reset_next_packet));
+            let framing_enabled = Arc::new(AtomicBool::new(false));
+            let reset_framing_pending = Arc::new(AtomicBool::new(false));
+            let resettable = ResettableTdsStream::with_framing(
+                stream,
+                Arc::clone(&reset_next_packet),
+                Arc::clone(&framing_enabled),
+                Arc::clone(&reset_framing_pending),
+            );
 
             let connect_res = tokio::time::timeout(
                 config.connect_timeout,
@@ -307,10 +351,15 @@ impl MssqlSession {
 
             match connect_res {
                 Ok(Ok(client)) => {
+                    if !tiberius_owns_tls {
+                        reset_framing_pending.store(true, Ordering::Release);
+                        framing_enabled.store(true, Ordering::Release);
+                    }
                     return Ok(Self {
                         client,
                         cancel_state: Arc::new(MssqlCancelState::new()),
                         reset_next_packet,
+                        tds_header_patching_enabled: !tiberius_owns_tls,
                         broken: false,
                         in_transaction: false,
                         routed: hop > 0,
@@ -383,13 +432,24 @@ impl MssqlSession {
         }
     }
 
-    /// Arm TDS `RESETCONNECTION` (`0x08`) on the next outgoing `SQLBatch` or `RPCRequest` packet.
-    pub fn mark_reset_pending(&self) {
-        self.reset_next_packet.store(true, Ordering::Release);
+    /// Return `true` when session resets arm the TDS `RESETCONNECTION` (`0x08`) packet header
+    /// bit via [`ResettableTdsStream`] rather than executing `EXEC sp_reset_connection`.
+    pub const fn uses_tds_header_reset(&self) -> bool {
+        self.tds_header_patching_enabled
     }
 
-    /// Reset session state by clearing tracked transaction state and arming TDS `RESETCONNECTION`
-    /// (`0x08`) on the next outgoing `SQLBatch` or `RPCRequest` packet.
+    /// Arm TDS `RESETCONNECTION` (`0x08`) on the next outgoing `SQLBatch` or `RPCRequest` packet
+    /// when header patching is enabled.
+    pub fn mark_reset_pending(&self) {
+        if self.tds_header_patching_enabled {
+            self.reset_next_packet.store(true, Ordering::Release);
+        }
+    }
+
+    /// Reset session state by clearing tracked transaction state and either arming TDS
+    /// `RESETCONNECTION` (`0x08`) on the next outgoing `SQLBatch` or `RPCRequest` packet or
+    /// executing `EXEC sp_reset_connection` when `tiberius` owns TLS above
+    /// [`ResettableTdsStream`].
     pub async fn reset_session(&mut self) -> Result<(), MssqlError> {
         if self.broken {
             return Err(MssqlError::new(
@@ -401,8 +461,23 @@ impl MssqlSession {
             ));
         }
         self.in_transaction = false;
-        self.mark_reset_pending();
-        Ok(())
+        if self.tds_header_patching_enabled {
+            self.mark_reset_pending();
+            return Ok(());
+        }
+        let res = self
+            .run_cancellable(|client| {
+                Box::pin(async move {
+                    let mut stream = client.simple_query("EXEC sp_reset_connection").await?;
+                    while stream.try_next().await?.is_some() {}
+                    Ok(())
+                })
+            })
+            .await;
+        if res.is_err() {
+            self.broken = true;
+        }
+        res
     }
 
     /// Return a cloneable [`MssqlCancelHandle`] for out-of-band `ATTENTION` cancellation.
@@ -1014,5 +1089,658 @@ mod tests {
         );
         assert_eq!(wire[sql_part0.len() + 1] & TDS_STATUS_RESETCONNECTION, 0);
         assert!(flag.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn resettable_tds_stream_passthrough_when_framing_disabled_for_tiberius_tls() {
+        let reset_flag = Arc::new(AtomicBool::new(true));
+        let framing_enabled = Arc::new(AtomicBool::new(false));
+        let reset_framing_pending = Arc::new(AtomicBool::new(false));
+        let inner = CaptureWriteStream {
+            written: Vec::new(),
+            max_chunk: Some(3),
+        };
+        let mut stream = ResettableTdsStream::with_framing(
+            inner,
+            Arc::clone(&reset_flag),
+            Arc::clone(&framing_enabled),
+            Arc::clone(&reset_framing_pending),
+        );
+        assert!(!stream.is_framing_enabled());
+
+        let tls_record = [
+            0x17, 0x03, 0x03, 0x00, 0x10, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        ];
+        let ciphertext_like_sqlbatch = [0x01, 0x00, 0x00, 0x10, 0x11, 0x22, 0x33, 0x44];
+        let ciphertext_like_rpc = [0x03, 0x01, 0x00, 0x12, 0x55, 0x66, 0x77, 0x88];
+
+        stream.write_all(&tls_record).await.unwrap();
+        stream.write_all(&ciphertext_like_sqlbatch).await.unwrap();
+        stream.write_all(&ciphertext_like_rpc).await.unwrap();
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&tls_record);
+        expected.extend_from_slice(&ciphertext_like_sqlbatch);
+        expected.extend_from_slice(&ciphertext_like_rpc);
+
+        assert_eq!(stream.inner.written, expected);
+        assert!(reset_flag.load(Ordering::Acquire));
+        assert_eq!(stream.in_packet_remaining, 0);
+        assert!(!stream.awaiting_continuation);
+        assert!(!stream.patch_byte_one);
+    }
+
+    #[tokio::test]
+    async fn resettable_tds_stream_login_only_resets_stale_framing_state_before_post_login_packet()
+    {
+        let reset_flag = Arc::new(AtomicBool::new(false));
+        let mut stream =
+            ResettableTdsStream::new(CaptureWriteStream::default(), Arc::clone(&reset_flag));
+
+        let stale_handshake = [0x16, 0x00, 0x04, 0x00, 0x11, 0x22, 0x33, 0x44];
+        stream.write_all(&stale_handshake).await.unwrap();
+        assert!(stream.in_packet_remaining > 0);
+        assert!(stream.awaiting_continuation);
+
+        stream.reset_framing();
+        assert_eq!(stream.in_packet_remaining, 0);
+        assert!(!stream.awaiting_continuation);
+        assert!(!stream.patch_byte_one);
+
+        reset_flag.store(true, Ordering::Release);
+        let post_login_sql = tds_packet(TDS_PKT_SQL_BATCH, TDS_STATUS_EOM, &[0xAB, 0xCD]);
+        stream.write_all(&post_login_sql).await.unwrap();
+
+        let offset = stale_handshake.len();
+        assert_eq!(
+            stream.inner.written[offset + 1],
+            TDS_STATUS_EOM | TDS_STATUS_RESETCONNECTION
+        );
+        assert!(!reset_flag.load(Ordering::Acquire));
+
+        let framing_enabled = Arc::new(AtomicBool::new(false));
+        let reset_framing_pending = Arc::new(AtomicBool::new(false));
+        let mut shared_stream = ResettableTdsStream::with_framing(
+            CaptureWriteStream::default(),
+            Arc::clone(&reset_flag),
+            Arc::clone(&framing_enabled),
+            Arc::clone(&reset_framing_pending),
+        );
+        let encrypted_login7 = [0x17, 0x03, 0x03, 0x02, 0x00, 0x99, 0x88, 0x77];
+        shared_stream.write_all(&encrypted_login7).await.unwrap();
+
+        reset_framing_pending.store(true, Ordering::Release);
+        framing_enabled.store(true, Ordering::Release);
+        reset_flag.store(true, Ordering::Release);
+
+        let post_login_rpc = tds_packet(TDS_PKT_RPC_REQUEST, TDS_STATUS_EOM, &[0xDE, 0xAD]);
+        shared_stream.write_all(&post_login_rpc).await.unwrap();
+
+        let rpc_off = encrypted_login7.len();
+        assert_eq!(&shared_stream.inner.written[..rpc_off], &encrypted_login7);
+        assert_eq!(
+            shared_stream.inner.written[rpc_off + 1],
+            TDS_STATUS_EOM | TDS_STATUS_RESETCONNECTION
+        );
+        assert!(!reset_flag.load(Ordering::Acquire));
+    }
+
+    struct ServerTdsPreloginTlsStream<S> {
+        inner: S,
+        pending_handshake: bool,
+        header_buf: [u8; 8],
+        header_pos: usize,
+        read_remaining: usize,
+        wr_buf: Vec<u8>,
+    }
+
+    impl<S> ServerTdsPreloginTlsStream<S> {
+        fn new(inner: S) -> Self {
+            Self {
+                inner,
+                pending_handshake: true,
+                header_buf: [0u8; 8],
+                header_pos: 0,
+                read_remaining: 0,
+                wr_buf: vec![0u8; 8],
+            }
+        }
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for ServerTdsPreloginTlsStream<S> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if !this.pending_handshake {
+                return Pin::new(&mut this.inner).poll_read(cx, buf);
+            }
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            if this.read_remaining == 0 {
+                while this.header_pos < 8 {
+                    let target_end = if this.header_pos == 0 { 1 } else { 8 };
+                    let mut hdr = ReadBuf::new(&mut this.header_buf[this.header_pos..target_end]);
+                    std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, &mut hdr))?;
+                    let n = hdr.filled().len();
+                    if n == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
+                    this.header_pos += n;
+                    if this.header_pos == 1 && this.header_buf[0] != 0x12 {
+                        this.pending_handshake = false;
+                        this.header_pos = 0;
+                        buf.put_slice(&[this.header_buf[0]]);
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+                let total_len =
+                    usize::from(u16::from_be_bytes([this.header_buf[2], this.header_buf[3]]));
+                this.read_remaining = total_len.saturating_sub(8);
+                if this.read_remaining == 0 {
+                    this.header_pos = 0;
+                    return Poll::Ready(Ok(()));
+                }
+            }
+            let max_read = this.read_remaining.min(buf.remaining());
+            let mut tmp = vec![0u8; max_read];
+            let mut tmp_buf = ReadBuf::new(&mut tmp);
+            std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, &mut tmp_buf))?;
+            let n = tmp_buf.filled().len();
+            buf.put_slice(&tmp[..n]);
+            this.read_remaining -= n;
+            if this.read_remaining == 0 {
+                this.header_pos = 0;
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for ServerTdsPreloginTlsStream<S> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            if !this.pending_handshake {
+                return Pin::new(&mut this.inner).poll_write(cx, buf);
+            }
+            this.wr_buf.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if this.pending_handshake && this.wr_buf.len() > 8 {
+                let total_len = u16::try_from(this.wr_buf.len()).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "packet too large")
+                })?;
+                this.wr_buf[0] = 0x12;
+                this.wr_buf[1] = TDS_STATUS_EOM;
+                let len_bytes = total_len.to_be_bytes();
+                this.wr_buf[2] = len_bytes[0];
+                this.wr_buf[3] = len_bytes[1];
+                this.wr_buf[4..8].copy_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+                while !this.wr_buf.is_empty() {
+                    let written =
+                        std::task::ready!(Pin::new(&mut this.inner).poll_write(cx, &this.wr_buf))?;
+                    if written == 0 {
+                        return Poll::Ready(Err(std::io::Error::from(
+                            std::io::ErrorKind::WriteZero,
+                        )));
+                    }
+                    this.wr_buf.drain(..written);
+                }
+                this.wr_buf.resize(8, 0);
+            }
+            Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    fn test_tls_acceptor() -> tokio_rustls::TlsAcceptor {
+        install_rustls_provider();
+        let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec![
+            "127.0.0.1".to_string(),
+            "localhost".to_string(),
+        ])
+        .expect("self-signed cert");
+        let key = rustls::pki_types::PrivateKeyDer::try_from(signing_key.serialize_der())
+            .expect("server key");
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .expect("single cert");
+        server_cfg.send_tls13_tickets = 0;
+        tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg))
+    }
+
+    async fn read_wire_tds_message<S: AsyncRead + Unpin>(
+        stream: &mut S,
+    ) -> std::io::Result<(u8, u8, Vec<u8>)> {
+        use tokio::io::AsyncReadExt;
+
+        let mut full_payload = Vec::new();
+        let mut msg_type;
+        let mut first_status = None;
+        loop {
+            let mut hdr = [0u8; 8];
+            stream.read_exact(&mut hdr).await?;
+            msg_type = hdr[0];
+            let status = hdr[1];
+            if first_status.is_none() {
+                first_status = Some(status);
+            }
+            let total_len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
+            let body_len = total_len.saturating_sub(8);
+            let mut chunk = vec![0u8; body_len];
+            if body_len > 0 {
+                stream.read_exact(&mut chunk).await?;
+            }
+            full_payload.extend_from_slice(&chunk);
+            if (status & TDS_STATUS_EOM) != 0 {
+                break;
+            }
+        }
+        Ok((msg_type, first_status.unwrap_or(0), full_payload))
+    }
+
+    fn build_prelogin_response_packet(encryption_byte: u8) -> Vec<u8> {
+        let body = vec![
+            0x00,
+            0x00,
+            0x10,
+            0x00,
+            0x06,
+            0x01,
+            0x00,
+            0x16,
+            0x00,
+            0x01,
+            0x02,
+            0x00,
+            0x17,
+            0x00,
+            0x01,
+            0xFF,
+            16,
+            0,
+            0x03,
+            0xE8,
+            0,
+            0,
+            encryption_byte,
+            0x00,
+        ];
+        tds_packet(0x04, TDS_STATUS_EOM, &body)
+    }
+
+    fn build_login_ack_packet() -> Vec<u8> {
+        let mut ack = Vec::new();
+        ack.push(1);
+        ack.extend_from_slice(&0x7400_0004u32.to_be_bytes());
+        let name = "Microsoft SQL Server";
+        let units: Vec<u16> = name.encode_utf16().collect();
+        ack.push(units.len() as u8);
+        for unit in units {
+            ack.extend_from_slice(&unit.to_le_bytes());
+        }
+        ack.extend_from_slice(&0x1000_03E8u32.to_le_bytes());
+
+        let mut resp = Vec::new();
+        resp.push(0xAD);
+        resp.extend_from_slice(&(ack.len() as u16).to_le_bytes());
+        resp.extend_from_slice(&ack);
+
+        resp.push(0xFD);
+        resp.extend_from_slice(&0u16.to_le_bytes());
+        resp.extend_from_slice(&0u16.to_le_bytes());
+        resp.extend_from_slice(&0u64.to_le_bytes());
+        tds_packet(0x04, TDS_STATUS_EOM, &resp)
+    }
+
+    fn build_done_packet(rows: u64) -> Vec<u8> {
+        let mut resp = Vec::new();
+        resp.push(0xFD);
+        resp.extend_from_slice(&0x0010u16.to_le_bytes());
+        resp.extend_from_slice(&0u16.to_le_bytes());
+        resp.extend_from_slice(&rows.to_le_bytes());
+        tds_packet(0x04, TDS_STATUS_EOM, &resp)
+    }
+
+    fn build_error_done_packet(message: &str) -> Vec<u8> {
+        let mut err_body = Vec::new();
+        err_body.extend_from_slice(&50000u32.to_le_bytes());
+        err_body.push(1);
+        err_body.push(16);
+        let msg_units: Vec<u16> = message.encode_utf16().collect();
+        err_body.extend_from_slice(&(msg_units.len() as u16).to_le_bytes());
+        for unit in msg_units {
+            err_body.extend_from_slice(&unit.to_le_bytes());
+        }
+        err_body.push(0);
+        err_body.push(0);
+        err_body.extend_from_slice(&1u32.to_le_bytes());
+
+        let mut resp = Vec::new();
+        resp.push(0xAA);
+        resp.extend_from_slice(&(err_body.len() as u16).to_le_bytes());
+        resp.extend_from_slice(&err_body);
+        resp.push(0xFD);
+        resp.extend_from_slice(&0x0002u16.to_le_bytes());
+        resp.extend_from_slice(&0u16.to_le_bytes());
+        resp.extend_from_slice(&0u64.to_le_bytes());
+        tds_packet(0x04, TDS_STATUS_EOM, &resp)
+    }
+
+    fn decode_utf16le_ascii(payload: &[u8]) -> String {
+        payload
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter_map(|&pair| char::from_u32(u32::from(u16::from_le_bytes(pair))))
+            .filter(char::is_ascii)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn tiberius_owned_tls_required_mode_resets_via_sp_reset_connection_without_corrupting_tls()
+     {
+        use std::sync::Mutex as StdMutex;
+        use tokio::net::TcpListener;
+
+        let acceptor = test_tls_acceptor();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let observed = Arc::new(StdMutex::new(Vec::<(u8, u8, String)>::new()));
+        let observed_srv = Arc::clone(&observed);
+        let fail_next_reset = Arc::new(AtomicBool::new(false));
+        let fail_next_reset_srv = Arc::clone(&fail_next_reset);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let acc = acceptor.clone();
+                let obs = Arc::clone(&observed_srv);
+                let fail_reset = Arc::clone(&fail_next_reset_srv);
+                tokio::spawn(async move {
+                    let Ok((pkt_ty, _, _)) = read_wire_tds_message(&mut sock).await else {
+                        return;
+                    };
+                    assert_eq!(pkt_ty, 0x12);
+                    let _ = sock.write_all(&build_prelogin_response_packet(0x01)).await;
+
+                    let prelogin_tls = ServerTdsPreloginTlsStream::new(sock);
+                    let Ok(mut tls) = acc.accept(prelogin_tls).await else {
+                        return;
+                    };
+                    tls.get_mut().0.pending_handshake = false;
+
+                    let Ok((login_ty, _, _)) = read_wire_tds_message(&mut tls).await else {
+                        return;
+                    };
+                    assert_eq!(login_ty, 0x10);
+                    if tls.write_all(&build_login_ack_packet()).await.is_err() {
+                        return;
+                    }
+                    let _ = tls.flush().await;
+
+                    while let Ok((cmd_ty, status, payload)) = read_wire_tds_message(&mut tls).await
+                    {
+                        let text = decode_utf16le_ascii(&payload);
+                        let is_reset = text.contains("sp_reset_connection");
+                        if let Ok(mut guard) = obs.lock() {
+                            guard.push((cmd_ty, status, text));
+                        }
+                        let resp = if is_reset && fail_reset.load(Ordering::Acquire) {
+                            build_error_done_packet("sp_reset_connection rejected")
+                        } else {
+                            build_done_packet(1)
+                        };
+                        if tls.write_all(&resp).await.is_err() {
+                            break;
+                        }
+                        let _ = tls.flush().await;
+                    }
+                });
+            }
+        });
+
+        let mut cfg = MssqlClientConfig::from_dsn(&format!(
+            "mssql://sa:Secret123!@127.0.0.1:{}/tempdb?encrypt=required&trust_server_certificate=true",
+            addr.port()
+        ))
+        .expect("valid dsn");
+        cfg.connect_timeout = Duration::from_secs(5);
+        cfg.query_timeout = Duration::from_secs(5);
+
+        let mut sess = MssqlSession::connect(&cfg)
+            .await
+            .expect("Required TLS connect succeeds");
+        assert!(!sess.uses_tds_header_reset());
+        sess.execute_dml("SELECT 1", &[])
+            .await
+            .expect("first TLS query succeeds");
+        sess.reset_session()
+            .await
+            .expect("TLS reset_session executes sp_reset_connection");
+        sess.execute_dml("SELECT 2", &[])
+            .await
+            .expect("post-reset TLS query succeeds");
+
+        fail_next_reset.store(true, Ordering::Release);
+        let reset_err = sess
+            .reset_session()
+            .await
+            .expect_err("failed sp_reset_connection must fail session reset");
+        assert_eq!(reset_err.kind, MssqlErrorKind::Database);
+        assert!(sess.is_broken());
+        let _ = sess.close().await;
+
+        let client = crate::client::MssqlClient::new(cfg).expect("client");
+        client
+            .execute("SELECT 3".to_string(), Vec::new())
+            .await
+            .expect("client TLS query succeeds");
+        client
+            .reset_session()
+            .await
+            .expect("client recycles session when sp_reset_connection fails");
+        fail_next_reset.store(false, Ordering::Release);
+        client
+            .execute("SELECT 4".to_string(), Vec::new())
+            .await
+            .expect("client reconnects cleanly after recycled reset");
+        client.close().await.expect("client close");
+
+        let commands = observed.lock().expect("observed").clone();
+        assert!(
+            commands
+                .iter()
+                .any(|(ty, status, text)| *ty == TDS_PKT_SQL_BATCH
+                    && (*status & TDS_STATUS_RESETCONNECTION) == 0
+                    && text.contains("EXEC sp_reset_connection")),
+            "expected EXEC sp_reset_connection SQLBatch inside TLS without 0x08 corruption: {commands:?}"
+        );
+        assert!(
+            commands
+                .iter()
+                .filter(|(ty, _, _)| *ty == TDS_PKT_RPC_REQUEST)
+                .all(|(_, status, _)| (*status & TDS_STATUS_RESETCONNECTION) == 0),
+            "expected no 0x08 bit patched onto RPC packets under Required TLS: {commands:?}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn login_only_and_strict_pre_encrypted_sessions_patch_resetconnection_after_connect() {
+        use std::sync::Mutex as StdMutex;
+        use tokio::net::TcpListener;
+
+        let acceptor = test_tls_acceptor();
+        let login_only_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let login_only_addr = login_only_listener.local_addr().expect("local_addr");
+        let login_only_headers = Arc::new(StdMutex::new(Vec::<(u8, u8)>::new()));
+        let login_only_headers_srv = Arc::clone(&login_only_headers);
+        let login_only_acc = acceptor.clone();
+
+        let login_only_server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = login_only_listener.accept().await else {
+                return;
+            };
+            let Ok((pkt_ty, _, _)) = read_wire_tds_message(&mut sock).await else {
+                return;
+            };
+            assert_eq!(pkt_ty, 0x12);
+            let _ = sock.write_all(&build_prelogin_response_packet(0x00)).await;
+
+            let prelogin_tls = ServerTdsPreloginTlsStream::new(sock);
+            let Ok(mut tls) = login_only_acc.accept(prelogin_tls).await else {
+                return;
+            };
+            tls.get_mut().0.pending_handshake = false;
+
+            let Ok((login_ty, _, _)) = read_wire_tds_message(&mut tls).await else {
+                return;
+            };
+            assert_eq!(login_ty, 0x10);
+            let mut raw_sock = tls.into_inner().0.inner;
+            if raw_sock.write_all(&build_login_ack_packet()).await.is_err() {
+                return;
+            }
+
+            while let Ok((cmd_ty, status, _)) = read_wire_tds_message(&mut raw_sock).await {
+                if let Ok(mut guard) = login_only_headers_srv.lock() {
+                    guard.push((cmd_ty, status));
+                }
+                if raw_sock.write_all(&build_done_packet(1)).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut login_only_cfg = MssqlClientConfig::from_dsn(&format!(
+            "mssql://sa:Secret123!@127.0.0.1:{}/tempdb?encrypt=login_only&trust_server_certificate=true",
+            login_only_addr.port()
+        ))
+        .expect("valid login_only dsn");
+        login_only_cfg.connect_timeout = Duration::from_secs(5);
+        login_only_cfg.query_timeout = Duration::from_secs(5);
+
+        let mut login_only_sess = MssqlSession::connect(&login_only_cfg)
+            .await
+            .expect("LoginOnly connect succeeds");
+        assert!(login_only_sess.uses_tds_header_reset());
+        login_only_sess
+            .reset_session()
+            .await
+            .expect("LoginOnly reset_session arms header flag");
+        login_only_sess
+            .execute_dml("SELECT 1", &[])
+            .await
+            .expect("LoginOnly post-reset query succeeds");
+        login_only_sess
+            .execute_dml("SELECT 2", &[])
+            .await
+            .expect("LoginOnly follow-up query succeeds");
+        let _ = login_only_sess.close().await;
+
+        let captured_login_only = login_only_headers.lock().expect("headers").clone();
+        assert_eq!(captured_login_only.len(), 2);
+        assert_eq!(
+            captured_login_only[0],
+            (
+                TDS_PKT_RPC_REQUEST,
+                TDS_STATUS_EOM | TDS_STATUS_RESETCONNECTION
+            )
+        );
+        assert_eq!(
+            captured_login_only[1],
+            (TDS_PKT_RPC_REQUEST, TDS_STATUS_EOM)
+        );
+        login_only_server.abort();
+
+        let strict_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let strict_addr = strict_listener.local_addr().expect("local_addr");
+        let strict_headers = Arc::new(StdMutex::new(Vec::<(u8, u8)>::new()));
+        let strict_headers_srv = Arc::clone(&strict_headers);
+
+        let strict_server = tokio::spawn(async move {
+            let Ok((sock, _)) = strict_listener.accept().await else {
+                return;
+            };
+            let Ok(mut tls) = acceptor.accept(sock).await else {
+                return;
+            };
+            let Ok((pkt_ty, _, _)) = read_wire_tds_message(&mut tls).await else {
+                return;
+            };
+            assert_eq!(pkt_ty, 0x12);
+            let _ = tls.write_all(&build_prelogin_response_packet(0x02)).await;
+            let _ = tls.flush().await;
+
+            let Ok((login_ty, _, _)) = read_wire_tds_message(&mut tls).await else {
+                return;
+            };
+            assert_eq!(login_ty, 0x10);
+            if tls.write_all(&build_login_ack_packet()).await.is_err() {
+                return;
+            }
+            let _ = tls.flush().await;
+
+            while let Ok((cmd_ty, status, _)) = read_wire_tds_message(&mut tls).await {
+                if let Ok(mut guard) = strict_headers_srv.lock() {
+                    guard.push((cmd_ty, status));
+                }
+                if tls.write_all(&build_done_packet(1)).await.is_err() {
+                    break;
+                }
+                let _ = tls.flush().await;
+            }
+        });
+
+        let mut strict_cfg = MssqlClientConfig::from_dsn(&format!(
+            "mssql://sa:Secret123!@127.0.0.1:{}/tempdb?encrypt=strict&trust_server_certificate=true",
+            strict_addr.port()
+        ))
+        .expect("valid strict dsn");
+        strict_cfg.connect_timeout = Duration::from_secs(5);
+        strict_cfg.query_timeout = Duration::from_secs(5);
+
+        let mut strict_sess = MssqlSession::connect(&strict_cfg)
+            .await
+            .expect("Strict pre-encrypted connect succeeds");
+        assert!(strict_sess.uses_tds_header_reset());
+        strict_sess
+            .reset_session()
+            .await
+            .expect("Strict reset_session arms header flag");
+        strict_sess
+            .execute_dml("SELECT 1", &[])
+            .await
+            .expect("Strict post-reset query succeeds");
+        let _ = strict_sess.close().await;
+
+        let captured_strict = strict_headers.lock().expect("strict headers").clone();
+        assert_eq!(captured_strict.len(), 1);
+        assert_eq!(
+            captured_strict[0],
+            (
+                TDS_PKT_RPC_REQUEST,
+                TDS_STATUS_EOM | TDS_STATUS_RESETCONNECTION
+            )
+        );
+        strict_server.abort();
     }
 }

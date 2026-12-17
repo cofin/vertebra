@@ -120,6 +120,7 @@ def test_create_rust_client_passes_all_single_session_fields(
             query_timeout_ms=12000,
             statement_cache_capacity=64,
             enable_lowercase_column_names=True,
+            allow_plaintext_login=True,
         )
         client: Any = (
             SybaseCore.create_sync_rust_client(cfg) if mode == "sync" else SybaseCore.create_async_rust_client(cfg)
@@ -146,6 +147,7 @@ def test_create_rust_client_passes_all_single_session_fields(
             "query_timeout_ms": 12000,
             "statement_cache_capacity": 64,
             "enable_lowercase_column_names": True,
+            "allow_plaintext_login": True,
         }
         assert "pool_size" not in client.kwargs
         assert "max_overflow" not in client.kwargs
@@ -170,3 +172,23 @@ def test_sybase_driver_base_slots_and_inheritance() -> None:
     assert issubclass(_SybaseDriverBase, CommonDriverMixin)
     assert _SybaseDriverBase.dialect == "sybase"
     assert _SybaseDriverBase.dialect_tag == SYBASE_DIALECT_TAG == 16
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("allow_plaintext", [False, True])
+def test_create_rust_client_forwards_allow_plaintext_login(
+    mode: Literal["sync", "async"],
+    allow_plaintext: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Client factories forward allow_plaintext_login defaults and overrides to the native client."""
+    _install_fake_sybase_module(monkeypatch)
+    try:
+        cfg = SybaseConfig(allow_plaintext_login=allow_plaintext)
+        client: Any = (
+            SybaseCore.create_sync_rust_client(cfg) if mode == "sync" else SybaseCore.create_async_rust_client(cfg)
+        )
+        assert isinstance(client, _RecordingSybaseClient)
+        assert client.kwargs["allow_plaintext_login"] is allow_plaintext
+    finally:
+        reset_dependency_cache("vertebra._sybase")
