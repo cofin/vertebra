@@ -5,8 +5,8 @@ chapter_id: ch07-live-cloud-and-db-tests
 title: "Sync embeddings limitations and polyglot test matrix, and run final OKF and lint checks (#396, #415)"
 description: "Update embeddings-limitations.md and polyglot-test-matrix.md for opt-in live GCP embeddings, expanded ConformanceGate, live_* markers, CockroachDB, and cloud targets, and validate the complete OKF bundle and repo checks."
 worksheet_format: compact
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: documentation_validation
 depends_on:

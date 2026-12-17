@@ -96,6 +96,26 @@ def _make_report(
             frozenset({"valkey"}),
         ),
         (
+            {"VERTEBRA_CONFORMANCE_ENGINES": "bigquery"},
+            True,
+            frozenset({"bigquery"}),
+        ),
+        (
+            {"VERTEBRA_CONFORMANCE_ENGINES": "cockroachdb"},
+            True,
+            frozenset({"cockroachdb"}),
+        ),
+        (
+            {"VERTEBRA_CONFORMANCE_ENGINES": "databricks"},
+            True,
+            frozenset({"databricks"}),
+        ),
+        (
+            {"VERTEBRA_CONFORMANCE_ENGINES": "spanner"},
+            True,
+            frozenset({"spanner"}),
+        ),
+        (
             {"VERTEBRA_CONFORMANCE_ENGINES": "sybase"},
             True,
             frozenset({"sybase"}),
@@ -137,12 +157,12 @@ def test_conformance_gate_from_environ_valid_inputs(
             r"VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS=1",
         ),
         (
-            {"VERTEBRA_CONFORMANCE_ENGINES": "cockroachdb"},
-            r"Unsupported VERTEBRA_CONFORMANCE_ENGINES value\(s\): cockroachdb",
+            {"VERTEBRA_CONFORMANCE_ENGINES": "clickhouse"},
+            r"Unsupported VERTEBRA_CONFORMANCE_ENGINES value\(s\): clickhouse",
         ),
         (
             {"VERTEBRA_CONFORMANCE_ENGINES": "mysql, informix"},
-            r"Allowed engines: db2, duckdb, mariadb, mongodb, mssql, mysql, oracle, redis, sqlite, sybase, valkey",
+            r"Allowed engines: bigquery, cockroachdb, databricks, db2, duckdb, mariadb, mongodb, mssql, mysql, oracle, redis, spanner, sqlite, sybase, valkey",
         ),
     ],
 )
@@ -183,6 +203,28 @@ def test_conformance_gate_item_engines_and_selects() -> None:
     assert gate.selects(cast("Any", other_int_item), _INTEGRATION_ROOT) is False
     assert gate.selects(cast("Any", untagged_int_item), _INTEGRATION_ROOT) is False
     assert gate.selects(cast("Any", unit_item), _INTEGRATION_ROOT) is True
+
+
+@pytest.mark.parametrize(
+    ("engines_env", "expected_selected"),
+    [
+        ("cockroachdb", True),
+        ("mysql", False),
+    ],
+)
+def test_conformance_gate_selects_cockroachdb_marker(
+    engines_env: str,
+    expected_selected: bool,
+) -> None:
+    """Verify ``ConformanceGate.selects`` keeps ``cockroachdb`` items only when selected."""
+    gate = ConformanceGate.from_environ({"VERTEBRA_CONFORMANCE_ENGINES": engines_env})
+    crdb_item = _FakeItem(
+        _INTEGRATION_ROOT / "db" / "test_cockroachdb_live.py",
+        markers=(_FakeMarker("driver_engine", "cockroachdb"),),
+    )
+    unmarked_crdb_item = _FakeItem(_INTEGRATION_ROOT / "db" / "test_cockroachdb_live.py")
+    assert gate.selects(cast("Any", crdb_item), _INTEGRATION_ROOT) is expected_selected
+    assert gate.selects(cast("Any", unmarked_crdb_item), _INTEGRATION_ROOT) is False
 
 
 def test_conformance_gate_record_and_failures_detect_skips_xfails_and_zero_runs() -> None:

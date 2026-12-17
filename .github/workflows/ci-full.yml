@@ -12,13 +12,17 @@ on:
         type: boolean
         default: true
       run_db_matrix:
-        description: Run full multi-version database conformance matrix (PG 14-18, MySQL/MariaDB/MSSQL/Db2/Sybase/Oracle)
+        description: Run full multi-version database conformance matrix (PG 14-18, CockroachDB, MySQL/MariaDB/MSSQL/Db2/Sybase/Oracle)
         type: boolean
         default: true
       run_freethreaded:
         description: Include Python 3.13, 3.15, and 3.15t builds and tests
         type: boolean
         default: true
+      run_live_cloud:
+        description: Run opt-in live cloud database and IAM verification tests
+        type: boolean
+        default: false
   pull_request:
     types: [labeled, synchronize]
 
@@ -39,6 +43,7 @@ jobs:
       run_macos: ${{ steps.check.outputs.run_macos }}
       run_windows: ${{ steps.check.outputs.run_windows }}
       run_db_matrix: ${{ steps.check.outputs.run_db_matrix }}
+      run_live_cloud: ${{ steps.check.outputs.run_live_cloud }}
       python_matrix: ${{ steps.check.outputs.python_matrix }}
     steps:
       - id: check
@@ -51,11 +56,13 @@ jobs:
           IN_WINDOWS: ${{ inputs.run_windows }}
           IN_DB: ${{ inputs.run_db_matrix }}
           IN_FT: ${{ inputs.run_freethreaded }}
+          IN_LIVE_CLOUD: ${{ inputs.run_live_cloud }}
         run: |
           should_run="false"
           run_macos="false"
           run_windows="false"
           run_db_matrix="false"
+          run_live_cloud="false"
           python_matrix='["3.12","3.13","3.14","3.14t","3.15","3.15t"]'
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -63,6 +70,7 @@ jobs:
             run_macos="${IN_MACOS:-true}"
             run_windows="${IN_WINDOWS:-true}"
             run_db_matrix="${IN_DB:-true}"
+            run_live_cloud="${IN_LIVE_CLOUD:-false}"
             if [ "${IN_FT:-true}" != "true" ]; then
               python_matrix='["3.12","3.14","3.14t"]'
             fi
@@ -84,6 +92,7 @@ jobs:
             echo "run_macos=${run_macos}"
             echo "run_windows=${run_windows}"
             echo "run_db_matrix=${run_db_matrix}"
+            echo "run_live_cloud=${run_live_cloud}"
             echo "python_matrix=${python_matrix}"
           } >> "$GITHUB_OUTPUT"
 
@@ -434,6 +443,7 @@ jobs:
           - { engine: sybase, package: sybase, version: "", python-version: "3.12" }
           - { engine: oracle, package: oracle, version: "23ai", python-version: "3.12" }
           - { engine: db2, package: db2, version: "12.1", python-version: "3.12" }
+          - { engine: cockroachdb, package: postgres, version: "", python-version: "3.12" }
     steps:
       - uses: actions/checkout@v7
         with:
@@ -474,3 +484,38 @@ jobs:
           TARGET_VERSION: ${{ matrix.version }}
           SYBASE_STARTUP_TIMEOUT: "300"
         run: make db-conformance ENGINE="$TARGET_ENGINE" VERSION="$TARGET_VERSION"
+
+  live-cloud-verification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [gate, build-native]
+    if: needs.gate.outputs.should_run == 'true' && needs.gate.outputs.run_live_cloud == 'true'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-python-env
+        with:
+          python-version: "3.12"
+          enable-cache: false
+          save-cache: false
+      - name: Restore Python 3.12 environment
+        id: py-venv
+        uses: actions/cache@v6
+        with:
+          path: .venv
+          key: venv-ci-${{ runner.os }}-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: full-wheels-3.12
+          path: dist/wheels
+      - name: Install missing test dependencies and cloud driver wheels
+        env:
+          CACHE_HIT: ${{ steps.py-venv.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" != "true" ]; then
+            uv sync --frozen --no-install-local --extra server --group test
+          fi
+          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages "core,server,postgres,mysql,mssql,bigquery,spanner"
+      - name: Run opt-in live cloud verification suite
+        run: uv run --no-sync pytest -m live_cloud -rs -v

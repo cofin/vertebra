@@ -5,8 +5,8 @@ chapter_id: ch07-live-cloud-and-db-tests
 title: "Sync Django backends and cross-driver unverified-path limitations OKF docs (#402-#407, #415)"
 description: "Update framework-extension-limitations.md, litestar.md, and database-driver-limitations.md for self-contained Django DuckDB, BigQuery, Spanner, and MSSQL backends and catalog all unverified live-cloud/vendor paths."
 worksheet_format: compact
-status: draft
-state: pending
+status: complete
+state: completed
 priority: medium
 verification_strategy: documentation_validation
 depends_on:

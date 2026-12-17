@@ -5,8 +5,8 @@ chapter_id: ch07-live-cloud-and-db-tests
 title: "Add CockroachDB container fixture and live integration suite (#415)"
 description: "Expose vtb_cockroachdb_config in integration/conftest.py using pytest-databases cockroachdb_service and add src/py/tests/integration/db/test_cockroachdb_live.py covering --cluster routing, SAVEPOINT cockroach_restart retries, and RESET ALL pooling."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: integration_acceptance
 depends_on:

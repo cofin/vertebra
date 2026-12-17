@@ -5,8 +5,8 @@ chapter_id: ch07-live-cloud-and-db-tests
 title: "Add opt-in AWS, Azure Entra, MSSQL named-instance live suite and CI/Makefile targets (#415)"
 description: "Create test_multicloud_and_named_instance_live.py covering AWS RDS/Aurora DSQL, Azure Entra/FEDAUTH, and MSSQL [MC-SQLR] named instances, and update Makefile and ci-full.yml with CockroachDB and opt-in live-cloud targets."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:

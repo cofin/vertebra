@@ -5,8 +5,8 @@ chapter_id: ch07-live-cloud-and-db-tests
 title: "Sync frontend bundler and WASI 0.2 OKF knowledge and limitation chapters (#397, #398)"
 description: "Update client-and-packaging-limitations.md, bundler-and-client-sdk.md, and wasm.md to document native bundler multi-file import resolution, source maps, asset manifests, and WASI 0.2 Component Model linking."
 worksheet_format: compact
-status: draft
-state: pending
+status: complete
+state: completed
 priority: medium
 verification_strategy: documentation_validation
 depends_on: []

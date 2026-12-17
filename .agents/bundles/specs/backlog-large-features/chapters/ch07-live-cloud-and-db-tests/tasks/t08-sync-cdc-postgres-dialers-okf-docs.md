@@ -5,8 +5,8 @@ chapter_id: ch07-live-cloud-and-db-tests
 title: "Sync pgoutput v2, multi-engine CDC, CockroachDB, and cloud dialer OKF docs (#400, #415, #416)"
 description: "Update postgres-limitations.md, query-pipeline-cdc-and-tenancy.md, and database-drivers-and-dialers.md for pgoutput v2 streaming, MongoDB/MSSQL/Oracle/MySQL change streams, CockroachDB live container runs, and env-gated cloud dialer suites."
 worksheet_format: compact
-status: draft
-state: pending
+status: complete
+state: completed
 priority: medium
 verification_strategy: documentation_validation
 depends_on:

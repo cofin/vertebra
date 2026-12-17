@@ -5,8 +5,8 @@ chapter_id: ch07-live-cloud-and-db-tests
 title: "Sync Windows SHM, TTL cache eviction, and broker capsule pinning OKF docs (#417, #418, #419)"
 description: "Update shm-broker-limitations.md, shm-and-cross-platform-ipc.md, and broker-and-shm-leases.md for Windows named SHM/Named-Pipe IPC, TTL-first SharedCache eviction, and per-lease pinned transactions across all 7 non-Postgres capsules."
 worksheet_format: compact
-status: draft
-state: pending
+status: complete
+state: completed
 priority: medium
 verification_strategy: documentation_validation
 depends_on: []

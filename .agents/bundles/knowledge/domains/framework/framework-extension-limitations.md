@@ -16,19 +16,37 @@ generated:
   by: flow/0.30.1
   at: "2026-11-17T05:50:00Z"
 verified:
+  - by: agent:bb-executor
+    at: "2026-12-17T23:30:00Z"
+    commit: cd553e2a
   - by: agent:flow-executor
     at: "2026-11-17T05:50:00Z"
     commit: 5a833832
 sources:
+  - id: django-plugin
+    resource: repo:src/py/vertebra/extensions/django/plugin.py::VertebraPlugin
+    title: Django VertebraPlugin allowlisting all 8 Vertebra database backends
   - id: django-mysql-base
     resource: repo:src/py/vertebra/extensions/django/db/backends/mysql/base.py
     title: Driver-free Django MySQL BaseDatabaseWrapper subclass
   - id: django-oracle-base
     resource: repo:src/py/vertebra/extensions/django/db/backends/oracle/base.py
     title: Driver-free Django Oracle BaseDatabaseWrapper subclass
+  - id: django-duckdb-base
+    resource: repo:src/py/vertebra/extensions/django/db/backends/duckdb/base.py
+    title: Self-contained Django DuckDB BaseDatabaseWrapper subclass
+  - id: django-duckdb-ops
+    resource: repo:src/py/vertebra/extensions/django/db/backends/duckdb/operations.py::DuckDBOperations
+    title: DuckDB Django sequence reset, ON DELETE rejection, and UTC-offset timezone shifts
+  - id: django-bigquery-base
+    resource: repo:src/py/vertebra/extensions/django/db/backends/bigquery/base.py
+    title: Self-contained Django BigQuery BaseDatabaseWrapper subclass
   - id: django-spanner-base
     resource: repo:src/py/vertebra/extensions/django/db/backends/spanner/base.py
-    title: Django Spanner BaseDatabaseWrapper requiring django-google-spanner
+    title: Self-contained Django Cloud Spanner (GoogleSQL and Spangres) BaseDatabaseWrapper subclass
+  - id: django-mssql-base
+    resource: repo:src/py/vertebra/extensions/django/db/backends/mssql/base.py
+    title: Self-contained Django SQL Server BaseDatabaseWrapper subclass
   - id: flask-cache-py
     resource: repo:src/py/vertebra/extensions/flask/cache.py
     title: Lazy FlaskCachingBackend subclassing flask_caching BaseCache
@@ -61,7 +79,8 @@ sources:
 # Framework Extension Limitations
 
 <!-- truth: start -->
-- Django `mysql`, `oracle`, and `spanner` `DatabaseWrapper` subclasses bind `vertebra.db.dbapi` without injecting `sys.modules` driver shims (`MySQLdb`, `oracledb`, `psycopg`); `spanner` still requires `django-google-spanner` (`django_spanner.base`) via `ensure_module`, and live host database conformance requires external database or emulator instances [^django-mysql-base] [^django-oracle-base] [^django-spanner-base].
+- `VertebraPlugin` accepts all 8 self-contained Vertebra Django backends (`postgresql`, `mysql`, `oracle`, `sqlite3`, `duckdb`, `bigquery`, `spanner` GoogleSQL + Spangres, `mssql`) over `vertebra.db.dbapi` with zero `django-google-spanner`, `duckdb-engine`, `pyodbc`, `pymssql`, `MySQLdb`, `oracledb`, or `psycopg` dependencies and no `sys.modules` driver shims [^django-plugin] [^django-mysql-base] [^django-oracle-base] [^django-duckdb-base] [^django-bigquery-base] [^django-spanner-base] [^django-mssql-base].
+- The Django DuckDB backend is verified live against `:memory:` DuckDB 2.0.1 with four engine constraints: inline FK DDL only (no `ALTER TABLE ... ADD CONSTRAINT FOREIGN KEY`), no `ON DELETE CASCADE`/`SET NULL`/`SET DEFAULT`, sequence reset detaches and reattaches the column default, and `_convert_field_to_tz` applies a constant UTC offset delta (`INTERVAL 1 SECOND * %s`) instead of `AT TIME ZONE` (which requires DuckDB's external `icu` extension) [^django-duckdb-base] [^django-duckdb-ops]. Live BigQuery, Spanner/Spangres, and SQL Server Django runs are verified offline with recording doubles and remain unverified against external servers in default CI [^django-bigquery-base] [^django-spanner-base] [^django-mssql-base].
 - `vertebra.extensions.flask.cache.FlaskCachingBackend` subclasses `flask_caching.backends.base.BaseCache` lazily on attribute lookup and raises `MissingDependencyError` unless the app installs `flask-caching` [^flask-cache-py].
 - `VertebraPlugin.init_app(app)` in Starlette and FastAPI tracks `app.state._vertebra_initialized` to avoid stacking duplicate lifespan wrappers or ASGI middleware; repeat calls in Starlette skip re-mounting health/docs/MCP routes while refreshing state and re-running `_finalize`, and FastAPI skips duplicate lifespan/middleware installation while re-applying `default_response_class` and `_finalize` (calling `ensure_finalized(app)` during lifespan when routes are added dynamically) [^starlette-plugin-py] [^fastapi-plugin-py].
 - `SharedQueue` hashes logical ring names into 22-byte `/vtbq_<16-hex>` paths to stay under macOS's 31-byte POSIX `shm_open` limit (`#[cfg(unix)]`), defaults to `capacity=4096` and `slot_bytes=8192` (configurable via settings or `shm://` query parameters), caps record keys at `MAX_RECORD_KEY_BYTES` (`256`), and relies on 64-bit hash uniqueness across concurrent ring names; oversized payloads spill to `spill_dir` or auxiliary SHM segments only when `slot_bytes >= 64` (`SPILL_MIN_SLOT_BYTES`), raising on smaller slots [^queue-ring-rs].
@@ -74,7 +93,9 @@ sources:
 
 ## Operational Boundaries
 
-- **Driver-Free Django Database Backends**: [`vertebra.extensions.django.db.backends.mysql`](../../../../../src/py/vertebra/extensions/django/db/backends/mysql/base.py)[^django-mysql-base] and [`oracle`](../../../../../src/py/vertebra/extensions/django/db/backends/oracle/base.py)[^django-oracle-base] subclass Django's `BaseDatabaseWrapper` directly with `_MySQLIntrospection`, `_OracleIntrospection`, and `MySQLCursorWrapper` (`%s` to `?` placeholder translation) so Django does not import `MySQLdb` or `oracledb`. [`spanner`](../../../../../src/py/vertebra/extensions/django/db/backends/spanner/base.py)[^django-spanner-base] requires `django_spanner.base` (`django-google-spanner`) in `__init__` with no fallback base, and `postgresql` / `sqlite3` subclass Django's built-in wrappers. Unit suites verify `get_connection` and wrapper behavior without live external database servers.
+- **Driver-Free Django Database Backends**: [`VertebraPlugin`](../../../../../src/py/vertebra/extensions/django/plugin.py)[^django-plugin] accepts all 8 Vertebra Django backends (`postgresql`, `mysql`, `sqlite3`, `oracle`, `duckdb`, `bigquery`, `spanner`, `mssql`) with zero third-party driver packages (`django-google-spanner`, `duckdb-engine`, `pyodbc`, `pymssql`, `MySQLdb`, `oracledb`, `psycopg`) and no `sys.modules` shims. [`mysql`](../../../../../src/py/vertebra/extensions/django/db/backends/mysql/base.py)[^django-mysql-base], [`oracle`](../../../../../src/py/vertebra/extensions/django/db/backends/oracle/base.py)[^django-oracle-base], [`duckdb`](../../../../../src/py/vertebra/extensions/django/db/backends/duckdb/base.py)[^django-duckdb-base], [`bigquery`](../../../../../src/py/vertebra/extensions/django/db/backends/bigquery/base.py)[^django-bigquery-base], [`spanner`](../../../../../src/py/vertebra/extensions/django/db/backends/spanner/base.py)[^django-spanner-base] (GoogleSQL and Spangres dialects), and [`mssql`](../../../../../src/py/vertebra/extensions/django/db/backends/mssql/base.py)[^django-mssql-base] subclass Django's `BaseDatabaseWrapper` directly over `vertebra.db.dbapi`, while `postgresql` and `sqlite3` subclass Django's built-in wrappers.
+  - **DuckDB 2.0.1 Live Caveats**: The DuckDB backend is verified live against `:memory:` DuckDB 2.0.1. Because DuckDB does not support `ALTER TABLE ... ADD CONSTRAINT FOREIGN KEY` or `ON DELETE CASCADE`/`SET NULL`/`SET DEFAULT`, `DuckDBSchemaEditor` emits inline foreign keys on `CREATE TABLE` and `DuckDBOperations.fk_on_delete_sql` raises `NotImplementedError` for non-empty clauses [^django-duckdb-ops]. `sequence_reset_by_name_sql` drops the column default, recreates the sequence at `1`, and reattaches `nextval(...)` [^django-duckdb-ops]. `_convert_field_to_tz` shifts timestamps by a constant UTC offset (`INTERVAL 1 SECOND * %s`) rather than `AT TIME ZONE` because `AT TIME ZONE` requires DuckDB's external `icu` extension [^django-duckdb-ops].
+  - **Offline-Verified Cloud & Vendor Backends**: BigQuery, Spanner/Spangres, and SQL Server Django backends are verified offline with recording doubles; live cloud and vendor Django runs remain unverified in default CI.
 - **`flask-caching` Requirement**: [`FlaskCachingBackend`](../../../../../src/py/vertebra/extensions/flask/cache.py)[^flask-cache-py] binds `flask_caching.backends.base.BaseCache` inside `__getattr__`. Installing `flask` alone without `flask-caching` allows importing `vertebra.extensions.flask.cache.CacheBackend`, but resolving `FlaskCachingBackend` raises `MissingDependencyError` naming `flask-caching`.
 - **`init_app` Idempotency Scope**: In Starlette [`VertebraPlugin.init_app`](../../../../../src/py/vertebra/extensions/starlette/plugin.py)[^starlette-plugin-py], repeat calls skip re-mounting health, docs, and MCP routes once `app.state._vertebra_initialized` is set while refreshing state, lifespan/middleware attachment, and `_finalize(...)`. In FastAPI [`VertebraPlugin.init_app`](../../../../../src/py/vertebra/extensions/fastapi/plugin.py)[^fastapi-plugin-py], lifespan wrapping and `_install_asgi_middleware` run only once while `default_response_class` and `_finalize(...)` re-evaluate on subsequent calls (and `ensure_finalized(app)` tracks route signatures during lifespan).
 - **`SharedQueue` Platform & Spill Limits**: [`queue_ring.rs`](../../../../../src/rs/vertebra-py/src/queue_ring.rs)[^queue-ring-rs] targets Unix `shm_open` (`#[cfg(unix)]`) and maps any ring name to `/vtbq_<digest:016x>` via `stable_hash64`. Names are bounded below macOS's 31-byte limit, record keys are capped at `256` bytes, oversized payloads spill to `spill_dir` files or auxiliary SHM segments when `slot_bytes >= 64` (raising on smaller slots or full rings), and hash collisions between unrelated logical names would alias the same segment.
@@ -83,9 +104,14 @@ sources:
 
 Current framework extension capabilities live in [Framework Extensions: Litestar, Starlette, FastAPI, Flask, and Django](../extensions/litestar.md) and [Distributed Queues, Cron Leader Election & Transactional Email](distributed-queues-and-email.md).
 
+[^django-plugin]: `src/py/vertebra/extensions/django/plugin.py::VertebraPlugin` — Django `VertebraPlugin` allowlisting all 8 Vertebra database backends.
 [^django-mysql-base]: `src/py/vertebra/extensions/django/db/backends/mysql/base.py` — Driver-free Django MySQL `BaseDatabaseWrapper` subclass.
 [^django-oracle-base]: `src/py/vertebra/extensions/django/db/backends/oracle/base.py` — Driver-free Django Oracle `BaseDatabaseWrapper` subclass.
-[^django-spanner-base]: `src/py/vertebra/extensions/django/db/backends/spanner/base.py` — Django Spanner `BaseDatabaseWrapper` requiring `django-google-spanner`.
+[^django-duckdb-base]: `src/py/vertebra/extensions/django/db/backends/duckdb/base.py` — Self-contained Django DuckDB `BaseDatabaseWrapper` subclass.
+[^django-duckdb-ops]: `src/py/vertebra/extensions/django/db/backends/duckdb/operations.py::DuckDBOperations` — DuckDB Django sequence reset, `ON DELETE` rejection, and UTC-offset timezone shifts.
+[^django-bigquery-base]: `src/py/vertebra/extensions/django/db/backends/bigquery/base.py` — Self-contained Django BigQuery `BaseDatabaseWrapper` subclass.
+[^django-spanner-base]: `src/py/vertebra/extensions/django/db/backends/spanner/base.py` — Self-contained Django Cloud Spanner (GoogleSQL and Spangres) `BaseDatabaseWrapper` subclass.
+[^django-mssql-base]: `src/py/vertebra/extensions/django/db/backends/mssql/base.py` — Self-contained Django SQL Server `BaseDatabaseWrapper` subclass.
 [^flask-cache-py]: `src/py/vertebra/extensions/flask/cache.py` — Lazy `FlaskCachingBackend` subclassing `flask_caching.backends.base.BaseCache`.
 [^starlette-plugin-py]: `src/py/vertebra/extensions/starlette/plugin.py` — Starlette `VertebraPlugin.init_app` idempotency guard.
 [^fastapi-plugin-py]: `src/py/vertebra/extensions/fastapi/plugin.py` — FastAPI `VertebraPlugin.init_app` idempotency guard.

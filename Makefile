@@ -255,9 +255,9 @@ else
 endif
 
 .PHONY: db-conformance
-db-conformance:                                     ## Run live zero-skip conformance lane (ENGINE=duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey|mongodb|db2|sybase [VERSION=<v>])
+db-conformance:                                     ## Run live zero-skip conformance lane (ENGINE=duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey|mongodb|db2|sybase|cockroachdb [VERSION=<v>])
 ifeq ($(strip $(ENGINE)),)
-	@echo "ENGINE is required: duckdb, mysql, mariadb, mssql, oracle, redis, sqlite, valkey, mongodb, db2, sybase" >&2; exit 2
+	@echo "ENGINE is required: duckdb, mysql, mariadb, mssql, oracle, redis, sqlite, valkey, mongodb, db2, sybase, cockroachdb" >&2; exit 2
 else
 	@export VERTEBRA_CONFORMANCE_DOCKER=1 \
 		VERTEBRA_CONFORMANCE_ENGINES=$(strip $(ENGINE))$(if $(strip $(VERSION)), \
@@ -265,6 +265,10 @@ else
 		VERTEBRA_CONFORMANCE_DUCKDB_HTTPFS=1); \
 	uv run --no-sync pytest src/py/tests/integration/db src/py/tests/integration/extensions -v -rs
 endif
+
+.PHONY: live-cloud-test
+live-cloud-test:                                    ## Run opt-in live cloud, GCP, and CockroachDB integration tests
+	@uv run --no-sync pytest -m "live_cloud or live_gcp or live_cockroachdb" -rs -v
 
 .PHONY: sqlite-test
 sqlite-test:                                        ## Run vertebra-sqlite Rust + Python unit and conformance tests

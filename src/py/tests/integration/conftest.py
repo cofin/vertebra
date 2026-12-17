@@ -22,6 +22,7 @@ from vertebra.db.adapters.valkey import SyncValkeyDriver, ValkeyConfig
 from vertebra.extensions.sqlspec import OracleAsyncConfig, PostgresAsyncConfig
 
 if TYPE_CHECKING:
+    from pytest_databases.docker.cockroachdb import CockroachDBService
     from pytest_databases.docker.db2 import Db2Service
     from pytest_databases.docker.mariadb import MariaDBService
     from pytest_databases.docker.mongodb import MongoDBService
@@ -456,6 +457,12 @@ def vtb_mongodb_config(mongodb_service: "MongoDBService") -> MongoDBConfig:
 def vtb_mongodb_driver(vtb_mongodb_config: MongoDBConfig) -> SyncMongoDBDriver:
     """Return a SyncMongoDBDriver wired to the pytest-databases MongoDBService container."""
     return SyncMongoDBDriver(vtb_mongodb_config)
+
+
+@pytest.fixture
+def vtb_cockroachdb_config(cockroachdb_service: "CockroachDBService") -> PostgreSQLConfig:
+    """Return a PostgreSQLConfig wired to the pytest-databases CockroachDBService container."""
+    return PostgreSQLConfig(dsn=cockroachdb_service.dsn)
 
 
 @pytest.fixture

@@ -15,6 +15,9 @@ generated:
   at: "2026-11-12T01:15:00Z"
 verified:
 - by: agent:executor
+  at: "2026-12-17T23:27:00Z"
+  commit: cd553e2a4
+- by: agent:executor
   at: "2026-12-17T01:45:00Z"
   commit: 5adf4c459
 - by: agent:flow-executor
@@ -48,6 +51,9 @@ sources:
 - id: oracle-embeddings
   resource: repo:src/py/vertebra/db/adapters/oracle/embeddings.py
   title: OracleEmbeddingPushdown optional token_cache and DBA credential boundary
+- id: gcp-embeddings-live
+  resource: repo:src/py/tests/integration/embeddings/test_gcp_embeddings_live.py
+  title: Opt-in live Google Cloud embeddings and OIDC integration suite
 ---
 
 # Embeddings Limitations
@@ -57,7 +63,7 @@ sources:
 - **Workload Identity Federation (`external_account`)**: `parse_external_account_json` (`src/rs/vertebra-core/src/gcp_auth/source.rs`) supports `external_account` credentials across `SyncGcpTokenCache`, `AsyncGcpTokenCache`, `SyncGcpIdTokenCache`, and `AsyncGcpIdTokenCache` for `file`, `url`, `certificate` (X.509 mTLS), and AWS (`environment_id` `aws1`) STS subject-token sources [^gcp-wif-source] [^core-gcp-identity]. `executable` credential sources are rejected for security reasons (raising `ValueError` during cache construction), non-loopback `token_url` and `service_account_impersonation_url` endpoints require `https://`, and OIDC ID token minting requires `service_account_impersonation_url` (`:generateAccessToken`) or `target_service_account` impersonation [^gcp-wif-source] [^core-gcp-identity].
 - **Inbound JWKS verification placement**: `SyncGcpIdTokenCache`, `AsyncGcpIdTokenCache`, and `RemoteEmbedder(id_token_cache=...)` mint and attach outbound `Authorization: Bearer` ID tokens. For inbound HTTP requests served through `vertebra-http`, `JwksVerifier` (`src/rs/vertebra-http/src/jwks.rs`) verifies Bearer JWKS tokens natively at the Rust ingress before Python worker dispatch, stripping client-supplied claims headers and injecting verified claims headers [^rust-jwks-ingress]; Python-side [`JWKSVerifier`](../../../../../src/py/vertebra/framework/security/jwt.py)[^jwks-verifier] remains used for gRPC (`GrpcServiceRegistry(jwks_verifier=...)`), framework-level guards, and revocation/in-process ASGI fallback when Rust ingress JWKS offload is not configured [^remote-embedder] [^jwks-verifier] [^rust-jwks-ingress].
 - **Oracle pushdown without explicit `token_cache`**: `OracleEmbeddingPushdown(..., token_cache=None)` omits OAuth token injection and requires DBA-configured database credentials such as `DBMS_VECTOR_CHAIN` credential objects [^oracle-embeddings].
-- **Loopback CI verification**: Unit suites validate Vertex REST, Gemini multimodal gRPC protobuf frames, and OIDC token exchanges against in-process loopback HTTP/2 mock servers rather than live Google Cloud endpoints [^google-embedder].
+- **Loopback CI verification and opt-in live Google Cloud suite**: Default CI validates Vertex REST, Gemini multimodal gRPC protobuf frames, and OIDC token exchanges against in-process loopback HTTP/2 mock servers rather than live Google Cloud endpoints [^google-embedder]. Opt-in live coverage lives in `src/py/tests/integration/embeddings/test_gcp_embeddings_live.py` (`@pytest.mark.live_cloud`, `@pytest.mark.live_gcp`) behind `VERTEBRA_LIVE_GCP_EMBEDDINGS=1`, gated per target on a project env var (`VERTEBRA_LIVE_GCP_PROJECT`, `GOOGLE_CLOUD_PROJECT`, or `GCP_PROJECT`, plus optional `VERTEBRA_LIVE_GCP_EMBEDDINGS_MULTIMODAL=1` and `VERTEBRA_LIVE_GCP_EMBEDDINGS_GCS_URI`), `GEMINI_API_KEY` / `GOOGLE_API_KEY` or `VERTEBRA_LIVE_GCP_GEMINI_USE_ADC=1`, and `VERTEBRA_LIVE_GCP_OIDC_AUDIENCE` [^gcp-embeddings-live]. All four live tests skip cleanly offline when env vars are unset while unmarked config-resolver unit tests in the same module run in default CI; live Google Cloud endpoints remain unverified in offline runs [^gcp-embeddings-live].
 <!-- truth: end -->
 
 Current embedder architecture is documented in [Shared-Memory Vector Slabs, Zero-Weight Cloud & SQL Embeddings, and Local Broker](embeddings-and-vectors.md).
@@ -69,3 +75,4 @@ Current embedder architecture is documented in [Shared-Memory Vector Slabs, Zero
 [^rust-jwks-ingress]: `src/rs/vertebra-http/src/jwks.rs::JwksVerifier` — Native Rust HTTP ingress Bearer JWKS verification and claims injection.
 [^oracle-embeddings]: `src/py/vertebra/db/adapters/oracle/embeddings.py` — `OracleEmbeddingPushdown` optional `token_cache` and DBA credential boundary.
 [^gcp-wif-source]: `src/rs/vertebra-core/src/gcp_auth/source.rs::parse_external_account_json` — Google Cloud `external_account` workload identity federation parser and source limits.
+[^gcp-embeddings-live]: `src/py/tests/integration/embeddings/test_gcp_embeddings_live.py` — Opt-in live Google Cloud embeddings and OIDC integration suite.

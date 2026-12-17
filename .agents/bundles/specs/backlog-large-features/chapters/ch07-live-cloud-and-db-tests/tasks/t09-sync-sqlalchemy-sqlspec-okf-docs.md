@@ -5,8 +5,8 @@ chapter_id: ch07-live-cloud-and-db-tests
 title: "Sync SQLAlchemy dialect and SQLSpec adapter OKF chapters (#401-#414)"
 description: "Update sqlalchemy-limitations.md, sqlspec-limitations.md, and sqlspec-alchemy-and-dialects.md to remove third-party dialect limits, document 48 SQLAlchemy dialect schemes and 12 SQLSpec adapters, and record unverified cloud/vendor paths."
 worksheet_format: compact
-status: draft
-state: pending
+status: complete
+state: completed
 priority: medium
 verification_strategy: documentation_validation
 depends_on: []

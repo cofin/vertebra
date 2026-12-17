@@ -477,6 +477,9 @@ markers = [
     "driver_engine(engine): mark integration test with its target database driver engine",
     "postgres_benchmark: live PostgreSQL comparative benchmark suite against psycopg and asyncpg",
     "repo_meta: static AST, docstring, import-boundary, and repository metadata checks",
+    "live_cloud: opt-in integration tests dialing live cloud database or IAM endpoints",
+    "live_gcp: opt-in integration tests calling live Google Cloud Vertex AI, Gemini, Cloud SQL, or AlloyDB endpoints",
+    "live_cockroachdb: opt-in integration tests running against a CockroachDB container or cluster",
 ]
 filterwarnings = [
     "ignore:Legacy A2A tracing is deprecated:DeprecationWarning:a2a\\.utils\\.telemetry",
