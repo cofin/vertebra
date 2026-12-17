@@ -359,7 +359,26 @@ impl SharedResp3PubSubMux {
     }
 
     pub(crate) fn unregister_listener_sync(self: &Arc<Self>, listener_id: u64) {
-        let (needs_cleanup, handle_opt) = {
+        let _ = self.unregister_listener_detached(listener_id, Duration::from_secs(2));
+    }
+
+    pub(crate) async fn unregister_listener(
+        self: &Arc<Self>,
+        engine: &RespEngine,
+        listener_id: u64,
+    ) {
+        let timeout = engine.config.command_timeout;
+        if let Some(jh) = self.unregister_listener_detached(listener_id, timeout) {
+            let _ = jh.await;
+        }
+    }
+
+    fn unregister_listener_detached(
+        self: &Arc<Self>,
+        listener_id: u64,
+        timeout: Duration,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let handle_opt = {
             let mut st = self.state.lock();
             st.sinks.remove(&listener_id);
             st.subscriptions.retain(|_, ids| {
@@ -370,42 +389,23 @@ impl SharedResp3PubSubMux {
                 .active_server_subs
                 .iter()
                 .any(|key| st.subscriptions.get(key).is_none_or(Vec::is_empty));
-            let handle = if orphaned && !st.closed && self.has_active.load(Ordering::Acquire) {
+            if orphaned && !st.closed && self.has_active.load(Ordering::Acquire) {
                 tokio::runtime::Handle::try_current()
                     .ok()
                     .or_else(|| st.runtime_handle.clone())
             } else {
                 None
-            };
-            (orphaned, handle)
+            }
         };
-        if needs_cleanup && let Some(handle) = handle_opt {
+        handle_opt.map(|handle| {
             let mux = Arc::clone(self);
             handle.spawn(async move {
-                mux.cleanup_orphaned_subs().await;
-            });
-        }
+                mux.cleanup_orphaned_subs(timeout).await;
+            })
+        })
     }
 
-    pub(crate) async fn unregister_listener(&self, engine: &RespEngine, listener_id: u64) {
-        let _sub_guard = self.sub_control_lock.lock().await;
-        let to_unsub = {
-            let mut st = self.state.lock();
-            st.sinks.remove(&listener_id);
-            st.subscriptions.retain(|_, ids| {
-                ids.retain(|&id| id != listener_id);
-                !ids.is_empty()
-            });
-            collect_orphaned_subs(&st)
-        };
-        if !to_unsub.is_empty() {
-            let _ = self
-                .send_orphaned_unsubscribes(to_unsub, engine.config.command_timeout)
-                .await;
-        }
-    }
-
-    async fn cleanup_orphaned_subs(&self) {
+    async fn cleanup_orphaned_subs(&self, timeout: Duration) {
         let _sub_guard = self.sub_control_lock.lock().await;
         let to_unsub = {
             let st = self.state.lock();
@@ -415,9 +415,7 @@ impl SharedResp3PubSubMux {
             collect_orphaned_subs(&st)
         };
         if !to_unsub.is_empty() {
-            let _ = self
-                .send_orphaned_unsubscribes(to_unsub, Duration::from_secs(2))
-                .await;
+            let _ = self.send_orphaned_unsubscribes(to_unsub, timeout).await;
         }
     }
 
@@ -4773,6 +4771,106 @@ mod tests {
         assert!(engine.ping().await.unwrap());
 
         l1.close().await;
+        engine.close().await;
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mux_listener_close_and_cancel_do_not_reset_shared_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let unsub_seen = Arc::new(Notify::new());
+        let release_unsub = Arc::new(Notify::new());
+        let accept_srv = Arc::clone(&accept_count);
+        let unsub_srv = Arc::clone(&unsub_seen);
+        let release_srv = Arc::clone(&release_unsub);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.set_nodelay(true);
+                accept_srv.fetch_add(1, Ordering::SeqCst);
+                let unsub_notify = Arc::clone(&unsub_srv);
+                let release_wait = Arc::clone(&release_srv);
+                tokio::spawn(async move {
+                    let mut buf = BytesMut::new();
+                    while let Some(parts) = read_next_cmd(&mut sock, &mut buf).await {
+                        let op = parts[0].to_ascii_uppercase();
+                        if op == "HELLO" {
+                            let _ = sock.write_all(b"%1\r\n$5\r\nproto\r\n:3\r\n").await;
+                        } else if op == "PING" {
+                            let _ = sock.write_all(b"+PONG\r\n").await;
+                        } else if op == "SUBSCRIBE" {
+                            for ch in parts.iter().skip(1) {
+                                let ack = format!(
+                                    ">3\r\n$9\r\nsubscribe\r\n${}\r\n{}\r\n:1\r\n",
+                                    ch.len(),
+                                    ch
+                                );
+                                let _ = sock.write_all(ack.as_bytes()).await;
+                            }
+                        } else if op == "UNSUBSCRIBE" {
+                            unsub_notify.notify_one();
+                            release_wait.notified().await;
+                            for ch in parts.iter().skip(1) {
+                                let ack = format!(
+                                    ">3\r\n$11\r\nunsubscribe\r\n${}\r\n{}\r\n:0\r\n",
+                                    ch.len(),
+                                    ch
+                                );
+                                let _ = sock.write_all(ack.as_bytes()).await;
+                            }
+                        }
+                        let _ = sock.flush().await;
+                    }
+                });
+            }
+        });
+
+        let engine = RespEngine::new(Arc::new(test_mux_config(addr.port(), 2000)));
+        assert!(engine.ping().await.unwrap());
+
+        let handle = tokio::runtime::Handle::current();
+        let cmd_listener =
+            crate::pubsub::CommandDrivenListener::from_engine(Arc::clone(&engine), false, &handle);
+        let op_id = cmd_listener.submit_subscribe(vec!["updates".to_string()]);
+        tokio::task::spawn_blocking(move || {
+            cmd_listener
+                .wait_completion(op_id, Duration::from_secs(2))
+                .unwrap();
+            cmd_listener.close();
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), unsub_seen.notified())
+            .await
+            .expect("command listener close must send UNSUBSCRIBE");
+        assert!(engine.pubsub_mux().is_connected());
+        release_unsub.notify_one();
+        assert!(engine.ping().await.unwrap());
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        let core_listener = RespListenerCore::from_engine(Arc::clone(&engine));
+        core_listener
+            .subscribe(&["updates2".to_string()])
+            .await
+            .unwrap();
+        let core_close = Arc::clone(&core_listener);
+        let close_task = tokio::spawn(async move {
+            core_close.close().await;
+        });
+        tokio::time::timeout(Duration::from_secs(1), unsub_seen.notified())
+            .await
+            .expect("core listener close must send UNSUBSCRIBE");
+        close_task.abort();
+        let _ = close_task.await;
+
+        assert!(engine.pubsub_mux().is_connected());
+        release_unsub.notify_one();
+        assert!(engine.ping().await.unwrap());
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
         engine.close().await;
         srv.abort();
     }

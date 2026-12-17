@@ -311,18 +311,22 @@ impl RespListenerCore {
         self.closed.load(Ordering::Acquire)
     }
 
-    /// Synchronously mark closed, abort reader task, and wake waiters.
-    pub fn abort_sync(&self) {
+    fn abort_local_sync(&self) {
         self.closed.store(true, Ordering::Release);
         if let Some(abort) = self.reader_abort.lock().take() {
             abort.abort();
         }
-        if let (Some(engine), Some(id)) = (&self.engine, self.shared_id) {
-            engine.pubsub_mux().unregister_listener_sync(id);
-        }
         self.ack_notify.notify_waiters();
         self.close_notify.notify_waiters();
         self.msg_notify.notify_waiters();
+    }
+
+    /// Synchronously mark closed, abort reader task, and wake waiters.
+    pub fn abort_sync(&self) {
+        self.abort_local_sync();
+        if let (Some(engine), Some(id)) = (&self.engine, self.shared_id) {
+            engine.pubsub_mux().unregister_listener_sync(id);
+        }
     }
 
     fn pop_message(&self) -> Option<RespPubSubMessage> {
@@ -628,7 +632,7 @@ impl RespListenerCore {
 
     /// Close the listener, terminate its socket/reader task, and unblock waiting callers.
     pub async fn close(&self) {
-        self.abort_sync();
+        self.abort_local_sync();
         if let (Some(engine), Some(id)) = (&self.engine, self.shared_id) {
             engine.pubsub_mux().unregister_listener(engine, id).await;
         }
@@ -1197,10 +1201,18 @@ async fn run_shared_command_listener_loop(
 ) {
     let core = RespListenerCore::from_engine(engine);
     loop {
+        if state.closed.load(Ordering::Acquire) {
+            break;
+        }
         tokio::select! {
+            biased;
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(PubSubCommand::Control { verb, items, op_id, .. }) => {
+                        if state.closed.load(Ordering::Acquire) {
+                            state.push_completion(op_id, false, Some("Listener closed".to_string()));
+                            break;
+                        }
                         let res = match verb {
                             "SUBSCRIBE" => core.subscribe(&items).await,
                             "PSUBSCRIBE" => core.psubscribe(&items).await,
@@ -1214,10 +1226,7 @@ async fn run_shared_command_listener_loop(
                             Err(e) => state.push_completion(op_id, false, Some(e.message)),
                         }
                     }
-                    Some(PubSubCommand::Close) | None => {
-                        core.close().await;
-                        break;
-                    }
+                    Some(PubSubCommand::Close) | None => break,
                 }
             }
             msg_res = core.next_message(None) => {
@@ -1283,13 +1292,13 @@ impl CommandDrivenListener {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let state = Arc::new(CommandListenerState::new(with_notifier));
         let st_clone = Arc::clone(&state);
-        let jh = handle.spawn(async move {
+        handle.spawn(async move {
             run_shared_command_listener_loop(engine, st_clone, cmd_rx).await;
         });
         Self {
             state,
             cmd_tx,
-            task_abort: SyncMutex::new(Some(jh.abort_handle())),
+            task_abort: SyncMutex::new(None),
         }
     }
 
