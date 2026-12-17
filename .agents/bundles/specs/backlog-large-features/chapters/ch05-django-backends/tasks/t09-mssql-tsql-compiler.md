@@ -6,7 +6,7 @@ title: "Issue #407: Implement T-SQL SQLCompiler, SQLInsertCompiler, and identity
 description: "Add mssql/compiler.py with ORDER BY (SELECT NULL) pagination fallback, INSERT ... OUTPUT INSERTED.[col] placement before VALUES, and SET IDENTITY_INSERT wrapping, and wire MSSQLOperations.compiler_module."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f2ff9008b
 sources:
   - id: mssql-config
     resource: "repo:src/py/vertebra/db/adapters/mssql/config.py::MSSQLConfig"
@@ -81,9 +81,9 @@ uv run --no-sync ruff check src/py/vertebra/extensions/django/db/backends/mssql 
 
 ## Acceptance Criteria
 
-- [ ] `MSSQLOperations.compiler_module` resolves `mssql/compiler.py` (`SQLCompiler`, `SQLInsertCompiler`, `SQLUpdateCompiler`, `SQLDeleteCompiler`, `SQLAggregateCompiler`).
-- [ ] Sliced queries without `ORDER BY` emit `ORDER BY (SELECT NULL)` before `OFFSET ... ROWS`, and inserts place `OUTPUT INSERTED` before `VALUES` with `SET IDENTITY_INSERT` handling.
-- [ ] `test_mssql_backend.py`, `ruff`, and `mypy` pass offline with zero errors.
+- [x] `MSSQLOperations.compiler_module` resolves `mssql/compiler.py` (`SQLCompiler`, `SQLInsertCompiler`, `SQLUpdateCompiler`, `SQLDeleteCompiler`, `SQLAggregateCompiler`).
+- [x] Sliced queries without `ORDER BY` emit `ORDER BY (SELECT NULL)` before `OFFSET ... ROWS`, and inserts place `OUTPUT INSERTED` before `VALUES` with `SET IDENTITY_INSERT` handling.
+- [x] `test_mssql_backend.py`, `ruff`, and `mypy` pass offline with zero errors.
 
 ## Notes & Discoveries
 

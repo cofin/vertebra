@@ -6,7 +6,7 @@ title: "Enable DuckDB, BigQuery, Spanner, and MSSQL in VertebraPlugin and sync c
 description: "Remove bigquery, duckdb, and mssql from VertebraPlugin._UNSUPPORTED_VERTEBRA_BACKENDS in plugin.py and update test_plugin.py and test_orm.py to verify all 8 Vertebra Django backends without driver shims or django-google-spanner."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -34,7 +34,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f2ff9008b
 sources:
   - id: django-plugin
     resource: "repo:src/py/vertebra/extensions/django/plugin.py::VertebraPlugin"
@@ -90,6 +90,6 @@ uv run --no-sync ruff check src/py/vertebra/extensions/django src/py/tests/unit/
 
 ## Acceptance Criteria
 
-- [ ] `VertebraPlugin` accepts `duckdb`, `bigquery`, `spanner`, and `mssql` Django backends.
-- [ ] `test_orm.py` and `test_plugin.py` contain zero stale `django-google-spanner` or unsupported-backend failures, and verify all 8 Vertebra Django backends inject zero driver shims.
-- [ ] Entire `src/py/tests/unit/extensions/django` suite, `ruff`, and `mypy` pass with zero errors.
+- [x] `VertebraPlugin` accepts `duckdb`, `bigquery`, `spanner`, and `mssql` Django backends.
+- [x] `test_orm.py` and `test_plugin.py` contain zero stale `django-google-spanner` or unsupported-backend failures, and verify all 8 Vertebra Django backends inject zero driver shims.
+- [x] Entire `src/py/tests/unit/extensions/django` suite, `ruff`, and `mypy` pass with zero errors.

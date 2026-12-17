@@ -5,15 +5,15 @@ parent_flow: backlog-large-features
 chapter_id: ch05-django-backends
 title: "Django Backends for DuckDB, BigQuery, Spanner, and SQL Server"
 description: "Implement self-contained Django DatabaseWrapper backends for DuckDB (#402), BigQuery (#404), Cloud Spanner GoogleSQL and Spangres without django-google-spanner (#406), and SQL Server (#407), and allow all backends in VertebraPlugin."
-status: draft
-state: planned
+status: implemented
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
 has_chapters: false
 chapters: []
 current_chapter: ch05-django-backends
-current_task: ch05:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -21,7 +21,7 @@ parent_prd: null
 plan_revision: 2
 plan_commit: "64b3c27"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: f2ff9008b
 created_at: "2026-12-16T01:28:00Z"
 tags:
   - django
@@ -157,16 +157,16 @@ No shared OKF knowledge or limitation chapters are edited in `ch05`. Once `ch05`
 
 ### Tasks
 
-- [ ] `"ch05:t01"` — `#402`: Implement DuckDB `DatabaseWrapper`, `DuckDBCursorWrapper`, `DuckDBFeatures`, `DuckDBClient`, `DuckDBValidation`, `DuckDBCreation`, and `DuckDBOperations` ([tasks/t01-duckdb-wrapper-features-operations.md](tasks/t01-duckdb-wrapper-features-operations.md))
-- [ ] `"ch05:t02"` — `#402`: Implement `DuckDBIntrospection`, `DuckDBSchemaEditor` (sequence-backed `AutoField`), wire `base.py`, and run live `:memory:` ORM tests ([tasks/t02-duckdb-introspection-and-schema.md](tasks/t02-duckdb-introspection-and-schema.md); `depends_on: ["ch05:t01"]`)
-- [ ] `"ch05:t03"` — `#404`: Implement BigQuery `DatabaseWrapper`, `BigQueryCursorWrapper` (`@p0`), `BigQueryFeatures`, `BigQueryClient`, `BigQueryValidation`, `BigQueryCreation`, and `BigQueryOperations` ([tasks/t03-bigquery-wrapper-features-operations.md](tasks/t03-bigquery-wrapper-features-operations.md))
-- [ ] `"ch05:t04"` — `#404`: Implement `BigQueryIntrospection`, `BigQuerySchemaEditor`, and wire `base.py` ([tasks/t04-bigquery-introspection-and-schema.md](tasks/t04-bigquery-introspection-and-schema.md); `depends_on: ["ch05:t03"]`)
-- [ ] `"ch05:t05"` — `#406`: Remove `django_spanner` gate from `spanner/base.py`, export `DatabaseWrapper` in `__init__.py`, and implement dual-dialect `SpannerCursorWrapper`/`SpangresCursorWrapper`, `SpannerFeatures`, `SpannerClient`, `SpannerValidation`, `SpannerCreation`, and `SpannerOperations` ([tasks/t05-spanner-self-contained-wrapper-operations.md](tasks/t05-spanner-self-contained-wrapper-operations.md))
-- [ ] `"ch05:t06"` — `#406`: Implement `SpannerIntrospection` and `SpannerSchemaEditor` for GoogleSQL and Spangres, and wire `base.py` ([tasks/t06-spanner-introspection-and-schema.md](tasks/t06-spanner-introspection-and-schema.md); `depends_on: ["ch05:t05"]`)
-- [ ] `"ch05:t07"` — `#407`: Implement MSSQL `DatabaseWrapper`, `MSSQLCursorWrapper` (`[...]`-safe `%s` to `?`), `MSSQLFeatures`, `MSSQLClient`, `MSSQLValidation`, `MSSQLCreation`, and `MSSQLOperations` ([tasks/t07-mssql-wrapper-features-operations.md](tasks/t07-mssql-wrapper-features-operations.md))
-- [ ] `"ch05:t08"` — `#407`: Implement `MSSQLIntrospection` and `MSSQLSchemaEditor`, and wire `base.py` ([tasks/t08-mssql-introspection-and-schema.md](tasks/t08-mssql-introspection-and-schema.md); `depends_on: ["ch05:t07"]`)
-- [ ] `"ch05:t09"` — `#407`: Implement `mssql/compiler.py` (`ORDER BY (SELECT NULL)` pagination fallback, `OUTPUT INSERTED`, `SET IDENTITY_INSERT`) and wire `compiler_module` ([tasks/t09-mssql-tsql-compiler.md](tasks/t09-mssql-tsql-compiler.md); `depends_on: ["ch05:t08"]`)
-- [ ] `"ch05:t10"` — `#402`, `#404`, `#406`, `#407`: Allow all backends in `VertebraPlugin` (`plugin.py`) and sync `test_plugin.py` and `test_orm.py` ([tasks/t10-plugin-allowlist-and-django-suite-sync.md](tasks/t10-plugin-allowlist-and-django-suite-sync.md); `depends_on: ["ch05:t02", "ch05:t04", "ch05:t06", "ch05:t09"]`)
+- [x] [f2ff900] `"ch05:t01"` — `#402`: Implement DuckDB `DatabaseWrapper`, `DuckDBCursorWrapper`, `DuckDBFeatures`, `DuckDBClient`, `DuckDBValidation`, `DuckDBCreation`, and `DuckDBOperations` ([tasks/t01-duckdb-wrapper-features-operations.md](tasks/t01-duckdb-wrapper-features-operations.md))
+- [x] [f2ff900] `"ch05:t02"` — `#402`: Implement `DuckDBIntrospection`, `DuckDBSchemaEditor` (sequence-backed `AutoField`), wire `base.py`, and run live `:memory:` ORM tests ([tasks/t02-duckdb-introspection-and-schema.md](tasks/t02-duckdb-introspection-and-schema.md); `depends_on: ["ch05:t01"]`)
+- [x] [f2ff900] `"ch05:t03"` — `#404`: Implement BigQuery `DatabaseWrapper`, `BigQueryCursorWrapper` (`@p0`), `BigQueryFeatures`, `BigQueryClient`, `BigQueryValidation`, `BigQueryCreation`, and `BigQueryOperations` ([tasks/t03-bigquery-wrapper-features-operations.md](tasks/t03-bigquery-wrapper-features-operations.md))
+- [x] [f2ff900] `"ch05:t04"` — `#404`: Implement `BigQueryIntrospection`, `BigQuerySchemaEditor`, and wire `base.py` ([tasks/t04-bigquery-introspection-and-schema.md](tasks/t04-bigquery-introspection-and-schema.md); `depends_on: ["ch05:t03"]`)
+- [x] [f2ff900] `"ch05:t05"` — `#406`: Remove `django_spanner` gate from `spanner/base.py`, export `DatabaseWrapper` in `__init__.py`, and implement dual-dialect `SpannerCursorWrapper`/`SpangresCursorWrapper`, `SpannerFeatures`, `SpannerClient`, `SpannerValidation`, `SpannerCreation`, and `SpannerOperations` ([tasks/t05-spanner-self-contained-wrapper-operations.md](tasks/t05-spanner-self-contained-wrapper-operations.md))
+- [x] [f2ff900] `"ch05:t06"` — `#406`: Implement `SpannerIntrospection` and `SpannerSchemaEditor` for GoogleSQL and Spangres, and wire `base.py` ([tasks/t06-spanner-introspection-and-schema.md](tasks/t06-spanner-introspection-and-schema.md); `depends_on: ["ch05:t05"]`)
+- [x] [f2ff900] `"ch05:t07"` — `#407`: Implement MSSQL `DatabaseWrapper`, `MSSQLCursorWrapper` (`[...]`-safe `%s` to `?`), `MSSQLFeatures`, `MSSQLClient`, `MSSQLValidation`, `MSSQLCreation`, and `MSSQLOperations` ([tasks/t07-mssql-wrapper-features-operations.md](tasks/t07-mssql-wrapper-features-operations.md))
+- [x] [f2ff900] `"ch05:t08"` — `#407`: Implement `MSSQLIntrospection` and `MSSQLSchemaEditor`, and wire `base.py` ([tasks/t08-mssql-introspection-and-schema.md](tasks/t08-mssql-introspection-and-schema.md); `depends_on: ["ch05:t07"]`)
+- [x] [f2ff900] `"ch05:t09"` — `#407`: Implement `mssql/compiler.py` (`ORDER BY (SELECT NULL)` pagination fallback, `OUTPUT INSERTED`, `SET IDENTITY_INSERT`) and wire `compiler_module` ([tasks/t09-mssql-tsql-compiler.md](tasks/t09-mssql-tsql-compiler.md); `depends_on: ["ch05:t08"]`)
+- [x] [f2ff900] `"ch05:t10"` — `#402`, `#404`, `#406`, `#407`: Allow all backends in `VertebraPlugin` (`plugin.py`) and sync `test_plugin.py` and `test_orm.py` ([tasks/t10-plugin-allowlist-and-django-suite-sync.md](tasks/t10-plugin-allowlist-and-django-suite-sync.md); `depends_on: ["ch05:t02", "ch05:t04", "ch05:t06", "ch05:t09"]`)
 
 ### Chapter Verification Checkpoint
 
@@ -174,4 +174,4 @@ After completing `ch05:t01`–`ch05:t10`, run quiet Ruff (`ruff check`, `ruff fo
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Chapter `ch05-django-backends` is planned (`status: draft`, `state: planned`, `planning_status: complete`, `planning_quality: standard`, `plan_revision: 2`) with 10 task worksheets (`ch05:t01`–`ch05:t10`). Step 1 runs `ch05:t01`, `ch05:t03`, `ch05:t05`, and `ch05:t07` in parallel; Step 2 runs `ch05:t02`, `ch05:t04`, `ch05:t06`, and `ch05:t08` in parallel; Step 3 runs `ch05:t09`; Step 4 runs `ch05:t10`.
+Chapter `ch05-django-backends` is implemented (`status: implemented`, `state: completed`, `planning_status: complete`, `plan_revision: 2`, `plan_commit: "64b3c27"`). All 10 task worksheets (`ch05:t01`–`ch05:t10`) covering `#402`, `#404`, `#406`, and `#407` are complete, independently reviewed, and verified locally.

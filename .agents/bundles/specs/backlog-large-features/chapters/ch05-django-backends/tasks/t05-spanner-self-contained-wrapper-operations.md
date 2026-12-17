@@ -6,7 +6,7 @@ title: "Issue #406: Make Spanner DatabaseWrapper self-contained with dual-dialec
 description: "Remove django-google-spanner dependency from spanner/base.py, export DatabaseWrapper in spanner/__init__.py, add Spangres $1 and GoogleSQL @p0 cursor translation, and implement SpannerFeatures, Client, Validation, Creation, and Operations."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f2ff9008b
 sources:
   - id: django-spanner-base
     resource: "repo:src/py/vertebra/extensions/django/db/backends/spanner/base.py::DatabaseWrapper"
@@ -109,9 +109,9 @@ uv run --no-sync ruff check src/py/vertebra/extensions/django/db/backends/spanne
 
 ## Acceptance Criteria
 
-- [ ] `SpannerDatabaseWrapper` initializes and connects without `django-google-spanner` installed.
-- [ ] `SpannerOperations`, `SpannerFeatures`, and `SpannerCursorWrapper` support both GoogleSQL and Spangres dialects.
-- [ ] `test_spanner_backend.py`, `ruff`, and `mypy` pass offline with zero errors.
+- [x] `SpannerDatabaseWrapper` initializes and connects without `django-google-spanner` installed.
+- [x] `SpannerOperations`, `SpannerFeatures`, and `SpannerCursorWrapper` support both GoogleSQL and Spangres dialects.
+- [x] `test_spanner_backend.py`, `ruff`, and `mypy` pass offline with zero errors.
 
 ## Notes & Discoveries
 

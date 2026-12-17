@@ -6,7 +6,7 @@ title: "Issue #407: Implement MSSQLIntrospection and MSSQLSchemaEditor"
 description: "Add MSSQLIntrospection over INFORMATION_SCHEMA and sys.* catalogs plus MSSQLSchemaEditor with T-SQL IDENTITY, ALTER COLUMN, sp_rename, and default-constraint cleanup, wire onto mssql.base.DatabaseWrapper, and extend tests."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f2ff9008b
 sources:
   - id: mssql-config
     resource: "repo:src/py/vertebra/db/adapters/mssql/config.py::MSSQLConfig"
@@ -103,9 +103,9 @@ uv run --no-sync ruff check src/py/vertebra/extensions/django/db/backends/mssql 
 
 ## Acceptance Criteria
 
-- [ ] `MSSQLIntrospection` and `MSSQLSchemaEditor` generate valid T-SQL DDL and inspect `INFORMATION_SCHEMA` / `sys.*` catalogs.
-- [ ] `DatabaseWrapper` wires `MSSQLIntrospection` and `MSSQLSchemaEditor`.
-- [ ] `test_mssql_backend.py`, `ruff`, and `mypy` pass offline with zero errors.
+- [x] `MSSQLIntrospection` and `MSSQLSchemaEditor` generate valid T-SQL DDL and inspect `INFORMATION_SCHEMA` / `sys.*` catalogs.
+- [x] `DatabaseWrapper` wires `MSSQLIntrospection` and `MSSQLSchemaEditor`.
+- [x] `test_mssql_backend.py`, `ruff`, and `mypy` pass offline with zero errors.
 
 ## Notes & Discoveries
 
