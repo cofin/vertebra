@@ -6,7 +6,7 @@ title: "Implement TTL-first and CLOCK-aware arena eviction in SharedCache (#419)
 description: "Replace FIFO arena wraparound in SharedCache with extent-aware allocation that reclaims expired arena entries first, selects unreferenced and soonest-expiring live victims via CLOCK, and keeps evictions accurate."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -31,7 +31,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cdb3f5bce
 sources:
   - id: cache-layout
     resource: "repo:src/rs/vertebra-core/src/broker/cache/layout.rs::ShmCacheHeader"
@@ -48,6 +48,8 @@ tags:
   - eviction
   - rust
   - issue-419
+completed_at: 2026-12-17T15:52:43Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -118,3 +120,5 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Packing `(alloc_seq << 32) | byte_off` into `ArenaEntry.ticket` preserves 128-byte `ShmCacheHeader` ABI layout and satisfies the existing `1 << 40` future-ticket test without adding per-slot pointers.
+- `test_shm_cache_arena_read_misses_after_lapped_writer_overwrites_published_payload` in `tests.rs` was updated to check `SharedCache::unpack_arena_ticket(stalled_ticket) == (1, 0)` and digest mismatch detection, removing the obsolete `stalled_ticket == 0` and monotonic cursor-wrapping `is_arena_entry_live` assertions.
+- `cargo fmt --all -- --check` failed on `src/rs/vertebra-core/src/shm.rs` due to concurrent edits from `ch02:t03`, and mutating `make lint` was not run to avoid colliding with `ch02:t03`; read-only `rustfmt --edition 2024 --check` on the four `broker/cache/` files, `cargo clippy -p vertebra-core --all-targets -- -D warnings`, and `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core broker::cache` all passed.

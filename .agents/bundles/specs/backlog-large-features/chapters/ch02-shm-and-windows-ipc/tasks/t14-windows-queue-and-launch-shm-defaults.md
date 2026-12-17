@@ -6,7 +6,7 @@ title: "Default QueueBackendSettings and multi-worker vtb run topology to shm on
 description: "Return 'shm' from _default_queue_backend_kind on win32, resolve 'shm' topology for workers > 1 on Windows in ServerLaunchEnv.to_environ, and verify cross-process SharedQueue and CLI env tests."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cdb3f5bce
 sources:
   - id: py-queues-base
     resource: "repo:src/py/vertebra/framework/queues/base.py::QueueBackendSettings"
@@ -44,6 +44,8 @@ tags:
   - cli
   - shm
   - issue-418
+completed_at: 2026-12-17T16:28:16Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -88,3 +90,8 @@ Scope boundaries:
 
 - `QueueBackendSettings` defaults to `"shm"` on `win32` and `ServerLaunchEnv` selects `"shm"` for multi-worker `vtb run` on Windows.
 - Ruff, Mypy, and targeted pytest suites pass.
+
+## Notes & Discoveries
+
+- Removed unused `import sys` in `src/py/vertebra/framework/queues/base.py` after simplifying `_default_queue_backend_kind()` to return `"shm"` across all platforms.
+- Verification ran on a Linux host; Windows-specific `win32`/`nt` code paths for `QueueBackendSettings()` and `ServerLaunchEnv.to_environ()` were exercised via `sys.platform` and `os.name` monkeypatching and remain unexecuted on native Windows pending CI.

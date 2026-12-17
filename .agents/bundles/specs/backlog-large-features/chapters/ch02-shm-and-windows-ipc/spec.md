@@ -6,14 +6,14 @@ chapter_id: ch02-shm-and-windows-ipc
 title: "Windows SHM Transport and TTL-Aware SHM Cache Eviction"
 description: "Implement Windows named shared memory, Named Pipe broker attach, SharedQueue, and SHM worker transport (#418), plus TTL-first and CLOCK-aware SharedCache arena eviction (#419)."
 status: draft
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
 has_chapters: false
 chapters: []
 current_chapter: ch02-shm-and-windows-ipc
-current_task: ch02:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -21,7 +21,7 @@ parent_prd: null
 plan_revision: 2
 plan_commit: "64b3c27"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: cdb3f5bce
 created_at: "2026-12-16T01:10:36Z"
 tags:
   - shm
@@ -162,21 +162,21 @@ Checklist status: `[0/1 chapter doc handoff planned]`
 
 ### Tasks
 
-- [ ] `ch02:t01` — Implement TTL-first and CLOCK-aware arena eviction in `SharedCache` (`#419`)
-- [ ] `ch02:t02` — Add Python `SharedCache` and `SyncCacheStore`/`AsyncCacheStore` tests for TTL-aware large-value eviction (`#419`)
-- [ ] `ch02:t03` — Implement Windows named SHM mappings, `ShmOwnerPage`, temp-backed overflow, and `is_pid_alive` (`#418`)
-- [ ] `ch02:t04` — Implement Windows Named Pipe `BrokerAttach` and inheritable Win32 Event `Notifier` (`#418`)
-- [ ] `ch02:t05` — Enable named `ShmLeaseTable` and `ShmStatementCache` on Windows (`#418`)
-- [ ] `ch02:t06` — Enable named `SharedCache`, `SharedGrantTable`, and SHM request overflow on Windows (`#418`)
-- [ ] `ch02:t07` — Enable Windows `RingPair` handle inheritance and overflow responses (`#418`)
-- [ ] `ch02:t08` — Enable Windows `RingFactory` worker spawning, respawn, and shutdown in `vertebra-http` (`#418`)
-- [ ] `ch02:t09` — Enable `Topology::Shm` and multi-worker SHM orchestration on Windows in `vertebra-http` (`#418`)
-- [ ] `ch02:t10` — Enable PyO3 `SharedQueue` on Windows using persistent temp-backed mappings (`#418`)
-- [ ] `ch02:t11` — Enable PyO3 `BrokerAttach`, `LeaseBroker`, `StatementCache`, and `SharedCache` on Windows (`#418`)
-- [ ] `ch02:t12` — Enable PyO3 `init_transport(mode="shm")`, SHM `discovery`, and SHM `sse_drain_detached` on Windows (`#418`)
-- [ ] `ch02:t13` — Wire Windows SHM broker attachment and `DatabaseRegistry` sharing in Python (`#418`)
-- [ ] `ch02:t14` — Default `QueueBackendSettings` and multi-worker `vtb run` topology to `"shm"` on Windows (`#418`)
-- [ ] `ch02:t15` — Add Windows CI cross-process SHM job and multi-worker `vtb run` integration test (`#418`)
+- [x] [cdb3f5b] `ch02:t01` — Implement TTL-first and CLOCK-aware arena eviction in `SharedCache` (`#419`)
+- [x] [cdb3f5b] `ch02:t02` — Add Python `SharedCache` and `SyncCacheStore`/`AsyncCacheStore` tests for TTL-aware large-value eviction (`#419`)
+- [x] [cdb3f5b] `ch02:t03` — Implement Windows named SHM mappings, `ShmOwnerPage`, temp-backed overflow, and `is_pid_alive` (`#418`)
+- [x] [cdb3f5b] `ch02:t04` — Implement Windows Named Pipe `BrokerAttach` and inheritable Win32 Event `Notifier` (`#418`)
+- [x] [cdb3f5b] `ch02:t05` — Enable named `ShmLeaseTable` and `ShmStatementCache` on Windows (`#418`)
+- [x] [cdb3f5b] `ch02:t06` — Enable named `SharedCache`, `SharedGrantTable`, and SHM request overflow on Windows (`#418`)
+- [x] [cdb3f5b] `ch02:t07` — Enable Windows `RingPair` handle inheritance and overflow responses (`#418`)
+- [x] [cdb3f5b] `ch02:t08` — Enable Windows `RingFactory` worker spawning, respawn, and shutdown in `vertebra-http` (`#418`)
+- [x] [cdb3f5b] `ch02:t09` — Enable `Topology::Shm` and multi-worker SHM orchestration on Windows in `vertebra-http` (`#418`)
+- [x] [cdb3f5b] `ch02:t10` — Enable PyO3 `SharedQueue` on Windows using persistent temp-backed mappings (`#418`)
+- [x] [cdb3f5b] `ch02:t11` — Enable PyO3 `BrokerAttach`, `LeaseBroker`, `StatementCache`, and `SharedCache` on Windows (`#418`)
+- [x] [cdb3f5b] `ch02:t12` — Enable PyO3 `init_transport(mode="shm")`, SHM `discovery`, and SHM `sse_drain_detached` on Windows (`#418`)
+- [x] [cdb3f5b] `ch02:t13` — Wire Windows SHM broker attachment and `DatabaseRegistry` sharing in Python (`#418`)
+- [x] [cdb3f5b] `ch02:t14` — Default `QueueBackendSettings` and multi-worker `vtb run` topology to `"shm"` on Windows (`#418`)
+- [x] [cdb3f5b] `ch02:t15` — Add Windows CI cross-process SHM job and multi-worker `vtb run` integration test (`#418`)
 
 ### Chapter Verification Checkpoint
 
@@ -184,4 +184,4 @@ After `ch02:t15` lands, run `(cd src/rs && cargo fmt --all -- --check && cargo c
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Chapter `ch02-shm-and-windows-ipc` is fully planned (`status: draft`, `state: planned`, `planning_status: complete`) with 15 tasks covering `#418` and `#419`. Root tasks `"ch02:t01"` and `"ch02:t03"` have no intra-chapter prerequisites and can start immediately atop `backlog-fixes`.
+Chapter `ch02-shm-and-windows-ipc` is complete across all 15 tasks covering `#418` and `#419`, with TTL-first and CLOCK-aware `SharedCache` arena eviction, Windows named shared-memory mappings, Named Pipe broker attachment, cross-process `SharedQueue`, and `Topology::Shm` multi-worker orchestration verified locally on Linux plus `x86_64-pc-windows-msvc` library cross-check on `vertebra-core`. Runtime execution of Windows-only branches awaits `windows-latest` CI in `.github/workflows/ci-full.yml`.

@@ -6,7 +6,7 @@ title: "Enable Windows RingPair handle inheritance and overflow responses (#418)
 description: "Expose region_handle on MpmcRing and SpscRing for Windows, generalize RingPairFds/from_inherited/from_env/to_env_vars for Windows handles and Event notifiers, and enable overflow response frames on Windows."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -33,7 +33,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cdb3f5bce
 sources:
   - id: core-mpmc
     resource: "repo:src/rs/vertebra-core/src/channel/mpmc.rs::MpmcRing::region_handle"
@@ -50,6 +50,8 @@ tags:
   - transport
   - ring-pair
   - issue-418
+completed_at: 2026-12-17T16:09:20Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -107,3 +109,6 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Encoding Windows `RawHandle` as decimal `usize` preserves the exact `VERTEBRA_*_FD` environment contract used by `RingFactory` and `init_transport(mode="shm")`.
+- Replaced `#[cfg(not(target_os = "linux"))]` with `#[cfg(all(unix, not(target_os = "linux")))]` on pipe `*_WRITE_FD` fields and branches so Windows uses only the 3 bidirectional Event handle env vars (`VERTEBRA_{REQ,RESP,CTRL}_NOTIFY_FD`).
+- `cargo check --manifest-path src/rs/Cargo.toml -p vertebra-core --target x86_64-pc-windows-msvc --no-default-features` passed on Linux; `--tests` for `x86_64-pc-windows-msvc` requires MSVC `lib.exe` for dev-dependencies (`alloca`, `aws-lc-sys`, `ring`), so Windows test compilation and runtime execution of Windows `RingPair` handle inheritance and `%TEMP%\vtb-rs-*` overflow framing await the `windows-latest` CI job (`ch02:t15`).
+- Workspace-wide `make lint` was skipped to avoid touching concurrent `ch02:t10`/`ch02:t11` files (`vertebra-py`, `_vertebra.pyi`); Rust formatting, `vertebra-core` Clippy, and `vertebra-core transport` tests passed.

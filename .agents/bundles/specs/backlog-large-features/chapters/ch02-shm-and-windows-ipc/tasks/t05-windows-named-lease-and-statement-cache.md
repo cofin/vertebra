@@ -6,7 +6,7 @@ title: "Enable named ShmLeaseTable and ShmStatementCache on Windows (#418)"
 description: "Remove Unix-only guards on map_shm_error, ShmLeaseTable named create/open/open_or_create constructors, and ShmStatementCache::open_or_create_named/unlink so named broker segments work on Windows."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cdb3f5bce
 sources:
   - id: broker-mod
     resource: "repo:src/rs/vertebra-core/src/broker/mod.rs::map_shm_error"
@@ -45,6 +45,8 @@ tags:
   - shm
   - rust
   - issue-418
+completed_at: 2026-12-17T16:00:28Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -87,3 +89,10 @@ Scope boundaries:
 
 - Named `ShmLeaseTable` and `ShmStatementCache` paths compile cleanly for `x86_64-pc-windows-msvc` and pass `broker::lease` tests.
 - `cargo fmt` and `cargo clippy` pass.
+
+## Notes & Discoveries
+
+- `ShmLeaseTable::region_handle` already returns `Option<crate::shm::ShmHandle>` (`RawHandle` on Windows, `RawFd` on Unix), so no signature change was required.
+- `test_publish_channel_evicting_ready_slot_unlinks_overflow_frame` in `src/rs/vertebra-core/src/broker/lease/tests.rs` remains `#[cfg(unix)]` because `crate::ipc::encode_shm_pubsub_channel_frame` overflow creation is still `#[cfg(unix)]` outside `ch02:t05` scope.
+- `cargo check --manifest-path src/rs/Cargo.toml -p vertebra-core --target x86_64-pc-windows-msvc --no-default-features` passes for the library target; `cargo check --tests` for `x86_64-pc-windows-msvc` fails on Linux in dev-dependencies (`alloca`/`aws-lc-sys` requiring `lib.exe`), and live Windows host execution of `broker::lease` tests remains unverified.
+- `make lint` (with `UV_CACHE_DIR=/tmp/uv-cache` due to sandbox read-only cache dir) passes TS (Biome + tsc), Python (Ruff + Mypy + Pyright + extras/metadata), and Rust (rustfmt + clippy), but fails at `stubtest` with 22 pre-existing runtime/stub mismatches on `_bigquery`, `_mssql`, `_duckdb`, `_oracle`, `_postgres`, and `_sqlite` because native Python extension `.so` binaries were not rebuilt (`make dev` not run).

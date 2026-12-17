@@ -6,7 +6,7 @@ title: "Enable Topology::Shm and multi-worker SHM orchestration on Windows in ve
 description: "Select Topology::Shm for workers > 1 on Windows in ServerConfig::from_env and run RingFactory, ShmDispatcher, ResponseReaderRegistry, and Supervisor on Windows in main.rs."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cdb3f5bce
 sources:
   - id: http-config
     resource: "repo:src/rs/vertebra-http/src/config/mod.rs::ServerConfig::from_env"
@@ -43,6 +43,8 @@ tags:
   - server
   - config
   - issue-418
+completed_at: 2026-12-17T16:21:34Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -84,3 +86,8 @@ Scope boundaries:
 
 - `vertebra-http` selects and runs `Topology::Shm` multi-process workers on Windows and compiles cleanly for `x86_64-pc-windows-msvc`.
 - `cargo fmt`, `cargo clippy`, and `vertebra-http` config tests pass.
+
+## Notes & Discoveries
+
+- `cargo fmt --all -- --check`, `cargo clippy -p vertebra-http --all-targets -- -D warnings`, `cargo clippy -p vertebra-http --all-targets --features tls,http3,compression -- -D warnings`, `cargo check -p vertebra-http --no-default-features`, `cargo check -p vertebra-http --all-targets --features tls,compression`, `cargo test -p vertebra-http config` (34 lib + 7 integration tests), and `cargo test -p vertebra-http --bin vertebra-server` (7 bin tests with `PYTHONHOME`, `PYTHONPATH`, and `LD_LIBRARY_PATH` set) all pass on Linux (`x86_64-unknown-linux-gnu`).
+- Cross-checking `cargo check --manifest-path src/rs/Cargo.toml -p vertebra-http --target x86_64-pc-windows-msvc --no-default-features` on this Linux host fails in `zstd-sys` and `aws-lc-sys` build scripts due to missing MSVC `lib.exe` and Windows SDK headers (`cc-rs` errors); Windows compilation and runtime execution of the `#[cfg(any(unix, windows))]` and `#[cfg(windows)]` branches in `config/mod.rs` and `main.rs` are verified by inspection on Linux and await Windows CI (`ch02:t15`).

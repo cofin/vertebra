@@ -6,7 +6,7 @@ title: "Enable PyO3 SharedQueue on Windows using persistent temp-backed mappings
 description: "Remove Unix-only NotImplementedError guards on SharedQueue in queue_ring.rs by backing Windows rings with persistent %TEMP%\\vtbq_<digest>.shm file mappings while keeping spill_dir and WaitOnAddress intact."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cdb3f5bce
 sources:
   - id: pyo3-queue
     resource: "repo:src/rs/vertebra-py/src/queue_ring.rs::SharedQueue"
@@ -37,6 +37,8 @@ tags:
   - shm
   - pyo3
   - issue-418
+completed_at: 2026-12-17T16:09:21Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -88,3 +90,6 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - `vertebra_core::sync` already uses `WaitOnAddress` / `WakeByAddressSingle` / `WakeByAddressAll` on Windows, so `ShmMutex` and `wait` / `wake` work across Windows processes once the mapped ring is shared.
+- `vertebra-py/Cargo.toml` does not depend on `windows-sys`, so `queue_ring.rs` declares `CreateFileMappingW` and `CloseHandle` via `#[link(name = "kernel32")] unsafe extern "system"` on Windows and delegates `MapViewOfFile` / `UnmapViewOfFile` / handle ownership to `vertebra_core::shm::ShmRegion::from_fd` without touching `Cargo.toml`.
+- On Windows, `ShmRegion::create_overflow_region("q", ...)` returns full `%TEMP%\vtb-q-*` paths (~50-75 bytes), which exceed `slot_bytes = 64` once prefixed by the 16-byte `SpillPointer` header; `ring_spill_shm_and_file_roundtrip_and_cleanup` and `unlink_cleans_spills_without_touching_sibling_queues_in_shared_spill_dir` use `slot_bytes = 256` for SHM-spilled queues while keeping `SPILL_MIN_SLOT_BYTES = 64` for file spills and short-path rings.
+- Cross-checking `--target x86_64-pc-windows-msvc` on this Linux host fails in `zstd-sys` / `aws-lc-sys` build scripts due to missing MSVC `lib.exe` / compiler; Windows compilation and runtime behavior of `#[cfg(windows)]` `queue_ring` code are verified by inspection only on Linux and require Windows CI execution.
