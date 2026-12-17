@@ -6,7 +6,7 @@ title: "Wire pgoutput v2 options through PostgresChangeConfig, AsyncPostgresChan
 description: "Add proto_version and streaming configuration fields to PostgresChangeConfig, forward them in AsyncPostgreSQLDriver._open_replication_stream, and verify v2 streaming commit and abort in Python replication tests."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: deeff846a
 sources:
   - id: pg-change-stream
     resource: "repo:src/py/vertebra/db/adapters/postgres/change_stream.py::AsyncPostgresChangeStreamSource"
@@ -43,6 +43,8 @@ tags:
   - pgoutput
   - change-stream
   - issue-400
+completed_at: 2026-12-17T19:34:31Z
+blocked_reason: null
 ---
 
 # Task ch03:t05 — Wire pgoutput v2 options through PostgresChangeConfig, AsyncPostgresChangeStreamSource, and driver.py (#400)

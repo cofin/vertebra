@@ -6,7 +6,7 @@ title: "Implement per-lease pinned transactions in MySQLBrokerBackend (#417)"
 description: "Pin mysql_async::Conn transactions per (pool_id, lease_slot) with lease_generation fencing, unleased autocommit isolation, and pool-close draining in vertebra-mysql."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -27,7 +27,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: deeff846a
 sources:
   - id: mysql-lib
     resource: "repo:src/rs/vertebra-mysql/src/lib.rs::MySQLBrokerBackend"
@@ -40,6 +40,8 @@ tags:
   - broker
   - transactions
   - issue-417
+completed_at: 2026-12-17T17:32:04Z
+blocked_reason: null
 ---
 
 # Task ch03:t10 — Implement per-lease pinned transactions in MySQLBrokerBackend (#417)
@@ -96,3 +98,4 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-mysql --test broker_pin
 ## Notes & Discoveries
 
 - `mysql_async::Conn` commits or rolls back before returning to its `Pool` on drop when clean; explicitly issuing `ROLLBACK` before dropping on eviction or `close_pool` guarantees zero leaked locks.
+- `make lint` passes TS (`biome`, `tsc`), Python (`ruff`, `mypy`, `pyright`, `check_extras`, `check_package_metadata`), and Rust (`cargo fmt`, `cargo clippy --workspace --all-targets`); global `stubtest` reports 22 pre-existing mismatches on unrelated stale `.venv` native extensions (`_bigquery`, `_mssql`, `_duckdb`, `_oracle`, `_postgres`, `_sqlite`), while `mypy.stubtest vertebra._mysql`, `make lint-rs`, `make review-check`, and `vertebra-mysql` unit/integration tests all pass.

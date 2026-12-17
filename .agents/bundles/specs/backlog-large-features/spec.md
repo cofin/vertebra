@@ -16,8 +16,8 @@ chapters:
   - ch05-django-backends
   - ch06-sqlspec-adapters
   - ch07-live-cloud-and-db-tests
-current_chapter: ch03-broker-and-change-streams
-current_task: ch03:t01
+current_chapter: ch04-sqlalchemy-dialects
+current_task: ch04:t01
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
@@ -214,9 +214,9 @@ Checklist status: `[0/4 document groups planned]`
 
 ### Chapters
 
-- [x] [cdb3f5b] `ch01-bundler-and-wasi` — Native Bundler Import Resolution and WASI 0.2 Linking (`#397`, `#398`)
-- [x] [cdb3f5b] `ch02-shm-and-windows-ipc` — Windows SHM Transport and TTL-Aware SHM Cache Eviction (`#418`, `#419`)
-- [ ] `ch03-broker-and-change-streams` — Postgres pgoutput v2, Change Streams, and Broker Capsules (`#400`, `#416`, `#417`)
+- [x] [deeff84] `ch01-bundler-and-wasi` — Native Bundler Import Resolution and WASI 0.2 Linking (`#397`, `#398`)
+- [x] [deeff84] `ch02-shm-and-windows-ipc` — Windows SHM Transport and TTL-Aware SHM Cache Eviction (`#418`, `#419`)
+- [x] [deeff84] `ch03-broker-and-change-streams` — Postgres pgoutput v2, Change Streams, and Broker Capsules (`#400`, `#416`, `#417`)
 - [ ] `ch04-sqlalchemy-dialects` — SQLAlchemy Dialects for DuckDB, BigQuery, Spanner, Db2, Sybase, and Databricks (`#401`, `#403`, `#405`, `#408`, `#410`, `#412`)
 - [ ] `ch05-django-backends` — Django Backends for DuckDB, BigQuery, Spanner, and SQL Server (`#402`, `#404`, `#406`, `#407`)
 - [ ] `ch06-sqlspec-adapters` — SQLSpec Adapters for Db2, Sybase, Databricks, and DataFusion (`#409`, `#411`, `#413`, `#414`)

@@ -6,7 +6,7 @@ Chapter catalog for [`backlog-large-features`](../spec.md). Organizes 23 open la
 | --- | --- | --- | --- | --- |
 | `ch01-bundler-and-wasi` | Native Bundler Import Resolution and WASI 0.2 Linking | — | complete | completed |
 | `ch02-shm-and-windows-ipc` | Windows SHM Transport and TTL-Aware SHM Cache Eviction | — | complete | completed |
-| `ch03-broker-and-change-streams` | Postgres pgoutput v2, Change Streams, and Broker Capsules | `ch02-shm-and-windows-ipc` | complete | planned |
+| `ch03-broker-and-change-streams` | Postgres pgoutput v2, Change Streams, and Broker Capsules | `ch02-shm-and-windows-ipc` | complete | completed |
 | `ch04-sqlalchemy-dialects` | SQLAlchemy Dialects for DuckDB, BigQuery, Spanner, Db2, Sybase, and Databricks | — | complete | planned |
 | `ch05-django-backends` | Django Backends for DuckDB, BigQuery, Spanner, and SQL Server | — | complete | planned |
 | `ch06-sqlspec-adapters` | SQLSpec Adapters for Db2, Sybase, Databricks, and DataFusion | `ch04-sqlalchemy-dialects` | complete | planned |

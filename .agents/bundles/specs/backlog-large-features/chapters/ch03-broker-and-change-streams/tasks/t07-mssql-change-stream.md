@@ -6,7 +6,7 @@ title: "Implement SyncMSSQLChangeStreamSource and AsyncMSSQLChangeStreamSource (
 description: "Add self-contained SQL Server Change Tracking SyncChangeSource and AsyncChangeSource implementations using CHANGETABLE(CHANGES ...) with version checkpoints and ChangeFeed spill."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: deeff846a
 sources:
   - id: db-capabilities
     resource: "repo:src/py/vertebra/db/driver/capabilities.py::AsyncChangeSource"
@@ -41,6 +41,8 @@ tags:
   - change-stream
   - cdc
   - issue-416
+completed_at: 2026-12-17T17:18:36Z
+blocked_reason: null
 ---
 
 # Task ch03:t07 — Implement SyncMSSQLChangeStreamSource and AsyncMSSQLChangeStreamSource (#416)
@@ -98,3 +100,5 @@ uv run --no-sync ruff check src/py/vertebra/db/adapters/mssql/change_stream.py s
 ## Notes & Discoveries
 
 - Binding `@P1` and `@P2` through `SyncMSSQLDriver`/`AsyncMSSQLDriver` matches SQL Server's native `@P` parameter convention.
+- `MSSQLCheckpointStore` defines synchronous `load`/`save` methods so both `SyncMSSQLChangeStreamSource` and `AsyncMSSQLChangeStreamSource` share `MemoryMSSQLCheckpointStore` and the unified `open_change_stream(..., checkpoint_store=...)` signature without requiring an event loop for sync callers.
+- Unit verification (`test_change_stream.py`, 19 passed) exercised sync/async driver stand-ins and in-memory `SyncObjectStore("memory://")`; live SQL Server Change Tracking execution and full `make lint` / `make mssql-test` (two unrelated `test_cursor.py` failures due to unbuilt `AsyncMSSQLCursor.__aenter__` in `.venv`) are deferred to chapter verification.

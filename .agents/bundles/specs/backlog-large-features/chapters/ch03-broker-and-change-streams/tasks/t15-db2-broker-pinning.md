@@ -6,7 +6,7 @@ title: "Implement per-lease pinned transactions in Db2BrokerBackend (#417)"
 description: "Pin PooledDb2Connection instances per (pool_id, lease_slot) in Db2BrokerBackend across Begin, Execute, Savepoint, Rollback, and Commit with generation fencing."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -26,7 +26,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: deeff846a
 sources:
   - id: db2-broker
     resource: "repo:src/rs/vertebra-db2/src/broker.rs::Db2BrokerBackend"
@@ -39,6 +39,8 @@ tags:
   - broker
   - transactions
   - issue-417
+completed_at: 2026-12-17T17:49:07Z
+blocked_reason: null
 ---
 
 # Task ch03:t15 — Implement per-lease pinned transactions in Db2BrokerBackend (#417)
@@ -89,3 +91,6 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-db2 --test broker_pinni
 ## Notes & Discoveries
 
 - Calling `conn.return_to_pool().await` after `Commit`, `Rollback`, or stale eviction preserves `Db2PoolCore` borrowed-slot accounting.
+- `Db2BrokerBackend` keeps `Db2StatementRunner::run_statement_materializing_lobs` on both pinned and unpinned `Execute` paths so progressive LOB materialization (`drda_replay.rs`) remains intact.
+- Caveat: `db2_broker_live_conformance_pinned_transaction_atomicity` is gated on `VERTEBRA_CONFORMANCE_DB2_DSN` and was not exercised against a live Db2 server; offline DRDA loopback tests verify protocol behavior.
+- Caveat: full-workspace `make lint` failed on read-only `~/.cache/uv` in the sandbox (`_lint-fix` Ruff step); Rust checks (`cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` on `vertebra-db2`) and all `vertebra-db2` tests passed.

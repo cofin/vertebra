@@ -6,7 +6,7 @@ title: "Add stream_* record kinds to PostgresReplicationRecord and update _postg
 description: "Extend PostgresReplicationRecord.kind Literal and _REPLICATION_RECORD_KINDS in types.py and update AsyncPostgresClient.open_replication and AsyncPostgresReplication stubs in _postgres.pyi."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: deeff846a
 sources:
   - id: pg-types
     resource: "repo:src/py/vertebra/db/adapters/postgres/types.py::PostgresReplicationRecord"
@@ -41,6 +41,8 @@ tags:
   - pgoutput
   - stubs
   - issue-400
+completed_at: 2026-12-17T19:34:31Z
+blocked_reason: null
 ---
 
 # Task ch03:t04 — Add stream_* record kinds to PostgresReplicationRecord and update _postgres.pyi (#400)

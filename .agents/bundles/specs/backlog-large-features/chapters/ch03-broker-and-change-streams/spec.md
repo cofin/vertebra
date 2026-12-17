@@ -6,7 +6,7 @@ chapter_id: ch03-broker-and-change-streams
 title: "Postgres pgoutput v2, Change Streams, and Broker Capsules"
 description: "Implement PostgreSQL pgoutput protocol version 2 streaming transactions (#400), adapter-owned change streams for MongoDB, MSSQL, Oracle, and MySQL (#416), and per-lease pinned transactions across all 7 non-Postgres broker capsules (#417)."
 status: draft
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch02-shm-and-windows-ipc
@@ -14,7 +14,7 @@ replan_trigger: null
 has_chapters: false
 chapters: []
 current_chapter: ch03-broker-and-change-streams
-current_task: ch03:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -22,7 +22,7 @@ parent_prd: null
 plan_revision: 2
 plan_commit: "64b3c27"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: deeff846a
 created_at: "2026-12-16T01:20:00Z"
 tags:
   - postgres
@@ -165,23 +165,23 @@ Checklist status: `[0/1 deferred to ch07]`
 
 ### Tasks
 
-- [ ] `"ch03:t01"` — Decode `pgoutput` v2 streaming frames and bounded streaming transaction state (`#400`, `tasks/t01-pgoutput-v2-decoder.md`)
-- [ ] `"ch03:t02"` — Negotiate `proto_version '2'` and `streaming 'on'` in `START_REPLICATION` and `ReplicationSession` (`#400`, `tasks/t02-pgoutput-v2-negotiation-and-session.md`)
-- [ ] `"ch03:t03"` — Expose `proto_version` and `streaming` on `ReplicationSupervisor`, `py_bridge.rs`, and `open_replication` (`#400`, `tasks/t03-pgoutput-v2-supervisor-and-bridge.md`)
-- [ ] `"ch03:t04"` — Add `stream_*` record kinds to `PostgresReplicationRecord` and update `_postgres.pyi` (`#400`, `tasks/t04-postgres-replication-types-and-stubs.md`)
-- [ ] `"ch03:t05"` — Wire `pgoutput` v2 options through `PostgresChangeConfig`, `AsyncPostgresChangeStreamSource`, and `driver.py` (`#400`, `tasks/t05-postgres-change-stream-v2-wiring.md`)
-- [ ] `"ch03:t06"` — Implement `SyncMongoDBChangeStreamSource` and `AsyncMongoDBChangeStreamSource` (`#416`, `tasks/t06-mongodb-change-stream.md`)
-- [ ] `"ch03:t07"` — Implement `SyncMSSQLChangeStreamSource` and `AsyncMSSQLChangeStreamSource` (`#416`, `tasks/t07-mssql-change-stream.md`)
-- [ ] `"ch03:t08"` — Implement `SyncOracleChangeStreamSource` and `AsyncOracleChangeStreamSource` (`#416`, `tasks/t08-oracle-change-stream.md`)
-- [ ] `"ch03:t09"` — Implement `SyncMySQLChangeStreamSource` and `AsyncMySQLChangeStreamSource` (`#416`, `tasks/t09-mysql-change-stream.md`)
-- [ ] `"ch03:t10"` — Implement per-lease pinned transactions in `MySQLBrokerBackend` (`#417`, `tasks/t10-mysql-broker-pinning.md`)
-- [ ] `"ch03:t11"` — Implement per-lease pinned transactions in `MssqlBrokerBackend` (`#417`, `tasks/t11-mssql-broker-pinning.md`)
-- [ ] `"ch03:t12"` — Implement per-lease pinned transactions in `OracleBrokerBackend` (`#417`, `tasks/t12-oracle-broker-pinning.md`)
-- [ ] `"ch03:t13"` — Implement per-lease pinned transactions in `DuckDBBrokerBackend` (`#417`, `tasks/t13-duckdb-broker-pinning.md`)
-- [ ] `"ch03:t14"` — Implement per-lease pinned transactions in `SqliteBrokerBackend` (`#417`, `tasks/t14-sqlite-broker-pinning.md`)
-- [ ] `"ch03:t15"` — Implement per-lease pinned transactions in `Db2BrokerBackend` (`#417`, `tasks/t15-db2-broker-pinning.md`)
-- [ ] `"ch03:t16"` — Implement per-lease pinned transactions in `SybaseBrokerBackend` (`#417`, `tasks/t16-sybase-broker-pinning.md`)
-- [ ] `"ch03:t17"` — Add Python multi-worker `pool_size > 1` broker isolation and lease-expiry rollback tests (`#417`, `tasks/t17-python-broker-pinning-tests.md`)
+- [x] [deeff84] `"ch03:t01"` — Decode `pgoutput` v2 streaming frames and bounded streaming transaction state (`#400`, `tasks/t01-pgoutput-v2-decoder.md`)
+- [x] [deeff84] `"ch03:t02"` — Negotiate `proto_version '2'` and `streaming 'on'` in `START_REPLICATION` and `ReplicationSession` (`#400`, `tasks/t02-pgoutput-v2-negotiation-and-session.md`)
+- [x] [deeff84] `"ch03:t03"` — Expose `proto_version` and `streaming` on `ReplicationSupervisor`, `py_bridge.rs`, and `open_replication` (`#400`, `tasks/t03-pgoutput-v2-supervisor-and-bridge.md`)
+- [x] [deeff84] `"ch03:t04"` — Add `stream_*` record kinds to `PostgresReplicationRecord` and update `_postgres.pyi` (`#400`, `tasks/t04-postgres-replication-types-and-stubs.md`)
+- [x] [deeff84] `"ch03:t05"` — Wire `pgoutput` v2 options through `PostgresChangeConfig`, `AsyncPostgresChangeStreamSource`, and `driver.py` (`#400`, `tasks/t05-postgres-change-stream-v2-wiring.md`)
+- [x] [deeff84] `"ch03:t06"` — Implement `SyncMongoDBChangeStreamSource` and `AsyncMongoDBChangeStreamSource` (`#416`, `tasks/t06-mongodb-change-stream.md`)
+- [x] [deeff84] `"ch03:t07"` — Implement `SyncMSSQLChangeStreamSource` and `AsyncMSSQLChangeStreamSource` (`#416`, `tasks/t07-mssql-change-stream.md`)
+- [x] [deeff84] `"ch03:t08"` — Implement `SyncOracleChangeStreamSource` and `AsyncOracleChangeStreamSource` (`#416`, `tasks/t08-oracle-change-stream.md`)
+- [x] [deeff84] `"ch03:t09"` — Implement `SyncMySQLChangeStreamSource` and `AsyncMySQLChangeStreamSource` (`#416`, `tasks/t09-mysql-change-stream.md`)
+- [x] [deeff84] `"ch03:t10"` — Implement per-lease pinned transactions in `MySQLBrokerBackend` (`#417`, `tasks/t10-mysql-broker-pinning.md`)
+- [x] [deeff84] `"ch03:t11"` — Implement per-lease pinned transactions in `MssqlBrokerBackend` (`#417`, `tasks/t11-mssql-broker-pinning.md`)
+- [x] [deeff84] `"ch03:t12"` — Implement per-lease pinned transactions in `OracleBrokerBackend` (`#417`, `tasks/t12-oracle-broker-pinning.md`)
+- [x] [deeff84] `"ch03:t13"` — Implement per-lease pinned transactions in `DuckDBBrokerBackend` (`#417`, `tasks/t13-duckdb-broker-pinning.md`)
+- [x] [deeff84] `"ch03:t14"` — Implement per-lease pinned transactions in `SqliteBrokerBackend` (`#417`, `tasks/t14-sqlite-broker-pinning.md`)
+- [x] [deeff84] `"ch03:t15"` — Implement per-lease pinned transactions in `Db2BrokerBackend` (`#417`, `tasks/t15-db2-broker-pinning.md`)
+- [x] [deeff84] `"ch03:t16"` — Implement per-lease pinned transactions in `SybaseBrokerBackend` (`#417`, `tasks/t16-sybase-broker-pinning.md`)
+- [x] [deeff84] `"ch03:t17"` — Add Python multi-worker `pool_size > 1` broker isolation and lease-expiry rollback tests (`#417`, `tasks/t17-python-broker-pinning-tests.md`)
 
 ### Chapter Verification Checkpoint
 
@@ -189,4 +189,4 @@ After `ch03:t17` lands, rebuild touched PyO3 extensions via `make dev`, run Ruff
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Chapter `ch03-broker-and-change-streams` is fully planned (`status: draft`, `state: planned`, `planning_status: complete`, `plan_revision: 2`) with 17 worksheets (`"ch03:t01"` through `"ch03:t17"`) covering `#400`, `#416`, and `#417`. Ready entry tasks are `"ch03:t01"`, `"ch03:t06"`–`"ch03:t09"`, and `"ch03:t10"`–`"ch03:t16"`, each owning separate source and test files.
+Chapter `ch03-broker-and-change-streams` is complete across all 17 tasks (`ch03:t01` through `ch03:t17`) covering `#400`, `#416`, and `#417`, delivering opt-in PostgreSQL `pgoutput` protocol version `2` streaming transactions, adapter-owned sync and async change streams for MongoDB, MSSQL, Oracle, and MySQL, and per-`(pool_id, lease_slot)` pinned transactions with `lease_generation` fencing across all 7 non-PostgreSQL broker capsules.

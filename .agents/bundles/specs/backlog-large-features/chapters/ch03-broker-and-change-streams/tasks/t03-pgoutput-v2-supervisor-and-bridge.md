@@ -6,7 +6,7 @@ title: "Expose proto_version and streaming on ReplicationSupervisor, py_bridge.r
 description: "Propagate ReplicationProtocolOptions across supervisor reconnects, serialize StreamStart/StreamStop/StreamCommit/StreamAbort to Python, and add proto_version and streaming kwargs on AsyncPostgresClient.open_replication."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: deeff846a
 sources:
   - id: pg-supervisor
     resource: "repo:src/rs/vertebra-postgres/src/replication/supervisor.rs::ReplicationSupervisor"
@@ -45,6 +45,8 @@ tags:
   - pgoutput
   - pyo3
   - issue-400
+completed_at: 2026-12-17T19:34:31Z
+blocked_reason: null
 ---
 
 # Task ch03:t03 — Expose proto_version and streaming on ReplicationSupervisor, py_bridge.rs, and open_replication (#400)

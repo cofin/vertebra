@@ -6,7 +6,7 @@ title: "Implement SyncMySQLChangeStreamSource and AsyncMySQLChangeStreamSource (
 description: "Add self-contained MySQL and MariaDB binary-log SyncChangeSource and AsyncChangeSource implementations with (log_file, pos) checkpoints and ChangeFeed spill."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: deeff846a
 sources:
   - id: db-capabilities
     resource: "repo:src/py/vertebra/db/driver/capabilities.py::AsyncChangeSource"
@@ -41,6 +41,8 @@ tags:
   - change-stream
   - cdc
   - issue-416
+completed_at: 2026-12-17T17:26:04Z
+blocked_reason: null
 ---
 
 # Task ch03:t09 — Implement SyncMySQLChangeStreamSource and AsyncMySQLChangeStreamSource (#416)
@@ -98,3 +100,5 @@ uv run --no-sync ruff check src/py/vertebra/db/adapters/mysql/change_stream.py s
 ## Notes & Discoveries
 
 - Falling back from `SHOW BINARY LOG STATUS` (MySQL 8.4+) to `SHOW MASTER STATUS` supports both modern MySQL and MariaDB servers cleanly.
+- Implemented `MySQLChangeConfig` with a `stream_key: str = "mysql:binlog"` default (plus `MySQLCheckpointConflictError` in `change_stream.py`) so checkpoints remain stable across binlog file rotations while keeping `MySQLChangeConfig()` zero-arg constructible.
+- Unit tests in `test_change_stream.py` exercise protocol conformance, `SHOW BINARY LOG STATUS` / `SHOW MASTER STATUS` fallback, `SHOW BINLOG EVENTS` mapping, `Rotate` transitions, CAS checkpoints, `ObjectStore` spill, and `SyncMySQLDriver`/`AsyncMySQLDriver.open_change_stream` against stand-in drivers/clients; live MySQL/MariaDB binlog verification is deferred to `ch07-live-cloud-and-db-tests`.
