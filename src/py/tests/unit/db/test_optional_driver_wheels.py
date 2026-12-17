@@ -648,7 +648,20 @@ _DEFAULT_SERVER_ENTRY_POINTS = (
 )
 
 
-def _base_core_wheel_entries(*, metadata: bytes) -> dict[str, bytes]:
+_DEFAULT_CORE_ENTRY_POINTS = (
+    "[console_scripts]\n"
+    "vtb = vertebra:main_cli\n\n"
+    "[sqlalchemy.dialects]\n"
+    "postgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n"
+)
+
+
+def _base_core_wheel_entries(
+    *,
+    metadata: bytes,
+    include_entry_points: bool = True,
+    entry_points_text: str = _DEFAULT_CORE_ENTRY_POINTS,
+) -> dict[str, bytes]:
     entries: dict[str, bytes] = {
         "vertebra/__init__.py": b"",
         "vertebra/_vertebra.pyi": b"",
@@ -657,27 +670,38 @@ def _base_core_wheel_entries(*, metadata: bytes) -> dict[str, bytes]:
     }
     for rel_path in _CORE_EXTENSION_FILES:
         entries[rel_path] = b""
+    if include_entry_points:
+        entries["vertebra_core-0.12.0.dist-info/entry_points.txt"] = entry_points_text.encode("utf-8")
     return entries
 
 
 @pytest.mark.parametrize(
-    ("leaked_entry", "extra_requires", "omit_core_entry", "entry_points_text", "expected_match"),
+    (
+        "leaked_entry",
+        "extra_requires",
+        "omit_core_entry",
+        "include_entry_points",
+        "entry_points_text",
+        "expected_match",
+    ),
     [
-        ("vertebra/framework/app.py", (), None, None, "leaked server/framework entries"),
-        ("vertebra/server/app.py", (), None, None, "leaked server/framework entries"),
-        ("vertebra/cli/run.py", (), None, None, "leaked server/framework entries"),
-        ("vertebra/__main__.py", (), None, None, "leaked server/framework entries"),
-        ("vertebra/server/_js/bundle/index.js", (), None, None, "leaked server/framework entries"),
-        ("vertebra/extensions/litestar/__init__.py", (), None, None, "leaked server/framework entries"),
-        ("vertebra/extensions/broker/plugin.py", (), None, None, "leaked server/framework entries"),
-        ("vertebra/extensions/sqlspec/native.py", (), None, None, "leaked server/framework entries"),
-        ("vertebra/extensions/sqlalchemy/store.py", (), None, None, "leaked server/framework entries"),
-        ("vertebra/extensions/alchemy/native.py", (), None, None, "leaked server/framework entries"),
-        (None, (), "vertebra/extensions/broker/__init__.py", None, "missing required core extension files"),
+        ("vertebra/framework/app.py", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/server/app.py", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/cli/run.py", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/__main__.py", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/server/_js/bundle/index.js", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/extensions/litestar/__init__.py", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/extensions/broker/plugin.py", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/extensions/sqlspec/native.py", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/extensions/sqlalchemy/store.py", (), None, True, None, "leaked server/framework entries"),
+        ("vertebra/extensions/alchemy/native.py", (), None, True, None, "leaked server/framework entries"),
+        (None, (), "vertebra/extensions/broker/__init__.py", True, None, "missing required core extension files"),
+        (None, (), None, False, None, "missing entry_points.txt"),
         (
             None,
             (),
             None,
+            True,
             "[console_scripts]\nvtb = vertebra:main_cli\n\n"
             "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n\n"
             "[vertebra.agent.host_adapters]\nlitestar = vertebra.extensions.litestar.agent:on_litestar_app_init\n",
@@ -687,6 +711,7 @@ def _base_core_wheel_entries(*, metadata: bytes) -> dict[str, bytes]:
             None,
             (),
             None,
+            True,
             "[console_scripts]\nvtb = vertebra:main_cli\n\n"
             "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n\n"
             "[vertebra.cli.litestar]\nrun = vertebra.cli.litestar:build_litestar_run_command\n",
@@ -696,12 +721,13 @@ def _base_core_wheel_entries(*, metadata: bytes) -> dict[str, bytes]:
             None,
             (),
             None,
+            True,
             "[console_scripts]\nvtb = vertebra:main_cli\n\n"
             "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n\n"
             "[vertebra.server.lifespan_hooks]\nlitestar = vertebra.extensions.litestar.plugin:enter_litestar_server_lifespan\n",
             "leaked server entry-point groups",
         ),
-        (None, ("pyyaml>=6.0",), None, None, "must require only anyio and msgspec"),
+        (None, ("pyyaml>=6.0",), None, True, None, "must require only anyio and msgspec"),
     ],
 )
 def test_verify_slim_core_wheel_accepts_lean_core_and_rejects_leaks(
@@ -709,6 +735,7 @@ def test_verify_slim_core_wheel_accepts_lean_core_and_rejects_leaks(
     leaked_entry: str | None,
     extra_requires: tuple[str, ...],
     omit_core_entry: str | None,
+    include_entry_points: bool,
     entry_points_text: str | None,
     expected_match: str,
 ) -> None:
@@ -722,12 +749,6 @@ def test_verify_slim_core_wheel_accepts_lean_core_and_rejects_leaks(
         b"Requires-Dist: pyyaml>=6.0 ; extra == 'cli'\n"
     )
     clean_entries = _base_core_wheel_entries(metadata=clean_meta)
-    clean_entries["vertebra_core-0.12.0.dist-info/entry_points.txt"] = (
-        b"[console_scripts]\n"
-        b"vtb = vertebra:main_cli\n\n"
-        b"[sqlalchemy.dialects]\n"
-        b"postgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n"
-    )
     clean_core = _write_wheel_archive(
         tmp_path / "vertebra_core-0.12.0-cp312-cp312-linux_x86_64.whl",
         clean_entries,
@@ -741,13 +762,15 @@ def test_verify_slim_core_wheel_accepts_lean_core_and_rejects_leaks(
         "Requires-Dist: anyio>=4.0\n"
         "Requires-Dist: msgspec>=0.23.0\n" + "".join(f"Requires-Dist: {dep}\n" for dep in extra_requires)
     ).encode("utf-8")
-    bad_entries = _base_core_wheel_entries(metadata=bad_meta)
+    bad_entries = _base_core_wheel_entries(
+        metadata=bad_meta,
+        include_entry_points=include_entry_points,
+        entry_points_text=entry_points_text if entry_points_text is not None else _DEFAULT_CORE_ENTRY_POINTS,
+    )
     if omit_core_entry is not None:
         bad_entries.pop(omit_core_entry, None)
     if leaked_entry is not None:
         bad_entries[leaked_entry] = b""
-    if entry_points_text is not None:
-        bad_entries["vertebra_core-0.12.0.dist-info/entry_points.txt"] = entry_points_text.encode("utf-8")
     bad_core = _write_wheel_archive(tmp_path / "vertebra_core-bad.whl", bad_entries)
     with pytest.raises(RuntimeError, match=expected_match):
         verify_slim_core_wheel(bad_core)

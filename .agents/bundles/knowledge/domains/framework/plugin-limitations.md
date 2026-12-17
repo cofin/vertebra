@@ -15,7 +15,7 @@ generated:
 verified:
   - by: agent:bb-executor
     at: "2026-12-17T01:50:00Z"
-    commit: 6204fb107
+    commit: 5adf4c459
   - by: agent:flow-docs
     at: '2026-12-13T15:48:03Z'
     commit: 30416beb

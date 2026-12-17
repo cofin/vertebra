@@ -2,11 +2,11 @@
 type: Gotcha
 title: Native Dispatch Guard and Exception Handling Limitations
 description: Open caveats in precompiled guard bindings, before_send coverage, and exception policy routing inside native request dispatch.
-status: draft
+status: stable
 verified:
 - by: agent:bb-executor
-  at: "2026-12-17T01:45:00Z"
-  commit: 468b320
+  at: "2026-12-17T06:00:00Z"
+  commit: 5adf4c459
 - by: agent:coordinator
   at: "2026-12-08T02:15:00Z"
   commit: 8be11953

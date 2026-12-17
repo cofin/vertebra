@@ -33,10 +33,10 @@ sources:
     title: SyncBrokerPool and AsyncBrokerPool SQLAlchemy Pool implementations
   - id: src-extensions-sqlalchemy-duckdb
     resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/duckdb.py
-    title: DuckDB dialect requiring duckdb_engine via sqlalchemy-duckdb extra
+    title: DuckDB dialect requiring duckdb-engine alongside vertebra-core[duckdb]
   - id: src-extensions-sqlalchemy-bigquery
     resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/bigquery.py
-    title: BigQuery dialect requiring sqlalchemy_bigquery via sqlalchemy-gcp extra
+    title: BigQuery dialect requiring sqlalchemy-bigquery alongside vertebra-core[bigquery]
   - id: src-extensions-sqlalchemy-spanner
     resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/spanner.py
     title: Spanner and Spangres dialects and disabled two-phase commit

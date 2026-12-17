@@ -159,23 +159,25 @@ def verify_slim_core_wheel(wheel_path: Path) -> None:
         raise RuntimeError(msg)
 
     entry_point_groups = _read_entry_point_groups(wheel_path)
-    if entry_point_groups is not None:
-        forbidden_groups = sorted(
-            group
-            for group in entry_point_groups
-            if group in _CORE_FORBIDDEN_ENTRY_POINT_GROUPS or group.startswith("vertebra.cli.")
-        )
-        if forbidden_groups:
-            msg = f"Core wheel {wheel_path.name} leaked server entry-point groups: {forbidden_groups}"
-            raise RuntimeError(msg)
-        unexpected_groups = sorted(entry_point_groups - _CORE_ALLOWED_ENTRY_POINT_GROUPS)
-        if unexpected_groups:
-            msg = f"Core wheel {wheel_path.name} has unexpected entry-point groups: {unexpected_groups}"
-            raise RuntimeError(msg)
-        missing_groups = sorted(_CORE_ALLOWED_ENTRY_POINT_GROUPS - entry_point_groups)
-        if missing_groups:
-            msg = f"Core wheel {wheel_path.name} is missing core entry-point groups: {missing_groups}"
-            raise RuntimeError(msg)
+    if entry_point_groups is None:
+        msg = f"Core wheel {wheel_path.name} is missing entry_points.txt"
+        raise RuntimeError(msg)
+    forbidden_groups = sorted(
+        group
+        for group in entry_point_groups
+        if group in _CORE_FORBIDDEN_ENTRY_POINT_GROUPS or group.startswith("vertebra.cli.")
+    )
+    if forbidden_groups:
+        msg = f"Core wheel {wheel_path.name} leaked server entry-point groups: {forbidden_groups}"
+        raise RuntimeError(msg)
+    unexpected_groups = sorted(entry_point_groups - _CORE_ALLOWED_ENTRY_POINT_GROUPS)
+    if unexpected_groups:
+        msg = f"Core wheel {wheel_path.name} has unexpected entry-point groups: {unexpected_groups}"
+        raise RuntimeError(msg)
+    missing_groups = sorted(_CORE_ALLOWED_ENTRY_POINT_GROUPS - entry_point_groups)
+    if missing_groups:
+        msg = f"Core wheel {wheel_path.name} is missing core entry-point groups: {missing_groups}"
+        raise RuntimeError(msg)
 
     _, requires = _read_wheel_metadata(wheel_path)
     non_extra, raw_non_extra = _split_requires_dist(requires)
