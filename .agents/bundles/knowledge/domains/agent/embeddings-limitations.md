@@ -14,6 +14,9 @@ generated:
   by: flow/0.28.0
   at: "2026-11-12T01:15:00Z"
 verified:
+- by: agent:executor
+  at: "2026-12-17T01:45:00Z"
+  commit: 6204fb107
 - by: agent:flow-executor
   at: "2026-11-17T05:50:00Z"
   commit: 5a833832
@@ -27,6 +30,9 @@ sources:
 - id: core-gcp-identity
   resource: repo:src/rs/vertebra-core/src/gcp_identity.rs
   title: Audience-scoped GCP OIDC ID token cache and credential paths
+- id: gcp-wif-source
+  resource: repo:src/rs/vertebra-core/src/gcp_auth/source.rs::parse_external_account_json
+  title: Google Cloud external_account workload identity federation parser and source limits
 - id: google-embedder
   resource: repo:src/py/vertebra/embeddings/_google.py
   title: VertexEmbedder REST and GeminiEmbedder gRPC embedders
@@ -48,7 +54,7 @@ sources:
 
 <!-- truth: start -->
 - **`authorized_user` ADC OIDC audience boundary**: Google's OAuth token endpoint rejects custom `audience` targets on `authorized_user` refresh-token exchanges and returns an `id_token` whose `aud` claim equals the credential's own `client_id`. Callers targeting Cloud Run service URLs pass `target_service_account` for IAM Credentials `generateIdToken` impersonation, or add the `authorized_user` `client_id` to an IAP backend's `programmaticClients` allowlist [^core-gcp-identity].
-- **Workload Identity Federation (`external_account`)**: `external_account` credential files are outside the supported credential sources for `SyncGcpTokenCache` and `SyncGcpIdTokenCache` and raise `GoogleCloudAuthError` (`GCP_AUTH_CONFIG_INVALID`) [^core-gcp-identity].
+- **Workload Identity Federation (`external_account`)**: `parse_external_account_json` (`src/rs/vertebra-core/src/gcp_auth/source.rs`) supports `external_account` credentials across `SyncGcpTokenCache`, `AsyncGcpTokenCache`, `SyncGcpIdTokenCache`, and `AsyncGcpIdTokenCache` for `file`, `url`, `certificate` (X.509 mTLS), and AWS (`environment_id` `aws1`) STS subject-token sources [^gcp-wif-source] [^core-gcp-identity]. `executable` credential sources are rejected for security reasons (raising `ValueError` during cache construction), non-loopback `token_url` and `service_account_impersonation_url` endpoints require `https://`, and OIDC ID token minting requires `service_account_impersonation_url` (`:generateAccessToken`) or `target_service_account` impersonation [^gcp-wif-source] [^core-gcp-identity].
 - **Inbound JWKS verification placement**: `SyncGcpIdTokenCache`, `AsyncGcpIdTokenCache`, and `RemoteEmbedder(id_token_cache=...)` mint and attach outbound `Authorization: Bearer` ID tokens. For inbound HTTP requests served through `vertebra-http`, `JwksVerifier` (`src/rs/vertebra-http/src/jwks.rs`) verifies Bearer JWKS tokens natively at the Rust ingress before Python worker dispatch, stripping client-supplied claims headers and injecting verified claims headers [^rust-jwks-ingress]; Python-side [`JWKSVerifier`](../../../../../src/py/vertebra/framework/security/jwt.py)[^jwks-verifier] remains used for gRPC (`GrpcServiceRegistry(jwks_verifier=...)`), framework-level guards, and revocation/in-process ASGI fallback when Rust ingress JWKS offload is not configured [^remote-embedder] [^jwks-verifier] [^rust-jwks-ingress].
 - **Oracle pushdown without explicit `token_cache`**: `OracleEmbeddingPushdown(..., token_cache=None)` omits OAuth token injection and requires DBA-configured database credentials such as `DBMS_VECTOR_CHAIN` credential objects [^oracle-embeddings].
 - **Loopback CI verification**: Unit suites validate Vertex REST, Gemini multimodal gRPC protobuf frames, and OIDC token exchanges against in-process loopback HTTP/2 mock servers rather than live Google Cloud endpoints [^google-embedder].
@@ -62,3 +68,4 @@ Current embedder architecture is documented in [Shared-Memory Vector Slabs, Zero
 [^jwks-verifier]: `src/py/vertebra/framework/security/jwt.py::JWKSVerifier` — Inbound HTTP and gRPC JWKS JWT verification with key rotation.
 [^rust-jwks-ingress]: `src/rs/vertebra-http/src/jwks.rs::JwksVerifier` — Native Rust HTTP ingress Bearer JWKS verification and claims injection.
 [^oracle-embeddings]: `src/py/vertebra/db/adapters/oracle/embeddings.py` — `OracleEmbeddingPushdown` optional `token_cache` and DBA credential boundary.
+[^gcp-wif-source]: `src/rs/vertebra-core/src/gcp_auth/source.rs::parse_external_account_json` — Google Cloud `external_account` workload identity federation parser and source limits.

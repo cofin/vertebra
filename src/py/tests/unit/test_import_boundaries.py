@@ -8,12 +8,13 @@ Covers:
 - Valkey queue backend isolation from ``vertebra.framework.queues.backends.redis``
 - directory-private underscore module and package isolation
 - top-level package layer ordering and neutral ``server`` boundary
+- core-wheel extension static AST and runtime subprocess isolation boundaries
 """
 
 import ast
 import subprocess
 import sys
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from pathlib import Path
 
 import pytest
@@ -77,6 +78,97 @@ _NEUTRAL_SERVER_PREFIXES: tuple[str, ...] = (
     "vertebra.server.gil_audit",
 )
 _UPWARD_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
+_SERVER_ONLY_EXTENSION_SUBPACKAGES: frozenset[str] = frozenset(
+    {"apex", "django", "fastapi", "flask", "grpc", "litestar", "starlette", "web"}
+)
+_SERVER_ONLY_EXTENSION_MODULES: frozenset[str] = frozenset(
+    {
+        "alchemy/native.py",
+        "alchemy/providers.py",
+        "alchemy/exceptions.py",
+        "sqlspec/native.py",
+        "sqlspec/store.py",
+        "sqlalchemy/store.py",
+        "broker/plugin.py",
+    }
+)
+_CORE_FORBIDDEN_TARGET_PREFIXES: tuple[str, ...] = (
+    "vertebra.framework",
+    "vertebra.server",
+    "vertebra.cli",
+    "vertebra.supervisor",
+    "vertebra.agent",
+    "vertebra.build",
+    "vertebra.testing",
+)
+_SERVER_ONLY_EXTENSION_PREFIXES: tuple[str, ...] = tuple(
+    sorted(
+        {
+            *(f"vertebra.extensions.{subpkg}" for subpkg in _SERVER_ONLY_EXTENSION_SUBPACKAGES),
+            *(
+                f"vertebra.extensions.{module_path.removesuffix('.py').replace('/', '.')}"
+                for module_path in _SERVER_ONLY_EXTENSION_MODULES
+            ),
+        }
+    )
+)
+_CORE_ISOLATION_CASES: tuple[tuple[str, str], ...] = (
+    (
+        "sqlalchemy-postgresql-dialect",
+        (
+            "import sqlalchemy\n"
+            "engine = sqlalchemy.create_engine('postgresql+vertebra://user:pass@localhost/db')\n"
+            "assert type(engine.dialect).__name__ == 'SyncPostgreSQLDialect'\n"
+            "dialect_cls = sqlalchemy.dialects.registry.load('postgresql.vertebra')\n"
+            "assert dialect_cls.__name__ == 'SyncPostgreSQLDialect'\n"
+        ),
+    ),
+    (
+        "sqlspec-postgres",
+        (
+            "import importlib\n"
+            "mod = importlib.import_module('vertebra.extensions.sqlspec.adapters.postgres')\n"
+            "assert mod.PostgresSyncConfig is not None\n"
+            "assert mod.PostgresAsyncConfig is not None\n"
+        ),
+    ),
+    (
+        "sqlspec-sqlite",
+        (
+            "import importlib\n"
+            "mod = importlib.import_module('vertebra.extensions.sqlspec.adapters.sqlite')\n"
+            "assert mod.SQLiteSyncConfig is not None\n"
+        ),
+    ),
+    (
+        "sqlspec-proxy",
+        (
+            "import importlib\n"
+            "mod = importlib.import_module('vertebra.extensions.sqlspec.plugin')\n"
+            "assert mod.ProxyAsyncConfig is not None\n"
+        ),
+    ),
+    (
+        "alchemy-core",
+        (
+            "import importlib\n"
+            "mod = importlib.import_module('vertebra.extensions.alchemy')\n"
+            "assert mod.SyncAlchemyConfig is not None\n"
+            "assert mod.SyncSessionBroker is not None\n"
+            "assert 'BrokerPlugin' not in mod.__dict__\n"
+        ),
+    ),
+    (
+        "broker-core",
+        (
+            "import importlib\n"
+            "mod = importlib.import_module('vertebra.extensions.broker')\n"
+            "assert mod.SyncBrokerTransport is not None\n"
+            "assert mod.AsyncBrokerTransport is not None\n"
+            "assert 'BrokerPlugin' not in mod.__dict__\n"
+        ),
+    ),
+)
 
 
 @pytest.mark.parametrize("extension_name", _EXTENSION_HOSTS)
@@ -251,6 +343,41 @@ def test_broker_extension_imports_clear_of_framework_and_server() -> None:
     assert res.returncode == 0, res.stderr
 
 
+def test_core_shipped_extensions_do_not_import_server_layers() -> None:
+    """Core-shipped extension modules never import server-only layers or server extensions at runtime."""
+    py_files = _core_shipped_extension_files()
+    assert py_files, f"Expected core-shipped extension modules under {_VERTEBRA_ROOT / 'extensions'}"
+    forbidden = _CORE_FORBIDDEN_TARGET_PREFIXES + _SERVER_ONLY_EXTENSION_PREFIXES
+    violations: list[str] = []
+    for py_file in py_files:
+        violations.extend(_find_forbidden_imports(py_file, forbidden, include_type_checking=False))
+    assert violations == []
+
+
+@pytest.mark.parametrize(
+    ("case_name", "probe_code"),
+    _CORE_ISOLATION_CASES,
+    ids=[case_name for case_name, _ in _CORE_ISOLATION_CASES],
+)
+def test_core_data_extensions_import_isolated_from_server_layers(case_name: str, probe_code: str) -> None:
+    """Core data extensions and SQLAlchemy dialects import when server and framework layers are blocked."""
+    blocked = _CORE_FORBIDDEN_TARGET_PREFIXES + _SERVER_ONLY_EXTENSION_PREFIXES
+    code = (
+        "import sys\n"
+        f"blocked = {blocked!r}\n"
+        "for mod in blocked:\n"
+        "    sys.modules[mod] = None\n"
+        f"{probe_code}"
+        "loaded = sorted(\n"
+        "    name for name, mod in sys.modules.items()\n"
+        "    if mod is not None and any(name == p or name.startswith(f'{p}.') for p in blocked)\n"
+        ")\n"
+        f"assert not loaded, f'Unexpectedly loaded blocked modules for {case_name}: {{loaded}}'\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+
+
 def _module_name_for_path(py_file: Path) -> str:
     """Convert a Python source path under ``src/py`` into a dotted module name."""
     parts = list(py_file.relative_to(_SRC_PY_ROOT).with_suffix("").parts)
@@ -315,8 +442,40 @@ def _is_neutral_server_target(target: str) -> bool:
     return any(target == prefix or target.startswith(f"{prefix}.") for prefix in _NEUTRAL_SERVER_PREFIXES)
 
 
-def _iter_imported_targets(py_file: Path) -> list[tuple[int, str, set[str]]]:
-    """Return ``(lineno, rendered, targets)`` for every import statement in ``py_file``.
+def _core_shipped_extension_files() -> list[Path]:
+    """Return sorted Python modules under ``vertebra.extensions`` shipped in ``vertebra-core``."""
+    extensions_root = _VERTEBRA_ROOT / "extensions"
+    files: list[Path] = []
+    for py_file in sorted(extensions_root.rglob("*.py")):
+        rel = py_file.relative_to(extensions_root).as_posix()
+        is_server_subpkg = "/" in rel and rel.split("/", maxsplit=1)[0] in _SERVER_ONLY_EXTENSION_SUBPACKAGES
+        if is_server_subpkg or rel in _SERVER_ONLY_EXTENSION_MODULES:
+            continue
+        files.append(py_file)
+    return files
+
+
+def _is_type_checking_if(node: ast.If) -> bool:
+    """Return whether ``node`` is an ``if TYPE_CHECKING:`` guard."""
+    test = node.test
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _iter_ast_nodes(node: ast.AST, *, include_type_checking: bool) -> Iterator[ast.AST]:
+    """Yield AST nodes under ``node``, optionally skipping ``if TYPE_CHECKING:`` bodies."""
+    if not include_type_checking and isinstance(node, ast.If) and _is_type_checking_if(node):
+        for else_child in node.orelse:
+            yield from _iter_ast_nodes(else_child, include_type_checking=False)
+        return
+    yield node
+    for child in ast.iter_child_nodes(node):
+        yield from _iter_ast_nodes(child, include_type_checking=include_type_checking)
+
+
+def _iter_imported_targets(py_file: Path, *, include_type_checking: bool = True) -> list[tuple[int, str, set[str]]]:
+    """Return ``(lineno, rendered, targets)`` for import statements in ``py_file``.
 
     Resolves both ``ast.Import`` and ``ast.ImportFrom`` statements, including relative
     imports (``node.level > 0``) and imported submodule attributes, to fully qualified
@@ -325,7 +484,7 @@ def _iter_imported_targets(py_file: Path) -> list[tuple[int, str, set[str]]]:
     package_parts = py_file.relative_to(_SRC_PY_ROOT).with_suffix("").parts[:-1]
     tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
     entries: list[tuple[int, str, set[str]]] = []
-    for node in ast.walk(tree):
+    for node in _iter_ast_nodes(tree, include_type_checking=include_type_checking):
         if isinstance(node, ast.Import):
             targets = {alias.name for alias in node.names}
             entries.append((node.lineno, ast.unparse(node), targets))
@@ -344,11 +503,22 @@ def _iter_imported_targets(py_file: Path) -> list[tuple[int, str, set[str]]]:
     return entries
 
 
-def _find_forbidden_imports(py_file: Path, forbidden: Collection[str]) -> list[str]:
+def _iter_runtime_imported_targets(py_file: Path) -> list[tuple[int, str, set[str]]]:
+    """Return ``(lineno, rendered, targets)`` for runtime imports, skipping ``if TYPE_CHECKING:``."""
+    return _iter_imported_targets(py_file, include_type_checking=False)
+
+
+def _find_forbidden_imports(
+    py_file: Path,
+    forbidden: Collection[str],
+    *,
+    include_type_checking: bool = True,
+) -> list[str]:
     """Return formatted violation strings for any import in ``py_file`` matching ``forbidden``."""
     rel = py_file.relative_to(_REPO_ROOT)
     violations: list[str] = []
-    for lineno, rendered, targets in _iter_imported_targets(py_file):
+    targets_iter = _iter_imported_targets(py_file) if include_type_checking else _iter_runtime_imported_targets(py_file)
+    for lineno, rendered, targets in targets_iter:
         if any(target == prefix or target.startswith(f"{prefix}.") for target in targets for prefix in forbidden):
             violations.append(f"{rel}:{lineno}: {rendered}")
     return violations

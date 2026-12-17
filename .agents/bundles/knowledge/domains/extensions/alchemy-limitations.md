@@ -1,7 +1,7 @@
 ---
 type: Knowledge
 title: Advanced Alchemy & Cache Limitations
-description: Operational boundaries for SQLAlchemy query_cache_size, SharedCache 128-byte key and configurable overflow value limits, missing SHM invalidation rings, and Advanced Alchemy 1.13.0b5+ integration caveats.
+description: Operational boundaries for SQLAlchemy query_cache_size, SharedCache 128-byte key and configurable overflow value limits, SHM LeaseBroker invalidation rings, and Advanced Alchemy 1.13.0b5+ integration caveats.
 status: stable
 tags:
   - domains
@@ -32,13 +32,16 @@ sources:
     title: Native SHM_CACHE_MAX_KEY_BYTES (128), inline 856-byte slots, and overflow ring arena bounds
   - id: src-cache-sync
     resource: repo:src/py/vertebra/cache/_sync.py
-    title: SyncCacheStore facade over shared cache backends
+    title: SyncCacheStore facade over shared cache backends and SHM invalidation ring sync
+  - id: src-cache-async
+    resource: repo:src/py/vertebra/cache/_async.py
+    title: AsyncCacheStore facade over shared cache backends and SHM invalidation ring sync
   - id: src-cache-keys
     resource: repo:src/py/vertebra/cache/keys.py
     title: BLAKE2b SHM key encoding, envelope codecs, and cache URL helpers
   - id: src-cache-backends
     resource: repo:src/py/vertebra/cache/backends.py
-    title: Shared sync and async cache backends including SHM L1 oversized-value eviction
+    title: Shared sync and async cache backends including SHM L1 eviction and LeaseBroker invalidation rings
   - id: src-extensions-alchemy-cache-py
     resource: repo:src/py/vertebra/extensions/alchemy/cache.py
     title: SyncCacheRegion, AsyncCacheRegion, and create_cache_config region factory
@@ -53,7 +56,7 @@ sources:
     title: PostgreSQL +vtb dialect cast-rendering colspecs and BindTyping.RENDER_CASTS
   - id: src-extensions-sqlalchemy-types-py
     resource: repo:src/py/vertebra/extensions/sqlalchemy/types.py
-    title: Custom PgVector SQLAlchemy UserDefinedType definition
+    title: Custom PgVector and _SlottedVectorType.adapt() SQLAlchemy UserDefinedType definitions
   - id: src-extensions-sqlalchemy-duckdb-py
     resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/duckdb.py
     title: DuckDB +vtb dialect bridging duckdb_engine onto Vertebra DBAPI
@@ -73,11 +76,11 @@ sources:
 <!-- truth: start -->
 - SQLAlchemy compiled statement caching stays process-local via `query_cache_size` because SQLAlchemy provides no cross-process compiled-statement or result-cache hook [^src-extensions-alchemy-cache-py].
 - `SharedCache` enforces `128`-byte keys (`SHM_CACHE_MAX_KEY_BYTES`), `856`-byte inline slots (`SHM_CACHE_INLINE_VALUE_BYTES`), and configurable `max_value_bytes` (default `64 KiB` backed by a `4 MiB` FIFO-by-overwrite overflow ring arena on `shm://` stores); `vertebra.cache` hashes oversized keys with `blake2b` in `keys.py` and evicts stale SHM L1 entries on writes above `max_value_bytes` in `backends.py` [^src-rs-broker] [^src-cache-keys] [^src-cache-backends].
-- Python cache stores in `vertebra.cache` and `alchemy/cache.py` do not use `ShmLeaseTable` invalidation rings; cross-process L1 coherency depends on TTL expiry or explicit `delete` / `clear` calls [^src-cache-sync] [^src-extensions-alchemy-cache-py].
+- `SyncCacheStore` and `AsyncCacheStore` attach a `LeaseBroker` invalidation channel table (`attach_lease_table`) for `shm://` backends and drain `drain_invalidations()` frames (`_sync_shm_invalidations`) on reads/writes to evict matching local L1 entries; `SyncCacheRegion` / `AsyncCacheRegion` inherit this when backed by an SHM-enabled store, whereas `memory://` L1 paired with non-SHM L2 without invalidation listeners relies on TTL expiry or explicit `delete` / `clear` calls [^src-cache-sync] [^src-cache-async] [^src-cache-backends] [^src-extensions-alchemy-cache-py].
 - `pyproject.toml` declares `"advanced-alchemy>=1.13.0b5"` from PyPI with zero `[tool.uv.sources]` upstream git pins [^src-pyproject].
 - Encrypted `CursorFilter(..., encrypted=True)` pagination tokens in `advanced-alchemy>=1.13.0b5` use AES-256-GCM and require `cryptography` (`advanced-alchemy[cryptography]` / `vertebra-core[cryptography]`), raising `MissingDependencyError` when absent [^src-pyproject].
-- SQLAlchemy's `util.get_cls_kwargs()` inspects positional-or-keyword `__init__` arguments only, so `SyncBrokerPool` and `AsyncBrokerPool` declare `pool_size` and `max_overflow` before `*`; `BigQuery` and `Spanner` still override `get_pool_class` independently of `dialects/_base.py` until their dialect tasks align them [^src-extensions-alchemy-plugin-py].
-- `PgVector` in `types.py` defines `__slots__ = ("column_name", "dimensions")` without a custom `adapt()` method, so SQLAlchemy's `constructor_copy()` inside `_PGVectorCast` bind-cast adaptation resets `dimensions` to `None` on `type_descriptor(PgVector(dim))` until `types.py` adds `render_bind_cast = True` or an `adapt()` override [^src-extensions-sqlalchemy-pg-py] [^src-extensions-sqlalchemy-types-py].
+- SQLAlchemy's `util.get_cls_kwargs()` inspects positional-or-keyword `__init__` arguments only, so `SyncBrokerPool` and `AsyncBrokerPool` declare `pool_size` and `max_overflow` before `*`, while `BigQuery` and `Spanner` inherit `_resolve_broker_pool_class` from `dialects/_base.py` with `_use_null_pool_when_unbrokered = True` [^src-extensions-alchemy-plugin-py].
+- `PgVector` (alongside `Vector`, `HalfVector`, `SparseVector`, `OracleVector`, and `SpannerVector`) inherits `_SlottedVectorType.adapt()` in `types.py`, preserving slotted attributes (`dimensions`, `column_name`, `precision`, `binary_format`) when SQLAlchemy adapts `PgVector(dim)` to `_PGVectorCast` [^src-extensions-sqlalchemy-pg-py] [^src-extensions-sqlalchemy-types-py].
 - `duckdb_engine.Dialect` routes `connect()` directly to `duckdb.connect`, accesses `.closed` and `.begin()` missing on `SQLAlchemyAsyncConnection`, inspects `cursor.connection.notices` in `PGExecutionContext_psycopg2`, and SQLAlchemy `URL.render_as_string()` percent-encodes `:memory:` as `%3Amemory%3A`; `dialects/duckdb.py` overrides these hooks and unquotes `/%3Amemory%3A` so `:memory:` stays in-memory on `vertebra._duckdb` [^src-extensions-sqlalchemy-duckdb-py].
 - `BaseMySQLDialect.initialize()` calls `_detect_charset()`, which raises `NotImplementedError` on SQLAlchemy's base MySQL dialect; `_MySQLDialectMixin` provides `_detect_charset()` alongside `_extract_error_code()` so `mysql+vtb://` and `mysql+vtb_async://` initialize cleanly without a `pymysql` driver [^src-extensions-sqlalchemy-mysql-py].
 - `StructuredJSON` overrides `bind_processor()` and `result_processor()` to bypass `sqltypes.JSON`'s `json.dumps`/`json.loads` wrappers when delegating DDL and `jsonb()`/`json()` SQL expressions to `sqlite.JSONB()`, `postgresql.JSONB()`, and `oracle.JSON()` [^src-extensions-sqlalchemy-types-py].
@@ -90,10 +93,10 @@ sources:
 
 - **Process-Local `query_cache_size`**: SQLAlchemy caches compiled SQL constructs per engine inside each Python worker process via `query_cache_size`. Vertebra does not serialize compiled SQLAlchemy statements or query results into shared memory.
 - **`SharedCache` Key and Value Size Bounds**: Native [`broker/cache.rs`](../../../../../src/rs/vertebra-core/src/broker/cache/mod.rs)[^src-rs-broker] limits shared-memory keys to `128` bytes (`SHM_CACHE_MAX_KEY_BYTES`), stores values up to `856` bytes inline, and stores larger values up to the configured `max_value_bytes` (default `64 KiB`, `4 MiB` overflow ring arena on `shm://` stores) in a contiguous FIFO-by-overwrite ring. [`SyncCacheStore`](../../../../../src/py/vertebra/cache/_sync.py)[^src-cache-sync] and `AsyncCacheStore` delegate to [`keys.py`](../../../../../src/py/vertebra/cache/keys.py)[^src-cache-keys] (`_encode_shm_key`, hashing keys above `128` UTF-8 bytes with `hashlib.blake2b` while keeping a bounded namespace prefix) and [`backends.py`](../../../../../src/py/vertebra/cache/backends.py)[^src-cache-backends] (`_SyncSharedBackend` / `_AsyncSharedBackend`). When a payload exceeds the segment's `max_value_bytes`, SHM `set()` deletes any stale entry and `add()` returns `False`, while L1 `shm://` stores evict the key and serve from L2.
-- **No `ShmLeaseTable` Cache Invalidation Rings**: Neither [`vertebra.cache`](../../../../../src/py/vertebra/cache/__init__.py) nor [`alchemy/cache.py`](../../../../../src/py/vertebra/extensions/alchemy/cache.py)[^src-extensions-alchemy-cache-py] attaches `ShmLeaseTable` invalidation rings to Python cache stores. When pairing a process-local `memory://` L1 with a shared L2 backend (`valkey://`, `redis://`, or `shm://`), tune L1 `default_ttl` or issue explicit `delete` / `clear` calls.
+- **SHM `LeaseBroker` Cache Invalidation Rings**: [`SyncCacheStore`](../../../../../src/py/vertebra/cache/_sync.py)[^src-cache-sync] and [`AsyncCacheStore`](../../../../../src/py/vertebra/cache/_async.py)[^src-cache-async] attach a `LeaseBroker` channel table (`attach_lease_table`) via [`backends.py`](../../../../../src/py/vertebra/cache/backends.py)[^src-cache-backends] for `shm://` backends, drain `drain_invalidations()` frames in `_sync_shm_invalidations()`, and fan frames out across in-process listeners sharing `(shm_name, key_prefix)` to evict local L1 entries. [`alchemy/cache.py`](../../../../../src/py/vertebra/extensions/alchemy/cache.py)[^src-extensions-alchemy-cache-py] delegates directly to those stores; only `memory://` L1 paired with non-SHM L2 without invalidation listeners relies on `default_ttl` or explicit `delete` / `clear` calls.
 - **`advanced-alchemy>=1.13.0b5` PyPI Floor**: [`pyproject.toml`](../../../../../pyproject.toml)[^src-pyproject] declares `"advanced-alchemy>=1.13.0b5"` from PyPI without upstream git pins, exposing late-bound `sqlalchemy.create_engine` / `create_async_engine` factories for OpenTelemetry instrumentation, `ServiceGroup`, `FilterSet` (`advanced_alchemy.filters`), `RelationshipFilter`, `SchemaDumpConfig`, `SQLAlchemyStore.delete_expired`, `CursorPagination` overloads on `ResultConverter.to_schema`, public `advanced_alchemy.cache` exports (`NO_VALUE`, `SyncCacheRegionProtocol`, `AsyncCacheRegionProtocol`), `AuditColumnsIndexed`, `Bool`, AES-256-GCM encrypted `CursorFilter` tokens (requiring the optional `cryptography` extra when `encrypted=True`), single-pass UTF-8 `BLOB`-transport `ORA_JSONB` (`use_blob=True` for legacy `BLOB` columns), and Spanner/CockroachDB `IntegrityError` mapping.
 - **`RoutingAsyncSession` Direct Instantiation**: Direct `RoutingAsyncSession` instantiation succeeds on SQLAlchemy `2.1+` with `session.bind is None` ([`plugin.py`](../../../../../src/py/vertebra/extensions/alchemy/plugin.py)[^src-extensions-alchemy-plugin-py], [`alchemy/__init__.py`](../../../../../src/py/vertebra/extensions/alchemy/__init__.py)[^src-extensions-alchemy-init-py]).
-- **`PgVector` `__slots__` Adaptation Caveat**: Because [`PgVector`](../../../../../src/py/vertebra/extensions/sqlalchemy/types.py)[^src-extensions-sqlalchemy-types-py] declares `__slots__ = ("column_name", "dimensions")` without overriding `UserDefinedType.adapt()`, SQLAlchemy's `util.constructor_copy` reads `__dict__` when adapting `PgVector(dim)` to [`_PGVectorCast`](../../../../../src/py/vertebra/extensions/sqlalchemy/dialects/postgresql.py)[^src-extensions-sqlalchemy-pg-py] and drops `dimensions` (`None`) on adapted instances until `types.py` sets `render_bind_cast = True` directly or overrides `adapt()`.
+- **`_SlottedVectorType` Slotted `adapt()` Preservation**: [`PgVector`](../../../../../src/py/vertebra/extensions/sqlalchemy/types.py)[^src-extensions-sqlalchemy-types-py] (and `Vector`, `HalfVector`, `SparseVector`, `OracleVector`, `SpannerVector`) inherits `_SlottedVectorType.adapt()`, which preserves `("dimensions", "column_name", "precision", "binary_format")` across SQLAlchemy `adapt()` calls so adapting `PgVector(dim)` to [`_PGVectorCast`](../../../../../src/py/vertebra/extensions/sqlalchemy/dialects/postgresql.py)[^src-extensions-sqlalchemy-pg-py] retains `dimensions`.
 - **`duckdb_engine` DBAPI & `:memory:` Adaptation Caveat**: [`duckdb.py`](../../../../../src/py/vertebra/extensions/sqlalchemy/dialects/duckdb.py)[^src-extensions-sqlalchemy-duckdb-py] requires `duckdb_engine` via `ensure_module` and overrides `connect()`, `do_begin()`, `do_rollback()`, `do_ping()`, `create_connect_args()`, and `DuckDBExecutionContext._log_notices()` because `duckdb_engine.Dialect` hardcodes `duckdb.connect`, `dbapi_connection.closed` / `.begin()`, and `PGExecutionContext_psycopg2` notice inspection, while SQLAlchemy `URL.render_as_string()` percent-encodes `:memory:` into `/%3Amemory%3A` which would otherwise open an on-disk database file.
 - **SQL Server & MySQL Dialect Hooks**: [`mssql.py`](../../../../../src/py/vertebra/extensions/sqlalchemy/dialects/mssql.py)[^src-extensions-sqlalchemy-mssql-py] bounds `nextset()` retries in `MSSQLExecutionContext.post_exec()` to 16 iterations and falls back from `SERVERPROPERTY('ProductVersion')` to `@@VERSION`; [`mysql.py`](../../../../../src/py/vertebra/extensions/sqlalchemy/dialects/mysql.py)[^src-extensions-sqlalchemy-mysql-py] implements `_detect_charset()` defaulting to `utf8mb4` when a driver does not expose `character_set_name()`.
 - **Native `AlchemyPlugin` Sync Hook Thread Affinity**: [`native.py`](../../../../../src/py/vertebra/extensions/alchemy/native.py)[^src-extensions-alchemy-native-py] runs synchronous `before_send` and `after_exception` lifecycle hooks on the calling thread rather than hopping across worker threads so thread-affine SQLAlchemy sessions commit and roll back safely.
@@ -101,14 +104,15 @@ sources:
 
 [^src-pyproject]: `pyproject.toml` — Advanced Alchemy `>=1.13.0b5` PyPI dependency floor without upstream git pins.
 [^src-rs-broker]: `src/rs/vertebra-core/src/broker/cache/mod.rs` — Native `SHM_CACHE_MAX_KEY_BYTES` (`128`), inline `856`-byte slots, and overflow ring arena bounds.
-[^src-cache-sync]: `src/py/vertebra/cache/_sync.py` — `SyncCacheStore` facade over shared cache backends.
+[^src-cache-sync]: `src/py/vertebra/cache/_sync.py` — `SyncCacheStore` facade over shared cache backends and SHM invalidation ring sync.
+[^src-cache-async]: `src/py/vertebra/cache/_async.py` — `AsyncCacheStore` facade over shared cache backends and SHM invalidation ring sync.
 [^src-cache-keys]: `src/py/vertebra/cache/keys.py` — BLAKE2b SHM key encoding, envelope codecs, and cache URL helpers.
-[^src-cache-backends]: `src/py/vertebra/cache/backends.py` — Shared sync and async cache backends including SHM L1 oversized-value eviction.
+[^src-cache-backends]: `src/py/vertebra/cache/backends.py` — Shared sync and async cache backends including SHM L1 eviction and `LeaseBroker` invalidation rings.
 [^src-extensions-alchemy-cache-py]: `src/py/vertebra/extensions/alchemy/cache.py` — `SyncCacheRegion`, `AsyncCacheRegion`, and `create_cache_config` region factory.
 [^src-extensions-alchemy-plugin-py]: `src/py/vertebra/extensions/alchemy/plugin.py` — Framework-aware Alchemy config factories and `RoutingConfig` passthrough.
 [^src-extensions-alchemy-init-py]: `src/py/vertebra/extensions/alchemy/__init__.py` — Lazy exports for R2.09 Advanced Alchemy `main` surface.
 [^src-extensions-sqlalchemy-pg-py]: `src/py/vertebra/extensions/sqlalchemy/dialects/postgresql.py` — PostgreSQL `+vtb` dialect cast-rendering `colspecs` and `BindTyping.RENDER_CASTS`.
-[^src-extensions-sqlalchemy-types-py]: `src/py/vertebra/extensions/sqlalchemy/types.py` — Custom `PgVector` SQLAlchemy `UserDefinedType` definition.
+[^src-extensions-sqlalchemy-types-py]: `src/py/vertebra/extensions/sqlalchemy/types.py` — Custom `PgVector` and `_SlottedVectorType.adapt()` SQLAlchemy `UserDefinedType` definitions.
 [^src-extensions-sqlalchemy-duckdb-py]: `src/py/vertebra/extensions/sqlalchemy/dialects/duckdb.py` — DuckDB `+vtb` dialect bridging `duckdb_engine` onto Vertebra DBAPI.
 [^src-extensions-sqlalchemy-mysql-py]: `src/py/vertebra/extensions/sqlalchemy/dialects/mysql.py` — MySQL `+vtb` dialect error extraction, charset detection, and disconnect checks.
 [^src-extensions-sqlalchemy-mssql-py]: `src/py/vertebra/extensions/sqlalchemy/dialects/mssql.py` — SQL Server `+vtb` dialect version lookup, `OUTPUT` `nextset`, and disconnect checks.

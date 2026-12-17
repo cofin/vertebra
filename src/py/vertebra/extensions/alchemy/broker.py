@@ -11,7 +11,6 @@ from vertebra.extensions.broker import (
     AsyncConnectionLease,
     BrokerConfig,
     BrokerMetrics,
-    BrokerPlugin,
     ChannelMessage,
     StatementPlan,
     SyncBrokerTransport,
@@ -21,11 +20,11 @@ from vertebra.extensions.broker.transport import (
     AsyncBrokerLeaseSource,
     SyncBrokerLeaseSource,
 )
-from vertebra.utils.module_loader import import_optional
+from vertebra.utils.module_loader import import_optional, lazy_exports
 from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
-    pass
+    from vertebra.extensions.broker.plugin import BrokerPlugin
 
 type SessionBrokerTransport = (
     SyncBrokerTransport | AsyncBrokerTransport | SyncBrokerLeaseSource | AsyncBrokerLeaseSource
@@ -603,3 +602,10 @@ def _validate_session_transport(transport: object) -> tuple[SessionBrokerTranspo
         "or AsyncBrokerLeaseSource"
     )
     raise TypeError(msg)
+
+
+__getattr__, __dir__ = lazy_exports(
+    __name__,
+    __all__,
+    {"BrokerPlugin": ("vertebra.extensions.broker.plugin", "BrokerPlugin")},
+)

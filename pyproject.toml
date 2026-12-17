@@ -79,20 +79,6 @@ vtb = "vertebra:main_cli"
 "spangres.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.spanner:AsyncSpangresDialect"
 "spangres.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.spanner:AsyncSpangresDialect"
 
-[project.entry-points."vertebra.agent.host_adapters"]
-litestar = "vertebra.extensions.litestar.agent:on_litestar_app_init"
-
-[project.entry-points."vertebra.cli.litestar"]
-run = "vertebra.cli.litestar:build_litestar_run_command"
-
-[project.entry-points."vertebra.cli.plugins"]
-alchemy = "vertebra.cli.alchemy:register_alchemy_cli"
-sqlspec = "vertebra.cli.sqlspec:register_sqlspec_cli"
-
-[project.entry-points."vertebra.server.lifespan_hooks"]
-fastapi = "vertebra.extensions.fastapi.plugin:enter_fastapi_server_lifespan"
-litestar = "vertebra.extensions.litestar.plugin:enter_litestar_server_lifespan"
-
 [project.optional-dependencies]
 arrow = [
     "pyarrow>=18.0.0",
@@ -366,7 +352,21 @@ exclude = [
     { path = "src/py/vertebra/agent/**/*", format = "wheel" },
     { path = "src/py/vertebra/build/**/*", format = "wheel" },
     { path = "src/py/vertebra/testing/**/*", format = "wheel" },
-    { path = "src/py/vertebra/extensions/**/*", format = "wheel" },
+    { path = "src/py/vertebra/extensions/apex/**/*", format = "wheel" },
+    { path = "src/py/vertebra/extensions/django/**/*", format = "wheel" },
+    { path = "src/py/vertebra/extensions/fastapi/**/*", format = "wheel" },
+    { path = "src/py/vertebra/extensions/flask/**/*", format = "wheel" },
+    { path = "src/py/vertebra/extensions/grpc/**/*", format = "wheel" },
+    { path = "src/py/vertebra/extensions/litestar/**/*", format = "wheel" },
+    { path = "src/py/vertebra/extensions/starlette/**/*", format = "wheel" },
+    { path = "src/py/vertebra/extensions/web/**/*", format = "wheel" },
+    { path = "src/py/vertebra/extensions/alchemy/native.py", format = "wheel" },
+    { path = "src/py/vertebra/extensions/alchemy/providers.py", format = "wheel" },
+    { path = "src/py/vertebra/extensions/alchemy/exceptions.py", format = "wheel" },
+    { path = "src/py/vertebra/extensions/sqlspec/native.py", format = "wheel" },
+    { path = "src/py/vertebra/extensions/sqlspec/store.py", format = "wheel" },
+    { path = "src/py/vertebra/extensions/sqlalchemy/store.py", format = "wheel" },
+    { path = "src/py/vertebra/extensions/broker/plugin.py", format = "wheel" },
     { path = "src/py/vertebra/bin/**/*", format = "wheel" },
     { path = "src/py/vertebra/_bigquery.pyi", format = "wheel" },
     { path = "src/py/vertebra/_bundler.pyi", format = "wheel" },

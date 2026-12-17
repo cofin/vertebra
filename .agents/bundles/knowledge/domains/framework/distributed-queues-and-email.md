@@ -1,7 +1,7 @@
 ---
 type: Concept
 title: "Distributed Queues, Cron Leader Election & Transactional Email"
-description: "The vertebra.framework.queues backends (Memory, Redis, Valkey, PostgreSQL, Oracle, Spanner), CronScheduler leader election, WorkerRunner lanes, and vertebra.framework.email transactional transports."
+description: "The vertebra.framework.queues backends (Memory, SHM, SQLite, DuckDB, PostgreSQL, MySQL/MariaDB, MSSQL, Oracle, Spanner, MongoDB, Redis, Valkey), CronScheduler leader election, WorkerRunner lanes, and vertebra.framework.email transactional transports."
 status: stable
 tags:
   - domains
@@ -114,17 +114,62 @@ sources:
   - id: src-framework-channels-py
     resource: repo:src/py/vertebra/framework/realtime/channels.py
     title: "ChannelsBackend and create_channels_backend across 5 backends"
+  - id: src-framework-queues-enqueue-py
+    resource: repo:src/py/vertebra/framework/queues/service/enqueue.py
+    title: "Queue backend routing, enqueue_sync_with_options, and _enqueue_via_store async bridge"
+  - id: src-framework-queues-sql-py
+    resource: repo:src/py/vertebra/framework/queues/backends/sql.py
+    title: "Shared _SqlQueueBackendBase, metadata conversion, and cancel_task delegation"
+  - id: src-framework-queues-sqlite-py
+    resource: repo:src/py/vertebra/framework/queues/backends/sqlite.py::SQLiteQueueBackend
+    title: "SQLite queue backend over Sync/AsyncSQLiteQueueStore"
+  - id: src-framework-queues-mysql-py
+    resource: repo:src/py/vertebra/framework/queues/backends/mysql.py::MySQLQueueBackend
+    title: "MySQL and MariaDB queue backend over Sync/AsyncMySQLQueueStore"
+  - id: src-framework-queues-mssql-py
+    resource: repo:src/py/vertebra/framework/queues/backends/mssql.py::MSSQLQueueBackend
+    title: "SQL Server (MSSQL) queue backend over Sync/AsyncMSSQLQueueStore"
+  - id: src-framework-queues-duckdb-py
+    resource: repo:src/py/vertebra/framework/queues/backends/duckdb.py::DuckDBQueueBackend
+    title: "DuckDB queue backend over Sync/AsyncDuckDBQueueStore"
+  - id: src-framework-queues-mongodb-py
+    resource: repo:src/py/vertebra/framework/queues/backends/mongodb.py::MongoDBQueueBackend
+    title: "MongoDB queue backend over Sync/AsyncMongoDBQueueStore"
+  - id: src-db-sqlite-queue-py
+    resource: repo:src/py/vertebra/db/adapters/sqlite/queue.py
+    title: "SyncSQLiteQueueStore and AsyncSQLiteQueueStore"
+  - id: src-db-mysql-queue-py
+    resource: repo:src/py/vertebra/db/adapters/mysql/queue.py
+    title: "SyncMySQLQueueStore and AsyncMySQLQueueStore"
+  - id: src-db-mssql-queue-py
+    resource: repo:src/py/vertebra/db/adapters/mssql/queue.py
+    title: "SyncMSSQLQueueStore and AsyncMSSQLQueueStore"
+  - id: src-db-duckdb-queue-py
+    resource: repo:src/py/vertebra/db/adapters/duckdb/queue.py
+    title: "SyncDuckDBQueueStore and AsyncDuckDBQueueStore"
+  - id: src-db-mongodb-queue-py
+    resource: repo:src/py/vertebra/db/adapters/mongodb/queue.py
+    title: "SyncMongoDBQueueStore and AsyncMongoDBQueueStore"
+  - id: src-framework-email-base-py
+    resource: repo:src/py/vertebra/framework/email/base.py
+    title: "EmailBackendType, EmailConfig, EmailMessage, EmailService, and EmailTransport"
+  - id: src-framework-email-ses-py
+    resource: repo:src/py/vertebra/framework/email/ses.py::SESEmailTransport
+    title: "AWS SES v2 transport with SigV4 signing and MIME attachment support"
+  - id: src-framework-email-providers-py
+    resource: repo:src/py/vertebra/framework/email/providers.py
+    title: "REST email transports (Resend, SendGrid, Mailgun, Postmark, Brevo, SparkPost)"
 ---
 
 # Distributed Queues, Cron Leader Election & Transactional Email
 
 <!-- truth: start -->
-- `capabilities.py` defines `@runtime_checkable SyncQueueStore` and `@runtime_checkable AsyncQueueStore` (`QueueEntry` with priority/expiry/heartbeat/result/error fields, `QueueReservation`, `cleanup_terminal`, `get_entry_by_key`, `reserve_identity`/`get_reservation`/`reset_identity`, `assign_worker`, `touch_heartbeats`/`null_heartbeats`, `interrupt_task`, `expire_overdue`, `next_due_delay`) implemented by PostgreSQL (`FOR UPDATE OF q SKIP LOCKED`, `pg_notify`), Oracle (`FOR UPDATE SKIP LOCKED`, TxEventQ), Spanner (interactive `ReadWrite` `SELECT ... FOR UPDATE`), Redis, and Valkey (`SyncRESPQueueStore` / `AsyncRESPQueueStore` in `framework/queues/backends/resp.py`) [^src-db-capabilities-py] [^src-db-pg-queue-py] [^src-db-ora-queue-py] [^src-db-spn-queue-py] [^src-framework-queues-resp-py].
-- `SharedQueueBackend` (`framework/queues/backends/core.py`) persists tasks and CAS records across Unix processes in Rust [`SharedQueue`](../../../../../src/rs/vertebra-py/src/queue_ring.rs)[^src-rs-queue-ring-rs] with macOS-safe 22-byte `/vtbq_<16-hex>` hashed segment paths, producer-exit persistence, and futex/ulock wakeups [^src-framework-queues-backends-py].
-- `QueueService` (`QueueBackendSettings`, `TaskResultRecord`) and `@task` execute priority, delayed, sync (`enqueue_sync`), and dead-letter jobs across `MemoryQueueBackend`, `SharedQueueBackend`, `PostgreSQLQueueBackend`, `OracleQueueBackend`, `RedisQueueBackend` (`vertebra._redis`), `ValkeyQueueBackend` (`vertebra._valkey`), and `SpannerQueueBackend` (`vertebra._spanner`) [^src-framework-queues-service-py] [^src-framework-queues-redis-py] [^src-framework-queues-valkey-py] [^src-framework-queues-spanner-py].
-- `WorkerRunner` (`server/lanes.py`) enters `Container.scope()` per task attempt, maintains lease heartbeats using each backend's per-instance `claim_id`, invokes idempotent timeout-bounded `on_drain` hooks once on shutdown, and handles `TaskReleasedError` / `TASK_RELEASED` plus `asyncio.CancelledError` claim release alongside `CronScheduler` slot-keyed leader election [^src-server-lanes-py] [^src-framework-queues-service-py].
+- `capabilities.py` defines `@runtime_checkable SyncQueueStore` and `@runtime_checkable AsyncQueueStore` (`QueueEntry` with priority/expiry/heartbeat/result/error/`metadata` fields, `QueueHeartbeatResult.cancel_requested_job_ids`, `QueueReservation`, `cleanup_terminal`, `get_entry_by_key`, `reserve_identity`/`get_reservation`/`reset_identity`, `assign_worker`, `touch_heartbeats`/`null_heartbeats`, `interrupt_task`, `expire_overdue`, `next_due_delay`) implemented by PostgreSQL (`FOR UPDATE OF q SKIP LOCKED`, `pg_notify`), SQLite (`BEGIN IMMEDIATE`), DuckDB, MySQL/MariaDB (`FOR UPDATE SKIP LOCKED`), MSSQL (`UPDLOCK, READPAST, ROWLOCK` `OUTPUT`), Oracle (`FOR UPDATE SKIP LOCKED`, TxEventQ), Spanner (interactive `ReadWrite` `SELECT ... FOR UPDATE`), MongoDB (`findOneAndUpdate`), Redis, and Valkey (`SyncRESPQueueStore` / `AsyncRESPQueueStore`) [^src-db-capabilities-py] [^src-db-pg-queue-py] [^src-db-sqlite-queue-py] [^src-db-duckdb-queue-py] [^src-db-mysql-queue-py] [^src-db-mssql-queue-py] [^src-db-ora-queue-py] [^src-db-spn-queue-py] [^src-db-mongodb-queue-py] [^src-framework-queues-resp-py].
+- `SharedQueueBackend` (`framework/queues/backends/core.py`) persists tasks, `metadata`, and `cancel_requested` CAS records across Unix processes in Rust [`SharedQueue`](../../../../../src/rs/vertebra-py/src/queue_ring.rs)[^src-rs-queue-ring-rs] with macOS-safe 22-byte `/vtbq_<16-hex>` hashed segment paths, configurable `capacity` (`4096`), `slot_bytes` (`8192`), and optional `spill_dir` (`SPILL_MIN_SLOT_BYTES = 64`) for file-spilled oversized payloads, producer-exit persistence, and futex/ulock wakeups [^src-framework-queues-backends-py].
+- `QueueService` (`QueueBackendSettings`, `TaskResultRecord`) and `@task` execute priority, delayed, sync (`enqueue_sync`, falling back via `_enqueue_via_store` / `_run_enqueue_coro_sync` for async-only backends without `enqueue_sync`), cooperative `cancel_task` / `request_cancel`, and dead-letter jobs across `MemoryQueueBackend`, `SharedQueueBackend`, `SQLiteQueueBackend`, `DuckDBQueueBackend`, `PostgreSQLQueueBackend`, `MySQLQueueBackend`, `MSSQLQueueBackend`, `OracleQueueBackend`, `SpannerQueueBackend`, `MongoDBQueueBackend`, `RedisQueueBackend`, and `ValkeyQueueBackend` [^src-framework-queues-service-py] [^src-framework-queues-enqueue-py] [^src-framework-queues-sql-py].
+- `WorkerRunner` (`server/lanes.py`) enters `Container.scope()` per task attempt, maintains lease heartbeats using each backend's per-instance `claim_id`, invokes idempotent timeout-bounded `on_drain` hooks once on shutdown, and handles `TaskReleasedError` / `TASK_RELEASED`, `cancel_requested_job_ids`, and `asyncio.CancelledError` claim release alongside `CronScheduler` slot-keyed leader election [^src-server-lanes-py] [^src-framework-queues-service-py].
 - `ChannelsBackend` (`create_channels_backend`) bridges `SyncNotificationSource`/`AsyncNotificationSource` across Memory, Redis, Valkey, PostgreSQL, and Oracle with origin-node deduplication, while `ValkeyStore` (`vertebra._valkey`) and `RedisStore` (`vertebra._redis`) provide RESP3 `CLIENT TRACKING` L1 invalidation and prefix-scoped `SCAN` + `UNLINK` [^src-framework-channels-py] [^src-framework-stores-py].
-- `EmailService` sends transactional email across `MemoryEmailTransport`, `SMTPEmailTransport`, `ResendEmailTransport`, `SendGridEmailTransport`, `MailgunEmailTransport`, and `SESEmailTransport` behind the `EmailTransport` protocol [^src-framework-email-init-py].
+- `EmailService` sends transactional email across `MemoryEmailTransport`, `SMTPEmailTransport`, `ResendEmailTransport`, `SendGridEmailTransport`, `MailgunEmailTransport`, `SESEmailTransport` (sending SES v2 `Content.Raw` MIME when `attachments` or `headers` are present, else `Content.Simple`), `PostmarkEmailTransport`, `BrevoEmailTransport`, and `SparkPostEmailTransport` behind the `EmailTransport` protocol [^src-framework-email-init-py] [^src-framework-email-base-py] [^src-framework-email-ses-py] [^src-framework-email-providers-py].
 - `framework/queues/backends/shm.py` centralizes wakeups and fenced compare-and-swap operations. SQL stores select a `SqlQueueDialect` for binding and pagination [^shm-queues][^queue-dialect].
 - `AsyncCacheStore` routes key-value operations through `cache/backends.py`. The Litestar queue integration delegates backend operations to the framework [^queue-kv][^queue-kv-backends].
 - The queue service decodes envelopes once with `decode_json(raw_payload, type=TaskEnvelope)`. `EmailService.send` returns an `EmailReceipt` [^queue-query].
@@ -132,21 +177,26 @@ sources:
 
 Vertebra provides pluggable distributed background task queues, multi-process cron scheduling, worker execution lanes, distributed channels, RESP3 key-value stores, and transactional email dispatch through [`vertebra.framework.queues`](../../../../../src/py/vertebra/framework/queues/__init__.py)[^src-framework-queues-init-py], [`vertebra.server.lanes`](../../../../../src/py/vertebra/server/lanes.py)[^src-server-lanes-py], [`vertebra.framework.realtime.channels`](../../../../../src/py/vertebra/framework/realtime/channels.py)[^src-framework-channels-py], [`vertebra.framework.stores`](../../../../../src/py/vertebra/framework/stores.py)[^src-framework-stores-py], and [`vertebra.framework.email`](../../../../../src/py/vertebra/framework/email/__init__.py)[^src-framework-email-init-py]. See [Framework Extension Limitations](framework-extension-limitations.md) for `SharedQueue` capacity and host extra boundaries.
 
-The PostgreSQL, Oracle, SQLite and Spanner stores share statement binding and row conversion in [the SQL queue base](../../../../../src/py/vertebra/db/driver/sql_queue.py). Each engine owns its atomic claim and enqueue transactions. The framework and Litestar queue backends use the same [ring wakeups and ownership checks](../../../../../src/py/vertebra/framework/queues/backends/shm.py).
+The SQLite, DuckDB, PostgreSQL, MySQL/MariaDB, MSSQL, Oracle, and Spanner stores share statement binding, `metadata` JSON serialization, `cancel_requested` flags, and row conversion in [the SQL queue base](../../../../../src/py/vertebra/db/driver/sql_queue.py). Each engine owns its atomic claim and enqueue transactions. The framework and Litestar queue backends use the same [ring wakeups and ownership checks](../../../../../src/py/vertebra/framework/queues/backends/shm.py).
 
 ## 1. Distributed Queue Backends (`framework/queues/` & `db/adapters/*/queue.py`)
 
-[`QueueService`](../../../../../src/py/vertebra/framework/queues/__init__.py) dispatches `@task` enqueueing (`enqueue` and synchronous `enqueue_sync`), delayed scheduling, `TaskResultRecord` storage, dead-letter routing, and retry backoff across storage backends routed by `QueueService._build_backend`[^src-framework-queues-service-py]:
+[`QueueService`](../../../../../src/py/vertebra/framework/queues/__init__.py) dispatches `@task` enqueueing (`enqueue` and synchronous `enqueue_sync`, with `_enqueue_via_store` / `_run_enqueue_coro_sync` bridging async-only backends that omit `enqueue_sync`), delayed scheduling, `metadata` persistence, cooperative `cancel_task` / `request_cancel`, `TaskResultRecord` storage, dead-letter routing, and retry backoff across storage backends routed by `build_backend`[^src-framework-queues-service-py] [^src-framework-queues-enqueue-py] [^src-framework-queues-sql-py]:
 
 | Backend | Implementation & Storage Mechanics |
 | :--- | :--- |
-| `MemoryQueueBackend` | In-process priority queue with monotonic sequence tracking for hermetic unit testing and single-process servers. |
-| `SharedQueueBackend` | Cross-process Unix POSIX shared-memory queue over Rust `SharedQueue` (`capacity=4096`, `slot_bytes=8192` default) with macOS-safe `/vtbq_<16-hex>` hashed paths, producer-exit survival, futex/ulock `wait`/`wake`, and atomic CAS record updates[^src-framework-queues-backends-py] [^src-rs-queue-ring-rs]. |
-| `PostgreSQLQueueBackend` | Auto-constructs `SyncPostgresQueueStore` / `AsyncPostgresQueueStore` (`vertebra-core[postgres]`) executing `FOR UPDATE OF q SKIP LOCKED ... RETURNING`, heartbeats, DLQ, cron leases, and `pg_notify` wakeups (or accepts an explicit `store=`)[^src-framework-queues-postgres-py] [^src-db-pg-queue-py]. |
-| `OracleQueueBackend` | Auto-constructs `SyncOracleQueueStore` / `AsyncOracleQueueStore` (`vertebra-core[oracle]`) executing `FOR UPDATE SKIP LOCKED`, `MERGE INTO vertebra_queue_leases`, heartbeats, DLQ, and TxEventQ wakeups (or accepts an explicit `store=`)[^src-framework-queues-oracle-py] [^src-db-ora-queue-py]. |
-| `RedisQueueBackend` | Thin driver binding over shared `RESPStreamQueueBackend` (`backends/resp.py`) and `vertebra._redis` (`vertebra-core[redis]`): per-lane Redis Streams (`XADD`, `XREADGROUP`, `XAUTOCLAIM`, `XACK`), sorted-set delayed scheduling (`ZADD`), `TaskResultRecord` persistence, and `SyncRedisQueueStore` / `AsyncRedisQueueStore` (`SyncRESPQueueStore` / `AsyncRESPQueueStore`)[^src-framework-queues-resp-py] [^src-framework-queues-redis-py] [^src-db-redis-queue-py]. |
-| `ValkeyQueueBackend` | Thin driver binding over shared `RESPStreamQueueBackend` (`backends/resp.py`) and `vertebra._valkey` (`vertebra-core[valkey]`): Valkey Streams (`vtb:valkey:queue`), sorted-set promotion, `TaskResultRecord` persistence, and `SyncValkeyQueueStore` / `AsyncValkeyQueueStore`[^src-framework-queues-resp-py] [^src-framework-queues-valkey-py] [^src-db-valkey-queue-py]. |
-| `SpannerQueueBackend` | Auto-constructs `SyncSpannerQueueStore` / `AsyncSpannerQueueStore` (`vertebra-core[spanner]`) with hash-sharded primary keys (`shard_count` default `16`), atomic `SELECT ... FOR UPDATE` -> `UPDATE ... THEN RETURN *` (`RETURNING *` on Spangres) inside `driver.run_in_transaction`, stateless `spn:{shard_id}:{task_id}:{attempt}` receipt tokens, conditional non-stealing `acquire_lease`, adaptive polling wakeups (`next_due_delay`), and asynchronous `ROW DELETION POLICY` / `TTL INTERVAL` background compaction[^src-framework-queues-spanner-py] [^src-db-spn-queue-py]. |
+| `MemoryQueueBackend` | In-process priority queue with monotonic sequence tracking, `metadata` persistence, and `request_cancel`/`cancel_task` support for hermetic unit testing and single-process servers. |
+| `SharedQueueBackend` | Cross-process Unix POSIX shared-memory queue over Rust `SharedQueue` (`capacity=4096`, `slot_bytes=8192` default, optional `spill_dir` with `SPILL_MIN_SLOT_BYTES=64` for file-spilled oversized payloads via `QueueBackendSettings` or `shm://` query params) with macOS-safe `/vtbq_<16-hex>` hashed paths, producer-exit survival, futex/ulock `wait`/`wake`, `metadata` persistence, and atomic CAS `cancel_requested` updates[^src-framework-queues-backends-py] [^src-rs-queue-ring-rs]. |
+| `SQLiteQueueBackend` | Auto-constructs `SyncSQLiteQueueStore` / `AsyncSQLiteQueueStore` (`sqlite://`) with WAL mode, `BEGIN IMMEDIATE` atomic claims, `metadata` JSON column, `cancel_requested` cooperative cancellation, and `Sync/Async` DLQ/event persistence[^src-framework-queues-sqlite-py] [^src-db-sqlite-queue-py]. |
+| `DuckDBQueueBackend` | Auto-constructs `SyncDuckDBQueueStore` / `AsyncDuckDBQueueStore` (`duckdb://`, `vertebra-core[duckdb]`) with lazy DDL (`DUCKDB_QUEUE_DDL`), `metadata` JSON column, `cancel_requested` flag, heartbeats, and DLQ/lease persistence[^src-framework-queues-duckdb-py] [^src-db-duckdb-queue-py]. |
+| `PostgreSQLQueueBackend` | Auto-constructs `SyncPostgresQueueStore` / `AsyncPostgresQueueStore` (`vertebra-core[postgres]`) executing `FOR UPDATE OF q SKIP LOCKED ... RETURNING`, `metadata` and `QueueExtraColumn` persistence, `cancel_requested`, heartbeats, DLQ, cron leases, and `pg_notify` wakeups (or accepts an explicit `store=`)[^src-framework-queues-postgres-py] [^src-db-pg-queue-py]. |
+| `MySQLQueueBackend` | Auto-constructs `SyncMySQLQueueStore` / `AsyncMySQLQueueStore` (`mysql://`, `mariadb://`, `vertebra-core[mysql]`) executing InnoDB `FOR UPDATE SKIP LOCKED` claims, `metadata` JSON column, `cancel_requested` flag, heartbeats, DLQ, and cron leases[^src-framework-queues-mysql-py] [^src-db-mysql-queue-py]. |
+| `MSSQLQueueBackend` | Auto-constructs `SyncMSSQLQueueStore` / `AsyncMSSQLQueueStore` (`mssql://`, `sqlserver://`, `vertebra-core[mssql]`) executing `UPDLOCK, READPAST, ROWLOCK` CTE claims with `UPDATE ... OUTPUT`, `metadata` JSON column, `cancel_requested` bit flag, heartbeats, DLQ, and cron leases[^src-framework-queues-mssql-py] [^src-db-mssql-queue-py]. |
+| `OracleQueueBackend` | Auto-constructs `SyncOracleQueueStore` / `AsyncOracleQueueStore` (`vertebra-core[oracle]`) executing `FOR UPDATE SKIP LOCKED`, `MERGE INTO vertebra_queue_leases`, `metadata` and `QueueExtraColumn` persistence, `cancel_requested`, heartbeats, DLQ, and TxEventQ wakeups (or accepts an explicit `store=`)[^src-framework-queues-oracle-py] [^src-db-ora-queue-py]. |
+| `SpannerQueueBackend` | Auto-constructs `SyncSpannerQueueStore` / `AsyncSpannerQueueStore` (`vertebra-core[spanner]`) with hash-sharded primary keys (`shard_count` default `16`), atomic `SELECT ... FOR UPDATE` -> `UPDATE ... THEN RETURN *` (`RETURNING *` on Spangres) inside `driver.run_in_transaction`, stateless `spn:{shard_id}:{task_id}:{attempt}` receipt tokens, `metadata` and `cancel_requested` support, conditional non-stealing `acquire_lease`, adaptive polling wakeups (`next_due_delay`), and asynchronous `ROW DELETION POLICY` / `TTL INTERVAL` background compaction[^src-framework-queues-spanner-py] [^src-db-spn-queue-py]. |
+| `MongoDBQueueBackend` | Auto-constructs `SyncMongoDBQueueStore` / `AsyncMongoDBQueueStore` (`mongodb://`, `mongodb+srv://`, `vertebra-core[mongodb]`) executing atomic `findOneAndUpdate` claims, document `metadata` persistence, `cancel_requested` cooperative cancellation, heartbeats, DLQ, and cron leases[^src-framework-queues-mongodb-py] [^src-db-mongodb-queue-py]. |
+| `RedisQueueBackend` | Thin driver binding over shared `RESPStreamQueueBackend` (`backends/resp.py`) and `vertebra._redis` (`vertebra-core[redis]`): per-lane Redis Streams (`XADD`, `XREADGROUP`, `XAUTOCLAIM`, `XACK`), sorted-set delayed scheduling (`ZADD`), `metadata` and `cancel_requested` Lua support, `TaskResultRecord` persistence, and `SyncRedisQueueStore` / `AsyncRedisQueueStore` (`SyncRESPQueueStore` / `AsyncRESPQueueStore`)[^src-framework-queues-resp-py] [^src-framework-queues-redis-py] [^src-db-redis-queue-py]. |
+| `ValkeyQueueBackend` | Thin driver binding over shared `RESPStreamQueueBackend` (`backends/resp.py`) and `vertebra._valkey` (`vertebra-core[valkey]`): Valkey Streams (`vtb:valkey:queue`), sorted-set promotion, `metadata` and `cancel_requested` Lua support, `TaskResultRecord` persistence, and `SyncValkeyQueueStore` / `AsyncValkeyQueueStore`[^src-framework-queues-resp-py] [^src-framework-queues-valkey-py] [^src-db-valkey-queue-py]. |
 
 ## 2. Multi-Lane Worker Runner, Scoped DI, Channels & Stores
 
@@ -158,16 +208,19 @@ The PostgreSQL, Oracle, SQLite and Spanner stores share statement binding and ro
 
 ## 3. Transactional Email Transports (`framework/email/`)
 
-`EmailService.send()` returns an `EmailReceipt` with the transport message ID. The service normalizes messages before handing them to a transport.
+`EmailService.send()` returns an `EmailReceipt` with the transport message ID. The service normalizes messages (`from_email` fallback to `EmailConfig.default_from`) before handing them to one of the 9 `EmailBackendType` transports[^src-framework-email-base-py] [^src-framework-email-providers-py] [^src-framework-email-ses-py]:
 
 | Transport | Transport & Authentication Mechanics |
 | :--- | :--- |
-| `MemoryEmailTransport` | Records dispatched messages in an in-memory audit log for test inspection (`clear()`, `sent`). |
-| `SMTPEmailTransport` | Standard SMTP over STARTTLS or SSL/TLS with configurable auth credentials. |
-| `ResendEmailTransport` | HTTP REST API transport using bearer API keys and JSON payload formatting. |
-| `SendGridEmailTransport` | HTTP REST v3 transport with mail-send payload serialization. |
-| `MailgunEmailTransport` | HTTP API transport with basic auth API keys and domain-routed sending. |
-| `SESEmailTransport` | AWS Simple Email Service transport authenticated via native Rust `sign_aws_sigv4_headers` in `vertebra-storage`, eliminating Boto3 dependencies. |
+| `MemoryEmailTransport` | Records dispatched messages in an in-memory audit log for test inspection (`clear()`, `sent` / `outbox`). |
+| `SMTPEmailTransport` | Pooled SMTP over STARTTLS or SSL/TLS with RFC 5322 MIME construction (`build_mime_message`) and configurable auth credentials. |
+| `ResendEmailTransport` | HTTP REST API transport using bearer API keys and JSON payload formatting with base64 attachments. |
+| `SendGridEmailTransport` | HTTP REST v3 transport with mail-send payload serialization and base64 attachments. |
+| `MailgunEmailTransport` | HTTP API transport with basic auth API keys, multipart attachment uploads, and domain-routed sending. |
+| `SESEmailTransport` | AWS SES v2 REST transport (`/v2/email/outbound-emails`) authenticated via native Rust `sign_aws_sigv4_headers` in `vertebra-storage` (with pure-Python SigV4 fallback); sends `Content.Raw` base64 RFC 5322 MIME via `SMTPEmailTransport.build_mime_message` when `attachments` or custom `headers` are present, and `Content.Simple` otherwise[^src-framework-email-ses-py]. |
+| `PostmarkEmailTransport` | Postmark REST API transport (`/email` and `/email/batch`) using `x-postmark-server-token`, `Metadata`, `Tag`, and base64 `Attachments`[^src-framework-email-providers-py]. |
+| `BrevoEmailTransport` | Brevo v3 SMTP email REST transport (`/v3/smtp/email`) using `api-key`, `tags`, and base64 `attachment` entries[^src-framework-email-providers-py]. |
+| `SparkPostEmailTransport` | SparkPost v1 transmissions REST transport (`/api/v1/transmissions`) using `authorization`, `cc`/`bcc` `header_to` routing, and base64 `attachments`[^src-framework-email-providers-py]. |
 
 Provenance sources: [^src-vertebra-storage-src-lib-rs], [^src-tests-unit-framework-test-queue-worker-and-scheduler-py], [^src-tests-unit-framework-test-queue-backends-and-channels-py], [^src-tests-unit-framework-test-email-providers-py].
 
@@ -200,3 +253,18 @@ Provenance sources: [^src-vertebra-storage-src-lib-rs], [^src-tests-unit-framewo
 [^queue-kv]: `src/py/vertebra/cache/_async.py::AsyncCacheStore` — Asynchronous KV store.
 [^queue-kv-backends]: `src/py/vertebra/cache/backends.py` — Backend dispatch.
 [^queue-query]: `src/py/vertebra/framework/queues/service/queries.py` — Task envelope decoding.
+[^src-framework-queues-enqueue-py]: `src/py/vertebra/framework/queues/service/enqueue.py` — Queue backend routing, `enqueue_sync_with_options`, and `_enqueue_via_store` async bridge.
+[^src-framework-queues-sql-py]: `src/py/vertebra/framework/queues/backends/sql.py` — Shared `_SqlQueueBackendBase`, metadata conversion, and `cancel_task` delegation.
+[^src-framework-queues-sqlite-py]: `src/py/vertebra/framework/queues/backends/sqlite.py::SQLiteQueueBackend` — SQLite queue backend over `SyncSQLiteQueueStore` and `AsyncSQLiteQueueStore`.
+[^src-framework-queues-mysql-py]: `src/py/vertebra/framework/queues/backends/mysql.py::MySQLQueueBackend` — MySQL and MariaDB queue backend over `SyncMySQLQueueStore` and `AsyncMySQLQueueStore`.
+[^src-framework-queues-mssql-py]: `src/py/vertebra/framework/queues/backends/mssql.py::MSSQLQueueBackend` — SQL Server (MSSQL) queue backend over `SyncMSSQLQueueStore` and `AsyncMSSQLQueueStore`.
+[^src-framework-queues-duckdb-py]: `src/py/vertebra/framework/queues/backends/duckdb.py::DuckDBQueueBackend` — DuckDB queue backend over `SyncDuckDBQueueStore` and `AsyncDuckDBQueueStore`.
+[^src-framework-queues-mongodb-py]: `src/py/vertebra/framework/queues/backends/mongodb.py::MongoDBQueueBackend` — MongoDB queue backend over `SyncMongoDBQueueStore` and `AsyncMongoDBQueueStore`.
+[^src-db-sqlite-queue-py]: `src/py/vertebra/db/adapters/sqlite/queue.py` — `SyncSQLiteQueueStore` and `AsyncSQLiteQueueStore`.
+[^src-db-mysql-queue-py]: `src/py/vertebra/db/adapters/mysql/queue.py` — `SyncMySQLQueueStore` and `AsyncMySQLQueueStore`.
+[^src-db-mssql-queue-py]: `src/py/vertebra/db/adapters/mssql/queue.py` — `SyncMSSQLQueueStore` and `AsyncMSSQLQueueStore`.
+[^src-db-duckdb-queue-py]: `src/py/vertebra/db/adapters/duckdb/queue.py` — `SyncDuckDBQueueStore` and `AsyncDuckDBQueueStore`.
+[^src-db-mongodb-queue-py]: `src/py/vertebra/db/adapters/mongodb/queue.py` — `SyncMongoDBQueueStore` and `AsyncMongoDBQueueStore`.
+[^src-framework-email-base-py]: `src/py/vertebra/framework/email/base.py` — `EmailBackendType`, `EmailConfig`, `EmailMessage`, `EmailService`, and `EmailTransport`.
+[^src-framework-email-ses-py]: `src/py/vertebra/framework/email/ses.py::SESEmailTransport` — AWS SES v2 transport with SigV4 signing and MIME attachment support.
+[^src-framework-email-providers-py]: `src/py/vertebra/framework/email/providers.py` — REST email transports (`Resend`, `SendGrid`, `Mailgun`, `Postmark`, `Brevo`, `SparkPost`).

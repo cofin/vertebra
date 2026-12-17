@@ -1,13 +1,16 @@
 ---
 type: Gotcha
 title: Redis Native Driver Limitations
-description: Operational boundaries for native Redis driver topologies, dedicated pub/sub sockets, Cluster hash-tag CROSSSLOT rules, RESP3 CLIENT TRACKING push invalidations, and unix socket standalone constraints.
+description: Operational boundaries for native Redis driver topologies, dedicated pub/sub sockets, Cluster hash-tag CROSSSLOT rules, RESP2/RESP3 CLIENT TRACKING push invalidations, and unix socket standalone constraints.
 status: stable
 tags: [redis, limitations, driver, cluster, streams]
 generated:
   by: agent:flow-implement
   at: "2026-11-16T01:40:00Z"
 verified:
+  - by: agent:executor
+    at: "2026-12-17T01:45:00Z"
+    commit: 6204fb107
   - by: agent:flow-executor
     at: "2026-11-17T01:28:00Z"
     commit: 5a833832
@@ -40,14 +43,14 @@ sources:
 <!-- truth: start -->
 - Adapter layout and shared RESP3 primitives: `SyncRedisDriver` and `AsyncRedisDriver` live in `driver.py` and share `ClusterRedirect`, `PubSubMessage`, `NON_KEY_COMMANDS`, `crc16_xmodem`, `hash_slot`, `parse_cluster_redirect`, and `RESP3Error` (subclassing `DatabaseError`) from `vertebra.db.driver.resp` [^redis-sync-py] [^resp-py].
 - Cluster `slot_map` snapshot semantics: `SyncRedisDriver.slot_map` and `AsyncRedisDriver.slot_map` delegate to `SyncRedisClient.slot_map()` / `AsyncRedisClient.slot_map()`, returning `dict[int, tuple[str, int]]` from `slot_map.snapshot()` (`{}` under standalone mode or before cluster slot topology discovery completes) [^redis-sync-py].
-- Sentinel rediscovery settings preservation: `discover_sentinel_master` queries `sentinel_nodes` using `sentinel_cfg` (`rediss://` or `redis://`, `client_name`, `protocol`) and rebuilds the primary client preserving TLS (`uses_tls`), client tracking/caching, protocol, and `effective_database_token_provider` (`AzureEntraTokenProvider` normalized with `AZURE_REDIS_SCOPE` / `GcpTokenCache`), raising `ImproperConfigurationError` from the last exception when every Sentinel fails; Sentinel probe connections do not forward primary auth/token credentials when querying `SENTINEL get-master-addr-by-name`, and `SyncRedisDriver.discover_sentinel_master` constructs `new_client` from `client_config` before refreshing `_client_token` via `resolve_sync()` (whereas `AsyncRedisDriver` passes `resolved_password=` directly to `_create_client`) [^redis-sync-py] [^redis-config-py].
+- Sentinel rediscovery settings preservation: `discover_sentinel_master` queries `sentinel_nodes` using `sentinel_cfg` (`rediss://` or `redis://`, `sentinel_username`, `sentinel_password`, `client_name`, `protocol`, `tls_profile`) and rebuilds the primary client preserving TLS (`uses_tls`), client tracking/caching, protocol, and `effective_database_token_provider` (`AzureEntraTokenProvider` normalized with `AZURE_REDIS_SCOPE` / `GcpTokenCache`), raising `ImproperConfigurationError` from the last exception when every Sentinel fails [^redis-sync-py] [^redis-config-py] [^resp-py]. Sentinel probe connections forward `sentinel_username` and `sentinel_password` (via `HELLO 3` on RESP3 or `AUTH` on RESP2) rather than primary auth or token credentials when querying `SENTINEL get-master-addr-by-name`, and both `_SyncRESPDriverBase.discover_sentinel_master` and `_AsyncRESPDriverBase.discover_sentinel_master` resolve `effective_database_token_provider` before passing `resolved_password=` directly to `_create_client` [^resp-py] [^redis-sync-py].
 - Dedicated pub/sub listener sockets: Pub/Sub connections cannot interleave ordinary key-value data commands (`GET`, `SET`, `DEL`); `SyncRedisListener` and `AsyncRedisListener` allocate dedicated TCP or Unix socket connections isolated from command connection pools [^redis-pubsub-rs].
 - Redis Cluster `{hash_tag}` and `CROSSSLOT` rules: Multi-key operations, multi-key scripts, and atomic pipelines (`SyncRedisPipeline(atomic=True)`) under Cluster topology require keys to hash to the same slot using `{...}` hash tags; un-tagged cross-slot multi-key commands raise `OperationalError` (`CROSSSLOT Keys in request don't hash to the same slot`) [^redis-client-core-rs].
-- RESP3 `CLIENT TRACKING` requirements: Local L1 invalidation caching requires RESP3 protocol negotiation (`HELLO 3`); using legacy RESP2 disables server-assisted push invalidations and falls back to direct network reads [^redis-client-core-rs].
+- RESP2 and RESP3 `CLIENT TRACKING` behavior: On RESP3 (`HELLO 3`), primary connections negotiate `CLIENT TRACKING ON` inline and receive `>invalidate` push frames directly [^redis-client-core-rs]. On RESP2 (`protocol=2`), `RespEngine` opens a dedicated side-channel redirect connection (`CLIENT ID` + `SUBSCRIBE __redis__:invalidate`) per primary target and enables `CLIENT TRACKING ON REDIRECT <client_id>` on pooled primary command connections; replica connections skip tracking, unsupported server responses fall back to direct network reads with `tracking_negotiated=False`, and dropping the redirect connection invalidates the local L1 cache [^redis-client-core-rs].
 - `unix://` domain sockets: Unix domain socket paths (`unix:///path/to/redis.sock`) are supported exclusively for standalone single-instance Redis deployments; Cluster and Sentinel topologies require routable TCP/TLS endpoints (`redis://`, `rediss://`) [^redis-config-py].
 - Google Cloud Memorystore IAM authentication: Cloud Memorystore instances require short-lived Google Cloud OAuth2 access tokens via `GcpTokenCacheCapsule` / `GcpTokenSnapshot`; instances without automatic token cache renewal disconnect when credentials expire [^redis-config-py].
 - Rejection of `memory://` URLs: `RedisConfig` accepts `redis://`, `rediss://`, and `unix://` schemes and rejects `memory://`, `valkey://`, and `valkeys://` with `ImproperConfigurationError` during driver initialization [^redis-config-py].
-- Redis Streams queue semantics: `RedisQueueBackend` relies on Redis 5.0+ consumer groups (`XREADGROUP`, `XACK`, `XAUTOCLAIM`); dead-letter promotion is bounded by `TaskRetryPolicy.max_retries` before relocation to the dead-letter stream [^redis-queue-py].
+- Redis Streams queue semantics: `RedisQueueBackend` relies on Redis `5.0+` consumer groups (`XREADGROUP`, `XACK`) and Redis `6.2+` stale-message recovery (`XAUTOCLAIM`); dead-letter promotion is bounded by `TaskRetryPolicy.max_retries` before relocation to the dead-letter stream [^redis-queue-py].
 <!-- truth: end -->
 
 ## Operational Boundaries

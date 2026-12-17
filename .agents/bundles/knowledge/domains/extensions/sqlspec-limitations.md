@@ -1,7 +1,7 @@
 ---
 type: Knowledge
 title: SQLSpec Adapter, Proxy & Store Limitations
-description: Operational boundaries for SQLSpec 0.75.1+ cached statement executor registration, nested schema mapping, shared dialect data dictionary bases, native Oracle sessionless hooks, session reset semantics, custom storage backend/instance aliases, ADK extras, and TxEventQ acknowledgment.
+description: Operational boundaries for SQLSpec 0.76.2+ cached statement executor registration, nested schema mapping, shared dialect data dictionary bases, native Oracle sessionless hooks, session reset semantics, custom storage backend/instance aliases, google-adk package checks, and TxEventQ acknowledgment.
 status: stable
 tags:
   - domains
@@ -76,7 +76,7 @@ sources:
     title: BaseSyncDriver and BaseAsyncDriver native cursor dispatch and statement config pass-through
   - id: src-pyproject
     resource: repo:pyproject.toml
-    title: SQLSpec >=0.75.1 PyPI dependency floor without upstream git pins
+    title: SQLSpec >=0.76.2 PyPI dependency floor without upstream git pins
   - id: src-sqlspec-mysql-dict
     resource: repo:src/py/vertebra/extensions/sqlspec/adapters/mysql/data_dictionary.py
     title: MySQL data dictionary subclassing upstream sqlspec.data_dictionary.dialects.mysql.dictionary
@@ -112,13 +112,13 @@ sources:
     title: SQLSpec ObjectStoreRegistry, StorageRegistry.register_alias delegation, and direct ObjectStoreBackend construction
   - id: src-sqlspec-adk
     resource: repo:src/py/vertebra/extensions/sqlspec/adk/__init__.py
-    title: Shared ADK store bases and google-adk extra enforcement via ensure_module
+    title: Shared ADK store bases and google-adk package enforcement via ensure_module
   - id: src-sqlspec-reconcile
     resource: repo:src/py/vertebra/extensions/sqlspec/reconcile.py
     title: Shared extension schema reconciler factory over public sqlspec helpers
   - id: src-sqlspec-postgres-adk
     resource: repo:src/py/vertebra/extensions/sqlspec/adapters/postgres/adk/__init__.py
-    title: PostgreSQL ADK memory and artifact store google-adk extra enforcement via ensure_module
+    title: PostgreSQL ADK memory and artifact store google-adk package enforcement via ensure_module
   - id: src-sqlspec-bigquery-driver
     resource: repo:src/py/vertebra/extensions/sqlspec/adapters/bigquery/driver.py
     title: BigQuery tenant isolation rejection guard
@@ -142,23 +142,26 @@ sources:
     title: SpannerEventQueueStore DDL OPTIONS normalization across GoogleSQL and spangres
   - id: src-sqlspec-native-plugin
     resource: repo:src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin
-    title: Native SQLSpecPlugin replica and routing session keys without routing middleware
+    title: Native SQLSpecPlugin DI keys, replica pools, and request routing middleware
   - id: src-sqlspec-proxy-config
     resource: repo:src/py/vertebra/extensions/sqlspec/plugin.py::ProxyAsyncConfig
     title: Brokered proxy config forwarding the wrapped config's driver_type
+  - id: src-sqlspec-proxy-driver
+    resource: repo:src/py/vertebra/extensions/sqlspec/proxy/_async.py::ProxyAsyncDriver
+    title: Brokered ProxyAsyncDriver execution and SQLSpec exception parity
 ---
 
 # SQLSpec Adapter, Proxy & Store Limitations
 
 <!-- truth: start -->
 - **Native Cursor & Cache-Hit Seam**: `BaseSyncDriver.with_cursor` and `BaseAsyncDriver.with_cursor` yield the engine's native cursor so a SQLSpec cache hit performs one native `execute`; SQL and parameters pass through unchanged, and extra value conversions live in statement-config type converters [^src-sqlspec-driver].
-- **Dependency Floor & Schema Normalization**: `pyproject.toml` pins `"sqlspec>=0.75.1"` from PyPI with no git sources. Driver `to_schema` and tabular row hydrators default to `normalize_nested=True`, whereas standalone `sqlspec.utils.schema.to_schema` and `vertebra.utils.schema.to_schema` default to `normalize_nested=False` [^src-pyproject].
-- **Data Dictionaries & ADK**: All eight adapters subclass both sync and async upstream `sqlspec.data_dictionary.dialects.<dialect>.dictionary` classes [^src-sqlspec-mysql-dict] [^src-sqlspec-pg-dict]. Shared ADK bases in `_adk/` and adapter `adk/` packages provide no fallback stores and require the app-installed `google-adk` via `ensure_module` [^src-sqlspec-adk] [^src-sqlspec-postgres-adk].
-- **Oracle Sessionless & Priority Caveats & TxEventQ**: `vertebra._oracle` exposes native sessionless hooks (`begin_sessionless_transaction`, `resume_sessionless_transaction`, `suspend_sessionless_transaction`, `set_transaction_priority`, and `suspend_on_success` on clients and cursors), while `OracleAsyncDriver.set_transaction_priority` delegates synchronously via `apply_oracle_transaction_priority` without awaiting `AsyncOracleDriver.set_transaction_priority` [^src-sqlspec-oracle-driver] [^src-sqlspec-oracle-core] [^src-oracle-native-driver]. `Oracle*EventsBackend` commits `DBMS_AQ.DEQUEUE` on dequeue and re-publishes on `nack()` [^src-sqlspec-oracle-events].
+- **Dependency Floor & Schema Normalization**: `pyproject.toml` pins `"sqlspec>=0.76.2"` from PyPI with no git sources. Driver `to_schema` and tabular row hydrators default to `normalize_nested=True`, whereas standalone `sqlspec.utils.schema.to_schema` and `vertebra.utils.schema.to_schema` default to `normalize_nested=False` [^src-pyproject].
+- **Data Dictionaries & ADK**: All eight adapters subclass both sync and async upstream `sqlspec.data_dictionary.dialects.<dialect>.dictionary` classes [^src-sqlspec-mysql-dict] [^src-sqlspec-pg-dict]. Shared ADK bases in `adk/` and adapter `adk/` packages provide no fallback stores and require app-installed `google-adk` via `ensure_module("sqlspec.extensions.adk...", package="google-adk")` (no Vertebra `adk` extra exists) [^src-sqlspec-adk] [^src-sqlspec-postgres-adk].
+- **Oracle Sessionless & Priority Caveats & TxEventQ**: `vertebra._oracle` exposes native sessionless hooks (`begin_sessionless_transaction`, `resume_sessionless_transaction`, `suspend_sessionless_transaction`, `set_transaction_priority`, and `suspend_on_success` on clients and cursors); `OracleSyncDriver` and `OracleAsyncDriver` expose `sessionless_transaction()` and `suspend_on_success=True`, while `OracleAsyncDriver.set_transaction_priority` still calls `apply_oracle_transaction_priority` synchronously without awaiting `AsyncOracleDriver.set_transaction_priority` [^src-sqlspec-oracle-driver] [^src-sqlspec-oracle-core] [^src-oracle-native-driver]. `Oracle*EventsBackend` commits `DBMS_AQ.DEQUEUE` on dequeue and re-publishes on `nack()` [^src-sqlspec-oracle-events].
 - **Session Reset Bounds (`reset_session_on_release=True`)**: BigQuery skips stateless REST connections and calls `BQ.ABORT_SESSION` only when a `session_id` exists; Spanner clears only local transaction flags; DuckDB drops temporary objects/non-baseline catalogs and restores pragmas; MSSQL executes `EXEC sp_reset_connection` as a T-SQL batch rather than setting a TDS packet flag [^src-sqlspec-bigquery-typing] [^src-sqlspec-spanner-typing] [^src-sqlspec-duckdb-typing] [^src-sqlspec-mssql-typing].
-- **Storage Aliases, Direct Arrow Writes, Tenant Guards & Replica Cloud Auth**: `register_storage_alias` preserves pre-configured store instances across `clear_cache()` (rejecting extra kwargs on pre-configured `ObjectStoreBackend`) [^src-sqlspec-storage]. Under `sqlspec>=0.75.1`, `ObjectStoreBackend` implements `DirectStreamWriteProtocol` (`supports_direct_arrow_write`, `open_write_stream_sync`, `open_write_stream_async`) and direct `write_arrow_sync`/`write_arrow_async` streaming across `parquet`, `arrow-ipc`, and `csv` (`overwrite=False` -> `if_not_exists=True`) [^src-sqlspec-storage]. BigQuery and Spanner reject `tenant_predicate` / `tenant_id` with `NotSupportedError` [^src-sqlspec-bigquery-driver] [^src-sqlspec-spanner-driver]. `derive_pool` preserves `token_provider` and CA bundles across PostgreSQL/MySQL replicas, though AWS SigV4 providers bind one `endpoint_host` and need per-replica overrides [^src-sqlspec-postgres-config] [^src-sqlspec-mysql-config] [^src-dbapi-sync].
+- **Storage Aliases, Direct Arrow Writes, Tenant Guards & Replica Cloud Auth**: `register_storage_alias` preserves pre-configured store instances across `clear_cache()` (rejecting extra kwargs on pre-configured `ObjectStoreBackend`) [^src-sqlspec-storage]. Under `sqlspec>=0.76.2`, `ObjectStoreBackend` implements `DirectStreamWriteProtocol` (`supports_direct_arrow_write`, `open_write_stream_sync`, `open_write_stream_async`) and direct `write_arrow_sync`/`write_arrow_async` streaming across `parquet`, `arrow-ipc`, and `csv` (`overwrite=False` -> `if_not_exists=True`) [^src-sqlspec-storage]. BigQuery and Spanner reject `tenant_predicate` / `tenant_id` with `NotSupportedError` [^src-sqlspec-bigquery-driver] [^src-sqlspec-spanner-driver]. `derive_pool` preserves `token_provider` and CA bundles across PostgreSQL/MySQL replicas, though AWS SigV4 providers bind one `endpoint_host` and need per-replica overrides [^src-sqlspec-postgres-config] [^src-sqlspec-mysql-config] [^src-dbapi-sync].
 - **Store & Event DDL Bounds**: Standalone `SQLSpecStore` emits SQLite schema-qualified indexes using `CREATE INDEX IF NOT EXISTS schema.idx ON bare_table` [^src-sqlspec-store]. `SpannerEventQueueStore._normalize_ddl_options` validates `table_options`/`index_options` string types on GoogleSQL and silently omits `OPTIONS` clauses on PostgreSQL-dialect Spanner (`spangres`) [^src-spanner-events].
-- **Native Plugin Read Routing Bounds**: The native `SQLSpecPlugin` registers replica and routing session keys but no routing middleware (routing headers, primary-pin cookies), no replica pool key, and no type keys for replica or routing sessions. A brokered `ProxyAsyncConfig` reports the wrapped config's `driver_type` while its sessions are `ProxyAsyncDriver` instances. [^src-sqlspec-native-plugin] [^src-sqlspec-proxy-config].
+- **Native Plugin Read Routing & Proxy Bounds**: Native `SQLSpecPlugin` registers `replica_pool_key` (`db_replica_pool`, falling back to `pool_key`), `db_replica_session`, `db_replica_connection`, and opt-in `routing_session_key`, and attaches `_SQLSpecRoutingMiddleware` when `uses_request_routing` is enabled, while omitting type keys for replica and routing sessions [^src-sqlspec-native-plugin]. `ProxyAsyncConfig` forwards the wrapped config's `driver_type` while its sessions are `ProxyAsyncDriver` instances with native result, `row_format`, metadata, and exception parity [^src-sqlspec-proxy-config] [^src-sqlspec-proxy-driver].
 - At freeze time the route compiler determines which handlers need transaction status. `SQLSpecPlugin` adds teardown callbacks to the request’s `DIContext` when a session is acquired. Scopes own their cleanup independently [^plan-status][^sql-native][^scope-lifecycle].
 - DuckDB uses `Connection::prepare_cached` for eligible statements. `statement_cache_size` defaults to 256 per connection and zero disables reuse. Plain `:memory:` connections start without loading `parquet` or `httpfs` [^duck-reuse][^duck-options].
 <!-- truth: end -->
@@ -175,11 +178,11 @@ On the compiled async path, mypyc’s `CPy_YieldFromErrorHandle` calls the depre
 
 ### Native `SQLSpecPlugin` Read Routing
 
-- **No Routing Middleware**: [`SQLSpecPlugin`](../../../../../src/py/vertebra/extensions/sqlspec/native.py)[^src-sqlspec-native-plugin] registers `db_replica_session`, `db_replica_connection`, and an opt-in `routing_session_key` session, but it reads no routing headers, sets no primary-pin cookies, and ignores `default_routing_mode`. Handlers choose the primary, replica, or routing session by dependency key.
-- **No Replica Pool or Type Keys**: There is no `db_replica_pool` key. Replica and routing sessions inject only by name, because a replica driver shares the primary's driver type and a type key would collide.
+- **Request Routing Middleware**: [`SQLSpecPlugin`](../../../../../src/py/vertebra/extensions/sqlspec/native.py)[^src-sqlspec-native-plugin] reads both `extension_config["litestar"]` and `extension_config["vertebra"]` and attaches `_SQLSpecRoutingMiddleware` when `uses_request_routing(binding)` is true, evaluating `default_routing_mode`, `routing_header`, and signed or unsigned `primary_pin_cookie` tokens via `sqlspec.utils.routing`.
+- **Replica Pool Key & Name-Only Session Keys**: `SQLSpecPlugin` registers `replica_pool_key` (`db_replica_pool` by default, or `pool_key` when no replicas are configured) in app state and DI. Replica and routing sessions (`db_replica_session`, `routing_session_key`) still inject only by name, because a replica driver shares the primary's driver type and `routing_session_key` registers `return_type=None`.
 - **Replica Fallback**: Vertebra adapter configs report `supports_read_routing=True` even without replicas, and upstream `provide_replica_session()` then returns a primary session. That session still only exits its context; it never commits or rolls back.
 - **Third-Party Import Gap**: The Litestar isolation gate covers module-level imports within the `vertebra` package, plus construction, a request, CLI registration, and shutdown with every `litestar` and `sqlspec.extensions.litestar` module blocked. The in-process check imports `native.py` before it blocks anything, so a `sqlspec` release that imports `sqlspec.extensions.litestar` at module level would not fail it.
-- **Proxy Driver Type**: A brokered [`ProxyAsyncConfig`](../../../../../src/py/vertebra/extensions/sqlspec/plugin.py)[^src-sqlspec-proxy-config] forwards the wrapped config's `driver_type`, so the plugin keys its type provider by that driver class while the injected sessions are `ProxyAsyncDriver` instances. Inject brokered sessions by name when the concrete class matters.
+- **Proxy Driver Type & Native Parity**: A brokered [`ProxyAsyncConfig`](../../../../../src/py/vertebra/extensions/sqlspec/plugin.py)[^src-sqlspec-proxy-config] forwards the wrapped config's `driver_type`, so the plugin keys its type provider by that driver class while the injected sessions are [`ProxyAsyncDriver`](../../../../../src/py/vertebra/extensions/sqlspec/proxy/_async.py)[^src-sqlspec-proxy-driver] instances. Inject brokered sessions by name when the concrete class matters. `ProxyAsyncDriver` and `ProxySyncDriver` preserve native `row_format` (`"tuple"` / `"dict"`), response metadata, `StackExecutionError` cause payloads, and `SQLSpecError` / `TypeError` / `ValueError` mapping across broker RPCs.
 
 ### Cached statements and projections
 
@@ -194,8 +197,8 @@ SQLSpec 0.76.1 allocates its stream registry on first use. Open streams with `se
 ### Schema Normalization, Data Dictionaries & ADK
 
 - **Nested `msgspec.Struct` Defaults**: Driver `to_schema` and Vertebra's row hydrators (`_hydrate_rows_with_schema`, `BigQueryCore.hydrate_query_rows`, `SpannerCore.hydrate_query_rows`) default to `normalize_nested=True` (opt-out with `False`), whereas standalone `to_schema` helpers default to `False` [^src-pyproject].
-- **Upstream Data Dictionaries & Reconcilers**: All eight adapters inherit upstream sync/async dialect dictionaries ([`mysql/data_dictionary.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/mysql/data_dictionary.py)[^src-sqlspec-mysql-dict], [`postgres/data_dictionary.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/postgres/data_dictionary.py)[^src-sqlspec-pg-dict]). All eight `reconcile.py` modules declare an `AdapterReconcilerSpec` delegating to [`_reconcile.py`](../../../../../src/py/vertebra/extensions/sqlspec/reconcile.py)[^src-sqlspec-reconcile], which uses public `sqlspec.extensions.events.resolve_backend_name`, `sqlspec.migrations.schema`, and `sqlspec.utils.adapters` helpers with zero private imports.
-- **Mandatory `google-adk` Extra**: Shared ADK bases ([`_adk/`](../../../../../src/py/vertebra/extensions/sqlspec/adk/__init__.py)[^src-sqlspec-adk]) and adapter stores ([`postgres/adk/`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/postgres/adk/__init__.py)[^src-sqlspec-postgres-adk]) load `sqlspec.extensions.adk` through `ensure_module(..., package="google-adk", extra="adk")` and raise `MissingDependencyError` when absent.
+- **Upstream Data Dictionaries & Reconcilers**: All eight adapters inherit upstream sync/async dialect dictionaries ([`mysql/data_dictionary.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/mysql/data_dictionary.py)[^src-sqlspec-mysql-dict], [`postgres/data_dictionary.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/postgres/data_dictionary.py)[^src-sqlspec-pg-dict]). All eight `reconcile.py` modules declare an `AdapterReconcilerSpec` delegating to [`reconcile.py`](../../../../../src/py/vertebra/extensions/sqlspec/reconcile.py)[^src-sqlspec-reconcile], which uses public `sqlspec.extensions.events.resolve_backend_name`, `sqlspec.migrations.schema`, and `sqlspec.utils.adapters` helpers with zero private imports.
+- **Mandatory `google-adk` Package**: Shared ADK bases ([`adk/`](../../../../../src/py/vertebra/extensions/sqlspec/adk/__init__.py)[^src-sqlspec-adk]) and adapter stores ([`postgres/adk/`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/postgres/adk/__init__.py)[^src-sqlspec-postgres-adk]) load `sqlspec.extensions.adk.*` through `ensure_module(..., package="google-adk")` (no Vertebra `adk` extra exists in `pyproject.toml`) and raise `MissingDependencyError` when absent.
 
 ### Engine Session Reset, Oracle & Tenant Guards
 
@@ -210,12 +213,12 @@ SQLSpec 0.76.1 allocates its stream registry on first use. Open streams with `se
 
 ### Storage Aliases & Cloud Auth Inheritance
 
-- **Storage Aliases & Direct Arrow Write Dispatch**: [`sqlspec/storage.py`](../../../../../src/py/vertebra/extensions/sqlspec/storage.py)[^src-sqlspec-storage] registers `"vertebra"` via `ObjectStoreRegistry._register_native_backend` (`StorageRegistry.register_backend()`). Passing a live store or `ObjectStoreBackend` to `register_storage_alias` registers an instance alias surviving `clear_cache()`; passing `base_path` or extra kwargs with a pre-configured `ObjectStoreBackend` raises `ImproperConfigurationError`. `sqlspec>=0.75.1` ships `DirectStreamWriteProtocol`, and `ObjectStoreBackend` implements `supports_direct_arrow_write(file_format, *, overwrite=True)`, `open_write_stream_sync`, and `open_write_stream_async` across `parquet`, `arrow`, `ipc`, `arrow-ipc`, `feather`, and `csv` without whole-table buffering (forwarding `overwrite=False` as `if_not_exists=True` conditional multipart writes, raising `FileExistsError` on destination conflicts).
+- **Storage Aliases & Direct Arrow Write Dispatch**: [`sqlspec/storage.py`](../../../../../src/py/vertebra/extensions/sqlspec/storage.py)[^src-sqlspec-storage] registers `"vertebra"` via `ObjectStoreRegistry._register_native_backend` (`StorageRegistry.register_backend()`). Passing a live store or `ObjectStoreBackend` to `register_storage_alias` registers an instance alias surviving `clear_cache()`; passing `base_path` or extra kwargs with a pre-configured `ObjectStoreBackend` raises `ImproperConfigurationError`. `sqlspec>=0.76.2` ships `DirectStreamWriteProtocol`, and `ObjectStoreBackend` implements `supports_direct_arrow_write(file_format, *, overwrite=True)`, `open_write_stream_sync`, and `open_write_stream_async` across `parquet`, `arrow`, `ipc`, `arrow-ipc`, `feather`, and `csv` without whole-table buffering (forwarding `overwrite=False` as `if_not_exists=True` create-only streaming writes, raising `FileExistsError` on destination conflicts).
 - **SQLite Store Index DDL & Spanner Event/ADK Options**: [`SQLSpecStore`](../../../../../src/py/vertebra/extensions/sqlspec/store.py)[^src-sqlspec-store] qualifies the SQLite index name rather than the `ON` table name when a schema is configured, matching SQLite `CREATE INDEX` syntax. [`SpannerEventQueueStore`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/spanner/events.py)[^src-spanner-events] and the Spanner ADK session/memory stores reject non-empty GoogleSQL-only `OPTIONS` keys (`table_options`, `index_options`, `session_table_options`, `events_table_options`, `expires_index_options`, `memory_table_options`) with `ImproperConfigurationError` on `spangres` databases while normalizing whitespace-only values to `None`.
 - **Connector Retries & Replica Cloud Auth**: PostgreSQL ([`postgres/config.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/postgres/config.py)[^src-sqlspec-postgres-config]), MySQL ([`mysql/config.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/mysql/config.py)[^src-sqlspec-mysql-config]), and MSSQL configs forward `connector_retry_*` into Python Cloud SQL/AlloyDB dialers (Rust `vertebra-postgres` `CloudConnector` issues a single bounded request within the connect deadline). `derive_pool` preserves `token_provider` and CA bundles (`ca_pem` on PG, `ssl_ca` on MySQL unless overridden in the replica URL). Distinct AWS replica endpoints require explicit SigV4 `token_provider` overrides because SigV4 binds one `endpoint_host:port`. In PEP 249 `connect_args` ([`dbapi/_sync.py`](../../../../../src/py/vertebra/db/dbapi/_sync.py)[^src-dbapi-sync]), PG `ca_pem` and MySQL `ssl_ca` accept `str`, while MSSQL `ca_pem` requires `bytes`.
 
 [^src-sqlspec-driver]: `src/py/vertebra/extensions/sqlspec/driver/base.py` — `BaseSyncDriver` and `BaseAsyncDriver` native cursor dispatch and statement config pass-through.
-[^src-pyproject]: `pyproject.toml` — SQLSpec `>=0.75.1` PyPI dependency floor without upstream git pins.
+[^src-pyproject]: `pyproject.toml` — SQLSpec `>=0.76.2` PyPI dependency floor without upstream git pins.
 [^src-sqlspec-mysql-dict]: `src/py/vertebra/extensions/sqlspec/adapters/mysql/data_dictionary.py` — MySQL data dictionary subclassing `sqlspec.data_dictionary.dialects.mysql.dictionary`.
 [^src-sqlspec-pg-dict]: `src/py/vertebra/extensions/sqlspec/adapters/postgres/data_dictionary.py` — PostgreSQL data dictionary subclassing `sqlspec.data_dictionary.dialects.postgres.dictionary`.
 [^src-sqlspec-oracle-driver]: `src/py/vertebra/extensions/sqlspec/adapters/oracle/driver.py` — Oracle SQLSpec driver sessionless transaction and priority hooks.
@@ -227,9 +230,9 @@ SQLSpec 0.76.1 allocates its stream registry on first use. Open streams with `se
 [^src-sqlspec-duckdb-typing]: `src/py/vertebra/extensions/sqlspec/adapters/duckdb/_typing.py` — DuckDB `reset_session_on_release` temporary object cleanup and baseline pragma restoration.
 [^src-sqlspec-mssql-typing]: `src/py/vertebra/extensions/sqlspec/adapters/mssql/_typing.py` — MSSQL `reset_session_on_release` `EXEC sp_reset_connection` batch fallback.
 [^src-sqlspec-storage]: `src/py/vertebra/extensions/sqlspec/storage.py` — `ObjectStoreRegistry`, `StorageRegistry.register_alias` delegation, and direct `ObjectStoreBackend` construction.
-[^src-sqlspec-adk]: `src/py/vertebra/extensions/sqlspec/adk/__init__.py` — Shared ADK store bases and `google-adk` extra enforcement via `ensure_module`.
+[^src-sqlspec-adk]: `src/py/vertebra/extensions/sqlspec/adk/__init__.py` — Shared ADK store bases and `google-adk` package enforcement via `ensure_module`.
 [^src-sqlspec-reconcile]: `src/py/vertebra/extensions/sqlspec/reconcile.py` — Shared extension schema reconciler factory over public `sqlspec` helpers.
-[^src-sqlspec-postgres-adk]: `src/py/vertebra/extensions/sqlspec/adapters/postgres/adk/__init__.py` — PostgreSQL ADK memory and artifact store `google-adk` extra enforcement via `ensure_module`.
+[^src-sqlspec-postgres-adk]: `src/py/vertebra/extensions/sqlspec/adapters/postgres/adk/__init__.py` — PostgreSQL ADK memory and artifact store `google-adk` package enforcement via `ensure_module`.
 [^src-sqlspec-bigquery-driver]: `src/py/vertebra/extensions/sqlspec/adapters/bigquery/driver.py` — BigQuery `tenant_predicate` rejection, stateless `tenant_id` guard, and session-scoped `DECLARE`/`SET` tenant propagation.
 [^src-sqlspec-spanner-driver]: `src/py/vertebra/extensions/sqlspec/adapters/spanner/driver.py` — Spanner tenant isolation rejection guard.
 [^src-sqlspec-postgres-config]: `src/py/vertebra/extensions/sqlspec/adapters/postgres/config.py` — `PostgresSyncConfig` and `PostgresAsyncConfig` `derive_pool` cloud auth preservation.
@@ -237,8 +240,9 @@ SQLSpec 0.76.1 allocates its stream registry on first use. Open streams with `se
 [^src-dbapi-sync]: `src/py/vertebra/db/dbapi/_sync.py` — PEP 249 `connect_args` allowlists and `+vtb` scheme normalization.
 [^src-sqlspec-store]: `src/py/vertebra/extensions/sqlspec/store.py` — Standalone `SQLSpecStore` key-value store and SQLite schema-qualified index DDL.
 [^src-spanner-events]: `src/py/vertebra/extensions/sqlspec/adapters/spanner/events.py` — `SpannerEventQueueStore` DDL `OPTIONS` normalization across GoogleSQL and `spangres`.
-[^src-sqlspec-native-plugin]: `src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin` — Native `SQLSpecPlugin` replica and routing session keys without routing middleware.
+[^src-sqlspec-native-plugin]: `src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin` — Native `SQLSpecPlugin` DI keys, replica pools, and request routing middleware.
 [^src-sqlspec-proxy-config]: `src/py/vertebra/extensions/sqlspec/plugin.py::ProxyAsyncConfig` — Brokered proxy config forwarding the wrapped config's `driver_type`.
+[^src-sqlspec-proxy-driver]: `src/py/vertebra/extensions/sqlspec/proxy/_async.py::ProxyAsyncDriver` — Brokered `ProxyAsyncDriver` execution and SQLSpec exception parity.
 [^plan-status]: `src/py/vertebra/server/dispatch/handlers.py::_route_captures_response_status` — Route status capture at compilation.
 [^sql-native]: `src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin` — Session acquisition, commit policy and teardown.
 [^scope-lifecycle]: `src/py/vertebra/framework/di/_context.py::DIContext` — Request-scoped cleanup and error handling.

@@ -113,12 +113,92 @@ def test_optional_extension_pyproject_isolation_and_bundler_extra(
 
 
 def test_build_rs_and_maturin_wheel_include_for_relocatable_server() -> None:
-    """Verify build.rs omits host rpath and pyproject.toml includes packaged server binaries in wheels."""
+    """Verify build.rs omits host rpath and core/server manifests split packaged binaries."""
     repo_root = _REPO_ROOT
     build_rs = (repo_root / "src" / "rs" / "vertebra-http" / "build.rs").read_text(encoding="utf-8")
     assert "-Wl,-rpath" not in build_rs
     assert "pyo3_build_config::use_pyo3_cfgs()" in build_rs
 
-    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
-    maturin_include = pyproject["tool"]["maturin"]["include"]
-    assert {"path": "src/py/vertebra/bin/*", "format": "wheel"} in maturin_include
+    core_pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    core_exclude = core_pyproject["tool"]["maturin"]["exclude"]
+    assert {"path": "src/py/vertebra/bin/**/*", "format": "wheel"} in core_exclude
+
+    server_pyproject = tomllib.loads(
+        (repo_root / "src" / "rs" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    assert server_pyproject["tool"]["maturin"]["bindings"] == "bin"
+
+
+def test_core_and_server_entry_points_are_partitioned() -> None:
+    """Verify vertebra-core and vertebra-server declare non-overlapping entry-point groups."""
+    repo_root = _REPO_ROOT
+    core_project = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    server_project = tomllib.loads(
+        (repo_root / "src" / "rs" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]
+
+    assert core_project["scripts"] == {"vtb": "vertebra:main_cli"}
+    assert set(core_project["entry-points"].keys()) == {"sqlalchemy.dialects"}
+
+    expected_server_groups = {
+        "vertebra.agent.host_adapters",
+        "vertebra.cli.litestar",
+        "vertebra.cli.plugins",
+        "vertebra.server.lifespan_hooks",
+    }
+    assert set(server_project["entry-points"].keys()) == expected_server_groups
+    assert "scripts" not in server_project
+
+
+def _resolve_wheel_rule_paths(py_root: Path, raw_entries: list[str | dict[str, object]]) -> set[Path]:
+    """Expand Maturin wheel include or exclude path globs relative to ``py_root`` into ``.py`` file paths."""
+    matched: set[Path] = set()
+    for entry in raw_entries:
+        if isinstance(entry, dict):
+            fmt = entry.get("format")
+            if fmt is not None and fmt != "wheel" and not (isinstance(fmt, list) and "wheel" in fmt):
+                continue
+            pattern = str(entry["path"])
+        else:
+            pattern = str(entry)
+        if "extensions" not in pattern:
+            continue
+        if pattern.startswith("src/py/"):
+            pattern = pattern.removeprefix("src/py/")
+        elif pattern.startswith("**/py/"):
+            pattern = pattern.removeprefix("**/py/")
+        if pattern.endswith("/**"):
+            pattern = f"{pattern}/*"
+        for candidate in py_root.glob(pattern):
+            if candidate.is_file() and candidate.suffix == ".py":
+                matched.add(candidate.resolve())
+    return matched
+
+
+def test_core_and_server_extension_manifests_partition_all_modules() -> None:
+    """Verify core and server Maturin rules partition every Python file under vertebra/extensions/."""
+    repo_root = _REPO_ROOT
+    py_root = repo_root / "src" / "py"
+    extensions_root = py_root / "vertebra" / "extensions"
+    all_ext_files = {p.resolve() for p in extensions_root.rglob("*.py") if p.is_file()}
+    assert all_ext_files
+
+    core_maturin = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["maturin"]
+    core_excluded = _resolve_wheel_rule_paths(py_root, core_maturin["exclude"])
+    core_shipped = all_ext_files - core_excluded
+
+    server_maturin = tomllib.loads(
+        (repo_root / "src" / "rs" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
+    )["tool"]["maturin"]
+    server_included = _resolve_wheel_rule_paths(py_root, server_maturin["include"])
+    server_excluded = _resolve_wheel_rule_paths(py_root, server_maturin["exclude"])
+    server_shipped_via_exclude = all_ext_files - server_excluded
+    server_shipped_via_include = server_included - server_excluded
+
+    assert server_shipped_via_include == server_shipped_via_exclude
+    assert core_shipped & server_shipped_via_exclude == set()
+    assert core_shipped | server_shipped_via_exclude == all_ext_files
+    assert (extensions_root / "__init__.py").resolve() in core_shipped
+    assert (extensions_root / "storage_common.py").resolve() in core_shipped
+    assert (extensions_root / "broker" / "plugin.py").resolve() in server_shipped_via_exclude
+    assert (extensions_root / "sqlalchemy" / "store.py").resolve() in server_shipped_via_exclude

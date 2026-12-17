@@ -1,7 +1,7 @@
 ---
 type: Concept
 title: Rust Driver Crate Limitations
-description: Verified wire-protocol, pooling, TLS, codec, Arrow, and error-mapping limits across nine Rust database driver crates and the pinned rustls 0.23.49 SECP384R1MLKEM1024 finding for issue #428.
+description: Verified wire-protocol, pooling, TLS, codec, Arrow, and error-mapping limits across Rust database driver crates and pinned rustls 0.23.49 behavior.
 status: stable
 tags:
   - rust
@@ -15,6 +15,9 @@ generated:
   by: agent:executor
   at: "2026-12-15T14:50:00Z"
 verified:
+  - by: agent:executor
+    at: "2026-12-17T01:45:00Z"
+    commit: "6204fb107"
   - by: agent:executor
     at: "2026-12-15T14:50:00Z"
     commit: "0e7787446"
@@ -81,10 +84,10 @@ sources:
     title: Databricks Thrift polling, fetch size, and cancel timeout
   - id: dbx-thrift-fetch
     resource: repo:src/rs/vertebra-databricks/src/thrift_fetch.rs
-    title: Databricks Thrift Cloud Fetch presigned link handling without refresh
+    title: Databricks Thrift Cloud Fetch presigned link refresh and download handling
   - id: dbx-thrift-proto
     resource: repo:src/rs/vertebra-databricks/src/thrift_proto.rs::MAX_THRIFT_FRAME_BYTES
-    title: Databricks TBinaryProtocol depth, frame cap, and i32 casts
+    title: Databricks TBinaryProtocol depth, frame cap, and checked i32 length bounds
   - id: dbx-token
     resource: repo:src/rs/vertebra-databricks/src/token.rs::DEFAULT_CALLBACK_CACHE_TTL
     title: Databricks token callback cache TTL and expiry margin
@@ -102,10 +105,10 @@ sources:
     title: Databricks secret redaction, SQLSTATE precedence, and Thrift fallback mapping
   - id: resp-lib
     resource: repo:src/rs/vertebra-resp/src/lib.rs::ensure_rustls_provider
-    title: Shared RESP provider installer comment and Cluster redirect parser
+    title: Shared RESP aws-lc-rs provider installer and Cluster redirect parser
   - id: resp-config
     resource: repo:src/rs/vertebra-resp/src/config.rs::InsecureServerCertVerifier
-    title: Shared RESP TLS profile validation, Redis hardcoded defaults, and URL checks
+    title: Shared RESP TLS profile validation, RedisBuildOptions, and URL checks
   - id: resp-transport
     resource: repo:src/rs/vertebra-resp/src/transport.rs::effective_read_timeout
     title: RESP blocking command read timeout handling
@@ -114,7 +117,7 @@ sources:
     title: RESP nesting depth cap
   - id: resp-client
     resource: repo:src/rs/vertebra-resp/src/client.rs::checkout_connection
-    title: RESP idle-only pool_max_size cap and cluster redirection retry loop
+    title: RESP semaphore-bounded pool_max_size checkout and cluster redirection retry loop
   - id: resp-cluster
     resource: repo:src/rs/vertebra-resp/src/cluster.rs::CLUSTER_SLOTS_COUNT
     title: RESP 16,384 cluster hash slots
@@ -126,7 +129,7 @@ sources:
     title: RESP client-side tracking invalidation buffer cap
   - id: resp-error
     resource: repo:src/rs/vertebra-resp/src/error.rs::RespError
-    title: RESP error classification and missing sqlstate/vendor_code metadata
+    title: RESP error classification and optional sqlstate/vendor_code metadata
   - id: redis-py-client
     resource: repo:src/rs/vertebra-redis/src/py_client.rs::validate_set_options
     title: Redis SET option mutual-exclusion check
@@ -150,7 +153,7 @@ sources:
     title: Db2 pool sizing and acquire timeout
   - id: db2-broker
     resource: repo:src/rs/vertebra-db2/src/broker.rs::Db2BrokerBackend
-    title: Db2 broker cancel no-op and LOB null mapping
+    title: Db2 broker cancel registry and LOB/scalar RPC mapping
   - id: db2-streaming
     resource: repo:src/rs/vertebra-db2/src/streaming.rs::open_arrow_batch_stream
     title: Db2 bounded Arrow and LOB channels and early-drop poisoning
@@ -164,8 +167,8 @@ sources:
     resource: repo:src/rs/vertebra-db2/src/connection.rs::validate_identifier
     title: Db2 ASCII identifier validation
   - id: db2-runner
-    resource: repo:src/rs/vertebra-db2/src/runner.rs::sql_returns_rows
-    title: Db2 row-returning statement classification
+    resource: repo:src/rs/vertebra-db2/src/runner.rs::Db2StatementRunner
+    title: Db2 statement runner and progressive LOB materialization
   - id: db2-errors
     resource: repo:src/rs/vertebra-db2/src/errors.rs::classify_sqlstate
     title: Db2 SQLCODE, SQLSTATE, and pool error mapping
@@ -177,10 +180,10 @@ sources:
     title: Sybase TLS verifiers and mTLS requirements
   - id: sybase-broker
     resource: repo:src/rs/vertebra-sybase/src/broker.rs::SybaseBrokerBackend
-    title: Sybase single-client broker backend ignoring max_size
+    title: Sybase bounded SybaseBrokerPool and broker RPC backend
   - id: sybase-session
     resource: repo:src/rs/vertebra-sybase/src/session.rs::RetryPlain
-    title: Sybase bootstrap SQL, plaintext Auto retry, and database name validation
+    title: Sybase bootstrap SQL, opt-in allow_plaintext_login Auto retry, and database name validation
   - id: sybase-exec
     resource: repo:src/rs/vertebra-sybase/src/exec.rs::send_attention_and_drain
     title: Sybase attention cancel flow for timeouts and explicit cancels
@@ -210,13 +213,13 @@ sources:
     title: Sybase severity, msgno, and transient QueryCancelled mapping
   - id: mongo-config
     resource: repo:src/rs/vertebra-mongodb/src/config.rs::build_client_options
-    title: MongoDB config validation, unused socket_timeout_ms, DocumentDB defaults, and TLS limits
+    title: MongoDB config validation, GSSAPI feature gating, DocumentDB defaults, and TLS limits
   - id: mongo-tls-ca
     resource: repo:src/rs/vertebra-mongodb/src/tls_ca.rs::TempCaFile
     title: MongoDB zeroized temporary CA PEM file
   - id: mongo-engine
     resource: repo:src/rs/vertebra-mongodb/src/engine.rs::MongoEngine
-    title: MongoDB immediate shutdown behavior
+    title: MongoDB socket_timeout_ms enforcement and immediate shutdown behavior
   - id: mongo-cursor
     resource: repo:src/rs/vertebra-mongodb/src/cursor.rs::DEFAULT_CURSOR_BATCH_DOCS
     title: MongoDB cursor batching and Arrow schema inference buffering
@@ -249,13 +252,13 @@ sources:
     title: MongoDB URI redaction, code mapping, bulk write error selection, and sqlstate=None
   - id: pg-lib
     resource: repo:src/rs/vertebra-postgres/src/lib.rs::parse_postgres_broker_dsn
-    title: PostgreSQL broker DSN sslmode default and savepoint identifier check
+    title: PostgreSQL broker DSN verify-full sslmode default and savepoint identifier check
   - id: pg-config
     resource: repo:src/rs/vertebra-postgres/src/config.rs::RawPostgresOptions
     title: PostgreSQL option defaults, strict TLS rejection, and unix socket constraints
   - id: pg-tls
     resource: repo:src/rs/vertebra-postgres/src/tls.rs
-    title: PostgreSQL TLS profile forwarding, ca_pem gating, and channel binding downgrade
+    title: PostgreSQL TLS profile forwarding, ca_pem gating, and strict channel binding enforcement
   - id: pg-protocol
     resource: repo:src/rs/vertebra-postgres/src/protocol.rs::MAX_BACKEND_FRAME_LENGTH
     title: PostgreSQL 16 MiB backend frame limit
@@ -330,112 +333,134 @@ sources:
     title: PostgreSQL command deadline validation
   - id: pg-errors
     resource: repo:src/rs/vertebra-postgres/src/errors.rs::postgres_error_to_py
-    title: PostgreSQL Rust-to-Python exception mapping and Protocol transience mismatch
+    title: PostgreSQL Rust-to-Python exception mapping and transient propagation
+  - id: duckdb-inner
+    resource: repo:src/rs/vertebra-duckdb/src/inner.rs::DuckDBInner
+    title: DuckDB pool execution, ColumnHint UUID/TimestampTz hints, and httpfs bootstrap
+  - id: duckdb-values
+    resource: repo:src/rs/vertebra-duckdb/src/values.rs::duck_value_to_py
+    title: DuckDB Timestamp and nested Python value conversion
+  - id: sqlite-config
+    resource: repo:src/rs/vertebra-sqlite/src/config.rs::SqliteClientConfig
+    title: SQLite shared and isolated in-memory URI classification
+  - id: sqlite-worker
+    resource: repo:src/rs/vertebra-sqlite/src/worker.rs::SqlitePool
+    title: SQLite worker pool, shared-memory readers, and clear_bindings on interrupt
+  - id: mssql-client
+    resource: repo:src/rs/vertebra-mssql/src/client.rs::MssqlClient
+    title: MSSQL client reset_session and session lifecycle
+  - id: mssql-config
+    resource: repo:src/rs/vertebra-mssql/src/config.rs::MssqlClientConfig
+    title: MSSQL ca_pem and server_ca_pem TLS configuration
+  - id: mssql-cursor
+    resource: repo:src/rs/vertebra-mssql/src/cursor.rs
+    title: MSSQL cursor nextset multi-result-set stepping
+  - id: mssql-transport
+    resource: repo:src/rs/vertebra-mssql/src/transport.rs::ResettableTdsStream
+    title: MSSQL TDS RESETCONNECTION packet flag wrapper
 ---
 
 # Rust Driver Crate Limitations
 
 <!-- truth: start -->
-- **Scope**: Audits nine Rust database driver crates (`vertebra-spanner`, `vertebra-bigquery`, `vertebra-databricks`, `vertebra-redis`, `vertebra-valkey` over shared `vertebra-resp`, `vertebra-db2`, `vertebra-sybase`, `vertebra-mongodb`, and `vertebra-postgres` outside `replication/`) for issue `#428`.
-- **Pinned `rustls 0.23.49` PQ Support**: `Cargo.lock` pins `rustls 0.23.49` and `aws-lc-rs 1.20.0`, which DO expose `SECP384R1MLKEM1024` (`0x11ed`) in `aws_lc_rs::kx_group` and `ALL_KX_GROUPS`; `DEFAULT_KX_GROUPS`, upstream `NamedGroup::post_quantum_secure()`, and `TlsProfile::Strict` (`[X25519MLKEM768, SECP384R1]`) omit it [^cargo-lock] [^core-tls].
-- **Stale Provider Docstring**: `vertebra-resp/src/lib.rs` still documents a `ring` crypto provider even though it calls `vertebra_db::install_rustls_provider()` and `config.rs` uses `aws_lc_rs::default_provider()` [^resp-lib] [^resp-config].
-- **Unused `socket_timeout_ms` in MongoDB**: `MongoClientConfig::validate` rejects `socket_timeout_ms == Some(0)`, but `build_client_options` never forwards the value to `ClientOptions` [^mongo-config].
-- **Idle-Only RESP Pool Limit**: `pool_max_size` (`max_connections` in Redis) caps idle connections retained in `return_connection`; `checkout_connection` has no semaphore or active checkout limit [^resp-client].
-- **BigQuery Polling & `ca_pem` Scope**: `collect_query_response_pages` polls `jobComplete=false` without sleep, backoff, or an iteration cap, and `ca_pem` applies only to REST `reqwest::Client`, not Storage Read/Write gRPC clients [^bq-client].
-- **Spanner `ca_pem` Scope**: `ca_pem` applies to `Spanner::builder()` and `SpannerReadWriteTx`'s gRPC channel, not to `DatabaseAdmin::builder()` [^spanner-client] [^spanner-rw-tx].
-- **PostgreSQL `Protocol` Transience & DSN Defaults**: `PostgresError::is_transient()` returns `false` for `Protocol`, while `postgres_error_to_py` maps `Protocol` to `ConnectionFailure` with `is_transient = true`; `parse_postgres_broker_dsn` defaults `sslmode` to `"prefer"`, while `RawPostgresOptions::default()` uses `"verify-full"` [^pg-errors] [^pg-lib] [^pg-config].
-- **Cross-Crate `QueryCancelled` Transience Split**: `QueryCancelled` reports `is_transient = true` in `vertebra-sybase` and `vertebra-mongodb`, but `false` in `vertebra-db2`, `vertebra-databricks`, `vertebra-postgres`, and `vertebra-resp` [^sybase-errors] [^mongo-error] [^db2-errors] [^dbx-errors] [^pg-errors] [^resp-error].
-- **Sybase `Auto` Plaintext Retry & Broker Pooling**: `SybasePasswordEncryption::Auto` retries login in plaintext (`RetryPlain`) after `TDS_LOG_FAIL`, and `SybaseBrokerBackend` holds one `SybaseClient` while ignoring `max_size` above `1` [^sybase-session] [^sybase-broker].
-- **Db2 Port 50000 TLS & Cancel No-Op**: `vertebra-db2` rejects explicit port `50000` with TLS because `justybase-db2` rewrites it to `50001`; `Db2BrokerBackend::execute` treats `DbRpcOp::Cancel` as a no-op returning `ok_count(0)` [^db2-config] [^db2-broker].
-- **Databricks Thrift Cloud Fetch & Cast Panics**: Thrift Cloud Fetch does not refresh expired presigned URLs (unlike REST), and `thrift_proto.rs` uses `i32::try_from(...).expect(...)` on lengths above `i32::MAX` [^dbx-thrift-fetch] [^dbx-rest-results] [^dbx-thrift-proto].
+- **Scope**: Audits nine Rust database driver crates (`vertebra-spanner`, `vertebra-bigquery`, `vertebra-databricks`, `vertebra-redis`, `vertebra-valkey` over shared `vertebra-resp`, `vertebra-db2`, `vertebra-sybase`, `vertebra-mongodb`, and `vertebra-postgres` outside `replication/`) plus runtime updates in `vertebra-duckdb`, `vertebra-sqlite`, and `vertebra-mssql`.
+- **Pinned `rustls 0.23.49` PQ Support**: `Cargo.lock` pins `rustls 0.23.49` and `aws-lc-rs 1.20.0`. `TlsProfile::Strict` now configures `[X25519MLKEM768, SECP384R1MLKEM1024, SECP384R1]`, while upstream `DEFAULT_KX_GROUPS` and `NamedGroup::post_quantum_secure()` still omit `SECP384R1MLKEM1024` [^cargo-lock] [^core-tls].
+- **BigQuery Polling & `ca_pem` Scope**: `collect_query_response_pages` polls `jobComplete=false` with exponential backoff (`50 ms..2 s`, `DEFAULT_MAX_POLL_ITERATIONS = 600`), while `ca_pem` and `tls_profile` apply only to the REST `reqwest::Client`, not Storage Read/Write gRPC clients [^bq-client].
+- **Spanner `ca_pem` & `TlsProfile` Scope**: `UpdateDatabaseDdl` applies `ca_pem` and `tls_profile="strict"` via `admin_http_client`, while `get_admin_client()` (`DatabaseAdmin::builder()`) and `Spanner` gRPC channels under `googleapis.com` do not use custom `ca_pem`, and gRPC channels lack a `TlsProfile::Strict` hook [^spanner-client] [^spanner-rw-tx].
+- **Cross-Crate `QueryCancelled` Parity**: `QueryCancelled` now reports `is_transient = false` uniformly across `vertebra-sybase`, `vertebra-mongodb`, `vertebra-db2`, `vertebra-databricks`, `vertebra-postgres`, and `vertebra-resp` [^sybase-errors] [^mongo-error] [^db2-errors] [^dbx-errors] [^pg-errors] [^resp-error].
+- **Sybase Plaintext Opt-In & Broker Pool**: `SybasePasswordEncryption::Auto` rejects `TDS_LOG_FAIL` unless `allow_plaintext_login = true` (default `false`), and `SybaseBrokerPool` bounds concurrent clients to `max_size`; `SybaseClient` has no native Rust `pipeline()` (Python `SyncSybasePipeline`/`AsyncSybasePipeline` executes in a transaction) [^sybase-config] [^sybase-session] [^sybase-broker].
+- **Db2 Port 50000 TLS, Cancel & LOB**: `vertebra-db2` rejects explicit port `50000` with TLS (`justybase-db2` rewrites it to `50001`). `Db2BrokerBackend` tracks `active_cancels` for `DbRpcOp::Cancel`, and `Db2StatementRunner::run_statement_materializing_lobs` materializes progressive LOBs (Python `SyncDB2Pipeline`/`AsyncDB2Pipeline` batches transactions) [^db2-config] [^db2-broker] [^db2-runner].
+- **Databricks, MongoDB & RESP Updates**: Databricks Thrift Cloud Fetch refreshes expired presigned URLs (`refresh_result_link`) and `thrift_proto.rs` uses checked `i32` bounds (`checked_i32_len`) [^dbx-thrift-fetch] [^dbx-thrift-proto]; MongoDB enforces `socket_timeout_ms` (`MongoEngine::with_socket_timeout`), gates `GSSAPI` behind `gssapi-auth`, and runs `pipeline()` sequentially in Python [^mongo-engine] [^mongo-config]; `vertebra-resp` bounds active checkouts with a `pool_permits` semaphore and configures Redis overrides via `RedisBuildOptions` [^resp-client] [^resp-config].
+- **DuckDB, SQLite & MSSQL Updates**: DuckDB preserves `TimestampTZ` UTC `datetime`, `UUID`, and `httpfs` bootstrap settings (`inner.rs`) [^duckdb-inner] [^duckdb-values]; SQLite spawns concurrent readers on shared-cache memory URIs and calls `stmt.clear_bindings()` on interrupt/cancel [^sqlite-config] [^sqlite-worker]; MSSQL supports TDS `RESETCONNECTION` (`ResettableTdsStream`), `nextset()`, and `ca_pem` [^mssql-transport] [^mssql-cursor] [^mssql-config].
 <!-- truth: end -->
 
 ## Verified Bugs and Missing Code Gaps
 
 ### TLS and Post-Quantum Key Exchange (`rustls 0.23.49`)
 
-- **`SECP384R1MLKEM1024` availability mismatch**: `src/rs/Cargo.lock` pins `rustls 0.23.49` and `aws-lc-rs 1.20.0`, with `aws_lc_rs` enabled in `src/rs/Cargo.toml` (`ring 0.17.14` is also present in the lockfile) [^cargo-toml] [^cargo-lock]. Contrary to the older note that claimed `rustls` did not expose `SecP384r1MLKEM1024`, upstream `rustls-0.23.49/src/crypto/aws_lc_rs/mod.rs` exports `SECP384R1MLKEM1024` in `pub mod kx_group` and places it at index `2` of `ALL_KX_GROUPS` (`NamedGroup::secp384r1MLKEM1024 => 0x11ed`). `TlsProfile::crypto_provider` currently configures only `[kx_group::X25519MLKEM768, kx_group::SECP384R1]` for `TlsProfile::Strict` and returns unmodified `default_provider()` for `TlsProfile::Compatible`, so neither profile offers `SECP384R1MLKEM1024` [^core-tls].
-- **Stale provider doc comment**: `ensure_rustls_provider` in `vertebra-resp/src/lib.rs` still says "`rustls` ring crypto provider", even though it calls `vertebra_db::install_rustls_provider()` and `vertebra-resp/src/config.rs` calls `rustls::crypto::aws_lc_rs::default_provider()` [^resp-lib] [^resp-config].
-- **Missing `TlsProfile::Strict` wiring**: `vertebra-spanner`, `vertebra-bigquery`, and `vertebra-databricks` have no `TlsProfile::Strict` hook [^spanner-client] [^bq-client] [^dbx-client]. `vertebra-db2` and `vertebra-mongodb` reject `tls_profile="strict"` [^db2-config] [^mongo-config].
-- **Incomplete `ca_pem` propagation**: In `vertebra-spanner`, `ca_pem` configures `Spanner::builder().with_omni_tls(...)` and `SpannerReadWriteTx`'s `tonic::transport::ClientTlsConfig`, but not `DatabaseAdmin::builder()` [^spanner-client] [^spanner-rw-tx]. In `vertebra-bigquery`, `ca_pem` applies only to the REST `reqwest::Client`; Storage Read/Write gRPC clients ignore `ca_pem` and use system plus bundled roots [^bq-client].
-- **Silent channel-binding downgrade in PostgreSQL**: `tls_server_end_point` channel binding returns `UnsupportedAuth` for Ed25519 and Ed448 certificate signature OIDs, and `vertebra-postgres/src/tls.rs` converts that error to `Ok(None)` instead of failing when `channel_binding="require"` [^pg-binding] [^pg-tls].
+- **Upstream `rustls 0.23.49` PQ omissions**: `src/rs/Cargo.lock` pins `rustls 0.23.49` and `aws-lc-rs 1.20.0`, with `aws_lc_rs` enabled in `src/rs/Cargo.toml` (`ring 0.17.14` is also present in the lockfile) [^cargo-toml] [^cargo-lock]. `TlsProfile::crypto_provider` now configures `[kx_group::X25519MLKEM768, kx_group::SECP384R1MLKEM1024, kx_group::SECP384R1]` for `TlsProfile::Strict` [^core-tls], whereas upstream `DEFAULT_KX_GROUPS` and `NamedGroup::post_quantum_secure()` in `rustls-0.23.49` still omit `secp384r1MLKEM1024`.
+- **Remaining `TlsProfile::Strict` gaps**: `vertebra-bigquery` REST (`build_rest_http_client`) and `vertebra-spanner` `UpdateDatabaseDdl` REST (`admin_http_client`) now enforce `TlsProfile::Strict`, while `vertebra-databricks`, `vertebra-spanner` gRPC channels, and `vertebra-bigquery` Storage Read/Write gRPC clients have no `TlsProfile::Strict` hook [^bq-client] [^spanner-client] [^dbx-client]. `vertebra-db2` and `vertebra-mongodb` reject `tls_profile="strict"` [^db2-config] [^mongo-config].
+- **Incomplete `ca_pem` propagation**: In `vertebra-spanner`, `ca_pem` configures `Spanner::builder().with_omni_tls(...)`, `SpannerReadWriteTx`'s `tonic::transport::ClientTlsConfig`, and `UpdateDatabaseDdl`'s `admin_http_client`, but `get_admin_client()` (`DatabaseAdmin::builder()`) does not accept `ca_pem` [^spanner-client] [^spanner-rw-tx]. In `vertebra-bigquery`, `ca_pem` applies only to the REST `reqwest::Client`; Storage Read/Write gRPC clients ignore `ca_pem` and use system plus bundled roots [^bq-client].
 
-### Cross-Crate Error Mapping and Config Bugs
+### Cross-Crate Error Mapping and Config Gaps
 
-- **`QueryCancelled` `is_transient` inconsistency**: `vertebra-sybase` (`SybaseError::cancelled`, SQLSTATE `57014`) and `vertebra-mongodb` (codes `50`, `11601`, `11602`) set `is_transient = true` [^sybase-errors] [^mongo-error]. `vertebra-db2`, `vertebra-databricks`, `vertebra-postgres`, and `vertebra-resp` set `is_transient = false` [^db2-errors] [^dbx-errors] [^pg-errors] [^resp-error].
-- **PostgreSQL `Protocol` transience mismatch**: `PostgresError::is_transient()` returns `false` for `Protocol`, yet `postgres_error_to_py` maps `Protocol` together with `Transport` to `ConnectionFailure` with hardcoded `is_transient = true` [^pg-errors].
-- **PostgreSQL `Config` exception and DSN default mismatch**: `postgres_error_to_py` maps `PostgresError::Config` to Python `ValueError` rather than `ImproperConfigurationError` [^pg-errors]. `parse_postgres_broker_dsn` defaults `sslmode` to `"prefer"`, whereas `RawPostgresOptions::default()` defaults `sslmode` to `"verify-full"` [^pg-lib] [^pg-config].
 - **Db2 error message and SQLSTATE divergence**: `parse_tls_profile` parses `"strict"` (which is rejected later in `validate()`), yet its error message for unknown values states `"expected compatible"` [^db2-config]. `PoolTimeout` and `PoolExhausted` map to `PoolExhausted(is_transient=true)` with default SQLSTATE `57011`, diverging from `classify_sqlstate` [^db2-errors].
-- **MongoDB ignored `socket_timeout_ms`**: `MongoClientConfig::validate` rejects `socket_timeout_ms == Some(0)`, but `build_client_options` never forwards it to `ClientOptions` and `engine.rs` never reads it [^mongo-config] [^mongo-engine].
-- **RESP idle-only `pool_max_size`**: `pool_max_size` (exposed as `max_connections` in Redis) only limits how many idle connections `return_connection` and `drain_pooled_tracking_pushes` keep. `checkout_connection` has no semaphore or cap on concurrent active checkouts [^resp-client].
 
 ### Per-Crate Bugs and Code Gaps
 
 - **`vertebra-spanner`**:
-  - `classify_statement_uncached` now walks `WITH` CTE prefixes (including `RECURSIVE`, `MATERIALIZED` / `NOT MATERIALIZED`, hints, comments, quoted identifiers, dollar-quoted strings, and parenthesized CTE bodies) to route top-level `INSERT`/`UPDATE`/`DELETE` to `StatementKind::Dml`; `SEARCH`/`CYCLE` post-CTE clauses in Spangres remain untested against a live emulator [^spanner-cursor].
+  - `classify_statement_uncached` walks `WITH` CTE prefixes (including `RECURSIVE`, `MATERIALIZED` / `NOT MATERIALIZED`, hints, comments, quoted identifiers, dollar-quoted strings, and parenthesized CTE bodies) to route top-level `INSERT`/`UPDATE`/`DELETE` to `StatementKind::Dml`; `SEARCH`/`CYCLE` post-CTE clauses in Spangres remain untested against a live emulator [^spanner-cursor].
   - Arrow FFI streaming (`load_from_arrow`) awaits `producer.await` via `finish_arrow_stream_producer` and maps `JoinError` panics/cancellations to `SpannerError::Protocol` (code `13`); `FFI_ArrowArrayStream` wraps an `extern "C"` boundary where Rust unwinds cannot cross, so panic propagation is covered via `spawn_arrow_stream_producer` and `finish_arrow_stream_producer` unit tests [^spanner-client].
   - `effective_admin_endpoint` derives a non-googleapis admin REST endpoint only for `http://...:9010` to `:9020` [^spanner-client].
   - `SpannerReadWriteTx` caches one `tonic::transport::Channel` (`OnceCell`) and one multiplexed session, and buffers all `PartialResultSet` rows into a `Vec` instead of streaming batches. `PartialResultDecoder::push` rejects values arriving before `row_type` metadata and incompatible chunk merges [^spanner-rw-tx] [^spanner-client].
-  - `SpannerReadWriteTx::new_lazy` defers `BeginTransaction` using `TransactionSelector::Begin` on the first statement and transitions `Pending -> Committed` / `RolledBack` with zero RPCs when no statements run (`commit` with non-empty mutations while `Pending` sends `CommitRequest.single_use_transaction`); live Spanner emulator verification of inline `Begin` and `stubtest` parity (pending `src/py/vertebra/_spanner.pyi` in `ch05:t14`) remain unverified until `ch05:t14` lands [^spanner-rw-tx].
+  - `SpannerReadWriteTx::new_lazy` defers `BeginTransaction` using `TransactionSelector::Begin` on the first statement and transitions `Pending -> Committed` / `RolledBack` with zero RPCs when no statements run (`commit` with non-empty mutations while `Pending` sends `CommitRequest.single_use_transaction`); live Spanner emulator verification of inline `Begin` requires a reachable emulator [^spanner-rw-tx].
   - `SpannerTypeCode::from_type_str` maps unknown type names to `String` [^spanner-codec].
 - **`vertebra-bigquery`**:
-  - `collect_query_response_pages` polls `jobComplete=false` in a tight loop with no sleep, backoff, or iteration cap, and drains all `pageToken` pages into memory [^bq-client].
+  - `collect_query_response_pages` polls `jobComplete=false` with exponential backoff (`DEFAULT_POLL_INITIAL_DELAY = 50 ms` to `DEFAULT_POLL_MAX_DELAY = 2 s`, capped at `DEFAULT_MAX_POLL_ITERATIONS = 600`), and drains all `pageToken` pages into memory [^bq-client].
   - `append_arrow_plan` sets `WriteRetryableErrors.with_attempt_limit(3)` only for `_default` mode; `Committed`, `Pending`, and `Buffered` omit it [^bq-client].
   - `Storage Read/Write` gRPC clients are lazily cached `Arc<Read>` / `Arc<Write>` instances without an explicit `pool_size` setting [^bq-client].
-  - `reqwest::Client` disables proxies (`no_proxy()`) whenever either endpoint starts with `http://` [^bq-client].
+  - `reqwest::Client` disables proxies (`no_proxy()`) when either endpoint starts with `http://` or targets loopback [^bq-client].
   - Silent lossy fallbacks in `codec.rs`: invalid base64 `BYTES` falls back to UTF-8 bytes; unparseable `BOOL` becomes `false`; unparseable `INT64`/`FLOAT64` becomes `String` or `0`/`0.0`; unknown compression codec defaults to `Lz4Frame` [^bq-codec].
   - `requires_jobs_insert_sql` promotes `EXPORT DATA`, `LOAD DATA`, `DECLARE `, `CREATE TEMP `, `CREATE TEMPORARY `, and `BEGIN...END` scripts, but not `BEGIN TRANSACTION` [^bq-codec].
   - `parse_query_parameters_json` raw `{parameterType, parameterValue}` handling drops nested `ARRAY`, `STRUCT`, and `RANGE` payloads [^bq-codec].
   - `run_executemany_jobs` runs statements sequentially one job per item and saturating-adds `num_dml_affected_rows` [^bq-cursor].
   - `map_writer_builder_error` and `CommitError::FailedTransaction` flatten to `AppendVerification` (code `13`) and keep only the first stream error [^bq-client].
 - **`vertebra-databricks`**:
-  - Thrift Cloud Fetch does not refresh expired presigned URLs on HTTP `403`/`404` (`DownloadError::Expired`), unlike REST `get_chunk`, which refreshes once [^dbx-thrift-fetch] [^dbx-rest-results] [^dbx-download].
-  - `thrift_proto.rs` uses `i32::try_from(...).expect(...)`, panicking on lengths above `i32::MAX` [^dbx-thrift-proto].
-  - `DatabricksError` maps `Thrift` errors without SQLSTATE `42`, `22`, or `23` to `Database(is_transient=false)`, including timeouts and disconnects [^dbx-errors].
+  - `DatabricksError` maps Thrift SQLSTATE `42`/`22`/`23` (non-transient) and `57014`/`HYT00`/`HYT01` (`Operational`, `is_transient=true`), while Thrift errors without those SQLSTATE codes still map to `Database(is_transient=false)` [^dbx-errors].
   - `arrow_schema_from_columns` maps `ARRAY`, `MAP`, `STRUCT`, and unknown types to `DataType::Utf8`, and maps invalid or missing `DECIMAL` precision/scale to `(38, 10)` [^dbx-arrow].
   - No mTLS support [^dbx-download].
 - **`vertebra-resp`, `vertebra-redis`, and `vertebra-valkey`**:
-  - `RespError` always sets `sqlstate` and `vendor_code` to `None` on Python exceptions [^resp-error].
-  - `RespConfig::build_redis` hardcodes `pool_min_size = 1`, `connect_timeout = 1500 ms`, `command_timeout = 2000 ms`, `tls_ca_pem = None`, `tls_cert_pem = None`, `tls_key_pem = None`, `tls_server_name = None`, `tls_insecure = false`, `read_from_replicas = false`, `enable_capa_redirect = false`, `verify_sentinel_role = false`, `sentinel_username = None`, and `sentinel_password = None` [^resp-config].
-  - When `tls_insecure = true` (Valkey only), `InsecureServerCertVerifier` skips both certificate chain/hostname checks and TLS 1.2/1.3 handshake signature verification [^resp-config].
+  - `RespError` carries optional `sqlstate` and `vendor_code` fields via `with_db_metadata`, though standard RESP protocol error parsers leave both as `None` [^resp-error].
+  - `RespConfig::build_redis` delegates to `RespConfig::build_redis_with_options` with `RedisBuildOptions::default()`; `vertebra-redis` uses `build_redis_with_options` to pass `connect_timeout_ms`, `command_timeout_ms`, `tls_*`, `sentinel_username`/`sentinel_password`, `verify_sentinel_role`, and `shared_pubsub_socket`, while `read_from_replicas` and `enable_capa_redirect` remain fixed to `false` for Redis [^resp-config] [^redis-py-client].
+  - When `tls_insecure = true`, `InsecureServerCertVerifier` skips certificate chain and hostname checks while verifying TLS 1.2/1.3 handshake signatures against the presented certificate's public key [^resp-config].
+  - `tracking.rs` provides `handle_resp2_invalidation_frame` and `build_client_tracking_redirect_cmd` (automatically appending `BCAST` when non-empty prefixes are configured), and `client.rs` bounds active pool checkouts with `pool_permits` (`Semaphore::new(pool_max_size.max(1))`), isolates Sentinel handshake auth via `sentinel_handshake_config()`, and requires `protocol=3` when `shared_pubsub_socket = true` [^resp-tracking] [^resp-client].
 - **`vertebra-db2`**:
-  - `Db2BrokerBackend::execute` treats `DbRpcOp::Cancel` as a no-op returning `ok_count(0)`, and `db2_cell_to_scalar` maps `Lob` to `Null` [^db2-broker].
+  - `Db2BrokerBackend` tracks active queries via `CancelRegistry` for `DbRpcOp::Cancel` (returning `ok_count(0)` only when idle), `db2_cell_to_scalar` rejects `Db2CellValue::Lob` with `NotSupported` (`0A000`), and `Db2StatementRunner::run_statement_materializing_lobs` materializes progressive LOBs within `lob_chunk_size`; `pipeline()` runs via Python `SyncDB2Pipeline`/`AsyncDB2Pipeline` transactional batching rather than native DRDA pipelining [^db2-broker] [^db2-runner].
   - `Db2CancelHandle` returns `NotSupported` (`0A000`) when no RDB interrupt token exists, and sends cancels on a detached task [^db2-transport].
   - `sql_type_to_arrow` exports `Decimal`, `DecFloat`, `Char`, `VarChar`, `Graphic`, `VarGraphic`, `Clob`, `DbClob`, `Time`, `Xml`, and `Unknown` as `DataType::Utf8` [^db2-arrow].
   - `append_upstream_value` rejects `Lob` and `ProgressiveLobReference` with `NotSupported`, and `cell_from_upstream` rejects `ProgressiveLobReference` [^db2-arrow] [^db2-codecs].
   - `sql_returns_rows` matches only leading `SELECT`, `WITH`, `VALUES`, `TABLE`, `EXPLAIN`, or `SHOW` [^db2-runner].
   - `config.rs` rejects `server_name` SNI overrides and `trust_server_certificate=True` [^db2-config].
 - **`vertebra-sybase`**:
-  - No pool struct exists inside the crate. `SybaseBrokerBackend` validates `max_size >= 1`, ignores it, and holds a single `SybaseClient` under `DIALECT_TAG_SYBASE = 16` [^sybase-broker].
-  - `SybasePasswordEncryption::Auto` retries login in plaintext (`RetryPlain`) upon `TDS_LOG_FAIL` [^sybase-session].
+  - `SybaseBrokerBackend` now runs a bounded `SybaseBrokerPool` (`Semaphore` + idle queue honoring `max_size >= 1` under `DIALECT_TAG_SYBASE = 16`), while standalone `SybaseClient` has no built-in Rust pool or native TDS `pipeline()` (Python `SyncSybasePipeline`/`AsyncSybasePipeline` executes queued operations inside a transaction or savepoint) [^sybase-broker].
+  - `SybasePasswordEncryption::Auto` rejects `TDS_LOG_FAIL` unless `allow_plaintext_login = true` (default `false`) [^sybase-config] [^sybase-session].
   - `validate_database_name` must reject `]` because `USE [{database}]` does not escape closing brackets [^sybase-session].
-  - Both query timeout and bootstrap timeout return `SybaseError::cancelled` via `send_attention_and_drain()` [^sybase-exec] [^sybase-session].
+  - Both query timeout and bootstrap timeout return `SybaseError::cancelled` (`is_transient = false`) via `send_attention_and_drain()` [^sybase-exec] [^sybase-session] [^sybase-errors].
   - `rescale_decimal` truncates via integer division when narrowing decimal scale [^sybase-arrow].
   - `Prefer` and `Require` TLS modes use `EncryptOnlyVerifier` (skipping certificate chain and hostname checks while verifying TLS 1.2/1.3 handshake signatures); `VerifyCa` uses `CaOnlyVerifier` (ignoring `NotValidForName*`) [^sybase-tls].
 - **`vertebra-mongodb`**:
-  - `AsyncMongoDBClient` and `SyncMongoDBClient` expose only `ping`, `run_command`, `run_raw_command`, `run_cursor_command`, `aggregate`, `aggregate_arrow`, `find`, `find_arrow`, `list_databases`, `list_collections`, `list_collection_names`, and `close`. There are no dedicated CRUD, bulk write, change stream (`watch`), transaction, or session methods; writes and transactions go through `run_command` or `run_raw_command` [^mongo-py-async] [^mongo-py-sync].
+  - `AsyncMongoDBClient` and `SyncMongoDBClient` expose only `ping`, `run_command`, `run_raw_command`, `run_cursor_command`, `aggregate`, `aggregate_arrow`, `find`, `find_arrow`, `list_databases`, `list_collections`, `list_collection_names`, and `close`. There are no dedicated CRUD, bulk write, change stream (`watch`), transaction, or session methods; Python `SyncMongoDBPipeline`/`AsyncMongoDBPipeline` execute queued commands/aggregations sequentially [^mongo-py-async] [^mongo-py-sync].
+  - `MongoEngine::with_socket_timeout` enforces `socket_timeout_ms` via `tokio::time::timeout` across async operations [^mongo-engine].
   - `InsertMany` and `BulkWrite` error mapping inspects only the first write error or write concern error [^mongo-error].
   - `sqlstate` is always `None` [^mongo-error].
   - `lookup_dotted_*field` traverses `Document` maps only, not arrays [^mongo-arrow-schema].
   - `Int64` cast `n as f64` loses precision above `2^53` when written to `Float64` [^mongo-arrow].
   - `to_shm_arrow` buffers only the first `4,096` raw documents for schema inference; zero-row inference fails without `schema` or an inclusion `projection` [^mongo-cursor] [^mongo-arrow-schema].
   - OIDC supports `Callback::machine` only (no human or browser flow), executing Python callbacks on `spawn_blocking` [^mongo-oidc].
-  - Auth rejects `GSSAPI`, and rejects `MONGODB-AWS` unless built with the `aws-auth` feature [^mongo-config].
+  - Auth rejects `GSSAPI` unless built with the `gssapi-auth` Cargo feature (supporting `gssapi_service_name`, `gssapi_service_realm`, and `gssapi_canonicalize_host_name`), and rejects `MONGODB-AWS` unless built with `aws-auth` [^mongo-config].
 - **`vertebra-postgres` (outside `replication/`)**:
   - `Auth` errors always map to `GoogleCloudAuthError`, and `StreamProducer` maps to `OSError` [^pg-errors].
   - Ephemeral cloud RSA keypairs remain 2048-bit PKCS#1 [^pg-keys].
   - `PostgresListener` supports only one concurrent `next()` waiter [^pg-notify].
   - `arrow/schema.rs` rejects `Format::Binary` on anonymous `record`, `box`, `range`, and unknown OIDs for Arrow export [^pg-arrow-schema].
+- **`vertebra-duckdb`**:
+  - `ColumnHint::TimestampTz` and `ColumnHint::Uuid` preserve UTC timezone-aware `datetime` and `uuid.UUID` values across `inner.rs` and `cursor.rs`, while nested `List`/`Struct`/`Map` values still decode inner timestamps with `tz_aware=false` and `wire_encode.rs` emits `UUID` as canonical text [^duckdb-inner] [^duckdb-values].
+  - `DuckDBInner` forwards `httpfs_connection_caching` and `enable_http_metadata_cache` into DuckDB bootstrap `SET` statements and probes loaded `parquet`/`httpfs` extensions in `broker.rs` [^duckdb-inner].
+- **`vertebra-sqlite`**:
+  - `SqliteClientConfig` supports shared-cache in-memory URIs (`mode=memory&cache=shared`, `file::memory:?cache=shared`, `?mode=memory&cache=shared`) for concurrent reader workers in `SqlitePool::open`, omitting `PRAGMA journal_mode` for all in-memory targets [^sqlite-config] [^sqlite-worker].
+  - Cancelled/interrupted parameterized executions in `worker.rs` and `arrow_bridge.rs` always invoke `stmt.clear_bindings()` so subsequent cached-statement runs start clean, while `AsyncSQLiteCursor` `ReadyAwaitable` fetch calls drain buffered rows synchronously when invoked [^sqlite-worker].
+- **`vertebra-mssql`**:
+  - `MssqlClient::reset_session` arms `ResettableTdsStream` (`TDS_STATUS_RESETCONNECTION = 0x08`) on the next outgoing `SQLBatch`/`RPCRequest`, `MssqlQueryResult.extra_sets` / `nextset()` steps across multi-result sets, and `MssqlClientConfig.ca_pem` configures custom PEM trust roots (falling back to `server_ca_pem` on Cloud SQL mTLS) [^mssql-client] [^mssql-transport] [^mssql-cursor] [^mssql-config].
 
 ## Intentional Design Choices
 
 - **TLS and secret staging**:
-  - `TlsProfile::Strict` restricts connections to TLS 1.3 and keeps `aws-lc-rs` default cipher suites and signature algorithms [^core-tls].
+  - `TlsProfile::Strict` restricts connections to TLS 1.3 and configures `[X25519MLKEM768, SECP384R1MLKEM1024, SECP384R1]` while keeping `aws-lc-rs` default cipher suites and signature algorithms [^core-tls].
   - `vertebra-databricks` disables HTTP redirects (`Policy::none()`) on REST, Thrift, and `PresignedDownloader`, strips `Authorization` headers on presigned requests and redirects, and redacts `Bearer` tokens and signed URL query keys (`x-amz-signature`, `x-amz-security-token`, `x-amz-credential`, `x-goog-signature`, `sig`, `se`) from error strings [^dbx-rest-client] [^dbx-thrift-client] [^dbx-download] [^dbx-errors].
   - `vertebra-db2` stages CA PEM and GSSAPI tokens in `0o600` zeroized `TempSecretFile` instances and rejects empty tokens before network I/O [^db2-secrets] [^db2-config]. `vertebra-mongodb` stages `tls_ca_pem` in a `0o600` zeroized `TempCaFile`, rejects setting both `tls_ca_file` and `tls_ca_pem`, and redacts passwords from `mongodb://` and `mongodb+srv://` URIs [^mongo-tls-ca] [^mongo-config] [^mongo-error].
   - `vertebra-resp` prevents relaxing `tls_profile="strict"` between URL query parameters and explicit arguments, rejects `strict` on non-TLS connections, rejects `valkey://`/`valkeys://`/`memory://` URLs in Redis, and rejects `unix://` with cluster or sentinel topologies in Redis and `cluster_enabled` with `unix://` in Valkey [^resp-config].
-  - `vertebra-postgres` rejects `tls_profile="strict"` with `sslmode="disable"` or `"prefer"` unless using Cloud SQL or AlloyDB connectors, enforces `sslmode="disable"` and no TLS options on Unix sockets, passes `ca_pem` only for `VerifyCa`/`VerifyFull`, requires `client_encoding="UTF8"`, and restricts cloud admin endpoints to `https://` or loopback `http://` [^pg-config] [^pg-tls] [^pg-material].
-  - `vertebra-sybase` requires both `client_cert_pem` and `client_key_pem` for mTLS and rejects `Disable` and `Prefer` under `TlsProfile::Strict` [^sybase-tls] [^sybase-config].
+  - `vertebra-postgres` rejects `tls_profile="strict"` with `sslmode="disable"` or `"prefer"` unless using Cloud SQL or AlloyDB connectors, enforces `sslmode="disable"` and no TLS options on Unix sockets, defaults `parse_postgres_broker_dsn` `sslmode` to `"verify-full"`, enforces `channel_binding='require'` against unbindable certificates, passes `ca_pem` only for `VerifyCa`/`VerifyFull`, requires `client_encoding="UTF8"`, and restricts cloud admin endpoints to `https://` or loopback `http://` [^pg-config] [^pg-lib] [^pg-tls] [^pg-material].
+  - `vertebra-sybase` requires both `client_cert_pem` and `client_key_pem` for mTLS, rejects `Disable` and `Prefer` under `TlsProfile::Strict`, and keeps `allow_plaintext_login = false` by default [^sybase-tls] [^sybase-config].
 - **Default pools, timeouts, and backpressure**:
   - `vertebra-spanner`: `pool_size = 4` HTTP/2 gRPC channels, `DEFAULT_DDL_TIMEOUT = 600 s`, DDL poll backoff `100 ms` to `5 s`, `MAX_PRECOMMIT_RETRY_ATTEMPTS = 3`, `DEFAULT_SPANNER_ARROW_SHM_CAPACITY = 64 KiB`, `DEFAULT_SPANNER_ARROW_MAX_CELLS_PER_COMMIT = 20_000`, DML-only `executemany`, and `ca_pem` rejected on `googleapis.com` and `http://` endpoints [^spanner-client] [^spanner-rw-tx] [^spanner-cursor] [^spanner-arrow].
   - `vertebra-bigquery`: REST `pool_size = 4`, `connect_timeout = 10 s`, `timeout = 120 s`, initial SHM capacity `64 KiB`, zero-row batches skipped, and sequential `run_executemany_jobs` [^bq-client] [^bq-arrow] [^bq-cursor].
@@ -457,12 +482,12 @@ sources:
 - **Error-mapping tables**:
   - `vertebra-spanner`: gRPC code `10` maps to `SpannerAbortedError` (`sqlstate="40001"`), code `16` to `GoogleCloudAuthError`, and all other codes to `SpannerError`; `is_transient` is true for codes `4`, `8`, `10`, and `14`; `InvalidArgument` maps to `3`, `Protocol` to `13`, and `DdlTimeout` to `4` [^spanner-errors].
   - `vertebra-bigquery`: `Api` errors prefer `canonical_status` (except `"UNKNOWN"` -> `2`) and fall back to `http_code(status)`; code `16` maps to `GoogleCloudAuthError`, `RowErrors` to `BigQueryRowError` (code `3`, `row_errors` list), `Http` to `14`, `Shm`/`AppendVerification` to `13`, and `InvalidArgument` to `3`; `is_transient` is true for codes `4`, `8`, `10`, and `14`, with `sqlstate = "40001"` for code `10` [^bq-errors].
-  - `vertebra-databricks`: SQLSTATE prefixes win (`42` -> `Programming`, `22` -> `Data`, `23` -> `Integrity`, non-transient); otherwise HTTP `401|403` -> `Operational(false)`, `408|429|500|502|503|504` -> `Operational(true)`, `400|404` -> `Programming(false)`, and other codes -> `Database(false)`. `Auth` -> `Operational(false)`, `Http` -> `ConnectionFailure(true)`, `Cancelled` -> `QueryCancelled(57014, false)`, `Timeout` -> `Operational(57014, true)`, `Closed`/`InvalidArgument` -> `Interface(false)`, `Codec` -> `Data(false)`, and `Shm` -> `Database(false)` [^dbx-errors].
+  - `vertebra-databricks`: SQLSTATE prefixes win (`42` -> `Programming`, `22` -> `Data`, `23` -> `Integrity`, non-transient; `57014`/`HYT00`/`HYT01` -> `Operational`, transient); otherwise HTTP `401|403` -> `Operational(false)`, `408|429|500|502|503|504` -> `Operational(true)`, `400|404` -> `Programming(false)`, and other codes -> `Database(false)`. `Auth` -> `Operational(false)`, `Http` -> `ConnectionFailure(true)`, `Cancelled` -> `QueryCancelled(57014, false)`, `Timeout` -> `Operational(57014, true)`, `Closed`/`InvalidArgument` -> `Interface(false)`, `Codec` -> `Data(false)`, and `Shm` -> `Database(false)` [^dbx-errors].
   - `vertebra-resp`: `WRONGPASS`/`NOAUTH`/`NOPERM`/`UNAUTH`/`EXECABORT`/`MISCONF`/`OOM` -> `Operational(false)`; `READONLY`/`MASTERDOWN`/`CLUSTERDOWN`/`LOADING`/`TRYAGAIN`/`BUSY`/`MOVED`/`ASK` -> `Operational(true)`; `WRONGTYPE`/`BUSYKEY`/`BUSYGROUP`/`CROSSSLOT`/`NOSCRIPT`/`NOGROUP` -> `Programming(false)`; `ERR` messages classify by substring into `Programming`, `Data`, or `Operational(false)`; `QueryCancelled` is non-transient and `ConnectionFailure` (including all `std::io::Error`) is transient [^resp-error].
   - `vertebra-db2`: SQLCODE overrides map `-952` -> `QueryCancelled(false)`, `-911` -> `SerializationFailure(true)`, `-913` -> `Operational(true)`, and `-30082` -> `Interface(false)`. SQLSTATE maps `40001|40003` -> `SerializationFailure(true)`, `57014` -> `QueryCancelled(false)`, and `57011|57019|57033` -> `Operational(true)`. `ResourceLimit`, `Protocol`, and `Other` map to `Internal(58004, false)`, and `std::io::Error` is transient only for `TimedOut`, `ConnectionReset`, `ConnectionAborted`, `BrokenPipe`, and `Interrupted`. `Db2PoolCore` clamps `max_size` to `config.pool_max_size` and uses `connect_timeout_ms` as `acquire_timeout` [^db2-errors] [^db2-pool].
-  - `vertebra-sybase`: `is_fatal_severity` treats severity `>= 11` as fatal; msgno overrides map `4002` -> `Operational(28000, false)`, `2601|2627` -> `Integrity(23505, false)`, `515` -> `Integrity(23502, false)`, `546|547` -> `Integrity(23503, false)`, `1205` -> `SerializationFailure(40001, true)`, `2762` -> `Operational(25000, false)` (with `SET CHAINED OFF` hint), `102|156|207|208|2812` -> `Programming(42000, false)`, and `220|241|242|245|247|257|8115` -> `Data(22000, false)`. Severity `>= 20` and all `io::Error` values map to `ConnectionFailure(08006, true)`, and fallback errors map to `Operational(HY000, false)` [^sybase-errors].
-  - `vertebra-mongodb`: codes `13|18` -> `AuthFailure(false)`, `11000|11001|12582` -> `DuplicateKey(false)`, `50|11601|11602` -> `Cancelled(true)`, `112` -> `WriteConflict(true)`, `26` -> `NotFound(false)`, `115|303` -> `NotSupported(false)`, `2|9|14|59` -> `Programming(false)`, `TransientTransactionError` label -> `WriteConflict(true)`, and remaining errors -> `Operational(false)` [^mongo-error].
-  - `vertebra-postgres`: `PostgresError::server` requires an exact 5-byte ASCII alphanumeric SQLSTATE. SQLSTATE maps `40001|40P01` -> `SerializationFailure`, `57014` -> `QueryCancelled(false)`, `28000|28P01` -> `Database`, `08P01|26000` -> `Programming`, `0A*` -> `NotSupported`, `08*` -> `ConnectionFailure`, `22*` -> `Data`, `23*` -> `Integrity`, `42*` -> `Programming`, `53*|57P*` -> `Operational`, and others -> `Database`; `is_transient` is true for `Transport`, `PoolExhausted`, `40001`, `40P01`, `08*` (excluding `08P01`), `53300`, and `57P*` [^pg-errors].
+  - `vertebra-sybase`: `is_fatal_severity` treats severity `>= 11` as fatal; msgno overrides map `4002` -> `Operational(28000, false)`, `2601|2627` -> `Integrity(23505, false)`, `515` -> `Integrity(23502, false)`, `546|547` -> `Integrity(23503, false)`, `1205` -> `SerializationFailure(40001, true)`, `2762` -> `Operational(25000, false)` (with `SET CHAINED OFF` hint), `102|156|207|208|2812` -> `Programming(42000, false)`, and `220|241|242|245|247|257|8115` -> `Data(22000, false)`. SQLSTATE `57014` and `SybaseError::cancelled` map to `QueryCancelled(57014, false)`, severity `>= 20` and all `io::Error` values map to `ConnectionFailure(08006, true)`, and fallback errors map to `Operational(HY000, false)` [^sybase-errors].
+  - `vertebra-mongodb`: codes `13|18` -> `AuthFailure(false)`, `11000|11001|12582` -> `DuplicateKey(false)`, `50|11601|11602` -> `Cancelled(false)`, `112` -> `WriteConflict(true)`, `26` -> `NotFound(false)`, `115|303` -> `NotSupported(false)`, `2|9|14|59` -> `Programming(false)`, `TransientTransactionError` label -> `WriteConflict(true)`, and remaining errors -> `Operational(false)` [^mongo-error].
+  - `vertebra-postgres`: `PostgresError::server` requires an exact 5-byte ASCII alphanumeric SQLSTATE. SQLSTATE maps `40001|40P01` -> `SerializationFailure`, `57014` -> `QueryCancelled(false)`, `28000|28P01` -> `Database`, `08P01|26000` -> `Programming`, `0A*` -> `NotSupported`, `08*` -> `ConnectionFailure`, `22*` -> `Data`, `23*` -> `Integrity`, `42*` -> `Programming`, `53*|57P*` -> `Operational`, and others -> `Database`; `is_transient` is true for `Transport`, `PoolExhausted`, `40001`, `40P01`, `08*` (excluding `08P01`), `53300`, and `57P*` (`Protocol` propagates `false`) [^pg-errors].
 
 ## External Runtime, Protocol, and Vendor Constraints
 
@@ -481,13 +506,11 @@ sources:
 
 ## Audit Scope and Open Questions
 
-- **Skipped subtrees**: `src/rs/vertebra-postgres/src/replication/`, `tests/`, `benches/`, and six other driver crates (`mysql`, `mssql`, `oracle`, `sqlite`, `duckdb`, plus non-inherited `vertebra-resp` command handlers in `py_commands.rs` and `streams.rs`) were outside this audit. PyO3 glue files sampled rather than read line by line are omitted from findings above.
+- **Skipped subtrees**: `src/rs/vertebra-postgres/src/replication/`, `tests/`, `benches/`, `mysql`, `oracle`, and non-inherited `vertebra-resp` command handlers (`py_commands.rs` and `streams.rs`) remain outside the full crate-wide audit (`duckdb`, `sqlite`, and `mssql` entries above cover recent driver fixes only). PyO3 glue files sampled rather than read line by line are omitted from findings above.
 - **Open questions**:
-  - Should `vertebra-mongodb` forward `socket_timeout_ms` to `ClientOptions` or remove the option?
-  - Should `TlsProfile::Strict` add `SECP384R1MLKEM1024` now that `rustls 0.23.49` exports it, accounting for `NamedGroup::post_quantum_secure()` omitting it upstream?
-  - Should `QueryCancelled` `is_transient` be unified across `sybase`/`mongodb` (`true`) and `db2`/`databricks`/`postgres`/`resp` (`false`)?
-  - Should `vertebra-resp`'s `pool_max_size` bound active checkouts rather than only idle retention?
-  - Should `vertebra-postgres` align `Protocol` `is_transient` between Rust (`false`) and Python (`true`), and align `parse_postgres_broker_dsn`'s `"prefer"` default with `RawPostgresOptions`'s `"verify-full"`?
+  - Should `vertebra-spanner` (`get_admin_client()` and gRPC channels) and `vertebra-bigquery` (Storage Read/Write gRPC clients) wire `ca_pem` and `TlsProfile::Strict` beyond the REST paths?
+  - Should `vertebra-db2` align `parse_tls_profile`'s `"expected compatible"` message and `PoolTimeout`/`PoolExhausted` SQLSTATE with `classify_sqlstate`?
+  - Should `vertebra-databricks` add mTLS support and richer Thrift timeout/disconnect error mapping?
 
 ## Related Context
 
@@ -517,22 +540,22 @@ sources:
 [^dbx-rest-results]: `src/rs/vertebra-databricks/src/rest_results.rs::get_chunk`: Databricks REST expired presigned URL refresh path.
 [^dbx-download]: `src/rs/vertebra-databricks/src/download.rs::PresignedDownloader`: Databricks presigned download prefetch, redirect cap, and header stripping.
 [^dbx-thrift-client]: `src/rs/vertebra-databricks/src/thrift_client.rs::ThriftHttpClient`: Databricks Thrift polling, fetch size, and cancel timeout.
-[^dbx-thrift-fetch]: `src/rs/vertebra-databricks/src/thrift_fetch.rs`: Databricks Thrift Cloud Fetch presigned link handling without refresh.
-[^dbx-thrift-proto]: `src/rs/vertebra-databricks/src/thrift_proto.rs::MAX_THRIFT_FRAME_BYTES`: Databricks `TBinaryProtocol` depth, frame cap, and `i32` casts.
+[^dbx-thrift-fetch]: `src/rs/vertebra-databricks/src/thrift_fetch.rs`: Databricks Thrift Cloud Fetch presigned link refresh and download handling.
+[^dbx-thrift-proto]: `src/rs/vertebra-databricks/src/thrift_proto.rs::MAX_THRIFT_FRAME_BYTES`: Databricks `TBinaryProtocol` depth, frame cap, and checked `i32` length bounds.
 [^dbx-token]: `src/rs/vertebra-databricks/src/token.rs::DEFAULT_CALLBACK_CACHE_TTL`: Databricks token callback cache TTL and expiry margin.
 [^dbx-arrow]: `src/rs/vertebra-databricks/src/arrow_ipc.rs::arrow_schema_from_columns`: Databricks Arrow SHM limits, `LZ4_FRAME` compression, and schema mapping.
 [^dbx-arrow-rows]: `src/rs/vertebra-databricks/src/arrow_rows.rs::arrow_cell_to_value`: Databricks Arrow cell conversion limits and `UInt64` stringification.
 [^dbx-codec]: `src/rs/vertebra-databricks/src/codec.rs::rewrite_positional_params_for_rest`: Databricks positional and named parameter rewriting checks.
 [^dbx-errors]: `src/rs/vertebra-databricks/src/errors.rs::DatabricksError`: Databricks secret redaction, SQLSTATE precedence, and Thrift fallback mapping.
-[^resp-lib]: `src/rs/vertebra-resp/src/lib.rs::ensure_rustls_provider`: Shared RESP provider installer comment and Cluster redirect parser.
-[^resp-config]: `src/rs/vertebra-resp/src/config.rs::InsecureServerCertVerifier`: Shared RESP TLS profile validation, Redis hardcoded defaults, and URL checks.
+[^resp-lib]: `src/rs/vertebra-resp/src/lib.rs::ensure_rustls_provider`: Shared RESP `aws-lc-rs` provider installer and Cluster redirect parser.
+[^resp-config]: `src/rs/vertebra-resp/src/config.rs::InsecureServerCertVerifier`: Shared RESP TLS profile validation, `RedisBuildOptions`, and URL checks.
 [^resp-transport]: `src/rs/vertebra-resp/src/transport.rs::effective_read_timeout`: RESP blocking command read timeout handling.
 [^resp-codec]: `src/rs/vertebra-resp/src/codec.rs::MAX_RESP_DEPTH`: RESP nesting depth cap.
-[^resp-client]: `src/rs/vertebra-resp/src/client.rs::checkout_connection`: RESP idle-only `pool_max_size` cap and cluster redirection retry loop.
+[^resp-client]: `src/rs/vertebra-resp/src/client.rs::checkout_connection`: RESP semaphore-bounded `pool_max_size` checkout and cluster redirection retry loop.
 [^resp-cluster]: `src/rs/vertebra-resp/src/cluster.rs::CLUSTER_SLOTS_COUNT`: RESP `16,384` cluster hash slots.
 [^resp-pubsub]: `src/rs/vertebra-resp/src/pubsub.rs::MAX_PUBSUB_MESSAGES`: RESP pub/sub queue caps and subscribe confirmation timeout.
 [^resp-tracking]: `src/rs/vertebra-resp/src/tracking.rs::MAX_INVALIDATION_EVENTS`: RESP client-side tracking invalidation buffer cap.
-[^resp-error]: `src/rs/vertebra-resp/src/error.rs::RespError`: RESP error classification and missing `sqlstate`/`vendor_code` metadata.
+[^resp-error]: `src/rs/vertebra-resp/src/error.rs::RespError`: RESP error classification and optional `sqlstate`/`vendor_code` metadata.
 [^redis-py-client]: `src/rs/vertebra-redis/src/py_client.rs::validate_set_options`: Redis `SET` option mutual-exclusion check.
 [^valkey-config]: `src/rs/vertebra-valkey/src/config.rs::ValkeyClientConfig`: Valkey client defaults and mTLS configuration surface.
 [^valkey-pubsub]: `src/rs/vertebra-valkey/src/pubsub.rs::drain_messages`: Valkey pub/sub `drain_messages` default batch size.
@@ -540,17 +563,17 @@ sources:
 [^db2-transport]: `src/rs/vertebra-db2/src/transport.rs::Db2CancelHandle`: Db2 cancel handle and `rustls` provider installation.
 [^db2-secrets]: `src/rs/vertebra-db2/src/secrets.rs::TempSecretFile`: Db2 zeroized temporary secret files and empty token rejection.
 [^db2-pool]: `src/rs/vertebra-db2/src/pool.rs::Db2PoolCore`: Db2 pool sizing and acquire timeout.
-[^db2-broker]: `src/rs/vertebra-db2/src/broker.rs::Db2BrokerBackend`: Db2 broker cancel no-op and LOB null mapping.
+[^db2-broker]: `src/rs/vertebra-db2/src/broker.rs::Db2BrokerBackend`: Db2 broker cancel registry and LOB/scalar RPC mapping.
 [^db2-streaming]: `src/rs/vertebra-db2/src/streaming.rs::open_arrow_batch_stream`: Db2 bounded Arrow and LOB channels and early-drop poisoning.
 [^db2-arrow]: `src/rs/vertebra-db2/src/arrow_export.rs::sql_type_to_arrow`: Db2 Arrow SHM defaults, `Utf8` widening, and rejected LOB export.
 [^db2-codecs]: `src/rs/vertebra-db2/src/codecs.rs::cell_from_upstream`: Db2 `ProgressiveLobReference` rejection and timestamp truncation.
 [^db2-conn]: `src/rs/vertebra-db2/src/connection.rs::validate_identifier`: Db2 ASCII identifier validation.
-[^db2-runner]: `src/rs/vertebra-db2/src/runner.rs::sql_returns_rows`: Db2 row-returning statement classification.
+[^db2-runner]: `src/rs/vertebra-db2/src/runner.rs::Db2StatementRunner`: Db2 statement runner and progressive LOB materialization.
 [^db2-errors]: `src/rs/vertebra-db2/src/errors.rs::classify_sqlstate`: Db2 SQLCODE, SQLSTATE, and pool error mapping.
 [^sybase-config]: `src/rs/vertebra-sybase/src/config.rs::SybasePasswordEncryption`: Sybase defaults and password encryption modes.
 [^sybase-tls]: `src/rs/vertebra-sybase/src/tls.rs::EncryptOnlyVerifier`: Sybase TLS verifiers and mTLS requirements.
-[^sybase-broker]: `src/rs/vertebra-sybase/src/broker.rs::SybaseBrokerBackend`: Sybase single-client broker backend ignoring `max_size`.
-[^sybase-session]: `src/rs/vertebra-sybase/src/session.rs::RetryPlain`: Sybase bootstrap SQL, plaintext `Auto` retry, and database name validation.
+[^sybase-broker]: `src/rs/vertebra-sybase/src/broker.rs::SybaseBrokerBackend`: Sybase bounded `SybaseBrokerPool` and broker RPC backend.
+[^sybase-session]: `src/rs/vertebra-sybase/src/session.rs::RetryPlain`: Sybase bootstrap SQL, opt-in `allow_plaintext_login` `Auto` retry, and database name validation.
 [^sybase-exec]: `src/rs/vertebra-sybase/src/exec.rs::send_attention_and_drain`: Sybase attention cancel flow for timeouts and explicit cancels.
 [^sybase-stmt-cache]: `src/rs/vertebra-sybase/src/stmt_cache.rs`: Sybase dynamic statement cache naming and disable switch.
 [^sybase-packet]: `src/rs/vertebra-sybase/src/tds/packet.rs::DEFAULT_MAX_MESSAGE_BYTES`: Sybase TDS packet clamping and message size cap.
@@ -560,9 +583,9 @@ sources:
 [^sybase-numeric]: `src/rs/vertebra-sybase/src/codecs/numeric.rs::MAX_SYBASE_NUMERIC_PRECISION`: Sybase numeric precision cap.
 [^sybase-temporal]: `src/rs/vertebra-sybase/src/codecs/temporal.rs`: Sybase `BIGDATETIME` bounds.
 [^sybase-errors]: `src/rs/vertebra-sybase/src/errors.rs::is_fatal_severity`: Sybase severity, msgno, and transient `QueryCancelled` mapping.
-[^mongo-config]: `src/rs/vertebra-mongodb/src/config.rs::build_client_options`: MongoDB config validation, unused `socket_timeout_ms`, DocumentDB defaults, and TLS limits.
+[^mongo-config]: `src/rs/vertebra-mongodb/src/config.rs::build_client_options`: MongoDB config validation, GSSAPI feature gating, DocumentDB defaults, and TLS limits.
 [^mongo-tls-ca]: `src/rs/vertebra-mongodb/src/tls_ca.rs::TempCaFile`: MongoDB zeroized temporary CA PEM file.
-[^mongo-engine]: `src/rs/vertebra-mongodb/src/engine.rs::MongoEngine`: MongoDB immediate shutdown behavior.
+[^mongo-engine]: `src/rs/vertebra-mongodb/src/engine.rs::MongoEngine`: MongoDB `socket_timeout_ms` enforcement and immediate shutdown behavior.
 [^mongo-cursor]: `src/rs/vertebra-mongodb/src/cursor.rs::DEFAULT_CURSOR_BATCH_DOCS`: MongoDB cursor batching and Arrow schema inference buffering.
 [^mongo-oidc]: `src/rs/vertebra-mongodb/src/oidc.rs`: MongoDB machine-only OIDC callback execution.
 [^mongo-arrow]: `src/rs/vertebra-mongodb/src/arrow_export.rs::DEFAULT_ARROW_BATCH_ROWS`: MongoDB Arrow SHM defaults and `Int64`-to-`f64` cast.
@@ -573,9 +596,9 @@ sources:
 [^mongo-py-async]: `src/rs/vertebra-mongodb/src/py_async_client.rs::AsyncMongoDBClient`: MongoDB async client exposed method surface.
 [^mongo-py-sync]: `src/rs/vertebra-mongodb/src/py_sync_client.rs::SyncMongoDBClient`: MongoDB sync client exposed method surface.
 [^mongo-error]: `src/rs/vertebra-mongodb/src/error.rs`: MongoDB URI redaction, code mapping, bulk write error selection, and `sqlstate=None`.
-[^pg-lib]: `src/rs/vertebra-postgres/src/lib.rs::parse_postgres_broker_dsn`: PostgreSQL broker DSN `sslmode` default and savepoint identifier check.
+[^pg-lib]: `src/rs/vertebra-postgres/src/lib.rs::parse_postgres_broker_dsn`: PostgreSQL broker DSN `verify-full` `sslmode` default and savepoint identifier check.
 [^pg-config]: `src/rs/vertebra-postgres/src/config.rs::RawPostgresOptions`: PostgreSQL option defaults, strict TLS rejection, and unix socket constraints.
-[^pg-tls]: `src/rs/vertebra-postgres/src/tls.rs`: PostgreSQL TLS profile forwarding, `ca_pem` gating, and channel binding downgrade.
+[^pg-tls]: `src/rs/vertebra-postgres/src/tls.rs`: PostgreSQL TLS profile forwarding, `ca_pem` gating, and strict channel binding enforcement.
 [^pg-protocol]: `src/rs/vertebra-postgres/src/protocol.rs::MAX_BACKEND_FRAME_LENGTH`: PostgreSQL `16 MiB` backend frame limit.
 [^pg-auth]: `src/rs/vertebra-postgres/src/auth.rs::MAX_SCRAM_ITERATIONS`: PostgreSQL SCRAM iteration cap and rejected legacy auth mechanisms.
 [^pg-binding]: `src/rs/vertebra-postgres/src/binding.rs::UnsupportedAuth`: PostgreSQL `tls_server_end_point` Ed25519/Ed448 rejection.
@@ -600,4 +623,12 @@ sources:
 [^pg-arrow-writer]: `src/rs/vertebra-postgres/src/arrow/ipc_writer.rs`: PostgreSQL Arrow SHM prefix.
 [^pg-arrow-import]: `src/rs/vertebra-postgres/src/arrow/import/plan.rs::MAX_ARROW_COPY_CALL_BYTES`: PostgreSQL Arrow `COPY` call and batch byte caps.
 [^pg-deadline]: `src/rs/vertebra-postgres/src/session/deadline.rs::CommandBudget`: PostgreSQL command deadline validation.
-[^pg-errors]: `src/rs/vertebra-postgres/src/errors.rs::postgres_error_to_py`: PostgreSQL Rust-to-Python exception mapping and `Protocol` transience mismatch.
+[^pg-errors]: `src/rs/vertebra-postgres/src/errors.rs::postgres_error_to_py`: PostgreSQL Rust-to-Python exception mapping and transient propagation.
+[^duckdb-inner]: `src/rs/vertebra-duckdb/src/inner.rs::DuckDBInner`: DuckDB pool execution, `ColumnHint` `Uuid`/`TimestampTz` hints, and `httpfs` bootstrap.
+[^duckdb-values]: `src/rs/vertebra-duckdb/src/values.rs::duck_value_to_py`: DuckDB `Timestamp` and nested Python value conversion.
+[^sqlite-config]: `src/rs/vertebra-sqlite/src/config.rs::SqliteClientConfig`: SQLite shared and isolated in-memory URI classification.
+[^sqlite-worker]: `src/rs/vertebra-sqlite/src/worker.rs::SqlitePool`: SQLite worker pool, shared-memory readers, and `clear_bindings` on interrupt.
+[^mssql-client]: `src/rs/vertebra-mssql/src/client.rs::MssqlClient`: MSSQL client `reset_session` and session lifecycle.
+[^mssql-config]: `src/rs/vertebra-mssql/src/config.rs::MssqlClientConfig`: MSSQL `ca_pem` and `server_ca_pem` TLS configuration.
+[^mssql-cursor]: `src/rs/vertebra-mssql/src/cursor.rs`: MSSQL cursor `nextset` multi-result-set stepping.
+[^mssql-transport]: `src/rs/vertebra-mssql/src/transport.rs::ResettableTdsStream`: MSSQL TDS `RESETCONNECTION` packet flag wrapper.

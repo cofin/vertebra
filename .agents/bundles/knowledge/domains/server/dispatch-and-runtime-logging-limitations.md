@@ -4,6 +4,9 @@ title: Native Dispatch Guard and Exception Handling Limitations
 description: Open caveats in precompiled guard bindings, before_send coverage, and exception policy routing inside native request dispatch.
 status: draft
 verified:
+- by: agent:bb-executor
+  at: "2026-12-17T01:45:00Z"
+  commit: 468b320
 - by: agent:coordinator
   at: "2026-12-08T02:15:00Z"
   commit: 8be11953
@@ -44,6 +47,15 @@ sources:
 - id: vtb-py-response
   resource: repo:src/rs/vertebra-py/src/response.rs
   title: RFC 9110 tchar and CTL-free header validation in set_header and append_header
+- id: vtb-security-guards
+  resource: repo:src/py/vertebra/framework/security/guards.py::_compile_callable_guard_plan
+  title: Guard parameter annotation and positional binding compilation
+- id: vtb-cli-workers
+  resource: repo:src/py/vertebra/cli/workers.py::execute_worker_cli
+  title: Worker CLI import, lifespan, and startup error handling
+- id: vtb-cli-banner
+  resource: repo:src/py/vertebra/cli/banner/renderer.py::inspect_app_summary
+  title: Startup banner route count and plugin inspection
 - id: vtb-middleware-builtin
   resource: repo:src/py/vertebra/framework/middleware/builtin.py
   title: Python Forwarded trust boundary, AllowedHostsMiddleware port matching, and RequestLoggingMiddleware
@@ -52,9 +64,9 @@ sources:
 # Native Dispatch Guard and Exception Handling Limitations
 
 <!-- truth: start -->
-- `before_send` hooks do not run on streaming, tuple, Arrow cursor, storage, or foreign response-object results in `dispatch_batch`. Those results keep their direct submission path [^vtb-dispatch] [^vtb-responses].
+- `before_send` hooks run on every fully buffered result (including `Response`, `RawJsonResponse`, `RawMsgPackResponse`, `bytes`, `str`, JSON payloads, non-streaming `msgspec.Struct` responses, and `BackgroundResponse` wrapping a buffered payload); streaming, tuple, Arrow cursor, `StreamingStorageResponse`, and foreign response-object results keep their direct submission path with post-completion `before_send` notification (`on_complete` / `_notify_direct_submit_async`) rather than pre-submit response replacement [^vtb-dispatch] [^vtb-responses].
 - `Guard` instances resolve their `SecurityContext` through `_resolve_security_context_sync` and `_resolve_security_context_async`. The `security_ctx_di_key` and `principal_di_key` fields on `_GuardPlan` are compiled but not read per request [^vtb-guards].
-- Callable guards bind their first two unmarked parameters to `request` and `route` even when annotated with an unrecognized type. A third unmarked parameter raises `DIRegistrationError` at compile time.
+- Callable guards bind their first two unmarked positional parameters to `request` and `route` only when unannotated or annotated as `Any` or `object`; an unrecognized type annotation at any position or a third unmarked parameter raises `DIRegistrationError` at compile time [^vtb-security-guards].
 - A guard typed `Principal` with no default rejects an unauthenticated request with 403.
 - A callable guard typed `SecurityContext` or `Principal` resolves the registered non-seed security provider through the request `DIContext`, so its route never uses the sync fast path. `SecurityPlugin` always registers a `"security_context"` provider, so this applies to every such guard in an app with that plugin.
 - A guard compiled as synchronous that returns an awaitable (a plain `def` wrapper around an `async def` guard) fails the request with a `TypeError` 500. The check runs per request, not at compile time.
@@ -69,7 +81,7 @@ sources:
 - `Worker` builds its `ExceptionDispatchContext` only from `Vertebra` instances. A Litestar, FastAPI, or Flask app passed as `app_obj` contributes no handlers or hooks, because its same-named attributes take different arguments.
 - `Worker.run` pre-merges route exception contexts onto each `HandlerSpec.exception_context` via `compile_handler_table(..., exception_context=self._exception_context)` (`contexts_premerged=True`), so `Worker._process_native_batch` reads the merged context directly without per-request cache lookups or `merge_route` calls [^vtb-handler-spec] [^vtb-worker].
 - `Worker._process_native_batch` flushes pending raw items before submitting an error response, so one batch with errors produces several `submit_batch_raw` calls.
-- `before_send` hooks in the `Worker._process_native_batch` sync path skip streaming, tuple, Arrow cursor, and storage results, as in `dispatch_batch`.
+- `before_send` hooks in `Worker._process_native_batch` follow the same `_runs_before_send` split as `dispatch_batch`: buffered results run `_submit_with_before_send`, while streaming, tuple, Arrow cursor, and storage results use direct submission with post-completion `before_send` notification [^vtb-worker] [^vtb-responses].
 - Guard and exception tests exercise native response submission with `TestResponseSink` [^vtb-dispatch-tests].
 - `Vertebra.register(plugin)` after startup rebinds app guards on every bound route and procedure, but a handler table already built by `compile_handler_table` keeps the guards it read at compile time. Register guard-contributing plugins before the server compiles its handler table, or recompile it [^vtb-handler-spec].
 <!-- truth: end -->
@@ -77,7 +89,7 @@ sources:
 ## Documentation verification
 
 - The exception handling guide in `docs/usage/routing-and-handlers.md` was verified by running its examples through `dispatch_batch` with a request double, not through a live `vtb run` server.
-- A `dict` returned by an exception handler is coerced to a JSON body with no `content-type` header at the Python layer. Whether the Rust response path adds the header is unverified.
+- `_default_coerce_response` sets `content-type: application/json` for coerced JSON error payloads at the Python layer (`exceptions.py`), while custom `coerce_response` callbacks remain responsible for their own headers.
 
 ## Rust access log (`vertebra-http`)
 
@@ -117,7 +129,7 @@ sources:
 - Exit `78` covers an app import or attribute failure, an embedded worker `WorkerStartupError`, and an SHM worker startup failure. Other embedded worker errors still exit `1` with the Rust `Error: ...` line. Errors raised while `spawn_python_workers` prepares the app (for example `init_transport`) also exit `1`.
 - `Topology::Embedded` with `workers > 1` runs `EmbeddedSupervisor`; whether the parent exits `78` when its children do is not changed or tested here.
 - `configure_embedded_python_logging` runs in the server process for both topologies, after the app import. Import-time `INFO` records go through whatever the root logger has then.
-- A non-JSON line can still reach `stderr` with `VERTEBRA_LOG_FORMAT=json` (for example the `Error: ...` line on a non-startup failure). The JSON test checks only the `vertebra-server starting` record.
+- `emit_fatal_error` in `vertebra-http/src/main.rs` logs fatal startup errors through `tracing::error!`, so `VERTEBRA_LOG_FORMAT=json` formats them as JSON; only output emitted outside Rust `tracing` (such as pre-logging Python output or panics) writes non-JSON lines, and the JSON test checks only the `vertebra-server starting` record.
 - No test covers `preserve_user_handlers=True` keeping an app-installed root handler in the embedded path, the `err.print` fallbacks, or two free-threaded workers failing at once.
 
 ## Proxy headers, streaming middleware, and header validation
@@ -144,5 +156,6 @@ sources:
 [^vtb-http-access-log]: `src/rs/vertebra-http/src/access_log.rs` — Default `obfuscate_cookies` set including `vtb_csrf`, `__host-vtb-session-binding`, and `inertia_flash`.
 [^vtb-py-response]: `src/rs/vertebra-py/src/response.rs` — RFC 9110 `tchar` and CTL-free header validation in `set_header` and `append_header`.
 [^vtb-middleware-builtin]: `src/py/vertebra/framework/middleware/builtin.py` — Python `Forwarded` trust boundary, `AllowedHostsMiddleware` port matching, and `RequestLoggingMiddleware`.
+[^vtb-security-guards]: `src/py/vertebra/framework/security/guards.py::_compile_callable_guard_plan` — Guard parameter annotation and positional binding compilation.
 [^vtb-cli-workers]: `src/py/vertebra/cli/workers.py::execute_worker_cli` — Worker CLI import, lifespan, and startup error handling.
 [^vtb-cli-banner]: `src/py/vertebra/cli/banner/renderer.py::inspect_app_summary` — Startup banner route count and plugin inspection.

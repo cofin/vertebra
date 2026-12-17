@@ -809,6 +809,64 @@ else:
     assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
+@pytest.mark.parametrize("mode", ["blocked-core-only", "fresh-lazy"])
+def test_alchemy_broker_lazy_broker_plugin_boundary(mode: str) -> None:
+    """Verify alchemy.broker avoids eager framework imports and resolves BrokerPlugin lazily."""
+    if mode == "blocked-core-only":
+        script = """
+import sys
+for mod_name in (
+    "vertebra.framework",
+    "vertebra.server",
+    "vertebra.extensions.broker.plugin",
+):
+    sys.modules[mod_name] = None
+
+import vertebra.extensions.alchemy.broker as broker_mod
+from vertebra.extensions.alchemy.broker import SyncSessionBroker
+from vertebra.typing import MissingDependencyError
+
+assert "BrokerPlugin" in broker_mod.__all__
+assert "BrokerPlugin" in dir(broker_mod)
+sync_broker = SyncSessionBroker(capacity=1)
+assert sync_broker.acquire() is True
+sync_broker.release()
+
+try:
+    getattr(broker_mod, "BrokerPlugin")
+except (MissingDependencyError, ImportError):
+    pass
+else:
+    raise AssertionError("Expected MissingDependencyError or ImportError when broker.plugin is blocked")
+
+assert broker_mod.SyncSessionBroker is SyncSessionBroker
+"""
+    else:
+        script = """
+import sys
+import vertebra.extensions.alchemy as alchemy_pkg
+import vertebra.extensions.alchemy.broker as broker_mod
+from vertebra.extensions.alchemy.broker import SyncSessionBroker
+
+for forbidden in (
+    "vertebra.framework",
+    "vertebra.server",
+    "vertebra.extensions.broker.plugin",
+):
+    assert forbidden not in sys.modules, f"Unexpectedly imported {forbidden}"
+
+assert "BrokerPlugin" in broker_mod.__all__
+assert broker_mod.SyncSessionBroker is SyncSessionBroker
+
+from vertebra.extensions.broker.plugin import BrokerPlugin as CanonicalBrokerPlugin
+
+assert broker_mod.BrokerPlugin is CanonicalBrokerPlugin
+assert alchemy_pkg.BrokerPlugin is CanonicalBrokerPlugin
+"""
+    proc = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
+    assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
 def test_alchemy_late_bound_engine_factories(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify late-bound engine lookup picks up post-import sqlalchemy factory patches."""
     real_create_engine = sqlalchemy.create_engine
