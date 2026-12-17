@@ -24,6 +24,12 @@ from vertebra.extensions.sqlspec.adapters.datafusion.events import DataFusionEve
 from vertebra.extensions.sqlspec.adapters.datafusion.litestar import DataFusionLitestarStore
 from vertebra.extensions.sqlspec.adapters.datafusion.reconcile import down, downgrade, reconcile
 from vertebra.storage import ArtifactReference
+from vertebra.utils.module_loader import import_optional
+
+_REQUIRES_DATAFUSION = pytest.mark.skipif(
+    import_optional("datafusion") is None,
+    reason="optional 'datafusion' package not installed",
+)
 
 
 def _make_memory_entry(
@@ -108,16 +114,68 @@ def test_datafusion_event_queue_store_ddl_schema_target_and_drops() -> None:
             bare_store = DataFusionEventQueueStore(bare_cfg)
             bare_target = bare_store.get_schema_targets()[0]
             assert bare_target.table_name == "df_events_bare"
-            with bare_cfg.provide_session() as driver:
-                driver.execute(bare_store.create_statements()[0])
-                tables = {t.get("table_name") for t in driver.data_dictionary.get_tables(driver)}
-                assert "df_events_bare" in tables
         finally:
             bare_cfg.close()
     finally:
         cfg.close()
 
 
+def test_datafusion_extension_stores_ddl_and_schema_targets_offline() -> None:
+    """Verify DataFusion Litestar and ADK stores build index-free DDL and drops without live `datafusion`."""
+    cfg = DataFusionSyncConfig(
+        extension_config={
+            "litestar": {"session_table": "df_sessions"},
+            "adk": {
+                "session_table": "adk_sessions",
+                "events_table": "adk_events",
+                "memory_table": "df_memory",
+                "artifact_table": "df_artifacts",
+                "enable_memory": True,
+            },
+        }
+    )
+    try:
+        litestar_store = DataFusionLitestarStore(cfg)
+        assert litestar_store.adapter_name == "vertebra_datafusion"
+        assert litestar_store.get_companion_indexes() == []
+        assert "CREATE INDEX" not in litestar_store._table_ddl()
+        assert litestar_store.get_schema_targets()[0].table_name == "df_sessions"
+        assert [d.statement for d in litestar_store.downgrade_drops()] == ['DROP TABLE IF EXISTS "df_sessions"']
+
+        session_store = DataFusionSyncADKStore(cfg)
+        assert session_store._commit_after_write is False
+        assert "CREATE INDEX" not in session_store._build_sessions_ddl()
+        assert "FOREIGN KEY" not in session_store._build_events_ddl()
+        assert len(session_store._schema_targets()) == 5
+
+        memory_store = DataFusionSyncADKMemoryStore(cfg)
+        assert memory_store._commit_after_write is False
+        assert "CREATE INDEX" not in memory_store._build_memory_table_ddl()
+
+        artifact_store = DataFusionSyncADKArtifactStore(cfg)
+        assert artifact_store._commit_after_write is False
+        assert artifact_store._transactional_artifact_delete is False
+        assert "CREATE INDEX" not in artifact_store._build_artifact_table_ddl()
+        assert [d.statement for d in artifact_store.downgrade_drops()] == ['DROP TABLE IF EXISTS "df_artifacts"']
+    finally:
+        cfg.close()
+
+
+@_REQUIRES_DATAFUSION
+def test_datafusion_event_queue_store_live() -> None:
+    """Verify `DataFusionEventQueueStore` creates its table on a live in-process DataFusion session."""
+    bare_cfg = DataFusionSyncConfig(extension_config={"events": {"queue_table": "df_events_bare"}})
+    try:
+        bare_store = DataFusionEventQueueStore(bare_cfg)
+        with bare_cfg.provide_session() as driver:
+            driver.execute(bare_store.create_statements()[0])
+            tables = {t.get("table_name") for t in driver.data_dictionary.get_tables(driver)}
+            assert "df_events_bare" in tables
+    finally:
+        bare_cfg.close()
+
+
+@_REQUIRES_DATAFUSION
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_litestar_store_crud_expiry_and_validation(mode: str) -> None:
@@ -180,6 +238,7 @@ def test_datafusion_litestar_store_rejects_invalid_table_names(bad_name: str) ->
         DataFusionLitestarStore._ensure_table_name(bad_name)
 
 
+@_REQUIRES_DATAFUSION
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_reconcile_and_downgrade_live(mode: str) -> None:
@@ -225,6 +284,7 @@ async def test_datafusion_reconcile_and_downgrade_live(mode: str) -> None:
             await acfg.close()
 
 
+@_REQUIRES_DATAFUSION
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_adk_session_store_live(mode: str) -> None:
@@ -346,6 +406,7 @@ async def test_datafusion_adk_session_store_live(mode: str) -> None:
             await acfg.close()
 
 
+@_REQUIRES_DATAFUSION
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_adk_memory_store_live(mode: str) -> None:
@@ -425,6 +486,7 @@ async def test_datafusion_adk_memory_store_live(mode: str) -> None:
             await acfg.close()
 
 
+@_REQUIRES_DATAFUSION
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_adk_artifact_store_live(mode: str) -> None:
@@ -544,6 +606,7 @@ def test_datafusion_package_lazy_exports_and_unknown_attr() -> None:
         datafusion_pkg.__getattr__("NonExistentDataFusionSymbol")
 
 
+@_REQUIRES_DATAFUSION
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_reconcile_drop_and_recreate_lifecycle_live(mode: str) -> None:
@@ -631,6 +694,7 @@ async def test_datafusion_reconcile_drop_and_recreate_lifecycle_live(mode: str) 
             await acfg.close()
 
 
+@_REQUIRES_DATAFUSION
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_adk_artifact_store_upserts_without_duplicates_live(mode: str) -> None:
@@ -733,6 +797,7 @@ async def test_datafusion_adk_artifact_store_upserts_without_duplicates_live(mod
             await acfg.close()
 
 
+@_REQUIRES_DATAFUSION
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_adk_delete_idle_sessions_scopes_composite_key_and_optional_invocation_id(mode: str) -> None:
@@ -814,6 +879,7 @@ async def test_datafusion_adk_delete_idle_sessions_scopes_composite_key_and_opti
             await acfg.close()
 
 
+@_REQUIRES_DATAFUSION
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_adk_memory_search_treats_like_wildcards_literally_live(mode: str) -> None:

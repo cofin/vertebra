@@ -67,7 +67,13 @@ from vertebra.extensions.sqlspec.adapters.datafusion.driver import (
 )
 from vertebra.storage import MemoryConfig, SyncObjectStore
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json
+
+_REQUIRES_DATAFUSION = pytest.mark.skipif(
+    import_optional("datafusion") is None,
+    reason="optional 'datafusion' package not installed",
+)
 
 
 class _MetricRow(msgspec.Struct):
@@ -248,12 +254,16 @@ def test_datafusion_exception_mapping(exc: BaseException, expected: type[Excepti
         assert mapped.__cause__ is exc
 
 
-def test_datafusion_is_table_missing_and_enable_information_schema() -> None:
-    """Verify table-missing detection and `enable_information_schema` on a live engine."""
+def test_datafusion_is_table_missing() -> None:
+    """Verify table-missing detection across DataFusion planning and schema error messages."""
     assert is_datafusion_table_missing(Exception("Error during planning: table 'datafusion.public.t' not found"))
     assert is_datafusion_table_missing(Exception("schema 's' does not exist"))
     assert not is_datafusion_table_missing(Exception("SQL parser error"))
 
+
+@_REQUIRES_DATAFUSION
+def test_datafusion_enable_information_schema_live() -> None:
+    """Verify `enable_information_schema` exposes registered tables on a live engine."""
     engine = DataFusionEngine(DataFusionConfig())
     engine.register_arrow_table("metrics", pa.table({"id": [1], "label": ["ok"]}))
     enable_information_schema(engine)
@@ -263,6 +273,34 @@ def test_datafusion_is_table_missing_and_enable_information_schema() -> None:
     assert any(row["table_name"] == "metrics" for row in rows)
 
 
+@pytest.mark.anyio
+async def test_datafusion_data_dictionary_metadata_offline() -> None:
+    """Verify sync and async DataFusion data dictionary metadata without the optional `datafusion` package."""
+    sync_driver = DataFusionSyncDriver(RecordingSyncConn())
+    dd = sync_driver.data_dictionary
+    assert isinstance(dd, DataFusionSyncDataDictionary)
+    assert dd.get_dialect_config() is DATAFUSION_CONFIG
+    assert dd.resolve_schema(None) == "public"
+    assert dd.resolve_ddl_dialect(sync_driver) == "postgres"
+    assert dd.list_available_features() == sorted(DATAFUSION_CONFIG.feature_flags.keys())
+    assert dd.get_feature_flag(sync_driver, "supports_arrow") is True
+    assert dd.get_feature_flag(sync_driver, "supports_transactions") is False
+    assert dd.get_optimal_type(sync_driver, "integer") == "BIGINT"
+    assert dd.get_optimal_type(sync_driver, "unknown") == "VARCHAR"
+
+    async_driver = DataFusionAsyncDriver(RecordingAsyncConn())
+    add = async_driver.data_dictionary
+    assert isinstance(add, DataFusionAsyncDataDictionary)
+    assert add.get_dialect_config() is DATAFUSION_CONFIG
+    assert add.resolve_schema(None) == "public"
+    assert add.resolve_ddl_dialect(async_driver) == "postgres"
+    assert add.list_available_features() == sorted(DATAFUSION_CONFIG.feature_flags.keys())
+    assert await add.get_feature_flag(async_driver, "supports_cte") is True
+    assert await add.get_feature_flag(async_driver, "supports_indexes") is False
+    assert await add.get_optimal_type(async_driver, "blob") == "BYTEA"
+
+
+@_REQUIRES_DATAFUSION
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_data_dictionary_live(mode: str) -> None:
@@ -323,6 +361,7 @@ async def test_datafusion_data_dictionary_live(mode: str) -> None:
         assert await add.get_foreign_keys(adriver, table="orders") == []
 
 
+@_REQUIRES_DATAFUSION
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_driver_live_queries_ddl_dml_arrow_and_transactions(mode: str, tmp_path: Path) -> None:
@@ -450,6 +489,7 @@ async def test_datafusion_driver_delegates_to_recording_doubles() -> None:
     assert async_arrow.data.to_pylist() == [{"id": 3, "label": "gamma"}]
 
 
+@_REQUIRES_DATAFUSION
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_cursor_fetchone_fetchmany_and_fetchall(mode: str) -> None:
@@ -509,6 +549,7 @@ def test_datafusion_derive_pool_url_preserves_new_url_query_params() -> None:
         parent.close()
 
 
+@_REQUIRES_DATAFUSION
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_datafusion_config_registers_files_arrow_and_object_stores(mode: str, tmp_path: Path) -> None:
