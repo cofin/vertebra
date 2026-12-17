@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 __all__ = ("VertebraPlugin",)
 
-_UNSUPPORTED_VERTEBRA_BACKENDS: tuple[str, ...] = ("bigquery", "duckdb", "mssql")
+_UNSUPPORTED_VERTEBRA_BACKENDS: tuple[str, ...] = ()
 
 
 class VertebraPlugin:
