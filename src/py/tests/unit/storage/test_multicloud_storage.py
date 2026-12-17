@@ -1,10 +1,13 @@
 """Unit tests for multi-cloud StorageConfig providers, GCP ADC auth/signing, OCI/Azure/R2 signing, and SyncReadableFile."""
 
 import base64
+import contextlib
 import gc
+import socket
 import subprocess
 import sys
 import threading
+import time
 import weakref
 from collections.abc import Buffer, Callable
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -865,3 +868,146 @@ def test_sync_object_store_accepts_strict_oci_and_gcs_configs() -> None:
     gcs_store = SyncObjectStore(gcs_cfg)
     assert gcs_store.scheme == "gs"
     assert gcs_store.options["tls_profile"] == "strict"
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda **kw: S3Config(bucket="b", **kw),
+        lambda **kw: GCSConfig(bucket="b", **kw),
+        lambda **kw: AzureConfig(container="c", account="acct", **kw),
+        lambda **kw: R2Config(bucket="b", account_id="acct", **kw),
+        lambda **kw: OCIConfig(bucket="b", namespace="ns", **kw),
+        lambda **kw: HTTPConfig(url="https://cdn.example.com/assets", **kw),
+    ],
+)
+def test_remote_storage_configs_timeout_defaults_and_serialization(factory: Callable[..., Any]) -> None:
+    """All remote storage configs default timeouts to None and serialize custom positive finite values."""
+    default_cfg = factory()
+    assert default_cfg.request_timeout_seconds is None
+    assert default_cfg.connect_timeout_seconds is None
+    _, default_opts = default_cfg.to_url_and_options()
+    assert "request_timeout_seconds" not in default_opts
+    assert "connect_timeout_seconds" not in default_opts
+
+    custom_cfg = factory(request_timeout_seconds=12.5, connect_timeout_seconds=2)
+    assert custom_cfg.request_timeout_seconds == 12.5
+    assert isinstance(custom_cfg.connect_timeout_seconds, float)
+    assert custom_cfg.connect_timeout_seconds == 2.0
+    _, custom_opts = custom_cfg.to_url_and_options()
+    assert custom_opts["request_timeout_seconds"] == "12.5"
+    assert custom_opts["connect_timeout_seconds"] == "2.0"
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda **kw: S3Config(bucket="b", **kw),
+        lambda **kw: GCSConfig(bucket="b", **kw),
+        lambda **kw: AzureConfig(container="c", account="acct", **kw),
+        lambda **kw: R2Config(bucket="b", account_id="acct", **kw),
+        lambda **kw: OCIConfig(bucket="b", namespace="ns", **kw),
+        lambda **kw: HTTPConfig(url="https://cdn.example.com/assets", **kw),
+    ],
+)
+@pytest.mark.parametrize("field_name", ["request_timeout_seconds", "connect_timeout_seconds"])
+@pytest.mark.parametrize(
+    "bad_value", [0, 0.0, -0.0, -1.5, float("nan"), float("inf"), float("-inf"), True, False, "10"]
+)
+def test_remote_storage_configs_reject_invalid_timeouts(
+    factory: Callable[..., Any],
+    field_name: str,
+    bad_value: Any,
+) -> None:
+    """All remote storage configs reject non-positive, non-finite, boolean, or non-numeric timeout values."""
+    with pytest.raises(ValueError):
+        factory(**{field_name: bad_value})
+
+
+@pytest.mark.parametrize("bad_option", ["0", "-1", "nan", "inf", "-inf", "true", "invalid"])
+@pytest.mark.parametrize("option_key", ["request_timeout_seconds", "connect_timeout_seconds"])
+def test_object_stores_reject_invalid_timeout_options(option_key: str, bad_option: str) -> None:
+    """SyncObjectStore and AsyncObjectStore reject invalid timeout strings from raw options."""
+    opts = {"allow_http": "true", option_key: bad_option}
+    with pytest.raises(ImproperConfigurationError):
+        SyncObjectStore("http://127.0.0.1:9/assets", options=opts)
+    with pytest.raises(ImproperConfigurationError):
+        AsyncObjectStore("http://127.0.0.1:9/assets", options=opts)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "config_factory",
+    [
+        lambda endpoint: HTTPConfig(
+            url=endpoint,
+            request_timeout_seconds=0.1,
+            connect_timeout_seconds=1.0,
+        ),
+        lambda endpoint: S3Config(
+            bucket="stalling-bucket",
+            region="us-east-1",
+            access_key_id="test-token-placeholder",
+            secret_access_key="test-token-placeholder",
+            endpoint=endpoint,
+            allow_http=True,
+            request_timeout_seconds=0.1,
+            connect_timeout_seconds=1.0,
+        ),
+        lambda endpoint: GCSConfig(
+            bucket="stalling-bucket",
+            endpoint=endpoint,
+            allow_http=True,
+            skip_signature=True,
+            request_timeout_seconds=0.1,
+            connect_timeout_seconds=1.0,
+        ),
+    ],
+)
+async def test_remote_storage_configs_enforce_request_timeout_against_stalling_server(
+    config_factory: Callable[[str], Any],
+) -> None:
+    """Configured request_timeout_seconds propagates into SyncObjectStore and AsyncObjectStore HTTP clients."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    listener.settimeout(0.05)
+    port = listener.getsockname()[1]
+    stop_event = threading.Event()
+    held_sockets: list[socket.socket] = []
+
+    def _stall_accept_loop() -> None:
+        while not stop_event.is_set():
+            try:
+                conn, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            conn.settimeout(0.05)
+            with contextlib.suppress(TimeoutError, OSError):
+                conn.recv(512)
+            held_sockets.append(conn)
+
+    thread = threading.Thread(target=_stall_accept_loop, daemon=True)
+    thread.start()
+    try:
+        endpoint = f"http://127.0.0.1:{port}"
+        cfg = config_factory(endpoint)
+        sync_store = SyncObjectStore(cfg)
+        started_sync = time.monotonic()
+        with pytest.raises(RuntimeError):
+            sync_store.get("slow.txt")
+        assert time.monotonic() - started_sync < 2.0
+
+        async_store = AsyncObjectStore(cfg)
+        started_async = time.monotonic()
+        with pytest.raises(RuntimeError):
+            await async_store.get("slow.txt")
+        assert time.monotonic() - started_async < 2.0
+    finally:
+        stop_event.set()
+        listener.close()
+        thread.join(timeout=2.0)
+        for conn in held_sockets:
+            conn.close()

@@ -10,6 +10,7 @@ import struct
 import sys
 import threading
 import time
+import tracemalloc
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -844,6 +845,75 @@ def test_worker_handle_zpage_broken_broker_returns_500_json(
     assert raw_submissions == [
         (77, 500, b'{"error":"zpages_internal_error"}', _JSON_CONTENT_TYPE_COMPACT),
     ]
+
+
+@pytest.mark.parametrize(
+    ("query", "expect_active", "max_entries"),
+    [
+        (None, False, 0),
+        ("capture=1&top_n=3", True, 3),
+    ],
+    ids=["disabled-default", "capture-opt-in"],
+)
+def test_worker_handle_zpage_heap_preserves_query_and_tracemalloc_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+    query: str | None,
+    expect_active: bool,
+    max_entries: int,
+) -> None:
+    """Verify Worker._handle_zpage_request forwards req.query for /debug/pprof/heap."""
+    was_tracing = tracemalloc.is_tracing()
+    if was_tracing:
+        tracemalloc.stop()
+    try:
+        raw_submissions: list[tuple[int, int, bytes, bytes | None]] = []
+
+        def fake_submit_response_raw(
+            request_id: int,
+            status: int,
+            body: bytes,
+            content_type: bytes | None = None,
+        ) -> None:
+            raw_submissions.append((request_id, status, body, content_type))
+
+        monkeypatch.setattr(worker.runtime, "get_request_notify_fd", lambda: -1)
+        monkeypatch.setattr(worker.runtime, "resolve_loop_shards", lambda **_kwargs: 2)
+        monkeypatch.setattr(
+            worker.runner,
+            "get_batch",
+            lambda _timeout: [
+                _make_request(
+                    handler_id=_ZPAGES_HANDLER_ID,
+                    request_id=78,
+                    path="/debug/pprof/heap",
+                    query=query,
+                )
+            ],
+        )
+        monkeypatch.setattr(worker.runner, "submit_response_raw", fake_submit_response_raw)
+        zpages = ZPagesRegistry("heap-worker")
+        w = Worker({}, zpages=zpages, max_batches=1, batch_timeout_ms=10)
+        w.run()
+
+        assert len(raw_submissions) == 1
+        req_id, status, body, content_type = raw_submissions[0]
+        assert req_id == 78
+        assert status == 200
+        assert content_type == _JSON_CONTENT_TYPE_COMPACT
+        payload = decode_json(body)
+        assert payload["tracemalloc_active"] is expect_active
+        assert tracemalloc.is_tracing() is expect_active
+        if expect_active:
+            assert isinstance(payload["current_bytes"], int)
+            assert isinstance(payload["peak_bytes"], int)
+            assert len(payload["top_allocations"]) <= max_entries
+        else:
+            assert payload["top_allocations"] == []
+    finally:
+        if tracemalloc.is_tracing() and not was_tracing:
+            tracemalloc.stop()
+        elif was_tracing and not tracemalloc.is_tracing():
+            tracemalloc.start()
 
 
 def test_worker_process_batch_all_sync_native_notifies_before_send_on_direct_submit(

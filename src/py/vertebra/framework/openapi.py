@@ -54,10 +54,12 @@ from vertebra.framework.routing.router import (
     WEBSOCKET_METHOD,
     Controller,
     ParamSpec,
+    PathParamConverter,
     ResponseSpec,
     Route,
     Router,
     _compile_path_template,
+    get_path_converter,
     normalize_path,
 )
 from vertebra.framework.security import AuthorizationSnapshot, Principal, SecurityContext
@@ -539,6 +541,7 @@ class _PendingRouteSpec(msgspec.Struct, frozen=True, kw_only=True):
     request_body_required: bool = True
     media_type: str | None = None
     responses: dict[str, ResponseSpec] = msgspec.field(default_factory=dict)
+    path_converter_schemas: dict[str, dict[str, Any]] = msgspec.field(default_factory=dict)
 
 
 class OpenAPISpecBuilder:
@@ -642,7 +645,11 @@ class OpenAPISpecBuilder:
                 for resp_spec in spec.responses.values()
                 if resp_spec.data_container is not None
             )
-            schema_targets.extend(self._parameter_schema_target(decl) for decl in spec.param_decls)
+            schema_targets.extend(
+                self._parameter_schema_target(decl)
+                for decl in spec.param_decls
+                if not (decl.location == "path" and decl.wire_name in spec.path_converter_schemas)
+            )
         self._prewarm_schemas(schema_targets, schema_plugins=schema_plugins)
         for spec in pending_specs:
             self._register_route_spec(spec, schema_plugins=schema_plugins)
@@ -713,6 +720,17 @@ class OpenAPISpecBuilder:
         effective_registry = self._resolve_effective_di_registry(route, di_registry=di_registry, di_plugins=di_plugins)
         combined_segments = (*prefix_segments, *route.segments)
         path_spec_types = {seg.name: seg.param_type for seg in combined_segments if isinstance(seg, ParamSpec)}
+        path_converter_schemas: dict[str, dict[str, Any]] = {}
+        path_fallback_types: dict[str, type[Any]] = {}
+        for seg in combined_segments:
+            if not isinstance(seg, ParamSpec):
+                continue
+            conv = _resolve_path_param_converter(seg, route=route, app=self._app)
+            path_fallback_types[seg.name] = _resolve_path_param_type(seg, converter=conv)
+            if conv is not None:
+                conv_schema = conv.to_openapi_schema()
+                if conv_schema is not None:
+                    path_converter_schemas[seg.name] = conv_schema
         path_param_names = frozenset(path_spec_types)
         custom_schema_plugins = tuple(p for p in schema_plugins if not isinstance(p, MsgspecDIPlugin))
         request_body_schema: Any = None
@@ -768,7 +786,7 @@ class OpenAPISpecBuilder:
                 ):
                     param_decl = msgspec.structs.replace(
                         param_decl,
-                        annotation=_PATH_PARAM_TYPES.get(path_spec_types[param_decl.wire_name], str),
+                        annotation=path_fallback_types.get(param_decl.wire_name, str),
                     )
                 handler_param_decls.append(param_decl)
                 continue
@@ -818,6 +836,7 @@ class OpenAPISpecBuilder:
             handler_param_decls,
             provider_param_decls,
             prefix_segments=prefix_segments,
+            path_fallback_types=path_fallback_types,
         )
         visible_decls = tuple(
             decl
@@ -852,6 +871,7 @@ class OpenAPISpecBuilder:
             request_body_required=request_body_required,
             media_type=route.media_type,
             responses={str(k): v for k, v in route.responses.items()},
+            path_converter_schemas=path_converter_schemas,
         )
 
     def _register_route_spec(
@@ -861,7 +881,16 @@ class OpenAPISpecBuilder:
         schema_plugins: Sequence[OpenAPISchemaPlugin] = (),
     ) -> None:
         """Build parameter objects and register an inspected route specification."""
-        parameters = [self._build_parameter_object(decl, schema_plugins=schema_plugins) for decl in spec.param_decls]
+        parameters = [
+            self._build_parameter_object(
+                decl,
+                schema_plugins=schema_plugins,
+                path_schema_override=spec.path_converter_schemas.get(decl.wire_name)
+                if decl.location == "path"
+                else None,
+            )
+            for decl in spec.param_decls
+        ]
         self.add_operation(
             path=spec.path,
             method=spec.method,
@@ -1009,6 +1038,7 @@ class OpenAPISpecBuilder:
             if isinstance(op, Mapping) and isinstance((op_id := op.get("operationId")), str)
         }
         overlay = OpenAPISpecBuilder(config=OpenAPIConfig(openapi_version=self._config.openapi_version))
+        overlay._bind_app(app)
         self._collect_mounted_apps(
             app,
             overlay=overlay,
@@ -1065,7 +1095,8 @@ class OpenAPISpecBuilder:
                 continue
             normalized_rel = _normalize_mount_prefix(raw_prefix)
             joined_prefix = _join_mount_prefix(prefix, normalized_rel)
-            rel_segments = _compile_path_template(normalized_rel) if normalized_rel else ()
+            mount_converters = {**parent.path_converters, **sub_app.path_converters}
+            rel_segments = _compile_path_template(normalized_rel, converters=mount_converters) if normalized_rel else ()
             joined_segments = (*prefix_segments, *rel_segments)
             joined_tags = tuple(dict.fromkeys((*tags, *mount_opts.tags)))
             scheme_names = _register_security_schemes(overlay, sub_app.state.get("security_plugin"))
@@ -1472,6 +1503,7 @@ class OpenAPISpecBuilder:
         decl: ParamDeclaration,
         *,
         schema_plugins: Sequence[OpenAPISchemaPlugin],
+        path_schema_override: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build an OpenAPI 3.1 Parameter Object dictionary from a normalized ``ParamDeclaration``."""
         constraints = decl.constraints
@@ -1482,7 +1514,11 @@ class OpenAPISpecBuilder:
         else:
             required = not decl.has_default
 
-        param_schema = self._resolve_parameter_schema(decl, schema_plugins=schema_plugins)
+        param_schema = self._resolve_parameter_schema(
+            decl,
+            schema_plugins=schema_plugins,
+            path_schema_override=path_schema_override,
+        )
         param_obj: dict[str, Any] = {
             "name": decl.wire_name,
             "in": decl.location,
@@ -1510,24 +1546,53 @@ class OpenAPISpecBuilder:
         decl: ParamDeclaration,
         *,
         schema_plugins: Sequence[OpenAPISchemaPlugin],
+        path_schema_override: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build the JSON Schema object for a request parameter, applying ``msgspec.Meta`` constraints."""
         constraints = decl.constraints
         meta = constraints._msgspec_meta() if constraints is not None else None
-        constrained_type = _attach_merged_meta(decl.annotation, meta) if meta is not None else decl.annotation
-        resolved = self._resolve_schema_object(
-            constrained_type,
-            schema_plugins=schema_plugins,
-            default_name=decl.wire_name,
-            mode="validation",
-        )
-        if resolved is None and meta is not None:
+        resolved: dict[str, Any] | None
+        if path_schema_override is not None:
+            resolved = dict(path_schema_override)
+            if meta is not None:
+                override_type = resolved.get("type")
+                base_py_type: type[Any] = (
+                    int
+                    if override_type == "integer"
+                    else float
+                    if override_type == "number"
+                    else bool
+                    if override_type == "boolean"
+                    else str
+                )
+                meta_schema = self._resolve_schema_object(
+                    _attach_merged_meta(base_py_type, meta),
+                    schema_plugins=schema_plugins,
+                    default_name=decl.wire_name,
+                    mode="validation",
+                )
+                if meta_schema is not None:
+                    for key, val in meta_schema.items():
+                        if key == "type" and "type" in resolved:
+                            continue
+                        if key == "pattern" and "pattern" in resolved:
+                            continue
+                        resolved[key] = val
+        else:
+            constrained_type = _attach_merged_meta(decl.annotation, meta) if meta is not None else decl.annotation
             resolved = self._resolve_schema_object(
-                decl.annotation,
+                constrained_type,
                 schema_plugins=schema_plugins,
                 default_name=decl.wire_name,
                 mode="validation",
             )
+            if resolved is None and meta is not None:
+                resolved = self._resolve_schema_object(
+                    decl.annotation,
+                    schema_plugins=schema_plugins,
+                    default_name=decl.wire_name,
+                    mode="validation",
+                )
         if resolved is None:
             return {}
 
@@ -1557,6 +1622,7 @@ class OpenAPISpecBuilder:
         provider_param_decls: Sequence[ParamDeclaration],
         *,
         prefix_segments: tuple[str | ParamSpec, ...] = (),
+        path_fallback_types: Mapping[str, type[Any]] | None = None,
     ) -> tuple[ParamDeclaration, ...]:
         """Deduplicate consumer params, synthesize missing path template params, and overlay layer params."""
         deduped: dict[ParamKey, ParamDeclaration] = {}
@@ -1575,11 +1641,14 @@ class OpenAPISpecBuilder:
                 continue
             path_key: ParamKey = ("path", seg.name)
             if path_key not in deduped:
+                fallback_type = (
+                    path_fallback_types.get(seg.name) if path_fallback_types is not None else None
+                ) or _PATH_PARAM_TYPES.get(seg.param_type, str)
                 deduped[path_key] = ParamDeclaration(
                     param_name=seg.name,
                     location="path",
                     wire_name=seg.name,
-                    annotation=_PATH_PARAM_TYPES.get(seg.param_type, str),
+                    annotation=fallback_type,
                 )
 
         consumer_decls = list(deduped.values())
@@ -2014,6 +2083,45 @@ _PATH_PARAM_TYPES: dict[str, type[Any]] = {
     "string": str,
     "path": str,
 }
+
+
+def _resolve_path_param_converter(
+    seg: ParamSpec,
+    *,
+    route: Route,
+    app: Vertebra | None,
+) -> PathParamConverter | None:
+    """Resolve a custom ``PathParamConverter`` for ``seg`` across segment, route, app, and global scopes."""
+    if seg.converter is not None:
+        return seg.converter
+    conv = route.path_converters.get(seg.param_type)
+    if conv is not None:
+        return conv
+    if app is not None:
+        conv = app.path_converters.get(seg.param_type)
+        if conv is not None:
+            return conv
+    return get_path_converter(seg.param_type)
+
+
+def _resolve_path_param_type(
+    seg: ParamSpec,
+    *,
+    converter: PathParamConverter | None,
+) -> type[Any]:
+    """Return the fallback Python annotation for a path parameter segment."""
+    builtin = _PATH_PARAM_TYPES.get(seg.param_type)
+    if builtin is not None:
+        return builtin
+    if converter is not None and converter.openapi_schema is not None:
+        schema_type = converter.openapi_schema.get("type")
+        if schema_type == "integer":
+            return int
+        if schema_type == "number":
+            return float
+        if schema_type == "boolean":
+            return bool
+    return str
 
 
 def _prefix_root_path(root_path: str, path: str) -> str:

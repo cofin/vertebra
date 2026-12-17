@@ -491,6 +491,58 @@ impl S3SignConfig {
     }
 }
 
+pub(crate) const GCS_KMS_KEY_HEADER: &str = "x-goog-encryption-kms-key-name";
+
+fn validate_kms_key_name(raw: &str) -> Result<String, SigningError> {
+    if raw.is_empty()
+        || !raw.is_ascii()
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '?' || c == '#')
+    {
+        return Err(SigningError::InvalidInput(
+            "invalid GCS kms_key_name: must be ASCII without whitespace, control, '?' or '#' characters"
+                .to_string(),
+        ));
+    }
+    let parts: Vec<&str> = raw.split('/').collect();
+    let valid_shape = match parts.as_slice() {
+        [
+            "projects",
+            p,
+            "locations",
+            l,
+            "keyRings",
+            kr,
+            "cryptoKeys",
+            ck,
+        ] => !p.is_empty() && !l.is_empty() && !kr.is_empty() && !ck.is_empty(),
+        [
+            "projects",
+            p,
+            "locations",
+            l,
+            "keyRings",
+            kr,
+            "cryptoKeys",
+            ck,
+            "cryptoKeyVersions",
+            ver,
+        ] => !p.is_empty() && !l.is_empty() && !kr.is_empty() && !ck.is_empty() && !ver.is_empty(),
+        _ => false,
+    };
+    if !valid_shape {
+        return Err(SigningError::InvalidInput(
+            "invalid GCS kms_key_name: expected projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>"
+                .to_string(),
+        ));
+    }
+    http::HeaderValue::from_str(raw).map_err(|e| {
+        SigningError::InvalidInput(format!("invalid GCS kms_key_name header value: {e}"))
+    })?;
+    Ok(raw.to_string())
+}
+
 #[derive(Clone, Debug)]
 pub struct GcsSignConfig {
     pub bucket: String,
@@ -498,6 +550,7 @@ pub struct GcsSignConfig {
     pub private_key_pem: Option<String>,
     pub access_token: Option<String>,
     pub endpoint: Option<String>,
+    pub kms_key_name: Option<String>,
 }
 
 /// Deterministic GCS V4 canonical request and string-to-sign components (`GOOG4-RSA-SHA256`).
@@ -554,7 +607,35 @@ pub fn build_gcs_v4_canonical_request(
     now_unix: i64,
     endpoint: Option<&str>,
 ) -> Result<GcsV4CanonicalRequest, SigningError> {
+    build_gcs_v4_canonical_request_with_headers(
+        bucket,
+        service_account_email,
+        method,
+        object_path,
+        expires_in_secs,
+        now_unix,
+        endpoint,
+        None,
+    )
+}
+
+/// Build the GCS V4 (`GOOG4-RSA-SHA256`) canonical request and string-to-sign with optional CMEK header binding.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "GCS V4 canonical request builder accepts optional endpoint and CMEK key name"
+)]
+pub fn build_gcs_v4_canonical_request_with_headers(
+    bucket: &str,
+    service_account_email: &str,
+    method: &str,
+    object_path: &str,
+    expires_in_secs: u64,
+    now_unix: i64,
+    endpoint: Option<&str>,
+    kms_key_name: Option<&str>,
+) -> Result<GcsV4CanonicalRequest, SigningError> {
     const ALGORITHM: &str = "GOOG4-RSA-SHA256";
+    let validated_kms_key = kms_key_name.map(validate_kms_key_name).transpose()?;
     validate_expires_in_secs(expires_in_secs)?;
     let trimmed_bucket = bucket.trim();
     if trimmed_bucket.is_empty() {
@@ -595,12 +676,34 @@ pub fn build_gcs_v4_canonical_request(
     let credential_scope = format!("{datestamp}/auto/storage/goog4_request");
     let credential = format!("{trimmed_identity}/{credential_scope}");
 
+    let upper_method = method.trim().to_ascii_uppercase();
+    let mut signed_header_entries: Vec<(&str, String)> = vec![("host", host)];
+    if upper_method == "PUT"
+        && let Some(kms_key) = validated_kms_key
+    {
+        signed_header_entries.push((GCS_KMS_KEY_HEADER, kms_key));
+    }
+    signed_header_entries.sort_by(|a, b| a.0.cmp(b.0));
+
+    let signed_headers_str = signed_header_entries
+        .iter()
+        .map(|(k, _)| *k)
+        .collect::<Vec<_>>()
+        .join(";");
+    let canonical_headers = signed_header_entries
+        .iter()
+        .map(|(k, v)| format!("{k}:{v}\n"))
+        .collect::<String>();
+
     let mut query_params = [
         ("X-Goog-Algorithm".to_string(), ALGORITHM.to_string()),
         ("X-Goog-Credential".to_string(), credential),
         ("X-Goog-Date".to_string(), goog_date.clone()),
         ("X-Goog-Expires".to_string(), expires_in_secs.to_string()),
-        ("X-Goog-SignedHeaders".to_string(), "host".to_string()),
+        (
+            "X-Goog-SignedHeaders".to_string(),
+            signed_headers_str.clone(),
+        ),
     ];
     query_params.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -611,11 +714,8 @@ pub fn build_gcs_v4_canonical_request(
         .join("&");
 
     let canonical_request = format!(
-        "{}\n{}\n{}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD",
-        method.trim().to_ascii_uppercase(),
-        canonical_uri,
-        canonical_querystring,
-        host
+        "{}\n{}\n{}\n{}\n{}\nUNSIGNED-PAYLOAD",
+        upper_method, canonical_uri, canonical_querystring, canonical_headers, signed_headers_str
     );
     let string_to_sign = format!(
         "{ALGORITHM}\n{}\n{}\n{}",
@@ -666,12 +766,15 @@ pub fn sign_gcs_v4_url(
     expires_in_secs: u64,
     now_unix: i64,
 ) -> Result<String, SigningError> {
+    if let Some(raw_kms) = config.kms_key_name.as_deref() {
+        let _ = validate_kms_key_name(raw_kms)?;
+    }
     let pem = config
         .private_key_pem
         .as_deref()
         .ok_or_else(|| SigningError::InvalidKey("missing GCS RSA private key PEM".to_string()))?;
     let rsa_key = parse_rsa_private_key(pem)?;
-    let canonical = build_gcs_v4_canonical_request(
+    let canonical = build_gcs_v4_canonical_request_with_headers(
         &config.bucket,
         &config.service_account_email,
         method,
@@ -679,6 +782,7 @@ pub fn sign_gcs_v4_url(
         expires_in_secs,
         now_unix,
         config.endpoint.as_deref(),
+        config.kms_key_name.as_deref(),
     )?;
     let signing_key = SigningKey::<Sha256>::new(rsa_key);
     let signature = signing_key.sign(canonical.string_to_sign.as_bytes());
@@ -695,6 +799,7 @@ pub struct GcsVerifyConfig {
     pub access_key_id: Option<String>,
     pub secret_access_key: Option<String>,
     pub endpoint: Option<String>,
+    pub kms_key_name: Option<String>,
 }
 
 fn derive_gcs_v4_hmac_key(secret_access_key: &str, datestamp: &str, region: &str) -> [u8; 32] {
@@ -712,6 +817,11 @@ pub fn verify_gcs_v4_url(
     signed_url: &str,
     now_unix: i64,
 ) -> Result<bool, SigningError> {
+    let validated_kms_key = config
+        .kms_key_name
+        .as_deref()
+        .map(validate_kms_key_name)
+        .transpose()?;
     let trimmed_bucket = config.bucket.trim();
     if trimmed_bucket.is_empty() {
         return Err(SigningError::InvalidInput("empty GCS bucket".to_string()));
@@ -836,9 +946,26 @@ pub fn verify_gcs_v4_url(
         return Ok(false);
     };
 
-    if signed_headers != "host" {
+    let mut expected_header_entries: Vec<(&str, String)> = vec![("host", expected_host)];
+    if upper_method == "PUT"
+        && let Some(kms_key) = validated_kms_key
+    {
+        expected_header_entries.push((GCS_KMS_KEY_HEADER, kms_key));
+    }
+    expected_header_entries.sort_by(|a, b| a.0.cmp(b.0));
+
+    let expected_signed_headers = expected_header_entries
+        .iter()
+        .map(|(k, _)| *k)
+        .collect::<Vec<_>>()
+        .join(";");
+    if signed_headers != expected_signed_headers {
         return Ok(false);
     }
+    let canonical_headers = expected_header_entries
+        .iter()
+        .map(|(k, v)| format!("{k}:{v}\n"))
+        .collect::<String>();
 
     let Ok(expires_secs) = expires_str.parse::<u64>() else {
         return Ok(false);
@@ -909,7 +1036,7 @@ pub fn verify_gcs_v4_url(
         .collect::<Vec<_>>()
         .join("&");
     let canonical_request = format!(
-        "{upper_method}\n{expected_canonical_uri}\n{canonical_querystring}\nhost:{expected_host}\n\nhost\nUNSIGNED-PAYLOAD"
+        "{upper_method}\n{expected_canonical_uri}\n{canonical_querystring}\n{canonical_headers}\n{expected_signed_headers}\nUNSIGNED-PAYLOAD"
     );
     let string_to_sign = format!(
         "{algorithm}\n{goog_date}\n{credential_scope}\n{}",
@@ -1089,6 +1216,9 @@ pub async fn sign_gcs_v4_iam_url(
     now_unix: i64,
     iam_base_url: &str,
 ) -> Result<String, SigningError> {
+    if let Some(raw_kms) = config.kms_key_name.as_deref() {
+        let _ = validate_kms_key_name(raw_kms)?;
+    }
     let mut local_sa_identity: Option<(String, String)> = config
         .private_key_pem
         .as_ref()
@@ -1131,11 +1261,12 @@ pub async fn sign_gcs_v4_iam_url(
             private_key_pem: Some(pem),
             access_token: None,
             endpoint: config.endpoint.clone(),
+            kms_key_name: config.kms_key_name.clone(),
         };
         return sign_gcs_v4_url(&local_cfg, method, object_path, expires_in_secs, now_unix);
     }
 
-    let canonical = build_gcs_v4_canonical_request(
+    let canonical = build_gcs_v4_canonical_request_with_headers(
         &config.bucket,
         &config.service_account_email,
         method,
@@ -1143,6 +1274,7 @@ pub async fn sign_gcs_v4_iam_url(
         expires_in_secs,
         now_unix,
         config.endpoint.as_deref(),
+        config.kms_key_name.as_deref(),
     )?;
 
     let url_endpoint = format!(

@@ -1150,3 +1150,95 @@ def test_openapi_body_kwarg_metadata_and_route_media_type() -> None:
 
         hidden_op = spec["paths"]["/items-hidden-body"]["post"]
         assert "requestBody" not in hidden_op
+
+
+@pytest.mark.parametrize(
+    ("converter_name", "regex", "openapi_schema", "expected_schema"),
+    [
+        pytest.param(
+            "slug",
+            r"[a-z0-9]+(?:-[a-z0-9]+)*",
+            None,
+            {"type": "string", "pattern": r"[a-z0-9]+(?:-[a-z0-9]+)*"},
+            id="regex_only",
+        ),
+        pytest.param(
+            "ulid",
+            r"[0-9A-HJKMNP-TV-Z]{26}",
+            {"type": "string", "format": "ulid"},
+            {"type": "string", "format": "ulid", "pattern": r"[0-9A-HJKMNP-TV-Z]{26}"},
+            id="schema_with_regex",
+        ),
+        pytest.param(
+            "hexint",
+            r"[0-9a-fA-F]+",
+            {"type": "integer", "format": "hex"},
+            {"type": "integer", "format": "hex"},
+            id="explicit_integer_schema",
+        ),
+    ],
+)
+def test_openapi_emits_custom_path_converter_schemas(
+    converter_name: str,
+    regex: str,
+    openapi_schema: dict[str, Any] | None,
+    expected_schema: dict[str, Any],
+) -> None:
+    """OpenAPI parameter schemas include pattern and custom openapi_schema for registered custom path converters."""
+
+    @get(f"/resources/{{item_id:{converter_name}}}")
+    def read_resource(
+        item_id: Annotated[Any, PathParameter(description="Custom path identifier")],
+    ) -> MyItem:
+        _ = item_id
+        return MyItem(id=1, name="ok")
+
+    app = Vertebra(openapi_config=OpenAPIConfig(title="Custom Converter API"))
+    app.register_param_type(
+        converter_name,
+        lambda raw: raw,
+        regex=regex,
+        openapi_schema=openapi_schema,
+    )
+    app.register(read_resource)
+
+    for spec in (
+        app.plugins.get(OpenAPIPlugin).builder.build(),
+        OpenAPISpecBuilder.from_app(app).build(),
+    ):
+        op = spec["paths"][f"/resources/{{item_id:{converter_name}}}"]["get"]
+        params = _params_by_key(op)
+        param_obj = params[("path", "item_id")]
+        assert param_obj["required"] is True
+        assert param_obj["description"] == "Custom path identifier"
+        assert param_obj["schema"] == expected_schema
+
+
+def test_openapi_mounted_prefix_resolves_custom_path_converter_schema() -> None:
+    """Mounted sub-apps inherit custom path converter OpenAPI schemas for parameterized mount prefixes."""
+
+    @get("/items")
+    def list_items() -> list[MyItem]:
+        return []
+
+    child = Vertebra(route_handlers=[list_items])
+    root = Vertebra(openapi_config=OpenAPIConfig(title="Mounted Custom Converter API"))
+    root.register_param_type(
+        "ulid",
+        str,
+        regex=r"[0-9A-HJKMNP-TV-Z]{26}",
+        openapi_schema={"type": "string", "format": "ulid"},
+    )
+    root.mount("/tenants/{tenant_id:ulid}", child)
+
+    for spec in (
+        root.plugins.get(OpenAPIPlugin).builder.build(),
+        OpenAPISpecBuilder.from_app(root).build(),
+    ):
+        op = spec["paths"]["/tenants/{tenant_id:ulid}/items"]["get"]
+        params = _params_by_key(op)
+        assert params[("path", "tenant_id")]["schema"] == {
+            "type": "string",
+            "format": "ulid",
+            "pattern": r"[0-9A-HJKMNP-TV-Z]{26}",
+        }

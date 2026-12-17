@@ -1,15 +1,30 @@
 """Unit tests for RateLimitGuard token buckets, eviction, and SecurityPlugin rate-limit enforcement."""
 
 import time
-from typing import Any
+import uuid
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from tests.unit.framework.security._security_doubles import _status_route
-from vertebra._vertebra import Request
+from vertebra._vertebra import Request, SharedCache
+from vertebra.cache import AsyncCacheStore
 from vertebra.framework import TooManyRequestsException
 from vertebra.framework.app import Vertebra
-from vertebra.framework.security import RateLimitConfig, RateLimitGuard, SecurityConfig, SecurityPlugin
+from vertebra.framework.security import (
+    MemoryRateLimitStore,
+    RateLimitConfig,
+    RateLimitGuard,
+    RateLimitStore,
+    SecurityConfig,
+    SecurityPlugin,
+)
+from vertebra.framework.security.rate_limit import CacheRateLimitStore, _hashed_bucket_key, resolve_rate_limit_store
+from vertebra.typing import ImproperConfigurationError
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 
 def test_rate_limit_guard_refills_up_to_capacity_over_real_time() -> None:
@@ -155,3 +170,195 @@ def test_rate_limit_guard_rejects_non_positive_max_keys() -> None:
     """RateLimitGuard rejects max_keys values below one."""
     with pytest.raises(ValueError, match=r"RateLimitGuard\.max_keys must be at least 1"):
         RateLimitGuard(capacity=2, refill_rate=1.0, max_keys=0)
+
+
+@contextmanager
+def _shm_segment(prefix: str = "vtb-test-rl") -> "Generator[str]":
+    segment = f"{prefix}-{uuid.uuid4().hex[:10]}"
+    try:
+        yield segment
+    finally:
+        handle = SharedCache(segment, capacity_bytes=65536, max_entries=16)
+        handle.close()
+        handle.unlink()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend_kind", ["memory", "shm"])
+async def test_cache_rate_limit_store_shared_quotas_and_window_reset(backend_kind: str) -> None:
+    """Two CacheRateLimitStore instances sharing a cache backend enforce combined quotas and reset on rollover."""
+    now = 1000.0
+    if backend_kind == "memory":
+        shared_cache = AsyncCacheStore("memory://", _clock=lambda: now)
+        store_a = CacheRateLimitStore(shared_cache, key_prefix="rl:test", clock=lambda: now)
+        store_b = CacheRateLimitStore(shared_cache, key_prefix="rl:test", clock=lambda: now)
+        try:
+            d1 = await store_a.hit("client-1", limit=3, window_seconds=10.0)
+            d2 = await store_b.hit("client-1", limit=3, window_seconds=10.0, cost=2)
+            d3 = await store_a.hit("client-1", limit=3, window_seconds=10.0)
+            d_other = await store_b.hit("client-2", limit=3, window_seconds=10.0)
+            assert d1.allowed is True
+            assert d2.allowed is True
+            assert d3.allowed is False
+            assert d3.retry_after is not None and d3.retry_after >= 1
+            assert d_other.allowed is True
+
+            now += 10.0
+            d_reset = await store_b.hit("client-1", limit=3, window_seconds=10.0)
+            assert d_reset.allowed is True
+        finally:
+            await store_a.aclose()
+            await store_b.aclose()
+            await shared_cache.aclose()
+        return
+
+    with _shm_segment() as segment:
+        url = f"shm://{segment}"
+        store_a = CacheRateLimitStore(url, key_prefix="rl:test", clock=lambda: now)
+        store_b = CacheRateLimitStore(url, key_prefix="rl:test", clock=lambda: now)
+        try:
+            d1 = await store_a.hit("client-1", limit=3, window_seconds=10.0)
+            d2 = await store_b.hit("client-1", limit=3, window_seconds=10.0, cost=2)
+            d3 = await store_a.hit("client-1", limit=3, window_seconds=10.0)
+            d_other = await store_b.hit("client-2", limit=3, window_seconds=10.0)
+            assert d1.allowed is True
+            assert d2.allowed is True
+            assert d3.allowed is False
+            assert d3.retry_after is not None and d3.retry_after >= 1
+            assert d_other.allowed is True
+
+            now += 10.0
+            d_reset = await store_b.hit("client-1", limit=3, window_seconds=10.0)
+            assert d_reset.allowed is True
+
+            await store_a.aclose()
+            still_active = await store_b.hit("client-3", limit=1, window_seconds=10.0)
+            assert still_active.allowed is True
+        finally:
+            await store_a.aclose()
+            await store_b.aclose()
+
+
+@pytest.mark.anyio
+async def test_cache_rate_limit_store_applies_ttl_to_new_and_immortal_buckets() -> None:
+    """CacheRateLimitStore assigns TTLs on new buckets and repairs buckets missing TTL."""
+    now = 500.0
+    store = CacheRateLimitStore("memory://", key_prefix="rl:ttl", clock=lambda: now)
+    try:
+        assert (await store.hit("client-a", limit=2, window_seconds=5.0)).allowed is True
+        slot = int(now // 5.0)
+        bucket_a = _hashed_bucket_key("rl:ttl", slot, "client-a")
+        ttl_a = await store.cache.remaining_ttl(bucket_a)
+        assert ttl_a is not None and 0.0 < ttl_a <= 5.0
+
+        bucket_b = _hashed_bucket_key("rl:ttl", slot, "client-b")
+        await store.cache.incr(bucket_b, 1)
+        assert await store.cache.remaining_ttl(bucket_b) is None
+        assert (await store.hit("client-b", limit=2, window_seconds=5.0)).allowed is True
+        ttl_b = await store.cache.remaining_ttl(bucket_b)
+        assert ttl_b is not None and 0.0 < ttl_b <= 5.0
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.anyio
+async def test_cache_rate_limit_store_shm_expires_over_real_time() -> None:
+    """SHM-backed CacheRateLimitStore buckets expire after window_seconds."""
+    with _shm_segment() as segment:
+        store = CacheRateLimitStore(f"shm://{segment}", key_prefix="rl:exp")
+        try:
+            assert (await store.hit("client-exp", limit=1, window_seconds=0.05)).allowed is True
+            assert (await store.hit("client-exp", limit=1, window_seconds=0.05)).allowed is False
+            time.sleep(0.07)
+            assert (await store.hit("client-exp", limit=1, window_seconds=0.05)).allowed is True
+        finally:
+            await store.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend_kind", ["memory", "shm"])
+async def test_security_plugin_store_url_enforces_shared_quotas_and_cleans_up(backend_kind: str) -> None:
+    """SecurityPlugin wires store_url into DI/state, shares SHM quotas across workers, and closes cleanly on shutdown."""
+    if backend_kind == "memory":
+        rl_cfg = RateLimitConfig(
+            requests_per_window=2,
+            window_seconds=60.0,
+            store_url="memory://",
+            store_key_prefix="sec:rl",
+        )
+        plugin = SecurityPlugin(SecurityConfig(rate_limit=rl_cfg, exclude_paths=()))
+        app = Vertebra(plugins=[plugin])
+        spec = _status_route(app, "GET", "/limited")
+        store = app.state["rate_limit_store"]
+        assert isinstance(store, CacheRateLimitStore)
+        assert isinstance(store, RateLimitStore)
+        assert RateLimitStore in app.dependencies
+
+        req = Request.from_parts("GET", "/limited", b"", headers=[("x-forwarded-for", "203.0.113.7")])
+        assert await spec.invoker(req) == {"status": "ok"}
+        assert await spec.invoker(req) == {"status": "ok"}
+        with pytest.raises(TooManyRequestsException) as exc_info:
+            await spec.invoker(req)
+        assert exc_info.value.status_code == 429
+        assert "Retry-After" in (exc_info.value.headers or {})
+
+        await app.shutdown()
+        assert store._closed is True
+        return
+
+    with _shm_segment() as segment:
+        url = f"shm://{segment}"
+        rl_cfg_a = RateLimitConfig(
+            requests_per_window=2,
+            window_seconds=60.0,
+            store_url=url,
+            store_key_prefix="sec:rl",
+        )
+        rl_cfg_b = RateLimitConfig(
+            requests_per_window=2,
+            window_seconds=60.0,
+            store_url=url,
+            store_key_prefix="sec:rl",
+        )
+        app_a = Vertebra(plugins=[SecurityPlugin(SecurityConfig(rate_limit=rl_cfg_a, exclude_paths=()))])
+        app_b = Vertebra(plugins=[SecurityPlugin(SecurityConfig(rate_limit=rl_cfg_b, exclude_paths=()))])
+        spec_a = _status_route(app_a, "GET", "/limited")
+        spec_b = _status_route(app_b, "GET", "/limited")
+
+        req_shared = Request.from_parts("GET", "/limited", b"", headers=[("x-forwarded-for", "203.0.113.7")])
+        req_other = Request.from_parts("GET", "/limited", b"", headers=[("x-forwarded-for", "203.0.113.99")])
+        try:
+            assert await spec_a.invoker(req_shared) == {"status": "ok"}
+            assert await spec_b.invoker(req_shared) == {"status": "ok"}
+            with pytest.raises(TooManyRequestsException) as exc_info:
+                await spec_a.invoker(req_shared)
+            assert exc_info.value.status_code == 429
+
+            await app_a.shutdown()
+            with pytest.raises(TooManyRequestsException):
+                await spec_b.invoker(req_shared)
+            assert await spec_b.invoker(req_other) == {"status": "ok"}
+        finally:
+            await app_a.shutdown()
+            await app_b.shutdown()
+
+
+def test_resolve_rate_limit_store_and_validation() -> None:
+    """resolve_rate_limit_store distinguishes explicit stores, URL-backed stores, and local guards."""
+    explicit = MemoryRateLimitStore()
+    assert resolve_rate_limit_store(RateLimitConfig()) == (None, False)
+    assert resolve_rate_limit_store(RateLimitConfig(store=explicit)) == (explicit, False)
+
+    resolved, owns = resolve_rate_limit_store(RateLimitConfig(store_url="memory://", store_key_prefix="custom:rl"))
+    assert owns is True
+    assert isinstance(resolved, CacheRateLimitStore)
+    assert resolved.key_prefix == "custom:rl"
+
+    for bad_prefix in ("", "   ", ":::"):
+        with pytest.raises(ImproperConfigurationError):
+            CacheRateLimitStore("memory://", key_prefix=bad_prefix)
+    for bad_url in ("", "   ", "\t\n"):
+        with pytest.raises(ImproperConfigurationError):
+            CacheRateLimitStore(bad_url)
+    with pytest.raises(ValueError, match="Unsupported cache URL scheme"):
+        CacheRateLimitStore("bad://default")

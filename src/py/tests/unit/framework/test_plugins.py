@@ -8,12 +8,24 @@ from typing import Annotated, Any, cast
 import msgspec
 import pytest
 
+from vertebra._vertebra import Request
+from vertebra.agent.core.identity import IapIdentitySource
+from vertebra.framework import Vertebra
 from vertebra.framework.config import (
     AppConfig,
     CrossOriginIsolationPolicy,
     _isolation_path,
     _path_in_scope,
 )
+from vertebra.framework.frontend.inertia import (
+    AsyncInertiaMiddleware,
+    InertiaConfig,
+    InertiaPlugin,
+    InertiaResponse,
+    SyncInertiaMiddleware,
+    inertia,
+)
+from vertebra.framework.frontend.ssr import AsyncSSRClient, SSRConfig, SSRPlugin, SSRResult, SyncSSRClient
 from vertebra.framework.plugins import (
     CLIPlugin,
     CLIPluginProtocol,
@@ -27,7 +39,21 @@ from vertebra.framework.plugins import (
     ReceiveRoutePlugin,
     SerializationPlugin,
 )
-from vertebra.typing import Empty
+from vertebra.framework.queues import QueueConfig, QueuePlugin, QueueService
+from vertebra.framework.security import (
+    CsrfConfig,
+    IapConfig,
+    JWKSConfig,
+    JWKSVerifier,
+    SecurityConfig,
+    SecurityPlugin,
+    public,
+)
+from vertebra.framework.security.headers import ContentSecurityPolicy, SecurityHeadersConfig
+from vertebra.framework.sessions import ServerSideSessionConfig, SessionPlugin
+from vertebra.framework.stores import MemoryStore
+from vertebra.testing import SyncTestClient
+from vertebra.typing import Empty, ImproperConfigurationError
 
 
 class BaseCustomPlugin(InitPlugin):
@@ -556,3 +582,336 @@ def test_cross_origin_isolation_policy_rejects_invalid_configs(kwargs: dict[str,
     """CrossOriginIsolationPolicy enforces mode, path syntax, and scope containment."""
     with pytest.raises(ValueError):
         CrossOriginIsolationPolicy(**kwargs)
+
+
+class _StubPluginSSRClient:
+    """Minimal sync SSR client recording rendered page objects."""
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+        self.pages: list[dict[str, Any]] = []
+
+    def render(self, page: dict[str, Any]) -> SSRResult:
+        self.pages.append(page)
+        return SSRResult(
+            head=[f"<title>{self.label}</title>"],
+            body=f'<div id="app">{self.label}</div>',
+        )
+
+    def invalidate(self, paths: list[str] | None = None) -> None:
+        _ = paths
+
+    def stop(self) -> None:
+        return None
+
+
+class _OwnedAsyncCloseSSRClient:
+    """Stub owned SSR client exposing an async aclose hook."""
+
+    def __init__(self) -> None:
+        self.close_calls = 0
+
+    async def render(self, page: dict[str, Any]) -> SSRResult:
+        _ = page
+        return SSRResult(head=[], body='<div id="app">owned-async</div>')
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
+
+    def stop(self) -> None:
+        self.close_calls += 1
+
+
+class _OwnedSyncCloseSSRClient:
+    """Stub owned SSR client exposing a synchronous stop hook."""
+
+    def __init__(self) -> None:
+        self.close_calls = 0
+
+    async def render(self, page: dict[str, Any]) -> SSRResult:
+        _ = page
+        return SSRResult(head=[], body='<div id="app">owned-sync</div>')
+
+    def stop(self) -> None:
+        self.close_calls += 1
+
+
+@pytest.mark.parametrize(
+    ("first_has_ssr", "first_has_csp"),
+    [
+        (True, True),
+        (False, False),
+        (True, False),
+        (False, True),
+    ],
+)
+def test_inertia_plugin_isolates_per_app_ssr_and_csp_state(
+    first_has_ssr: bool,
+    first_has_csp: bool,
+) -> None:
+    """Sharing one InertiaPlugin across two apps isolates SSR clients and CSP nonce management per app."""
+    plugin = InertiaPlugin(InertiaConfig(version="v2", ssr=SSRConfig()))
+    first_ssr = _StubPluginSSRClient("first-ssr")
+    second_ssr = _StubPluginSSRClient("second-ssr")
+
+    def _build_plugins(*, use_ssr: bool, ssr_client: _StubPluginSSRClient, use_csp: bool) -> list[Any]:
+        items: list[Any] = [plugin]
+        if use_ssr:
+            items.append(SSRPlugin(client=cast("SyncSSRClient", ssr_client), async_mode=False))
+        if use_csp:
+            items.append(
+                SecurityPlugin(
+                    SecurityConfig(
+                        require_default=False,
+                        headers=SecurityHeadersConfig(
+                            csp=ContentSecurityPolicy(
+                                directives={"script-src": ("'self'",)},
+                                nonce_directives=("script-src",),
+                            )
+                        ),
+                    )
+                )
+            )
+        return items
+
+    first_app = Vertebra(plugins=_build_plugins(use_ssr=first_has_ssr, ssr_client=first_ssr, use_csp=first_has_csp))
+    second_app = Vertebra(
+        plugins=_build_plugins(use_ssr=not first_has_ssr, ssr_client=second_ssr, use_csp=not first_has_csp)
+    )
+
+    @first_app.get("/home", auth=public())
+    def first_home() -> InertiaResponse:
+        return inertia("Pages/First", {"slot": 1})
+
+    @second_app.get("/home", auth=public())
+    def second_home() -> InertiaResponse:
+        return inertia("Pages/Second", {"slot": 2})
+
+    assert first_app.state["inertia_middleware"] is plugin.async_middleware
+    assert first_app.state["sync_inertia_middleware"] is plugin.sync_middleware
+    assert second_app.state["inertia_middleware"] is not plugin.async_middleware
+    assert second_app.state["sync_inertia_middleware"] is not plugin.sync_middleware
+    assert first_app.dependency_context is not None
+    assert second_app.dependency_context is not None
+    assert first_app.dependency_context.solve_sync(AsyncInertiaMiddleware) is plugin.async_middleware
+    assert second_app.dependency_context.solve_sync(AsyncInertiaMiddleware) is second_app.state["inertia_middleware"]
+    assert first_app.dependency_context.solve_sync(SyncInertiaMiddleware) is plugin.sync_middleware
+    assert (
+        second_app.dependency_context.solve_sync(SyncInertiaMiddleware) is second_app.state["sync_inertia_middleware"]
+    )
+
+    headers = {"x-csp-nonce": "untrusted-header-nonce"}
+    with SyncTestClient(first_app) as first_client, SyncTestClient(second_app) as second_client:
+        first_html = first_client.get("/home", headers=headers).text
+        second_html = second_client.get("/home", headers=headers).text
+
+    assert ("first-ssr" in first_html) is first_has_ssr
+    assert ("second-ssr" in first_html) is False
+    assert ("second-ssr" in second_html) is (not first_has_ssr)
+    assert ("first-ssr" in second_html) is False
+    assert ("untrusted-header-nonce" in first_html) is (not first_has_csp)
+    assert ("untrusted-header-nonce" in second_html) is first_has_csp
+
+
+@pytest.mark.parametrize("close_kind", ["aclose", "stop"])
+@pytest.mark.anyio
+async def test_inertia_plugin_refcounts_owned_ssr_client_shutdown(
+    close_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Owned InertiaPlugin SSR clients stay open until the final attached application shuts down."""
+    owned_client: _OwnedAsyncCloseSSRClient | _OwnedSyncCloseSSRClient = (
+        _OwnedAsyncCloseSSRClient() if close_kind == "aclose" else _OwnedSyncCloseSSRClient()
+    )
+    monkeypatch.setattr(AsyncSSRClient, "from_config", lambda _cfg: cast("AsyncSSRClient", owned_client))
+
+    plugin = InertiaPlugin(InertiaConfig(version="v2", ssr=SSRConfig(entry="ssr.js")))
+    first_app = Vertebra(plugins=[plugin])
+    second_app = Vertebra(plugins=[plugin])
+
+    await first_app.shutdown()
+    await first_app.shutdown()
+    assert owned_client.close_calls == 0
+
+    await second_app.shutdown()
+    assert owned_client.close_calls == 1
+
+
+@pytest.mark.parametrize("prebound_service", [False, True], ids=["plugin-owned-service", "caller-bound-service"])
+def test_queue_plugin_fails_fast_on_second_app_and_allows_same_app_reinit(prebound_service: bool) -> None:
+    """QueuePlugin rejects a second AppConfig in on_app_init without mutating state and stays idempotent on one app."""
+    if prebound_service:
+        owner = Vertebra()
+        service = QueueService(config=QueueConfig(backend_url="memory://"))
+        service.bind_di(owner.dependency_registry, owner.dependency_context)
+        plugin = QueuePlugin(queue_service=service, auto_register_tasks=False)
+    else:
+        plugin = QueuePlugin(QueueConfig(backend_url="memory://"), auto_register_tasks=False)
+
+    first_app = Vertebra(plugins=[plugin])
+    second_cfg = AppConfig()
+    with pytest.raises(ImproperConfigurationError, match="one plugin per application"):
+        plugin.on_app_init(second_cfg)
+    assert second_cfg.state == {}
+    assert second_cfg.dependencies == {}
+    assert second_cfg.on_startup == []
+    assert second_cfg.on_shutdown == []
+
+    with pytest.raises(ImproperConfigurationError, match="one plugin per application"):
+        Vertebra(plugins=[plugin])
+    assert first_app.state["queue_plugin"] is plugin
+
+    single_plugin = QueuePlugin(QueueConfig(backend_url="memory://"), auto_register_tasks=False)
+    same_cfg = AppConfig()
+    assert single_plugin.on_app_init(same_cfg) is same_cfg
+    hook_counts = (len(same_cfg.on_app_ready), len(same_cfg.on_startup), len(same_cfg.on_shutdown))
+    assert single_plugin.on_app_init(same_cfg) is same_cfg
+    assert (len(same_cfg.on_app_ready), len(same_cfg.on_startup), len(same_cfg.on_shutdown)) == hook_counts
+
+
+@pytest.mark.anyio
+async def test_security_plugin_refcounts_owned_jwks_and_iap_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Owned JWKSVerifier and IapIdentitySource instances close only after the last attached app shuts down."""
+    closed_jwks: list[JWKSVerifier] = []
+    closed_iap: list[IapIdentitySource] = []
+
+    async def record_jwks_aclose(verifier: JWKSVerifier) -> None:
+        closed_jwks.append(verifier)
+
+    def record_iap_close(source: IapIdentitySource) -> None:
+        closed_iap.append(source)
+
+    monkeypatch.setattr(JWKSVerifier, "aclose", record_jwks_aclose)
+    monkeypatch.setattr(IapIdentitySource, "close", record_iap_close)
+
+    plugin = SecurityPlugin(
+        SecurityConfig(iap=IapConfig(audience="/projects/12345/global/backendServices/67890")),
+        jwks=JWKSConfig(jwks_url="https://idp.example.test/.well-known/jwks.json"),
+    )
+    first_app = Vertebra(plugins=[plugin])
+    second_app = Vertebra(plugins=[plugin])
+
+    await first_app.shutdown()
+    await first_app.shutdown()
+    assert closed_jwks == []
+    assert closed_iap == []
+
+    await second_app.shutdown()
+    assert closed_jwks == [cast("JWKSVerifier", plugin.jwks_verifier)]
+    assert closed_iap == list(plugin.iap_sources)
+
+
+def test_security_plugin_isolates_per_app_session_cookies() -> None:
+    """A shared SecurityPlugin isolates resolved session cookie names and CSRF binding per app."""
+    csrf_cfg = CsrfConfig(secret="test-token-placeholder", secure=False, allow_insecure=True, bind_session=True)
+    plugin = SecurityPlugin(SecurityConfig(csrf=csrf_cfg, require_default=False))
+
+    app1 = Vertebra(
+        plugins=[plugin],
+        state={
+            "session_config": ServerSideSessionConfig(
+                secret="test-token-placeholder",
+                store=MemoryStore(),
+                cookie_name="app1_sid",
+            )
+        },
+    )
+    app2 = Vertebra(
+        plugins=[plugin],
+        state={
+            "session_config": ServerSideSessionConfig(
+                secret="test-token-placeholder",
+                store=MemoryStore(),
+                cookie_name="app2_sid",
+            )
+        },
+    )
+    app3 = Vertebra(plugins=[plugin])
+    app4 = Vertebra(
+        plugins=[
+            SessionPlugin(
+                ServerSideSessionConfig(
+                    secret="test-token-placeholder",
+                    store=MemoryStore(),
+                    cookie_name="app4_sid",
+                    secure=False,
+                )
+            ),
+            plugin,
+        ]
+    )
+
+    for app in (app1, app2, app3):
+
+        @app.post("/submit", opt={"csrf_required": True})
+        def submit() -> dict[str, str]:
+            return {"status": "ok"}
+
+    @app4.post("/login", auth=public())
+    def login(request: Request) -> dict[str, str]:
+        session = request.state["session"]
+        session["user"] = "alice"
+        session.rotate_id()
+        return {"user": "alice"}
+
+    @app4.get("/csrf", auth=public(issue_csrf_cookie=True))
+    def issue_csrf() -> dict[str, bool]:
+        return {"ok": True}
+
+    @app4.post("/submit", opt={"csrf_required": True})
+    def submit_app4() -> dict[str, str]:
+        return {"status": "ok"}
+
+    assert plugin.csrf_middleware is not None
+    token_alpha = plugin.csrf_middleware.generate_token(binding="sid-alpha")
+    token_beta = plugin.csrf_middleware.generate_token(binding="sid-beta")
+
+    with (
+        SyncTestClient(app1) as client1,
+        SyncTestClient(app2) as client2,
+        SyncTestClient(app3) as client3,
+        SyncTestClient(app4) as client4,
+    ):
+        ok_app1 = client1.post(
+            "/submit",
+            headers={csrf_cfg.header_name: token_alpha},
+            cookies={csrf_cfg.cookie_name: token_alpha, "app1_sid": "sid-alpha"},
+        )
+        wrong_cookie_app1 = client1.post(
+            "/submit",
+            headers={csrf_cfg.header_name: token_alpha},
+            cookies={csrf_cfg.cookie_name: token_alpha, "app2_sid": "sid-alpha"},
+        )
+        ok_app2 = client2.post(
+            "/submit",
+            headers={csrf_cfg.header_name: token_beta},
+            cookies={csrf_cfg.cookie_name: token_beta, "app2_sid": "sid-beta"},
+        )
+        wrong_cookie_app2 = client2.post(
+            "/submit",
+            headers={csrf_cfg.header_name: token_beta},
+            cookies={csrf_cfg.cookie_name: token_beta, "app1_sid": "sid-beta"},
+        )
+        rejected_app3 = client3.post(
+            "/submit",
+            headers={csrf_cfg.header_name: token_alpha},
+            cookies={csrf_cfg.cookie_name: token_alpha, "app1_sid": "sid-alpha"},
+        )
+        assert client4.post("/login").status_code == 200
+        assert client4.get("/csrf").status_code == 200
+        token_app4 = client4.cookies[csrf_cfg.cookie_name]
+        ok_app4 = client4.post("/submit", headers={csrf_cfg.header_name: token_app4})
+
+    assert ok_app1.status_code == 200
+    assert wrong_cookie_app1.status_code == 403
+    assert ok_app2.status_code == 200
+    assert wrong_cookie_app2.status_code == 403
+    assert rejected_app3.status_code == 403
+    assert ok_app4.status_code == 200
+    assert "app1_sid" in plugin._security_cookie_names(app1)
+    assert "app2_sid" not in plugin._security_cookie_names(app1)
+    assert "app2_sid" in plugin._security_cookie_names(app2)
+    assert "app1_sid" not in plugin._security_cookie_names(app2)
+    assert "app1_sid" not in plugin._security_cookie_names(app3)
+    assert "app2_sid" not in plugin._security_cookie_names(app3)
+    assert "app4_sid" in plugin._security_cookie_names(app4)

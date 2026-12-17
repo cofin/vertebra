@@ -1,6 +1,7 @@
 """Vertebra request batch partitioning and dispatch execution."""
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import inspect
@@ -39,6 +40,8 @@ from vertebra.server.dispatch.handlers import (
     _resolve_bound_route,
     compile_handler_spec,
 )
+from vertebra.server.offload import _WORKER_MW_SPECIAL as _WORKER_MW_SPECIAL
+from vertebra.server.offload import register_middleware_stream_response
 from vertebra.server.responses import (
     _DEFAULT_CONTENT_TYPE,
     _DEFAULT_EXCEPTION_CONTEXT,
@@ -73,6 +76,7 @@ from vertebra.server.responses import (
     submit_response_raw,
 )
 from vertebra.server.responses import _DIRECT_SUBMIT_TYPES as _DIRECT_SUBMIT_TYPES
+from vertebra.server.responses.streaming import _extract_streaming_response
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.type_guards import unwrap_type_alias
 
@@ -89,6 +93,7 @@ __all__ = (
     "dispatch_batch",
     "get_worker_executor",
     "partition_batch",
+    "register_middleware_stream_response",
     "shutdown_worker_executor",
     "split_mount_prefix_as_sent",
     "strip_mount_prefix",
@@ -104,10 +109,6 @@ _ZPAGES_HANDLER_ID: int = 0xFFFE_0000_0000_0001
 _REALTIME_HANDLER_ID: int = 0xFFFE_0000_0000_0002
 _WEBSOCKET_HANDLER_ID: int = 0xFFFE_0000_0000_0003
 _WEBTRANSPORT_HANDLER_ID: int = 0xFFFE_0000_0000_0005
-_WORKER_MW_SPECIAL: contextvars.ContextVar[list[tuple[Response, Any, int]] | None] = contextvars.ContextVar(
-    "_vertebra_worker_mw_special",
-    default=None,
-)
 
 
 class BatchDispatchPlan(msgspec.Struct, frozen=True):
@@ -280,12 +281,13 @@ def dispatch_batch(
                     if raw_batch:
                         submit_batch_raw(raw_batch)
                         raw_batch.clear()
+                    status_box = [_direct_submit_status(raw, status)]
                     direct_complete = (
                         functools.partial(
-                            _notify_direct_submit,
+                            _notify_direct_submit_from_box,
                             effective_ctx,
                             request,
-                            _direct_submit_status(raw, status),
+                            status_box,
                         )
                         if effective_ctx.before_send
                         else None
@@ -299,6 +301,9 @@ def dispatch_batch(
                         type_encoders=effective_ctx.type_encoders,
                         scheduler=scheduler,
                         on_complete=direct_complete,
+                        before_send_ctx=effective_ctx if effective_ctx.before_send else None,
+                        request=request if effective_ctx.before_send else None,
+                        on_status=functools.partial(_set_status_box, status_box),
                     )
                 else:
                     body = content_type.encode_body(raw, effective_ctx.type_encoders)
@@ -330,12 +335,13 @@ def dispatch_batch(
                     if ctx.before_send and _runs_before_send(raw):
                         _submit_with_before_send(raw, req, req_id, s.status_code, ctx, submit_response, scheduler)
                     else:
+                        status_box = [_direct_submit_status(raw, s.status_code)]
                         direct_complete = (
                             functools.partial(
-                                _notify_direct_submit,
+                                _notify_direct_submit_from_box,
                                 ctx,
                                 req,
-                                _direct_submit_status(raw, s.status_code),
+                                status_box,
                             )
                             if ctx.before_send
                             else None
@@ -349,6 +355,9 @@ def dispatch_batch(
                             type_encoders=ctx.type_encoders,
                             scheduler=scheduler,
                             on_complete=direct_complete,
+                            before_send_ctx=ctx if ctx.before_send else None,
+                            request=req if ctx.before_send else None,
+                            on_status=functools.partial(_set_status_box, status_box),
                         )
                 except Exception as exc:
                     _submit_exception(exc, req, ctx, submit_response, scheduler)
@@ -689,6 +698,36 @@ def _compile_worker_middleware_pipeline(
     return compile_middleware_chain(middlewares, _worker_endpoint)
 
 
+async def _close_abandoned_stream(special_raw: Any) -> None:
+    """Close an unconsumed synchronous or asynchronous stream iterable or response tuple."""
+    stream_match = _extract_streaming_response(special_raw)
+    target = stream_match[2] if stream_match is not None else special_raw
+    aclose_fn = getattr(target, "aclose", None)
+    if callable(aclose_fn):
+        with contextlib.suppress(Exception):
+            res = aclose_fn()
+            if inspect.isawaitable(res):
+                await res
+        return
+    close_fn = getattr(target, "close", None)
+    if callable(close_fn):
+        with contextlib.suppress(Exception):
+            close_fn()
+
+
+def _is_stream_sentinel_continuation(response: Any, sentinel_resp: Response) -> bool:
+    """Return True when middleware returned the stream sentinel or rebuilt its headers/status without replacing the body."""
+    if response is sentinel_resp:
+        return True
+    if not isinstance(response, Response):
+        return False
+    if len(response.body) != 0:
+        return False
+    if response.status == sentinel_resp.status:
+        return True
+    return 200 <= response.status < 300 and response.status != 204
+
+
 async def _run_worker_middleware_request(
     pipeline: "NextHandler",
     request: Request,
@@ -705,7 +744,10 @@ async def _run_worker_middleware_request(
             response: Any = await pipeline(request)
         except Exception as exc:
             bg_tasks.clear()
+            abandoned = list(special_slot)
             special_slot.clear()
+            for _sentinel, special_raw, _status in abandoned:
+                await _close_abandoned_stream(special_raw)
             response = cast(
                 "Response",
                 await handle_exception_async(
@@ -722,18 +764,21 @@ async def _run_worker_middleware_request(
             )
             if base_ctx.before_send:
                 response = cast("Response", await apply_before_send_async(response, request, base_ctx.before_send))
-        if special_slot and response is special_slot[-1][0]:
-            sentinel_resp, special_raw, _ = special_slot[-1]
+        if special_slot and _is_stream_sentinel_continuation(response, special_slot[-1][0]):
+            _sentinel_resp, special_raw, _ = special_slot.pop()
+            for _unused_sentinel, unused_raw, _unused_status in special_slot:
+                await _close_abandoned_stream(unused_raw)
+            special_slot.clear()
             merged = _merge_special_response_headers(
                 special_raw,
-                status_code=sentinel_resp.status,
-                extra_headers=list(sentinel_resp.headers),
+                status_code=response.status,
+                extra_headers=list(response.headers),
             )
             dispatched = _dispatch_special_return(
                 merged,
                 request.request_id,
                 submit,
-                status_code=sentinel_resp.status,
+                status_code=response.status,
             )
             if inspect.iscoroutine(dispatched):
                 await dispatched
@@ -748,8 +793,12 @@ async def _run_worker_middleware_request(
                 background_tasks=bg_tasks,
             )
     finally:
+        remaining = list(special_slot)
+        special_slot.clear()
         _WORKER_MW_SPECIAL.reset(special_token)
         _WORKER_MW_BG_TASKS.reset(token)
+        for _sentinel, special_raw, _status in remaining:
+            await _close_abandoned_stream(special_raw)
     if response.request_id == 0:
         response.request_id = request.request_id
     submit(response)
@@ -1052,3 +1101,17 @@ def compile_flattened_mount_spec(
         content_type=_DEFAULT_CONTENT_TYPE,
         exception_context=None if entry.ancestors[0].inherit_before_send else ExceptionDispatchContext(),
     )
+
+
+def _set_status_box(box: list[int], status_code: int) -> None:
+    """Update a mutable single-item status box for deferred direct-submit completion."""
+    box[0] = status_code
+
+
+def _notify_direct_submit_from_box(
+    ctx: ExceptionDispatchContext,
+    request: Request,
+    status_box: list[int],
+) -> None:
+    """Invoke ``_notify_direct_submit`` using the final observed status stored in ``status_box``."""
+    _notify_direct_submit(ctx, request, status_box[0])

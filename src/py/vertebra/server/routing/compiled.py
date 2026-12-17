@@ -2,10 +2,11 @@
 
 import enum
 import inspect
+import re
 import sys
 import types
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol, Union, get_args, get_origin, runtime_checkable
@@ -17,6 +18,7 @@ from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra._vertebra import Response as NativeResponse
 from vertebra.db.arrow import ArrowCursor
+from vertebra.server.routing.paths import PathParamConverter, get_path_converter
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -321,13 +323,27 @@ def resolve_scalar_query_converter(annotation: Any) -> Callable[[str], Any] | No
     return None
 
 
-def coerce_path_param(raw: str, converter: str) -> Any:
+def coerce_path_param(
+    raw: str,
+    converter: str,
+    *,
+    converters: Mapping[str, PathParamConverter] | None = None,
+) -> Any:
     """Coerce a raw URL path segment according to its named route converter."""
-    if converter == "int":
+    norm = converter.lower()
+    custom = converters.get(norm) if converters is not None else None
+    if custom is None:
+        custom = get_path_converter(norm)
+    if custom is not None:
+        if custom.regex is not None and isinstance(custom.regex, re.Pattern) and custom.regex.fullmatch(raw) is None:
+            msg = f"Invalid path parameter for {norm!r}: {raw!r}"
+            raise ValueError(msg)
+        return custom.parser(raw)
+    if norm == "int":
         return int(raw)
-    if converter == "float":
+    if norm == "float":
         return float(raw)
-    if converter == "uuid":
+    if norm == "uuid":
         return uuid.UUID(raw)
     return raw
 

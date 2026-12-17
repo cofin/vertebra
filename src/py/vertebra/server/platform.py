@@ -5,6 +5,7 @@ import asyncio
 import collections.abc
 import concurrent.futures
 import contextlib
+import gc
 import inspect
 import math
 import os
@@ -13,9 +14,11 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 from importlib.metadata import entry_points
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, cast
+from urllib.parse import parse_qsl
 
 import msgspec
 
@@ -216,11 +219,14 @@ class ZPagesRegistry:
         self,
         service_name: str = "vertebra",
         lame_duck: LameDuckController | None = None,
+        *,
+        enable_heap_capture: bool = False,
     ) -> None:
         self.service_name = service_name
         self.started_at = time.time()
         self._started_monotonic = time.monotonic()
         self.lame_duck = lame_duck or LameDuckController()
+        self._enable_heap_capture = enable_heap_capture
         self._lock = threading.Lock()
         self._vars: dict[str, Any] = {}
         self._rpc_stats: dict[str, dict[str, int]] = {}
@@ -473,12 +479,53 @@ class ZPagesRegistry:
             "loops": per_loop,
         }
 
-    def handle_zpage(self, path: str) -> tuple[int, bytes]:
-        """Render a JSON diagnostic z-page for path."""
-        if path == "/healthz":
+    def get_heap_payload(
+        self,
+        *,
+        top_n: int = 20,
+        enable_if_inactive: bool = False,
+    ) -> dict[str, Any]:
+        """Build a Python heap diagnostic payload with zero tracemalloc overhead when disabled."""
+        limit = max(1, min(top_n, 200))
+        if (enable_if_inactive or self._enable_heap_capture) and not tracemalloc.is_tracing():
+            tracemalloc.start()
+
+        is_tracing = tracemalloc.is_tracing()
+        payload: dict[str, Any] = {
+            "status": "ok",
+            "service": self.service_name,
+            "tracemalloc_active": is_tracing,
+            "gc_count": list(gc.get_count()),
+            "allocated_blocks": sys.getallocatedblocks(),
+        }
+        if is_tracing:
+            current_bytes, peak_bytes = tracemalloc.get_traced_memory()
+            snapshot = tracemalloc.take_snapshot()
+            stats = snapshot.statistics("lineno")[:limit]
+            payload["current_bytes"] = current_bytes
+            payload["peak_bytes"] = peak_bytes
+            payload["top_allocations"] = [
+                {
+                    "size_bytes": stat.size,
+                    "count": stat.count,
+                    "traceback": [f"{frame.filename}:{frame.lineno}" for frame in stat.traceback],
+                }
+                for stat in stats
+            ]
+        else:
+            payload["current_bytes"] = None
+            payload["peak_bytes"] = None
+            payload["top_allocations"] = []
+        return payload
+
+    def handle_zpage(self, path: str, *, query: str = "") -> tuple[int, bytes]:
+        """Render a JSON diagnostic z-page for path and optional query string."""
+        clean_path, _, embedded_query = path.partition("?")
+        effective_query = query or embedded_query
+        if clean_path == "/healthz":
             code, body = self.lame_duck.readiness_status()
             return code, encode_json_bytes(body)
-        if path == "/statusz":
+        if clean_path == "/statusz":
             uptime = max(0.0, time.monotonic() - self._started_monotonic)
             return 200, encode_json_bytes(
                 {
@@ -487,13 +534,13 @@ class ZPagesRegistry:
                     "lame_duck": self.lame_duck.is_lame_duck,
                 }
             )
-        if path == "/varz":
+        if clean_path == "/varz":
             return 200, encode_json_bytes(self.get_vars_payload())
-        if path == "/rpcz":
+        if clean_path == "/rpcz":
             with self._lock:
                 rpc_snapshot = {method: dict(stats) for method, stats in self._rpc_stats.items()}
             return 200, encode_json_bytes(rpc_snapshot)
-        if path in ("/brokerz", "/debug/zpages/broker"):
+        if clean_path in ("/brokerz", "/debug/zpages/broker"):
             with self._lock:
                 providers = list(self._broker_providers.items())
             return 200, encode_json_bytes(
@@ -502,8 +549,11 @@ class ZPagesRegistry:
                     "brokers": {name: provider() for name, provider in providers},
                 }
             )
-        if path in ("/taskz", "/debug/zpages/tasks"):
+        if clean_path in ("/taskz", "/debug/zpages/tasks"):
             return 200, encode_json_bytes(self.get_tasks_payload())
+        if clean_path == "/debug/pprof/heap":
+            top_n, enable_if_inactive = self._parse_heap_query(effective_query)
+            return 200, encode_json_bytes(self.get_heap_payload(top_n=top_n, enable_if_inactive=enable_if_inactive))
         return 404, encode_json_bytes({"error": "not_found"})
 
     def _collect_loop_targets(
@@ -569,6 +619,26 @@ class ZPagesRegistry:
             return asyncio.get_running_loop()
         except RuntimeError:
             return None
+
+    @staticmethod
+    def _parse_heap_query(query: str) -> tuple[int, bool]:
+        """Parse top_n and capture flags from a /debug/pprof/heap query string."""
+        top_n = 20
+        enable_if_inactive = False
+        if not query:
+            return top_n, enable_if_inactive
+        for key, value in parse_qsl(query, keep_blank_values=False):
+            if key == "capture":
+                if value.strip().lower() in {"1", "true", "yes", "on"}:
+                    enable_if_inactive = True
+            elif key in {"top_n", "limit"}:
+                try:
+                    parsed = int(value)
+                except ValueError:
+                    continue
+                if parsed > 0:
+                    top_n = min(parsed, 200)
+        return top_n, enable_if_inactive
 
     @staticmethod
     def _snapshot_to_dict(snap: "LoopTaskSnapshot") -> dict[str, Any]:
@@ -814,6 +884,7 @@ class ZPagesConfig(msgspec.Struct, frozen=True, kw_only=True):
     track_rpcs: bool = True
     discover_platform_adapters: bool = True
     mount_routes: bool = False
+    enable_heap_capture: bool = False
 
 
 class ZPagesPlugin(InitPlugin):
@@ -840,7 +911,11 @@ class ZPagesPlugin(InitPlugin):
                 if lame_duck is not None
                 else LameDuckController(drain_grace_seconds=self._config.drain_grace_seconds)
             )
-            self._zpages = ZPagesRegistry(service_name=self._config.service_name, lame_duck=self._lame_duck)
+            self._zpages = ZPagesRegistry(
+                service_name=self._config.service_name,
+                lame_duck=self._lame_duck,
+                enable_heap_capture=self._config.enable_heap_capture,
+            )
         self._state_key = state_key
         self._route_labels = RouteLabels()
         for key, value in self._config.vars.items():

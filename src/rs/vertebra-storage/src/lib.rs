@@ -223,6 +223,23 @@ async fn fetch_bytes(
     }
 }
 
+async fn fetch_range(
+    engine: &ObjectStoreEngine,
+    path: &str,
+    offset: u64,
+    length: u64,
+    expected_sha256: Option<&str>,
+) -> Result<Bytes, StorageError> {
+    match expected_sha256 {
+        Some(expected) => {
+            engine
+                .get_range_verified(path, offset, length, expected)
+                .await
+        }
+        None => engine.get_range(path, offset, length).await,
+    }
+}
+
 async fn fetch_file(
     engine: &ObjectStoreEngine,
     path: &str,
@@ -992,23 +1009,37 @@ impl PySyncObjectStore {
         })
     }
 
+    #[pyo3(signature = (path, offset, length, *, expected_sha256=None))]
     fn get_range<'py>(
         &self,
         py: Python<'py>,
         path: &str,
         offset: u64,
         length: u64,
+        expected_sha256: Option<String>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        if let Some(res) = self.engine.try_get_range_memory_sync(path, offset, length) {
+        if let Some(ref expected) = expected_sha256 {
+            validate_expected_hex("expected_sha256", expected, 64).map_err(to_py_err)?;
+        }
+        if expected_sha256.is_none()
+            && let Some(res) = self.engine.try_get_range_memory_sync(path, offset, length)
+        {
             return Ok(PyBytes::new(py, &res.map_err(to_py_err)?));
         }
         let data = py
             .detach(|| {
-                self.engine
-                    .try_get_range_local_sync(path, offset, length)
-                    .unwrap_or_else(|| {
-                        block_on_storage(self.engine.get_range(path, offset, length))
-                    })
+                if expected_sha256.is_none()
+                    && let Some(res) = self.engine.try_get_range_local_sync(path, offset, length)
+                {
+                    return res;
+                }
+                block_on_storage(fetch_range(
+                    &self.engine,
+                    path,
+                    offset,
+                    length,
+                    expected_sha256.as_deref(),
+                ))
             })
             .map_err(to_py_err)?;
         Ok(PyBytes::new(py, &data))
@@ -1331,17 +1362,21 @@ impl PyAsyncObjectStore {
         })
     }
 
+    #[pyo3(signature = (path, offset, length, *, expected_sha256=None))]
     fn get_range(
         &self,
         py: Python<'_>,
         path: String,
         offset: u64,
         length: u64,
+        expected_sha256: Option<String>,
     ) -> PyResult<TaskAwaitable> {
-        self.spawn(
-            py,
-            |e| async move { e.get_range(&path, offset, length).await },
-        )
+        if let Some(ref expected) = expected_sha256 {
+            validate_expected_hex("expected_sha256", expected, 64).map_err(to_py_err)?;
+        }
+        self.spawn(py, |e| async move {
+            fetch_range(&e, &path, offset, length, expected_sha256.as_deref()).await
+        })
     }
 
     fn head(&self, py: Python<'_>, path: String) -> PyResult<TaskAwaitable> {
@@ -1527,7 +1562,7 @@ fn verify_s3_v4_url(
 }
 
 #[pyfunction]
-#[pyo3(signature = (bucket, service_account_email, method, object_path, expires_in_secs=3600, timestamp=None, iam_endpoint="https://iamcredentials.googleapis.com", access_token=None, private_key_pem=None, endpoint=None, token_cache_capsule=None))]
+#[pyo3(signature = (bucket, service_account_email, method, object_path, expires_in_secs=3600, timestamp=None, iam_endpoint="https://iamcredentials.googleapis.com", access_token=None, private_key_pem=None, endpoint=None, token_cache_capsule=None, kms_key_name=None))]
 fn sign_gcs_v4_iam_url(
     py: Python<'_>,
     bucket: &str,
@@ -1541,6 +1576,7 @@ fn sign_gcs_v4_iam_url(
     private_key_pem: Option<String>,
     endpoint: Option<String>,
     token_cache_capsule: Option<&Bound<'_, PyAny>>,
+    kms_key_name: Option<String>,
 ) -> PyResult<String> {
     let token_cache = token_cache_capsule
         .map(extract_token_cache_capsule)
@@ -1552,6 +1588,7 @@ fn sign_gcs_v4_iam_url(
         private_key_pem,
         access_token,
         endpoint,
+        kms_key_name,
     };
     run_sync(py, async {
         crate::signing::sign_gcs_v4_iam_url(
@@ -1634,7 +1671,7 @@ fn sign_azure_sas_url(
 }
 
 #[pyfunction]
-#[pyo3(signature = (bucket, service_account_email, method, signed_url, timestamp=None, verify_key_pem=None, access_key_id=None, secret_access_key=None, endpoint=None))]
+#[pyo3(signature = (bucket, service_account_email, method, signed_url, timestamp=None, verify_key_pem=None, access_key_id=None, secret_access_key=None, endpoint=None, kms_key_name=None))]
 fn verify_gcs_v4_url(
     py: Python<'_>,
     bucket: &str,
@@ -1646,6 +1683,7 @@ fn verify_gcs_v4_url(
     access_key_id: Option<String>,
     secret_access_key: Option<String>,
     endpoint: Option<String>,
+    kms_key_name: Option<String>,
 ) -> PyResult<bool> {
     let now_ts = timestamp.unwrap_or_else(|| chrono::Utc::now().timestamp());
     let cfg = GcsVerifyConfig {
@@ -1655,6 +1693,7 @@ fn verify_gcs_v4_url(
         access_key_id,
         secret_access_key,
         endpoint,
+        kms_key_name,
     };
     py.detach(|| crate::signing::verify_gcs_v4_url(&cfg, method, signed_url, now_ts))
         .map_err(PyErr::from)
@@ -1763,7 +1802,7 @@ fn sign_aws_sigv4_headers(
 }
 
 #[pyfunction]
-#[pyo3(signature = (bucket, service_account_email, method, object_path, expires_in_secs=3600, timestamp=None, iam_endpoint="https://iamcredentials.googleapis.com", access_token=None, private_key_pem=None, endpoint=None, token_cache_capsule=None))]
+#[pyo3(signature = (bucket, service_account_email, method, object_path, expires_in_secs=3600, timestamp=None, iam_endpoint="https://iamcredentials.googleapis.com", access_token=None, private_key_pem=None, endpoint=None, token_cache_capsule=None, kms_key_name=None))]
 fn sign_gcs_v4_iam_url_async(
     py: Python<'_>,
     bucket: String,
@@ -1777,6 +1816,7 @@ fn sign_gcs_v4_iam_url_async(
     private_key_pem: Option<String>,
     endpoint: Option<String>,
     token_cache_capsule: Option<&Bound<'_, PyAny>>,
+    kms_key_name: Option<String>,
 ) -> PyResult<TaskAwaitable> {
     let token_cache = token_cache_capsule
         .map(extract_token_cache_capsule)
@@ -1789,6 +1829,7 @@ fn sign_gcs_v4_iam_url_async(
         private_key_pem,
         access_token,
         endpoint,
+        kms_key_name,
     };
     spawn_rust_task(
         py,
@@ -1834,7 +1875,7 @@ fn sign_oci_par_url(
 }
 
 #[pyfunction]
-#[pyo3(signature = (bucket, service_account_email, method, object_path, expires_in_secs=3600, timestamp=None, endpoint=None))]
+#[pyo3(signature = (bucket, service_account_email, method, object_path, expires_in_secs=3600, timestamp=None, endpoint=None, kms_key_name=None))]
 fn build_gcs_v4_canonical_request(
     py: Python<'_>,
     bucket: &str,
@@ -1844,11 +1885,12 @@ fn build_gcs_v4_canonical_request(
     expires_in_secs: u64,
     timestamp: Option<i64>,
     endpoint: Option<&str>,
+    kms_key_name: Option<&str>,
 ) -> PyResult<(String, String, String, String)> {
     let now_unix = timestamp.unwrap_or_else(|| chrono::Utc::now().timestamp());
     let req = py
         .detach(|| {
-            crate::signing::build_gcs_v4_canonical_request(
+            crate::signing::build_gcs_v4_canonical_request_with_headers(
                 bucket,
                 service_account_email,
                 method,
@@ -1856,6 +1898,7 @@ fn build_gcs_v4_canonical_request(
                 expires_in_secs,
                 now_unix,
                 endpoint,
+                kms_key_name,
             )
         })
         .map_err(PyErr::from)?;

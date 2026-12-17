@@ -1232,6 +1232,7 @@ async fn test_atomic_rename_support_and_atomic_only_guard() {
         endpoint: Some("http://127.0.0.1:9".to_string()),
         credentials: None,
         tls_profile: vertebra_core::TlsProfile::Compatible,
+        timeouts: Default::default(),
     };
     let s3_cfg = BackendConfig::S3 {
         bucket: "b".to_string(),
@@ -1244,6 +1245,7 @@ async fn test_atomic_rename_support_and_atomic_only_guard() {
         proxy_url: None,
         allow_http: true,
         tls_profile: vertebra_core::TlsProfile::Compatible,
+        timeouts: Default::default(),
     };
     let r2_cfg = BackendConfig::R2 {
         bucket: "b".to_string(),
@@ -1254,6 +1256,7 @@ async fn test_atomic_rename_support_and_atomic_only_guard() {
         endpoint: Some("http://127.0.0.1:9".to_string()),
         allow_http: true,
         tls_profile: vertebra_core::TlsProfile::Compatible,
+        timeouts: Default::default(),
     };
     let gcs_cfg = BackendConfig::Gcs {
         bucket: "b".to_string(),
@@ -1269,6 +1272,7 @@ async fn test_atomic_rename_support_and_atomic_only_guard() {
         skip_signature: true,
         allow_ambient_adc: false,
         tls_profile: vertebra_core::TlsProfile::Compatible,
+        timeouts: Default::default(),
     };
     let azure_cfg = BackendConfig::Azure {
         container: "c".to_string(),
@@ -1281,12 +1285,14 @@ async fn test_atomic_rename_support_and_atomic_only_guard() {
         endpoint: Some("http://127.0.0.1:9/acct".to_string()),
         allow_http: true,
         tls_profile: vertebra_core::TlsProfile::Compatible,
+        timeouts: Default::default(),
     };
     let http_cfg = BackendConfig::Http {
         url: "http://127.0.0.1:9".to_string(),
         allow_http: true,
         headers: HashMap::new(),
         tls_profile: vertebra_core::TlsProfile::Compatible,
+        timeouts: Default::default(),
     };
 
     assert!(mem_cfg.supports_atomic_rename());
@@ -1668,6 +1674,7 @@ async fn test_strict_tls_profile_rejects_tls12_local_endpoint() {
         allow_http: false,
         headers: HashMap::new(),
         tls_profile: TlsProfile::Strict,
+        timeouts: Default::default(),
     })
     .expect("build strict http engine");
 
@@ -1687,4 +1694,221 @@ async fn test_strict_tls_profile_rejects_tls12_local_endpoint() {
             || server_msg.contains("peer"),
         "unexpected server error: {server_msg}"
     );
+}
+
+#[test]
+fn test_from_url_timeout_options_validation_across_backends() {
+    use _storage::store::StorageError;
+
+    let valid_cases = [
+        (
+            "s3://analytics",
+            HashMap::from([
+                ("access_key_id".to_string(), "ak".to_string()),
+                ("secret_access_key".to_string(), "sk".to_string()),
+            ]),
+        ),
+        (
+            "r2://assets",
+            HashMap::from([
+                ("account_id".to_string(), "acct".to_string()),
+                ("access_key_id".to_string(), "ak".to_string()),
+                ("secret_access_key".to_string(), "sk".to_string()),
+            ]),
+        ),
+        (
+            "gs://ml-artifacts",
+            HashMap::from([("skip_signature".to_string(), "true".to_string())]),
+        ),
+        (
+            "az://lake",
+            HashMap::from([
+                ("account".to_string(), "acct".to_string()),
+                (
+                    "sas_token".to_string(),
+                    "sv=2024-01-01&sig=test".to_string(),
+                ),
+            ]),
+        ),
+        ("oci://models@ns", HashMap::new()),
+        ("https://cdn.example.com/files", HashMap::new()),
+    ];
+
+    for (url, base_opts) in &valid_cases {
+        let mut custom = base_opts.clone();
+        custom.insert("request_timeout_seconds".to_string(), "12.5".to_string());
+        custom.insert("connect_timeout_seconds".to_string(), "2.5".to_string());
+        assert!(
+            ObjectStoreEngine::from_url(url, Some(&custom)).is_ok(),
+            "expected valid timeout options to succeed for {url}"
+        );
+
+        for bad in ["0", "-1", "nan", "inf", "-inf", "true", "not-a-number"] {
+            for key in ["request_timeout_seconds", "connect_timeout_seconds"] {
+                let mut invalid = base_opts.clone();
+                invalid.insert(key.to_string(), bad.to_string());
+                let err = match ObjectStoreEngine::from_url(url, Some(&invalid)) {
+                    Ok(_) => panic!("expected invalid {key}={bad} to fail for {url}"),
+                    Err(err) => err,
+                };
+                assert!(matches!(err, StorageError::InvalidInput(_)));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_request_timeout_enforced_against_stalling_loopback_server() {
+    use std::time::{Duration, Instant};
+
+    use _storage::store::StorageError;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stalling listener");
+    let addr = listener.local_addr().expect("listener addr");
+
+    let server_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0_u8; 512];
+            let _ = stream.read(&mut buf).await;
+            held.push(stream);
+        }
+    });
+
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let cases = [
+        (base_url.clone(), HashMap::new()),
+        (
+            "s3://stalling-bucket".to_string(),
+            HashMap::from([
+                ("region".to_string(), "us-east-1".to_string()),
+                ("access_key_id".to_string(), "ak".to_string()),
+                ("secret_access_key".to_string(), "sk".to_string()),
+                ("endpoint".to_string(), base_url.clone()),
+                ("allow_http".to_string(), "true".to_string()),
+            ]),
+        ),
+        (
+            "gs://stalling-bucket".to_string(),
+            HashMap::from([
+                ("skip_signature".to_string(), "true".to_string()),
+                ("endpoint".to_string(), base_url.clone()),
+                ("allow_http".to_string(), "true".to_string()),
+            ]),
+        ),
+    ];
+
+    for (url, mut opts) in cases {
+        opts.insert("request_timeout_seconds".to_string(), "0.1".to_string());
+        opts.insert("connect_timeout_seconds".to_string(), "1.0".to_string());
+        let engine = ObjectStoreEngine::from_url(&url, Some(&opts))
+            .unwrap_or_else(|e| panic!("build engine for {url}: {e}"));
+        let started = Instant::now();
+        let err = engine
+            .get("slow.txt")
+            .await
+            .expect_err("stalling server must trigger request timeout");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, StorageError::ObjectStore(_)),
+            "expected StorageError::ObjectStore for {url}, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout for {url} took too long: {elapsed:?}"
+        );
+    }
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn test_get_range_verified_checks_digest_zero_length_and_malformed_hex() {
+    use _storage::store::StorageError;
+    use sha2::{Digest, Sha256};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let local_url = format!("file://{}", tmp.path().display());
+    let mem_engine = ObjectStoreEngine::new(BackendConfig::Memory).expect("memory engine");
+    let local_engine = ObjectStoreEngine::from_url(&local_url, None).expect("local engine");
+
+    let payload = b"0123456789abcdef";
+    let range_slice = &payload[4..12];
+    let range_sha = hex::encode(Sha256::digest(range_slice));
+    let empty_sha = hex::encode(Sha256::digest(b""));
+    let wrong_sha = "f".repeat(64);
+
+    for engine in [&mem_engine, &local_engine] {
+        engine
+            .put("ranges/data.bin", Bytes::from_static(payload))
+            .await
+            .expect("seed ranges/data.bin");
+
+        let verified = engine
+            .get_range_verified("ranges/data.bin", 4, 8, &range_sha)
+            .await
+            .expect("matching range sha256");
+        assert_eq!(&verified[..], range_slice);
+
+        let empty_verified = engine
+            .get_range_verified("ranges/data.bin", 4, 0, &empty_sha)
+            .await
+            .expect("matching zero-length range sha256");
+        assert!(empty_verified.is_empty());
+
+        let mismatch_err = engine
+            .get_range_verified("ranges/data.bin", 4, 8, &wrong_sha)
+            .await
+            .expect_err("mismatched range sha256");
+        match mismatch_err {
+            StorageError::Integrity {
+                path,
+                algorithm,
+                expected,
+                actual,
+            } => {
+                assert_eq!(path, "ranges/data.bin");
+                assert_eq!(algorithm, "sha256");
+                assert_eq!(expected, wrong_sha);
+                assert_eq!(actual, range_sha);
+            }
+            other => panic!("expected StorageError::Integrity, got {other:?}"),
+        }
+
+        let empty_mismatch_err = engine
+            .get_range_verified("ranges/data.bin", 4, 0, &range_sha)
+            .await
+            .expect_err("zero-length range with non-empty sha256 must fail");
+        assert!(matches!(empty_mismatch_err, StorageError::Integrity { .. }));
+
+        let missing_zero_err = engine
+            .get_range_verified("ranges/missing.bin", 0, 0, &empty_sha)
+            .await
+            .expect_err("zero-length range on missing object must fail");
+        assert!(matches!(
+            missing_zero_err,
+            StorageError::ObjectStore(object_store::Error::NotFound { .. })
+        ));
+
+        for bad_hex in [
+            "",
+            "abcd",
+            &"A".repeat(64),
+            &format!("{}g", "0".repeat(63)),
+            &"0".repeat(65),
+        ] {
+            let err = engine
+                .get_range_verified("ranges/missing.bin", 0, 4, bad_hex)
+                .await
+                .expect_err("malformed expected_sha256 must fail eagerly");
+            assert!(
+                matches!(err, StorageError::InvalidInput(_)),
+                "expected StorageError::InvalidInput for {bad_hex:?}, got {err:?}"
+            );
+        }
+    }
 }

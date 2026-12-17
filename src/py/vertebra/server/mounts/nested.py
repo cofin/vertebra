@@ -1,5 +1,6 @@
 """Runner that serves a ``Vertebra`` app mounted under another app inside the worker."""
 
+import asyncio
 import functools
 import logging
 from collections.abc import Callable, Sequence
@@ -14,8 +15,10 @@ from vertebra.server.discovery import find_document
 from vertebra.server.dispatch.batch import (
     _WORKER_MW_BG_TASKS,
     _WORKER_MW_SPECIAL,
+    _close_abandoned_stream,
     _compile_worker_middleware_pipeline,
     _discovery_response,
+    _is_stream_sentinel_continuation,
     _run_worker_middleware_request,
     split_mount_prefix_as_sent,
 )
@@ -184,19 +187,40 @@ class MountedAppRunner:
         root_path = request.state.get("root_path", "") + concrete
         if root_path:
             nested.state["root_path"] = root_path
+        special_slot = _WORKER_MW_SPECIAL.get()
+        slot_start = len(special_slot) if special_slot is not None else 0
         try:
             response = await self._pipeline(nested)
+        except asyncio.CancelledError:
+            if special_slot is not None and len(special_slot) > slot_start:
+                abandoned = special_slot[slot_start:]
+                del special_slot[slot_start:]
+                for _sentinel, special_raw, _status in abandoned:
+                    await _close_abandoned_stream(special_raw)
+            raise
         except Exception as exc:
             background_tasks = _WORKER_MW_BG_TASKS.get()
             if background_tasks is not None:
                 background_tasks.clear()
-            special_slot = _WORKER_MW_SPECIAL.get()
-            if special_slot is not None:
-                special_slot.clear()
+            if special_slot is not None and len(special_slot) > slot_start:
+                abandoned = special_slot[slot_start:]
+                del special_slot[slot_start:]
+                for _sentinel, special_raw, _status in abandoned:
+                    await _close_abandoned_stream(special_raw)
             response = cast(
                 "Response",
                 await handle_exception_async(exc, nested, self._context, coerce_response=self._coercer),
             )
+        else:
+            if (
+                special_slot is not None
+                and len(special_slot) > slot_start
+                and not _is_stream_sentinel_continuation(response, special_slot[-1][0])
+            ):
+                abandoned = special_slot[slot_start:]
+                del special_slot[slot_start:]
+                for _sentinel, special_raw, _status in abandoned:
+                    await _close_abandoned_stream(special_raw)
         if self._inherit_before_send and self._parent_context.before_send:
             response = cast(
                 "Response",

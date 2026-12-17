@@ -14,6 +14,7 @@ from starlette.applications import Starlette
 from starlette.responses import FileResponse
 from starlette.routing import Route
 
+from vertebra import get
 from vertebra._vertebra import (
     STREAM_FLAG_ERROR,
     STREAM_FLAG_FINAL,
@@ -23,9 +24,12 @@ from vertebra._vertebra import (
     Request,
     Response,
 )
+from vertebra.framework.app import Vertebra
 from vertebra.framework.middleware import NextHandler
 from vertebra.server import responses
+from vertebra.server.dispatch.batch import _compile_worker_middleware_pipeline, _run_worker_middleware_request
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
+from vertebra.server.dispatch.handlers import compile_handler_table
 from vertebra.server.loops import EventLoopPool
 from vertebra.server.mounts import middleware as _mount_pipeline
 from vertebra.server.mounts.middleware import MiddlewareMountRunner, _StreamHolder
@@ -33,6 +37,7 @@ from vertebra.server.mounts.spec import _AsgiMountRunner
 from vertebra.server.protocols.asgi.queues import DEFAULT_STREAM_HIGH_WATERMARK
 from vertebra.server.protocols.asgi.runner import AsgiRunner
 from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
+from vertebra.server.responses import streaming as streaming_mod
 
 pytestmark = pytest.mark.anyio
 
@@ -1124,3 +1129,93 @@ async def test_cancelled_asgi_app_notifies_mount_consumer(started: bool, pool: E
     await _spawn(wrapped, client)
     assert [response.status for response in client.responses] == [500]
     assert client.frames == []
+
+
+@pytest.mark.parametrize("mode", ["in-place-headers", "wrapped-replacement-headers", "short-circuit-body"])
+async def test_worker_middleware_stream_wrapping_and_abandoned_generator_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Stacked Python middleware preserves progressive streaming on header wraps and closes abandoned generators."""
+    closed = False
+    aclose_called = False
+    frames: list[tuple[int, int, int, Any, bytes]] = []
+    submitted: list[Response] = []
+    monkeypatch.setattr(
+        streaming_mod,
+        "submit_stream_frame",
+        lambda req_id, status, flags, headers, body: frames.append((req_id, status, flags, headers, body)),
+    )
+
+    class _TrackedAsyncStream:
+        def __init__(self) -> None:
+            self._items = iter([b"part-1", b"part-2"])
+
+        def __aiter__(self) -> "_TrackedAsyncStream":
+            return self
+
+        async def __anext__(self) -> bytes:
+            try:
+                return next(self._items)
+            except StopIteration:
+                raise StopAsyncIteration from None
+
+        async def aclose(self) -> None:
+            nonlocal closed, aclose_called
+            aclose_called = True
+            closed = True
+
+    @get("/events")
+    async def events() -> Any:
+        return (200, [("content-type", "text/plain")], _TrackedAsyncStream())
+
+    app = Vertebra(route_handlers=[events])
+    compiled = compile_handler_table(app._handlers)
+    hid = next(iter(compiled))
+
+    async def mw_inner(request: Request, call_next: NextHandler) -> Response:
+        resp = await call_next(request)
+        if mode == "in-place-headers":
+            resp.append_header("x-inner", "mutated")
+            return resp
+        if mode == "wrapped-replacement-headers":
+            headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in resp.headers]
+            headers.append(("x-inner", "wrapped"))
+            return Response(202, bytes(resp.body), headers, resp.request_id)
+        return Response(403, b"forbidden", [("content-type", "text/plain")], resp.request_id)
+
+    async def mw_outer(request: Request, call_next: NextHandler) -> Response:
+        resp = await call_next(request)
+        resp.append_header("x-outer", "outer-ok")
+        return resp
+
+    pipeline = _compile_worker_middleware_pipeline(
+        [mw_outer, mw_inner],
+        compiled,
+        ExceptionDispatchContext(),
+        None,
+    )
+    req = Request.from_parts("GET", "/events", handler_id=hid, request_id=812)
+    await _run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), submitted.append)
+
+    if mode == "short-circuit-body":
+        assert frames == []
+        assert len(submitted) == 1
+        assert submitted[0].status == 403
+        assert bytes(submitted[0].body) == b"forbidden"
+        assert closed is True
+        return
+
+    assert submitted == []
+    assert closed is True
+    assert frames[0][2] == (STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT)
+    header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in (frames[0][3] or [])}
+    assert header_map["x-outer"] == "outer-ok"
+    if mode == "in-place-headers":
+        assert frames[0][1] == 200
+        assert header_map["x-inner"] == "mutated"
+    else:
+        assert frames[0][1] == 202
+        assert header_map["x-inner"] == "wrapped"
+    assert [chunk for _, _, _, _, chunk in frames if chunk] == [b"part-1", b"part-2"]
+    assert frames[-1][2] == (STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL)

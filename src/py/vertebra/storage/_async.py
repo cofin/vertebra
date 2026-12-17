@@ -371,10 +371,17 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
             except RuntimeError:
                 reader.close()
 
-    async def get_range(self, path: str, offset: int, length: int) -> bytes:
+    async def get_range(
+        self,
+        path: str,
+        offset: int,
+        length: int,
+        *,
+        expected_sha256: str | None = None,
+    ) -> bytes:
         """Asynchronously read a byte range from the store via Rust Tokio awaitable."""
         key = self._key(path)
-        return bytes(await self._require_native().get_range(key, offset, length))
+        return bytes(await self._require_native().get_range(key, offset, length, expected_sha256=expected_sha256))
 
     async def head(self, path: str) -> ObjectMeta:
         """Asynchronously read object metadata via Rust Tokio awaitable."""

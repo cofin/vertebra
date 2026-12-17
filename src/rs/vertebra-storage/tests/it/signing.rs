@@ -75,6 +75,7 @@ async fn test_gcs_v4_keyless_iam_signblob_fallback() {
         private_key_pem: None,
         access_token: Some("mock-oauth-token".to_string()),
         endpoint: None,
+        kms_key_name: None,
     };
     let iam_base = format!("http://{addr}");
     let url = sign_gcs_v4_iam_url(
@@ -156,6 +157,7 @@ async fn gcs_v4_presign_auto_local_rsa_from_adc_service_account_zero_rtt() {
         private_key_pem: None,
         access_token: None,
         endpoint: None,
+        kms_key_name: None,
     };
 
     let signed_url = sign_gcs_v4_iam_url(
@@ -284,6 +286,7 @@ async fn gcs_v4_presign_iam_sign_blob_reuses_cached_token_and_retries_on_401() {
         private_key_pem: None,
         access_token: None,
         endpoint: None,
+        kms_key_name: None,
     };
 
     for _ in 0..3 {
@@ -367,6 +370,7 @@ fn test_multicloud_presigning_parity_rfc3986_oci_par_and_expiry_bounds() {
         private_key_pem: Some(pem.to_string()),
         access_token: None,
         endpoint: None,
+        kms_key_name: None,
     };
     let local_gcs_url = sign_gcs_v4_url(&gcs_cfg, "GET", "dir/a b+c.txt", 900, fixed_ts)
         .expect("local GCS V4 RSA sign");
@@ -666,6 +670,7 @@ async fn test_gcs_v4_custom_endpoint_and_iam_signblob_quota_project() {
         private_key_pem: Some(pem.to_string()),
         access_token: None,
         endpoint: Some(ep.to_string()),
+        kms_key_name: None,
     };
     let signed = sign_gcs_v4_url(&cfg, "GET", "dir/file.txt", 900, 1_700_000_000)
         .expect("custom endpoint sign");
@@ -739,6 +744,7 @@ async fn test_gcs_v4_custom_endpoint_and_iam_signblob_quota_project() {
         private_key_pem: None,
         access_token: None,
         endpoint: Some(ep.to_string()),
+        kms_key_name: None,
     };
     let iam_signed = sign_gcs_v4_iam_url(
         &iam_cfg,
@@ -847,6 +853,7 @@ fn test_verify_gcs_azure_and_oci_presigned_urls() {
         private_key_pem: Some(TEST_OCI_RSA_PEM.to_string()),
         access_token: None,
         endpoint: None,
+        kms_key_name: None,
     };
     let gcs_rsa_url = sign_gcs_v4_url(&rsa_sign_cfg, "GET", "models/weights.bin", 600, now)
         .expect("sign gcs rsa");
@@ -857,6 +864,7 @@ fn test_verify_gcs_azure_and_oci_presigned_urls() {
         access_key_id: None,
         secret_access_key: None,
         endpoint: None,
+        kms_key_name: None,
     };
     assert!(
         verify_gcs_v4_url(&gcs_rsa_verify_cfg, "GET", &gcs_rsa_url, now + 60).expect("valid rsa")
@@ -938,6 +946,7 @@ fn test_verify_gcs_azure_and_oci_presigned_urls() {
         access_key_id: Some("GOOG1EHMACKEY".to_string()),
         secret_access_key: Some("super-secret-gcs-hmac-key".to_string()),
         endpoint: None,
+        kms_key_name: None,
     };
     assert!(
         verify_gcs_v4_url(&gcs_hmac_verify_cfg, "PUT", &gcs_hmac_url, now + 10)
@@ -959,6 +968,7 @@ fn test_verify_gcs_azure_and_oci_presigned_urls() {
         access_key_id: None,
         secret_access_key: None,
         endpoint: None,
+        kms_key_name: None,
     };
     assert!(matches!(
         verify_gcs_v4_url(&missing_gcs_secret, "GET", &gcs_rsa_url, now),
@@ -1170,5 +1180,257 @@ async fn test_azure_sas_and_entra_credential_wiring_and_validation() {
             matches!(err, StorageError::InvalidInput(_)),
             "expected InvalidInput for {pairs:?}, got {err:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn test_gcs_v4_presigned_put_cmek_header_and_verification() {
+    use _storage::signing::{
+        GcsVerifyConfig, SigningError, build_gcs_v4_canonical_request_with_headers,
+        sign_gcs_v4_url, verify_gcs_v4_url,
+    };
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let now = 1_700_000_000_i64;
+    let kms_key = "projects/my-proj/locations/us-central1/keyRings/ring-1/cryptoKeys/key-1";
+    let other_kms_key =
+        "projects/my-proj/locations/us-central1/keyRings/ring-1/cryptoKeys/key-other";
+    let kms_key_version = "projects/my-proj/locations/us-central1/keyRings/ring-1/cryptoKeys/key-1/cryptoKeyVersions/2";
+
+    let put_canonical = build_gcs_v4_canonical_request_with_headers(
+        "cmek-bucket",
+        "signer@my-proj.iam.gserviceaccount.com",
+        "PUT",
+        "uploads/data.parquet",
+        900,
+        now,
+        None,
+        Some(kms_key),
+    )
+    .expect("put canonical with kms");
+    assert!(
+        put_canonical
+            .canonical_querystring
+            .contains("X-Goog-SignedHeaders=host%3Bx-goog-encryption-kms-key-name")
+    );
+    assert!(put_canonical.canonical_request.contains(&format!(
+        "\nhost:storage.googleapis.com\nx-goog-encryption-kms-key-name:{kms_key}\n\nhost;x-goog-encryption-kms-key-name\nUNSIGNED-PAYLOAD"
+    )));
+
+    for non_put in ["GET", "DELETE", "HEAD"] {
+        let non_put_canonical = build_gcs_v4_canonical_request_with_headers(
+            "cmek-bucket",
+            "signer@my-proj.iam.gserviceaccount.com",
+            non_put,
+            "uploads/data.parquet",
+            900,
+            now,
+            None,
+            Some(kms_key),
+        )
+        .expect("non-put canonical");
+        assert!(
+            non_put_canonical
+                .canonical_querystring
+                .contains("X-Goog-SignedHeaders=host")
+        );
+        assert!(
+            !non_put_canonical
+                .canonical_querystring
+                .contains("x-goog-encryption-kms-key-name")
+        );
+        assert!(
+            !non_put_canonical
+                .canonical_request
+                .contains("x-goog-encryption-kms-key-name")
+        );
+    }
+
+    let sign_cfg = GcsSignConfig {
+        bucket: "cmek-bucket".to_string(),
+        service_account_email: "signer@my-proj.iam.gserviceaccount.com".to_string(),
+        private_key_pem: Some(TEST_OCI_RSA_PEM.to_string()),
+        access_token: None,
+        endpoint: None,
+        kms_key_name: Some(kms_key_version.to_string()),
+    };
+    let signed_put = sign_gcs_v4_url(&sign_cfg, "PUT", "uploads/data.parquet", 900, now)
+        .expect("sign put with cmek");
+    assert!(signed_put.contains("X-Goog-SignedHeaders=host%3Bx-goog-encryption-kms-key-name"));
+
+    let signed_get = sign_gcs_v4_url(&sign_cfg, "GET", "uploads/data.parquet", 900, now)
+        .expect("sign get with cmek configured");
+    assert!(signed_get.contains("X-Goog-SignedHeaders=host&"));
+    assert!(!signed_get.contains("x-goog-encryption-kms-key-name"));
+
+    let verify_matching = GcsVerifyConfig {
+        bucket: "cmek-bucket".to_string(),
+        service_account_email: "signer@my-proj.iam.gserviceaccount.com".to_string(),
+        verify_key_pem: Some(TEST_OCI_RSA_PEM.to_string()),
+        access_key_id: None,
+        secret_access_key: None,
+        endpoint: None,
+        kms_key_name: Some(kms_key_version.to_string()),
+    };
+    assert!(
+        verify_gcs_v4_url(&verify_matching, "PUT", &signed_put, now + 30)
+            .expect("verify matching cmek put")
+    );
+    assert!(
+        verify_gcs_v4_url(&verify_matching, "GET", &signed_get, now + 30)
+            .expect("verify get with cmek configured")
+    );
+
+    let verify_missing_kms = GcsVerifyConfig {
+        kms_key_name: None,
+        ..verify_matching.clone()
+    };
+    assert!(
+        !verify_gcs_v4_url(&verify_missing_kms, "PUT", &signed_put, now + 30)
+            .expect("reject cmek put when kms_key_name missing")
+    );
+    assert!(
+        verify_gcs_v4_url(&verify_missing_kms, "GET", &signed_get, now + 30)
+            .expect("verify get without kms_key_name")
+    );
+
+    let verify_wrong_kms = GcsVerifyConfig {
+        kms_key_name: Some(other_kms_key.to_string()),
+        ..verify_matching.clone()
+    };
+    assert!(
+        !verify_gcs_v4_url(&verify_wrong_kms, "PUT", &signed_put, now + 30)
+            .expect("reject cmek put with wrong kms_key_name")
+    );
+    assert!(
+        !verify_gcs_v4_url(
+            &verify_matching,
+            "PUT",
+            &signed_put.replace(
+                "X-Goog-SignedHeaders=host%3Bx-goog-encryption-kms-key-name",
+                "X-Goog-SignedHeaders=host"
+            ),
+            now + 30
+        )
+        .expect("reject tampered signed headers")
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock iam");
+    let addr = listener.local_addr().expect("local addr");
+    let captured_payload = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let captured_srv = std::sync::Arc::clone(&captured_payload);
+    let server = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if let Some((_, body_str)) = req.split_once("\r\n\r\n") {
+                *captured_srv.lock().expect("lock") = body_str.to_string();
+            }
+            let body = r#"{"keyId":"k1","signedBlob":"ZGVhZGJlZWZjYWZl"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let iam_cfg = GcsSignConfig {
+        bucket: "cmek-bucket".to_string(),
+        service_account_email: "signer@my-proj.iam.gserviceaccount.com".to_string(),
+        private_key_pem: None,
+        access_token: Some("test-token-placeholder".to_string()),
+        endpoint: None,
+        kms_key_name: Some(kms_key.to_string()),
+    };
+    let iam_url = sign_gcs_v4_iam_url(
+        &iam_cfg,
+        None,
+        None,
+        "PUT",
+        "uploads/data.parquet",
+        900,
+        now,
+        &format!("http://{addr}"),
+    )
+    .await
+    .expect("iam signBlob put with cmek");
+    server.await.expect("iam server task");
+    assert!(iam_url.contains("X-Goog-SignedHeaders=host%3Bx-goog-encryption-kms-key-name"));
+    let body_json: serde_json::Value =
+        serde_json::from_str(&captured_payload.lock().expect("lock")).expect("signBlob json");
+    let sts_bytes = BASE64_STANDARD
+        .decode(body_json["payload"].as_str().expect("payload b64"))
+        .expect("decode b64");
+    let sts_text = String::from_utf8(sts_bytes).expect("utf8 sts");
+    let expected_iam_canonical = build_gcs_v4_canonical_request_with_headers(
+        "cmek-bucket",
+        "signer@my-proj.iam.gserviceaccount.com",
+        "PUT",
+        "uploads/data.parquet",
+        900,
+        now,
+        None,
+        Some(kms_key),
+    )
+    .expect("expected iam canonical");
+    assert_eq!(sts_text, expected_iam_canonical.string_to_sign);
+
+    for bad_kms in [
+        "",
+        "not-a-kms-key",
+        "projects/p/locations/l/keyRings/r/cryptoKeys/k?extra=1",
+        "projects/p/locations/l/keyRings/r/cryptoKeys/k#frag",
+        "projects/p/locations/l/keyRings/r/cryptoKeys/k with space",
+    ] {
+        assert!(matches!(
+            build_gcs_v4_canonical_request_with_headers(
+                "cmek-bucket",
+                "signer@my-proj.iam.gserviceaccount.com",
+                "PUT",
+                "uploads/data.parquet",
+                900,
+                now,
+                None,
+                Some(bad_kms),
+            ),
+            Err(SigningError::InvalidInput(_))
+        ));
+        let bad_sign_cfg = GcsSignConfig {
+            kms_key_name: Some(bad_kms.to_string()),
+            ..sign_cfg.clone()
+        };
+        assert!(matches!(
+            sign_gcs_v4_url(&bad_sign_cfg, "PUT", "uploads/data.parquet", 900, now),
+            Err(SigningError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            sign_gcs_v4_iam_url(
+                &bad_sign_cfg,
+                None,
+                None,
+                "GET",
+                "uploads/data.parquet",
+                900,
+                now,
+                "http://127.0.0.1:9",
+            )
+            .await,
+            Err(SigningError::InvalidInput(_))
+        ));
+        let bad_verify_cfg = GcsVerifyConfig {
+            kms_key_name: Some(bad_kms.to_string()),
+            ..verify_matching.clone()
+        };
+        assert!(matches!(
+            verify_gcs_v4_url(&bad_verify_cfg, "PUT", &signed_put, now + 30),
+            Err(SigningError::InvalidInput(_))
+        ));
     }
 }

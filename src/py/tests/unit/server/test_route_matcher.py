@@ -237,7 +237,8 @@ def test_normalize_request_path_edge_cases(raw_path: str, expected: str) -> None
 @pytest.mark.parametrize(
     ("action", "target"),
     [
-        ("route", "/items/{id:bogus}"),
+        ("route", "/items/{id:}"),
+        ("route", "/items/{id:bad type}"),
         ("mount", "/tenants/{*rest}"),
     ],
 )

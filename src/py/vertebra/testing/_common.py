@@ -888,11 +888,23 @@ class _BaseTestClient:
 
         if inspect.isgenerator(raw):
             capture = _ResponseCapture(default_status=status_code)
+            status_box = [status_code]
+            outcome = _dispatch_special_return(
+                (status_code, [], raw),
+                req_id,
+                capture.submit_response,
+                status_code=status_code,
+                stream_submitter=capture.submit_frame,
+                before_send_ctx=effective_ctx if effective_ctx.before_send else None,
+                request=request if effective_ctx.before_send else None,
+                on_status=lambda code: status_box.__setitem__(0, code),
+            )
             try:
-                _stream_sync_iterable(req_id, status_code, [], raw, stream_submitter=capture.submit_frame)
+                if inspect.iscoroutine(outcome):
+                    await outcome
             finally:
                 if effective_ctx.before_send:
-                    await _notify_direct_submit_async(effective_ctx, request, capture.status)
+                    await _notify_direct_submit_async(effective_ctx, request, status_box[0])
             return self._capture_to_native_response(capture, req_id)
 
         if isinstance(raw, Response):
@@ -902,16 +914,20 @@ class _BaseTestClient:
 
         if _is_potential_special_return(raw):
             capture = _ResponseCapture(default_status=status_code)
+            status_box = [_direct_submit_status(raw, status_code)]
             outcome = _dispatch_special_return(
                 raw,
                 req_id,
                 capture.submit_response,
                 status_code=status_code,
                 stream_submitter=capture.submit_frame,
+                before_send_ctx=effective_ctx if effective_ctx.before_send else None,
+                request=request if effective_ctx.before_send else None,
+                on_status=lambda code: status_box.__setitem__(0, code),
             )
             if outcome is True:
                 if effective_ctx.before_send:
-                    await _notify_direct_submit_async(effective_ctx, request, _direct_submit_status(raw, status_code))
+                    await _notify_direct_submit_async(effective_ctx, request, status_box[0])
                 return self._capture_to_native_response(capture, req_id)
             if inspect.iscoroutine(outcome):
                 try:
@@ -921,7 +937,7 @@ class _BaseTestClient:
                         await _notify_direct_submit_async(
                             effective_ctx,
                             request,
-                            _direct_submit_status(raw, status_code),
+                            status_box[0],
                         )
                 return self._capture_to_native_response(capture, req_id)
 
@@ -1632,10 +1648,20 @@ class _BaseTestClient:
         req_id = request.request_id
         if inspect.isgenerator(raw):
             capture = _ResponseCapture(default_status=status_code)
-            _stream_sync_iterable(req_id, status_code, [], raw, stream_submitter=capture.submit_frame)
+            status_box = [status_code]
+            _stream_sync_iterable(
+                req_id,
+                status_code,
+                [],
+                raw,
+                stream_submitter=capture.submit_frame,
+                before_send_ctx=effective_ctx if effective_ctx.before_send else None,
+                request=request if effective_ctx.before_send else None,
+                on_status=lambda code: status_box.__setitem__(0, code),
+            )
             return _CapturedDirectResult(
                 capture=capture,
-                direct_status=capture.status if effective_ctx.before_send else None,
+                direct_status=status_box[0] if effective_ctx.before_send else None,
             )
 
         if isinstance(raw, Response):
@@ -1645,17 +1671,21 @@ class _BaseTestClient:
 
         if _is_potential_special_return(raw):
             capture = _ResponseCapture(default_status=status_code)
+            status_box = [_direct_submit_status(raw, status_code)]
             outcome = _dispatch_special_return(
                 raw,
                 req_id,
                 capture.submit_response,
                 status_code=status_code,
                 stream_submitter=capture.submit_frame,
+                before_send_ctx=effective_ctx if effective_ctx.before_send else None,
+                request=request if effective_ctx.before_send else None,
+                on_status=lambda code: status_box.__setitem__(0, code),
             )
             if outcome is True:
                 return _CapturedDirectResult(
                     capture=capture,
-                    direct_status=_direct_submit_status(raw, status_code) if effective_ctx.before_send else None,
+                    direct_status=status_box[0] if effective_ctx.before_send else None,
                 )
             if inspect.iscoroutine(outcome):
                 return outcome, capture

@@ -1,7 +1,9 @@
 """Tests for connect tokens and SecurityPlugin policies on native WebSocket handshakes."""
 
+import asyncio
+import struct
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import msgspec
@@ -19,11 +21,22 @@ from vertebra.framework.security.policy import RUNTIME_PLAN_OPT_KEY, public
 from vertebra.framework.security.principal import AuthorizationSnapshot, CredentialRestrictions
 from vertebra.framework.security.websocket import (
     MemoryWebSocketConnectTokenStore,
+    WebSocketCloseCodes,
     WebSocketConnectAuthorization,
     WebSocketConnectTokenIssuer,
+    WebSocketHandshakeResult,
     WebSocketSecurityConfig,
 )
 from vertebra.server.dispatch.websocket import WebSocketRouteApp, WebSocketRouter
+from vertebra.server.protocols.asgi.ws_bridge import (
+    FLAG_FINAL,
+    OP_CLOSE,
+    OP_OPEN,
+    OUT_CLOSE,
+    AsgiWebSocketRegistry,
+    AsgiWebSocketRequest,
+    AsgiWebSocketTarget,
+)
 from vertebra.typing import ImproperConfigurationError
 
 pytestmark = pytest.mark.anyio
@@ -454,3 +467,291 @@ async def test_plugin_registered_after_routes_keeps_the_security_plan() -> None:
     }
     assert unbound.sent[1]["code"] == 4403
     assert unbound.sent[1]["reason"] != "Authentication identity could not be resolved"
+
+
+def _pack_open_frame(conn_id: int, raw_path: bytes) -> bytes:
+    host_bytes = b"127.0.0.1"
+    return (
+        struct.pack("<BQBHH", OP_OPEN, conn_id, 1, 8443, len(host_bytes))
+        + host_bytes
+        + struct.pack("<I", len(raw_path))
+        + raw_path
+    )
+
+
+def _pack_close_frame(conn_id: int, code: int = 1000, reason: str = "") -> bytes:
+    return struct.pack("<BQH", OP_CLOSE, conn_id, code) + reason.encode("utf-8")
+
+
+def _decode_close_frames(stream_frames: Sequence[tuple[int, int, int, Any, bytes]]) -> list[tuple[int, str]]:
+    closed: list[tuple[int, str]] = []
+    for _req_id, _status, _flags, _hdrs, body in stream_frames:
+        if body and body[0] == OUT_CLOSE:
+            code, reason_len = struct.unpack_from("<HH", body, 1)
+            reason = body[5 : 5 + reason_len].decode("utf-8")
+            closed.append((code, reason))
+    return closed
+
+
+@pytest.mark.parametrize(
+    ("trigger", "expected_code"),
+    [
+        ("revoked", 4401),
+        ("epoch_bumped", 4401),
+        ("snapshot_denied", 4403),
+        ("recheck_error", 1011),
+    ],
+)
+async def test_asgi_ws_registry_periodic_recheck_closes_session_cleanly(trigger: str, expected_code: int) -> None:
+    """Active sessions with refresh_interval close cleanly when revoked, epoch-bumped, denied, or failing."""
+    revoked_ids: set[str] = set()
+    epoch = 1
+    snapshot_ok = True
+    received_events: list[dict[str, Any]] = []
+    stream_frames: list[tuple[int, int, int, Any, bytes]] = []
+    app_exited = asyncio.Event()
+    close_emitted = asyncio.Event()
+
+    def lookup_epoch(_subject_id: str) -> int:
+        return epoch
+
+    async def is_revoked(auth: WebSocketConnectAuthorization) -> bool:
+        return auth.token_id in revoked_ids
+
+    async def refresh_snapshot(_auth: WebSocketConnectAuthorization) -> bool:
+        return snapshot_ok
+
+    class _RaisingPolicy:
+        def __init__(self, inner: WebSocketSecurityConfig) -> None:
+            self._inner = inner
+            self.close_codes = inner.close_codes
+            self.refresh_interval = inner.refresh_interval
+
+        async def verify_handshake(
+            self,
+            headers: Any,
+            raw_query: bytes,
+            *,
+            route_name: str,
+        ) -> WebSocketHandshakeResult:
+            return await self._inner.verify_handshake(headers, raw_query, route_name=route_name)
+
+        async def verify_active_session(self, _authorization: Any) -> WebSocketHandshakeResult:
+            msg = "unexpected recheck failure"
+            raise RuntimeError(msg)
+
+    base_config = WebSocketSecurityConfig(
+        allowed_origins=(ORIGIN,),
+        connect_token_store=MemoryWebSocketConnectTokenStore(),
+        current_security_epoch=lookup_epoch,
+        revocation_source=is_revoked,
+        snapshot_refresher=refresh_snapshot,
+        refresh_interval=timedelta(milliseconds=20),
+    )
+    policy: Any = _RaisingPolicy(base_config) if trigger == "recheck_error" else base_config
+
+    async def ws_app(_scope: dict[str, Any], receive: Any, send: Any) -> None:
+        connect_event = await receive()
+        received_events.append(connect_event)
+        await send({"type": "websocket.accept"})
+        try:
+            while True:
+                event = await receive()
+                received_events.append(event)
+                if event["type"] == "websocket.disconnect":
+                    break
+        finally:
+            app_exited.set()
+
+    def on_stream(req_id: int, status: int, flags: int, hdrs: Any, body: bytes) -> None:
+        raw_body = bytes(body)
+        stream_frames.append((req_id, status, flags, hdrs, raw_body))
+        if (flags & FLAG_FINAL) and raw_body and raw_body[0] == OUT_CLOSE:
+            close_emitted.set()
+
+    registry = AsgiWebSocketRegistry(
+        root_target=AsgiWebSocketTarget(app=ws_app, ws_security_config=policy, ws_route_name="chat.ws"),
+        submit_raw=lambda _req_id, _status, _body: None,
+        submit_rejection=lambda _req_id, _status, _hdrs, _body: None,
+        submit_stream=on_stream,
+    )
+    issued = await WebSocketConnectTokenIssuer(base_config).issue(
+        "chat.ws",
+        subject_id="user-1",
+        origin=ORIGIN,
+        security_epoch=1,
+    )
+    await registry.handle(
+        AsgiWebSocketRequest(
+            request_id=10,
+            path="/chat",
+            raw_path=b"/chat",
+            raw_query=f"connect_token={issued.token}".encode("ascii"),
+            headers=[(b"origin", ORIGIN.encode("ascii"))],
+            http_version="1.1",
+            tls=True,
+            client=("127.0.0.1", 50010),
+            body=_pack_open_frame(10, b"/chat"),
+        )
+    )
+    assert registry.active_count == 1
+
+    if trigger == "revoked":
+        revoked_ids.add(issued.authorization.token_id)
+    elif trigger == "epoch_bumped":
+        epoch = 2
+    elif trigger == "snapshot_denied":
+        snapshot_ok = False
+
+    await asyncio.wait_for(close_emitted.wait(), timeout=2.0)
+    await asyncio.wait_for(app_exited.wait(), timeout=2.0)
+    if registry._tasks:
+        await asyncio.wait_for(asyncio.gather(*list(registry._tasks)), timeout=2.0)
+        await asyncio.sleep(0)
+
+    assert _decode_close_frames(stream_frames) == [
+        (
+            expected_code,
+            "WebSocket session verification failed" if trigger == "recheck_error" else received_events[-1]["reason"],
+        )
+    ]
+    assert received_events[-1]["type"] == "websocket.disconnect"
+    assert received_events[-1]["code"] == expected_code
+    assert registry.active_count == 0
+    assert registry._tasks == set()
+    await registry.close_all()
+
+
+@pytest.mark.parametrize("use_custom_policy", [False, True])
+async def test_asgi_ws_registry_zero_watcher_tasks_when_recheck_disabled_and_clean_client_close(
+    use_custom_policy: bool,
+) -> None:
+    """Unconfigured refresh_interval spawns zero watcher tasks; client close cancels active watchers."""
+
+    class _CustomHandshakeOnlyPolicy:
+        close_codes = WebSocketCloseCodes()
+
+        async def verify_handshake(
+            self,
+            _headers: Any,
+            _raw_query: bytes,
+            *,
+            route_name: str,
+        ) -> WebSocketHandshakeResult:
+            del route_name
+            return WebSocketHandshakeResult(
+                authorized=True,
+                authorization=WebSocketConnectAuthorization(
+                    token_id="tok-custom",
+                    subject_id="user-1",
+                    security_epoch=1,
+                    route_name="ws",
+                    origin=None,
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                ),
+            )
+
+    app_exited = asyncio.Event()
+
+    async def ws_app(_scope: dict[str, Any], receive: Any, send: Any) -> None:
+        assert (await receive())["type"] == "websocket.connect"
+        await send({"type": "websocket.accept"})
+        try:
+            while True:
+                event = await receive()
+                if event["type"] == "websocket.disconnect":
+                    break
+        finally:
+            app_exited.set()
+
+    no_recheck_config: Any = (
+        _CustomHandshakeOnlyPolicy()
+        if use_custom_policy
+        else WebSocketSecurityConfig(
+            allowed_origins=(ORIGIN,),
+            connect_token_store=MemoryWebSocketConnectTokenStore(),
+        )
+    )
+    registry_no_recheck = AsgiWebSocketRegistry(
+        root_target=AsgiWebSocketTarget(app=ws_app, ws_security_config=no_recheck_config, ws_route_name="chat.ws"),
+        submit_raw=lambda _req_id, _status, _body: None,
+        submit_rejection=lambda _req_id, _status, _hdrs, _body: None,
+        submit_stream=lambda _req_id, _status, _flags, _hdrs, _body: None,
+    )
+    query = b""
+    if not use_custom_policy:
+        token = await WebSocketConnectTokenIssuer(no_recheck_config).issue(
+            "chat.ws",
+            subject_id="user-1",
+            origin=ORIGIN,
+        )
+        query = f"connect_token={token.token}".encode("ascii")
+
+    await registry_no_recheck.handle(
+        AsgiWebSocketRequest(
+            request_id=20,
+            path="/chat",
+            raw_path=b"/chat",
+            raw_query=query,
+            headers=[(b"origin", ORIGIN.encode("ascii"))],
+            http_version="1.1",
+            tls=True,
+            client=("127.0.0.1", 50020),
+            body=_pack_open_frame(20, b"/chat"),
+        )
+    )
+    assert all("recheck" not in task.get_name() for task in registry_no_recheck._tasks)
+    await registry_no_recheck.close_all()
+    await asyncio.wait_for(app_exited.wait(), timeout=2.0)
+    assert registry_no_recheck._tasks == set()
+
+    app_exited.clear()
+    recheck_config = WebSocketSecurityConfig(
+        allowed_origins=(ORIGIN,),
+        connect_token_store=MemoryWebSocketConnectTokenStore(),
+        refresh_interval=timedelta(seconds=30),
+    )
+    registry_with_recheck = AsgiWebSocketRegistry(
+        root_target=AsgiWebSocketTarget(app=ws_app, ws_security_config=recheck_config, ws_route_name="chat.ws"),
+        submit_raw=lambda _req_id, _status, _body: None,
+        submit_rejection=lambda _req_id, _status, _hdrs, _body: None,
+        submit_stream=lambda _req_id, _status, _flags, _hdrs, _body: None,
+    )
+    long_token = await WebSocketConnectTokenIssuer(recheck_config).issue(
+        "chat.ws",
+        subject_id="user-1",
+        origin=ORIGIN,
+    )
+    await registry_with_recheck.handle(
+        AsgiWebSocketRequest(
+            request_id=21,
+            path="/chat",
+            raw_path=b"/chat",
+            raw_query=f"connect_token={long_token.token}".encode("ascii"),
+            headers=[(b"origin", ORIGIN.encode("ascii"))],
+            http_version="1.1",
+            tls=True,
+            client=("127.0.0.1", 50021),
+            body=_pack_open_frame(21, b"/chat"),
+        )
+    )
+    assert any("recheck" in task.get_name() for task in registry_with_recheck._tasks)
+    await registry_with_recheck.handle(
+        AsgiWebSocketRequest(
+            request_id=22,
+            path="/chat",
+            raw_path=b"/chat",
+            raw_query=b"",
+            headers=[],
+            http_version="1.1",
+            tls=True,
+            client=("127.0.0.1", 50021),
+            body=_pack_close_frame(21, 1000, "client done"),
+        )
+    )
+    await asyncio.wait_for(app_exited.wait(), timeout=2.0)
+    if registry_with_recheck._tasks:
+        await asyncio.wait_for(asyncio.gather(*list(registry_with_recheck._tasks)), timeout=2.0)
+        await asyncio.sleep(0)
+    assert registry_with_recheck.active_count == 0
+    assert registry_with_recheck._tasks == set()

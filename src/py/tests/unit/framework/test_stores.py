@@ -1,6 +1,7 @@
 """Unit tests for KeyValueStore, BaseKeyValueStore L1 cache, MemoryStore, and StoresPlugin."""
 
 import asyncio
+import gc
 import json
 import subprocess
 import sys
@@ -36,6 +37,8 @@ from vertebra.framework.stores import (
     RedisStore,
     StoresPlugin,
     ValkeyStore,
+    acquire_shared_stores,
+    release_shared_stores,
 )
 from vertebra.server.offload import OffloadPlan, StaticMountOffloadSpec
 from vertebra.testing import AsyncTestClient, SyncTestClient
@@ -859,3 +862,190 @@ async def test_response_cache_preserves_media_type_status_and_empty_204() -> Non
     assert (e1.status_code, e2.status_code) == (204, 204)
     assert (e1.content, e2.content) == (b"", b"")
     assert calls == {"text": 1, "msgpack": 1, "empty": 1}
+
+
+class _TrackingCloseStore(_AsyncRecordingStore):
+    """Async store recording aclose and close calls and rejecting operations after close."""
+
+    def __init__(self, *, use_aclose: bool = True) -> None:
+        super().__init__()
+        self.aclose_calls = 0
+        self.close_calls = 0
+        self.closed = False
+        self._use_aclose = use_aclose
+
+    async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+        if self.closed:
+            msg = "Store is closed"
+            raise RuntimeError(msg)
+        return await super().get(key, renew_for=renew_for)
+
+    async def set(
+        self,
+        key: str,
+        value: str | bytes,
+        expires_in: int | timedelta | None = None,
+    ) -> None:
+        if self.closed:
+            msg = "Store is closed"
+            raise RuntimeError(msg)
+        await super().set(key, value, expires_in=expires_in)
+
+    async def aclose(self) -> None:
+        if not self._use_aclose:
+            return
+        self.aclose_calls += 1
+        self.closed = True
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self.closed = True
+
+    def is_closed(self) -> bool:
+        """Return whether the store has been closed."""
+        return self.closed
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("share_via_plugin", [True, False], ids=["shared-plugin", "shared-stores-mapping"])
+async def test_shared_store_stays_open_until_last_app_shuts_down(share_via_plugin: bool) -> None:
+    """A store shared across two Vertebra apps stays open after app1 shuts down and closes once when app2 stops."""
+    driver = _RecordingDriver()
+    mem_store = MemoryStore(driver=cast("Any", driver), key_prefix="shared")
+    tracking_store = _TrackingCloseStore()
+
+    if share_via_plugin:
+        plugin = StoresPlugin({"default": mem_store, "tracking": tracking_store})
+        app1 = Vertebra(plugins=[plugin])
+        app2 = Vertebra(plugins=[plugin])
+    else:
+        app1 = Vertebra(stores={"default": mem_store, "tracking": tracking_store})
+        app2 = Vertebra(stores={"default": mem_store, "tracking": tracking_store})
+
+    @app2.get("/shared-check")
+    async def read_shared() -> dict[str, str]:
+        await app2.stores["default"].set("k", b"still-open")
+        await app2.stores["tracking"].set("t", b"alive")
+        mem_val = await app2.stores["default"].get("k")
+        trk_val = await app2.stores["tracking"].get("t")
+        return {
+            "mem": mem_val.decode() if mem_val else "",
+            "trk": trk_val.decode() if trk_val else "",
+        }
+
+    await app1.startup()
+    await app2.startup()
+
+    await app1.stores["default"].set("pre", b"v1")
+    await app1.stores["tracking"].set("pre", b"v2")
+
+    await app1.shutdown()
+    assert driver.closes == 0
+    assert tracking_store.aclose_calls == 0
+    assert tracking_store.is_closed() is False
+    assert await app2.stores["default"].get("pre") == b"v1"
+    assert await app2.stores["tracking"].get("pre") == b"v2"
+
+    async with AsyncTestClient(app2) as client:
+        response = await client.get("/shared-check")
+        assert response.status_code == 200
+        assert response.json() == {"mem": "still-open", "trk": "alive"}
+
+    assert driver.closes == 1
+    assert tracking_store.aclose_calls == 1
+    assert tracking_store.is_closed() is True
+
+    await app2.shutdown()
+    assert driver.closes == 1
+    assert tracking_store.aclose_calls == 1
+
+
+@pytest.mark.anyio
+async def test_single_app_repeated_startup_shutdown_reacquires_and_closes_cleanly() -> None:
+    """Repeated startup/shutdown cycles on one app remain balanced and re-acquire stores cleanly."""
+    tracking_store = _TrackingCloseStore()
+    app = Vertebra(plugins=[StoresPlugin({"cache": tracking_store})])
+
+    await app.startup()
+    await app.startup()
+    assert tracking_store.aclose_calls == 0
+
+    await app.shutdown()
+    assert tracking_store.aclose_calls == 1
+
+    await app.shutdown()
+    assert tracking_store.aclose_calls == 1
+
+    tracking_store.closed = False
+    await app.startup()
+    assert tracking_store.aclose_calls == 1
+
+    await app.shutdown()
+    assert tracking_store.aclose_calls == 2
+
+
+@pytest.mark.anyio
+async def test_stores_plugin_preserves_explicit_app_store_overrides_without_mutating_plugin() -> None:
+    """StoresPlugin preserves explicit per-app store overrides without mutating its shared store mapping."""
+    shared_store = _TrackingCloseStore()
+    override_store = _TrackingCloseStore()
+    plugin = StoresPlugin({"cache": shared_store})
+
+    app1 = Vertebra(stores={"cache": override_store}, plugins=[plugin])
+    app2 = Vertebra(plugins=[plugin])
+
+    assert plugin.stores == {"cache": shared_store}
+    assert app1.stores["cache"] is override_store
+    assert app2.stores["cache"] is shared_store
+    assert app1.dependency_context is not None
+    assert app2.dependency_context is not None
+    assert app1.dependency_context.solve_sync("cache_store") is override_store
+    assert app1.dependency_context.solve_sync("store") is override_store
+    assert app2.dependency_context.solve_sync("cache_store") is shared_store
+    assert app2.dependency_context.solve_sync("store") is shared_store
+
+    await app1.shutdown()
+    assert override_store.aclose_calls == 1
+    assert shared_store.aclose_calls == 0
+
+    await app2.shutdown()
+    assert shared_store.aclose_calls == 1
+
+
+@pytest.mark.anyio
+async def test_shared_store_gc_of_unclosed_app_releases_claim_for_remaining_app() -> None:
+    """Garbage-collecting an un-shut-down app releases its store claim so the last live app closes it."""
+    tracking_store = _TrackingCloseStore()
+    plugin = StoresPlugin({"cache": tracking_store})
+    app2 = Vertebra(plugins=[plugin])
+
+    def _create_ephemeral_app() -> None:
+        _ = Vertebra(plugins=[plugin])
+
+    _create_ephemeral_app()
+    gc.collect()
+
+    await app2.shutdown()
+    assert tracking_store.aclose_calls == 1
+
+
+def test_acquire_and_release_shared_stores_thread_safety_and_alias_dedup() -> None:
+    """Concurrent acquire/release calls across threads balance cleanly and deduplicate aliases per app."""
+    shared = _TrackingCloseStore()
+    acquire_barrier = threading.Barrier(6)
+    release_barrier = threading.Barrier(6)
+
+    def worker(worker_id: int) -> list[Any]:
+        acquire_barrier.wait()
+        app_id = 10_000 + worker_id
+        acquire_shared_stores(app_id, [shared, shared])
+        acquire_shared_stores(app_id, [shared])
+        release_barrier.wait()
+        return release_shared_stores(app_id, [shared, shared])
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = [fut.result() for fut in [pool.submit(worker, idx) for idx in range(6)]]
+
+    closed_count = sum(len(item) for item in results)
+    assert closed_count == 1
+    assert release_shared_stores(10_000, [shared]) == []

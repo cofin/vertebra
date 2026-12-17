@@ -674,6 +674,8 @@ async fn test_server_enforces_payload_limits_profile_discovery_and_access_log() 
     let worker_running = Arc::clone(&running);
     let worker_hits = Arc::new(AtomicUsize::new(0));
     let worker_hits_inner = Arc::clone(&worker_hits);
+    let zpages_hits = Arc::new(AtomicUsize::new(0));
+    let zpages_hits_inner = Arc::clone(&zpages_hits);
 
     let worker_handle = tokio::spawn(async move {
         while worker_running.load(Ordering::Acquire) {
@@ -684,13 +686,28 @@ async fn test_server_enforces_payload_limits_profile_discovery_and_access_log() 
             .unwrap();
 
             if let Some(batch) = snapshot {
-                worker_hits_inner.fetch_add(batch.len(), Ordering::AcqRel);
                 let responses: Vec<BridgeResponse> = (0..batch.len())
-                    .map(|i| BridgeResponse {
-                        request_id: batch.node(i).correlation_id,
-                        status: 200,
-                        headers_raw: bytes::Bytes::new(),
-                        body: batch.body_bytes_owned(i),
+                    .map(|i| {
+                        let node = batch.node(i);
+                        if node.handler_id == vertebra_http::routing::ZPAGES_HANDLER_ID {
+                            zpages_hits_inner.fetch_add(1, Ordering::AcqRel);
+                            BridgeResponse {
+                                request_id: node.correlation_id,
+                                status: 200,
+                                headers_raw: bytes::Bytes::new(),
+                                body: bytes::Bytes::from_static(
+                                    br#"{"tracemalloc_active":true,"current_bytes":1024,"peak_bytes":2048}"#,
+                                ),
+                            }
+                        } else {
+                            worker_hits_inner.fetch_add(1, Ordering::AcqRel);
+                            BridgeResponse {
+                                request_id: node.correlation_id,
+                                status: 200,
+                                headers_raw: bytes::Bytes::new(),
+                                body: batch.body_bytes_owned(i),
+                            }
+                        }
                     })
                     .collect();
                 if let Some(bridge) = BatchBridge::get() {
@@ -800,13 +817,44 @@ async fn test_server_enforces_payload_limits_profile_discovery_and_access_log() 
         assert!(!prof_ok.bytes().await.unwrap().is_empty());
     }
 
+    let prof_heap_unauth = client
+        .get(format!("http://{addr}/debug/pprof/heap"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prof_heap_unauth.status(), 401);
+    assert_eq!(zpages_hits.load(Ordering::Acquire), 0);
+
     let prof_heap = client
         .get(format!("http://{addr}/debug/pprof/heap"))
         .header("Authorization", "Bearer secret-prof-token")
         .send()
         .await
         .unwrap();
-    assert_eq!(prof_heap.status(), 404);
+    assert_eq!(prof_heap.status(), 200);
+    assert_eq!(
+        prof_heap
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    assert_eq!(
+        prof_heap
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let heap_json: serde_json::Value = prof_heap.json().await.unwrap();
+    assert_eq!(heap_json["status"], "ok");
+    assert!(heap_json["heap"].is_object());
+    assert!(heap_json["allocator"].is_object());
+    assert_eq!(heap_json["tracemalloc"]["tracemalloc_active"], true);
+    assert_eq!(heap_json["tracemalloc"]["current_bytes"], 1024);
+    assert_eq!(zpages_hits.load(Ordering::Acquire), 1);
+    #[cfg(target_os = "linux")]
+    assert!(heap_json["rss_bytes"].as_u64().unwrap_or(0) > 0);
 
     let card_resp = client
         .get(format!("http://{addr}/.well-known/agent-card.json"))

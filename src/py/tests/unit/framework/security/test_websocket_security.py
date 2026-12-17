@@ -1304,3 +1304,110 @@ async def test_livestate_asgi_visibility_group_downgrade_revokes_4403_and_preser
     await bob_in.put({"type": "websocket.disconnect", "code": 1000})
     await asyncio.wait_for(bob_task, timeout=2.0)
     assert room.active_viewer_channels == ()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("scenario", "expected_authorized", "expected_code"),
+    [
+        ("valid", True, None),
+        ("revoked", False, 4401),
+        ("epoch_bumped", False, 4401),
+        ("credential_expired", False, 4401),
+        ("snapshot_denied", False, 4403),
+        ("snapshot_none", True, None),
+        ("epoch_error", False, 1013),
+        ("revocation_error", False, 1013),
+        ("snapshot_error", False, 1013),
+        ("missing_auth", False, 4401),
+    ],
+)
+async def test_websocket_security_config_verify_active_session(
+    scenario: str,
+    expected_authorized: bool,
+    expected_code: int | None,
+) -> None:
+    """verify_active_session enforces credential expiry, security epoch, revocation, and snapshot refresher."""
+    now = BASE_TIME
+    epoch = 2
+    revoked_ids: set[str] = set()
+    snapshot_result: Any = True
+
+    def lookup_epoch(_subject_id: str) -> int:
+        if scenario == "epoch_error":
+            msg = "epoch store unavailable"
+            raise RuntimeError(msg)
+        return epoch
+
+    async def is_revoked(auth: WebSocketConnectAuthorization) -> bool:
+        if scenario == "revocation_error":
+            msg = "revocation feed down"
+            raise RuntimeError(msg)
+        return auth.token_id in revoked_ids
+
+    async def refresh_snapshot(_auth: WebSocketConnectAuthorization) -> Any:
+        if scenario == "snapshot_error":
+            msg = "snapshot store down"
+            raise RuntimeError(msg)
+        return snapshot_result
+
+    config = WebSocketSecurityConfig(
+        allowed_origins=("https://app.test",),
+        connect_token_store=MemoryWebSocketConnectTokenStore(),
+        current_security_epoch=lookup_epoch,
+        revocation_source=is_revoked,
+        snapshot_refresher=refresh_snapshot,
+        refresh_interval=timedelta(seconds=5),
+        clock=lambda: now,
+    )
+    issued = await WebSocketConnectTokenIssuer(config).issue(
+        "chat.room",
+        subject_id="user-1",
+        origin="https://app.test",
+        security_epoch=2,
+        ttl=timedelta(seconds=30),
+        credential_expires_at=BASE_TIME + timedelta(minutes=10),
+    )
+    authorization: Any = issued.authorization
+
+    now = BASE_TIME + timedelta(seconds=60)
+    if scenario == "revoked":
+        revoked_ids.add(issued.authorization.token_id)
+    elif scenario == "epoch_bumped":
+        epoch = 3
+    elif scenario == "credential_expired":
+        now = BASE_TIME + timedelta(minutes=10)
+    elif scenario == "snapshot_denied":
+        snapshot_result = False
+    elif scenario == "snapshot_none":
+        snapshot_result = None
+    elif scenario == "missing_auth":
+        authorization = None
+
+    result = await config.verify_active_session(authorization)
+    assert result.authorized is expected_authorized
+    assert result.close_code == expected_code
+
+
+@pytest.mark.anyio
+async def test_websocket_security_config_verify_active_session_custom_auth_expiry() -> None:
+    """Custom non-token authorization objects check expires_at when present."""
+
+    class _CustomAuth:
+        def __init__(self, expires_at: datetime) -> None:
+            self.subject_id = "user-1"
+            self.security_epoch = 0
+            self.expires_at = expires_at
+
+    now = BASE_TIME
+    config = WebSocketSecurityConfig(
+        allowed_origins=("https://app.test",),
+        clock=lambda: now,
+    )
+    valid = await config.verify_active_session(_CustomAuth(BASE_TIME + timedelta(seconds=10)))
+    assert valid.authorized is True
+
+    now = BASE_TIME + timedelta(seconds=10)
+    expired = await config.verify_active_session(_CustomAuth(BASE_TIME + timedelta(seconds=10)))
+    assert expired.authorized is False
+    assert expired.close_code == 4401

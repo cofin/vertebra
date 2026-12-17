@@ -277,9 +277,20 @@ fn response_compression_negotiation_and_threshold() {
 
 #[tokio::test]
 async fn profile_endpoint_bearer_token_guard() {
+    let disabled_endpoint = ProfileEndpoint::new(ProfileConfig {
+        enabled: false,
+        bearer_token: Some("test-token-placeholder".to_string()),
+    });
+    assert!(
+        disabled_endpoint
+            .try_handle_async("/debug/pprof/heap", &HeaderMap::new())
+            .await
+            .is_none()
+    );
+
     let endpoint = ProfileEndpoint::new(ProfileConfig {
         enabled: true,
-        bearer_token: Some("secret-token-123".to_string()),
+        bearer_token: Some("test-token-placeholder".to_string()),
     });
 
     let no_auth = HeaderMap::new();
@@ -289,17 +300,52 @@ async fn profile_endpoint_bearer_token_guard() {
         .expect("intercept pprof");
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
 
+    let denied_heap = endpoint
+        .try_handle_async("/debug/pprof/heap", &no_auth)
+        .await
+        .expect("intercept heap pprof without auth");
+    assert_eq!(denied_heap.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        denied_heap
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer realm=\"vertebra-pprof\"")
+    );
+
     let mut valid_auth = HeaderMap::new();
     valid_auth.insert(
         "authorization",
-        HeaderValue::from_static("Bearer secret-token-123"),
+        HeaderValue::from_static("Bearer test-token-placeholder"),
     );
 
     let heap_resp = endpoint
         .try_handle_async("/debug/pprof/heap", &valid_auth)
         .await
         .expect("intercept heap pprof");
-    assert_eq!(heap_resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(heap_resp.status(), StatusCode::OK);
+    assert_eq!(
+        heap_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    assert_eq!(
+        heap_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let heap_body = heap_resp.into_body().collect().await.unwrap().to_bytes();
+    let heap_json: serde_json::Value =
+        serde_json::from_slice(&heap_body).expect("heap response must be JSON");
+    assert_eq!(heap_json["status"], "ok");
+    assert!(heap_json["heap"].is_object());
+    assert!(heap_json["allocator"].is_object());
+    #[cfg(target_os = "linux")]
+    assert!(heap_json["rss_bytes"].as_u64().unwrap_or(0) > 0);
 
     let cpu_resp = endpoint
         .try_handle_async("/debug/pprof/profile?duration_ms=25", &valid_auth)

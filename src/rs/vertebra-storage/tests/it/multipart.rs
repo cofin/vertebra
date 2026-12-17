@@ -531,3 +531,244 @@ async fn test_multipart_session_failed_part_or_commit_never_commits_and_stays_ab
     assert_eq!(probes.aborts.load(Ordering::SeqCst), 2);
     assert!(!engine.exists("mp/failed-commit").await.expect("exists"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_create_only_multipart_atomic_race_and_conditional_rename() {
+    use _storage::store::{PutConditionalOptions, StorageError};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    async fn verify_create_only_race_and_rename(
+        engine: &ObjectStoreEngine,
+        local_root: Option<&std::path::Path>,
+    ) {
+        let key = "race/atomic-join.bin";
+        let mut attrs_a = HashMap::new();
+        attrs_a.insert("winner".to_string(), "a".to_string());
+        let mut attrs_b = HashMap::new();
+        attrs_b.insert("winner".to_string(), "b".to_string());
+
+        let mut session_a = engine
+            .create_multipart(
+                key,
+                PutConditionalOptions {
+                    if_not_exists: true,
+                    content_type: Some("application/x-winner-a".to_string()),
+                    attributes: attrs_a.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create session a");
+        let mut session_b = engine
+            .create_multipart(
+                key,
+                PutConditionalOptions {
+                    if_not_exists: true,
+                    content_type: Some("application/x-winner-b".to_string()),
+                    attributes: attrs_b.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create session b");
+
+        let payload_a = Bytes::from_static(b"payload-alpha-part-1|payload-alpha-part-2");
+        let payload_b = Bytes::from_static(b"payload-bravo-part-1|payload-bravo-part-2-extra");
+        session_a
+            .write_chunk(payload_a.slice(..21))
+            .await
+            .expect("write a1");
+        session_a
+            .write_chunk(payload_a.slice(21..))
+            .await
+            .expect("write a2");
+        session_b
+            .write_chunk(payload_b.slice(..21))
+            .await
+            .expect("write b1");
+        session_b
+            .write_chunk(payload_b.slice(21..))
+            .await
+            .expect("write b2");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let bar_a = Arc::clone(&barrier);
+        let bar_b = Arc::clone(&barrier);
+        let (res_a, res_b) = tokio::join!(
+            async {
+                bar_a.wait().await;
+                let res = session_a.complete_with_meta().await;
+                if res.is_err() {
+                    session_a.abort().await.expect("abort loser a");
+                }
+                res
+            },
+            async {
+                bar_b.wait().await;
+                let res = session_b.complete_with_meta().await;
+                if res.is_err() {
+                    session_b.abort().await.expect("abort loser b");
+                }
+                res
+            }
+        );
+
+        let (winner_payload, winner_ct, winner_attrs, winner_meta, loser_err) = match (res_a, res_b)
+        {
+            (Ok(meta), Err(err)) => (
+                payload_a.clone(),
+                "application/x-winner-a",
+                attrs_a.clone(),
+                meta,
+                err,
+            ),
+            (Err(err), Ok(meta)) => (
+                payload_b.clone(),
+                "application/x-winner-b",
+                attrs_b.clone(),
+                meta,
+                err,
+            ),
+            other => panic!("expected exactly one winner and one loser, got {other:?}"),
+        };
+
+        assert!(
+            loser_err.is_already_exists(),
+            "expected AlreadyExists for losing completion, got {loser_err:?}"
+        );
+        assert_eq!(engine.get(key).await.expect("get winner"), winner_payload);
+        let head = engine.head(key).await.expect("head winner");
+        assert_eq!(head.size, winner_payload.len() as u64);
+        assert_eq!(head.content_type.as_deref(), Some(winner_ct));
+        assert_eq!(head.attributes, winner_attrs);
+        assert_eq!(head.etag, winner_meta.etag);
+
+        if let Some(root) = local_root {
+            let entries: Vec<String> = std::fs::read_dir(root.join("race"))
+                .expect("read_dir race")
+                .map(|e| {
+                    e.expect("dir entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            assert_eq!(entries, vec!["atomic-join.bin".to_string()]);
+            assert!(leftover_part_files(root).is_empty());
+        }
+
+        let fast_fail = engine
+            .create_multipart(
+                key,
+                PutConditionalOptions {
+                    if_not_exists: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .err()
+            .expect("existing key must fast-fail create_multipart");
+        assert!(fast_fail.is_already_exists());
+        assert_eq!(
+            engine.get(key).await.expect("winner preserved"),
+            winner_payload
+        );
+
+        engine
+            .put("rename/src.bin", Bytes::from_static(b"src-bytes"))
+            .await
+            .expect("seed src");
+        engine
+            .put("rename/dst.bin", Bytes::from_static(b"dst-bytes"))
+            .await
+            .expect("seed dst");
+
+        let conflict = engine
+            .rename_with_options("rename/src.bin", "rename/dst.bin", true, true)
+            .await
+            .expect_err("conditional rename onto existing dst must fail");
+        assert!(
+            matches!(conflict, StorageError::AlreadyExists { .. }),
+            "expected AlreadyExists, got {conflict:?}"
+        );
+        assert_eq!(
+            engine.get("rename/src.bin").await.expect("src preserved"),
+            Bytes::from_static(b"src-bytes")
+        );
+        assert_eq!(
+            engine.get("rename/dst.bin").await.expect("dst preserved"),
+            Bytes::from_static(b"dst-bytes")
+        );
+
+        let self_conflict = engine
+            .rename_with_options("rename/src.bin", "rename/src.bin", true, true)
+            .await
+            .expect_err("conditional self-rename must fail");
+        assert!(matches!(self_conflict, StorageError::AlreadyExists { .. }));
+        assert_eq!(
+            engine
+                .get("rename/src.bin")
+                .await
+                .expect("self-rename src preserved"),
+            Bytes::from_static(b"src-bytes")
+        );
+
+        engine
+            .rename_with_options("rename/src.bin", "rename/src.bin", false, true)
+            .await
+            .expect("overwrite self-rename succeeds");
+        assert_eq!(
+            engine
+                .get("rename/src.bin")
+                .await
+                .expect("self-rename overwrite preserved"),
+            Bytes::from_static(b"src-bytes")
+        );
+    }
+
+    let mem_engine = ObjectStoreEngine::new(BackendConfig::Memory).expect("memory engine");
+    verify_create_only_race_and_rename(&mem_engine, None).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let local_engine = ObjectStoreEngine::new(BackendConfig::Local {
+        root: tmp.path().to_string_lossy().into_owned(),
+    })
+    .expect("local engine");
+    verify_create_only_race_and_rename(&local_engine, Some(tmp.path())).await;
+
+    for scheme in ["s3", "r2", "gs", "az", "http"] {
+        let store = Arc::new(CountingStore::new(std::time::Duration::ZERO));
+        let engine = ObjectStoreEngine::with_store(store, scheme);
+        assert!(!engine.supports_atomic_rename());
+        engine
+            .put("src.bin", Bytes::from_static(b"remote-src"))
+            .await
+            .expect("put remote src");
+        engine
+            .put("dst.bin", Bytes::from_static(b"remote-dst"))
+            .await
+            .expect("put remote dst");
+
+        let atomic_err = engine
+            .rename_with_options("src.bin", "dst.bin", true, true)
+            .await
+            .expect_err("atomic_only=true rejected on non-atomic scheme");
+        assert!(matches!(atomic_err, StorageError::InvalidInput(_)));
+
+        let conflict_err = engine
+            .rename_with_options("src.bin", "dst.bin", true, false)
+            .await
+            .expect_err("if_not_exists conflict on non-atomic scheme");
+        assert!(matches!(conflict_err, StorageError::AlreadyExists { .. }));
+        assert_eq!(
+            engine.get("src.bin").await.expect("remote src preserved"),
+            Bytes::from_static(b"remote-src")
+        );
+        assert_eq!(
+            engine.get("dst.bin").await.expect("remote dst preserved"),
+            Bytes::from_static(b"remote-dst")
+        );
+    }
+}

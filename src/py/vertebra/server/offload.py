@@ -1,13 +1,15 @@
 """Framework-neutral offload specs, CORS/OpenAPI evaluators, and worker offload detection."""
 
 import base64
+import contextvars
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterable, Iterable, Mapping, Sequence
 from typing import Any
 
 import msgspec
 
+from vertebra._vertebra import Response
 from vertebra.telemetry.logger import RequestLoggingOffloadSpec
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -26,6 +28,12 @@ __all__ = (
     "evaluate_cors_response_headers",
     "evaluate_openapi_cache_request",
     "is_rust_offload_active",
+    "register_middleware_stream_response",
+)
+
+_WORKER_MW_SPECIAL: contextvars.ContextVar[list[tuple[Response, Any, int]] | None] = contextvars.ContextVar(
+    "_vertebra_worker_mw_special",
+    default=None,
 )
 
 _TRUTHY_FLAGS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
@@ -402,6 +410,32 @@ def evaluate_openapi_cache_request(
     if resolved_inm is not None and _etag_matches(resolved_inm, spec.etag):
         return 304, response_headers, b""
     return 200, response_headers, spec.body
+
+
+def register_middleware_stream_response(
+    status: int,
+    headers: Sequence[tuple[str, str]],
+    chunks: Iterable[bytes] | AsyncIterable[bytes],
+    request_id: int,
+) -> Response:
+    """Register a streaming response with the active worker middleware pipeline or materialize it inline."""
+    header_list = list(headers)
+    special_slot = _WORKER_MW_SPECIAL.get()
+    if special_slot is not None:
+        sentinel = Response(status, b"", header_list, request_id)
+        special_slot.append((sentinel, (status, header_list, chunks), status))
+        return sentinel
+    if isinstance(chunks, AsyncIterable):
+        msg = "register_middleware_stream_response requires an active worker middleware slot for AsyncIterable chunks"
+        raise TypeError(msg)
+    iterator = iter(chunks)
+    close_fn = getattr(iterator, "close", None) or getattr(chunks, "close", None)
+    try:
+        body = b"".join(iterator)
+    finally:
+        if callable(close_fn):
+            close_fn()
+    return Response(status, body, header_list, request_id)
 
 
 def _decode_header_part(value: str | bytes) -> str:

@@ -1,5 +1,6 @@
 """Unit tests for unified parameter/body markers, one-shot msgspec compiler, and codegen unification."""
 
+import re
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -16,6 +17,7 @@ from vertebra.build.codegen._json_schema import resolve_parameter_node
 from vertebra.framework import Vertebra
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import Dependency, NamedDependency, TypeDependency
+from vertebra.framework.exceptions import NoRouteMatchFoundException, NotFoundException, ValidationException
 from vertebra.framework.params import (
     Body,
     BodyKwarg,
@@ -46,7 +48,19 @@ from vertebra.framework.params import (
 )
 from vertebra.framework.params._multipart import decode_multipart_body
 from vertebra.framework.params.declaration import _attach_merged_meta
+from vertebra.framework.routing.router import (
+    PathParamConverter,
+    Route,
+    Router,
+    _compile_path_extractor,
+    extract_path_params,
+    get,
+    register_path_converter,
+    unregister_path_converter,
+)
 from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.server.routing.compiled import coerce_path_param
+from vertebra.server.routing.paths import normalize_path_for_matchit
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import Empty, EmptyType, VertebraError
 
@@ -2097,3 +2111,255 @@ def test_multipart_nested_pydantic_sequence_validation_uses_bracketed_loc_key() 
         )
     assert exc_info.value.status_code == 400
     assert any(err.get("key") == "items[0].name" for err in exc_info.value.errors)
+
+
+@pytest.mark.parametrize(
+    (
+        "converter_name",
+        "registered_name",
+        "regex",
+        "parser",
+        "formatter",
+        "path_template",
+        "valid_seg",
+        "expected_val",
+        "invalid_seg",
+        "expected_reversed",
+    ),
+    [
+        pytest.param(
+            "slug",
+            "slug",
+            r"[a-z0-9]+(?:-[a-z0-9]+)*",
+            str,
+            None,
+            "/posts/{slug_id:slug}",
+            "hello-world-2",
+            "hello-world-2",
+            "Hello_World!",
+            "/posts/hello-world-2",
+            id="slug",
+        ),
+        pytest.param(
+            "ulid",
+            "ULID",
+            r"[0-9A-HJKMNP-TV-Z]{26}",
+            str.lower,
+            str.upper,
+            "/items/{item_id:ulid}",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "01arz3ndektsv4rrffq69g5fav",
+            "not-a-ulid",
+            "/items/01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            id="ulid",
+        ),
+        pytest.param(
+            "hex-int",
+            "hex-int",
+            r"[0-9a-fA-F]+",
+            lambda raw: int(raw, 16),
+            lambda val: format(val, "x"),
+            "/colors/{code:hex-int}",
+            "ff0a",
+            0xFF0A,
+            "zzzz",
+            "/colors/ff0a",
+            id="hex-int",
+        ),
+    ],
+)
+def test_custom_path_param_converter_end_to_end_and_reverse(
+    converter_name: str,
+    registered_name: str,
+    regex: str,
+    parser: Callable[[str], Any],
+    formatter: Callable[[Any], str] | None,
+    path_template: str,
+    valid_seg: str,
+    expected_val: Any,
+    invalid_seg: str,
+    expected_reversed: str,
+) -> None:
+    """Custom converters on Vertebra parse valid segments, reject regex mismatches with 404 without calling parser, and reverse URLs."""
+    parser_calls: list[str] = []
+
+    def tracked_parser(raw: str) -> Any:
+        parser_calls.append(raw)
+        return parser(raw)
+
+    param_name = path_template.split("{", 1)[1].split(":", 1)[0]
+
+    def typed_handler_factory() -> Callable[..., dict[str, Any]]:
+        if param_name == "slug_id":
+
+            @get(path_template, name="custom_item")
+            def h_slug(slug_id: str) -> dict[str, Any]:
+                return {"value": slug_id}
+
+            return h_slug
+        if param_name == "item_id":
+
+            @get(path_template, name="custom_item")
+            def h_ulid(item_id: str) -> dict[str, Any]:
+                return {"value": item_id}
+
+            return h_ulid
+
+        @get(path_template, name="custom_item")
+        def h_hex(code: int) -> dict[str, Any]:
+            return {"value": code}
+
+        return h_hex
+
+    handler = typed_handler_factory()
+    app = Vertebra()
+    registered = app.register_param_type(
+        registered_name,
+        tracked_parser,
+        regex=regex,
+        formatter=formatter,
+    )
+    assert registered.name == converter_name
+    app.register(handler)
+
+    valid_path = expected_reversed if converter_name != "ulid" else f"/items/{valid_seg}"
+    invalid_path = f"/{path_template.strip('/').split('/')[0]}/{invalid_seg}"
+
+    with SyncTestClient(app) as client:
+        ok_resp = client.get(valid_path)
+        assert ok_resp.status_code == 200
+        assert ok_resp.json() == {"value": expected_val}
+        assert parser_calls == [valid_seg]
+
+        bad_resp = client.get(invalid_path)
+        assert bad_resp.status_code == 404
+        assert parser_calls == [valid_seg]
+
+    assert app.route_reverse("custom_item", **{param_name: expected_val}) == expected_reversed
+    with pytest.raises(NoRouteMatchFoundException):
+        app.route_reverse("custom_item", **{param_name: invalid_seg})
+
+
+@pytest.mark.parametrize(
+    ("on_error", "expected_status"),
+    [
+        pytest.param("not_found", 404, id="not_found"),
+        pytest.param("validation_error", 422, id="validation_error"),
+    ],
+)
+def test_custom_path_param_converter_error_policy(
+    on_error: Any,
+    expected_status: int,
+) -> None:
+    """Custom path converters honor on_error='not_found' (404) and on_error='validation_error' (422)."""
+
+    def parse_even_hex(raw: str) -> int:
+        val = int(raw, 16)
+        if val % 2 != 0:
+            msg = "hexint must be even"
+            raise ValueError(msg)
+        return val
+
+    @get("/hex/{val:hexint}")
+    def get_hex(val: int) -> dict[str, int]:
+        return {"val": val}
+
+    app = Vertebra()
+    app.register_param_type(
+        "hexint",
+        parse_even_hex,
+        regex=r"[0-9a-fA-F]+",
+        on_error=on_error,
+    )
+    app.register(get_hex)
+
+    with SyncTestClient(app) as client:
+        assert client.get("/hex/0a").status_code == 200
+        assert client.get("/hex/0a").json() == {"val": 10}
+        assert client.get("/hex/not-hex").status_code == expected_status
+        assert client.get("/hex/0b").status_code == expected_status
+
+    extractor = _compile_path_extractor(app.routes[0].segments)
+    expected_exc: type[Exception] = NotFoundException if on_error == "not_found" else ValidationException
+    with pytest.raises(expected_exc) as exc_info:
+        extractor(_make_request(method="GET", path="/hex/0b"))
+    assert getattr(exc_info.value, "status_code", None) == expected_status
+
+
+def test_custom_path_param_router_and_global_registration() -> None:
+    """Router.register_param_type and global register_path_converter work across Router, extractors, and compiled coercion."""
+
+    @get("/records/{slug_val:slug}")
+    def router_handler(slug_val: str) -> dict[str, str]:
+        return {"slug": slug_val}
+
+    router = Router("/api")
+    router.register_param_type("slug", str.lower, regex=r"[a-zA-Z0-9-]+")
+    router.register(router_handler)
+    assert router.routes[0].reverse(slug_val="Hello-1") == "/api/records/Hello-1"
+
+    app = Vertebra(route_handlers=[router])
+    with SyncTestClient(app) as client:
+        resp = client.get("/api/records/Hello-1")
+        assert resp.status_code == 200
+        assert resp.json() == {"slug": "hello-1"}
+        assert client.get("/api/records/bad_slug!").status_code == 404
+
+    try:
+        register_path_converter("hexint", lambda raw: int(raw, 16), regex=r"[0-9a-fA-F]+")
+        assert extract_path_params("/items/{id:hexint}", "/items/1f") == {"id": 31}
+        assert coerce_path_param("1f", "hexint") == 31
+        with pytest.raises(ValueError):
+            coerce_path_param("nope", "hexint")
+    finally:
+        unregister_path_converter("hexint")
+
+    custom_map = {"hex-int": PathParamConverter(name="hex-int", parser=lambda raw: int(raw, 16), regex=r"[0-9a-fA-F]+")}
+    assert coerce_path_param("2a", "hex-int", converters=custom_map) == 42
+    assert normalize_path_for_matchit("/items/{id:hex-int}") == "/items/{id}"
+
+
+@pytest.mark.parametrize(
+    ("bad_template", "registration_only"),
+    [
+        pytest.param("/items/{id:unknown}", True, id="unregistered_tag"),
+        pytest.param("/items/{id:}", False, id="empty_converter_tag"),
+        pytest.param("/items/{id:bad type}", False, id="whitespace_in_converter_tag"),
+        pytest.param("/items/{id:bad!type}", False, id="punctuation_in_converter_tag"),
+    ],
+)
+def test_unknown_and_malformed_path_converter_errors(
+    bad_template: str,
+    registration_only: bool,
+) -> None:
+    """Malformed converter syntax fails eagerly while unregistered valid identifiers fail on registration or compilation."""
+    if not registration_only:
+        with pytest.raises(ValueError):
+            Route(method="GET", path=bad_template, handler=lambda: None)
+        return
+
+    @get(bad_template)
+    def deferred_handler(id: str) -> str:
+        return id
+
+    deferred_route = cast("Any", deferred_handler).__vertebra_routes__[0]
+    router = Router("/v1")
+    with pytest.raises(ValueError, match="unsupported param type: unknown"):
+        router.register(deferred_handler)
+
+    with pytest.raises(ValueError, match="unsupported param type: unknown"):
+        router.add_route(deferred_route)
+
+    app = Vertebra()
+    with pytest.raises(ValueError, match="unsupported param type: unknown"):
+        app.register(deferred_handler)
+
+    with pytest.raises(ValueError, match="unsupported param type: unknown"):
+        _compile_path_extractor(deferred_route.segments)
+
+
+def test_custom_path_converter_rejects_invalid_regex_eagerly() -> None:
+    """Registering a converter with an invalid regex pattern raises re.error immediately."""
+    app = Vertebra()
+    with pytest.raises(re.error):
+        app.register_param_type("broken", str, regex="[unclosed")

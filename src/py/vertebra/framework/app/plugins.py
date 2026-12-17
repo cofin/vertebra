@@ -266,7 +266,8 @@ def register_plugin(app: "Vertebra", target: Any) -> None:
         plugin for plugin in app._plugins.receive_route if id(plugin) not in existing_plugin_ids
     ]
     if newly_added_receive_route:
-        for existing_route in (*app._routes, *app._websocket_routes):
+        collected_routes = _collect_app_and_mounted_routes(app)
+        for existing_route in collected_routes:
             for plugin in newly_added_receive_route:
                 plugin.receive_route(existing_route)
 
@@ -281,19 +282,35 @@ def register_plugin(app: "Vertebra", target: Any) -> None:
 
 
 def run_dynamic_plugin_init(app_config: AppConfig, *, seen: set[int]) -> AppConfig:
-    """Run ``on_app_init`` on every uninitialized ``InitPluginProtocol`` including appended children."""
+    """Run ``on_app_init`` on every uninitialized ``InitPluginProtocol`` in deterministic registration order."""
     while True:
-        initialized_any = False
-        for plugin in list(app_config.plugins):
-            plugin_id = id(plugin)
-            if plugin_id in seen:
-                continue
-            seen.add(plugin_id)
-            if isinstance(plugin, InitPluginProtocol):
-                updated: Any = plugin.on_app_init(app_config)
-                if isinstance(updated, AppConfig):
-                    app_config = updated
-                initialized_any = True
-        if not initialized_any:
+        next_plugin = next((plugin for plugin in app_config.plugins if id(plugin) not in seen), None)
+        if next_plugin is None:
             break
+        seen.add(id(next_plugin))
+        if isinstance(next_plugin, InitPluginProtocol):
+            updated: Any = next_plugin.on_app_init(app_config)
+            if isinstance(updated, AppConfig):
+                app_config = updated
     return app_config
+
+
+def _collect_app_and_mounted_routes(app: "Vertebra") -> list[Any]:
+    """Collect HTTP and WebSocket routes in registration order across ``app`` and mounted ``Vertebra`` sub-apps."""
+    app_cls = type(app)
+    routes: list[Any] = []
+    visited: set[int] = set()
+
+    def _visit(target: Any) -> None:
+        obj_id = id(target)
+        if obj_id in visited:
+            return
+        visited.add(obj_id)
+        routes.extend(target._routes)
+        routes.extend(target._websocket_routes)
+        for _prefix, mounted_app, _protocol in target._mounts:
+            if isinstance(mounted_app, app_cls):
+                _visit(mounted_app)
+
+    _visit(app)
+    return routes

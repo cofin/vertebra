@@ -8,13 +8,21 @@ from typing import Any
 import click
 import pytest
 
+from vertebra import get
 from vertebra._vertebra import (
     STREAM_FLAG_ERROR,
     STREAM_FLAG_FINAL,
     STREAM_FLAG_HEADERS_SENT,
     STREAM_FLAG_STREAMING,
+    Request,
+    Response,
 )
 from vertebra.cli.launch import ServerLaunchEnv, server_options
+from vertebra.framework.app import Vertebra
+from vertebra.framework.middleware.pipeline import NextHandler
+from vertebra.server.dispatch.batch import _compile_worker_middleware_pipeline, _run_worker_middleware_request
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
+from vertebra.server.dispatch.handlers import compile_handler_table
 from vertebra.server.responses import streaming as streaming_mod
 
 
@@ -184,3 +192,45 @@ async def test_stream_async_iterable_cancel_closes_generator_and_respects_peer_c
     has_final = any((f & STREAM_FLAG_FINAL) != 0 for f in frames)
     assert has_error is expect_error_frame
     assert not has_final
+
+
+@pytest.mark.anyio
+async def test_cancelled_middleware_wrapped_stream_closes_async_generator() -> None:
+    """Cancelling an in-flight middleware request before stream flush closes its underlying async generator."""
+    entered_mw = asyncio.Event()
+    closed_called = asyncio.Event()
+
+    @get("/slow-stream")
+    async def slow_stream() -> AsyncIterator[bytes]:
+        async def _gen() -> AsyncIterator[bytes]:
+            try:
+                yield b"first"
+                await asyncio.sleep(10.0)
+            finally:
+                closed_called.set()
+
+        gen = _gen()
+        await anext(gen)
+        return gen
+
+    app = Vertebra(route_handlers=[slow_stream])
+    compiled = compile_handler_table(app._handlers)
+    hid = next(iter(compiled))
+
+    async def holding_mw(request: Request, call_next: NextHandler) -> Response:
+        resp = await call_next(request)
+        entered_mw.set()
+        await asyncio.sleep(10.0)
+        return resp
+
+    pipeline = _compile_worker_middleware_pipeline([holding_mw], compiled, ExceptionDispatchContext(), None)
+    req = Request.from_parts("GET", "/slow-stream", handler_id=hid, request_id=913)
+    task = asyncio.create_task(
+        _run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), lambda _: None)
+    )
+    await asyncio.wait_for(entered_mw.wait(), timeout=2.0)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2.0)
+
+    assert closed_called.is_set()

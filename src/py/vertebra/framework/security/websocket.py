@@ -235,6 +235,60 @@ class WebSocketSecurityConfig(msgspec.Struct, frozen=True, kw_only=True):
             route_name=route_name,
         )
 
+    async def verify_active_session(
+        self,
+        authorization: Any,
+        *,
+        now: datetime | None = None,
+    ) -> WebSocketHandshakeResult:
+        """Re-verify an active WebSocket session's expiration, epoch, revocation, and snapshot."""
+        codes = self.close_codes
+        if authorization is None:
+            return WebSocketHandshakeResult(
+                authorized=False,
+                close_code=codes.unauthenticated,
+                reason="WebSocket authorization is missing",
+            )
+        current = _aware_utc(now if now is not None else (self.clock() if self.clock is not None else _utc_now()))
+        credential_expiry = getattr(authorization, "credential_expires_at", None)
+        if credential_expiry is not None and _is_timestamp_expired(credential_expiry, current):
+            return WebSocketHandshakeResult(
+                authorized=False,
+                close_code=codes.unauthenticated,
+                reason="WebSocket credential has expired",
+            )
+        if not isinstance(authorization, WebSocketConnectAuthorization):
+            token_expiry = getattr(authorization, "expires_at", None)
+            if token_expiry is not None and _is_timestamp_expired(token_expiry, current):
+                return WebSocketHandshakeResult(
+                    authorized=False,
+                    close_code=codes.unauthenticated,
+                    reason="WebSocket authorization has expired",
+                )
+        failure = await _verify_epoch_and_revocation(self, authorization)
+        if failure is not None:
+            return failure
+        if self.snapshot_refresher is not None:
+            try:
+                refreshed = await _refresh_snapshot(self, authorization)
+            except WebSocketConnectTokenUnavailableError:
+                return WebSocketHandshakeResult(
+                    authorized=False,
+                    close_code=codes.verification_unavailable,
+                    reason="WebSocket session verification is unavailable",
+                )
+            if isinstance(refreshed, WebSocketHandshakeResult):
+                return refreshed
+            if refreshed is False:
+                return WebSocketHandshakeResult(
+                    authorized=False,
+                    close_code=codes.unauthorized,
+                    reason="WebSocket session authorization denied",
+                )
+            if isinstance(refreshed, WebSocketConnectAuthorization):
+                return WebSocketHandshakeResult(authorized=True, authorization=refreshed)
+        return WebSocketHandshakeResult(authorized=True, authorization=authorization)
+
 
 class MemoryWebSocketConnectTokenStore:
     """Thread-safe in-memory digest-only store with atomic single-use consumption and TTL pruning."""
@@ -444,36 +498,9 @@ class WebSocketConnectTokenService:
                 close_code=codes.unauthenticated,
                 reason="WebSocket credential has expired",
             )
-        if self._config.current_security_epoch is not None:
-            try:
-                current_epoch = await self._lookup_security_epoch(authorization.subject_id)
-            except WebSocketConnectTokenUnavailableError:
-                return WebSocketHandshakeResult(
-                    authorized=False,
-                    close_code=codes.verification_unavailable,
-                    reason="WebSocket security epoch verification is unavailable",
-                )
-            if current_epoch is None or current_epoch != authorization.security_epoch:
-                return WebSocketHandshakeResult(
-                    authorized=False,
-                    close_code=codes.unauthenticated,
-                    reason="WebSocket security epoch mismatch",
-                )
-        if self._config.revocation_source is not None:
-            try:
-                revoked = await self._check_revoked(authorization)
-            except WebSocketConnectTokenUnavailableError:
-                return WebSocketHandshakeResult(
-                    authorized=False,
-                    close_code=codes.verification_unavailable,
-                    reason="WebSocket revocation verification is unavailable",
-                )
-            if revoked:
-                return WebSocketHandshakeResult(
-                    authorized=False,
-                    close_code=codes.unauthenticated,
-                    reason="WebSocket authorization has been revoked",
-                )
+        failure = await _verify_epoch_and_revocation(self._config, authorization)
+        if failure is not None:
+            return failure
         if authorization.route_name != route_name:
             return WebSocketHandshakeResult(
                 authorized=False,
@@ -522,35 +549,10 @@ class WebSocketConnectTokenService:
             raise WebSocketConnectTokenUnavailableError(msg) from exc
 
     async def _lookup_security_epoch(self, subject_id: str) -> int | None:
-        epoch_fn = self._config.current_security_epoch
-        if epoch_fn is None:
-            return None
-        try:
-            result = epoch_fn(subject_id)
-            if inspect.isawaitable(result):
-                result = await result
-        except Exception as exc:
-            msg = "WebSocket security epoch lookup failure"
-            raise WebSocketConnectTokenUnavailableError(msg) from exc
-        if result is None:
-            return None
-        if result.__class__ is not int or result < 0:
-            msg = "WebSocket security epoch lookup returned invalid value"
-            raise WebSocketConnectTokenUnavailableError(msg)
-        return result
+        return await _lookup_security_epoch(self._config, subject_id)
 
     async def _check_revoked(self, authorization: WebSocketConnectAuthorization) -> bool:
-        revocation_fn = self._config.revocation_source
-        if revocation_fn is None:
-            return False
-        try:
-            result = revocation_fn(authorization)
-            if inspect.isawaitable(result):
-                result = await result
-        except Exception as exc:
-            msg = "WebSocket revocation source failure"
-            raise WebSocketConnectTokenUnavailableError(msg) from exc
-        return bool(result)
+        return await _check_revoked(self._config, authorization)
 
 
 class WebSocketConnectTokenIssuer:
@@ -780,6 +782,113 @@ _BASE64URL_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstu
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def _is_timestamp_expired(value: Any, current: datetime) -> bool:
+    if isinstance(value, datetime):
+        return _aware_utc(value) <= current
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return float(value) <= current.timestamp()
+    return True
+
+
+async def _lookup_security_epoch(config: WebSocketSecurityConfig, subject_id: str) -> int | None:
+    epoch_fn = config.current_security_epoch
+    if epoch_fn is None:
+        return None
+    try:
+        result = epoch_fn(subject_id)
+        if inspect.isawaitable(result):
+            result = await result
+    except Exception as exc:
+        msg = "WebSocket security epoch lookup failure"
+        raise WebSocketConnectTokenUnavailableError(msg) from exc
+    if result is None:
+        return None
+    if result.__class__ is not int or result < 0:
+        msg = "WebSocket security epoch lookup returned invalid value"
+        raise WebSocketConnectTokenUnavailableError(msg)
+    return result
+
+
+async def _check_revoked(config: WebSocketSecurityConfig, authorization: Any) -> bool:
+    revocation_fn = config.revocation_source
+    if revocation_fn is None:
+        return False
+    try:
+        result = revocation_fn(authorization)
+        if inspect.isawaitable(result):
+            result = await result
+    except Exception as exc:
+        msg = "WebSocket revocation source failure"
+        raise WebSocketConnectTokenUnavailableError(msg) from exc
+    return bool(result)
+
+
+async def _refresh_snapshot(config: WebSocketSecurityConfig, authorization: Any) -> Any:
+    refresher = config.snapshot_refresher
+    if refresher is None:
+        return None
+    try:
+        result = refresher(authorization)
+        if inspect.isawaitable(result):
+            result = await result
+    except Exception as exc:
+        msg = "WebSocket snapshot refresh failure"
+        raise WebSocketConnectTokenUnavailableError(msg) from exc
+    return result
+
+
+async def _verify_epoch_and_revocation(
+    config: WebSocketSecurityConfig,
+    authorization: Any,
+) -> WebSocketHandshakeResult | None:
+    codes = config.close_codes
+    if config.current_security_epoch is not None:
+        subject_id = getattr(authorization, "subject_id", None)
+        auth_epoch = getattr(authorization, "security_epoch", None)
+        if (
+            not isinstance(subject_id, str)
+            or not subject_id
+            or auth_epoch is None
+            or auth_epoch.__class__ is not int
+            or auth_epoch < 0
+        ):
+            return WebSocketHandshakeResult(
+                authorized=False,
+                close_code=codes.unauthenticated,
+                reason="WebSocket security epoch mismatch",
+            )
+        try:
+            current_epoch = await _lookup_security_epoch(config, subject_id)
+        except WebSocketConnectTokenUnavailableError:
+            return WebSocketHandshakeResult(
+                authorized=False,
+                close_code=codes.verification_unavailable,
+                reason="WebSocket security epoch verification is unavailable",
+            )
+        if current_epoch is None or current_epoch != auth_epoch:
+            return WebSocketHandshakeResult(
+                authorized=False,
+                close_code=codes.unauthenticated,
+                reason="WebSocket security epoch mismatch",
+            )
+    if config.revocation_source is not None:
+        try:
+            revoked = await _check_revoked(config, authorization)
+        except WebSocketConnectTokenUnavailableError:
+            return WebSocketHandshakeResult(
+                authorized=False,
+                close_code=codes.verification_unavailable,
+                reason="WebSocket revocation verification is unavailable",
+            )
+        if revoked:
+            return WebSocketHandshakeResult(
+                authorized=False,
+                close_code=codes.unauthenticated,
+                reason="WebSocket authorization has been revoked",
+            )
+    return None
 
 
 def _aware_utc(value: datetime) -> datetime:

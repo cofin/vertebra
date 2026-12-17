@@ -12,6 +12,7 @@ from vertebra.framework.security import (
     CsrfConfig,
     CsrfMiddleware,
     IapConfig,
+    MemoryRateLimitStore,
     RateLimitConfig,
     RequestPathAudience,
     SecurityConfig,
@@ -314,3 +315,36 @@ def test_token_route_config_rejects_invalid_paths(kwargs: dict[str, Any]) -> Non
     """TokenRouteConfig rejects relative, whitespace, control-character, and colliding endpoint paths."""
     with pytest.raises(ImproperConfigurationError, match="TokenRouteConfig"):
         TokenRouteConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("store_url", "store_key_prefix"),
+    [
+        pytest.param("shm://default", "vertebra:rate_limit", id="shm-default"),
+        pytest.param("memory://", "svc:rate_limit", id="memory-custom-prefix"),
+        pytest.param("redis://127.0.0.1:6379/0", "edge:rl", id="redis-url"),
+    ],
+)
+def test_rate_limit_config_accepts_store_url_and_prefix(store_url: str, store_key_prefix: str) -> None:
+    """RateLimitConfig accepts valid cache store_url and store_key_prefix values."""
+    cfg = RateLimitConfig(store_url=store_url, store_key_prefix=store_key_prefix)
+    assert cfg.store is None
+    assert cfg.store_url == store_url
+    assert cfg.store_key_prefix == store_key_prefix
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"store": MemoryRateLimitStore(), "store_url": "shm://default"}, id="both-store-and-store-url"),
+        pytest.param({"store_url": ""}, id="empty-store-url"),
+        pytest.param({"store_url": "   \t\n"}, id="whitespace-store-url"),
+        pytest.param({"store_key_prefix": ""}, id="empty-store-key-prefix"),
+        pytest.param({"store_key_prefix": "   "}, id="whitespace-store-key-prefix"),
+        pytest.param({"store_key_prefix": ":::"}, id="colon-only-store-key-prefix"),
+    ],
+)
+def test_rate_limit_config_rejects_conflicting_or_blank_store_settings(kwargs: dict[str, Any]) -> None:
+    """RateLimitConfig rejects setting both store and store_url or blank store_url/store_key_prefix."""
+    with pytest.raises(ImproperConfigurationError):
+        RateLimitConfig(**kwargs)

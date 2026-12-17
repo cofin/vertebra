@@ -12,6 +12,7 @@ import sysconfig
 import textwrap
 import threading
 import time
+import tracemalloc
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -977,3 +978,67 @@ def test_wait_or_force_stop_escalates_from_sigint_to_sigkill(on_sigint: str, lif
 
     assert _wait_or_force_stop(proc, 0.5, force_timeout_s=0.5) == expected
     proc.stdout.close()
+
+
+@pytest.mark.parametrize(
+    ("path", "query", "pre_start", "enable_heap_capture", "expect_active", "max_entries"),
+    [
+        ("/debug/pprof/heap", "", False, False, False, 0),
+        ("/debug/pprof/heap?capture=1&top_n=3", "", False, False, True, 3),
+        ("/debug/pprof/heap", "capture=true&limit=4", False, False, True, 4),
+        ("/debug/pprof/heap", "top_n=5", True, False, True, 5),
+        ("/debug/pprof/heap", "top_n=invalid", False, True, True, 20),
+    ],
+    ids=["inactive-default", "query-inline-capture", "query-arg-capture", "already-tracing", "registry-enabled"],
+)
+def test_zpages_heap_payload_tracemalloc_opt_in_and_zero_overhead(
+    path: str,
+    query: str,
+    pre_start: bool,
+    enable_heap_capture: bool,
+    expect_active: bool,
+    max_entries: int,
+) -> None:
+    """Verify /debug/pprof/heap keeps tracemalloc off by default and captures bounded snapshots when enabled."""
+    was_tracing = tracemalloc.is_tracing()
+    if was_tracing:
+        tracemalloc.stop()
+    try:
+        if pre_start:
+            tracemalloc.start()
+        zpages = ZPagesRegistry("heap-test", enable_heap_capture=enable_heap_capture)
+        allocations = [bytearray(4096) for _ in range(16)]
+        status, raw = zpages.handle_zpage(path, query=query) if query else zpages.handle_zpage(path)
+        assert status == 200
+        payload = decode_json(raw)
+        assert payload["status"] == "ok"
+        assert payload["service"] == "heap-test"
+        assert payload["tracemalloc_active"] is expect_active
+        assert isinstance(payload["gc_count"], list)
+        assert len(payload["gc_count"]) == 3
+        assert isinstance(payload["allocated_blocks"], int)
+        assert payload["allocated_blocks"] > 0
+        assert len(allocations) == 16
+
+        if expect_active:
+            assert tracemalloc.is_tracing() is True
+            assert isinstance(payload["current_bytes"], int)
+            assert isinstance(payload["peak_bytes"], int)
+            assert payload["peak_bytes"] >= payload["current_bytes"] >= 0
+            top = payload["top_allocations"]
+            assert isinstance(top, list)
+            assert len(top) <= max_entries
+            for entry in top:
+                assert isinstance(entry["size_bytes"], int)
+                assert isinstance(entry["count"], int)
+                assert isinstance(entry["traceback"], list)
+        else:
+            assert tracemalloc.is_tracing() is False
+            assert payload["current_bytes"] is None
+            assert payload["peak_bytes"] is None
+            assert payload["top_allocations"] == []
+    finally:
+        if tracemalloc.is_tracing() and not was_tracing:
+            tracemalloc.stop()
+        elif was_tracing and not tracemalloc.is_tracing():
+            tracemalloc.start()

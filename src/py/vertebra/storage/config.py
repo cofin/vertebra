@@ -1,5 +1,6 @@
 """Object storage backend configuration and metadata value structs."""
 
+import math
 import os
 from collections.abc import Buffer, Sequence
 from datetime import datetime
@@ -68,6 +69,53 @@ def _normalize_tls_profile(
     return "compatible"
 
 
+def _validate_timeout_seconds(cls_name: str, field_name: str, value: object) -> float | None:
+    """Validate an optional positive finite timeout duration in seconds."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        msg = f"{cls_name}.{field_name} must be a positive finite number of seconds, got {value!r}"
+        raise ImproperConfigurationError(msg)
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        msg = f"{cls_name}.{field_name} must be a positive finite number of seconds, got {value!r}"
+        raise ImproperConfigurationError(msg)
+    return numeric
+
+
+def _normalize_timeouts(
+    cfg: msgspec.Struct,
+    *,
+    request_timeout_seconds: object,
+    connect_timeout_seconds: object,
+) -> None:
+    """Validate and normalize timeout fields on a remote storage configuration."""
+    cls_name = type(cfg).__name__
+    msgspec.structs.force_setattr(
+        cfg,
+        "request_timeout_seconds",
+        _validate_timeout_seconds(cls_name, "request_timeout_seconds", request_timeout_seconds),
+    )
+    msgspec.structs.force_setattr(
+        cfg,
+        "connect_timeout_seconds",
+        _validate_timeout_seconds(cls_name, "connect_timeout_seconds", connect_timeout_seconds),
+    )
+
+
+def _apply_timeout_options(
+    opts: dict[str, str],
+    *,
+    request_timeout_seconds: float | None,
+    connect_timeout_seconds: float | None,
+) -> None:
+    """Emit configured timeout options into a store option dictionary."""
+    if request_timeout_seconds is not None:
+        opts["request_timeout_seconds"] = str(request_timeout_seconds)
+    if connect_timeout_seconds is not None:
+        opts["connect_timeout_seconds"] = str(connect_timeout_seconds)
+
+
 class LocalConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Configuration for local filesystem object storage."""
 
@@ -105,9 +153,13 @@ class S3Config(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """When True, permit unencrypted `http://` endpoints for local emulators."""
     tls_profile: Literal["compatible", "strict"] = "compatible"
     """TLS profile for outbound HTTPS storage connections (`"compatible"` or `"strict"`)."""
+    request_timeout_seconds: float | None = None
+    """Optional total HTTP request timeout in seconds (defaults to 300s in the native engine when None)."""
+    connect_timeout_seconds: float | None = None
+    """Optional TCP/TLS connect timeout in seconds (defaults to 10s in the native engine when None)."""
 
     def __post_init__(self) -> None:
-        """Validate and normalize `tls_profile`."""
+        """Validate and normalize `tls_profile` and timeout fields."""
         msgspec.structs.force_setattr(
             self,
             "tls_profile",
@@ -117,6 +169,11 @@ class S3Config(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 allow_http=self.allow_http,
                 endpoint=self.endpoint,
             ),
+        )
+        _normalize_timeouts(
+            self,
+            request_timeout_seconds=self.request_timeout_seconds,
+            connect_timeout_seconds=self.connect_timeout_seconds,
         )
 
     def to_url_and_options(self) -> tuple[str, dict[str, str]]:
@@ -134,6 +191,11 @@ class S3Config(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             opts["virtual_hosted_style"] = "true"
         if self.allow_http:
             opts["allow_http"] = "true"
+        _apply_timeout_options(
+            opts,
+            request_timeout_seconds=self.request_timeout_seconds,
+            connect_timeout_seconds=self.connect_timeout_seconds,
+        )
         return f"s3://{self.bucket}", opts
 
 
@@ -170,9 +232,13 @@ class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional Cloud KMS key resource name for customer-managed encryption (CMEK) on GCS writes."""
     tls_profile: Literal["compatible", "strict"] = "compatible"
     """TLS profile for outbound HTTPS storage connections (`"compatible"` or `"strict"`)."""
+    request_timeout_seconds: float | None = None
+    """Optional total HTTP request timeout in seconds (defaults to 300s in the native engine when None)."""
+    connect_timeout_seconds: float | None = None
+    """Optional TCP/TLS connect timeout in seconds (defaults to 10s in the native engine when None)."""
 
     def __post_init__(self) -> None:
-        """Validate and normalize `tls_profile`."""
+        """Validate and normalize `tls_profile` and timeout fields."""
         msgspec.structs.force_setattr(
             self,
             "tls_profile",
@@ -182,6 +248,11 @@ class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 allow_http=self.allow_http,
                 endpoint=self.endpoint,
             ),
+        )
+        _normalize_timeouts(
+            self,
+            request_timeout_seconds=self.request_timeout_seconds,
+            connect_timeout_seconds=self.connect_timeout_seconds,
         )
 
     def to_url_and_options(self) -> tuple[str, dict[str, str]]:
@@ -237,6 +308,11 @@ class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         )
         if self.skip_signature or (bool(emulator_host) and self.endpoint is None and not has_explicit_auth):
             opts["skip_signature"] = "true"
+        _apply_timeout_options(
+            opts,
+            request_timeout_seconds=self.request_timeout_seconds,
+            connect_timeout_seconds=self.connect_timeout_seconds,
+        )
 
         return f"gs://{self.bucket}", opts
 
@@ -423,9 +499,13 @@ class AzureConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """When True, connect to the local Azurite emulator endpoint."""
     tls_profile: Literal["compatible", "strict"] = "compatible"
     """TLS profile for outbound HTTPS storage connections (`"compatible"` or `"strict"`)."""
+    request_timeout_seconds: float | None = None
+    """Optional total HTTP request timeout in seconds (defaults to 300s in the native engine when None)."""
+    connect_timeout_seconds: float | None = None
+    """Optional TCP/TLS connect timeout in seconds (defaults to 10s in the native engine when None)."""
 
     def __post_init__(self) -> None:
-        """Validate and normalize `tls_profile`."""
+        """Validate and normalize `tls_profile` and timeout fields."""
         effective_endpoint = (
             self.endpoint
             if self.endpoint is not None
@@ -439,6 +519,11 @@ class AzureConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 self.tls_profile,
                 endpoint=effective_endpoint,
             ),
+        )
+        _normalize_timeouts(
+            self,
+            request_timeout_seconds=self.request_timeout_seconds,
+            connect_timeout_seconds=self.connect_timeout_seconds,
         )
 
     def to_url_and_options(self) -> tuple[str, dict[str, str]]:
@@ -458,6 +543,11 @@ class AzureConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             opts["endpoint"] = self.endpoint
         elif self.use_emulator:
             opts["endpoint"] = f"http://127.0.0.1:4577/{self.account}"
+        _apply_timeout_options(
+            opts,
+            request_timeout_seconds=self.request_timeout_seconds,
+            connect_timeout_seconds=self.connect_timeout_seconds,
+        )
         return f"az://{self.container}", opts
 
 
@@ -488,9 +578,13 @@ class OCIConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional custom OCI Object Storage REST v2 endpoint URL."""
     tls_profile: Literal["compatible", "strict"] = "compatible"
     """TLS profile for outbound HTTPS storage connections (`"compatible"` or `"strict"`)."""
+    request_timeout_seconds: float | None = None
+    """Optional total HTTP request timeout in seconds (defaults to 300s in the native engine when None)."""
+    connect_timeout_seconds: float | None = None
+    """Optional TCP/TLS connect timeout in seconds (defaults to 10s in the native engine when None)."""
 
     def __post_init__(self) -> None:
-        """Validate and normalize `tls_profile`."""
+        """Validate and normalize `tls_profile` and timeout fields."""
         msgspec.structs.force_setattr(
             self,
             "tls_profile",
@@ -499,6 +593,11 @@ class OCIConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 self.tls_profile,
                 endpoint=self.endpoint,
             ),
+        )
+        _normalize_timeouts(
+            self,
+            request_timeout_seconds=self.request_timeout_seconds,
+            connect_timeout_seconds=self.connect_timeout_seconds,
         )
 
     def to_url_and_options(self) -> tuple[str, dict[str, str]]:
@@ -525,6 +624,11 @@ class OCIConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             opts["par_url_prefix"] = self.par_url_prefix
         if self.endpoint:
             opts["endpoint"] = self.endpoint
+        _apply_timeout_options(
+            opts,
+            request_timeout_seconds=self.request_timeout_seconds,
+            connect_timeout_seconds=self.connect_timeout_seconds,
+        )
         return f"oci://{self.bucket}@{self.namespace}", opts
 
 
@@ -555,9 +659,13 @@ class R2Config(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """When True, permit unencrypted `http://` connections for local testing."""
     tls_profile: Literal["compatible", "strict"] = "compatible"
     """TLS profile for outbound HTTPS storage connections (`"compatible"` or `"strict"`)."""
+    request_timeout_seconds: float | None = None
+    """Optional total HTTP request timeout in seconds (defaults to 300s in the native engine when None)."""
+    connect_timeout_seconds: float | None = None
+    """Optional TCP/TLS connect timeout in seconds (defaults to 10s in the native engine when None)."""
 
     def __post_init__(self) -> None:
-        """Validate and normalize `tls_profile`."""
+        """Validate and normalize `tls_profile` and timeout fields."""
         msgspec.structs.force_setattr(
             self,
             "tls_profile",
@@ -567,6 +675,11 @@ class R2Config(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 allow_http=self.allow_http,
                 endpoint=self.endpoint,
             ),
+        )
+        _normalize_timeouts(
+            self,
+            request_timeout_seconds=self.request_timeout_seconds,
+            connect_timeout_seconds=self.connect_timeout_seconds,
         )
 
     @staticmethod
@@ -603,6 +716,11 @@ class R2Config(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             opts["custom_domain"] = self.custom_domain
         if self.allow_http:
             opts["allow_http"] = "true"
+        _apply_timeout_options(
+            opts,
+            request_timeout_seconds=self.request_timeout_seconds,
+            connect_timeout_seconds=self.connect_timeout_seconds,
+        )
         return f"r2://{self.bucket}", opts
 
 
@@ -615,9 +733,13 @@ class HTTPConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Optional static HTTP headers included on every outbound storage request."""
     tls_profile: Literal["compatible", "strict"] = "compatible"
     """TLS profile for outbound HTTPS storage connections (`"compatible"` or `"strict"`)."""
+    request_timeout_seconds: float | None = None
+    """Optional total HTTP request timeout in seconds (defaults to 300s in the native engine when None)."""
+    connect_timeout_seconds: float | None = None
+    """Optional TCP/TLS connect timeout in seconds (defaults to 10s in the native engine when None)."""
 
     def __post_init__(self) -> None:
-        """Validate and normalize `tls_profile`."""
+        """Validate and normalize `tls_profile` and timeout fields."""
         msgspec.structs.force_setattr(
             self,
             "tls_profile",
@@ -626,6 +748,11 @@ class HTTPConfig(msgspec.Struct, frozen=True, kw_only=True):
                 self.tls_profile,
                 endpoint=self.url,
             ),
+        )
+        _normalize_timeouts(
+            self,
+            request_timeout_seconds=self.request_timeout_seconds,
+            connect_timeout_seconds=self.connect_timeout_seconds,
         )
 
     def to_url_and_options(self) -> tuple[str, dict[str, str]]:
@@ -636,6 +763,11 @@ class HTTPConfig(msgspec.Struct, frozen=True, kw_only=True):
         opts: dict[str, str] = {"tls_profile": self.tls_profile}
         if self.headers:
             opts["headers"] = encode_json(self.headers)
+        _apply_timeout_options(
+            opts,
+            request_timeout_seconds=self.request_timeout_seconds,
+            connect_timeout_seconds=self.connect_timeout_seconds,
+        )
         return self.url, opts
 
 

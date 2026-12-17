@@ -449,6 +449,9 @@ def _submit_background_response_sync(
     scheduler: "EventLoopPool | None" = None,
     stream_submitter: Callable[..., None] | None = None,
     on_complete: Callable[[], Any] | None = None,
+    before_send_ctx: ExceptionDispatchContext | None = None,
+    request: Request | _AsyncErrorStub | None = None,
+    on_status: Callable[[int], None] | None = None,
 ) -> None:
     """Submit a ``BackgroundResponse`` inner payload first, then execute its deferred background tasks."""
     bg_tasks = raw.iter_tasks()
@@ -460,6 +463,9 @@ def _submit_background_response_sync(
             submit,
             status_code=effective_status,
             stream_submitter=stream_submitter,
+            before_send_ctx=before_send_ctx,
+            request=request,
+            on_status=on_status,
         )
         if special_outcome is True:
             _invoke_on_complete(on_complete, scheduler=scheduler)
@@ -498,43 +504,39 @@ async def _submit_background_response_async(
         response = _materialize_background_response(raw, request_id, status_code, ctx.type_encoders)
         active_submit(await _run_before_send_async(response, resolved_target, ctx))
     elif raw.headers is None and not isinstance(raw.content, Response) and _is_potential_special_return(raw.content):
+        resolved_target = err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+        status_box = [_direct_submit_status(raw.content, effective_status)]
         special_outcome = _dispatch_special_return(
             raw.content,
             request_id,
             active_submit,
             status_code=effective_status,
             stream_submitter=stream_submitter,
+            before_send_ctx=ctx if ctx.before_send else None,
+            request=resolved_target if ctx.before_send else None,
+            on_status=lambda code: status_box.__setitem__(0, code),
         )
         if special_outcome is True:
             if ctx.before_send:
-                resolved_target = (
-                    err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
-                )
                 await _notify_direct_submit_async(
                     ctx,
                     resolved_target,
-                    _direct_submit_status(raw.content, effective_status),
+                    status_box[0],
                 )
         elif inspect.iscoroutine(special_outcome):
             try:
                 await special_outcome
             finally:
                 if ctx.before_send:
-                    resolved_target = (
-                        err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
-                    )
                     await _notify_direct_submit_async(
                         ctx,
                         resolved_target,
-                        _direct_submit_status(raw.content, effective_status),
+                        status_box[0],
                     )
         else:
             response = _materialize_background_response(raw, request_id, status_code, ctx.type_encoders)
             active_submit(response)
             if ctx.before_send:
-                resolved_target = (
-                    err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
-                )
                 await _notify_direct_submit_async(ctx, resolved_target, response.status)
     else:
         response = _materialize_background_response(raw, request_id, status_code, ctx.type_encoders)
@@ -559,6 +561,9 @@ def _submit_coerced(
     scheduler: "EventLoopPool | None" = None,
     stream_submitter: Callable[..., None] | None = None,
     on_complete: Callable[[], None] | None = None,
+    before_send_ctx: ExceptionDispatchContext | None = None,
+    request: Request | _AsyncErrorStub | None = None,
+    on_status: Callable[[int], None] | None = None,
 ) -> None:
     """Submit a handler response using raw fastpath, progressive stream frames, or Py<Response> fallback."""
     raw_type = type(raw)
@@ -599,6 +604,9 @@ def _submit_coerced(
             scheduler=scheduler,
             stream_submitter=stream_submitter,
             on_complete=on_complete,
+            before_send_ctx=before_send_ctx,
+            request=request,
+            on_status=on_status,
         )
         return
 
@@ -608,6 +616,9 @@ def _submit_coerced(
         submit,
         status_code=status_code,
         stream_submitter=stream_submitter,
+        before_send_ctx=before_send_ctx,
+        request=request,
+        on_status=on_status,
     )
     if special_outcome is True:
         _invoke_on_complete(on_complete, scheduler=scheduler)
@@ -703,29 +714,32 @@ async def _await_async_item(
                 raw.request_id = request_id
             active_submit(raw)
             return
+        resolved_special_target = (
+            (err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path))
+            if ctx.before_send
+            else None
+        )
+        status_box = [_direct_submit_status(raw, status_code)]
         special_outcome = _dispatch_special_return(
             raw,
             request_id,
             active_submit,
             status_code=status_code,
             stream_submitter=stream_submitter,
+            before_send_ctx=ctx if ctx.before_send else None,
+            request=resolved_special_target,
+            on_status=lambda code: status_box.__setitem__(0, code),
         )
         if special_outcome is True:
-            if ctx.before_send:
-                resolved_target = (
-                    err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
-                )
-                await _notify_direct_submit_async(ctx, resolved_target, _direct_submit_status(raw, status_code))
+            if ctx.before_send and resolved_special_target is not None:
+                await _notify_direct_submit_async(ctx, resolved_special_target, status_box[0])
             return
         if inspect.iscoroutine(special_outcome):
             try:
                 await special_outcome
             finally:
-                if ctx.before_send:
-                    resolved_target = (
-                        err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
-                    )
-                    await _notify_direct_submit_async(ctx, resolved_target, _direct_submit_status(raw, status_code))
+                if ctx.before_send and resolved_special_target is not None:
+                    await _notify_direct_submit_async(ctx, resolved_special_target, status_box[0])
             return
         if active_submit_raw is not None:
             encoded = (
@@ -772,6 +786,9 @@ def _dispatch_special_return(
     *,
     status_code: int = 200,
     stream_submitter: Callable[..., None] | None = None,
+    before_send_ctx: ExceptionDispatchContext | None = None,
+    request: Request | _AsyncErrorStub | None = None,
+    on_status: Callable[[int], None] | None = None,
 ) -> bool | Coroutine[Any, Any, None]:
     """Handle gRPC streams, Arrow, StreamingStorageResponse, BackgroundResponse, unary tuples, or sync/async streaming returns."""
     if _is_background_response(raw):
@@ -790,6 +807,9 @@ def _dispatch_special_return(
                 submit,
                 status_code=eff_status,
                 stream_submitter=stream_submitter,
+                before_send_ctx=before_send_ctx,
+                request=request,
+                on_status=on_status,
             )
             if inspect.iscoroutine(dispatched):
                 return _run_after_special_dispatch(dispatched, bg_tasks)
@@ -807,4 +827,13 @@ def _dispatch_special_return(
             return _run_background_tasks_async(bg_tasks)
         _run_background_tasks_sync(bg_tasks)
         return True
-    return _dispatch_stream(raw, request_id, submit, status_code=status_code, stream_submitter=stream_submitter)
+    return _dispatch_stream(
+        raw,
+        request_id,
+        submit,
+        status_code=status_code,
+        stream_submitter=stream_submitter,
+        before_send_ctx=before_send_ctx,
+        request=request,
+        on_status=on_status,
+    )

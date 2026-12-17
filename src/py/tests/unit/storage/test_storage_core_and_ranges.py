@@ -1,5 +1,6 @@
 """Unit tests for vertebra.storage core CRUD, ranges, conditional checks, and atomic rename."""
 
+import hashlib
 import os
 import sys
 import threading
@@ -29,6 +30,7 @@ from vertebra.storage import (
 )
 from vertebra.typing import (
     ImproperConfigurationError,
+    IntegrityError,
     MissingDependencyError,
     PreconditionError,
     VertebraError,
@@ -1016,3 +1018,65 @@ def test_local_store_supports_atomic_rename_and_syncs_get_file(tmp_path: Path) -
     store.get_file("dst/item.bin", str(dest))
     assert dest.read_bytes() == b"durable-bytes"
     assert not list((tmp_path / "dl").glob("*.part"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("scheme", ["memory", "file"])
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_get_range_expected_sha256_verification(
+    tmp_path: Path,
+    scheme: str,
+    asynchronous: bool,
+) -> None:
+    """Verify get_range enforces expected_sha256 across memory:// and file:// for sync and async stores."""
+    url = "memory://" if scheme == "memory" else tmp_path.as_uri()
+    payload = b"0123456789abcdefghijklmnopqrstuvwxyz"
+    offset = 5
+    length = 12
+    expected_slice = payload[offset : offset + length]
+    slice_sha256 = hashlib.sha256(expected_slice).hexdigest()
+    wrong_sha256 = "0" * 64
+    key = "ranges/slice.bin"
+
+    if asynchronous:
+        async_store = AsyncObjectStore(url)
+        await async_store.put(key, payload)
+        assert await async_store.get_range(key, offset, length) == expected_slice
+        assert await async_store.get_range(key, offset, length, expected_sha256=slice_sha256) == expected_slice
+        with pytest.raises(IntegrityError, match="sha256"):
+            await async_store.get_range(key, offset, length, expected_sha256=wrong_sha256)
+        return
+
+    sync_store = SyncObjectStore(url)
+    sync_store.put(key, payload)
+    assert sync_store.get_range(key, offset, length) == expected_slice
+    assert sync_store.get_range(key, offset, length, expected_sha256=slice_sha256) == expected_slice
+    with pytest.raises(IntegrityError, match="sha256"):
+        sync_store.get_range(key, offset, length, expected_sha256=wrong_sha256)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("scheme", ["memory", "file"])
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("bad_sha256", ["A" * 64, "abcd", f"{'0' * 63}g", ""])
+async def test_get_range_rejects_malformed_expected_sha256(
+    tmp_path: Path,
+    scheme: str,
+    asynchronous: bool,
+    bad_sha256: str,
+) -> None:
+    """Verify malformed expected_sha256 strings raise ValueError on sync and async get_range."""
+    url = "memory://" if scheme == "memory" else tmp_path.as_uri()
+    key = "ranges/slice.bin"
+
+    if asynchronous:
+        async_store = AsyncObjectStore(url)
+        await async_store.put(key, b"0123456789abcdef")
+        with pytest.raises(ValueError):
+            await async_store.get_range(key, 2, 6, expected_sha256=bad_sha256)
+        return
+
+    sync_store = SyncObjectStore(url)
+    sync_store.put(key, b"0123456789abcdef")
+    with pytest.raises(ValueError):
+        sync_store.get_range(key, 2, 6, expected_sha256=bad_sha256)

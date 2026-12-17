@@ -4,11 +4,12 @@ import functools
 import inspect
 import math
 import operator
+import re
 import types
 import typing
 import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, cast
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, Literal, cast
 from uuid import UUID
 
 import msgspec
@@ -26,6 +27,7 @@ from vertebra.framework.exceptions import (
     NoRouteMatchFoundException,
     NotFoundException,
     RouteNameCollisionError,
+    ValidationException,
 )
 from vertebra.framework.params import LayerParameters, ParameterKwarg, coerce_layer_parameters
 from vertebra.framework.routing.procedures import Procedure
@@ -35,7 +37,17 @@ from vertebra.framework.routing.response_cache import (
     validate_cache_key_builder,
 )
 from vertebra.framework.routing.websocket import WebSocket
-from vertebra.server.routing.paths import PARAM_CONVERTERS, normalize_path
+from vertebra.server.routing.paths import (
+    _GLOBAL_PATH_CONVERTERS,
+    _PARAM_TYPE_RE,
+    PARAM_CONVERTERS,
+    PathParamConverter,
+    _coerce_path_converter,
+    get_path_converter,
+    normalize_path,
+    register_path_converter,
+    unregister_path_converter,
+)
 from vertebra.server.routing.paths import make_handler_id as _make_handler_id
 from vertebra.typing import ImproperConfigurationError
 
@@ -52,6 +64,7 @@ __all__ = (
     "DependencyInput",
     "ParamSpec",
     "ParametersInput",
+    "PathParamConverter",
     "ResponseSpec",
     "ResponseStatusKey",
     "ResponsesInput",
@@ -59,12 +72,15 @@ __all__ = (
     "Router",
     "TypeEncodersInput",
     "WebSocketRouteOptions",
+    "_bind_route_path_converters",
+    "_coerce_path_converter",
     "_compile_path_extractor",
     "_make_handler_id",
     "_merge_layer_auth_opt",
     "delete",
     "extract_path_params",
     "get",
+    "get_path_converter",
     "handler_id",
     "head",
     "http_query",
@@ -75,7 +91,9 @@ __all__ = (
     "patch",
     "post",
     "put",
+    "register_path_converter",
     "route",
+    "unregister_path_converter",
     "validate_websocket_options",
     "websocket",
 )
@@ -179,13 +197,28 @@ class WebSocketRouteOptions(msgspec.Struct, frozen=True, kw_only=True):
     """Type of server messages, used by codegen and AsyncAPI."""
 
 
-class ParamSpec(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
+class _PathParamConversionError(ValueError):
+    """Internal ValueError carrying converter error-mapping policy ('not_found' vs 'validation_error')."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        on_error: Literal["not_found", "validation_error"] = "not_found",
+    ) -> None:
+        super().__init__(message)
+        self.on_error = on_error
+
+
+class ParamSpec(msgspec.Struct, frozen=True):
     """Compiled path template parameter descriptor."""
 
     name: str
     """Parameter identifier declared in the URL template."""
     param_type: str
     """Normalized converter type tag (for example ``'str'``, ``'int'``, ``'uuid'``, or ``'path'``)."""
+    converter: PathParamConverter | None = None
+    """Optional bound custom converter for non-built-in parameter types."""
 
 
 class Route(msgspec.Struct, frozen=True):
@@ -237,6 +270,8 @@ class Route(msgspec.Struct, frozen=True):
     """Response cache TTL policy (``False``, ``True``, seconds, ``CACHE_FOREVER``, or callable)."""
     cache_key_builder: Callable[[Any], str] | None = None
     """Optional per-route cache key builder overriding ``ResponseCacheConfig.key_builder``."""
+    path_converters: dict[str, PathParamConverter] = msgspec.field(default_factory=dict)
+    """Merged outer-to-inner custom path parameter converters bound to this route."""
 
     def __post_init__(self) -> None:
         """Normalize method, path, dependencies, metadata, and compile path segments if not pre-supplied."""
@@ -260,8 +295,21 @@ class Route(msgspec.Struct, frozen=True):
         if norm_method == WEBSOCKET_METHOD and norm_path.startswith(_RESERVED_WEBSOCKET_PREFIX):
             msg = f"WebSocket route path {norm_path!r} is under the reserved {_RESERVED_WEBSOCKET_PREFIX!r} prefix"
             raise ValueError(msg)
+        raw_converters: Any = self.path_converters
+        if raw_converters:
+            msgspec.structs.force_setattr(
+                self,
+                "path_converters",
+                {str(k).strip().lower(): v for k, v in raw_converters.items()},
+            )
+        elif not isinstance(raw_converters, dict):
+            msgspec.structs.force_setattr(self, "path_converters", {})
         if not self.segments and norm_path != "/":
-            msgspec.structs.force_setattr(self, "segments", _compile_path_template(norm_path))
+            msgspec.structs.force_setattr(
+                self,
+                "segments",
+                _compile_path_template(norm_path, converters=self.path_converters),
+            )
         raw_deps: Any = self.dependencies
         if raw_deps:
             msgspec.structs.force_setattr(self, "dependencies", coerce_dependencies(raw_deps))
@@ -322,6 +370,7 @@ class Route(msgspec.Struct, frozen=True):
         auth: "AuthenticationPolicy | None" = None,
         cache: CacheExpiration | None = None,
         cache_key_builder: Callable[[Any], str] | None = None,
+        path_converters: Mapping[str, PathParamConverter] | None = None,
     ) -> "Route":
         """Return a copy of this Route merging parent prefix, dependencies, guards, middleware, and metadata."""
         normalized_prefix = normalize_prefix(prefix)
@@ -352,12 +401,17 @@ class Route(msgspec.Struct, frozen=True):
         )
         resolved_cache = self.cache if cache is None else cache
         resolved_key_builder = self.cache_key_builder if cache_key_builder is None else cache_key_builder
+        merged_converters: dict[str, PathParamConverter] = (
+            {**{str(k).strip().lower(): v for k, v in path_converters.items()}, **self.path_converters}
+            if path_converters
+            else dict(self.path_converters)
+        )
 
         return Route(
             method=self.method,
             path=new_path,
             handler=handler if handler is not None else self.handler,
-            segments=_compile_path_template(new_path),
+            segments=_compile_path_template(new_path, converters=merged_converters),
             sync_to_thread=resolved_sync,
             dependencies=merged_deps,
             guards=merged_guards,
@@ -376,6 +430,7 @@ class Route(msgspec.Struct, frozen=True):
             responses=dict(self.responses),
             cache=resolved_cache,
             cache_key_builder=resolved_key_builder,
+            path_converters=merged_converters,
         )
 
     def reverse(self, **path_params: Any) -> str:
@@ -396,7 +451,7 @@ class Route(msgspec.Struct, frozen=True):
                 route_label = self.name or self.path
                 msg = f"Missing required path parameter {seg.name!r} for route {route_label!r}"
                 raise NoRouteMatchFoundException(msg)
-            parts.append(self._format_param(seg, path_params[seg.name]))
+            parts.append(self._format_param(seg, path_params[seg.name], converters=self.path_converters))
 
         result = f"/{'/'.join(parts)}" if parts else "/"
         if self.preserve_trailing_slash and self.path != "/" and self.path.endswith("/"):
@@ -404,9 +459,22 @@ class Route(msgspec.Struct, frozen=True):
         return result
 
     @classmethod
-    def _format_param(cls, spec: ParamSpec, value: Any) -> str:
+    def _format_param(
+        cls,
+        spec: ParamSpec,
+        value: Any,
+        *,
+        converters: Mapping[str, PathParamConverter] | None = None,
+    ) -> str:
         """Validate and percent-encode a single path parameter value according to its ParamSpec."""
         param_type = spec.param_type
+        custom = spec.converter
+        if custom is None and converters is not None:
+            custom = converters.get(param_type)
+        if custom is None:
+            custom = _GLOBAL_PATH_CONVERTERS.get(param_type)
+        if custom is not None:
+            return cls._format_custom_param(spec, value, custom)
         if param_type in {"int", "i64", "u64"}:
             return cls._format_int_param(spec, value)
         if param_type in {"float", "f64"}:
@@ -421,6 +489,32 @@ class Route(msgspec.Struct, frozen=True):
             return cls._format_path_param(spec, value)
         msg = f"Unsupported path parameter type {param_type!r} for {spec.name!r}"
         raise NoRouteMatchFoundException(msg)
+
+    @classmethod
+    def _format_custom_param(cls, spec: ParamSpec, value: Any, converter: PathParamConverter) -> str:
+        """Format and validate a custom-typed path parameter value."""
+        if converter.formatter is not None:
+            try:
+                raw_out: Any = converter.formatter(value)
+            except (ValueError, TypeError) as exc:
+                msg = f"Invalid {spec.param_type} path parameter {spec.name!r}: {value!r}"
+                raise NoRouteMatchFoundException(msg) from exc
+            raw = raw_out if isinstance(raw_out, str) else str(raw_out)
+        else:
+            raw = str(value)
+        decoded = cls._decode_segment_iteratively(raw)
+        if (
+            not raw
+            or raw in {".", ".."}
+            or decoded in {".", ".."}
+            or any(ch in raw or ch in decoded for ch in ("/", "\\", "\x00"))
+        ):
+            msg = f"Invalid {spec.param_type} path parameter {spec.name!r}: {value!r}"
+            raise NoRouteMatchFoundException(msg)
+        if isinstance(converter.regex, re.Pattern) and converter.regex.fullmatch(raw) is None:
+            msg = f"Invalid {spec.param_type} path parameter {spec.name!r}: {value!r}"
+            raise NoRouteMatchFoundException(msg)
+        return urllib.parse.quote(raw, safe="")
 
     @staticmethod
     def _format_int_param(spec: ParamSpec, value: Any) -> str:
@@ -760,6 +854,7 @@ class Router:
     """Group route handlers, Controllers, and sub-routers under a shared path, dependencies, and guards."""
 
     __slots__ = (
+        "_path_converters",
         "auth",
         "dependencies",
         "exception_handlers",
@@ -790,6 +885,7 @@ class Router:
         type_encoders: TypeEncodersInput = None,
         include_in_schema: bool | None = None,
         auth: "AuthenticationPolicy | None" = None,
+        path_converters: Sequence[PathParamConverter] | Mapping[str, PathParamConverter] | None = None,
     ) -> None:
         """Initialize a Router with optional path, route_handlers, dependencies, guards, middleware, and metadata."""
         self.path = normalize_prefix(path)
@@ -805,10 +901,52 @@ class Router:
         self.parameters: LayerParameters = coerce_layer_parameters(parameters)
         self.type_encoders: dict[Any, Callable[[Any], Any]] = dict(type_encoders) if type_encoders else {}
         self.include_in_schema: bool | None = include_in_schema
+        self._path_converters: dict[str, PathParamConverter] = {}
+        if isinstance(path_converters, Mapping):
+            for key, conv in path_converters.items():
+                raw_conv: Any = conv
+                if isinstance(raw_conv, PathParamConverter):
+                    self._path_converters[raw_conv.name] = raw_conv
+                else:
+                    self.register_param_type(str(key), raw_conv)
+        elif path_converters is not None:
+            for conv in path_converters:
+                self.register_param_type(conv)
         self.routes: list[Route] = []
         self.procedures: list[Procedure] = []
         for item in route_handlers:
             self.register(item)
+
+    @property
+    def path_converters(self) -> dict[str, PathParamConverter]:
+        """Shallow copy of custom path parameter converters registered on this Router."""
+        return dict(self._path_converters)
+
+    def register_param_type(
+        self,
+        name: str | PathParamConverter,
+        parser: Callable[[str], Any] | None = None,
+        *,
+        regex: str | re.Pattern[str] | None = None,
+        formatter: Callable[[Any], str] | None = None,
+        openapi_schema: Mapping[str, Any] | None = None,
+        on_error: Literal["not_found", "validation_error"] = "not_found",
+    ) -> PathParamConverter:
+        """Register a custom path parameter converter scoped to this Router."""
+        converter = _coerce_path_converter(
+            name,
+            parser,
+            regex=regex,
+            formatter=formatter,
+            openapi_schema=openapi_schema,
+            on_error=on_error,
+        )
+        self._path_converters[converter.name] = converter
+        return converter
+
+    def add_route(self, target_route: Route) -> None:
+        """Validate custom converters, bind Router layers, and append a Route to this Router."""
+        self.routes.append(self._bind_route(target_route))
 
     def register(self, target: Any) -> Any:
         """Register a Route, decorated handler, Controller (class or instance), Procedure, or nested Router."""
@@ -920,7 +1058,7 @@ class Router:
 
     def _bind_route(self, target_route: "Route") -> "Route":
         """Layer this Router's path, dependencies, guards, tags, and metadata around ``target_route``."""
-        return target_route.with_context(
+        bound = target_route.with_context(
             prefix=self.path,
             dependencies=self.dependencies,
             guards=self.guards,
@@ -931,7 +1069,9 @@ class Router:
             parameters=self.parameters,
             type_encoders=self.type_encoders,
             include_in_schema=self.include_in_schema,
+            path_converters=self._path_converters,
         )
+        return _bind_route_path_converters(bound, converters=self._path_converters)
 
     def _bind_procedure(self, proc: Procedure) -> Procedure:
         """Layer this Router's dependencies, guards, and metadata around ``proc``."""
@@ -1516,10 +1656,15 @@ def handler_id(method: str, path: str) -> int:
     return _make_handler_id(method, _normalize_path(path))
 
 
-def extract_path_params(template: str, path: str) -> dict[str, Any]:
+def extract_path_params(
+    template: str,
+    path: str,
+    *,
+    converters: Mapping[str, PathParamConverter] | None = None,
+) -> dict[str, Any]:
     """Extract and coerce params from a path based on a typed template."""
-    segments = _compile_path_template(_normalize_path(template))
-    return _extract_params_from_segments(segments, _normalize_path(path))
+    segments = _compile_path_template(_normalize_path(template), converters=converters, validate_converters=True)
+    return _extract_params_from_segments(segments, _normalize_path(path), converters=converters)
 
 
 def normalize_prefix(prefix: str) -> str:
@@ -1666,7 +1811,37 @@ def _split_path(path: str) -> list[str]:
     return [segment for segment in path.strip("/").split("/") if segment]
 
 
-def _compile_path_template(path: str) -> tuple[str | ParamSpec, ...]:
+def _bind_route_path_converters(
+    target_route: Route,
+    *,
+    converters: Mapping[str, PathParamConverter] | None = None,
+) -> Route:
+    """Validate all route path converter tags against merged registries and bind them onto ``ParamSpec`` items."""
+    merged: dict[str, PathParamConverter] = (
+        {**{str(k).strip().lower(): v for k, v in converters.items()}, **target_route.path_converters}
+        if converters
+        else dict(target_route.path_converters)
+    )
+    compiled_segments = _compile_path_template(
+        target_route.path,
+        converters=merged,
+        validate_converters=True,
+    )
+    if compiled_segments == target_route.segments and merged == target_route.path_converters:
+        return target_route
+    return msgspec.structs.replace(
+        target_route,
+        segments=compiled_segments,
+        path_converters=merged,
+    )
+
+
+def _compile_path_template(
+    path: str,
+    *,
+    converters: Mapping[str, PathParamConverter] | None = None,
+    validate_converters: bool = False,
+) -> tuple[str | ParamSpec, ...]:
     """Compile a URL path template into static segments and ParamSpec items."""
     template_segments = _split_path(path)
     compiled: list[str | ParamSpec] = []
@@ -1679,13 +1854,16 @@ def _compile_path_template(path: str) -> tuple[str | ParamSpec, ...]:
 
         name, param_type = param
         param_type = param_type.lower()
-        if param_type not in _SUPPORTED_PARAM_TYPES:
-            msg = f"unsupported param type: {param_type}"
-            raise ValueError(msg)
         if param_type == "path" and index != len(template_segments) - 1:
             msg = "path parameters must be the final segment"
             raise ValueError(msg)
-        compiled.append(ParamSpec(name=name, param_type=param_type))
+        resolved_converter = converters.get(param_type) if converters is not None else None
+        if resolved_converter is None:
+            resolved_converter = _GLOBAL_PATH_CONVERTERS.get(param_type)
+        if validate_converters and resolved_converter is None and param_type not in _SUPPORTED_PARAM_TYPES:
+            msg = f"unsupported param type: {param_type}"
+            raise ValueError(msg)
+        compiled.append(ParamSpec(name=name, param_type=param_type, converter=resolved_converter))
 
     return tuple(compiled)
 
@@ -1699,11 +1877,17 @@ def _parse_param_segment(segment: str) -> tuple[str, str] | None:
     if not inner:
         msg = "empty parameter segment"
         raise ValueError(msg)
+    if "{" in inner or "}" in inner:
+        msg = f"nested braces are not allowed in parameter segment {segment!r}"
+        raise ValueError(msg)
 
     if ":" in inner:
         name, param_type = inner.split(":", 1)
         name = name.strip()
         param_type = param_type.strip()
+        if not param_type or _PARAM_TYPE_RE.fullmatch(param_type) is None:
+            msg = f"invalid param type: {param_type!r}"
+            raise ValueError(msg)
     else:
         name, param_type = inner, "str"
 
@@ -1711,10 +1895,15 @@ def _parse_param_segment(segment: str) -> tuple[str, str] | None:
         msg = "empty parameter name"
         raise ValueError(msg)
 
-    return name, (param_type or "str")
+    return name, param_type
 
 
-def _extract_params_from_segments(segments: tuple[str | ParamSpec, ...], path: str) -> dict[str, Any]:
+def _extract_params_from_segments(
+    segments: tuple[str | ParamSpec, ...],
+    path: str,
+    *,
+    converters: Mapping[str, PathParamConverter] | None = None,
+) -> dict[str, Any]:
     """Extract and coerce typed path parameters from compiled path segments."""
     path_segments = _split_path(path)
     params: dict[str, Any] = {}
@@ -1740,7 +1929,12 @@ def _extract_params_from_segments(segments: tuple[str | ParamSpec, ...], path: s
             msg = "path does not match template"
             raise ValueError(msg)
 
-        params[segment.name] = _coerce_param(segment.param_type, path_segments[seg_index])
+        params[segment.name] = _coerce_param(
+            segment.param_type,
+            path_segments[seg_index],
+            converter=segment.converter,
+            converters=converters,
+        )
         seg_index += 1
 
     if seg_index != len(path_segments):
@@ -1757,34 +1951,67 @@ def _path_remainder(value: str) -> str:
     return value
 
 
-def _param_converter(param_type: str) -> Callable[[str], Any] | None:
-    """Return the converter `_coerce_param` applies for `param_type`, or `None` for text."""
-    if param_type in {"str", "string"}:
+def _invoke_custom_converter(converter: PathParamConverter, raw: str) -> Any:
+    """Validate optional regex via ``fullmatch`` and invoke ``converter.parser``."""
+    if isinstance(converter.regex, re.Pattern) and converter.regex.fullmatch(raw) is None:
+        msg = f"Invalid path parameter for {converter.name!r}: {raw!r}"
+        raise _PathParamConversionError(msg, on_error=converter.on_error)
+    try:
+        return converter.parser(raw)
+    except ValueError as exc:
+        msg = str(exc) or f"Invalid path parameter for {converter.name!r}: {raw!r}"
+        raise _PathParamConversionError(msg, on_error=converter.on_error) from exc
+
+
+def _param_converter(
+    param_type: str,
+    *,
+    converter: PathParamConverter | None = None,
+    converters: Mapping[str, PathParamConverter] | None = None,
+) -> Callable[[str], Any] | None:
+    """Return the converter ``_coerce_param`` applies for ``param_type``, or ``None`` for text."""
+    norm_type = param_type.lower()
+    resolved = converter
+    if resolved is None and converters is not None:
+        resolved = converters.get(norm_type)
+    if resolved is None:
+        resolved = _GLOBAL_PATH_CONVERTERS.get(norm_type)
+    if resolved is not None:
+        return functools.partial(_invoke_custom_converter, resolved)
+    if norm_type in {"str", "string"}:
         return None
-    if param_type == "path":
+    if norm_type == "path":
         return _path_remainder
-    if param_type in {"int", "i64", "u64"}:
+    if norm_type in {"int", "i64", "u64"}:
         return int
-    if param_type in {"float", "f64"}:
+    if norm_type in {"float", "f64"}:
         return float
-    if param_type == "bool":
+    if norm_type == "bool":
         return _parse_bool
-    if param_type == "uuid":
+    if norm_type == "uuid":
         return UUID
-    return functools.partial(_coerce_param, param_type)
+    msg = f"unsupported param type: {norm_type}"
+    raise ValueError(msg)
 
 
-def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> "Callable[[Request], dict[str, Any]]":
+def _compile_path_extractor(
+    segments: tuple[str | ParamSpec, ...],
+    *,
+    converters: Mapping[str, PathParamConverter] | None = None,
+) -> "Callable[[Request], dict[str, Any]]":
     """Return a per-request path parameter extractor for one compiled route template.
 
     A request from the native router carries its matched values on `Request.path_params`; the
     extractor converts those without splitting the path. Requests that lack any of the
     template's names, such as synthetic or ASGI-built requests, are parsed from `path` with
     `_extract_params_from_segments`. Both give the same values and raise `NotFoundException`
-    when a segment fails path converter coercion.
+    (or `ValidationException` with status 422 when configured) when a segment fails path
+    converter coercion.
     """
     specs = tuple(
-        (segment.name, _param_converter(segment.param_type)) for segment in segments if isinstance(segment, ParamSpec)
+        (segment.name, _param_converter(segment.param_type, converter=segment.converter, converters=converters))
+        for segment in segments
+        if isinstance(segment, ParamSpec)
     )
     all_plain_str = all(convert is None for _, convert in specs)
     if all_plain_str and len(specs) == 1:
@@ -1795,7 +2022,7 @@ def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> "Callable[
             if matched and name0 in matched:
                 return matched
             try:
-                return _extract_params_from_segments(segments, request.path)
+                return _extract_params_from_segments(segments, request.path, converters=converters)
             except ValueError as exc:
                 raise NotFoundException(detail="Not Found") from exc
 
@@ -1814,7 +2041,7 @@ def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> "Callable[
                 else:
                     return matched
             try:
-                return _extract_params_from_segments(segments, request.path)
+                return _extract_params_from_segments(segments, request.path, converters=converters)
             except ValueError as exc:
                 raise NotFoundException(detail="Not Found") from exc
 
@@ -1833,31 +2060,53 @@ def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> "Callable[
                 else:
                     try:
                         params[name] = convert(raw)
+                    except _PathParamConversionError as exc:
+                        if exc.on_error == "validation_error":
+                            raise ValidationException(detail=str(exc), status_code=422) from exc
+                        raise NotFoundException(detail="Not Found") from exc
                     except ValueError as exc:
                         raise NotFoundException(detail="Not Found") from exc
             else:
                 return params
         try:
-            return _extract_params_from_segments(segments, request.path)
+            return _extract_params_from_segments(segments, request.path, converters=converters)
+        except _PathParamConversionError as exc:
+            if exc.on_error == "validation_error":
+                raise ValidationException(detail=str(exc), status_code=422) from exc
+            raise NotFoundException(detail="Not Found") from exc
         except ValueError as exc:
             raise NotFoundException(detail="Not Found") from exc
 
     return extract
 
 
-def _coerce_param(param_type: str, value: str) -> Any:
+def _coerce_param(
+    param_type: str,
+    value: str,
+    *,
+    converter: PathParamConverter | None = None,
+    converters: Mapping[str, PathParamConverter] | None = None,
+) -> Any:
     """Coerce a raw string path segment into the declared param_type."""
-    if param_type in {"str", "string", "path"}:
+    norm_type = param_type.lower()
+    resolved = converter
+    if resolved is None and converters is not None:
+        resolved = converters.get(norm_type)
+    if resolved is None:
+        resolved = _GLOBAL_PATH_CONVERTERS.get(norm_type)
+    if resolved is not None:
+        return _invoke_custom_converter(resolved, value)
+    if norm_type in {"str", "string", "path"}:
         return value
-    if param_type in {"int", "i64", "u64"}:
+    if norm_type in {"int", "i64", "u64"}:
         return int(value)
-    if param_type in {"float", "f64"}:
+    if norm_type in {"float", "f64"}:
         return float(value)
-    if param_type == "bool":
+    if norm_type == "bool":
         return _parse_bool(value)
-    if param_type == "uuid":
+    if norm_type == "uuid":
         return UUID(value)
-    msg = f"unsupported param type: {param_type}"
+    msg = f"unsupported param type: {norm_type}"
     raise ValueError(msg)
 
 

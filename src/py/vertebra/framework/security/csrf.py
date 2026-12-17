@@ -2,10 +2,11 @@
 
 import hmac
 import secrets
+import time
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from vertebra.framework.security.config import CsrfConfig
 
@@ -15,21 +16,23 @@ __all__ = ("CsrfMiddleware",)
 class CsrfMiddleware:
     """Issues and validates signed double-submit CSRF tokens on unsafe HTTP methods.
 
-    A token is ``<nonce>.<signature>``, where the signature is the hex
-    HMAC-SHA256 of the nonce under ``CsrfConfig.secret``. A request passes when
-    its header and cookie carry the same token and that token's signature is
-    valid, so a matching pair that this middleware did not issue is refused.
+    A token is ``<nonce>.<issued_at>.<signature>``, where ``issued_at`` is the
+    epoch-second timestamp and the signature is the hex HMAC-SHA256 of
+    ``<nonce>.<issued_at>`` (plus optional session binding) under
+    ``CsrfConfig.secret``. Legacy ``<nonce>.<signature>`` tokens remain accepted
+    when ``CsrfConfig.ttl_seconds`` is ``None``.
     """
 
-    __slots__ = ("_config", "_key")
+    __slots__ = ("_clock", "_config", "_key")
 
-    def __init__(self, config: "CsrfConfig") -> None:
-        """Initialize middleware with CSRF configuration, rejecting an empty signing secret."""
+    def __init__(self, config: "CsrfConfig", clock: "Callable[[], float] | None" = None) -> None:
+        """Initialize middleware with CSRF configuration and optional clock source."""
         if not config.secret:
             msg = "CsrfConfig.secret must be a non-empty string"
             raise ValueError(msg)
         self._config = config
         self._key = config.secret.encode("utf-8")
+        self._clock: Callable[[], float] = clock if clock is not None else time.time
 
     @property
     def config(self) -> "CsrfConfig":
@@ -37,14 +40,18 @@ class CsrfMiddleware:
         return self._config
 
     def generate_token(self, *, binding: str | None = None) -> str:
-        """Generate a signed URL-safe CSRF token of the form ``<nonce>.<signature>``."""
+        """Generate a signed URL-safe CSRF token embedding the current epoch-second timestamp."""
         nonce = secrets.token_urlsafe(32)
-        return f"{nonce}.{self._sign(nonce, binding=binding)}"
+        issued_at = int(self._clock())
+        payload = f"{nonce}.{issued_at}"
+        return f"{payload}.{self._sign(payload, binding=binding)}"
 
     def build_cookie_header(self, token: str) -> str:
         """Format the ``Set-Cookie`` header value carrying ``token`` according to ``CsrfConfig``."""
         cfg = self._config
         parts: list[str] = [f"{cfg.cookie_name}={token}", f"Path={cfg.path}"]
+        if cfg.ttl_seconds is not None:
+            parts.append(f"Max-Age={int(cfg.ttl_seconds)}")
         if cfg.domain is not None:
             parts.append(f"Domain={cfg.domain}")
         if cfg.secure:
@@ -61,21 +68,36 @@ class CsrfMiddleware:
         *,
         binding: str | None = None,
     ) -> bool:
-        """Return True when both tokens are present, equal, and carry a valid signature.
+        """Return True when both tokens are present, equal, carry a valid signature, and satisfy TTL and binding rules.
 
         Values are compared as bytes in constant time, so tokens holding
         characters outside ASCII are refused instead of raising.
         """
         if not header_token or not cookie_token:
             return False
+        if self._config.bind_session and not binding:
+            return False
         header_bytes = header_token.encode("utf-8", "surrogatepass")
         if not hmac.compare_digest(header_bytes, cookie_token.encode("utf-8", "surrogatepass")):
             return False
-        nonce, separator, signature = header_token.rpartition(".")
-        if not separator or not nonce:
+        body, separator, signature = header_token.rpartition(".")
+        if not separator or not body:
             return False
-        expected = self._sign(nonce, binding=binding).encode("ascii")
-        return hmac.compare_digest(signature.encode("utf-8", "surrogatepass"), expected)
+        expected = self._sign(body, binding=binding).encode("ascii")
+        if not hmac.compare_digest(signature.encode("utf-8", "surrogatepass"), expected):
+            return False
+        if "." not in body:
+            return self._config.ttl_seconds is None
+        nonce, _, ts_str = body.partition(".")
+        if not nonce or not ts_str or "." in ts_str:
+            return False
+        if self._config.ttl_seconds is None:
+            return True
+        if not (ts_str.isascii() and ts_str.isdigit()):
+            return False
+        issued_at = int(ts_str)
+        age = self._clock() - issued_at
+        return 0 <= age <= self._config.ttl_seconds
 
     def verify_request(
         self,

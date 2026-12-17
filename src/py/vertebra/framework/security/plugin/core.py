@@ -5,6 +5,7 @@ import inspect
 import itertools
 import logging
 import math
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Final, cast
 
@@ -75,7 +76,7 @@ from vertebra.framework.security.principal import (
     Principal,
     SecurityContext,
 )
-from vertebra.framework.security.rate_limit import RateLimitGuard, RateLimitStore
+from vertebra.framework.security.rate_limit import RateLimitGuard, RateLimitStore, resolve_rate_limit_store
 from vertebra.framework.security.revocation import AccessTokenRevocationStore, SecurityEpochStore
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
 from vertebra.framework.security.surface import (
@@ -126,12 +127,14 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         "_has_session_capable",
         "_hmac_audience",
         "_hmac_issuer",
+        "_iap_refcount",
         "_iap_source",
         "_iap_sources",
         "_identity_request_type",
         "_identity_resolver_takes_request",
         "_jwks_audience",
         "_jwks_issuer",
+        "_jwks_refcount",
         "_jwks_verifier",
         "_jwt_auth",
         "_lowered_headers_type",
@@ -139,14 +142,19 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         "_mechanisms_by_name",
         "_owns_iap_sources",
         "_owns_jwks_verifier",
+        "_owns_rate_limit_store",
         "_rate_limit_exclude_patterns",
+        "_rate_limit_refcount",
+        "_rate_limit_store",
         "_rate_limiter",
         "_resolved_binding_cookie",
         "_resolved_session_cookie",
+        "_resource_lock",
         "_routes_by_app",
         "_routes_by_handler_id",
         "_security_context_provider",
         "_security_context_provider_takes_request",
+        "_session_cookies_by_app",
         "_state_key",
         "_token_endpoint_paths",
         "_token_pairs",
@@ -206,13 +214,16 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         self._before_send_hook: Callable[[Response, Request], None] | None = None
 
         rate_limit = self._config.rate_limit
+        resolved_store, owns_store = resolve_rate_limit_store(rate_limit) if rate_limit is not None else (None, False)
+        self._rate_limit_store: RateLimitStore | None = resolved_store
+        self._owns_rate_limit_store: bool = owns_store
         self._rate_limiter: RateLimitGuard | None = (
             RateLimitGuard(
                 capacity=rate_limit.effective_limit,
                 refill_rate=rate_limit.effective_limit / rate_limit.window_seconds,
                 max_keys=rate_limit.max_keys,
             )
-            if rate_limit is not None and rate_limit.store is None
+            if rate_limit is not None and resolved_store is None
             else None
         )
         self._client_hops = rate_limit.trusted_proxy_hops if rate_limit is not None else 1
@@ -351,6 +362,11 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
 
         self._resolved_session_cookie: str | None = self._config.session_cookie
         self._resolved_binding_cookie: str | None = self._config.binding_cookie
+        self._session_cookies_by_app: dict[int, str] = {}
+        self._resource_lock = threading.Lock()
+        self._jwks_refcount = 0
+        self._iap_refcount = 0
+        self._rate_limit_refcount = 0
 
         self._identity_resolver_takes_request: bool = _resolver_takes_request(self._config.identity_resolver)
         self._authorization_resolver_takes_request: bool = _resolver_takes_request(self._config.authorization_resolver)
@@ -428,6 +444,8 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             msg = "SecurityConfig.csrf_exempt_header_credentials=True requires CsrfConfig"
             raise ImproperConfigurationError(msg)
 
+        already_attached = app_config.state.get("security_plugin") is self
+
         if self._resolved_session_cookie is None:
             session_cfg = app_config.state.get("session_config")
             eff_cookie = getattr(session_cfg, "effective_cookie_name", None)
@@ -466,19 +484,23 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
 
         if self._config.rate_limit is not None:
             rl_cfg = self._config.rate_limit
-            if rl_cfg.store is not None:
-                app_config.state["rate_limit_store"] = rl_cfg.store
+            if self._rate_limit_store is not None:
+                app_config.state["rate_limit_store"] = self._rate_limit_store
                 app_config.dependencies.setdefault(
                     RateLimitStore,
-                    Provider.value(rl_cfg.store, key=RateLimitStore, scope="app"),
+                    Provider.value(self._rate_limit_store, key=RateLimitStore, scope="app"),
                 )
                 app_config.guards.append(
                     self._make_async_rate_limit_guard(
-                        rl_cfg.store,
+                        self._rate_limit_store,
                         rl_cfg,
                         self._rate_limit_exclude_patterns,
                     )
                 )
+                if not already_attached and self._owns_rate_limit_store:
+                    with self._resource_lock:
+                        self._rate_limit_refcount += 1
+                    app_config.on_shutdown.append(self._make_rate_limit_shutdown_hook())
             elif self._rate_limiter is not None:
                 app_config.state["rate_limiter"] = self._rate_limiter
                 app_config.dependencies.setdefault(
@@ -531,11 +553,15 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                 JWKSVerifier,
                 Provider.value(self._jwks_verifier, key=JWKSVerifier, scope="app"),
             )
-            if self._owns_jwks_verifier:
-                app_config.on_shutdown.append(self._close_jwks)
+            if not already_attached and self._owns_jwks_verifier:
+                with self._resource_lock:
+                    self._jwks_refcount += 1
+                app_config.on_shutdown.append(self._make_jwks_shutdown_hook())
 
-        if self._owns_iap_sources and self._iap_sources:
-            app_config.on_shutdown.append(self._close_iap_sources)
+        if not already_attached and self._owns_iap_sources and self._iap_sources:
+            with self._resource_lock:
+                self._iap_refcount += 1
+            app_config.on_shutdown.append(self._make_iap_shutdown_hook())
 
         for guard in self._guards:
             app_config.guards.append(guard)
@@ -774,15 +800,86 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
 
     def _resolve_session_cookie_on_ready(self, app: "Vertebra") -> None:
         """Index app routes for multi-app isolation and resolve the active session cookie name."""
-        self._routes_by_app[id(app)] = {
+        app_id = id(app)
+        self._routes_by_app[app_id] = {
             _make_handler_id(route.method, route.path): route for route in (*app.routes, *app.websocket_routes)
         }
         if self._config.session_cookie is not None:
+            self._session_cookies_by_app[app_id] = self._config.session_cookie
             return
         session_cfg = app.state.get("session_config")
         eff_cookie = getattr(session_cfg, "effective_cookie_name", None)
         if isinstance(eff_cookie, str) and eff_cookie:
-            self._resolved_session_cookie = eff_cookie
+            self._session_cookies_by_app[app_id] = eff_cookie
+            if self._resolved_session_cookie is None:
+                self._resolved_session_cookie = eff_cookie
+        else:
+            self._session_cookies_by_app.pop(app_id, None)
+
+    def _session_cookie_for(self, app: "Vertebra | None") -> str | None:
+        if self._config.session_cookie is not None:
+            return self._config.session_cookie
+        if app is not None:
+            app_id = id(app)
+            cookie = self._session_cookies_by_app.get(app_id)
+            if cookie is not None:
+                return cookie
+            if app_id in self._routes_by_app:
+                return None
+            session_cfg = app.state.get("session_config")
+            eff_cookie = getattr(session_cfg, "effective_cookie_name", None)
+            if isinstance(eff_cookie, str) and eff_cookie:
+                return eff_cookie
+            return None
+        return self._resolved_session_cookie
+
+    def _make_jwks_shutdown_hook(self) -> Callable[[], Any]:
+        released = False
+
+        async def _release_jwks() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            with self._resource_lock:
+                self._jwks_refcount -= 1
+                should_close = self._jwks_refcount <= 0
+            if should_close:
+                await self._close_jwks()
+
+        return _release_jwks
+
+    def _make_iap_shutdown_hook(self) -> Callable[[], None]:
+        released = False
+
+        def _release_iap_sources() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            with self._resource_lock:
+                self._iap_refcount -= 1
+                should_close = self._iap_refcount <= 0
+            if should_close:
+                self._close_iap_sources()
+
+        return _release_iap_sources
+
+    def _make_rate_limit_shutdown_hook(self) -> Callable[[], Any]:
+        released = False
+
+        async def _release_rate_limit_store() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            with self._resource_lock:
+                self._rate_limit_refcount -= 1
+                should_close = self._rate_limit_refcount <= 0
+            if should_close:
+                await self._close_rate_limit_store()
+
+        return _release_rate_limit_store
 
     async def _close_jwks(self) -> None:
         """Close plugin-owned JWKS HTTP clients during application shutdown."""
@@ -796,6 +893,15 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             close_fn = getattr(source, "close", None)
             if callable(close_fn):
                 close_fn()
+
+    async def _close_rate_limit_store(self) -> None:
+        """Close plugin-owned rate-limit stores during application shutdown."""
+        if self._rate_limit_store is not None:
+            close_fn = getattr(self._rate_limit_store, "aclose", None)
+            if callable(close_fn):
+                res = close_fn()
+                if inspect.isawaitable(res):
+                    await res
 
     def _plan_for_request(self, request: Request) -> SecurityRuntimePlan | None:
         return self._runtime_plan(getattr(request, "app", None), request.handler_id)
@@ -902,6 +1008,41 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         )
         return effective, header_exempt
 
+    def _resolve_csrf_binding(self, request: Request) -> str | None:
+        """Resolve the active session identifier used to bind CSRF tokens when ``bind_session=True``."""
+        if self._csrf_middleware is None or not self._csrf_middleware.config.bind_session:
+            return None
+        state = request.state
+        raw_sid = state.get("session_id")
+        if isinstance(raw_sid, str) and raw_sid:
+            return raw_sid
+        session_obj = state.get("session")
+        if session_obj is not None:
+            session_sid = (
+                session_obj.get("session_id")
+                if isinstance(session_obj, Mapping) and not hasattr(session_obj, "session_id")
+                else getattr(session_obj, "session_id", None)
+            )
+            if isinstance(session_sid, str) and session_sid:
+                return session_sid
+        auth_session = state.get("auth_session")
+        if auth_session is not None:
+            auth_sid = (
+                auth_session.get("session_id")
+                if isinstance(auth_session, Mapping) and not hasattr(auth_session, "session_id")
+                else getattr(auth_session, "session_id", None)
+            )
+            if isinstance(auth_sid, str) and auth_sid:
+                return auth_sid
+        if session_obj is not None and hasattr(session_obj, "session_id"):
+            return None
+        session_cookie = self._session_cookie_for(getattr(request, "app", None))
+        if session_cookie is not None:
+            cookie_sid = _find_cookie(request.headers.get_all("cookie"), session_cookie)
+            if isinstance(cookie_sid, str) and cookie_sid:
+                return cookie_sid
+        return None
+
     def _make_before_send_hook(self) -> Callable[[Response, Request], None]:
         headers_hook = (
             build_security_headers_hook(self._config.headers, self._route_for_request)
@@ -910,6 +1051,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         )
         csrf_mw = self._csrf_middleware
         plan_lookup = self._plan_for_request
+        resolve_binding = self._resolve_csrf_binding
 
         def security_before_send(response: Response, request: Request) -> None:
             if headers_hook is not None:
@@ -917,7 +1059,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             if csrf_mw is not None:
                 plan = plan_lookup(request)
                 if plan is not None and plan.issue_csrf_cookie and request.method.upper() in _SAFE_CSRF_COOKIE_METHODS:
-                    token = csrf_mw.generate_token()
+                    token = csrf_mw.generate_token(binding=resolve_binding(request))
                     response.append_header("set-cookie", csrf_mw.build_cookie_header(token))
             pending_cookies = request.state.pop(SET_COOKIES_STATE_KEY, None)
             if isinstance(pending_cookies, list):
@@ -1089,6 +1231,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         can_exempt = self._can_exempt_header_csrf
         parse_cookie_names = _parse_cookie_names
         has_security_cookie = self._request_has_any_security_cookie
+        resolve_binding = self._resolve_csrf_binding
 
         def enforce_csrf(request: Request | None = None) -> bool:
             if request is None or request.method.upper() in safe_methods:
@@ -1104,11 +1247,13 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                     return True
                 if plan.csrf_exempt_cookieless:
                     cookie_lines = request.headers.get_all("cookie")
-                    if len(cookie_lines) <= 1 and not has_security_cookie(parse_cookie_names(cookie_lines)):
+                    if len(cookie_lines) <= 1 and not has_security_cookie(
+                        parse_cookie_names(cookie_lines), getattr(request, "app", None)
+                    ):
                         return True
             headers = request.headers
             cookie_token = find_cookie(headers.get_all("cookie"), cookie_name)
-            if not verify_tokens(headers.get(header_name), cookie_token):
+            if not verify_tokens(headers.get(header_name), cookie_token, binding=resolve_binding(request)):
                 raise PermissionDeniedError("CSRF token missing or invalid")
             return True
 
@@ -1129,7 +1274,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             return False
 
         present_cookies = _parse_cookie_names(cookie_lines)
-        if self._request_has_any_security_cookie(present_cookies):
+        if self._request_has_any_security_cookie(present_cookies, getattr(request, "app", None)):
             return False
 
         presented = request.state.get(_PRESENTED_MECHANISMS_STATE_KEY)
@@ -1145,15 +1290,20 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                 return False
         return True
 
-    def _request_has_any_security_cookie(self, present_cookies: frozenset[str]) -> bool:
+    def _request_has_any_security_cookie(
+        self,
+        present_cookies: frozenset[str],
+        app: "Vertebra | None" = None,
+    ) -> bool:
         if not present_cookies:
             return False
-        security_cookies = self._security_cookie_names()
+        security_cookies = self._security_cookie_names(app)
         if not security_cookies.isdisjoint(present_cookies):
             return True
         session_prefixes: set[str] = set()
-        if self._resolved_session_cookie is not None:
-            session_prefixes.add(f"{self._resolved_session_cookie}-")
+        session_cookie = self._session_cookie_for(app)
+        if session_cookie is not None:
+            session_prefixes.add(f"{session_cookie}-")
         for mech in self._mechanisms:
             if not mech.session_capable:
                 continue
@@ -1166,12 +1316,13 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                         session_prefixes.add(f"{cookie_val}-")
         return any(name.startswith(prefix) for prefix in session_prefixes for name in present_cookies)
 
-    def _security_cookie_names(self) -> frozenset[str]:
+    def _security_cookie_names(self, app: "Vertebra | None" = None) -> frozenset[str]:
         names: set[str] = set()
         if self._csrf_middleware is not None:
             names.add(self._csrf_middleware.config.cookie_name)
-        if self._resolved_session_cookie is not None:
-            names.add(self._resolved_session_cookie)
+        session_cookie = self._session_cookie_for(app)
+        if session_cookie is not None:
+            names.add(session_cookie)
         if self._resolved_binding_cookie is not None:
             names.add(self._resolved_binding_cookie)
         if self._config.token_cookies is not None:

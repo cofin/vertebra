@@ -252,12 +252,12 @@ def _enforce_guards_sync(
         guard = plan.guard
         if plan.is_security_guard:
             if sec_ctx is None:
-                sec_ctx = _resolve_security_context_sync(req_ctx)
+                sec_ctx = _resolve_security_context_sync(seed_ctx)
             sec_ctx.enforce(cast("Guard", guard))
             continue
         if plan.is_authorization_predicate:
             if sec_ctx is None:
-                sec_ctx = _resolve_security_context_sync(req_ctx)
+                sec_ctx = _resolve_security_context_sync(seed_ctx)
             _enforce_authorization_predicate(
                 cast("AuthorizationPredicate", guard),
                 sec_ctx,
@@ -280,15 +280,15 @@ def _enforce_guards_sync(
                     )
                 elif kind == "security_context" or kind == "principal":
                     if sec_ctx is None:
-                        sec_ctx = _resolve_security_context_sync(req_ctx)
+                        sec_ctx = _resolve_security_context_sync(seed_ctx)
                     call_args.append(
                         sec_ctx if kind == "security_context" else _resolve_guard_principal(arg, guard, sec_ctx)
                     )
                 elif kind == "authorization_snapshot":
                     if sec_ctx is None:
-                        sec_ctx = _resolve_security_context_sync(req_ctx)
-                    if req_ctx is not None and _has_snapshot_provider_or_seed(req_ctx):
-                        snap = req_ctx.solve_sync(AuthorizationSnapshot)
+                        sec_ctx = _resolve_security_context_sync(seed_ctx)
+                    if seed_ctx is not None and _has_snapshot_provider_or_seed(seed_ctx):
+                        snap = seed_ctx.solve_sync(AuthorizationSnapshot)
                         if isinstance(snap, AuthorizationSnapshot):
                             call_args.append(
                                 resolve_authorization(snap, sec_ctx.restrictions) if sec_ctx.restrictions else snap
@@ -316,12 +316,12 @@ async def _enforce_guards_async(
         guard = plan.guard
         if plan.is_security_guard:
             if sec_ctx is None:
-                sec_ctx = await _resolve_security_context_async(req_ctx)
+                sec_ctx = await _resolve_security_context_async(seed_ctx)
             sec_ctx.enforce(cast("Guard", guard))
             continue
         if plan.is_authorization_predicate:
             if sec_ctx is None:
-                sec_ctx = await _resolve_security_context_async(req_ctx)
+                sec_ctx = await _resolve_security_context_async(seed_ctx)
             _enforce_authorization_predicate(
                 cast("AuthorizationPredicate", guard),
                 sec_ctx,
@@ -344,15 +344,15 @@ async def _enforce_guards_async(
                     )
                 elif kind == "security_context" or kind == "principal":
                     if sec_ctx is None:
-                        sec_ctx = await _resolve_security_context_async(req_ctx)
+                        sec_ctx = await _resolve_security_context_async(seed_ctx)
                     call_args.append(
                         sec_ctx if kind == "security_context" else _resolve_guard_principal(arg, guard, sec_ctx)
                     )
                 elif kind == "authorization_snapshot":
                     if sec_ctx is None:
-                        sec_ctx = await _resolve_security_context_async(req_ctx)
-                    if req_ctx is not None and _has_snapshot_provider_or_seed(req_ctx):
-                        snap = await req_ctx.solve(AuthorizationSnapshot)
+                        sec_ctx = await _resolve_security_context_async(seed_ctx)
+                    if seed_ctx is not None and _has_snapshot_provider_or_seed(seed_ctx):
+                        snap = await seed_ctx.solve(AuthorizationSnapshot)
                         if isinstance(snap, AuthorizationSnapshot):
                             call_args.append(
                                 resolve_authorization(snap, sec_ctx.restrictions) if sec_ctx.restrictions else snap
