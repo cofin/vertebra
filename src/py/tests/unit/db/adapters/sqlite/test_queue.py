@@ -868,3 +868,23 @@ async def test_sqlite_queue_backend_heartbeat_returns_result_and_cancel_requeste
         assert keep_task["status"] == "cancelled"
     finally:
         await backend.close()
+
+
+@pytest.mark.anyio
+async def test_sqlite_queue_backend_request_cancel_initializes_schema(tmp_path: "Path") -> None:
+    """Verify request_cancel lazily initializes the SQLite schema before querying the store."""
+    backend = SQLiteQueueBackend(dsn=f"sqlite:///{tmp_path / 'req_cancel_init.db'}", auto_create_schema=True)
+    try:
+        assert backend._schema_ready is False
+        assert await backend.request_cancel("missing-before-init") is False
+        assert backend._schema_ready is True
+
+        await backend.enqueue(_make_envelope("req-cancel-1", "t.cancel"))
+        claimed = await backend.dequeue(["io"], batch_size=1)
+        assert len(claimed) == 1
+        assert await backend.request_cancel(claimed[0].task_id) is True
+
+        hb = await backend.heartbeat(claimed[0])
+        assert hb.cancel_requested_job_ids == frozenset({claimed[0].task_id})
+    finally:
+        await backend.close()

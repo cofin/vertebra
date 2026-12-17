@@ -151,7 +151,7 @@ pub fn encode_shm_pubsub_channel_frame(
     }
 }
 
-fn parse_shm_pubsub_overflow_frame(raw: &[u8]) -> Option<(usize, &str)> {
+pub(crate) fn parse_shm_pubsub_overflow_frame(raw: &[u8]) -> Option<(usize, &str)> {
     if !raw.starts_with(SHM_PUBSUB_OVERFLOW_MAGIC) || raw.len() < SHM_PUBSUB_OVERFLOW_HEADER_BYTES {
         return None;
     }

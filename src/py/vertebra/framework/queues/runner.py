@@ -765,6 +765,10 @@ class WorkerRunner:
         exec_task: asyncio.Task[Any] | None = None
 
         if store_hb is not None or backend_hb is not None:
+            parent_task = asyncio.current_task()
+            exec_task_name = (
+                parent_task.get_name() if parent_task is not None else f"vertebra.worker.exec.{resolved_key}"
+            )
             active_exec_task = asyncio.get_running_loop().create_task(
                 queue_service.process_envelope_with_outcome(
                     env,
@@ -772,7 +776,7 @@ class WorkerRunner:
                     app_di_context=self._app_di_context,
                     outcome=outcome_holder,
                 ),
-                name=f"vertebra.worker.exec.{resolved_key}",
+                name=exec_task_name,
             )
             exec_task = active_exec_task
 

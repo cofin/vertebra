@@ -1183,3 +1183,36 @@ def test_schema_service_mixin_pydantic_basemodel_and_non_vectorcall_guards() -> 
             )
     finally:
         engine.dispose()
+
+
+class _NonOrmPathDto(msgspec.Struct, frozen=True, gc=False):
+    id: int
+    artifact_path: Path
+
+
+@dataclasses.dataclass(frozen=True)
+class _NonOrmPathDataclass:
+    id: int
+    artifact_path: Path
+
+
+@pytest.mark.parametrize("payload_kind", ["struct", "dataclass"])
+def test_msgspec_model_serializer_non_orm_msgpack_preserves_ext_types(payload_kind: str) -> None:
+    """Verify non-ORM Struct and dataclass msgpack payloads use _msgpack_enc_hook for Path Ext encoding."""
+    artifact_path = Path("/var/lib/vertebra/non_orm.bin")
+    if payload_kind == "struct":
+        target_type: type[Any] = _NonOrmPathDto
+        payload: Any = _NonOrmPathDto(id=77, artifact_path=artifact_path)
+    else:
+        target_type = _NonOrmPathDataclass
+        payload = _NonOrmPathDataclass(id=77, artifact_path=artifact_path)
+
+    encoded = msgspec_model_serializer(payload, format="msgpack")
+    decoded_typed = msgspec_model_deserializer(encoded, target_type, format="msgpack")
+    assert decoded_typed == payload
+    assert isinstance(decoded_typed.artifact_path, Path)
+
+    decoded_raw = msgspec_model_deserializer(encoded, None, format="msgpack")
+    assert isinstance(decoded_raw, dict)
+    assert isinstance(decoded_raw["artifact_path"], Path)
+    assert decoded_raw["artifact_path"] == artifact_path

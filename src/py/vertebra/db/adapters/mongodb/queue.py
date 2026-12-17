@@ -76,7 +76,7 @@ def _extract_duplicate_key_write_error(reply: Mapping[str, Any]) -> bool:
 
 
 def _raise_on_write_errors(reply: Mapping[str, Any]) -> None:
-    """Raise IntegrityError or DatabaseError when a MongoDB write reply reports writeErrors or ok=0."""
+    """Raise IntegrityError or DatabaseError when a MongoDB reply reports errors or ok != 1."""
     if _extract_duplicate_key_write_error(reply):
         msg = "MongoDB duplicate key violation"
         raise IntegrityError(msg)
@@ -86,7 +86,16 @@ def _raise_on_write_errors(reply: Mapping[str, Any]) -> None:
         detail = first.get("errmsg", first) if isinstance(first, Mapping) else first
         msg = f"MongoDB write error: {detail}"
         raise DatabaseError(msg)
-    if reply.get("ok") == 0:
+    write_concern_error = reply.get("writeConcernError")
+    if write_concern_error:
+        detail = (
+            write_concern_error.get("errmsg", write_concern_error)
+            if isinstance(write_concern_error, Mapping)
+            else write_concern_error
+        )
+        msg = f"MongoDB write concern error: {detail}"
+        raise DatabaseError(msg)
+    if reply.get("ok", 1) != 1:
         msg = f"MongoDB command failed: {reply.get('errmsg', 'unknown error')}"
         raise DatabaseError(msg)
 
@@ -649,11 +658,13 @@ class SyncMongoDBQueueStore(
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
         reply = self._run_cmd(self._find_cmd(collection, filter=filter, projection=projection, sort=sort, limit=limit))
+        _raise_on_write_errors(reply)
         cursor = reply.get("cursor") or {}
         docs = [dict(doc) for doc in cursor.get("firstBatch") or ()]
         cursor_id = cursor.get("id") or 0
         while cursor_id and (limit is None or len(docs) < limit):
             more = self._run_cmd({"getMore": cursor_id, "collection": collection})
+            _raise_on_write_errors(more)
             next_cursor = more.get("cursor") or {}
             docs.extend(dict(doc) for doc in next_cursor.get("nextBatch") or ())
             cursor_id = next_cursor.get("id") or 0
@@ -716,6 +727,7 @@ class SyncMongoDBQueueStore(
         claimed: list[QueueEntry] = []
         for _ in range(limit):
             reply = self._run_cmd(cmd)
+            _raise_on_write_errors(reply)
             doc = reply.get("value")
             if doc is None:
                 break
@@ -742,6 +754,7 @@ class SyncMongoDBQueueStore(
                 expected_attempt=expected_attempt,
             )
         )
+        _raise_on_write_errors(reply)
         doc = reply.get("value")
         return self._doc_to_entry(doc) if doc is not None else None
 
@@ -955,6 +968,7 @@ class SyncMongoDBQueueStore(
     def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
         """Atomically remove and return a dead-lettered queue entry by job_id."""
         reply = self._run_cmd(self._pop_dead_letter_cmd(job_id))
+        _raise_on_write_errors(reply)
         doc = reply.get("value")
         return self._doc_to_entry(doc) if doc is not None else None
 
@@ -1036,6 +1050,7 @@ class SyncMongoDBQueueStore(
                         "new": True,
                     }
                 )
+                _raise_on_write_errors(replace_reply)
                 if replace_reply.get("value") is not None:
                     return None
                 existing = self.get_reservation(key)
@@ -1228,6 +1243,7 @@ class SyncMongoDBQueueStore(
                     "new": True,
                 }
             )
+            _raise_on_write_errors(replace_reply)
             return replace_reply.get("value") is not None
         return False
 
@@ -1237,48 +1253,47 @@ class SyncMongoDBQueueStore(
 
     def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
         """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
-        for _ in range(3):
-            now_ms = self._now_ms()
-            expires_at_ms = now_ms + int(ttl_seconds * 1000)
-            update_reply = self._run_cmd(
-                {
-                    "findAndModify": self._lease_collection_name,
-                    "query": {
-                        "lease_key": lease_key,
-                        "$or": [
-                            {"expires_at_ms": {"$lte": now_ms}},
-                            {"owner_id": owner_id},
-                        ],
-                    },
-                    "update": {
-                        "$set": {
-                            "owner_id": owner_id,
-                            "expires_at_ms": expires_at_ms,
-                        }
-                    },
-                    "new": True,
-                }
-            )
-            if update_reply.get("value") is not None:
-                return True
-            doc = {
-                "_id": lease_key,
-                "lease_key": lease_key,
-                "owner_id": owner_id,
-                "expires_at_ms": expires_at_ms,
+        now_ms = self._now_ms()
+        expires_at_ms = now_ms + int(ttl_seconds * 1000)
+        update_reply = self._run_cmd(
+            {
+                "findAndModify": self._lease_collection_name,
+                "query": {
+                    "lease_key": lease_key,
+                    "$or": [
+                        {"expires_at_ms": {"$lte": now_ms}},
+                        {"owner_id": owner_id},
+                    ],
+                },
+                "update": {
+                    "$set": {
+                        "owner_id": owner_id,
+                        "expires_at_ms": expires_at_ms,
+                    }
+                },
+                "new": True,
             }
-            try:
-                insert_reply = self._run_cmd({"insert": self._lease_collection_name, "documents": [doc]})
-            except (IntegrityError, DatabaseError) as exc:
-                if _is_duplicate_key_error(exc):
-                    return False
-                raise
-            else:
-                if _extract_duplicate_key_write_error(insert_reply):
-                    return False
-                _raise_on_write_errors(insert_reply)
-                return True
-        return False
+        )
+        _raise_on_write_errors(update_reply)
+        if update_reply.get("value") is not None:
+            return True
+        doc = {
+            "_id": lease_key,
+            "lease_key": lease_key,
+            "owner_id": owner_id,
+            "expires_at_ms": expires_at_ms,
+        }
+        try:
+            insert_reply = self._run_cmd({"insert": self._lease_collection_name, "documents": [doc]})
+        except (IntegrityError, DatabaseError) as exc:
+            if _is_duplicate_key_error(exc):
+                return False
+            raise
+        else:
+            if _extract_duplicate_key_write_error(insert_reply):
+                return False
+            _raise_on_write_errors(insert_reply)
+            return True
 
     def release_lease(self, lease_key: str, *, owner_id: str) -> bool:
         """Release a held distributed leader lease."""
@@ -1341,11 +1356,13 @@ class AsyncMongoDBQueueStore(
         reply = await self._run_cmd(
             self._find_cmd(collection, filter=filter, projection=projection, sort=sort, limit=limit)
         )
+        _raise_on_write_errors(reply)
         cursor = reply.get("cursor") or {}
         docs = [dict(doc) for doc in cursor.get("firstBatch") or ()]
         cursor_id = cursor.get("id") or 0
         while cursor_id and (limit is None or len(docs) < limit):
             more = await self._run_cmd({"getMore": cursor_id, "collection": collection})
+            _raise_on_write_errors(more)
             next_cursor = more.get("cursor") or {}
             docs.extend(dict(doc) for doc in next_cursor.get("nextBatch") or ())
             cursor_id = next_cursor.get("id") or 0
@@ -1408,6 +1425,7 @@ class AsyncMongoDBQueueStore(
         claimed: list[QueueEntry] = []
         for _ in range(limit):
             reply = await self._run_cmd(cmd)
+            _raise_on_write_errors(reply)
             doc = reply.get("value")
             if doc is None:
                 break
@@ -1434,6 +1452,7 @@ class AsyncMongoDBQueueStore(
                 expected_attempt=expected_attempt,
             )
         )
+        _raise_on_write_errors(reply)
         doc = reply.get("value")
         return self._doc_to_entry(doc) if doc is not None else None
 
@@ -1653,6 +1672,7 @@ class AsyncMongoDBQueueStore(
     async def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
         """Atomically remove and return a dead-lettered queue entry by job_id."""
         reply = await self._run_cmd(self._pop_dead_letter_cmd(job_id))
+        _raise_on_write_errors(reply)
         doc = reply.get("value")
         return self._doc_to_entry(doc) if doc is not None else None
 
@@ -1734,6 +1754,7 @@ class AsyncMongoDBQueueStore(
                         "new": True,
                     }
                 )
+                _raise_on_write_errors(replace_reply)
                 if replace_reply.get("value") is not None:
                     return None
                 existing = await self.get_reservation(key)
@@ -1926,6 +1947,7 @@ class AsyncMongoDBQueueStore(
                     "new": True,
                 }
             )
+            _raise_on_write_errors(replace_reply)
             return replace_reply.get("value") is not None
         return False
 
@@ -1935,48 +1957,47 @@ class AsyncMongoDBQueueStore(
 
     async def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
         """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
-        for _ in range(3):
-            now_ms = self._now_ms()
-            expires_at_ms = now_ms + int(ttl_seconds * 1000)
-            update_reply = await self._run_cmd(
-                {
-                    "findAndModify": self._lease_collection_name,
-                    "query": {
-                        "lease_key": lease_key,
-                        "$or": [
-                            {"expires_at_ms": {"$lte": now_ms}},
-                            {"owner_id": owner_id},
-                        ],
-                    },
-                    "update": {
-                        "$set": {
-                            "owner_id": owner_id,
-                            "expires_at_ms": expires_at_ms,
-                        }
-                    },
-                    "new": True,
-                }
-            )
-            if update_reply.get("value") is not None:
-                return True
-            doc = {
-                "_id": lease_key,
-                "lease_key": lease_key,
-                "owner_id": owner_id,
-                "expires_at_ms": expires_at_ms,
+        now_ms = self._now_ms()
+        expires_at_ms = now_ms + int(ttl_seconds * 1000)
+        update_reply = await self._run_cmd(
+            {
+                "findAndModify": self._lease_collection_name,
+                "query": {
+                    "lease_key": lease_key,
+                    "$or": [
+                        {"expires_at_ms": {"$lte": now_ms}},
+                        {"owner_id": owner_id},
+                    ],
+                },
+                "update": {
+                    "$set": {
+                        "owner_id": owner_id,
+                        "expires_at_ms": expires_at_ms,
+                    }
+                },
+                "new": True,
             }
-            try:
-                insert_reply = await self._run_cmd({"insert": self._lease_collection_name, "documents": [doc]})
-            except (IntegrityError, DatabaseError) as exc:
-                if _is_duplicate_key_error(exc):
-                    return False
-                raise
-            else:
-                if _extract_duplicate_key_write_error(insert_reply):
-                    return False
-                _raise_on_write_errors(insert_reply)
-                return True
-        return False
+        )
+        _raise_on_write_errors(update_reply)
+        if update_reply.get("value") is not None:
+            return True
+        doc = {
+            "_id": lease_key,
+            "lease_key": lease_key,
+            "owner_id": owner_id,
+            "expires_at_ms": expires_at_ms,
+        }
+        try:
+            insert_reply = await self._run_cmd({"insert": self._lease_collection_name, "documents": [doc]})
+        except (IntegrityError, DatabaseError) as exc:
+            if _is_duplicate_key_error(exc):
+                return False
+            raise
+        else:
+            if _extract_duplicate_key_write_error(insert_reply):
+                return False
+            _raise_on_write_errors(insert_reply)
+            return True
 
     async def release_lease(self, lease_key: str, *, owner_id: str) -> bool:
         """Release a held distributed leader lease."""

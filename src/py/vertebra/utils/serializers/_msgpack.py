@@ -204,8 +204,14 @@ def get_default_msgpack_serializer() -> MsgPackSerializer:
     return MsgPackSerializer.default()
 
 
-def encode_msgpack_bytes(value: Any) -> bytes:
+def encode_msgpack_bytes(
+    value: Any,
+    *,
+    enc_hook: "Callable[[Any], Any] | None" = None,
+) -> bytes:
     """Encode Python data directly into MessagePack bytes."""
+    if enc_hook is not None:
+        return get_thread_msgpack_encoder(enc_hook=enc_hook).encode(value)
     return get_default_msgpack_serializer().encode_bytes(value)
 
 

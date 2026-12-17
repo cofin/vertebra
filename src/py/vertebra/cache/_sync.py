@@ -5,7 +5,7 @@ import logging
 import threading
 import time
 import weakref
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Final, Self
 
 from vertebra._vertebra import LeaseBroker, SharedCache
 from vertebra.cache import keys as _keys
@@ -745,6 +745,19 @@ class SyncCacheStore(_BaseCacheStore):
 _logger = logging.getLogger(__name__)
 _SHM_FANOUT_LOCK = threading.Lock()
 _SHM_LISTENERS: dict[tuple[str, str], list[weakref.ref[_BaseCacheStore]]] = {}
+_MAX_PENDING_SHM_INVALIDATIONS: Final[int] = 4096
+
+
+def _enqueue_pending_shm_frames(queue: collections.deque[bytes], frames: "Sequence[bytes]") -> None:
+    if not frames:
+        return
+    if len(queue) == 1 and not queue[0]:
+        return
+    if len(queue) + len(frames) > _MAX_PENDING_SHM_INVALIDATIONS or any(not frame for frame in frames):
+        queue.clear()
+        queue.append(b"")
+        return
+    queue.extend(frames)
 
 
 def _fanout_shm_frames_locked(source: _BaseCacheStore, frames: list[bytes]) -> None:
@@ -757,7 +770,7 @@ def _fanout_shm_frames_locked(source: _BaseCacheStore, frames: list[bytes]) -> N
                 continue
             alive.append(ref)
             if target is not source and (target._broker is source._broker or target._shm_name == source._shm_name):
-                target._pending_shm_invalidations.extend(frames)
+                _enqueue_pending_shm_frames(target._pending_shm_invalidations, frames)
         if alive:
             _SHM_LISTENERS[key] = alive
         else:

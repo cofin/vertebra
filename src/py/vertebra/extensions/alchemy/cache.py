@@ -214,7 +214,7 @@ def msgspec_model_serializer(
 
     if format == "json":
         return encode_json_bytes(payload)
-    return encode_msgpack_bytes(payload)
+    return encode_msgpack_bytes(payload, enc_hook=_msgpack_enc_hook)
 
 
 def msgspec_model_deserializer[T](

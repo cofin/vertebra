@@ -17,6 +17,7 @@ from vertebra.db.driver.sql_queue import (
     SqlStatement,
     _BaseSqlQueueStore,
     parse_table_identifier,
+    row_to_reservation,
     serialize_headers,
     serialize_metadata,
     validate_positive_limit,
@@ -244,60 +245,75 @@ class _BaseMySQLQueueStore(_BaseSqlQueueStore):
             values["limit_val"] = limit
         return d.statement(sql, **values)
 
-    def _reserve_identity_sql(
-        self, key: str, job_id: str, task_name: str, ttl_seconds: float | None, now_ms: int
+    def _insert_ignore_identity_sql(
+        self, key: str, job_id: str, task_name: str, expires_at_ms: int | None, now_ms: int
     ) -> SqlStatement:
-        expires_at_ms = now_ms + int(ttl_seconds * 1000) if ttl_seconds is not None else None
-        sql = f"""
-        INSERT INTO {self._unique_keys_table_name} (
-            unique_key, job_id, task_name, expires_at_ms, created_at_ms
-        ) VALUES (:key, :job_id, :task_name, :expires_at_ms, :now_ms)
-        ON DUPLICATE KEY UPDATE
-            job_id = IF(expires_at_ms IS NOT NULL AND expires_at_ms <= :now_ms, :job_id, job_id),
-            task_name = IF(expires_at_ms IS NOT NULL AND expires_at_ms <= :now_ms, :task_name, task_name),
-            created_at_ms = IF(expires_at_ms IS NOT NULL AND expires_at_ms <= :now_ms, :now_ms, created_at_ms),
-            expires_at_ms = IF(expires_at_ms IS NOT NULL AND expires_at_ms <= :now_ms, :expires_at_ms, expires_at_ms)
-        """
-        return self._sql_dialect.statement(
-            sql,
-            key=key,
-            job_id=job_id,
-            task_name=task_name,
-            expires_at_ms=expires_at_ms,
-            now_ms=now_ms,
+        sql = (
+            f"INSERT IGNORE INTO {self._unique_keys_table_name} "
+            "(unique_key, job_id, task_name, expires_at_ms, created_at_ms) "
+            "VALUES (?, ?, ?, ?, ?)"
         )
+        return sql, (key, job_id, task_name, expires_at_ms, now_ms)
 
-    def _reserve_unique_key_sql(self, key: str, ttl_seconds: float) -> SqlStatement:
-        now_ms = self._now_ms()
-        sql = f"""
-        INSERT INTO {self._unique_keys_table_name} (unique_key, expires_at_ms)
-        VALUES (:key, :expires_at_ms)
-        ON DUPLICATE KEY UPDATE
-            expires_at_ms = IF(expires_at_ms IS NOT NULL AND expires_at_ms <= :now_ms, :expires_at_ms, expires_at_ms)
-        """
-        return self._sql_dialect.statement(
-            sql,
-            key=key,
-            expires_at_ms=now_ms + int(ttl_seconds * 1000),
-            now_ms=now_ms,
+    def _select_identity_for_update_sql(self, key: str) -> SqlStatement:
+        sql = (
+            "SELECT unique_key, job_id, task_name, expires_at_ms, created_at_ms "
+            f"FROM {self._unique_keys_table_name} WHERE unique_key = ? FOR UPDATE"
         )
+        return sql, (key,)
 
-    def _acquire_lease_sql(self, lease_key: str, owner_id: str, ttl_seconds: float) -> SqlStatement:
-        now_ms = self._now_ms()
-        sql = f"""
-        INSERT INTO {self._lease_table_name} (lease_key, owner_id, expires_at_ms)
-        VALUES (:lease_key, :owner_id, :expires_at_ms)
-        ON DUPLICATE KEY UPDATE
-            owner_id = IF(expires_at_ms <= :now_ms OR owner_id = :owner_id, :owner_id, owner_id),
-            expires_at_ms = IF(expires_at_ms <= :now_ms OR owner_id = :owner_id, :expires_at_ms, expires_at_ms)
-        """
-        return self._sql_dialect.statement(
-            sql,
-            lease_key=lease_key,
-            owner_id=owner_id,
-            expires_at_ms=now_ms + int(ttl_seconds * 1000),
-            now_ms=now_ms,
+    def _update_identity_sql(
+        self, key: str, job_id: str, task_name: str, expires_at_ms: int | None, now_ms: int
+    ) -> SqlStatement:
+        sql = (
+            f"UPDATE {self._unique_keys_table_name} "
+            "SET job_id = ?, task_name = ?, expires_at_ms = ?, created_at_ms = ? "
+            "WHERE unique_key = ?"
         )
+        return sql, (job_id, task_name, expires_at_ms, now_ms, key)
+
+    @staticmethod
+    def _resolve_active_identity(row: Mapping[str, Any], *, now_ms: int) -> QueueReservation | None:
+        lowered = {k.lower(): v for k, v in row.items()}
+        exp = lowered.get("expires_at_ms")
+        if exp is None or int(exp) > now_ms:
+            return row_to_reservation(lowered)
+        return None
+
+    def _insert_ignore_unique_key_sql(self, key: str, expires_at_ms: int) -> SqlStatement:
+        sql = f"INSERT IGNORE INTO {self._unique_keys_table_name} (unique_key, expires_at_ms) VALUES (?, ?)"
+        return sql, (key, expires_at_ms)
+
+    def _select_unique_key_for_update_sql(self, key: str) -> SqlStatement:
+        sql = f"SELECT unique_key, expires_at_ms FROM {self._unique_keys_table_name} WHERE unique_key = ? FOR UPDATE"
+        return sql, (key,)
+
+    def _update_unique_key_sql(self, key: str, expires_at_ms: int) -> SqlStatement:
+        sql = f"UPDATE {self._unique_keys_table_name} SET expires_at_ms = ? WHERE unique_key = ?"
+        return sql, (expires_at_ms, key)
+
+    @staticmethod
+    def _is_unique_key_expired(row: Mapping[str, Any], *, now_ms: int) -> bool:
+        lowered = {k.lower(): v for k, v in row.items()}
+        exp = lowered.get("expires_at_ms")
+        return exp is not None and int(exp) <= now_ms
+
+    def _insert_ignore_lease_sql(self, lease_key: str, owner_id: str, expires_at_ms: int) -> SqlStatement:
+        sql = f"INSERT IGNORE INTO {self._lease_table_name} (lease_key, owner_id, expires_at_ms) VALUES (?, ?, ?)"
+        return sql, (lease_key, owner_id, expires_at_ms)
+
+    def _select_lease_for_update_sql(self, lease_key: str) -> SqlStatement:
+        sql = f"SELECT lease_key, owner_id, expires_at_ms FROM {self._lease_table_name} WHERE lease_key = ? FOR UPDATE"
+        return sql, (lease_key,)
+
+    def _update_lease_sql(self, lease_key: str, owner_id: str, expires_at_ms: int) -> SqlStatement:
+        sql = f"UPDATE {self._lease_table_name} SET owner_id = ?, expires_at_ms = ? WHERE lease_key = ?"
+        return sql, (owner_id, expires_at_ms, lease_key)
+
+    @staticmethod
+    def _can_take_lease(row: Mapping[str, Any], *, owner_id: str, now_ms: int) -> bool:
+        lowered = {k.lower(): v for k, v in row.items()}
+        return int(lowered["expires_at_ms"]) <= now_ms or str(lowered["owner_id"]) == owner_id
 
 
 class SyncMySQLQueueStore(_BaseMySQLQueueStore, BaseSyncSqlQueueStore, SyncQueueReleaseCapable):
@@ -393,18 +409,58 @@ class SyncMySQLQueueStore(_BaseMySQLQueueStore, BaseSyncSqlQueueStore, SyncQueue
         self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None = None
     ) -> QueueReservation | None:
         """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
-        affected = self._driver.execute(
-            *self._reserve_identity_sql(key, job_id, task_name, ttl_seconds, self._now_ms())
-        )
-        return None if affected > 0 else self.get_reservation(key)
+        for _ in range(3):
+            now_ms = self._now_ms()
+            expires_at_ms = now_ms + int(ttl_seconds * 1000) if ttl_seconds is not None else None
+            if (
+                self._driver.execute(*self._insert_ignore_identity_sql(key, job_id, task_name, expires_at_ms, now_ms))
+                > 0
+            ):
+                return None
+            with self._driver.transaction():
+                row = self._driver.select_one_or_none(*self._select_identity_for_update_sql(key))
+                if row is None:
+                    continue
+                existing = self._resolve_active_identity(row, now_ms=now_ms)
+                if existing is not None:
+                    return existing
+                self._driver.execute(*self._update_identity_sql(key, job_id, task_name, expires_at_ms, now_ms))
+                return None
+        return self.get_reservation(key)
 
     def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Reserve an idempotency key for ttl_seconds."""
-        return bool(self._driver.execute(*self._reserve_unique_key_sql(key, ttl_seconds)) > 0)
+        for _ in range(3):
+            now_ms = self._now_ms()
+            expires_at_ms = now_ms + int(ttl_seconds * 1000)
+            if self._driver.execute(*self._insert_ignore_unique_key_sql(key, expires_at_ms)) > 0:
+                return True
+            with self._driver.transaction():
+                row = self._driver.select_one_or_none(*self._select_unique_key_for_update_sql(key))
+                if row is None:
+                    continue
+                if not self._is_unique_key_expired(row, now_ms=now_ms):
+                    return False
+                self._driver.execute(*self._update_unique_key_sql(key, expires_at_ms))
+                return True
+        return False
 
     def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
         """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
-        return bool(self._driver.execute(*self._acquire_lease_sql(lease_key, owner_id, ttl_seconds)) > 0)
+        for _ in range(3):
+            now_ms = self._now_ms()
+            expires_at_ms = now_ms + int(ttl_seconds * 1000)
+            if self._driver.execute(*self._insert_ignore_lease_sql(lease_key, owner_id, expires_at_ms)) > 0:
+                return True
+            with self._driver.transaction():
+                row = self._driver.select_one_or_none(*self._select_lease_for_update_sql(lease_key))
+                if row is None:
+                    continue
+                if not self._can_take_lease(row, owner_id=owner_id, now_ms=now_ms):
+                    return False
+                self._driver.execute(*self._update_lease_sql(lease_key, owner_id, expires_at_ms))
+                return True
+        return False
 
 
 class AsyncMySQLQueueStore(_BaseMySQLQueueStore, BaseAsyncSqlQueueStore, AsyncQueueReleaseCapable):
@@ -500,18 +556,60 @@ class AsyncMySQLQueueStore(_BaseMySQLQueueStore, BaseAsyncSqlQueueStore, AsyncQu
         self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None = None
     ) -> QueueReservation | None:
         """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
-        affected = await self._driver.execute(
-            *self._reserve_identity_sql(key, job_id, task_name, ttl_seconds, self._now_ms())
-        )
-        return None if affected > 0 else await self.get_reservation(key)
+        for _ in range(3):
+            now_ms = self._now_ms()
+            expires_at_ms = now_ms + int(ttl_seconds * 1000) if ttl_seconds is not None else None
+            if (
+                await self._driver.execute(
+                    *self._insert_ignore_identity_sql(key, job_id, task_name, expires_at_ms, now_ms)
+                )
+                > 0
+            ):
+                return None
+            async with self._driver.transaction():
+                row = await self._driver.select_one_or_none(*self._select_identity_for_update_sql(key))
+                if row is None:
+                    continue
+                existing = self._resolve_active_identity(row, now_ms=now_ms)
+                if existing is not None:
+                    return existing
+                await self._driver.execute(*self._update_identity_sql(key, job_id, task_name, expires_at_ms, now_ms))
+                return None
+        return await self.get_reservation(key)
 
     async def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Reserve an idempotency key for ttl_seconds."""
-        return bool((await self._driver.execute(*self._reserve_unique_key_sql(key, ttl_seconds))) > 0)
+        for _ in range(3):
+            now_ms = self._now_ms()
+            expires_at_ms = now_ms + int(ttl_seconds * 1000)
+            if (await self._driver.execute(*self._insert_ignore_unique_key_sql(key, expires_at_ms))) > 0:
+                return True
+            async with self._driver.transaction():
+                row = await self._driver.select_one_or_none(*self._select_unique_key_for_update_sql(key))
+                if row is None:
+                    continue
+                if not self._is_unique_key_expired(row, now_ms=now_ms):
+                    return False
+                await self._driver.execute(*self._update_unique_key_sql(key, expires_at_ms))
+                return True
+        return False
 
     async def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
         """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
-        return bool((await self._driver.execute(*self._acquire_lease_sql(lease_key, owner_id, ttl_seconds))) > 0)
+        for _ in range(3):
+            now_ms = self._now_ms()
+            expires_at_ms = now_ms + int(ttl_seconds * 1000)
+            if (await self._driver.execute(*self._insert_ignore_lease_sql(lease_key, owner_id, expires_at_ms))) > 0:
+                return True
+            async with self._driver.transaction():
+                row = await self._driver.select_one_or_none(*self._select_lease_for_update_sql(lease_key))
+                if row is None:
+                    continue
+                if not self._can_take_lease(row, owner_id=owner_id, now_ms=now_ms):
+                    return False
+                await self._driver.execute(*self._update_lease_sql(lease_key, owner_id, expires_at_ms))
+                return True
+        return False
 
 
 _ENTRY_SELECT_COLUMNS = (

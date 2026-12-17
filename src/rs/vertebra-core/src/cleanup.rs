@@ -545,6 +545,19 @@ mod tests {
 
     #[test]
     fn set_max_tracked_segments_validates_and_enforces_custom_bounds() {
+        if std::env::var("VTB_TRACKED_BOUNDS_CHILD").as_deref() != Ok("1") {
+            let exe = std::env::current_exe().expect("current_exe");
+            let status = std::process::Command::new(&exe)
+                .env("VTB_TRACKED_BOUNDS_CHILD", "1")
+                .arg("--exact")
+                .arg(
+                    "cleanup::tests::set_max_tracked_segments_validates_and_enforces_custom_bounds",
+                )
+                .status()
+                .expect("spawn tracked bounds child");
+            assert!(status.success());
+            return;
+        }
         let _lock = TEST_TRACKING_LOCK.lock().unwrap();
         let _restore = LimitGuard(max_tracked_segments());
 
@@ -656,5 +669,59 @@ mod tests {
         assert!(crate::shm::ShmRegion::open_named(&dead_name, 4096).is_err());
         assert!(crate::shm::ShmRegion::open_named(&live_name, 4096).is_ok());
         drop(live_seg);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_overflow_unlinks_registered_overflow_segments_idempotently() {
+        if std::env::var("VTB_CLEANUP_OVF_CHILD").as_deref() != Ok("1") {
+            let exe = std::env::current_exe().expect("current_exe");
+            let status = std::process::Command::new(&exe)
+                .env("VTB_CLEANUP_OVF_CHILD", "1")
+                .arg("--exact")
+                .arg("cleanup::tests::cleanup_overflow_unlinks_registered_overflow_segments_idempotently")
+                .status()
+                .expect("spawn cleanup overflow child");
+            assert!(status.success());
+            return;
+        }
+        let _lock = TEST_TRACKING_LOCK.lock().unwrap();
+        let _restore = LimitGuard(max_tracked_segments());
+
+        set_max_tracked_segments(MAX_OWNED_SEGMENTS + 8).expect("set limit");
+        let mut fixed_names = Vec::new();
+        for idx in 0..MAX_OWNED_SEGMENTS {
+            let name = crate::shm::unique_test_shm_name(&format!("/vtb-ovf-fill-{idx}"));
+            register_owned(&name);
+            fixed_names.push(name);
+        }
+
+        let ovf_path = format!(
+            "/tmp/vtb-ovf-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        );
+        let region = crate::shm::ShmRegion::create_file_backed(&ovf_path, 4096)
+            .expect("create_file_backed overflow");
+        std::mem::forget(region);
+
+        assert!(std::path::Path::new(&ovf_path).exists());
+        assert!(is_tracked(&ovf_path));
+        assert!(OVERFLOW_COUNT.load(Ordering::Acquire) >= 1);
+
+        cleanup_overflow();
+        assert!(!std::path::Path::new(&ovf_path).exists());
+        assert!(!is_tracked(&ovf_path));
+        assert_eq!(OVERFLOW_COUNT.load(Ordering::Acquire), 0);
+
+        cleanup_overflow();
+        assert_eq!(OVERFLOW_COUNT.load(Ordering::Acquire), 0);
+
+        for name in &fixed_names {
+            unregister_owned(name);
+        }
     }
 }

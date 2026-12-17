@@ -78,6 +78,7 @@ fn live_owner_blocks_create_named_with_in_use_and_reaps_dead_owner() {
             let prev = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
                 vertebra_core::cleanup::cleanup_all();
+                vertebra_core::cleanup::cleanup_overflow();
                 prev(info);
             }));
             std::mem::forget(region);

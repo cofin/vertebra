@@ -407,28 +407,52 @@ async def test_mysql_queue_store_leases_unique_keys_and_maintenance(mode: Litera
     drv.affected_rows = 1
     assert await settle(mode, store.acquire_lease("lease-1", owner_id="w-1", ttl_seconds=60.0)) is True
     lease_sql, lease_params = drv.executed[-1]
-    assert "ON DUPLICATE KEY UPDATE" in lease_sql
-    assert lease_sql.index("owner_id = IF") < lease_sql.index("expires_at_ms = IF")
-    assert "expires_at_ms <= ? OR owner_id = ?" in lease_sql
+    assert "INSERT IGNORE INTO vertebra_queue_leases" in lease_sql
     assert lease_params[0] == "lease-1"
     assert lease_params[1] == "w-1"
 
     drv.affected_rows = 0
+    drv.select_rows = [{"lease_key": "lease-1", "owner_id": "w-1", "expires_at_ms": 9_999_999_999_999}]
     assert await settle(mode, store.acquire_lease("lease-1", owner_id="w-2", ttl_seconds=60.0)) is False
+    assert (
+        "SELECT lease_key, owner_id, expires_at_ms FROM vertebra_queue_leases WHERE lease_key = ? FOR UPDATE"
+        in (drv.executed[-1][0])
+    )
+    assert drv.tx_count == 1
+    assert drv.tx_depth == 0
     assert await settle(mode, store.release_lease("lease-1", owner_id="w-1")) is False
+
+    assert await settle(mode, store.acquire_lease("lease-1", owner_id="w-1", ttl_seconds=60.0)) is True
+    assert "UPDATE vertebra_queue_leases SET owner_id = ?, expires_at_ms = ? WHERE lease_key = ?" in drv.executed[-1][0]
+
+    drv.select_rows = [{"lease_key": "lease-1", "owner_id": "w-1", "expires_at_ms": 1}]
+    assert await settle(mode, store.acquire_lease("lease-1", owner_id="w-2", ttl_seconds=60.0)) is True
+    assert "UPDATE vertebra_queue_leases SET owner_id = ?, expires_at_ms = ? WHERE lease_key = ?" in drv.executed[-1][0]
+    assert drv.executed[-1][1][0] == "w-2"
 
     drv.affected_rows = 1
     assert await settle(mode, store.reserve_unique_key("uk-1", ttl_seconds=30.0)) is True
     uk_sql, uk_params = drv.executed[-1]
-    assert "ON DUPLICATE KEY UPDATE" in uk_sql
-    assert "expires_at_ms IS NOT NULL AND expires_at_ms <= ?" in uk_sql
+    assert "INSERT IGNORE INTO vertebra_queue_unique_keys" in uk_sql
     assert uk_params[0] == "uk-1"
     assert await settle(mode, store.release_unique_key("uk-1")) is True
 
+    drv.affected_rows = 0
+    drv.select_rows = [{"unique_key": "uk-1", "expires_at_ms": 9_999_999_999_999}]
+    assert await settle(mode, store.reserve_unique_key("uk-1", ttl_seconds=30.0)) is False
+    assert "FOR UPDATE" in drv.executed[-1][0]
+
+    drv.select_rows = [{"unique_key": "uk-1", "expires_at_ms": None}]
+    assert await settle(mode, store.reserve_unique_key("uk-1", ttl_seconds=30.0)) is False
+
+    drv.select_rows = [{"unique_key": "uk-1", "expires_at_ms": 1}]
+    assert await settle(mode, store.reserve_unique_key("uk-1", ttl_seconds=30.0)) is True
+    assert "UPDATE vertebra_queue_unique_keys SET expires_at_ms = ? WHERE unique_key = ?" in drv.executed[-1][0]
+
+    drv.affected_rows = 1
     assert await settle(mode, store.reserve_identity("id-1", job_id="j-1", task_name="t.run", ttl_seconds=None)) is None
     id_sql, id_params = drv.executed[-1]
-    assert "ON DUPLICATE KEY UPDATE" in id_sql
-    assert id_sql.index("job_id = IF") < id_sql.index("expires_at_ms = IF")
+    assert "INSERT IGNORE INTO vertebra_queue_unique_keys" in id_sql
     assert id_params[0] == "id-1"
     assert id_params[3] is None
 
@@ -438,6 +462,7 @@ async def test_mysql_queue_store_leases_unique_keys_and_maintenance(mode: Litera
             "unique_key": "id-1",
             "job_id": "j-1",
             "task_name": "t.run",
+            "expires_at_ms": 9_999_999_999_999,
             "created_at_ms": 1700000000000,
         }
     ]
@@ -448,6 +473,37 @@ async def test_mysql_queue_store_leases_unique_keys_and_maintenance(mode: Litera
         task_name="t.run",
         created_at_ms=1700000000000,
     )
+    assert "FOR UPDATE" in drv.executed[-1][0]
+
+    drv.select_rows = [
+        {
+            "unique_key": "id-1",
+            "job_id": "j-1",
+            "task_name": "t.run",
+            "expires_at_ms": None,
+            "created_at_ms": 1700000000000,
+        }
+    ]
+    forever = await settle(mode, store.reserve_identity("id-1", job_id="j-2", task_name="t.run", ttl_seconds=60.0))
+    assert forever == QueueReservation(
+        key="id-1",
+        job_id="j-1",
+        task_name="t.run",
+        created_at_ms=1700000000000,
+    )
+
+    drv.select_rows = [
+        {
+            "unique_key": "id-1",
+            "job_id": "j-1",
+            "task_name": "t.run",
+            "expires_at_ms": 1,
+            "created_at_ms": 1700000000000,
+        }
+    ]
+    assert await settle(mode, store.reserve_identity("id-1", job_id="j-2", task_name="t.run", ttl_seconds=60.0)) is None
+    assert "UPDATE vertebra_queue_unique_keys SET job_id = ?, task_name = ?" in drv.executed[-1][0]
+    assert drv.executed[-1][1][0] == "j-2"
     assert await settle(mode, store.reset_identity("id-1", expected_job_id="j-1")) is False
 
     drv.select_rows = [

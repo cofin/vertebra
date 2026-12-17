@@ -109,7 +109,13 @@ class MySQLQueueBackend(_SqlQueueBackendBase):
         else:
             ensure_module("vertebra._mysql", package="vertebra-core[mysql]", extra="mysql")
             dsn = (self._mysql_config.dsn if self._mysql_config is not None else self._config.backend_url).strip()
-            if not dsn or dsn.lower() in ("mysql://", "mariadb://"):
+            allowed_prefixes = (*tuple(f"{scheme}://" for scheme in MySQLConfig.url_schemes), "cloudsql://")
+            lower_dsn = dsn.lower()
+            if (
+                not dsn
+                or lower_dsn in allowed_prefixes
+                or (self._mysql_config is None and not lower_dsn.startswith(allowed_prefixes))
+            ):
                 msg = "MySQLQueueBackend requires a configured MySQL or MariaDB DSN, driver, or store"
                 raise ImproperConfigurationError(msg)
             resolved_cfg = self._mysql_config or MySQLConfig.from_url(dsn)

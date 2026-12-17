@@ -9,6 +9,7 @@ from typing import Any, Literal, cast
 
 import pytest
 
+from tests.unit.db._doubles import settle
 from vertebra._vertebra import NotSupportedError, SpannerAbortedError
 from vertebra.db.adapters.spanner import (
     AsyncSpannerDriver,
@@ -2146,3 +2147,95 @@ async def test_spanner_queue_stores_request_cancel_and_renew_claims(
 
     await async_store.aclose()
     sync_store.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
+async def test_spanner_queue_store_enqueue_preserves_metadata(
+    mode: Literal["sync", "async"],
+    dialect: Literal["googlesql", "spangres"],
+) -> None:
+    """Verify Sync/AsyncSpannerQueueStore serialize metadata on enqueue/enqueue_many and decode on read/claim."""
+    wire = _InMemorySpannerQueueWire(dialect)
+    cfg = SpannerConfig(
+        project_id="p",
+        instance_id="i",
+        database_id="d",
+        dialect=dialect,
+        endpoint="http://localhost:9010",
+    )
+    if mode == "sync":
+        drv = SyncSpannerDriver(cfg, client=wire.sync_client())
+        store: Any = SyncSpannerQueueStore(drv, shard_count=8, cleanup_on_ack=False)
+    else:
+        drv = AsyncSpannerDriver(cfg, client=wire.async_client())
+        store = AsyncSpannerQueueStore(drv, shard_count=8, cleanup_on_ack=False)
+
+    try:
+        await settle(mode, store.ensure_schema())
+        single_meta = {"tenant": "acme", "nested": {"count": 2}, "tags": ["a", "b"]}
+        batch_meta = {"batch": {"index": 1}}
+
+        await settle(
+            mode,
+            store.enqueue(
+                QueueEntry(
+                    job_id="sp-enqueue-meta-1",
+                    queue="q-meta",
+                    task_name="tasks.single",
+                    payload=b"{}",
+                    metadata=single_meta,
+                )
+            ),
+        )
+        await settle(
+            mode,
+            store.enqueue_many(
+                [
+                    QueueEntry(
+                        job_id="sp-enqueue-meta-2",
+                        queue="q-meta",
+                        task_name="tasks.batch",
+                        payload=b"{}",
+                        metadata=batch_meta,
+                    ),
+                    QueueEntry(
+                        job_id="sp-enqueue-meta-3",
+                        queue="q-meta",
+                        task_name="tasks.empty",
+                        payload=b"{}",
+                    ),
+                ]
+            ),
+        )
+
+        fetched_single = await settle(mode, store.get_entry("sp-enqueue-meta-1"))
+        assert fetched_single is not None
+        assert fetched_single.metadata == single_meta
+
+        fetched_batch = await settle(mode, store.get_entry("sp-enqueue-meta-2"))
+        assert fetched_batch is not None
+        assert fetched_batch.metadata == batch_meta
+
+        fetched_empty = await settle(mode, store.get_entry("sp-enqueue-meta-3"))
+        assert fetched_empty is not None
+        assert fetched_empty.metadata == {}
+
+        listed = await settle(mode, store.list_entries("q-meta", limit=10))
+        listed_by_id = {entry.job_id: entry.metadata for entry in listed}
+        assert listed_by_id == {
+            "sp-enqueue-meta-1": single_meta,
+            "sp-enqueue-meta-2": batch_meta,
+            "sp-enqueue-meta-3": {},
+        }
+
+        claimed = await settle(mode, store.claim(["q-meta"], limit=10, worker_id="w-meta"))
+        claimed_by_id = {entry.job_id: entry.metadata for entry in claimed}
+        assert claimed_by_id == {
+            "sp-enqueue-meta-1": single_meta,
+            "sp-enqueue-meta-2": batch_meta,
+            "sp-enqueue-meta-3": {},
+        }
+    finally:
+        await settle(mode, store.close() if mode == "sync" else store.aclose())

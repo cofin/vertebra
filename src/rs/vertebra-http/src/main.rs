@@ -680,6 +680,7 @@ async fn wait_for_shutdown_signal() {
                     if sigint.recv().await.is_some() {
                         error!("second ctrl-c received, exiting without draining");
                         vertebra_core::cleanup::cleanup_all();
+                        vertebra_core::cleanup::cleanup_overflow();
                         std::process::exit(130);
                     }
                 });

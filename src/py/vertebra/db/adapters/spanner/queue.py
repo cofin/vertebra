@@ -70,6 +70,7 @@ from vertebra.db.driver.sql_queue import (
     normalize_job_ids,
     row_to_reservation,
     serialize_headers,
+    serialize_metadata,
     validate_positive_limit,
 )
 from vertebra.utils.uuids import uuid4
@@ -291,6 +292,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
             heartbeat_at_ms=entry.heartbeat_at_ms,
             result=_encode_payload(entry.result) if entry.result is not None else None,
             error=entry.error,
+            metadata=serialize_metadata(entry.metadata),
             is_pg=self._is_pg,
         )
         return jid, idem_key, stmt

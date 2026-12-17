@@ -336,6 +336,11 @@ class SQLiteQueueBackend(_SqlQueueBackendBase):
         store = await self._ensure_ready()
         return await store.get_statistics(queue=queue)
 
+    async def request_cancel(self, task_id: str) -> bool:
+        """Flag an active claimed task as cancel-requested in the backing SQLite store."""
+        await self._ensure_ready()
+        return await super().request_cancel(task_id)
+
     async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
         """Cancel a pending or scheduled task, optionally including currently running claims."""
         store = await self._ensure_ready()

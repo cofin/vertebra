@@ -867,7 +867,7 @@ pub fn cleanup_stale_shm() {
     }
 }
 
-/// Install panic and termination signal hooks that call `cleanup_all()` for SHM cleanup.
+/// Install panic and termination signal hooks for SHM cleanup.
 pub fn install_panic_cleanup_hook() {
     if let Err(err) = vertebra_core::cleanup::install_signal_cleanup() {
         tracing::debug!(error = %err, "failed to install SHM signal cleanup handler");
@@ -875,6 +875,7 @@ pub fn install_panic_cleanup_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         vertebra_core::cleanup::cleanup_all();
+        vertebra_core::cleanup::cleanup_overflow();
         default_hook(info);
     }));
 }

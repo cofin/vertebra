@@ -918,3 +918,49 @@ fn test_shm_cache_rejects_invalid_value_and_arena_limits() {
         Some(BrokerError::InvalidCapacity)
     );
 }
+
+#[test]
+fn test_shm_cache_invalidation_publishes_empty_prefix_and_collapses_ring_overflow() {
+    use crate::broker::{DEFAULT_CHANNEL_CAPACITY, ShmLeaseTable};
+
+    let req_size = SharedCache::required_size(128, 0);
+    let region = Arc::new(ShmRegion::create(req_size).unwrap());
+    let cache = SharedCache::from_region_at_offset(
+        Arc::clone(&region),
+        0,
+        128,
+        SHM_CACHE_MAX_VALUE_BYTES,
+        0,
+        true,
+    )
+    .unwrap();
+    let table_req = ShmLeaseTable::required_size_with_statements(2, 0, 0);
+    let table_region = ShmRegion::create(table_req).unwrap();
+    let table =
+        Arc::new(ShmLeaseTable::init_in_region_with_statements(table_region, 2, 0, 0).unwrap());
+    cache.attach_lease_table(Arc::clone(&table));
+
+    assert_eq!(cache.invalidate_prefix(b"ns:absent:"), 0);
+    assert_eq!(
+        cache.drain_invalidations(64),
+        vec![b"\xffns:absent:".to_vec()]
+    );
+
+    for idx in 0..8u32 {
+        let key = format!("ns:k{idx}");
+        assert!(cache.set(key.as_bytes(), b"v", None));
+    }
+    assert_eq!(cache.drain_invalidations(4), vec![Vec::<u8>::new()]);
+
+    for idx in 0..(DEFAULT_CHANNEL_CAPACITY + 8) {
+        let key = format!("ns:ovf:{idx}");
+        assert!(cache.set(key.as_bytes(), b"v", None));
+    }
+    assert_eq!(cache.drain_invalidations(64), vec![Vec::<u8>::new()]);
+
+    assert!(cache.set(b"ns:single", b"v", None));
+    for _ in 0..(DEFAULT_CHANNEL_CAPACITY + 4) {
+        assert!(table.publish_channel(b"other:chan", b"x", 0, None));
+    }
+    assert_eq!(cache.drain_invalidations(64), vec![Vec::<u8>::new()]);
+}

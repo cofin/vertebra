@@ -328,7 +328,15 @@ impl ShmLeaseTable {
             .owner_alive()
             .then(|| region.owner_pid().unwrap_or(0));
         // SAFETY: `header_ptr` was validated for bounds and alignment by `checked_aligned_section`.
-        let (pool_size, max_overflow, stmt_capacity, max_partitions, partition_offset_u64) = unsafe {
+        let (
+            pool_size,
+            max_overflow,
+            stmt_capacity,
+            max_partitions,
+            partition_offset_u64,
+            channel_offset_u64,
+            channel_capacity,
+        ) = unsafe {
             let hdr = &*header_ptr;
             if hdr.magic != BROKER_MAGIC {
                 if let Some(owner_pid) = live_owner {
@@ -362,6 +370,8 @@ impl ShmLeaseTable {
                 hdr.stmt_capacity,
                 hdr.max_partitions,
                 hdr.partition_offset,
+                hdr.channel_offset,
+                hdr.channel_capacity,
             )
         };
 
@@ -383,7 +393,7 @@ impl ShmLeaseTable {
 
         let partition_offset =
             usize::try_from(partition_offset_u64).map_err(|_| BrokerError::InvalidCapacity)?;
-        if partition_offset < std::mem::size_of::<ShmLeaseHeader>() {
+        if partition_offset != std::mem::size_of::<ShmLeaseHeader>() {
             return Err(BrokerError::InvalidCapacity);
         }
         let partitions_bytes = (max_partitions as usize)
@@ -407,6 +417,43 @@ impl ShmLeaseTable {
             .ok_or(BrokerError::InvalidCapacity)?;
         let slots_ptr =
             checked_aligned_section::<LeaseSlot>(base, slots_offset, slots_bytes, region_len)?;
+        let slots_end = slots_offset
+            .checked_add(slots_bytes)
+            .ok_or(BrokerError::InvalidCapacity)?;
+        let lease_bytes =
+            Self::lease_section_size_with_partitions(pool_size, max_overflow, max_partitions);
+        let min_channel_offset = if stmt_capacity > 0 {
+            lease_bytes
+                .checked_add(ShmStatementCache::required_size(stmt_capacity))
+                .ok_or(BrokerError::InvalidCapacity)?
+        } else {
+            slots_end
+        };
+        let channel_offset =
+            usize::try_from(channel_offset_u64).map_err(|_| BrokerError::InvalidCapacity)?;
+        if channel_capacity == 0 || channel_offset < min_channel_offset {
+            return Err(BrokerError::InvalidCapacity);
+        }
+        let channel_slots_bytes = (channel_capacity as usize)
+            .checked_mul(std::mem::size_of::<ShmChannelSlot>())
+            .ok_or(BrokerError::InvalidCapacity)?;
+        let channel_section_bytes = std::mem::size_of::<ShmChannelHeader>()
+            .checked_add(channel_slots_bytes)
+            .and_then(|raw| raw.checked_add(63))
+            .map(|aligned| aligned & !63)
+            .ok_or(BrokerError::InvalidCapacity)?;
+        if channel_offset
+            .checked_add(channel_section_bytes)
+            .is_none_or(|end| end > region_len)
+        {
+            return Err(BrokerError::InvalidCapacity);
+        }
+        let _chan_hdr_ptr = checked_aligned_section::<ShmChannelHeader>(
+            base,
+            channel_offset,
+            channel_section_bytes,
+            region_len,
+        )?;
 
         Ok(Self {
             region: Arc::new(region),

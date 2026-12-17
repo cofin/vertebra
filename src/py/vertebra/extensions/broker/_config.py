@@ -43,8 +43,8 @@ class BrokerConfig(msgspec.Struct, frozen=True, gc=False):
         """Validate partition and tracked-segment bounds."""
         if not 1 <= self.max_partitions <= 4096:
             raise ValueError(f"max_partitions must be between 1 and 4096, got {self.max_partitions}")
-        if self.max_tracked_segments is not None and self.max_tracked_segments < 1:
-            raise ValueError(f"max_tracked_segments must be >= 1, got {self.max_tracked_segments}")
+        if self.max_tracked_segments is not None and not 1 <= self.max_tracked_segments <= 4096:
+            raise ValueError(f"max_tracked_segments must be between 1 and 4096, got {self.max_tracked_segments}")
 
     def __repr__(self) -> str:
         """Return diagnostic string with attach credentials redacted."""

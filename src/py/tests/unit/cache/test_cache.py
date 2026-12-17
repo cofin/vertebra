@@ -1525,3 +1525,98 @@ async def test_shm_l1_default_broker_and_from_sync_invalidation() -> None:
             sync_b.close()
             await async_from_sync.aclose()
             sync_a.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_shm_l1_pending_queue_bounded_collapses_to_full_clear(mode: str) -> None:
+    """Verify sibling _pending_shm_invalidations bounds at 4096 and collapses to full L1 clear sentinel."""
+    broker = LeaseBroker(16, 4)
+    with _shm_segment("vtb-shm-pending-cap") as seg:
+        url = f"shm://{seg}"
+        if mode == "sync":
+            store_a: Any = SyncCacheStore(url, l1_url="memory://", key_prefix="ns-cap:", broker=broker)
+            store_b: Any = SyncCacheStore(url, l1_url="memory://", key_prefix="ns-cap:", broker=broker)
+        else:
+            store_a = AsyncCacheStore(url, l1_url="memory://", key_prefix="ns-cap:", broker=broker)
+            store_b = AsyncCacheStore(url, l1_url="memory://", key_prefix="ns-cap:", broker=broker)
+
+        async def _call(obj: Any, method: str, *args: Any, **kwargs: Any) -> Any:
+            fn = getattr(obj, method)
+            result = fn(*args, **kwargs)
+            return await result if mode == "async" else result
+
+        try:
+            await _call(store_a, "set", "warm", b"v1")
+            assert await _call(store_b, "get", "warm") == b"v1"
+            assert await _call(store_a, "get", "warm") == b"v1"
+
+            def _pump_batch(start: int, count: int) -> None:
+                list(map(lambda i: store_a._shm.set(f"ns-cap:k{i}", b"x"), range(start, start + count)))
+                store_a._sync_shm_invalidations()
+
+            list(map(lambda batch: _pump_batch(batch * 40, 40), range(105)))
+
+            assert len(store_b._pending_shm_invalidations) == 1
+            assert store_b._pending_shm_invalidations[0] == b""
+            assert len(store_b._pending_shm_invalidations) <= 4096
+
+            await _call(store_a, "set", "warm", b"v2")
+            assert await _call(store_b, "get", "warm") == b"v2"
+            assert await _call(store_a, "get", "warm") == b"v2"
+            assert await _call(store_a, "delete", "warm") is True
+            assert await _call(store_a, "get", "warm") is None
+            assert await _call(store_b, "get", "warm") is None
+        finally:
+            if mode == "sync":
+                store_b.close()
+                store_a.close()
+            else:
+                await store_b.aclose()
+                await store_a.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_shm_l1_empty_prefix_delete_and_ring_overflow_evict_sibling_l1(mode: str) -> None:
+    """Verify delete_prefix with count==0 and SHM ring overflow both evict stale sibling L1 entries."""
+    broker = LeaseBroker(16, 4)
+    with _shm_segment("vtb-shm-ovf-pref") as seg:
+        url = f"shm://{seg}"
+        if mode == "sync":
+            store_a: Any = SyncCacheStore(url, l1_url="memory://", key_prefix="ns-ovf:", broker=broker)
+            store_b: Any = SyncCacheStore(url, l1_url="memory://", key_prefix="ns-ovf:", broker=broker)
+        else:
+            store_a = AsyncCacheStore(url, l1_url="memory://", key_prefix="ns-ovf:", broker=broker)
+            store_b = AsyncCacheStore(url, l1_url="memory://", key_prefix="ns-ovf:", broker=broker)
+
+        async def _call(obj: Any, method: str, *args: Any, **kwargs: Any) -> Any:
+            fn = getattr(obj, method)
+            result = fn(*args, **kwargs)
+            return await result if mode == "async" else result
+
+        try:
+            await _call(store_a, "set", "gone:1", b"v1")
+            assert await _call(store_b, "get", "gone:1") == b"v1"
+            assert store_a._shm.delete(b"ns-ovf:gone:1") is True
+            store_b._pending_shm_invalidations.clear()
+            assert store_a._shm.drain_invalidations() is not None
+            assert store_b._l1._state.get_with_expiry("gone:1", record_stats=False) is not None
+
+            assert await _call(store_a, "delete_prefix", "gone:") == 0
+            assert await _call(store_b, "get", "gone:1") is None
+
+            await _call(store_a, "set", "keep", b"stale")
+            assert await _call(store_b, "get", "keep") == b"stale"
+            store_b._pending_shm_invalidations.clear()
+            list(map(lambda i: store_a._shm.set(f"ns-ovf:flood:{i}", b"1"), range(80)))
+            assert store_a._shm.delete(b"ns-ovf:keep") is True
+            list(map(lambda i: store_a._shm.set(f"ns-ovf:flood2:{i}", b"1"), range(80)))
+            assert await _call(store_b, "get", "keep") is None
+        finally:
+            if mode == "sync":
+                store_b.close()
+                store_a.close()
+            else:
+                await store_b.aclose()
+                await store_a.aclose()

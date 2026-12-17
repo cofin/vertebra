@@ -268,17 +268,53 @@ def test_mysql_queue_backend_requires_native_module_and_builds_from_url(
         reset_dependency_cache("vertebra._mysql")
 
 
-@pytest.mark.parametrize("bare_url", ["", "mysql://", "mariadb://", "memory://"])
+@pytest.mark.parametrize(
+    "bare_url",
+    [
+        "",
+        "mysql://",
+        "mariadb://",
+        "mysql+vtb://",
+        "cloudsql://",
+        "memory://",
+        "redis://localhost:6379/0",
+        "postgres://user:pw@localhost/db",
+        "mssql://user:pw@localhost/db",
+        "sqlite:///tmp/queue.db",
+    ],
+)
 def test_mysql_queue_backend_rejects_bare_or_memory_urls(
     monkeypatch: pytest.MonkeyPatch,
     bare_url: str,
 ) -> None:
-    """MySQLQueueBackend rejects empty, bare scheme, and memory:// DSNs when constructed without drivers or stores."""
+    """MySQLQueueBackend rejects empty, bare scheme, non-MySQL, and memory:// DSNs when constructed without drivers or stores."""
     monkeypatch.setitem(sys.modules, "vertebra._mysql", types.ModuleType("vertebra._mysql"))
     reset_dependency_cache("vertebra._mysql")
     try:
-        with pytest.raises(ImproperConfigurationError):
+        with pytest.raises(ImproperConfigurationError, match="MySQL or MariaDB DSN"):
             MySQLQueueBackend(QueueConfig(backend_url=bare_url))
+    finally:
+        reset_dependency_cache("vertebra._mysql")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "mysql+vtb://user:pw@localhost/db",
+        "mysql+pymysql://user:pw@localhost/db",
+    ],
+)
+def test_mysql_queue_backend_accepts_mysql_dialect_scheme_urls(
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+) -> None:
+    """MySQLQueueBackend accepts explicit MySQL driver-prefixed DSNs."""
+    monkeypatch.setitem(sys.modules, "vertebra._mysql", types.ModuleType("vertebra._mysql"))
+    reset_dependency_cache("vertebra._mysql")
+    try:
+        backend = MySQLQueueBackend(QueueConfig(backend_url=url))
+        assert isinstance(backend.store, AsyncMySQLQueueStore)
+        assert isinstance(backend.sync_store, SyncMySQLQueueStore)
     finally:
         reset_dependency_cache("vertebra._mysql")
 

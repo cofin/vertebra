@@ -1173,20 +1173,45 @@ async def test_broker_host_multi_url_pool_routing_and_shutdown(
 
 
 def test_broker_host_open_multi_url_pool_closes_opened_pools_on_failure(tmp_path: Any) -> None:
-    """Verify open_multi_url_pool cleans up primary pool when opening a replica URL fails."""
+    """Verify open_multi_url_pool rolls back routes and closes opened pools when opening a replica URL fails."""
     host = BrokerHost(BrokerConfig(pool_size=4, max_overflow=0, acquire_timeout_ms=500))
     host.start()
     try:
+        healthy_primary = f"duckdb:///{tmp_path / 'healthy_primary.duckdb'}"
+        healthy_replica = f"duckdb:///{tmp_path / 'healthy_ro.duckdb'}"
+        initial_ids = host.open_multi_url_pool(
+            "orders",
+            6,
+            primary_url=healthy_primary,
+            replica_urls={"ro1": healthy_replica},
+        )
+        assert host.transport.resolve_route_bind_key("orders", role="read") == "orders:replica:ro1"
+
+        with pytest.raises(RuntimeError):
+            host.open_multi_url_pool(
+                "orders",
+                6,
+                primary_url=f"duckdb:///{tmp_path / 'replacement_primary.duckdb'}",
+                replica_urls={"bad": "invalid://localhost/db"},
+            )
+        assert host.transport.resolve_route_bind_key("orders", role="read", replica_name="ro1") == "orders:replica:ro1"
+        with pytest.raises(KeyError):
+            host.transport.resolve_route_bind_key("orders", role="read", replica_name="bad")
+
         with pytest.raises(RuntimeError):
             host.open_multi_url_pool(
                 "broken",
                 6,
-                primary_url=f"duckdb:///{tmp_path / 'primary.duckdb'}",
+                primary_url=f"duckdb:///{tmp_path / 'broken_primary.duckdb'}",
                 replica_urls={"bad": "invalid://localhost/db"},
             )
+        assert "broken" not in host.transport._pool_routes
+        with pytest.raises(KeyError):
+            host.transport.resolve_route_bind_key("broken", role="read", replica_name="bad")
+
         report = host.stop(timeout=2.0)
         assert report.completed is True
-        assert report.closed_pools == 0
+        assert report.closed_pools == len(initial_ids)
         assert report.pool_close_errors == 0
     finally:
         if host.started:

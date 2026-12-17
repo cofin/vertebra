@@ -10,7 +10,7 @@ from typing import Any, Literal
 import pytest
 
 from tests.unit.db._doubles import settle
-from vertebra._vertebra import IntegrityError
+from vertebra._vertebra import DatabaseError, IntegrityError
 from vertebra.db.adapters.mongodb import (
     AsyncMongoDBDriver,
     AsyncMongoDBQueueStore,
@@ -191,6 +191,10 @@ class _InMemoryMongoBackend:
         self.commands: list[tuple[str | None, dict[str, Any]]] = []
         self.duplicate_key_as_write_error = duplicate_key_as_write_error
         self.closed = False
+        self.command_errors: dict[str, list[dict[str, Any]]] = {}
+        self.find_batch_size: int | None = None
+        self._cursors: dict[int, tuple[str, list[dict[str, Any]]]] = {}
+        self._next_cursor_id: int = 1
 
     def _unique_fields(self, collection: str) -> list[tuple[str, ...]]:
         fields: list[tuple[str, ...]] = [("_id",)]
@@ -213,6 +217,9 @@ class _InMemoryMongoBackend:
         with self._lock:
             cmd = copy.deepcopy(dict(command))
             self.commands.append((database, cmd))
+            for key in ("findAndModify", "find", "getMore", "insert", "update", "delete", "createIndexes"):
+                if key in cmd and self.command_errors.get(key):
+                    return copy.deepcopy(self.command_errors[key].pop(0))
             if "createIndexes" in cmd:
                 coll = str(cmd["createIndexes"])
                 existing = self.indexes.setdefault(coll, [])
@@ -261,7 +268,22 @@ class _InMemoryMongoBackend:
                     docs = docs[: int(cmd["limit"])]
                 projection = cmd.get("projection")
                 batch = [_project_doc(doc, projection) for doc in docs]
+                if self.find_batch_size is not None and len(batch) > self.find_batch_size:
+                    cursor_id = self._next_cursor_id
+                    self._next_cursor_id += 1
+                    first_batch = batch[: self.find_batch_size]
+                    self._cursors[cursor_id] = (coll, batch[self.find_batch_size :])
+                    return {"cursor": {"firstBatch": first_batch, "id": cursor_id}, "ok": 1.0}
                 return {"cursor": {"firstBatch": batch, "id": 0}, "ok": 1.0}
+
+            if "getMore" in cmd:
+                cursor_id = int(cmd["getMore"])
+                _, remaining = self._cursors.pop(cursor_id, ("", []))
+                if self.find_batch_size is not None and len(remaining) > self.find_batch_size:
+                    next_batch = remaining[: self.find_batch_size]
+                    self._cursors[cursor_id] = (str(cmd.get("collection") or ""), remaining[self.find_batch_size :])
+                    return {"cursor": {"nextBatch": next_batch, "id": cursor_id}, "ok": 1.0}
+                return {"cursor": {"nextBatch": remaining, "id": 0}, "ok": 1.0}
 
             if "findAndModify" in cmd:
                 coll = str(cmd["findAndModify"])
@@ -699,3 +721,108 @@ async def test_mongodb_queue_store_leases_and_reserve_identity(
 
     await settle(mode, store.close() if mode == "sync" else store.aclose())
     assert driver.closed is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("error_reply", "expected_exc"),
+    [
+        ({"ok": 0, "errmsg": "not primary"}, DatabaseError),
+        ({"ok": 2, "errmsg": "unexpected status"}, DatabaseError),
+        ({"ok": 1.0, "writeConcernError": {"code": 64, "errmsg": "write concern failed"}}, DatabaseError),
+        ({"ok": 1.0, "writeErrors": [{"code": 42, "errmsg": "write failed"}]}, DatabaseError),
+        ({"ok": 1.0, "writeErrors": [{"code": 11000, "errmsg": "E11000 duplicate key"}]}, IntegrityError),
+    ],
+    ids=["ok_0", "ok_2", "write_concern_error", "write_errors", "duplicate_write_error"],
+)
+async def test_mongodb_queue_store_raises_on_find_getmore_and_find_and_modify_errors(
+    mode: Literal["sync", "async"],
+    error_reply: dict[str, Any],
+    expected_exc: type[BaseException],
+) -> None:
+    """Verify find, getMore, and findAndModify commands raise consistently on ok != 1, writeConcernError, and writeErrors."""
+    store, driver, backend = _build_store(mode)
+    try:
+        await settle(mode, store.ensure_schema())
+        await settle(
+            mode,
+            store.enqueue_many(
+                [
+                    QueueEntry(job_id="err-1", queue="q", task_name="t", payload=b"1"),
+                    QueueEntry(job_id="err-2", queue="q", task_name="t", payload=b"2"),
+                ]
+            ),
+        )
+
+        backend.command_errors["find"] = [dict(error_reply)]
+        with pytest.raises(expected_exc):
+            await settle(mode, store.get_entry("err-1"))
+
+        backend.find_batch_size = 1
+        backend.command_errors["getMore"] = [dict(error_reply)]
+        with pytest.raises(expected_exc):
+            await settle(mode, store.list_entries("q", limit=10))
+        backend.find_batch_size = None
+
+        backend.command_errors["findAndModify"] = [dict(error_reply)]
+        with pytest.raises(expected_exc):
+            await settle(mode, store.claim(["q"], limit=1, worker_id="w-1"))
+
+        backend.command_errors["findAndModify"] = [dict(error_reply)]
+        with pytest.raises(expected_exc):
+            await settle(mode, store.claim_job("err-1", worker_id="w-1"))
+
+        backend.command_errors["findAndModify"] = [dict(error_reply)]
+        with pytest.raises(expected_exc):
+            await settle(mode, store.pop_dead_letter("err-1"))
+
+        backend.command_errors["findAndModify"] = [dict(error_reply)]
+        with pytest.raises(expected_exc):
+            await settle(mode, store.acquire_lease("lease-err", owner_id="w-1", ttl_seconds=10.0))
+
+        backend.duplicate_key_as_write_error = True
+        assert await settle(mode, store.reserve_unique_key("uk-err", ttl_seconds=10.0)) is True
+        backend.command_errors["findAndModify"] = [dict(error_reply)]
+        with pytest.raises(expected_exc):
+            await settle(mode, store.reserve_unique_key("uk-err", ttl_seconds=10.0))
+
+        assert (
+            await settle(
+                mode,
+                store.reserve_identity("id-err", job_id="err-1", task_name="t", ttl_seconds=10.0),
+            )
+            is None
+        )
+        backend.command_errors["findAndModify"] = [dict(error_reply)]
+        with pytest.raises(expected_exc):
+            await settle(
+                mode,
+                store.reserve_identity("id-err", job_id="err-2", task_name="t", ttl_seconds=10.0),
+            )
+    finally:
+        await settle(mode, store.close() if mode == "sync" else store.aclose())
+        assert driver.closed is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mongodb_queue_store_acquire_lease_single_attempt_paths(mode: Literal["sync", "async"]) -> None:
+    """Verify acquire_lease issues a single findAndModify plus optional insert without dead loop retries."""
+    store, _, backend = _build_store(mode, duplicate_key_as_write_error=True)
+    try:
+        await settle(mode, store.ensure_schema())
+        backend.commands.clear()
+
+        assert await settle(mode, store.acquire_lease("lease-single", owner_id="w-a", ttl_seconds=30.0)) is True
+        assert [next(iter(cmd)) for _, cmd in backend.commands] == ["findAndModify", "insert"]
+
+        backend.commands.clear()
+        assert await settle(mode, store.acquire_lease("lease-single", owner_id="w-b", ttl_seconds=30.0)) is False
+        assert [next(iter(cmd)) for _, cmd in backend.commands] == ["findAndModify", "insert"]
+
+        backend.commands.clear()
+        assert await settle(mode, store.acquire_lease("lease-single", owner_id="w-a", ttl_seconds=30.0)) is True
+        assert [next(iter(cmd)) for _, cmd in backend.commands] == ["findAndModify"]
+    finally:
+        await settle(mode, store.close() if mode == "sync" else store.aclose())

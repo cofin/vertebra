@@ -1483,6 +1483,7 @@ async def test_sync_and_async_broker_transport_close_cleanup_and_idempotency() -
         (4097, None),
         (64, 0),
         (64, -1),
+        (64, 4097),
     ],
 )
 def test_broker_config_partition_and_tracked_segment_bounds_validation(
@@ -1492,6 +1493,23 @@ def test_broker_config_partition_and_tracked_segment_bounds_validation(
     """Verify BrokerConfig rejects out-of-range max_partitions and max_tracked_segments."""
     with pytest.raises(ValueError):
         BrokerConfig(max_partitions=max_partitions, max_tracked_segments=max_tracked_segments)
+
+
+@pytest.mark.parametrize(
+    ("max_partitions", "max_tracked_segments"),
+    [
+        (1, 1),
+        (4096, 4096),
+    ],
+)
+def test_broker_config_accepts_partition_and_tracked_segment_boundaries(
+    max_partitions: int,
+    max_tracked_segments: int,
+) -> None:
+    """Verify BrokerConfig accepts inclusive lower and upper bounds for partitions and tracked segments."""
+    cfg = BrokerConfig(max_partitions=max_partitions, max_tracked_segments=max_tracked_segments)
+    assert cfg.max_partitions == max_partitions
+    assert cfg.max_tracked_segments == max_tracked_segments
 
 
 @pytest.mark.parametrize("max_partitions", [4, 96])

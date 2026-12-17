@@ -12,6 +12,8 @@ use std::sync::atomic::Ordering;
 impl SharedCache {
     pub fn attach_lease_table(&self, table: Arc<ShmLeaseTable>) {
         if let Ok(mut guard) = self.lease_table.write() {
+            self.last_channel_dropped
+                .store(table.channel_total_dropped(), Ordering::Release);
             *guard = Some(table);
         }
     }
@@ -29,11 +31,17 @@ impl SharedCache {
             && let Some(table) = guard.as_ref()
         {
             let frames = table.drain_channel(b"vtb:cache:inv");
-            return frames
-                .into_iter()
-                .take(max_frames)
-                .map(|f| f.payload)
-                .collect();
+            let dropped = table.channel_total_dropped();
+            let prev_dropped = self
+                .last_channel_dropped
+                .fetch_max(dropped, Ordering::AcqRel);
+            if dropped > prev_dropped
+                || frames.len() > max_frames
+                || frames.len() >= crate::broker::DEFAULT_CHANNEL_CAPACITY as usize
+            {
+                return vec![Vec::new()];
+            }
+            return frames.into_iter().map(|f| f.payload).collect();
         }
         Vec::new()
     }
@@ -898,14 +906,12 @@ impl SharedCache {
                 }
             }
         }
-        if count > 0 {
-            let max_prefix = CHAN_MAX_PAYLOAD_BYTES.saturating_sub(1);
-            let prefix_len = prefix.len().min(max_prefix);
-            let mut frame = [0u8; CHAN_MAX_PAYLOAD_BYTES];
-            frame[0] = 0xFF;
-            frame[1..=prefix_len].copy_from_slice(&prefix[..prefix_len]);
-            self.publish_invalidation(&frame[..=prefix_len]);
-        }
+        let max_prefix = CHAN_MAX_PAYLOAD_BYTES.saturating_sub(1);
+        let prefix_len = prefix.len().min(max_prefix);
+        let mut frame = [0u8; CHAN_MAX_PAYLOAD_BYTES];
+        frame[0] = 0xFF;
+        frame[1..=prefix_len].copy_from_slice(&prefix[..prefix_len]);
+        self.publish_invalidation(&frame[..=prefix_len]);
         count
     }
 
