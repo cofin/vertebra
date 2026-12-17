@@ -6,6 +6,9 @@ use crate::config::{
 };
 use crate::errors::{BundlerError, Result};
 use crate::hmr::{HmrEvent, SourceWatcher, drain_hmr_events};
+use crate::linker::{link_module_graph, relative_posix_path};
+use crate::resolver::ModuleResolver;
+use base64::Engine as _;
 use crossbeam_channel::Receiver;
 use oxc_allocator::Allocator;
 use oxc_codegen::{Codegen, CodegenOptions};
@@ -17,7 +20,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
@@ -267,6 +270,19 @@ fn compute_output_rel_path(spec: &BundleEntrySpec, entry_path: &Path, code: &str
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestJsonEntry {
+    file: String,
+    src: String,
+    is_entry: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    imports: Vec<String>,
+    assets: Vec<String>,
+    integrity: String,
+}
+
 impl Bundler {
     /// Internal build implementation supporting single-entry and multi-entry targets.
     fn build_internal(&self, config: &BundleConfig) -> Result<BundleResult> {
@@ -295,20 +311,39 @@ impl Bundler {
             }
         }
 
+        let project_root_opt = config
+            .project_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(Path::new);
+        let resolver = ModuleResolver::new(project_root_opt, &config.aliases, &config.external);
+
         let mut planned: Vec<PlannedOutput> = Vec::new();
         let mut seen_paths: HashSet<String> = HashSet::new();
+        let mut seen_manifest_sources: HashSet<PathBuf> = HashSet::new();
+        let mut manifest_entries: BTreeMap<String, ManifestJsonEntry> = BTreeMap::new();
 
         for spec in &effective_entries {
             let entry_path = PathBuf::from(&spec.entry);
-            let source = fs::read_to_string(&entry_path).map_err(BundlerError::Io)?;
-
-            let (mut final_code, sourcemap) = transform_internal(
-                entry_path.to_string_lossy().as_ref(),
-                &source,
+            let root_dir = project_root_opt.map(Path::to_path_buf).unwrap_or_else(|| {
+                entry_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."))
+            });
+            let graph = resolver.build_graph(&entry_path)?;
+            let linked = link_module_graph(
+                &graph,
                 config.minify,
                 &config.target,
                 config.sourcemap,
+                &root_dir,
             )?;
+
+            let mut final_code = linked.code;
+            let sourcemap = linked.sourcemap;
 
             let output_rel = compute_output_rel_path(spec, &entry_path, &final_code);
             if !seen_paths.insert(output_rel.clone()) {
@@ -339,11 +374,79 @@ impl Bundler {
                 });
             }
 
+            if config.manifest {
+                let canonical_root = root_dir.canonicalize().unwrap_or_else(|_| root_dir.clone());
+                let entry_node = &graph.modules[graph.entry_id];
+                if !seen_manifest_sources.insert(entry_node.path.clone()) {
+                    return Err(BundlerError::Transform(format!(
+                        "Duplicate manifest entry for source '{}'",
+                        entry_node.path.display()
+                    )));
+                }
+                let mut entry_key = if entry_node.path.starts_with(&canonical_root) {
+                    relative_posix_path(&canonical_root, &entry_node.path)
+                } else {
+                    entry_path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| normalize_relative_output_path(&spec.entry))
+                };
+                if manifest_entries.contains_key(&entry_key) {
+                    let fallback = normalize_relative_output_path(&spec.entry);
+                    if !fallback.is_empty() && !manifest_entries.contains_key(&fallback) {
+                        entry_key = fallback;
+                    } else {
+                        return Err(BundlerError::Transform(format!(
+                            "Duplicate manifest entry key detected: '{entry_key}'"
+                        )));
+                    }
+                }
+                let digest = Sha256::digest(final_code.as_bytes());
+                let integrity = format!(
+                    "sha256-{}",
+                    base64::engine::general_purpose::STANDARD.encode(digest)
+                );
+                manifest_entries.insert(
+                    entry_key.clone(),
+                    ManifestJsonEntry {
+                        file: output_rel.clone(),
+                        src: entry_key,
+                        is_entry: spec.target == "browser",
+                        target: if spec.target == "browser" {
+                            None
+                        } else {
+                            Some(spec.target.clone())
+                        },
+                        imports: Vec::new(),
+                        assets: Vec::new(),
+                        integrity,
+                    },
+                );
+            }
+
             planned.push(PlannedOutput {
                 rel_path: output_rel,
                 contents: final_code,
                 is_entry: true,
                 target: spec.target.clone(),
+            });
+        }
+
+        if config.manifest {
+            let manifest_rel = "manifest.json".to_string();
+            if !seen_paths.insert(manifest_rel.clone()) {
+                return Err(BundlerError::Transform(format!(
+                    "Duplicate bundle output path detected: '{manifest_rel}'"
+                )));
+            }
+            let manifest_json = serde_json::to_string_pretty(&manifest_entries).map_err(|e| {
+                BundlerError::Transform(format!("Failed to serialize manifest.json: {e}"))
+            })?;
+            planned.push(PlannedOutput {
+                rel_path: manifest_rel,
+                contents: manifest_json,
+                is_entry: false,
+                target: "browser".to_string(),
             });
         }
 
@@ -486,6 +589,7 @@ mod tests {
             sourcemap: true,
             target: "es2022".to_string(),
             entries: Vec::new(),
+            ..BundleConfig::default()
         };
 
         let bundler = Bundler::default();
@@ -552,6 +656,10 @@ mod tests {
                     hash: true,
                 },
             ],
+            None,
+            None,
+            vec![],
+            false,
         );
 
         let bundler = Bundler::default();
@@ -652,6 +760,10 @@ mod tests {
                     hash: false,
                 },
             ],
+            None,
+            None,
+            vec![],
+            false,
         );
 
         let bundler = Bundler::default();
@@ -778,6 +890,10 @@ mod tests {
                 output_name: None,
                 hash: false,
             }],
+            None,
+            None,
+            vec![],
+            false,
         );
         let bundler = Bundler::default();
         assert!(matches!(
@@ -797,6 +913,10 @@ mod tests {
                 output_name: None,
                 hash: false,
             }],
+            None,
+            None,
+            vec![],
+            false,
         );
         assert!(matches!(
             bundler.build_internal(&empty_target),
@@ -823,6 +943,10 @@ mod tests {
                     hash: false,
                 },
             ],
+            None,
+            None,
+            vec![],
+            false,
         );
         let err = bundler.build_internal(&dup_config).unwrap_err();
         assert!(matches!(err, BundlerError::Transform(_)));
@@ -848,6 +972,10 @@ mod tests {
                     hash: false,
                 },
             ],
+            None,
+            None,
+            vec![],
+            false,
         );
         let err = bundler.build_internal(&dup_worker_config).unwrap_err();
         assert!(matches!(err, BundlerError::Transform(_)));
@@ -865,6 +993,10 @@ mod tests {
                 output_name: Some("../escape.js".to_string()),
                 hash: false,
             }],
+            None,
+            None,
+            vec![],
+            false,
         );
         assert!(matches!(
             bundler.build_internal(&traversal_config),
@@ -873,10 +1005,270 @@ mod tests {
     }
 
     #[test]
+    fn test_build_bundles_multifile_graph_aliases_and_node_modules() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let out_dir = root.join("dist");
+
+        fs::create_dir_all(root.join("src/utils")).unwrap();
+        fs::create_dir_all(root.join("node_modules/pkg-esm")).unwrap();
+
+        fs::write(
+            root.join("tsconfig.json"),
+            "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@utils/*\":[\"src/utils/*\"]}}}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/helper.ts"),
+            "export const fromHelper: string = 'rel-helper';\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/utils/format.ts"),
+            "export function formatLabel(v: string): string { return `[${v}]`; }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/pkg-esm/package.json"),
+            "{\"name\":\"pkg-esm\",\"type\":\"module\",\"exports\":{\".\":\"./index.js\"}}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/pkg-esm/index.js"),
+            "export const pkgName = 'pkg-esm-ok';\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/entry.ts"),
+            "import { fromHelper } from './helper';\n\
+             import { formatLabel } from '@utils/format';\n\
+             import { pkgName } from 'pkg-esm';\n\
+             export const combined = formatLabel(`${fromHelper}:${pkgName}`);\n",
+        )
+        .unwrap();
+
+        let config = BundleConfig::new(
+            String::new(),
+            out_dir.to_string_lossy().to_string(),
+            false,
+            true,
+            "es2022".to_string(),
+            vec![BundleEntrySpec {
+                entry: root.join("src/entry.ts").to_string_lossy().to_string(),
+                target: "browser".to_string(),
+                output_name: Some("assets/app.js".to_string()),
+                hash: true,
+            }],
+            Some(root.to_string_lossy().to_string()),
+            None,
+            vec![],
+            true,
+        );
+
+        let bundler = Bundler::default();
+        let res = bundler.build_internal(&config).unwrap();
+
+        let js_out = res
+            .outputs
+            .iter()
+            .find(|o| o.is_entry && o.target == "browser")
+            .expect("entry output");
+        assert!(js_out.path.starts_with("assets/app."));
+        assert!(js_out.path.ends_with(".js"));
+        assert_ne!(js_out.path, "assets/app.js");
+
+        let js_content = fs::read_to_string(out_dir.join(&js_out.path)).unwrap();
+        assert!(!js_content.contains("import {"));
+        assert!(!js_content.contains("from './helper'"));
+        assert!(!js_content.contains("from '@utils/format'"));
+        assert!(!js_content.contains("from 'pkg-esm'"));
+        assert!(js_content.contains("pkg-esm-ok"));
+        assert!(js_content.contains("rel-helper"));
+
+        let map_path = out_dir.join(format!("{}.map", js_out.path));
+        let map_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&map_path).unwrap()).unwrap();
+        let sources: Vec<&str> = map_val["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(sources.contains(&"src/helper.ts"));
+        assert!(sources.contains(&"src/utils/format.ts"));
+        assert!(sources.contains(&"node_modules/pkg-esm/index.js"));
+        assert!(sources.contains(&"src/entry.ts"));
+
+        let manifest_path = out_dir.join("manifest.json");
+        assert!(manifest_path.exists());
+        let manifest_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let entry_manifest = &manifest_val["src/entry.ts"];
+        assert_eq!(entry_manifest["file"], js_out.path);
+        assert_eq!(entry_manifest["src"], "src/entry.ts");
+        assert_eq!(entry_manifest["isEntry"], true);
+        assert!(entry_manifest.get("target").is_none());
+        let integrity = entry_manifest["integrity"].as_str().unwrap();
+        assert!(integrity.starts_with("sha256-"));
+    }
+
+    #[test]
+    fn test_build_missing_module_fails_loudly() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let out_dir = root.join("dist");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/entry.ts"),
+            "import { missing } from './does-not-exist';\nexport const x = missing;\n",
+        )
+        .unwrap();
+
+        let config = BundleConfig::new(
+            root.join("src/entry.ts").to_string_lossy().to_string(),
+            out_dir.to_string_lossy().to_string(),
+            false,
+            true,
+            "es2022".to_string(),
+            vec![],
+            Some(root.to_string_lossy().to_string()),
+            None,
+            vec![],
+            true,
+        );
+
+        let bundler = Bundler::default();
+        let err = bundler.build_internal(&config).unwrap_err();
+        match err {
+            BundlerError::Transform(msg) => {
+                assert!(
+                    msg.contains("./does-not-exist"),
+                    "unexpected message: {msg}"
+                );
+            }
+            other => panic!("expected Transform error, got {other:?}"),
+        }
+        assert!(!out_dir.exists());
+    }
+
+    #[test]
+    fn test_build_rejects_duplicate_manifest_json_output_name() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let out_dir = root.join("dist");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/entry.ts"), "export const x = 1;\n").unwrap();
+
+        let config = BundleConfig::new(
+            String::new(),
+            out_dir.to_string_lossy().to_string(),
+            false,
+            false,
+            "es2022".to_string(),
+            vec![BundleEntrySpec {
+                entry: root.join("src/entry.ts").to_string_lossy().to_string(),
+                target: "browser".to_string(),
+                output_name: Some("manifest.json".to_string()),
+                hash: false,
+            }],
+            Some(root.to_string_lossy().to_string()),
+            None,
+            vec![],
+            true,
+        );
+
+        let bundler = Bundler::default();
+        let err = bundler.build_internal(&config).unwrap_err();
+        assert!(matches!(err, BundlerError::Transform(_)));
+        assert!(!out_dir.join("manifest.json").exists());
+    }
+
+    #[test]
     fn test_invalid_target_returns_error() {
         let ts_source = "const greeting: string = 'hello';\n";
         let result = transform_internal("test.ts", ts_source, false, "invalid_target_12345", false);
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), BundlerError::Transform(_)));
+    }
+
+    #[test]
+    fn test_build_manifest_guards_colliding_entry_keys_without_project_root() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let out_dir = root.join("dist");
+        fs::create_dir_all(root.join("frontend")).unwrap();
+        fs::create_dir_all(root.join("workers")).unwrap();
+        fs::write(root.join("frontend/index.ts"), "export const fe = 1;\n").unwrap();
+        fs::write(root.join("workers/index.ts"), "export const wk = 2;\n").unwrap();
+
+        let config = BundleConfig::new(
+            String::new(),
+            out_dir.to_string_lossy().to_string(),
+            false,
+            false,
+            "es2022".to_string(),
+            vec![
+                BundleEntrySpec {
+                    entry: root.join("frontend/index.ts").to_string_lossy().to_string(),
+                    target: "browser".to_string(),
+                    output_name: Some("frontend.js".to_string()),
+                    hash: false,
+                },
+                BundleEntrySpec {
+                    entry: root.join("workers/index.ts").to_string_lossy().to_string(),
+                    target: "worker".to_string(),
+                    output_name: Some("worker.js".to_string()),
+                    hash: false,
+                },
+            ],
+            None,
+            None,
+            vec![],
+            true,
+        );
+
+        let bundler = Bundler::default();
+        bundler.build_internal(&config).unwrap();
+
+        let manifest_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        let obj = manifest_val.as_object().unwrap();
+        assert_eq!(
+            obj.len(),
+            2,
+            "expected 2 distinct manifest entries: {obj:?}"
+        );
+        let files: Vec<&str> = obj.values().filter_map(|v| v["file"].as_str()).collect();
+        assert!(files.contains(&"frontend.js"));
+        assert!(files.contains(&"worker.js"));
+
+        let dup_same_entry = BundleConfig::new(
+            String::new(),
+            out_dir.to_string_lossy().to_string(),
+            false,
+            false,
+            "es2022".to_string(),
+            vec![
+                BundleEntrySpec {
+                    entry: root.join("frontend/index.ts").to_string_lossy().to_string(),
+                    target: "browser".to_string(),
+                    output_name: Some("a.js".to_string()),
+                    hash: false,
+                },
+                BundleEntrySpec {
+                    entry: root.join("frontend/index.ts").to_string_lossy().to_string(),
+                    target: "worker".to_string(),
+                    output_name: Some("b.js".to_string()),
+                    hash: false,
+                },
+            ],
+            None,
+            None,
+            vec![],
+            true,
+        );
+        let err = bundler.build_internal(&dup_same_entry).unwrap_err();
+        assert!(matches!(err, BundlerError::Transform(_)));
     }
 }

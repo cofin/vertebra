@@ -23,6 +23,7 @@ oxc_ast = "0.155"
 oxc_codegen = "0.155"
 oxc_parser = "0.155"
 oxc_semantic = "0.155"
+oxc_sourcemap = "9.0"
 oxc_span = "0.155"
 oxc_transformer = "0.155"
 

@@ -1,5 +1,6 @@
 """Unit tests for WebAssembly module configuration, sandbox policy validation, and optional bridges."""
 
+import gc
 import threading
 import time
 from collections.abc import Callable
@@ -16,6 +17,7 @@ from vertebra.extensions.litestar import VertebraConfig, VertebraPlugin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.serializers import TypeCodecRegistry, encode_msgpack_bytes
 from vertebra.wasm import (
+    WASM_COMPONENT_MAGIC_HEADER,
     WASM_MAGIC_HEADER,
     WASMExecutionError,
     WASMHttpEnvelope,
@@ -58,6 +60,124 @@ _STDIO_ARGS_WAT = """
   (func (export "argc") (result i32)
     (drop (call $args_sizes (i32.const 16) (i32.const 20)))
     (i32.load (i32.const 16))))
+"""
+_COMPONENT_MATH_WAT = """
+(component
+  (core module $m
+    (func (export "add") (param i32 i32) (result i32)
+      (i32.add (local.get 0) (local.get 1)))
+    (func (export "mul") (param i32 i32) (result i32)
+      (i32.mul (local.get 0) (local.get 1)))
+  )
+  (core instance $i (instantiate $m))
+  (func (export "add") (param "a" s32) (param "b" s32) (result s32)
+    (canon lift (core func $i "add")))
+  (func $mul (param "a" s32) (param "b" s32) (result s32)
+    (canon lift (core func $i "mul")))
+  (instance $math (export "mul" (func $mul)))
+  (export "vertebra:test/math@0.1.0" (instance $math))
+)
+"""
+_COMPONENT_SPIN_WAT = """
+(component
+  (core module $m
+    (func (export "spin")
+      (loop $l (br $l)))
+  )
+  (core instance $i (instantiate $m))
+  (func (export "spin")
+    (canon lift (core func $i "spin")))
+)
+"""
+_COMPONENT_MEMORY_WAT = """
+(component
+  (core module $m
+    (memory (export "mem") 2)
+    (func (export "ok") (result i32) (i32.const 1))
+  )
+  (core instance $i (instantiate $m))
+  (func (export "ok") (result s32)
+    (canon lift (core func $i "ok")))
+)
+"""
+_COMPONENT_ENV_WAT = """
+(component
+  (import "wasi:cli/environment@0.2.0" (instance $env
+    (export "get-environment" (func (result (list (tuple string string)))))
+  ))
+  (core module $libc
+    (memory (export "mem") 1)
+    (global $bump (mut i32) (i32.const 1024))
+    (func (export "realloc") (param $old i32) (param $old_sz i32) (param $align i32) (param $new_sz i32) (result i32)
+      (local $addr i32)
+      (local.set $addr (global.get $bump))
+      (global.set $bump (i32.and (i32.add (global.get $bump) (i32.add (local.get $new_sz) (i32.const 15))) (i32.const -16)))
+      (local.get $addr))
+  )
+  (core instance $libc_i (instantiate $libc))
+  (core func $get_env
+    (canon lower (func $env "get-environment")
+      (memory (core memory $libc_i "mem"))
+      (realloc (core func $libc_i "realloc"))))
+  (core module $m
+    (import "env" "get-environment" (func $ge (param i32)))
+    (import "libc" "mem" (memory 1))
+    (func (export "env_count") (result i32)
+      (call $ge (i32.const 0))
+      (i32.load (i32.const 4)))
+    (func (export "env_key_len") (param $idx i32) (result i32)
+      (local $base i32)
+      (call $ge (i32.const 0))
+      (local.set $base (i32.add (i32.load (i32.const 0)) (i32.mul (local.get $idx) (i32.const 16))))
+      (i32.load (i32.add (local.get $base) (i32.const 4))))
+    (func (export "env_key_byte") (param $idx i32) (param $offset i32) (result i32)
+      (local $base i32)
+      (call $ge (i32.const 0))
+      (local.set $base (i32.add (i32.load (i32.const 0)) (i32.mul (local.get $idx) (i32.const 16))))
+      (i32.load8_u (i32.add (i32.load (local.get $base)) (local.get $offset))))
+    (func (export "env_val_len") (param $idx i32) (result i32)
+      (local $base i32)
+      (call $ge (i32.const 0))
+      (local.set $base (i32.add (i32.load (i32.const 0)) (i32.mul (local.get $idx) (i32.const 16))))
+      (i32.load (i32.add (local.get $base) (i32.const 12))))
+    (func (export "env_val_byte") (param $idx i32) (param $offset i32) (result i32)
+      (local $base i32)
+      (call $ge (i32.const 0))
+      (local.set $base (i32.add (i32.load (i32.const 0)) (i32.mul (local.get $idx) (i32.const 16))))
+      (i32.load8_u (i32.add (i32.load (i32.add (local.get $base) (i32.const 8))) (local.get $offset))))
+  )
+  (core instance $m_i (instantiate $m
+    (with "env" (instance (export "get-environment" (func $get_env))))
+    (with "libc" (instance $libc_i))
+  ))
+  (func (export "env-count") (result s32) (canon lift (core func $m_i "env_count")))
+  (func (export "env-key-len") (param "idx" s32) (result s32) (canon lift (core func $m_i "env_key_len")))
+  (func (export "env-key-byte") (param "idx" s32) (param "offset" s32) (result s32) (canon lift (core func $m_i "env_key_byte")))
+  (func (export "env-val-len") (param "idx" s32) (result s32) (canon lift (core func $m_i "env_val_len")))
+  (func (export "env-val-byte") (param "idx" s32) (param "offset" s32) (result s32) (canon lift (core func $m_i "env_val_byte")))
+)
+"""
+_COMPONENT_HTTP_WAT = """
+(component
+  (import "wasi:http/outgoing-handler@0.2.0" (instance $http))
+  (core module $m
+    (func (export "ping") (result i32) (i32.const 1))
+  )
+  (core instance $i (instantiate $m))
+  (func (export "ping") (result s32)
+    (canon lift (core func $i "ping")))
+)
+"""
+_COMPONENT_SOCKETS_WAT = """
+(component
+  (import "wasi:sockets/ip-name-lookup@0.2.0" (instance $sock))
+  (core module $m
+    (func (export "ping") (result i32) (i32.const 1))
+  )
+  (core instance $i (instantiate $m))
+  (func (export "ping") (result s32)
+    (canon lift (core func $i "ping")))
+)
 """
 _PRODUCTION_POLICY = WASMSandboxPolicy(
     max_memory_bytes=16_777_216,
@@ -879,11 +999,24 @@ def test_wasm_epoch_ticker_recovers_after_thread_start_failure(monkeypatch: pyte
 
 @pytest.mark.parametrize(
     "struct_cls",
-    [WASMHttpEnvelope, WASMHttpResponse, WASMSandboxPolicy, WASMModuleConfig],
+    [WASMHttpEnvelope, WASMHttpResponse, WASMSandboxPolicy, WASMModuleConfig, wasm_mod._CompiledArtifact],
 )
 def test_wasm_structs_enable_gc(struct_cls: type[msgspec.Struct]) -> None:
-    """Verify WASM envelope, policy, and module config structs run with GC tracking enabled."""
+    """Verify WASM envelope, policy, module config, and compiled artifact structs run with GC tracking enabled."""
     assert struct_cls.__struct_config__.gc is True
+
+
+def test_wasm_compiled_artifact_is_gc_tracked() -> None:
+    """Verify _CompiledArtifact instances storing GC-tracked Python objects are tracked by cyclic GC."""
+    artifact = wasm_mod._CompiledArtifact(
+        engine=[],
+        artifact={},
+        ticker=None,
+        link_wasi=False,
+        is_component=False,
+        link_http=False,
+    )
+    assert gc.is_tracked(artifact) is True
 
 
 @pytest.mark.parametrize("call_path", ["call_json", "call_msgpack"])
@@ -1005,3 +1138,402 @@ def test_wasm_call_json_decodes_str_host_export_directly() -> None:
     )
     result = host.call_json("str_guest", "echo_str", MyStruct(id=7, data="str-out"), return_type=MyStruct)
     assert result == MyStruct(id=7, data="str-out")
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_valid", "expected_component"),
+    [
+        (WASM_MAGIC_HEADER, True, False),
+        (WASM_COMPONENT_MAGIC_HEADER, True, True),
+        (b"\x00asm\x01\x00\x00", False, False),
+        (b"not-wasm-header", False, False),
+    ],
+)
+def test_wasm_component_header_detection(raw: bytes, expected_valid: bool, expected_component: bool) -> None:
+    """Verify WASMModuleConfig distinguishes core modules, Component Model binaries, and invalid headers."""
+    assert WASMModuleConfig.validate_binary(raw) is expected_valid
+    assert WASMModuleConfig.is_component(raw) is expected_component
+
+
+@_requires_wasmtime
+def test_wasm_component_binary_validation_and_execution() -> None:
+    """Verify Component Model binaries validate, execute top-level and iface#func exports, and enforce budgets."""
+    wt = pytest.importorskip("wasmtime")
+    math_bytes = bytes(wt.wat2wasm(_COMPONENT_MATH_WAT))
+    spin_bytes = bytes(wt.wat2wasm(_COMPONENT_SPIN_WAT))
+    mem_bytes = bytes(wt.wat2wasm(_COMPONENT_MEMORY_WAT))
+
+    assert math_bytes[:8] == WASM_COMPONENT_MAGIC_HEADER
+    assert WASMModuleConfig.validate_binary(math_bytes) is True
+    assert WASMModuleConfig.is_component(math_bytes) is True
+
+    host = WASMPluginHost()
+    host.register_module(WASMModuleConfig(name="comp_math", wasm_source=math_bytes, policy=_PRODUCTION_POLICY))
+    assert host.call_export("comp_math", "add", 20, 22) == 42
+    assert host.call_export("comp_math", "vertebra:test/math@0.1.0#mul", 6, 7) == 42
+
+    host.register_module(
+        WASMModuleConfig(
+            name="comp_fuel",
+            wasm_source=spin_bytes,
+            policy=WASMSandboxPolicy(max_fuel=10, epoch_timeout_ms=500),
+        )
+    )
+    with pytest.raises(WASMExecutionError, match="fuel"):
+        host.call_export("comp_fuel", "spin")
+
+    host.register_module(
+        WASMModuleConfig(
+            name="comp_epoch",
+            wasm_source=spin_bytes,
+            policy=WASMSandboxPolicy(max_fuel=2_000_000_000, epoch_timeout_ms=50),
+        )
+    )
+    with pytest.raises(WASMExecutionError, match="interrupt"):
+        host.call_export("comp_epoch", "spin")
+
+    host.register_module(
+        WASMModuleConfig(
+            name="comp_mem",
+            wasm_source=mem_bytes,
+            policy=WASMSandboxPolicy(max_memory_bytes=65536),
+        )
+    )
+    with pytest.raises(WASMExecutionError, match="memory"):
+        host.call_export("comp_mem", "ok")
+
+
+@_requires_wasmtime
+@pytest.mark.parametrize(
+    "missing_export",
+    ["missing", "missing_iface#mul", "vertebra:test/math@0.1.0#missing"],
+)
+def test_wasm_component_missing_export_raises(missing_export: str) -> None:
+    """Verify calling a missing top-level or namespaced component export raises WASMExecutionError."""
+    wt = pytest.importorskip("wasmtime")
+    math_bytes = bytes(wt.wat2wasm(_COMPONENT_MATH_WAT))
+
+    host = WASMPluginHost()
+    host.register_module(WASMModuleConfig(name="comp_math", wasm_source=math_bytes, policy=_PRODUCTION_POLICY))
+    with pytest.raises(WASMExecutionError, match="not found"):
+        host.call_export("comp_math", missing_export)
+
+
+@pytest.mark.parametrize("allow_network", [False, True])
+@pytest.mark.parametrize(
+    "component_type",
+    ["missing", None, SimpleNamespace(), SimpleNamespace(imports="not-callable")],
+)
+def test_wasm_component_uninspectable_imports_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    allow_network: bool,
+    component_type: Any,
+) -> None:
+    """Verify component registration fails closed when Component.type.imports is missing or not callable."""
+
+    class _FakeConfig:
+        def __init__(self) -> None:
+            self.consume_fuel = False
+
+    class _FakeEngine:
+        def __init__(self, config: _FakeConfig) -> None:
+            self.config = config
+
+    class _FakeWasiConfig:
+        env = property(fset=lambda _self, _pairs: None)
+
+        def inherit_network(self, allow: bool) -> None:
+            _ = allow
+
+        def preopen_dir(self, host_path: str, guest_path: str) -> None:
+            _ = (host_path, guest_path)
+
+    class _FakeStore:
+        def __init__(self, engine: _FakeEngine) -> None:
+            self.engine = engine
+
+        def set_wasi(self, wasi_cfg: _FakeWasiConfig) -> None:
+            _ = wasi_cfg
+
+        def set_wasi_http(self) -> None:
+            return None
+
+    class _FakeComponent:
+        def __init__(self, engine: _FakeEngine, raw: bytes) -> None:
+            _ = (engine, raw)
+            if component_type != "missing":
+                self.type = component_type
+
+    class _FakeComponentLinker:
+        def __init__(self, engine: _FakeEngine) -> None:
+            self.engine = engine
+
+        def add_wasip2(self) -> None:
+            return None
+
+        def add_wasi_http(self) -> None:
+            return None
+
+        def instantiate(self, store: _FakeStore, component: _FakeComponent) -> object:
+            _ = (store, component)
+            return object()
+
+    fake_wt = SimpleNamespace(
+        Config=_FakeConfig,
+        Engine=_FakeEngine,
+        Module=object,
+        Store=_FakeStore,
+        WasiConfig=_FakeWasiConfig,
+        Linker=SimpleNamespace(define_wasi=lambda _self: None),
+        Instance=object,
+        component=SimpleNamespace(Component=_FakeComponent, Linker=_FakeComponentLinker),
+    )
+    monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
+
+    host = WASMPluginHost(policy=WASMSandboxPolicy(allow_network=allow_network))
+    cfg = WASMModuleConfig(name="uninspectable_comp", wasm_source=WASM_COMPONENT_MAGIC_HEADER)
+    with pytest.raises(ImproperConfigurationError, match=r"Component\.type\.imports"):
+        host.register_module(cfg)
+    assert "uninspectable_comp" not in host.registered_modules
+
+
+@pytest.mark.parametrize(
+    "component_attr",
+    [None, SimpleNamespace(Linker=SimpleNamespace()), SimpleNamespace(Component=object, Linker=object)],
+)
+def test_wasm_component_missing_component_runtime_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    component_attr: Any,
+) -> None:
+    """Verify registering a Component Model binary without complete wasmtime.component support fails closed."""
+    fake_wt = _make_minimal_wasmtime()
+    if component_attr is not None:
+        fake_wt.component = component_attr
+    monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
+
+    host = WASMPluginHost()
+    cfg = WASMModuleConfig(name="comp_guest", wasm_source=WASM_COMPONENT_MAGIC_HEADER)
+    with pytest.raises(ImproperConfigurationError, match="Component Model"):
+        host.register_module(cfg)
+    assert "comp_guest" not in host.registered_modules
+
+
+def _read_component_environ(host: WASMPluginHost, module_name: str) -> list[tuple[str, str]]:
+    """Read key/value pairs returned by ``wasi:cli/environment@0.2.0`` inside a WASI 0.2 component."""
+    count = host.call_export(module_name, "env-count")
+    pairs: list[tuple[str, str]] = []
+    for idx in range(count):
+        k_len = host.call_export(module_name, "env-key-len", idx)
+        key = bytes(host.call_export(module_name, "env-key-byte", idx, pos) for pos in range(k_len)).decode("utf-8")
+        v_len = host.call_export(module_name, "env-val-len", idx)
+        val = bytes(host.call_export(module_name, "env-val-byte", idx, pos) for pos in range(v_len)).decode("utf-8")
+        pairs.append((key, val))
+    return pairs
+
+
+@_requires_wasmtime
+@pytest.mark.parametrize(
+    "env_vars",
+    [
+        {},
+        {"APP_MODE": "edge"},
+        {"APP_MODE": "edge", "REGION": "eu-west", "EMPTY": ""},
+    ],
+)
+def test_wasm_component_wasi_p2_env_and_preopen_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    env_vars: dict[str, str],
+) -> None:
+    """Verify WASI 0.2 components see only policy env_vars and reject preopen symlink swaps at call time."""
+    wt = pytest.importorskip("wasmtime")
+    comp_bytes = bytes(wt.wat2wasm(_COMPONENT_ENV_WAT))
+    monkeypatch.setenv("VERTEBRA_WASM_HOST_ONLY", "host-secret-placeholder")
+
+    host_dir = tmp_path / "host"
+    outside_dir = tmp_path / "outside"
+    plugin_dir = host_dir / "plugins"
+    plugin_dir.mkdir(parents=True)
+    outside_dir.mkdir()
+    (host_dir / "link").symlink_to(plugin_dir, target_is_directory=True)
+
+    host = WASMPluginHost(policy=WASMSandboxPolicy(allowed_preopen_dirs=(str(host_dir),), env_vars=env_vars))
+    cfg = WASMModuleConfig(
+        name="comp_env",
+        wasm_source=comp_bytes,
+        policy=WASMSandboxPolicy(allowed_preopen_dirs=(str(host_dir / "link"),), env_vars=env_vars),
+    )
+    host.register_module(cfg)
+    assert _read_component_environ(host, "comp_env") == list(env_vars.items())
+
+    plugin_dir.rmdir()
+    plugin_dir.symlink_to(outside_dir, target_is_directory=True)
+    with pytest.raises(WASMExecutionError, match="no longer resolves"):
+        host.call_export("comp_env", "env-count")
+
+
+@_requires_wasmtime
+@pytest.mark.parametrize(
+    ("wat_source", "interface_kind"),
+    [
+        (_COMPONENT_HTTP_WAT, "http"),
+        (_COMPONENT_SOCKETS_WAT, "sockets"),
+    ],
+)
+def test_wasm_component_network_capability_fail_closed(wat_source: str, interface_kind: str) -> None:
+    """Verify components importing wasi:http or wasi:sockets fail closed under allow_network=False."""
+    wt = pytest.importorskip("wasmtime")
+    comp_bytes = bytes(wt.wat2wasm(wat_source))
+    host = WASMPluginHost()
+
+    with pytest.raises(ImproperConfigurationError, match="allow_network=False"):
+        host.register_module(WASMModuleConfig(name=f"net_{interface_kind}", wasm_source=comp_bytes))
+    assert f"net_{interface_kind}" not in host.registered_modules
+
+
+@_requires_wasmtime
+def test_wasm_component_http_linking_and_core_network_rejection() -> None:
+    """Verify allow_network=True links wasi:http components while core preview1 and wasi:sockets reject missing inherit_network."""
+    wt = pytest.importorskip("wasmtime")
+    http_bytes = bytes(wt.wat2wasm(_COMPONENT_HTTP_WAT))
+    sockets_bytes = bytes(wt.wat2wasm(_COMPONENT_SOCKETS_WAT))
+    host = WASMPluginHost(policy=WASMSandboxPolicy(allow_network=True))
+
+    host.register_module(WASMModuleConfig(name="comp_http", wasm_source=http_bytes))
+    assert host.call_export("comp_http", "ping") == 1
+
+    with pytest.raises(ImproperConfigurationError, match="wasi:sockets"):
+        host.register_module(WASMModuleConfig(name="comp_sockets", wasm_source=sockets_bytes))
+
+    with pytest.raises(ImproperConfigurationError, match="allow_network=True"):
+        host.register_module(WASMModuleConfig(name="core_net", wasm_source=_ADD_WASM))
+
+
+def test_wasm_component_fake_runtime_wires_wasip2_and_wasi_http(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify fake component runtime invokes add_wasip2, set_wasi, add_wasi_http, and set_wasi_http when enabled."""
+    events: list[tuple[str, Any]] = []
+
+    class _FakeConfig:
+        def __init__(self) -> None:
+            self.consume_fuel = False
+            self.epoch_interruption = False
+
+    class _FakeEngine:
+        def __init__(self, config: _FakeConfig) -> None:
+            self.config = config
+
+        def increment_epoch(self) -> None:
+            return None
+
+    class _FakeModule:
+        imports: tuple[Any, ...] = ()
+
+        def __init__(self, engine: _FakeEngine, raw: bytes) -> None:
+            _ = (engine, raw)
+
+    class _FakeWasiConfig:
+        env = property(fset=lambda _self, pairs: events.append(("env", pairs)))
+
+        def inherit_network(self, allow: bool) -> None:
+            events.append(("inherit_network", allow))
+
+        def preopen_dir(self, host_path: str, guest_path: str) -> None:
+            events.append(("preopen_dir", (host_path, guest_path)))
+
+    class _FakeStore:
+        def __init__(self, engine: _FakeEngine) -> None:
+            self.engine = engine
+
+        def set_fuel(self, fuel: int) -> None:
+            events.append(("set_fuel", fuel))
+
+        def set_limits(self, *, memory_size: int) -> None:
+            events.append(("set_limits", memory_size))
+
+        def set_epoch_deadline(self, ticks: int) -> None:
+            events.append(("set_epoch_deadline", ticks))
+
+        def set_wasi(self, wasi_cfg: _FakeWasiConfig) -> None:
+            _ = wasi_cfg
+            events.append(("set_wasi", None))
+
+        def set_wasi_http(self) -> None:
+            events.append(("set_wasi_http", None))
+
+    class _FakeComponentType:
+        def imports(self, engine: _FakeEngine) -> dict[str, Any]:
+            _ = engine
+            return {"wasi:http/outgoing-handler@0.2.0": object(), "wasi:cli/environment@0.2.0": object()}
+
+    class _FakeComponent:
+        type = _FakeComponentType()
+
+        def __init__(self, engine: _FakeEngine, raw: bytes) -> None:
+            _ = (engine, raw)
+
+    class _FakeComponentInstance:
+        def get_export_index(self, store: _FakeStore, name: str, instance: Any = None) -> Any:
+            _ = store
+            if name == "vertebra:test/http@0.1.0" and instance is None:
+                return ("iface", name)
+            if name == "handle" and instance == ("iface", "vertebra:test/http@0.1.0"):
+                return ("member", name)
+            return None
+
+        def get_func(self, store: _FakeStore, index: Any) -> Any:
+            _ = store
+            if index == ("member", "handle"):
+                return lambda _st, val: f"ok:{val}"
+            return None
+
+    class _FakeComponentLinker:
+        def __init__(self, engine: _FakeEngine) -> None:
+            self.engine = engine
+
+        def add_wasip2(self) -> None:
+            events.append(("add_wasip2", None))
+
+        def add_wasi_http(self) -> None:
+            events.append(("add_wasi_http", None))
+
+        def instantiate(self, store: _FakeStore, component: _FakeComponent) -> _FakeComponentInstance:
+            _ = (store, component)
+            events.append(("component_instantiate", None))
+            return _FakeComponentInstance()
+
+    fake_wt = SimpleNamespace(
+        Config=_FakeConfig,
+        Engine=_FakeEngine,
+        Module=_FakeModule,
+        Store=_FakeStore,
+        WasiConfig=_FakeWasiConfig,
+        Linker=SimpleNamespace(define_wasi=lambda _self: None),
+        Instance=object,
+        component=SimpleNamespace(Component=_FakeComponent, Linker=_FakeComponentLinker),
+    )
+    monkeypatch.setattr(wasm_mod, "_wasmtime", fake_wt)
+
+    policy = WASMSandboxPolicy(
+        max_memory_bytes=8192,
+        max_fuel=4000,
+        epoch_timeout_ms=200,
+        allow_network=True,
+        allowed_preopen_dirs=(str(tmp_path),),
+        env_vars={"TOKEN": "test-token-placeholder"},
+    )
+    host = WASMPluginHost(policy=policy)
+    host.register_module(WASMModuleConfig(name="fake_comp", wasm_source=WASM_COMPONENT_MAGIC_HEADER))
+    assert host.call_export("fake_comp", "vertebra:test/http@0.1.0#handle", "ping") == "ok:ping"
+
+    resolved_dir = str(tmp_path.resolve())
+    assert ("inherit_network", True) in events
+    assert ("env", [("TOKEN", "test-token-placeholder")]) in events
+    assert ("preopen_dir", (resolved_dir, resolved_dir)) in events
+    assert ("set_wasi", None) in events
+    assert ("add_wasip2", None) in events
+    assert ("set_wasi_http", None) in events
+    assert ("add_wasi_http", None) in events
+    assert ("component_instantiate", None) in events

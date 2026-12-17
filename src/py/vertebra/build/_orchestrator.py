@@ -22,7 +22,7 @@ from vertebra.build.codegen.plugin import CodegenConfig, CodegenPlugin
 from vertebra.build.codegen.typescript import render_routes_ts
 from vertebra.build.codegen.watch import CodegenWatcher, HmrNotifier
 from vertebra.build.config import BuildConfig
-from vertebra.build.import_map import ImportMapGenerator
+from vertebra.build.import_map import ImportMapGenerator, load_client_subpaths
 from vertebra.build.npm import install_js_dependencies
 from vertebra.build.spa import export_static_spa
 from vertebra.utils.module_loader import ensure_module, import_app
@@ -295,12 +295,24 @@ class BuildOrchestrator:
             )
             for item, entry_path in zip(resolved_entries, resolved_entry_paths, strict=True)
         ]
+        aliases: dict[str, str] = {}
+        if self._frontend_base is None and not (frontend_root / "node_modules" / "@vertebra" / "client").is_dir():
+            sdk_dir = ImportMapGenerator.sync_wheel_client(self.project_dir / ".vertebra")
+            if sdk_dir is not None:
+                for subpath, file, _ in load_client_subpaths(sdk_dir / "package.json"):
+                    target = sdk_dir / file.removeprefix("./")
+                    if target.is_file():
+                        specifier = "@vertebra/client" + ("" if subpath == "." else subpath.removeprefix("."))
+                        aliases[specifier] = str(target)
         bundle_config = bundler_mod.BundleConfig(
             entry=primary_entry,
             outdir=str(self.project_dir / self.config.outdir),
             minify=True,
             sourcemap=True,
             entries=entry_specs,
+            project_root=str(frontend_root),
+            aliases=aliases,
+            manifest=True,
         )
         dev_config = None
         if dev:

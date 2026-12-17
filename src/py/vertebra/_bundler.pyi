@@ -90,6 +90,10 @@ class BundleConfig:
     sourcemap: bool
     target: str
     entries: list[BundleEntrySpec]
+    project_root: str | None
+    aliases: dict[str, str]
+    external: list[str]
+    manifest: bool
     def __new__(
         cls,
         entry: str = ...,
@@ -98,6 +102,10 @@ class BundleConfig:
         sourcemap: bool = False,
         target: str = ...,
         entries: list[BundleEntrySpec] = ...,
+        project_root: str | None = None,
+        aliases: dict[str, str] | None = None,
+        external: list[str] = ...,
+        manifest: bool = False,
     ) -> BundleConfig: ...
     def entry_path(self) -> str: ...
     def output_path(self) -> str: ...

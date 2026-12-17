@@ -2,6 +2,7 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 /// Validate a bundle entry target string.
@@ -130,12 +131,32 @@ pub struct BundleConfig {
     /// Optional multi-entry specifications overriding the single `entry` field
     #[pyo3(get, set)]
     pub entries: Vec<BundleEntrySpec>,
+
+    /// Optional project root directory for alias/tsconfig resolution and relative sourcemap paths
+    #[pyo3(get, set)]
+    pub project_root: Option<String>,
+
+    /// Optional path alias mappings (e.g. `"@/*" -> "src/*"`)
+    #[pyo3(get, set)]
+    pub aliases: BTreeMap<String, String>,
+
+    /// External module specifiers to preserve as top-level imports
+    #[pyo3(get, set)]
+    pub external: Vec<String>,
+
+    /// Emit AssetManifest-compatible `manifest.json` in `outdir`
+    #[pyo3(get, set)]
+    pub manifest: bool,
 }
 
 #[pymethods]
 impl BundleConfig {
     #[new]
-    #[pyo3(signature = (entry="".to_string(), outdir="dist".to_string(), minify=true, sourcemap=false, target="es2022".to_string(), entries=vec![]))]
+    #[pyo3(signature = (entry="".to_string(), outdir="dist".to_string(), minify=true, sourcemap=false, target="es2022".to_string(), entries=vec![], project_root=None, aliases=None, external=vec![], manifest=false))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor signature mirrors BundleConfig fields"
+    )]
     pub fn new(
         entry: String,
         outdir: String,
@@ -143,6 +164,10 @@ impl BundleConfig {
         sourcemap: bool,
         target: String,
         entries: Vec<BundleEntrySpec>,
+        project_root: Option<String>,
+        aliases: Option<BTreeMap<String, String>>,
+        external: Vec<String>,
+        manifest: bool,
     ) -> Self {
         Self {
             entry,
@@ -151,6 +176,10 @@ impl BundleConfig {
             sourcemap,
             target,
             entries,
+            project_root,
+            aliases: aliases.unwrap_or_default(),
+            external,
+            manifest,
         }
     }
 
@@ -172,6 +201,10 @@ impl Default for BundleConfig {
             sourcemap: false,
             target: "es2022".to_string(),
             entries: Vec::new(),
+            project_root: None,
+            aliases: BTreeMap::new(),
+            external: Vec::new(),
+            manifest: false,
         }
     }
 }
@@ -332,6 +365,32 @@ mod tests {
         assert!(!config.sourcemap);
         assert_eq!(config.target, "es2022");
         assert!(config.entries.is_empty());
+        assert_eq!(config.project_root, None);
+        assert!(config.aliases.is_empty());
+        assert!(config.external.is_empty());
+        assert!(!config.manifest);
+    }
+
+    #[test]
+    fn test_bundle_config_constructor_overrides() {
+        let mut aliases = BTreeMap::new();
+        aliases.insert("@/*".to_string(), "src/*".to_string());
+        let config = BundleConfig::new(
+            "src/index.ts".to_string(),
+            "build".to_string(),
+            false,
+            true,
+            "esnext".to_string(),
+            vec![],
+            Some("/workspace/app".to_string()),
+            Some(aliases),
+            vec!["react".to_string(), "lodash/*".to_string()],
+            true,
+        );
+        assert_eq!(config.project_root.as_deref(), Some("/workspace/app"));
+        assert_eq!(config.aliases.get("@/*").map(String::as_str), Some("src/*"));
+        assert_eq!(config.external, vec!["react", "lodash/*"]);
+        assert!(config.manifest);
     }
 
     #[test]
