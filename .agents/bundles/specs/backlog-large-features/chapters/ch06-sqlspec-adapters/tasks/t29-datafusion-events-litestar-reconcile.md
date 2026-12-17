@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #414 (part 5): Implement DataFusion events, Litestar store, and schema reconciler"
 description: "Create adapters/datafusion/events.py (DataFusionEventQueueStore), adapters/datafusion/litestar.py (DataFusionLitestarStore), and adapters/datafusion/reconcile.py with postgres-parsed SchemaTarget DDL and unit tests in test_datafusion_adk_events.py."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: bq-events
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/bigquery/events.py::BigQueryEventQueueStore"
@@ -83,9 +83,10 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/datafusi
 
 ## Acceptance Criteria
 
-- [ ] `DataFusionEventQueueStore`, `DataFusionLitestarStore`, and `reconcile.py` pass `SchemaTarget`, `DropStatement`, and `MigrationContext` checks.
-- [ ] `ruff`, `mypy`, and `test_datafusion_adk_events.py` pass with zero errors.
+- [x] `DataFusionEventQueueStore`, `DataFusionLitestarStore`, and `reconcile.py` pass `SchemaTarget`, `DropStatement`, and `MigrationContext` checks.
+- [x] `ruff`, `mypy`, and `test_datafusion_adk_events.py` pass with zero errors.
 
 ## Notes & Discoveries
 
-None yet.
+- DataFusion 55 `MemTable` maps `VARCHAR` to `Utf8View` while `param_values` binds `Utf8`; `INSERT` and `UPDATE` statements cast positional binds (`CAST($n AS VARCHAR/BYTEA/TIMESTAMP)`) so subsequent `WHERE`/`LIKE`/`UPDATE`/`DELETE` predicates execute cleanly.
+- DataFusion lacks `ON CONFLICT` and `MERGE` on `MemTable`, so `DataFusionLitestarStore.set` / `_set_sync` uses delete-then-insert with `_commit_after_write = False`.

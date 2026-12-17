@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issues #409, #411, #413, #414: Wire SQLSpec lazy exports and import boundary tests"
 description: "Export DB2, Sybase, Databricks, and DataFusion SQLSpec symbols lazily in adapters/__init__.py and sqlspec/__init__.py, and extend extensions/test_import_boundaries.py across all 12 adapters."
 worksheet_format: compact
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: adapters-init
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/__init__.py"
@@ -76,5 +76,5 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/__init__
 
 ## Acceptance Criteria
 
-- [ ] All four adapters are lazily exported from `vertebra.extensions.sqlspec.adapters` and `vertebra.extensions.sqlspec`.
-- [ ] All import-boundary checks in `extensions/test_import_boundaries.py` and `test_import_boundaries.py` pass across all 12 adapters.
+- [x] All four adapters are lazily exported from `vertebra.extensions.sqlspec.adapters` and `vertebra.extensions.sqlspec`.
+- [x] All import-boundary checks in `extensions/test_import_boundaries.py` and `test_import_boundaries.py` pass across all 12 adapters.

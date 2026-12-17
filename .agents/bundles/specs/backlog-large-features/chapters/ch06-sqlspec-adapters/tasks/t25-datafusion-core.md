@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #414 (part 1): Implement DataFusion SQLSpec core helpers and exception mapping"
 description: "Create src/py/vertebra/extensions/sqlspec/adapters/datafusion/core.py with DriverParameterProfile (NUMERIC/$1 over postgres SQLGlot parsing), DataFusionConfig normalization, table registration coercion, and map_datafusion_exception."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -29,7 +29,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: df-config
     resource: "repo:src/py/vertebra/db/adapters/datafusion/config.py::DataFusionConfig"
@@ -105,9 +105,9 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/datafusi
 
 ## Acceptance Criteria
 
-- [ ] `adapters/datafusion/core.py` compiles isolated `$1` `StatementConfig` instances, normalizes `DataFusionConfig` and `TableRegistration`, and maps DataFusion errors.
-- [ ] `ruff`, `mypy`, and `test_datafusion.py` pass with zero errors.
+- [x] `adapters/datafusion/core.py` compiles isolated `$1` `StatementConfig` instances, normalizes `DataFusionConfig` and `TableRegistration`, and maps DataFusion errors.
+- [x] `ruff`, `mypy`, and `test_datafusion.py` pass with zero errors.
 
 ## Notes & Discoveries
 
-None yet.
+Implemented `adapters/datafusion/core.py` with `driver_profile()`, `build_statement_config()`, `default_statement_config()`, `build_connection_config()`, `enable_information_schema()`, `coerce_table_registrations()`, identifier/value helpers, and `map_datafusion_exception()`. Verified with `ruff`, `mypy`, `pyright`, and `pytest`.

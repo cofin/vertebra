@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #409 (part 3): Implement DB2SyncDriver and DB2AsyncDriver"
 description: "Create adapters/db2/driver.py with DB2SyncDriver and DB2AsyncDriver over BaseSyncDriver/BaseAsyncDriver supporting QMARK binds, Db2 savepoints, data_dictionary, and exception mapping."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: mssql-driver
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/mssql/driver.py::MSSQLSyncDriver"
@@ -93,8 +93,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/db2/driv
 
 ## Acceptance Criteria
 
-- [ ] `DB2SyncDriver` and `DB2AsyncDriver` execute queries, transactions, and raw-projection calls, manage Db2 savepoints, expose `DB2SyncDataDictionary`/`DB2AsyncDataDictionary`, and translate Db2 errors.
-- [ ] `ruff`, `mypy`, and `test_db2.py` pass with zero errors.
+- [x] `DB2SyncDriver` and `DB2AsyncDriver` execute queries, transactions, and raw-projection calls, manage Db2 savepoints, expose `DB2SyncDataDictionary`/`DB2AsyncDataDictionary`, and translate Db2 errors.
+- [x] `ruff`, `mypy`, and `test_db2.py` pass with zero errors.
 
 ## Notes & Discoveries
 

@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #411 (part 8): Implement Sybase ADK artifact stores and package lazy exports"
 description: "Create adapters/sybase/adk/artifact.py implementing SybaseSyncADKArtifactStore and SybaseAsyncADKArtifactStore, and create adapters/sybase/__init__.py with PEP 562 lazy_exports."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: adk-artifact-core
     resource: "repo:src/py/vertebra/extensions/sqlspec/adk/artifact.py::_ADKArtifactStoreCore"
@@ -80,8 +80,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/sybase/ 
 
 ## Acceptance Criteria
 
-- [ ] `SybaseSyncADKArtifactStore`, `SybaseAsyncADKArtifactStore`, and `adapters/sybase/__init__.py` complete issue `#411`.
-- [ ] All Sybase unit tests, `ruff`, and `mypy` pass with zero errors.
+- [x] `SybaseSyncADKArtifactStore`, `SybaseAsyncADKArtifactStore`, and `adapters/sybase/__init__.py` complete issue `#411`.
+- [x] All Sybase unit tests, `ruff`, and `mypy` pass with zero errors.
 
 ## Notes & Discoveries
 

@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #409 (part 7): Implement Db2 ADK memory stores"
 description: "Create adapters/db2/adk/memory.py implementing DB2SyncADKMemoryStore and DB2AsyncADKMemoryStore over _ADKMemoryStoreCore and wire exports in adk/__init__.py."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: adk-memory-core
     resource: "repo:src/py/vertebra/extensions/sqlspec/adk/memory.py::_ADKMemoryStoreCore"
@@ -76,8 +76,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/db2/adk/
 
 ## Acceptance Criteria
 
-- [ ] `DB2SyncADKMemoryStore` and `DB2AsyncADKMemoryStore` insert, search, and prune memory records cleanly across sync and async drivers.
-- [ ] `ruff`, `mypy`, and `test_db2_adk_events.py` pass with zero errors.
+- [x] `DB2SyncADKMemoryStore` and `DB2AsyncADKMemoryStore` insert, search, and prune memory records cleanly across sync and async drivers.
+- [x] `ruff`, `mypy`, and `test_db2_adk_events.py` pass with zero errors.
 
 ## Notes & Discoveries
 

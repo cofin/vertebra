@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #413 (part 2): Implement Databricks typing contexts and data dictionary"
 description: "Create adapters/databricks/_typing.py (parameter TypedDicts and contexts) and adapters/databricks/data_dictionary.py providing DatabricksSyncDataDictionary and AsyncDataDictionaryBase-backed DatabricksAsyncDataDictionary."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: bq-dd
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/bigquery/data_dictionary.py::BigQuerySyncDataDictionary"
@@ -90,9 +90,9 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/databric
 
 ## Acceptance Criteria
 
-- [ ] `_typing.py` defines schemas and contexts that roll back open Thrift transactions on release.
-- [ ] `data_dictionary.py` implements `DatabricksSyncDataDictionary` and `DatabricksAsyncDataDictionary` using public `sqlspec` APIs only.
-- [ ] `ruff`, `mypy`, and `test_databricks.py` pass with zero errors.
+- [x] `_typing.py` defines schemas and contexts that roll back open Thrift transactions on release.
+- [x] `data_dictionary.py` implements `DatabricksSyncDataDictionary` and `DatabricksAsyncDataDictionary` using public `sqlspec` APIs only.
+- [x] `ruff`, `mypy`, and `test_databricks.py` pass with zero errors.
 
 ## Notes & Discoveries
 

@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #414 (part 4): Implement DataFusionSyncConfig and DataFusionAsyncConfig"
 description: "Create adapters/datafusion/config.py implementing _DataFusionConfigMixin, DataFusionSyncConfig, and DataFusionAsyncConfig registering configured tables, Arrow tables, and object stores on session/pool creation."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: duckdb-config
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/duckdb/config.py::DuckDBSyncConfig"
@@ -84,9 +84,9 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/datafusi
 
 ## Acceptance Criteria
 
-- [ ] `DataFusionSyncConfig` and `DataFusionAsyncConfig` register local files, Arrow tables, and object stores on `DataFusionEngine` and run SQLSpec queries via `provide_session()`.
-- [ ] `ruff`, `mypy`, and `test_datafusion.py` pass with zero errors.
+- [x] `DataFusionSyncConfig` and `DataFusionAsyncConfig` register local files, Arrow tables, and object stores on `DataFusionEngine` and run SQLSpec queries via `provide_session()`.
+- [x] `ruff`, `mypy`, and `test_datafusion.py` pass with zero errors.
 
 ## Notes & Discoveries
 
-None yet.
+Implemented `adapters/datafusion/config.py` with `_DataFusionConfigMixin`, `DataFusionSyncConfig`, and `DataFusionAsyncConfig` enabling `information_schema` and registering `object_stores`, `arrow_tables`, and `tables` on every built `DataFusionEngine`. Verified with `ruff`, `mypy`, `pyright`, and live sync/async tests in `test_datafusion.py`.

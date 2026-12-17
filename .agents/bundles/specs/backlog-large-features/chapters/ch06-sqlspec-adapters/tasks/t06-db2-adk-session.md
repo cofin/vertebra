@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #409 (part 6): Implement Db2 ADK common helpers and session stores"
 description: "Create adapters/db2/adk/__init__.py, adapters/db2/adk/_common.py, and adapters/db2/adk/session.py implementing DB2ADKConfig, DB2SyncADKStore, and DB2AsyncADKStore."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: adk-session-core
     resource: "repo:src/py/vertebra/extensions/sqlspec/adk/session.py::_ADKSessionStoreCore"
@@ -84,8 +84,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/db2/adk/
 
 ## Acceptance Criteria
 
-- [ ] `DB2SyncADKStore` and `DB2AsyncADKStore` execute ADK session and event operations with Db2 DDL and `OFFSET ... FETCH NEXT` pagination.
-- [ ] `ruff`, `mypy`, and `test_db2_adk_events.py` pass with zero errors.
+- [x] `DB2SyncADKStore` and `DB2AsyncADKStore` execute ADK session and event operations with Db2 DDL and `OFFSET ... FETCH NEXT` pagination.
+- [x] `ruff`, `mypy`, and `test_db2_adk_events.py` pass with zero errors.
 
 ## Notes & Discoveries
 

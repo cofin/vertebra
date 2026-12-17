@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #409 (part 1): Implement Db2 SQLSpec core helpers and exception mapping"
 description: "Create src/py/vertebra/extensions/sqlspec/adapters/db2/core.py with DriverParameterProfile, StatementConfig builders, DB2Config normalization, identifier helpers, and map_db2_exception, plus unit tests in test_db2.py."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: db2-config
     resource: "repo:src/py/vertebra/db/adapters/db2/config.py::DB2Config"
@@ -116,9 +116,9 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/db2/core
 
 ## Acceptance Criteria
 
-- [ ] `adapters/db2/core.py` compiles isolated `StatementConfig` instances, parses `DB2Config` inputs, and translates Db2 SQLSTATE/SQLCODE/native errors accurately.
-- [ ] `core.py` imports neither `vertebra.extensions.sqlspec.driver` nor sibling adapters.
-- [ ] `ruff`, `mypy`, and `test_db2.py` pass with zero errors.
+- [x] `adapters/db2/core.py` compiles isolated `StatementConfig` instances, parses `DB2Config` inputs, and translates Db2 SQLSTATE/SQLCODE/native errors accurately.
+- [x] `core.py` imports neither `vertebra.extensions.sqlspec.driver` nor sibling adapters.
+- [x] `ruff`, `mypy`, and `test_db2.py` pass with zero errors.
 
 ## Notes & Discoveries
 

@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #409 (part 2): Implement Db2 typing contexts and data dictionary"
 description: "Create adapters/db2/_typing.py (parameter TypedDicts and connection/session contexts with reset_session_on_release) and adapters/db2/data_dictionary.py subclassing upstream Db2SyncDataDictionary and Db2AsyncDataDictionary."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: mssql-typing
     resource: "repo:src/py/vertebra/extensions/sqlspec/adapters/mssql/_typing.py::MSSQLConnectionParams"
@@ -93,9 +93,9 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/db2/_typ
 
 ## Acceptance Criteria
 
-- [ ] `_typing.py` defines parameter `TypedDict` schemas and sync/async connection and session contexts.
-- [ ] `data_dictionary.py` subclasses `Db2SyncDataDictionary` and `Db2AsyncDataDictionary` without importing `sqlspec.adapters`.
-- [ ] `ruff`, `mypy`, and `test_db2.py` pass with zero errors.
+- [x] `_typing.py` defines parameter `TypedDict` schemas and sync/async connection and session contexts.
+- [x] `data_dictionary.py` subclasses `Db2SyncDataDictionary` and `Db2AsyncDataDictionary` without importing `sqlspec.adapters`.
+- [x] `ruff`, `mypy`, and `test_db2.py` pass with zero errors.
 
 ## Notes & Discoveries
 

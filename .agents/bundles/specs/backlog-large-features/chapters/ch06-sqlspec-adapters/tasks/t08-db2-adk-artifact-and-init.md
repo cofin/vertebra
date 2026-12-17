@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #409 (part 8): Implement Db2 ADK artifact stores and package lazy exports"
 description: "Create adapters/db2/adk/artifact.py implementing DB2SyncADKArtifactStore and DB2AsyncADKArtifactStore, and create adapters/db2/__init__.py with PEP 562 lazy_exports."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: adk-artifact-core
     resource: "repo:src/py/vertebra/extensions/sqlspec/adk/artifact.py::_ADKArtifactStoreCore"
@@ -80,8 +80,8 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/db2/ src
 
 ## Acceptance Criteria
 
-- [ ] `DB2SyncADKArtifactStore`, `DB2AsyncADKArtifactStore`, and `adapters/db2/__init__.py` complete issue `#409`.
-- [ ] All Db2 unit tests, `ruff`, and `mypy` pass with zero errors.
+- [x] `DB2SyncADKArtifactStore`, `DB2AsyncADKArtifactStore`, and `adapters/db2/__init__.py` complete issue `#409`.
+- [x] All Db2 unit tests, `ruff`, and `mypy` pass with zero errors.
 
 ## Notes & Discoveries
 

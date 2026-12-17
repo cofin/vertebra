@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issues #409, #411, #413, #414: Register 4 engines in SQLSpec adapter contract suite"
 description: "Add db2, sybase, databricks, and datafusion AdapterContractCase entries and exception cases to test_adapter_contract.py and verify the complete 12-engine SQLSpec adapter suite."
 worksheet_format: compact
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: integration_acceptance
 depends_on:
@@ -24,7 +24,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: adapter-contract
     resource: "repo:src/py/tests/unit/extensions/sqlspec/adapters/test_adapter_contract.py::ENGINE_CASES"
@@ -71,5 +71,5 @@ uv run --no-sync ruff check src/py/tests/unit/extensions/sqlspec/adapters/test_a
 
 ## Acceptance Criteria
 
-- [ ] All 12 engines pass `test_adapter_contract.py` with zero skipped cases for `db2`, `sybase`, `databricks`, or `datafusion`.
-- [ ] Complete `src/py/tests/unit/extensions/sqlspec/adapters/`, `extensions/test_import_boundaries.py`, and `test_import_boundaries.py` suites pass cleanly alongside `ruff` and `mypy` (wheel exclusions and `test_extension_wheels.py` / `make core-wheel-check` / `make server-wheel-check` run next in `ch06:t35`).
+- [x] All 12 engines pass `test_adapter_contract.py` with zero skipped cases for `db2`, `sybase`, `databricks`, or `datafusion`.
+- [x] Complete `src/py/tests/unit/extensions/sqlspec/adapters/`, `extensions/test_import_boundaries.py`, and `test_import_boundaries.py` suites pass cleanly alongside `ruff` and `mypy` (wheel exclusions and `test_extension_wheels.py` / `make core-wheel-check` / `make server-wheel-check` run next in `ch06:t35`).

@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #414 (part 2): Implement DataFusion typing contexts and data dictionary"
 description: "Create adapters/datafusion/_typing.py (parameter TypedDicts including table/store registration options and contexts) and adapters/datafusion/data_dictionary.py over SyncDataDictionaryBase/AsyncDataDictionaryBase."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: df-engine
     resource: "repo:src/py/vertebra/db/adapters/datafusion/driver.py::DataFusionEngine"
@@ -93,10 +93,10 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/datafusi
 
 ## Acceptance Criteria
 
-- [ ] `_typing.py` defines parameter/feature schemas (including `tables`, `arrow_tables`, `object_stores`) and connection/session contexts.
-- [ ] `data_dictionary.py` implements `DataFusionSyncDataDictionary` and `DataFusionAsyncDataDictionary` over `information_schema` using public `sqlspec` APIs only.
-- [ ] `ruff`, `mypy`, and `test_datafusion.py` pass with zero errors.
+- [x] `_typing.py` defines parameter/feature schemas (including `tables`, `arrow_tables`, `object_stores`) and connection/session contexts.
+- [x] `data_dictionary.py` implements `DataFusionSyncDataDictionary` and `DataFusionAsyncDataDictionary` over `information_schema` using public `sqlspec` APIs only.
+- [x] `ruff`, `mypy`, and `test_datafusion.py` pass with zero errors.
 
 ## Notes & Discoveries
 
-None yet.
+Implemented `adapters/datafusion/_typing.py` and `adapters/datafusion/data_dictionary.py` with static `DATAFUSION_CONFIG` (`DialectConfig`) and `information_schema` queries using public `sqlspec` APIs only. Verified with `ruff`, `mypy`, `pyright`, and live DataFusion tests in `test_datafusion.py`.

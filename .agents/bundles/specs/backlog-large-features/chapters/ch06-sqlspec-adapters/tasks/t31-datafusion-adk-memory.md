@@ -5,8 +5,8 @@ chapter_id: ch06-sqlspec-adapters
 title: "Issue #414 (part 7): Implement DataFusion ADK memory stores"
 description: "Create adapters/datafusion/adk/memory.py implementing DataFusionSyncADKMemoryStore and DataFusionAsyncADKMemoryStore over _ADKMemoryStoreCore and wire exports in adk/__init__.py."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 9262f376a
 sources:
   - id: adk-memory-core
     resource: "repo:src/py/vertebra/extensions/sqlspec/adk/memory.py::_ADKMemoryStoreCore"
@@ -76,9 +76,9 @@ uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec/adapters/datafusi
 
 ## Acceptance Criteria
 
-- [ ] `DataFusionSyncADKMemoryStore` and `DataFusionAsyncADKMemoryStore` support insert, search, and retention pruning across sync and async drivers.
-- [ ] `ruff`, `mypy`, and `test_datafusion_adk_events.py` pass with zero errors.
+- [x] `DataFusionSyncADKMemoryStore` and `DataFusionAsyncADKMemoryStore` support insert, search, and retention pruning across sync and async drivers.
+- [x] `ruff`, `mypy`, and `test_datafusion_adk_events.py` pass with zero errors.
 
 ## Notes & Discoveries
 
-None yet.
+- Embeddings are stored as serialized JSON float lists in `VARCHAR` and reranked in Python via cosine similarity using `item_embedding`.
