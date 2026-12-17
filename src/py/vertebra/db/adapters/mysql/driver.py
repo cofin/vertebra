@@ -9,6 +9,12 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self
 import msgspec
 from anyio import CancelScope
 
+from vertebra.db.adapters.mysql.change_stream import (
+    AsyncMySQLChangeStreamSource,
+    MySQLChangeConfig,
+    MySQLCheckpointStore,
+    SyncMySQLChangeStreamSource,
+)
 from vertebra.db.adapters.mysql.config import (
     MySQLConfig,
     build_mysql_client_kwargs,
@@ -17,6 +23,7 @@ from vertebra.db.adapters.mysql.config import (
 from vertebra.db.adapters.mysql.core import MySQLCore
 from vertebra.db.adapters.mysql.pipeline import AsyncMySQLPipeline, SyncMySQLPipeline
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
+from vertebra.db.cdc import ChangeFeed
 from vertebra.db.cloud import AZURE_MYSQL_SCOPE, AzureEntraTokenProvider
 from vertebra.db.driver import (
     AsyncDatabaseDriver,
@@ -34,6 +41,7 @@ if TYPE_CHECKING:
         SyncMySQLClient,
         SyncMySQLCursor,
     )
+    from vertebra.storage import SyncObjectStore
 
 __all__ = (
     "AsyncMySQLDriver",
@@ -176,6 +184,24 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         """Return a native `SyncMySQLCursor` bound to this driver's client."""
         self._ensure_open()
         return self._get_client().cursor(lazy_begin=lazy_begin)
+
+    def open_change_stream(
+        self,
+        config: MySQLChangeConfig | None = None,
+        checkpoint_store: MySQLCheckpointStore | None = None,
+        *,
+        feed: ChangeFeed | None = None,
+        store: "SyncObjectStore | None" = None,
+    ) -> SyncMySQLChangeStreamSource:
+        """Create a synchronous MySQL binary-log change stream bound to this driver."""
+        self._ensure_open()
+        return SyncMySQLChangeStreamSource(
+            self,
+            config or MySQLChangeConfig(),
+            checkpoint_store=checkpoint_store,
+            feed=feed,
+            store=store,
+        )
 
     def connect(self) -> Self:
         """Initialize the underlying native MySQL client and return `self`."""
@@ -666,6 +692,24 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         """Return a native `AsyncMySQLCursor` bound to this driver's client."""
         self._ensure_open()
         return self._get_client_sync().cursor(lazy_begin=lazy_begin)
+
+    def open_change_stream(
+        self,
+        config: MySQLChangeConfig | None = None,
+        checkpoint_store: MySQLCheckpointStore | None = None,
+        *,
+        feed: ChangeFeed | None = None,
+        store: "SyncObjectStore | None" = None,
+    ) -> AsyncMySQLChangeStreamSource:
+        """Create an asynchronous MySQL binary-log change stream bound to this driver."""
+        self._ensure_open()
+        return AsyncMySQLChangeStreamSource(
+            self,
+            config or MySQLChangeConfig(),
+            checkpoint_store=checkpoint_store,
+            feed=feed,
+            store=store,
+        )
 
     async def connect(self) -> Self:
         """Initialize the underlying native MySQL client and return `self`."""

@@ -5,10 +5,17 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mappin
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self, cast
 
 from vertebra._vertebra import NotFoundError, OperationalError
+from vertebra.db.adapters.mssql.change_stream import (
+    AsyncMSSQLChangeStreamSource,
+    MSSQLChangeConfig,
+    MSSQLCheckpointStore,
+    SyncMSSQLChangeStreamSource,
+)
 from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.db.adapters.mssql.core import MSSQL_DIALECT_TAG, MSSQLCore
 from vertebra.db.adapters.mssql.pipeline import AsyncMSSQLPipeline, SyncMSSQLPipeline
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
+from vertebra.db.cdc import ChangeFeed
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
@@ -18,6 +25,7 @@ from vertebra.utils.text import validate_identifier
 if TYPE_CHECKING:
     from vertebra._mssql import AsyncMSSQLClient, AsyncMSSQLCursor, SyncMSSQLClient, SyncMSSQLCursor
     from vertebra.db.cloud.gcp import AsyncCloudSQLDialer, SyncCloudSQLDialer
+    from vertebra.storage import SyncObjectStore
 
 __all__ = (
     "AsyncMSSQLDriver",
@@ -158,6 +166,24 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
     def pipeline(self) -> SyncMSSQLPipeline:
         """Create a synchronous transactional query pipeline bound to this driver."""
         return SyncMSSQLPipeline(self)
+
+    def open_change_stream(
+        self,
+        config: MSSQLChangeConfig,
+        checkpoint_store: MSSQLCheckpointStore | None = None,
+        *,
+        feed: ChangeFeed | None = None,
+        store: "SyncObjectStore | None" = None,
+    ) -> SyncMSSQLChangeStreamSource:
+        """Create a synchronous SQL Server Change Tracking stream bound to this driver."""
+        self._ensure_open()
+        return SyncMSSQLChangeStreamSource(
+            self,
+            config,
+            checkpoint_store=checkpoint_store,
+            feed=feed,
+            store=store,
+        )
 
     def connect(self) -> Self:
         """Ensure the underlying native `SyncMSSQLClient` is ready with a fresh Entra token if configured.
@@ -543,6 +569,24 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
     def pipeline(self) -> AsyncMSSQLPipeline:
         """Create an asynchronous transactional query pipeline bound to this driver."""
         return AsyncMSSQLPipeline(self)
+
+    def open_change_stream(
+        self,
+        config: MSSQLChangeConfig,
+        checkpoint_store: MSSQLCheckpointStore | None = None,
+        *,
+        feed: ChangeFeed | None = None,
+        store: "SyncObjectStore | None" = None,
+    ) -> AsyncMSSQLChangeStreamSource:
+        """Create an asynchronous SQL Server Change Tracking stream bound to this driver."""
+        self._ensure_open()
+        return AsyncMSSQLChangeStreamSource(
+            self,
+            config,
+            checkpoint_store=checkpoint_store,
+            feed=feed,
+            store=store,
+        )
 
     async def connect(self) -> Self:
         """Ensure the underlying native `AsyncMSSQLClient` is ready with a fresh Entra token if configured."""

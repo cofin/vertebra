@@ -25,6 +25,13 @@ from vertebra.db import (
     OperationalError,
     ProgrammingError,
 )
+from vertebra.db.adapters.postgres.change_stream import (
+    AsyncPostgresChangeStreamSource,
+    MemoryPostgresCheckpointStore,
+    PostgresChangeConfig,
+)
+from vertebra.db.adapters.postgres.config import PostgreSQLConfig
+from vertebra.db.adapters.postgres.driver import AsyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.types import (
     PG_UNCHANGED_TOAST,
     PostgresReplicationIdentity,
@@ -1844,3 +1851,127 @@ def test_drop_publication_wire_lifecycle(
 
         asyncio.run(_run_err())
         assert err_srv.wait_for_live_connections(0, timeout=2.0)
+
+
+@pytest.mark.parametrize(
+    ("proto_version", "streaming", "expected_exc"),
+    (
+        (True, False, TypeError),
+        (0, False, ValueError),
+        (3, False, ValueError),
+        (1, True, InterfaceError),
+    ),
+)
+def test_open_replication_rejects_invalid_v2_options_before_dial(
+    proto_version: Any,
+    streaming: bool,
+    expected_exc: type[BaseException],
+) -> None:
+    """Reject invalid proto_version and streaming=True with proto_version=1 before opening a socket."""
+    with _running_repl_server() as srv:
+
+        async def _run() -> None:
+            client = AsyncPostgresClient(
+                host="127.0.0.1",
+                port=srv.port,
+                user="postgres",
+                database="appdb",
+                sslmode="disable",
+                channel_binding="disable",
+            )
+            try:
+                with pytest.raises(expected_exc):
+                    await client.open_replication(
+                        "vtb_slot",
+                        "vtb_pub",
+                        proto_version=proto_version,
+                        streaming=streaming,
+                    )
+            finally:
+                await client.close()
+
+        asyncio.run(_run())
+        assert srv.accept_count == 0
+
+
+def test_open_replication_and_change_stream_v2_streaming_wire_lifecycle() -> None:
+    """Verify START_REPLICATION proto_version '2' streaming 'on' negotiation, stream_abort, and stream_commit ack."""
+    rel_bytes = _pgoutput_relation(
+        16384,
+        "public",
+        "items",
+        b"d",
+        [(True, "id", 23, -1)],
+    )
+    stream_rel = b"R" + struct.pack("!I", 77) + rel_bytes[1:]
+    stream_ins = (
+        b"I" + struct.pack("!II", 77, 16384) + b"N" + struct.pack("!H", 1) + b"t" + struct.pack("!i", 2) + b"19"
+    )
+    wal_chunks = [
+        _pg_xlog_data(0x1_0000_0210, b"S" + struct.pack("!IB", 77, 1)),
+        _pg_xlog_data(0x1_0000_0220, stream_rel),
+        _pg_xlog_data(0x1_0000_0230, stream_ins),
+        _pg_xlog_data(0x1_0000_0240, b"E"),
+        _pg_xlog_data(0x1_0000_0244, b"S" + struct.pack("!IB", 78, 1)),
+        _pg_xlog_data(0x1_0000_0248, b"E"),
+        _pg_xlog_data(0x1_0000_0250, b"A" + struct.pack("!II", 78, 78)),
+        _pg_xlog_data(
+            0x1_0000_0280,
+            b"c" + struct.pack("!IBQQq", 77, 0, 0x1_0000_0270, 0x1_0000_0280, 123_456),
+        ),
+    ]
+
+    with _running_repl_server(lambda _i, _p: _ReplicationPeerSpec(wal_chunks=wal_chunks)) as srv:
+
+        async def _run() -> None:
+            driver = AsyncPostgreSQLDriver(
+                PostgreSQLConfig(
+                    dsn=f"postgresql://postgres@127.0.0.1:{srv.port}/appdb?sslmode=disable&channel_binding=disable"
+                )
+            )
+            store = MemoryPostgresCheckpointStore()
+            source = AsyncPostgresChangeStreamSource(
+                driver,
+                PostgresChangeConfig(
+                    slot="vtb_slot",
+                    publication="vtb_pub",
+                    reconnect=False,
+                    proto_version=2,
+                    streaming=True,
+                ),
+                store,
+            )
+            try:
+                events = [await source.__anext__() for _ in range(8)]
+                assert [ev.operation for ev in events] == [
+                    "control",
+                    "stream_start",
+                    "insert",
+                    "stream_stop",
+                    "stream_start",
+                    "stream_stop",
+                    "stream_abort",
+                    "stream_commit",
+                ]
+                assert events[2].payload["new_tuple"]["id"] == 19
+                assert events[2].payload["dedup"]["stream_xid"] == 77
+                assert events[6].payload["xid"] == 78
+                assert events[7].payload["commit_end_lsn"] == 0x1_0000_0280
+                assert events[7].payload["dedup"]["stream_xid"] == 77
+                assert events[7].payload["dedup"]["begin_final_lsn"] == 0x1_0000_0270
+
+                await source.acknowledge(0x1_0000_0280)
+                repl_sess = next(
+                    srv.session(idx)
+                    for idx in range(srv.accept_count)
+                    if any(sql.startswith("START_REPLICATION") for sql in srv.session(idx).simple_queries)
+                )
+                assert any("proto_version '2'" in sql and "streaming 'on'" in sql for sql in repl_sess.simple_queries)
+                assert await repl_sess.wait_for_ack_count_async(1, timeout=2.0)
+                assert repl_sess.standby_acks[0] == 0x1_0000_0280
+            finally:
+                await source.aclose()
+                await driver.close()
+
+        asyncio.run(_run())
+        assert srv.wait_for_live_connections(0, timeout=2.0)

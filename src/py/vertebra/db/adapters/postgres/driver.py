@@ -362,6 +362,8 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
                 start_lsn=start_lsn,
                 queue_capacity=config.queue_capacity,
                 reconnect=reconnect,
+                proto_version=config.proto_version,
+                streaming=config.streaming,
             )
         except BaseException:
             with CancelScope(shield=True), contextlib.suppress(Exception):

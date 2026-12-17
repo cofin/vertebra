@@ -11,7 +11,8 @@ pub mod pool;
 pub mod seps;
 pub mod types;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
@@ -27,8 +28,9 @@ use vertebra_db::{
 };
 
 use crate::client::{
-    AsyncOracleClient, BindArgs, ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED, OraclePipelineOutcome,
-    OutBindSpec, SyncOracleClient, WorkerCommand, WorkerReply,
+    AsyncOracleClient, BindArgs, ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED, OracleBreakHandle,
+    OraclePipelineOutcome, OracleWorkerHandle, OutBindSpec, SyncOracleClient, WorkerCommand,
+    WorkerReply, validate_savepoint_identifier,
 };
 use crate::config::{OracleClientConfig, RawOracleOptions};
 use crate::cursor::OracleOutBindVar;
@@ -204,9 +206,111 @@ fn encode_oracle_err(request_id: u64, err: &OracleError) -> Vec<u8> {
     ))
 }
 
+fn encode_worker_reply(request_id: u64, result: Result<WorkerReply, OracleError>) -> Vec<u8> {
+    match result {
+        Ok(WorkerReply::QueryOutcome(outcome)) => {
+            let resp = if outcome.columns.is_empty() {
+                DbRpcEncodedResponse::ok_count(
+                    request_id,
+                    i64::try_from(outcome.rowcount).unwrap_or(i64::MAX),
+                    None,
+                )
+            } else {
+                let cols = outcome.columns.into_iter().map(|c| c.name).collect();
+                let rows = outcome
+                    .rows
+                    .iter()
+                    .map(|r| r.iter().map(oracle_cell_to_scalar).collect())
+                    .collect();
+                DbRpcEncodedResponse::ok_rows(
+                    request_id,
+                    i64::try_from(outcome.rowcount).unwrap_or(i64::MAX),
+                    cols,
+                    rows,
+                )
+            };
+            encode_dbrpc_response_frame(&resp)
+        }
+        Ok(WorkerReply::RowCount(n)) => encode_dbrpc_response_frame(
+            &DbRpcEncodedResponse::ok_count(request_id, i64::try_from(n).unwrap_or(i64::MAX), None),
+        ),
+        Ok(
+            WorkerReply::Unit
+            | WorkerReply::Bytes(_)
+            | WorkerReply::ArrowIpc { .. }
+            | WorkerReply::PipelineOutcomes(_),
+        ) => encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_count(request_id, 0, None)),
+        Err(err) => encode_oracle_err(request_id, &err),
+    }
+}
+
+fn build_oracle_execute_command(norm_sql: String, params: BindArgs) -> WorkerCommand {
+    if oracle_sql_returns_rows(&norm_sql) {
+        WorkerCommand::Query {
+            sql: norm_sql,
+            params,
+            out_binds: OutBindSpec::None,
+            fetch_decimals: false,
+            lowercase_column_names: true,
+            max_rows: None,
+        }
+    } else {
+        WorkerCommand::Execute {
+            sql: norm_sql,
+            params,
+            out_binds: OutBindSpec::None,
+            fetch_decimals: false,
+            lowercase_column_names: true,
+            suspend_on_success: false,
+        }
+    }
+}
+
+type PinnedOracleConn = Arc<StdMutex<Option<(u64, Arc<OraclePoolCore>, Arc<OracleWorkerHandle>)>>>;
+
+#[derive(Clone, Copy)]
+struct LeaseTarget {
+    pool_id: u64,
+    slot: u32,
+    generation: u64,
+}
+
+enum PinnedOpControl {
+    Keep,
+    Take,
+}
+
+struct PinnedActionSpec {
+    op_name: &'static str,
+    allow_missing_or_unleased: bool,
+    control: PinnedOpControl,
+    cmd: WorkerCommand,
+}
+
+#[derive(Default)]
+struct PinnedSlotState {
+    high_water_gen: u64,
+    begin_seq: u64,
+    entry: Option<PinnedOracleConn>,
+    active_break: Option<(u64, Arc<OracleBreakHandle>)>,
+}
+
+enum PinnedActionLookup {
+    Missing {
+        allow: bool,
+    },
+    Active {
+        pinned_conn: Option<PinnedOracleConn>,
+        evicted: Option<PinnedOracleConn>,
+        newer_evicted: bool,
+    },
+    Stale,
+}
+
 /// Shared-memory broker backend managing broker-hosted Oracle pools (`DIALECT_TAG_ORACLE = 4`).
 pub struct OracleBrokerBackend {
     pools: BrokerPoolRegistry<OraclePoolCore>,
+    pinned: StdMutex<HashMap<(u64, u32), PinnedSlotState>>,
 }
 
 impl Default for OracleBrokerBackend {
@@ -221,7 +325,429 @@ impl OracleBrokerBackend {
     pub fn new() -> Self {
         Self {
             pools: BrokerPoolRegistry::new(),
+            pinned: StdMutex::new(HashMap::new()),
         }
+    }
+
+    fn stale_generation_err() -> OracleError {
+        OracleError::Interface("stale lease generation for active pinned transaction".to_string())
+    }
+
+    fn encode_stale_generation_err(req_id: u64) -> Vec<u8> {
+        encode_oracle_err(req_id, &Self::stale_generation_err())
+    }
+
+    fn has_pool(&self, pool_id: u64) -> bool {
+        self.pools.get(pool_id).is_some()
+    }
+
+    fn begin_pinned_slot(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+    ) -> Result<(u64, Option<PinnedOracleConn>), ()> {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard.entry((pool_id, lease_slot)).or_default();
+        if lease_generation < state.high_water_gen {
+            return Err(());
+        }
+        state.high_water_gen = lease_generation;
+        state.begin_seq = state.begin_seq.wrapping_add(1);
+        state.active_break = None;
+        Ok((state.begin_seq, state.entry.take()))
+    }
+
+    fn inspect_pinned_for_execute(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+    ) -> Result<Option<(u64, PinnedOracleConn)>, ()> {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = guard.get_mut(&(pool_id, lease_slot)) else {
+            return Ok(None);
+        };
+        if lease_generation < state.high_water_gen {
+            return Err(());
+        }
+        if let Some(entry) = state.entry.as_ref() {
+            return Ok(Some((state.begin_seq, Arc::clone(entry))));
+        }
+        if lease_generation > state.high_water_gen {
+            state.high_water_gen = lease_generation;
+            state.begin_seq = state.begin_seq.wrapping_add(1);
+        }
+        Ok(None)
+    }
+
+    fn clear_stale_pinned_after_eviction(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        new_gen: u64,
+        target: &PinnedOracleConn,
+    ) {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.get_mut(&(pool_id, lease_slot)) {
+            state.high_water_gen = state.high_water_gen.max(new_gen);
+            state.begin_seq = state.begin_seq.wrapping_add(1);
+            if state
+                .entry
+                .as_ref()
+                .is_some_and(|existing| Arc::ptr_eq(existing, target))
+            {
+                state.entry = None;
+                state.active_break = None;
+            }
+        }
+    }
+
+    fn error_on_drained_execute(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+    ) -> OracleError {
+        let guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .get(&(pool_id, lease_slot))
+            .is_some_and(|state| lease_generation < state.high_water_gen)
+        {
+            Self::stale_generation_err()
+        } else {
+            OracleError::Interface("pinned transaction was closed or superseded".to_string())
+        }
+    }
+
+    fn take_pinned_if_same(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        target: &PinnedOracleConn,
+    ) -> Option<PinnedOracleConn> {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard.get_mut(&(pool_id, lease_slot))?;
+        if state
+            .entry
+            .as_ref()
+            .is_some_and(|existing| Arc::ptr_eq(existing, target))
+        {
+            state.active_break = None;
+            state.entry.take()
+        } else {
+            None
+        }
+    }
+
+    fn install_pinned_entry(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+        begin_seq: u64,
+        entry: PinnedOracleConn,
+        break_handle: Arc<OracleBreakHandle>,
+    ) -> Result<Option<PinnedOracleConn>, ()> {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = guard.get_mut(&(pool_id, lease_slot)) else {
+            return Err(());
+        };
+        if state.high_water_gen > lease_generation || state.begin_seq != begin_seq {
+            return Err(());
+        }
+        state.active_break = Some((lease_generation, break_handle));
+        Ok(state.entry.replace(entry))
+    }
+
+    fn drain_pool_pinned(&self, pool_id: u64) -> Vec<PinnedOracleConn> {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let keys: Vec<(u64, u32)> = guard
+            .keys()
+            .copied()
+            .filter(|(pid, _)| *pid == pool_id)
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| guard.remove(&k).and_then(|state| state.entry))
+            .collect()
+    }
+
+    fn rollback_and_release(
+        pool: &OraclePoolCore,
+        worker: &Arc<OracleWorkerHandle>,
+        force_discard: bool,
+    ) {
+        let rb_err = worker.dispatch_sync(WorkerCommand::Rollback).is_err();
+        let _ = pool.release_sync(worker, None, force_discard || rb_err);
+    }
+
+    fn release_pinned_entry(entry: Option<PinnedOracleConn>, force_discard: bool) {
+        if let Some(pinned_conn) = entry {
+            let mut guard = pinned_conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((_, pool, worker)) = guard.take() {
+                drop(guard);
+                Self::rollback_and_release(&pool, &worker, force_discard);
+            }
+        }
+    }
+
+    fn lookup_pinned_action(
+        &self,
+        target: &LeaseTarget,
+        allow_missing_or_unleased: bool,
+        control: &PinnedOpControl,
+    ) -> PinnedActionLookup {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = guard.get_mut(&(target.pool_id, target.slot)) else {
+            if allow_missing_or_unleased && target.generation > 0 {
+                guard.insert(
+                    (target.pool_id, target.slot),
+                    PinnedSlotState {
+                        high_water_gen: target.generation,
+                        begin_seq: 1,
+                        entry: None,
+                        active_break: None,
+                    },
+                );
+            }
+            return PinnedActionLookup::Missing {
+                allow: allow_missing_or_unleased,
+            };
+        };
+        if state.high_water_gen > 0 && target.generation == 0 && allow_missing_or_unleased {
+            return PinnedActionLookup::Missing { allow: true };
+        }
+        if target.generation < state.high_water_gen {
+            return PinnedActionLookup::Stale;
+        }
+        if state.entry.is_none() {
+            if allow_missing_or_unleased {
+                if target.generation >= state.high_water_gen && target.generation > 0 {
+                    state.high_water_gen = target.generation;
+                    state.begin_seq = state.begin_seq.wrapping_add(1);
+                }
+                return PinnedActionLookup::Missing { allow: true };
+            }
+            return PinnedActionLookup::Missing { allow: false };
+        }
+        if target.generation > state.high_water_gen && state.high_water_gen > 0 {
+            state.high_water_gen = target.generation;
+            state.begin_seq = state.begin_seq.wrapping_add(1);
+            state.active_break = None;
+            let evicted = state.entry.take();
+            return PinnedActionLookup::Active {
+                pinned_conn: None,
+                evicted,
+                newer_evicted: true,
+            };
+        }
+        let pinned_conn = match control {
+            PinnedOpControl::Keep => state.entry.as_ref().map(Arc::clone),
+            PinnedOpControl::Take => {
+                state.active_break = None;
+                state.entry.take()
+            }
+        };
+        PinnedActionLookup::Active {
+            pinned_conn,
+            evicted: None,
+            newer_evicted: false,
+        }
+    }
+
+    fn run_pinned_action(
+        &self,
+        target: LeaseTarget,
+        spec: PinnedActionSpec,
+    ) -> Result<(), OracleError> {
+        let PinnedActionSpec {
+            op_name,
+            allow_missing_or_unleased,
+            control,
+            cmd,
+        } = spec;
+        let lookup = self.lookup_pinned_action(&target, allow_missing_or_unleased, &control);
+        match lookup {
+            PinnedActionLookup::Missing { allow: true } => Ok(()),
+            PinnedActionLookup::Missing { allow: false } => Err(OracleError::Interface(format!(
+                "cannot {op_name}: no transaction is in progress"
+            ))),
+            PinnedActionLookup::Stale => Err(Self::stale_generation_err()),
+            PinnedActionLookup::Active {
+                evicted: Some(evicted),
+                newer_evicted: true,
+                ..
+            } => {
+                Self::release_pinned_entry(Some(evicted), false);
+                if allow_missing_or_unleased {
+                    Ok(())
+                } else {
+                    Err(OracleError::Interface(format!(
+                        "cannot {op_name}: no transaction is in progress for lease generation"
+                    )))
+                }
+            }
+            PinnedActionLookup::Active {
+                pinned_conn: None, ..
+            } => {
+                if allow_missing_or_unleased {
+                    Ok(())
+                } else {
+                    Err(OracleError::Interface(format!(
+                        "cannot {op_name}: no transaction is in progress"
+                    )))
+                }
+            }
+            PinnedActionLookup::Active {
+                pinned_conn: Some(pinned_conn),
+                ..
+            } => {
+                let mut guard = pinned_conn
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(pinned_gen) = guard.as_ref().map(|(g, _, _)| *g) else {
+                    return if allow_missing_or_unleased {
+                        Ok(())
+                    } else {
+                        Err(OracleError::Interface(format!(
+                            "cannot {op_name}: no transaction is in progress"
+                        )))
+                    };
+                };
+                if target.generation < pinned_gen {
+                    return Err(Self::stale_generation_err());
+                }
+                match control {
+                    PinnedOpControl::Keep => {
+                        if let Some((_, _, worker)) = guard.as_ref() {
+                            worker.dispatch_sync(cmd)?;
+                        }
+                        Ok(())
+                    }
+                    PinnedOpControl::Take => {
+                        if let Some((_, pool, worker)) = guard.take() {
+                            drop(guard);
+                            let out = worker.dispatch_sync(cmd);
+                            let discard = out.is_err();
+                            let _ = pool.release_sync(&worker, None, discard);
+                            out.map(|_| ())
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn execute_maybe_pinned(
+        &self,
+        pool: &Arc<OraclePoolCore>,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+        pinned: Option<(u64, PinnedOracleConn)>,
+        cmd: WorkerCommand,
+    ) -> Result<WorkerReply, OracleError> {
+        if let Some((_, pinned_conn)) = pinned {
+            let mut stale_to_evict: Option<(Arc<OraclePoolCore>, Arc<OracleWorkerHandle>)> = None;
+            {
+                let mut guard = pinned_conn
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some((pinned_gen, _stale_pool, worker)) = guard.as_ref() {
+                    if *pinned_gen == lease_generation {
+                        return worker.dispatch_sync(cmd);
+                    }
+                    if lease_generation > *pinned_gen && *pinned_gen > 0 {
+                        if let Some((_, sp, sw)) = guard.take() {
+                            stale_to_evict = Some((sp, sw));
+                        }
+                    } else {
+                        return Err(Self::stale_generation_err());
+                    }
+                } else {
+                    drop(guard);
+                    return Err(self.error_on_drained_execute(
+                        pool_id,
+                        lease_slot,
+                        lease_generation,
+                    ));
+                }
+            }
+            if let Some((stale_pool, stale_worker)) = stale_to_evict {
+                self.clear_stale_pinned_after_eviction(
+                    pool_id,
+                    lease_slot,
+                    lease_generation,
+                    &pinned_conn,
+                );
+                Self::rollback_and_release(&stale_pool, &stale_worker, false);
+            }
+        }
+
+        let worker = pool.acquire_sync(OracleCheckoutRequest::default())?;
+        let res = worker.dispatch_sync(cmd);
+        let _ = pool.release_sync(&worker, None, res.is_err());
+        res
+    }
+
+    fn cancel_pinned_slot(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+    ) -> Result<(), ()> {
+        if lease_generation == 0 {
+            return Ok(());
+        }
+        let break_handle = {
+            let guard = self
+                .pinned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(state) = guard.get(&(pool_id, lease_slot)) else {
+                return Ok(());
+            };
+            if lease_generation < state.high_water_gen {
+                return Err(());
+            }
+            state
+                .active_break
+                .as_ref()
+                .filter(|(pinned_gen, _)| *pinned_gen == lease_generation)
+                .map(|(_, bh)| Arc::clone(bh))
+        };
+        if let Some(bh) = break_handle {
+            bh.break_execution();
+        }
+        Ok(())
     }
 }
 
@@ -269,19 +795,13 @@ impl BrokerPoolBackend for OracleBrokerBackend {
 
         let req = decode_dbrpc_request_frame(frame)?;
         let req_id = req.request_id;
-        if req.op == DbRpcOp::Close {
-            self.close_pool(pool_id);
-            return Ok(encode_dbrpc_response_frame(
-                &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-            ));
-        }
-
-        let worker = match pool.acquire_sync(OracleCheckoutRequest::default()) {
-            Ok(w) => w,
-            Err(err) => return Ok(encode_oracle_err(req_id, &err)),
-        };
-
-        let result = match req.op {
+        match req.op {
+            DbRpcOp::Close => {
+                self.close_pool(pool_id);
+                Ok(encode_dbrpc_response_frame(
+                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                ))
+            }
             DbRpcOp::Execute => {
                 let raw_sql = req
                     .sql
@@ -290,98 +810,203 @@ impl BrokerPoolBackend for OracleBrokerBackend {
                 let (norm_sql, _) = self.normalize_statement(raw_sql);
                 let bind_args =
                     BindArgs::Positional(req.params.iter().map(scalar_to_oracle_cell).collect());
-                let cmd = if oracle_sql_returns_rows(&norm_sql) {
-                    WorkerCommand::Query {
-                        sql: norm_sql,
-                        params: bind_args,
-                        out_binds: OutBindSpec::None,
-                        fetch_decimals: false,
-                        lowercase_column_names: true,
-                        max_rows: None,
+                let cmd = build_oracle_execute_command(norm_sql, bind_args);
+                let pinned = if req.lease_generation > 0 {
+                    match self.inspect_pinned_for_execute(
+                        pool_id,
+                        req.lease_slot,
+                        req.lease_generation,
+                    ) {
+                        Ok(found) => found,
+                        Err(()) => return Ok(Self::encode_stale_generation_err(req_id)),
                     }
                 } else {
-                    WorkerCommand::Execute {
-                        sql: norm_sql,
-                        params: bind_args,
-                        out_binds: OutBindSpec::None,
-                        fetch_decimals: false,
-                        lowercase_column_names: true,
-                        suspend_on_success: false,
-                    }
+                    None
                 };
-                worker.dispatch_sync(cmd)
+                let result = self.execute_maybe_pinned(
+                    &pool,
+                    pool_id,
+                    req.lease_slot,
+                    req.lease_generation,
+                    pinned,
+                    cmd,
+                );
+                Ok(encode_worker_reply(req_id, result))
             }
-            DbRpcOp::Begin => worker.dispatch_sync(WorkerCommand::Begin),
-            DbRpcOp::Commit => worker.dispatch_sync(WorkerCommand::Commit),
-            DbRpcOp::Rollback => {
-                if let Some(sp) = req.savepoint {
-                    worker.dispatch_sync(WorkerCommand::RollbackToSavepoint(sp))
+            DbRpcOp::Begin => {
+                if req.lease_generation == 0 {
+                    return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
+                }
+                let (begin_seq, previous) =
+                    match self.begin_pinned_slot(pool_id, req.lease_slot, req.lease_generation) {
+                        Ok(res) => res,
+                        Err(()) => return Ok(Self::encode_stale_generation_err(req_id)),
+                    };
+                Self::release_pinned_entry(previous, false);
+
+                let worker = match pool.acquire_sync(OracleCheckoutRequest::default()) {
+                    Ok(w) => w,
+                    Err(err) => return Ok(encode_oracle_err(req_id, &err)),
+                };
+                if let Err(err) = worker.dispatch_sync(WorkerCommand::Begin) {
+                    let _ = pool.release_sync(&worker, None, true);
+                    return Ok(encode_oracle_err(req_id, &err));
+                }
+
+                let break_handle = Arc::clone(worker.break_handle());
+                let entry: PinnedOracleConn = Arc::new(StdMutex::new(Some((
+                    req.lease_generation,
+                    Arc::clone(&pool),
+                    worker,
+                ))));
+                let pool_alive = self.has_pool(pool_id);
+                let stale = if pool_alive {
+                    self.install_pinned_entry(
+                        pool_id,
+                        req.lease_slot,
+                        req.lease_generation,
+                        begin_seq,
+                        Arc::clone(&entry),
+                        break_handle,
+                    )
+                    .ok()
                 } else {
-                    worker.dispatch_sync(WorkerCommand::Rollback)
+                    None
+                };
+                let installed = stale.is_some();
+                let stale_entry = stale.flatten();
+                let pool_still_alive = installed && self.has_pool(pool_id);
+                let raced = if installed && !pool_still_alive {
+                    self.take_pinned_if_same(pool_id, req.lease_slot, &entry)
+                } else {
+                    None
+                };
+                let reject_entry = if !installed { Some(entry) } else { None };
+                Self::release_pinned_entry(reject_entry, !pool_alive);
+                Self::release_pinned_entry(raced, true);
+                Self::release_pinned_entry(stale_entry, false);
+
+                if !pool_alive || (installed && !pool_still_alive) {
+                    return Err(format!("unknown pool id {pool_id}"));
+                }
+                if !installed {
+                    return Ok(Self::encode_stale_generation_err(req_id));
+                }
+                Ok(encode_dbrpc_response_frame(
+                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                ))
+            }
+            DbRpcOp::Commit => {
+                let target = LeaseTarget {
+                    pool_id,
+                    slot: req.lease_slot,
+                    generation: req.lease_generation,
+                };
+                let outcome = self.run_pinned_action(
+                    target,
+                    PinnedActionSpec {
+                        op_name: "COMMIT",
+                        allow_missing_or_unleased: false,
+                        control: PinnedOpControl::Take,
+                        cmd: WorkerCommand::Commit,
+                    },
+                );
+                match outcome {
+                    Ok(()) => Ok(encode_dbrpc_response_frame(
+                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                    )),
+                    Err(err) => Ok(encode_oracle_err(req_id, &err)),
+                }
+            }
+            DbRpcOp::Rollback => {
+                let target = LeaseTarget {
+                    pool_id,
+                    slot: req.lease_slot,
+                    generation: req.lease_generation,
+                };
+                let outcome = if let Some(sp) = req.savepoint {
+                    if let Err(err) = validate_savepoint_identifier(&sp) {
+                        return Ok(encode_oracle_err(req_id, &err));
+                    }
+                    self.run_pinned_action(
+                        target,
+                        PinnedActionSpec {
+                            op_name: "ROLLBACK TO SAVEPOINT",
+                            allow_missing_or_unleased: false,
+                            control: PinnedOpControl::Keep,
+                            cmd: WorkerCommand::RollbackToSavepoint(sp),
+                        },
+                    )
+                } else {
+                    self.run_pinned_action(
+                        target,
+                        PinnedActionSpec {
+                            op_name: "ROLLBACK",
+                            allow_missing_or_unleased: true,
+                            control: PinnedOpControl::Take,
+                            cmd: WorkerCommand::Rollback,
+                        },
+                    )
+                };
+                match outcome {
+                    Ok(()) => Ok(encode_dbrpc_response_frame(
+                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                    )),
+                    Err(err) => Ok(encode_oracle_err(req_id, &err)),
                 }
             }
             DbRpcOp::Savepoint => {
                 let sp = req
                     .savepoint
                     .ok_or_else(|| "DBRPC Savepoint frame missing savepoint name".to_string())?;
-                worker.dispatch_sync(WorkerCommand::Savepoint(sp))
+                if let Err(err) = validate_savepoint_identifier(&sp) {
+                    return Ok(encode_oracle_err(req_id, &err));
+                }
+                let target = LeaseTarget {
+                    pool_id,
+                    slot: req.lease_slot,
+                    generation: req.lease_generation,
+                };
+                let outcome = self.run_pinned_action(
+                    target,
+                    PinnedActionSpec {
+                        op_name: "SAVEPOINT",
+                        allow_missing_or_unleased: false,
+                        control: PinnedOpControl::Keep,
+                        cmd: WorkerCommand::Savepoint(sp),
+                    },
+                );
+                match outcome {
+                    Ok(()) => Ok(encode_dbrpc_response_frame(
+                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                    )),
+                    Err(err) => Ok(encode_oracle_err(req_id, &err)),
+                }
             }
             DbRpcOp::Cancel => {
-                worker.break_handle().break_execution();
-                Ok(WorkerReply::Unit)
+                if self
+                    .cancel_pinned_slot(pool_id, req.lease_slot, req.lease_generation)
+                    .is_err()
+                {
+                    return Ok(Self::encode_stale_generation_err(req_id));
+                }
+                Ok(encode_dbrpc_response_frame(
+                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                ))
             }
-            other => {
-                let _ = pool.release_sync(&worker, None, false);
-                return Err(format!(
-                    "unsupported DBRPC op {other:?} in Oracle broker pool"
-                ));
-            }
-        };
-
-        let discard = result.is_err();
-        let _ = pool.release_sync(&worker, None, discard);
-
-        match result {
-            Ok(WorkerReply::QueryOutcome(outcome)) => {
-                let resp = if outcome.columns.is_empty() {
-                    DbRpcEncodedResponse::ok_count(
-                        req_id,
-                        i64::try_from(outcome.rowcount).unwrap_or(i64::MAX),
-                        None,
-                    )
-                } else {
-                    let cols = outcome.columns.into_iter().map(|c| c.name).collect();
-                    let rows = outcome
-                        .rows
-                        .iter()
-                        .map(|r| r.iter().map(oracle_cell_to_scalar).collect())
-                        .collect();
-                    DbRpcEncodedResponse::ok_rows(
-                        req_id,
-                        i64::try_from(outcome.rowcount).unwrap_or(i64::MAX),
-                        cols,
-                        rows,
-                    )
-                };
-                Ok(encode_dbrpc_response_frame(&resp))
-            }
-            Ok(WorkerReply::RowCount(n)) => Ok(encode_dbrpc_response_frame(
-                &DbRpcEncodedResponse::ok_count(req_id, i64::try_from(n).unwrap_or(i64::MAX), None),
+            other => Err(format!(
+                "unsupported DBRPC op {other:?} in Oracle broker pool"
             )),
-            Ok(
-                WorkerReply::Unit
-                | WorkerReply::Bytes(_)
-                | WorkerReply::ArrowIpc { .. }
-                | WorkerReply::PipelineOutcomes(_),
-            ) => Ok(encode_dbrpc_response_frame(
-                &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-            )),
-            Err(err) => Ok(encode_oracle_err(req_id, &err)),
         }
     }
 
     fn close_pool(&self, pool_id: u64) {
-        if let Some(pool) = self.pools.remove(pool_id) {
+        let removed = self.pools.remove(pool_id);
+        let drained = self.drain_pool_pinned(pool_id);
+        for pinned in drained {
+            Self::release_pinned_entry(Some(pinned), true);
+        }
+        if let Some(pool) = removed {
             let _ = pool.close_sync();
         }
     }
@@ -416,4 +1041,173 @@ pub fn _oracle(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<OracleOutBindVar>()?;
     cursor::register(m)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_pool_core() -> Arc<OraclePoolCore> {
+        let cfg = parse_oracle_broker_dsn("oracle://scott:tiger@127.0.0.1:1521/FREEPDB1").unwrap();
+        let opts =
+            OraclePoolOptions::validate(cfg, 0, 4, 5.0, 5.0, 5.0, 3600.0, 600.0, 30.0).unwrap();
+        Arc::new(OraclePoolCore::new(opts))
+    }
+
+    fn spawn_test_worker(pool: &OraclePoolCore) -> Arc<OracleWorkerHandle> {
+        let cfg = parse_oracle_broker_dsn("oracle://scott:tiger@127.0.0.1:1521/FREEPDB1").unwrap();
+        let _ = pool;
+        Arc::new(OracleWorkerHandle::spawn(cfg).expect("spawn worker"))
+    }
+
+    #[test]
+    fn watermark_rejects_suspended_begin_cancelled_by_rollback_and_drained_execute() {
+        let backend = OracleBrokerBackend::new();
+        let pool_id = 42u64;
+        let slot = 0u32;
+
+        let (seq_1, prev_1) = backend.begin_pinned_slot(pool_id, slot, 1).unwrap();
+        assert!(prev_1.is_none());
+
+        backend
+            .run_pinned_action(
+                LeaseTarget {
+                    pool_id,
+                    slot,
+                    generation: 2,
+                },
+                PinnedActionSpec {
+                    op_name: "ROLLBACK",
+                    allow_missing_or_unleased: true,
+                    control: PinnedOpControl::Take,
+                    cmd: WorkerCommand::Rollback,
+                },
+            )
+            .unwrap();
+
+        let pool = test_pool_core();
+        let worker = spawn_test_worker(&pool);
+        let break_handle = Arc::clone(worker.break_handle());
+        let dummy_conn: PinnedOracleConn =
+            Arc::new(StdMutex::new(Some((1, Arc::clone(&pool), worker))));
+        assert!(
+            backend
+                .install_pinned_entry(
+                    pool_id,
+                    slot,
+                    1,
+                    seq_1,
+                    Arc::clone(&dummy_conn),
+                    break_handle
+                )
+                .is_err()
+        );
+        OracleBrokerBackend::release_pinned_entry(Some(dummy_conn), true);
+
+        let (seq_2, prev_2) = backend.begin_pinned_slot(pool_id, slot, 2).unwrap();
+        assert!(prev_2.is_none());
+        let worker_2 = spawn_test_worker(&pool);
+        let break_2 = Arc::clone(worker_2.break_handle());
+        let active_conn: PinnedOracleConn =
+            Arc::new(StdMutex::new(Some((2, Arc::clone(&pool), worker_2))));
+        assert!(
+            backend
+                .install_pinned_entry(pool_id, slot, 2, seq_2, Arc::clone(&active_conn), break_2)
+                .is_ok()
+        );
+
+        let (_, inspected) = backend
+            .inspect_pinned_for_execute(pool_id, slot, 2)
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&inspected, &active_conn));
+
+        backend.clear_stale_pinned_after_eviction(pool_id, slot, 3, &active_conn);
+        let err = backend.error_on_drained_execute(pool_id, slot, 2);
+        assert!(err.to_string().contains("stale lease generation"));
+        OracleBrokerBackend::release_pinned_entry(Some(active_conn), true);
+    }
+
+    #[test]
+    fn pinned_worker_cancel_eviction_and_close_pool_drain_contract() {
+        let backend = OracleBrokerBackend::new();
+        let pool_id = backend
+            .open_pool("oracle://scott:tiger@127.0.0.1:1521/FREEPDB1", 2)
+            .expect("open pool");
+        let pool = backend.pools.get(pool_id).expect("pool registered");
+
+        let slot = 1u32;
+        let (seq, prev) = backend.begin_pinned_slot(pool_id, slot, 1).unwrap();
+        assert!(prev.is_none());
+
+        let w1 = spawn_test_worker(&pool);
+        w1.dispatch_sync(WorkerCommand::Begin).unwrap();
+        assert!(w1.is_in_transaction());
+
+        let break_1 = Arc::clone(w1.break_handle());
+        let entry_1: PinnedOracleConn =
+            Arc::new(StdMutex::new(Some((1, Arc::clone(&pool), Arc::clone(&w1)))));
+        assert!(
+            backend
+                .install_pinned_entry(pool_id, slot, 1, seq, entry_1, break_1)
+                .is_ok()
+        );
+
+        // Stale Cancel (gen=0 is no-op, while installing gen=2 first checks stale vs match).
+        w1.break_handle().begin_operation();
+        assert!(backend.cancel_pinned_slot(pool_id, slot, 1).is_ok());
+        assert!(w1.break_handle().is_cancelled());
+        w1.break_handle().end_operation();
+
+        // Higher-gen Commit evicts gen=1 pinned worker, rolls it back, and rejects with specific error.
+        let evict_err = backend
+            .run_pinned_action(
+                LeaseTarget {
+                    pool_id,
+                    slot,
+                    generation: 2,
+                },
+                PinnedActionSpec {
+                    op_name: "COMMIT",
+                    allow_missing_or_unleased: false,
+                    control: PinnedOpControl::Take,
+                    cmd: WorkerCommand::Commit,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            evict_err
+                .to_string()
+                .contains("no transaction is in progress for lease generation")
+        );
+        assert!(!w1.is_in_transaction());
+        assert!(backend.cancel_pinned_slot(pool_id, slot, 1).is_err());
+        let _ = w1.close_sync();
+
+        // Active pinned worker on gen=2 is drained, rolled back, and discarded on close_pool.
+        let (seq_2, _) = backend.begin_pinned_slot(pool_id, slot, 2).unwrap();
+        let w2 = spawn_test_worker(&pool);
+        w2.dispatch_sync(WorkerCommand::Begin).unwrap();
+        assert!(w2.is_in_transaction());
+        let entry_2: PinnedOracleConn =
+            Arc::new(StdMutex::new(Some((2, Arc::clone(&pool), Arc::clone(&w2)))));
+        assert!(
+            backend
+                .install_pinned_entry(
+                    pool_id,
+                    slot,
+                    2,
+                    seq_2,
+                    entry_2,
+                    Arc::clone(w2.break_handle())
+                )
+                .is_ok()
+        );
+
+        backend.close_pool(pool_id);
+        assert!(pool.is_closed());
+        assert!(!w2.is_in_transaction());
+        assert!(w2.is_closed());
+        assert!(backend.pinned.lock().unwrap().is_empty());
+    }
 }

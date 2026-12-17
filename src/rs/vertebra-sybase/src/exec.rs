@@ -24,7 +24,7 @@ pub struct SybaseStreamSummary {
     pub warnings: Vec<String>,
 }
 
-fn validate_savepoint_name(name: &str) -> Result<(), SybaseError> {
+pub(crate) fn validate_savepoint_name(name: &str) -> Result<(), SybaseError> {
     if name.is_empty() {
         return Err(SybaseError::config(
             "Sybase savepoint name must not be empty",

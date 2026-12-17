@@ -3,7 +3,7 @@
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Mapping
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from vertebra.db.adapters.postgres.types import PostgresReplicationIdentity, PostgresReplicationRecord
 from vertebra.db.cdc import CDCConfig, ChangeEvent, ChangeFeed
@@ -98,6 +98,12 @@ class PostgresChangeConfig(FrozenBaseStruct, frozen=True, gc=False):
     queue_capacity: int = 1024
     """Bounded native replication delivery queue capacity."""
 
+    proto_version: Literal[1, 2] = 1
+    """Logical pgoutput protocol version (1 or 2)."""
+
+    streaming: bool = False
+    """Enable pgoutput v2 streaming of large in-progress transactions."""
+
     cdc_config: CDCConfig | None = None
     """Optional ChangeFeed spill and replay configuration."""
 
@@ -117,6 +123,17 @@ class PostgresChangeConfig(FrozenBaseStruct, frozen=True, gc=False):
             raise ImproperConfigurationError("checkpoint_timeout_seconds must be > 0")
         if self.queue_capacity <= 0:
             raise ImproperConfigurationError("queue_capacity must be > 0")
+        self._validate_protocol_options(self.proto_version, self.streaming)
+
+    @staticmethod
+    def _validate_protocol_options(proto_version: object, streaming: object) -> None:
+        """Validate pgoutput protocol version and streaming toggle at the config boundary."""
+        if isinstance(proto_version, bool) or proto_version not in (1, 2):
+            raise ImproperConfigurationError("proto_version must be 1 or 2")
+        if not isinstance(streaming, bool):
+            raise ImproperConfigurationError("streaming must be a bool")
+        if streaming and proto_version != 2:
+            raise ImproperConfigurationError("streaming=True requires proto_version=2")
 
 
 class PostgresCheckpoint(FrozenBaseStruct, frozen=True, gc=False):

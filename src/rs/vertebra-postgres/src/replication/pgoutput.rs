@@ -20,6 +20,9 @@ pub const DEFAULT_MAX_RELATIONS: usize = 4096;
 /// Default maximum byte size of a single buffered `pgoutput` record (`16 MiB`).
 pub const DEFAULT_MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
+/// Default maximum number of concurrent interleaved `pgoutput` v2 streaming transactions (`1024`).
+pub const DEFAULT_MAX_STREAMING_TXS: usize = 1024;
+
 /// Column descriptor emitted by a `pgoutput` v1 `Relation` (`'R'`) frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgOutputColumn {
@@ -124,6 +127,20 @@ pub enum PgOutputFrame {
         commit_end_lsn: u64,
         commit_time_pg_us: i64,
     },
+    /// Streaming transaction segment header ('S', `pgoutput` v2).
+    StreamStart { xid: u32, first_segment: bool },
+    /// Streaming transaction segment terminator ('E', `pgoutput` v2).
+    StreamStop,
+    /// Streaming transaction commit boundary ('c', `pgoutput` v2).
+    StreamCommit {
+        xid: u32,
+        flags: u8,
+        commit_lsn: u64,
+        commit_end_lsn: u64,
+        commit_time_pg_us: i64,
+    },
+    /// Streaming transaction or subtransaction abort ('A', `pgoutput` v2).
+    StreamAbort { xid: u32, subxact_xid: u32 },
 }
 
 /// Default maximum number of queued replication records.
@@ -149,6 +166,15 @@ pub struct ActiveLogicalTx {
     pub next_ordinal: u64,
 }
 
+/// Transaction header retained for an interleaved `pgoutput` v2 streaming transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveStreamingTx {
+    pub xid: u32,
+    pub next_ordinal: u64,
+    pub origin_name: Option<String>,
+    pub origin_lsn: Option<u64>,
+}
+
 /// Stable replay coordinate scoped to a verified server and caller-owned slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplicationDedupKey {
@@ -156,6 +182,7 @@ pub struct ReplicationDedupKey {
     pub slot: String,
     pub begin_final_lsn: u64,
     pub transaction_ordinal: u64,
+    pub stream_xid: Option<u32>,
 }
 
 /// Owned, incrementally emitted logical replication event.
@@ -213,13 +240,36 @@ pub enum ReplicationRecord {
         origin_name: Option<String>,
         origin_lsn: Option<u64>,
     },
+    StreamStart {
+        xid: u32,
+        first_segment: bool,
+    },
+    StreamStop {
+        xid: u32,
+    },
+    StreamCommit {
+        dedup: ReplicationDedupKey,
+        xid: u32,
+        flags: u8,
+        commit_lsn: u64,
+        commit_end_lsn: u64,
+        commit_time_pg_us: i64,
+        origin_name: Option<String>,
+        origin_lsn: Option<u64>,
+    },
+    StreamAbort {
+        xid: u32,
+        subxact_xid: u32,
+    },
 }
 
 impl ReplicationRecord {
     /// Only a committed transaction exposes an acknowledgeable boundary.
     pub const fn commit_end_lsn(&self) -> Option<u64> {
         match self {
-            Self::Commit { commit_end_lsn, .. } => Some(*commit_end_lsn),
+            Self::Commit { commit_end_lsn, .. } | Self::StreamCommit { commit_end_lsn, .. } => {
+                Some(*commit_end_lsn)
+            }
             _ => None,
         }
     }
@@ -269,7 +319,13 @@ impl ReplicationRecord {
             } => (dedup.as_ref(), prefix.len() + content.len()),
             Self::Commit {
                 dedup, origin_name, ..
+            }
+            | Self::StreamCommit {
+                dedup, origin_name, ..
             } => (Some(dedup), origin_name.as_ref().map_or(0, String::len)),
+            Self::StreamStart { .. } | Self::StreamStop { .. } | Self::StreamAbort { .. } => {
+                (None, 0)
+            }
         };
         size_of::<Self>() + payload + dedup.map_or(0, |d| d.system_identifier.len() + d.slot.len())
     }
@@ -396,7 +452,7 @@ impl BoundedReplicationQueue {
     }
 }
 
-/// Incremental streaming `pgoutput` v1 decoder with bounded accumulator and `RelationCache`.
+/// Incremental streaming `pgoutput` decoder with bounded accumulator and `RelationCache`.
 #[derive(Debug)]
 pub struct PgOutputDecoder {
     buf: BytesMut,
@@ -406,6 +462,10 @@ pub struct PgOutputDecoder {
     max_relations: usize,
     max_record_bytes: usize,
     active_tx: Option<ActiveLogicalTx>,
+    proto_version: u8,
+    streaming_xid: Option<u32>,
+    streaming_txs: HashMap<u32, ActiveStreamingTx>,
+    max_streaming_txs: usize,
 }
 
 impl Default for PgOutputDecoder {
@@ -417,15 +477,7 @@ impl Default for PgOutputDecoder {
 impl PgOutputDecoder {
     /// Construct a new [`PgOutputDecoder`] enforcing `max_relations` and `max_record_bytes`.
     pub fn new(max_relations: usize, max_record_bytes: usize) -> Self {
-        Self {
-            buf: BytesMut::new(),
-            relations: HashMap::new(),
-            type_identities: HashMap::new(),
-            invalidated_types: HashSet::new(),
-            max_relations,
-            max_record_bytes,
-            active_tx: None,
-        }
+        Self::with_type_identities(max_relations, max_record_bytes, HashMap::new())
     }
 
     /// Construct a [`PgOutputDecoder`] pre-seeded with catalog `(namespace, name)` identities per custom type OID.
@@ -442,7 +494,49 @@ impl PgOutputDecoder {
             max_relations,
             max_record_bytes,
             active_tx: None,
+            proto_version: 1,
+            streaming_xid: None,
+            streaming_txs: HashMap::new(),
+            max_streaming_txs: DEFAULT_MAX_STREAMING_TXS,
         }
+    }
+
+    /// Construct a [`PgOutputDecoder`] configured for a negotiated `pgoutput` protocol version (`1` or `2`).
+    pub fn with_protocol_version(
+        max_relations: usize,
+        max_record_bytes: usize,
+        type_identities: HashMap<u32, (String, String)>,
+        proto_version: u8,
+    ) -> Result<Self, PostgresError> {
+        if !(1..=2).contains(&proto_version) {
+            return Err(PostgresError::Interface(format!(
+                "unsupported pgoutput protocol version {proto_version}; expected 1 or 2"
+            )));
+        }
+        let mut decoder =
+            Self::with_type_identities(max_relations, max_record_bytes, type_identities);
+        decoder.proto_version = proto_version;
+        Ok(decoder)
+    }
+
+    /// Negotiated `pgoutput` protocol version (`1` or `2`).
+    pub const fn proto_version(&self) -> u8 {
+        self.proto_version
+    }
+
+    /// Active `pgoutput` v2 streaming transaction ID if inside a `StreamStart..StreamStop` segment.
+    pub const fn streaming_xid(&self) -> Option<u32> {
+        self.streaming_xid
+    }
+
+    /// Number of concurrent active streaming transactions tracked by this decoder.
+    pub fn active_streaming_tx_count(&self) -> usize {
+        self.streaming_txs.len()
+    }
+
+    /// Active streaming transaction metadata for `xid`, if currently open.
+    pub fn active_streaming_transaction(&self, xid: u32) -> Option<&ActiveStreamingTx> {
+        self.streaming_txs.get(&xid)
     }
 
     /// Maximum distinct relation entries permitted in the session `RelationCache`.
@@ -498,16 +592,43 @@ impl PgOutputDecoder {
         catalog: &mut TypeCatalog,
         codec_ctx: &CodecContext,
     ) -> Result<Option<PgOutputFrame>, PostgresError> {
-        self.decode_next_frame_inner(catalog, codec_ctx, true)
-            .map(|value| value.map(|(frame, _)| frame))
+        let Some((frame, consumed, _)) = self.decode_next_frame_inner(catalog, codec_ctx)? else {
+            return Ok(None);
+        };
+        let metadata = matches!(
+            frame,
+            PgOutputFrame::Relation(_) | PgOutputFrame::Type { .. }
+        );
+        match &frame {
+            PgOutputFrame::StreamStart { xid, .. } => {
+                if self.streaming_xid.is_some() {
+                    return Err(PostgresError::Protocol(
+                        "pgoutput StreamStart cannot start inside active streaming segment".into(),
+                    ));
+                }
+                self.streaming_xid = Some(*xid);
+            }
+            PgOutputFrame::StreamStop => {
+                if self.streaming_xid.is_none() {
+                    return Err(PostgresError::Protocol(
+                        "pgoutput StreamStop outside active StreamStart block".into(),
+                    ));
+                }
+                self.streaming_xid = None;
+            }
+            _ => {}
+        }
+        if !metadata {
+            self.buf.advance(consumed);
+        }
+        Ok(Some(frame))
     }
 
     fn decode_next_frame_inner(
         &mut self,
         catalog: &mut TypeCatalog,
         codec_ctx: &CodecContext,
-        consume_changes: bool,
-    ) -> Result<Option<(PgOutputFrame, usize)>, PostgresError> {
+    ) -> Result<Option<(PgOutputFrame, usize, Option<u32>)>, PostgresError> {
         if self.buf.is_empty() {
             return Ok(None);
         }
@@ -518,25 +639,55 @@ impl PgOutputDecoder {
                 Err(ParseStepError::NeedMoreBytes) => return Ok(None),
                 Err(ParseStepError::Fatal(err)) => return Err(err),
             };
-            match tag {
-                b'R' => parse_relation_frame(&mut cursor)
-                    .map(|rel| (cursor.position(), ParsedBody::Relation(rel))),
-                b'Y' => parse_type_frame(&mut cursor)
-                    .map(|(oid, ns, name)| (cursor.position(), ParsedBody::Type(oid, ns, name))),
-                b'I' => parse_insert_frame(&mut cursor, &self.relations, catalog, codec_ctx)
-                    .map(|(rel, tup)| (cursor.position(), ParsedBody::Insert(rel, tup))),
-                b'B' | b'O' | b'U' | b'D' | b'T' | b'M' | b'C' => {
-                    parse_change_frame(tag, &mut cursor, &self.relations, catalog, codec_ctx)
-                        .map(|frame| (cursor.position(), ParsedBody::Change(frame)))
-                }
-                other => Err(ParseStepError::Fatal(PostgresError::Protocol(format!(
-                    "unsupported or unnegotiated pgoutput v1 message tag 0x{other:02x} ({:?})",
-                    other as char
-                )))),
+            let stream_xid_res = if self.streaming_xid.is_some()
+                && matches!(tag, b'R' | b'Y' | b'I' | b'U' | b'D' | b'T' | b'M')
+            {
+                cursor.read_u32().and_then(|frame_xid| {
+                    if frame_xid == 0 {
+                        Err(protocol_error(&format!(
+                            "pgoutput streamed {:?} frame xid must be non-zero",
+                            tag as char
+                        )))
+                    } else {
+                        Ok(Some(frame_xid))
+                    }
+                })
+            } else {
+                Ok(None)
+            };
+            match stream_xid_res {
+                Err(err) => Err(err),
+                Ok(frame_xid) => match tag {
+                    b'R' => parse_relation_frame(&mut cursor)
+                        .map(|rel| (cursor.position(), ParsedBody::Relation(rel), frame_xid)),
+                    b'Y' => parse_type_frame(&mut cursor).map(|(oid, ns, name)| {
+                        (
+                            cursor.position(),
+                            ParsedBody::Type(oid, ns, name),
+                            frame_xid,
+                        )
+                    }),
+                    b'I' => parse_insert_frame(&mut cursor, &self.relations, catalog, codec_ctx)
+                        .map(|(rel, tup)| {
+                            (cursor.position(), ParsedBody::Insert(rel, tup), frame_xid)
+                        }),
+                    b'B' | b'O' | b'U' | b'D' | b'T' | b'M' | b'C' => {
+                        parse_change_frame(tag, &mut cursor, &self.relations, catalog, codec_ctx)
+                            .map(|frame| (cursor.position(), ParsedBody::Change(frame), frame_xid))
+                    }
+                    b'S' | b'E' | b'c' | b'A' if self.proto_version >= 2 => {
+                        parse_streaming_frame(tag, &mut cursor)
+                            .map(|frame| (cursor.position(), ParsedBody::Change(frame), frame_xid))
+                    }
+                    other => Err(ParseStepError::Fatal(PostgresError::Protocol(format!(
+                        "unsupported or unnegotiated pgoutput v{} message tag 0x{other:02x} ({:?})",
+                        self.proto_version, other as char
+                    )))),
+                },
             }
         };
 
-        let (consumed, parsed) = match step {
+        let (consumed, parsed, frame_xid) = match step {
             Ok(done) => done,
             Err(ParseStepError::NeedMoreBytes) => {
                 if self.buf.len() >= self.max_record_bytes {
@@ -559,12 +710,7 @@ impl PgOutputDecoder {
         }
 
         match parsed {
-            ParsedBody::Change(frame) => {
-                if consume_changes {
-                    self.buf.advance(consumed);
-                }
-                Ok(Some((frame, consumed)))
-            }
+            ParsedBody::Change(frame) => Ok(Some((frame, consumed, frame_xid))),
             ParsedBody::Relation(schema) => {
                 let relation_oid = schema.relation_oid;
                 if self.relations.len() >= self.max_relations
@@ -578,7 +724,11 @@ impl PgOutputDecoder {
                 self.buf.advance(consumed);
                 let arc_schema = Arc::new(schema);
                 self.relations.insert(relation_oid, Arc::clone(&arc_schema));
-                Ok(Some((PgOutputFrame::Relation(arc_schema), consumed)))
+                Ok(Some((
+                    PgOutputFrame::Relation(arc_schema),
+                    consumed,
+                    frame_xid,
+                )))
             }
             ParsedBody::Type(type_oid, namespace, name) => {
                 self.buf.advance(consumed);
@@ -590,20 +740,17 @@ impl PgOutputDecoder {
                         name,
                     },
                     consumed,
+                    frame_xid,
                 )))
             }
-            ParsedBody::Insert(relation, new_tuple) => {
-                if consume_changes {
-                    self.buf.advance(consumed);
-                }
-                Ok(Some((
-                    PgOutputFrame::Insert {
-                        relation,
-                        new_tuple,
-                    },
-                    consumed,
-                )))
-            }
+            ParsedBody::Insert(relation, new_tuple) => Ok(Some((
+                PgOutputFrame::Insert {
+                    relation,
+                    new_tuple,
+                },
+                consumed,
+                frame_xid,
+            ))),
         }
     }
 
@@ -622,8 +769,8 @@ impl PgOutputDecoder {
         codec_ctx: &CodecContext,
     ) -> Result<Option<ReplicationRecord>, PostgresError> {
         loop {
-            let Some((frame, consumed)) =
-                self.decode_next_frame_inner(catalog, codec_ctx, false)?
+            let Some((frame, consumed, frame_xid)) =
+                self.decode_next_frame_inner(catalog, codec_ctx)?
             else {
                 return Ok(None);
             };
@@ -631,7 +778,7 @@ impl PgOutputDecoder {
                 frame,
                 PgOutputFrame::Relation(_) | PgOutputFrame::Type { .. }
             );
-            let record = self.record_from_frame(frame, identity)?;
+            let record = self.record_from_frame(frame, frame_xid, identity)?;
             if !metadata {
                 self.buf.advance(consumed);
             }
@@ -644,6 +791,7 @@ impl PgOutputDecoder {
     fn record_from_frame(
         &mut self,
         frame: PgOutputFrame,
+        frame_xid: Option<u32>,
         identity: &VerifiedReplicationIdentity,
     ) -> Result<Option<ReplicationRecord>, PostgresError> {
         if matches!(
@@ -658,7 +806,7 @@ impl PgOutputDecoder {
             xid,
         } = frame
         {
-            if self.active_tx.is_some() {
+            if self.active_tx.is_some() || self.streaming_xid.is_some() {
                 return Err(PostgresError::Protocol("nested pgoutput Begin".into()));
             }
             let dedup = ReplicationDedupKey {
@@ -666,6 +814,7 @@ impl PgOutputDecoder {
                 slot: identity.slot.clone(),
                 begin_final_lsn: final_lsn,
                 transaction_ordinal: 0,
+                stream_xid: None,
             };
             let record = ReplicationRecord::Begin {
                 dedup,
@@ -684,6 +833,118 @@ impl PgOutputDecoder {
             });
             return Ok(Some(record));
         }
+        if let PgOutputFrame::StreamStart { xid, first_segment } = frame {
+            if self.active_tx.is_some() || self.streaming_xid.is_some() {
+                return Err(PostgresError::Protocol(
+                    "pgoutput StreamStart cannot start inside active transaction or streaming segment"
+                        .into(),
+                ));
+            }
+            let already_tracked = self.streaming_txs.contains_key(&xid);
+            if first_segment && already_tracked {
+                return Err(PostgresError::Protocol(format!(
+                    "pgoutput StreamStart first_segment=1 received for already-active streaming xid {xid}"
+                )));
+            }
+            if !first_segment && !already_tracked {
+                return Err(PostgresError::Protocol(format!(
+                    "pgoutput StreamStart first_segment=0 received for unknown streaming xid {xid}"
+                )));
+            }
+            if !already_tracked && self.streaming_txs.len() >= self.max_streaming_txs {
+                return Err(PostgresError::Operational(format!(
+                    "pgoutput active streaming transaction limit ({}) exceeded for xid {xid}",
+                    self.max_streaming_txs
+                )));
+            }
+            let record = ReplicationRecord::StreamStart { xid, first_segment };
+            ensure_record_size(&record, self.max_record_bytes)?;
+            self.streaming_xid = Some(xid);
+            self.streaming_txs
+                .entry(xid)
+                .or_insert_with(|| ActiveStreamingTx {
+                    xid,
+                    next_ordinal: 1,
+                    origin_name: None,
+                    origin_lsn: None,
+                });
+            return Ok(Some(record));
+        }
+        if let PgOutputFrame::StreamStop = frame {
+            if self.active_tx.is_some() {
+                return Err(PostgresError::Protocol(
+                    "pgoutput StreamStop inside active Begin/Commit transaction".into(),
+                ));
+            }
+            let Some(xid) = self.streaming_xid else {
+                return Err(PostgresError::Protocol(
+                    "pgoutput StreamStop outside active StreamStart block".into(),
+                ));
+            };
+            let record = ReplicationRecord::StreamStop { xid };
+            ensure_record_size(&record, self.max_record_bytes)?;
+            self.streaming_xid = None;
+            return Ok(Some(record));
+        }
+        if let PgOutputFrame::StreamCommit {
+            xid,
+            flags,
+            commit_lsn,
+            commit_end_lsn,
+            commit_time_pg_us,
+        } = frame
+        {
+            if self.active_tx.is_some() || self.streaming_xid.is_some() {
+                return Err(PostgresError::Protocol(
+                    "pgoutput StreamCommit cannot arrive inside active transaction or unstopped streaming segment"
+                        .into(),
+                ));
+            }
+            let Some(tx) = self.streaming_txs.get(&xid) else {
+                return Err(PostgresError::Protocol(format!(
+                    "pgoutput StreamCommit for unknown streaming xid {xid}"
+                )));
+            };
+            let dedup = ReplicationDedupKey {
+                system_identifier: identity.system_identifier.clone(),
+                slot: identity.slot.clone(),
+                begin_final_lsn: commit_lsn,
+                transaction_ordinal: tx.next_ordinal,
+                stream_xid: Some(xid),
+            };
+            let record = ReplicationRecord::StreamCommit {
+                dedup,
+                xid,
+                flags,
+                commit_lsn,
+                commit_end_lsn,
+                commit_time_pg_us,
+                origin_name: tx.origin_name.clone(),
+                origin_lsn: tx.origin_lsn,
+            };
+            ensure_record_size(&record, self.max_record_bytes)?;
+            self.streaming_txs.remove(&xid);
+            return Ok(Some(record));
+        }
+        if let PgOutputFrame::StreamAbort { xid, subxact_xid } = frame {
+            if self.active_tx.is_some() || self.streaming_xid.is_some() {
+                return Err(PostgresError::Protocol(
+                    "pgoutput StreamAbort cannot arrive inside active transaction or unstopped streaming segment"
+                        .into(),
+                ));
+            }
+            if !self.streaming_txs.contains_key(&xid) {
+                return Err(PostgresError::Protocol(format!(
+                    "pgoutput StreamAbort for unknown streaming xid {xid}"
+                )));
+            }
+            let record = ReplicationRecord::StreamAbort { xid, subxact_xid };
+            ensure_record_size(&record, self.max_record_bytes)?;
+            if subxact_xid == xid {
+                self.streaming_txs.remove(&xid);
+            }
+            return Ok(Some(record));
+        }
         if let PgOutputFrame::Message {
             transactional: false,
             message_lsn,
@@ -691,6 +952,11 @@ impl PgOutputDecoder {
             content,
         } = frame
         {
+            if self.streaming_xid.is_some() {
+                return Err(PostgresError::Protocol(
+                    "non-transactional pgoutput Message inside active streaming segment".into(),
+                ));
+            }
             let record = ReplicationRecord::Message {
                 dedup: None,
                 xid: self.active_tx.as_ref().map(|tx| tx.xid),
@@ -700,6 +966,42 @@ impl PgOutputDecoder {
                 content,
             };
             ensure_record_size(&record, self.max_record_bytes)?;
+            return Ok(Some(record));
+        }
+        if let Some(stream_xid) = self.streaming_xid {
+            let tx = self.streaming_txs.get_mut(&stream_xid).ok_or_else(|| {
+                PostgresError::Protocol(format!(
+                    "pgoutput missing active streaming transaction {stream_xid}"
+                ))
+            })?;
+            if let PgOutputFrame::Origin {
+                origin_lsn,
+                origin_name,
+            } = frame
+            {
+                tx.origin_lsn = Some(origin_lsn);
+                tx.origin_name = Some(origin_name);
+                return Ok(None);
+            }
+            if matches!(frame, PgOutputFrame::Commit { .. }) {
+                return Err(PostgresError::Protocol(
+                    "pgoutput Commit cannot appear inside an active streaming segment".into(),
+                ));
+            }
+            let next_ordinal = tx.next_ordinal.checked_add(1).ok_or_else(|| {
+                PostgresError::Operational("pgoutput transaction ordinal overflow".into())
+            })?;
+            let dedup = ReplicationDedupKey {
+                system_identifier: identity.system_identifier.clone(),
+                slot: identity.slot.clone(),
+                begin_final_lsn: 0,
+                transaction_ordinal: tx.next_ordinal,
+                stream_xid: Some(stream_xid),
+            };
+            let record_xid = frame_xid.unwrap_or(tx.xid);
+            let record = build_dml_record(frame, dedup, record_xid);
+            ensure_record_size(&record, self.max_record_bytes)?;
+            tx.next_ordinal = next_ordinal;
             return Ok(Some(record));
         }
         let tx = self.active_tx.as_mut().ok_or_else(|| {
@@ -729,66 +1031,10 @@ impl PgOutputDecoder {
             slot: identity.slot.clone(),
             begin_final_lsn: tx.begin_final_lsn,
             transaction_ordinal: tx.next_ordinal,
+            stream_xid: None,
         };
         let xid = tx.xid;
         let record = match frame {
-            PgOutputFrame::Insert {
-                relation,
-                new_tuple,
-            } => ReplicationRecord::Insert {
-                dedup,
-                xid,
-                relation,
-                new_tuple,
-            },
-            PgOutputFrame::Update {
-                relation,
-                old_kind,
-                old_tuple,
-                new_tuple,
-            } => ReplicationRecord::Update {
-                dedup,
-                xid,
-                relation,
-                old_kind,
-                old_tuple,
-                new_tuple,
-            },
-            PgOutputFrame::Delete {
-                relation,
-                old_kind,
-                old_tuple,
-            } => ReplicationRecord::Delete {
-                dedup,
-                xid,
-                relation,
-                old_kind,
-                old_tuple,
-            },
-            PgOutputFrame::Truncate {
-                relations,
-                cascade,
-                restart_identity,
-            } => ReplicationRecord::Truncate {
-                dedup,
-                xid,
-                relations,
-                cascade,
-                restart_identity,
-            },
-            PgOutputFrame::Message {
-                transactional,
-                message_lsn,
-                prefix,
-                content,
-            } => ReplicationRecord::Message {
-                dedup: Some(dedup),
-                xid: Some(xid),
-                transactional,
-                message_lsn,
-                prefix,
-                content,
-            },
             PgOutputFrame::Commit {
                 flags,
                 commit_lsn,
@@ -804,7 +1050,7 @@ impl PgOutputDecoder {
                 origin_name: tx.origin_name.clone(),
                 origin_lsn: tx.origin_lsn,
             },
-            _ => unreachable!("metadata and Begin handled before change emission"),
+            other => build_dml_record(other, dedup, xid),
         };
         ensure_record_size(&record, self.max_record_bytes)?;
         if matches!(record, ReplicationRecord::Commit { .. }) {
@@ -820,11 +1066,17 @@ impl PgOutputDecoder {
         self.buf.clear();
         self.relations.clear();
         self.active_tx = None;
+        self.streaming_xid = None;
+        self.streaming_txs.clear();
     }
 
     /// Verify that no truncated partial `pgoutput` record remains when backend `CopyDone` arrives cleanly.
     pub fn finish_clean_eof(&self) -> Result<(), PostgresError> {
-        if self.buf.is_empty() && self.active_tx.is_none() {
+        if self.buf.is_empty()
+            && self.active_tx.is_none()
+            && self.streaming_xid.is_none()
+            && self.streaming_txs.is_empty()
+        {
             Ok(())
         } else {
             Err(PostgresError::Protocol(format!(
@@ -1323,6 +1575,133 @@ fn parse_change_frame(
             }
         }
         _ => unreachable!("change frame tag selected by decoder"),
+    })
+}
+
+fn build_dml_record(
+    frame: PgOutputFrame,
+    dedup: ReplicationDedupKey,
+    xid: u32,
+) -> ReplicationRecord {
+    match frame {
+        PgOutputFrame::Insert {
+            relation,
+            new_tuple,
+        } => ReplicationRecord::Insert {
+            dedup,
+            xid,
+            relation,
+            new_tuple,
+        },
+        PgOutputFrame::Update {
+            relation,
+            old_kind,
+            old_tuple,
+            new_tuple,
+        } => ReplicationRecord::Update {
+            dedup,
+            xid,
+            relation,
+            old_kind,
+            old_tuple,
+            new_tuple,
+        },
+        PgOutputFrame::Delete {
+            relation,
+            old_kind,
+            old_tuple,
+        } => ReplicationRecord::Delete {
+            dedup,
+            xid,
+            relation,
+            old_kind,
+            old_tuple,
+        },
+        PgOutputFrame::Truncate {
+            relations,
+            cascade,
+            restart_identity,
+        } => ReplicationRecord::Truncate {
+            dedup,
+            xid,
+            relations,
+            cascade,
+            restart_identity,
+        },
+        PgOutputFrame::Message {
+            transactional,
+            message_lsn,
+            prefix,
+            content,
+        } => ReplicationRecord::Message {
+            dedup: Some(dedup),
+            xid: Some(xid),
+            transactional,
+            message_lsn,
+            prefix,
+            content,
+        },
+        _ => unreachable!("metadata, Begin, Commit, Origin, and streaming frames handled earlier"),
+    }
+}
+
+fn parse_streaming_frame(
+    tag: u8,
+    cursor: &mut FrameCursor<'_>,
+) -> Result<PgOutputFrame, ParseStepError> {
+    Ok(match tag {
+        b'S' => {
+            let xid = cursor.read_u32()?;
+            if xid == 0 {
+                return Err(protocol_error("pgoutput StreamStart xid must be non-zero"));
+            }
+            let first_segment = match cursor.read_u8()? {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(protocol_error(&format!(
+                        "pgoutput StreamStart first_segment must be 0 or 1, got {other}"
+                    )));
+                }
+            };
+            PgOutputFrame::StreamStart { xid, first_segment }
+        }
+        b'E' => PgOutputFrame::StreamStop,
+        b'c' => {
+            let xid = cursor.read_u32()?;
+            if xid == 0 {
+                return Err(protocol_error("pgoutput StreamCommit xid must be non-zero"));
+            }
+            let flags = cursor.read_u8()?;
+            if flags != 0 {
+                return Err(protocol_error("pgoutput StreamCommit flags must be zero"));
+            }
+            let commit_lsn = cursor.read_u64()?;
+            let commit_end_lsn = cursor.read_u64()?;
+            if commit_end_lsn < commit_lsn {
+                return Err(protocol_error(
+                    "pgoutput stream commit end LSN precedes commit LSN",
+                ));
+            }
+            PgOutputFrame::StreamCommit {
+                xid,
+                flags,
+                commit_lsn,
+                commit_end_lsn,
+                commit_time_pg_us: cursor.read_u64()? as i64,
+            }
+        }
+        b'A' => {
+            let xid = cursor.read_u32()?;
+            let subxact_xid = cursor.read_u32()?;
+            if xid == 0 || subxact_xid == 0 {
+                return Err(protocol_error(
+                    "pgoutput StreamAbort xid and subxact_xid must be non-zero",
+                ));
+            }
+            PgOutputFrame::StreamAbort { xid, subxact_xid }
+        }
+        _ => unreachable!("streaming frame tag selected by decoder"),
     })
 }
 

@@ -32,6 +32,7 @@ from vertebra.db.adapters.postgres.types import (
     PostgresPipelineOperation,
     PostgresPipelineOutcome,
     PostgresQueryResult,
+    PostgresReplicationRecord,
 )
 
 
@@ -351,3 +352,45 @@ def test_binary_uuid_projection_preserves_network_byte_order() -> None:
         client.close()
         thread.join(timeout=5.0)
     assert not errors
+
+
+@pytest.mark.parametrize(
+    ("kind", "payload", "commit_end_lsn"),
+    [
+        ("stream_start", {"xid": 10, "first_segment": True}, None),
+        ("stream_stop", {"xid": 10}, None),
+        (
+            "stream_commit",
+            {
+                "xid": 10,
+                "flags": 0,
+                "commit_lsn": 100,
+                "commit_end_lsn": 200,
+                "commit_time_pg_us": 1234,
+                "origin_name": None,
+                "origin_lsn": None,
+            },
+            200,
+        ),
+        ("stream_abort", {"xid": 10, "subxact_xid": 11}, None),
+    ],
+)
+def test_postgres_replication_record_supports_v2_stream_kinds(
+    kind: Any,
+    payload: dict[str, Any],
+    commit_end_lsn: int | None,
+) -> None:
+    """Verify PostgresReplicationRecord accepts all pgoutput v2 stream_* kinds and rejects unknown kinds."""
+    rec = PostgresReplicationRecord(
+        kind=kind,
+        payload=payload,
+        commit_end_lsn=commit_end_lsn,
+        generation=1,
+    )
+    assert rec.kind == kind
+    assert rec.payload == payload
+    assert rec.commit_end_lsn == commit_end_lsn
+    assert rec.generation == 1
+
+    with pytest.raises(ValueError, match="Invalid PostgresReplicationRecord.kind"):
+        PostgresReplicationRecord(kind=cast("Any", "stream_unknown"), payload={})

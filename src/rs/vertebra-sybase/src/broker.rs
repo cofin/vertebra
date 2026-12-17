@@ -1,12 +1,12 @@
 //! Shared-memory connection lease broker, statement plan cache, and `BrokerEngineBackend` /
 //! `BrokerPoolBackend` implementation for `vertebra-sybase` (`DIALECT_TAG_SYBASE = 16`).
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use vertebra_core::broker::{
     LeaseGrant, LeaseTableStats, ShmLeaseTable, ShmStatementCache, StatementCacheStats,
 };
@@ -20,57 +20,76 @@ use vertebra_db::{
     decode_dbrpc_request_frame, encode_dbrpc_response_frame,
 };
 
-use crate::client::SybaseClient;
-use crate::codecs::SybaseCellValue;
+use crate::codecs::{SybaseCellValue, SybaseQueryResult};
 use crate::config::SybaseClientConfig;
 use crate::errors::SybaseError;
+use crate::exec::validate_savepoint_name;
 use crate::params::{SybaseParam, rewrite_sybase_placeholders};
+use crate::session::SybaseSession;
+use crate::transport::SybaseCancelState;
 
 /// Canonical broker dialect tag for SAP ASE / Sybase (`16`), matching `SYBASE_DIALECT_TAG` in Python.
 pub const DIALECT_TAG_SYBASE: u16 = 16;
 
-/// Bounded multi-connection client pool managed by [`SybaseBrokerBackend`].
-pub struct SybaseBrokerPool {
+static NEXT_BROKER_STMT_ID: AtomicU64 = AtomicU64::new(1);
+
+type ActiveUnpinnedCancelMap = HashMap<u64, (Option<(u32, u64)>, Arc<SybaseCancelState>)>;
+
+struct SybaseBrokerPool {
     config: SybaseClientConfig,
     max_size: usize,
-    idle: Mutex<VecDeque<Arc<SybaseClient>>>,
-    semaphore: Arc<Semaphore>,
-    active: Mutex<Vec<Arc<SybaseClient>>>,
+    next_cancel_token: AtomicU64,
+    active_unpinned: StdMutex<ActiveUnpinnedCancelMap>,
+    idle: AsyncMutex<VecDeque<SybaseSession>>,
+    permits: Arc<Semaphore>,
     closed: AtomicBool,
 }
 
-struct PooledSybaseClient {
+struct ActiveUnpinnedCancelGuard {
     pool: Arc<SybaseBrokerPool>,
-    client: Option<Arc<SybaseClient>>,
+    token: u64,
+}
+
+impl Drop for ActiveUnpinnedCancelGuard {
+    fn drop(&mut self) {
+        let mut guard = lock_state(&self.pool.active_unpinned);
+        guard.remove(&self.token);
+    }
+}
+
+struct PooledSybaseSession {
+    pool: Arc<SybaseBrokerPool>,
+    session: Option<SybaseSession>,
     _permit: OwnedSemaphorePermit,
 }
 
-impl PooledSybaseClient {
-    fn client(&self) -> &SybaseClient {
-        self.client.as_ref().expect("pooled client active")
+impl PooledSybaseSession {
+    fn session_mut(&mut self) -> &mut SybaseSession {
+        self.session.as_mut().expect("pooled session active")
+    }
+
+    fn cancel_state(&self) -> Arc<SybaseCancelState> {
+        self.session
+            .as_ref()
+            .expect("pooled session active")
+            .cancel_state()
     }
 
     async fn release(mut self) {
-        if let Some(client) = self.client.take() {
-            let should_close = self.pool.release_client(&client);
-            if should_close && !client.is_closed() {
-                let _ = client.close().await;
-            }
+        if let Some(session) = self.session.take() {
+            self.pool.release(session).await;
         }
     }
 }
 
-impl Drop for PooledSybaseClient {
+impl Drop for PooledSybaseSession {
     fn drop(&mut self) {
-        if let Some(client) = self.client.take() {
-            let _ = self.pool.release_client(&client);
-        }
+        drop(self.session.take());
     }
 }
 
 impl SybaseBrokerPool {
-    /// Construct a bounded pool holding up to `max_size` concurrent [`SybaseClient`] instances.
-    pub fn new(config: SybaseClientConfig, max_size: usize) -> Result<Self, SybaseError> {
+    fn new(config: SybaseClientConfig, max_size: usize) -> Result<Self, SybaseError> {
         if max_size == 0 {
             return Err(SybaseError::config("Sybase pool max_size must be >= 1"));
         }
@@ -78,111 +97,201 @@ impl SybaseBrokerPool {
         Ok(Self {
             config,
             max_size,
-            idle: Mutex::new(VecDeque::with_capacity(max_size)),
-            semaphore: Arc::new(Semaphore::new(max_size)),
-            active: Mutex::new(Vec::with_capacity(max_size)),
+            next_cancel_token: AtomicU64::new(1),
+            active_unpinned: StdMutex::new(HashMap::new()),
+            idle: AsyncMutex::new(VecDeque::with_capacity(max_size)),
+            permits: Arc::new(Semaphore::new(max_size)),
             closed: AtomicBool::new(false),
         })
     }
 
-    /// Return the configured upper bound on concurrent clients in this pool.
-    #[must_use]
-    pub const fn max_size(&self) -> usize {
-        self.max_size
+    fn register_unpinned_cancel(
+        self: &Arc<Self>,
+        lease: Option<(u32, u64)>,
+        cancel: Arc<SybaseCancelState>,
+    ) -> ActiveUnpinnedCancelGuard {
+        let token = self.next_cancel_token.fetch_add(1, Ordering::Relaxed);
+        let mut guard = lock_state(&self.active_unpinned);
+        guard.insert(token, (lease, cancel));
+        ActiveUnpinnedCancelGuard {
+            pool: Arc::clone(self),
+            token,
+        }
     }
 
-    async fn checkout(self: &Arc<Self>) -> Result<PooledSybaseClient, SybaseError> {
+    async fn acquire(self: &Arc<Self>) -> Result<PooledSybaseSession, SybaseError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(SybaseError::config("Sybase broker pool is closed"));
         }
-        let permit = Arc::clone(&self.semaphore)
+        let permit = Arc::clone(&self.permits)
             .acquire_owned()
             .await
             .map_err(|_| SybaseError::config("Sybase broker pool is closed"))?;
-        let reused = {
-            let mut idle = lock_state(&self.idle);
+        if self.closed.load(Ordering::Acquire) {
+            return Err(SybaseError::config("Sybase broker pool is closed"));
+        }
+        let (reused, to_close) = {
+            let mut idle = self.idle.lock().await;
             let mut found = None;
+            let mut discard = Vec::new();
             while let Some(candidate) = idle.pop_front() {
-                if !candidate.is_closed() {
+                if !candidate.is_broken() && !candidate.in_transaction() {
                     found = Some(candidate);
                     break;
                 }
+                discard.push(candidate);
             }
-            found
+            (found, discard)
         };
-        let client = match reused {
-            Some(c) => c,
-            None => Arc::new(SybaseClient::new(self.config.clone())?),
-        };
-        {
-            let mut active = lock_state(&self.active);
-            if self.closed.load(Ordering::Acquire) {
-                return Err(SybaseError::config("Sybase broker pool is closed"));
-            }
-            active.push(Arc::clone(&client));
+        for broken in to_close {
+            broken.close().await;
         }
-        Ok(PooledSybaseClient {
+        let session = match reused {
+            Some(s) => {
+                s.cancel.clear();
+                s
+            }
+            None => {
+                SybaseSession::connect(&self.config, Arc::new(SybaseCancelState::new())).await?
+            }
+        };
+        if self.closed.load(Ordering::Acquire) {
+            session.close().await;
+            return Err(SybaseError::config("Sybase broker pool is closed"));
+        }
+        Ok(PooledSybaseSession {
             pool: Arc::clone(self),
-            client: Some(client),
+            session: Some(session),
             _permit: permit,
         })
     }
 
-    fn release_client(&self, client: &Arc<SybaseClient>) -> bool {
-        {
-            let mut active = lock_state(&self.active);
-            if let Some(pos) = active.iter().position(|c| Arc::ptr_eq(c, client)) {
-                active.swap_remove(pos);
-            }
+    async fn release(&self, session: SybaseSession) {
+        if self.closed.load(Ordering::Acquire) || session.is_broken() || session.in_transaction() {
+            session.close().await;
+            return;
         }
-        if self.closed.load(Ordering::Acquire) || client.is_closed() {
-            return true;
-        }
-        let mut idle = lock_state(&self.idle);
+        let mut idle = self.idle.lock().await;
         if self.closed.load(Ordering::Acquire) || idle.len() >= self.max_size {
-            return true;
+            drop(idle);
+            session.close().await;
+            return;
         }
-        idle.push_back(Arc::clone(client));
-        false
+        idle.push_back(session);
     }
 
-    fn cancel_active(&self) {
-        let clients: Vec<Arc<SybaseClient>> = {
-            let active = lock_state(&self.active);
-            active.iter().map(Arc::clone).collect()
+    fn cancel_unleased(&self) {
+        let targets: Vec<Arc<SybaseCancelState>> = {
+            let guard = lock_state(&self.active_unpinned);
+            guard
+                .values()
+                .filter(|(lease, _)| lease.is_none())
+                .map(|(_, cancel)| Arc::clone(cancel))
+                .collect()
         };
-        for client in clients {
-            client.cancel();
+        for cancel in targets {
+            cancel.trigger();
         }
     }
 
-    async fn close(&self) {
+    fn cancel_leased(&self, slot: u32, generation: u64) {
+        let targets: Vec<Arc<SybaseCancelState>> = {
+            let guard = lock_state(&self.active_unpinned);
+            guard
+                .values()
+                .filter(|(lease, _)| *lease == Some((slot, generation)))
+                .map(|(_, cancel)| Arc::clone(cancel))
+                .collect()
+        };
+        for cancel in targets {
+            cancel.trigger();
+        }
+    }
+
+    fn begin_close(&self) {
         self.closed.store(true, Ordering::Release);
-        self.semaphore.close();
-        let active_clients = {
-            let mut active = lock_state(&self.active);
-            std::mem::take(&mut *active)
+        self.permits.close();
+        let targets: Vec<Arc<SybaseCancelState>> = {
+            let guard = lock_state(&self.active_unpinned);
+            guard
+                .values()
+                .map(|(_, cancel)| Arc::clone(cancel))
+                .collect()
         };
-        let idle_clients = {
-            let mut idle = lock_state(&self.idle);
-            idle.drain(..).collect::<Vec<_>>()
-        };
-        for client in &active_clients {
-            client.cancel();
+        for cancel in targets {
+            cancel.trigger();
         }
-        for client in active_clients.into_iter().chain(idle_clients) {
-            let _ = client.close().await;
+    }
+
+    async fn close_idle(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.permits.close();
+        let idle_sessions: Vec<SybaseSession> = {
+            let mut idle = self.idle.lock().await;
+            idle.drain(..).collect()
+        };
+        for session in idle_sessions {
+            session.close().await;
         }
     }
 }
 
+type PinnedSybaseSession = Arc<AsyncMutex<Option<(u64, PooledSybaseSession)>>>;
+
+#[derive(Clone, Copy)]
+struct LeaseTarget {
+    pool_id: u64,
+    slot: u32,
+    generation: u64,
+}
+
+enum PinnedOpControl {
+    Keep,
+    Take,
+}
+
+enum PinnedTxOp {
+    Commit,
+    Rollback,
+    Savepoint(String),
+    RollbackToSavepoint(String),
+}
+
+struct PinnedActionSpec {
+    op_name: &'static str,
+    allow_missing_or_unleased: bool,
+    control: PinnedOpControl,
+    tx_op: PinnedTxOp,
+}
+
+#[derive(Default)]
+struct PinnedSlotState {
+    high_water_gen: u64,
+    begin_seq: u64,
+    entry: Option<PinnedSybaseSession>,
+    active_cancel: Option<(u64, Arc<SybaseCancelState>)>,
+}
+
+enum PinnedActionLookup {
+    Missing {
+        allow: bool,
+    },
+    Active {
+        pinned_sess: Option<PinnedSybaseSession>,
+        evicted: Option<PinnedSybaseSession>,
+        newer_evicted: bool,
+    },
+    Stale,
+}
+
 /// Shared-memory broker backend managing Sybase connection leases, `?`-rewritten SQL plans, and
-/// broker-hosted native client pools.
+/// broker-hosted native session pools.
 #[derive(Clone)]
 pub struct SybaseBrokerBackend {
     lease_table: Option<Arc<ShmLeaseTable>>,
     stmt_cache: Option<Arc<ShmStatementCache>>,
     pools: Arc<BrokerPoolRegistry<SybaseBrokerPool>>,
+    pinned: Arc<StdMutex<HashMap<(u64, u32), PinnedSlotState>>>,
 }
 
 impl SybaseBrokerBackend {
@@ -205,6 +314,7 @@ impl SybaseBrokerBackend {
             lease_table: Some(Arc::new(table)),
             stmt_cache: cache,
             pools: Arc::new(BrokerPoolRegistry::new()),
+            pinned: Arc::new(StdMutex::new(HashMap::new())),
         })
     }
 
@@ -216,6 +326,7 @@ impl SybaseBrokerBackend {
             lease_table: None,
             stmt_cache: None,
             pools: Arc::new(BrokerPoolRegistry::new()),
+            pinned: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -310,6 +421,372 @@ impl SybaseBrokerBackend {
     pub const fn dialect(&self) -> &'static str {
         "sybase"
     }
+
+    fn stale_generation_err() -> SybaseError {
+        SybaseError::config("stale lease generation for active pinned transaction")
+    }
+
+    fn encode_stale_generation_err(req_id: u64) -> Vec<u8> {
+        encode_sybase_err(req_id, &Self::stale_generation_err())
+    }
+
+    fn has_pool(&self, pool_id: u64) -> bool {
+        self.pools.get(pool_id).is_some()
+    }
+
+    fn begin_pinned_slot(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+    ) -> Result<(u64, Option<PinnedSybaseSession>), ()> {
+        let mut guard = lock_state(&self.pinned);
+        let state = guard.entry((pool_id, lease_slot)).or_default();
+        if lease_generation < state.high_water_gen {
+            return Err(());
+        }
+        state.high_water_gen = lease_generation;
+        state.begin_seq = state.begin_seq.wrapping_add(1);
+        state.active_cancel = None;
+        Ok((state.begin_seq, state.entry.take()))
+    }
+
+    fn inspect_pinned_for_execute(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+    ) -> Result<Option<(u64, PinnedSybaseSession)>, ()> {
+        let mut guard = lock_state(&self.pinned);
+        let Some(state) = guard.get_mut(&(pool_id, lease_slot)) else {
+            return Ok(None);
+        };
+        if lease_generation < state.high_water_gen {
+            return Err(());
+        }
+        if let Some(entry) = state.entry.as_ref() {
+            return Ok(Some((state.begin_seq, Arc::clone(entry))));
+        }
+        if lease_generation > state.high_water_gen {
+            state.high_water_gen = lease_generation;
+            state.begin_seq = state.begin_seq.wrapping_add(1);
+        }
+        Ok(None)
+    }
+
+    fn clear_stale_pinned_after_eviction(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        new_gen: u64,
+        target: &PinnedSybaseSession,
+    ) {
+        let mut guard = lock_state(&self.pinned);
+        if let Some(state) = guard.get_mut(&(pool_id, lease_slot)) {
+            state.high_water_gen = state.high_water_gen.max(new_gen);
+            state.begin_seq = state.begin_seq.wrapping_add(1);
+            if state
+                .entry
+                .as_ref()
+                .is_some_and(|existing| Arc::ptr_eq(existing, target))
+            {
+                state.entry = None;
+                state.active_cancel = None;
+            }
+        }
+    }
+
+    fn error_on_drained_execute(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+    ) -> SybaseError {
+        let guard = lock_state(&self.pinned);
+        if guard
+            .get(&(pool_id, lease_slot))
+            .is_some_and(|state| lease_generation < state.high_water_gen)
+        {
+            Self::stale_generation_err()
+        } else {
+            SybaseError::config("pinned transaction was closed or superseded")
+        }
+    }
+
+    fn take_pinned_if_same(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        target: &PinnedSybaseSession,
+    ) -> Option<PinnedSybaseSession> {
+        let mut guard = lock_state(&self.pinned);
+        let state = guard.get_mut(&(pool_id, lease_slot))?;
+        if state
+            .entry
+            .as_ref()
+            .is_some_and(|existing| Arc::ptr_eq(existing, target))
+        {
+            state.active_cancel = None;
+            state.entry.take()
+        } else {
+            None
+        }
+    }
+
+    fn install_pinned_entry(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+        begin_seq: u64,
+        cancel_state: Arc<SybaseCancelState>,
+        entry: PinnedSybaseSession,
+    ) -> Result<Option<PinnedSybaseSession>, ()> {
+        let mut guard = lock_state(&self.pinned);
+        let Some(state) = guard.get_mut(&(pool_id, lease_slot)) else {
+            return Err(());
+        };
+        if state.high_water_gen > lease_generation || state.begin_seq != begin_seq {
+            return Err(());
+        }
+        state.active_cancel = Some((lease_generation, cancel_state));
+        Ok(state.entry.replace(entry))
+    }
+
+    fn lookup_pinned_cancel_state(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+    ) -> Result<Option<Arc<SybaseCancelState>>, ()> {
+        let guard = lock_state(&self.pinned);
+        let Some(state) = guard.get(&(pool_id, lease_slot)) else {
+            return Ok(None);
+        };
+        if lease_generation < state.high_water_gen {
+            return Err(());
+        }
+        Ok(state
+            .active_cancel
+            .as_ref()
+            .and_then(|(g, cancel)| (*g == lease_generation).then(|| Arc::clone(cancel))))
+    }
+
+    fn drain_pool_pinned(
+        &self,
+        pool_id: u64,
+    ) -> Vec<(Option<Arc<SybaseCancelState>>, PinnedSybaseSession)> {
+        let mut guard = lock_state(&self.pinned);
+        let keys: Vec<(u64, u32)> = guard
+            .keys()
+            .copied()
+            .filter(|(pid, _)| *pid == pool_id)
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| {
+                guard.remove(&k).and_then(|state| {
+                    let cancel = state.active_cancel.map(|(_, c)| c);
+                    state.entry.map(|entry| (cancel, entry))
+                })
+            })
+            .collect()
+    }
+
+    async fn rollback_and_release(mut pooled: PooledSybaseSession) -> Result<(), SybaseError> {
+        let rb_res = pooled.session_mut().rollback().await;
+        pooled.release().await;
+        rb_res
+    }
+
+    async fn release_pinned_entry(entry: Option<PinnedSybaseSession>) -> Result<(), SybaseError> {
+        if let Some(pinned_sess) = entry {
+            let mut guard = pinned_sess.lock().await;
+            if let Some((_, pooled)) = guard.take() {
+                drop(guard);
+                return Self::rollback_and_release(pooled).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn release_pinned_entry_for_close(entry: PinnedSybaseSession) -> Result<(), SybaseError> {
+        let mut guard = entry.lock().await;
+        if let Some((_, mut pooled)) = guard.take() {
+            drop(guard);
+            pooled.session_mut().cancel.clear();
+            return Self::rollback_and_release(pooled).await;
+        }
+        Ok(())
+    }
+
+    fn lookup_pinned_action(
+        &self,
+        target: &LeaseTarget,
+        allow_missing_or_unleased: bool,
+        control: &PinnedOpControl,
+    ) -> PinnedActionLookup {
+        let mut guard = lock_state(&self.pinned);
+        let Some(state) = guard.get_mut(&(target.pool_id, target.slot)) else {
+            return PinnedActionLookup::Missing {
+                allow: allow_missing_or_unleased,
+            };
+        };
+        if state.high_water_gen > 0 && target.generation == 0 && allow_missing_or_unleased {
+            return PinnedActionLookup::Missing { allow: true };
+        }
+        if target.generation < state.high_water_gen {
+            return PinnedActionLookup::Stale;
+        }
+        if state.entry.is_none() {
+            if allow_missing_or_unleased {
+                if target.generation >= state.high_water_gen && target.generation > 0 {
+                    state.high_water_gen = target.generation;
+                    state.begin_seq = state.begin_seq.wrapping_add(1);
+                }
+                return PinnedActionLookup::Missing { allow: true };
+            }
+            return PinnedActionLookup::Missing { allow: false };
+        }
+        if target.generation > state.high_water_gen && state.high_water_gen > 0 {
+            state.high_water_gen = target.generation;
+            state.begin_seq = state.begin_seq.wrapping_add(1);
+            state.active_cancel = None;
+            let evicted = state.entry.take();
+            return PinnedActionLookup::Active {
+                pinned_sess: None,
+                evicted,
+                newer_evicted: true,
+            };
+        }
+        let pinned_sess = match control {
+            PinnedOpControl::Keep => state.entry.as_ref().map(Arc::clone),
+            PinnedOpControl::Take => {
+                state.active_cancel = None;
+                state.entry.take()
+            }
+        };
+        PinnedActionLookup::Active {
+            pinned_sess,
+            evicted: None,
+            newer_evicted: false,
+        }
+    }
+
+    async fn run_pinned_action(
+        &self,
+        target: LeaseTarget,
+        spec: PinnedActionSpec,
+    ) -> Result<(), SybaseError> {
+        let PinnedActionSpec {
+            op_name,
+            allow_missing_or_unleased,
+            control,
+            tx_op,
+        } = spec;
+        let lookup = self.lookup_pinned_action(&target, allow_missing_or_unleased, &control);
+        match lookup {
+            PinnedActionLookup::Missing { allow: true } => Ok(()),
+            PinnedActionLookup::Missing { allow: false } => Err(SybaseError::config(format!(
+                "cannot {op_name}: no transaction is in progress"
+            ))),
+            PinnedActionLookup::Stale => Err(Self::stale_generation_err()),
+            PinnedActionLookup::Active {
+                evicted: Some(evicted),
+                newer_evicted: true,
+                ..
+            } => {
+                Self::release_pinned_entry(Some(evicted)).await?;
+                if allow_missing_or_unleased {
+                    Ok(())
+                } else {
+                    Err(SybaseError::config(format!(
+                        "cannot {op_name}: no transaction is in progress for lease generation"
+                    )))
+                }
+            }
+            PinnedActionLookup::Active {
+                pinned_sess: None, ..
+            } => {
+                if allow_missing_or_unleased {
+                    Ok(())
+                } else {
+                    Err(SybaseError::config(format!(
+                        "cannot {op_name}: no transaction is in progress"
+                    )))
+                }
+            }
+            PinnedActionLookup::Active {
+                pinned_sess: Some(pinned_sess),
+                ..
+            } => {
+                let mut guard = pinned_sess.lock().await;
+                let Some(pinned_gen) = guard.as_ref().map(|(g, _)| *g) else {
+                    return if allow_missing_or_unleased {
+                        Ok(())
+                    } else {
+                        Err(SybaseError::config(format!(
+                            "cannot {op_name}: no transaction is in progress"
+                        )))
+                    };
+                };
+                if target.generation < pinned_gen {
+                    return Err(Self::stale_generation_err());
+                }
+                match control {
+                    PinnedOpControl::Keep => {
+                        if let Some((_, pooled)) = guard.as_mut() {
+                            Self::apply_pinned_tx_op(pooled.session_mut(), &tx_op).await?;
+                        }
+                        Ok(())
+                    }
+                    PinnedOpControl::Take => {
+                        if let Some((_, mut pooled)) = guard.take() {
+                            drop(guard);
+                            let out = Self::apply_pinned_tx_op(pooled.session_mut(), &tx_op).await;
+                            pooled.release().await;
+                            out
+                        } else if allow_missing_or_unleased {
+                            Ok(())
+                        } else {
+                            Err(SybaseError::config(format!(
+                                "cannot {op_name}: no transaction is in progress"
+                            )))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn apply_pinned_tx_op(
+        sess: &mut SybaseSession,
+        tx_op: &PinnedTxOp,
+    ) -> Result<(), SybaseError> {
+        match tx_op {
+            PinnedTxOp::Commit => sess.commit().await,
+            PinnedTxOp::Rollback => sess.rollback().await,
+            PinnedTxOp::Savepoint(name) => sess.savepoint(name).await,
+            PinnedTxOp::RollbackToSavepoint(name) => sess.rollback_to_savepoint(name).await,
+        }
+    }
+}
+
+async fn execute_session_statement(
+    sess: &mut SybaseSession,
+    sql: &str,
+    params: &[SybaseParam],
+) -> Result<SybaseQueryResult, SybaseError> {
+    if params.is_empty() {
+        return sess.execute_language(sql).await;
+    }
+    let seq = NEXT_BROKER_STMT_ID.fetch_add(1, Ordering::Relaxed);
+    let stmt_id = format!("vtb_b{seq}");
+    sess.prepare_dynamic(&stmt_id, sql).await?;
+    let res = sess.execute_dynamic(&stmt_id, params).await;
+    if !sess.is_broken() {
+        let _ = sess.dealloc_dynamic(&stmt_id).await;
+    }
+    res
 }
 
 fn scalar_to_sybase_param(scalar: &DbRpcScalar) -> SybaseParam {
@@ -350,30 +827,6 @@ fn encode_sybase_err(request_id: u64, err: &SybaseError) -> Vec<u8> {
         "SybaseError",
         err.to_string(),
     ))
-}
-
-enum BrokerControlOp {
-    Begin,
-    Commit,
-    Rollback,
-    RollbackToSavepoint(String),
-    Savepoint(String),
-}
-
-async fn run_broker_control_op(
-    pool: Arc<SybaseBrokerPool>,
-    op: BrokerControlOp,
-) -> Result<(), SybaseError> {
-    let lease = pool.checkout().await?;
-    let res = match op {
-        BrokerControlOp::Begin => lease.client().begin(None).await,
-        BrokerControlOp::Commit => lease.client().commit().await,
-        BrokerControlOp::Rollback => lease.client().rollback().await,
-        BrokerControlOp::RollbackToSavepoint(sp) => lease.client().rollback_to_savepoint(&sp).await,
-        BrokerControlOp::Savepoint(sp) => lease.client().savepoint(&sp).await,
-    };
-    lease.release().await;
-    res
 }
 
 impl BrokerEngineBackend for SybaseBrokerBackend {
@@ -417,10 +870,69 @@ impl BrokerPoolBackend for SybaseBrokerBackend {
                 let (rewritten, _) = self.resolve_or_rewrite_sql(&raw_sql);
                 let params: Vec<SybaseParam> =
                     req.params.iter().map(scalar_to_sybase_param).collect();
+                let pinned = if req.lease_generation > 0 {
+                    match self.inspect_pinned_for_execute(
+                        pool_id,
+                        req.lease_slot,
+                        req.lease_generation,
+                    ) {
+                        Ok(found) => found,
+                        Err(()) => {
+                            return Ok(Self::encode_stale_generation_err(req_id));
+                        }
+                    }
+                } else {
+                    None
+                };
                 match block_on_db(async move {
-                    let lease = pool.checkout().await?;
-                    let res = lease.client().execute_statement(&rewritten, &params).await;
-                    lease.release().await;
+                    if let Some((_, pinned_sess)) = pinned {
+                        let mut stale_to_evict: Option<PooledSybaseSession> = None;
+                        {
+                            let mut guard = pinned_sess.lock().await;
+                            if let Some((pinned_gen, pooled)) = guard.as_mut() {
+                                if *pinned_gen == req.lease_generation {
+                                    return execute_session_statement(
+                                        pooled.session_mut(),
+                                        &rewritten,
+                                        &params,
+                                    )
+                                    .await;
+                                }
+                                if req.lease_generation > *pinned_gen && *pinned_gen > 0 {
+                                    if let Some((_, sess)) = guard.take() {
+                                        stale_to_evict = Some(sess);
+                                    }
+                                } else {
+                                    return Err(Self::stale_generation_err());
+                                }
+                            } else {
+                                drop(guard);
+                                return Err(self.error_on_drained_execute(
+                                    pool_id,
+                                    req.lease_slot,
+                                    req.lease_generation,
+                                ));
+                            }
+                        }
+                        if let Some(stale) = stale_to_evict {
+                            self.clear_stale_pinned_after_eviction(
+                                pool_id,
+                                req.lease_slot,
+                                req.lease_generation,
+                                &pinned_sess,
+                            );
+                            let _ = Self::rollback_and_release(stale).await;
+                        }
+                    }
+                    let mut pooled = pool.acquire().await?;
+                    let unpinned_lease = (req.lease_generation > 0)
+                        .then_some((req.lease_slot, req.lease_generation));
+                    let cancel_guard =
+                        pool.register_unpinned_cancel(unpinned_lease, pooled.cancel_state());
+                    let res =
+                        execute_session_statement(pooled.session_mut(), &rewritten, &params).await;
+                    drop(cancel_guard);
+                    pooled.release().await;
                     res
                 }) {
                     Ok(res) => {
@@ -463,23 +975,164 @@ impl BrokerPoolBackend for SybaseBrokerBackend {
                     Err(err) => Ok(encode_sybase_err(req_id, &err)),
                 }
             }
-            DbRpcOp::Begin | DbRpcOp::Commit | DbRpcOp::Rollback | DbRpcOp::Savepoint => {
-                let op = match req.op {
-                    DbRpcOp::Begin => BrokerControlOp::Begin,
-                    DbRpcOp::Commit => BrokerControlOp::Commit,
-                    DbRpcOp::Rollback => match req.savepoint {
-                        Some(sp) => BrokerControlOp::RollbackToSavepoint(sp),
-                        None => BrokerControlOp::Rollback,
-                    },
-                    DbRpcOp::Savepoint => {
-                        let sp = req.savepoint.ok_or_else(|| {
-                            "DBRPC Savepoint frame missing savepoint name".to_string()
-                        })?;
-                        BrokerControlOp::Savepoint(sp)
+            DbRpcOp::Begin => {
+                if req.lease_generation == 0 {
+                    return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
+                }
+                let (begin_seq, previous) =
+                    match self.begin_pinned_slot(pool_id, req.lease_slot, req.lease_generation) {
+                        Ok(res) => res,
+                        Err(()) => return Ok(Self::encode_stale_generation_err(req_id)),
+                    };
+                let outcome: Result<PooledSybaseSession, SybaseError> = block_on_db(async move {
+                    let _ = Self::release_pinned_entry(previous).await;
+                    let mut pooled = pool.acquire().await?;
+                    if let Err(err) = pooled.session_mut().begin(None).await {
+                        pooled.release().await;
+                        return Err(err);
                     }
-                    _ => unreachable!(),
+                    Ok(pooled)
+                });
+                match outcome {
+                    Ok(pooled) => {
+                        let cancel_state = pooled.cancel_state();
+                        let entry = Arc::new(AsyncMutex::new(Some((req.lease_generation, pooled))));
+                        let pool_alive = self.has_pool(pool_id);
+                        let stale = if pool_alive {
+                            self.install_pinned_entry(
+                                pool_id,
+                                req.lease_slot,
+                                req.lease_generation,
+                                begin_seq,
+                                cancel_state,
+                                Arc::clone(&entry),
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
+                        let installed = stale.is_some();
+                        let stale_entry = stale.flatten();
+                        let pool_still_alive = installed && self.has_pool(pool_id);
+                        let raced = if installed && !pool_still_alive {
+                            self.take_pinned_if_same(pool_id, req.lease_slot, &entry)
+                        } else {
+                            None
+                        };
+                        let reject_entry = if !installed { Some(entry) } else { None };
+                        if reject_entry.is_some() || raced.is_some() || stale_entry.is_some() {
+                            block_on_db(async move {
+                                let _ = Self::release_pinned_entry(reject_entry).await;
+                                let _ = Self::release_pinned_entry(raced).await;
+                                let _ = Self::release_pinned_entry(stale_entry).await;
+                            });
+                        }
+                        if !pool_alive || (installed && !pool_still_alive) {
+                            return Err(format!("unknown pool id {pool_id}"));
+                        }
+                        if !installed {
+                            return Ok(Self::encode_stale_generation_err(req_id));
+                        }
+                        Ok(encode_dbrpc_response_frame(
+                            &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                        ))
+                    }
+                    Err(err) => Ok(encode_sybase_err(req_id, &err)),
+                }
+            }
+            DbRpcOp::Commit => {
+                let target = LeaseTarget {
+                    pool_id,
+                    slot: req.lease_slot,
+                    generation: req.lease_generation,
                 };
-                match block_on_db(run_broker_control_op(pool, op)) {
+                let outcome = block_on_db(async move {
+                    self.run_pinned_action(
+                        target,
+                        PinnedActionSpec {
+                            op_name: "COMMIT",
+                            allow_missing_or_unleased: false,
+                            control: PinnedOpControl::Take,
+                            tx_op: PinnedTxOp::Commit,
+                        },
+                    )
+                    .await
+                });
+                match outcome {
+                    Ok(()) => Ok(encode_dbrpc_response_frame(
+                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                    )),
+                    Err(err) => Ok(encode_sybase_err(req_id, &err)),
+                }
+            }
+            DbRpcOp::Rollback => {
+                let target = LeaseTarget {
+                    pool_id,
+                    slot: req.lease_slot,
+                    generation: req.lease_generation,
+                };
+                let outcome = if let Some(sp) = req.savepoint {
+                    if let Err(err) = validate_savepoint_name(&sp) {
+                        return Ok(encode_sybase_err(req_id, &err));
+                    }
+                    block_on_db(async move {
+                        self.run_pinned_action(
+                            target,
+                            PinnedActionSpec {
+                                op_name: "ROLLBACK TO SAVEPOINT",
+                                allow_missing_or_unleased: false,
+                                control: PinnedOpControl::Keep,
+                                tx_op: PinnedTxOp::RollbackToSavepoint(sp),
+                            },
+                        )
+                        .await
+                    })
+                } else {
+                    block_on_db(async move {
+                        self.run_pinned_action(
+                            target,
+                            PinnedActionSpec {
+                                op_name: "ROLLBACK",
+                                allow_missing_or_unleased: true,
+                                control: PinnedOpControl::Take,
+                                tx_op: PinnedTxOp::Rollback,
+                            },
+                        )
+                        .await
+                    })
+                };
+                match outcome {
+                    Ok(()) => Ok(encode_dbrpc_response_frame(
+                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                    )),
+                    Err(err) => Ok(encode_sybase_err(req_id, &err)),
+                }
+            }
+            DbRpcOp::Savepoint => {
+                let sp = req
+                    .savepoint
+                    .ok_or_else(|| "DBRPC Savepoint frame missing savepoint name".to_string())?;
+                if let Err(err) = validate_savepoint_name(&sp) {
+                    return Ok(encode_sybase_err(req_id, &err));
+                }
+                let target = LeaseTarget {
+                    pool_id,
+                    slot: req.lease_slot,
+                    generation: req.lease_generation,
+                };
+                let outcome = block_on_db(async move {
+                    self.run_pinned_action(
+                        target,
+                        PinnedActionSpec {
+                            op_name: "SAVEPOINT",
+                            allow_missing_or_unleased: false,
+                            control: PinnedOpControl::Keep,
+                            tx_op: PinnedTxOp::Savepoint(sp),
+                        },
+                    )
+                    .await
+                });
+                match outcome {
                     Ok(()) => Ok(encode_dbrpc_response_frame(
                         &DbRpcEncodedResponse::ok_count(req_id, 0, None),
                     )),
@@ -487,7 +1140,20 @@ impl BrokerPoolBackend for SybaseBrokerBackend {
                 }
             }
             DbRpcOp::Cancel => {
-                pool.cancel_active();
+                if req.lease_generation > 0 {
+                    match self.lookup_pinned_cancel_state(
+                        pool_id,
+                        req.lease_slot,
+                        req.lease_generation,
+                    ) {
+                        Err(()) => return Ok(Self::encode_stale_generation_err(req_id)),
+                        Ok(Some(cancel)) => cancel.trigger(),
+                        Ok(None) => {}
+                    }
+                    pool.cancel_leased(req.lease_slot, req.lease_generation);
+                } else {
+                    pool.cancel_unleased();
+                }
                 Ok(encode_dbrpc_response_frame(
                     &DbRpcEncodedResponse::ok_count(req_id, 0, None),
                 ))
@@ -505,8 +1171,25 @@ impl BrokerPoolBackend for SybaseBrokerBackend {
     }
 
     fn close_pool(&self, pool_id: u64) {
-        if let Some(pool) = self.pools.remove(pool_id) {
-            block_on_db(async move { pool.close().await });
+        let removed = self.pools.remove(pool_id);
+        if let Some(ref pool) = removed {
+            pool.begin_close();
+        }
+        let drained = self.drain_pool_pinned(pool_id);
+        for (cancel, _) in &drained {
+            if let Some(c) = cancel {
+                c.trigger();
+            }
+        }
+        if !drained.is_empty() || removed.is_some() {
+            block_on_db(async move {
+                for (_, pinned) in drained {
+                    let _ = Self::release_pinned_entry_for_close(pinned).await;
+                }
+                if let Some(pool) = removed {
+                    pool.close_idle().await;
+                }
+            });
         }
     }
 }

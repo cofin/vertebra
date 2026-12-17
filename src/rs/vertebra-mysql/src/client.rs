@@ -601,6 +601,14 @@ impl MySQLClientCore {
         Ok(pool)
     }
 
+    pub(crate) async fn acquire_pool_conn(&self) -> Result<Conn, MySQLError> {
+        let pool = self.get_pool().await?;
+        let conn = pool.get_conn().await.map_err(MySQLError::from)?;
+        self.active_connection_id
+            .store(conn.id(), Ordering::Release);
+        Ok(conn)
+    }
+
     async fn run_on_conn<F, T>(&self, op: F) -> Result<T, MySQLError>
     where
         F: for<'a> FnOnce(
@@ -620,10 +628,7 @@ impl MySQLClientCore {
                 return op(conn).await;
             }
         }
-        let pool = self.get_pool().await?;
-        let mut conn = pool.get_conn().await.map_err(MySQLError::from)?;
-        self.active_connection_id
-            .store(conn.id(), Ordering::Release);
+        let mut conn = self.acquire_pool_conn().await?;
         op(&mut conn).await
     }
 
@@ -638,60 +643,7 @@ impl MySQLClientCore {
         }
         let rs = self
             .run_on_conn(move |conn| {
-                Box::pin(async move {
-                    let columns: Vec<(String, u8)>;
-                    let mut rows: Vec<Vec<DecodedCell>> = Vec::new();
-                    let res_affected: u64;
-                    let res_last_id: Option<u64>;
-                    if use_text {
-                        let mut result = conn
-                            .query_iter(sql.as_str())
-                            .await
-                            .map_err(MySQLError::from)?;
-                        let col_meta = extract_mysql_column_meta(
-                            result.columns().as_ref().map(|c| c.as_ref()),
-                        );
-                        columns = col_meta
-                            .iter()
-                            .map(|(n, t, _, _)| (n.clone(), *t))
-                            .collect();
-                        let raw_rows: Vec<Row> =
-                            result.collect().await.map_err(MySQLError::from)?;
-                        res_affected = result.affected_rows();
-                        res_last_id = result.last_insert_id();
-                        for row in raw_rows {
-                            rows.push(decode_mysql_row_with_meta(row, &col_meta)?);
-                        }
-                    } else {
-                        let stmt = conn.prep(sql.as_str()).await.map_err(MySQLError::from)?;
-                        let mut result = conn
-                            .exec_iter(&stmt, params)
-                            .await
-                            .map_err(MySQLError::from)?;
-                        let col_meta = extract_mysql_column_meta(
-                            result.columns().as_ref().map(|c| c.as_ref()),
-                        );
-                        columns = col_meta
-                            .iter()
-                            .map(|(n, t, _, _)| (n.clone(), *t))
-                            .collect();
-                        let raw_rows: Vec<Row> =
-                            result.collect().await.map_err(MySQLError::from)?;
-                        res_affected = result.affected_rows();
-                        res_last_id = result.last_insert_id();
-                        for row in raw_rows {
-                            rows.push(decode_mysql_row_with_meta(row, &col_meta)?);
-                        }
-                    }
-                    let affected = res_affected.max(conn.affected_rows());
-                    let last_id = res_last_id.or_else(|| conn.last_insert_id());
-                    Ok(DecodedResultSet {
-                        columns,
-                        rows,
-                        affected_rows: affected,
-                        last_insert_id: last_id,
-                    })
-                })
+                Box::pin(async move { execute_result_set_on_conn(conn, sql, params).await })
             })
             .await?;
         if let Some(id) = rs.last_insert_id.filter(|&id| id > 0) {
@@ -1381,6 +1333,64 @@ fn extract_mysql_bulk_input(
         columns: resolved_cols,
         rows: out_rows,
     })
+}
+
+pub(crate) async fn execute_result_set_on_conn(
+    conn: &mut Conn,
+    sql: String,
+    params: Params,
+) -> Result<DecodedResultSet, MySQLError> {
+    let use_text = matches!(params, Params::Empty) && is_text_only_statement(&sql);
+    let columns: Vec<(String, u8)>;
+    let mut rows: Vec<Vec<DecodedCell>> = Vec::new();
+    let res_affected: u64;
+    let res_last_id: Option<u64>;
+    if use_text {
+        let mut result = conn
+            .query_iter(sql.as_str())
+            .await
+            .map_err(MySQLError::from)?;
+        let col_meta = extract_mysql_column_meta(result.columns().as_ref().map(|c| c.as_ref()));
+        columns = col_meta
+            .iter()
+            .map(|(n, t, _, _)| (n.clone(), *t))
+            .collect();
+        let raw_rows: Vec<Row> = result.collect().await.map_err(MySQLError::from)?;
+        res_affected = result.affected_rows();
+        res_last_id = result.last_insert_id();
+        for row in raw_rows {
+            rows.push(decode_mysql_row_with_meta(row, &col_meta)?);
+        }
+    } else {
+        let stmt = conn.prep(sql.as_str()).await.map_err(MySQLError::from)?;
+        let mut result = conn
+            .exec_iter(&stmt, params)
+            .await
+            .map_err(MySQLError::from)?;
+        let col_meta = extract_mysql_column_meta(result.columns().as_ref().map(|c| c.as_ref()));
+        columns = col_meta
+            .iter()
+            .map(|(n, t, _, _)| (n.clone(), *t))
+            .collect();
+        let raw_rows: Vec<Row> = result.collect().await.map_err(MySQLError::from)?;
+        res_affected = result.affected_rows();
+        res_last_id = result.last_insert_id();
+        for row in raw_rows {
+            rows.push(decode_mysql_row_with_meta(row, &col_meta)?);
+        }
+    }
+    let affected = res_affected.max(conn.affected_rows());
+    let last_id = res_last_id.or_else(|| conn.last_insert_id());
+    Ok(DecodedResultSet {
+        columns,
+        rows,
+        affected_rows: affected,
+        last_insert_id: last_id,
+    })
+}
+
+pub(crate) fn validate_savepoint_name(name: &str) -> Result<String, MySQLError> {
+    validate_savepoint_identifier(name)
 }
 
 fn validate_savepoint_identifier(name: &str) -> Result<String, MySQLError> {

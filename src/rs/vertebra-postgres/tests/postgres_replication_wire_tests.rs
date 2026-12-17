@@ -5269,3 +5269,394 @@ async fn supervisor_acknowledge_race_with_disconnect_and_current_thread_error_yi
     let _gen2_sock = srv.await.unwrap();
     supervisor.cancel();
 }
+
+fn wire_stream_start(xid: u32, first_segment: u8) -> Vec<u8> {
+    let mut out = vec![b'S'];
+    out.extend_from_slice(&xid.to_be_bytes());
+    out.push(first_segment);
+    out
+}
+
+fn wire_stream_stop() -> Vec<u8> {
+    vec![b'E']
+}
+
+fn wire_stream_commit(xid: u32, commit_lsn: u64, commit_end_lsn: u64) -> Vec<u8> {
+    let mut out = vec![b'c'];
+    out.extend_from_slice(&xid.to_be_bytes());
+    out.push(0);
+    out.extend_from_slice(&commit_lsn.to_be_bytes());
+    out.extend_from_slice(&commit_end_lsn.to_be_bytes());
+    out.extend_from_slice(&42i64.to_be_bytes());
+    out
+}
+
+fn wire_stream_abort(xid: u32, subxact_xid: u32) -> Vec<u8> {
+    let mut out = vec![b'A'];
+    out.extend_from_slice(&xid.to_be_bytes());
+    out.extend_from_slice(&subxact_xid.to_be_bytes());
+    out
+}
+
+fn wire_stream_relation(oid: u32) -> Vec<u8> {
+    let mut out = vec![b'R'];
+    out.extend_from_slice(&900u32.to_be_bytes());
+    out.extend_from_slice(&oid.to_be_bytes());
+    out.extend_from_slice(b"public\0items\0d");
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.push(1);
+    out.extend_from_slice(b"id\0");
+    out.extend_from_slice(&23u32.to_be_bytes());
+    out.extend_from_slice(&(-1i32).to_be_bytes());
+    out
+}
+
+fn wire_stream_insert_int4(xid: u32, oid: u32, val: &[u8]) -> Vec<u8> {
+    let mut out = vec![b'I'];
+    out.extend_from_slice(&xid.to_be_bytes());
+    out.extend_from_slice(&oid.to_be_bytes());
+    out.push(b'N');
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.push(b't');
+    out.extend_from_slice(&(val.len() as u32).to_be_bytes());
+    out.extend_from_slice(val);
+    out
+}
+
+#[tokio::test]
+async fn connect_logical_with_options_negotiates_pgoutput_v2_streaming_and_acks_stream_commit() {
+    use _postgres::replication::ReplicationProtocolOptions;
+    use _postgres::replication::pgoutput::ReplicationRecord;
+
+    for invalid in [
+        ReplicationProtocolOptions {
+            proto_version: 0,
+            streaming: false,
+        },
+        ReplicationProtocolOptions {
+            proto_version: 3,
+            streaming: false,
+        },
+        ReplicationProtocolOptions {
+            proto_version: 1,
+            streaming: true,
+        },
+    ] {
+        assert!(invalid.validate().is_err());
+        let unused_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unused_cfg = direct_config(unused_listener.local_addr().unwrap().port());
+        let err = PostgresReplicationConnection::connect_logical_with_options(
+            &unused_cfg,
+            "vertebra_slot",
+            "vertebra_pub",
+            None,
+            invalid,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, PostgresError::Interface(_)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), unused_listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cfg = direct_config(listener.local_addr().unwrap().port());
+    let mut payload = Vec::new();
+    payload.extend(session_wal_frame(&wire_stream_start(900, 1)));
+    payload.extend(session_wal_frame(&wire_stream_relation(41)));
+    payload.extend(session_wal_frame(&wire_stream_insert_int4(900, 41, b"42")));
+    payload.extend(session_wal_frame(&wire_stream_stop()));
+    payload.extend(session_wal_frame(&wire_stream_start(901, 1)));
+    payload.extend(session_wal_frame(&wire_stream_stop()));
+    payload.extend(session_wal_frame(&wire_stream_abort(901, 901)));
+    payload.extend(session_wal_frame(&wire_stream_commit(
+        900,
+        0x2_0000_0200,
+        0x2_0000_0240,
+    )));
+
+    let srv = tokio::spawn(async move {
+        let spec = ScriptedLogicalPeerSpec::default();
+        assert!(accept_preflight_peer(&listener, &spec, None).await);
+        let (mut socket, _) = listener.accept().await.unwrap();
+        complete_startup_ready_version(&mut socket, 702, "14.12").await;
+        assert_eq!(
+            read_frontend_exchange(&mut socket).await,
+            FrontendExchange::SimpleQuery("IDENTIFY_SYSTEM".into())
+        );
+        socket
+            .write_all(&identify_system_response(
+                spec.system_id,
+                spec.timeline,
+                spec.xlogpos,
+                Some(spec.db),
+            ))
+            .await
+            .unwrap();
+        let FrontendExchange::SimpleQuery(start_sql) = read_frontend_exchange(&mut socket).await
+        else {
+            panic!("expected START_REPLICATION query");
+        };
+        assert_eq!(
+            start_sql,
+            "START_REPLICATION SLOT \"vertebra_slot\" LOGICAL 0/0 (proto_version '2', publication_names 'vertebra_pub', binary 'false', streaming 'on', messages 'true')"
+        );
+        let mut resp = copy_both_response_frame(0, &[]);
+        resp.extend(payload);
+        socket.write_all(&resp).await.unwrap();
+
+        let acked = loop {
+            match read_frontend_exchange(&mut socket).await {
+                FrontendExchange::Other(b'd', body) => {
+                    let flush_lsn = u64::from_be_bytes(body[9..17].try_into().unwrap());
+                    if flush_lsn == 0x2_0000_0240 {
+                        break flush_lsn;
+                    }
+                }
+                FrontendExchange::CopyDone => break 0,
+                other => panic!("unexpected frontend message: {other:?}"),
+            }
+        };
+        assert_eq!(acked, 0x2_0000_0240);
+        socket
+    });
+
+    let options = ReplicationProtocolOptions {
+        proto_version: 2,
+        streaming: true,
+    };
+    let conn = PostgresReplicationConnection::connect_logical_with_options(
+        &cfg,
+        "vertebra_slot",
+        "vertebra_pub",
+        None,
+        options,
+    )
+    .await
+    .unwrap();
+    assert_eq!(conn.protocol_options(), options);
+    let session = conn
+        .into_stream(8, Duration::from_millis(20), Duration::from_secs(2))
+        .unwrap();
+
+    let mut records = Vec::new();
+    for _ in 0..7 {
+        let rec = session.next().await.unwrap().unwrap().publish().unwrap();
+        if let Some(lsn) = rec.commit_end_lsn() {
+            assert_eq!(lsn, 0x2_0000_0240);
+            assert_eq!(session.acknowledge(lsn).unwrap(), 0x2_0000_0240);
+        }
+        records.push(rec);
+    }
+    assert!(matches!(
+        records[0],
+        ReplicationRecord::StreamStart {
+            xid: 900,
+            first_segment: true
+        }
+    ));
+    assert!(matches!(
+        records[1],
+        ReplicationRecord::Insert { xid: 900, .. }
+    ));
+    assert!(matches!(
+        records[2],
+        ReplicationRecord::StreamStop { xid: 900 }
+    ));
+    assert!(matches!(
+        records[3],
+        ReplicationRecord::StreamStart {
+            xid: 901,
+            first_segment: true
+        }
+    ));
+    assert!(matches!(
+        records[4],
+        ReplicationRecord::StreamStop { xid: 901 }
+    ));
+    assert!(matches!(
+        records[5],
+        ReplicationRecord::StreamAbort {
+            xid: 901,
+            subxact_xid: 901
+        }
+    ));
+    assert!(matches!(
+        records[6],
+        ReplicationRecord::StreamCommit {
+            xid: 900,
+            commit_end_lsn: 0x2_0000_0240,
+            ..
+        }
+    ));
+
+    let _sock = srv.await.unwrap();
+    session.cancel();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn supervisor_open_with_options_preserves_v2_streaming_across_reconnect() {
+    use _postgres::replication::ReplicationProtocolOptions;
+    use _postgres::replication::pgoutput::ReplicationRecord;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cfg = direct_config(listener.local_addr().unwrap().port());
+    let (drop_gen1_tx, drop_gen1_rx) = tokio::sync::oneshot::channel::<()>();
+    let (gen1_dropped_tx, gen1_dropped_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let mut gen1_payload = session_wal_frame(&wire_stream_start(101, 1));
+    gen1_payload.extend(session_wal_frame(&wire_stream_stop()));
+    gen1_payload.extend(session_wal_frame(&wire_stream_commit(
+        101,
+        0x2_0000_0240,
+        0x2_0000_0240,
+    )));
+    let mut gen2_payload = session_wal_frame(&wire_stream_start(102, 1));
+    gen2_payload.extend(session_wal_frame(&wire_stream_stop()));
+    gen2_payload.extend(session_wal_frame(&wire_stream_commit(
+        102,
+        0x2_0000_0280,
+        0x2_0000_0280,
+    )));
+
+    let srv = tokio::spawn(async move {
+        let spec = ScriptedLogicalPeerSpec::default();
+        assert!(accept_preflight_peer(&listener, &spec, None).await);
+        let (mut gen1, _) = listener.accept().await.unwrap();
+        complete_startup_ready_version(&mut gen1, 702, "14.12").await;
+        assert_eq!(
+            read_frontend_exchange(&mut gen1).await,
+            FrontendExchange::SimpleQuery("IDENTIFY_SYSTEM".into())
+        );
+        gen1.write_all(&identify_system_response(
+            spec.system_id,
+            spec.timeline,
+            spec.xlogpos,
+            Some(spec.db),
+        ))
+        .await
+        .unwrap();
+        let FrontendExchange::SimpleQuery(sql1) = read_frontend_exchange(&mut gen1).await else {
+            panic!("expected gen1 START_REPLICATION");
+        };
+        assert_eq!(
+            sql1,
+            "START_REPLICATION SLOT \"vertebra_slot\" LOGICAL 0/0 (proto_version '2', publication_names 'vertebra_pub', binary 'false', streaming 'on', messages 'true')"
+        );
+        let mut resp1 = copy_both_response_frame(0, &[]);
+        resp1.extend(gen1_payload);
+        gen1.write_all(&resp1).await.unwrap();
+        drop_gen1_rx.await.unwrap();
+        gen1.shutdown().await.unwrap();
+        drop(gen1);
+        let _ = gen1_dropped_tx.send(());
+
+        assert!(accept_preflight_peer(&listener, &spec, None).await);
+        let (mut gen2, _) = listener.accept().await.unwrap();
+        complete_startup_ready_version(&mut gen2, 702, "14.12").await;
+        assert_eq!(
+            read_frontend_exchange(&mut gen2).await,
+            FrontendExchange::SimpleQuery("IDENTIFY_SYSTEM".into())
+        );
+        gen2.write_all(&identify_system_response(
+            spec.system_id,
+            spec.timeline,
+            spec.xlogpos,
+            Some(spec.db),
+        ))
+        .await
+        .unwrap();
+        let FrontendExchange::SimpleQuery(sql2) = read_frontend_exchange(&mut gen2).await else {
+            panic!("expected gen2 START_REPLICATION");
+        };
+        assert_eq!(
+            sql2,
+            "START_REPLICATION SLOT \"vertebra_slot\" LOGICAL 2/80 (proto_version '2', publication_names 'vertebra_pub', binary 'false', streaming 'on', messages 'true')"
+        );
+        let mut resp2 = copy_both_response_frame(0, &[]);
+        resp2.extend(gen2_payload);
+        gen2.write_all(&resp2).await.unwrap();
+        gen2
+    });
+
+    let options = ReplicationProtocolOptions {
+        proto_version: 2,
+        streaming: true,
+    };
+    let supervisor = ReplicationSupervisor::open_with_options(
+        cfg,
+        "vertebra_slot".into(),
+        "vertebra_pub".into(),
+        None,
+        8,
+        true,
+        options,
+    )
+    .await
+    .unwrap();
+
+    for _ in 0..4 {
+        let ev = supervisor
+            .next_event()
+            .await
+            .unwrap()
+            .unwrap()
+            .publish()
+            .unwrap();
+        if let ReplicationStreamEvent::Record {
+            record: ReplicationRecord::StreamCommit { commit_end_lsn, .. },
+            generation,
+        } = ev
+        {
+            assert_eq!(generation, 1);
+            assert_eq!(commit_end_lsn, 0x2_0000_0240);
+        }
+    }
+
+    drop_gen1_tx.send(()).unwrap();
+    gen1_dropped_rx.await.unwrap();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    let gen2_control = tokio::time::timeout(Duration::from_secs(3), supervisor.next_event())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .publish()
+        .unwrap();
+    assert!(matches!(
+        gen2_control,
+        ReplicationStreamEvent::Control { generation: 2, .. }
+    ));
+
+    let mut saw_gen2_commit = false;
+    for _ in 0..3 {
+        let ev = supervisor
+            .next_event()
+            .await
+            .unwrap()
+            .unwrap()
+            .publish()
+            .unwrap();
+        if let ReplicationStreamEvent::Record {
+            record:
+                ReplicationRecord::StreamCommit {
+                    xid: 102,
+                    commit_end_lsn: 0x2_0000_0280,
+                    ..
+                },
+            generation: 2,
+        } = ev
+        {
+            saw_gen2_commit = true;
+        }
+    }
+    assert!(saw_gen2_commit);
+    let _gen2_sock = srv.await.unwrap();
+    supervisor.cancel();
+}

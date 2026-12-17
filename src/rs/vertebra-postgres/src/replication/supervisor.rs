@@ -12,8 +12,8 @@ use super::feedback::{MAX_UNACKED_COMMITS, ReplicationFeedback, compute_status_i
 use super::pgoutput::ReplicationRecord;
 use super::stream::ReplicationSession;
 use super::{
-    PostgresReplicationConnection, VerifiedConnectFailure, VerifiedReplicationIdentity,
-    ensure_session_capable_pooler, validate_replication_identifier,
+    PostgresReplicationConnection, ReplicationProtocolOptions, VerifiedConnectFailure,
+    VerifiedReplicationIdentity, ensure_session_capable_pooler, validate_replication_identifier,
 };
 use crate::config::PostgresConfig;
 use crate::errors::PostgresError;
@@ -131,6 +131,30 @@ impl ReplicationSupervisor {
         queue_capacity: usize,
         reconnect: bool,
     ) -> Result<Self, PostgresError> {
+        Self::open_with_options(
+            config,
+            slot,
+            publication,
+            start_lsn,
+            queue_capacity,
+            reconnect,
+            ReplicationProtocolOptions::default(),
+        )
+        .await
+    }
+
+    /// Open an initial verified logical replication generation with explicit protocol options and
+    /// spawn its background supervisor.
+    pub async fn open_with_options(
+        config: PostgresConfig,
+        slot: String,
+        publication: String,
+        start_lsn: Option<u64>,
+        queue_capacity: usize,
+        reconnect: bool,
+        options: ReplicationProtocolOptions,
+    ) -> Result<Self, PostgresError> {
+        let options = options.validate()?;
         ensure_session_capable_pooler(&config)?;
         if !(1..=1024).contains(&queue_capacity) {
             return Err(PostgresError::Interface(
@@ -145,9 +169,14 @@ impl ReplicationSupervisor {
             )
         })?;
 
-        let conn =
-            PostgresReplicationConnection::connect_logical(&config, &slot, &publication, start_lsn)
-                .await?;
+        let conn = PostgresReplicationConnection::connect_logical_with_options(
+            &config,
+            &slot,
+            &publication,
+            start_lsn,
+            options,
+        )
+        .await?;
 
         let initial_lsn = conn.effective_start_lsn();
         let initial_identity = conn.identity().clone();
@@ -196,6 +225,7 @@ impl ReplicationSupervisor {
             publication,
             queue_capacity,
             reconnect,
+            options,
             seed_base,
         ));
 
@@ -586,6 +616,10 @@ impl Drop for WorkerExitGuard {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Supervisor worker carries replication connection, queue, and protocol configuration"
+)]
 async fn run_supervisor_worker(
     shared: Arc<SupervisorShared>,
     config: PostgresConfig,
@@ -593,6 +627,7 @@ async fn run_supervisor_worker(
     publication: String,
     queue_capacity: usize,
     reconnect: bool,
+    options: ReplicationProtocolOptions,
     seed_base: u64,
 ) {
     let _exit_guard = WorkerExitGuard {
@@ -691,12 +726,13 @@ async fn run_supervisor_worker(
             };
 
             let connect_res = tokio::select! {
-                res = PostgresReplicationConnection::connect_logical_verified_outcome(
+                res = PostgresReplicationConnection::connect_logical_verified_outcome_with_options(
                     &config,
                     &slot,
                     &publication,
                     resume_lsn,
                     &expected_identity,
+                    options,
                 ) => Some(res),
                 () = wait_until_closing(&mut control_rx, &shared) => None,
             };

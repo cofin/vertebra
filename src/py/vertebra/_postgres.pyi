@@ -656,6 +656,8 @@ class AsyncPostgresClient:
         start_lsn: int | None = None,
         queue_capacity: int = 1024,
         reconnect: bool = True,
+        proto_version: Literal[1, 2] = 1,
+        streaming: bool = False,
     ) -> Awaitable[AsyncPostgresReplication]:
         """Open a dedicated non-pooled Direct/Session logical pgoutput replication stream asynchronously."""
 
@@ -1375,7 +1377,7 @@ class AsyncPostgresReplication:
         """Return a read-only zero-I/O snapshot of whether the replication supervisor has closed."""
 
     def next(self) -> Awaitable[PostgresReplicationRecord | None]:
-        """Resolve to the next PostgresReplicationRecord or None once permanently closed."""
+        """Resolve to the next PostgresReplicationRecord (including stream_start, stream_stop, stream_commit, and stream_abort) or None once permanently closed."""
 
     def __aiter__(self) -> AsyncPostgresReplication:
         """Return self as an asynchronous replication record iterator."""

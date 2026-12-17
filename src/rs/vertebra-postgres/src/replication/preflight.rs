@@ -150,16 +150,19 @@ fn is_simple_lowercase_sql_identifier(name: &str) -> bool {
             .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-pub(super) fn build_start_replication_command(
+pub(super) fn build_start_replication_command_with_options(
     slot: &str,
     publication: &str,
     start_lsn: Option<u64>,
+    options: super::ReplicationProtocolOptions,
 ) -> String {
     let quoted_slot = quote_replication_identifier(slot);
     let lsn_str = start_lsn.map_or_else(|| "0/0".to_string(), format_pg_lsn);
     let quoted_pub = quote_publication_names_option(publication);
+    let streaming_str = if options.streaming { "on" } else { "false" };
     format!(
-        "START_REPLICATION SLOT {quoted_slot} LOGICAL {lsn_str} (proto_version '1', publication_names {quoted_pub}, binary 'false', streaming 'false', messages 'true')"
+        "START_REPLICATION SLOT {quoted_slot} LOGICAL {lsn_str} (proto_version '{}', publication_names {quoted_pub}, binary 'false', streaming '{streaming_str}', messages 'true')",
+        options.proto_version
     )
 }
 

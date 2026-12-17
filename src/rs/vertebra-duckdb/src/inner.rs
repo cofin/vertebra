@@ -412,7 +412,7 @@ impl Drop for CheckedOutWorker {
 }
 
 #[derive(Clone, Debug)]
-enum TxLogOp {
+pub(crate) enum TxLogOp {
     Execute {
         sql: String,
         params: BoundParams,
@@ -430,9 +430,9 @@ enum TxLogOp {
 }
 
 #[derive(Default)]
-struct TxJournal {
-    ops: Vec<TxLogOp>,
-    savepoints: Vec<(String, usize)>,
+pub(crate) struct TxJournal {
+    pub(crate) ops: Vec<TxLogOp>,
+    pub(crate) savepoints: Vec<(String, usize)>,
 }
 
 /// Shared multi-connection DuckDB session pool state.
@@ -956,6 +956,47 @@ impl DuckDBInner {
                 reader.shutdown();
             }
         }
+    }
+
+    pub(crate) fn clone_pinned_connection(&self) -> Result<Connection, DuckDBClientError> {
+        self.ensure_open()?;
+        let mut conn = {
+            let seed_guard = self
+                .clone_seed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(seed) = seed_guard.as_ref() {
+                seed.try_clone().map_err(DuckDBClientError::from_duckdb)?
+            } else {
+                drop(seed_guard);
+                let writer_guard = self
+                    .writer
+                    .conn
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let writer_conn = writer_guard.as_ref().ok_or_else(|| {
+                    DuckDBClientError::Operational("DuckDB worker connection is closed".to_string())
+                })?;
+                writer_conn
+                    .try_clone()
+                    .map_err(DuckDBClientError::from_duckdb)?
+            }
+        };
+        apply_session_bootstrap(
+            &mut conn,
+            &self.bootstrap_statements,
+            self.extensions.as_deref(),
+            self.init_statements.as_deref(),
+        )?;
+        conn.set_prepared_statement_cache_capacity(self.statement_cache_size);
+        Ok(conn)
+    }
+
+    pub(crate) fn begin_pinned_tx(
+        self: &Arc<Self>,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<PinnedDuckTx, DuckDBClientError> {
+        PinnedDuckTx::begin(Arc::clone(self), cancel_flag)
     }
 
     fn clone_reader_connection(&self) -> Result<Option<Connection>, DuckDBClientError> {
@@ -1700,66 +1741,7 @@ impl DuckDBInner {
         let res = self
             .writer
             .execute(cancel_flag, &self.schema_epoch, true, move |conn| {
-                conn.execute_batch("ROLLBACK; BEGIN TRANSACTION")
-                    .map_err(DuckDBClientError::from_duckdb)?;
-                for (op, named_sql) in replay_ops {
-                    let named_sql = named_sql.as_deref().unwrap_or_default();
-                    match op {
-                        TxLogOp::Execute { sql, params } => {
-                            execute_statement_on_conn(
-                                conn,
-                                params.effective_sql(&sql, named_sql),
-                                &params,
-                                false,
-                            )?;
-                        }
-                        TxLogOp::ExecuteMany { sql, param_sets } => {
-                            for params in &param_sets {
-                                execute_statement_on_conn(
-                                    conn,
-                                    params.effective_sql(&sql, named_sql),
-                                    params,
-                                    false,
-                                )?;
-                            }
-                        }
-                        TxLogOp::LoadArrow {
-                            table,
-                            source,
-                            columns,
-                            create_if_missing,
-                        } => {
-                            let replay_source = match source {
-                                TxBulkLoadSource::ArrowBatches { schema, batches } => {
-                                    BulkLoadSource::ArrowStream(ArrowFfiInput::from_batches(
-                                        schema,
-                                        (*batches).clone(),
-                                    ))
-                                }
-                                TxBulkLoadSource::ArrowIpc(bytes) => {
-                                    BulkLoadSource::ArrowIpc(bytes)
-                                }
-                                TxBulkLoadSource::Rows {
-                                    columns: cols,
-                                    rows,
-                                } => BulkLoadSource::Rows {
-                                    columns: cols,
-                                    rows,
-                                },
-                            };
-                            let _ = load_arrow_on_conn(
-                                conn,
-                                &table,
-                                replay_source,
-                                columns.as_deref(),
-                                create_if_missing,
-                                false,
-                                cancel_flag,
-                            )?;
-                        }
-                    }
-                }
-                Ok(())
+                replay_tx_ops(conn, replay_ops, cancel_flag)
             });
         self.writer.touch_last_used(Instant::now());
         res
@@ -1769,6 +1751,396 @@ impl DuckDBInner {
 impl Drop for DuckDBInner {
     fn drop(&mut self) {
         self.close_all();
+    }
+}
+
+fn replay_tx_ops(
+    conn: &mut Connection,
+    replay_ops: Vec<(TxLogOp, Option<Arc<str>>)>,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<(), DuckDBClientError> {
+    conn.execute_batch("ROLLBACK; BEGIN TRANSACTION")
+        .map_err(DuckDBClientError::from_duckdb)?;
+    for (op, named_sql) in replay_ops {
+        let named_sql = named_sql.as_deref().unwrap_or_default();
+        match op {
+            TxLogOp::Execute { sql, params } => {
+                execute_statement_on_conn(
+                    conn,
+                    params.effective_sql(&sql, named_sql),
+                    &params,
+                    false,
+                )?;
+            }
+            TxLogOp::ExecuteMany { sql, param_sets } => {
+                for params in &param_sets {
+                    execute_statement_on_conn(
+                        conn,
+                        params.effective_sql(&sql, named_sql),
+                        params,
+                        false,
+                    )?;
+                }
+            }
+            TxLogOp::LoadArrow {
+                table,
+                source,
+                columns,
+                create_if_missing,
+            } => {
+                let replay_source = match source {
+                    TxBulkLoadSource::ArrowBatches { schema, batches } => {
+                        BulkLoadSource::ArrowStream(ArrowFfiInput::from_batches(
+                            schema,
+                            (*batches).clone(),
+                        ))
+                    }
+                    TxBulkLoadSource::ArrowIpc(bytes) => BulkLoadSource::ArrowIpc(bytes),
+                    TxBulkLoadSource::Rows {
+                        columns: cols,
+                        rows,
+                    } => BulkLoadSource::Rows {
+                        columns: cols,
+                        rows,
+                    },
+                };
+                let _ = load_arrow_on_conn(
+                    conn,
+                    &table,
+                    replay_source,
+                    columns.as_deref(),
+                    create_if_missing,
+                    false,
+                    cancel_flag,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Per-lease pinned DuckDB transaction holding a dedicated cloned connection and `TxJournal`.
+pub(crate) struct PinnedDuckTx {
+    conn: Connection,
+    journal: TxJournal,
+    inner: Arc<DuckDBInner>,
+    observed_epoch: u64,
+    active: bool,
+    interrupt_handle: Arc<InterruptHandle>,
+}
+
+impl PinnedDuckTx {
+    fn begin(
+        inner: Arc<DuckDBInner>,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<Self, DuckDBClientError> {
+        inner.ensure_open()?;
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(DuckDBClientError::QueryTimeout(
+                "DuckDB query cancelled before execution".to_string(),
+            ));
+        }
+        let conn = inner.clone_pinned_connection()?;
+        let interrupt_handle = conn.interrupt_handle();
+        let observed_epoch = inner.schema_epoch.load(Ordering::Acquire);
+        conn.execute_batch("BEGIN TRANSACTION")
+            .map_err(DuckDBClientError::from_duckdb)?;
+        Ok(Self {
+            conn,
+            journal: TxJournal::default(),
+            inner,
+            observed_epoch,
+            active: true,
+            interrupt_handle,
+        })
+    }
+
+    pub(crate) fn interrupt_handle(&self) -> Arc<InterruptHandle> {
+        Arc::clone(&self.interrupt_handle)
+    }
+
+    fn sync_statement_cache(&mut self) {
+        let epoch = self.inner.schema_epoch.load(Ordering::Acquire);
+        if epoch != self.observed_epoch {
+            self.conn.flush_prepared_statement_cache();
+            self.observed_epoch = epoch;
+        }
+    }
+
+    fn ensure_active(&self) -> Result<(), DuckDBClientError> {
+        self.inner.ensure_open()?;
+        if !self.active {
+            return Err(DuckDBClientError::Transaction(
+                "No active pinned transaction".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn execute_sql(
+        &mut self,
+        sql: String,
+        params: BoundParams,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<i64, DuckDBClientError> {
+        self.ensure_active()?;
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(DuckDBClientError::QueryTimeout(
+                "DuckDB query cancelled before execution".to_string(),
+            ));
+        }
+        let facts = self.inner.checked_statement_facts(&sql)?;
+        if facts.maybe_tx_control {
+            let trimmed = sql.trim().trim_end_matches(';').trim();
+            let trimmed_upper = trimmed.to_ascii_uppercase();
+            if trimmed_upper == "BEGIN"
+                || trimmed_upper == "BEGIN TRANSACTION"
+                || trimmed_upper == "START TRANSACTION"
+            {
+                return Err(DuckDBClientError::Transaction(
+                    "Cannot start a transaction within an active transaction".to_string(),
+                ));
+            }
+            if trimmed_upper.starts_with("SAVEPOINT ") {
+                let sp_name = trimmed["SAVEPOINT ".len()..].trim();
+                self.savepoint(sp_name)?;
+                return Ok(0);
+            }
+            if trimmed_upper.starts_with("ROLLBACK TO ") {
+                let after_to = trimmed["ROLLBACK TO ".len()..].trim();
+                let sp_name = if after_to.to_ascii_uppercase().starts_with("SAVEPOINT ") {
+                    after_to["SAVEPOINT ".len()..].trim()
+                } else {
+                    after_to
+                };
+                self.rollback_to_savepoint(sp_name, cancel_flag)?;
+                return Ok(0);
+            }
+            if trimmed_upper.starts_with("RELEASE ") {
+                let after_rel = trimmed["RELEASE ".len()..].trim();
+                let sp_name = if after_rel.to_ascii_uppercase().starts_with("SAVEPOINT ") {
+                    after_rel["SAVEPOINT ".len()..].trim()
+                } else {
+                    after_rel
+                };
+                self.release_savepoint(sp_name)?;
+                return Ok(0);
+            }
+        }
+        self.sync_statement_cache();
+        let use_cache = self.inner.statement_cache_size > 0 && facts.cacheable;
+        let changed = execute_statement_on_conn(
+            &mut self.conn,
+            params.effective_sql(&sql, &facts.named_sql),
+            &params,
+            use_cache,
+        )?;
+        if facts.invalidates_schema {
+            self.inner.schema_epoch.fetch_add(1, Ordering::Release);
+        }
+        if facts.mutating || !facts.read_only {
+            self.journal.ops.push(TxLogOp::Execute { sql, params });
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn query_sql(
+        &mut self,
+        sql: String,
+        params: BoundParams,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<QueryResultSet, DuckDBClientError> {
+        self.ensure_active()?;
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(DuckDBClientError::QueryTimeout(
+                "DuckDB query cancelled before execution".to_string(),
+            ));
+        }
+        let facts = self.inner.checked_statement_facts(&sql)?;
+        self.sync_statement_cache();
+        let use_cache = self.inner.statement_cache_size > 0 && facts.cacheable;
+        let res = query_rows_on_conn(
+            &mut self.conn,
+            params.effective_sql(&sql, &facts.named_sql),
+            &params,
+            cancel_flag,
+            use_cache,
+        )?;
+        if facts.invalidates_schema {
+            self.inner.schema_epoch.fetch_add(1, Ordering::Release);
+        }
+        if facts.mutating || !facts.read_only {
+            self.journal.ops.push(TxLogOp::Execute { sql, params });
+        }
+        Ok(res)
+    }
+
+    pub(crate) fn query_arrow_payload(
+        &mut self,
+        sql: String,
+        params: BoundParams,
+        batch_size: usize,
+        threshold_rows: usize,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<ArrowResultPayload, DuckDBClientError> {
+        self.ensure_active()?;
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(DuckDBClientError::QueryTimeout(
+                "DuckDB query cancelled before execution".to_string(),
+            ));
+        }
+        let facts = self.inner.checked_statement_facts(&sql)?;
+        self.sync_statement_cache();
+        let use_cache = self.inner.statement_cache_size > 0 && facts.cacheable;
+        let res = query_arrow_payload_on_conn(
+            &mut self.conn,
+            params.effective_sql(&sql, &facts.named_sql),
+            &params,
+            batch_size,
+            threshold_rows,
+            cancel_flag,
+            use_cache,
+        )?;
+        if facts.invalidates_schema {
+            self.inner.schema_epoch.fetch_add(1, Ordering::Release);
+        }
+        if facts.mutating || !facts.read_only {
+            self.journal.ops.push(TxLogOp::Execute { sql, params });
+        }
+        Ok(res)
+    }
+
+    pub(crate) fn savepoint(&mut self, name: &str) -> Result<(), DuckDBClientError> {
+        self.ensure_active()?;
+        validate_sql_identifier(name, "savepoint")?;
+        let clean = name.trim().to_string();
+        let op_idx = self.journal.ops.len();
+        self.journal.savepoints.push((clean, op_idx));
+        Ok(())
+    }
+
+    pub(crate) fn release_savepoint(&mut self, name: &str) -> Result<(), DuckDBClientError> {
+        self.ensure_active()?;
+        validate_sql_identifier(name, "savepoint")?;
+        let clean = name.trim();
+        let Some(pos) = self
+            .journal
+            .savepoints
+            .iter()
+            .rposition(|(sp_name, _)| sp_name == clean)
+        else {
+            return Err(DuckDBClientError::Programming(format!(
+                "Savepoint {clean:?} does not exist"
+            )));
+        };
+        self.journal.savepoints.truncate(pos);
+        Ok(())
+    }
+
+    pub(crate) fn rollback_to_savepoint(
+        &mut self,
+        name: &str,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<(), DuckDBClientError> {
+        self.ensure_active()?;
+        validate_sql_identifier(name, "savepoint")?;
+        let clean = name.trim();
+        let Some(pos) = self
+            .journal
+            .savepoints
+            .iter()
+            .rposition(|(sp_name, _)| sp_name == clean)
+        else {
+            return Err(DuckDBClientError::Programming(format!(
+                "Savepoint {clean:?} does not exist"
+            )));
+        };
+        let target_op_len = self.journal.savepoints[pos].1;
+        self.journal.savepoints.truncate(pos + 1);
+        self.journal.ops.truncate(target_op_len);
+        let replay_ops: Vec<(TxLogOp, Option<Arc<str>>)> = self
+            .journal
+            .ops
+            .iter()
+            .cloned()
+            .map(|op| {
+                let named_sql = match &op {
+                    TxLogOp::Execute { sql, .. } | TxLogOp::ExecuteMany { sql, .. } => {
+                        Some(self.inner.statement_facts(sql).named_sql)
+                    }
+                    TxLogOp::LoadArrow { .. } => None,
+                };
+                (op, named_sql)
+            })
+            .collect();
+        let res = replay_tx_ops(&mut self.conn, replay_ops, cancel_flag);
+        self.inner.schema_epoch.fetch_add(1, Ordering::Release);
+        res
+    }
+
+    pub(crate) fn commit(mut self, cancel_flag: &Arc<AtomicBool>) -> Result<(), DuckDBClientError> {
+        if !self.active {
+            return Ok(());
+        }
+        if cancel_flag.load(Ordering::Acquire) {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.active = false;
+            self.journal.ops.clear();
+            self.journal.savepoints.clear();
+            self.inner.schema_epoch.fetch_add(1, Ordering::Release);
+            return Err(DuckDBClientError::QueryTimeout(
+                "DuckDB query cancelled before execution".to_string(),
+            ));
+        }
+        let res = self
+            .conn
+            .execute_batch("COMMIT")
+            .map_err(DuckDBClientError::from_duckdb);
+        if res.is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+        self.active = false;
+        self.journal.ops.clear();
+        self.journal.savepoints.clear();
+        self.inner.schema_epoch.fetch_add(1, Ordering::Release);
+        self.inner.evict_idle_readers_at(Instant::now());
+        res
+    }
+
+    pub(crate) fn rollback(mut self) -> Result<(), DuckDBClientError> {
+        if !self.active {
+            return Ok(());
+        }
+        let res = self
+            .conn
+            .execute_batch("ROLLBACK")
+            .map_err(DuckDBClientError::from_duckdb);
+        self.active = false;
+        self.journal.ops.clear();
+        self.journal.savepoints.clear();
+        self.inner.schema_epoch.fetch_add(1, Ordering::Release);
+        self.inner.evict_idle_readers_at(Instant::now());
+        match res {
+            Ok(()) => Ok(()),
+            Err(err)
+                if err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("no transaction is active") =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+impl Drop for PinnedDuckTx {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.active = false;
+        }
     }
 }
 

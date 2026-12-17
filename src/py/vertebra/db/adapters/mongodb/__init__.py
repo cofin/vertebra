@@ -5,6 +5,14 @@ from typing import TYPE_CHECKING
 from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
+    from vertebra.db.adapters.mongodb.change_stream import (
+        AsyncMongoDBChangeStreamSource,
+        MemoryMongoDBCheckpointStore,
+        MongoDBChangeConfig,
+        MongoDBCheckpoint,
+        MongoDBCheckpointStore,
+        SyncMongoDBChangeStreamSource,
+    )
     from vertebra.db.adapters.mongodb.config import (
         MongoDBConfig,
         is_documentdb_host,
@@ -22,10 +30,16 @@ if TYPE_CHECKING:
     from vertebra.db.adapters.mongodb.queue import AsyncMongoDBQueueStore, SyncMongoDBQueueStore
 
 __all__ = (
+    "AsyncMongoDBChangeStreamSource",
     "AsyncMongoDBDriver",
     "AsyncMongoDBPipeline",
     "AsyncMongoDBQueueStore",
+    "MemoryMongoDBCheckpointStore",
+    "MongoDBChangeConfig",
+    "MongoDBCheckpoint",
+    "MongoDBCheckpointStore",
     "MongoDBConfig",
+    "SyncMongoDBChangeStreamSource",
     "SyncMongoDBDriver",
     "SyncMongoDBPipeline",
     "SyncMongoDBQueueStore",
@@ -39,6 +53,7 @@ __all__ = (
 )
 
 __lazy_modules__ = [
+    "vertebra.db.adapters.mongodb.change_stream",
     "vertebra.db.adapters.mongodb.config",
     "vertebra.db.adapters.mongodb.core",
     "vertebra.db.adapters.mongodb.driver",
@@ -47,10 +62,16 @@ __lazy_modules__ = [
 ]
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
+    "AsyncMongoDBChangeStreamSource": ("vertebra.db.adapters.mongodb.change_stream", "AsyncMongoDBChangeStreamSource"),
     "AsyncMongoDBDriver": ("vertebra.db.adapters.mongodb.driver", "AsyncMongoDBDriver"),
     "AsyncMongoDBPipeline": ("vertebra.db.adapters.mongodb.pipeline", "AsyncMongoDBPipeline"),
     "AsyncMongoDBQueueStore": ("vertebra.db.adapters.mongodb.queue", "AsyncMongoDBQueueStore"),
+    "MemoryMongoDBCheckpointStore": ("vertebra.db.adapters.mongodb.change_stream", "MemoryMongoDBCheckpointStore"),
+    "MongoDBChangeConfig": ("vertebra.db.adapters.mongodb.change_stream", "MongoDBChangeConfig"),
+    "MongoDBCheckpoint": ("vertebra.db.adapters.mongodb.change_stream", "MongoDBCheckpoint"),
+    "MongoDBCheckpointStore": ("vertebra.db.adapters.mongodb.change_stream", "MongoDBCheckpointStore"),
     "MongoDBConfig": ("vertebra.db.adapters.mongodb.config", "MongoDBConfig"),
+    "SyncMongoDBChangeStreamSource": ("vertebra.db.adapters.mongodb.change_stream", "SyncMongoDBChangeStreamSource"),
     "SyncMongoDBDriver": ("vertebra.db.adapters.mongodb.driver", "SyncMongoDBDriver"),
     "SyncMongoDBPipeline": ("vertebra.db.adapters.mongodb.pipeline", "SyncMongoDBPipeline"),
     "SyncMongoDBQueueStore": ("vertebra.db.adapters.mongodb.queue", "SyncMongoDBQueueStore"),

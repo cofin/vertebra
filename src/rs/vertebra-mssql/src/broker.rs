@@ -3,9 +3,12 @@
 //! Coordinates cross-worker connection slot leases (`ShmLeaseTable`) and caches `@P1`-rewritten
 //! SQL plans in `ShmStatementCache` under [`DIALECT_TAG_MSSQL`] (`5`).
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 pub use vertebra_core::broker::DIALECT_TAG_MSSQL;
 use vertebra_core::broker::{
     LeaseGrant, LeaseTableStats, ShmLeaseTable, ShmStatementCache, StatementCacheStats,
@@ -13,6 +16,7 @@ use vertebra_core::broker::{
 use vertebra_core::dbrpc::DbRpcOp;
 use vertebra_core::shm::ShmRegion;
 use vertebra_core::text::classify_mssql_statement;
+use vertebra_db::Connection;
 use vertebra_db::py_async::block_on_db;
 use vertebra_db::py_broker::BrokerPoolRegistry;
 use vertebra_db::{
@@ -20,11 +24,238 @@ use vertebra_db::{
     decode_dbrpc_request_frame, encode_dbrpc_response_frame, rewrite_mssql_placeholders,
 };
 
-use crate::client::MssqlClient;
-use crate::codecs::{MssqlCellValue, format_numeric};
+use crate::codecs::{MssqlCellValue, MssqlQueryResult, format_numeric};
 use crate::config::MssqlClientConfig;
-use crate::errors::MssqlError;
+use crate::errors::{MssqlError, MssqlErrorKind};
 use crate::params::MssqlParam;
+use crate::transport::{MssqlCancelHandle, MssqlSession, validate_savepoint_identifier};
+
+struct MssqlBrokerPool {
+    config: MssqlClientConfig,
+    idle: AsyncMutex<VecDeque<MssqlSession>>,
+    permits: Arc<Semaphore>,
+    closed: AtomicBool,
+    next_cancel_id: AtomicU64,
+    active_cancels: StdMutex<HashMap<u64, MssqlCancelHandle>>,
+}
+
+struct PooledMssqlGuard {
+    pool: Arc<MssqlBrokerPool>,
+    session: Option<MssqlSession>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl PooledMssqlGuard {
+    fn session_mut(&mut self) -> &mut MssqlSession {
+        self.session
+            .as_mut()
+            .expect("PooledMssqlGuard session already released")
+    }
+
+    fn is_broken(&self) -> bool {
+        self.session.as_ref().is_none_or(Connection::is_broken)
+    }
+
+    async fn release(mut self) {
+        let sess = self.session.take();
+        let permit = self.permit.take();
+        if let Some(sess) = sess {
+            self.pool.release_session(sess).await;
+        }
+        drop(permit);
+    }
+}
+
+impl MssqlBrokerPool {
+    fn new(config: MssqlClientConfig) -> Self {
+        let max_size = usize::try_from(config.pool_size.max(1)).unwrap_or(1);
+        Self {
+            config,
+            idle: AsyncMutex::new(VecDeque::with_capacity(max_size)),
+            permits: Arc::new(Semaphore::new(max_size)),
+            closed: AtomicBool::new(false),
+            next_cancel_id: AtomicU64::new(1),
+            active_cancels: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    async fn acquire_session(self: &Arc<Self>) -> Result<PooledMssqlGuard, MssqlError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(MssqlError::config("MSSQL broker pool is closed"));
+        }
+        let permit = match tokio::time::timeout(
+            self.config.connect_timeout,
+            Arc::clone(&self.permits).acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => return Err(MssqlError::config("MSSQL broker pool is closed")),
+            Err(_) => {
+                return Err(MssqlError::pool_exhausted(
+                    "timed out waiting for available MSSQL broker session",
+                ));
+            }
+        };
+        if self.closed.load(Ordering::Acquire) {
+            drop(permit);
+            return Err(MssqlError::config("MSSQL broker pool is closed"));
+        }
+        let mut stale_sessions = Vec::new();
+        let mut reused = None;
+        {
+            let mut idle = self.idle.lock().await;
+            while let Some(sess) = idle.pop_front() {
+                if sess.is_broken() || sess.in_transaction() {
+                    stale_sessions.push(sess);
+                } else {
+                    reused = Some(sess);
+                    break;
+                }
+            }
+        }
+        for stale in stale_sessions {
+            let _ = stale.close().await;
+        }
+        let sess = match reused {
+            Some(sess) => sess,
+            None => match MssqlSession::connect(&self.config).await {
+                Ok(sess) => sess,
+                Err(err) => {
+                    drop(permit);
+                    return Err(err);
+                }
+            },
+        };
+        Ok(PooledMssqlGuard {
+            pool: Arc::clone(self),
+            session: Some(sess),
+            permit: Some(permit),
+        })
+    }
+
+    async fn release_session(&self, sess: MssqlSession) {
+        if !sess.is_broken() && !sess.in_transaction() && !self.closed.load(Ordering::Acquire) {
+            let mut idle = self.idle.lock().await;
+            if !self.closed.load(Ordering::Acquire) {
+                idle.push_back(sess);
+                return;
+            }
+        }
+        let _ = sess.close().await;
+    }
+
+    fn next_cancel_token(&self) -> u64 {
+        self.next_cancel_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn register_unpinned_cancel(&self, handle: MssqlCancelHandle) -> u64 {
+        let token = self.next_cancel_token();
+        let mut guard = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(token, handle);
+        token
+    }
+
+    fn unregister_unpinned_cancel(&self, token: u64) {
+        let mut guard = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&token);
+    }
+
+    fn cancel_unpinned(&self) {
+        let handles: Vec<MssqlCancelHandle> = {
+            let guard = self
+                .active_cancels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.values().cloned().collect()
+        };
+        for handle in handles {
+            handle.trigger_now();
+        }
+    }
+
+    fn mark_closing(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.permits.close();
+    }
+
+    async fn close(&self) {
+        self.mark_closing();
+        {
+            let mut guard = self
+                .active_cancels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clear();
+        }
+        let drained: Vec<MssqlSession> = {
+            let mut idle = self.idle.lock().await;
+            idle.drain(..).collect()
+        };
+        for sess in drained {
+            let _ = sess.close().await;
+        }
+    }
+}
+
+type PinnedMssqlSession = Arc<AsyncMutex<Option<(u64, PooledMssqlGuard)>>>;
+
+#[derive(Clone, Copy)]
+struct LeaseTarget {
+    pool_id: u64,
+    slot: u32,
+    generation: u64,
+}
+
+enum PinnedOpControl {
+    Keep,
+    Take,
+}
+
+enum PinnedMssqlOp {
+    Commit,
+    Rollback,
+    Savepoint(String),
+    RollbackToSavepoint(String),
+}
+
+struct PinnedActionSpec {
+    op_name: &'static str,
+    allow_missing_or_unleased: bool,
+    control: PinnedOpControl,
+    op: PinnedMssqlOp,
+}
+
+#[derive(Default)]
+struct PinnedSlotState {
+    high_water_gen: u64,
+    begin_seq: u64,
+    entry: Option<PinnedMssqlSession>,
+    active_cancel: Option<(u64, u64, MssqlCancelHandle)>,
+}
+
+enum PinnedActionLookup {
+    Missing {
+        allow: bool,
+    },
+    Active {
+        pinned_sess: Option<PinnedMssqlSession>,
+        evicted: Option<PinnedMssqlSession>,
+        newer_evicted: bool,
+    },
+    Stale,
+}
+
+enum MssqlExecOutcome {
+    Rows(MssqlQueryResult),
+    Count(u64),
+}
 
 /// Shared-memory broker backend managing MSSQL connection leases, `@P1` statement plans, and
 /// broker-hosted TDS connection pools.
@@ -32,7 +263,8 @@ use crate::params::MssqlParam;
 pub struct MssqlBrokerBackend {
     lease_table: Option<Arc<ShmLeaseTable>>,
     stmt_cache: Option<Arc<ShmStatementCache>>,
-    pools: Arc<BrokerPoolRegistry<MssqlClient>>,
+    pools: Arc<BrokerPoolRegistry<MssqlBrokerPool>>,
+    pinned: Arc<StdMutex<HashMap<(u64, u32), PinnedSlotState>>>,
 }
 
 impl MssqlBrokerBackend {
@@ -55,6 +287,7 @@ impl MssqlBrokerBackend {
             lease_table: Some(Arc::new(table)),
             stmt_cache: cache,
             pools: Arc::new(BrokerPoolRegistry::new()),
+            pinned: Arc::new(StdMutex::new(HashMap::new())),
         })
     }
 
@@ -66,6 +299,7 @@ impl MssqlBrokerBackend {
             lease_table: None,
             stmt_cache: None,
             pools: Arc::new(BrokerPoolRegistry::new()),
+            pinned: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -157,6 +391,535 @@ impl MssqlBrokerBackend {
     pub const fn dialect(&self) -> &'static str {
         "mssql"
     }
+
+    fn stale_generation_err() -> MssqlError {
+        MssqlError::config("stale lease generation for active pinned transaction")
+    }
+
+    fn encode_stale_generation_err(req_id: u64) -> Vec<u8> {
+        encode_mssql_err(req_id, &Self::stale_generation_err())
+    }
+
+    fn has_pool(&self, pool_id: u64) -> bool {
+        self.pools.get(pool_id).is_some()
+    }
+
+    fn begin_pinned_slot(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+    ) -> Result<(u64, Option<PinnedMssqlSession>), ()> {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard.entry((pool_id, lease_slot)).or_default();
+        if lease_generation < state.high_water_gen {
+            return Err(());
+        }
+        state.high_water_gen = lease_generation;
+        state.begin_seq = state.begin_seq.wrapping_add(1);
+        Ok((state.begin_seq, state.entry.take()))
+    }
+
+    fn inspect_pinned_for_execute(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+    ) -> Result<Option<(u64, PinnedMssqlSession)>, ()> {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = guard.get_mut(&(pool_id, lease_slot)) else {
+            return Ok(None);
+        };
+        if lease_generation < state.high_water_gen {
+            return Err(());
+        }
+        if let Some(entry) = state.entry.as_ref() {
+            return Ok(Some((state.begin_seq, Arc::clone(entry))));
+        }
+        if lease_generation > state.high_water_gen {
+            state.high_water_gen = lease_generation;
+            state.begin_seq = state.begin_seq.wrapping_add(1);
+        }
+        Ok(None)
+    }
+
+    fn clear_stale_pinned_after_eviction(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        new_gen: u64,
+        target: &PinnedMssqlSession,
+    ) {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.get_mut(&(pool_id, lease_slot)) {
+            state.high_water_gen = state.high_water_gen.max(new_gen);
+            state.begin_seq = state.begin_seq.wrapping_add(1);
+            if state
+                .entry
+                .as_ref()
+                .is_some_and(|existing| Arc::ptr_eq(existing, target))
+            {
+                state.entry = None;
+            }
+        }
+    }
+
+    fn clear_broken_pinned(&self, pool_id: u64, lease_slot: u32, target: &PinnedMssqlSession) {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.get_mut(&(pool_id, lease_slot))
+            && state
+                .entry
+                .as_ref()
+                .is_some_and(|existing| Arc::ptr_eq(existing, target))
+        {
+            state.entry = None;
+        }
+    }
+
+    fn resolve_drained_execute(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+    ) -> Result<(), MssqlError> {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.get_mut(&(pool_id, lease_slot)) {
+            if lease_generation < state.high_water_gen {
+                return Err(Self::stale_generation_err());
+            }
+            if lease_generation > state.high_water_gen {
+                state.high_water_gen = lease_generation;
+                state.begin_seq = state.begin_seq.wrapping_add(1);
+                return Ok(());
+            }
+        }
+        Err(MssqlError::config(
+            "pinned transaction was closed or superseded",
+        ))
+    }
+
+    fn register_slot_cancel(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        token: u64,
+        lease_generation: u64,
+        handle: MssqlCancelHandle,
+    ) {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard.entry((pool_id, lease_slot)).or_default();
+        if lease_generation >= state.high_water_gen {
+            state.high_water_gen = lease_generation;
+            state.active_cancel = Some((token, lease_generation, handle));
+        }
+    }
+
+    fn unregister_slot_cancel(&self, pool_id: u64, lease_slot: u32, token: u64) {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.get_mut(&(pool_id, lease_slot))
+            && state
+                .active_cancel
+                .as_ref()
+                .is_some_and(|(active_token, _, _)| *active_token == token)
+        {
+            state.active_cancel = None;
+        }
+    }
+
+    fn cancel_slot(&self, pool_id: u64, lease_slot: u32, lease_generation: u64) -> Result<(), ()> {
+        let handle = {
+            let guard = self
+                .pinned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(state) = guard.get(&(pool_id, lease_slot)) else {
+                return Ok(());
+            };
+            if lease_generation < state.high_water_gen {
+                return Err(());
+            }
+            state
+                .active_cancel
+                .as_ref()
+                .filter(|(_, active_gen, _)| *active_gen <= lease_generation)
+                .map(|(_, _, handle)| handle.clone())
+        };
+        if let Some(handle) = handle {
+            handle.trigger_now();
+        }
+        Ok(())
+    }
+
+    fn take_pinned_if_same(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        target: &PinnedMssqlSession,
+    ) -> Option<PinnedMssqlSession> {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard.get_mut(&(pool_id, lease_slot))?;
+        if state
+            .entry
+            .as_ref()
+            .is_some_and(|existing| Arc::ptr_eq(existing, target))
+        {
+            state.entry.take()
+        } else {
+            None
+        }
+    }
+
+    fn install_pinned_entry(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+        begin_seq: u64,
+        entry: PinnedMssqlSession,
+    ) -> Result<Option<PinnedMssqlSession>, ()> {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = guard.get_mut(&(pool_id, lease_slot)) else {
+            return Err(());
+        };
+        if state.high_water_gen > lease_generation || state.begin_seq != begin_seq {
+            return Err(());
+        }
+        Ok(state.entry.replace(entry))
+    }
+
+    fn drain_pool_pinned(&self, pool_id: u64) -> Vec<PinnedMssqlSession> {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let keys: Vec<(u64, u32)> = guard
+            .keys()
+            .copied()
+            .filter(|(pid, _)| *pid == pool_id)
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| guard.remove(&k).and_then(|state| state.entry))
+            .collect()
+    }
+
+    async fn rollback_and_release(mut guard: PooledMssqlGuard) -> Result<(), MssqlError> {
+        let rb_res = if !guard.is_broken() && guard.session_mut().in_transaction() {
+            guard.session_mut().rollback_transaction().await
+        } else {
+            Ok(())
+        };
+        guard.release().await;
+        rb_res
+    }
+
+    async fn release_pinned_entry(entry: Option<PinnedMssqlSession>) -> Result<(), MssqlError> {
+        if let Some(pinned_sess) = entry {
+            let mut guard = pinned_sess.lock().await;
+            if let Some((_, pooled)) = guard.take() {
+                drop(guard);
+                return Self::rollback_and_release(pooled).await;
+            }
+        }
+        Ok(())
+    }
+
+    fn lookup_pinned_action(
+        &self,
+        target: &LeaseTarget,
+        allow_missing_or_unleased: bool,
+        control: &PinnedOpControl,
+    ) -> PinnedActionLookup {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = guard.get_mut(&(target.pool_id, target.slot)) else {
+            return PinnedActionLookup::Missing {
+                allow: allow_missing_or_unleased,
+            };
+        };
+        if state.high_water_gen > 0 && target.generation == 0 && allow_missing_or_unleased {
+            return PinnedActionLookup::Missing { allow: true };
+        }
+        if target.generation < state.high_water_gen {
+            return PinnedActionLookup::Stale;
+        }
+        if state.entry.is_none() {
+            if allow_missing_or_unleased {
+                if target.generation >= state.high_water_gen && target.generation > 0 {
+                    state.high_water_gen = target.generation;
+                    state.begin_seq = state.begin_seq.wrapping_add(1);
+                }
+                return PinnedActionLookup::Missing { allow: true };
+            }
+            return PinnedActionLookup::Missing { allow: false };
+        }
+        if target.generation > state.high_water_gen && state.high_water_gen > 0 {
+            state.high_water_gen = target.generation;
+            state.begin_seq = state.begin_seq.wrapping_add(1);
+            let evicted = state.entry.take();
+            return PinnedActionLookup::Active {
+                pinned_sess: None,
+                evicted,
+                newer_evicted: true,
+            };
+        }
+        let pinned_sess = match control {
+            PinnedOpControl::Keep => state.entry.as_ref().map(Arc::clone),
+            PinnedOpControl::Take => state.entry.take(),
+        };
+        PinnedActionLookup::Active {
+            pinned_sess,
+            evicted: None,
+            newer_evicted: false,
+        }
+    }
+
+    async fn run_pinned_action(
+        &self,
+        pool: &MssqlBrokerPool,
+        target: LeaseTarget,
+        spec: PinnedActionSpec,
+    ) -> Result<(), MssqlError> {
+        let PinnedActionSpec {
+            op_name,
+            allow_missing_or_unleased,
+            control,
+            op,
+        } = spec;
+        let lookup = self.lookup_pinned_action(&target, allow_missing_or_unleased, &control);
+        match lookup {
+            PinnedActionLookup::Missing { allow: true } => Ok(()),
+            PinnedActionLookup::Missing { allow: false } => Err(MssqlError::config(format!(
+                "cannot {op_name}: no transaction is in progress"
+            ))),
+            PinnedActionLookup::Stale => Err(Self::stale_generation_err()),
+            PinnedActionLookup::Active {
+                evicted: Some(evicted),
+                newer_evicted: true,
+                ..
+            } => {
+                Self::release_pinned_entry(Some(evicted)).await?;
+                if allow_missing_or_unleased {
+                    Ok(())
+                } else {
+                    Err(MssqlError::config(format!(
+                        "cannot {op_name}: no transaction is in progress for lease generation"
+                    )))
+                }
+            }
+            PinnedActionLookup::Active {
+                pinned_sess: None, ..
+            } => {
+                if allow_missing_or_unleased {
+                    Ok(())
+                } else {
+                    Err(MssqlError::config(format!(
+                        "cannot {op_name}: no transaction is in progress"
+                    )))
+                }
+            }
+            PinnedActionLookup::Active {
+                pinned_sess: Some(pinned_sess),
+                ..
+            } => {
+                let mut guard = pinned_sess.lock().await;
+                let Some(pinned_gen) = guard.as_ref().map(|(g, _)| *g) else {
+                    return if allow_missing_or_unleased {
+                        Ok(())
+                    } else {
+                        Err(MssqlError::config(format!(
+                            "cannot {op_name}: no transaction is in progress"
+                        )))
+                    };
+                };
+                if target.generation < pinned_gen {
+                    return Err(Self::stale_generation_err());
+                }
+                match control {
+                    PinnedOpControl::Keep => {
+                        let out = if let Some((_, pooled)) = guard.as_mut() {
+                            let sess = pooled.session_mut();
+                            let _cancel = ActiveCancelGuard::arm_for_target(
+                                self,
+                                pool,
+                                target,
+                                sess.mssql_cancel_handle(),
+                            );
+                            Self::apply_pinned_op(sess, &op).await
+                        } else {
+                            Ok(())
+                        };
+                        let is_broken = guard.as_ref().is_some_and(|(_, p)| p.is_broken());
+                        if is_broken && let Some((_, broken_pooled)) = guard.take() {
+                            drop(guard);
+                            self.clear_broken_pinned(target.pool_id, target.slot, &pinned_sess);
+                            broken_pooled.release().await;
+                        }
+                        out
+                    }
+                    PinnedOpControl::Take => {
+                        if let Some((_, mut pooled)) = guard.take() {
+                            drop(guard);
+                            let out = if pooled.is_broken() {
+                                match op {
+                                    PinnedMssqlOp::Rollback => Ok(()),
+                                    _ => Err(MssqlError::new(
+                                        MssqlErrorKind::ConnectionFailure,
+                                        "cannot COMMIT: pinned MSSQL session is broken",
+                                        Some("08001"),
+                                        None,
+                                        true,
+                                    )),
+                                }
+                            } else {
+                                let sess = pooled.session_mut();
+                                let _cancel = ActiveCancelGuard::arm_for_target(
+                                    self,
+                                    pool,
+                                    target,
+                                    sess.mssql_cancel_handle(),
+                                );
+                                Self::apply_pinned_op(sess, &op).await
+                            };
+                            pooled.release().await;
+                            out
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn apply_pinned_op(
+        sess: &mut MssqlSession,
+        op: &PinnedMssqlOp,
+    ) -> Result<(), MssqlError> {
+        match op {
+            PinnedMssqlOp::Commit => sess.commit_transaction().await,
+            PinnedMssqlOp::Rollback => sess.rollback_transaction().await,
+            PinnedMssqlOp::Savepoint(sp) => sess.save_transaction(sp).await,
+            PinnedMssqlOp::RollbackToSavepoint(sp) => sess.rollback_to_savepoint(sp).await,
+        }
+    }
+}
+
+enum CancelGuardTarget<'a> {
+    Pool(&'a MssqlBrokerPool),
+    Slot(&'a MssqlBrokerBackend, u64, u32),
+}
+
+struct ActiveCancelGuard<'a> {
+    target: CancelGuardTarget<'a>,
+    token: u64,
+}
+
+impl<'a> ActiveCancelGuard<'a> {
+    fn arm_pool(pool: &'a MssqlBrokerPool, handle: MssqlCancelHandle) -> Self {
+        let token = pool.register_unpinned_cancel(handle);
+        Self {
+            target: CancelGuardTarget::Pool(pool),
+            token,
+        }
+    }
+
+    fn arm_slot(
+        backend: &'a MssqlBrokerBackend,
+        pool: &MssqlBrokerPool,
+        pool_id: u64,
+        lease_slot: u32,
+        lease_generation: u64,
+        handle: MssqlCancelHandle,
+    ) -> Self {
+        let token = pool.next_cancel_token();
+        backend.register_slot_cancel(pool_id, lease_slot, token, lease_generation, handle);
+        Self {
+            target: CancelGuardTarget::Slot(backend, pool_id, lease_slot),
+            token,
+        }
+    }
+
+    fn arm_for_target(
+        backend: &'a MssqlBrokerBackend,
+        pool: &'a MssqlBrokerPool,
+        target: LeaseTarget,
+        handle: MssqlCancelHandle,
+    ) -> Self {
+        if target.generation > 0 {
+            Self::arm_slot(
+                backend,
+                pool,
+                target.pool_id,
+                target.slot,
+                target.generation,
+                handle,
+            )
+        } else {
+            Self::arm_pool(pool, handle)
+        }
+    }
+}
+
+impl Drop for ActiveCancelGuard<'_> {
+    fn drop(&mut self) {
+        match self.target {
+            CancelGuardTarget::Pool(pool) => pool.unregister_unpinned_cancel(self.token),
+            CancelGuardTarget::Slot(backend, pool_id, lease_slot) => {
+                backend.unregister_slot_cancel(pool_id, lease_slot, self.token);
+            }
+        }
+    }
+}
+
+async fn run_mssql_exec(
+    backend: &MssqlBrokerBackend,
+    pool: &MssqlBrokerPool,
+    target: LeaseTarget,
+    sess: &mut MssqlSession,
+    sql: &str,
+    params: &[MssqlParam],
+    returns_rows: bool,
+) -> Result<MssqlExecOutcome, MssqlError> {
+    let _cancel =
+        ActiveCancelGuard::arm_for_target(backend, pool, target, sess.mssql_cancel_handle());
+    if returns_rows {
+        sess.execute_query(sql, params)
+            .await
+            .map(MssqlExecOutcome::Rows)
+    } else {
+        sess.execute_dml(sql, params)
+            .await
+            .map(MssqlExecOutcome::Count)
+    }
 }
 
 fn scalar_to_mssql_param(scalar: &DbRpcScalar) -> MssqlParam {
@@ -224,12 +987,13 @@ impl BrokerPoolBackend for MssqlBrokerBackend {
         }
         let mut cfg = MssqlClientConfig::from_dsn(dsn).map_err(|e| e.to_string())?;
         cfg.pool_size = max_size;
-        let client = Arc::new(MssqlClient::new(cfg).map_err(|e| e.to_string())?);
-        Ok(self.pools.register(client))
+        cfg.validate().map_err(|e| e.to_string())?;
+        let pool = Arc::new(MssqlBrokerPool::new(cfg));
+        Ok(self.pools.register(pool))
     }
 
     fn execute(&self, pool_id: u64, frame: &[u8]) -> Result<Vec<u8>, String> {
-        let client = self
+        let pool = self
             .pools
             .get(pool_id)
             .ok_or_else(|| format!("unknown pool id {pool_id}"))?;
@@ -237,53 +1001,233 @@ impl BrokerPoolBackend for MssqlBrokerBackend {
         let req = decode_dbrpc_request_frame(frame)?;
         let req_id = req.request_id;
         match req.op {
+            DbRpcOp::Close => {
+                self.close_pool(pool_id);
+                Ok(encode_dbrpc_response_frame(
+                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                ))
+            }
+            DbRpcOp::Cancel => {
+                if req.lease_generation > 0 {
+                    if self
+                        .cancel_slot(pool_id, req.lease_slot, req.lease_generation)
+                        .is_err()
+                    {
+                        return Ok(Self::encode_stale_generation_err(req_id));
+                    }
+                } else {
+                    pool.cancel_unpinned();
+                }
+                Ok(encode_dbrpc_response_frame(
+                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                ))
+            }
             DbRpcOp::Execute => {
                 let raw_sql = req
                     .sql
+                    .as_deref()
                     .ok_or_else(|| "DBRPC Execute frame missing SQL".to_string())?;
+                let (compiled_sql, _) = self.resolve_or_rewrite_sql(raw_sql);
+                let returns_rows = mssql_sql_returns_rows(&compiled_sql);
                 let params: Vec<MssqlParam> =
                     req.params.iter().map(scalar_to_mssql_param).collect();
-                if mssql_sql_returns_rows(&raw_sql) {
-                    match block_on_db(async move { client.query(raw_sql, params).await }) {
-                        Ok(res) => {
-                            let cols = res.columns.into_iter().map(|c| c.name).collect();
-                            let rows = res
-                                .rows
-                                .iter()
-                                .map(|r| r.iter().map(mssql_cell_to_scalar).collect())
-                                .collect();
-                            Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_rows(
-                                req_id,
-                                i64::try_from(res.rows_affected).unwrap_or(i64::MAX),
-                                cols,
-                                rows,
-                            )))
+                let exec_target = LeaseTarget {
+                    pool_id,
+                    slot: req.lease_slot,
+                    generation: req.lease_generation,
+                };
+                let pinned = if req.lease_generation > 0 {
+                    match self.inspect_pinned_for_execute(
+                        pool_id,
+                        req.lease_slot,
+                        req.lease_generation,
+                    ) {
+                        Ok(found) => found,
+                        Err(()) => {
+                            return Ok(Self::encode_stale_generation_err(req_id));
                         }
-                        Err(err) => Ok(encode_mssql_err(req_id, &err)),
                     }
                 } else {
-                    match block_on_db(async move { client.execute(raw_sql, params).await }) {
-                        Ok(affected) => Ok(encode_dbrpc_response_frame(
-                            &DbRpcEncodedResponse::ok_count(
-                                req_id,
-                                i64::try_from(affected).unwrap_or(i64::MAX),
-                                None,
-                            ),
-                        )),
-                        Err(err) => Ok(encode_mssql_err(req_id, &err)),
+                    None
+                };
+                let outcome: Result<MssqlExecOutcome, MssqlError> = block_on_db(async move {
+                    if let Some((_, pinned_sess)) = pinned {
+                        let mut stale_to_evict: Option<PooledMssqlGuard> = None;
+                        {
+                            let mut guard = pinned_sess.lock().await;
+                            if let Some((pinned_gen, pooled)) = guard.as_mut() {
+                                if *pinned_gen == req.lease_generation {
+                                    let res = run_mssql_exec(
+                                        self,
+                                        &pool,
+                                        exec_target,
+                                        pooled.session_mut(),
+                                        &compiled_sql,
+                                        &params,
+                                        returns_rows,
+                                    )
+                                    .await;
+                                    if pooled.is_broken()
+                                        && let Some((_, broken_pooled)) = guard.take()
+                                    {
+                                        drop(guard);
+                                        self.clear_broken_pinned(
+                                            pool_id,
+                                            req.lease_slot,
+                                            &pinned_sess,
+                                        );
+                                        broken_pooled.release().await;
+                                    }
+                                    return res;
+                                }
+                                if req.lease_generation > *pinned_gen && *pinned_gen > 0 {
+                                    if let Some((_, p)) = guard.take() {
+                                        stale_to_evict = Some(p);
+                                    }
+                                } else {
+                                    return Err(Self::stale_generation_err());
+                                }
+                            } else {
+                                drop(guard);
+                                self.resolve_drained_execute(
+                                    pool_id,
+                                    req.lease_slot,
+                                    req.lease_generation,
+                                )?;
+                            }
+                        }
+                        if let Some(stale) = stale_to_evict {
+                            self.clear_stale_pinned_after_eviction(
+                                pool_id,
+                                req.lease_slot,
+                                req.lease_generation,
+                                &pinned_sess,
+                            );
+                            let _ = Self::rollback_and_release(stale).await;
+                        }
                     }
-                }
-            }
-            DbRpcOp::Begin => {
-                match block_on_db(async move { client.begin_transaction(None).await }) {
-                    Ok(()) => Ok(encode_dbrpc_response_frame(
-                        &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                    let mut pooled = pool.acquire_session().await?;
+                    let res = run_mssql_exec(
+                        self,
+                        &pool,
+                        exec_target,
+                        pooled.session_mut(),
+                        &compiled_sql,
+                        &params,
+                        returns_rows,
+                    )
+                    .await;
+                    pooled.release().await;
+                    res
+                });
+                match outcome {
+                    Ok(MssqlExecOutcome::Rows(res)) => {
+                        let cols = res.columns.into_iter().map(|c| c.name).collect();
+                        let rows = res
+                            .rows
+                            .iter()
+                            .map(|r| r.iter().map(mssql_cell_to_scalar).collect())
+                            .collect();
+                        Ok(encode_dbrpc_response_frame(&DbRpcEncodedResponse::ok_rows(
+                            req_id,
+                            i64::try_from(res.rows_affected).unwrap_or(i64::MAX),
+                            cols,
+                            rows,
+                        )))
+                    }
+                    Ok(MssqlExecOutcome::Count(affected)) => Ok(encode_dbrpc_response_frame(
+                        &DbRpcEncodedResponse::ok_count(
+                            req_id,
+                            i64::try_from(affected).unwrap_or(i64::MAX),
+                            None,
+                        ),
                     )),
                     Err(err) => Ok(encode_mssql_err(req_id, &err)),
                 }
             }
+            DbRpcOp::Begin => {
+                if req.lease_generation == 0 {
+                    return Err("DBRPC Begin frame requires non-zero lease_generation".to_string());
+                }
+                let (begin_seq, previous) =
+                    match self.begin_pinned_slot(pool_id, req.lease_slot, req.lease_generation) {
+                        Ok(res) => res,
+                        Err(()) => return Ok(Self::encode_stale_generation_err(req_id)),
+                    };
+                let outcome: Result<PooledMssqlGuard, MssqlError> = block_on_db(async move {
+                    let _ = Self::release_pinned_entry(previous).await;
+                    let mut pooled = pool.acquire_session().await?;
+                    if let Err(err) = pooled.session_mut().begin_transaction(None).await {
+                        pooled.release().await;
+                        return Err(err);
+                    }
+                    Ok(pooled)
+                });
+                match outcome {
+                    Ok(pooled) => {
+                        let entry = Arc::new(AsyncMutex::new(Some((req.lease_generation, pooled))));
+                        let pool_alive = self.has_pool(pool_id);
+                        let stale = if pool_alive {
+                            self.install_pinned_entry(
+                                pool_id,
+                                req.lease_slot,
+                                req.lease_generation,
+                                begin_seq,
+                                Arc::clone(&entry),
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
+                        let installed = stale.is_some();
+                        let stale_entry = stale.flatten();
+                        let pool_still_alive = installed && self.has_pool(pool_id);
+                        let raced = if installed && !pool_still_alive {
+                            self.take_pinned_if_same(pool_id, req.lease_slot, &entry)
+                        } else {
+                            None
+                        };
+                        let reject_entry = if !installed { Some(entry) } else { None };
+                        if reject_entry.is_some() || raced.is_some() || stale_entry.is_some() {
+                            block_on_db(async move {
+                                let _ = Self::release_pinned_entry(reject_entry).await;
+                                let _ = Self::release_pinned_entry(raced).await;
+                                let _ = Self::release_pinned_entry(stale_entry).await;
+                            });
+                        }
+                        if !pool_alive || (installed && !pool_still_alive) {
+                            return Err(format!("unknown pool id {pool_id}"));
+                        }
+                        if !installed {
+                            return Ok(Self::encode_stale_generation_err(req_id));
+                        }
+                        Ok(encode_dbrpc_response_frame(
+                            &DbRpcEncodedResponse::ok_count(req_id, 0, None),
+                        ))
+                    }
+                    Err(err) => Ok(encode_mssql_err(req_id, &err)),
+                }
+            }
             DbRpcOp::Commit => {
-                match block_on_db(async move { client.commit_transaction().await }) {
+                let target = LeaseTarget {
+                    pool_id,
+                    slot: req.lease_slot,
+                    generation: req.lease_generation,
+                };
+                let outcome = block_on_db(async move {
+                    self.run_pinned_action(
+                        &pool,
+                        target,
+                        PinnedActionSpec {
+                            op_name: "COMMIT",
+                            allow_missing_or_unleased: false,
+                            control: PinnedOpControl::Take,
+                            op: PinnedMssqlOp::Commit,
+                        },
+                    )
+                    .await
+                });
+                match outcome {
                     Ok(()) => Ok(encode_dbrpc_response_frame(
                         &DbRpcEncodedResponse::ok_count(req_id, 0, None),
                     )),
@@ -291,12 +1235,44 @@ impl BrokerPoolBackend for MssqlBrokerBackend {
                 }
             }
             DbRpcOp::Rollback => {
-                let res = if let Some(sp) = req.savepoint {
-                    block_on_db(async move { client.rollback_to_savepoint(sp).await })
-                } else {
-                    block_on_db(async move { client.rollback_transaction().await })
+                let target = LeaseTarget {
+                    pool_id,
+                    slot: req.lease_slot,
+                    generation: req.lease_generation,
                 };
-                match res {
+                let outcome = if let Some(sp) = req.savepoint {
+                    if let Err(err) = validate_savepoint_identifier(&sp) {
+                        return Ok(encode_mssql_err(req_id, &err));
+                    }
+                    block_on_db(async move {
+                        self.run_pinned_action(
+                            &pool,
+                            target,
+                            PinnedActionSpec {
+                                op_name: "ROLLBACK TO SAVEPOINT",
+                                allow_missing_or_unleased: false,
+                                control: PinnedOpControl::Keep,
+                                op: PinnedMssqlOp::RollbackToSavepoint(sp),
+                            },
+                        )
+                        .await
+                    })
+                } else {
+                    block_on_db(async move {
+                        self.run_pinned_action(
+                            &pool,
+                            target,
+                            PinnedActionSpec {
+                                op_name: "ROLLBACK",
+                                allow_missing_or_unleased: true,
+                                control: PinnedOpControl::Take,
+                                op: PinnedMssqlOp::Rollback,
+                            },
+                        )
+                        .await
+                    })
+                };
+                match outcome {
                     Ok(()) => Ok(encode_dbrpc_response_frame(
                         &DbRpcEncodedResponse::ok_count(req_id, 0, None),
                     )),
@@ -307,24 +1283,33 @@ impl BrokerPoolBackend for MssqlBrokerBackend {
                 let sp = req
                     .savepoint
                     .ok_or_else(|| "DBRPC Savepoint frame missing savepoint name".to_string())?;
-                match block_on_db(async move { client.savepoint(sp).await }) {
+                if let Err(err) = validate_savepoint_identifier(&sp) {
+                    return Ok(encode_mssql_err(req_id, &err));
+                }
+                let target = LeaseTarget {
+                    pool_id,
+                    slot: req.lease_slot,
+                    generation: req.lease_generation,
+                };
+                let outcome = block_on_db(async move {
+                    self.run_pinned_action(
+                        &pool,
+                        target,
+                        PinnedActionSpec {
+                            op_name: "SAVEPOINT",
+                            allow_missing_or_unleased: false,
+                            control: PinnedOpControl::Keep,
+                            op: PinnedMssqlOp::Savepoint(sp),
+                        },
+                    )
+                    .await
+                });
+                match outcome {
                     Ok(()) => Ok(encode_dbrpc_response_frame(
                         &DbRpcEncodedResponse::ok_count(req_id, 0, None),
                     )),
                     Err(err) => Ok(encode_mssql_err(req_id, &err)),
                 }
-            }
-            DbRpcOp::Cancel => match block_on_db(async move { client.cancel().await }) {
-                Ok(()) => Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                )),
-                Err(err) => Ok(encode_mssql_err(req_id, &err)),
-            },
-            DbRpcOp::Close => {
-                self.close_pool(pool_id);
-                Ok(encode_dbrpc_response_frame(
-                    &DbRpcEncodedResponse::ok_count(req_id, 0, None),
-                ))
             }
             other => Err(format!(
                 "unsupported DBRPC op {other:?} in MSSQL broker pool"
@@ -333,8 +1318,20 @@ impl BrokerPoolBackend for MssqlBrokerBackend {
     }
 
     fn close_pool(&self, pool_id: u64) {
-        if let Some(client) = self.pools.remove(pool_id) {
-            let _ = block_on_db(async move { client.close().await });
+        let removed = self.pools.remove(pool_id);
+        if let Some(ref pool) = removed {
+            pool.mark_closing();
+        }
+        let drained = self.drain_pool_pinned(pool_id);
+        if !drained.is_empty() || removed.is_some() {
+            block_on_db(async move {
+                for pinned in drained {
+                    let _ = Self::release_pinned_entry(Some(pinned)).await;
+                }
+                if let Some(pool) = removed {
+                    pool.close().await;
+                }
+            });
         }
     }
 }

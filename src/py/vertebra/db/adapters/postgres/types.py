@@ -567,7 +567,20 @@ class PostgresReplicationIdentity(msgspec.Struct, frozen=True, gc=False):
 class PostgresReplicationRecord(msgspec.Struct, frozen=True):
     """Lossless logical replication event envelope retaining cyclic GC tracking for payloads."""
 
-    kind: Literal["control", "begin", "insert", "update", "delete", "truncate", "message", "commit"]
+    kind: Literal[
+        "control",
+        "begin",
+        "insert",
+        "update",
+        "delete",
+        "truncate",
+        "message",
+        "commit",
+        "stream_start",
+        "stream_stop",
+        "stream_commit",
+        "stream_abort",
+    ]
     payload: dict[str, Any]
     commit_end_lsn: int | None = None
     generation: int = 0
@@ -648,6 +661,10 @@ _REPLICATION_RECORD_KINDS: Final[frozenset[str]] = frozenset(
         "truncate",
         "message",
         "commit",
+        "stream_start",
+        "stream_stop",
+        "stream_commit",
+        "stream_abort",
     }
 )
 

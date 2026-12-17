@@ -101,7 +101,7 @@ impl InterruptState {
     }
 }
 
-fn normalize_begin_sql(mode: &str) -> Result<&'static str, SqliteClientError> {
+pub(crate) fn normalize_begin_sql(mode: &str) -> Result<&'static str, SqliteClientError> {
     let trimmed = mode.trim();
     if trimmed.is_empty() {
         return Ok("BEGIN");
@@ -538,6 +538,25 @@ fn run_statement(
     })
 }
 
+pub(crate) fn execute_on_conn(
+    conn: &mut Connection,
+    sql: &str,
+    params: &BoundParams,
+) -> Result<usize, SqliteClientError> {
+    let mut cache = ColumnNameCache::default();
+    let outcome = run_statement(conn, &mut cache, sql, params, || false, None)?;
+    Ok(usize::try_from(outcome.rowcount).unwrap_or(0))
+}
+
+pub(crate) fn select_to_arrow_on_conn(
+    conn: &mut Connection,
+    sql: &str,
+    params: &BoundParams,
+    batch_size: usize,
+) -> Result<ArrowResultPayload, SqliteClientError> {
+    execute_select_to_arrow(conn, sql, params, batch_size, None)
+}
+
 fn execute_pipeline_internal(
     conn: &mut Connection,
     cache: &mut ColumnNameCache,
@@ -941,6 +960,28 @@ impl SqlitePool {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub(crate) fn is_plain_in_memory(&self) -> bool {
+        self.config.is_plain_in_memory()
+    }
+
+    pub(crate) fn open_pinned_connection(&self) -> Result<Connection, SqliteClientError> {
+        if self.is_closed() {
+            return Err(SqliteClientError::InvalidInput(
+                "SQLite connection pool is closed".to_string(),
+            ));
+        }
+        if self.is_plain_in_memory() {
+            return Err(SqliteClientError::InvalidInput(
+                "cannot open a separate pinned connection for plain :memory: SQLite database"
+                    .to_string(),
+            ));
+        }
+        let conn = open_worker_connection(&self.config, true)?;
+        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+        Ok(conn)
     }
 
     fn ensure_open(&self, op_id: u64) -> Result<(), SqliteClientError> {

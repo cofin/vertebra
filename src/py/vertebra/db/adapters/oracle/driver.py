@@ -9,6 +9,12 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, Self
 
 from anyio import CancelScope
 
+from vertebra.db.adapters.oracle.change_stream import (
+    AsyncOracleChangeStreamSource,
+    OracleChangeConfig,
+    OracleCheckpointStore,
+    SyncOracleChangeStreamSource,
+)
 from vertebra.db.adapters.oracle.config import OracleConfig, OracleSessionAttrs
 from vertebra.db.adapters.oracle.core import ORACLE_DIALECT_TAG, OracleCore
 from vertebra.db.adapters.oracle.notify import (
@@ -57,6 +63,7 @@ if TYPE_CHECKING:
         SyncOraclePool as NativeSyncOraclePool,
     )
     from vertebra.db.cdc import ChangeFeed
+    from vertebra.storage import SyncObjectStore
 
     ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED: bool
 
@@ -1544,6 +1551,26 @@ class SyncOracleDriver(
         """Construct a SyncOracleNotificationSource bound to this synchronous driver."""
         return SyncOracleNotificationSource(self, config, change_feed=change_feed)
 
+    def open_change_stream(
+        self,
+        config: OracleChangeConfig,
+        checkpoint_store: OracleCheckpointStore | None = None,
+        *,
+        feed: "ChangeFeed | None" = None,
+        store: "SyncObjectStore | None" = None,
+    ) -> SyncOracleChangeStreamSource:
+        """Construct a SyncOracleChangeStreamSource bound to this synchronous driver."""
+        if self._closed:
+            msg = f"{type(self).__name__} is closed"
+            raise InterfaceError(msg)
+        return SyncOracleChangeStreamSource(
+            self,
+            config,
+            checkpoint_store,
+            feed=feed,
+            store=store,
+        )
+
     def listen_notifications(
         self,
         channels: Sequence[str],
@@ -2663,6 +2690,26 @@ class AsyncOracleDriver(
     ) -> AsyncOracleNotificationSource:
         """Construct an `AsyncOracleNotificationSource` bound to this asynchronous driver."""
         return AsyncOracleNotificationSource(self, config, change_feed=change_feed)
+
+    def open_change_stream(
+        self,
+        config: OracleChangeConfig,
+        checkpoint_store: OracleCheckpointStore | None = None,
+        *,
+        feed: "ChangeFeed | None" = None,
+        store: "SyncObjectStore | None" = None,
+    ) -> AsyncOracleChangeStreamSource:
+        """Construct an AsyncOracleChangeStreamSource bound to this asynchronous driver."""
+        if self._closed:
+            msg = f"{type(self).__name__} is closed"
+            raise InterfaceError(msg)
+        return AsyncOracleChangeStreamSource(
+            self,
+            config,
+            checkpoint_store,
+            feed=feed,
+            store=store,
+        )
 
     async def publish_notification(
         self,
