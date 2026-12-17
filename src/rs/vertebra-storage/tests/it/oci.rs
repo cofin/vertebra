@@ -349,6 +349,7 @@ async fn test_oci_streaming_get_opts_conditional_put_copy_and_paginated_list() {
         "us-ashburn-1".to_string(),
         Some(format!("http://127.0.0.1:{}", addr.port())),
         None,
+        vertebra_core::TlsProfile::Compatible,
     )
     .expect("build oci store");
 
@@ -774,6 +775,7 @@ async fn test_oci_cavage_conditional_put_signs_only_canonical_headers() {
         "us-ashburn-1".to_string(),
         Some(format!("http://127.0.0.1:{}", addr.port())),
         Some(creds),
+        vertebra_core::TlsProfile::Compatible,
     )
     .expect("build signed oci store");
 

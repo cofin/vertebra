@@ -406,7 +406,9 @@ impl OutboundClient {
                 config.http2,
                 config.http2_prior_knowledge,
             )?;
-            builder = builder.tls_backend_preconfigured(rustls_cfg);
+            builder = builder
+                .https_only(true)
+                .tls_backend_preconfigured(rustls_cfg);
         } else if let Some(pem) = &config.ca_certificates {
             let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|e| {
                 OutboundError::InvalidRequest(format!("invalid CA certificate: {e}"))
@@ -533,6 +535,12 @@ impl OutboundClient {
                 url.scheme()
             )));
         }
+        if self.tls_profile == TlsProfile::Strict && url.scheme() != "https" {
+            return Err(OutboundError::InvalidRequest(format!(
+                "cleartext {:?} URL is rejected when tls_profile is strict; use https://",
+                url.scheme()
+            )));
+        }
         if let Some(denied) = literal_host_denied(self.address_policy, &url) {
             return Err(OutboundError::AddressDenied(denied));
         }
@@ -629,7 +637,9 @@ impl OutboundClient {
                     next_url.scheme()
                 )));
             }
-            if current_url.scheme() == "https" && next_url.scheme() == "http" {
+            if (current_url.scheme() == "https" || self.tls_profile == TlsProfile::Strict)
+                && next_url.scheme() == "http"
+            {
                 return Err(OutboundError::Protocol(
                     "refusing https to http redirect downgrade".into(),
                 ));
@@ -1177,5 +1187,43 @@ mod tests {
         assert!(!hdrs.contains_key("proxy-authorization"));
         assert!(!hdrs.contains_key("x-api-key"));
         assert_eq!(hdrs.get("x-custom").unwrap(), "v");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn strict_tls_profile_rejects_cleartext_http_while_compatible_allows_it() {
+        let server = serve(vec![Step::Respond(ok(b"plain"))]).await;
+        let strict = OutboundClient::new(OutboundClientConfig {
+            tls_profile: TlsProfile::Strict,
+            ..config()
+        })
+        .expect("strict client");
+
+        let req_err = strict
+            .request(OutboundRequest::get(server.url("/")))
+            .await
+            .expect_err("strict must reject http:// on request()");
+        assert!(
+            matches!(req_err, OutboundError::InvalidRequest(ref msg) if msg.contains("strict")),
+            "unexpected error: {req_err:?}"
+        );
+
+        let open_err = strict
+            .open(OutboundRequest::get(server.url("/")))
+            .await
+            .err()
+            .expect("strict must reject http:// on open()");
+        assert!(
+            matches!(open_err, OutboundError::InvalidRequest(ref msg) if msg.contains("strict")),
+            "unexpected error: {open_err:?}"
+        );
+        assert_eq!(server.accepts.load(Ordering::SeqCst), 0);
+
+        let compatible = OutboundClient::new(config()).expect("compatible client");
+        let response = compatible
+            .request(OutboundRequest::get(server.url("/")))
+            .await
+            .expect("compatible must allow http://");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body.as_ref(), b"plain");
     }
 }

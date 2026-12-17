@@ -162,12 +162,16 @@ impl SharedListenerSink {
     }
 }
 
-enum PendingReply {
+enum PendingMuxOp {
     Single(oneshot::Sender<Result<RespValue, RespError>>),
     Batch {
         remaining: usize,
         replies: Vec<RespValue>,
         tx: oneshot::Sender<Result<Vec<RespValue>, RespError>>,
+    },
+    SubControl {
+        id: u64,
+        acks: VecDeque<PendingSubAck>,
     },
 }
 
@@ -182,10 +186,117 @@ struct MuxWriteSession {
     generation: u64,
 }
 
+struct MuxWriteGuard<'a> {
+    mux: &'a SharedResp3PubSubMux,
+    wguard: tokio::sync::MutexGuard<'a, Option<MuxWriteSession>>,
+    armed: bool,
+    reason: &'static str,
+    rollback: Option<(u64, Vec<(PubSubSubKind, String)>)>,
+}
+
+impl<'a> MuxWriteGuard<'a> {
+    fn new(
+        mux: &'a SharedResp3PubSubMux,
+        wguard: tokio::sync::MutexGuard<'a, Option<MuxWriteSession>>,
+        reason: &'static str,
+        rollback: Option<(u64, Vec<(PubSubSubKind, String)>)>,
+    ) -> Self {
+        Self {
+            mux,
+            wguard,
+            armed: true,
+            reason,
+            rollback,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn disarm_and_take_rollback(&mut self) -> Option<(u64, Vec<(PubSubSubKind, String)>)> {
+        self.armed = false;
+        self.rollback.take()
+    }
+
+    fn rollback_and_disarm(&mut self) {
+        self.armed = false;
+        if let Some((listener_id, added)) = self.rollback.take() {
+            self.mux.rollback_listener_subs(listener_id, &added);
+        }
+    }
+}
+
+impl Drop for MuxWriteGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some((listener_id, added)) = self.rollback.take() {
+                self.mux.rollback_listener_subs(listener_id, &added);
+            }
+            self.mux
+                .reset_connection_locked(&mut self.wguard, self.reason);
+        }
+    }
+}
+
+struct SubAckWaitGuard<'a> {
+    mux: &'a SharedResp3PubSubMux,
+    op_id: u64,
+    conn_gen: u64,
+    rollback: Option<(u64, Vec<(PubSubSubKind, String)>)>,
+    armed: bool,
+    reason: &'static str,
+}
+
+impl<'a> SubAckWaitGuard<'a> {
+    fn new(
+        mux: &'a SharedResp3PubSubMux,
+        op_id: u64,
+        conn_gen: u64,
+        rollback: Option<(u64, Vec<(PubSubSubKind, String)>)>,
+        reason: &'static str,
+    ) -> Self {
+        Self {
+            mux,
+            op_id,
+            conn_gen,
+            rollback,
+            armed: true,
+            reason,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn rollback_now(&mut self) {
+        if let Some((listener_id, added)) = self.rollback.take() {
+            self.mux.rollback_listener_subs(listener_id, &added);
+        }
+    }
+
+    fn rollback_and_disarm(&mut self) {
+        self.armed = false;
+        self.rollback_now();
+    }
+}
+
+impl Drop for SubAckWaitGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.rollback_now();
+            self.mux.remove_pending_sub_op(self.op_id, self.conn_gen);
+            self.mux
+                .reset_connection_if_generation(self.conn_gen, self.reason);
+        }
+    }
+}
+
 struct MuxSharedState {
     generation: u64,
-    pending_replies: VecDeque<PendingReply>,
-    pending_sub_acks: VecDeque<PendingSubAck>,
+    next_op_id: u64,
+    pending_ops: VecDeque<PendingMuxOp>,
     sinks: HashMap<u64, Arc<SharedListenerSink>>,
     subscriptions: HashMap<(PubSubSubKind, String), Vec<u64>>,
     active_server_subs: HashSet<(PubSubSubKind, String)>,
@@ -199,8 +310,8 @@ impl MuxSharedState {
     fn new() -> Self {
         Self {
             generation: 0,
-            pending_replies: VecDeque::new(),
-            pending_sub_acks: VecDeque::new(),
+            next_op_id: 1,
+            pending_ops: VecDeque::new(),
             sinks: HashMap::new(),
             subscriptions: HashMap::new(),
             active_server_subs: HashSet::new(),
@@ -214,7 +325,7 @@ impl MuxSharedState {
 
 /// Multiplexer sharing one RESP3 socket between `RespEngine` commands and `RespListenerCore` pub/sub listeners.
 pub struct SharedResp3PubSubMux {
-    write_lock: Mutex<Option<MuxWriteSession>>,
+    write_lock: Arc<Mutex<Option<MuxWriteSession>>>,
     sub_control_lock: Mutex<()>,
     has_active: Arc<AtomicBool>,
     state: Arc<SyncMutex<MuxSharedState>>,
@@ -223,7 +334,7 @@ pub struct SharedResp3PubSubMux {
 impl SharedResp3PubSubMux {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            write_lock: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(None)),
             sub_control_lock: Mutex::new(()),
             has_active: Arc::new(AtomicBool::new(false)),
             state: Arc::new(SyncMutex::new(MuxSharedState::new())),
@@ -423,35 +534,107 @@ impl SharedResp3PubSubMux {
     fn reset_connection_locked(&self, wguard: &mut Option<MuxWriteSession>, reason: &str) {
         *wguard = None;
         self.has_active.store(false, Ordering::Release);
-        let (replies, acks) = {
+        let (ops, sinks_to_close) = {
             let mut st = self.state.lock();
             if let Some(abort) = st.reader_abort.take() {
                 abort.abort();
             }
             st.generation = st.generation.saturating_add(1);
             st.active_server_subs.clear();
-            let replies: Vec<_> = st.pending_replies.drain(..).collect();
-            let acks: Vec<_> = st.pending_sub_acks.drain(..).collect();
-            (replies, acks)
+            let ops: Vec<_> = st.pending_ops.drain(..).collect();
+            let sinks_to_close = drain_active_subscription_sinks(&mut st);
+            (ops, sinks_to_close)
         };
-        fail_pending_waiters(replies, acks, reason);
+        fail_pending_ops(ops, reason);
+        for sink in sinks_to_close {
+            sink.mark_closed();
+        }
+    }
+
+    fn remove_pending_sub_op(&self, op_id: u64, target_gen: u64) {
+        let mut st = self.state.lock();
+        if st.generation != target_gen {
+            return;
+        }
+        if let Some(pos) = st
+            .pending_ops
+            .iter()
+            .position(|op| matches!(op, PendingMuxOp::SubControl { id, .. } if *id == op_id))
+        {
+            st.pending_ops.remove(pos);
+        }
+    }
+
+    fn reset_connection_if_generation(&self, target_gen: u64, reason: &str) {
+        let (ops, sinks_to_close, runtime_handle) = {
+            let mut st = self.state.lock();
+            if st.generation != target_gen {
+                return;
+            }
+            self.has_active.store(false, Ordering::Release);
+            if let Some(abort) = st.reader_abort.take() {
+                abort.abort();
+            }
+            st.generation = st.generation.saturating_add(1);
+            st.active_server_subs.clear();
+            let ops: Vec<_> = st.pending_ops.drain(..).collect();
+            let sinks_to_close = drain_active_subscription_sinks(&mut st);
+            let handle = tokio::runtime::Handle::try_current()
+                .ok()
+                .or_else(|| st.runtime_handle.clone());
+            (ops, sinks_to_close, handle)
+        };
+        fail_pending_ops(ops, reason);
+        for sink in sinks_to_close {
+            sink.mark_closed();
+        }
+        if let Ok(mut wguard) = self.write_lock.try_lock() {
+            if wguard.as_ref().is_some_and(|s| s.generation == target_gen) {
+                *wguard = None;
+            }
+        } else if let Some(handle) = runtime_handle {
+            let write_lock = Arc::clone(&self.write_lock);
+            handle.spawn(async move {
+                let mut wguard = write_lock.lock().await;
+                if wguard.as_ref().is_some_and(|s| s.generation == target_gen) {
+                    *wguard = None;
+                }
+            });
+        }
+    }
+
+    async fn reset_connection_for_generation(&self, target_gen: u64, reason: &str) {
+        let mut wguard = self.write_lock.lock().await;
+        let same_gen = {
+            let st = self.state.lock();
+            st.generation == target_gen
+        };
+        if !same_gen {
+            return;
+        }
+        let sess_opt = wguard.take();
+        self.reset_connection_locked(&mut wguard, reason);
+        drop(wguard);
+        if let Some(mut sess) = sess_opt {
+            let _ = sess.writer.shutdown().await;
+        }
     }
 
     pub(crate) async fn reset_connection(&self) {
         let mut wguard = self.write_lock.lock().await;
-        if let Some(mut sess) = wguard.take() {
+        let sess_opt = wguard.take();
+        self.reset_connection_locked(&mut wguard, "RESP shared mux connection reset");
+        drop(wguard);
+        if let Some(mut sess) = sess_opt {
             let _ = sess.writer.shutdown().await;
         }
-        self.reset_connection_locked(&mut wguard, "RESP shared mux connection reset");
     }
 
     pub(crate) async fn close(&self) {
         let mut wguard = self.write_lock.lock().await;
-        if let Some(mut sess) = wguard.take() {
-            let _ = sess.writer.shutdown().await;
-        }
+        let sess_opt = wguard.take();
         self.has_active.store(false, Ordering::Release);
-        let (replies, acks, sinks) = {
+        let (ops, sinks) = {
             let mut st = self.state.lock();
             st.closed = true;
             if let Some(abort) = st.reader_abort.take() {
@@ -460,20 +643,23 @@ impl SharedResp3PubSubMux {
             st.generation = st.generation.saturating_add(1);
             st.active_server_subs.clear();
             st.subscriptions.clear();
-            let replies: Vec<_> = st.pending_replies.drain(..).collect();
-            let acks: Vec<_> = st.pending_sub_acks.drain(..).collect();
+            let ops: Vec<_> = st.pending_ops.drain(..).collect();
             let sinks: Vec<_> = st.sinks.drain().map(|(_, s)| s).collect();
-            (replies, acks, sinks)
+            (ops, sinks)
         };
-        fail_pending_waiters(replies, acks, "RESP client is closed");
+        drop(wguard);
+        fail_pending_ops(ops, "RESP client is closed");
         for sink in sinks {
             sink.mark_closed();
+        }
+        if let Some(mut sess) = sess_opt {
+            let _ = sess.writer.shutdown().await;
         }
     }
 
     pub(crate) fn close_sync(self: &Arc<Self>) {
         self.has_active.store(false, Ordering::Release);
-        let (replies, acks, sinks, runtime_handle) = {
+        let (ops, sinks, runtime_handle) = {
             let mut st = self.state.lock();
             st.closed = true;
             if let Some(abort) = st.reader_abort.take() {
@@ -482,24 +668,23 @@ impl SharedResp3PubSubMux {
             st.generation = st.generation.saturating_add(1);
             st.active_server_subs.clear();
             st.subscriptions.clear();
-            let replies: Vec<_> = st.pending_replies.drain(..).collect();
-            let acks: Vec<_> = st.pending_sub_acks.drain(..).collect();
+            let ops: Vec<_> = st.pending_ops.drain(..).collect();
             let sinks: Vec<_> = st.sinks.drain().map(|(_, s)| s).collect();
             let handle = tokio::runtime::Handle::try_current()
                 .ok()
                 .or_else(|| st.runtime_handle.clone());
-            (replies, acks, sinks, handle)
+            (ops, sinks, handle)
         };
-        fail_pending_waiters(replies, acks, "RESP client is closed");
+        fail_pending_ops(ops, "RESP client is closed");
         for sink in sinks {
             sink.mark_closed();
         }
         if let Ok(mut wguard) = self.write_lock.try_lock() {
             *wguard = None;
         } else if let Some(handle) = runtime_handle {
-            let mux = Arc::clone(self);
+            let write_lock = Arc::clone(&self.write_lock);
             handle.spawn(async move {
-                let mut wguard = mux.write_lock.lock().await;
+                let mut wguard = write_lock.lock().await;
                 *wguard = None;
             });
         }
@@ -519,14 +704,24 @@ impl SharedResp3PubSubMux {
         {
             let mut wguard = self.write_lock.lock().await;
             self.ensure_connected_locked(engine, &mut wguard).await?;
+            let session_gen = wguard.as_ref().map_or(0, |s| s.generation);
             {
                 let mut st = self.state.lock();
                 if st.closed {
                     return Err(RespError::interface("RESP client is closed"));
                 }
-                st.pending_replies.push_back(PendingReply::Single(tx));
+                if st.generation != session_gen || !self.has_active.load(Ordering::Acquire) {
+                    drop(st);
+                    *wguard = None;
+                    self.has_active.store(false, Ordering::Release);
+                    return Err(RespError::connection("RESP shared mux connection reset"));
+                }
+                st.pending_ops.push_back(PendingMuxOp::Single(tx));
             }
-            let session = wguard
+            let mut write_guard =
+                MuxWriteGuard::new(self, wguard, "RESP shared mux write cancelled", None);
+            let session = write_guard
+                .wguard
                 .as_mut()
                 .ok_or_else(|| RespError::connection("Shared RESP3 mux connection unavailable"))?;
             let write_res = tokio::time::timeout(write_timeout, async {
@@ -535,10 +730,13 @@ impl SharedResp3PubSubMux {
             })
             .await;
             match write_res {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    write_guard.disarm();
+                }
                 Ok(Err(e)) => {
                     let err = RespError::from(e);
-                    self.reset_connection_locked(&mut wguard, &err.message);
+                    write_guard.disarm();
+                    self.reset_connection_locked(&mut write_guard.wguard, &err.message);
                     return Err(err);
                 }
                 Err(_) => {
@@ -546,7 +744,8 @@ impl SharedResp3PubSubMux {
                         "RESP write timed out after {} ms",
                         write_timeout.as_millis()
                     );
-                    self.reset_connection_locked(&mut wguard, &msg);
+                    write_guard.disarm();
+                    self.reset_connection_locked(&mut write_guard.wguard, &msg);
                     return Err(RespError::connection(msg));
                 }
             }
@@ -589,18 +788,28 @@ impl SharedResp3PubSubMux {
         {
             let mut wguard = self.write_lock.lock().await;
             self.ensure_connected_locked(engine, &mut wguard).await?;
+            let session_gen = wguard.as_ref().map_or(0, |s| s.generation);
             {
                 let mut st = self.state.lock();
                 if st.closed {
                     return Err(RespError::interface("RESP client is closed"));
                 }
-                st.pending_replies.push_back(PendingReply::Batch {
+                if st.generation != session_gen || !self.has_active.load(Ordering::Acquire) {
+                    drop(st);
+                    *wguard = None;
+                    self.has_active.store(false, Ordering::Release);
+                    return Err(RespError::connection("RESP shared mux connection reset"));
+                }
+                st.pending_ops.push_back(PendingMuxOp::Batch {
                     remaining: cmds.len(),
                     replies: Vec::with_capacity(cmds.len()),
                     tx,
                 });
             }
-            let session = wguard
+            let mut write_guard =
+                MuxWriteGuard::new(self, wguard, "RESP shared mux batch write cancelled", None);
+            let session = write_guard
+                .wguard
                 .as_mut()
                 .ok_or_else(|| RespError::connection("Shared RESP3 mux connection unavailable"))?;
             let write_res = tokio::time::timeout(write_timeout, async {
@@ -609,10 +818,13 @@ impl SharedResp3PubSubMux {
             })
             .await;
             match write_res {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    write_guard.disarm();
+                }
                 Ok(Err(e)) => {
                     let err = RespError::from(e);
-                    self.reset_connection_locked(&mut wguard, &err.message);
+                    write_guard.disarm();
+                    self.reset_connection_locked(&mut write_guard.wguard, &err.message);
                     return Err(err);
                 }
                 Err(_) => {
@@ -620,7 +832,8 @@ impl SharedResp3PubSubMux {
                         "RESP batch write timed out after {} ms",
                         write_timeout.as_millis()
                     );
-                    self.reset_connection_locked(&mut wguard, &msg);
+                    write_guard.disarm();
+                    self.reset_connection_locked(&mut write_guard.wguard, &msg);
                     return Err(RespError::connection(msg));
                 }
             }
@@ -656,7 +869,7 @@ impl SharedResp3PubSubMux {
         let _sub_guard = self.sub_control_lock.lock().await;
         let timeout = engine.config.command_timeout;
 
-        let (to_send, rxs, newly_added, conn_gen) = {
+        let (to_send, rxs, conn_gen, op_id, mut ack_guard) = {
             let mut wguard = self.write_lock.lock().await;
             self.ensure_connected_locked(engine, &mut wguard).await?;
             let conn_gen = wguard.as_ref().map_or(0, |s| s.generation);
@@ -665,10 +878,16 @@ impl SharedResp3PubSubMux {
             let mut rxs = Vec::new();
             let mut newly_added = Vec::new();
 
-            {
+            let op_id = {
                 let mut st = self.state.lock();
                 if st.closed {
                     return Err(RespError::interface("RESP client is closed"));
+                }
+                if st.generation != conn_gen || !self.has_active.load(Ordering::Acquire) {
+                    drop(st);
+                    *wguard = None;
+                    self.has_active.store(false, Ordering::Release);
+                    return Err(RespError::connection("RESP shared mux connection reset"));
                 }
                 if st
                     .sinks
@@ -679,6 +898,7 @@ impl SharedResp3PubSubMux {
                 }
 
                 let mut seen_send = HashSet::new();
+                let mut acks = VecDeque::new();
                 for item in items {
                     let key = (kind, item.clone());
                     let entry = st.subscriptions.entry(key.clone()).or_default();
@@ -688,7 +908,7 @@ impl SharedResp3PubSubMux {
                     }
                     if !st.active_server_subs.contains(&key) && seen_send.insert(item.clone()) {
                         let (tx, rx) = oneshot::channel();
-                        st.pending_sub_acks.push_back(PendingSubAck {
+                        acks.push_back(PendingSubAck {
                             verb: kind.sub_ack_verb(),
                             item: item.clone(),
                             tx,
@@ -697,68 +917,99 @@ impl SharedResp3PubSubMux {
                         rxs.push(rx);
                     }
                 }
+                if acks.is_empty() {
+                    0
+                } else {
+                    let id = st.next_op_id;
+                    st.next_op_id = st.next_op_id.saturating_add(1);
+                    st.pending_ops
+                        .push_back(PendingMuxOp::SubControl { id, acks });
+                    id
+                }
+            };
+
+            if to_send.is_empty() {
+                return Ok(());
             }
 
-            if !to_send.is_empty() {
-                let mut cmd = Vec::with_capacity(1 + to_send.len());
-                cmd.push(kind.sub_cmd_verb().as_bytes().to_vec());
-                for item in &to_send {
-                    cmd.push(item.as_bytes().to_vec());
-                }
-                let mut buf = BytesMut::new();
-                encode_owned_command(&mut buf, &cmd);
-                let payload = buf.freeze();
+            let mut write_guard = MuxWriteGuard::new(
+                self,
+                wguard,
+                "RESP shared mux subscribe write cancelled",
+                Some((listener_id, newly_added)),
+            );
 
-                let session = wguard.as_mut().ok_or_else(|| {
-                    RespError::connection("Shared RESP3 mux connection unavailable")
-                })?;
-                let write_res = tokio::time::timeout(timeout, async {
-                    session.writer.write_all(&payload).await?;
-                    session.writer.flush().await
-                })
-                .await;
-                match write_res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        let err = RespError::from(e);
-                        self.rollback_listener_subs(listener_id, &newly_added);
-                        self.reset_connection_locked(&mut wguard, &err.message);
-                        return Err(err);
-                    }
-                    Err(_) => {
-                        self.rollback_listener_subs(listener_id, &newly_added);
-                        self.reset_connection_locked(
-                            &mut wguard,
-                            "Timed out sending subscription command",
-                        );
-                        return Err(RespError::connection(
-                            "Timed out sending subscription command",
-                        ));
-                    }
+            let mut cmd = Vec::with_capacity(1 + to_send.len());
+            cmd.push(kind.sub_cmd_verb().as_bytes().to_vec());
+            for item in &to_send {
+                cmd.push(item.as_bytes().to_vec());
+            }
+            let mut buf = BytesMut::new();
+            encode_owned_command(&mut buf, &cmd);
+            let payload = buf.freeze();
+
+            let session = write_guard
+                .wguard
+                .as_mut()
+                .ok_or_else(|| RespError::connection("Shared RESP3 mux connection unavailable"))?;
+            let write_res = tokio::time::timeout(timeout, async {
+                session.writer.write_all(&payload).await?;
+                session.writer.flush().await
+            })
+            .await;
+            match write_res {
+                Ok(Ok(())) => {
+                    let rollback = write_guard.disarm_and_take_rollback();
+                    let ack_guard = SubAckWaitGuard::new(
+                        self,
+                        op_id,
+                        conn_gen,
+                        rollback,
+                        "RESP shared mux subscribe ack cancelled",
+                    );
+                    drop(write_guard);
+                    (to_send, rxs, conn_gen, op_id, ack_guard)
+                }
+                Ok(Err(e)) => {
+                    let err = RespError::from(e);
+                    write_guard.rollback_and_disarm();
+                    self.reset_connection_locked(&mut write_guard.wguard, &err.message);
+                    return Err(err);
+                }
+                Err(_) => {
+                    write_guard.rollback_and_disarm();
+                    self.reset_connection_locked(
+                        &mut write_guard.wguard,
+                        "Timed out sending subscription command",
+                    );
+                    return Err(RespError::connection(
+                        "Timed out sending subscription command",
+                    ));
                 }
             }
-
-            (to_send, rxs, newly_added, conn_gen)
         };
-
-        if to_send.is_empty() {
-            return Ok(());
-        }
 
         let deadline = tokio::time::Instant::now() + timeout;
         for rx in rxs {
             match tokio::time::timeout_at(deadline, rx).await {
                 Ok(Ok(Ok(()))) => {}
                 Ok(Ok(Err(e))) => {
-                    self.rollback_listener_subs(listener_id, &newly_added);
+                    ack_guard.rollback_and_disarm();
                     return Err(e);
                 }
                 Ok(Err(_)) => {
-                    self.rollback_listener_subs(listener_id, &newly_added);
+                    ack_guard.rollback_and_disarm();
                     return Err(RespError::connection("RESP shared mux connection closed"));
                 }
                 Err(_) => {
-                    self.rollback_listener_subs(listener_id, &newly_added);
+                    ack_guard.rollback_now();
+                    self.remove_pending_sub_op(op_id, conn_gen);
+                    self.reset_connection_for_generation(
+                        conn_gen,
+                        "Timed out waiting for subscription acknowledgement",
+                    )
+                    .await;
+                    ack_guard.disarm();
                     return Err(RespError::connection(
                         "Timed out waiting for subscription acknowledgement",
                     ));
@@ -766,6 +1017,7 @@ impl SharedResp3PubSubMux {
             }
         }
 
+        ack_guard.disarm();
         let mut st = self.state.lock();
         if st.generation == conn_gen {
             for item in to_send {
@@ -840,40 +1092,53 @@ impl SharedResp3PubSubMux {
         items: &[String],
         timeout: Duration,
     ) -> Result<(), RespError> {
-        let rxs = {
+        let (rxs, conn_gen, op_id, mut ack_guard) = {
             let mut wguard = self.write_lock.lock().await;
-            let Some(session) = wguard.as_mut() else {
+            let Some(conn_gen) = wguard.as_ref().map(|s| s.generation) else {
                 let mut st = self.state.lock();
                 for item in items {
                     st.active_server_subs.remove(&(kind, item.clone()));
                 }
                 return Ok(());
             };
-            let is_live = {
-                let st = self.state.lock();
-                !st.closed
-                    && st.generation == session.generation
-                    && self.has_active.load(Ordering::Acquire)
-            };
-            if !is_live {
-                *wguard = None;
-                self.has_active.store(false, Ordering::Release);
-                return Ok(());
-            }
-
             let mut rxs = Vec::with_capacity(items.len());
-            {
+            let op_id = {
                 let mut st = self.state.lock();
+                if st.closed
+                    || st.generation != conn_gen
+                    || !self.has_active.load(Ordering::Acquire)
+                {
+                    for item in items {
+                        st.active_server_subs.remove(&(kind, item.clone()));
+                    }
+                    drop(st);
+                    *wguard = None;
+                    self.has_active.store(false, Ordering::Release);
+                    return Ok(());
+                }
+                let mut acks = VecDeque::with_capacity(items.len());
                 for item in items {
                     let (tx, rx) = oneshot::channel();
-                    st.pending_sub_acks.push_back(PendingSubAck {
+                    acks.push_back(PendingSubAck {
                         verb: kind.unsub_ack_verb(),
                         item: item.clone(),
                         tx,
                     });
                     rxs.push(rx);
                 }
-            }
+                let id = st.next_op_id;
+                st.next_op_id = st.next_op_id.saturating_add(1);
+                st.pending_ops
+                    .push_back(PendingMuxOp::SubControl { id, acks });
+                id
+            };
+
+            let mut write_guard = MuxWriteGuard::new(
+                self,
+                wguard,
+                "RESP shared mux unsubscribe write cancelled",
+                None,
+            );
 
             let mut cmd = Vec::with_capacity(1 + items.len());
             cmd.push(kind.unsub_cmd_verb().as_bytes().to_vec());
@@ -884,21 +1149,29 @@ impl SharedResp3PubSubMux {
             encode_owned_command(&mut buf, &cmd);
             let payload = buf.freeze();
 
+            let session = write_guard
+                .wguard
+                .as_mut()
+                .ok_or_else(|| RespError::connection("Shared RESP3 mux connection unavailable"))?;
             let write_res = tokio::time::timeout(timeout, async {
                 session.writer.write_all(&payload).await?;
                 session.writer.flush().await
             })
             .await;
             match write_res {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    write_guard.disarm();
+                }
                 Ok(Err(e)) => {
                     let err = RespError::from(e);
-                    self.reset_connection_locked(&mut wguard, &err.message);
+                    write_guard.disarm();
+                    self.reset_connection_locked(&mut write_guard.wguard, &err.message);
                     return Err(err);
                 }
                 Err(_) => {
+                    write_guard.disarm();
                     self.reset_connection_locked(
-                        &mut wguard,
+                        &mut write_guard.wguard,
                         "Timed out sending unsubscribe command",
                     );
                     return Err(RespError::connection(
@@ -906,16 +1179,61 @@ impl SharedResp3PubSubMux {
                     ));
                 }
             }
-            rxs
+            let ack_guard = SubAckWaitGuard::new(
+                self,
+                op_id,
+                conn_gen,
+                None,
+                "RESP shared mux unsubscribe ack cancelled",
+            );
+            drop(write_guard);
+            (rxs, conn_gen, op_id, ack_guard)
         };
 
         let deadline = tokio::time::Instant::now() + timeout;
         for rx in rxs {
-            let _ = tokio::time::timeout_at(deadline, rx).await;
+            match tokio::time::timeout_at(deadline, rx).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => {
+                    ack_guard.disarm();
+                    let mut st = self.state.lock();
+                    if st.generation == conn_gen {
+                        for item in items {
+                            st.active_server_subs.remove(&(kind, item.clone()));
+                        }
+                    }
+                    return Err(e);
+                }
+                Ok(Err(_)) => {
+                    ack_guard.disarm();
+                    let mut st = self.state.lock();
+                    if st.generation == conn_gen {
+                        for item in items {
+                            st.active_server_subs.remove(&(kind, item.clone()));
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(_) => {
+                    self.remove_pending_sub_op(op_id, conn_gen);
+                    self.reset_connection_for_generation(
+                        conn_gen,
+                        "Timed out waiting for unsubscribe acknowledgement",
+                    )
+                    .await;
+                    ack_guard.disarm();
+                    return Err(RespError::connection(
+                        "Timed out waiting for unsubscribe acknowledgement",
+                    ));
+                }
+            }
         }
+        ack_guard.disarm();
         let mut st = self.state.lock();
-        for item in items {
-            st.active_server_subs.remove(&(kind, item.clone()));
+        if st.generation == conn_gen {
+            for item in items {
+                st.active_server_subs.remove(&(kind, item.clone()));
+            }
         }
         Ok(())
     }
@@ -951,19 +1269,37 @@ fn collect_orphaned_subs(st: &MuxSharedState) -> Vec<(PubSubSubKind, Vec<String>
     out
 }
 
-fn fail_pending_waiters(replies: Vec<PendingReply>, acks: Vec<PendingSubAck>, reason: &str) {
-    for reply in replies {
-        match reply {
-            PendingReply::Single(tx) => {
-                let _ = tx.send(Err(RespError::connection(reason)));
-            }
-            PendingReply::Batch { tx, .. } => {
-                let _ = tx.send(Err(RespError::connection(reason)));
-            }
+fn drain_active_subscription_sinks(st: &mut MuxSharedState) -> Vec<Arc<SharedListenerSink>> {
+    let active_listener_ids: HashSet<u64> = st
+        .subscriptions
+        .values()
+        .flat_map(|ids| ids.iter().copied())
+        .collect();
+    st.subscriptions.clear();
+    let mut sinks_to_close = Vec::with_capacity(active_listener_ids.len());
+    for id in active_listener_ids {
+        if let Some(sink) = st.sinks.remove(&id) {
+            sinks_to_close.push(sink);
         }
     }
-    for ack in acks {
-        let _ = ack.tx.send(Err(RespError::connection(reason)));
+    sinks_to_close
+}
+
+fn fail_pending_ops(ops: Vec<PendingMuxOp>, reason: &str) {
+    for op in ops {
+        match op {
+            PendingMuxOp::Single(tx) => {
+                let _ = tx.send(Err(RespError::connection(reason)));
+            }
+            PendingMuxOp::Batch { tx, .. } => {
+                let _ = tx.send(Err(RespError::connection(reason)));
+            }
+            PendingMuxOp::SubControl { acks, .. } => {
+                for ack in acks {
+                    let _ = ack.tx.send(Err(RespError::connection(reason)));
+                }
+            }
+        }
     }
 }
 
@@ -1015,7 +1351,7 @@ fn fail_mux_session(
     has_active: &AtomicBool,
     reason: &str,
 ) {
-    let (replies, acks, sinks_to_close) = {
+    let (ops, sinks_to_close) = {
         let mut st = state.lock();
         if st.generation != generation {
             return;
@@ -1023,23 +1359,11 @@ fn fail_mux_session(
         has_active.store(false, Ordering::Release);
         st.reader_abort = None;
         st.active_server_subs.clear();
-        let replies: Vec<_> = st.pending_replies.drain(..).collect();
-        let acks: Vec<_> = st.pending_sub_acks.drain(..).collect();
-        let active_listener_ids: HashSet<u64> = st
-            .subscriptions
-            .values()
-            .flat_map(|ids| ids.iter().copied())
-            .collect();
-        st.subscriptions.clear();
-        let mut sinks_to_close = Vec::new();
-        for id in active_listener_ids {
-            if let Some(sink) = st.sinks.remove(&id) {
-                sinks_to_close.push(sink);
-            }
-        }
-        (replies, acks, sinks_to_close)
+        let ops: Vec<_> = st.pending_ops.drain(..).collect();
+        let sinks_to_close = drain_active_subscription_sinks(&mut st);
+        (ops, sinks_to_close)
     };
-    fail_pending_waiters(replies, acks, reason);
+    fail_pending_ops(ops, reason);
     for sink in sinks_to_close {
         sink.mark_closed();
     }
@@ -1079,43 +1403,47 @@ fn handle_mux_frame(
 
     let action = {
         let mut st = state.lock();
-        if let Some(front) = st.pending_replies.front_mut() {
-            match front {
-                PendingReply::Single(_) => {
-                    let Some(PendingReply::Single(tx)) = st.pending_replies.pop_front() else {
+        match st.pending_ops.front_mut() {
+            Some(PendingMuxOp::Single(_)) => {
+                let Some(PendingMuxOp::Single(tx)) = st.pending_ops.pop_front() else {
+                    unreachable!();
+                };
+                FrameAction::ReplySingle(tx, frame)
+            }
+            Some(PendingMuxOp::Batch {
+                remaining, replies, ..
+            }) => {
+                replies.push(frame);
+                *remaining = remaining.saturating_sub(1);
+                if *remaining == 0 {
+                    let Some(PendingMuxOp::Batch { replies, tx, .. }) = st.pending_ops.pop_front()
+                    else {
                         unreachable!();
                     };
-                    FrameAction::ReplySingle(tx, frame)
-                }
-                PendingReply::Batch {
-                    remaining, replies, ..
-                } => {
-                    replies.push(frame);
-                    *remaining = remaining.saturating_sub(1);
-                    if *remaining == 0 {
-                        let Some(PendingReply::Batch { replies, tx, .. }) =
-                            st.pending_replies.pop_front()
-                        else {
-                            unreachable!();
-                        };
-                        FrameAction::ReplyBatch(tx, replies)
-                    } else {
-                        FrameAction::None
-                    }
+                    FrameAction::ReplyBatch(tx, replies)
+                } else {
+                    FrameAction::None
                 }
             }
-        } else if is_error && !st.pending_sub_acks.is_empty() {
-            let err_msg = match frame.into_unattributed() {
-                RespValue::SimpleError(m) | RespValue::BulkError(m) => m,
-                _ => unreachable!(),
-            };
-            let err = RespError::from_server_error(err_msg);
-            let txs: Vec<_> = st.pending_sub_acks.drain(..).map(|e| e.tx).collect();
-            FrameAction::SubError(txs, err)
-        } else if is_array {
-            FrameAction::PubSubArray(frame)
-        } else {
-            FrameAction::None
+            Some(PendingMuxOp::SubControl { .. }) if is_error => {
+                let Some(PendingMuxOp::SubControl { acks, .. }) = st.pending_ops.pop_front() else {
+                    unreachable!();
+                };
+                let err_msg = match frame.into_unattributed() {
+                    RespValue::SimpleError(m) | RespValue::BulkError(m) => m,
+                    _ => unreachable!(),
+                };
+                let err = RespError::from_server_error(err_msg);
+                let txs: Vec<_> = acks.into_iter().map(|e| e.tx).collect();
+                FrameAction::SubError(txs, err)
+            }
+            Some(PendingMuxOp::SubControl { .. }) | None => {
+                if is_array {
+                    FrameAction::PubSubArray(frame)
+                } else {
+                    FrameAction::None
+                }
+            }
         }
     };
 
@@ -1138,27 +1466,52 @@ fn handle_mux_frame(
     }
 }
 
+fn take_matching_sub_ack(
+    pending_ops: &mut VecDeque<PendingMuxOp>,
+    kind: &str,
+    channel: Option<&str>,
+) -> Option<oneshot::Sender<Result<(), RespError>>> {
+    let mut matched: Option<(usize, usize)> = None;
+    for (op_idx, op) in pending_ops.iter().enumerate() {
+        if let PendingMuxOp::SubControl { acks, .. } = op
+            && let Some(ack_idx) = acks.iter().position(|entry| {
+                entry.verb == kind && channel.is_none_or(|ch| ch == entry.item.as_str())
+            })
+        {
+            matched = Some((op_idx, ack_idx));
+            break;
+        }
+    }
+    if matched.is_none() {
+        for (op_idx, op) in pending_ops.iter().enumerate() {
+            if let PendingMuxOp::SubControl { acks, .. } = op
+                && let Some(ack_idx) = acks.iter().position(|entry| entry.verb == kind)
+            {
+                matched = Some((op_idx, ack_idx));
+                break;
+            }
+        }
+    }
+    let (op_idx, ack_idx) = matched?;
+    let (tx, should_remove_op) = match pending_ops.get_mut(op_idx) {
+        Some(PendingMuxOp::SubControl { acks, .. }) => {
+            let ack = acks.remove(ack_idx)?;
+            (ack.tx, acks.is_empty())
+        }
+        _ => return None,
+    };
+    if should_remove_op {
+        pending_ops.remove(op_idx);
+    }
+    Some(tx)
+}
+
 fn dispatch_pubsub_push(frame: RespValue, state: &SyncMutex<MuxSharedState>) {
     match classify_pubsub_frame(frame) {
         ParsedPubSubFrame::Ack { kind, channel } => {
             let tx_opt = {
                 let mut st = state.lock();
-                let idx = st
-                    .pending_sub_acks
-                    .iter()
-                    .position(|entry| {
-                        entry.verb == kind
-                            && channel
-                                .as_deref()
-                                .is_none_or(|ch| ch == entry.item.as_str())
-                    })
-                    .or_else(|| {
-                        st.pending_sub_acks
-                            .iter()
-                            .position(|entry| entry.verb == kind)
-                    });
-                idx.and_then(|i| st.pending_sub_acks.remove(i))
-                    .map(|e| e.tx)
+                take_matching_sub_ack(&mut st.pending_ops, &kind, channel.as_deref())
             };
             if let Some(tx) = tx_opt {
                 let _ = tx.send(Ok(()));
@@ -4018,5 +4371,409 @@ pub mod py_helpers {
             });
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+    use crate::TlsProfile;
+    use crate::config::{RedisBuildOptions, RedisTopologyMode};
+    use crate::pubsub::RespListenerCore;
+
+    fn test_mux_config(port: u16, command_timeout_ms: u64) -> RespConfig {
+        RespConfig::build_redis_with_options(
+            &format!("redis://127.0.0.1:{port}/0"),
+            None,
+            None,
+            "vertebra-test".to_string(),
+            3,
+            RedisTopologyMode::Standalone,
+            None,
+            Vec::new(),
+            Vec::new(),
+            5,
+            false,
+            Vec::new(),
+            128,
+            None,
+            false,
+            None,
+            4,
+            TlsProfile::Compatible,
+            RedisBuildOptions {
+                command_timeout_ms: Some(command_timeout_ms),
+                shared_pubsub_socket: true,
+                ..RedisBuildOptions::default()
+            },
+        )
+        .unwrap()
+    }
+
+    async fn read_next_cmd(sock: &mut TcpStream, buf: &mut BytesMut) -> Option<Vec<String>> {
+        loop {
+            if let Ok(Some(frame)) = try_decode_frame(buf)
+                && let Some(items) = frame.as_slice()
+            {
+                return Some(
+                    items
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .map(std::borrow::Cow::into_owned)
+                                .unwrap_or_default()
+                        })
+                        .collect(),
+                );
+            }
+            let mut tmp = [0u8; 4096];
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    #[tokio::test]
+    async fn mux_write_cancellation_resets_connection_and_wakes_waiters() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let slow_seen = Arc::new(Notify::new());
+        let accept_srv = Arc::clone(&accept_count);
+        let slow_srv = Arc::clone(&slow_seen);
+
+        let srv = tokio::spawn(async move {
+            let mut held_sockets: Vec<TcpStream> = Vec::new();
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_idx = accept_srv.fetch_add(1, Ordering::SeqCst);
+                if conn_idx == 0 {
+                    let mut buf = BytesMut::new();
+                    while let Some(parts) = read_next_cmd(&mut sock, &mut buf).await {
+                        let op = parts[0].to_ascii_uppercase();
+                        if op == "HELLO" {
+                            let _ = sock.write_all(b"%1\r\n$5\r\nproto\r\n:3\r\n").await;
+                            let _ = sock.flush().await;
+                        } else if op == "GET" {
+                            slow_srv.notify_one();
+                            break;
+                        }
+                    }
+                    held_sockets.push(sock);
+                } else {
+                    tokio::spawn(async move {
+                        let mut buf = BytesMut::new();
+                        while let Some(parts) = read_next_cmd(&mut sock, &mut buf).await {
+                            let op = parts[0].to_ascii_uppercase();
+                            match op.as_str() {
+                                "HELLO" => {
+                                    let _ = sock.write_all(b"%1\r\n$5\r\nproto\r\n:3\r\n").await;
+                                }
+                                "PING" => {
+                                    let _ = sock.write_all(b"+PONG\r\n").await;
+                                }
+                                "GET" => {
+                                    let _ = sock.write_all(b"$2\r\nok\r\n").await;
+                                }
+                                _ => {
+                                    let _ = sock.write_all(b"+OK\r\n").await;
+                                }
+                            }
+                            let _ = sock.flush().await;
+                        }
+                    });
+                }
+            }
+        });
+
+        let engine = RespEngine::new(Arc::new(test_mux_config(addr.port(), 5000)));
+        let slow_notified = slow_seen.notified();
+        tokio::pin!(slow_notified);
+        slow_notified.as_mut().enable();
+
+        let eng_waiter = Arc::clone(&engine);
+        let waiter_task = tokio::spawn(async move { eng_waiter.get_bytes(b"slow".to_vec()).await });
+        slow_notified.await;
+
+        let big_payload = vec![b'x'; 16 * 1024 * 1024];
+        let write_fut = engine.execute_command_routed(
+            vec![b"SET".to_vec(), b"big".to_vec(), big_payload],
+            &[],
+            false,
+        );
+        let cancelled = tokio::time::timeout(Duration::from_millis(50), write_fut).await;
+        assert!(
+            cancelled.is_err(),
+            "expected large write to suspend mid-write before timeout cancellation"
+        );
+
+        let waiter_res = tokio::time::timeout(Duration::from_millis(500), waiter_task)
+            .await
+            .expect("in-flight waiter must not be orphaned")
+            .unwrap();
+        assert!(
+            matches!(
+                waiter_res,
+                Err(RespError {
+                    kind: RespErrorKind::ConnectionFailure,
+                    ..
+                })
+            ),
+            "expected ConnectionFailure for aborted waiter, got {waiter_res:?}"
+        );
+
+        assert!(!engine.pubsub_mux().is_connected());
+        assert!(engine.pubsub_mux().state.lock().pending_ops.is_empty());
+
+        assert!(engine.ping().await.unwrap());
+        assert_eq!(
+            engine.get_bytes(b"k".to_vec()).await.unwrap().as_deref(),
+            Some(b"ok".as_slice())
+        );
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+
+        engine.close().await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn mux_subscribe_error_with_inflight_command_routes_to_subscriber() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let phase_one_ready = Arc::new(Notify::new());
+        let phase_two_ready = Arc::new(Notify::new());
+        let accept_srv = Arc::clone(&accept_count);
+        let p1_srv = Arc::clone(&phase_one_ready);
+        let p2_srv = Arc::clone(&phase_two_ready);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.set_nodelay(true);
+                accept_srv.fetch_add(1, Ordering::SeqCst);
+                let p1 = Arc::clone(&p1_srv);
+                let p2 = Arc::clone(&p2_srv);
+                tokio::spawn(async move {
+                    let mut buf = BytesMut::new();
+                    let mut held_order: Vec<String> = Vec::new();
+                    while let Some(parts) = read_next_cmd(&mut sock, &mut buf).await {
+                        let op = parts[0].to_ascii_uppercase();
+                        if op == "HELLO" {
+                            let _ = sock.write_all(b"%1\r\n$5\r\nproto\r\n:3\r\n").await;
+                            let _ = sock.flush().await;
+                            continue;
+                        }
+                        if op == "PING" {
+                            let _ = sock.write_all(b"+PONG\r\n").await;
+                            let _ = sock.flush().await;
+                            continue;
+                        }
+                        held_order.push(op);
+                        if held_order.len() == 1 {
+                            if held_order[0] == "SUBSCRIBE" {
+                                p1.notify_one();
+                            } else {
+                                p2.notify_one();
+                            }
+                            continue;
+                        }
+                        for cmd_op in held_order.drain(..) {
+                            if cmd_op == "SUBSCRIBE" {
+                                let _ = sock
+                                    .write_all(b"-NOPERM no permission to subscribe\r\n")
+                                    .await;
+                            } else if cmd_op == "GET" {
+                                let _ = sock.write_all(b"$2\r\nok\r\n").await;
+                            }
+                        }
+                        let _ = sock.flush().await;
+                    }
+                });
+            }
+        });
+
+        let engine = RespEngine::new(Arc::new(test_mux_config(addr.port(), 2000)));
+        assert!(engine.ping().await.unwrap());
+        let l1 = RespListenerCore::from_engine(Arc::clone(&engine));
+
+        let p1_wait = phase_one_ready.notified();
+        tokio::pin!(p1_wait);
+        p1_wait.as_mut().enable();
+        let l1_sub = Arc::clone(&l1);
+        let sub_task =
+            tokio::spawn(async move { l1_sub.subscribe(&["restricted".to_string()]).await });
+        p1_wait.await;
+        let get_res = engine.get_bytes(b"k1".to_vec()).await.unwrap();
+        let sub_res = sub_task.await.unwrap().unwrap_err();
+        assert_eq!(get_res.as_deref(), Some(b"ok".as_slice()));
+        assert!(sub_res.message.contains("NOPERM"), "{}", sub_res.message);
+
+        let p2_wait = phase_two_ready.notified();
+        tokio::pin!(p2_wait);
+        p2_wait.as_mut().enable();
+        let eng_get = Arc::clone(&engine);
+        let get_task = tokio::spawn(async move { eng_get.get_bytes(b"k2".to_vec()).await });
+        p2_wait.await;
+        let sub_res2 = l1.subscribe(&["restricted".to_string()]).await.unwrap_err();
+        let get_res2 = get_task.await.unwrap().unwrap();
+        assert_eq!(get_res2.as_deref(), Some(b"ok".as_slice()));
+        assert!(sub_res2.message.contains("NOPERM"), "{}", sub_res2.message);
+
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+        assert!(engine.pubsub_mux().state.lock().pending_ops.is_empty());
+
+        l1.close().await;
+        engine.close().await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn mux_subscribe_ack_timeout_and_cancel_clean_pending_op_and_reset() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let sub_seen = Arc::new(Notify::new());
+        let accept_srv = Arc::clone(&accept_count);
+        let sub_srv = Arc::clone(&sub_seen);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let conn_idx = accept_srv.fetch_add(1, Ordering::SeqCst);
+                if conn_idx < 2 {
+                    let sub_notify = Arc::clone(&sub_srv);
+                    tokio::spawn(async move {
+                        let mut buf = BytesMut::new();
+                        while let Some(parts) = read_next_cmd(&mut sock, &mut buf).await {
+                            let op = parts[0].to_ascii_uppercase();
+                            if op == "HELLO" {
+                                let _ = sock.write_all(b"%1\r\n$5\r\nproto\r\n:3\r\n").await;
+                                let _ = sock.flush().await;
+                            } else if op == "SUBSCRIBE" {
+                                if conn_idx == 1 {
+                                    sub_notify.notify_one();
+                                }
+                                std::future::pending::<()>().await;
+                                break;
+                            }
+                        }
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        let mut buf = BytesMut::new();
+                        while let Some(parts) = read_next_cmd(&mut sock, &mut buf).await {
+                            let op = parts[0].to_ascii_uppercase();
+                            if op == "HELLO" {
+                                let _ = sock.write_all(b"%1\r\n$5\r\nproto\r\n:3\r\n").await;
+                            } else if op == "PING" {
+                                let _ = sock.write_all(b"+PONG\r\n").await;
+                            }
+                            let _ = sock.flush().await;
+                        }
+                    });
+                }
+            }
+        });
+
+        let engine = RespEngine::new(Arc::new(test_mux_config(addr.port(), 60)));
+        let l1 = RespListenerCore::from_engine(Arc::clone(&engine));
+        let err = l1.subscribe(&["hang1".to_string()]).await.unwrap_err();
+        assert!(
+            err.message.contains("Timed out waiting for subscription"),
+            "{}",
+            err.message
+        );
+        assert!(engine.pubsub_mux().state.lock().pending_ops.is_empty());
+        assert!(engine.pubsub_mux().state.lock().subscriptions.is_empty());
+        assert!(!engine.pubsub_mux().is_connected());
+
+        let l2 = RespListenerCore::from_engine(Arc::clone(&engine));
+        let sub_wait = sub_seen.notified();
+        tokio::pin!(sub_wait);
+        sub_wait.as_mut().enable();
+        let l2_sub = Arc::clone(&l2);
+        let cancel_handle =
+            tokio::spawn(async move { l2_sub.subscribe(&["hang2".to_string()]).await });
+        sub_wait.await;
+        cancel_handle.abort();
+        let _ = cancel_handle.await;
+
+        assert!(engine.pubsub_mux().state.lock().pending_ops.is_empty());
+        assert!(engine.pubsub_mux().state.lock().subscriptions.is_empty());
+        assert!(!engine.pubsub_mux().is_connected());
+
+        assert!(engine.ping().await.unwrap());
+        assert_eq!(accept_count.load(Ordering::SeqCst), 3);
+
+        l1.close().await;
+        l2.close().await;
+        engine.close().await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn mux_reset_connection_wakes_active_listener_next_message() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.set_nodelay(true);
+                tokio::spawn(async move {
+                    let mut buf = BytesMut::new();
+                    while let Some(parts) = read_next_cmd(&mut sock, &mut buf).await {
+                        let op = parts[0].to_ascii_uppercase();
+                        if op == "HELLO" {
+                            let _ = sock.write_all(b"%1\r\n$5\r\nproto\r\n:3\r\n").await;
+                        } else if op == "PING" {
+                            let _ = sock.write_all(b"+PONG\r\n").await;
+                        } else if op == "SUBSCRIBE" {
+                            for ch in parts.iter().skip(1) {
+                                let ack = format!(
+                                    ">3\r\n$9\r\nsubscribe\r\n${}\r\n{}\r\n:1\r\n",
+                                    ch.len(),
+                                    ch
+                                );
+                                let _ = sock.write_all(ack.as_bytes()).await;
+                            }
+                        }
+                        let _ = sock.flush().await;
+                    }
+                });
+            }
+        });
+
+        let engine = RespEngine::new(Arc::new(test_mux_config(addr.port(), 2000)));
+        let l1 = RespListenerCore::from_engine(Arc::clone(&engine));
+        l1.subscribe(&["events".to_string()]).await.unwrap();
+
+        let l1_wait = Arc::clone(&l1);
+        let next_task = tokio::spawn(async move { l1_wait.next_message(None).await });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        engine.pubsub_mux().reset_connection().await;
+
+        let msg = tokio::time::timeout(Duration::from_millis(500), next_task)
+            .await
+            .expect("next_message(None) must wake up on reset_connection")
+            .unwrap()
+            .unwrap();
+        assert!(msg.is_none());
+        assert!(l1.is_closed());
+        assert!(engine.pubsub_mux().state.lock().subscriptions.is_empty());
+
+        assert!(engine.ping().await.unwrap());
+
+        l1.close().await;
+        engine.close().await;
+        srv.abort();
     }
 }

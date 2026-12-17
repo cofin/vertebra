@@ -324,6 +324,7 @@ impl ObjectStoreEngine {
                         .filter(|qp| !qp.is_empty()),
                     kms_key_name,
                     skip_signature,
+                    tls_profile,
                 };
                 Ok(Self {
                     inner: Arc::new(store),
@@ -403,8 +404,14 @@ impl ObjectStoreEngine {
                 credentials,
                 tls_profile,
             } => {
-                validate_tls_profile_endpoint(tls_profile, false, endpoint.as_deref())?;
-                let store = OciObjectStore::new(namespace, bucket, region, endpoint, credentials)?;
+                let store = OciObjectStore::new(
+                    namespace,
+                    bucket,
+                    region,
+                    endpoint,
+                    credentials,
+                    tls_profile,
+                )?;
                 Ok(Self::from_store(
                     Arc::new(store),
                     "oci",

@@ -7,6 +7,7 @@ use pyo3::prelude::*;
 pub use vertebra_resp::config::{
     GcpAuthSource, PendingPythonTokenRx, PythonTokenProvider, RespConfig, RespTarget,
     await_pending_python_token, extract_gcp_auth_source, parse_tls_profile,
+    validate_sentinel_credentials,
 };
 
 /// Configuration object for `SyncValkeyClient`, `AsyncValkeyClient`, listeners, and pipelines.
@@ -114,6 +115,8 @@ impl ValkeyClientConfig {
         enable_capa_redirect: bool,
         shared_pubsub_socket: bool,
     ) -> PyResult<Self> {
+        validate_sentinel_credentials(sentinel_username.as_deref(), sentinel_password.as_deref())
+            .map_err(|e| e.to_py_err(py))?;
         let iam_enabled = iam_auth_enabled.unwrap_or(enable_gcp_memorystore_iam);
         let chosen_provider = token_provider.as_ref().or(iam_token_provider.as_ref());
         let gcp_auth = match chosen_provider {

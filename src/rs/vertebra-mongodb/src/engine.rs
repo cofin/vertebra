@@ -199,17 +199,7 @@ impl MongoEngine {
     where
         F: Future<Output = Result<T, MongoError>>,
     {
-        if let Some(ms) = self.config.socket_timeout_ms {
-            tokio::time::timeout(Duration::from_millis(ms), fut)
-                .await
-                .map_err(|_| MongoError::Operational {
-                    message: format!("MongoDB operation timed out after {ms} ms"),
-                    vendor_code: None,
-                    is_transient: true,
-                })?
-        } else {
-            fut.await
-        }
+        crate::cursor::run_with_socket_timeout(self.config.socket_timeout_ms, fut).await
     }
 
     /// Execute `{ "ping": 1 }` against `database` (defaulting to `"admin"` when unset).
@@ -298,7 +288,11 @@ impl MongoEngine {
             .with_socket_timeout(async { action.await.map_err(MongoError::from) })
             .await?
             .with_type::<RawDocumentBuf>();
-        Ok(MongoCursorHandle::from_cursor(cursor, None))
+        Ok(MongoCursorHandle::from_cursor(
+            cursor,
+            None,
+            self.config.socket_timeout_ms,
+        ))
     }
 
     /// Run an aggregation pipeline at database scope (`collection == None`) or collection scope.
@@ -349,7 +343,11 @@ impl MongoEngine {
                 .await?
         };
 
-        Ok(MongoCursorHandle::from_cursor(cursor, None))
+        Ok(MongoCursorHandle::from_cursor(
+            cursor,
+            None,
+            self.config.socket_timeout_ms,
+        ))
     }
 
     /// Execute a collection `find` query and return a raw-BSON [`MongoCursorHandle`].
@@ -390,7 +388,11 @@ impl MongoEngine {
         let cursor = self
             .with_socket_timeout(async { action.await.map_err(MongoError::from) })
             .await?;
-        Ok(MongoCursorHandle::from_cursor(cursor, projection))
+        Ok(MongoCursorHandle::from_cursor(
+            cursor,
+            projection,
+            self.config.socket_timeout_ms,
+        ))
     }
 
     /// List databases visible to the client, optionally returning name-only documents.

@@ -819,9 +819,49 @@ def test_object_store_accepts_strict_tls_profile_on_https(url: str, options: dic
                 "tls_profile": "strict",
             },
         ),
+        (
+            "oci://models@mytenancy",
+            {
+                "namespace": "mytenancy",
+                "region": "us-ashburn-1",
+                "endpoint": "http://127.0.0.1:9",
+                "tls_profile": "strict",
+            },
+        ),
+        (
+            "gs://ml-artifacts",
+            {
+                "skip_signature": "true",
+                "endpoint": "http://127.0.0.1:9",
+                "tls_profile": "strict",
+            },
+        ),
     ],
 )
 def test_object_store_rejects_invalid_or_insecure_tls_profile(url: str, options: dict[str, str]) -> None:
     """SyncObjectStore rejects invalid tls_profile strings and strict mode combined with http:// or allow_http."""
     with pytest.raises(ImproperConfigurationError):
         SyncObjectStore(url, options=options)
+
+
+def test_sync_object_store_accepts_strict_oci_and_gcs_configs() -> None:
+    """SyncObjectStore accepts OCIConfig and GCSConfig with tls_profile='strict' and forwards strict option."""
+    oci_cfg = OCIConfig(
+        bucket="models",
+        namespace="mytenancy",
+        endpoint="https://objectstorage.us-ashburn-1.oraclecloud.com",
+        tls_profile="strict",
+    )
+    oci_store = SyncObjectStore(oci_cfg)
+    assert oci_store.scheme == "oci"
+    assert oci_store.options["tls_profile"] == "strict"
+
+    gcs_cfg = GCSConfig(
+        bucket="ml-artifacts",
+        skip_signature=True,
+        endpoint="https://storage.googleapis.com",
+        tls_profile="strict",
+    )
+    gcs_store = SyncObjectStore(gcs_cfg)
+    assert gcs_store.scheme == "gs"
+    assert gcs_store.options["tls_profile"] == "strict"

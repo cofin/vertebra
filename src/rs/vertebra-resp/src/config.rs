@@ -452,6 +452,21 @@ pub fn parse_tls_profile(raw: &str) -> Result<TlsProfile, RespError> {
     TlsProfile::parse(raw).map_err(|e| RespError::config(e.to_string()))
 }
 
+/// Validate that a non-empty `sentinel_username` is paired with a non-empty `sentinel_password`.
+pub fn validate_sentinel_credentials(
+    sentinel_username: Option<&str>,
+    sentinel_password: Option<&str>,
+) -> Result<(), RespError> {
+    if sentinel_username.is_some_and(|u| !u.is_empty())
+        && sentinel_password.is_none_or(str::is_empty)
+    {
+        return Err(RespError::config(
+            "sentinel_username requires sentinel_password to be configured",
+        ));
+    }
+    Ok(())
+}
+
 /// Combine the `tls_profile` argument with an optional `tls_profile` URL query value and
 /// reject [`TlsProfile::Strict`] on a connection that does not use TLS.
 ///
@@ -750,6 +765,7 @@ impl RespConfig {
                 "sentinel_service_name is required when sentinel_nodes is provided",
             ));
         }
+        validate_sentinel_credentials(sentinel_username.as_deref(), sentinel_password.as_deref())?;
 
         if pool_max_size == 0 {
             return Err(RespError::config("pool_max_size must be at least 1"));
@@ -944,6 +960,10 @@ impl RespConfig {
                 "shared_pubsub_socket requires RESP3 (protocol=3)",
             ));
         }
+        validate_sentinel_credentials(
+            options.sentinel_username.as_deref(),
+            options.sentinel_password.as_deref(),
+        )?;
 
         let normalized = normalize_redis_url(raw_url)?;
         let is_unix = normalized.starts_with("redis+unix:");
@@ -2060,5 +2080,133 @@ mod tests {
             mismatched_mtls_err.kind,
             crate::error::RespErrorKind::ImproperConfiguration
         );
+    }
+
+    #[test]
+    fn sentinel_username_requires_non_empty_sentinel_password() {
+        for bad_password in [None, Some("")] {
+            let valkey_err = RespConfig::build(
+                None,
+                "127.0.0.1".to_string(),
+                6379,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                TlsProfile::Compatible,
+                None,
+                1,
+                16,
+                5000,
+                5000,
+                8,
+                false,
+                Vec::new(),
+                false,
+                None,
+                Vec::new(),
+                Some("sentinel-user".to_string()),
+                bad_password.map(str::to_string),
+                false,
+                Vec::new(),
+                4096,
+                None,
+                None,
+                false,
+                None,
+                true,
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(
+                valkey_err.kind,
+                crate::error::RespErrorKind::ImproperConfiguration
+            );
+            assert!(
+                valkey_err
+                    .message
+                    .contains("sentinel_username requires sentinel_password"),
+                "{}",
+                valkey_err.message
+            );
+
+            let redis_err = RespConfig::build_redis_with_options(
+                "redis://127.0.0.1:6379/0",
+                None,
+                None,
+                "vertebra-test".to_string(),
+                3,
+                RedisTopologyMode::Standalone,
+                None,
+                Vec::new(),
+                Vec::new(),
+                5,
+                false,
+                Vec::new(),
+                1024,
+                None,
+                false,
+                None,
+                4,
+                TlsProfile::Compatible,
+                RedisBuildOptions {
+                    sentinel_username: Some("sentinel-user".to_string()),
+                    sentinel_password: bad_password.map(str::to_string),
+                    ..RedisBuildOptions::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                redis_err.kind,
+                crate::error::RespErrorKind::ImproperConfiguration
+            );
+            assert!(
+                redis_err
+                    .message
+                    .contains("sentinel_username requires sentinel_password"),
+                "{}",
+                redis_err.message
+            );
+        }
+
+        for (user, pass) in [
+            (None, Some("spass")),
+            (Some(""), None),
+            (Some("sentinel-user"), Some("spass")),
+        ] {
+            let cfg = RespConfig::build_redis_with_options(
+                "redis://127.0.0.1:6379/0",
+                None,
+                None,
+                "vertebra-test".to_string(),
+                3,
+                RedisTopologyMode::Standalone,
+                None,
+                Vec::new(),
+                Vec::new(),
+                5,
+                false,
+                Vec::new(),
+                1024,
+                None,
+                false,
+                None,
+                4,
+                TlsProfile::Compatible,
+                RedisBuildOptions {
+                    sentinel_username: user.map(str::to_string),
+                    sentinel_password: pass.map(str::to_string),
+                    ..RedisBuildOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(cfg.sentinel_username.as_deref(), user);
+            assert_eq!(cfg.sentinel_password.as_deref(), pass);
+        }
     }
 }

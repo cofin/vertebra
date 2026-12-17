@@ -1253,10 +1253,24 @@ impl AsyncSpannerCursor {
         exc_type: Option<&Bound<'_, PyAny>>,
         exc_value: Option<&Bound<'_, PyAny>>,
         traceback: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<ReadyAwaitable>> {
+    ) -> PyResult<Py<PyAny>> {
         let _ = (exc_type, exc_value, traceback);
-        let _ = self.close(py)?;
-        ready_ok(py, PyBool::new(py, false).to_owned().into_any().unbind())
+        self.core.close();
+        if let Some(tx) = self.core.owned_tx() {
+            let tx = tx.clone();
+            let task = spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    let _ = tx.rollback().await;
+                    Ok::<(), SpannerError>(())
+                },
+                |py, ()| Ok(PyBool::new(py, false).to_owned().into_any().unbind()),
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )?;
+            return Ok(Py::new(py, task)?.into_any());
+        }
+        Ok(ready_ok(py, PyBool::new(py, false).to_owned().into_any().unbind())?.into_any())
     }
 }
 

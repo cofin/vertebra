@@ -7,10 +7,11 @@ use object_store::gcp::GcpCredentialProvider;
 use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use serde::Deserialize;
+use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
 use vertebra_core::util::url_is_local_endpoint;
 
-use super::config::StoredObjectMeta;
+use super::config::{StoredObjectMeta, build_strict_tls_reqwest_client};
 use super::engine::{ObjectStoreEngine, runtime_handle};
 use super::error::StorageError;
 
@@ -42,6 +43,36 @@ static GCS_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .build()
         .unwrap_or_default()
 });
+
+static GCS_STRICT_LOOPBACK_CLIENT: LazyLock<Result<reqwest::Client, String>> =
+    LazyLock::new(|| build_strict_tls_reqwest_client(true, 32, None).map_err(|e| e.to_string()));
+
+static GCS_STRICT_HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> =
+    LazyLock::new(|| build_strict_tls_reqwest_client(false, 32, None).map_err(|e| e.to_string()));
+
+fn select_gcs_compose_client(
+    base_url: &str,
+    tls_profile: TlsProfile,
+) -> Result<&'static reqwest::Client, StorageError> {
+    let loopback = url_is_local_endpoint(base_url);
+    match tls_profile {
+        TlsProfile::Compatible => Ok(if loopback {
+            &GCS_LOOPBACK_CLIENT
+        } else {
+            &GCS_HTTP_CLIENT
+        }),
+        TlsProfile::Strict => {
+            let client = if loopback {
+                &*GCS_STRICT_LOOPBACK_CLIENT
+            } else {
+                &*GCS_STRICT_HTTP_CLIENT
+            };
+            client
+                .as_ref()
+                .map_err(|msg| StorageError::InvalidInput(msg.clone()))
+        }
+    }
+}
 
 /// Delete GCS compose temporaries on a detached runtime task when dropped with entries left.
 ///
@@ -88,6 +119,7 @@ pub(super) struct GcsComposeContext {
     pub(super) quota_project_id: Option<String>,
     pub(super) kms_key_name: Option<String>,
     pub(super) skip_signature: bool,
+    pub(super) tls_profile: TlsProfile,
 }
 
 #[derive(Deserialize)]
@@ -186,11 +218,7 @@ impl ObjectStoreEngine {
                 .collect::<Vec<_>>(),
             "destination": destination,
         });
-        let client: &reqwest::Client = if url_is_local_endpoint(&ctx.base_url) {
-            &GCS_LOOPBACK_CLIENT
-        } else {
-            &GCS_HTTP_CLIENT
-        };
+        let client = select_gcs_compose_client(&ctx.base_url, ctx.tls_profile)?;
         let send = |bearer: Option<String>, snapshot_project: Option<String>| {
             let mut req = client.post(&url).json(&body);
             if let Some(token) = bearer.filter(|t| !t.is_empty()) {
@@ -552,5 +580,75 @@ mod tests {
             .await,
             Err(StorageError::InvalidInput(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn gcs_compose_strict_tls_profile_rejects_tls12_local_endpoint() {
+        let certified = rcgen::generate_simple_self_signed(vec![
+            "127.0.0.1".to_string(),
+            "localhost".to_string(),
+        ])
+        .expect("generate self-signed cert");
+        let cert_der = certified.cert.der().clone();
+        let key_der =
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .expect("tls1.2 server config")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der.into())
+            .expect("server cert");
+
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind tls12 listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let accept_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept tcp");
+            acceptor
+                .accept(stream)
+                .await
+                .expect_err("tls12 server must reject tls13-only client")
+        });
+
+        let engine = ObjectStoreEngine::new(BackendConfig::Gcs {
+            bucket: "cmek-bucket".to_string(),
+            service_account_path: None,
+            service_account_key: None,
+            application_credentials_path: None,
+            access_token: None,
+            credential_cache: None,
+            quota_project_id: None,
+            kms_key_name: None,
+            endpoint: Some(format!("https://127.0.0.1:{}", addr.port())),
+            allow_http: false,
+            skip_signature: true,
+            allow_ambient_adc: false,
+            tls_profile: TlsProfile::Strict,
+        })
+        .expect("build strict gcs engine");
+
+        let err = engine
+            .compose(
+                vec!["a.bin".to_string(), "b.bin".to_string()],
+                "out.bin",
+                None,
+            )
+            .await
+            .expect_err("strict compose client must reject TLS 1.2 endpoint");
+        assert!(matches!(err, StorageError::ObjectStore(_)));
+
+        let server_err = accept_task.await.expect("server accept task");
+        let rustls_err = server_err
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>());
+        assert!(
+            matches!(rustls_err, Some(rustls::Error::PeerIncompatible(_))),
+            "expected TLS protocol incompatibility error from TLS 1.2 server, got: {server_err}"
+        );
     }
 }

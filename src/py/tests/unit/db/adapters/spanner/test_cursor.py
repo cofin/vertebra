@@ -911,6 +911,15 @@ async def test_client_cursor_lazy_begin_commit_rollback_and_close_cleanup(
             assert len(tracked["rollback_requests"]) == rollbacks_before + 1
             await settle(mode, close_cur.close())
             assert len(tracked["rollback_requests"]) == rollbacks_before + 1
+
+            rollbacks_before = len(tracked["rollback_requests"])
+            if mode == "async":
+                async with client.cursor(lazy_begin=True) as ctx_cur:
+                    await ctx_cur.execute("UPDATE t SET v = 1 WHERE true")
+            else:
+                with client.cursor(lazy_begin=True) as ctx_cur:
+                    ctx_cur.execute("UPDATE t SET v = 1 WHERE true")
+            assert len(tracked["rollback_requests"]) == rollbacks_before + 1
         finally:
             client.close()
 

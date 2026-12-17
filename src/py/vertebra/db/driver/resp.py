@@ -192,7 +192,7 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
     iam_token_provider: Any = None
     max_connections: int = 32
     tls_profile: Literal["compatible", "strict"] = "compatible"
-    """TLS profile for TLS connections; `strict` allows only TLS 1.3 with `X25519MLKEM768` or `SECP384R1` key exchange and needs a `rediss://` or `valkeys://` URL."""
+    """TLS profile for TLS connections; `strict` allows only TLS 1.3 with `X25519MLKEM768`, `SECP384R1MLKEM1024`, or `SECP384R1` key exchange and needs a `rediss://` or `valkeys://` URL."""
     shared_pubsub_socket: bool = False
     broker: Any = None
 

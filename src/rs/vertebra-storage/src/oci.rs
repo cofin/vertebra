@@ -25,13 +25,14 @@ use rsa::signature::{SignatureEncoding, Signer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
+use vertebra_core::TlsProfile;
 use vertebra_core::util::{constant_time_eq, url_is_local_endpoint};
 
 use crate::signing::{
     SigningError, parse_rsa_private_key, percent_decode_utf8, rfc3986_encode,
     validate_expires_in_secs,
 };
-use crate::store::StorageError;
+use crate::store::{StorageError, build_strict_tls_reqwest_client, validate_tls_profile_endpoint};
 
 pub use crate::r2::{R2_UNIFORM_PART_SIZE, chunk_uniform_parts};
 
@@ -495,6 +496,42 @@ static OCI_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .unwrap_or_else(|_| reqwest::Client::new())
 });
 
+static OCI_STRICT_LOOPBACK_CLIENT: LazyLock<Result<reqwest::Client, String>> =
+    LazyLock::new(|| {
+        build_strict_tls_reqwest_client(true, 64, Some(Duration::from_secs(30)))
+            .map_err(|e| e.to_string())
+    });
+
+static OCI_STRICT_HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    build_strict_tls_reqwest_client(false, 64, Some(Duration::from_secs(30)))
+        .map_err(|e| e.to_string())
+});
+
+fn select_oci_http_client(
+    resolved_endpoint: &str,
+    tls_profile: TlsProfile,
+) -> Result<reqwest::Client, StorageError> {
+    let loopback = url_is_local_endpoint(resolved_endpoint);
+    match tls_profile {
+        TlsProfile::Compatible => Ok(if loopback {
+            OCI_LOOPBACK_CLIENT.clone()
+        } else {
+            OCI_HTTP_CLIENT.clone()
+        }),
+        TlsProfile::Strict => {
+            let client = if loopback {
+                &*OCI_STRICT_LOOPBACK_CLIENT
+            } else {
+                &*OCI_STRICT_HTTP_CLIENT
+            };
+            client
+                .as_ref()
+                .cloned()
+                .map_err(|msg| StorageError::InvalidInput(msg.clone()))
+        }
+    }
+}
+
 fn parse_http_timestamp(raw: Option<&str>) -> DateTime<Utc> {
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Utc::now();
@@ -563,6 +600,7 @@ pub struct OciObjectStore {
     region: String,
     endpoint: String,
     credentials: Option<OciCavageCredentials>,
+    tls_profile: TlsProfile,
     client: reqwest::Client,
 }
 
@@ -583,24 +621,27 @@ impl OciObjectStore {
         region: String,
         endpoint: Option<String>,
         credentials: Option<OciCavageCredentials>,
+        tls_profile: TlsProfile,
     ) -> Result<Self, StorageError> {
         let resolved_endpoint = endpoint
             .unwrap_or_else(|| format!("https://objectstorage.{region}.oraclecloud.com"))
             .trim_end_matches('/')
             .to_string();
-        let client = if url_is_local_endpoint(&resolved_endpoint) {
-            OCI_LOOPBACK_CLIENT.clone()
-        } else {
-            OCI_HTTP_CLIENT.clone()
-        };
+        validate_tls_profile_endpoint(tls_profile, false, Some(resolved_endpoint.as_str()))?;
+        let client = select_oci_http_client(&resolved_endpoint, tls_profile)?;
         Ok(Self {
             namespace,
             bucket,
             region,
             endpoint: resolved_endpoint,
             credentials,
+            tls_profile,
             client,
         })
+    }
+
+    pub const fn tls_profile(&self) -> TlsProfile {
+        self.tls_profile
     }
 
     pub fn object_url(&self, location: &StorePath) -> String {
@@ -1659,5 +1700,107 @@ impl MultipartUpload for OciMultipartUpload {
         )?;
         let _ = req.send().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use object_store::ObjectStoreExt;
+
+    use super::*;
+
+    #[test]
+    fn oci_object_store_strict_tls_profile_rejects_http_and_tracks_profile() {
+        let err = OciObjectStore::new(
+            "ns1".to_string(),
+            "bkt1".to_string(),
+            "us-ashburn-1".to_string(),
+            Some("http://127.0.0.1:9".to_string()),
+            None,
+            TlsProfile::Strict,
+        )
+        .expect_err("strict OCI store must reject http:// endpoint");
+        assert!(matches!(err, StorageError::InvalidInput(_)));
+
+        let strict_store = OciObjectStore::new(
+            "ns1".to_string(),
+            "bkt1".to_string(),
+            "us-ashburn-1".to_string(),
+            None,
+            None,
+            TlsProfile::Strict,
+        )
+        .expect("strict OCI store with default https endpoint");
+        assert_eq!(strict_store.tls_profile(), TlsProfile::Strict);
+
+        let compatible_store = OciObjectStore::new(
+            "ns1".to_string(),
+            "bkt1".to_string(),
+            "us-ashburn-1".to_string(),
+            Some("http://127.0.0.1:9".to_string()),
+            None,
+            TlsProfile::Compatible,
+        )
+        .expect("compatible OCI store allows http:// endpoint");
+        assert_eq!(compatible_store.tls_profile(), TlsProfile::Compatible);
+    }
+
+    #[tokio::test]
+    async fn oci_object_store_strict_tls_profile_rejects_tls12_local_endpoint() {
+        let certified = rcgen::generate_simple_self_signed(vec![
+            "127.0.0.1".to_string(),
+            "localhost".to_string(),
+        ])
+        .expect("generate self-signed cert");
+        let cert_der = certified.cert.der().clone();
+        let key_der =
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .expect("tls1.2 server config")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der.into())
+            .expect("server cert");
+
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind tls12 listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let accept_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept tcp");
+            acceptor
+                .accept(stream)
+                .await
+                .expect_err("tls12 server must reject tls13-only client")
+        });
+
+        let store = OciObjectStore::new(
+            "ns1".to_string(),
+            "bkt1".to_string(),
+            "us-ashburn-1".to_string(),
+            Some(format!("https://127.0.0.1:{}", addr.port())),
+            None,
+            TlsProfile::Strict,
+        )
+        .expect("build strict oci store");
+
+        let client_err = store
+            .get(&StorePath::parse("probe.txt").expect("store path"))
+            .await
+            .expect_err("strict OCI client must reject TLS 1.2 endpoint");
+        assert!(matches!(client_err, object_store::Error::Generic { .. }));
+
+        let server_err = accept_task.await.expect("server accept task");
+        let rustls_err = server_err
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>());
+        assert!(
+            matches!(rustls_err, Some(rustls::Error::PeerIncompatible(_))),
+            "expected TLS protocol incompatibility error from TLS 1.2 server, got: {server_err}"
+        );
     }
 }

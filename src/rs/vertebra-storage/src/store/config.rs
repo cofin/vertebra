@@ -156,7 +156,7 @@ fn parse_client_duration(raw: &str) -> Option<Duration> {
     matched.then_some(total)
 }
 
-pub(super) fn validate_tls_profile_endpoint(
+pub(crate) fn validate_tls_profile_endpoint(
     tls_profile: TlsProfile,
     allow_http: bool,
     endpoint: Option<&str>,
@@ -187,6 +187,52 @@ impl TlsProfileConnector {
     pub(super) const fn new(tls_profile: TlsProfile) -> Self {
         Self { tls_profile }
     }
+}
+
+fn build_strict_rustls_client_config(
+    extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<rustls::ClientConfig, rustls::Error> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+    if !extra_roots.is_empty() {
+        roots.add_parsable_certificates(extra_roots);
+    }
+    let provider = Arc::new(TlsProfile::Strict.crypto_provider());
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(TlsProfile::Strict.protocol_versions())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls_config.alpn_protocols = alpn_protocols;
+    Ok(tls_config)
+}
+
+pub(crate) fn build_strict_tls_reqwest_client(
+    loopback: bool,
+    pool_max_idle_per_host: usize,
+    http2_keep_alive_interval: Option<Duration>,
+) -> Result<reqwest::Client, StorageError> {
+    let tls_config =
+        build_strict_rustls_client_config(Vec::new(), vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+            .map_err(|e| {
+            StorageError::InvalidInput(format!("failed to configure strict TLS client: {e}"))
+        })?;
+    let mut builder = reqwest::Client::builder()
+        .pool_max_idle_per_host(pool_max_idle_per_host)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(300))
+        .https_only(true)
+        .tls_backend_preconfigured(tls_config);
+    if loopback {
+        builder = builder.no_proxy();
+    }
+    if let Some(interval) = http2_keep_alive_interval {
+        builder = builder.http2_keep_alive_interval(interval);
+    }
+    builder.build().map_err(|e| {
+        StorageError::InvalidInput(format!("failed to build strict TLS HTTP client: {e}"))
+    })
 }
 
 fn build_strict_reqwest_client(options: &ClientOptions) -> object_store::Result<reqwest::Client> {
@@ -296,18 +342,8 @@ fn build_strict_reqwest_client(options: &ClientOptions) -> object_store::Result<
         .get_config_value(&ClientConfigKey::AllowHttp)
         .is_some_and(|v| parse_client_bool(&v));
 
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    if !extra_roots.is_empty() {
-        roots.add_parsable_certificates(extra_roots);
-    }
-    let provider = Arc::new(TlsProfile::Strict.crypto_provider());
-    let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(TlsProfile::Strict.protocol_versions())
-        .map_err(map_http_client_error)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tls_config.alpn_protocols = alpn_protocols;
+    let tls_config = build_strict_rustls_client_config(extra_roots, alpn_protocols)
+        .map_err(map_http_client_error)?;
 
     builder
         .no_gzip()
