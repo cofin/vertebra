@@ -4,19 +4,19 @@
 //! signaling mechanisms:
 //! - Linux: eventfd (single FD, 8-byte counter)
 //! - macOS/BSD: pipe (read/write FD pair)
-//! - Windows: `WaitOnAddress` / `WakeByAddressAll` atomic word
+//! - Windows: inheritable manual-reset Event handle (`CreateEventW`)
 //!
 //! On Unix, the notifier integrates with asyncio's `loop.add_reader()` by exposing a
 //! pollable file descriptor. FDs are inheritable (no CLOEXEC) to support
 //! cross-process IPC via fork.
 
-#[cfg(windows)]
-use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::VecDeque;
 use std::io;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -60,7 +60,7 @@ pub struct Notifier {
     #[cfg(all(unix, not(target_os = "linux")))]
     write_fd: OwnedFd,
     #[cfg(windows)]
-    state: AtomicU32,
+    handle: OwnedHandle,
 }
 
 impl Notifier {
@@ -68,7 +68,7 @@ impl Notifier {
     ///
     /// On Linux, this creates an eventfd with `EFD_NONBLOCK` (no CLOEXEC).
     /// On other Unix platforms, this creates a pipe with non-blocking mode.
-    /// On Windows, this initializes an atomic wait word.
+    /// On Windows, this creates an inheritable manual-reset Event handle.
     pub fn new() -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         {
@@ -80,10 +80,30 @@ impl Notifier {
         }
         #[cfg(windows)]
         {
-            Ok(Self {
-                state: AtomicU32::new(0),
-            })
+            Self::new_event()
         }
+    }
+
+    #[cfg(windows)]
+    fn new_event() -> io::Result<Self> {
+        use windows_sys::Win32::Foundation::{FALSE, TRUE};
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: TRUE,
+        };
+        // SAFETY: `sa` is initialized for an unnamed, inheritable, manual-reset, initially
+        // non-signaled Win32 Event object.
+        let raw = unsafe { CreateEventW(&sa, TRUE, FALSE, std::ptr::null()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a newly created valid Win32 Event handle owned exclusively here.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        Ok(Self { handle })
     }
 
     #[cfg(target_os = "linux")]
@@ -194,6 +214,27 @@ impl Notifier {
         }
     }
 
+    /// Reconstruct a notifier from an inherited Win32 Event handle.
+    ///
+    /// # Safety
+    ///
+    /// - The caller must ensure `handle` is a valid, open Win32 Event handle created by
+    ///   `Notifier::new()`.
+    /// - Ownership of `handle` transfers to this `Notifier`; it will be closed on drop.
+    #[cfg(windows)]
+    pub unsafe fn from_raw_handle(handle: RawHandle) -> Self {
+        Self {
+            // SAFETY: Caller guarantees `handle` is valid, open, and exclusively transferred.
+            handle: unsafe { OwnedHandle::from_raw_handle(handle) },
+        }
+    }
+
+    /// Borrow the underlying Win32 Event handle for cross-process inheritance or waiting.
+    #[cfg(windows)]
+    pub fn as_raw_handle(&self) -> RawHandle {
+        self.handle.as_raw_handle()
+    }
+
     /// Get the write FD (for non-Linux Unix platforms).
     ///
     /// On Linux, eventfd uses a single FD for both read and write, so this
@@ -213,7 +254,7 @@ impl Notifier {
     ///
     /// This is a non-blocking operation. On Linux, it increments the eventfd
     /// counter. On other Unix platforms, it writes a single byte to the pipe.
-    /// On Windows, it sets the atomic notification state and wakes waiters.
+    /// On Windows, it signals the manual-reset Event handle via `SetEvent`.
     pub fn notify(&self) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -259,8 +300,11 @@ impl Notifier {
         }
         #[cfg(windows)]
         {
-            self.state.store(1, Ordering::SeqCst);
-            let _ = crate::platform::windows::wake_all(&self.state);
+            use windows_sys::Win32::System::Threading::SetEvent;
+            // SAFETY: `self.handle` is a valid open Win32 Event handle.
+            if unsafe { SetEvent(self.handle.as_raw_handle()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
             Ok(())
         }
     }
@@ -306,7 +350,11 @@ impl Notifier {
         }
         #[cfg(windows)]
         {
-            self.state.store(0, Ordering::SeqCst);
+            use windows_sys::Win32::System::Threading::ResetEvent;
+            // SAFETY: `self.handle` is a valid open Win32 Event handle.
+            if unsafe { ResetEvent(self.handle.as_raw_handle()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
             Ok(())
         }
     }
@@ -334,7 +382,10 @@ impl Notifier {
         }
         #[cfg(windows)]
         {
-            self.state.load(Ordering::Acquire) != 0
+            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            // SAFETY: `self.handle` is a valid open Win32 Event handle; zero timeout polls state.
+            unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) == WAIT_OBJECT_0 }
         }
     }
 
@@ -367,22 +418,23 @@ impl Notifier {
         }
         #[cfg(windows)]
         {
-            if self.state.load(Ordering::Acquire) != 0 {
-                return Ok(true);
-            }
-            if timeout_ms == 0 {
-                return Ok(false);
-            }
-            if timeout_ms < 0 {
-                let _ = crate::platform::windows::wait_on_address(&self.state, 0);
+            use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+            use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+            let timeout = if timeout_ms < 0 {
+                INFINITE
             } else {
-                let _ = crate::platform::windows::wait_on_address_timeout(
-                    &self.state,
-                    0,
-                    Duration::from_millis(timeout_ms as u64),
-                );
+                timeout_ms as u32
+            };
+            // SAFETY: `self.handle` is a valid open Win32 Event handle.
+            let rc = unsafe { WaitForSingleObject(self.handle.as_raw_handle(), timeout) };
+            match rc {
+                WAIT_OBJECT_0 => Ok(true),
+                WAIT_TIMEOUT => Ok(false),
+                WAIT_FAILED => Err(io::Error::last_os_error()),
+                other => Err(io::Error::other(format!(
+                    "WaitForSingleObject returned unexpected status {other}"
+                ))),
             }
-            Ok(self.state.load(Ordering::Acquire) != 0)
         }
     }
 }
@@ -391,6 +443,13 @@ impl Notifier {
 impl AsRawFd for Notifier {
     fn as_raw_fd(&self) -> RawFd {
         Notifier::as_raw_fd(self)
+    }
+}
+
+#[cfg(windows)]
+impl AsRawHandle for Notifier {
+    fn as_raw_handle(&self) -> RawHandle {
+        Notifier::as_raw_handle(self)
     }
 }
 
@@ -730,6 +789,39 @@ mod tests {
         assert!(child_notifier.has_pending());
         child_notifier.clear().expect("clear failed");
         assert!(!child_notifier.has_pending());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_event_notifier_wakes_child_process() {
+        if let Ok(raw_str) = std::env::var("VERTEBRA_NOTIFY_CHILD_HANDLE") {
+            let raw_val: usize = raw_str.parse().expect("parse inherited handle");
+            // SAFETY: Parent created an inheritable Event handle and passed its integer value.
+            let child_notifier = unsafe { Notifier::from_raw_handle(raw_val as RawHandle) };
+            let woke = child_notifier.wait(5000).expect("child wait");
+            assert!(woke, "child should wake when parent signals Event");
+            return;
+        }
+
+        let notifier = Notifier::new().expect("create windows event notifier");
+        let raw_handle = notifier.as_raw_handle();
+        crate::process::make_inheritable(&[raw_handle]);
+
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(
+                "VERTEBRA_NOTIFY_CHILD_HANDLE",
+                (raw_handle as usize).to_string(),
+            )
+            .arg("--exact")
+            .arg("notify::tests::windows_event_notifier_wakes_child_process")
+            .arg("--nocapture")
+            .spawn()
+            .expect("spawn child process");
+
+        std::thread::sleep(Duration::from_millis(50));
+        notifier.notify().expect("parent notify");
+        let status = child.wait().expect("wait child");
+        assert!(status.success(), "child process exited with {status}");
     }
 
     #[test]

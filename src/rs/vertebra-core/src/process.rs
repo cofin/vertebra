@@ -4,6 +4,8 @@
 
 #[cfg(unix)]
 use std::os::fd::RawFd;
+#[cfg(windows)]
+use std::os::windows::io::RawHandle;
 
 /// Clear FD_CLOEXEC on file descriptors so they are inherited across fork/exec.
 ///
@@ -18,6 +20,26 @@ pub fn make_inheritable(fds: &[RawFd]) {
             let flags = libc::fcntl(fd, libc::F_GETFD);
             if flags >= 0 {
                 libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
+/// Set `HANDLE_FLAG_INHERIT` on Windows handles so they are inherited by child processes.
+///
+/// Call this before spawning a child process with handle inheritance enabled.
+#[cfg(windows)]
+pub fn make_inheritable(handles: &[RawHandle]) {
+    use windows_sys::Win32::Foundation::{
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+
+    for &handle in handles {
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            // SAFETY: Caller supplies open Windows handles; null and `INVALID_HANDLE_VALUE` are
+            // skipped before calling `SetHandleInformation` to enable inheritance.
+            unsafe {
+                let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
             }
         }
     }

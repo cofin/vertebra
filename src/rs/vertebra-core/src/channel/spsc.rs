@@ -239,11 +239,11 @@ impl SpscRing {
         self.layout.slot_size - core::mem::size_of::<SlotHeader>()
     }
 
-    /// Get the underlying shared memory region's handle (FD on Unix).
+    /// Get the underlying shared memory region's handle (FD on Unix, HANDLE on Windows).
     ///
-    /// Used for FD inheritance across process boundaries.
-    #[cfg(unix)]
-    pub fn region_handle(&self) -> Option<std::os::fd::RawFd> {
+    /// Used for handle inheritance across process boundaries.
+    #[cfg(any(unix, windows))]
+    pub fn region_handle(&self) -> Option<crate::shm::ShmHandle> {
         self.region.handle()
     }
 

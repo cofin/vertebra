@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::layout::CacheLine;
 use crate::platform::WaitWord;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::shm::ShmError;
 
 mod cache;
@@ -188,7 +188,7 @@ pub struct ShmPartitionEntry {
 const _: () = assert!(std::mem::size_of::<ShmPartitionEntry>() == 64);
 const _: () = assert!(std::mem::align_of::<ShmPartitionEntry>() == 64);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn map_shm_error(err: ShmError, name: &str) -> BrokerError {
     match err {
         ShmError::InUse { owner_pid } => BrokerError::SegmentInUse { owner_pid },
@@ -197,31 +197,23 @@ fn map_shm_error(err: ShmError, name: &str) -> BrokerError {
             max_len: crate::shm::SHM_NAME_MAX_LEN,
         },
         ShmError::InvalidSize | ShmError::MapFailed => {
-            #[cfg(unix)]
             if let Some(pid) = crate::shm::probe_owner_pid(name) {
                 return BrokerError::SegmentInUse { owner_pid: pid };
             }
-            let _ = name;
             BrokerError::InvalidCapacity
         }
         ShmError::Sys(io_err) => match io_err.kind() {
             std::io::ErrorKind::NotFound => BrokerError::NotFound,
             std::io::ErrorKind::PermissionDenied => BrokerError::PermissionDenied,
             std::io::ErrorKind::AlreadyExists => {
-                #[cfg(unix)]
                 if let Some(pid) = crate::shm::probe_owner_pid(name) {
                     return BrokerError::SegmentInUse { owner_pid: pid };
                 }
-                BrokerError::SystemError(libc_errno(&io_err))
+                BrokerError::SystemError(io_err.raw_os_error().unwrap_or(5))
             }
-            _ => BrokerError::SystemError(libc_errno(&io_err)),
+            _ => BrokerError::SystemError(io_err.raw_os_error().unwrap_or(5)),
         },
     }
-}
-
-#[cfg(unix)]
-fn libc_errno(err: &std::io::Error) -> i32 {
-    err.raw_os_error().unwrap_or(5)
 }
 
 fn checked_aligned_section<T>(

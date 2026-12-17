@@ -2,11 +2,12 @@
 
 import contextlib
 import json
-import signal
+import os
 import socket
 import subprocess
 import time
 from collections.abc import Generator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,7 @@ from tests.integration.server.conftest import (
     LiveServerHandle,
     _reserve_ephemeral_port,
     http_get,
+    http_request,
     kill_process_group,
     launch_vertebra_server,
     recv_until_eof,
@@ -218,7 +220,7 @@ def test_vertebra_server_aborts_startup_when_lifespan_fails(
     try:
         proc.wait(timeout=10.0)
     except subprocess.TimeoutExpired:
-        kill_process_group(proc, signal.SIGKILL)
+        kill_process_group(proc)
         proc.wait()
         msg = f"vertebra-server ({topology}) hung or respawned infinitely on failing lifespan"
         raise AssertionError(msg) from None
@@ -248,7 +250,7 @@ def test_vertebra_server_aborts_startup_before_lifespan_when_app_import_fails(
     try:
         proc.wait(timeout=10.0)
     except subprocess.TimeoutExpired:
-        kill_process_group(proc, signal.SIGKILL)
+        kill_process_group(proc)
         proc.wait()
         msg = f"vertebra-server ({topology}) hung on failing app import"
         raise AssertionError(msg) from None
@@ -890,3 +892,46 @@ def test_vertebra_server_shm_slow_consumer_and_prompt_disconnect(tmp_path: Path)
 
         elapsed = time.monotonic() - disconnected_at
         assert closed_observed, f"worker generator was not cancelled promptly ({elapsed:.3f}s)"
+
+
+_MULTI_WORKER_PID_MODULE = """\
+import os
+
+from vertebra.framework import Vertebra
+
+app = Vertebra()
+
+
+@app.get("/health")
+def health() -> bytes:
+    return b"ok"
+
+
+@app.get("/pid")
+def pid() -> dict[str, int]:
+    return {"pid": os.getpid()}
+"""
+
+
+def test_vertebra_server_shm_multi_worker_roundtrip(tmp_path: Path) -> None:
+    """Verify 2-worker SHM ``vtb run`` serves sequential and concurrent HTTP requests from worker processes."""
+    with serve_vtb_run(tmp_path, "shm", "multi_worker_pid_app", _MULTI_WORKER_PID_MODULE, workers=2) as run:
+        assert run.healthy, (tmp_path / "stderr.log").read_text(encoding="utf-8")
+
+        def _fetch_pid(request_index: int) -> int:
+            _ = request_index
+            status, _, body, _ = http_request(run.port, "GET", "/pid")
+            assert status == 200
+            payload = json.loads(body)
+            worker_pid = payload["pid"]
+            assert isinstance(worker_pid, int) and worker_pid > 0
+            return worker_pid
+
+        sequential_pids = [_fetch_pid(idx) for idx in range(12)]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            concurrent_pids = list(pool.map(_fetch_pid, range(12)))
+
+        observed_pids = set(sequential_pids) | set(concurrent_pids)
+        assert len(observed_pids) == 2
+        assert run.proc.pid not in observed_pids
+        assert os.getpid() not in observed_pids

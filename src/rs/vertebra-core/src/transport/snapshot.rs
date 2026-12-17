@@ -8,7 +8,7 @@ use std::sync::Arc;
 enum ShmSlotHolder {
     Mpmc(MpmcSlotView),
     Spsc(SlotView),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Overflow {
         region: crate::shm::ShmRegion,
         len: usize,
@@ -21,7 +21,7 @@ impl ShmSlotHolder {
         match self {
             Self::Mpmc(view) => view.as_slice(),
             Self::Spsc(view) => view.as_slice(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Overflow { region, len } => {
                 // SAFETY: this process owns the unlinked one-shot overflow mapping with no concurrent writers.
                 let slice = unsafe { region.as_slice() };
@@ -156,7 +156,7 @@ impl BatchSnapshot {
                 "nested SHM overflow envelope",
             ));
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let total_len = usize::try_from(u64::from_le_bytes(raw[4..12].try_into().unwrap()))
                 .map_err(|_| TransportError::CorruptSegment("overflow length overflow"))?;
@@ -167,19 +167,22 @@ impl BatchSnapshot {
                     .ok_or(TransportError::CorruptSegment(
                         "overflow header offset overflow",
                     ))?;
-            if !(5..=128).contains(&name_len)
-                || raw.len() != expected_len
-                || !(raw[16..expected_len].starts_with(b"/vtb-")
-                    || raw[16..expected_len].starts_with(b"/tmp/vtb-"))
-            {
+            let max_name_len = if cfg!(windows) { 512 } else { 128 };
+            if !(5..=max_name_len).contains(&name_len) || raw.len() != expected_len {
                 return Err(TransportError::CorruptSegment("invalid overflow envelope"));
             }
             let name = std::str::from_utf8(&raw[16..expected_len])
                 .map_err(|_| TransportError::CorruptSegment("invalid overflow region name"))?
                 .to_owned();
+            if !(name.starts_with("/vtb-")
+                || name.starts_with("/tmp/vtb-")
+                || Self::is_windows_temp_overflow_path(&name))
+            {
+                return Err(TransportError::CorruptSegment("invalid overflow envelope"));
+            }
             Ok(Some((total_len, name)))
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             Err(TransportError::CorruptSegment(
                 "overflow envelope unsupported",
@@ -187,7 +190,31 @@ impl BatchSnapshot {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(windows)]
+    fn is_windows_temp_overflow_path(name: &str) -> bool {
+        if name.contains('\0') {
+            return false;
+        }
+        let path = std::path::Path::new(name);
+        let Some(file_name) = path.file_name().and_then(|f| f.to_str()) else {
+            return false;
+        };
+        let Some(rest) = file_name.strip_prefix("vtb-") else {
+            return false;
+        };
+        if rest.is_empty() || rest.contains('/') || rest.contains('\\') {
+            return false;
+        }
+        path.parent()
+            .is_some_and(|parent| parent == std::env::temp_dir().as_path())
+    }
+
+    #[cfg(not(windows))]
+    fn is_windows_temp_overflow_path(_name: &str) -> bool {
+        false
+    }
+
+    #[cfg(any(unix, windows))]
     fn open_overflow_region(
         name: &str,
         total_len: usize,
@@ -232,7 +259,7 @@ impl BatchSnapshot {
         }
 
         if let Some((total_len, name)) = Self::parse_overflow_header(data, depth)? {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 drop(slot);
                 let region = Self::open_overflow_region(&name, total_len)?;
@@ -244,7 +271,7 @@ impl BatchSnapshot {
                     depth + 1,
                 );
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = (total_len, name);
                 return Err(TransportError::CorruptSegment(
@@ -880,7 +907,7 @@ impl BatchSnapshot {
         }
 
         if let Some((total_len, name)) = Self::parse_overflow_header(raw, depth)? {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 let region = Self::open_overflow_region(&name, total_len)?;
                 // SAFETY: `open_overflow_region` verified `total_len <= region.len()` for this unlinked one-shot region.
@@ -889,7 +916,7 @@ impl BatchSnapshot {
                     depth + 1,
                 );
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = (total_len, name);
                 return Err(TransportError::CorruptSegment(
@@ -1030,14 +1057,14 @@ impl<'a> ShmBatchWriter<'a> {
     }
 
     /// Write an oversized batch into a named overflow SHM region while retaining scratch allocations.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn write_overflow_envelope(&mut self) -> Result<(String, Vec<u8>), crate::shm::ShmError> {
         let total_len = self.serialized_size();
         write_overflow_envelope_with(total_len, |buf| self.serialize_into(buf))
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn write_overflow_envelope_with(
     total_len: usize,
     serialize: impl FnOnce(&mut [u8]) -> usize,
@@ -1057,7 +1084,7 @@ fn write_overflow_envelope_with(
 
 impl BatchSnapshot {
     /// Write an oversized snapshot into a named overflow SHM region and return `(region_name, envelope)`.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn write_overflow_envelope(&self) -> Result<(String, Vec<u8>), crate::shm::ShmError> {
         let total_len = self.serialized_size();
         write_overflow_envelope_with(total_len, |buf| self.serialize_into(buf))

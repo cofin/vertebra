@@ -26,7 +26,7 @@ fn zero_size_is_rejected() {
     assert!(matches!(err, ShmError::InvalidSize));
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn named_region_create_open_cleanup() {
     let name = crate::unique_shm_name("/vtb-shm");
@@ -46,7 +46,7 @@ fn named_region_create_open_cleanup() {
     }
     drop(region); // Triggers unlink via Drop
     drop(second);
-    // After drop, the name should be gone from /dev/shm
+    // After drop, the name should be gone from /dev/shm or BaseNamedObjects
     let err = ShmRegion::open_named(&name, 4096).unwrap_err();
     assert!(
         matches!(err, ShmError::Sys(_)),
@@ -54,11 +54,38 @@ fn named_region_create_open_cleanup() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn invalid_name_no_leading_slash() {
     let err = ShmRegion::create_named("no-slash", 1024).unwrap_err();
     assert!(matches!(err, ShmError::InvalidName));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn overflow_region_create_open_unlink_roundtrip() {
+    let (name, mut producer) =
+        ShmRegion::create_overflow_region("itovf", 4096).expect("create_overflow_region");
+    assert!(producer.backing_len().is_some_and(|len| len >= 4096));
+    // SAFETY: `producer` is exclusively owned before handing off `name` to consumer.
+    unsafe {
+        producer.as_mut_slice()[0..8].copy_from_slice(b"OVERFLOW");
+    }
+    drop(producer);
+
+    let consumer = ShmRegion::open_named(&name, 4096).expect("open_named overflow");
+    assert!(consumer.backing_len().is_some_and(|len| len >= 4096));
+    // SAFETY: `producer` finished writing before `drop(producer)` and no concurrent writers exist.
+    unsafe {
+        assert_eq!(&consumer.as_slice()[0..8], b"OVERFLOW");
+    }
+    vertebra_core::shm::shm_unlink_named(&name).expect("shm_unlink_named overflow");
+    // SAFETY: `consumer` mapping remains readable after unlinking until `consumer` drops.
+    unsafe {
+        assert_eq!(&consumer.as_slice()[0..8], b"OVERFLOW");
+    }
+    drop(consumer);
+    assert!(ShmRegion::open_named(&name, 4096).is_err());
 }
 
 #[cfg(unix)]

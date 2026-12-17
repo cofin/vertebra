@@ -7,7 +7,6 @@ import inspect
 import logging
 import os
 import secrets
-import sys
 import threading
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast, overload
@@ -667,8 +666,6 @@ class DatabaseRegistry:
             return inherited
         pool_size = int(os.environ.get("VERTEBRA_BROKER_POOL_SIZE", pool_size))
         max_overflow = int(os.environ.get("VERTEBRA_BROKER_MAX_OVERFLOW", max_overflow))
-        if sys.platform == "win32":
-            return LeaseBroker(pool_size=pool_size, max_overflow=max_overflow)
         name = os.environ.get(BROKER_NAME_ENV)
         if name:
             try:

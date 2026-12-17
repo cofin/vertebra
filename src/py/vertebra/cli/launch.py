@@ -358,12 +358,7 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True):
                 effective_workers = int(raw_workers)
 
         if raw_topology in {"", "auto"}:
-            if (
-                effective_workers is not None
-                and effective_workers > 1
-                and os.name == "posix"
-                and not is_free_threaded_runtime()
-            ):
+            if effective_workers is not None and effective_workers > 1 and not is_free_threaded_runtime():
                 resolved_topology = "shm"
             else:
                 resolved_topology = "embedded"

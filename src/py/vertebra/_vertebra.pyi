@@ -1316,7 +1316,7 @@ class PartitionStats:
 
 @final
 class BrokerAttachServer:
-    """Authenticated Unix domain socket server delivering the broker SHM FD via `SCM_RIGHTS`."""
+    """Authenticated UDS (`SCM_RIGHTS`) or Windows Named Pipe (`DuplicateHandle`) server delivering the broker SHM handle."""
 
     def __new__(
         cls,
@@ -1333,7 +1333,7 @@ class BrokerAttachServer:
 
 @final
 class BrokerAttachClient:
-    """Client helper authenticating over UDS to receive the broker SHM FD."""
+    """Client helper authenticating over UDS or Windows Named Pipe to receive the broker SHM handle."""
 
     @staticmethod
     def attach(
@@ -1341,6 +1341,8 @@ class BrokerAttachClient:
         secret: bytes | str,
         timeout_ms: int = 5000,
     ) -> tuple[int, int]: ...
+    @staticmethod
+    def close_handle(handle: int) -> None: ...
 
 @final
 class LeaseBroker:
@@ -1552,7 +1554,7 @@ class SharedCacheStats:
 
 @final
 class SharedCache:
-    """Cross-worker POSIX shared-memory key-value cache with optimistic seqlock reads and CLOCK eviction."""
+    """Cross-worker shared-memory key-value cache (POSIX SHM on Unix, file mapping on Windows) with optimistic seqlock reads and CLOCK eviction."""
 
     def __new__(
         cls,

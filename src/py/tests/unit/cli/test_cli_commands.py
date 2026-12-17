@@ -131,6 +131,26 @@ def test_server_launch_env_to_environ() -> None:
     assert "PYTHONPATH" in env
 
 
+@pytest.mark.parametrize(
+    ("workers", "expected_topology"),
+    [
+        (2, "shm"),
+        (1, "embedded"),
+    ],
+)
+def test_server_launch_env_windows_auto_topology(
+    monkeypatch: pytest.MonkeyPatch,
+    workers: int,
+    expected_topology: str,
+) -> None:
+    """Verify ServerLaunchEnv resolves auto topology to shm for multi-worker Windows runs."""
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr("vertebra.cli.launch.is_free_threaded_runtime", lambda: False)
+    monkeypatch.delenv("VERTEBRA_TOPOLOGY", raising=False)
+    env = ServerLaunchEnv(app_path="demo:app", host="127.0.0.1", port=8000, workers=workers).to_environ()
+    assert env["VERTEBRA_TOPOLOGY"] == expected_topology
+
+
 def test_cli_error_show_with_custom_file() -> None:
     """Verify CLIError.show respects custom file argument."""
     stream = io.StringIO()

@@ -416,7 +416,7 @@ fn batch_snapshot_rejects_out_of_range_node_offsets() {
     assert!(matches!(err, TransportError::CorruptSegment(_)));
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn build_overflow_envelope(name: &str, total_len: usize) -> Vec<u8> {
     let name_bytes = name.as_bytes();
     let mut envelope = Vec::with_capacity(16 + name_bytes.len());
@@ -427,7 +427,7 @@ fn build_overflow_envelope(name: &str, total_len: usize) -> Vec<u8> {
     envelope
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn batch_snapshot_rejects_nested_overflow_envelope() {
     let inner_env = build_overflow_envelope("/vtb-inner-fake", 64);
@@ -446,7 +446,7 @@ fn batch_snapshot_rejects_nested_overflow_envelope() {
     let _ = crate::shm::shm_unlink_named(&outer_name);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn batch_snapshot_rejects_truncated_overflow_region() {
     let (name, region) =

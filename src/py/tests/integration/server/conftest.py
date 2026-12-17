@@ -225,20 +225,19 @@ def launch_vertebra_server(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        start_new_session=True,
+        start_new_session=hasattr(os, "killpg"),
+        creationflags=0 if hasattr(os, "killpg") else getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
     )
     try:
         _wait_until_healthy("127.0.0.1", port, proc)
         yield LiveServerHandle(host="127.0.0.1", port=port, topology=topology)
     finally:
         if proc.poll() is None:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(proc.pid, signal.SIGTERM)
+            kill_process_group(proc, signal.SIGTERM)
             try:
                 proc.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(proc.pid, signal.SIGKILL)
+                kill_process_group(proc)
                 proc.wait(timeout=2.0)
 
 
@@ -267,6 +266,7 @@ def spawn_vtb_run(
     module_source: str,
     port: int,
     extra_env: Mapping[str, str],
+    workers: int = 1,
 ) -> subprocess.Popen[str]:
     """Start ``vtb run <module_name>:app`` with ``RUST_LOG`` unset and output captured to files in ``tmp_path``.
 
@@ -308,7 +308,7 @@ def spawn_vtb_run(
                 "--port",
                 str(port),
                 "--workers",
-                "1",
+                str(workers),
                 "--topology",
                 topology,
                 "--no-banner",
@@ -319,14 +319,30 @@ def spawn_vtb_run(
             stdout=out,
             stderr=err,
             text=True,
-            start_new_session=True,
+            start_new_session=hasattr(os, "killpg"),
+            creationflags=0 if hasattr(os, "killpg") else getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         )
 
 
-def kill_process_group(proc: subprocess.Popen[str], sig: int) -> None:
-    """Signal the server process group, ignoring a group that already exited."""
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, sig)
+def kill_process_group(proc: subprocess.Popen[str], sig: int | None = None) -> None:
+    """Signal the server process group (or process tree on Windows), ignoring one that already exited."""
+    with contextlib.suppress(OSError, ProcessLookupError, PermissionError):
+        if sys.platform == "win32":
+            result = subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if result.returncode != 0 and proc.poll() is None:
+                proc.kill()
+        elif hasattr(os, "killpg"):
+            target_sig = signal.SIGKILL if sig is None else sig
+            os.killpg(proc.pid, target_sig)
+        elif sig is None:
+            proc.kill()
+        else:
+            proc.terminate()
 
 
 @contextlib.contextmanager
@@ -336,8 +352,9 @@ def serve_vtb_run(
     module_name: str,
     module_source: str,
     extra_env: Mapping[str, str] | None = None,
+    workers: int = 1,
 ) -> Generator[VtbRun]:
-    """Run ``module_source`` under ``vtb run`` on a free port, then SIGTERM its process group on exit.
+    """Run ``module_source`` under ``vtb run`` on a free port, then stop its process group on exit.
 
     The context waits up to 15 seconds for ``GET /health`` to answer and records whether it did, so a
     caller decides when to assert health against the full ``stderr.log``.
@@ -348,12 +365,13 @@ def serve_vtb_run(
         module_name: Module name the server imports ``app`` from.
         module_source: Python source of the module.
         extra_env: Variables added to the server environment.
+        workers: Number of worker processes passed to ``--workers``.
 
     Yields:
         The port, the process, and whether ``/health`` answered; ``proc.returncode`` is set once the context exits.
     """
     port = _reserve_ephemeral_port()
-    proc = spawn_vtb_run(tmp_path, topology, module_name, module_source, port, extra_env or {})
+    proc = spawn_vtb_run(tmp_path, topology, module_name, module_source, port, extra_env or {}, workers=workers)
     try:
         yield VtbRun(port=port, proc=proc, healthy=_wait_for_health(port, proc))
     finally:
@@ -361,7 +379,7 @@ def serve_vtb_run(
         try:
             proc.wait(timeout=10.0)
         except subprocess.TimeoutExpired:
-            kill_process_group(proc, signal.SIGKILL)
+            kill_process_group(proc)
             proc.wait(timeout=2.0)
 
 

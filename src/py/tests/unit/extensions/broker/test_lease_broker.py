@@ -6,7 +6,8 @@ import gc
 import inspect
 import multiprocessing as mp
 import os
-import signal
+import sys
+import tempfile
 import threading
 import time
 import warnings
@@ -18,7 +19,7 @@ import pytest
 
 from tests.unit.db.adapters.postgres._doubles.ports import FakeAsyncPostgresPool, FakePostgresCluster
 from tests.unit.shm_test_support import shm_exists, unique_shm_name
-from vertebra._vertebra import LeaseBroker, StatementCache
+from vertebra._vertebra import BrokerAttachClient, BrokerAttachServer, LeaseBroker, StatementCache
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig
 from vertebra.db.driver import InterfaceError
 from vertebra.extensions.alchemy import broker as alchemy_broker
@@ -125,7 +126,7 @@ def test_native_lease_broker_sigkill_worker_reclamation() -> None:
     assert stats.active_leases == 2
 
     assert proc.pid is not None
-    os.kill(proc.pid, signal.SIGKILL)
+    proc.kill()
     proc.join(timeout=10)
 
     reclaimed = broker.reclaim_worker(proc.pid)
@@ -134,7 +135,7 @@ def test_native_lease_broker_sigkill_worker_reclamation() -> None:
 
 
 def test_native_lease_broker_from_env_fd_inheritance() -> None:
-    """Verify from_env handles unset environment variables and from_fd handles invalid FDs."""
+    """Verify from_env handles unset environment variables and from_fd attaches via shm_fd."""
     os.environ.pop("VERTEBRA_BROKER_SHM_FD", None)
     os.environ.pop("VERTEBRA_BROKER_SHM_SIZE", None)
     assert LeaseBroker.from_env() is None
@@ -143,6 +144,65 @@ def test_native_lease_broker_from_env_fd_inheritance() -> None:
     assert broker.pool_size == 4
     assert broker.max_overflow == 2
     assert broker.total_capacity == 6
+    assert broker.shm_fd is not None
+
+    attached = LeaseBroker.from_fd(broker.shm_fd, broker.shm_size)
+    assert attached.pool_size == 4
+    assert attached.max_overflow == 2
+    assert attached.total_capacity == 6
+    grant = attached.try_acquire(worker_pid=os.getpid())
+    assert grant is not None
+    assert broker.stats().active_leases == 1
+    assert attached.release(grant.slot_index, grant.generation) is True
+    assert broker.stats().active_leases == 0
+
+
+@pytest.mark.parametrize("bad_handle", [-1, -2, -99])
+def test_broker_attach_close_handle_and_from_fd_reject_invalid_handles(bad_handle: int) -> None:
+    """Verify close_handle, LeaseBroker.from_fd, and BrokerAttachServer reject invalid handles."""
+    with pytest.raises(OSError):
+        BrokerAttachClient.close_handle(bad_handle)
+    with pytest.raises(OSError):
+        LeaseBroker.from_fd(bad_handle)
+    with tempfile.TemporaryDirectory(prefix="vtb-bad-handle-") as raw_dir:
+        if sys.platform != "win32":
+            os.chmod(raw_dir, 0o700)
+        sock_path = os.path.join(raw_dir, "broker.sock")
+        with pytest.raises((OSError, RuntimeError)):
+            BrokerAttachServer(sock_path, b"test-token-placeholder", bad_handle, 0)
+
+
+def test_broker_attach_close_handle_rejects_reserved_stdio_handles() -> None:
+    """Verify close_handle rejects 0 on all platforms and 1/2 on POSIX without closing stdio."""
+    reserved_handles = (0, 1, 2) if sys.platform != "win32" else (0,)
+    for reserved_handle in reserved_handles:
+        with pytest.raises(OSError):
+            BrokerAttachClient.close_handle(reserved_handle)
+
+
+def test_broker_attach_close_handle_closes_duplicated_handle() -> None:
+    """Verify BrokerAttachClient.attach returns a handle that attaches via from_fd and closes once."""
+    broker = LeaseBroker(pool_size=2, max_overflow=0)
+    assert broker.shm_fd is not None
+    with tempfile.TemporaryDirectory(prefix="vtb-attach-") as raw_dir:
+        if sys.platform != "win32":
+            os.chmod(raw_dir, 0o700)
+        sock_path = os.path.join(raw_dir, "broker.sock")
+        secret = b"test-token-placeholder"
+        server = BrokerAttachServer(sock_path, secret, broker.shm_fd, broker.shm_size)
+        server.start()
+        try:
+            handle, shm_size = BrokerAttachClient.attach(sock_path, secret, timeout_ms=2000)
+            attached = LeaseBroker.from_fd(handle, shm_size)
+            grant = attached.try_acquire(worker_pid=os.getpid())
+            assert grant is not None
+            assert broker.stats().active_leases == 1
+            assert attached.release(grant.slot_index, grant.generation) is True
+        finally:
+            server.stop()
+        BrokerAttachClient.close_handle(handle)
+        with pytest.raises(OSError):
+            BrokerAttachClient.close_handle(handle)
 
 
 def test_open_or_create_named_broker_and_statement_cache() -> None:
@@ -158,6 +218,9 @@ def test_open_or_create_named_broker_and_statement_cache() -> None:
     assert created2 is False
     assert broker2.owner_pid == os.getpid()
     assert broker1.unlink() is True
+    del broker1
+    del broker2
+    gc.collect()
     assert not shm_exists(broker_name)
 
     sc1, sc_created1 = StatementCache.open_or_create_named(cache_name, capacity=16)
@@ -167,6 +230,10 @@ def test_open_or_create_named_broker_and_statement_cache() -> None:
     assert sc_created2 is False
     assert sc2.owner_pid == os.getpid()
     assert sc1.unlink() is True
+    del sc1
+    del sc2
+    gc.collect()
+    assert not shm_exists(cache_name)
 
 
 @pytest.mark.parametrize("case", ["enoent", "capacity_mismatch", "worker_missing_name"])

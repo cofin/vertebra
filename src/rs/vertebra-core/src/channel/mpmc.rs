@@ -252,9 +252,9 @@ impl MpmcRing {
         self.layout.slot_size - core::mem::size_of::<SlotHeader>()
     }
 
-    /// Get the underlying shared memory region's handle (FD on Unix).
-    #[cfg(unix)]
-    pub fn region_handle(&self) -> Option<std::os::fd::RawFd> {
+    /// Get the underlying shared memory region's handle (FD on Unix, HANDLE on Windows).
+    #[cfg(any(unix, windows))]
+    pub fn region_handle(&self) -> Option<crate::shm::ShmHandle> {
         self.region.handle()
     }
 

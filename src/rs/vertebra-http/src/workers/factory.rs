@@ -4,18 +4,18 @@
 //! Each worker inherits the ring FDs and reconstructs its transport from environment variables.
 
 use std::process::Child;
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 use std::process::Command;
 use std::sync::Arc;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use tracing::error;
 use tracing::info;
 
 use vertebra_core::broker::ShmLeaseTable;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use vertebra_core::process;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use vertebra_core::realtime::REALTIME_GRANTS_ENV;
 use vertebra_core::shm::ShmRegion;
 use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig, RingPairError};
@@ -45,6 +45,8 @@ pub struct WorkerLifecycle {
     pub python_bin: String,
     #[cfg(unix)]
     pub broker_shm_fd: std::os::fd::RawFd,
+    #[cfg(windows)]
+    pub broker_shm_handle: usize,
     pub broker_shm_size: usize,
     pub broker_pool_size: u32,
     pub broker_max_overflow: u32,
@@ -86,6 +88,8 @@ impl WorkerLifecycle {
             python_bin,
             #[cfg(unix)]
             broker_shm_fd: -1,
+            #[cfg(windows)]
+            broker_shm_handle: 0,
             broker_shm_size: 0,
             broker_pool_size: 20,
             broker_max_overflow: 10,
@@ -197,48 +201,33 @@ impl WorkerLifecycle {
         false
     }
 
+    #[cfg(any(unix, windows))]
+    fn broker_handle_string(&self) -> Option<String> {
+        #[cfg(unix)]
+        {
+            (self.broker_shm_fd >= 0).then(|| self.broker_shm_fd.to_string())
+        }
+        #[cfg(windows)]
+        {
+            (self.broker_shm_handle != 0).then(|| self.broker_shm_handle.to_string())
+        }
+    }
+
     /// Respawn the worker process.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn respawn(&mut self) -> Result<(), RingFactoryError> {
-        let fds = self.ring_pair.fd_set();
-        let env_vars = fds.to_env_vars(self.worker_id);
-
-        let mut cmd = Command::new(&self.python_bin);
-        cmd.args(["-m", "vertebra.supervisor._worker"]);
-
-        for (key, value) in &env_vars {
-            cmd.env(key, value);
-        }
-
-        cmd.env("VERTEBRA_APP", &self.app_path);
-
-        if let Some(grants) = &self.realtime_grants_env {
-            cmd.env(REALTIME_GRANTS_ENV, grants);
-        }
-
-        if let Ok(threads) = std::env::var("VERTEBRA_THREADS") {
-            cmd.env("VERTEBRA_THREADS", threads);
-        }
-
-        if self.broker_shm_fd >= 0 && self.broker_shm_size > 0 {
-            cmd.env("VERTEBRA_BROKER_SHM_FD", self.broker_shm_fd.to_string());
-            cmd.env("VERTEBRA_BROKER_SHM_SIZE", self.broker_shm_size.to_string());
-            cmd.env(
-                "VERTEBRA_BROKER_POOL_SIZE",
-                self.broker_pool_size.to_string(),
-            );
-            cmd.env(
-                "VERTEBRA_BROKER_MAX_OVERFLOW",
-                self.broker_max_overflow.to_string(),
-            );
-            cmd.env(
-                "VERTEBRA_BROKER_STMT_CAPACITY",
-                self.broker_stmt_capacity.to_string(),
-            );
-        }
-
-        #[cfg(target_os = "linux")]
-        process::set_parent_death_signal(&mut cmd);
+        let mut cmd = build_worker_command(WorkerSpawnSpec {
+            worker_id: self.worker_id,
+            ring_pair: &self.ring_pair,
+            app_path: &self.app_path,
+            python_bin: &self.python_bin,
+            realtime_grants_env: self.realtime_grants_env.as_deref(),
+            broker_handle: self.broker_handle_string(),
+            broker_shm_size: self.broker_shm_size,
+            broker_pool_size: self.broker_pool_size,
+            broker_max_overflow: self.broker_max_overflow,
+            broker_stmt_capacity: self.broker_stmt_capacity,
+        });
 
         let child = cmd.spawn().map_err(RingFactoryError::Spawn)?;
         info!(
@@ -263,6 +252,67 @@ impl WorkerLifecycle {
     }
 }
 
+#[cfg(any(unix, windows))]
+struct WorkerSpawnSpec<'a> {
+    worker_id: usize,
+    ring_pair: &'a RingPair,
+    app_path: &'a str,
+    python_bin: &'a str,
+    realtime_grants_env: Option<&'a str>,
+    broker_handle: Option<String>,
+    broker_shm_size: usize,
+    broker_pool_size: u32,
+    broker_max_overflow: u32,
+    broker_stmt_capacity: u32,
+}
+
+#[cfg(any(unix, windows))]
+fn build_worker_command(spec: WorkerSpawnSpec<'_>) -> Command {
+    let fds = spec.ring_pair.fd_set();
+    let env_vars = fds.to_env_vars(spec.worker_id);
+
+    let mut cmd = Command::new(spec.python_bin);
+    cmd.args(["-m", "vertebra.supervisor._worker"]);
+
+    for (key, value) in &env_vars {
+        cmd.env(key, value);
+    }
+
+    cmd.env("VERTEBRA_APP", spec.app_path);
+
+    if let Some(grants) = spec.realtime_grants_env {
+        cmd.env(REALTIME_GRANTS_ENV, grants);
+    }
+
+    if let Ok(threads) = std::env::var("VERTEBRA_THREADS") {
+        cmd.env("VERTEBRA_THREADS", threads);
+    }
+
+    if let Some(handle) = spec.broker_handle
+        && spec.broker_shm_size > 0
+    {
+        cmd.env("VERTEBRA_BROKER_SHM_FD", handle);
+        cmd.env("VERTEBRA_BROKER_SHM_SIZE", spec.broker_shm_size.to_string());
+        cmd.env(
+            "VERTEBRA_BROKER_POOL_SIZE",
+            spec.broker_pool_size.to_string(),
+        );
+        cmd.env(
+            "VERTEBRA_BROKER_MAX_OVERFLOW",
+            spec.broker_max_overflow.to_string(),
+        );
+        cmd.env(
+            "VERTEBRA_BROKER_STMT_CAPACITY",
+            spec.broker_stmt_capacity.to_string(),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    process::set_parent_death_signal(&mut cmd);
+
+    cmd
+}
+
 /// Creates and manages SPSC ring pairs for multi-process workers.
 pub struct RingFactory {
     pairs: Vec<Arc<RingPair>>,
@@ -270,6 +320,8 @@ pub struct RingFactory {
     broker_table: Arc<ShmLeaseTable>,
     #[cfg(unix)]
     broker_shm_fd: std::os::fd::RawFd,
+    #[cfg(windows)]
+    broker_shm_handle: usize,
     broker_shm_size: usize,
     broker_stmt_capacity: u32,
     realtime_grants_env: Option<String>,
@@ -293,7 +345,7 @@ impl RingFactory {
         for i in 0..worker_count {
             let pair = RingPair::create(config.clone())?;
 
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 let fds = pair.all_fds();
                 process::make_inheritable(&fds);
@@ -316,6 +368,15 @@ impl RingFactory {
             }
             fd
         };
+        #[cfg(windows)]
+        let broker_shm_handle = {
+            if let Some(handle) = region.handle() {
+                process::make_inheritable(&[handle]);
+                handle as usize
+            } else {
+                0
+            }
+        };
 
         let broker_table = Arc::new(
             ShmLeaseTable::init_in_region_with_statements(
@@ -333,6 +394,8 @@ impl RingFactory {
             broker_table,
             #[cfg(unix)]
             broker_shm_fd,
+            #[cfg(windows)]
+            broker_shm_handle,
             broker_shm_size,
             broker_stmt_capacity: stmt_cap,
             realtime_grants_env: None,
@@ -381,55 +444,38 @@ impl RingFactory {
             .find(|l| l.worker_id == worker_id)
     }
 
+    #[cfg(any(unix, windows))]
+    fn broker_handle_string(&self) -> Option<String> {
+        #[cfg(unix)]
+        {
+            (self.broker_shm_fd >= 0).then(|| self.broker_shm_fd.to_string())
+        }
+        #[cfg(windows)]
+        {
+            (self.broker_shm_handle != 0).then(|| self.broker_shm_handle.to_string())
+        }
+    }
+
     /// Spawn a single Python worker process.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn spawn_worker(
         &self,
         worker_id: usize,
         app_path: &str,
         python_bin: &str,
     ) -> Result<Child, RingFactoryError> {
-        let pair = &self.pairs[worker_id];
-        let fds = pair.fd_set();
-        let env_vars = fds.to_env_vars(worker_id);
-
-        let mut cmd = Command::new(python_bin);
-        cmd.args(["-m", "vertebra.supervisor._worker"]);
-
-        for (key, value) in &env_vars {
-            cmd.env(key, value);
-        }
-
-        cmd.env("VERTEBRA_APP", app_path);
-
-        if let Some(grants) = &self.realtime_grants_env {
-            cmd.env(REALTIME_GRANTS_ENV, grants);
-        }
-
-        if let Ok(threads) = std::env::var("VERTEBRA_THREADS") {
-            cmd.env("VERTEBRA_THREADS", threads);
-        }
-
-        #[cfg(unix)]
-        {
-            cmd.env("VERTEBRA_BROKER_SHM_FD", self.broker_shm_fd.to_string());
-            cmd.env("VERTEBRA_BROKER_SHM_SIZE", self.broker_shm_size.to_string());
-            cmd.env(
-                "VERTEBRA_BROKER_POOL_SIZE",
-                self.broker_table.pool_size().to_string(),
-            );
-            cmd.env(
-                "VERTEBRA_BROKER_MAX_OVERFLOW",
-                self.broker_table.max_overflow().to_string(),
-            );
-            cmd.env(
-                "VERTEBRA_BROKER_STMT_CAPACITY",
-                self.broker_stmt_capacity.to_string(),
-            );
-        }
-
-        #[cfg(target_os = "linux")]
-        process::set_parent_death_signal(&mut cmd);
+        let mut cmd = build_worker_command(WorkerSpawnSpec {
+            worker_id,
+            ring_pair: &self.pairs[worker_id],
+            app_path,
+            python_bin,
+            realtime_grants_env: self.realtime_grants_env.as_deref(),
+            broker_handle: self.broker_handle_string(),
+            broker_shm_size: self.broker_shm_size,
+            broker_pool_size: self.broker_table.pool_size(),
+            broker_max_overflow: self.broker_table.max_overflow(),
+            broker_stmt_capacity: self.broker_stmt_capacity,
+        });
 
         let child = cmd.spawn().map_err(RingFactoryError::Spawn)?;
         info!(worker_id, pid = child.id(), "spawned worker process");
@@ -438,7 +484,7 @@ impl RingFactory {
     }
 
     /// Spawn all worker processes and initialize lifecycles.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn spawn_all(
         &mut self,
         app_path: &str,
@@ -489,6 +535,10 @@ impl RingFactory {
                 {
                     lc.broker_shm_fd = self.broker_shm_fd;
                 }
+                #[cfg(windows)]
+                {
+                    lc.broker_shm_handle = self.broker_shm_handle;
+                }
                 lc.broker_shm_size = self.broker_shm_size;
                 lc.broker_pool_size = pool_size;
                 lc.broker_max_overflow = max_overflow;
@@ -506,6 +556,10 @@ impl RingFactory {
         if lifecycle.broker_shm_fd < 0 {
             lifecycle.broker_shm_fd = self.broker_shm_fd;
         }
+        #[cfg(windows)]
+        if lifecycle.broker_shm_handle == 0 {
+            lifecycle.broker_shm_handle = self.broker_shm_handle;
+        }
         if lifecycle.broker_shm_size == 0 {
             lifecycle.broker_shm_size = self.broker_shm_size;
         }
@@ -522,10 +576,11 @@ impl RingFactory {
     }
 
     /// Gracefully shut down all workers.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn shutdown_workers(children: &mut [Child], timeout: std::time::Duration) {
         use std::time::{Duration, Instant};
 
+        #[cfg(unix)]
         for child in children.iter_mut() {
             if matches!(child.try_wait(), Ok(Some(_))) {
                 continue;
@@ -538,7 +593,10 @@ impl RingFactory {
             }
         }
 
+        #[cfg(unix)]
         let deadline = Instant::now() + timeout;
+        #[cfg(windows)]
+        let deadline = Instant::now() + timeout.min(Duration::from_millis(100));
 
         loop {
             let mut any_alive = false;
@@ -893,6 +951,20 @@ pub enum RingFactoryError {
 mod tests {
     use super::*;
 
+    fn spawn_dummy_child() -> Child {
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", "exit", "0"])
+                .spawn()
+                .expect("spawn dummy child")
+        }
+        #[cfg(unix)]
+        {
+            Command::new("true").spawn().expect("spawn true")
+        }
+    }
+
     #[test]
     fn factory_creates_ring_pairs() {
         let factory = RingFactory::new(4, RingPairConfig::default()).expect("create factory");
@@ -940,7 +1012,7 @@ mod tests {
     #[test]
     fn worker_lifecycle_respawn_delay() {
         let pair = Arc::new(RingPair::create(RingPairConfig::default()).unwrap());
-        let child = Command::new("true").spawn().unwrap();
+        let child = spawn_dummy_child();
         let mut lifecycle = WorkerLifecycle::new(child, pair, 0, "app:app".into(), "python".into());
 
         lifecycle.record_crash();
@@ -964,7 +1036,7 @@ mod tests {
     #[test]
     fn circuit_breaker_trips_after_10_crashes() {
         let pair = Arc::new(RingPair::create(RingPairConfig::default()).unwrap());
-        let child = Command::new("true").spawn().unwrap();
+        let child = spawn_dummy_child();
         let mut lifecycle = WorkerLifecycle::new(child, pair, 0, "app:app".into(), "python".into());
 
         for _ in 0..10 {
@@ -1032,6 +1104,138 @@ mod tests {
                 "FD_CLOEXEC should be cleared for inheritance"
             );
         }
+
+        assert!(factory.broker_shm_fd >= 0);
+        // SAFETY: `factory.broker_shm_fd` is non-negative and remains open in `factory`.
+        let broker_flags = unsafe { libc::fcntl(factory.broker_shm_fd, libc::F_GETFD) };
+        assert!(broker_flags >= 0, "fcntl should succeed for broker SHM");
+        assert!(
+            (broker_flags & libc::FD_CLOEXEC) == 0,
+            "FD_CLOEXEC should be cleared for broker SHM inheritance"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn factory_handles_are_inheritable() {
+        const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+        unsafe extern "system" {
+            fn GetHandleInformation(h_object: *mut std::ffi::c_void, lpdw_flags: *mut u32) -> i32;
+        }
+
+        let factory = RingFactory::new(1, RingPairConfig::default()).expect("create factory");
+        let pair = factory.ring_pair(0);
+        for handle in pair.all_fds() {
+            let mut flags: u32 = 0;
+            // SAFETY: `handle` is an open Windows handle owned by `pair` for this test.
+            let ok = unsafe { GetHandleInformation(handle, &mut flags) };
+            assert_ne!(ok, 0, "GetHandleInformation should succeed");
+            assert_ne!(
+                flags & HANDLE_FLAG_INHERIT,
+                0,
+                "HANDLE_FLAG_INHERIT should be set for inheritance"
+            );
+        }
+
+        assert_ne!(factory.broker_shm_handle, 0);
+        let mut broker_flags: u32 = 0;
+        // SAFETY: `factory.broker_shm_handle` is an open file mapping handle owned by `factory`.
+        let ok = unsafe {
+            GetHandleInformation(
+                factory.broker_shm_handle as *mut std::ffi::c_void,
+                &mut broker_flags,
+            )
+        };
+        assert_ne!(ok, 0, "GetHandleInformation should succeed for broker SHM");
+        assert_ne!(
+            broker_flags & HANDLE_FLAG_INHERIT,
+            0,
+            "broker SHM HANDLE_FLAG_INHERIT should be set"
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn worker_command_skips_null_broker_handle_and_exports_valid_env() {
+        let mut factory = RingFactory::with_broker_config(1, RingPairConfig::default(), 4, 2, 1024)
+            .expect("factory");
+        factory.set_realtime_grants_env(Some("grant-region:4096".to_owned()));
+
+        let valid_cmd = build_worker_command(WorkerSpawnSpec {
+            worker_id: 0,
+            ring_pair: &factory.ring_pair(0),
+            app_path: "app:app",
+            python_bin: "python",
+            realtime_grants_env: factory.realtime_grants_env.as_deref(),
+            broker_handle: factory.broker_handle_string(),
+            broker_shm_size: factory.broker_shm_size,
+            broker_pool_size: factory.broker_table().pool_size(),
+            broker_max_overflow: factory.broker_table().max_overflow(),
+            broker_stmt_capacity: factory.broker_stmt_capacity,
+        });
+        let valid_envs: std::collections::HashMap<_, _> = valid_cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert!(valid_envs.contains_key("VERTEBRA_BROKER_SHM_FD"));
+        assert_eq!(
+            valid_envs
+                .get("VERTEBRA_BROKER_POOL_SIZE")
+                .map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            valid_envs
+                .get("VERTEBRA_BROKER_MAX_OVERFLOW")
+                .map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            valid_envs
+                .get("VERTEBRA_BROKER_STMT_CAPACITY")
+                .map(String::as_str),
+            Some("1024")
+        );
+        assert_eq!(
+            valid_envs.get(REALTIME_GRANTS_ENV).map(String::as_str),
+            Some("grant-region:4096")
+        );
+
+        let child = spawn_dummy_child();
+        let mut null_lc = WorkerLifecycle::new(
+            child,
+            factory.ring_pair(0),
+            0,
+            "app:app".into(),
+            "python".into(),
+        );
+        null_lc.broker_shm_size = 4096;
+        assert!(null_lc.broker_handle_string().is_none());
+
+        let null_cmd = build_worker_command(WorkerSpawnSpec {
+            worker_id: 0,
+            ring_pair: &null_lc.ring_pair,
+            app_path: &null_lc.app_path,
+            python_bin: &null_lc.python_bin,
+            realtime_grants_env: None,
+            broker_handle: null_lc.broker_handle_string(),
+            broker_shm_size: null_lc.broker_shm_size,
+            broker_pool_size: null_lc.broker_pool_size,
+            broker_max_overflow: null_lc.broker_max_overflow,
+            broker_stmt_capacity: null_lc.broker_stmt_capacity,
+        });
+        let has_broker_fd = null_cmd
+            .get_envs()
+            .any(|(k, _)| k == "VERTEBRA_BROKER_SHM_FD");
+        assert!(
+            !has_broker_fd,
+            "null/negative broker handle must not export VERTEBRA_BROKER_SHM_FD"
+        );
     }
 
     #[test]
@@ -1046,7 +1250,7 @@ mod tests {
         assert!(stmt_cache.insert(1, b"SELECT 1", 0, b"SELECT 1", b""));
         assert!(stmt_cache.lookup(1, b"SELECT 1").is_some());
 
-        let child = Command::new("true").spawn().expect("spawn true");
+        let child = spawn_dummy_child();
         let worker_pid = child.id();
         let lifecycle = WorkerLifecycle::new(
             child,
@@ -1130,6 +1334,24 @@ mod tests {
             written, "done",
             "child should finish graceful SIGTERM handler beyond 100ms without SIGKILL"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shutdown_workers_terminates_live_child() {
+        use std::time::Duration;
+
+        let child = Command::new("ping")
+            .args(["-n", "10", "127.0.0.1"])
+            .spawn()
+            .expect("spawn live child");
+        let mut children = vec![child];
+        RingFactory::shutdown_workers(&mut children, Duration::from_millis(50));
+        let status = children[0]
+            .try_wait()
+            .expect("try_wait after shutdown")
+            .expect("child should be reaped");
+        assert!(!status.success());
     }
 
     #[cfg(unix)]

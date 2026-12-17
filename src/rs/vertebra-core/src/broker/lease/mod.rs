@@ -1,7 +1,7 @@
 mod channels;
 mod reclaim;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::map_shm_error;
 use crate::broker::{
     BROKER_ABI_VERSION, BROKER_MAGIC, BrokerError, DEFAULT_CHANNEL_CAPACITY,
@@ -14,7 +14,7 @@ use crate::broker::{
     pack_state_pid, unpack_state_pid,
 };
 use crate::shm::ShmRegion;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::shm::{NamedAttach, ShmError};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -464,7 +464,7 @@ impl ShmLeaseTable {
         })
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn create_with_partitions(
         name: &str,
         pool_size: u32,
@@ -499,7 +499,7 @@ impl ShmLeaseTable {
         Ok((table, cache))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn create_with_config(
         name: &str,
         pool_size: u32,
@@ -510,7 +510,7 @@ impl ShmLeaseTable {
         Self::create_with_partitions(name, pool_size, max_overflow, stmt_capacity, max_partitions)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn create_with_statements(
         name: &str,
         pool_size: u32,
@@ -526,7 +526,7 @@ impl ShmLeaseTable {
         )
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn open_with_partitions(
         name: &str,
         pool_size: Option<u32>,
@@ -645,7 +645,7 @@ impl ShmLeaseTable {
         Ok((table, cache))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn open_with_config(
         name: &str,
         pool_size: Option<u32>,
@@ -656,7 +656,7 @@ impl ShmLeaseTable {
         Self::open_with_partitions(name, pool_size, max_overflow, stmt_capacity, max_partitions)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn open_with_statements(
         name: &str,
         pool_size: Option<u32>,
@@ -666,7 +666,7 @@ impl ShmLeaseTable {
         Self::open_with_partitions(name, pool_size, max_overflow, stmt_capacity, None)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn open_or_create_with_partitions(
         name: &str,
         pool_size: u32,
@@ -716,7 +716,7 @@ impl ShmLeaseTable {
         Ok((table, cache, created))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn open_or_create_with_config(
         name: &str,
         pool_size: u32,
@@ -733,7 +733,7 @@ impl ShmLeaseTable {
         )
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn open_or_create_with_statements(
         name: &str,
         pool_size: u32,
@@ -832,12 +832,12 @@ impl ShmLeaseTable {
         self.header().region_id
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn unlink(&self) -> bool {
         self.region.unlink_now()
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn unlink(&self) -> bool {
         false
     }

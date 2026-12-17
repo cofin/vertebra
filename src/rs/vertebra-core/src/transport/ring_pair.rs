@@ -20,6 +20,37 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[cfg(unix)]
 use std::os::fd::RawFd;
 
+/// OS handle type for inherited shared-memory rings and notifiers (`RawFd` on Unix, `RawHandle` on Windows).
+#[cfg(any(unix, windows))]
+pub type RingHandle = crate::shm::ShmHandle;
+
+#[cfg(unix)]
+const INVALID_RING_HANDLE: RingHandle = -1;
+#[cfg(windows)]
+const INVALID_RING_HANDLE: RingHandle = std::ptr::null_mut();
+
+#[cfg(any(unix, windows))]
+fn notifier_read_handle(notifier: &Notifier) -> RingHandle {
+    #[cfg(unix)]
+    {
+        notifier.as_raw_fd()
+    }
+    #[cfg(windows)]
+    {
+        notifier.as_raw_handle()
+    }
+}
+
+#[cfg(unix)]
+fn format_ring_handle(handle: RingHandle) -> String {
+    handle.to_string()
+}
+
+#[cfg(windows)]
+fn format_ring_handle(handle: RingHandle) -> String {
+    (handle as usize).to_string()
+}
+
 use bytes::Bytes;
 
 use crate::buffer::{ChannelMode, RingLayout};
@@ -142,7 +173,7 @@ impl ResponseData {
         ))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn with_overflow_frame<R, F>(data: &[u8], f: F) -> Result<R, RingPairError>
     where
         F: FnOnce(ResponseFrameView<'_>) -> R,
@@ -157,15 +188,19 @@ impl ResponseData {
         }
         let name = std::str::from_utf8(&data[16..16 + name_len])
             .map_err(|_| RingPairError::InvalidResponse("invalid overflow region name"))?;
-        let region = ShmRegion::open_named(name, total_size)?;
+        let region_res = ShmRegion::open_named(name, total_size);
         let _ = crate::shm::shm_unlink_named(name);
+        let region = region_res?;
+        if total_size > region.len() {
+            return Err(RingPairError::InvalidResponse("overflow region truncated"));
+        }
         // SAFETY: open_named maps the validated overflow region size for this callback.
         let parsed = Self::parse_frame(unsafe { &region.as_slice()[..total_size] })?;
         Ok(f(parsed))
     }
 
     fn deserialize(data: &[u8]) -> Result<Self, RingPairError> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if data.len() >= 4
             && u32::from_le_bytes(data[0..4].try_into().unwrap()) == RESPONSE_OVERFLOW_MAGIC
         {
@@ -283,18 +318,18 @@ impl TieredRingSet {
         })
     }
 
-    /// Attach to existing shared memory regions via inherited FDs.
+    /// Attach to existing shared memory regions via inherited handles.
     ///
     /// # Safety
-    /// All FDs must be valid, open file descriptors pointing to properly
+    /// All handles must be valid, open OS handles pointing to properly
     /// initialized SPSC ring shared memory regions.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     unsafe fn from_inherited(
         config: &TieredRingConfig,
-        small_fd: RawFd,
-        medium_fd: RawFd,
-        large_fd: RawFd,
-        xlarge_fd: RawFd,
+        small_fd: RingHandle,
+        medium_fd: RingHandle,
+        large_fd: RingHandle,
+        xlarge_fd: RingHandle,
     ) -> Result<Self, RingPairError> {
         // SAFETY: caller guarantees each FD is a valid, open SPSC ring mapping matching `config`.
         let small = unsafe { Self::attach_tier_ring(&config.small, small_fd)? };
@@ -328,8 +363,11 @@ impl TieredRingSet {
         Ok(Arc::new(ring))
     }
 
-    #[cfg(unix)]
-    unsafe fn attach_tier_ring(tier: &RingTier, fd: RawFd) -> Result<Arc<SpscRing>, RingPairError> {
+    #[cfg(any(unix, windows))]
+    unsafe fn attach_tier_ring(
+        tier: &RingTier,
+        fd: RingHandle,
+    ) -> Result<Arc<SpscRing>, RingPairError> {
         let layout = RingLayout::new(tier.slot_size, tier.slot_count, ChannelMode::Spsc);
         // SAFETY: caller guarantees fd is valid and points to an initialized region.
         let region = Arc::new(unsafe { ShmRegion::map(fd, layout.total_size)? });
@@ -444,13 +482,13 @@ impl TieredRingSet {
             .and_then(|n| n.checked_add(body.len()))
             .ok_or(RingPairError::ResponseTooLarge(usize::MAX))?;
         let Some((ring, bit)) = self.select_ring_with_bit(total_size) else {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 return self.send_overflow_response(total_size, blocking, |slot| {
                     write_response_frame(slot, correlation_id, status, flags, headers_raw, body);
                 });
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 return Err(RingPairError::ResponseTooLarge(total_size));
             }
@@ -512,13 +550,13 @@ impl TieredRingSet {
     pub fn send_response_bytes(&self, raw_frame: &[u8]) -> Result<(), RingPairError> {
         let total_size = raw_frame.len();
         let Some((ring, bit)) = self.select_ring_with_bit(total_size) else {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 return self.send_overflow_response(total_size, false, |slot| {
                     slot[..total_size].copy_from_slice(raw_frame);
                 });
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 return Err(RingPairError::ResponseTooLarge(total_size));
             }
@@ -534,7 +572,7 @@ impl TieredRingSet {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn send_overflow_response<F>(
         &self,
         total_size: usize,
@@ -568,6 +606,7 @@ impl TieredRingSet {
             })
         };
         if let Err(e) = send_res {
+            drop(region);
             let _ = crate::shm::shm_unlink_named(&name);
             return Err(RingPairError::Channel(e));
         }
@@ -737,7 +776,7 @@ impl TieredRingSet {
                     if parse_err.is_some() {
                         return;
                     }
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     if slice.len() >= 4
                         && u32::from_le_bytes(slice[0..4].try_into().unwrap())
                             == RESPONSE_OVERFLOW_MAGIC
@@ -825,9 +864,9 @@ impl TieredRingSet {
         }
     }
 
-    /// Get the SHM handle (FD) for each tier ring, for FD inheritance.
-    #[cfg(unix)]
-    pub fn handles(&self) -> [Option<RawFd>; 4] {
+    /// Get the SHM handle (FD on Unix, HANDLE on Windows) for each tier ring, for handle inheritance.
+    #[cfg(any(unix, windows))]
+    pub fn handles(&self) -> [Option<RingHandle>; 4] {
         [
             shm_handle_from_ring(&self.small),
             shm_handle_from_ring(&self.medium),
@@ -1085,8 +1124,8 @@ impl StreamCreditRing {
 }
 
 /// Extract the SHM handle from a SpscRing's underlying region.
-#[cfg(unix)]
-fn shm_handle_from_ring(ring: &Arc<SpscRing>) -> Option<RawFd> {
+#[cfg(any(unix, windows))]
+fn shm_handle_from_ring(ring: &Arc<SpscRing>) -> Option<RingHandle> {
     ring.region_handle()
 }
 
@@ -1153,37 +1192,37 @@ impl RingPair {
         })
     }
 
-    /// Attach to an inherited set of shared-memory ring and notifier file descriptors.
+    /// Attach to an inherited set of shared-memory ring and notifier handles.
     ///
     /// # Safety
     ///
-    /// All passed file descriptors must be valid, open shared-memory or eventfd
-    /// descriptors initialized with layouts matching `config`.
-    #[cfg(unix)]
+    /// All passed handles must be valid, open shared-memory or notifier
+    /// handles initialized with layouts matching `config`.
+    #[cfg(any(unix, windows))]
     #[allow(
         clippy::too_many_arguments,
-        reason = "each OS file descriptor for the worker SHM ring pair is passed explicitly"
+        reason = "each OS handle for the worker SHM ring pair is passed explicitly"
     )]
     pub unsafe fn from_inherited(
         config: RingPairConfig,
-        req_ring_fd: RawFd,
-        resp_small_fd: RawFd,
-        resp_medium_fd: RawFd,
-        resp_large_fd: RawFd,
-        resp_xlarge_fd: RawFd,
-        req_notify_fd: RawFd,
-        resp_notify_fd: RawFd,
-        ctrl_notify_fd: RawFd,
-        #[cfg(not(target_os = "linux"))] req_notify_write_fd: RawFd,
-        #[cfg(not(target_os = "linux"))] resp_notify_write_fd: RawFd,
-        #[cfg(not(target_os = "linux"))] ctrl_notify_write_fd: RawFd,
+        req_ring_fd: RingHandle,
+        resp_small_fd: RingHandle,
+        resp_medium_fd: RingHandle,
+        resp_large_fd: RingHandle,
+        resp_xlarge_fd: RingHandle,
+        req_notify_fd: RingHandle,
+        resp_notify_fd: RingHandle,
+        ctrl_notify_fd: RingHandle,
+        #[cfg(all(unix, not(target_os = "linux")))] req_notify_write_fd: RingHandle,
+        #[cfg(all(unix, not(target_os = "linux")))] resp_notify_write_fd: RingHandle,
+        #[cfg(all(unix, not(target_os = "linux")))] ctrl_notify_write_fd: RingHandle,
     ) -> Result<Self, RingPairError> {
         let req_layout = RingLayout::new(
             config.request_slot_size,
             config.request_slots,
             ChannelMode::Mpmc,
         );
-        // SAFETY: caller guarantees `req_ring_fd` is a valid, open SHM FD of `req_layout.total_size`.
+        // SAFETY: caller guarantees `req_ring_fd` is a valid, open SHM handle of `req_layout.total_size`.
         let req_region = Arc::new(unsafe {
             ShmRegion::map(req_ring_fd, request_region_size(req_layout.total_size))?
         });
@@ -1192,7 +1231,7 @@ impl RingPair {
         // SAFETY: `req_region` was mapped with `req_layout.total_size` and initialized with `req_layout`.
         let request_ring = Arc::new(unsafe { MpmcRing::attach(req_region, req_layout)? });
 
-        // SAFETY: caller guarantees all four response tier FDs are valid and match `config.response_tiers`.
+        // SAFETY: caller guarantees all four response tier handles are valid and match `config.response_tiers`.
         let response_rings = unsafe {
             TieredRingSet::from_inherited(
                 &config.response_tiers,
@@ -1214,17 +1253,27 @@ impl RingPair {
         let control_notifier = unsafe { Notifier::from_raw_fd(ctrl_notify_fd) };
 
         // SAFETY: caller guarantees `req_notify_fd` and `req_notify_write_fd` are valid inherited pipe FDs.
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
         let request_notifier =
             unsafe { Notifier::from_raw_fds(req_notify_fd, req_notify_write_fd) };
         // SAFETY: caller guarantees `resp_notify_fd` and `resp_notify_write_fd` are valid inherited pipe FDs.
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
         let response_notifier =
             unsafe { Notifier::from_raw_fds(resp_notify_fd, resp_notify_write_fd) };
         // SAFETY: caller guarantees `ctrl_notify_fd` and `ctrl_notify_write_fd` are valid inherited pipe FDs.
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
         let control_notifier =
             unsafe { Notifier::from_raw_fds(ctrl_notify_fd, ctrl_notify_write_fd) };
+
+        // SAFETY: caller guarantees `req_notify_fd` is a valid inherited Win32 Event handle.
+        #[cfg(windows)]
+        let request_notifier = unsafe { Notifier::from_raw_handle(req_notify_fd) };
+        // SAFETY: caller guarantees `resp_notify_fd` is a valid inherited Win32 Event handle.
+        #[cfg(windows)]
+        let response_notifier = unsafe { Notifier::from_raw_handle(resp_notify_fd) };
+        // SAFETY: caller guarantees `ctrl_notify_fd` is a valid inherited Win32 Event handle.
+        #[cfg(windows)]
+        let control_notifier = unsafe { Notifier::from_raw_handle(ctrl_notify_fd) };
 
         Ok(Self {
             request_ring,
@@ -1260,12 +1309,12 @@ impl RingPair {
         let _ = self.control_notifier.clear();
     }
 
-    #[cfg(unix)]
-    pub fn request_ring_handle(&self) -> Option<RawFd> {
+    #[cfg(any(unix, windows))]
+    pub fn request_ring_handle(&self) -> Option<RingHandle> {
         self.request_ring.region_handle()
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn fd_set(&self) -> RingPairFds {
         let resp_handles = self.response_rings.handles();
         let req_layout = RingLayout::new(
@@ -1274,49 +1323,52 @@ impl RingPair {
             ChannelMode::Mpmc,
         );
         RingPairFds {
-            req_ring_fd: self.request_ring.region_handle().unwrap_or(-1),
+            req_ring_fd: self
+                .request_ring
+                .region_handle()
+                .unwrap_or(INVALID_RING_HANDLE),
             req_ring_size: req_layout.total_size,
-            resp_small_fd: resp_handles[0].unwrap_or(-1),
+            resp_small_fd: resp_handles[0].unwrap_or(INVALID_RING_HANDLE),
             resp_small_size: RingLayout::new(
                 self.config.response_tiers.small.slot_size,
                 self.config.response_tiers.small.slot_count,
                 ChannelMode::Spsc,
             )
             .total_size,
-            resp_medium_fd: resp_handles[1].unwrap_or(-1),
+            resp_medium_fd: resp_handles[1].unwrap_or(INVALID_RING_HANDLE),
             resp_medium_size: RingLayout::new(
                 self.config.response_tiers.medium.slot_size,
                 self.config.response_tiers.medium.slot_count,
                 ChannelMode::Spsc,
             )
             .total_size,
-            resp_large_fd: resp_handles[2].unwrap_or(-1),
+            resp_large_fd: resp_handles[2].unwrap_or(INVALID_RING_HANDLE),
             resp_large_size: RingLayout::new(
                 self.config.response_tiers.large.slot_size,
                 self.config.response_tiers.large.slot_count,
                 ChannelMode::Spsc,
             )
             .total_size,
-            resp_xlarge_fd: resp_handles[3].unwrap_or(-1),
+            resp_xlarge_fd: resp_handles[3].unwrap_or(INVALID_RING_HANDLE),
             resp_xlarge_size: RingLayout::new(
                 self.config.response_tiers.xlarge.slot_size,
                 self.config.response_tiers.xlarge.slot_count,
                 ChannelMode::Spsc,
             )
             .total_size,
-            req_notify_fd: self.request_notifier.as_raw_fd(),
-            resp_notify_fd: self.response_notifier.as_raw_fd(),
-            ctrl_notify_fd: self.control_notifier.as_raw_fd(),
-            #[cfg(not(target_os = "linux"))]
+            req_notify_fd: notifier_read_handle(&self.request_notifier),
+            resp_notify_fd: notifier_read_handle(&self.response_notifier),
+            ctrl_notify_fd: notifier_read_handle(&self.control_notifier),
+            #[cfg(all(unix, not(target_os = "linux")))]
             req_notify_write_fd: self.request_notifier.write_fd(),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(all(unix, not(target_os = "linux")))]
             resp_notify_write_fd: self.response_notifier.write_fd(),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(all(unix, not(target_os = "linux")))]
             ctrl_notify_write_fd: self.control_notifier.write_fd(),
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn from_env(mut config: RingPairConfig) -> Result<Self, RingPairError> {
         fn env_parse<T: std::str::FromStr>(key: &str) -> Result<T, RingPairError> {
             std::env::var(key)
@@ -1327,7 +1379,23 @@ impl RingPair {
                 })
         }
 
-        let req_ring_fd: RawFd = env_parse("VERTEBRA_REQ_RING_FD")?;
+        fn env_parse_handle(key: &str) -> Result<RingHandle, RingPairError> {
+            #[cfg(unix)]
+            {
+                env_parse::<RawFd>(key)
+            }
+            #[cfg(windows)]
+            {
+                let val: usize = env_parse(key)?;
+                let handle = val as RingHandle;
+                if val == 0 || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+                    return Err(RingPairError::EnvVar(key.to_owned()));
+                }
+                Ok(handle)
+            }
+        }
+
+        let req_ring_fd: RingHandle = env_parse_handle("VERTEBRA_REQ_RING_FD")?;
         let req_ring_size: usize = env_parse("VERTEBRA_REQ_RING_SIZE")?;
         if let Some(slots) = RingLayout::slots_from_total_size(
             config.request_slot_size,
@@ -1372,21 +1440,21 @@ impl RingPair {
         {
             config.response_tiers.xlarge.slot_count = slots;
         }
-        let resp_small_fd: RawFd = env_parse("VERTEBRA_RESP_RING_SMALL_FD")?;
-        let resp_medium_fd: RawFd = env_parse("VERTEBRA_RESP_RING_MEDIUM_FD")?;
-        let resp_large_fd: RawFd = env_parse("VERTEBRA_RESP_RING_LARGE_FD")?;
-        let resp_xlarge_fd: RawFd = env_parse("VERTEBRA_RESP_RING_XLARGE_FD")?;
-        let req_notify_fd: RawFd = env_parse("VERTEBRA_REQ_NOTIFY_FD")?;
-        let resp_notify_fd: RawFd = env_parse("VERTEBRA_RESP_NOTIFY_FD")?;
-        let ctrl_notify_fd: RawFd = env_parse("VERTEBRA_CTRL_NOTIFY_FD")?;
-        #[cfg(not(target_os = "linux"))]
-        let req_notify_write_fd: RawFd = env_parse("VERTEBRA_REQ_NOTIFY_WRITE_FD")?;
-        #[cfg(not(target_os = "linux"))]
-        let resp_notify_write_fd: RawFd = env_parse("VERTEBRA_RESP_NOTIFY_WRITE_FD")?;
-        #[cfg(not(target_os = "linux"))]
-        let ctrl_notify_write_fd: RawFd = env_parse("VERTEBRA_CTRL_NOTIFY_WRITE_FD")?;
+        let resp_small_fd: RingHandle = env_parse_handle("VERTEBRA_RESP_RING_SMALL_FD")?;
+        let resp_medium_fd: RingHandle = env_parse_handle("VERTEBRA_RESP_RING_MEDIUM_FD")?;
+        let resp_large_fd: RingHandle = env_parse_handle("VERTEBRA_RESP_RING_LARGE_FD")?;
+        let resp_xlarge_fd: RingHandle = env_parse_handle("VERTEBRA_RESP_RING_XLARGE_FD")?;
+        let req_notify_fd: RingHandle = env_parse_handle("VERTEBRA_REQ_NOTIFY_FD")?;
+        let resp_notify_fd: RingHandle = env_parse_handle("VERTEBRA_RESP_NOTIFY_FD")?;
+        let ctrl_notify_fd: RingHandle = env_parse_handle("VERTEBRA_CTRL_NOTIFY_FD")?;
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let req_notify_write_fd: RingHandle = env_parse_handle("VERTEBRA_REQ_NOTIFY_WRITE_FD")?;
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let resp_notify_write_fd: RingHandle = env_parse_handle("VERTEBRA_RESP_NOTIFY_WRITE_FD")?;
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let ctrl_notify_write_fd: RingHandle = env_parse_handle("VERTEBRA_CTRL_NOTIFY_WRITE_FD")?;
 
-        // SAFETY: child process inherited open ring and notifier FDs configured by the parent supervisor.
+        // SAFETY: child process inherited open ring and notifier handles configured by the parent supervisor.
         unsafe {
             Self::from_inherited(
                 config,
@@ -1398,18 +1466,18 @@ impl RingPair {
                 req_notify_fd,
                 resp_notify_fd,
                 ctrl_notify_fd,
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(all(unix, not(target_os = "linux")))]
                 req_notify_write_fd,
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(all(unix, not(target_os = "linux")))]
                 resp_notify_write_fd,
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(all(unix, not(target_os = "linux")))]
                 ctrl_notify_write_fd,
             )
         }
     }
 
-    #[cfg(unix)]
-    pub fn all_fds(&self) -> Vec<RawFd> {
+    #[cfg(any(unix, windows))]
+    pub fn all_fds(&self) -> Vec<RingHandle> {
         self.fd_set().all_fds()
     }
 
@@ -1610,31 +1678,31 @@ impl RingPair {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug, Clone)]
 pub struct RingPairFds {
-    pub req_ring_fd: RawFd,
+    pub req_ring_fd: RingHandle,
     pub req_ring_size: usize,
-    pub resp_small_fd: RawFd,
+    pub resp_small_fd: RingHandle,
     pub resp_small_size: usize,
-    pub resp_medium_fd: RawFd,
+    pub resp_medium_fd: RingHandle,
     pub resp_medium_size: usize,
-    pub resp_large_fd: RawFd,
+    pub resp_large_fd: RingHandle,
     pub resp_large_size: usize,
-    pub resp_xlarge_fd: RawFd,
+    pub resp_xlarge_fd: RingHandle,
     pub resp_xlarge_size: usize,
-    pub req_notify_fd: RawFd,
-    pub resp_notify_fd: RawFd,
-    pub ctrl_notify_fd: RawFd,
-    #[cfg(not(target_os = "linux"))]
-    pub req_notify_write_fd: RawFd,
-    #[cfg(not(target_os = "linux"))]
-    pub resp_notify_write_fd: RawFd,
-    #[cfg(not(target_os = "linux"))]
-    pub ctrl_notify_write_fd: RawFd,
+    pub req_notify_fd: RingHandle,
+    pub resp_notify_fd: RingHandle,
+    pub ctrl_notify_fd: RingHandle,
+    #[cfg(all(unix, not(target_os = "linux")))]
+    pub req_notify_write_fd: RingHandle,
+    #[cfg(all(unix, not(target_os = "linux")))]
+    pub resp_notify_write_fd: RingHandle,
+    #[cfg(all(unix, not(target_os = "linux")))]
+    pub ctrl_notify_write_fd: RingHandle,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl RingPairFds {
     pub fn to_env_vars(&self, worker_id: usize) -> Vec<(String, String)> {
         #[allow(
@@ -1644,14 +1712,17 @@ impl RingPairFds {
         let mut vars = vec![
             ("VERTEBRA_TRANSPORT_MODE".into(), "shm".into()),
             ("VERTEBRA_WORKER_ID".into(), worker_id.to_string()),
-            ("VERTEBRA_REQ_RING_FD".into(), self.req_ring_fd.to_string()),
+            (
+                "VERTEBRA_REQ_RING_FD".into(),
+                format_ring_handle(self.req_ring_fd),
+            ),
             (
                 "VERTEBRA_REQ_RING_SIZE".into(),
                 self.req_ring_size.to_string(),
             ),
             (
                 "VERTEBRA_RESP_RING_SMALL_FD".into(),
-                self.resp_small_fd.to_string(),
+                format_ring_handle(self.resp_small_fd),
             ),
             (
                 "VERTEBRA_RESP_RING_SMALL_SIZE".into(),
@@ -1659,7 +1730,7 @@ impl RingPairFds {
             ),
             (
                 "VERTEBRA_RESP_RING_MEDIUM_FD".into(),
-                self.resp_medium_fd.to_string(),
+                format_ring_handle(self.resp_medium_fd),
             ),
             (
                 "VERTEBRA_RESP_RING_MEDIUM_SIZE".into(),
@@ -1667,7 +1738,7 @@ impl RingPairFds {
             ),
             (
                 "VERTEBRA_RESP_RING_LARGE_FD".into(),
-                self.resp_large_fd.to_string(),
+                format_ring_handle(self.resp_large_fd),
             ),
             (
                 "VERTEBRA_RESP_RING_LARGE_SIZE".into(),
@@ -1675,7 +1746,7 @@ impl RingPairFds {
             ),
             (
                 "VERTEBRA_RESP_RING_XLARGE_FD".into(),
-                self.resp_xlarge_fd.to_string(),
+                format_ring_handle(self.resp_xlarge_fd),
             ),
             (
                 "VERTEBRA_RESP_RING_XLARGE_SIZE".into(),
@@ -1683,36 +1754,36 @@ impl RingPairFds {
             ),
             (
                 "VERTEBRA_REQ_NOTIFY_FD".into(),
-                self.req_notify_fd.to_string(),
+                format_ring_handle(self.req_notify_fd),
             ),
             (
                 "VERTEBRA_RESP_NOTIFY_FD".into(),
-                self.resp_notify_fd.to_string(),
+                format_ring_handle(self.resp_notify_fd),
             ),
             (
                 "VERTEBRA_CTRL_NOTIFY_FD".into(),
-                self.ctrl_notify_fd.to_string(),
+                format_ring_handle(self.ctrl_notify_fd),
             ),
         ];
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             vars.push((
                 "VERTEBRA_REQ_NOTIFY_WRITE_FD".into(),
-                self.req_notify_write_fd.to_string(),
+                format_ring_handle(self.req_notify_write_fd),
             ));
             vars.push((
                 "VERTEBRA_RESP_NOTIFY_WRITE_FD".into(),
-                self.resp_notify_write_fd.to_string(),
+                format_ring_handle(self.resp_notify_write_fd),
             ));
             vars.push((
                 "VERTEBRA_CTRL_NOTIFY_WRITE_FD".into(),
-                self.ctrl_notify_write_fd.to_string(),
+                format_ring_handle(self.ctrl_notify_write_fd),
             ));
         }
         vars
     }
 
-    pub fn all_fds(&self) -> Vec<RawFd> {
+    pub fn all_fds(&self) -> Vec<RingHandle> {
         #[allow(
             unused_mut,
             reason = "mutated only on non-Linux Unix targets to append pipe notify write FDs"
@@ -1727,7 +1798,7 @@ impl RingPairFds {
             self.resp_notify_fd,
             self.ctrl_notify_fd,
         ];
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             fds.push(self.req_notify_write_fd);
             fds.push(self.resp_notify_write_fd);
@@ -1806,7 +1877,7 @@ mod tests {
         let config = TieredRingConfig::default();
         let set = TieredRingSet::create(&config).expect("create");
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let overflow_body = vec![0xABu8; 3 * 1024 * 1024];
             set.send_response(77, 200, b"", &overflow_body)
@@ -1824,7 +1895,7 @@ mod tests {
             assert!(matches!(result, Err(RingPairError::ResponseTooLarge(_))));
         }
 
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let huge_body = vec![0u8; 3 * 1024 * 1024];
             let result = set.send_response(1, 200, b"", &huge_body);
@@ -1997,7 +2068,7 @@ mod tests {
         assert!(fds.resp_small_size > 0);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn env_vars_protocol_complete() {
         let pair = RingPair::create(RingPairConfig::default()).expect("create");
@@ -2017,11 +2088,31 @@ mod tests {
         assert!(keys.contains(&"VERTEBRA_REQ_NOTIFY_FD"));
         assert!(keys.contains(&"VERTEBRA_RESP_NOTIFY_FD"));
         assert!(keys.contains(&"VERTEBRA_CTRL_NOTIFY_FD"));
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             assert!(keys.contains(&"VERTEBRA_REQ_NOTIFY_WRITE_FD"));
             assert!(keys.contains(&"VERTEBRA_RESP_NOTIFY_WRITE_FD"));
             assert!(keys.contains(&"VERTEBRA_CTRL_NOTIFY_WRITE_FD"));
+        }
+        #[cfg(windows)]
+        {
+            assert!(!keys.contains(&"VERTEBRA_REQ_NOTIFY_WRITE_FD"));
+            assert!(!keys.contains(&"VERTEBRA_RESP_NOTIFY_WRITE_FD"));
+            assert!(!keys.contains(&"VERTEBRA_CTRL_NOTIFY_WRITE_FD"));
+            for handle_key in [
+                "VERTEBRA_REQ_RING_FD",
+                "VERTEBRA_RESP_RING_SMALL_FD",
+                "VERTEBRA_RESP_RING_MEDIUM_FD",
+                "VERTEBRA_RESP_RING_LARGE_FD",
+                "VERTEBRA_RESP_RING_XLARGE_FD",
+                "VERTEBRA_REQ_NOTIFY_FD",
+                "VERTEBRA_RESP_NOTIFY_FD",
+                "VERTEBRA_CTRL_NOTIFY_FD",
+            ] {
+                let raw = &vars.iter().find(|(k, _)| k == handle_key).unwrap().1;
+                let parsed: usize = raw.parse().expect("handle env var should parse as usize");
+                assert_ne!(parsed, 0, "{handle_key} must be non-null");
+            }
         }
 
         // Worker ID should be 3
@@ -2039,17 +2130,143 @@ mod tests {
         assert_eq!(mode.1, "shm");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn ring_pair_handle_env_round_trip_and_from_env_validation() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        struct EnvReset(Vec<(&'static str, Option<String>)>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                for (k, prev) in self.0.drain(..) {
+                    // SAFETY: serialized by `ENV_LOCK` for this test.
+                    unsafe {
+                        match prev {
+                            Some(v) => std::env::set_var(k, v),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+
+        const KEYS: &[&str] = &[
+            "VERTEBRA_TRANSPORT_MODE",
+            "VERTEBRA_WORKER_ID",
+            "VERTEBRA_REQ_RING_FD",
+            "VERTEBRA_REQ_RING_SIZE",
+            "VERTEBRA_RESP_RING_SMALL_FD",
+            "VERTEBRA_RESP_RING_SMALL_SIZE",
+            "VERTEBRA_RESP_RING_MEDIUM_FD",
+            "VERTEBRA_RESP_RING_MEDIUM_SIZE",
+            "VERTEBRA_RESP_RING_LARGE_FD",
+            "VERTEBRA_RESP_RING_LARGE_SIZE",
+            "VERTEBRA_RESP_RING_XLARGE_FD",
+            "VERTEBRA_RESP_RING_XLARGE_SIZE",
+            "VERTEBRA_REQ_NOTIFY_FD",
+            "VERTEBRA_RESP_NOTIFY_FD",
+            "VERTEBRA_CTRL_NOTIFY_FD",
+            "VERTEBRA_REQ_NOTIFY_WRITE_FD",
+            "VERTEBRA_RESP_NOTIFY_WRITE_FD",
+            "VERTEBRA_CTRL_NOTIFY_WRITE_FD",
+        ];
+
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = KEYS
+            .iter()
+            .map(|&k| (k, std::env::var(k).ok()))
+            .collect::<Vec<_>>();
+        let _reset = EnvReset(saved);
+
+        for &k in KEYS {
+            // SAFETY: serialized by `ENV_LOCK` for this test.
+            unsafe { std::env::remove_var(k) };
+        }
+
+        let missing = RingPair::from_env(RingPairConfig::compact());
+        assert!(matches!(
+            missing,
+            Err(RingPairError::EnvVar(ref key)) if key == "VERTEBRA_REQ_RING_FD"
+        ));
+
+        let pair = RingPair::create(RingPairConfig::compact()).expect("create");
+        let vars = pair.fd_set().to_env_vars(1);
+        for (k, v) in &vars {
+            if k.ends_with("_FD") {
+                assert!(!v.is_empty());
+                #[cfg(windows)]
+                {
+                    let parsed: usize = v.parse().expect("Windows handle parses as usize");
+                    assert_ne!(parsed, 0);
+                }
+            }
+            // SAFETY: serialized by `ENV_LOCK` for this test.
+            unsafe { std::env::set_var(k, v) };
+        }
+
+        // SAFETY: serialized by `ENV_LOCK` for this test.
+        unsafe { std::env::set_var("VERTEBRA_REQ_RING_FD", "not-a-handle") };
+        let bad_req = RingPair::from_env(RingPairConfig::compact());
+        assert!(matches!(
+            bad_req,
+            Err(RingPairError::EnvVar(ref key)) if key == "VERTEBRA_REQ_RING_FD"
+        ));
+
+        #[cfg(windows)]
+        {
+            // SAFETY: serialized by `ENV_LOCK` for this test.
+            unsafe { std::env::set_var("VERTEBRA_REQ_RING_FD", "0") };
+            let null_req = RingPair::from_env(RingPairConfig::compact());
+            assert!(matches!(
+                null_req,
+                Err(RingPairError::EnvVar(ref key)) if key == "VERTEBRA_REQ_RING_FD"
+            ));
+
+            let valid_req = &vars
+                .iter()
+                .find(|(k, _)| k == "VERTEBRA_REQ_RING_FD")
+                .unwrap()
+                .1;
+            // SAFETY: serialized by `ENV_LOCK` for this test.
+            unsafe {
+                std::env::set_var("VERTEBRA_REQ_RING_FD", valid_req);
+                std::env::set_var("VERTEBRA_CTRL_NOTIFY_FD", "0");
+            }
+            let null_ctrl = RingPair::from_env(RingPairConfig::compact());
+            assert!(matches!(
+                null_ctrl,
+                Err(RingPairError::EnvVar(ref key)) if key == "VERTEBRA_CTRL_NOTIFY_FD"
+            ));
+
+            // SAFETY: serialized by `ENV_LOCK` for this test.
+            unsafe {
+                std::env::set_var(
+                    "VERTEBRA_REQ_RING_FD",
+                    (windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE as usize).to_string(),
+                );
+            }
+            let invalid_req = RingPair::from_env(RingPairConfig::compact());
+            assert!(matches!(
+                invalid_req,
+                Err(RingPairError::EnvVar(ref key)) if key == "VERTEBRA_REQ_RING_FD"
+            ));
+        }
+    }
+
+    #[cfg(any(unix, windows))]
     #[test]
     fn all_fds_for_make_inheritable() {
         let pair = RingPair::create(RingPairConfig::default()).expect("create");
         let fds = pair.all_fds();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert_eq!(fds.len(), 8); // req_ring + 4 resp tiers + 3 notifiers
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
         assert_eq!(fds.len(), 11); // req_ring + 4 resp tiers + 3 pipe pairs (read + write)
         for fd in &fds {
+            #[cfg(unix)]
             assert!(*fd >= 0, "all FDs should be valid");
+            #[cfg(windows)]
+            assert!(!fd.is_null(), "all Windows handles should be non-null");
         }
     }
 
@@ -2150,7 +2367,7 @@ mod tests {
             assert_eq!(resp.body.as_ref(), body.as_slice());
         }
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let overflow_flags = FLAG_STREAMING | FLAG_TRAILERS | FLAG_FINAL;
             let overflow_body = vec![0x5Au8; set.xlarge.payload_capacity() + 4096];

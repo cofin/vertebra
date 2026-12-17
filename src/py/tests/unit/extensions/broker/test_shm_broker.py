@@ -3,7 +3,6 @@
 import logging
 import multiprocessing as mp
 import os
-import signal
 import struct
 import sys
 import tempfile
@@ -424,9 +423,11 @@ def test_duckdb_broker_capsule_execute_vtbarrow_and_error_handling() -> None:
 
 def test_uds_broker_attach_wrong_secret_perms_and_worker_transport(tmp_path: Path) -> None:
     """Verify UDS attach enforces 0700 dir permissions, rejects bad secrets, and shares owner leases."""
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="vtb-uds-") as raw_dir:
+    sock_parent = "/tmp" if os.name == "posix" else str(tmp_path)
+    with tempfile.TemporaryDirectory(dir=sock_parent, prefix="vtb-uds-") as raw_dir:
         sock_dir = Path(raw_dir)
-        os.chmod(sock_dir, 0o700)
+        if os.name == "posix":
+            os.chmod(sock_dir, 0o700)
         sock_path = str(sock_dir / "broker.sock")
         secret = b"correct-broker-attach-secret-key"
 
@@ -441,12 +442,13 @@ def test_uds_broker_attach_wrong_secret_perms_and_worker_transport(tmp_path: Pat
                 BrokerAttachClient.attach(sock_path, b"wrong-broker-attach-secret-key", timeout_ms=1000)
             assert "correct-broker-attach-secret-key" not in str(wrong_exc.value)
 
-            os.chmod(sock_dir, 0o755)
-            try:
-                with pytest.raises(BrokerAuthenticationError):
-                    BrokerAttachClient.attach(sock_path, secret, timeout_ms=1000)
-            finally:
-                os.chmod(sock_dir, 0o700)
+            if os.name == "posix":
+                os.chmod(sock_dir, 0o755)
+                try:
+                    with pytest.raises(BrokerAuthenticationError):
+                        BrokerAttachClient.attach(sock_path, secret, timeout_ms=1000)
+                finally:
+                    os.chmod(sock_dir, 0o700)
 
             worker = SyncBrokerTransport(
                 BrokerConfig(
@@ -467,12 +469,13 @@ def test_uds_broker_attach_wrong_secret_perms_and_worker_transport(tmp_path: Pat
         finally:
             host.stop(timeout=2.0)
 
-        with pytest.raises(BrokerAuthenticationError):
-            os.chmod(tmp_path, 0o755)
-            try:
-                BrokerAttachServer(str(tmp_path / "bad.sock"), secret, 0, 0)
-            finally:
-                os.chmod(tmp_path, 0o700)
+        if os.name == "posix":
+            with pytest.raises(BrokerAuthenticationError):
+                os.chmod(tmp_path, 0o755)
+                try:
+                    BrokerAttachServer(str(tmp_path / "bad.sock"), secret, 0, 0)
+                finally:
+                    os.chmod(tmp_path, 0o700)
 
 
 def test_broker_host_worker_exit_rollback_success_failure_disposal_and_bounded_stop() -> None:
@@ -599,7 +602,7 @@ def _child_hold_partition_lease(
     lease = transport.acquire(worker_id=os.getpid(), bind_key=pool_name, timeout_ms=1000)
     child_conn.send((os.getpid(), lease.slot_index, lease.generation))
     child_conn.close()
-    signal.pause()
+    threading.Event().wait()
 
 
 def test_lease_broker_partition_lookup_stats_and_unpartitioned_reclaim() -> None:
@@ -690,7 +693,7 @@ def test_broker_plugin_multiprocess_sigkill_reclaim_metrics_parity() -> None:
         assert before_sample.active_leases == 1
         assert before_sample.total_reclaimed == 0
 
-        os.kill(dead_pid, signal.SIGKILL)
+        proc.kill()
         proc.join(timeout=5)
         reclaimed = transport.reclaim_worker_leases(dead_pid)
         assert len(reclaimed) == 1

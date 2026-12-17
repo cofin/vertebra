@@ -1,7 +1,47 @@
 use super::super::stable_hash64;
 use super::*;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+fn dup_shm_handle(handle: crate::shm::ShmHandle) -> crate::shm::ShmHandle {
+    #[cfg(unix)]
+    {
+        // SAFETY: `handle` is a valid open shared-memory file descriptor owned by the caller.
+        let dup_fd = unsafe { libc::dup(handle) };
+        assert!(dup_fd >= 0);
+        dup_fd
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let mut dup_handle: crate::shm::ShmHandle = std::ptr::null_mut();
+        // SAFETY: `handle` is a valid open section handle owned by the caller in the current process.
+        let ok = unsafe {
+            let proc = GetCurrentProcess();
+            DuplicateHandle(
+                proc,
+                handle,
+                proc,
+                &mut dup_handle,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        assert_ne!(ok, 0);
+        dup_handle
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn next_test_shm_name(tag: &str) -> String {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("/vtbl_{tag}_{}_{seq}", std::process::id())
+}
+
+#[cfg(any(unix, windows))]
 #[test]
 fn test_create_named_rejects_overlong_name_with_name_error() {
     let name = format!("/{}", "n".repeat(crate::shm::SHM_NAME_MAX_LEN));
@@ -111,12 +151,10 @@ fn lease_region_id_is_unique_per_region_and_shared_by_attach() {
     assert_ne!(first.region_id(), 0);
     assert_ne!(first.region_id(), second.region_id());
 
-    #[cfg(unix)]
-    if let Some(fd) = first.region_handle() {
-        // SAFETY: `fd` is a valid open shared-memory file descriptor owned by `first`.
-        let dup_fd = unsafe { libc::dup(fd) };
-        assert!(dup_fd >= 0);
-        let region = ShmRegion::from_fd(dup_fd, first.region_size()).unwrap();
+    #[cfg(any(unix, windows))]
+    if let Some(handle) = first.region_handle() {
+        let dup_handle = dup_shm_handle(handle);
+        let region = ShmRegion::from_fd(dup_handle, first.region_size()).unwrap();
         let attached = ShmLeaseTable::attach_region(region).unwrap();
         assert_eq!(attached.region_id(), first.region_id());
     }
@@ -152,13 +190,11 @@ fn test_colocated_statement_cache_single_region_and_no_overlap() {
     assert_eq!(entry.compiled_sql, compiled);
     assert_eq!(entry.param_plan, plan);
 
-    // Attach a second handle from the same underlying FD (if unix)
-    #[cfg(unix)]
-    if let Some(fd) = table.region_handle() {
-        // SAFETY: `fd` is a valid open shared-memory file descriptor owned by `table`.
-        let dup_fd = unsafe { libc::dup(fd) };
-        assert!(dup_fd >= 0);
-        let region2 = ShmRegion::from_fd(dup_fd, table.region_size()).unwrap();
+    // Attach a second handle from the same underlying FD/handle
+    #[cfg(any(unix, windows))]
+    if let Some(handle) = table.region_handle() {
+        let dup_handle = dup_shm_handle(handle);
+        let region2 = ShmRegion::from_fd(dup_handle, table.region_size()).unwrap();
         let table2 = ShmLeaseTable::attach_region(region2).unwrap();
         let cache2 = table2.statement_cache().expect("attached statement cache");
         let entry2 = cache2.lookup(1, sql).expect("shared across fd");
@@ -817,4 +853,75 @@ fn test_attach_region_validates_partition_and_channel_offsets() {
     // SAFETY: `aligned_ptr` spans `req` valid bytes in `backing`.
     let r6 = unsafe { ShmRegion::from_raw(aligned_ptr, req) };
     assert!(ShmLeaseTable::attach_region(r6).is_ok());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn test_named_lease_table_create_open_and_unlink() {
+    let name = next_test_shm_name("lco");
+    let (created, created_stmt) =
+        ShmLeaseTable::create_with_partitions(&name, 3, 1, 16, 4).unwrap();
+    assert_eq!(created.pool_size(), 3);
+    assert_eq!(created.max_overflow(), 1);
+    assert_eq!(created.max_partitions(), 4);
+    assert!(created.region_handle().is_some());
+    assert!(created_stmt.insert(1, b"SELECT 1", 0, b"SELECT 1", b""));
+
+    let (opened, opened_stmt) =
+        ShmLeaseTable::open_with_partitions(&name, Some(3), Some(1), Some(16), Some(4)).unwrap();
+    assert_eq!(opened.region_id(), created.region_id());
+    assert_eq!(opened.max_partitions(), 4);
+    let entry = opened_stmt
+        .lookup(1, b"SELECT 1")
+        .expect("statement entry visible through opened table");
+    assert_eq!(entry.compiled_sql, b"SELECT 1");
+
+    let mismatch = ShmLeaseTable::open_with_partitions(&name, Some(4), None, None, None);
+    assert!(matches!(mismatch, Err(BrokerError::SegmentInUse { .. })));
+
+    drop(opened_stmt);
+    drop(opened);
+    drop(created_stmt);
+    assert!(created.unlink());
+    assert!(!created.unlink());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn test_named_lease_table_open_or_create_and_statement_cache_named() {
+    let lease_name = next_test_shm_name("loc");
+    let (first, first_stmt, was_created) =
+        ShmLeaseTable::open_or_create_with_statements(&lease_name, 2, 1, 8).unwrap();
+    assert!(was_created);
+    assert!(first_stmt.insert(2, b"SELECT 2", 0, b"SELECT 2", b""));
+
+    let (second, second_stmt, was_created_2) =
+        ShmLeaseTable::open_or_create_with_statements(&lease_name, 2, 1, 8).unwrap();
+    assert!(!was_created_2);
+    assert_eq!(second.region_id(), first.region_id());
+    assert!(second_stmt.lookup(2, b"SELECT 2").is_some());
+
+    let mismatch = ShmLeaseTable::open_or_create_with_statements(&lease_name, 4, 1, 8);
+    assert!(matches!(mismatch, Err(BrokerError::SegmentInUse { .. })));
+
+    drop(second_stmt);
+    drop(second);
+    drop(first_stmt);
+    assert!(first.unlink());
+
+    let stmt_name = next_test_shm_name("stn");
+    let (sc1, sc1_created) = ShmStatementCache::open_or_create_named(&stmt_name, 8).unwrap();
+    assert!(sc1_created);
+    assert!(sc1.insert(3, b"SELECT 3", 0, b"SELECT 3", b""));
+
+    let (sc2, sc2_created) = ShmStatementCache::open_or_create_named(&stmt_name, 8).unwrap();
+    assert!(!sc2_created);
+    assert!(sc2.lookup(3, b"SELECT 3").is_some());
+
+    let sc_mismatch = ShmStatementCache::open_or_create_named(&stmt_name, 16);
+    assert!(matches!(sc_mismatch, Err(BrokerError::SegmentInUse { .. })));
+
+    drop(sc2);
+    assert!(sc1.unlink());
+    assert!(!sc1.unlink());
 }

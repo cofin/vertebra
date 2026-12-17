@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import logging
+import multiprocessing
 import sys
 import time
 import types
@@ -1299,7 +1300,7 @@ async def test_async_redis_queue_store_full_lifecycle() -> None:
     [
         ("linux", "shm"),
         ("darwin", "shm"),
-        ("win32", "memory"),
+        ("win32", "shm"),
     ],
 )
 def test_queue_backend_settings_default_kind_by_platform(
@@ -1307,13 +1308,17 @@ def test_queue_backend_settings_default_kind_by_platform(
     platform_name: str,
     expected_kind: str,
 ) -> None:
-    """QueueBackendSettings defaults to memory on Windows and shm on POSIX platforms."""
+    """QueueBackendSettings defaults to shm across Linux, macOS, and Windows."""
     monkeypatch.setattr(sys, "platform", platform_name)
     settings = QueueBackendSettings()
     assert settings.kind == expected_kind
-    if platform_name == "win32":
-        service = QueueService()
-        assert isinstance(service.backend, MemoryQueueBackend)
+    service = QueueService()
+    try:
+        assert isinstance(service.backend, SharedQueueBackend)
+    finally:
+        if isinstance(service.backend, SharedQueueBackend):
+            service.backend.ring.close()
+            service.backend.unlink()
 
 
 class _DeadLetterReportingQueueStore(StatefulAsyncQueueStore):
@@ -3382,3 +3387,70 @@ async def test_shared_queue_backend_roundtrips_oversized_payload_with_spill(
     finally:
         await built.close()
         built.unlink()
+
+
+def _spawn_shared_queue_backend_consumer(
+    ring_name: str,
+    lane: Literal["cpu", "io", "agent"],
+    out_queue: Any,
+) -> None:
+    async def _run() -> tuple[str, str, dict[str, Any], bool]:
+        backend = SharedQueueBackend(QueueConfig(backend_url=f"shm://{ring_name}", consumer_name="spawned-worker"))
+        try:
+            claimed = await backend.dequeue([lane], batch_size=1)
+            assert len(claimed) == 1
+            item = claimed[0]
+            backend.store_result(
+                TaskResultRecord(
+                    task_id=item.task_id,
+                    status="completed",
+                    result={"sum": item.kwargs["a"] + item.kwargs["b"]},
+                    completed_at=time.time(),
+                )
+            )
+            acked = await backend.ack(item)
+            return item.task_id, item.task_name, dict(item.kwargs), acked
+        finally:
+            await backend.close()
+
+    out_queue.put(asyncio.run(_run()))
+
+
+@pytest.mark.anyio
+async def test_shared_queue_backend_cross_process_spawn_roundtrip() -> None:
+    """Verify SharedQueueBackend enqueue, dequeue, and ack round-trip across spawned processes."""
+    ring_name = f"vtb-test-shm-spawn-{uuid.uuid4().hex[:8]}"
+    ctx = multiprocessing.get_context("spawn")
+    out_queue: Any = ctx.Queue()
+    producer = SharedQueueBackend(QueueConfig(backend_url=f"shm://{ring_name}", consumer_name="producer"))
+    task_id = f"shm-spawn-{uuid.uuid4().hex[:8]}"
+    envelope = TaskEnvelope(
+        task_id=task_id,
+        task_name="jobs.add",
+        lane="io",
+        kwargs={"a": 19, "b": 23},
+    )
+    worker = None
+    try:
+        await producer.enqueue(envelope)
+        worker = ctx.Process(target=_spawn_shared_queue_backend_consumer, args=(ring_name, "io", out_queue))
+        worker.start()
+        worker.join(timeout=15)
+        assert worker.exitcode == 0
+
+        claimed_id, claimed_name, claimed_kwargs, acked = out_queue.get(timeout=5)
+        assert claimed_id == task_id
+        assert claimed_name == "jobs.add"
+        assert claimed_kwargs == {"a": 19, "b": 23}
+        assert acked is True
+
+        completed = await producer.get_task(task_id)
+        assert completed is not None
+        assert completed.status == "completed"
+        assert completed.result == {"sum": 42}
+    finally:
+        if worker is not None and worker.is_alive():
+            worker.terminate()
+            worker.join(timeout=5)
+        await producer.close()
+        SharedQueue.unlink(ring_name)

@@ -1,11 +1,11 @@
 mod layout;
 mod ops;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::map_shm_error;
-use crate::broker::{BrokerError, ShmLeaseTable};
+use crate::broker::{BrokerError, CLOCK_REF_BIT, ShmLeaseTable, monotonic_now_ns};
 use crate::shm::ShmRegion;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::shm::{NamedAttach, ShmError};
 #[cfg(test)]
 use layout::BUSY_BACKOFF_HOOK;
@@ -18,7 +18,108 @@ pub use layout::{
     ShmCacheSlot,
 };
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+const ARENA_UNLOCKED: u32 = 0;
+const ARENA_LOCKED: u32 = 1;
+const ARENA_CONTENDED: u32 = 2;
+
+pub(super) struct ArenaLockGuard<'a> {
+    lock: &'a AtomicU32,
+}
+
+impl<'a> ArenaLockGuard<'a> {
+    pub(super) fn acquire(lock: &'a AtomicU32) -> Self {
+        if lock
+            .compare_exchange(
+                ARENA_UNLOCKED,
+                ARENA_LOCKED,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            return Self { lock };
+        }
+        Self::acquire_slow(lock)
+    }
+
+    #[cold]
+    fn acquire_slow(lock: &'a AtomicU32) -> Self {
+        let mut spins = 0u32;
+        let mut state = lock.load(Ordering::Relaxed);
+        loop {
+            if state == ARENA_UNLOCKED {
+                match lock.compare_exchange_weak(
+                    ARENA_UNLOCKED,
+                    ARENA_CONTENDED,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return Self { lock },
+                    Err(observed) => {
+                        state = observed;
+                        continue;
+                    }
+                }
+            }
+            if spins < 32 {
+                spins += 1;
+                std::hint::spin_loop();
+                state = lock.load(Ordering::Relaxed);
+                continue;
+            }
+            if state == ARENA_LOCKED {
+                match lock.compare_exchange(
+                    ARENA_LOCKED,
+                    ARENA_CONTENDED,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => state = ARENA_CONTENDED,
+                    Err(observed) => {
+                        state = observed;
+                        continue;
+                    }
+                }
+            }
+            if state == ARENA_CONTENDED {
+                if crate::sync::wait_on_address_timeout(
+                    lock,
+                    ARENA_CONTENDED,
+                    std::time::Duration::from_millis(5),
+                )
+                .is_err()
+                {
+                    std::thread::yield_now();
+                }
+                state = lock.load(Ordering::Relaxed);
+            } else {
+                std::thread::yield_now();
+                state = lock.load(Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl Drop for ArenaLockGuard<'_> {
+    fn drop(&mut self) {
+        if self.lock.swap(ARENA_UNLOCKED, Ordering::Release) == ARENA_CONTENDED {
+            let _ = crate::sync::wake_one(self.lock);
+        }
+    }
+}
+
+struct LiveArenaEntry {
+    slot_idx: usize,
+    seq: u64,
+    ticket: u64,
+    byte_off: usize,
+    aligned_len: usize,
+    alloc_seq: u64,
+    expiry_ns: u64,
+    has_clock_ref: bool,
+}
 
 pub struct SharedCache {
     header: *mut ShmCacheHeader,
@@ -93,7 +194,10 @@ impl SharedCache {
                 hdr.arena_offset = arena_off as u64;
                 hdr.arena_size = arena_sz as u64;
                 hdr.arena_write_cursor.store(0, Ordering::Relaxed);
-                hdr._pad2 = [0u8; 32];
+                hdr.arena_lock.store(0, Ordering::Relaxed);
+                hdr.arena_cursor_off.store(0, Ordering::Relaxed);
+                hdr.arena_alloc_seq.store(0, Ordering::Relaxed);
+                hdr._pad2 = [0u8; 16];
             }
             (cap, max_val, arena_off, arena_sz)
         } else {
@@ -165,7 +269,7 @@ impl SharedCache {
         })
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn open_or_create_named(
         name: &str,
         capacity_bytes: usize,
@@ -199,7 +303,10 @@ impl SharedCache {
             // Zero-filling commits every page; refuse up front when the backing tmpfs cannot
             // hold the segment so creation fails with `ENOSPC` instead of faulting mid-fill.
             if !crate::shm::dev_shm_has_headroom(req_size) {
+                #[cfg(unix)]
                 return Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into());
+                #[cfg(windows)]
+                return Err(ShmError::InvalidSize);
             }
             // SAFETY: Exclusive initialization closure owns `region` up to `req_size`.
             unsafe {
@@ -216,7 +323,10 @@ impl SharedCache {
                 chdr.arena_offset = arena_off as u64;
                 chdr.arena_size = resolved_arena as u64;
                 chdr.arena_write_cursor.store(0, Ordering::Relaxed);
-                chdr._pad2 = [0u8; 32];
+                chdr.arena_lock.store(0, Ordering::Relaxed);
+                chdr.arena_cursor_off.store(0, Ordering::Relaxed);
+                chdr.arena_alloc_seq.store(0, Ordering::Relaxed);
+                chdr._pad2 = [0u8; 16];
             }
             Ok(())
         });
@@ -301,17 +411,14 @@ impl SharedCache {
         let Some(aligned_len) = val_len.checked_add(7).map(|n| (n & !7) as u64) else {
             return false;
         };
-        let arena_size = self.arena_size as u64;
-        let mask = arena_size - 1;
-        let off = ticket & mask;
-        if off.saturating_add(aligned_len) > arena_size {
+        let (alloc_seq, byte_off) = Self::unpack_arena_ticket(ticket);
+        if alloc_seq == 0 || (byte_off & 7) != 0 {
             return false;
         }
-        let Some(entry_end) = ticket.checked_add(aligned_len) else {
+        if alloc_seq > self.header().arena_alloc_seq.load(Ordering::Acquire) {
             return false;
-        };
-        let cursor = self.header().arena_write_cursor.load(Ordering::Acquire);
-        cursor >= entry_end && cursor.saturating_sub(ticket) < arena_size
+        }
+        byte_off.saturating_add(aligned_len) <= self.arena_size as u64
     }
 
     #[inline]
@@ -337,52 +444,316 @@ impl SharedCache {
         twox_hash::XxHash3_64::oneshot_with_seed(ticket, value)
     }
 
+    #[cfg(test)]
     fn reserve_and_write_arena(&self, value: &[u8]) -> Option<ArenaEntry> {
-        debug_assert!(value.len() > SHM_CACHE_MAX_VALUE_BYTES);
-        debug_assert!(value.len() <= self.max_value_bytes);
-        let ticket = self.reserve_arena(value.len())?;
-        self.write_arena_payload(ticket, value);
-        Some(ArenaEntry {
-            ticket,
-            digest: Self::arena_payload_digest(ticket, value),
-        })
+        let guard = ArenaLockGuard::acquire(&self.header().arena_lock);
+        let (entry, evicted_live) = self.reserve_and_write_arena_locked(&guard, value, None)?;
+        if evicted_live > 0 {
+            self.header()
+                .evictions
+                .fetch_add(evicted_live, Ordering::Relaxed);
+        }
+        Some(entry)
     }
 
-    /// Advance the arena cursor past `val_len` bytes and return the reservation ticket.
+    fn reserve_and_write_arena_locked(
+        &self,
+        guard: &ArenaLockGuard<'_>,
+        value: &[u8],
+        exclude_key_hash: Option<(u64, &[u8])>,
+    ) -> Option<(ArenaEntry, u64)> {
+        self.reserve_and_write_arena_inner(guard, value, exclude_key_hash, true)
+    }
+
+    fn find_next_fit_gap(
+        extents: &[(usize, usize)],
+        needed: usize,
+        cursor_off: usize,
+        arena_size: usize,
+    ) -> Option<usize> {
+        let mut wrap_match: Option<usize> = None;
+        let mut pos = 0usize;
+        for &(start, end) in extents {
+            if start > pos {
+                let gap_start = pos;
+                let gap_end = start;
+                if wrap_match.is_none() && gap_end - gap_start >= needed {
+                    wrap_match = Some(gap_start);
+                }
+                let after_cursor = gap_start.max(cursor_off);
+                if gap_end.saturating_sub(after_cursor) >= needed {
+                    return Some(after_cursor);
+                }
+            }
+            pos = pos.max(end);
+        }
+        if arena_size > pos {
+            let gap_start = pos;
+            let gap_end = arena_size;
+            if wrap_match.is_none() && gap_end - gap_start >= needed {
+                wrap_match = Some(gap_start);
+            }
+            let after_cursor = gap_start.max(cursor_off);
+            if gap_end.saturating_sub(after_cursor) >= needed {
+                return Some(after_cursor);
+            }
+        }
+        wrap_match
+    }
+
+    fn tombstone_arena_slot_matching_ticket(
+        &self,
+        slot_idx: usize,
+        initial_seq: u64,
+        ticket: u64,
+    ) -> Option<bool> {
+        let slot = self.slot(slot_idx);
+        let mut expected_seq = initial_seq;
+        for _ in 0..16 {
+            let odd_seq = expected_seq.wrapping_add(1);
+            if slot
+                .seq
+                .compare_exchange(expected_seq, odd_seq, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                Self::write_tombstone_locked(slot, odd_seq);
+                return Some(true);
+            }
+            match self.read_slot_snapshot(slot) {
+                CacheSlotSnapshot::Occupied {
+                    seq, arena_ticket, ..
+                } if arena_ticket == Some(ticket) => {
+                    expected_seq = seq;
+                }
+                CacheSlotSnapshot::Busy => return None,
+                _ => return Some(false),
+            }
+        }
+        None
+    }
+
+    fn evict_arena_victim_slot(&self, victim: &LiveArenaEntry) -> Option<bool> {
+        self.tombstone_arena_slot_matching_ticket(victim.slot_idx, victim.seq, victim.ticket)
+    }
+
+    fn reserve_and_write_arena_inner(
+        &self,
+        _guard: &ArenaLockGuard<'_>,
+        value: &[u8],
+        exclude_key_hash: Option<(u64, &[u8])>,
+        allow_evict: bool,
+    ) -> Option<(ArenaEntry, u64)> {
+        debug_assert!(value.len() > SHM_CACHE_MAX_VALUE_BYTES);
+        debug_assert!(value.len() <= self.max_value_bytes);
+        if self.arena_size == 0 || self.arena.is_null() {
+            return None;
+        }
+        let aligned_len = value.len().checked_add(7)? & !7;
+        if aligned_len >= self.arena_size {
+            return None;
+        }
+
+        let hdr = self.header();
+        let cur_seq = hdr.arena_alloc_seq.load(Ordering::Relaxed);
+        if cur_seq >= u64::from(u32::MAX) {
+            return None;
+        }
+
+        let cursor_off = hdr.arena_cursor_off.load(Ordering::Relaxed) as usize;
+        let has_wrapped = hdr.arena_write_cursor.load(Ordering::Relaxed) != 0;
+        if !has_wrapped && cursor_off.saturating_add(aligned_len) <= self.arena_size {
+            let byte_off = cursor_off;
+            hdr.arena_cursor_off
+                .store((byte_off + aligned_len) as u32, Ordering::Relaxed);
+            let alloc_seq = hdr.arena_alloc_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let ticket = Self::pack_arena_ticket(alloc_seq as u32, byte_off as u32);
+            self.write_arena_payload(ticket, value);
+            return Some((
+                ArenaEntry {
+                    ticket,
+                    digest: Self::arena_payload_digest(ticket, value),
+                },
+                0,
+            ));
+        }
+
+        hdr.arena_write_cursor.store(1, Ordering::Relaxed);
+        let now = monotonic_now_ns();
+        let mut live_entries: Vec<LiveArenaEntry> = Vec::new();
+        let mut extents: Vec<(usize, usize)> = Vec::new();
+        let mut excluded_slot: Option<(usize, u64, u64, usize, usize)> = None;
+
+        for idx in 0..self.capacity {
+            let slot = self.slot(idx);
+            let mut slot_retries = 0u32;
+            loop {
+                match self.read_slot_snapshot(slot) {
+                    CacheSlotSnapshot::Busy => {
+                        if slot_retries >= 8 {
+                            return None;
+                        }
+                        slot_retries += 1;
+                        if slot_retries > 2 {
+                            std::thread::yield_now();
+                        } else {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    CacheSlotSnapshot::Occupied {
+                        seq,
+                        key_hash,
+                        expiry_ns,
+                        key_len,
+                        key_words,
+                        val_len,
+                        arena_ticket: Some(ticket),
+                        clock_and_flags,
+                    } => {
+                        if !self.is_arena_entry_live(ticket, val_len) {
+                            break;
+                        }
+                        if expiry_ns > 0 && now >= expiry_ns {
+                            let odd_seq = seq.wrapping_add(1);
+                            if slot
+                                .seq
+                                .compare_exchange(seq, odd_seq, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                            {
+                                Self::write_tombstone_locked(slot, odd_seq);
+                                hdr.expirations.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
+                            if slot_retries >= 16 {
+                                return None;
+                            }
+                            slot_retries += 1;
+                            std::hint::spin_loop();
+                            continue;
+                        }
+                        let (alloc_seq, byte_off_u64) = Self::unpack_arena_ticket(ticket);
+                        let byte_off = byte_off_u64 as usize;
+                        let entry_aligned_len = (val_len + 7) & !7;
+                        if let Some((excl_hash, excl_key)) = exclude_key_hash
+                            && key_hash == excl_hash
+                            && Self::key_words_eq(&key_words, key_len, excl_key)
+                        {
+                            excluded_slot =
+                                Some((idx, seq, ticket, byte_off, byte_off + entry_aligned_len));
+                            break;
+                        }
+                        extents.push((byte_off, byte_off + entry_aligned_len));
+                        live_entries.push(LiveArenaEntry {
+                            slot_idx: idx,
+                            seq,
+                            ticket,
+                            byte_off,
+                            aligned_len: entry_aligned_len,
+                            alloc_seq,
+                            expiry_ns,
+                            has_clock_ref: (clock_and_flags & CLOCK_REF_BIT) != 0,
+                        });
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        extents.sort_unstable_by_key(|&(start, _)| start);
+        let mut evicted_live_count = 0u64;
+        let alloc_off = if let Some(off) =
+            Self::find_next_fit_gap(&extents, aligned_len, cursor_off, self.arena_size)
+        {
+            off
+        } else {
+            if !allow_evict {
+                return None;
+            }
+            for entry in &live_entries {
+                if entry.has_clock_ref {
+                    self.slot(entry.slot_idx)
+                        .clock_and_flags
+                        .fetch_and(!CLOCK_REF_BIT, Ordering::Relaxed);
+                }
+            }
+            live_entries.sort_unstable_by_key(|entry| {
+                let expiry_sort_key = if entry.expiry_ns == 0 {
+                    u64::MAX
+                } else {
+                    entry.expiry_ns
+                };
+                (entry.has_clock_ref, expiry_sort_key, entry.alloc_seq)
+            });
+
+            let mut found_off: Option<usize> = None;
+            for victim in &live_entries {
+                let Some(counted_eviction) = self.evict_arena_victim_slot(victim) else {
+                    continue;
+                };
+                if counted_eviction {
+                    evicted_live_count += 1;
+                }
+                let extent = (victim.byte_off, victim.byte_off + victim.aligned_len);
+                if let Some(pos) = extents.iter().position(|&e| e == extent) {
+                    extents.remove(pos);
+                }
+                if let Some(off) =
+                    Self::find_next_fit_gap(&extents, aligned_len, cursor_off, self.arena_size)
+                {
+                    found_off = Some(off);
+                    break;
+                }
+            }
+            found_off?
+        };
+
+        if let Some((excl_idx, excl_seq, excl_ticket, old_start, old_end)) = excluded_slot {
+            let alloc_end = alloc_off + aligned_len;
+            if alloc_off < old_end && old_start < alloc_end {
+                self.tombstone_arena_slot_matching_ticket(excl_idx, excl_seq, excl_ticket)?;
+            }
+        }
+
+        hdr.arena_cursor_off
+            .store((alloc_off + aligned_len) as u32, Ordering::Relaxed);
+        let alloc_seq = hdr.arena_alloc_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let ticket = Self::pack_arena_ticket(alloc_seq as u32, alloc_off as u32);
+        self.write_arena_payload(ticket, value);
+        Some((
+            ArenaEntry {
+                ticket,
+                digest: Self::arena_payload_digest(ticket, value),
+            },
+            evicted_live_count,
+        ))
+    }
+
+    #[cfg(test)]
     fn reserve_arena(&self, val_len: usize) -> Option<u64> {
         if self.arena_size == 0 || self.arena.is_null() {
             return None;
         }
         let aligned_len = val_len.checked_add(7)? & !7;
-        let aligned_len_u64 = aligned_len as u64;
-        let arena_size = self.arena_size as u64;
-        if aligned_len_u64 >= arena_size {
+        if aligned_len >= self.arena_size {
             return None;
         }
-        let mask = arena_size - 1;
+        let _guard = ArenaLockGuard::acquire(&self.header().arena_lock);
         let hdr = self.header();
-        let mut cur = hdr.arena_write_cursor.load(Ordering::Acquire);
-        loop {
-            let off = cur & mask;
-            let candidate = if off.saturating_add(aligned_len_u64) > arena_size {
-                cur.checked_add(arena_size - off)?
-            } else {
-                cur
-            };
-            let next_cursor = candidate.checked_add(aligned_len_u64)?;
-            match hdr.arena_write_cursor.compare_exchange_weak(
-                cur,
-                next_cursor,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(candidate),
-                Err(observed) => {
-                    cur = observed;
-                    std::hint::spin_loop();
-                }
-            }
+        let cur_seq = hdr.arena_alloc_seq.load(Ordering::Relaxed);
+        if cur_seq >= u64::from(u32::MAX) {
+            return None;
         }
+        let cursor_off = hdr.arena_cursor_off.load(Ordering::Relaxed) as usize;
+        let byte_off = if cursor_off.saturating_add(aligned_len) <= self.arena_size {
+            cursor_off
+        } else {
+            hdr.arena_write_cursor.store(1, Ordering::Relaxed);
+            0
+        };
+        hdr.arena_cursor_off
+            .store((byte_off + aligned_len) as u32, Ordering::Relaxed);
+        let alloc_seq = hdr.arena_alloc_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        Some(Self::pack_arena_ticket(alloc_seq as u32, byte_off as u32))
     }
 
     /// Copy `value` into the arena bytes reserved under `ticket`.
@@ -391,18 +762,17 @@ impl SharedCache {
     /// here can be lapped and then overwrite a newer published payload. Readers therefore
     /// validate every arena copy against the digest recorded in the slot at publish time.
     fn write_arena_payload(&self, ticket: u64, value: &[u8]) {
-        // Order the cursor reservation ahead of payload writes so concurrent readers on a
-        // wrapped ticket observe the updated cursor before any overwritten word becomes visible.
+        // Order the cursor reservation and any prior tombstones ahead of payload writes so
+        // concurrent readers observe the updated state before overwritten words become visible.
         std::sync::atomic::fence(Ordering::Release);
 
-        let mask = (self.arena_size as u64) - 1;
-        let byte_off = (ticket & mask) as usize;
+        let byte_off = (ticket & 0xFFFF_FFFF) as usize;
         let word_off = byte_off / 8;
         let (full_chunks, remainder) = value.as_chunks::<8>();
         debug_assert!(byte_off + value.len().div_ceil(8) * 8 <= self.arena_size);
         for (i, chunk) in full_chunks.iter().enumerate() {
             let word = u64::from_ne_bytes(*chunk);
-            // SAFETY: `reserve_arena` returned `ticket` for at least `value.len()` aligned bytes
+            // SAFETY: reservation returned `ticket` for at least `value.len()` aligned bytes
             // ending inside the arena, and `self.arena` points to `self.arena_size / 8` 64-bit
             // atomic words inside the validated region.
             unsafe {
@@ -516,18 +886,19 @@ impl SharedCache {
                     key_words,
                     val_len: vlen,
                     arena_ticket,
+                    clock_and_flags: flags,
                 };
             }
             std::hint::spin_loop();
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn unlink(&self) -> bool {
         self._region.as_ref().is_some_and(|r| r.unlink_now())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn unlink(&self) -> bool {
         false
     }

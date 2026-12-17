@@ -1,8 +1,8 @@
-use super::SharedCache;
 use super::layout::{
     ArenaEntry, CacheSlotSnapshot, SHM_CACHE_MAX_BUSY_RETRIES, SHM_CACHE_MAX_KEY_BYTES,
     SHM_CACHE_MAX_VALUE_BYTES, SHM_CACHE_PROBE_STEPS, SharedCacheStats, VAL_FLAG_ARENA,
 };
+use super::{ArenaLockGuard, SharedCache};
 use crate::broker::{
     BrokerError, CHAN_MAX_PAYLOAD_BYTES, CLOCK_REF_BIT, ShmLeaseTable, monotonic_now_ns,
 };
@@ -196,10 +196,10 @@ impl SharedCache {
 
                 let num_vwords = vlen.div_ceil(8);
                 let mut out = Vec::with_capacity(num_vwords * 8);
-                let arena_mask = (self.arena_size as u64) - 1;
-                let word_off = ((ticket & arena_mask) as usize) / 8;
+                let byte_off = (ticket & 0xFFFF_FFFF) as usize;
+                let word_off = byte_off / 8;
                 for i in 0..num_vwords {
-                    // SAFETY: `is_arena_entry_live` verified `(ticket & arena_mask) + num_vwords * 8 <= self.arena_size`
+                    // SAFETY: `is_arena_entry_live` verified `(ticket & 0xFFFF_FFFF) + num_vwords * 8 <= self.arena_size`
                     // and `self.arena` points to `self.arena_size / 8` atomic words inside the validated region.
                     let word = unsafe { (*self.arena.add(word_off + i)).load(Ordering::Relaxed) };
                     out.extend_from_slice(&word.to_ne_bytes());
@@ -212,10 +212,7 @@ impl SharedCache {
                     std::hint::spin_loop();
                     continue;
                 }
-                let cursor_after = hdr.arena_write_cursor.load(Ordering::Acquire);
-                if cursor_after.saturating_sub(ticket) >= (self.arena_size as u64)
-                    || Self::arena_payload_digest(ticket, &out) != digest
-                {
+                if Self::arena_payload_digest(ticket, &out) != digest {
                     hdr.misses.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
@@ -238,17 +235,27 @@ impl SharedCache {
         {
             return false;
         }
+        let hash = Self::compute_key_hash(key);
+        let hdr = self.header();
         let use_arena = value.len() > SHM_CACHE_MAX_VALUE_BYTES;
-        let mut prepared = if use_arena {
-            let Some(entry) = self.reserve_and_write_arena(value) else {
+        let _arena_guard = if use_arena {
+            Some(ArenaLockGuard::acquire(&hdr.arena_lock))
+        } else {
+            None
+        };
+        let prepared = if let Some(ref guard) = _arena_guard {
+            let Some((entry, evicted_live)) =
+                self.reserve_and_write_arena_locked(guard, value, Some((hash, key)))
+            else {
                 return false;
             };
+            if evicted_live > 0 {
+                hdr.evictions.fetch_add(evicted_live, Ordering::Relaxed);
+            }
             Some(entry)
         } else {
             None
         };
-        let hash = Self::compute_key_hash(key);
-        let hdr = self.header();
         let cap = self.capacity;
         let mask = cap - 1;
         let start_idx = (hash as usize) & mask;
@@ -257,14 +264,6 @@ impl SharedCache {
         let mut busy_retries = 0u32;
 
         for _attempt in 0..65_536 {
-            if let Some(entry) = prepared
-                && !self.is_arena_entry_live(entry.ticket, value.len())
-            {
-                let Some(next_entry) = self.reserve_and_write_arena(value) else {
-                    return false;
-                };
-                prepared = Some(next_entry);
-            }
             let now = monotonic_now_ns();
             let expiry = ttl_ns.map(|ns| now.saturating_add(ns)).unwrap_or(0);
             let mut existing_match: Option<(usize, u64)> = None;
@@ -294,6 +293,7 @@ impl SharedCache {
                         key_words,
                         val_len,
                         arena_ticket,
+                        ..
                     } => {
                         if key_hash == hash && Self::key_words_eq(&key_words, key_len, key) {
                             existing_match = Some((idx, seq));
@@ -401,6 +401,7 @@ impl SharedCache {
                         key_words,
                         val_len,
                         arena_ticket,
+                        ..
                     } => {
                         if key_hash == hash && Self::key_words_eq(&key_words, key_len, key) {
                             let was_live =
@@ -443,6 +444,7 @@ impl SharedCache {
             return false;
         }
         let use_arena = value.len() > SHM_CACHE_MAX_VALUE_BYTES;
+        let mut _arena_guard: Option<ArenaLockGuard<'_>> = None;
         let mut prepared: Option<ArenaEntry> = None;
         let hash = Self::compute_key_hash(key);
         let hdr = self.header();
@@ -483,6 +485,7 @@ impl SharedCache {
                         key_words,
                         val_len,
                         arena_ticket,
+                        ..
                     } => {
                         let live = self.is_snapshot_live(expiry_ns, now, val_len, arena_ticket);
                         if key_hash == hash && Self::key_words_eq(&key_words, key_len, key) {
@@ -527,12 +530,17 @@ impl SharedCache {
                     (chosen, seq, true)
                 };
 
-            if use_arena
-                && prepared.is_none_or(|entry| !self.is_arena_entry_live(entry.ticket, value.len()))
-            {
-                let Some(next_entry) = self.reserve_and_write_arena(value) else {
+            if use_arena && prepared.is_none() {
+                let guard =
+                    _arena_guard.get_or_insert_with(|| ArenaLockGuard::acquire(&hdr.arena_lock));
+                let Some((next_entry, evicted_live)) =
+                    self.reserve_and_write_arena_inner(guard, value, None, evict)
+                else {
                     return false;
                 };
+                if evicted_live > 0 {
+                    hdr.evictions.fetch_add(evicted_live, Ordering::Relaxed);
+                }
                 prepared = Some(next_entry);
             }
 
@@ -655,6 +663,7 @@ impl SharedCache {
                         key_words,
                         val_len,
                         arena_ticket,
+                        ..
                     } => {
                         if key_hash == hash && Self::key_words_eq(&key_words, key_len, key) {
                             if !self.is_snapshot_live(expiry_ns, now, val_len, arena_ticket) {
@@ -729,6 +738,7 @@ impl SharedCache {
                         key_words,
                         val_len,
                         arena_ticket,
+                        ..
                     } => {
                         if key_hash == hash && Self::key_words_eq(&key_words, key_len, key) {
                             existing_match = Some((idx, seq));

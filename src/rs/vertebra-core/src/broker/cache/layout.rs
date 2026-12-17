@@ -63,7 +63,10 @@ pub struct ShmCacheHeader {
     pub arena_offset: u64,
     pub arena_size: u64,
     pub arena_write_cursor: AtomicU64,
-    pub _pad2: [u8; 32],
+    pub arena_lock: AtomicU32,
+    pub arena_cursor_off: AtomicU32,
+    pub arena_alloc_seq: AtomicU64,
+    pub _pad2: [u8; 16],
 }
 
 const _: () = assert!(std::mem::size_of::<ShmCacheHeader>() == 128);
@@ -106,6 +109,7 @@ pub(super) enum CacheSlotSnapshot {
         key_words: [u64; 16],
         val_len: usize,
         arena_ticket: Option<u64>,
+        clock_and_flags: u32,
     },
 }
 
@@ -224,7 +228,17 @@ impl SharedCache {
         Ok((max_val, arena_off, arena_sz, total_needed))
     }
 
-    #[cfg(unix)]
+    #[inline]
+    pub(super) const fn pack_arena_ticket(alloc_seq: u32, byte_off: u32) -> u64 {
+        ((alloc_seq as u64) << 32) | (byte_off as u64)
+    }
+
+    #[inline]
+    pub(super) const fn unpack_arena_ticket(ticket: u64) -> (u64, u64) {
+        (ticket >> 32, ticket & 0xFFFF_FFFF)
+    }
+
+    #[cfg(any(unix, windows))]
     pub(super) fn inspect_existing_region_size(region: &ShmRegion) -> Result<usize, BrokerError> {
         if region.len() < std::mem::size_of::<ShmCacheHeader>() {
             return Err(BrokerError::RegionTooSmall {

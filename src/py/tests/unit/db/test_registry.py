@@ -471,7 +471,6 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[pytest.MonkeyPatch]:
     yield monkeypatch
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="named shared memory is POSIX only")
 def test_first_process_creates_a_named_segment_and_exports_its_name(clean_env: pytest.MonkeyPatch) -> None:
     """A process with no broker variables creates ``/vtb-pool-<pid>-<random>`` and exports the name."""
     broker = DatabaseRegistry._resolve_default_broker(2, 0)
@@ -485,7 +484,6 @@ def test_first_process_creates_a_named_segment_and_exports_its_name(clean_env: p
         broker.unlink()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="named shared memory is POSIX only")
 def test_spawned_process_draws_on_the_parent_segment(clean_env: pytest.MonkeyPatch) -> None:
     """A process started from the script inherits the name and takes its lease from the same table."""
     broker = DatabaseRegistry._resolve_default_broker(4, 0)
@@ -504,7 +502,6 @@ def test_spawned_process_draws_on_the_parent_segment(clean_env: pytest.MonkeyPat
         broker.unlink()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="named shared memory is POSIX only")
 def test_named_segment_in_the_environment_is_attached(clean_env: pytest.MonkeyPatch) -> None:
     """``VERTEBRA_BROKER_SHM_NAME`` attaches to an existing segment instead of creating one."""
     name = f"/vtb-pool-t{os.getpid()}"
@@ -518,7 +515,6 @@ def test_named_segment_in_the_environment_is_attached(clean_env: pytest.MonkeyPa
         owner.unlink()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="named shared memory is POSIX only")
 def test_size_variables_bound_a_created_segment(clean_env: pytest.MonkeyPatch) -> None:
     """``VERTEBRA_BROKER_POOL_SIZE`` and ``VERTEBRA_BROKER_MAX_OVERFLOW`` size the segment a script creates."""
     clean_env.setenv("VERTEBRA_BROKER_POOL_SIZE", "2")
