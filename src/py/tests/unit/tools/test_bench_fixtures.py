@@ -3,10 +3,11 @@
 import shutil
 import types
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 import tools.benchmarks.fixtures as fixtures_mod
+from pytest_databases.docker.floci import FLOCI_HEALTH_PATHS
 from tools.benchmarks.apps._data_backend import load_backend_config
 from tools.benchmarks.fixtures import (
     FIXTURE_SPECS,
@@ -239,3 +240,21 @@ def test_optional_fixture_helpers_resolve_present_symbols_and_handle_missing_pac
         _bootstrap_spanner_emulator(9020)
     with pytest.raises(RuntimeError, match="pytest-databases"):
         _wait_for_bigquery_emulator(9050, 0.1)
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "cloud_key"),
+    [
+        ("floci_aws", "aws"),
+        ("floci_gcp", "gcp"),
+        ("floci_azure", "azure"),
+        ("floci_oci", "oci"),
+    ],
+)
+def test_floci_health_paths_match_pytest_databases(
+    fixture_name: str,
+    cloud_key: Literal["aws", "azure", "gcp", "oci"],
+) -> None:
+    """Verify Floci benchmark fixture health paths stay aligned with pytest_databases."""
+    spec = get_fixture_spec(fixture_name)
+    assert spec.health_path == FLOCI_HEALTH_PATHS[cloud_key]

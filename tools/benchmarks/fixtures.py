@@ -152,7 +152,7 @@ FIXTURE_SPECS: dict[str, ContainerFixtureSpec] = {
         plugin_module="pytest_databases.docker.floci",
         image="floci/floci-gcp:0.15.0",
         container_port=4588,
-        health_path="/_floci/health",
+        health_path="/_floci-gcp/health",
     ),
     "floci_azure": ContainerFixtureSpec(
         name="floci_azure",
@@ -168,7 +168,7 @@ FIXTURE_SPECS: dict[str, ContainerFixtureSpec] = {
         plugin_module="pytest_databases.docker.floci",
         image="floci/floci-oci:0.9.0",
         container_port=4599,
-        health_path="/_floci/health",
+        health_path="/_floci-oci/health",
     ),
     "azurite": ContainerFixtureSpec(
         name="azurite",
