@@ -1,4 +1,4 @@
-"""Transactional email subsystem supporting memory, SMTP, Resend, SendGrid, Mailgun, and SES."""
+"""Transactional email subsystem supporting memory, SMTP, Resend, SendGrid, Mailgun, SES, Postmark, Brevo, and SparkPost."""
 
 from vertebra.framework.email.base import (
     EmailAttachment,
@@ -14,11 +14,14 @@ from vertebra.framework.email.base import (
 from vertebra.framework.email.memory import MemoryEmailTransport
 from vertebra.framework.email.plugin import EmailPlugin
 from vertebra.framework.email.providers import (
+    BrevoEmailTransport,
     HttpResponseData,
     HttpTransportClient,
     MailgunEmailTransport,
+    PostmarkEmailTransport,
     ResendEmailTransport,
     SendGridEmailTransport,
+    SparkPostEmailTransport,
     UrllibHttpTransportClient,
     WebhookVerifier,
 )
@@ -26,6 +29,7 @@ from vertebra.framework.email.ses import SESEmailTransport
 from vertebra.framework.email.smtp import SMTPEmailTransport
 
 __all__ = (
+    "BrevoEmailTransport",
     "EmailAttachment",
     "EmailBackendType",
     "EmailConfig",
@@ -39,10 +43,12 @@ __all__ = (
     "HttpTransportClient",
     "MailgunEmailTransport",
     "MemoryEmailTransport",
+    "PostmarkEmailTransport",
     "ResendEmailTransport",
     "SESEmailTransport",
     "SMTPEmailTransport",
     "SendGridEmailTransport",
+    "SparkPostEmailTransport",
     "UrllibHttpTransportClient",
     "WebhookEvent",
     "WebhookVerifier",

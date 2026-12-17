@@ -3,7 +3,7 @@
 import platform
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import click
 import msgspec
@@ -215,32 +215,51 @@ class _RouteTreeNode(msgspec.Struct):
 
 def _iter_app_plugins(app: Any) -> list[Any]:
     """Return deduplicated plugin instances attached to ``app``."""
-    plugins_attr = getattr(app, "plugins", None)
-    if plugins_attr is None:
-        return []
-    if isinstance(plugins_attr, PluginRegistry):
-        return list(plugins_attr.plugins)
-    inner = getattr(plugins_attr, "plugins", None)
-    if isinstance(inner, Sequence) and not isinstance(inner, (str, bytes)):
-        return list(inner)
-    if isinstance(plugins_attr, Sequence) and not isinstance(plugins_attr, (str, bytes)):
-        return list(plugins_attr)
-
     collected: list[Any] = []
     seen_ids: set[int] = set()
-    for bucket_name in ("init", "cli", "receive_route", "serialization", "di", "openapi"):
-        bucket = getattr(plugins_attr, bucket_name, None)
-        if isinstance(bucket, Iterable) and not isinstance(bucket, (str, bytes, Mapping)):
-            for entry in bucket:
-                entry_id = id(entry)
-                if entry_id not in seen_ids:
-                    seen_ids.add(entry_id)
-                    collected.append(entry)
-    if collected:
-        return collected
-    if isinstance(plugins_attr, Iterable) and not isinstance(plugins_attr, (str, bytes, Mapping)):
-        return list(plugins_attr)
-    return []
+
+    def _append_unique(entry: Any) -> None:
+        if entry is None:
+            return
+        entry_id = id(entry)
+        if entry_id not in seen_ids:
+            seen_ids.add(entry_id)
+            collected.append(entry)
+
+    plugins_attr = getattr(app, "plugins", None)
+    if plugins_attr is not None:
+        if isinstance(plugins_attr, PluginRegistry):
+            for entry in plugins_attr.plugins:
+                _append_unique(entry)
+        else:
+            inner = getattr(plugins_attr, "plugins", None)
+            if isinstance(inner, Sequence) and not isinstance(inner, (str, bytes)):
+                for entry in inner:
+                    _append_unique(entry)
+            elif isinstance(plugins_attr, Sequence) and not isinstance(plugins_attr, (str, bytes)):
+                for entry in plugins_attr:
+                    _append_unique(entry)
+            else:
+                for bucket_name in ("init", "cli", "receive_route", "serialization", "di", "openapi"):
+                    bucket = getattr(plugins_attr, bucket_name, None)
+                    if isinstance(bucket, Iterable) and not isinstance(bucket, (str, bytes, Mapping)):
+                        for entry in bucket:
+                            _append_unique(entry)
+                if (
+                    not collected
+                    and isinstance(plugins_attr, Iterable)
+                    and not isinstance(plugins_attr, (str, bytes, Mapping))
+                ):
+                    for entry in plugins_attr:
+                        _append_unique(entry)
+
+    extensions_attr = getattr(app, "extensions", None)
+    if isinstance(extensions_attr, Mapping):
+        vertebra_state = extensions_attr.get("vertebra")
+        if vertebra_state is not None:
+            _append_unique(getattr(vertebra_state, "plugin", vertebra_state))
+
+    return collected
 
 
 def _plugin_protocols(plugin: Any) -> tuple[str, ...]:
@@ -437,6 +456,42 @@ def _extract_routes(app: Any) -> list[_RouteSummary]:
             if key not in seen:
                 seen.add(key)
                 summaries.append(entry)
+
+    url_map = getattr(app, "url_map", None)
+    iter_rules = getattr(url_map, "iter_rules", None)
+    if callable(iter_rules):
+        view_functions = getattr(app, "view_functions", None)
+        views = view_functions if isinstance(view_functions, Mapping) else {}
+        seen = {(entry.method, entry.path, entry.handler) for entry in summaries}
+        for rule in cast("Iterable[Any]", iter_rules()):
+            raw_path = getattr(rule, "rule", None)
+            if not isinstance(raw_path, str):
+                continue
+            endpoint = str(getattr(rule, "endpoint", "") or "")
+            view_fn = views.get(endpoint)
+            handler_name = _format_handler_name(view_fn) if view_fn is not None else endpoint
+            if bool(getattr(rule, "websocket", False)):
+                methods_list = ["WS"]
+            else:
+                raw_methods = getattr(rule, "methods", None)
+                if isinstance(raw_methods, Iterable) and not isinstance(raw_methods, (str, bytes)):
+                    methods_list = sorted({str(m).upper() for m in raw_methods if str(m).strip()})
+                else:
+                    methods_list = ["GET"]
+                if not methods_list:
+                    methods_list = ["GET"]
+            for method_name in methods_list:
+                entry = _RouteSummary(
+                    method=method_name,
+                    path=raw_path,
+                    handler=handler_name,
+                    name=endpoint,
+                    route_type=_route_type_for(method_name),
+                )
+                key = (entry.method, entry.path, entry.handler)
+                if key not in seen:
+                    seen.add(key)
+                    summaries.append(entry)
     return summaries
 
 

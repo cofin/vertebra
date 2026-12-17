@@ -217,9 +217,7 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
     ) -> None:
         _reject_tenant_isolation(tenant_predicate, tenant_id, driver_features)
         inferred = _infer_spanner_dialect(connection, statement_config)
-        resolved_stmt = statement_config or default_statement_config(inferred)
-        if normalize_spanner_dialect(resolved_stmt.dialect) != inferred:
-            resolved_stmt = default_statement_config(inferred)
+        resolved_stmt = _resolve_spanner_statement_config(connection, statement_config, inferred)
         self._native_fetch, self._native_dml = _native_calls(connection)
         super().__init__(
             connection,
@@ -753,9 +751,7 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
             )
             raise ImproperConfigurationError(msg)
         inferred = _infer_spanner_dialect(connection, statement_config)
-        resolved_stmt = statement_config or default_statement_config(inferred)
-        if normalize_spanner_dialect(resolved_stmt.dialect) != inferred:
-            resolved_stmt = default_statement_config(inferred)
+        resolved_stmt = _resolve_spanner_statement_config(connection, statement_config, inferred)
         self._native_fetch, self._native_dml = _native_calls(connection)
         super().__init__(
             connection,
@@ -1259,6 +1255,36 @@ def _reject_tenant_isolation(
     ):
         msg = "Tenant session enforcement is unsupported for Cloud Spanner"
         raise NotSupportedError(msg)
+
+
+def _explicit_connection_spanner_dialect(connection: Any) -> Literal["googlesql", "spangres"] | None:
+    """Return the normalized Spanner dialect explicitly declared on ``connection``, if any."""
+    candidates = (
+        getattr(getattr(connection, "config", None), "dialect", None),
+        getattr(connection, "spanner_dialect", None),
+        getattr(connection, "dialect", None),
+    )
+    for item in candidates:
+        if item:
+            return normalize_spanner_dialect(item)
+    return None
+
+
+def _resolve_spanner_statement_config(
+    connection: Any,
+    statement_config: StatementConfig | None,
+    inferred: Literal["googlesql", "spangres"],
+) -> StatementConfig:
+    """Preserve caller or config ``StatementConfig`` identity unless the connection explicitly conflicts."""
+    if statement_config is None:
+        return default_statement_config(inferred)
+    stmt_dialect = normalize_spanner_dialect(statement_config.dialect)
+    if stmt_dialect == inferred:
+        return statement_config
+    conn_dialect = _explicit_connection_spanner_dialect(connection)
+    if conn_dialect is None or conn_dialect == stmt_dialect:
+        return statement_config
+    return default_statement_config(inferred)
 
 
 def _infer_spanner_dialect(

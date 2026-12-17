@@ -30,7 +30,7 @@ from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse as StarletteJSONResponse
 from starlette.responses import Response
-from starlette.routing import Route
+from starlette.routing import Mount, Route
 from starlette.testclient import TestClient
 
 from vertebra._vertebra import AsgiProtocol, AsgiScope
@@ -55,6 +55,7 @@ from vertebra.extensions.starlette import (
     OpenAPIConfig,
     RateLimitGuard,
     RouteCompiler,
+    StarletteOffloadMiddleware,
     SwaggerDocsConfig,
     SyncStorageRegistry,
     VertebraConfig,
@@ -1067,3 +1068,170 @@ def test_alchemy_plugin_imports_without_litestar() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("route_kind", "request_path", "expected_payload"),
+    [
+        pytest.param("route", "/added/99", {"added": 99}, id="added-route"),
+        pytest.param("mount", "/sub/ping", {"sub": "ok"}, id="added-mount"),
+    ],
+)
+@pytest.mark.anyio
+async def test_starlette_plugin_reinit_app_compiles_new_routes_without_duplicate_mounts(
+    monkeypatch: pytest.MonkeyPatch,
+    route_kind: str,
+    request_path: str,
+    expected_payload: dict[str, Any],
+) -> None:
+    """Re-calling VertebraPlugin.init_app compiles newly added routes and mounts without duplicating wrappers or built-in routes."""
+    monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "1")
+    lifespan_calls = 0
+
+    @contextlib.asynccontextmanager
+    async def custom_lifespan(_app: Any) -> AsyncGenerator[None]:
+        nonlocal lifespan_calls
+        lifespan_calls += 1
+        yield
+
+    async def initial(_request: Any) -> dict[str, str]:
+        return {"initial": "yes"}
+
+    async def added_route(request: Any) -> dict[str, int]:
+        return {"added": int(request.path_params["item_id"])}
+
+    async def sub_ping(_request: Any) -> dict[str, str]:
+        return {"sub": "ok"}
+
+    app = Starlette(routes=[Route("/initial", initial)], lifespan=custom_lifespan)
+    plugin = VertebraPlugin(
+        app,
+        config=VertebraConfig(
+            enable_health_endpoint=True,
+            openapi_config=OpenAPIConfig(swagger=SwaggerDocsConfig(path="/swagger")),
+            webmcp_config=WebMCPConfig(enabled=True),
+        ),
+    )
+    lifespan_after_first = app.router.lifespan_context
+    offload_mw_after_first = sum(1 for mw in app.user_middleware if cast("Any", mw.cls) is StarletteOffloadMiddleware)
+    assert offload_mw_after_first == 1
+    assert plugin.router_table is not None
+    assert plugin.router_table.match("GET", request_path) is None
+
+    if route_kind == "route":
+        app.add_route("/added/{item_id:int}", cast("Any", added_route), methods=["GET"])
+    else:
+        app.routes.append(Mount("/sub", routes=[Route("/ping", sub_ping, methods=["GET"])]))
+
+    plugin.ensure_finalized(app)
+    assert cast("Any", plugin)._finalized_app is app
+
+    assert plugin.init_app(app) is app
+    assert cast("Any", plugin)._finalized_app is None
+    assert app.router.lifespan_context is lifespan_after_first
+    assert sum(1 for mw in app.user_middleware if cast("Any", mw.cls) is StarletteOffloadMiddleware) == 1
+    assert app.state.vertebra_plugin is plugin
+    assert app.state.vertebra_config == plugin.config
+
+    route_paths = [getattr(route, "path", None) for route in app.routes]
+    assert route_paths.count("/healthz") == 1
+    assert route_paths.count("/swagger") == 1
+    assert route_paths.count("/mcp") == 1
+    assert route_paths.count("/.well-known/webmcp.json") == 1
+
+    assert plugin.router_table is not None
+    assert plugin.router_table.match("GET", request_path) is not None
+    assert plugin.fastpath is not None
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    direct_res = await plugin.fastpath.dispatch(
+        AsgiScope.from_parts(method="GET", path=request_path),
+        noop_receive,
+        noop_send,
+    )
+    assert direct_res is not None
+    assert direct_res[0] == 200
+    assert decode_json(bytes(direct_res[2])) == expected_payload
+
+    with TestClient(app) as client:
+        assert plugin._finalized_app is app
+        assert plugin.python_middleware_stripped is True
+        assert lifespan_calls == 1
+        resp = client.get(request_path)
+        assert resp.status_code == 200
+        assert resp.json() == expected_payload
+        assert client.get("/healthz").status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("middleware_kind",),
+    [
+        pytest.param("cors", id="added-offloaded-cors-middleware"),
+        pytest.param("custom", id="added-custom-middleware"),
+    ],
+)
+def test_starlette_plugin_reinit_app_recompiles_added_middleware(
+    middleware_kind: str,
+) -> None:
+    """Re-calling VertebraPlugin.init_app updates offload_plan and compiled_routes for middleware added after initial init."""
+
+    class _HeaderMiddleware:
+        def __init__(self, app: Any) -> None:
+            self.app = app
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            async def send_with_header(message: dict[str, Any]) -> None:
+                if message["type"] == "http.response.start":
+                    headers = list(message.get("headers", []))
+                    headers.append((b"x-added-mw", b"active"))
+                    message = {**message, "headers": headers}
+                await send(message)
+
+            await self.app(scope, receive, send_with_header)
+
+    async def item_ok(_request: Any) -> StarletteJSONResponse:
+        return StarletteJSONResponse({"ok": True})
+
+    app = Starlette(routes=[Route("/initial", item_ok, methods=["GET"])])
+    plugin = VertebraPlugin(app)
+    assert plugin.offload_plan is not None
+    assert plugin.offload_plan.cors is None
+    assert all(compiled.is_bypass_eligible for compiled in plugin.compiled_routes.values())
+
+    app.add_route("/later", item_ok, methods=["GET"])
+    if middleware_kind == "cors":
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=["https://added.example.com"],
+            allow_methods=["GET"],
+        )
+    else:
+        app.add_middleware(_HeaderMiddleware)
+
+    assert plugin.init_app(app) is app
+    assert sum(1 for mw in app.user_middleware if cast("Any", mw.cls) is StarletteOffloadMiddleware) == 1
+    assert plugin.router_table is not None
+    assert plugin.router_table.match("GET", "/later") is not None
+
+    with TestClient(app) as client:
+        if middleware_kind == "cors":
+            offload_plan = cast("Any", plugin).offload_plan
+            assert offload_plan is not None
+            assert offload_plan.cors is not None
+            assert offload_plan.cors.allow_origins == ("https://added.example.com",)
+            resp = client.get("/later", headers={"Origin": "https://added.example.com"})
+            assert resp.status_code == 200
+            assert resp.json() == {"ok": True}
+            assert resp.headers["access-control-allow-origin"] == "https://added.example.com"
+        else:
+            assert plugin.compiled_routes
+            assert all(not compiled.is_bypass_eligible for compiled in plugin.compiled_routes.values())
+            resp = client.get("/later")
+            assert resp.status_code == 200
+            assert resp.json() == {"ok": True}
+            assert resp.headers["x-added-mw"] == "active"

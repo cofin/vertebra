@@ -835,3 +835,53 @@ vtb security routes [OPTIONS]
 | `--app` | `text` | - | Application import path in MODULE:ATTR format |
 | `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--json` | `flag` | `False` | Emit route security posture as JSON. |
+
+#### `vtb flask routes`
+
+List URL routes registered on the resolved Flask application.
+
+```bash
+vtb flask routes [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+| `--method` | `text` | - | Filter routes by HTTP/WebSocket method (case-insensitive). |
+| `--format` | `choice(table | tree | json)` | - | Output format: table, tree, or json (defaults to table). |
+| `--json` | `flag` | `False` | Alias for --format json. |
+
+#### `vtb flask shell`
+
+Start an interactive Python shell inside the Flask application context.
+
+```bash
+vtb flask shell [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+
+#### `vtb flask run`
+
+Run the resolved Flask application on the Vertebra server.
+
+```bash
+vtb flask run [OPTIONS] [APP]
+```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `app` | `text` | No | - |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+| `-H`, `--host` | `text` | `"127.0.0.1"` | Host to bind to. |
+| `-p`, `--port` | `integer` | `8000` | Port to bind to. |
+| `-W`, `--workers` | `integer` | - | Number of worker processes. |
+| `--no-banner` | `flag` | `False` | Disable startup banner. |

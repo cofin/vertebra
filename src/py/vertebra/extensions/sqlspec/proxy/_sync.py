@@ -1,7 +1,7 @@
 """Synchronous SQLSpec broker driver and session context."""
 
 import os
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -251,13 +251,19 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
         """Execute a single SQL statement on the proxy driver."""
         with self._operation_lease():
             compiled_sql, compiled_params, prepared = self._compile_statement(statement)
-            if prepared.returns_rows():
-                options = statement.statement_config.execution_args
-                mode = options.get("vertebra_json") if options else None
-                resp = self._send_rpc(
-                    self._build_rpc_request("select", sql=compiled_sql, params=compiled_params, json_projection=mode)
+            options = statement.statement_config.execution_args
+            mode = options.get("vertebra_json") if options else None
+            returns_rows = prepared.returns_rows()
+            resp = self._send_rpc(
+                self._build_rpc_request(
+                    "select" if returns_rows else "execute",
+                    sql=compiled_sql,
+                    params=compiled_params,
+                    json_projection=mode if returns_rows else None,
                 )
-                self._raise_for_error(resp)
+            )
+            self._raise_for_error(resp)
+            if returns_rows or resp.rows or resp.columns or resp.is_arrow_shm:
                 rows, columns = self._read_projection(resp, _RAW_ROWS if mode == "raw" else _TUPLE_ROWS)
                 return self.create_execution_result(
                     cursor,
@@ -267,8 +273,6 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
                     data_row_count=len(rows),
                     is_select_result=True,
                 )
-            resp = self._send_rpc(self._build_rpc_request("execute", sql=compiled_sql, params=compiled_params))
-            self._raise_for_error(resp)
             return self.create_execution_result(cursor, rowcount_override=int(resp.rowcount))
 
     def dispatch_execute_many(self, cursor: Any, statement: SQL) -> "ExecutionResult":
@@ -283,12 +287,12 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
             )
             unwrapped_sets = _unwrap_typed_value(bound_sets)
             normalized_many: list[list[Any] | dict[str, Any]] = [
-                item
-                if isinstance(item, dict)
+                dict(item)
+                if isinstance(item, Mapping)
                 else list(item)
                 if isinstance(item, Sequence) and not isinstance(item, str | bytes | bytearray)
                 else [item]
-                for item in unwrapped_sets
+                for item in (unwrapped_sets or ())
             ]
             resp = self._send_rpc(
                 self._build_rpc_request("execute_many", sql=compiled_sql, many_params=normalized_many)
@@ -616,19 +620,19 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
                 self._build_rpc_request("select" if is_query else "execute", sql=compiled_sql, params=compiled_params)
             )
             self._raise_for_error(resp)
-            if is_query:
+            if is_query or resp.rows or resp.columns or resp.is_arrow_shm:
                 rows, columns = self._read_projection(resp, _TUPLE_ROWS)
-                return SQLResult(
-                    statement=prepared,
-                    data=rows,
+                exec_result = self.create_execution_result(
+                    self,
+                    selected_data=rows,
                     row_format="tuple",
-                    rows_affected=len(rows),
                     column_names=columns,
-                    operation_type=prepared.operation_type,
+                    data_row_count=len(rows),
+                    is_select_result=True,
                 )
-            return SQLResult(
-                statement=prepared, rows_affected=int(resp.rowcount), operation_type=prepared.operation_type
-            )
+                return self.build_statement_result(prepared, exec_result)
+            exec_result = self.create_execution_result(self, rowcount_override=int(resp.rowcount))
+            return self.build_statement_result(prepared, exec_result)
         if operation.method == "execute_many":
             if not operation.arguments:
                 msg = "execute_many stack operation requires parameter sets"

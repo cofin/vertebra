@@ -27,11 +27,14 @@ if TYPE_CHECKING:
     pass
 
 __all__ = (
+    "BrevoEmailTransport",
     "HttpResponseData",
     "HttpTransportClient",
     "MailgunEmailTransport",
+    "PostmarkEmailTransport",
     "ResendEmailTransport",
     "SendGridEmailTransport",
+    "SparkPostEmailTransport",
     "UrllibHttpTransportClient",
     "WebhookVerifier",
 )
@@ -724,3 +727,323 @@ class MailgunEmailTransport(_RetryableRestTransport):
 
         chunks.append(f"--{boundary}--\r\n".encode())
         return f"multipart/form-data; boundary={boundary}", b"".join(chunks)
+
+
+class PostmarkEmailTransport(_RetryableRestTransport):
+    """Transactional email transport for Postmark REST API."""
+
+    __slots__ = ("_api_key", "_base_url")
+
+    def __init__(
+        self,
+        config: EmailConfig,
+        *,
+        client: HttpTransportClient | None = None,
+    ) -> None:
+        """Initialize Postmark transport validating API key."""
+        if not config.api_key:
+            msg = "PostmarkEmailTransport requires EmailConfig.api_key"
+            raise ValueError(msg)
+        super().__init__(config, "postmark", client=client)
+        self._api_key = config.api_key
+        self._base_url = (config.api_base_url or "https://api.postmarkapp.com").rstrip("/")
+
+    async def send(self, message: EmailMessage) -> EmailReceipt:
+        """Dispatch single message via Postmark /email endpoint."""
+        url = f"{self._base_url}/email"
+        headers: dict[str, str] = {
+            "x-postmark-server-token": self._api_key,
+            "content-type": "application/json",
+            "accept": "application/json",
+        }
+        payload = self._build_payload(message)
+        body = encode_json_bytes(payload)
+        resp = await self._request_with_retry("POST", url, headers=headers, body=body)
+
+        data = decode_json(resp.body)
+        raw_dict = data if isinstance(data, dict) else {}
+        msg_id = str(raw_dict.get("MessageID") or raw_dict.get("id") or uuid.uuid4().hex)
+        return EmailReceipt(
+            message_id=msg_id,
+            provider="postmark",
+            accepted_recipients=tuple(message.to),
+            raw_response=raw_dict,
+        )
+
+    async def send_batch(self, messages: Sequence[EmailMessage]) -> list[EmailReceipt]:
+        """Dispatch multiple messages via native Postmark /email/batch endpoint."""
+        if not messages:
+            return []
+
+        url = f"{self._base_url}/email/batch"
+        headers: dict[str, str] = {
+            "x-postmark-server-token": self._api_key,
+            "content-type": "application/json",
+            "accept": "application/json",
+        }
+        payload = [self._build_payload(m) for m in messages]
+        body = encode_json_bytes(payload)
+        resp = await self._request_with_retry("POST", url, headers=headers, body=body)
+
+        data = decode_json(resp.body)
+        items: list[Any] = []
+        if isinstance(data, list):
+            items = data
+        elif isinstance(data, dict) and isinstance(data.get("data"), list):
+            items = data["data"]
+
+        receipts: list[EmailReceipt] = []
+        for idx, msg in enumerate(messages):
+            item_dict: dict[str, Any] = {}
+            if idx < len(items) and isinstance(items[idx], dict):
+                item_dict = items[idx]
+            msg_id = str(item_dict.get("MessageID") or item_dict.get("id") or uuid.uuid4().hex)
+            receipts.append(
+                EmailReceipt(
+                    message_id=msg_id,
+                    provider="postmark",
+                    accepted_recipients=tuple(msg.to),
+                    raw_response=item_dict,
+                )
+            )
+        return receipts
+
+    def _build_payload(self, message: EmailMessage) -> dict[str, Any]:
+        """Convert EmailMessage into Postmark JSON payload."""
+        payload: dict[str, Any] = {
+            "From": message.from_email,
+            "To": ", ".join(message.to),
+            "Subject": message.subject,
+        }
+        if message.cc:
+            payload["Cc"] = ", ".join(message.cc)
+        if message.bcc:
+            payload["Bcc"] = ", ".join(message.bcc)
+        if message.reply_to:
+            payload["ReplyTo"] = message.reply_to
+        if message.text_body:
+            payload["TextBody"] = message.text_body
+        if message.html_body:
+            payload["HtmlBody"] = message.html_body
+        if message.headers:
+            payload["Headers"] = [{"Name": k, "Value": v} for k, v in message.headers.items()]
+        if message.metadata:
+            payload["Metadata"] = dict(message.metadata)
+        if message.tags:
+            payload["Tag"] = ", ".join(f"{k}:{v}" for k, v in message.tags.items())
+        if message.attachments:
+            attachments_payload: list[dict[str, str]] = []
+            for att in message.attachments:
+                entry: dict[str, str] = {
+                    "Name": att.filename,
+                    "Content": base64.b64encode(att.content).decode("ascii"),
+                    "ContentType": att.content_type,
+                }
+                if att.content_id:
+                    entry["ContentID"] = att.content_id
+                attachments_payload.append(entry)
+            payload["Attachments"] = attachments_payload
+        return payload
+
+
+class BrevoEmailTransport(_RetryableRestTransport):
+    """Transactional email transport for Brevo v3 SMTP email API."""
+
+    __slots__ = ("_api_key", "_base_url")
+
+    def __init__(
+        self,
+        config: EmailConfig,
+        *,
+        client: HttpTransportClient | None = None,
+    ) -> None:
+        """Initialize Brevo transport validating API key."""
+        if not config.api_key:
+            msg = "BrevoEmailTransport requires EmailConfig.api_key"
+            raise ValueError(msg)
+        super().__init__(config, "brevo", client=client)
+        self._api_key = config.api_key
+        self._base_url = (config.api_base_url or "https://api.brevo.com").rstrip("/")
+
+    async def send(self, message: EmailMessage) -> EmailReceipt:
+        """Dispatch single message via Brevo /v3/smtp/email endpoint."""
+        url = f"{self._base_url}/v3/smtp/email"
+        headers: dict[str, str] = {
+            "api-key": self._api_key,
+            "content-type": "application/json",
+            "accept": "application/json",
+        }
+        payload = self._build_payload(message)
+        body = encode_json_bytes(payload)
+        resp = await self._request_with_retry("POST", url, headers=headers, body=body)
+
+        data = decode_json(resp.body)
+        raw_dict = data if isinstance(data, dict) else {}
+        msg_id = str(raw_dict.get("messageId") or raw_dict.get("id") or uuid.uuid4().hex)
+        return EmailReceipt(
+            message_id=msg_id,
+            provider="brevo",
+            accepted_recipients=tuple(message.to),
+            raw_response=raw_dict,
+        )
+
+    async def send_batch(self, messages: Sequence[EmailMessage]) -> list[EmailReceipt]:
+        """Dispatch multiple messages sequentially."""
+        receipts: list[EmailReceipt] = []
+        for msg in messages:
+            receipt = await self.send(msg)
+            receipts.append(receipt)
+        return receipts
+
+    def _build_payload(self, message: EmailMessage) -> dict[str, Any]:
+        """Convert EmailMessage into Brevo v3 JSON payload."""
+        payload: dict[str, Any] = {
+            "sender": {"email": message.from_email},
+            "to": [{"email": addr} for addr in message.to],
+            "subject": message.subject,
+        }
+        if message.cc:
+            payload["cc"] = [{"email": addr} for addr in message.cc]
+        if message.bcc:
+            payload["bcc"] = [{"email": addr} for addr in message.bcc]
+        if message.reply_to:
+            payload["replyTo"] = {"email": message.reply_to}
+        if message.text_body:
+            payload["textContent"] = message.text_body
+        if message.html_body:
+            payload["htmlContent"] = message.html_body
+        if message.headers:
+            payload["headers"] = dict(message.headers)
+        if message.tags:
+            payload["tags"] = [f"{k}:{v}" for k, v in message.tags.items()]
+        if message.attachments:
+            payload["attachment"] = [
+                {
+                    "name": att.filename,
+                    "content": base64.b64encode(att.content).decode("ascii"),
+                }
+                for att in message.attachments
+            ]
+        return payload
+
+
+class SparkPostEmailTransport(_RetryableRestTransport):
+    """Transactional email transport for SparkPost v1 transmissions API."""
+
+    __slots__ = ("_api_key", "_base_url")
+
+    def __init__(
+        self,
+        config: EmailConfig,
+        *,
+        client: HttpTransportClient | None = None,
+    ) -> None:
+        """Initialize SparkPost transport validating API key."""
+        if not config.api_key:
+            msg = "SparkPostEmailTransport requires EmailConfig.api_key"
+            raise ValueError(msg)
+        super().__init__(config, "sparkpost", client=client)
+        self._api_key = config.api_key
+        self._base_url = (config.api_base_url or "https://api.sparkpost.com").rstrip("/")
+
+    async def send(self, message: EmailMessage) -> EmailReceipt:
+        """Dispatch single message via SparkPost /api/v1/transmissions endpoint."""
+        url = f"{self._base_url}/api/v1/transmissions"
+        headers: dict[str, str] = {
+            "authorization": self._api_key,
+            "content-type": "application/json",
+            "accept": "application/json",
+        }
+        payload = self._build_payload(message)
+        body = encode_json_bytes(payload)
+        resp = await self._request_with_retry("POST", url, headers=headers, body=body)
+
+        data = decode_json(resp.body)
+        raw_dict = data if isinstance(data, dict) else {}
+        results = raw_dict.get("results")
+        results_dict = results if isinstance(results, dict) else {}
+        msg_id = str(results_dict.get("id") or raw_dict.get("id") or uuid.uuid4().hex)
+        return EmailReceipt(
+            message_id=msg_id,
+            provider="sparkpost",
+            accepted_recipients=tuple(message.to),
+            raw_response=raw_dict,
+        )
+
+    async def send_batch(self, messages: Sequence[EmailMessage]) -> list[EmailReceipt]:
+        """Dispatch multiple messages sequentially."""
+        receipts: list[EmailReceipt] = []
+        for msg in messages:
+            receipt = await self.send(msg)
+            receipts.append(receipt)
+        return receipts
+
+    def _build_payload(self, message: EmailMessage) -> dict[str, Any]:
+        """Convert EmailMessage into SparkPost transmissions JSON payload."""
+        recipients: list[dict[str, Any]] = [{"address": {"email": addr}} for addr in message.to]
+        primary_to = message.to[0] if message.to else ""
+        for addr in message.cc:
+            cc_addr: dict[str, str] = {"email": addr}
+            if primary_to:
+                cc_addr["header_to"] = primary_to
+            recipients.append({"address": cc_addr})
+        for addr in message.bcc:
+            bcc_addr: dict[str, str] = {"email": addr}
+            if primary_to:
+                bcc_addr["header_to"] = primary_to
+            recipients.append({"address": bcc_addr})
+
+        content: dict[str, Any] = {
+            "from": message.from_email,
+            "subject": message.subject,
+        }
+        if message.text_body:
+            content["text"] = message.text_body
+        if message.html_body:
+            content["html"] = message.html_body
+        if not message.text_body and not message.html_body:
+            content["text"] = ""
+        if message.reply_to:
+            content["reply_to"] = message.reply_to
+
+        content_headers = dict(message.headers)
+        if message.cc and not any(k.lower() == "cc" for k in content_headers):
+            content_headers["Cc"] = ", ".join(message.cc)
+        if content_headers:
+            content["headers"] = content_headers
+
+        if message.attachments:
+            attachments_payload: list[dict[str, str]] = []
+            inline_payload: list[dict[str, str]] = []
+            for att in message.attachments:
+                encoded = base64.b64encode(att.content).decode("ascii")
+                if att.content_id:
+                    inline_payload.append(
+                        {
+                            "name": att.content_id,
+                            "type": att.content_type,
+                            "data": encoded,
+                        }
+                    )
+                else:
+                    attachments_payload.append(
+                        {
+                            "name": att.filename,
+                            "type": att.content_type,
+                            "data": encoded,
+                        }
+                    )
+            if attachments_payload:
+                content["attachments"] = attachments_payload
+            if inline_payload:
+                content["inline_images"] = inline_payload
+
+        payload: dict[str, Any] = {
+            "recipients": recipients,
+            "content": content,
+        }
+        if message.metadata:
+            payload["metadata"] = dict(message.metadata)
+        if message.tags:
+            payload["tags"] = [f"{k}:{v}" for k, v in message.tags.items()]
+        return payload

@@ -2,9 +2,11 @@
 
 import hashlib
 import io
+import os
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast, get_type_hints
@@ -20,7 +22,7 @@ from django.db.models import FileField
 from django.db.models.fields.files import FieldFile
 
 from vertebra.extensions.django import DjangoStorage
-from vertebra.storage import LocalConfig, MemoryConfig, S3Config, SigningConfig, SyncObjectStore
+from vertebra.storage import LocalConfig, MemoryConfig, ObjectMeta, S3Config, SigningConfig, SyncObjectStore
 from vertebra.typing import ImproperConfigurationError, IntegrityError
 
 if TYPE_CHECKING:
@@ -299,15 +301,13 @@ def test_django_storage_naming_files_and_metadata(tmp_path: Path) -> None:
     assert storage.listdir("sub")[0] == []
     assert sorted(storage.listdir("sub")[1]) == sorted([Path(first).name, Path(second).name])
     assert storage.path("root.txt") == str(tmp_path / "uploads" / "root.txt")
-    modified = storage.get_modified_time("root.txt")
-    assert modified.tzinfo is not None
-    offset = modified.utcoffset()
-    assert offset is not None
-    assert offset.total_seconds() == 0
-    with pytest.raises(NotImplementedError):
-        storage.get_created_time("root.txt")
-    with pytest.raises(NotImplementedError):
-        storage.get_accessed_time("root.txt")
+    for timestamp in (
+        storage.get_modified_time("root.txt"),
+        storage.get_created_time("root.txt"),
+        storage.get_accessed_time("root.txt"),
+    ):
+        assert timestamp.tzinfo is not None
+        assert timestamp.utcoffset() == timedelta(0)
     assert storage.url("a b.txt") == "/media/uploads/a%20b.txt"
     short = storage.save("a-very-long-filename.txt", b"short", max_length=18)
     assert len(short) <= 18
@@ -319,14 +319,35 @@ def test_django_storage_naming_files_and_metadata(tmp_path: Path) -> None:
         assert handle.read() == b"new"
     with pytest.raises(ValueError):
         storage.open(first, "wb")
+    memory_storage = DjangoStorage(MemoryConfig())
+    memory_storage.save("root.txt", ContentFile(b"root"))
     with pytest.raises(NotImplementedError):
-        DjangoStorage(MemoryConfig()).path("root.txt")
+        memory_storage.path("root.txt")
+    with pytest.raises(NotImplementedError):
+        memory_storage.get_created_time("root.txt")
+    with pytest.raises(NotImplementedError):
+        memory_storage.get_accessed_time("root.txt")
     with pytest.raises(ValueError):
-        DjangoStorage(MemoryConfig()).url("root.txt")
+        memory_storage.url("root.txt")
 
 
 @pytest.mark.parametrize("name", ["../outside.txt", "sub/../../outside.txt", "/absolute.txt", r"..\outside.txt"])
-@pytest.mark.parametrize("operation", ["open", "save", "delete", "exists", "size", "url", "path", "listdir"])
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "open",
+        "save",
+        "delete",
+        "exists",
+        "size",
+        "url",
+        "path",
+        "listdir",
+        "get_modified_time",
+        "get_created_time",
+        "get_accessed_time",
+    ],
+)
 def test_django_storage_rejects_namespace_escape(tmp_path: Path, name: str, operation: str) -> None:
     """Every public file operation rejects traversal before adding its location."""
     storage = DjangoStorage(LocalConfig(root=tmp_path), location="uploads", base_url="/media/")
@@ -446,3 +467,164 @@ async def test_django_storage_text_mode_and_querystring_auth_false() -> None:
         assert text == "héllo world"
         handle.open("rb")
         assert handle.read() == "héllo world".encode()
+
+
+class _HeadOverrideStore(SyncObjectStore):
+    """Test double overriding head() responses while preserving native store metadata."""
+
+    def __init__(self, target: Any, head_overrides: dict[str, ObjectMeta]) -> None:
+        super().__init__(target)
+        self._head_overrides = head_overrides
+
+    def head(self, path: str) -> ObjectMeta:
+        if path in self._head_overrides:
+            return self._head_overrides[path]
+        return super().head(path)
+
+
+@pytest.mark.parametrize("target_kind", ["file_config", "local_uri", "local_localhost_uri"])
+def test_django_storage_local_schemes_path_and_timestamps(tmp_path: Path, target_kind: str) -> None:
+    """Both file:// and local:// stores resolve local paths and stat-backed UTC timestamps."""
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"secret")
+    target: LocalConfig | str
+    if target_kind == "file_config":
+        target = LocalConfig(root=root)
+    elif target_kind == "local_uri":
+        target = f"local://{root.as_posix()}"
+    else:
+        target = f"local://localhost{root.as_posix()}"
+
+    storage = DjangoStorage(target, location="uploads")
+    saved = storage.save("sub/item.txt", ContentFile(b"hello"))
+    resolved = Path(storage.path(saved))
+    assert resolved == (root / "uploads" / "sub" / "item.txt").resolve()
+
+    os.utime(resolved, (1_700_000_000.0, 1_700_000_100.0))
+    stat_result = resolved.stat()
+    expected_created = datetime.fromtimestamp(getattr(stat_result, "st_birthtime", stat_result.st_ctime), tz=UTC)
+    expected_accessed = datetime.fromtimestamp(stat_result.st_atime, tz=UTC)
+
+    created = storage.get_created_time(saved)
+    accessed = storage.get_accessed_time(saved)
+    modified = storage.get_modified_time(saved)
+    assert created == expected_created
+    assert accessed == expected_accessed
+    assert created.utcoffset() == timedelta(0)
+    assert accessed.utcoffset() == timedelta(0)
+    assert modified.utcoffset() == timedelta(0)
+
+    for method_name in ("get_modified_time", "get_created_time", "get_accessed_time"):
+        with pytest.raises(FileNotFoundError):
+            getattr(storage, method_name)("missing.txt")
+
+    escape_link = root / "uploads" / "escape.txt"
+    escape_link.symlink_to(outside)
+    for method_name in ("path", "get_created_time", "get_accessed_time"):
+        with pytest.raises(SuspiciousFileOperation):
+            getattr(storage, method_name)("escape.txt")
+
+
+def test_django_storage_local_modified_time_falls_back_to_stat(tmp_path: Path) -> None:
+    """Local stores fall back to stat().st_mtime when native head() omits last_modified."""
+    store = _HeadOverrideStore(
+        LocalConfig(root=tmp_path),
+        {"uploads/item.txt": ObjectMeta(path="uploads/item.txt", size=5, last_modified="")},
+    )
+    storage = DjangoStorage(store=store, location="uploads")
+    saved = storage.save("item.txt", b"hello")
+    resolved = Path(storage.path(saved))
+    os.utime(resolved, (1_700_000_000.0, 1_700_000_250.0))
+
+    modified = storage.get_modified_time(saved)
+    assert modified == datetime.fromtimestamp(resolved.stat().st_mtime, tz=UTC)
+    assert modified.utcoffset() == timedelta(0)
+
+
+@pytest.mark.parametrize("backend", ["memory", "s3"])
+def test_django_storage_remote_and_memory_reject_local_paths_and_missing_time_metadata(backend: str) -> None:
+    """Memory and S3 stores reject path() and raise NotImplementedError without attribute timestamps."""
+    config: MemoryConfig | S3Config = (
+        MemoryConfig()
+        if backend == "memory"
+        else S3Config(bucket="test-bucket", region="us-east-1", endpoint="http://127.0.0.1:9999", allow_http=True)
+    )
+    empty_store = _HeadOverrideStore(
+        config,
+        {"uploads/item.txt": ObjectMeta(path="uploads/item.txt", size=5, last_modified="2026-01-01T00:00:00Z")},
+    )
+    storage = DjangoStorage(store=empty_store, location="uploads")
+
+    with pytest.raises(NotImplementedError):
+        storage.path("item.txt")
+    with pytest.raises(SuspiciousFileOperation):
+        storage.path("../outside.txt")
+    with pytest.raises(NotImplementedError):
+        storage.get_created_time("item.txt")
+    with pytest.raises(NotImplementedError):
+        storage.get_accessed_time("item.txt")
+
+
+@pytest.mark.parametrize("backend", ["memory", "s3"])
+@pytest.mark.parametrize(
+    ("created_key", "accessed_key"),
+    [("created_at", "accessed_at"), ("creation_time", "access_time")],
+)
+def test_django_storage_remote_and_memory_parse_attribute_timestamps(
+    backend: str,
+    created_key: str,
+    accessed_key: str,
+) -> None:
+    """Remote and memory stores parse ISO-8601 creation and access metadata attributes into UTC."""
+    target: MemoryConfig | S3Config = (
+        MemoryConfig()
+        if backend == "memory"
+        else S3Config(bucket="test-bucket", region="us-east-1", endpoint="http://127.0.0.1:9999", allow_http=True)
+    )
+    attrs = {
+        created_key: "2026-01-02T03:04:05+02:00",
+        accessed_key: "2026-01-03T04:05:06Z",
+    }
+    if backend == "memory":
+        store = SyncObjectStore(target)
+        store.put("uploads/item.txt", b"hello", attributes=attrs)
+    else:
+        store = _HeadOverrideStore(
+            target,
+            {
+                "uploads/item.txt": ObjectMeta(
+                    path="uploads/item.txt",
+                    size=5,
+                    last_modified="2026-01-04T00:00:00Z",
+                    attributes=attrs,
+                )
+            },
+        )
+    storage = DjangoStorage(store=store, location="uploads")
+    assert storage.get_created_time("item.txt") == datetime(2026, 1, 2, 1, 4, 5, tzinfo=UTC)
+    assert storage.get_accessed_time("item.txt") == datetime(2026, 1, 3, 4, 5, 6, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("bad_timestamp", ["not-a-timestamp", "2026-01-02T03:04:05", ""])
+@pytest.mark.parametrize("method_name", ["get_created_time", "get_accessed_time"])
+def test_django_storage_remote_rejects_unparseable_or_naive_attribute_timestamps(
+    bad_timestamp: str,
+    method_name: str,
+) -> None:
+    """Unparseable, empty, or timezone-naive attribute timestamps raise NotImplementedError."""
+    store = _HeadOverrideStore(
+        S3Config(bucket="test-bucket", region="us-east-1", endpoint="http://127.0.0.1:9999", allow_http=True),
+        {
+            "uploads/item.txt": ObjectMeta(
+                path="uploads/item.txt",
+                size=5,
+                last_modified="2026-01-04T00:00:00Z",
+                attributes={"created_at": bad_timestamp, "accessed_at": bad_timestamp},
+            )
+        },
+    )
+    storage = DjangoStorage(store=store, location="uploads")
+    with pytest.raises(NotImplementedError):
+        getattr(storage, method_name)("item.txt")

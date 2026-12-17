@@ -70,7 +70,7 @@ def driver_profile() -> DriverParameterProfile:
         bool: int,
         datetime: _coerce_mysql_datetime,
         TypedParameter: _unwrap_typed_parameter,
-        type(None): lambda value: value,
+        type(None): _identity,
     }
     return DriverParameterProfile(
         name="vertebra_mysql",
@@ -428,6 +428,11 @@ _ERRNO_MAP: dict[int, type[SQLSpecError]] = {
     1061: OperationalError,
     1091: OperationalError,
 }
+
+
+def _identity(value: Any) -> Any:
+    """Return ``value`` unchanged for null type coercion."""
+    return value
 
 
 def _coerce_mysql_datetime(value: datetime) -> datetime:

@@ -317,6 +317,99 @@ async def test_sqlite_vtb_async_engine_ddl_dml_and_rollback() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_sqlite_vtb_autocommit_and_isolation_level_switching(is_async: bool) -> None:
+    """Verify sqlite+vtb and sqlite+vtb_async support AUTOCOMMIT and switching back to SERIALIZABLE."""
+    if not is_async:
+        engine = create_engine("sqlite+vtb:///:memory:", isolation_level="AUTOCOMMIT")
+        sync_dialect: Any = engine.dialect
+        try:
+            assert set(sync_dialect.get_isolation_level_values(None)) == {
+                "SERIALIZABLE",
+                "READ UNCOMMITTED",
+                "AUTOCOMMIT",
+            }
+            with engine.connect() as conn:
+                conn.execute(text("CREATE TABLE ac_items (id INTEGER PRIMARY KEY, name TEXT)"))
+                raw_conn = conn.connection.dbapi_connection
+                assert raw_conn is not None
+                assert sync_dialect.detect_autocommit_setting(raw_conn) is True
+                assert conn.get_isolation_level() == "AUTOCOMMIT"
+                conn.execute(text("INSERT INTO ac_items (id, name) VALUES (1, 'persisted')"))
+
+            with engine.connect() as conn:
+                rows = conn.execute(text("SELECT id, name FROM ac_items ORDER BY id")).fetchall()
+                assert [(row[0], row[1]) for row in rows] == [(1, "persisted")]
+
+            with engine.connect() as conn:
+                serial_conn = conn.execution_options(isolation_level="SERIALIZABLE")
+                raw_conn = serial_conn.connection.dbapi_connection
+                assert raw_conn is not None
+                assert sync_dialect.detect_autocommit_setting(raw_conn) is False
+                assert serial_conn.get_isolation_level() == "SERIALIZABLE"
+                serial_conn.execute(text("INSERT INTO ac_items (id, name) VALUES (2, 'uncommitted')"))
+
+            with engine.connect() as conn:
+                rows = conn.execute(text("SELECT id, name FROM ac_items ORDER BY id")).fetchall()
+                assert [(row[0], row[1]) for row in rows] == [(1, "persisted")]
+                conn.rollback()
+                read_unc_conn = conn.execution_options(isolation_level="READ UNCOMMITTED")
+                assert read_unc_conn.get_isolation_level() == "READ UNCOMMITTED"
+                read_unc_raw = read_unc_conn.connection.dbapi_connection
+                assert read_unc_raw is not None
+                with pytest.raises(sa_exc.ArgumentError):
+                    sync_dialect.set_isolation_level(read_unc_raw, "INVALID_LEVEL")
+        finally:
+            engine.dispose()
+        return
+
+    async_engine = create_async_engine("sqlite+vtb_async:///:memory:", isolation_level="AUTOCOMMIT")
+    async_dialect: Any = async_engine.dialect
+    try:
+        assert set(async_dialect.get_isolation_level_values(None)) == {
+            "SERIALIZABLE",
+            "READ UNCOMMITTED",
+            "AUTOCOMMIT",
+        }
+        async with async_engine.connect() as aconn:
+            await aconn.execute(text("CREATE TABLE ac_items (id INTEGER PRIMARY KEY, name TEXT)"))
+            is_ac = await aconn.run_sync(
+                lambda sc: async_dialect.detect_autocommit_setting(sc.connection.dbapi_connection)
+            )
+            assert is_ac is True
+            lvl = await aconn.run_sync(lambda sc: sc.get_isolation_level())
+            assert lvl == "AUTOCOMMIT"
+            await aconn.execute(text("INSERT INTO ac_items (id, name) VALUES (1, 'persisted')"))
+
+        async with async_engine.connect() as aconn:
+            rows = (await aconn.execute(text("SELECT id, name FROM ac_items ORDER BY id"))).fetchall()
+            assert [(row[0], row[1]) for row in rows] == [(1, "persisted")]
+
+        async with async_engine.connect() as aconn:
+            async_serial_conn = await aconn.execution_options(isolation_level="SERIALIZABLE")
+            is_ac = await async_serial_conn.run_sync(
+                lambda sc: async_dialect.detect_autocommit_setting(sc.connection.dbapi_connection)
+            )
+            assert is_ac is False
+            lvl = await async_serial_conn.run_sync(lambda sc: sc.get_isolation_level())
+            assert lvl == "SERIALIZABLE"
+            await async_serial_conn.execute(text("INSERT INTO ac_items (id, name) VALUES (2, 'uncommitted')"))
+
+        async with async_engine.connect() as aconn:
+            rows = (await aconn.execute(text("SELECT id, name FROM ac_items ORDER BY id"))).fetchall()
+            assert [(row[0], row[1]) for row in rows] == [(1, "persisted")]
+            await aconn.rollback()
+            async_read_unc_conn = await aconn.execution_options(isolation_level="READ UNCOMMITTED")
+            assert (await async_read_unc_conn.run_sync(lambda sc: sc.get_isolation_level())) == "READ UNCOMMITTED"
+            with pytest.raises(sa_exc.ArgumentError):
+                await async_read_unc_conn.run_sync(
+                    lambda sc: async_dialect.set_isolation_level(sc.connection.dbapi_connection, "INVALID_LEVEL")
+                )
+    finally:
+        await async_engine.dispose()
+
+
+@pytest.mark.anyio
 async def test_advanced_alchemy_audit_and_stored_object_lifecycle() -> None:
     """Verify real UUIDAuditBase, SQLAlchemyAsyncRepositoryService CRUD, and StoredObject rollback cleanup."""
     object_store = SyncObjectStore("memory://")

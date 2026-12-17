@@ -87,6 +87,9 @@ class ExtractedRoute(msgspec.Struct, frozen=True, kw_only=True):
     regex_pattern: re.Pattern[str]
     """Fallback compiled regular expression for non-trie patterns."""
 
+    has_custom_handler: bool = False
+    """Whether the underlying ``APIRoute`` subclass overrides ``get_route_handler``."""
+
 
 class RouterTable:
     """Lookup table mapping Rust handler_id and (method, path) to FastAPI ExtractedRoute via segment trie."""
@@ -225,6 +228,18 @@ def _allocate_handler_id(
         seq += 1
 
 
+def _has_custom_route_handler(route: Any) -> bool:
+    cls = type(route)
+    get_handler = getattr(cls, "get_route_handler", None)
+    if get_handler is None:
+        return False
+    for base in cls.__mro__:
+        if base.__name__ == "APIRoute":
+            base_get_handler = getattr(base, "get_route_handler", None)
+            return base_get_handler is not None and get_handler is not base_get_handler
+    return False
+
+
 def _walk_fastapi_routes(routes: Any, *, prefix: str, out: dict[int, ExtractedRoute]) -> None:
     for route in routes:
         cls_name = type(route).__name__
@@ -255,6 +270,7 @@ def _walk_fastapi_routes(routes: Any, *, prefix: str, out: dict[int, ExtractedRo
         response_field = getattr(route, "secure_cloned_response_field", None) or getattr(route, "response_field", None)
         raw_status = getattr(route, "status_code", None)
         status_code = int(raw_status) if isinstance(raw_status, int) else 200
+        has_custom_handler = _has_custom_route_handler(route)
 
         resolved_methods = tuple(str(m).upper() for m in methods) if methods else ("GET", "HEAD")
         for method_upper in resolved_methods:
@@ -274,4 +290,5 @@ def _walk_fastapi_routes(routes: Any, *, prefix: str, out: dict[int, ExtractedRo
                 name=resolved_name,
                 param_types=param_types,
                 regex_pattern=regex_pattern,
+                has_custom_handler=has_custom_handler,
             )

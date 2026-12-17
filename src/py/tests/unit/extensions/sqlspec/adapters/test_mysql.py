@@ -11,6 +11,7 @@ from typing import Any, cast
 import pytest
 from sqlspec.config import ADKConfig
 from sqlspec.core import SQL, ParameterStyle, TypedParameter
+from sqlspec.core._pipeline import StatementPipelineRegistry
 from sqlspec.exceptions import (
     DatabaseConnectionError,
     PermissionDeniedError,
@@ -57,12 +58,16 @@ from vertebra.extensions.sqlspec.adapters.mysql.adk import (
     MySQLSyncADKStore,
 )
 from vertebra.extensions.sqlspec.adapters.mysql.core import (
+    driver_profile as mysql_driver_profile,
+)
+from vertebra.extensions.sqlspec.adapters.mysql.core import (
     format_mysql_vector_literal,
     mysql_json_dict,
     mysql_table_options,
 )
 from vertebra.storage import ArtifactReference
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
+from vertebra.utils.serializers import encode_json
 
 
 def test_mysql_core_driver_dictionary_events_and_litestar() -> None:
@@ -1521,3 +1526,42 @@ def test_mysql_adk_memory_like_wildcard_escaping(
     vec_sql, vec_params = vec_store._build_memory_search_query("100%_a\\b", True, "app", "u1", 5, "user", [0.25, 0.75])
     assert "AND content_text LIKE ? ESCAPE '\\\\'" in vec_sql
     assert vec_params == ("[0.25,0.75]", "app", "u1", "%100\\%\\_a\\\\b%", 5)
+
+
+def _custom_mysql_json_serializer(value: Any) -> str:
+    return encode_json(value)
+
+
+@pytest.mark.parametrize(
+    "use_custom_serializer",
+    [
+        pytest.param(False, id="default_serializer"),
+        pytest.param(True, id="custom_serializer"),
+    ],
+)
+def test_mysql_driver_profile_and_statement_config_reuse_identity(use_custom_serializer: bool) -> None:
+    """Verify repeated `driver_profile()` and `build_statement_config()` calls match and share pipeline keys."""
+    first_profile = mysql_driver_profile()
+    second_profile = mysql_driver_profile()
+    assert first_profile.custom_type_coercions == second_profile.custom_type_coercions
+    assert first_profile.custom_type_coercions[type(None)] is second_profile.custom_type_coercions[type(None)]
+    assert first_profile.custom_type_coercions[type(None)](None) is None
+
+    serializer = _custom_mysql_json_serializer if use_custom_serializer else None
+    first = build_mysql_statement_config(json_serializer=serializer)
+    second = build_mysql_statement_config(json_serializer=serializer)
+    first.freeze()
+    second.freeze()
+
+    assert first == second
+    assert hash(first) == hash(second)
+    assert first.parameter_config.type_coercion_map[type(None)] is second.parameter_config.type_coercion_map[type(None)]
+    assert first.parameter_config.type_coercion_map[type(None)](None) is None
+
+    registry = StatementPipelineRegistry()
+    first_processor = registry.resolve_processor(first)
+    second_processor = registry.resolve_processor(second)
+    assert first_processor is not None
+    assert first_processor is second_processor
+    assert registry._fingerprint_config(first) == registry._fingerprint_config(second)
+    assert len(registry._pipelines) == 1

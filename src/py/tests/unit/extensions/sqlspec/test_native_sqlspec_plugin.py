@@ -14,7 +14,8 @@ from click.testing import CliRunner
 from sqlspec import SQLSpec
 from sqlspec.adapters.aiosqlite import AiosqliteConfig, AiosqliteDriver
 from sqlspec.adapters.sqlite import SqliteConfig, SqliteDriver
-from sqlspec.config import AsyncDatabaseConfig, NoPoolSyncConfig, SyncDatabaseConfig
+from sqlspec.config import AsyncDatabaseConfig, NoPoolAsyncConfig, NoPoolSyncConfig, SyncDatabaseConfig
+from sqlspec.utils.routing import verify_primary_pin
 
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
 from vertebra.cli import cli as root_cli
@@ -1884,3 +1885,430 @@ async def test_shutdown_isolates_failing_pool_close_and_closes_remaining_pools(
     ]
     assert len(shutdown_logs) == 1
     assert shutdown_logs[0].exc_info is not None
+
+
+class _NoPoolAsyncTestConfig(NoPoolAsyncConfig[Any, Any]):
+    """Minimal no-pool async config for verifying ``replica_pool_key`` fallback to ``None``."""
+
+    supports_transactions = False
+    connection_type = object
+    driver_type = object
+
+    async def create_connection(self) -> Any:
+        return object()
+
+    @asynccontextmanager
+    async def provide_connection(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
+        yield object()
+
+    @asynccontextmanager
+    async def provide_session(self, *args: Any, **kwargs: Any) -> "AsyncGenerator[Any, None]":
+        yield object()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_replica_pool_key_registration_lifecycle_and_fallback(
+    is_async: bool,
+    tmp_path: "Path",
+) -> None:
+    """Verify ``replica_pool_key`` naming, startup population, primary/None fallback, and shutdown cleanup."""
+    primary_db = str(tmp_path / f"primary_{is_async}.db")
+    replica_db = str(tmp_path / f"replica_{is_async}.db")
+    if is_async:
+        default_cfg: Any = AiosqliteConfig(
+            connection_config={"database": primary_db},
+            replicas=[{"database": replica_db}],
+        )
+        analytics_cfg: Any = AiosqliteConfig(
+            connection_config={"database": str(tmp_path / "analytics.db")},
+            bind_key="analytics",
+        )
+        no_pool_cfg: Any = _NoPoolAsyncTestConfig(
+            bind_key="nopool",
+            extension_config={"vertebra": {"replica_pool_key": "nopool_custom_replica"}},
+        )
+    else:
+        default_cfg = SqliteConfig(
+            connection_config={"database": primary_db},
+            replicas=[{"database": replica_db}],
+        )
+        analytics_cfg = SqliteConfig(
+            connection_config={"database": str(tmp_path / "analytics.db")},
+            bind_key="analytics",
+        )
+        no_pool_cfg = _NoTransactionSyncConfig(
+            bind_key="nopool",
+            extension_config={"vertebra": {"replica_pool_key": "nopool_custom_replica"}},
+        )
+
+    plugin = SQLSpecPlugin([default_cfg, analytics_cfg, no_pool_cfg])
+    app = Vertebra(plugins=[plugin])
+    providers = app.dependency_registry.providers
+    assert "db_replica_pool" in providers
+    assert "analytics_pool_replica" in providers
+    assert "nopool_custom_replica" in providers
+
+    await app.startup()
+    try:
+        assert app.dependency_context is not None
+        resolved_default_replica = await app.dependency_context.solve("db_replica_pool")
+        resolved_analytics_replica = await app.dependency_context.solve("analytics_pool_replica")
+        resolved_nopool_replica = await app.dependency_context.solve("nopool_custom_replica")
+        assert resolved_default_replica is default_cfg.replica_groups["default"]
+        assert app.state["db_replica_pool"] is default_cfg.replica_groups["default"]
+        assert resolved_analytics_replica is app.state["analytics_pool"]
+        assert "analytics_pool_replica" not in app.state
+        assert resolved_nopool_replica is None
+    finally:
+        await app.shutdown()
+
+    assert "db_replica_pool" not in app.state
+    assert "db_pool" not in app.state
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_replica_pool_key_cleared_on_startup_rollback(
+    is_async: bool,
+    tmp_path: "Path",
+) -> None:
+    """Verify ``replica_pool_key`` stored in ``app.state`` is popped if a later pool fails startup."""
+    events: list[str] = []
+    db_path = str(tmp_path / f"rb_{is_async}.db")
+    rep_path = str(tmp_path / f"rb_rep_{is_async}.db")
+    first_cfg: Any = (
+        AiosqliteConfig(connection_config={"database": db_path}, replicas=[{"database": rep_path}])
+        if is_async
+        else SqliteConfig(connection_config={"database": db_path}, replicas=[{"database": rep_path}])
+    )
+    failing_cfg = _LifecycleSyncPoolConfig("broken", events, fail_create=RuntimeError("boom"))
+    app = Vertebra(plugins=[SQLSpecPlugin([first_cfg, failing_cfg])])
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await app.startup()
+
+    assert "db_pool" not in app.state
+    assert "db_replica_pool" not in app.state
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("disable_with_replicas", [False, True])
+def test_routing_off_registers_no_middleware_hooks_or_routing_provider(
+    is_async: bool,
+    disable_with_replicas: bool,
+    tmp_path: "Path",
+) -> None:
+    """Verify routing stays opt-in with zero middleware, hooks, or ``db_routing`` provider when disabled."""
+    db_path = str(tmp_path / f"noroute_{is_async}_{disable_with_replicas}.db")
+    rep_path = str(tmp_path / f"noroute_rep_{is_async}_{disable_with_replicas}.db")
+    ext: dict[str, Any] = {"vertebra": {"enable_routing_middleware": False}} if disable_with_replicas else {}
+    replicas = [{"database": rep_path}] if disable_with_replicas else None
+    cfg: Any = (
+        AiosqliteConfig(connection_config={"database": db_path}, replicas=replicas, extension_config=ext)
+        if is_async
+        else SqliteConfig(connection_config={"database": db_path}, replicas=replicas, extension_config=ext)
+    )
+    plugin = SQLSpecPlugin(cfg)
+    app_config = plugin.on_app_init(AppConfig())
+
+    assert not app_config.middleware
+    assert not app_config.before_send
+    assert not app_config.after_exception
+    assert "db_routing" not in app_config.dependencies
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("use_secret", [False, True])
+async def test_routing_middleware_sticky_primary_headers_and_pin_cookies(
+    is_async: bool,
+    use_secret: bool,
+    tmp_path: "Path",
+) -> None:
+    """Verify routing middleware applies headers, pins writes to primary, and emits verifiable pin cookies."""
+    primary_db = str(tmp_path / f"route_primary_{is_async}_{use_secret}.db")
+    replica_db = str(tmp_path / f"route_replica_{is_async}_{use_secret}.db")
+    secret = "test-token-placeholder" if use_secret else None
+    ext_cfg: dict[str, Any] = {
+        "routing_session_key": "db_routing",
+        "enable_routing_middleware": True,
+        "routing_header": "x-sqlspec-routing",
+        "primary_pin_cookie": "db_pin",
+    }
+    if secret is not None:
+        ext_cfg["primary_pin_secret"] = secret
+
+    cfg: Any = (
+        AiosqliteConfig(
+            connection_config={"database": primary_db},
+            replicas=[{"database": replica_db}],
+            extension_config={"vertebra": ext_cfg},
+        )
+        if is_async
+        else SqliteConfig(
+            connection_config={"database": primary_db},
+            replicas=[{"database": replica_db}],
+            extension_config={"vertebra": ext_cfg},
+        )
+    )
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
+
+    if is_async:
+
+        @app.get("/items")
+        async def read_items(db_routing: NamedDependency[Any]) -> list[str]:
+            rows = await db_routing.select("SELECT source FROM items ORDER BY id")
+            return [str(row["source"]) for row in rows]
+
+        @app.post("/items")
+        async def write_then_read(db_routing: NamedDependency[Any]) -> list[str]:
+            await db_routing.execute("INSERT INTO items (id, source) VALUES (?, ?)", (2, "written"))
+            rows = await db_routing.select("SELECT source FROM items ORDER BY id")
+            return [str(row["source"]) for row in rows]
+
+    else:
+
+        @app.get("/items")
+        def read_items_sync(db_routing: NamedDependency[Any]) -> list[str]:
+            rows = db_routing.select("SELECT source FROM items ORDER BY id")
+            return [str(row["source"]) for row in rows]
+
+        @app.post("/items")
+        def write_then_read_sync(db_routing: NamedDependency[Any]) -> list[str]:
+            db_routing.execute("INSERT INTO items (id, source) VALUES (?, ?)", (2, "written"))
+            rows = db_routing.select("SELECT source FROM items ORDER BY id")
+            return [str(row["source"]) for row in rows]
+
+    async with AsyncTestClient(app) as client:
+        if is_async:
+            async with cfg.provide_session() as primary_setup:
+                await primary_setup.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, source TEXT NOT NULL)")
+                await primary_setup.execute("INSERT INTO items (id, source) VALUES (?, ?)", (1, "primary"))
+                await primary_setup.commit()
+            async with cfg.provide_replica_session() as replica_setup:
+                await replica_setup.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, source TEXT NOT NULL)")
+                await replica_setup.execute("INSERT INTO items (id, source) VALUES (?, ?)", (1, "replica"))
+                await replica_setup.commit()
+        else:
+            with cfg.provide_session() as primary_setup:
+                primary_setup.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, source TEXT NOT NULL)")
+                primary_setup.execute("INSERT INTO items (id, source) VALUES (?, ?)", (1, "primary"))
+                primary_setup.commit()
+            with cfg.provide_replica_session() as replica_setup:
+                replica_setup.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, source TEXT NOT NULL)")
+                replica_setup.execute("INSERT INTO items (id, source) VALUES (?, ?)", (1, "replica"))
+                replica_setup.commit()
+
+        initial_read = await client.get("/items")
+        assert initial_read.status_code == 200
+        assert initial_read.json() == ["replica"]
+        assert "db_pin" not in initial_read.cookies
+
+        header_primary = await client.get("/items", headers={"x-sqlspec-routing": "primary"})
+        assert header_primary.status_code == 200
+        assert header_primary.json() == ["primary"]
+
+        write_resp = await client.post("/items")
+        assert write_resp.status_code == 200
+        assert write_resp.json() == ["primary", "written"]
+        pin_cookie = write_resp.cookies.get("db_pin")
+        assert pin_cookie is not None
+        if secret is not None:
+            verified, _ = verify_primary_pin(pin_cookie, secret, bind_key=cfg.bind_key)
+            assert verified is True
+        else:
+            assert pin_cookie == "1"
+
+        pinned_read = await client.get("/items")
+        assert pinned_read.status_code == 200
+        assert pinned_read.json() == ["primary", "written"]
+
+        if secret is not None:
+            forged_read = await client.get("/items", cookies={"db_pin": "tampered-pin-value"})
+            assert forged_read.status_code == 200
+            assert forged_read.json() == ["replica"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_routing_middleware_default_primary_mode_and_replica_header_override(
+    is_async: bool,
+    tmp_path: "Path",
+) -> None:
+    """Verify ``default_routing_mode='primary'`` routes reads to primary unless overridden by header."""
+    primary_db = str(tmp_path / f"def_primary_{is_async}.db")
+    replica_db = str(tmp_path / f"def_replica_{is_async}.db")
+    ext_cfg: dict[str, Any] = {
+        "routing_session_key": "db_routing",
+        "enable_routing_middleware": True,
+        "default_routing_mode": "primary",
+        "routing_header": "x-sqlspec-routing",
+    }
+    cfg: Any = (
+        AiosqliteConfig(
+            connection_config={"database": primary_db},
+            replicas=[{"database": replica_db}],
+            extension_config={"vertebra": ext_cfg},
+        )
+        if is_async
+        else SqliteConfig(
+            connection_config={"database": primary_db},
+            replicas=[{"database": replica_db}],
+            extension_config={"vertebra": ext_cfg},
+        )
+    )
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
+
+    if is_async:
+
+        @app.get("/items")
+        async def read_items(db_routing: NamedDependency[Any]) -> list[str]:
+            rows = await db_routing.select("SELECT source FROM items")
+            return [str(row["source"]) for row in rows]
+
+    else:
+
+        @app.get("/items")
+        def read_items_sync(db_routing: NamedDependency[Any]) -> list[str]:
+            rows = db_routing.select("SELECT source FROM items")
+            return [str(row["source"]) for row in rows]
+
+    async with AsyncTestClient(app) as client:
+        if is_async:
+            async with cfg.provide_session() as primary_setup:
+                await primary_setup.execute("CREATE TABLE items (source TEXT NOT NULL)")
+                await primary_setup.execute("INSERT INTO items (source) VALUES (?)", ("primary",))
+                await primary_setup.commit()
+            async with cfg.provide_replica_session() as replica_setup:
+                await replica_setup.execute("CREATE TABLE items (source TEXT NOT NULL)")
+                await replica_setup.execute("INSERT INTO items (source) VALUES (?)", ("replica",))
+                await replica_setup.commit()
+        else:
+            with cfg.provide_session() as primary_setup:
+                primary_setup.execute("CREATE TABLE items (source TEXT NOT NULL)")
+                primary_setup.execute("INSERT INTO items (source) VALUES (?)", ("primary",))
+                primary_setup.commit()
+            with cfg.provide_replica_session() as replica_setup:
+                replica_setup.execute("CREATE TABLE items (source TEXT NOT NULL)")
+                replica_setup.execute("INSERT INTO items (source) VALUES (?)", ("replica",))
+                replica_setup.commit()
+
+        default_read = await client.get("/items")
+        assert default_read.status_code == 200
+        assert default_read.json() == ["primary"]
+
+        replica_override = await client.get("/items", headers={"x-sqlspec-routing": "replica"})
+        assert replica_override.status_code == 200
+        assert replica_override.json() == ["replica"]
+
+
+@pytest.mark.parametrize(
+    ("configs_factory", "match"),
+    [
+        (
+            lambda: [
+                SqliteConfig(
+                    connection_config={"database": ":memory:"},
+                    extension_config={"vertebra": {"replica_pool_key": "shared_rep_pool"}},
+                ),
+                SqliteConfig(
+                    connection_config={"database": ":memory:"},
+                    bind_key="analytics",
+                    extension_config={"vertebra": {"replica_pool_key": "shared_rep_pool"}},
+                ),
+            ],
+            r"'shared_rep_pool' \(replica_pool_key of the config with bind_key='analytics'\)",
+        ),
+        (
+            lambda: SqliteConfig(
+                connection_config={"database": ":memory:"},
+                extension_config={"vertebra": {"default_routing_mode": "replica"}},
+            ),
+            "Invalid default_routing_mode",
+        ),
+        (
+            lambda: SqliteConfig(
+                connection_config={"database": ":memory:"},
+                extension_config={"vertebra": {"enable_routing_middleware": "yes"}},
+            ),
+            "enable_routing_middleware must be a boolean",
+        ),
+        (
+            lambda: SqliteConfig(
+                connection_config={"database": ":memory:"},
+                extension_config={"vertebra": {"routing_header": ""}},
+            ),
+            "routing_header must be None or a non-empty printable ASCII header name",
+        ),
+        (
+            lambda: SqliteConfig(
+                connection_config={"database": ":memory:"},
+                extension_config={"vertebra": {"primary_pin_cookie": ""}},
+            ),
+            "primary_pin_cookie must be None or a non-empty printable token",
+        ),
+        (
+            lambda: SqliteConfig(
+                connection_config={"database": ":memory:"},
+                extension_config={"vertebra": {"primary_pin_secret": ""}},
+            ),
+            "primary_pin_secret must be a non-empty str or bytes",
+        ),
+    ],
+)
+def test_routing_and_replica_pool_validation_errors(
+    configs_factory: "Callable[[], Any]",
+    match: str,
+) -> None:
+    """Verify duplicate ``replica_pool_key`` and invalid routing settings raise ``ImproperConfigurationError``."""
+    with pytest.raises(ImproperConfigurationError, match=match):
+        SQLSpecPlugin(configs_factory())
+
+
+def test_native_routing_imports_and_serves_with_litestar_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: "Path",
+) -> None:
+    """Verify ``native.py`` routing and replica pool wiring work with every Litestar module blocked."""
+    blocked = [
+        "litestar",
+        "sqlspec.extensions.litestar",
+        *(key for key in list(sys.modules) if key.startswith(("litestar.", "sqlspec.extensions.litestar."))),
+    ]
+    for key in blocked:
+        monkeypatch.setitem(sys.modules, key, None)
+
+    primary_db = str(tmp_path / "isolated_primary.db")
+    replica_db = str(tmp_path / "isolated_replica.db")
+    cfg = SqliteConfig(
+        connection_config={"database": primary_db},
+        replicas=[{"database": replica_db}],
+        extension_config={
+            "vertebra": {
+                "routing_session_key": "db_routing",
+                "primary_pin_cookie": "db_pin",
+            }
+        },
+    )
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
+
+    @app.get("/pool")
+    def pool(db_replica_pool: NamedDependency[Any], db_routing: NamedDependency[Any]) -> dict[str, Any]:
+        rows = db_routing.select("SELECT source FROM items")
+        return {"has_pool": db_replica_pool is cfg.replica_groups["default"], "sources": [r["source"] for r in rows]}
+
+    with SyncTestClient(app) as client:
+        with cfg.provide_session() as s:
+            s.execute("CREATE TABLE items (source TEXT NOT NULL)")
+            s.execute("INSERT INTO items (source) VALUES (?)", ("primary",))
+            s.commit()
+        with cfg.provide_replica_session() as r:
+            r.execute("CREATE TABLE items (source TEXT NOT NULL)")
+            r.execute("INSERT INTO items (source) VALUES (?)", ("replica",))
+            r.commit()
+        resp = client.get("/pool")
+        assert resp.status_code == 200
+        assert resp.json() == {"has_pool": True, "sources": ["replica"]}
+
+    assert all(sys.modules[key] is None for key in blocked)

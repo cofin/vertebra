@@ -3,6 +3,7 @@
 import base64
 import email
 import email.message
+import email.policy
 import hashlib
 import hmac
 import smtplib
@@ -16,6 +17,7 @@ from tests.unit.framework._queue_doubles import FakeRedisStreamClient
 from vertebra import Vertebra
 from vertebra.framework.di import Provider
 from vertebra.framework.email import (
+    BrevoEmailTransport,
     EmailAttachment,
     EmailConfig,
     EmailDeliveryError,
@@ -26,10 +28,12 @@ from vertebra.framework.email import (
     HttpResponseData,
     MailgunEmailTransport,
     MemoryEmailTransport,
+    PostmarkEmailTransport,
     ResendEmailTransport,
     SendGridEmailTransport,
     SESEmailTransport,
     SMTPEmailTransport,
+    SparkPostEmailTransport,
     WebhookVerifier,
 )
 from vertebra.framework.queues import (
@@ -544,6 +548,107 @@ async def test_ses_transport_rust_sigv4_headers_simple_and_raw_mime() -> None:
     raw_body = decode_json(call2["body"])
     assert "Raw" in raw_body["Content"]
     assert "Data" in raw_body["Content"]["Raw"]
+    raw_mime_bytes = base64.b64decode(raw_body["Content"]["Raw"]["Data"])
+    parsed_mime = email.message_from_bytes(raw_mime_bytes, policy=email.policy.default)
+    attachments = list(parsed_mime.iter_attachments())
+    assert len(attachments) == 1
+    assert attachments[0].get_filename() == "document.txt"
+    assert attachments[0].get_payload(decode=True) == b"attached file content"
+
+
+@pytest.mark.parametrize(
+    ("attachments", "custom_headers", "expected_cid"),
+    [
+        (
+            (
+                EmailAttachment(
+                    filename="report.pdf",
+                    content=b"%PDF-1.4-data",
+                    content_type="application/pdf",
+                ),
+            ),
+            {"X-Campaign-Id": "camp-001"},
+            None,
+        ),
+        (
+            (
+                EmailAttachment(
+                    filename="logo.png",
+                    content=b"\x89PNG\r\n\x1a\n",
+                    content_type="image/png",
+                    content_id="logo@example.com",
+                ),
+            ),
+            {"X-Trace-Id": "trace-xyz", "X-Tenant": "acme"},
+            "logo@example.com",
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_ses_transport_raw_mime_attachments_inline_and_headers(
+    attachments: tuple[EmailAttachment, ...],
+    custom_headers: dict[str, str],
+    expected_cid: str | None,
+) -> None:
+    """Verify SESEmailTransport decodes raw MIME preserving attachments, inline CID, headers, and metadata."""
+    config = EmailConfig(
+        backend="ses",
+        aws_region="us-east-1",
+        aws_access_key_id="AKIAIOSFODNN7EXAMPLE",
+        aws_secret_access_key="test-token-placeholder",
+    )
+    mock_http = MockHttpTransportClient(
+        [HttpResponseData(status_code=200, headers={}, body=b'{"MessageId":"ses-raw-1"}')]
+    )
+    transport = SESEmailTransport(config, client=mock_http)
+
+    message = EmailMessage(
+        subject="SES Raw MIME Fidelity",
+        to=("primary@example.com",),
+        cc=("cc-user@example.com",),
+        bcc=("bcc-user@example.com",),
+        reply_to="reply@example.com",
+        from_email="sender@example.com",
+        text_body="Plain text body",
+        html_body="<p>HTML body</p>",
+        headers=custom_headers,
+        attachments=attachments,
+        tags={"env": "test", "team": "core"},
+    )
+
+    receipt = await transport.send(message, timestamp=1_700_000_000)
+    assert receipt.message_id == "ses-raw-1"
+    assert receipt.provider == "ses"
+
+    payload = decode_json(mock_http.calls[0]["body"])
+    assert payload["Destination"] == {
+        "ToAddresses": ["primary@example.com"],
+        "CcAddresses": ["cc-user@example.com"],
+        "BccAddresses": ["bcc-user@example.com"],
+    }
+    assert payload["ReplyToAddresses"] == ["reply@example.com"]
+    assert payload["EmailTags"] == [
+        {"Name": "env", "Value": "test"},
+        {"Name": "team", "Value": "core"},
+    ]
+
+    raw_bytes = base64.b64decode(payload["Content"]["Raw"]["Data"])
+    parsed = email.message_from_bytes(raw_bytes, policy=email.policy.default)
+    assert parsed["Subject"] == "SES Raw MIME Fidelity"
+    assert parsed["From"] == "sender@example.com"
+    assert parsed["To"] == "primary@example.com"
+    assert parsed["Cc"] == "cc-user@example.com"
+    assert parsed["Reply-To"] == "reply@example.com"
+    for header_name, header_val in custom_headers.items():
+        assert parsed[header_name] == header_val
+
+    parsed_attachments = list(parsed.iter_attachments())
+    assert len(parsed_attachments) == 1
+    part = parsed_attachments[0]
+    assert part.get_filename() == attachments[0].filename
+    assert part.get_payload(decode=True) == attachments[0].content
+    if expected_cid is not None:
+        assert part["Content-ID"] == expected_cid
 
 
 @pytest.mark.anyio
@@ -818,13 +923,16 @@ async def test_email_plugin_composes_with_queue_plugin_and_shuts_down_both() -> 
     [
         (EmailConfig(backend="memory"), MemoryEmailTransport),
         (EmailConfig(backend="smtp"), SMTPEmailTransport),
-        (EmailConfig(backend="resend", api_key="re_test_key"), ResendEmailTransport),
-        (EmailConfig(backend="sendgrid", api_key="sg_test_key"), SendGridEmailTransport),
+        (EmailConfig(backend="resend", api_key="test-token-placeholder"), ResendEmailTransport),
+        (EmailConfig(backend="sendgrid", api_key="test-token-placeholder"), SendGridEmailTransport),
         (
-            EmailConfig(backend="mailgun", api_key="mg_test_key", mailgun_domain="mg.example.com"),
+            EmailConfig(backend="mailgun", api_key="test-token-placeholder", mailgun_domain="mg.example.com"),
             MailgunEmailTransport,
         ),
         (EmailConfig(backend="ses"), SESEmailTransport),
+        (EmailConfig(backend="postmark", api_key="test-token-placeholder"), PostmarkEmailTransport),
+        (EmailConfig(backend="brevo", api_key="test-token-placeholder"), BrevoEmailTransport),
+        (EmailConfig(backend="sparkpost", api_key="test-token-placeholder"), SparkPostEmailTransport),
     ],
 )
 def test_email_service_build_transport_resolves_all_backends(
@@ -838,7 +946,298 @@ def test_email_service_build_transport_resolves_all_backends(
 
 def test_email_service_build_transport_rejects_unknown_backend() -> None:
     """EmailService._build_transport raises UnsupportedBackendError for an unknown backend."""
-    config = EmailConfig(backend=cast("Any", "postmark"))
+    config = EmailConfig(backend=cast("Any", "unknown_provider"))
     with pytest.raises(UnsupportedBackendError) as exc_info:
         EmailService(config)
-    assert str(exc_info.value) == "Unsupported email backend: 'postmark'"
+    assert str(exc_info.value) == "Unsupported email backend: 'unknown_provider'"
+
+
+@pytest.mark.parametrize(
+    ("transport_cls", "backend"),
+    [
+        (PostmarkEmailTransport, "postmark"),
+        (BrevoEmailTransport, "brevo"),
+        (SparkPostEmailTransport, "sparkpost"),
+    ],
+)
+@pytest.mark.parametrize("api_key", [None, ""])
+def test_additional_rest_transports_require_api_key(
+    transport_cls: type[Any],
+    backend: Any,
+    api_key: str | None,
+) -> None:
+    """Postmark, Brevo, and SparkPost transports raise ValueError when api_key is missing."""
+    config = EmailConfig(backend=backend, api_key=api_key)
+    with pytest.raises(ValueError, match="api_key"):
+        transport_cls(config)
+
+
+@pytest.mark.parametrize(
+    ("transport_cls", "backend", "custom_base", "expected_url", "auth_header", "response_body", "expected_id"),
+    [
+        (
+            PostmarkEmailTransport,
+            "postmark",
+            "https://postmark.internal.test/",
+            "https://postmark.internal.test/email",
+            ("x-postmark-server-token", "test-token-placeholder"),
+            b'{"MessageID":"pm-msg-001","ErrorCode":0,"Message":"OK"}',
+            "pm-msg-001",
+        ),
+        (
+            BrevoEmailTransport,
+            "brevo",
+            "https://brevo.internal.test/",
+            "https://brevo.internal.test/v3/smtp/email",
+            ("api-key", "test-token-placeholder"),
+            b'{"messageId":"<brevo-msg-001@smtp-relay.mailin.fr>"}',
+            "<brevo-msg-001@smtp-relay.mailin.fr>",
+        ),
+        (
+            SparkPostEmailTransport,
+            "sparkpost",
+            "https://sparkpost.internal.test/",
+            "https://sparkpost.internal.test/api/v1/transmissions",
+            ("authorization", "test-token-placeholder"),
+            b'{"results":{"id":"sp-msg-001","total_accepted_recipients":2}}',
+            "sp-msg-001",
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_additional_rest_transports_payload_and_headers(
+    transport_cls: type[Any],
+    backend: Any,
+    custom_base: str,
+    expected_url: str,
+    auth_header: tuple[str, str],
+    response_body: bytes,
+    expected_id: str,
+) -> None:
+    """Verify Postmark, Brevo, and SparkPost request payloads, headers, attachments, and base URL override."""
+    config = EmailConfig(
+        backend=backend,
+        api_key="test-token-placeholder",
+        api_base_url=custom_base,
+    )
+    mock_http = MockHttpTransportClient([HttpResponseData(status_code=200, headers={}, body=response_body)])
+    transport = transport_cls(config, client=mock_http)
+
+    message = EmailMessage(
+        subject="Contract Test",
+        to=("alice@example.com", "bob@example.com"),
+        cc=("cc@example.com",),
+        bcc=("bcc@example.com",),
+        reply_to="reply@example.com",
+        from_email="sender@example.com",
+        text_body="Plain body",
+        html_body="<p>HTML body</p>",
+        headers={"X-Custom": "val"},
+        tags={"category": "transactional"},
+        metadata={"tenant": "acme"},
+        attachments=(
+            EmailAttachment(
+                filename="invoice.txt",
+                content=b"invoice-bytes",
+                content_type="text/plain",
+            ),
+            EmailAttachment(
+                filename="pixel.png",
+                content=b"png-bytes",
+                content_type="image/png",
+                content_id="cid-pixel",
+            ),
+        ),
+    )
+
+    receipt = await transport.send(message)
+    assert receipt.message_id == expected_id
+    assert receipt.provider == backend
+    assert receipt.accepted_recipients == ("alice@example.com", "bob@example.com")
+
+    assert len(mock_http.calls) == 1
+    call = mock_http.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == expected_url
+    assert call["headers"][auth_header[0]] == auth_header[1]
+    assert call["headers"]["content-type"] == "application/json"
+
+    payload = decode_json(call["body"])
+    expected_invoice_b64 = base64.b64encode(b"invoice-bytes").decode("ascii")
+    expected_pixel_b64 = base64.b64encode(b"png-bytes").decode("ascii")
+
+    if backend == "postmark":
+        assert payload["From"] == "sender@example.com"
+        assert payload["To"] == "alice@example.com, bob@example.com"
+        assert payload["Cc"] == "cc@example.com"
+        assert payload["Bcc"] == "bcc@example.com"
+        assert payload["ReplyTo"] == "reply@example.com"
+        assert payload["Subject"] == "Contract Test"
+        assert payload["TextBody"] == "Plain body"
+        assert payload["HtmlBody"] == "<p>HTML body</p>"
+        assert payload["Headers"] == [{"Name": "X-Custom", "Value": "val"}]
+        assert payload["Metadata"] == {"tenant": "acme"}
+        assert payload["Tag"] == "category:transactional"
+        assert payload["Attachments"] == [
+            {
+                "Name": "invoice.txt",
+                "Content": expected_invoice_b64,
+                "ContentType": "text/plain",
+            },
+            {
+                "Name": "pixel.png",
+                "Content": expected_pixel_b64,
+                "ContentType": "image/png",
+                "ContentID": "cid-pixel",
+            },
+        ]
+    elif backend == "brevo":
+        assert payload["sender"] == {"email": "sender@example.com"}
+        assert payload["to"] == [{"email": "alice@example.com"}, {"email": "bob@example.com"}]
+        assert payload["cc"] == [{"email": "cc@example.com"}]
+        assert payload["bcc"] == [{"email": "bcc@example.com"}]
+        assert payload["replyTo"] == {"email": "reply@example.com"}
+        assert payload["subject"] == "Contract Test"
+        assert payload["textContent"] == "Plain body"
+        assert payload["htmlContent"] == "<p>HTML body</p>"
+        assert payload["headers"] == {"X-Custom": "val"}
+        assert payload["tags"] == ["category:transactional"]
+        assert payload["attachment"] == [
+            {"name": "invoice.txt", "content": expected_invoice_b64},
+            {"name": "pixel.png", "content": expected_pixel_b64},
+        ]
+    else:
+        assert payload["recipients"] == [
+            {"address": {"email": "alice@example.com"}},
+            {"address": {"email": "bob@example.com"}},
+            {"address": {"email": "cc@example.com", "header_to": "alice@example.com"}},
+            {"address": {"email": "bcc@example.com", "header_to": "alice@example.com"}},
+        ]
+        assert payload["content"]["from"] == "sender@example.com"
+        assert payload["content"]["subject"] == "Contract Test"
+        assert payload["content"]["text"] == "Plain body"
+        assert payload["content"]["html"] == "<p>HTML body</p>"
+        assert payload["content"]["reply_to"] == "reply@example.com"
+        assert payload["content"]["headers"] == {"X-Custom": "val", "Cc": "cc@example.com"}
+        assert payload["content"]["attachments"] == [
+            {"name": "invoice.txt", "type": "text/plain", "data": expected_invoice_b64}
+        ]
+        assert payload["content"]["inline_images"] == [
+            {"name": "cid-pixel", "type": "image/png", "data": expected_pixel_b64}
+        ]
+        assert payload["metadata"] == {"tenant": "acme"}
+        assert payload["tags"] == ["category:transactional"]
+
+
+@pytest.mark.parametrize(
+    ("transport_cls", "backend", "expected_batch_url", "responses", "expected_ids"),
+    [
+        (
+            PostmarkEmailTransport,
+            "postmark",
+            "https://api.postmarkapp.com/email/batch",
+            [
+                HttpResponseData(
+                    status_code=200,
+                    headers={},
+                    body=b'[{"MessageID":"pm-b1","ErrorCode":0},{"MessageID":"pm-b2","ErrorCode":0}]',
+                )
+            ],
+            ["pm-b1", "pm-b2"],
+        ),
+        (
+            BrevoEmailTransport,
+            "brevo",
+            "https://api.brevo.com/v3/smtp/email",
+            [
+                HttpResponseData(status_code=201, headers={}, body=b'{"messageId":"br-b1"}'),
+                HttpResponseData(status_code=201, headers={}, body=b'{"messageId":"br-b2"}'),
+            ],
+            ["br-b1", "br-b2"],
+        ),
+        (
+            SparkPostEmailTransport,
+            "sparkpost",
+            "https://api.sparkpost.com/api/v1/transmissions",
+            [
+                HttpResponseData(status_code=200, headers={}, body=b'{"results":{"id":"sp-b1"}}'),
+                HttpResponseData(status_code=200, headers={}, body=b'{"results":{"id":"sp-b2"}}'),
+            ],
+            ["sp-b1", "sp-b2"],
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_additional_rest_transports_send_batch(
+    transport_cls: type[Any],
+    backend: Any,
+    expected_batch_url: str,
+    responses: list[HttpResponseData],
+    expected_ids: list[str],
+) -> None:
+    """Verify Postmark native /email/batch and Brevo/SparkPost sequential batch delivery."""
+    config = EmailConfig(backend=backend, api_key="test-token-placeholder")
+    mock_http = MockHttpTransportClient(responses)
+    transport = transport_cls(config, client=mock_http)
+
+    assert await transport.send_batch([]) == []
+    assert mock_http.calls == []
+
+    messages = [
+        EmailMessage(subject="Batch 1", to=("one@example.com",), from_email="s@example.com", text_body="1"),
+        EmailMessage(subject="Batch 2", to=("two@example.com",), from_email="s@example.com", text_body="2"),
+    ]
+    receipts = await transport.send_batch(messages)
+    assert [r.message_id for r in receipts] == expected_ids
+    assert all(r.provider == backend for r in receipts)
+    assert mock_http.calls[-1]["url"] == expected_batch_url
+    if backend == "postmark":
+        assert len(mock_http.calls) == 1
+        batch_payload = decode_json(mock_http.calls[0]["body"])
+        assert isinstance(batch_payload, list)
+        assert len(batch_payload) == 2
+    else:
+        assert len(mock_http.calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("transport_cls", "backend", "success_body", "expected_id"),
+    [
+        (PostmarkEmailTransport, "postmark", b'{"MessageID":"pm-retry-ok"}', "pm-retry-ok"),
+        (BrevoEmailTransport, "brevo", b'{"messageId":"br-retry-ok"}', "br-retry-ok"),
+        (SparkPostEmailTransport, "sparkpost", b'{"results":{"id":"sp-retry-ok"}}', "sp-retry-ok"),
+    ],
+)
+@pytest.mark.anyio
+async def test_additional_rest_transports_retry_429_and_reject_401(
+    transport_cls: type[Any],
+    backend: Any,
+    success_body: bytes,
+    expected_id: str,
+) -> None:
+    """Verify 429 Retry-After backoff retry and non-retryable 401 EmailDeliveryError propagation."""
+    config = EmailConfig(
+        backend=backend,
+        api_key="test-token-placeholder",
+        max_retries=2,
+        initial_backoff_seconds=0.01,
+    )
+    mock_http = MockHttpTransportClient(
+        [
+            HttpResponseData(status_code=429, headers={"retry-after": "0.01"}, body=b"rate limited"),
+            HttpResponseData(status_code=200, headers={}, body=success_body),
+            HttpResponseData(status_code=401, headers={}, body=b'{"error":"unauthorized"}'),
+        ]
+    )
+    transport = transport_cls(config, client=mock_http)
+    msg = EmailMessage(subject="Retry", to=("user@example.com",), from_email="s@example.com", text_body="hi")
+
+    receipt = await transport.send(msg)
+    assert receipt.message_id == expected_id
+    assert len(mock_http.calls) == 2
+
+    with pytest.raises(EmailDeliveryError) as exc_info:
+        await transport.send(msg)
+    assert exc_info.value.provider == backend
+    assert exc_info.value.status_code == 401
+    assert not exc_info.value.retryable

@@ -4,7 +4,7 @@ import contextlib
 import inspect
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast, get_type_hints
+from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 from urllib.parse import parse_qsl
 
 import anyio.to_thread
@@ -12,15 +12,25 @@ import msgspec
 
 from vertebra.extensions.fastapi.dependencies import (
     CompiledDependantPlan,
+    CookieParamSpec,
+    HeaderParamSpec,
+    ListQueryParamSpec,
     RequestParamValidationError,
     compile_dependant_plan,
     execute_dependant_plan,
-    inspect_annotated_metadata,
+    extract_annotated_param_descriptor,
+    extract_oauth_scopes,
+    get_security_scopes_cls,
     inspect_field_info_constraints,
     is_field_info_descriptor,
     is_undefined_default,
     is_upload_file_annotation,
     plan_needs_exit_stack,
+    resolve_cookie_wire_name,
+    resolve_header_wire_name,
+    resolve_request_param_values,
+    resolve_type_hints,
+    unwrap_list_query_converter,
     unwrap_optional_scalar_converter,
 )
 from vertebra.extensions.fastapi.offload import has_non_offloadable_middleware
@@ -141,12 +151,37 @@ class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
     body_decoder: Callable[[Any], Any] | None = None
     """Optional pre-compiled JSON body decoder callable bound to ``body_type``."""
 
+    header_params: tuple[HeaderParamSpec, ...] = ()
+    """Compiled HTTP header parameter extraction specs."""
+
+    cookie_params: tuple[CookieParamSpec, ...] = ()
+    """Compiled HTTP cookie parameter extraction specs."""
+
+    list_query_params: tuple[ListQueryParamSpec, ...] = ()
+    """Compiled multi-value list/sequence query parameter specs."""
+
+    security_scopes_param_name: str | None = None
+    """Optional endpoint parameter name expecting a ``SecurityScopes`` instance."""
+
+    security_scopes: tuple[str, ...] = ()
+    """Ordered OAuth/security scopes propagated to the endpoint."""
+
+    custom_route_handler: Callable[[Any], Awaitable[Any]] | None = None
+    """Pre-built custom ``APIRoute.get_route_handler()`` wrapper when overridden."""
+
     @property
     def needs_request(self) -> bool:
         """Whether the endpoint or any sub-dependency accepts a Request parameter."""
-        if self.request_param_name is not None:
+        if self.custom_route_handler is not None or self.request_param_name is not None:
             return True
         return bool(self.dependant_plan is not None and self.dependant_plan.needs_request)
+
+    @property
+    def needs_multi_query(self) -> bool:
+        """Whether the endpoint or any sub-dependency requires grouped multi-value query parsing."""
+        if self.list_query_params:
+            return True
+        return bool(self.dependant_plan is not None and self.dependant_plan.needs_multi_query)
 
     @property
     def is_bypass_eligible(self) -> bool:
@@ -158,10 +193,7 @@ class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
             or self.has_unsupported_response_model
         ):
             return False
-        return not (
-            self.dependant_plan is not None
-            and (self.dependant_plan.has_security_requirements or self.dependant_plan.has_unsupported_params)
-        )
+        return not (self.dependant_plan is not None and self.dependant_plan.has_unsupported_params)
 
 
 class DirectRouteDispatcher(AsgiDirectRouteBase[RouterTable, CompiledRoute]):
@@ -301,114 +333,179 @@ async def dispatch_handler_direct(
     sync_to_thread: bool = True,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] | None:
     """Execute a FastAPI APIRoute with zero-AsyncExitStack Depends() and zero-copy DTO decoding."""
-    request: Any = None
-    if compiled.needs_request:
-        req_cls = _get_starlette_request_cls()
-        request = req_cls(scope, receive=receive, send=send)
-        _preseed_request_body(scope, request, body)
+    try:
+        request: Any = None
+        if compiled.needs_request:
+            req_cls = _get_starlette_request_cls()
+            request = req_cls(scope, receive=receive, send=send)
+            _preseed_request_body(scope, request, body)
 
-    native_req: Any = None
-    req_fn = getattr(scope, "request", None)
-    if callable(req_fn):
-        native_req = req_fn()
-        scope["vertebra_request"] = native_req
-
-    raw_qs = scope.get("query_string", b"")
-    qs_text = raw_qs.decode("latin-1") if isinstance(raw_qs, bytes) else str(raw_qs)
-    query_map: dict[str, str] = dict(parse_qsl(qs_text, keep_blank_values=True)) if qs_text else {}
-
-    kwargs: dict[str, Any] = {}
-    if compiled.request_param_name is not None:
-        kwargs[compiled.request_param_name] = request
-    for p_name in compiled.path_param_names:
-        if p_name in path_params:
-            kwargs[p_name] = path_params[p_name]
-
-    validation_errors: list[dict[str, Any]] = []
-    for q_name, converter, default_val in compiled.query_params:
-        if q_name in query_map:
-            try:
-                kwargs[q_name] = converter(query_map[q_name])
-            except ValueError as exc:
-                validation_errors.append(
-                    {
-                        "type": "value_error",
-                        "loc": ["query", q_name],
-                        "msg": str(exc),
-                        "input": query_map[q_name],
-                    }
-                )
-        elif default_val is not UNSET_DEFAULT:
-            kwargs[q_name] = default_val
-        else:
-            validation_errors.append(
-                {
-                    "type": "missing",
-                    "loc": ["query", q_name],
-                    "msg": "Field required",
-                    "input": None,
-                }
+        if compiled.custom_route_handler is not None:
+            return await _dispatch_custom_route_handler(
+                compiled,
+                request=request,
+                scope=scope,
+                receive=receive,
+                send=send,
             )
-    if validation_errors:
-        return _build_422_response(validation_errors)
 
-    if compiled.body_param_name is not None:
-        if not body and compiled.body_default is not UNSET_DEFAULT:
-            kwargs[compiled.body_param_name] = compiled.body_default
-        else:
+        native_req: Any = None
+        req_fn = getattr(scope, "request", None)
+        if callable(req_fn):
+            native_req = req_fn()
+            scope["vertebra_request"] = native_req
+
+        raw_qs = scope.get("query_string", b"")
+        qs_text = raw_qs.decode("latin-1") if isinstance(raw_qs, bytes) else str(raw_qs)
+        query_map: dict[str, str] = {}
+        query_multi_map: dict[str, list[str]] = {}
+        if qs_text:
+            if compiled.needs_multi_query:
+                for q_key, q_val in parse_qsl(qs_text, keep_blank_values=True):
+                    query_map[q_key] = q_val
+                    bucket = query_multi_map.get(q_key)
+                    if bucket is None:
+                        query_multi_map[q_key] = [q_val]
+                    else:
+                        bucket.append(q_val)
+            else:
+                query_map = dict(parse_qsl(qs_text, keep_blank_values=True))
+
+        kwargs: dict[str, Any] = {}
+        if compiled.request_param_name is not None:
+            kwargs[compiled.request_param_name] = request
+        if compiled.security_scopes_param_name is not None:
+            kwargs[compiled.security_scopes_param_name] = get_security_scopes_cls()(
+                scopes=list(compiled.security_scopes)
+            )
+        for p_name in compiled.path_param_names:
+            if p_name in path_params:
+                kwargs[p_name] = path_params[p_name]
+
+        raw_headers = scope.get("headers", ())
+        validation_errors: list[dict[str, Any]] = []
+        resolve_request_param_values(
+            query_params=compiled.query_params,
+            list_query_params=compiled.list_query_params,
+            header_params=compiled.header_params,
+            cookie_params=compiled.cookie_params,
+            query_map=query_map,
+            query_multi_map=query_multi_map,
+            raw_headers=raw_headers,
+            cookie_map=None,
+            kwargs=kwargs,
+            errors=validation_errors,
+        )
+        if validation_errors:
+            return _build_422_response(validation_errors)
+
+        if compiled.body_param_name is not None:
+            if not body and compiled.body_default is not UNSET_DEFAULT:
+                kwargs[compiled.body_param_name] = compiled.body_default
+            else:
+                try:
+                    kwargs[compiled.body_param_name] = _decode_body_payload(
+                        compiled,
+                        native_req=native_req,
+                        body=body,
+                    )
+                except Exception as exc:
+                    err_resp = _serialize_body_validation_error(exc)
+                    if err_resp is not None:
+                        return err_resp
+                    raise
+
+        result: Any = None
+        plan = compiled.dependant_plan
+        if plan is not None and plan.nodes:
             try:
-                kwargs[compiled.body_param_name] = _decode_body_payload(
-                    compiled,
-                    native_req=native_req,
-                    body=body,
-                )
-            except Exception as exc:
-                err_resp = _serialize_body_validation_error(exc)
-                if err_resp is not None:
-                    return err_resp
-                raise
-
-    result: Any = None
-    plan = compiled.dependant_plan
-    if plan is not None and plan.nodes:
-        try:
-            if plan_needs_exit_stack(plan, dependency_overrides):
-                async with contextlib.AsyncExitStack() as stack:
+                if plan_needs_exit_stack(plan, dependency_overrides):
+                    async with contextlib.AsyncExitStack() as stack:
+                        dep_kwargs = await execute_dependant_plan(
+                            plan,
+                            request=request,
+                            path_params=path_params,
+                            query_params=query_map,
+                            query_multi_params=query_multi_map,
+                            raw_headers=raw_headers,
+                            dependency_overrides=dependency_overrides,
+                            exit_stack=stack,
+                            sync_to_thread=sync_to_thread,
+                        )
+                        kwargs.update(dep_kwargs)
+                        result = await _invoke_endpoint(compiled, kwargs, sync_to_thread=sync_to_thread)
+                else:
                     dep_kwargs = await execute_dependant_plan(
                         plan,
                         request=request,
                         path_params=path_params,
                         query_params=query_map,
+                        query_multi_params=query_multi_map,
+                        raw_headers=raw_headers,
                         dependency_overrides=dependency_overrides,
-                        exit_stack=stack,
+                        exit_stack=None,
                         sync_to_thread=sync_to_thread,
                     )
                     kwargs.update(dep_kwargs)
                     result = await _invoke_endpoint(compiled, kwargs, sync_to_thread=sync_to_thread)
-            else:
-                dep_kwargs = await execute_dependant_plan(
-                    plan,
-                    request=request,
-                    path_params=path_params,
-                    query_params=query_map,
-                    dependency_overrides=dependency_overrides,
-                    exit_stack=None,
-                    sync_to_thread=sync_to_thread,
-                )
-                kwargs.update(dep_kwargs)
-                result = await _invoke_endpoint(compiled, kwargs, sync_to_thread=sync_to_thread)
-        except RequestParamValidationError as exc:
-            return _build_422_response(exc.errors)
-    else:
-        result = await _invoke_endpoint(compiled, kwargs, sync_to_thread=sync_to_thread)
+            except RequestParamValidationError as exc:
+                return _build_422_response(exc.errors)
+        else:
+            result = await _invoke_endpoint(compiled, kwargs, sync_to_thread=sync_to_thread)
 
-    return await _serialize_fastapi_result(
-        compiled,
-        result,
-        scope=scope,
-        receive=receive,
-        send=send,
-    )
+        return await _serialize_fastapi_result(
+            compiled,
+            result,
+            scope=scope,
+            receive=receive,
+            send=send,
+        )
+    except Exception as exc:
+        http_exc_resp = _serialize_fastapi_http_exception(exc)
+        if http_exc_resp is not None:
+            return http_exc_resp
+        raise
+
+
+async def _dispatch_custom_route_handler(
+    compiled: CompiledRoute,
+    *,
+    request: Any,
+    scope: Any,
+    receive: Any,
+    send: Any,
+) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] | None:
+    handler = compiled.custom_route_handler
+    assert handler is not None
+    added_keys: list[str] = []
+    async with contextlib.AsyncExitStack() as root_stack:
+        for stack_key in ("fastapi_middleware_astack", "fastapi_inner_astack", "fastapi_function_astack"):
+            if stack_key not in scope:
+                scope[stack_key] = await root_stack.enter_async_context(contextlib.AsyncExitStack())
+                added_keys.append(stack_key)
+        try:
+            try:
+                response = await handler(request)
+            except Exception as exc:
+                err_resp = _serialize_body_validation_error(exc)
+                if err_resp is not None:
+                    return err_resp
+                raise
+            return await _serialize_fastapi_result(
+                compiled,
+                response,
+                scope=scope,
+                receive=receive,
+                send=send,
+            )
+        finally:
+            for key in added_keys:
+                if hasattr(scope, "__delitem__"):
+                    with contextlib.suppress(KeyError, TypeError, AttributeError):
+                        del scope[key]
+                elif hasattr(scope, "__setitem__"):
+                    with contextlib.suppress(TypeError, AttributeError):
+                        scope[key] = None
 
 
 async def _invoke_endpoint(
@@ -479,7 +576,7 @@ def _build_422_response(detail: list[dict[str, Any]]) -> tuple[int, list[tuple[b
     )
 
 
-def _sanitize_pydantic_errors(raw_errors: Any) -> list[dict[str, Any]]:
+def _sanitize_pydantic_errors(raw_errors: Any, *, prefix_body: bool = True) -> list[dict[str, Any]]:
     sanitized: list[dict[str, Any]] = []
     for item in raw_errors or ():
         if not isinstance(item, dict):
@@ -487,7 +584,7 @@ def _sanitize_pydantic_errors(raw_errors: Any) -> list[dict[str, Any]]:
         cleaned: dict[str, Any] = {}
         for k, v in item.items():
             if k == "loc" and isinstance(v, (list, tuple)):
-                cleaned[k] = ["body", *v]
+                cleaned[k] = ["body", *v] if prefix_body else list(v)
             elif k == "ctx" and isinstance(v, dict):
                 cleaned[k] = {
                     ck: cv if isinstance(cv, (str, int, float, bool, type(None))) else str(cv) for ck, cv in v.items()
@@ -501,13 +598,14 @@ def _sanitize_pydantic_errors(raw_errors: Any) -> list[dict[str, Any]]:
 
 
 def _serialize_body_validation_error(exc: Exception) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
-    if type(exc).__name__ == "ValidationError" and callable(getattr(exc, "errors", None)):
+    exc_name = type(exc).__name__
+    if exc_name in {"ValidationError", "RequestValidationError"} and callable(getattr(exc, "errors", None)):
         errors_fn = cast("Any", exc).errors
         try:
             raw_errors = errors_fn(include_url=False)
         except TypeError:
             raw_errors = errors_fn()
-        return _build_422_response(_sanitize_pydantic_errors(raw_errors))
+        return _build_422_response(_sanitize_pydantic_errors(raw_errors, prefix_body=exc_name == "ValidationError"))
     if isinstance(exc, msgspec.DecodeError):
         err_type = "value_error" if isinstance(exc, msgspec.ValidationError) else "json_invalid"
         return _build_422_response([{"type": err_type, "loc": ["body"], "msg": str(exc)}])
@@ -757,14 +855,23 @@ def _compile_routes_from_table(
             sig = inspect.signature(endpoint)
         except (TypeError, ValueError):
             sig = None
-        try:
-            hints = get_type_hints(endpoint, include_extras=True)
-        except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
-            hints = {}
+        hints = resolve_type_hints(endpoint)
 
         req_param: str | None = None
+        sec_scopes_param: str | None = getattr(entry.dependant, "security_scopes_param_name", None)
+        if not isinstance(sec_scopes_param, str):
+            sec_scopes_param = None
+        sec_scopes = extract_oauth_scopes(entry.dependant)
+        dependant_query_names = {
+            getattr(qp, "name", None)
+            for qp in (getattr(entry.dependant, "query_params", None) or ())
+            if getattr(qp, "name", None)
+        }
         path_param_names: list[str] = []
         query_params: list[tuple[str, Callable[[str], Any], Any]] = []
+        list_query_params: list[ListQueryParamSpec] = []
+        header_params: list[HeaderParamSpec] = []
+        cookie_params: list[CookieParamSpec] = []
         body_param_name: str | None = None
         body_type: Any = Any
         body_default: Any = UNSET_DEFAULT
@@ -789,6 +896,8 @@ def _compile_routes_from_table(
             for p_name, param in sig.parameters.items():
                 if p_name in dep_param_names:
                     continue
+                if sec_scopes_param is not None and p_name == sec_scopes_param:
+                    continue
                 ann = hints.get(p_name, param.annotation)
                 default_obj = param.default
                 if getattr(default_obj, "dependency", None) is not None and callable(default_obj.dependency):
@@ -802,7 +911,11 @@ def _compile_routes_from_table(
                 if is_upload_file_annotation(ann):
                     has_unsupported_params = True
                     continue
-                if p_name == "request" or getattr(ann, "__name__", "") == "Request":
+                ann_name = getattr(ann, "__name__", "")
+                if sec_scopes_param is None and ann_name == "SecurityScopes":
+                    sec_scopes_param = p_name
+                    continue
+                if p_name == "request" or ann_name in {"Request", "HTTPConnection"}:
                     req_param = p_name
                     continue
 
@@ -814,7 +927,9 @@ def _compile_routes_from_table(
                     or (is_field_info_descriptor(default_obj) and type(default_obj).__name__ == "Body")
                     or (p_name in {"body", "payload", "data"} and entry.method in {"POST", "PUT", "PATCH"})
                 )
-                meta_ok, base_ann = inspect_annotated_metadata(ann, p_name, is_body=is_body_candidate)
+                meta_ok, base_ann, annotated_fi = extract_annotated_param_descriptor(
+                    ann, p_name, is_body=is_body_candidate
+                )
                 if not meta_ok:
                     has_unsupported_params = True
                     continue
@@ -825,6 +940,7 @@ def _compile_routes_from_table(
                 ):
                     is_body_candidate = True
 
+                descriptor = default_obj if is_field_info_descriptor(default_obj) else annotated_fi
                 if is_field_info_descriptor(default_obj):
                     fi_ok, unwrapped_default = inspect_field_info_constraints(
                         default_obj,
@@ -834,12 +950,60 @@ def _compile_routes_from_table(
                     if not fi_ok:
                         has_unsupported_params = True
                         continue
+                elif annotated_fi is not None:
+                    fi_ok, fi_default = inspect_field_info_constraints(
+                        annotated_fi,
+                        p_name,
+                        is_body=is_body_candidate,
+                    )
+                    if not fi_ok:
+                        has_unsupported_params = True
+                        continue
+                    unwrapped_default = fi_default if is_undefined_default(default_obj) else default_obj
                 elif is_undefined_default(default_obj):
                     unwrapped_default = UNSET_DEFAULT
                 else:
                     unwrapped_default = default_obj
 
-                if p_name in known_path_names:
+                descriptor_kind = type(descriptor).__name__ if descriptor is not None else None
+                if descriptor_kind == "Header":
+                    scalar_conv = unwrap_optional_scalar_converter(base_ann)
+                    if scalar_conv is not None:
+                        hdr_conv = scalar_conv
+                        hdr_is_list = False
+                    else:
+                        list_conv = unwrap_list_query_converter(base_ann)
+                        if list_conv is None:
+                            has_unsupported_params = True
+                            continue
+                        hdr_conv = list_conv
+                        hdr_is_list = True
+                    wire_name = resolve_header_wire_name(descriptor, p_name)
+                    header_params.append(
+                        HeaderParamSpec(
+                            name=p_name,
+                            wire_name=wire_name,
+                            lookup_name=wire_name.lower().encode("latin-1"),
+                            converter=hdr_conv,
+                            default=unwrapped_default,
+                            is_list=hdr_is_list,
+                        )
+                    )
+                elif descriptor_kind == "Cookie":
+                    cookie_conv = unwrap_optional_scalar_converter(base_ann)
+                    if cookie_conv is None:
+                        has_unsupported_params = True
+                        continue
+                    wire_name = resolve_cookie_wire_name(descriptor, p_name)
+                    cookie_params.append(
+                        CookieParamSpec(
+                            name=p_name,
+                            wire_name=wire_name,
+                            converter=cookie_conv,
+                            default=unwrapped_default,
+                        )
+                    )
+                elif p_name in known_path_names:
                     path_param_names.append(p_name)
                 elif is_body_candidate:
                     if body_param_name is not None and body_param_name != p_name:
@@ -851,14 +1015,26 @@ def _compile_routes_from_table(
                         body_default = unwrapped_default
                 else:
                     converter = unwrap_optional_scalar_converter(base_ann)
-                    if converter is None:
-                        has_unsupported_params = True
-                        continue
-                    query_params.append((p_name, converter, unwrapped_default))
+                    if converter is not None:
+                        query_params.append((p_name, converter, unwrapped_default))
+                    else:
+                        list_conv = unwrap_list_query_converter(base_ann)
+                        if list_conv is not None and (descriptor_kind == "Query" or p_name in dependant_query_names):
+                            list_query_params.append(
+                                ListQueryParamSpec(name=p_name, converter=list_conv, default=unwrapped_default)
+                            )
+                        else:
+                            has_unsupported_params = True
+                            continue
 
         ret_ann = hints.get("return", sig.return_annotation if sig is not None else Any)
         resp_serializer, resp_supported = _build_response_serializer(entry.route, entry.response_field, ret_ann)
         explicit_sync = getattr(endpoint, "__vertebra_sync_to_thread__", None)
+        if explicit_sync is None and hasattr(endpoint, "__wrapped__"):
+            explicit_sync = getattr(inspect.unwrap(endpoint), "__vertebra_sync_to_thread__", None)
+        custom_route_handler: Callable[[Any], Awaitable[Any]] | None = None
+        if getattr(entry, "has_custom_handler", False) and callable(getattr(entry.route, "get_route_handler", None)):
+            custom_route_handler = entry.route.get_route_handler()
         body_is_msgspec = is_msgspec_struct_type(body_type)
         body_is_pydantic = is_pydantic_schema_type(body_type)
         body_decoder = _build_body_decoder(
@@ -892,6 +1068,12 @@ def _compile_routes_from_table(
             has_unsupported_response_model=not resp_supported,
             body_default=body_default,
             body_decoder=body_decoder,
+            header_params=tuple(header_params),
+            cookie_params=tuple(cookie_params),
+            list_query_params=tuple(list_query_params),
+            security_scopes_param_name=sec_scopes_param,
+            security_scopes=sec_scopes,
+            custom_route_handler=custom_route_handler,
         )
     return compiled
 
@@ -910,7 +1092,7 @@ def _build_synthetic_dependant(sig: inspect.Signature, hints: dict[str, Any]) ->
             use_cache = bool(getattr(dep_marker, "use_cache", True))
             try:
                 sub_sig = inspect.signature(dep_call)
-                sub_hints = get_type_hints(dep_call, include_extras=True)
+                sub_hints = resolve_type_hints(dep_call)
                 sub_dep = _build_synthetic_dependant(sub_sig, sub_hints)
                 sub_children = sub_dep.dependencies
             except (NameError, TypeError, AttributeError, ValueError, SyntaxError):

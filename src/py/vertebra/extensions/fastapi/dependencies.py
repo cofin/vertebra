@@ -3,14 +3,17 @@
 import collections.abc
 import contextlib
 import inspect
+import threading
 import types
 from collections.abc import AsyncGenerator, Callable
+from http.cookies import CookieError, SimpleCookie
 from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
 
 import anyio.to_thread
 import msgspec
 
 from vertebra.server.routing.compiled import UNSET_DEFAULT, resolve_scalar_query_converter
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.type_guards import (
     is_async_generator_callable,
     is_coroutine_callable,
@@ -20,12 +23,24 @@ from vertebra.utils.type_guards import (
 __all__ = (
     "CompiledDependantNode",
     "CompiledDependantPlan",
+    "CookieParamSpec",
+    "HeaderParamSpec",
+    "ListQueryParamSpec",
     "RequestParamValidationError",
     "compile_dependant_plan",
     "execute_dependant_plan",
+    "extract_annotated_param_descriptor",
+    "extract_oauth_scopes",
+    "get_security_scopes_cls",
+    "parse_cookie_header",
+    "resolve_cookie_wire_name",
+    "resolve_header_wire_name",
+    "resolve_request_param_values",
+    "resolve_type_hints",
+    "unwrap_list_query_converter",
 )
 
-_DISALLOWED_PARAM_DESCRIPTOR_NAMES: frozenset[str] = frozenset({"Header", "Cookie", "Form", "File"})
+_DISALLOWED_PARAM_DESCRIPTOR_NAMES: frozenset[str] = frozenset({"Form", "File"})
 _FIELD_INFO_CLASS_NAMES: frozenset[str] = frozenset(
     {"FieldInfo", "Param", "Query", "Path", "Header", "Cookie", "Body", "Form", "File"}
 )
@@ -41,6 +56,13 @@ _COLLECTION_ORIGINS: tuple[Any, ...] = (
     collections.abc.Iterable,
     collections.abc.Mapping,
 )
+_LIST_QUERY_ORIGINS: tuple[Any, ...] = (
+    list,
+    collections.abc.Sequence,
+    collections.abc.MutableSequence,
+)
+_SECURITY_SCOPES_CLS_LOCK = threading.Lock()
+_CACHED_SECURITY_SCOPES_CLS: Any | None = None
 
 
 class RequestParamValidationError(ValueError):
@@ -49,6 +71,57 @@ class RequestParamValidationError(ValueError):
     def __init__(self, errors: list[dict[str, Any]]) -> None:
         self.errors = errors
         super().__init__(errors[0]["msg"] if errors else "Request validation failed")
+
+
+class HeaderParamSpec(msgspec.Struct, frozen=True, kw_only=True):
+    """Compiled HTTP header parameter extraction specification."""
+
+    name: str
+    """Target Python parameter name."""
+
+    wire_name: str
+    """Wire header name used for lookup and validation error locations."""
+
+    lookup_name: bytes
+    """Lowercase ASCII header name bytes for case-insensitive ASGI scope lookup."""
+
+    converter: Callable[[str], Any]
+    """Scalar value converter applied to each header value."""
+
+    default: Any = UNSET_DEFAULT
+    """Default value when the header is absent, or ``UNSET_DEFAULT`` if required."""
+
+    is_list: bool = False
+    """Whether repeated header entries should be collected into a list."""
+
+
+class CookieParamSpec(msgspec.Struct, frozen=True, kw_only=True):
+    """Compiled HTTP cookie parameter extraction specification."""
+
+    name: str
+    """Target Python parameter name."""
+
+    wire_name: str
+    """Cookie key name used for lookup and validation error locations."""
+
+    converter: Callable[[str], Any]
+    """Scalar value converter applied to the decoded cookie string."""
+
+    default: Any = UNSET_DEFAULT
+    """Default value when the cookie is absent, or ``UNSET_DEFAULT`` if required."""
+
+
+class ListQueryParamSpec(msgspec.Struct, frozen=True, kw_only=True):
+    """Compiled multi-value list or sequence query parameter extraction specification."""
+
+    name: str
+    """Query parameter name."""
+
+    converter: Callable[[str], Any]
+    """Element-wise scalar converter applied to each query string value."""
+
+    default: Any = UNSET_DEFAULT
+    """Default value when the query key is absent, or ``UNSET_DEFAULT`` if required."""
 
 
 class CompiledDependantNode(msgspec.Struct, frozen=True, kw_only=True):
@@ -87,6 +160,21 @@ class CompiledDependantNode(msgspec.Struct, frozen=True, kw_only=True):
     query_param_names: tuple[tuple[str, Callable[[str], Any], Any], ...]
     """Ordered ``(name, converter, default_or_unset)`` scalar query parameter specs."""
 
+    header_params: tuple[HeaderParamSpec, ...] = ()
+    """Compiled HTTP header parameter extraction specs forwarded to ``call``."""
+
+    cookie_params: tuple[CookieParamSpec, ...] = ()
+    """Compiled HTTP cookie parameter extraction specs forwarded to ``call``."""
+
+    list_query_params: tuple[ListQueryParamSpec, ...] = ()
+    """Compiled multi-value sequence query parameter specs forwarded to ``call``."""
+
+    security_scopes: tuple[str, ...] = ()
+    """Ordered OAuth/security scopes propagated to this dependency node."""
+
+    security_scopes_param_name: str | None = None
+    """Optional parameter name expecting a ``SecurityScopes`` instance."""
+
 
 class CompiledDependantPlan(msgspec.Struct, frozen=True, kw_only=True):
     """Topological execution plan for a FastAPI route's Depends() graph."""
@@ -108,6 +196,9 @@ class CompiledDependantPlan(msgspec.Struct, frozen=True, kw_only=True):
 
     has_unsupported_params: bool = False
     """Whether the endpoint or any sub-dependency uses parameters requiring full FastAPI routing."""
+
+    needs_multi_query: bool = False
+    """Whether any compiled node declares a multi-value list/sequence query parameter."""
 
 
 def is_field_info_descriptor(obj: Any) -> bool:
@@ -172,6 +263,281 @@ def unwrap_optional_scalar_converter(annotation: Any) -> Callable[[str], Any] | 
     return resolve_scalar_query_converter(annotation)
 
 
+def unwrap_list_query_converter(annotation: Any) -> Callable[[str], Any] | None:
+    """Resolve an element-wise scalar converter for ``list[T]``, ``Sequence[T]``, or ``list[T] | None``."""
+    if annotation is inspect.Parameter.empty or annotation is None:
+        return None
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        args = get_args(annotation)
+        return unwrap_list_query_converter(args[0]) if args else None
+    if origin in (Union, types.UnionType):
+        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+        if len(non_none) != 1:
+            return None
+        return unwrap_list_query_converter(non_none[0])
+    if annotation in _LIST_QUERY_ORIGINS:
+        return str
+    if origin in _LIST_QUERY_ORIGINS:
+        args = get_args(annotation)
+        elem_type = args[0] if args else Any
+        return unwrap_optional_scalar_converter(elem_type)
+    return None
+
+
+def resolve_header_wire_name(field_info: Any, param_name: str) -> str:
+    """Resolve the HTTP wire header name honoring explicit ``alias`` and ``convert_underscores``."""
+    alias = getattr(field_info, "alias", None)
+    if isinstance(alias, str) and alias:
+        return alias
+    convert_underscores = bool(getattr(field_info, "convert_underscores", True))
+    return param_name.replace("_", "-") if convert_underscores else param_name
+
+
+def resolve_cookie_wire_name(field_info: Any, param_name: str) -> str:
+    """Resolve the HTTP cookie key name honoring explicit ``alias``."""
+    alias = getattr(field_info, "alias", None)
+    if isinstance(alias, str) and alias:
+        return alias
+    return param_name
+
+
+def resolve_type_hints(target: Any) -> dict[str, Any]:
+    """Resolve type hints safely for functions, classes, callable instances, and ``__wrapped__`` chains."""
+    candidates: list[Any] = []
+    targets: list[Any] = [target]
+    if hasattr(target, "__wrapped__"):
+        unwrapped = inspect.unwrap(target)
+        if unwrapped is not target:
+            targets.append(unwrapped)
+
+    for obj in targets:
+        if inspect.isfunction(obj) or inspect.ismethod(obj) or inspect.isbuiltin(obj):
+            candidates.append(obj)
+        elif inspect.isclass(obj):
+            init_fn = getattr(obj, "__init__", None)
+            if callable(init_fn):
+                candidates.append(init_fn)
+        elif callable(obj):
+            candidates.append(type(obj).__call__)
+            candidates.append(obj)
+
+    for candidate in candidates:
+        try:
+            resolved = get_type_hints(candidate, include_extras=True)
+        except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
+            continue
+        if resolved:
+            return resolved
+    return {}
+
+
+def extract_oauth_scopes(dep: Any) -> tuple[str, ...]:
+    """Extract ordered, deduplicated OAuth scopes from ``parent_oauth_scopes`` and ``own_oauth_scopes``."""
+    if dep is None:
+        return ()
+    scopes: list[str] = []
+    for raw in (getattr(dep, "parent_oauth_scopes", None) or (), getattr(dep, "own_oauth_scopes", None) or ()):
+        for scope in raw:
+            if isinstance(scope, str) and scope not in scopes:
+                scopes.append(scope)
+    return tuple(scopes)
+
+
+def parse_cookie_header(raw_headers: Any) -> dict[str, str]:
+    """Parse ``Cookie`` header entries from ASGI headers using ``http.cookies.SimpleCookie``."""
+    cookie_parts: list[str] = []
+    for key, value in raw_headers or ():
+        key_bytes = key if isinstance(key, bytes) else str(key).encode("latin-1")
+        if key_bytes.lower() == b"cookie":
+            cookie_parts.append(value.decode("latin-1") if isinstance(value, bytes) else str(value))
+    if not cookie_parts:
+        return {}
+    jar: SimpleCookie = SimpleCookie()
+    for part in cookie_parts:
+        try:
+            jar.load(part)
+        except CookieError:
+            for chunk in part.split(";"):
+                if "=" in chunk:
+                    c_key, c_val = chunk.split("=", 1)
+                    stripped_key = c_key.strip()
+                    if stripped_key:
+                        jar[stripped_key] = c_val.strip()
+    return {k: morsel.value for k, morsel in jar.items()}
+
+
+def resolve_request_param_values(
+    *,
+    query_params: tuple[tuple[str, Callable[[str], Any], Any], ...],
+    list_query_params: tuple[ListQueryParamSpec, ...],
+    header_params: tuple[HeaderParamSpec, ...],
+    cookie_params: tuple[CookieParamSpec, ...],
+    query_map: dict[str, str],
+    query_multi_map: dict[str, list[str]],
+    raw_headers: Any,
+    cookie_map: dict[str, str] | None,
+    kwargs: dict[str, Any],
+    errors: list[dict[str, Any]],
+) -> dict[str, str] | None:
+    """Resolve scalar query, list query, header, and cookie parameters into ``kwargs``, recording 422 errors."""
+    for q_name, converter, default_val in query_params:
+        if q_name in query_map:
+            try:
+                kwargs[q_name] = converter(query_map[q_name])
+            except ValueError as exc:
+                errors.append(
+                    {
+                        "type": "value_error",
+                        "loc": ["query", q_name],
+                        "msg": str(exc),
+                        "input": query_map[q_name],
+                    }
+                )
+        elif default_val is not UNSET_DEFAULT:
+            kwargs[q_name] = default_val
+        else:
+            errors.append(
+                {
+                    "type": "missing",
+                    "loc": ["query", q_name],
+                    "msg": "Field required",
+                    "input": None,
+                }
+            )
+
+    for lq_spec in list_query_params:
+        raw_values = query_multi_map.get(lq_spec.name)
+        if raw_values:
+            converted_list: list[Any] = []
+            had_error = False
+            for idx, raw_item in enumerate(raw_values):
+                try:
+                    converted_list.append(lq_spec.converter(raw_item))
+                except ValueError as exc:
+                    had_error = True
+                    errors.append(
+                        {
+                            "type": "value_error",
+                            "loc": ["query", lq_spec.name, idx],
+                            "msg": str(exc),
+                            "input": raw_item,
+                        }
+                    )
+            if not had_error:
+                kwargs[lq_spec.name] = converted_list
+        elif lq_spec.default is not UNSET_DEFAULT:
+            kwargs[lq_spec.name] = list(lq_spec.default) if isinstance(lq_spec.default, list) else lq_spec.default
+        else:
+            errors.append(
+                {
+                    "type": "missing",
+                    "loc": ["query", lq_spec.name],
+                    "msg": "Field required",
+                    "input": None,
+                }
+            )
+
+    for h_spec in header_params:
+        if h_spec.is_list:
+            matched_headers: list[str] = []
+            for h_key, h_val in raw_headers or ():
+                key_bytes = h_key.lower() if isinstance(h_key, bytes) else str(h_key).lower().encode("latin-1")
+                if key_bytes == h_spec.lookup_name:
+                    matched_headers.append(h_val.decode("latin-1") if isinstance(h_val, bytes) else str(h_val))
+            if matched_headers:
+                converted_hdrs: list[Any] = []
+                had_hdr_error = False
+                for idx, raw_item in enumerate(matched_headers):
+                    try:
+                        converted_hdrs.append(h_spec.converter(raw_item))
+                    except ValueError as exc:
+                        had_hdr_error = True
+                        errors.append(
+                            {
+                                "type": "value_error",
+                                "loc": ["header", h_spec.wire_name, idx],
+                                "msg": str(exc),
+                                "input": raw_item,
+                            }
+                        )
+                if not had_hdr_error:
+                    kwargs[h_spec.name] = converted_hdrs
+            elif h_spec.default is not UNSET_DEFAULT:
+                kwargs[h_spec.name] = list(h_spec.default) if isinstance(h_spec.default, list) else h_spec.default
+            else:
+                errors.append(
+                    {
+                        "type": "missing",
+                        "loc": ["header", h_spec.wire_name],
+                        "msg": "Field required",
+                        "input": None,
+                    }
+                )
+        else:
+            found_header: str | None = None
+            for h_key, h_val in raw_headers or ():
+                key_bytes = h_key.lower() if isinstance(h_key, bytes) else str(h_key).lower().encode("latin-1")
+                if key_bytes == h_spec.lookup_name:
+                    found_header = h_val.decode("latin-1") if isinstance(h_val, bytes) else str(h_val)
+                    break
+            if found_header is not None:
+                try:
+                    kwargs[h_spec.name] = h_spec.converter(found_header)
+                except ValueError as exc:
+                    errors.append(
+                        {
+                            "type": "value_error",
+                            "loc": ["header", h_spec.wire_name],
+                            "msg": str(exc),
+                            "input": found_header,
+                        }
+                    )
+            elif h_spec.default is not UNSET_DEFAULT:
+                kwargs[h_spec.name] = h_spec.default
+            else:
+                errors.append(
+                    {
+                        "type": "missing",
+                        "loc": ["header", h_spec.wire_name],
+                        "msg": "Field required",
+                        "input": None,
+                    }
+                )
+
+    resolved_cookies = cookie_map
+    if cookie_params:
+        if resolved_cookies is None:
+            resolved_cookies = parse_cookie_header(raw_headers)
+        for c_spec in cookie_params:
+            if c_spec.wire_name in resolved_cookies:
+                raw_cookie = resolved_cookies[c_spec.wire_name]
+                try:
+                    kwargs[c_spec.name] = c_spec.converter(raw_cookie)
+                except ValueError as exc:
+                    errors.append(
+                        {
+                            "type": "value_error",
+                            "loc": ["cookie", c_spec.wire_name],
+                            "msg": str(exc),
+                            "input": raw_cookie,
+                        }
+                    )
+            elif c_spec.default is not UNSET_DEFAULT:
+                kwargs[c_spec.name] = c_spec.default
+            else:
+                errors.append(
+                    {
+                        "type": "missing",
+                        "loc": ["cookie", c_spec.wire_name],
+                        "msg": "Field required",
+                        "input": None,
+                    }
+                )
+
+    return resolved_cookies
+
+
 def inspect_field_info_constraints(field_info: Any, param_name: str, *, is_body: bool = False) -> tuple[bool, Any]:
     """Check whether ``field_info`` is fastpath-safe and return ``(is_supported, unwrapped_default)``."""
     cls_name = type(field_info).__name__
@@ -185,11 +551,16 @@ def inspect_field_info_constraints(field_info: Any, param_name: str, *, is_body:
             return False, UNSET_DEFAULT
     if getattr(field_info, "metadata", None):
         return False, UNSET_DEFAULT
+    allow_alias = cls_name in {"Header", "Cookie"}
     alias = getattr(field_info, "alias", None)
-    if alias is not None and alias != param_name:
+    if not allow_alias and alias is not None and alias != param_name:
         return False, UNSET_DEFAULT
     validation_alias = getattr(field_info, "validation_alias", None)
-    if validation_alias is not None and validation_alias != param_name:
+    if (
+        validation_alias is not None
+        and validation_alias != param_name
+        and (not allow_alias or validation_alias != alias)
+    ):
         return False, UNSET_DEFAULT
     if getattr(field_info, "default_factory", None) is not None:
         return False, UNSET_DEFAULT
@@ -199,24 +570,37 @@ def inspect_field_info_constraints(field_info: Any, param_name: str, *, is_body:
     return True, raw_default
 
 
-def inspect_annotated_metadata(annotation: Any, param_name: str, *, is_body: bool = False) -> tuple[bool, Any]:
-    """Validate ``Annotated[T, ...]`` metadata descriptors and return ``(is_supported, base_type)``."""
+def extract_annotated_param_descriptor(
+    annotation: Any,
+    param_name: str,
+    *,
+    is_body: bool = False,
+) -> tuple[bool, Any, Any]:
+    """Validate ``Annotated[T, ...]`` metadata descriptors and return ``(is_supported, base_type, field_info)``."""
     if get_origin(annotation) is not Annotated:
-        return True, annotation
+        return True, annotation, None
     args = get_args(annotation)
     if not args:
-        return False, annotation
+        return False, annotation, None
     base_type = args[0]
+    found_field_info: Any = None
     for meta in args[1:]:
         if getattr(meta, "dependency", None) is not None:
-            return False, base_type
+            return False, base_type, found_field_info
         if is_field_info_descriptor(meta):
             supported, _ = inspect_field_info_constraints(meta, param_name, is_body=is_body)
-            if not supported:
-                return False, base_type
+            if not supported or found_field_info is not None:
+                return False, base_type, found_field_info
+            found_field_info = meta
         else:
-            return False, base_type
-    return True, base_type
+            return False, base_type, found_field_info
+    return True, base_type, found_field_info
+
+
+def inspect_annotated_metadata(annotation: Any, param_name: str, *, is_body: bool = False) -> tuple[bool, Any]:
+    """Validate ``Annotated[T, ...]`` metadata descriptors and return ``(is_supported, base_type)``."""
+    supported, base_type, _ = extract_annotated_param_descriptor(annotation, param_name, is_body=is_body)
+    return supported, base_type
 
 
 def plan_needs_exit_stack(
@@ -259,12 +643,16 @@ def compile_dependant_plan(dependant: Any, *, path_param_names: set[str] | None 
         if not callable(call):
             return None
 
+        security_scopes = extract_oauth_scopes(dep)
         raw_key = getattr(dep, "cache_key", None)
-        base_key: tuple[Any, tuple[str, ...]] = (
-            (raw_key[0], raw_key[1] if isinstance(raw_key[1], tuple) else ())
-            if (isinstance(raw_key, tuple) and len(raw_key) == 2)
-            else (call, ())
-        )
+        if isinstance(raw_key, tuple) and len(raw_key) == 2:
+            base_key: tuple[Any, tuple[str, ...]] = (
+                raw_key[0],
+                raw_key[1] if isinstance(raw_key[1], tuple) else (),
+            )
+        else:
+            scope_key = tuple(sorted(set(security_scopes))) if security_scopes else ()
+            base_key = (call, scope_key)
         use_cache = bool(getattr(dep, "use_cache", True))
 
         sub_params: list[tuple[str, tuple[Any, tuple[str, ...]]]] = []
@@ -291,49 +679,118 @@ def compile_dependant_plan(dependant: Any, *, path_param_names: set[str] | None 
         is_async = is_async_gen or is_coroutine_callable(call)
 
         req_param = getattr(dep, "request_param_name", None)
+        if not isinstance(req_param, str):
+            http_conn_param = getattr(dep, "http_connection_param_name", None)
+            if isinstance(http_conn_param, str):
+                req_param = http_conn_param
+        sec_scopes_param = getattr(dep, "security_scopes_param_name", None)
+        if not isinstance(sec_scopes_param, str):
+            sec_scopes_param = None
+
         dep_path_params: list[str] = []
         dep_query_params: list[tuple[str, Callable[[str], Any], Any]] = []
+        dep_list_query_params: list[ListQueryParamSpec] = []
+        dep_header_params: list[HeaderParamSpec] = []
+        dep_cookie_params: list[CookieParamSpec] = []
+        dep_query_names = {
+            getattr(qp, "name", None) for qp in (getattr(dep, "query_params", None) or ()) if getattr(qp, "name", None)
+        }
         sub_name_set = {name for name, _ in sub_params}
 
         try:
             sig = inspect.signature(call)
-            try:
-                hints = get_type_hints(call, include_extras=True)
-            except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
-                hints = {}
+            hints = resolve_type_hints(call)
             for p_name, param in sig.parameters.items():
                 if p_name in sub_name_set or p_name == req_param:
+                    continue
+                if sec_scopes_param is not None and p_name == sec_scopes_param:
                     continue
                 ann = hints.get(p_name, param.annotation)
                 if is_upload_file_annotation(ann):
                     has_unsupported = True
                     continue
-                if p_name == "request" or getattr(ann, "__name__", "") == "Request":
+                ann_name = getattr(ann, "__name__", "")
+                if sec_scopes_param is None and ann_name == "SecurityScopes":
+                    sec_scopes_param = p_name
+                    continue
+                if p_name == "request" or ann_name in {"Request", "HTTPConnection"}:
                     req_param = p_name
                     continue
-                meta_ok, base_ann = inspect_annotated_metadata(ann, p_name)
+                meta_ok, base_ann, annotated_fi = extract_annotated_param_descriptor(ann, p_name)
                 if not meta_ok:
                     has_unsupported = True
                     continue
                 default_obj = param.default
+                descriptor = default_obj if is_field_info_descriptor(default_obj) else annotated_fi
                 if is_field_info_descriptor(default_obj):
                     fi_ok, default_val = inspect_field_info_constraints(default_obj, p_name)
                     if not fi_ok:
                         has_unsupported = True
                         continue
+                elif annotated_fi is not None:
+                    fi_ok, fi_default = inspect_field_info_constraints(annotated_fi, p_name)
+                    if not fi_ok:
+                        has_unsupported = True
+                        continue
+                    default_val = fi_default if is_undefined_default(default_obj) else default_obj
                 elif is_undefined_default(default_obj):
                     default_val = UNSET_DEFAULT
                 else:
                     default_val = default_obj
 
-                if p_name in known_path_params:
+                descriptor_kind = type(descriptor).__name__ if descriptor is not None else None
+                if descriptor_kind == "Header":
+                    scalar_conv = unwrap_optional_scalar_converter(base_ann)
+                    if scalar_conv is not None:
+                        hdr_conv = scalar_conv
+                        hdr_is_list = False
+                    else:
+                        list_conv = unwrap_list_query_converter(base_ann)
+                        if list_conv is None:
+                            has_unsupported = True
+                            continue
+                        hdr_conv = list_conv
+                        hdr_is_list = True
+                    wire_name = resolve_header_wire_name(descriptor, p_name)
+                    dep_header_params.append(
+                        HeaderParamSpec(
+                            name=p_name,
+                            wire_name=wire_name,
+                            lookup_name=wire_name.lower().encode("latin-1"),
+                            converter=hdr_conv,
+                            default=default_val,
+                            is_list=hdr_is_list,
+                        )
+                    )
+                elif descriptor_kind == "Cookie":
+                    cookie_conv = unwrap_optional_scalar_converter(base_ann)
+                    if cookie_conv is None:
+                        has_unsupported = True
+                        continue
+                    wire_name = resolve_cookie_wire_name(descriptor, p_name)
+                    dep_cookie_params.append(
+                        CookieParamSpec(
+                            name=p_name,
+                            wire_name=wire_name,
+                            converter=cookie_conv,
+                            default=default_val,
+                        )
+                    )
+                elif p_name in known_path_params:
                     dep_path_params.append(p_name)
                 elif param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
                     converter = unwrap_optional_scalar_converter(base_ann)
-                    if converter is None:
-                        has_unsupported = True
-                        continue
-                    dep_query_params.append((p_name, converter, default_val))
+                    if converter is not None:
+                        dep_query_params.append((p_name, converter, default_val))
+                    else:
+                        list_conv = unwrap_list_query_converter(base_ann)
+                        if list_conv is not None and (descriptor_kind == "Query" or p_name in dep_query_names):
+                            dep_list_query_params.append(
+                                ListQueryParamSpec(name=p_name, converter=list_conv, default=default_val)
+                            )
+                        else:
+                            has_unsupported = True
+                            continue
         except (TypeError, ValueError):
             pass
 
@@ -349,6 +806,11 @@ def compile_dependant_plan(dependant: Any, *, path_param_names: set[str] | None 
             request_param_name=req_param if isinstance(req_param, str) else None,
             path_param_names=tuple(dep_path_params),
             query_param_names=tuple(dep_query_params),
+            header_params=tuple(dep_header_params),
+            cookie_params=tuple(dep_cookie_params),
+            list_query_params=tuple(dep_list_query_params),
+            security_scopes=security_scopes,
+            security_scopes_param_name=sec_scopes_param,
         )
         ordered_nodes.append(node)
         if use_cache:
@@ -369,6 +831,7 @@ def compile_dependant_plan(dependant: Any, *, path_param_names: set[str] | None 
         has_security_requirements=has_security,
         needs_request=any(n.request_param_name is not None for n in ordered_nodes),
         has_unsupported_params=has_unsupported,
+        needs_multi_query=any(bool(n.list_query_params) for n in ordered_nodes),
     )
 
 
@@ -378,6 +841,8 @@ async def execute_dependant_plan(
     request: Any,
     path_params: dict[str, Any],
     query_params: dict[str, str],
+    query_multi_params: dict[str, list[str]] | None = None,
+    raw_headers: Any = None,
     dependency_overrides: dict[Callable[..., Any], Callable[..., Any]] | None = None,
     exit_stack: contextlib.AsyncExitStack | None = None,
     sync_to_thread: bool = True,
@@ -388,6 +853,18 @@ async def execute_dependant_plan(
 
     cache: dict[tuple[Any, tuple[str, ...]], Any] = {}
     overrides = dependency_overrides or {}
+    resolved_headers = raw_headers
+    if resolved_headers is None and request is not None:
+        req_headers = getattr(request, "headers", None)
+        resolved_headers = getattr(req_headers, "raw", None)
+        if resolved_headers is None:
+            req_scope = getattr(request, "scope", None)
+            if req_scope is not None and (isinstance(req_scope, dict) or hasattr(req_scope, "get")):
+                resolved_headers = req_scope.get("headers", ())
+    resolved_multi_query = (
+        query_multi_params if query_multi_params is not None else {k: [v] for k, v in query_params.items()}
+    )
+    cookie_map: dict[str, str] | None = None
 
     for node in plan.nodes:
         if node.use_cache and node.cache_key in cache:
@@ -397,37 +874,26 @@ async def execute_dependant_plan(
         kwargs: dict[str, Any] = {}
         if node.request_param_name is not None:
             kwargs[node.request_param_name] = request
+        if node.security_scopes_param_name is not None:
+            kwargs[node.security_scopes_param_name] = get_security_scopes_cls()(scopes=list(node.security_scopes))
         for p_name in node.path_param_names:
             if p_name in path_params:
                 kwargs[p_name] = path_params[p_name]
-        for q_name, converter, default_val in node.query_param_names:
-            if q_name in query_params:
-                try:
-                    kwargs[q_name] = converter(query_params[q_name])
-                except ValueError as exc:
-                    raise RequestParamValidationError(
-                        [
-                            {
-                                "type": "value_error",
-                                "loc": ["query", q_name],
-                                "msg": str(exc),
-                                "input": query_params[q_name],
-                            }
-                        ]
-                    ) from exc
-            elif default_val is not UNSET_DEFAULT:
-                kwargs[q_name] = default_val
-            else:
-                raise RequestParamValidationError(
-                    [
-                        {
-                            "type": "missing",
-                            "loc": ["query", q_name],
-                            "msg": "Field required",
-                            "input": None,
-                        }
-                    ]
-                )
+        node_errors: list[dict[str, Any]] = []
+        cookie_map = resolve_request_param_values(
+            query_params=node.query_param_names,
+            list_query_params=node.list_query_params,
+            header_params=node.header_params,
+            cookie_params=node.cookie_params,
+            query_map=query_params,
+            query_multi_map=resolved_multi_query,
+            raw_headers=resolved_headers,
+            cookie_map=cookie_map,
+            kwargs=kwargs,
+            errors=node_errors,
+        )
+        if node_errors:
+            raise RequestParamValidationError(node_errors)
         for sub_name, sub_key in node.sub_param_names:
             kwargs[sub_name] = cache[sub_key]
 
@@ -471,7 +937,14 @@ async def execute_dependant_plan(
     return {param_name: cache[cache_key] for param_name, cache_key in plan.root_dep_params}
 
 
-def _field_param_is_unsupported(field: Any, *, is_body: bool = False, is_path: bool = False) -> bool:
+def _field_param_is_unsupported(
+    field: Any,
+    *,
+    is_body: bool = False,
+    is_path: bool = False,
+    is_header: bool = False,
+    is_cookie: bool = False,
+) -> bool:
     name = str(getattr(field, "name", "") or "")
     fi = getattr(field, "field_info", None)
     if fi is not None:
@@ -484,21 +957,22 @@ def _field_param_is_unsupported(field: Any, *, is_body: bool = False, is_path: b
     if is_upload_file_annotation(ann):
         return True
     if not is_body and not is_path and ann is not None:
-        if is_collection_annotation(ann):
-            return True
-        if unwrap_optional_scalar_converter(ann) is None:
+        if is_cookie:
+            if unwrap_optional_scalar_converter(ann) is None:
+                return True
+        elif is_header:
+            if unwrap_optional_scalar_converter(ann) is None and unwrap_list_query_converter(ann) is None:
+                return True
+        elif unwrap_optional_scalar_converter(ann) is None and unwrap_list_query_converter(ann) is None:
             return True
     return False
 
 
 def _dependant_has_unsupported_params(dep: Any) -> bool:
     if (
-        getattr(dep, "header_params", None)
-        or getattr(dep, "cookie_params", None)
-        or getattr(dep, "response_param_name", None)
+        getattr(dep, "response_param_name", None)
         or getattr(dep, "background_tasks_param_name", None)
         or getattr(dep, "websocket_param_name", None)
-        or getattr(dep, "http_connection_param_name", None)
     ):
         return True
     body_params = getattr(dep, "body_params", None) or ()
@@ -510,6 +984,12 @@ def _dependant_has_unsupported_params(dep: Any) -> bool:
     for qp in getattr(dep, "query_params", None) or ():
         if _field_param_is_unsupported(qp):
             return True
+    for hp in getattr(dep, "header_params", None) or ():
+        if _field_param_is_unsupported(hp, is_header=True):
+            return True
+    for cp in getattr(dep, "cookie_params", None) or ():
+        if _field_param_is_unsupported(cp, is_cookie=True):
+            return True
     return any(_field_param_is_unsupported(pp, is_path=True) for pp in getattr(dep, "path_params", None) or ())
 
 
@@ -520,6 +1000,22 @@ def _dependant_has_security(dep: Any) -> bool:
         or getattr(dep, "parent_oauth_scopes", None)
         or getattr(dep, "security_scopes_param_name", None)
     )
+
+
+def get_security_scopes_cls() -> Any:
+    """Resolve and cache ``fastapi.security.SecurityScopes`` via ``ensure_module``."""
+    global _CACHED_SECURITY_SCOPES_CLS
+    cached = _CACHED_SECURITY_SCOPES_CLS
+    if cached is not None:
+        return cached
+    with _SECURITY_SCOPES_CLS_LOCK:
+        cached = _CACHED_SECURITY_SCOPES_CLS
+        if cached is not None:
+            return cached
+        security_mod = ensure_module("fastapi.security", package="fastapi")
+        resolved = security_mod.SecurityScopes
+        _CACHED_SECURITY_SCOPES_CLS = resolved
+        return resolved
 
 
 def _resolve_sync_to_thread(target_call: Callable[..., Any], default: bool) -> bool:
