@@ -6,7 +6,7 @@ title: "Add Db2/Sybase/Databricks Alembic impls and drop legacy test skip guards
 description: "Add DB2AlembicImpl, SybaseAlembicImpl, and DatabricksAlembicImpl to alembic/impl.py and alembic/__init__.py, and remove _HAS_DUCKDB_ENGINE and _HAS_SQLALCHEMY_GCP skip guards from test_alembic.py."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -31,7 +31,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca1af8b78
 sources:
   - id: sa-alembic-impl
     resource: "repo:src/py/vertebra/extensions/sqlalchemy/alembic/impl.py::DuckDBAlembicImpl"
@@ -48,6 +48,8 @@ tags:
   - db2
   - sybase
   - databricks
+completed_at: 2026-12-17T20:53:15Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

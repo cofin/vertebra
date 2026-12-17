@@ -6,7 +6,7 @@ title: "Complete IBM Db2 reflection, Sync/Async dialects, and opt-in live test (
 description: "Implement _DB2DialectMixin, SyncDB2Dialect, AsyncDB2Dialect, SYSCAT.* reflection, isolation levels, disconnect checks, and protocol/live tests in test_db2_dialect.py."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca1af8b78
 sources:
   - id: sa-base
     resource: "repo:src/py/vertebra/extensions/sqlalchemy/dialects/_base.py::_CommonDialectMixin"
@@ -39,6 +39,8 @@ tags:
   - db2
   - reflection
   - issue-408
+completed_at: 2026-12-17T20:24:42Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -93,3 +95,6 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - `ch04:t12` adds `"db2"` connect args and `"db2s"` alias to `db/dbapi/_sync.py`, and `ch04:t13`/`t16` register `db2.{vertebra,vtb,vertebra_async,vtb_async}`.
+- `test_db2_dialect.py` uses a local `register_db2_dialects` fixture (`monkeypatch.setitem(registry.impls, ...)`) so `create_engine("db2+vtb://...")` and `create_async_engine("db2+vtb_async://...")` run cleanly before `ch04:t13`/`t16` land.
+- `test_db2_live_server_roundtrip` (`VERTEBRA_LIVE_DB2=1`) was skipped offline because no live IBM Db2 server was running in this sandbox (`Refs #408`).
+- Full repo `make lint` was not run because other parallel chapter tasks (`ch04:t02`, `ch04:t08`) are actively modifying sibling files in the shared worktree; targeted `ruff check`, `ruff format --check`, `mypy`, `pyright`, and `pytest` passed on `db2.py` and `test_db2_dialect.py`.

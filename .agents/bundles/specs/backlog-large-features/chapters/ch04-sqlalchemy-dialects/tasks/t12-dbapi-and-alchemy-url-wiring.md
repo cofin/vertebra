@@ -6,7 +6,7 @@ title: "Add Db2/Sybase DB-API connect_args, scheme aliases, and Alchemy URL norm
 description: "Register db2 and sybase connect_args allowlists and db2s/sybases aliases in db/dbapi/_sync.py, add db2/sybase/databricks to _NORMALIZABLE_ENGINES in alchemy/config.py, and add unit tests."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -30,7 +30,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca1af8b78
 sources:
   - id: dbapi-sync
     resource: "repo:src/py/vertebra/db/dbapi/_sync.py::_SUPPORTED_CONNECT_ARGS_BY_DIALECT"
@@ -44,6 +44,8 @@ tags:
   - db2
   - sybase
   - databricks
+completed_at: 2026-12-17T20:37:10Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

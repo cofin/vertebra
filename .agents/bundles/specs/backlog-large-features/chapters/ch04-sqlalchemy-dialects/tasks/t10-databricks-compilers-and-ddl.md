@@ -6,7 +6,7 @@ title: "Implement Databricks preparer, type/SQL/DDL compilers, and execution con
 description: "Create dialects/databricks.py with DatabricksIdentifierPreparer, DatabricksTypeCompiler, DatabricksCompiler, DatabricksDDLCompiler, and DatabricksExecutionContext plus compilation tests."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -25,7 +25,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca1af8b78
 sources:
   - id: sa-base
     resource: "repo:src/py/vertebra/extensions/sqlalchemy/dialects/_base.py::SyncExecutionContext"
@@ -41,6 +41,8 @@ tags:
   - databricks
   - compiler
   - issue-412
+completed_at: 2026-12-17T20:34:37Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

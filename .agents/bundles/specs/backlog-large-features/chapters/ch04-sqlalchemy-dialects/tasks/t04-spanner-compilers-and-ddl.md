@@ -6,7 +6,7 @@ title: "Implement Spanner GoogleSQL preparer, type/SQL/DDL compilers, and execut
 description: "Add self-contained SpannerIdentifierPreparer, SpannerTypeCompiler, SpannerSQLCompiler, SpannerDDLCompiler, and SpannerExecutionContext in dialects/spanner.py with GoogleSQL compilation tests."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca1af8b78
 sources:
   - id: sa-spanner
     resource: "repo:src/py/vertebra/extensions/sqlalchemy/dialects/spanner.py::SyncSpannerDialect"
@@ -43,6 +43,8 @@ tags:
   - spanner
   - compiler
   - issue-405
+completed_at: 2026-12-17T20:53:15Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

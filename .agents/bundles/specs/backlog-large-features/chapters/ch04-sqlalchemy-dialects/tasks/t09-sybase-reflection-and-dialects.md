@@ -6,7 +6,7 @@ title: "Complete SAP ASE / Sybase reflection, Sync/Async dialects, and opt-in li
 description: "Implement _SybaseDialectMixin, SyncSybaseDialect, AsyncSybaseDialect, ASE catalog reflection, isolation levels, TDS disconnect checks, and protocol/live tests in test_sybase_dialect.py."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca1af8b78
 sources:
   - id: sa-base
     resource: "repo:src/py/vertebra/extensions/sqlalchemy/dialects/_base.py::_CommonDialectMixin"
@@ -39,6 +39,8 @@ tags:
   - sybase
   - reflection
   - issue-410
+completed_at: 2026-12-17T20:32:27Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -92,3 +94,5 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - `ch04:t12` adds `"sybase"` connect args and `"sybases"` alias to `db/dbapi/_sync.py`, and `ch04:t13`/`t16` register `sybase.{vertebra,vtb,vertebra_async,vtb_async}`.
+- `test_sybase_live_server_roundtrip` (`VERTEBRA_LIVE_SYBASE=1`) is skipped in offline runs; all 101 offline unit and protocol-fake tests pass (`ruff`, `mypy`, `pyright` clean).
+- Temporary `registry.impls` registration fixture in `test_sybase_dialect.py` exercises `create_engine`/`create_async_engine` before `ch04:t13`/`ch04:t16` wire package entry points.

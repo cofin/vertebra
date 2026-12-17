@@ -6,7 +6,7 @@ title: "Complete Spanner reflection, dialect classes, and opt-in live test (#405
 description: "Switch SyncSpannerDialect and AsyncSpannerDialect onto DefaultDialect, implement INFORMATION_SCHEMA reflection, remove google.cloud.sqlalchemy_spanner and _HAS_SQLALCHEMY_GCP guards in test_gcp_dialects.py, and add opt-in live test."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -27,7 +27,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca1af8b78
 sources:
   - id: sa-spanner
     resource: "repo:src/py/vertebra/extensions/sqlalchemy/dialects/spanner.py::SyncSpannerDialect"
@@ -43,6 +43,8 @@ tags:
   - spanner
   - reflection
   - issue-405
+completed_at: 2026-12-17T20:53:15Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

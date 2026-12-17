@@ -21,7 +21,7 @@ parent_prd: null
 plan_revision: 2
 plan_commit: "64b3c27"
 state_revision: 1
-last_reviewed_commit: deeff846a
+last_reviewed_commit: ca1af8b78
 created_at: "2026-12-16T01:10:36Z"
 tags:
   - shm
