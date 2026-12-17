@@ -6,7 +6,7 @@ parent_prd: null
 title: "Backlog Large Features Stacked PR Suite"
 description: "Implement 23 open large-feature issues (#396-#398, #400-#419) as a 7-PR stacked sequence built atop backlog-fixes, covering native bundler import resolution, WASI 0.2 linking, Windows SHM transport, TTL-aware SHM cache eviction, opt-in pgoutput v2, adapter-owned change streams, per-lease pinned broker transactions, self-contained SQLAlchemy dialects, Django backends, SQLSpec adapters, and opt-in live cloud and multi-engine tests."
 status: draft
-state: planned
+state: active
 has_chapters: true
 chapters:
   - ch01-bundler-and-wasi
@@ -16,8 +16,8 @@ chapters:
   - ch05-django-backends
   - ch06-sqlspec-adapters
   - ch07-live-cloud-and-db-tests
-current_chapter: ch01-bundler-and-wasi
-current_task: ch01:t01
+current_chapter: ch02-shm-and-windows-ipc
+current_task: ch02:t01
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
@@ -214,7 +214,7 @@ Checklist status: `[0/4 document groups planned]`
 
 ### Chapters
 
-- [ ] `ch01-bundler-and-wasi` — Native Bundler Import Resolution and WASI 0.2 Linking (`#397`, `#398`)
+- [x] [b606452] `ch01-bundler-and-wasi` — Native Bundler Import Resolution and WASI 0.2 Linking (`#397`, `#398`)
 - [ ] `ch02-shm-and-windows-ipc` — Windows SHM Transport and TTL-Aware SHM Cache Eviction (`#418`, `#419`)
 - [ ] `ch03-broker-and-change-streams` — Postgres pgoutput v2, Change Streams, and Broker Capsules (`#400`, `#416`, `#417`)
 - [ ] `ch04-sqlalchemy-dialects` — SQLAlchemy Dialects for DuckDB, BigQuery, Spanner, Db2, Sybase, and Databricks (`#401`, `#403`, `#405`, `#408`, `#410`, `#412`)

@@ -6,7 +6,7 @@ title: "Issue #397 (part 1): Add ModuleResolver and ModuleGraph"
 description: "Implement relative, tsconfig.json paths/baseUrl, explicit alias, external pass-through, and node_modules ESM/CJS resolution with Oxc import scanning in resolver.rs."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -24,7 +24,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b606452c4
 sources:
   - id: bundler-lib
     resource: "repo:src/rs/vertebra-bundler/src/lib.rs::_bundler"
@@ -36,6 +36,8 @@ tags:
   - bundler
   - resolver
   - rust
+completed_at: 2026-12-17T15:02:17Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -87,9 +89,9 @@ Implement the module resolution and graph discovery layer for GitHub issue `#397
 
 ## Acceptance Criteria
 
-- [ ] `ModuleResolver` resolves relative, `tsconfig.json` path-alias, explicit alias, `external` pass-through, and `node_modules` ESM/CJS specifiers and extracts `ModuleGraph` nodes via `oxc_parser`.
-- [ ] `.jsx` files classify as `ModuleFormat::Esm` and inline type-only import/export specifiers are skipped without creating runtime edges.
-- [ ] `cargo clippy -p vertebra-bundler --all-targets -- -D warnings` and `resolver::tests` pass with zero errors or warnings.
+- [x] `ModuleResolver` resolves relative, `tsconfig.json` path-alias, explicit alias, `external` pass-through, and `node_modules` ESM/CJS specifiers and extracts `ModuleGraph` nodes via `oxc_parser`.
+- [x] `.jsx` files classify as `ModuleFormat::Esm` and inline type-only import/export specifiers are skipped without creating runtime edges.
+- [x] `cargo clippy -p vertebra-bundler --all-targets -- -D warnings` and `resolver::tests` pass with zero errors or warnings.
 
 ## Notes & Discoveries
 

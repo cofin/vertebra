@@ -6,7 +6,7 @@ title: "Issue #397 (part 2): Extend BundleConfig, link multi-file graphs, merge 
 description: "Add oxc_sourcemap to Cargo.toml, extend BundleConfig with project_root/aliases/external/manifest, build the ESM/CJS module-closure linker and ConcatSourceMapBuilder merger in linker.rs, and wire multi-file bundling and manifest.json output in bundler.rs."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -36,7 +36,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: b606452c4
 sources:
   - id: bundler-rs
     resource: "repo:src/rs/vertebra-bundler/src/bundler.rs::Bundler::build_internal"
@@ -57,6 +57,8 @@ tags:
   - bundler
   - sourcemap
   - rust
+completed_at: 2026-12-17T15:13:02Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -130,12 +132,14 @@ Add `oxc_sourcemap = "9.0"` to `src/rs/vertebra-bundler/Cargo.toml`, add optiona
 
 ## Acceptance Criteria
 
-- [ ] `BundleConfig` exposes `project_root`, `aliases`, `external`, and `manifest` with updated Rust test calls across `config.rs` and `bundler.rs`.
-- [ ] `Bundler.build` resolves and bundles multi-file ES/CJS/JSON import graphs, `tsconfig.json` aliases, `external` pass-throughs, and `node_modules` packages into one runnable output per entry.
-- [ ] Combined `.js.map` files map generated positions back to all original source files via `oxc_sourcemap::ConcatSourceMapBuilder` under both `minify: false` and `minify: true`.
-- [ ] `config.manifest = true` writes an `AssetManifest`-compatible `manifest.json` with `file`, `src`, `isEntry`, `target`, and `integrity`.
-- [ ] Missing modules fail loudly without partial writes, and all `vertebra-bundler` Rust tests + `make dev-ext EXT=bundler` pass with zero warnings.
+- [x] `BundleConfig` exposes `project_root`, `aliases`, `external`, and `manifest` with updated Rust test calls across `config.rs` and `bundler.rs`.
+- [x] `Bundler.build` resolves and bundles multi-file ES/CJS/JSON import graphs, `tsconfig.json` aliases, `external` pass-throughs, and `node_modules` packages into one runnable output per entry.
+- [x] Combined `.js.map` files map generated positions back to all original source files via `oxc_sourcemap::ConcatSourceMapBuilder` under both `minify: false` and `minify: true`.
+- [x] `config.manifest = true` writes an `AssetManifest`-compatible `manifest.json` with `file`, `src`, `isEntry`, `target`, and `integrity`.
+- [x] Missing modules fail loudly without partial writes, and all `vertebra-bundler` Rust tests + `make dev-ext EXT=bundler` pass with zero warnings.
 
 ## Notes & Discoveries
 
-`oxc_sourcemap = "9.0"` matches `oxc_codegen = "0.155"` in `src/rs/Cargo.lock`, and `rquickjs = "0.14"` is already a `[dependencies]` entry in `src/rs/vertebra-bundler/Cargo.toml` for evaluating linked bundle output directly inside Rust unit tests.
+- `oxc_sourcemap = "9.0"` matches `oxc_codegen = "0.155"` in `src/rs/Cargo.lock`, and `rquickjs = "0.14"` is already a `[dependencies]` entry in `src/rs/vertebra-bundler/Cargo.toml` for evaluating linked bundle output directly inside Rust unit tests.
+- `src/py/vertebra/_bundler.pyi` is intentionally left untouched (owned by `ch01:t03`), so full `make lint` stubtest for `_bundler.BundleConfig` awaits `ch01:t03`.
+- In sandboxed/proxied shells, `cargo test -p vertebra-bundler` requires `NO_PROXY=127.0.0.1,localhost` for `npm::tests` loopback registry checks, and `make dev-ext EXT=bundler` requires `UV_CACHE_DIR=/tmp/uv-cache` when `$HOME/.cache` is read-only.
