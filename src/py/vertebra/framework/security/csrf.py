@@ -1,6 +1,7 @@
 """Signed double-submit CSRF token issuance and verification middleware."""
 
 import hmac
+import math
 import secrets
 import time
 from typing import TYPE_CHECKING, Final
@@ -16,9 +17,9 @@ __all__ = ("CsrfMiddleware",)
 class CsrfMiddleware:
     """Issues and validates signed double-submit CSRF tokens on unsafe HTTP methods.
 
-    A token is ``<nonce>.<issued_at>.<signature>``, where ``issued_at`` is the
-    epoch-second timestamp and the signature is the hex HMAC-SHA256 of
-    ``<nonce>.<issued_at>`` (plus optional session binding) under
+    A token is ``<nonce>.<issued_at_ms>.<signature>``, where ``issued_at_ms`` is the
+    epoch-millisecond timestamp and the signature is the hex HMAC-SHA256 of
+    ``<nonce>.<issued_at_ms>`` (plus optional session binding) under
     ``CsrfConfig.secret``. Legacy ``<nonce>.<signature>`` tokens remain accepted
     when ``CsrfConfig.ttl_seconds`` is ``None``.
     """
@@ -40,10 +41,10 @@ class CsrfMiddleware:
         return self._config
 
     def generate_token(self, *, binding: str | None = None) -> str:
-        """Generate a signed URL-safe CSRF token embedding the current epoch-second timestamp."""
+        """Generate a signed URL-safe CSRF token embedding the current epoch-millisecond timestamp."""
         nonce = secrets.token_urlsafe(32)
-        issued_at = int(self._clock())
-        payload = f"{nonce}.{issued_at}"
+        issued_at_ms = int(self._clock() * 1000)
+        payload = f"{nonce}.{issued_at_ms}"
         return f"{payload}.{self._sign(payload, binding=binding)}"
 
     def build_cookie_header(self, token: str) -> str:
@@ -51,7 +52,7 @@ class CsrfMiddleware:
         cfg = self._config
         parts: list[str] = [f"{cfg.cookie_name}={token}", f"Path={cfg.path}"]
         if cfg.ttl_seconds is not None:
-            parts.append(f"Max-Age={int(cfg.ttl_seconds)}")
+            parts.append(f"Max-Age={max(1, math.ceil(cfg.ttl_seconds))}")
         if cfg.domain is not None:
             parts.append(f"Domain={cfg.domain}")
         if cfg.secure:
@@ -95,8 +96,8 @@ class CsrfMiddleware:
             return True
         if not (ts_str.isascii() and ts_str.isdigit()):
             return False
-        issued_at = int(ts_str)
-        age = self._clock() - issued_at
+        issued_at_ms = int(ts_str)
+        age = (self._clock() * 1000 - issued_at_ms) / 1000.0
         return 0 <= age <= self._config.ttl_seconds
 
     def verify_request(

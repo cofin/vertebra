@@ -212,7 +212,7 @@ fn normalize_typed_segment(segment: &str) -> Result<Option<String>, PathSyntaxEr
 
         if let Some(param_type) = parts.next() {
             let param_type = param_type.trim();
-            if param_type == "path" {
+            if param_type.eq_ignore_ascii_case("path") {
                 return Ok(Some(format!("{{*{name}}}")));
             }
             if !is_valid_param_type(param_type) {
@@ -599,10 +599,10 @@ fn compile_mount(
                 Some("bool") => MountParamType::Bool,
                 Some("uuid") => MountParamType::Uuid,
                 Some("decimal" | "date" | "datetime" | "time" | "timedelta") => MountParamType::Str,
-                Some("path") => {
+                Some(p) if p.eq_ignore_ascii_case("path") => {
                     return Err(PathSyntaxError::InvalidParamType {
                         segment: raw_seg.to_owned(),
-                        param_type: "path".to_owned(),
+                        param_type: p.to_owned(),
                     });
                 }
                 Some(other) if is_valid_param_type(other) => MountParamType::Str,
@@ -1227,6 +1227,14 @@ mod tests {
             "/static/{*path}"
         );
         assert_eq!(
+            normalize_typed_path("/static/{rest:PATH}").unwrap(),
+            "/static/{*rest}"
+        );
+        assert_eq!(
+            normalize_typed_path("/static/{rest:Path}").unwrap(),
+            "/static/{*rest}"
+        );
+        assert_eq!(
             normalize_typed_path("/simple/path").unwrap(),
             "/simple/path"
         );
@@ -1508,6 +1516,8 @@ mod tests {
             "/tenants/{id:bad type}",
             "/tenants/{id:bad!type}",
             "/tenants/{rest:path}",
+            "/tenants/{rest:PATH}",
+            "/tenants/{rest:Path}",
             "/tenants/{*rest}",
             "/tenants/pre{id}",
         ] {
@@ -1517,6 +1527,13 @@ mod tests {
                 "expected error for mount prefix {bad:?}"
             );
         }
+        assert_eq!(
+            compile_mount("/tenants/{rest:PATH}", 0, 0).unwrap_err(),
+            PathSyntaxError::InvalidParamType {
+                segment: "{rest:PATH}".to_owned(),
+                param_type: "PATH".to_owned(),
+            }
+        );
     }
 
     #[test]

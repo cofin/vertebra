@@ -481,7 +481,13 @@ class AsgiWebSocketRegistry:
             ):
                 interval_seconds = refresh_interval.total_seconds()
                 watcher_task = loop.create_task(
-                    self._watch_session_validity(session, security_config, authorization, interval_seconds),
+                    self._watch_session_validity(
+                        session,
+                        security_config,
+                        authorization,
+                        interval_seconds,
+                        scope_state=state,
+                    ),
                     name=f"vertebra.asgi_ws.recheck.{conn_id}",
                 )
                 session.watcher_task = watcher_task
@@ -496,6 +502,8 @@ class AsgiWebSocketRegistry:
         security_config: WebSocketSecurityPolicy,
         authorization: Any,
         interval_seconds: float,
+        *,
+        scope_state: dict[str, Any] | None = None,
     ) -> None:
         """Periodically re-verify an active WebSocket session and close cleanly on revocation or failure."""
         verify_active_session: (
@@ -539,6 +547,10 @@ class AsgiWebSocketRegistry:
                         outcome.reason or "",
                     )
                     return
+                if outcome.authorization is not None:
+                    authorization = outcome.authorization
+                    if isinstance(scope_state, dict):
+                        scope_state["websocket_authorization"] = outcome.authorization
         except asyncio.CancelledError:
             return
 

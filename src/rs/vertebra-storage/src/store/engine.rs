@@ -331,24 +331,25 @@ impl ObjectStoreEngine {
                     builder = builder.with_skip_signature(true);
                 }
                 let store = builder.build()?;
-                let compose = GcsComposeContext {
+                let compose = GcsComposeContext::new(
                     bucket,
-                    base_url: endpoint
+                    endpoint
                         .as_deref()
                         .map(str::trim)
                         .filter(|ep| !ep.is_empty())
                         .unwrap_or(DEFAULT_GCS_BASE_URL)
                         .trim_end_matches('/')
                         .to_string(),
-                    credential_cache: compose_cache,
-                    credentials: Some(Arc::clone(store.credentials())),
-                    quota_project_id: effective_quota_project
+                    compose_cache,
+                    Some(Arc::clone(store.credentials())),
+                    effective_quota_project
                         .map(|qp| qp.trim().to_string())
                         .filter(|qp| !qp.is_empty()),
                     kms_key_name,
                     skip_signature,
                     tls_profile,
-                };
+                    timeouts,
+                )?;
                 Ok(Self {
                     inner: Arc::new(store),
                     local_fs: None,
@@ -433,7 +434,7 @@ impl ObjectStoreEngine {
                 endpoint,
                 credentials,
                 tls_profile,
-                timeouts: _timeouts,
+                timeouts,
             } => {
                 let store = OciObjectStore::new(
                     namespace,
@@ -442,6 +443,7 @@ impl ObjectStoreEngine {
                     endpoint,
                     credentials,
                     tls_profile,
+                    timeouts,
                 )?;
                 Ok(Self::from_store(
                     Arc::new(store),

@@ -12,7 +12,7 @@ import pyarrow as pa
 import pytest
 
 import vertebra.framework.telemetry as telemetry_plugin_module
-from vertebra._vertebra import STREAM_FLAG_HEADERS_SENT
+from vertebra._vertebra import STREAM_FLAG_ERROR, STREAM_FLAG_FINAL, STREAM_FLAG_HEADERS_SENT, STREAM_FLAG_STREAMING
 from vertebra._vertebra import Request as NativeRequest
 from vertebra._vertebra import Response as NativeResponse
 from vertebra._vertebra import TestResponseSink as NativeSink
@@ -20,12 +20,20 @@ from vertebra.db.arrow import ArrowCursor
 from vertebra.framework import HTTPException, Vertebra
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import Dependency, TypeDependency
+from vertebra.framework.middleware import NextHandler
 from vertebra.framework.telemetry import OpenSpanInfo, TelemetryConfig, TelemetryPlugin
-from vertebra.server.dispatch.batch import BatchDispatchPlan, dispatch_batch, partition_batch
-from vertebra.server.dispatch.exceptions import apply_before_send_sync
-from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.server.dispatch.batch import (
+    BatchDispatchPlan,
+    _compile_worker_middleware_pipeline,
+    _run_worker_middleware_request,
+    dispatch_batch,
+    partition_batch,
+)
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, apply_before_send_sync
+from vertebra.server.dispatch.handlers import compile_handler_spec, compile_handler_table
 from vertebra.server.platform import LameDuckController, ZPagesConfig, ZPagesPlugin, ZPagesRegistry
 from vertebra.server.responses import _await_async_item, _materialize_response, _run_before_send_sync
+from vertebra.server.responses import streaming as streaming_mod
 from vertebra.server.worker import Worker
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.storage.streaming import StreamingStorageResponse
@@ -1294,3 +1302,107 @@ def test_sync_test_client_applies_before_send_and_telemetry_on_special_returns()
     assert len(plugin._open_spans) == 0
     spans = plugin.span_exporter.drain_spans()
     assert [s.status_code for s in spans] == [200, 201]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["stream-ok", "stream-error", "middleware-replaced"])
+async def test_telemetry_plugin_streaming_through_middleware_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Streaming through middleware keeps TelemetryPlugin spans open until stream completion, error, or replacement."""
+    frames: list[tuple[int, int, int, Any, bytes]] = []
+    submitted: list[NativeResponse] = []
+    monkeypatch.setattr(
+        streaming_mod,
+        "submit_stream_frame",
+        lambda req_id, status, flags, headers, body: frames.append((req_id, status, flags, headers, body)),
+    )
+
+    plugin = TelemetryPlugin(TelemetryConfig(service_name="mw-stream-telemetry", span_capacity=16))
+    hook_calls = 0
+
+    def header_hook(response: NativeResponse, _request: NativeRequest) -> NativeResponse:
+        nonlocal hook_calls
+        hook_calls += 1
+        response.append_header("x-hook-applied", "1")
+        return response
+
+    app = Vertebra(plugins=[plugin], before_send=[header_hook])
+    observed_open_spans_while_yielding: list[int] = []
+    stream_closed = False
+
+    class _TrackedStream:
+        def __init__(self) -> None:
+            self._step = 0
+
+        def __aiter__(self) -> "_TrackedStream":
+            return self
+
+        async def __anext__(self) -> bytes:
+            observed_open_spans_while_yielding.append(len(plugin._open_spans))
+            if self._step == 0:
+                self._step = 1
+                return b"chunk-1"
+            if mode == "stream-error":
+                msg = "mid-stream boom"
+                raise RuntimeError(msg)
+            if self._step == 1:
+                self._step = 2
+                return b"chunk-2"
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            nonlocal stream_closed
+            stream_closed = True
+
+    @app.get("/stream")
+    async def stream_route() -> Any:
+        return (200, [("content-type", "text/plain")], _TrackedStream())
+
+    compiled = compile_handler_table(app._handlers)
+
+    async def mw_outer(request: NativeRequest, call_next: NextHandler) -> NativeResponse:
+        resp = await call_next(request)
+        if mode == "middleware-replaced":
+            return NativeResponse(403, b"forbidden", [("content-type", "text/plain")], resp.request_id)
+        resp.append_header("x-outer", "outer-ok")
+        return resp
+
+    telemetry_hook = plugin._make_before_send_hook()
+    base_ctx = ExceptionDispatchContext(before_send=(header_hook, telemetry_hook))
+    pipeline = _compile_worker_middleware_pipeline([mw_outer], compiled, base_ctx, None)
+    req = _route_request("GET", "/stream", request_id=951)
+    plugin._open_request_span(req)
+
+    await _run_worker_middleware_request(pipeline, req, base_ctx, submitted.append)
+
+    assert stream_closed is True
+    assert hook_calls == 1
+    assert len(plugin._open_spans) == 0
+    spans = plugin.span_exporter.drain_spans()
+    assert len(spans) == 1
+
+    if mode == "middleware-replaced":
+        assert frames == []
+        assert observed_open_spans_while_yielding == []
+        assert len(submitted) == 1
+        assert submitted[0].status == 403
+        assert bytes(submitted[0].body) == b"forbidden"
+        assert spans[0].status_code == 403
+        return
+
+    assert submitted == []
+    assert observed_open_spans_while_yielding
+    assert all(count == 1 for count in observed_open_spans_while_yielding)
+    assert frames[0][2] == (STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT)
+    header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in (frames[0][3] or [])}
+    assert header_map["x-hook-applied"] == "1"
+    assert header_map["x-outer"] == "outer-ok"
+    assert "traceparent" in header_map
+    if mode == "stream-error":
+        assert frames[-1][2] == (STREAM_FLAG_STREAMING | STREAM_FLAG_ERROR)
+        assert spans[0].status_code == 500
+        return
+    assert frames[-1][2] == (STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL)
+    assert spans[0].status_code == 200

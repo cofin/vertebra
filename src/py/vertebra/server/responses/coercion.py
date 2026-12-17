@@ -789,6 +789,7 @@ def _dispatch_special_return(
     before_send_ctx: ExceptionDispatchContext | None = None,
     request: Request | _AsyncErrorStub | None = None,
     on_status: Callable[[int], None] | None = None,
+    apply_headers: bool = True,
 ) -> bool | Coroutine[Any, Any, None]:
     """Handle gRPC streams, Arrow, StreamingStorageResponse, BackgroundResponse, unary tuples, or sync/async streaming returns."""
     if _is_background_response(raw):
@@ -810,6 +811,7 @@ def _dispatch_special_return(
                 before_send_ctx=before_send_ctx,
                 request=request,
                 on_status=on_status,
+                apply_headers=apply_headers,
             )
             if inspect.iscoroutine(dispatched):
                 return _run_after_special_dispatch(dispatched, bg_tasks)
@@ -836,4 +838,5 @@ def _dispatch_special_return(
         before_send_ctx=before_send_ctx,
         request=request,
         on_status=on_status,
+        apply_headers=apply_headers,
     )

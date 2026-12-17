@@ -209,6 +209,8 @@ fn collect_process_memory_info() -> ProcessMemoryInfo {
 
 #[cfg(target_os = "macos")]
 fn collect_process_memory_info() -> ProcessMemoryInfo {
+    // SAFETY: `libc::mach_task_basic_info` is a C POD struct whose fields accept any zeroed bit
+    // pattern, and `task_info` populates it before any field is read.
     let mut info: libc::mach_task_basic_info = unsafe { std::mem::zeroed() };
     let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
     // SAFETY: `mach_task_self()` yields the current task port and `info` matches `MACH_TASK_BASIC_INFO_COUNT`.

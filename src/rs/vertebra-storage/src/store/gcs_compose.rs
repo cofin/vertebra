@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
 
 use object_store::gcp::GcpCredentialProvider;
 use object_store::path::Path as StorePath;
@@ -11,7 +10,7 @@ use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
 use vertebra_core::util::url_is_local_endpoint;
 
-use super::config::{StoredObjectMeta, build_strict_tls_reqwest_client};
+use super::config::{HttpTimeoutConfig, StoredObjectMeta, build_http_client};
 use super::engine::{ObjectStoreEngine, runtime_handle};
 use super::error::StorageError;
 
@@ -24,54 +23,77 @@ pub(super) const DEFAULT_GCS_BASE_URL: &str = "https://storage.googleapis.com";
 static COMPOSE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 static GCS_LOOPBACK_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .no_proxy()
-        .pool_max_idle_per_host(32)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(300))
-        .build()
-        .unwrap_or_default()
+    build_http_client(
+        TlsProfile::Compatible,
+        HttpTimeoutConfig::default(),
+        true,
+        32,
+        None,
+    )
+    .unwrap_or_default()
 });
 
 static GCS_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .pool_max_idle_per_host(32)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(300))
-        .build()
-        .unwrap_or_default()
+    build_http_client(
+        TlsProfile::Compatible,
+        HttpTimeoutConfig::default(),
+        false,
+        32,
+        None,
+    )
+    .unwrap_or_default()
 });
 
 static GCS_STRICT_LOOPBACK_CLIENT: LazyLock<Result<reqwest::Client, String>> =
-    LazyLock::new(|| build_strict_tls_reqwest_client(true, 32, None).map_err(|e| e.to_string()));
+    LazyLock::new(|| {
+        build_http_client(
+            TlsProfile::Strict,
+            HttpTimeoutConfig::default(),
+            true,
+            32,
+            None,
+        )
+        .map_err(|e| e.to_string())
+    });
 
-static GCS_STRICT_HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> =
-    LazyLock::new(|| build_strict_tls_reqwest_client(false, 32, None).map_err(|e| e.to_string()));
+static GCS_STRICT_HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    build_http_client(
+        TlsProfile::Strict,
+        HttpTimeoutConfig::default(),
+        false,
+        32,
+        None,
+    )
+    .map_err(|e| e.to_string())
+});
 
 fn select_gcs_compose_client(
     base_url: &str,
     tls_profile: TlsProfile,
-) -> Result<&'static reqwest::Client, StorageError> {
+    timeouts: HttpTimeoutConfig,
+) -> Result<reqwest::Client, StorageError> {
     let loopback = url_is_local_endpoint(base_url);
-    match tls_profile {
-        TlsProfile::Compatible => Ok(if loopback {
-            &GCS_LOOPBACK_CLIENT
-        } else {
-            &GCS_HTTP_CLIENT
-        }),
-        TlsProfile::Strict => {
-            let client = if loopback {
-                &*GCS_STRICT_LOOPBACK_CLIENT
+    if timeouts == HttpTimeoutConfig::default() {
+        return match tls_profile {
+            TlsProfile::Compatible => Ok(if loopback {
+                GCS_LOOPBACK_CLIENT.clone()
             } else {
-                &*GCS_STRICT_HTTP_CLIENT
-            };
-            client
-                .as_ref()
-                .map_err(|msg| StorageError::InvalidInput(msg.clone()))
-        }
+                GCS_HTTP_CLIENT.clone()
+            }),
+            TlsProfile::Strict => {
+                let client = if loopback {
+                    &*GCS_STRICT_LOOPBACK_CLIENT
+                } else {
+                    &*GCS_STRICT_HTTP_CLIENT
+                };
+                client
+                    .as_ref()
+                    .cloned()
+                    .map_err(|msg| StorageError::InvalidInput(msg.clone()))
+            }
+        };
     }
+    build_http_client(tls_profile, timeouts, loopback, 32, None)
 }
 
 /// Delete GCS compose temporaries on a detached runtime task when dropped with entries left.
@@ -119,7 +141,37 @@ pub(super) struct GcsComposeContext {
     pub(super) quota_project_id: Option<String>,
     pub(super) kms_key_name: Option<String>,
     pub(super) skip_signature: bool,
-    pub(super) tls_profile: TlsProfile,
+    pub(super) client: reqwest::Client,
+}
+
+impl GcsComposeContext {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal GCS compose context bundles backend configuration fields"
+    )]
+    pub(super) fn new(
+        bucket: String,
+        base_url: String,
+        credential_cache: Option<SharedGcpTokenCacheHandle>,
+        credentials: Option<GcpCredentialProvider>,
+        quota_project_id: Option<String>,
+        kms_key_name: Option<String>,
+        skip_signature: bool,
+        tls_profile: TlsProfile,
+        timeouts: HttpTimeoutConfig,
+    ) -> Result<Self, StorageError> {
+        let client = select_gcs_compose_client(&base_url, tls_profile, timeouts)?;
+        Ok(Self {
+            bucket,
+            base_url,
+            credential_cache,
+            credentials,
+            quota_project_id,
+            kms_key_name,
+            skip_signature,
+            client,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -218,7 +270,7 @@ impl ObjectStoreEngine {
                 .collect::<Vec<_>>(),
             "destination": destination,
         });
-        let client = select_gcs_compose_client(&ctx.base_url, ctx.tls_profile)?;
+        let client = &ctx.client;
         let send = |bearer: Option<String>, snapshot_project: Option<String>| {
             let mut req = client.post(&url).json(&body);
             if let Some(token) = bearer.filter(|t| !t.is_empty()) {
@@ -333,6 +385,8 @@ impl ObjectStoreEngine {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use bytes::Bytes;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -629,6 +683,7 @@ mod tests {
             skip_signature: true,
             allow_ambient_adc: false,
             tls_profile: TlsProfile::Strict,
+            timeouts: HttpTimeoutConfig::default(),
         })
         .expect("build strict gcs engine");
 
@@ -650,5 +705,72 @@ mod tests {
             matches!(rustls_err, Some(rustls::Error::PeerIncompatible(_))),
             "expected TLS protocol incompatibility error from TLS 1.2 server, got: {server_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn gcs_compose_context_enforces_request_timeout_against_stalling_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let _accept_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                held.push(stream);
+            }
+        });
+
+        let timeouts = HttpTimeoutConfig {
+            request_timeout: Some(Duration::from_millis(100)),
+            connect_timeout: Some(Duration::from_secs(1)),
+        };
+        let engine = ObjectStoreEngine::new(BackendConfig::Gcs {
+            bucket: "stalling-bucket".to_string(),
+            service_account_path: None,
+            service_account_key: None,
+            application_credentials_path: None,
+            access_token: None,
+            credential_cache: None,
+            quota_project_id: None,
+            kms_key_name: None,
+            endpoint: Some(format!("http://{addr}")),
+            allow_http: true,
+            skip_signature: true,
+            allow_ambient_adc: false,
+            tls_profile: TlsProfile::Compatible,
+            timeouts,
+        })
+        .expect("build gcs engine with custom timeouts");
+
+        let started = std::time::Instant::now();
+        let err = engine
+            .compose(
+                vec!["a.bin".to_string(), "b.bin".to_string()],
+                "out.bin",
+                None,
+            )
+            .await
+            .expect_err("compose request must time out quickly against stalling server");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected compose timeout under 2s, elapsed: {elapsed:?}"
+        );
+        assert!(matches!(err, StorageError::ObjectStore(_)));
+
+        let _strict_ctx = GcsComposeContext::new(
+            "stalling-bucket".to_string(),
+            "https://storage.googleapis.com".to_string(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            TlsProfile::Strict,
+            timeouts,
+        )
+        .expect("strict GcsComposeContext accepts custom timeouts");
     }
 }

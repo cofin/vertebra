@@ -40,6 +40,7 @@ from vertebra.framework.plugins import (
     SerializationPlugin,
 )
 from vertebra.framework.queues import QueueConfig, QueuePlugin, QueueService
+from vertebra.framework.routing.websocket import WebSocket
 from vertebra.framework.security import (
     CsrfConfig,
     IapConfig,
@@ -915,3 +916,40 @@ def test_security_plugin_isolates_per_app_session_cookies() -> None:
     assert "app1_sid" not in plugin._security_cookie_names(app3)
     assert "app2_sid" not in plugin._security_cookie_names(app3)
     assert "app4_sid" in plugin._security_cookie_names(app4)
+
+
+def test_register_plugin_receive_route_collects_routes_from_mounted_base_vertebra_app() -> None:
+    """A Vertebra subclass registering ReceiveRoutePlugin receives routes from a mounted base Vertebra sub-app."""
+
+    class _SubclassVertebra(Vertebra):
+        pass
+
+    class _RecordingReceivePlugin(ReceiveRoutePlugin):
+        def __init__(self) -> None:
+            self.paths: list[str] = []
+
+        def receive_route(self, route: Any) -> None:
+            self.paths.append(route.path)
+
+    sub = Vertebra()
+
+    @sub.get("/sub-http")
+    def sub_http() -> dict[str, bool]:
+        return {"ok": True}
+
+    @sub.websocket("/sub-ws")
+    async def sub_ws(websocket: WebSocket) -> None:
+        del websocket
+        return
+
+    parent = _SubclassVertebra()
+
+    @parent.get("/root-http")
+    def root_http() -> dict[str, bool]:
+        return {"ok": True}
+
+    parent.mount("/sub", sub)
+    recorder = _RecordingReceivePlugin()
+    parent.register(recorder)
+
+    assert recorder.paths == ["/root-http", "/sub-http", "/sub-ws"]

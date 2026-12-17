@@ -257,10 +257,12 @@ def _stream_sync_iterable(
     before_send_ctx: ExceptionDispatchContext | None = None,
     request: "Request | _AsyncErrorStub | None" = None,
     on_status: Callable[[int], None] | None = None,
+    apply_headers: bool = True,
 ) -> None:
     """Flush a synchronous byte iterable progressively via submit_stream_frame."""
     active_submit = submit_stream_frame if stream_submitter is None else stream_submitter
-    status, headers = _apply_direct_headers_sync(request_id, status, headers, before_send_ctx, request)
+    if apply_headers:
+        status, headers = _apply_direct_headers_sync(request_id, status, headers, before_send_ctx, request)
     if on_status is not None:
         on_status(status)
     iterator = iter(body_iter)
@@ -321,18 +323,21 @@ async def _stream_sync_iterable_with_async_headers(
     before_send_ctx: ExceptionDispatchContext | None = None,
     request: "Request | _AsyncErrorStub | None" = None,
     on_status: Callable[[int], None] | None = None,
+    apply_headers: bool = True,
 ) -> None:
     """Await async direct header hooks, then flush a synchronous byte iterable."""
-    status, headers = await _apply_direct_headers_async(request_id, status, headers, before_send_ctx, request)
+    if apply_headers:
+        status, headers = await _apply_direct_headers_async(request_id, status, headers, before_send_ctx, request)
     _stream_sync_iterable(
         request_id,
         status,
         headers,
         body_iter,
         stream_submitter=stream_submitter,
-        before_send_ctx=None,
-        request=None,
+        before_send_ctx=before_send_ctx,
+        request=request,
         on_status=on_status,
+        apply_headers=False,
     )
 
 
@@ -346,6 +351,7 @@ async def _stream_async_iterable(
     before_send_ctx: ExceptionDispatchContext | None = None,
     request: "Request | _AsyncErrorStub | None" = None,
     on_status: Callable[[int], None] | None = None,
+    apply_headers: bool = True,
 ) -> None:
     """Flush an asynchronous byte iterable progressively via submit_stream_frame.
 
@@ -361,7 +367,8 @@ async def _stream_async_iterable(
     loop: asyncio.AbstractEventLoop | None = None
     registered = False
     try:
-        status, headers = await _apply_direct_headers_async(request_id, status, headers, before_send_ctx, request)
+        if apply_headers:
+            status, headers = await _apply_direct_headers_async(request_id, status, headers, before_send_ctx, request)
         if on_status is not None:
             on_status(status)
         if shm_flow:
@@ -470,10 +477,11 @@ def _submit_fastpath_tuple(
     before_send_ctx: ExceptionDispatchContext | None = None,
     request: "Request | _AsyncErrorStub | None" = None,
     on_status: Callable[[int], None] | None = None,
+    apply_headers: bool = True,
 ) -> None:
     """Submit a pre-serialized (status, byte_headers, body_or_view) tuple after direct header hooks."""
     response = _build_fastpath_response(sp_status, sp_headers, sp_body, request_id)
-    if before_send_ctx is not None and before_send_ctx.before_send and request is not None:
+    if apply_headers and before_send_ctx is not None and before_send_ctx.before_send and request is not None:
         response = apply_direct_before_send_sync(response, request, before_send_ctx.before_send)
     if on_status is not None:
         on_status(int(getattr(response, "status", sp_status)))
@@ -502,11 +510,12 @@ async def _submit_async_storage_response(
     before_send_ctx: ExceptionDispatchContext | None = None,
     request: "Request | _AsyncErrorStub | None" = None,
     on_status: Callable[[int], None] | None = None,
+    apply_headers: bool = True,
 ) -> None:
     """Resolve an AsyncObjectStore-backed StreamingStorageResponse, run direct header hooks, and submit."""
     sp_status, sp_headers, sp_body = await resp.to_async_fastpath_tuple()
     response = _build_fastpath_response(sp_status, sp_headers, sp_body, request_id)
-    if before_send_ctx is not None and before_send_ctx.before_send and request is not None:
+    if apply_headers and before_send_ctx is not None and before_send_ctx.before_send and request is not None:
         response = await apply_direct_before_send_async(response, request, before_send_ctx.before_send)
     if on_status is not None:
         on_status(int(getattr(response, "status", sp_status)))
@@ -568,6 +577,7 @@ def _dispatch_stream(
     before_send_ctx: ExceptionDispatchContext | None = None,
     request: "Request | _AsyncErrorStub | None" = None,
     on_status: Callable[[int], None] | None = None,
+    apply_headers: bool = True,
 ) -> bool | Coroutine[Any, Any, None]:
     """Submit a stream, subscription or buffered tuple and report whether it was handled."""
     if type(raw) is GrpcResponseStream:
@@ -591,10 +601,12 @@ def _dispatch_stream(
             before_send_ctx=before_send_ctx,
             request=request,
             on_status=on_status,
+            apply_headers=apply_headers,
         )
 
     has_async_direct = (
-        before_send_ctx is not None
+        apply_headers
+        and before_send_ctx is not None
         and bool(before_send_ctx.before_send)
         and request is not None
         and has_async_direct_before_send(before_send_ctx.before_send)
@@ -621,6 +633,7 @@ def _dispatch_stream(
             before_send_ctx=before_send_ctx,
             request=request,
             on_status=on_status,
+            apply_headers=apply_headers,
         )
         return True
 
@@ -628,7 +641,7 @@ def _dispatch_stream(
     if unary_tuple is not None:
         tup_status, tup_headers, tup_body = unary_tuple
         response = Response(status=tup_status, body=tup_body, headers=tup_headers or None, request_id=request_id)
-        if before_send_ctx is not None and before_send_ctx.before_send and request is not None:
+        if apply_headers and before_send_ctx is not None and before_send_ctx.before_send and request is not None:
             if has_async_direct:
                 return _submit_response_with_async_direct_hooks(
                     response,
@@ -656,6 +669,7 @@ def _dispatch_stream(
                 before_send_ctx=before_send_ctx,
                 request=request,
                 on_status=on_status,
+                apply_headers=apply_headers,
             )
         if has_async_direct:
             return _stream_sync_iterable_with_async_headers(
@@ -667,6 +681,7 @@ def _dispatch_stream(
                 before_send_ctx=before_send_ctx,
                 request=request,
                 on_status=on_status,
+                apply_headers=apply_headers,
             )
         _stream_sync_iterable(
             request_id,
@@ -677,6 +692,7 @@ def _dispatch_stream(
             before_send_ctx=before_send_ctx,
             request=request,
             on_status=on_status,
+            apply_headers=apply_headers,
         )
         return True
 

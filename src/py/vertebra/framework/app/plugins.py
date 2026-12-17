@@ -31,6 +31,7 @@ from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security.policy import RUNTIME_PLAN_OPT_KEY
 from vertebra.framework.security.principal import AuthorizationSnapshot
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
+from vertebra.framework.stores import acquire_shared_stores
 
 if TYPE_CHECKING:
     from vertebra.framework.app.core import Vertebra
@@ -233,6 +234,7 @@ def register_plugin(app: "Vertebra", target: Any) -> None:
     app._startup_hooks = list(live_config.on_startup)
     app._shutdown_hooks = list(live_config.on_shutdown)
     app._stores.update(live_config.stores)
+    acquire_shared_stores(id(app), live_config.stores.values())
     app._type_encoders = dict(live_config.type_encoders)
     app._opt = dict(live_config.opt)
     app._parameters = coerce_layer_parameters(live_config.parameters)
@@ -297,7 +299,6 @@ def run_dynamic_plugin_init(app_config: AppConfig, *, seen: set[int]) -> AppConf
 
 def _collect_app_and_mounted_routes(app: "Vertebra") -> list[Any]:
     """Collect HTTP and WebSocket routes in registration order across ``app`` and mounted ``Vertebra`` sub-apps."""
-    app_cls = type(app)
     routes: list[Any] = []
     visited: set[int] = set()
 
@@ -309,7 +310,7 @@ def _collect_app_and_mounted_routes(app: "Vertebra") -> list[Any]:
         routes.extend(target._routes)
         routes.extend(target._websocket_routes)
         for _prefix, mounted_app, _protocol in target._mounts:
-            if isinstance(mounted_app, app_cls):
+            if isinstance(mounted_app, core.Vertebra):
                 _visit(mounted_app)
 
     _visit(app)

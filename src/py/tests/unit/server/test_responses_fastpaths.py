@@ -10,7 +10,7 @@ from uuid import UUID
 import pyarrow as pa
 import pytest
 
-from vertebra._vertebra import STREAM_FLAG_HEADERS_SENT, Request, Response
+from vertebra._vertebra import STREAM_FLAG_ERROR, STREAM_FLAG_HEADERS_SENT, Request, Response
 from vertebra.db.arrow import ArrowCursor
 from vertebra.framework import Vertebra
 from vertebra.framework.app import _make_handler_id
@@ -194,3 +194,59 @@ async def test_before_send_and_telemetry_propagate_headers_on_special_returns(
     spans = plugin.span_exporter.drain_spans()
     assert len(spans) == 1
     assert spans[0].status_code == expected_status
+
+
+@pytest.mark.anyio
+async def test_sync_streaming_iterable_with_async_before_send_invokes_on_direct_error() -> None:
+    """An exception inside a sync streaming iterable paired with an async before_send hook notifies on_direct_error."""
+    events: list[tuple[str, Any]] = []
+
+    class _AsyncDirectHook:
+        async def __call__(self, response: Response, _request: Request) -> Response:
+            events.append(("call", response.status))
+            return response
+
+        async def on_direct_headers(self, response: Response, _request: Request) -> Response:
+            events.append(("headers", response.status))
+            response.append_header("x-async-direct", "1")
+            return response
+
+        def on_direct_error(self, request: Request, exc: BaseException) -> None:
+            events.append(("error", (request.request_id, type(exc), str(exc))))
+
+        async def on_direct_submit(self, request: Request, status_code: int) -> None:
+            events.append(("submit", (request.request_id, status_code)))
+
+    def _failing_sync_gen() -> Iterator[bytes]:
+        yield b"chunk-1"
+        msg = "sync stream exploded"
+        raise RuntimeError(msg)
+
+    async def _handler() -> tuple[int, list[tuple[str, str]], Iterator[bytes]]:
+        return (200, [("content-type", "text/plain")], _failing_sync_gen())
+
+    req = Request.from_parts("GET", "/sync-err", handler_id=_make_handler_id("GET", "/sync-err"), request_id=702)
+    ctx = ExceptionDispatchContext(before_send=(_AsyncDirectHook(),))
+    submitted: list[Response] = []
+    frames: list[tuple[int, int, int, Any, bytes]] = []
+
+    await responses._await_async_item(
+        _handler(),
+        req.request_id,
+        req,
+        submitted.append,
+        None,
+        status_code=200,
+        stream_submitter=lambda *args: frames.append(args),
+        exception_context=ctx,
+    )
+
+    assert submitted == []
+    assert any(f[2] & STREAM_FLAG_ERROR for f in frames)
+    header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in (frames[0][3] or [])}
+    assert header_map["x-async-direct"] == "1"
+    assert events == [
+        ("headers", 200),
+        ("error", (702, RuntimeError, "sync stream exploded")),
+        ("submit", (702, 500)),
+    ]

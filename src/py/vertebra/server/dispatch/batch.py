@@ -28,6 +28,7 @@ from vertebra.server.discovery import DiscoveryDocument, find_document
 from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
     apply_before_send_async,
+    apply_direct_before_send_async,
     handle_exception_async,
 )
 from vertebra.server.dispatch.handlers import (
@@ -64,6 +65,7 @@ from vertebra.server.responses import (
     _make_special_middleware_sentinel,
     _merge_special_response_headers,
     _notify_direct_submit,
+    _notify_direct_submit_async,
     _run_background_tasks_async,
     _runs_before_send,
     _schedule_coros,
@@ -555,6 +557,94 @@ _WORKER_MW_BG_TASKS: contextvars.ContextVar[list[Any] | None] = contextvars.Cont
     "_vertebra_worker_mw_bg_tasks",
     default=None,
 )
+_WORKER_MW_STREAM_CONTEXTS: contextvars.ContextVar[dict[int, list[tuple[ExceptionDispatchContext, Request]]] | None] = (
+    contextvars.ContextVar(
+        "_vertebra_worker_mw_stream_contexts",
+        default=None,
+    )
+)
+
+
+class _BoundDirectErrorHook:
+    """Adapter binding a ``before_send`` hook to its original request for multi-context stream error reporting."""
+
+    __slots__ = ("_hook", "_request")
+
+    def __init__(self, hook: Any, request: Request) -> None:
+        self._hook = hook
+        self._request = request
+
+    def __call__(self, response: Any, _request: Any) -> Any:
+        """Return ``response`` unchanged when evaluated as a callable hook."""
+        return response
+
+    def on_direct_error(self, _request: Any, exc: BaseException) -> None:
+        """Forward ``on_direct_error`` to the wrapped hook with its bound request."""
+        on_error = getattr(self._hook, "on_direct_error", None)
+        if on_error is not None:
+            on_error(self._request, exc)
+
+
+def _record_stream_hook_context(
+    sentinel_resp: Response,
+    ctx: ExceptionDispatchContext,
+    request: Request,
+) -> None:
+    """Associate ``(ctx, request)`` whose direct header hooks ran with ``sentinel_resp``."""
+    if not ctx.before_send:
+        return
+    stream_contexts = _WORKER_MW_STREAM_CONTEXTS.get()
+    if stream_contexts is None:
+        return
+    stream_contexts.setdefault(id(sentinel_resp), []).append((ctx, request))
+
+
+def _build_stream_error_target(
+    hook_entries: Sequence[tuple[ExceptionDispatchContext, Request]],
+) -> tuple[ExceptionDispatchContext | None, Request | None]:
+    """Return ``(ctx, request)`` suitable for ``_notify_direct_error`` across one or more hook layers."""
+    if not hook_entries:
+        return None, None
+    if len(hook_entries) == 1:
+        return hook_entries[0]
+    bound_hooks = tuple(
+        _BoundDirectErrorHook(hook, req)
+        for ctx, req in hook_entries
+        for hook in ctx.before_send
+        if getattr(hook, "on_direct_error", None) is not None
+    )
+    if not bound_hooks:
+        return None, None
+    return ExceptionDispatchContext(before_send=bound_hooks), hook_entries[-1][1]
+
+
+async def _finalize_abandoned_stream_hooks(
+    sentinel_resp: Response,
+    status_code: int,
+    *,
+    already_finalized_ctx: ExceptionDispatchContext | None = None,
+    already_finalized_req: Request | None = None,
+) -> None:
+    """Invoke ``on_direct_submit`` completion hooks for an abandoned stream sentinel not yet finalized."""
+    stream_contexts = _WORKER_MW_STREAM_CONTEXTS.get()
+    if stream_contexts is None:
+        return
+    entries = stream_contexts.pop(id(sentinel_resp), [])
+    if not entries:
+        return
+    already_hooks = set(already_finalized_ctx.before_send) if already_finalized_ctx is not None else set()
+    for hook_ctx, hook_req in entries:
+        if already_finalized_req is not None and hook_req is already_finalized_req and already_hooks:
+            remaining_hooks = tuple(h for h in hook_ctx.before_send if h not in already_hooks)
+            if not remaining_hooks:
+                continue
+            await _notify_direct_submit_async(
+                ExceptionDispatchContext(before_send=remaining_hooks),
+                hook_req,
+                status_code,
+            )
+            continue
+        await _notify_direct_submit_async(hook_ctx, hook_req, status_code)
 
 
 def _dispatch_app_middleware_partition(
@@ -621,6 +711,8 @@ def _compile_worker_middleware_pipeline(
         effective_ctx = (
             base_ctx if route_ctx is None else (route_ctx if contexts_premerged else base_ctx.merge_route(route_ctx))
         )
+        special_slot = _WORKER_MW_SPECIAL.get()
+        slot_start = len(special_slot) if special_slot is not None else 0
         try:
             if spec.is_async:
                 raw = await spec.invoker(request)
@@ -643,7 +735,6 @@ def _compile_worker_middleware_pipeline(
             )
             if _needs_storage_resolution(raw):
                 raw = await _resolve_async_storage_for_middleware(raw, request.request_id, background_tasks=bg_tasks)
-            special_slot = _WORKER_MW_SPECIAL.get()
             sentinel: Response | None = None
             if special_slot is not None:
                 candidate = raw
@@ -677,6 +768,12 @@ def _compile_worker_middleware_pipeline(
                     background_tasks=bg_tasks,
                 )
         except Exception as exc:
+            if special_slot is not None and len(special_slot) > slot_start:
+                abandoned = special_slot[slot_start:]
+                del special_slot[slot_start:]
+                for abandoned_sentinel, special_raw, _status in abandoned:
+                    await _close_abandoned_stream(special_raw)
+                    await _finalize_abandoned_stream_hooks(abandoned_sentinel, 500)
             response = cast(
                 "Response",
                 await handle_exception_async(
@@ -691,7 +788,20 @@ def _compile_worker_middleware_pipeline(
                     run_before_send=False,
                 ),
             )
-        if effective_ctx.before_send:
+        is_stream_sentinel = (
+            special_slot is not None
+            and len(special_slot) > slot_start
+            and _is_stream_sentinel_continuation(response, special_slot[-1][0])
+        )
+        if is_stream_sentinel and special_slot is not None:
+            if effective_ctx.before_send:
+                active_sentinel = special_slot[-1][0]
+                response = cast(
+                    "Response",
+                    await apply_direct_before_send_async(response, request, effective_ctx.before_send),
+                )
+                _record_stream_hook_context(active_sentinel, effective_ctx, request)
+        elif effective_ctx.before_send:
             response = cast("Response", await apply_before_send_async(response, request, effective_ctx.before_send))
         return response
 
@@ -737,18 +847,21 @@ async def _run_worker_middleware_request(
     """Execute one request through the compiled worker middleware pipeline, submit, then run background tasks."""
     bg_tasks: list[Any] = []
     special_slot: list[tuple[Response, Any, int]] = []
+    stream_contexts: dict[int, list[tuple[ExceptionDispatchContext, Request]]] = {}
     token = _WORKER_MW_BG_TASKS.set(bg_tasks)
     special_token = _WORKER_MW_SPECIAL.set(special_slot)
+    stream_ctx_token = _WORKER_MW_STREAM_CONTEXTS.set(stream_contexts)
+    abandoned_status = 500
     try:
         try:
-            response: Any = await pipeline(request)
+            raw_response: Any = await pipeline(request)
         except Exception as exc:
             bg_tasks.clear()
             abandoned = list(special_slot)
             special_slot.clear()
             for _sentinel, special_raw, _status in abandoned:
                 await _close_abandoned_stream(special_raw)
-            response = cast(
+            raw_response = cast(
                 "Response",
                 await handle_exception_async(
                     exc,
@@ -763,42 +876,70 @@ async def _run_worker_middleware_request(
                 ),
             )
             if base_ctx.before_send:
-                response = cast("Response", await apply_before_send_async(response, request, base_ctx.before_send))
-        if special_slot and _is_stream_sentinel_continuation(response, special_slot[-1][0]):
-            _sentinel_resp, special_raw, _ = special_slot.pop()
-            for _unused_sentinel, unused_raw, _unused_status in special_slot:
+                raw_response = cast(
+                    "Response",
+                    await apply_before_send_async(raw_response, request, base_ctx.before_send),
+                )
+            for abandoned_sentinel, _special_raw, _status in abandoned:
+                await _finalize_abandoned_stream_hooks(
+                    abandoned_sentinel,
+                    raw_response.status,
+                    already_finalized_ctx=base_ctx,
+                    already_finalized_req=request,
+                )
+        if special_slot and _is_stream_sentinel_continuation(raw_response, special_slot[-1][0]):
+            sentinel_resp, special_raw, _ = special_slot.pop()
+            for unused_sentinel, unused_raw, _unused_status in special_slot:
                 await _close_abandoned_stream(unused_raw)
+                await _finalize_abandoned_stream_hooks(unused_sentinel, raw_response.status)
             special_slot.clear()
+            hook_entries = stream_contexts.pop(id(sentinel_resp), [])
+            error_ctx, error_req = _build_stream_error_target(hook_entries)
             merged = _merge_special_response_headers(
                 special_raw,
-                status_code=response.status,
-                extra_headers=list(response.headers),
+                status_code=raw_response.status,
+                extra_headers=list(raw_response.headers),
             )
-            dispatched = _dispatch_special_return(
-                merged,
-                request.request_id,
-                submit,
-                status_code=response.status,
-            )
-            if inspect.iscoroutine(dispatched):
-                await dispatched
+            status_box = [raw_response.status]
+            try:
+                dispatched = _dispatch_special_return(
+                    merged,
+                    request.request_id,
+                    submit,
+                    status_code=raw_response.status,
+                    before_send_ctx=error_ctx,
+                    request=error_req,
+                    on_status=functools.partial(_set_status_box, status_box),
+                    apply_headers=False,
+                )
+                if inspect.iscoroutine(dispatched):
+                    await dispatched
+            finally:
+                for hook_ctx, hook_req in hook_entries:
+                    await _notify_direct_submit_async(hook_ctx, hook_req, status_box[0])
             if bg_tasks:
                 await _run_background_tasks_async(bg_tasks)
             return
-        if _is_background_response(response):
-            response = _coerce_middleware_response(
-                response,
+        response: Response = (
+            _coerce_middleware_response(
+                raw_response,
                 request.request_id,
                 type_encoders=base_ctx.type_encoders,
                 background_tasks=bg_tasks,
             )
+            if _is_background_response(raw_response)
+            else raw_response
+        )
+        abandoned_status = response.status
     finally:
         remaining = list(special_slot)
         special_slot.clear()
+        for abandoned_sentinel, special_raw, _status in remaining:
+            await _close_abandoned_stream(special_raw)
+            await _finalize_abandoned_stream_hooks(abandoned_sentinel, abandoned_status)
+        _WORKER_MW_STREAM_CONTEXTS.reset(stream_ctx_token)
         _WORKER_MW_SPECIAL.reset(special_token)
         _WORKER_MW_BG_TASKS.reset(token)
-        for _sentinel, special_raw, _status in remaining:
-            await _close_abandoned_stream(special_raw)
     if response.request_id == 0:
         response.request_id = request.request_id
     submit(response)
@@ -1020,6 +1161,8 @@ def compile_flattened_mount_spec(
                     prior_root_path=prior_root,
                     inherit_state=bound_ancestor.inherit_state,
                 )
+                special_slot = _WORKER_MW_SPECIAL.get()
+                slot_start = len(special_slot) if special_slot is not None else 0
                 try:
                     response = await bound_pipeline(child_req)
                 except Exception as exc:
@@ -1028,23 +1171,46 @@ def compile_flattened_mount_spec(
                     bg_tasks = _WORKER_MW_BG_TASKS.get()
                     if bg_tasks is not None:
                         bg_tasks.clear()
-                    special_slot = _WORKER_MW_SPECIAL.get()
-                    if special_slot is not None:
-                        special_slot.clear()
+                    abandoned_flat: list[tuple[Response, Any, int]] = []
+                    if special_slot is not None and len(special_slot) > slot_start:
+                        abandoned_flat = special_slot[slot_start:]
+                        del special_slot[slot_start:]
+                        for _abandoned_sentinel, special_raw, _status in abandoned_flat:
+                            await _close_abandoned_stream(special_raw)
                     coercer = functools.partial(
                         _coerce_middleware_response,
                         type_encoders=bound_ctx.type_encoders,
                         background_tasks=bg_tasks,
                     )
-                    return cast(
+                    response = cast(
                         "Response",
                         await handle_exception_async(exc, child_req, bound_ctx, coerce_response=coercer),
                     )
+                    for abandoned_sentinel, _special_raw, _status in abandoned_flat:
+                        await _finalize_abandoned_stream_hooks(
+                            abandoned_sentinel,
+                            response.status,
+                            already_finalized_ctx=bound_ctx,
+                            already_finalized_req=child_req,
+                        )
+                    return response
                 if not bound_is_leaf and bound_child_before_send and bound_ctx.before_send:
-                    response = cast(
-                        "Response",
-                        await apply_before_send_async(response, child_req, bound_ctx.before_send),
+                    is_stream_sentinel = (
+                        special_slot is not None
+                        and len(special_slot) > slot_start
+                        and _is_stream_sentinel_continuation(response, special_slot[-1][0])
                     )
+                    if is_stream_sentinel and special_slot is not None:
+                        response = cast(
+                            "Response",
+                            await apply_direct_before_send_async(response, child_req, bound_ctx.before_send),
+                        )
+                        _record_stream_hook_context(special_slot[-1][0], bound_ctx, child_req)
+                    else:
+                        response = cast(
+                            "Response",
+                            await apply_before_send_async(response, child_req, bound_ctx.before_send),
+                        )
                 return response
 
             return _ancestor_step

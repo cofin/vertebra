@@ -26,6 +26,7 @@ from vertebra._vertebra import (
 )
 from vertebra.framework.app import Vertebra
 from vertebra.framework.middleware import NextHandler
+from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
 from vertebra.server import responses
 from vertebra.server.dispatch.batch import _compile_worker_middleware_pipeline, _run_worker_middleware_request
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
@@ -33,6 +34,7 @@ from vertebra.server.dispatch.handlers import compile_handler_table
 from vertebra.server.loops import EventLoopPool
 from vertebra.server.mounts import middleware as _mount_pipeline
 from vertebra.server.mounts.middleware import MiddlewareMountRunner, _StreamHolder
+from vertebra.server.mounts.nested import MountedAppRunner
 from vertebra.server.mounts.spec import _AsgiMountRunner
 from vertebra.server.protocols.asgi.queues import DEFAULT_STREAM_HIGH_WATERMARK
 from vertebra.server.protocols.asgi.runner import AsgiRunner
@@ -1219,3 +1221,97 @@ async def test_worker_middleware_stream_wrapping_and_abandoned_generator_cleanup
         assert header_map["x-inner"] == "wrapped"
     assert [chunk for _, _, _, _, chunk in frames if chunk] == [b"part-1", b"part-2"]
     assert frames[-1][2] == (STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL)
+
+
+@pytest.mark.parametrize("mode", ["stream-ok", "middleware-replaced"])
+async def test_mounted_app_runner_streaming_preserves_telemetry_span_until_completion_or_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """MountedAppRunner keeps parent TelemetryPlugin spans open during streaming and closes them on finish or replace."""
+    frames: list[tuple[int, int, int, Any, bytes]] = []
+    submitted: list[Response] = []
+    monkeypatch.setattr(
+        streaming_mod,
+        "submit_stream_frame",
+        lambda req_id, status, flags, headers, body: frames.append((req_id, status, flags, headers, body)),
+    )
+
+    plugin = TelemetryPlugin(TelemetryConfig(service_name="nested-mw-telemetry", span_capacity=16))
+    parent_hook_calls = 0
+
+    def parent_header_hook(response: Response, _request: Request) -> Response:
+        nonlocal parent_hook_calls
+        parent_hook_calls += 1
+        response.append_header("x-parent-hook", "1")
+        return response
+
+    parent = Vertebra(before_send=[parent_header_hook])
+    child = Vertebra(plugins=[plugin])
+    observed_open_spans: list[int] = []
+    stream_closed = False
+
+    class _NestedStream:
+        def __init__(self) -> None:
+            self._items = iter([b"nested-1", b"nested-2"])
+
+        def __aiter__(self) -> "_NestedStream":
+            return self
+
+        async def __anext__(self) -> bytes:
+            observed_open_spans.append(len(plugin._open_spans))
+            try:
+                return next(self._items)
+            except StopIteration:
+                raise StopAsyncIteration from None
+
+        async def aclose(self) -> None:
+            nonlocal stream_closed
+            stream_closed = True
+
+    @child.get("/events")
+    async def child_events() -> Any:
+        return (200, [("content-type", "text/plain")], _NestedStream())
+
+    async def parent_mw(request: Request, call_next: NextHandler) -> Response:
+        resp = await call_next(request)
+        if mode == "middleware-replaced":
+            return Response(403, b"blocked", [("content-type", "text/plain")], resp.request_id)
+        resp.append_header("x-parent-mw", "1")
+        return resp
+
+    child_ctx = ExceptionDispatchContext(before_send=(plugin._make_before_send_hook(),))
+    parent_ctx = ExceptionDispatchContext(before_send=(parent_header_hook,))
+    runner = MountedAppRunner(
+        child,
+        prefix="/sub",
+        joined_prefix="/sub",
+        context=child_ctx,
+        middlewares=(),
+        children=(),
+        parent_middlewares=(parent_mw,),
+        parent_context=parent_ctx,
+    )
+    req = Request.from_parts("GET", "/sub/events", request_id=955, app=parent)
+
+    await runner.run(req, submitted.append)
+
+    assert stream_closed is True
+    assert parent_hook_calls == 1
+    assert len(plugin._open_spans) == 0
+    spans = plugin.span_exporter.drain_spans()
+    assert len(spans) == 1
+    if mode == "middleware-replaced":
+        assert frames == []
+        assert observed_open_spans == []
+        assert [r.status for r in submitted] == [403]
+        assert spans[0].status_code == 403
+        return
+
+    assert submitted == []
+    assert observed_open_spans == [1, 1, 1]
+    header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in (frames[0][3] or [])}
+    assert header_map["x-parent-hook"] == "1"
+    assert header_map["x-parent-mw"] == "1"
+    assert "traceparent" in header_map
+    assert spans[0].status_code == 200

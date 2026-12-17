@@ -962,6 +962,13 @@ def test_object_stores_reject_invalid_timeout_options(option_key: str, bad_optio
             request_timeout_seconds=0.1,
             connect_timeout_seconds=1.0,
         ),
+        lambda endpoint: OCIConfig(
+            bucket="stalling-bucket",
+            namespace="stalling-ns",
+            endpoint=endpoint,
+            request_timeout_seconds=0.1,
+            connect_timeout_seconds=1.0,
+        ),
     ],
 )
 async def test_remote_storage_configs_enforce_request_timeout_against_stalling_server(

@@ -1049,3 +1049,19 @@ def test_acquire_and_release_shared_stores_thread_safety_and_alias_dedup() -> No
     closed_count = sum(len(item) for item in results)
     assert closed_count == 1
     assert release_shared_stores(10_000, [shared]) == []
+
+
+@pytest.mark.anyio
+async def test_shared_store_survives_first_shutdown_when_second_app_uses_register_plugin() -> None:
+    """Dynamically registering StoresPlugin via app.register acquires shared-store refcounts."""
+    tracking_store = _TrackingCloseStore()
+    plugin = StoresPlugin({"cache": tracking_store})
+    app1 = Vertebra(plugins=[plugin])
+    app2 = Vertebra()
+    app2.register(plugin)
+
+    await app1.shutdown()
+    assert tracking_store.aclose_calls == 0
+
+    await app2.shutdown()
+    assert tracking_store.aclose_calls == 1

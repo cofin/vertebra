@@ -32,7 +32,9 @@ use crate::signing::{
     SigningError, parse_rsa_private_key, percent_decode_utf8, rfc3986_encode,
     validate_expires_in_secs,
 };
-use crate::store::{StorageError, build_strict_tls_reqwest_client, validate_tls_profile_endpoint};
+use crate::store::{
+    HttpTimeoutConfig, StorageError, build_http_client, validate_tls_profile_endpoint,
+};
 
 pub use crate::r2::{R2_UNIFORM_PART_SIZE, chunk_uniform_parts};
 
@@ -474,62 +476,83 @@ struct OciObjectSummary {
 }
 
 static OCI_LOOPBACK_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .no_proxy()
-        .pool_max_idle_per_host(64)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(300))
-        .http2_keep_alive_interval(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    build_http_client(
+        TlsProfile::Compatible,
+        HttpTimeoutConfig::default(),
+        true,
+        64,
+        Some(Duration::from_secs(30)),
+    )
+    .unwrap_or_else(|_| reqwest::Client::new())
 });
 
 static OCI_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .pool_max_idle_per_host(64)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(300))
-        .http2_keep_alive_interval(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    build_http_client(
+        TlsProfile::Compatible,
+        HttpTimeoutConfig::default(),
+        false,
+        64,
+        Some(Duration::from_secs(30)),
+    )
+    .unwrap_or_else(|_| reqwest::Client::new())
 });
 
 static OCI_STRICT_LOOPBACK_CLIENT: LazyLock<Result<reqwest::Client, String>> =
     LazyLock::new(|| {
-        build_strict_tls_reqwest_client(true, 64, Some(Duration::from_secs(30)))
-            .map_err(|e| e.to_string())
+        build_http_client(
+            TlsProfile::Strict,
+            HttpTimeoutConfig::default(),
+            true,
+            64,
+            Some(Duration::from_secs(30)),
+        )
+        .map_err(|e| e.to_string())
     });
 
 static OCI_STRICT_HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
-    build_strict_tls_reqwest_client(false, 64, Some(Duration::from_secs(30)))
-        .map_err(|e| e.to_string())
+    build_http_client(
+        TlsProfile::Strict,
+        HttpTimeoutConfig::default(),
+        false,
+        64,
+        Some(Duration::from_secs(30)),
+    )
+    .map_err(|e| e.to_string())
 });
 
 fn select_oci_http_client(
     resolved_endpoint: &str,
     tls_profile: TlsProfile,
+    timeouts: HttpTimeoutConfig,
 ) -> Result<reqwest::Client, StorageError> {
     let loopback = url_is_local_endpoint(resolved_endpoint);
-    match tls_profile {
-        TlsProfile::Compatible => Ok(if loopback {
-            OCI_LOOPBACK_CLIENT.clone()
-        } else {
-            OCI_HTTP_CLIENT.clone()
-        }),
-        TlsProfile::Strict => {
-            let client = if loopback {
-                &*OCI_STRICT_LOOPBACK_CLIENT
+    if timeouts == HttpTimeoutConfig::default() {
+        return match tls_profile {
+            TlsProfile::Compatible => Ok(if loopback {
+                OCI_LOOPBACK_CLIENT.clone()
             } else {
-                &*OCI_STRICT_HTTP_CLIENT
-            };
-            client
-                .as_ref()
-                .cloned()
-                .map_err(|msg| StorageError::InvalidInput(msg.clone()))
-        }
+                OCI_HTTP_CLIENT.clone()
+            }),
+            TlsProfile::Strict => {
+                let client = if loopback {
+                    &*OCI_STRICT_LOOPBACK_CLIENT
+                } else {
+                    &*OCI_STRICT_HTTP_CLIENT
+                };
+                client
+                    .as_ref()
+                    .cloned()
+                    .map_err(|msg| StorageError::InvalidInput(msg.clone()))
+            }
+        };
     }
+    build_http_client(
+        tls_profile,
+        timeouts,
+        loopback,
+        64,
+        Some(Duration::from_secs(30)),
+    )
 }
 
 fn parse_http_timestamp(raw: Option<&str>) -> DateTime<Utc> {
@@ -622,13 +645,14 @@ impl OciObjectStore {
         endpoint: Option<String>,
         credentials: Option<OciCavageCredentials>,
         tls_profile: TlsProfile,
+        timeouts: HttpTimeoutConfig,
     ) -> Result<Self, StorageError> {
         let resolved_endpoint = endpoint
             .unwrap_or_else(|| format!("https://objectstorage.{region}.oraclecloud.com"))
             .trim_end_matches('/')
             .to_string();
         validate_tls_profile_endpoint(tls_profile, false, Some(resolved_endpoint.as_str()))?;
-        let client = select_oci_http_client(&resolved_endpoint, tls_profile)?;
+        let client = select_oci_http_client(&resolved_endpoint, tls_profile, timeouts)?;
         Ok(Self {
             namespace,
             bucket,
@@ -1718,6 +1742,7 @@ mod tests {
             Some("http://127.0.0.1:9".to_string()),
             None,
             TlsProfile::Strict,
+            HttpTimeoutConfig::default(),
         )
         .expect_err("strict OCI store must reject http:// endpoint");
         assert!(matches!(err, StorageError::InvalidInput(_)));
@@ -1729,9 +1754,28 @@ mod tests {
             None,
             None,
             TlsProfile::Strict,
+            HttpTimeoutConfig::default(),
         )
         .expect("strict OCI store with default https endpoint");
         assert_eq!(strict_store.tls_profile(), TlsProfile::Strict);
+
+        let strict_custom_timeout_store = OciObjectStore::new(
+            "ns1".to_string(),
+            "bkt1".to_string(),
+            "us-ashburn-1".to_string(),
+            None,
+            None,
+            TlsProfile::Strict,
+            HttpTimeoutConfig {
+                request_timeout: Some(Duration::from_millis(100)),
+                connect_timeout: Some(Duration::from_secs(1)),
+            },
+        )
+        .expect("strict OCI store with custom timeouts and https endpoint");
+        assert_eq!(
+            strict_custom_timeout_store.tls_profile(),
+            TlsProfile::Strict
+        );
 
         let compatible_store = OciObjectStore::new(
             "ns1".to_string(),
@@ -1740,6 +1784,7 @@ mod tests {
             Some("http://127.0.0.1:9".to_string()),
             None,
             TlsProfile::Compatible,
+            HttpTimeoutConfig::default(),
         )
         .expect("compatible OCI store allows http:// endpoint");
         assert_eq!(compatible_store.tls_profile(), TlsProfile::Compatible);
@@ -1785,6 +1830,10 @@ mod tests {
             Some(format!("https://127.0.0.1:{}", addr.port())),
             None,
             TlsProfile::Strict,
+            HttpTimeoutConfig {
+                request_timeout: Some(Duration::from_secs(5)),
+                connect_timeout: Some(Duration::from_secs(2)),
+            },
         )
         .expect("build strict oci store");
 

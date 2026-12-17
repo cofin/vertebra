@@ -350,6 +350,7 @@ async fn test_oci_streaming_get_opts_conditional_put_copy_and_paginated_list() {
         Some(format!("http://127.0.0.1:{}", addr.port())),
         None,
         vertebra_core::TlsProfile::Compatible,
+        _storage::store::HttpTimeoutConfig::default(),
     )
     .expect("build oci store");
 
@@ -776,6 +777,7 @@ async fn test_oci_cavage_conditional_put_signs_only_canonical_headers() {
         Some(format!("http://127.0.0.1:{}", addr.port())),
         Some(creds),
         vertebra_core::TlsProfile::Compatible,
+        _storage::store::HttpTimeoutConfig::default(),
     )
     .expect("build signed oci store");
 
@@ -888,4 +890,75 @@ fn test_oci_cavage_partial_credentials_fail_closed() {
             "expected InvalidInput, got {err:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_oci_object_store_enforces_request_timeout_against_stalling_server() {
+    use _storage::oci::OciObjectStore;
+    use _storage::store::HttpTimeoutConfig;
+    use object_store::ObjectStoreExt;
+    use object_store::path::Path as StorePath;
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stalling oci server");
+    let addr = listener.local_addr().expect("local addr");
+    let _accept_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 512];
+            let _ = socket.read(&mut buf).await;
+            held.push(socket);
+        }
+    });
+
+    let timeouts = HttpTimeoutConfig {
+        request_timeout: Some(Duration::from_millis(100)),
+        connect_timeout: Some(Duration::from_secs(1)),
+    };
+    let oci = OciObjectStore::new(
+        "ns1".to_string(),
+        "bkt1".to_string(),
+        "us-ashburn-1".to_string(),
+        Some(format!("http://127.0.0.1:{}", addr.port())),
+        None,
+        vertebra_core::TlsProfile::Compatible,
+        timeouts,
+    )
+    .expect("build oci store with custom timeouts");
+
+    let started = Instant::now();
+    let err = oci
+        .get(&StorePath::parse("slow.txt").expect("parse"))
+        .await
+        .expect_err("OCI request must time out quickly against stalling server");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "expected OCI timeout under 2s, elapsed: {elapsed:?}"
+    );
+    assert!(matches!(err, object_store::Error::Generic { .. }));
+
+    let mut engine_opts = HashMap::new();
+    engine_opts.insert("endpoint".to_string(), format!("http://{addr}"));
+    engine_opts.insert("request_timeout_seconds".to_string(), "0.1".to_string());
+    engine_opts.insert("connect_timeout_seconds".to_string(), "1.0".to_string());
+    let engine = ObjectStoreEngine::from_url("oci://bkt1@ns1", Some(&engine_opts))
+        .expect("build OCI engine with timeouts");
+    let engine_started = Instant::now();
+    let engine_err = engine
+        .get("slow.txt")
+        .await
+        .expect_err("ObjectStoreEngine OCI request must time out quickly");
+    assert!(
+        engine_started.elapsed() < Duration::from_secs(2),
+        "expected ObjectStoreEngine OCI timeout under 2s"
+    );
+    assert!(matches!(
+        engine_err,
+        _storage::store::StorageError::ObjectStore(_)
+    ));
 }

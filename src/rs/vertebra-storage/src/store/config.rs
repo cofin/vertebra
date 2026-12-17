@@ -207,32 +207,45 @@ fn build_strict_rustls_client_config(
     Ok(tls_config)
 }
 
-pub(crate) fn build_strict_tls_reqwest_client(
+pub(crate) fn build_http_client(
+    tls_profile: TlsProfile,
+    timeouts: HttpTimeoutConfig,
     loopback: bool,
     pool_max_idle_per_host: usize,
     http2_keep_alive_interval: Option<Duration>,
 ) -> Result<reqwest::Client, StorageError> {
-    let tls_config =
-        build_strict_rustls_client_config(Vec::new(), vec![b"h2".to_vec(), b"http/1.1".to_vec()])
-            .map_err(|e| {
-            StorageError::InvalidInput(format!("failed to configure strict TLS client: {e}"))
-        })?;
+    let connect_timeout = timeouts
+        .connect_timeout
+        .unwrap_or_else(|| Duration::from_secs_f64(DEFAULT_CONNECT_TIMEOUT_SECONDS));
+    let request_timeout = timeouts
+        .request_timeout
+        .unwrap_or_else(|| Duration::from_secs_f64(DEFAULT_REQUEST_TIMEOUT_SECONDS));
     let mut builder = reqwest::Client::builder()
         .pool_max_idle_per_host(pool_max_idle_per_host)
         .pool_idle_timeout(Duration::from_secs(90))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(300))
-        .https_only(true)
-        .tls_backend_preconfigured(tls_config);
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout);
     if loopback {
         builder = builder.no_proxy();
     }
     if let Some(interval) = http2_keep_alive_interval {
         builder = builder.http2_keep_alive_interval(interval);
     }
-    builder.build().map_err(|e| {
-        StorageError::InvalidInput(format!("failed to build strict TLS HTTP client: {e}"))
-    })
+    if tls_profile == TlsProfile::Strict {
+        let tls_config = build_strict_rustls_client_config(
+            Vec::new(),
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        )
+        .map_err(|e| {
+            StorageError::InvalidInput(format!("failed to configure strict TLS client: {e}"))
+        })?;
+        builder = builder
+            .https_only(true)
+            .tls_backend_preconfigured(tls_config);
+    }
+    builder
+        .build()
+        .map_err(|e| StorageError::InvalidInput(format!("failed to build HTTP client: {e}")))
 }
 
 fn build_strict_reqwest_client(options: &ClientOptions) -> object_store::Result<reqwest::Client> {

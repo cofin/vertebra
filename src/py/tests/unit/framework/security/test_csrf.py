@@ -424,6 +424,28 @@ def test_csrf_middleware_ttl_enforcement(verify_at: float, expected: bool) -> No
     assert csrf.verify_tokens(token, token) is expected
 
 
+@pytest.mark.parametrize(
+    ("verify_at", "expected"),
+    [
+        pytest.param(1000.9, True, id="brand-new-at-fractional-clock"),
+        pytest.param(1001.3, True, id="within-subsecond-ttl"),
+        pytest.param(1001.5, False, id="expired-after-0.6s"),
+        pytest.param(1000.8, False, id="before-issued-at"),
+    ],
+)
+def test_csrf_middleware_subsecond_ttl_and_max_age_at_fractional_clock(
+    verify_at: float,
+    expected: bool,
+) -> None:
+    """Subsecond ``ttl_seconds`` accepts newly issued tokens at fractional clocks and rounds ``Max-Age`` up to 1."""
+    now = 1000.9
+    csrf = CsrfMiddleware(CsrfConfig(secret=_CSRF_SECRET, ttl_seconds=0.5), clock=lambda: now)
+    token = csrf.generate_token()
+    assert "Max-Age=1" in csrf.build_cookie_header(token)
+    now = verify_at
+    assert csrf.verify_tokens(token, token) is expected
+
+
 def test_csrf_middleware_rejects_tampered_timestamp_and_legacy_tokens_when_ttl_enabled() -> None:
     """Altering the embedded timestamp invalidates the signature, and legacy two-part tokens require ``ttl_seconds=None``."""
     csrf_ttl = CsrfMiddleware(CsrfConfig(secret=_CSRF_SECRET, ttl_seconds=60.0), clock=lambda: 1000.0)

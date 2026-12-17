@@ -755,3 +755,107 @@ async def test_asgi_ws_registry_zero_watcher_tasks_when_recheck_disabled_and_cle
         await asyncio.sleep(0)
     assert registry_with_recheck.active_count == 0
     assert registry_with_recheck._tasks == set()
+
+
+async def test_asgi_ws_registry_recheck_propagates_refreshed_authorization_and_scope_state() -> None:
+    """Periodic active session recheck passes refreshed authorization to subsequent checks and updates scope state."""
+    initial_auth = WebSocketConnectAuthorization(
+        token_id="tok-0",
+        subject_id="user-1",
+        security_epoch=1,
+        route_name="chat.ws",
+        origin=ORIGIN,
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+    )
+    refreshed_1 = WebSocketConnectAuthorization(
+        token_id="tok-1",
+        subject_id="user-1",
+        security_epoch=1,
+        route_name="chat.ws",
+        origin=ORIGIN,
+        expires_at=datetime.now(UTC) + timedelta(minutes=6),
+    )
+    refreshed_2 = WebSocketConnectAuthorization(
+        token_id="tok-2",
+        subject_id="user-1",
+        security_epoch=1,
+        route_name="chat.ws",
+        origin=ORIGIN,
+        expires_at=datetime.now(UTC) + timedelta(minutes=7),
+    )
+    seen_authorizations: list[Any] = []
+    two_checks_done = asyncio.Event()
+    captured_scope: dict[str, Any] = {}
+    app_exited = asyncio.Event()
+
+    class _RefreshingPolicy:
+        close_codes = WebSocketCloseCodes()
+        refresh_interval = timedelta(milliseconds=15)
+
+        async def verify_handshake(
+            self,
+            _headers: Any,
+            _raw_query: bytes,
+            *,
+            route_name: str,
+        ) -> WebSocketHandshakeResult:
+            del route_name
+            return WebSocketHandshakeResult(authorized=True, authorization=initial_auth)
+
+        async def verify_active_session(self, authorization: Any) -> WebSocketHandshakeResult:
+            seen_authorizations.append(authorization)
+            if len(seen_authorizations) == 1:
+                return WebSocketHandshakeResult(authorized=True, authorization=refreshed_1)
+            if len(seen_authorizations) == 2:
+                two_checks_done.set()
+                return WebSocketHandshakeResult(authorized=True, authorization=refreshed_2)
+            return WebSocketHandshakeResult(authorized=True, authorization=authorization)
+
+    async def ws_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        captured_scope.update(scope)
+        await receive()
+        await send({"type": "websocket.accept"})
+        try:
+            while True:
+                event = await receive()
+                if event["type"] == "websocket.disconnect":
+                    break
+        finally:
+            app_exited.set()
+
+    registry = AsgiWebSocketRegistry(
+        root_target=AsgiWebSocketTarget(
+            app=ws_app,
+            ws_security_config=_RefreshingPolicy(),
+            ws_route_name="chat.ws",
+        ),
+        submit_raw=lambda _req_id, _status, _body: None,
+        submit_rejection=lambda _req_id, _status, _hdrs, _body: None,
+        submit_stream=lambda _req_id, _status, _flags, _hdrs, _body: None,
+    )
+    await registry.handle(
+        AsgiWebSocketRequest(
+            request_id=31,
+            path="/chat",
+            raw_path=b"/chat",
+            raw_query=b"",
+            headers=[(b"origin", ORIGIN.encode("ascii"))],
+            http_version="1.1",
+            tls=True,
+            client=("127.0.0.1", 50031),
+            body=_pack_open_frame(31, b"/chat"),
+        )
+    )
+    assert captured_scope["state"]["websocket_authorization"] is initial_auth
+
+    await asyncio.wait_for(two_checks_done.wait(), timeout=2.0)
+    await asyncio.sleep(0)
+    assert seen_authorizations[:2] == [initial_auth, refreshed_1]
+    assert captured_scope["state"]["websocket_authorization"] is refreshed_2
+
+    await registry.close_all()
+    await asyncio.wait_for(app_exited.wait(), timeout=2.0)
+    if registry._tasks:
+        await asyncio.wait_for(asyncio.gather(*list(registry._tasks)), timeout=2.0)
+        await asyncio.sleep(0)
+    assert registry.active_count == 0
