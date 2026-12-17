@@ -2166,11 +2166,11 @@ async def test_spanner_queue_store_enqueue_preserves_metadata(
         endpoint="http://localhost:9010",
     )
     if mode == "sync":
-        drv = SyncSpannerDriver(cfg, client=wire.sync_client())
-        store: Any = SyncSpannerQueueStore(drv, shard_count=8, cleanup_on_ack=False)
+        sync_drv = SyncSpannerDriver(cfg, client=wire.sync_client())
+        store: Any = SyncSpannerQueueStore(sync_drv, shard_count=8, cleanup_on_ack=False)
     else:
-        drv = AsyncSpannerDriver(cfg, client=wire.async_client())
-        store = AsyncSpannerQueueStore(drv, shard_count=8, cleanup_on_ack=False)
+        async_drv = AsyncSpannerDriver(cfg, client=wire.async_client())
+        store = AsyncSpannerQueueStore(async_drv, shard_count=8, cleanup_on_ack=False)
 
     try:
         await settle(mode, store.ensure_schema())

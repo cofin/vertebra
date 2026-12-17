@@ -1185,7 +1185,7 @@ def test_schema_service_mixin_pydantic_basemodel_and_non_vectorcall_guards() -> 
         engine.dispose()
 
 
-class _NonOrmPathDto(msgspec.Struct, frozen=True, gc=False):
+class _NonOrmPathDto(msgspec.Struct, frozen=True):
     id: int
     artifact_path: Path
 
@@ -1210,6 +1210,7 @@ def test_msgspec_model_serializer_non_orm_msgpack_preserves_ext_types(payload_ki
     encoded = msgspec_model_serializer(payload, format="msgpack")
     decoded_typed = msgspec_model_deserializer(encoded, target_type, format="msgpack")
     assert decoded_typed == payload
+    assert isinstance(decoded_typed, (_NonOrmPathDto, _NonOrmPathDataclass))
     assert isinstance(decoded_typed.artifact_path, Path)
 
     decoded_raw = msgspec_model_deserializer(encoded, None, format="msgpack")

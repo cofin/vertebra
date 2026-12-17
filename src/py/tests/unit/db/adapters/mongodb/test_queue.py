@@ -328,15 +328,15 @@ class _InMemoryMongoBackend:
                 for spec in cmd["deletes"]:
                     filt = spec.get("q") or {}
                     limit_val = int(spec.get("limit", 0))
-                    remaining: list[dict[str, Any]] = []
+                    kept_docs: list[dict[str, Any]] = []
                     removed_for_spec = 0
                     for doc in bucket:
                         if _matches_filter(doc, filt) and (limit_val == 0 or removed_for_spec < limit_val):
                             removed_for_spec += 1
                             deleted_count += 1
                         else:
-                            remaining.append(doc)
-                    bucket[:] = remaining
+                            kept_docs.append(doc)
+                    bucket[:] = kept_docs
                 self.collections[coll] = bucket
                 return {"n": deleted_count, "ok": 1.0}
 

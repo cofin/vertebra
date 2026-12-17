@@ -875,7 +875,8 @@ async def test_sqlite_queue_backend_request_cancel_initializes_schema(tmp_path: 
     """Verify request_cancel lazily initializes the SQLite schema before querying the store."""
     backend = SQLiteQueueBackend(dsn=f"sqlite:///{tmp_path / 'req_cancel_init.db'}", auto_create_schema=True)
     try:
-        assert backend._schema_ready is False
+        schema_ready_before = backend._schema_ready
+        assert schema_ready_before is False
         assert await backend.request_cancel("missing-before-init") is False
         assert backend._schema_ready is True
 
