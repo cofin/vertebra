@@ -762,6 +762,7 @@ class PostmarkEmailTransport(_RetryableRestTransport):
 
         data = decode_json(resp.body)
         raw_dict = data if isinstance(data, dict) else {}
+        self._raise_if_logical_error(raw_dict, status_code=resp.status_code)
         msg_id = str(raw_dict.get("MessageID") or raw_dict.get("id") or uuid.uuid4().hex)
         return EmailReceipt(
             message_id=msg_id,
@@ -786,6 +787,8 @@ class PostmarkEmailTransport(_RetryableRestTransport):
         resp = await self._request_with_retry("POST", url, headers=headers, body=body)
 
         data = decode_json(resp.body)
+        if isinstance(data, dict):
+            self._raise_if_logical_error(data, status_code=resp.status_code)
         items: list[Any] = []
         if isinstance(data, list):
             items = data
@@ -797,6 +800,7 @@ class PostmarkEmailTransport(_RetryableRestTransport):
             item_dict: dict[str, Any] = {}
             if idx < len(items) and isinstance(items[idx], dict):
                 item_dict = items[idx]
+            self._raise_if_logical_error(item_dict, status_code=resp.status_code)
             msg_id = str(item_dict.get("MessageID") or item_dict.get("id") or uuid.uuid4().hex)
             receipts.append(
                 EmailReceipt(
@@ -807,6 +811,27 @@ class PostmarkEmailTransport(_RetryableRestTransport):
                 )
             )
         return receipts
+
+    def _raise_if_logical_error(self, payload: Mapping[str, Any], *, status_code: int) -> None:
+        """Raise EmailDeliveryError when Postmark returns a non-zero ErrorCode on HTTP 2xx."""
+        err_code = payload.get("ErrorCode")
+        has_error = False
+        if isinstance(err_code, int) and not isinstance(err_code, bool):
+            has_error = err_code != 0
+        elif isinstance(err_code, str):
+            stripped = err_code.strip()
+            has_error = bool(stripped) and stripped != "0"
+        elif err_code is not None and not isinstance(err_code, bool):
+            has_error = bool(err_code)
+        if has_error:
+            detail = payload.get("Message") or "Postmark logical delivery error"
+            err_msg = f"{self._provider_name} request failed with status {status_code} (ErrorCode={err_code}): {detail}"
+            raise EmailDeliveryError(
+                err_msg,
+                provider=self._provider_name,
+                status_code=status_code,
+                retryable=False,
+            )
 
     def _build_payload(self, message: EmailMessage) -> dict[str, Any]:
         """Convert EmailMessage into Postmark JSON payload."""
@@ -840,7 +865,13 @@ class PostmarkEmailTransport(_RetryableRestTransport):
                     "ContentType": att.content_type,
                 }
                 if att.content_id:
-                    entry["ContentID"] = att.content_id
+                    content_id = att.content_id.strip()
+                    if content_id.startswith("<") and content_id.endswith(">"):
+                        content_id = content_id[1:-1].strip()
+                    if content_id:
+                        if not content_id.lower().startswith("cid:"):
+                            content_id = f"cid:{content_id}"
+                        entry["ContentID"] = content_id
                 attachments_payload.append(entry)
             payload["Attachments"] = attachments_payload
         return payload

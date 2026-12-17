@@ -1088,7 +1088,7 @@ async def test_additional_rest_transports_payload_and_headers(
                 "Name": "pixel.png",
                 "Content": expected_pixel_b64,
                 "ContentType": "image/png",
-                "ContentID": "cid-pixel",
+                "ContentID": "cid:cid-pixel",
             },
         ]
     elif backend == "brevo":
@@ -1241,3 +1241,94 @@ async def test_additional_rest_transports_retry_429_and_reject_401(
     assert exc_info.value.provider == backend
     assert exc_info.value.status_code == 401
     assert not exc_info.value.retryable
+
+
+@pytest.mark.parametrize(
+    "response_body",
+    [
+        b'{"ErrorCode":300,"Message":"Invalid \'From\' address."}',
+        b'{"ErrorCode":406,"Message":"Inactive recipient"}',
+        b'{"ErrorCode":"300","Message":"String error code"}',
+    ],
+)
+@pytest.mark.anyio
+async def test_postmark_send_raises_on_http_200_logical_error(response_body: bytes) -> None:
+    """Verify PostmarkEmailTransport.send raises EmailDeliveryError on non-zero ErrorCode in HTTP 200."""
+    config = EmailConfig(backend="postmark", api_key="test-token-placeholder")
+    mock_http = MockHttpTransportClient([HttpResponseData(status_code=200, headers={}, body=response_body)])
+    transport = PostmarkEmailTransport(config, client=mock_http)
+    msg = EmailMessage(subject="Logical Error", to=("user@example.com",), from_email="s@example.com", text_body="hi")
+
+    with pytest.raises(EmailDeliveryError) as exc_info:
+        await transport.send(msg)
+    assert exc_info.value.provider == "postmark"
+    assert exc_info.value.status_code == 200
+    assert not exc_info.value.retryable
+    assert "ErrorCode=" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "response_body",
+    [
+        b'[{"MessageID":"pm-b1","ErrorCode":0},{"ErrorCode":406,"Message":"Inactive recipient"}]',
+        b'{"ErrorCode":300,"Message":"Invalid batch payload"}',
+    ],
+)
+@pytest.mark.anyio
+async def test_postmark_send_batch_raises_on_http_200_logical_error(response_body: bytes) -> None:
+    """Verify PostmarkEmailTransport.send_batch raises EmailDeliveryError on non-zero ErrorCode in HTTP 200."""
+    config = EmailConfig(backend="postmark", api_key="test-token-placeholder")
+    mock_http = MockHttpTransportClient([HttpResponseData(status_code=200, headers={}, body=response_body)])
+    transport = PostmarkEmailTransport(config, client=mock_http)
+    messages = [
+        EmailMessage(subject="Batch 1", to=("one@example.com",), from_email="s@example.com", text_body="1"),
+        EmailMessage(subject="Batch 2", to=("two@example.com",), from_email="s@example.com", text_body="2"),
+    ]
+
+    with pytest.raises(EmailDeliveryError) as exc_info:
+        await transport.send_batch(messages)
+    assert exc_info.value.provider == "postmark"
+    assert exc_info.value.status_code == 200
+    assert not exc_info.value.retryable
+    assert "ErrorCode=" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("raw_content_id", "expected_content_id"),
+    [
+        ("logo1", "cid:logo1"),
+        ("<logo1>", "cid:logo1"),
+        ("cid:logo1", "cid:logo1"),
+        ("CID:logo1", "CID:logo1"),
+        ("<cid:logo1>", "cid:logo1"),
+    ],
+)
+@pytest.mark.anyio
+async def test_postmark_normalizes_attachment_content_id(
+    raw_content_id: str,
+    expected_content_id: str,
+) -> None:
+    """Verify PostmarkEmailTransport normalizes ContentID with the cid: prefix."""
+    config = EmailConfig(backend="postmark", api_key="test-token-placeholder")
+    mock_http = MockHttpTransportClient(
+        [HttpResponseData(status_code=200, headers={}, body=b'{"MessageID":"pm-cid","ErrorCode":0}')]
+    )
+    transport = PostmarkEmailTransport(config, client=mock_http)
+    msg = EmailMessage(
+        subject="Inline Logo",
+        to=("user@example.com",),
+        from_email="s@example.com",
+        text_body="hi",
+        attachments=(
+            EmailAttachment(
+                filename="logo.png",
+                content=b"png",
+                content_type="image/png",
+                content_id=raw_content_id,
+            ),
+        ),
+    )
+
+    await transport.send(msg)
+    payload = decode_json(mock_http.calls[0]["body"])
+    assert payload["Attachments"][0]["ContentID"] == expected_content_id

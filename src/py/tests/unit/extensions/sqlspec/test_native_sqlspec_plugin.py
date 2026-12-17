@@ -15,7 +15,7 @@ from sqlspec import SQLSpec
 from sqlspec.adapters.aiosqlite import AiosqliteConfig, AiosqliteDriver
 from sqlspec.adapters.sqlite import SqliteConfig, SqliteDriver
 from sqlspec.config import AsyncDatabaseConfig, NoPoolAsyncConfig, NoPoolSyncConfig, SyncDatabaseConfig
-from sqlspec.utils.routing import verify_primary_pin
+from sqlspec.utils.routing import DEFAULT_BIND_KEY, RoutingContext, verify_primary_pin
 
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
 from vertebra.cli import cli as root_cli
@@ -2312,3 +2312,191 @@ def test_native_routing_imports_and_serves_with_litestar_blocked(
         assert resp.json() == {"has_pool": True, "sources": ["replica"]}
 
     assert all(sys.modules[key] is None for key in blocked)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_routing_middleware_pinned_get_does_not_reemit_set_cookie(
+    is_async: bool,
+    tmp_path: "Path",
+) -> None:
+    """Verify a pinned GET request carrying the pin cookie does not re-emit ``Set-Cookie``."""
+    primary_db = str(tmp_path / f"pin_once_primary_{is_async}.db")
+    replica_db = str(tmp_path / f"pin_once_replica_{is_async}.db")
+    ext_cfg: dict[str, Any] = {
+        "routing_session_key": "db_routing",
+        "enable_routing_middleware": True,
+        "primary_pin_cookie": "db_pin",
+        "primary_pin_secret": "test-token-placeholder",
+    }
+    cfg: Any = (
+        AiosqliteConfig(
+            connection_config={"database": primary_db},
+            replicas=[{"database": replica_db}],
+            extension_config={"vertebra": ext_cfg},
+        )
+        if is_async
+        else SqliteConfig(
+            connection_config={"database": primary_db},
+            replicas=[{"database": replica_db}],
+            extension_config={"vertebra": ext_cfg},
+        )
+    )
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
+
+    if is_async:
+
+        @app.get("/items")
+        async def read_items(db_routing: NamedDependency[Any]) -> list[str]:
+            rows = await db_routing.select("SELECT source FROM items ORDER BY id")
+            return [str(row["source"]) for row in rows]
+
+        @app.post("/items")
+        async def write_item(db_routing: NamedDependency[Any]) -> list[str]:
+            await db_routing.execute("INSERT INTO items (id, source) VALUES (?, ?)", (2, "written"))
+            rows = await db_routing.select("SELECT source FROM items ORDER BY id")
+            return [str(row["source"]) for row in rows]
+
+    else:
+
+        @app.get("/items")
+        def read_items_sync(db_routing: NamedDependency[Any]) -> list[str]:
+            rows = db_routing.select("SELECT source FROM items ORDER BY id")
+            return [str(row["source"]) for row in rows]
+
+        @app.post("/items")
+        def write_item_sync(db_routing: NamedDependency[Any]) -> list[str]:
+            db_routing.execute("INSERT INTO items (id, source) VALUES (?, ?)", (2, "written"))
+            rows = db_routing.select("SELECT source FROM items ORDER BY id")
+            return [str(row["source"]) for row in rows]
+
+    async with AsyncTestClient(app) as client:
+        if is_async:
+            async with cfg.provide_session() as primary_setup:
+                await primary_setup.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, source TEXT NOT NULL)")
+                await primary_setup.execute("INSERT INTO items (id, source) VALUES (?, ?)", (1, "primary"))
+                await primary_setup.commit()
+            async with cfg.provide_replica_session() as replica_setup:
+                await replica_setup.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, source TEXT NOT NULL)")
+                await replica_setup.execute("INSERT INTO items (id, source) VALUES (?, ?)", (1, "replica"))
+                await replica_setup.commit()
+        else:
+            with cfg.provide_session() as primary_setup:
+                primary_setup.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, source TEXT NOT NULL)")
+                primary_setup.execute("INSERT INTO items (id, source) VALUES (?, ?)", (1, "primary"))
+                primary_setup.commit()
+            with cfg.provide_replica_session() as replica_setup:
+                replica_setup.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, source TEXT NOT NULL)")
+                replica_setup.execute("INSERT INTO items (id, source) VALUES (?, ?)", (1, "replica"))
+                replica_setup.commit()
+
+        write_resp = await client.post("/items")
+        assert write_resp.status_code == 200
+        assert write_resp.json() == ["primary", "written"]
+        assert "db_pin" in write_resp.cookies
+        assert len(write_resp.get_headers("set-cookie")) == 1
+
+        pinned_get = await client.get("/items")
+        assert pinned_get.status_code == 200
+        assert pinned_get.json() == ["primary", "written"]
+        assert pinned_get.get_headers("set-cookie") == []
+
+
+@pytest.mark.anyio
+async def test_routing_middleware_multi_bind_isolation(tmp_path: "Path") -> None:
+    """Verify default-bind routing entries and write-pin cookies do not leak to named binds."""
+    default_primary = str(tmp_path / "default_primary.db")
+    default_replica = str(tmp_path / "default_replica.db")
+    analytics_primary = str(tmp_path / "analytics_primary.db")
+    analytics_replica = str(tmp_path / "analytics_replica.db")
+
+    default_cfg = AiosqliteConfig(
+        connection_config={"database": default_primary},
+        replicas=[{"database": default_replica}],
+        extension_config={
+            "vertebra": {
+                "routing_session_key": "db_routing",
+                "enable_routing_middleware": True,
+                "default_routing_mode": "primary",
+                "primary_pin_cookie": "db_pin",
+            }
+        },
+    )
+    analytics_cfg = AiosqliteConfig(
+        connection_config={"database": analytics_primary},
+        replicas=[{"database": analytics_replica}],
+        bind_key="analytics",
+        extension_config={
+            "vertebra": {
+                "routing_session_key": "analytics_routing",
+                "enable_routing_middleware": True,
+                "default_routing_mode": "primary",
+                "primary_pin_cookie": "analytics_pin",
+            }
+        },
+    )
+    app = Vertebra(plugins=[SQLSpecPlugin([default_cfg, analytics_cfg])])
+
+    @app.post("/write-default")
+    async def write_default(db_routing: NamedDependency[Any]) -> dict[str, Any]:
+        await db_routing.execute("INSERT INTO items (id, source) VALUES (?, ?)", (2, "written"))
+        payload = RoutingContext.current()
+        assert payload is not None
+        analytics_entry = payload.entries.get("analytics")
+        default_entry = payload.entries.get(DEFAULT_BIND_KEY)
+        return {
+            "analytics_mode": analytics_entry.mode if analytics_entry is not None else None,
+            "analytics_pinned": analytics_entry.pinned_by_write if analytics_entry is not None else None,
+            "default_pinned": default_entry.pinned_by_write if default_entry is not None else None,
+        }
+
+    @app.get("/inspect")
+    async def inspect_context(analytics_routing: NamedDependency[Any]) -> dict[str, Any]:
+        rows = await analytics_routing.select("SELECT source FROM items ORDER BY id")
+        payload = RoutingContext.current()
+        assert payload is not None
+        analytics_entry = payload.entries.get("analytics")
+        default_entry = payload.entries.get(DEFAULT_BIND_KEY)
+        return {
+            "analytics_sources": [str(r["source"]) for r in rows],
+            "analytics_pinned": analytics_entry.pinned_by_write if analytics_entry is not None else None,
+            "default_pinned": default_entry.pinned_by_write if default_entry is not None else None,
+        }
+
+    async with AsyncTestClient(app) as client:
+        async with default_cfg.provide_session() as s:
+            await s.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, source TEXT NOT NULL)")
+            await s.execute("INSERT INTO items (id, source) VALUES (?, ?)", (1, "default_primary"))
+            await s.commit()
+        async with default_cfg.provide_replica_session() as r:
+            await r.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, source TEXT NOT NULL)")
+            await r.execute("INSERT INTO items (id, source) VALUES (?, ?)", (1, "default_replica"))
+            await r.commit()
+        async with analytics_cfg.provide_session() as s:
+            await s.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, source TEXT NOT NULL)")
+            await s.execute("INSERT INTO items (id, source) VALUES (?, ?)", (1, "analytics_primary"))
+            await s.commit()
+        async with analytics_cfg.provide_replica_session() as r:
+            await r.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, source TEXT NOT NULL)")
+            await r.execute("INSERT INTO items (id, source) VALUES (?, ?)", (1, "analytics_replica"))
+            await r.commit()
+
+        write_resp = await client.post("/write-default")
+        assert write_resp.status_code == 200
+        assert write_resp.json() == {
+            "analytics_mode": "primary",
+            "analytics_pinned": False,
+            "default_pinned": True,
+        }
+        assert "db_pin" in write_resp.cookies
+        assert "analytics_pin" not in write_resp.cookies
+        assert len(write_resp.get_headers("set-cookie")) == 1
+
+        inspect_resp = await client.get("/inspect")
+        assert inspect_resp.status_code == 200
+        assert inspect_resp.json() == {
+            "analytics_sources": ["analytics_primary"],
+            "analytics_pinned": False,
+            "default_pinned": True,
+        }
+        assert inspect_resp.get_headers("set-cookie") == []

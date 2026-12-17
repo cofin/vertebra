@@ -7,6 +7,7 @@ import fnmatch
 import hashlib
 import hmac
 import json
+import os
 import queue
 import subprocess
 import sys
@@ -1637,32 +1638,48 @@ def test_resolve_flask_app_autodiscovery_pyproject_and_auto_plugin(
     """Verify ``resolve_flask_app`` handles ``[tool.flask].app``, ``app.py``, and auto-attaches ``VertebraPlugin``."""
     monkeypatch.delenv("FLASK_APP", raising=False)
     monkeypatch.delenv("VERTEBRA_APP", raising=False)
+    orig_sys_path = list(sys.path)
+    had_app = "app" in sys.modules
+    prev_app = sys.modules.get("app")
+    had_custom = "custom_mod" in sys.modules
+    prev_custom = sys.modules.get("custom_mod")
 
-    app_py = tmp_path / "app.py"
-    app_py.write_text(
-        "from flask import Flask\n\ndef create_app():\n    app = Flask('auto_app')\n    @app.get('/ping')\n    def ping():\n        return 'ok'\n    return app\n",
-        encoding="utf-8",
-    )
-    resolved_auto, auto_path = resolve_flask_app(app_dir=tmp_path)
-    assert resolved_auto.import_name == "auto_app"
-    assert auto_path.startswith("app:")
-    assert isinstance(resolved_auto.extensions.get("vertebra"), FlaskPluginState)
-    assert isinstance(resolved_auto.extensions["vertebra"].plugin, VertebraPlugin)
+    try:
+        app_py = tmp_path / "app.py"
+        app_py.write_text(
+            "from flask import Flask\n\ndef create_app():\n    app = Flask('auto_app')\n    @app.get('/ping')\n    def ping():\n        return 'ok'\n    return app\n",
+            encoding="utf-8",
+        )
+        resolved_auto, auto_path = resolve_flask_app(app_dir=tmp_path)
+        assert resolved_auto.import_name == "auto_app"
+        assert auto_path.startswith("app:")
+        assert isinstance(resolved_auto.extensions.get("vertebra"), FlaskPluginState)
+        assert isinstance(resolved_auto.extensions["vertebra"].plugin, VertebraPlugin)
 
-    proj_dir = tmp_path / "proj"
-    proj_dir.mkdir()
-    (proj_dir / "custom_mod.py").write_text(
-        "from flask import Flask\napp = Flask('pyproject_app')\n",
-        encoding="utf-8",
-    )
-    (proj_dir / "pyproject.toml").write_text(
-        '[tool.flask]\napp = "custom_mod:app"\n',
-        encoding="utf-8",
-    )
-    resolved_proj, proj_path = resolve_flask_app(app_dir=proj_dir)
-    assert resolved_proj.import_name == "pyproject_app"
-    assert proj_path == "custom_mod:app"
-    assert isinstance(resolved_proj.extensions.get("vertebra"), FlaskPluginState)
+        proj_dir = tmp_path / "proj"
+        proj_dir.mkdir()
+        (proj_dir / "custom_mod.py").write_text(
+            "from flask import Flask\napp = Flask('pyproject_app')\n",
+            encoding="utf-8",
+        )
+        (proj_dir / "pyproject.toml").write_text(
+            '[tool.flask]\napp = "custom_mod:app"\n',
+            encoding="utf-8",
+        )
+        resolved_proj, proj_path = resolve_flask_app(app_dir=proj_dir)
+        assert resolved_proj.import_name == "pyproject_app"
+        assert proj_path == "custom_mod:app"
+        assert isinstance(resolved_proj.extensions.get("vertebra"), FlaskPluginState)
+    finally:
+        sys.path[:] = orig_sys_path
+        if had_app:
+            sys.modules["app"] = cast("Any", prev_app)
+        else:
+            sys.modules.pop("app", None)
+        if had_custom:
+            sys.modules["custom_mod"] = cast("Any", prev_custom)
+        else:
+            sys.modules.pop("custom_mod", None)
 
 
 @pytest.mark.parametrize("use_factory", [False, True], ids=["instance", "factory"])
@@ -1741,3 +1758,89 @@ def test_vtb_flask_routes_vtb_routes_info_shell_and_run(
     assert "--port" in captured_run["args"]
     assert "9001" in captured_run["args"]
     assert "--no-banner" in captured_run["args"]
+
+
+@pytest.mark.parametrize(
+    "flag_placement",
+    ["group", "subcommand"],
+    ids=["group-app-dir", "subcommand-app-dir"],
+)
+def test_vtb_flask_run_forwards_app_dir_via_pythonpath_and_sys_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    flag_placement: str,
+) -> None:
+    """Verify ``vtb flask --app-dir <dir> run`` propagates ``app_dir`` via ``PYTHONPATH`` and ``sys.path``."""
+    monkeypatch.delenv("FLASK_APP", raising=False)
+    monkeypatch.delenv("VERTEBRA_APP", raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+
+    app_dir = tmp_path / f"flask_dir_{flag_placement}"
+    app_dir.mkdir()
+    mod_name = f"flask_app_dir_probe_{flag_placement}"
+    (app_dir / f"{mod_name}.py").write_text(
+        "from flask import Flask\napp = Flask('app_dir_flask')\n",
+        encoding="utf-8",
+    )
+    (app_dir / "pyproject.toml").write_text(
+        f'[tool.flask]\napp = "{mod_name}:app"\n',
+        encoding="utf-8",
+    )
+
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(run_mod, "build_server_command", lambda: ["/bin/true"])
+
+    def _fake_supervisor(*, server_cmd: list[str], env: dict[str, str], **_kwargs: Any) -> int:
+        captured["cmd"] = server_cmd
+        captured["env"] = dict(env)
+        return 0
+
+    monkeypatch.setattr(run_mod, "run_supervisor", _fake_supervisor)
+
+    orig_sys_path = list(sys.path)
+    runner = CliRunner()
+    try:
+        cli_args = (
+            ["flask", "--app-dir", str(app_dir), "run", "--no-banner"]
+            if flag_placement == "group"
+            else ["flask", "run", "--app-dir", str(app_dir), "--no-banner"]
+        )
+        res = runner.invoke(cli, cli_args)
+        assert res.exit_code == 0, res.output
+        resolved_dir = str(app_dir.resolve())
+        assert captured["env"]["VERTEBRA_APP"] == f"{mod_name}:app"
+        assert resolved_dir in captured["env"]["PYTHONPATH"].split(os.pathsep)
+        assert resolved_dir in sys.path
+        assert os.environ.get("PYTHONPATH") is None
+    finally:
+        sys.path[:] = orig_sys_path
+        sys.modules.pop(mod_name, None)
+
+
+def test_resolve_flask_app_restores_sys_modules_on_exec_module_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify a failing Flask module file does not leave a broken module in ``sys.modules``."""
+    monkeypatch.delenv("FLASK_APP", raising=False)
+    monkeypatch.delenv("VERTEBRA_APP", raising=False)
+
+    mod_name = "flask_broken_exec_probe"
+    sentinel_mod = types.ModuleType(mod_name)
+    sentinel_mod.__file__ = str((tmp_path / "original.py").resolve())
+    monkeypatch.setitem(sys.modules, mod_name, sentinel_mod)
+
+    broken_file = tmp_path / f"{mod_name}.py"
+    broken_file.write_text(
+        "partial_attr = 'leaked'\nraise RuntimeError('boom during import')\n",
+        encoding="utf-8",
+    )
+
+    orig_sys_path = list(sys.path)
+    try:
+        with pytest.raises(RuntimeError, match="boom during import"):
+            resolve_flask_app(f"{broken_file}:app", app_dir=tmp_path)
+        assert sys.modules.get(mod_name) is sentinel_mod
+        assert not hasattr(sys.modules[mod_name], "partial_attr")
+    finally:
+        sys.path[:] = orig_sys_path

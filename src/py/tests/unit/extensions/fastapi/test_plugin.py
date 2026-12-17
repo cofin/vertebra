@@ -99,6 +99,7 @@ from vertebra.extensions.fastapi import (
     vite_asset,
     vite_hmr_client,
 )
+from vertebra.extensions.fastapi.dependencies import parse_cookie_header
 from vertebra.extensions.fastapi.fastpath import (
     BUFFERED_RESPONSE_TYPES,
     CompiledRoute,
@@ -2682,3 +2683,75 @@ async def test_fastapi_compiled_route_compound_pydantic_response_serializer_and_
     status, _headers, resp_body = res
     assert status == 200
     assert decode_json(bytes(resp_body)) == expected_json
+
+
+@pytest.mark.parametrize(
+    ("raw_headers", "expected_cookies"),
+    [
+        pytest.param(
+            [(b"cookie", b"good=ok; $BadAttr=x")],
+            {"good": "ok", "$BadAttr": "x"},
+            id="cookie-error-invalid-attr",
+        ),
+        pytest.param(
+            [(b"cookie", b"a=1; $BadAttr=x; bad[name]=1; good=ok")],
+            {"a": "1", "$BadAttr": "x", "bad[name]": "1", "good": "ok"},
+            id="cookie-error-with-illegal-name",
+        ),
+        pytest.param(
+            [(b"cookie", b"first=1"), (b"cookie", b"good=ok; $BadAttr=x")],
+            {"first": "1", "good": "ok", "$BadAttr": "x"},
+            id="multi-cookie-header-mixed-valid-and-malformed",
+        ),
+    ],
+)
+def test_parse_cookie_header_handles_cookie_error_without_re_raising(
+    raw_headers: list[tuple[bytes, bytes]],
+    expected_cookies: dict[str, str],
+) -> None:
+    """Verify parse_cookie_header falls back to plain dict parsing when SimpleCookie raises CookieError."""
+    assert parse_cookie_header(raw_headers) == expected_cookies
+
+
+@pytest.mark.parametrize("case", ["business-value-error", "request-validation-error"])
+def test_fastapi_custom_apiroute_value_error_propagates_and_validation_error_returns_422(case: str) -> None:
+    """Verify custom APIRoute handlers propagate endpoint ValueError while RequestValidationError returns 422."""
+
+    class _CustomRoute(APIRoute):
+        def get_route_handler(self) -> Any:
+            original_route_handler = super().get_route_handler()
+
+            async def custom_route_handler(request: starlette.requests.Request) -> Response:
+                response = await original_route_handler(request)
+                response.headers["X-Custom-Route"] = "checked"
+                return response
+
+            return custom_route_handler
+
+    app = FastAPI()
+    app.router.route_class = _CustomRoute
+
+    @app.get("/check")
+    async def check_endpoint(count: int = Query(...)) -> dict[str, int]:
+        if count < 0:
+            msg = "business logic rejected negative count"
+            raise ValueError(msg)
+        return {"count": count}
+
+    VertebraPlugin(app)
+
+    if case == "request-validation-error":
+        with TestClient(app) as client:
+            resp = client.get("/check?count=not-an-int")
+            assert resp.status_code == 422
+            payload = resp.json()
+            assert "detail" in payload
+    else:
+        with (
+            TestClient(app, raise_server_exceptions=True) as client,
+            pytest.raises(ValueError, match="business logic rejected negative count"),
+        ):
+            client.get("/check?count=-1")
+        with TestClient(app, raise_server_exceptions=False) as client:
+            resp = client.get("/check?count=-1")
+            assert resp.status_code == 500

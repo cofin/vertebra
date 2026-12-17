@@ -474,7 +474,7 @@ async def test_queue_and_email_backend_validation_and_policies(monkeypatch: pyte
         backend.unlink()
 
     with pytest.raises(UnsupportedBackendError, match="Unsupported email backend"):
-        EmailService(EmailConfig(backend=cast("Any", "postmark")))
+        EmailService(EmailConfig(backend=cast("Any", "unknown-provider")))
 
     mem_svc = EmailService(EmailConfig(backend="memory"))
     receipt = await mem_svc.send(

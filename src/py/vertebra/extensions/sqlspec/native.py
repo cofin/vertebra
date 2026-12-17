@@ -21,12 +21,12 @@ try:
         SyncDatabaseConfig,
     )
     from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConfigurationError
-    from sqlspec.extensions._web_common import uses_request_routing
     from sqlspec.utils.config_tools import (
         normalize_extension_status_codes,
         resolve_extension_commit_mode,
     )
     from sqlspec.utils.routing import (
+        DEFAULT_BIND_KEY,
         RoutingContext,
         RoutingContextPayload,
         RoutingEntry,
@@ -203,7 +203,8 @@ class _SQLSpecRoutingMiddleware:
         cookie_loaded = False
         for binding in self._routing_bindings:
             bind_key = getattr(binding.config, "bind_key", None)
-            if binding.default_routing_mode == "primary" and payload.get(bind_key) is None:
+            key = bind_key or DEFAULT_BIND_KEY
+            if binding.default_routing_mode == "primary" and payload.entries.get(key) is None:
                 payload = payload.with_entry(bind_key, RoutingEntry("primary"))
             routing_header_value = (
                 request.headers.get(binding.routing_header) if binding.routing_header is not None else None
@@ -221,22 +222,30 @@ class _SQLSpecRoutingMiddleware:
                 primary_pin_secret=binding.primary_pin_secret,
             )
 
+        before_entries: dict[str, RoutingEntry | None] = {}
+        for binding in self._routing_bindings:
+            if binding.primary_pin_cookie is not None:
+                key = getattr(binding.config, "bind_key", None) or DEFAULT_BIND_KEY
+                before_entries[key] = payload.entries.get(key)
+
         async with RoutingContext.scope(payload):
             response = await call_next(request)
+            current_payload = RoutingContext.current()
             for binding in self._routing_bindings:
                 if binding.primary_pin_cookie is None:
                     continue
                 bind_key = getattr(binding.config, "bind_key", None)
-                entry = RoutingContext.get_entry(bind_key)
-                if entry is not None and entry.pinned_by_write:
+                key = bind_key or DEFAULT_BIND_KEY
+                after_entry = current_payload.entries.get(key) if current_payload is not None else None
+                if after_entry is not None and after_entry.pinned_by_write and after_entry is not before_entries[key]:
                     cookie_value = (
                         sign_primary_pin(
                             binding.primary_pin_secret,
                             bind_key=bind_key,
-                            causal_token=entry.causal_token,
+                            causal_token=after_entry.causal_token,
                         )
                         if binding.primary_pin_secret is not None
-                        else (entry.causal_token or "1")
+                        else (after_entry.causal_token or "1")
                     )
                     response.append_header(
                         "set-cookie",
@@ -504,6 +513,21 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
                 logger.warning("SQLSpec pool close failed during shutdown", exc_info=True)
 
 
+def _uses_request_routing(binding: Any) -> bool:
+    """Return whether ``binding`` requires request-scoped read/write routing middleware."""
+    if not getattr(binding, "enable_routing_middleware", True):
+        return False
+    inner = getattr(binding, "config", None)
+    target = inner if inner is not None else binding
+    return bool(
+        getattr(target, "has_replicas", False)
+        or getattr(target, "supports_read_routing", False)
+        or getattr(binding, "routing_header", None) is not None
+        or getattr(binding, "primary_pin_cookie", None) is not None
+        or getattr(binding, "default_routing_mode", "auto") != "auto"
+    )
+
+
 def _parse_status_codes(raw: Any, *, field_name: str) -> frozenset[int]:
     """Normalize and validate extension status-code overrides into a ``frozenset[int]``."""
     normalized = normalize_extension_status_codes(raw)
@@ -636,7 +660,7 @@ def _resolve_binding(cfg: SQLSpecConfigInput) -> _ConfigBinding:
         disable_di=disable_di,
         manage_lifespan=manage_lifespan,
     )
-    return msgspec.structs.replace(binding, uses_request_routing=uses_request_routing(binding))
+    return msgspec.structs.replace(binding, uses_request_routing=_uses_request_routing(binding))
 
 
 def _validate_multi_config(bindings: tuple[_ConfigBinding, ...]) -> None:

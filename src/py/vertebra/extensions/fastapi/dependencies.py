@@ -353,8 +353,9 @@ def parse_cookie_header(raw_headers: Any) -> dict[str, str]:
             cookie_parts.append(value.decode("latin-1") if isinstance(value, bytes) else str(value))
     if not cookie_parts:
         return {}
-    jar: SimpleCookie = SimpleCookie()
+    cookies: dict[str, str] = {}
     for part in cookie_parts:
+        jar: SimpleCookie = SimpleCookie()
         try:
             jar.load(part)
         except CookieError:
@@ -363,8 +364,11 @@ def parse_cookie_header(raw_headers: Any) -> dict[str, str]:
                     c_key, c_val = chunk.split("=", 1)
                     stripped_key = c_key.strip()
                     if stripped_key:
-                        jar[stripped_key] = c_val.strip()
-    return {k: morsel.value for k, morsel in jar.items()}
+                        cookies[stripped_key] = c_val.strip()
+        else:
+            for k, morsel in jar.items():
+                cookies[k] = morsel.value
+    return cookies
 
 
 def resolve_request_param_values(

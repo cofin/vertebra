@@ -30,6 +30,7 @@ __all__ = (
     "test_stage_mkdocs_inventory_cache_refreshes_timestamps",
     "test_sync_rustdoc_artifacts_copies_when_present",
     "test_verify_site_artifacts_accepts_clean_site_and_exemptions",
+    "test_verify_site_artifacts_cli_and_api_reference_size_budgets",
     "test_verify_site_artifacts_rejects_bloated_secondary_toc",
     "test_verify_site_artifacts_rejects_broken_same_page_anchors",
     "test_verify_site_artifacts_rejects_empty_attribute_rows",
@@ -262,6 +263,40 @@ def test_verify_site_artifacts_rejects_oversized_pages(tmp_path: Path) -> None:
 
     with pytest.raises(DocsVerificationError, match=r"bloated\.html"):
         verify_site_artifacts(site_dir)
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "byte_len", "should_fail"),
+    [
+        ("reference/cli/index.html", 130_000, False),
+        ("reference/cli.html", 130_000, False),
+        ("reference/cli/index.html", 185_000, True),
+        ("reference/cli.html", 185_000, True),
+        ("reference/server/api.html", 110_000, False),
+        ("reference/server/api.html", 130_000, True),
+    ],
+)
+def test_verify_site_artifacts_cli_and_api_reference_size_budgets(
+    tmp_path: Path,
+    rel_path: str,
+    byte_len: int,
+    should_fail: bool,
+) -> None:
+    """Verify CLI reference pages use max_page_bytes while API reference pages enforce max_reference_bytes."""
+    site_dir = tmp_path / "site"
+    _write_clean_site(site_dir)
+    target = site_dir / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    prefix = "<!doctype html><html><body>"
+    suffix = "</body></html>"
+    padding = "a" * max(0, byte_len - len(prefix) - len(suffix))
+    target.write_text(f"{prefix}{padding}{suffix}", encoding="utf-8")
+
+    if should_fail:
+        with pytest.raises(DocsVerificationError, match=rel_path):
+            verify_site_artifacts(site_dir)
+    else:
+        assert verify_site_artifacts(site_dir) == []
 
 
 def test_verify_site_artifacts_rejects_bloated_secondary_toc(tmp_path: Path) -> None:

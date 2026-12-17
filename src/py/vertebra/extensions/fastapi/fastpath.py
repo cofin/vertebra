@@ -487,7 +487,7 @@ async def _dispatch_custom_route_handler(
             try:
                 response = await handler(request)
             except Exception as exc:
-                err_resp = _serialize_body_validation_error(exc)
+                err_resp = _serialize_request_validation_error(exc)
                 if err_resp is not None:
                     return err_resp
                 raise
@@ -597,15 +597,32 @@ def _sanitize_pydantic_errors(raw_errors: Any, *, prefix_body: bool = True) -> l
     return sanitized
 
 
-def _serialize_body_validation_error(exc: Exception) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
-    exc_name = type(exc).__name__
-    if exc_name in {"ValidationError", "RequestValidationError"} and callable(getattr(exc, "errors", None)):
+def _serialize_request_validation_error(exc: Exception) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
+    """Serialize FastAPI ``RequestValidationError`` instances into an HTTP 422 response."""
+    if any(cls.__name__ == "RequestValidationError" for cls in type(exc).__mro__) and callable(
+        getattr(exc, "errors", None)
+    ):
         errors_fn = cast("Any", exc).errors
         try:
             raw_errors = errors_fn(include_url=False)
         except TypeError:
             raw_errors = errors_fn()
-        return _build_422_response(_sanitize_pydantic_errors(raw_errors, prefix_body=exc_name == "ValidationError"))
+        return _build_422_response(_sanitize_pydantic_errors(raw_errors, prefix_body=False))
+    return None
+
+
+def _serialize_body_validation_error(exc: Exception) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
+    """Serialize request body decoding or validation exceptions into an HTTP 422 response."""
+    req_err_resp = _serialize_request_validation_error(exc)
+    if req_err_resp is not None:
+        return req_err_resp
+    if type(exc).__name__ == "ValidationError" and callable(getattr(exc, "errors", None)):
+        errors_fn = cast("Any", exc).errors
+        try:
+            raw_errors = errors_fn(include_url=False)
+        except TypeError:
+            raw_errors = errors_fn()
+        return _build_422_response(_sanitize_pydantic_errors(raw_errors, prefix_body=True))
     if isinstance(exc, msgspec.DecodeError):
         err_type = "value_error" if isinstance(exc, msgspec.ValidationError) else "json_invalid"
         return _build_422_response([{"type": err_type, "loc": ["body"], "msg": str(exc)}])

@@ -106,8 +106,10 @@ class TaskBackend(_BaseTaskBackend):
 
     def task(self, name: str) -> "Callable[[Callable[..., Any]], Callable[..., Any]]":
         """Decorator to register a callable for testing or manual dispatch."""
+        self._ensure_open()
 
         def decorator(fn: "Callable[..., Any]") -> "Callable[..., Any]":
+            self._ensure_open()
             self._registered_callables[name] = fn
             self._queue_service.register(TaskDef(name=name, fn=fn, lane="io"))
             return fn
@@ -121,6 +123,7 @@ class TaskBackend(_BaseTaskBackend):
         **kwargs: Any,
     ) -> "TaskResult[Any, Any]":
         """Queue up a task to be executed synchronously."""
+        self._ensure_open()
         prepared = self._prepare_enqueue(task, args, kwargs)
         envelope = self._queue_service.enqueue_sync(
             prepared.task_name,
@@ -138,6 +141,7 @@ class TaskBackend(_BaseTaskBackend):
         **kwargs: Any,
     ) -> "TaskResult[Any, Any]":
         """Queue up a task to be executed asynchronously."""
+        self._ensure_open()
         prepared = self._prepare_enqueue(task, args, kwargs)
         envelope = await self._queue_service.enqueue(
             prepared.task_name,
@@ -173,9 +177,11 @@ class TaskBackend(_BaseTaskBackend):
 
     def update_task_running(self, task_id: str, *, worker_id: str = "worker") -> None:
         """Mark task as running with tracking metadata."""
+        self._ensure_open()
         tasks_mod, _, _ = _ensure_django_tasks()
         updated: _TaskRecord | None = None
         with _RESULTS_LOCK:
+            self._ensure_open()
             results = _SHARED_RESULTS.get(self.alias)
             record = results.get(task_id) if results is not None else None
             if results is not None and record is not None:
@@ -194,9 +200,11 @@ class TaskBackend(_BaseTaskBackend):
 
     def update_task_success(self, task_id: str, *, result: Any, worker_id: str = "worker") -> None:
         """Mark task as successfully finished with return value."""
+        self._ensure_open()
         tasks_mod, _, _ = _ensure_django_tasks()
         updated: _TaskRecord | None = None
         with _RESULTS_LOCK:
+            self._ensure_open()
             results = _SHARED_RESULTS.get(self.alias)
             record = results.get(task_id) if results is not None else None
             if results is not None and record is not None:
@@ -223,9 +231,11 @@ class TaskBackend(_BaseTaskBackend):
         worker_id: str = "worker",
     ) -> None:
         """Mark task as failed with error details."""
+        self._ensure_open()
         tasks_mod, tasks_base_mod, _ = _ensure_django_tasks()
         updated: _TaskRecord | None = None
         with _RESULTS_LOCK:
+            self._ensure_open()
             results = _SHARED_RESULTS.get(self.alias)
             record = results.get(task_id) if results is not None else None
             if results is not None and record is not None:
@@ -252,6 +262,7 @@ class TaskBackend(_BaseTaskBackend):
         app_di_context: "DIContext | None" = None,
     ) -> Any:
         """Synchronously execute the next queued task and record its result."""
+        self._ensure_open()
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -281,6 +292,7 @@ class TaskBackend(_BaseTaskBackend):
         app_di_context: "DIContext | None" = None,
     ) -> Any:
         """Asynchronously execute the next queued task and record its result."""
+        self._ensure_open()
         envelopes = await self._queue_service.backend.dequeue(["cpu", "io", "agent"], batch_size=1)
         if not envelopes:
             return None
@@ -308,10 +320,17 @@ class TaskBackend(_BaseTaskBackend):
 
     def close(self) -> None:
         """Release this backend's alias reference and evict unused dynamic alias buckets."""
+        with _RESULTS_LOCK:
+            if self._closed:
+                return
+            self._closed = True
+            self._finalizer()
+
+    def _ensure_open(self) -> None:
+        """Raise ``RuntimeError`` when this backend has been closed."""
         if self._closed:
-            return
-        self._closed = True
-        self._finalizer()
+            msg = f"TaskBackend {self.alias!r} is closed."
+            raise RuntimeError(msg)
 
     def _evict_aliases_locked(self, *, protected_alias: str) -> None:
         """Evict least-recently-used aliases until ``_SHARED_RESULTS`` stays within ``self._max_aliases``."""
@@ -323,7 +342,9 @@ class TaskBackend(_BaseTaskBackend):
 
     def _store_record(self, record: "_TaskRecord") -> None:
         """Insert or update ``record`` in the bounded LRU result map and persist externally if configured."""
+        self._ensure_open()
         with _RESULTS_LOCK:
+            self._ensure_open()
             results = _SHARED_RESULTS.get(self.alias)
             if results is None:
                 results = OrderedDict()

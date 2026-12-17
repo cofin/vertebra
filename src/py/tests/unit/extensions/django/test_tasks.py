@@ -2,6 +2,7 @@
 
 import asyncio
 import gc
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -18,6 +19,7 @@ from vertebra.extensions.django.tasks import (
     _ALIAS_REFCOUNTS,
     _SHARED_RESULTS,
     DEFAULT_MAX_ALIASES,
+    _TaskRecord,
     clear_shared_results,
 )
 from vertebra.framework.di import DIContext, DIRegistry, NamedDependency, Provider
@@ -272,3 +274,64 @@ def test_django_task_backend_evicts_closed_or_dropped_dynamic_aliases(cleanup_mo
     isolated.close()
     clear_shared_results()
     assert len(_SHARED_RESULTS) == 0
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "task",
+        "enqueue",
+        "aenqueue",
+        "run_next",
+        "arun_next",
+        "update_task_running",
+        "update_task_success",
+        "update_task_failed",
+        "_store_record",
+    ],
+)
+def test_django_task_backend_rejects_writes_after_close(operation: str) -> None:
+    """Calling mutating/write operations after close() raises RuntimeError without recreating alias buckets."""
+    clear_shared_results()
+    alias = f"dyn-closed-{operation}"
+    backend = TaskBackend(alias=alias)
+    backend.task("echo")(lambda val: val)
+    res = backend.enqueue("echo", "before-close")
+    assert alias in _SHARED_RESULTS
+
+    backend.close()
+    assert alias not in _SHARED_RESULTS
+    assert alias not in _ALIAS_REFCOUNTS
+
+    try:
+        with pytest.raises(RuntimeError, match="is closed"):
+            if operation == "task":
+                backend.task("after-close")
+            elif operation == "enqueue":
+                backend.enqueue("echo", "after-close")
+            elif operation == "aenqueue":
+                asyncio.run(backend.aenqueue("echo", "after-close"))
+            elif operation == "run_next":
+                backend.run_next()
+            elif operation == "arun_next":
+                asyncio.run(backend.arun_next())
+            elif operation == "update_task_running":
+                backend.update_task_running(res.id)
+            elif operation == "update_task_success":
+                backend.update_task_success(res.id, result="late")
+            elif operation == "update_task_failed":
+                backend.update_task_failed(res.id, error=ValueError("late"), traceback_str="tb")
+            else:
+                backend._store_record(
+                    _TaskRecord(
+                        task=compute_sum_task,
+                        id="rec-after-close",
+                        status=TaskResultStatus.READY,
+                        enqueued_at=datetime.now(UTC),
+                        backend=alias,
+                    )
+                )
+        assert alias not in _SHARED_RESULTS
+        assert alias not in _ALIAS_REFCOUNTS
+    finally:
+        clear_shared_results()

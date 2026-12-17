@@ -91,8 +91,17 @@ def _load_module_from_file(file_path: Path, flask_cli_mod: Any) -> Any:
                 exit_code=EXIT_CONFIG_ERROR,
             )
         module = importlib.util.module_from_spec(spec)
+        had_prev = module_name in sys.modules
+        prev_mod = sys.modules.get(module_name)
         sys.modules[module_name] = module
-        spec.loader.exec_module(module)
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if had_prev:
+                sys.modules[module_name] = cast("Any", prev_mod)
+            else:
+                sys.modules.pop(module_name, None)
+            raise
         return module
     try:
         return import_module(module_name)
@@ -657,6 +666,22 @@ def flask_run(
     forwarded_args.extend(ctx.args)
 
     run_mod = ensure_module("vertebra.cli.run")
+    if app_dir_opt is not None:
+        resolved_dir = str(app_dir_opt.resolve())
+        if resolved_dir not in sys.path:
+            sys.path.insert(0, resolved_dir)
+        prev_pythonpath = os.environ.get("PYTHONPATH")
+        existing_entries = [entry for entry in (prev_pythonpath or "").split(os.pathsep) if entry]
+        if resolved_dir not in existing_entries:
+            os.environ["PYTHONPATH"] = os.pathsep.join([resolved_dir, *existing_entries])
+        try:
+            run_mod.run.main(args=forwarded_args, prog_name="vtb flask run", standalone_mode=False)
+        finally:
+            if prev_pythonpath is None:
+                os.environ.pop("PYTHONPATH", None)
+            else:
+                os.environ["PYTHONPATH"] = prev_pythonpath
+        return
     run_mod.run.main(args=forwarded_args, prog_name="vtb flask run", standalone_mode=False)
 
 
