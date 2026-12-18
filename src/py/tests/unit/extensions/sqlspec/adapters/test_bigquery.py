@@ -54,7 +54,6 @@ from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQueryEventQueueStore,
     BigQueryLitestarStore,
     BigQueryMetadataScope,
-    BigQuerySyncADKArtifactStore,
     BigQuerySyncConfig,
     BigQuerySyncDataDictionary,
     BigQuerySyncDriver,
@@ -66,7 +65,6 @@ from vertebra.extensions.sqlspec.adapters.bigquery.core import (
     compile_bigquery_statement,
     encode_typed_bigquery_parameters,
     is_compound_googlesql_script,
-    object_ref_to_artifact_reference,
     resolve_bigquery_config,
 )
 from vertebra.extensions.sqlspec.driver import (
@@ -77,7 +75,6 @@ from vertebra.extensions.sqlspec.driver import (
     native_statement_config,
 )
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
-from vertebra.storage import ArtifactReference
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 
 
@@ -909,14 +906,13 @@ class _RecordingBigQueryAsyncNative:
 
 
 def test_bigquery_pep562_exports_and_zero_sdk_import_isolation() -> None:
-    """Verify BigQuery adapter config import does not eagerly load `pyarrow` or `google.adk`."""
+    """Verify BigQuery adapter config import does not eagerly load `pyarrow`."""
     probe = (
         "import sys; "
         "import vertebra.extensions.sqlspec.adapters.bigquery as bq; "
         "cfg = bq.BigQuerySyncConfig(project_id='p', dataset_id='d'); "
         "assert cfg.project_id == 'p'; "
-        "assert 'pyarrow' not in sys.modules; "
-        "assert 'google.adk' not in sys.modules"
+        "assert 'pyarrow' not in sys.modules"
     )
     proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
@@ -1025,10 +1021,9 @@ def test_bigquery_sync_driver_zero_row_arrow_object_table_and_dry_run() -> None:
         driver.create_object_table(ot_cfg)
         refs = driver.list_object_table_refs(ot_cfg, limit=5)
         assert len(refs) == 1
-        artifact_ref = object_ref_to_artifact_reference(refs[0])
-        assert isinstance(artifact_ref, ArtifactReference)
-        assert artifact_ref.uri == "gs://bkt/obj.json"
-        assert artifact_ref.version == 7
+        assert isinstance(refs[0], ObjectRef)
+        assert refs[0].uri == "gs://bkt/obj.json"
+        assert refs[0].version == "7"
 
         with pytest.raises(NotImplementedError):
             driver.create_savepoint("sp_unsupported")
@@ -1084,21 +1079,14 @@ def test_bigquery_data_dictionary_metadata_scope_and_feature_flags() -> None:
     assert isinstance(BigQueryAsyncDataDictionary(), BigQueryAsyncDataDictionary)
 
 
-def test_bigquery_stores_adk_artifacts_events_and_litestar() -> None:
-    """Verify BigQuery ADK, Artifact (`ArtifactReference`), EventQueue, and Litestar DDL & store flows."""
-    from vertebra.extensions.sqlspec.adapters.bigquery.adk import (
-        BigQuerySyncADKMemoryStore,
-        BigQuerySyncADKStore,
-    )
-
+def test_bigquery_stores_events_and_litestar() -> None:
+    """Verify BigQuery EventQueue and Litestar DDL & store flows."""
     native = _RecordingBigQuerySyncNative()
-    backend = ObjectStoreBackend("memory://")
     cfg = BigQuerySyncConfig(
         project_id="proj-test",
         dataset_id="ds_test",
         connection_instance=native,
         extension_config={
-            "adk": {"enable_memory": True, "memory_use_fts": True},
             "events": {"with_partitioning": True, "require_partition_filter": True},
             "litestar": {"with_partitioning": True, "partition_expiration_days": 7},
         },
@@ -1124,39 +1112,6 @@ def test_bigquery_stores_adk_artifacts_events_and_litestar() -> None:
     asyncio.run(lit_store.create_table())
     asyncio.run(lit_store.set("sid-1", b"val-bytes", expires_in=timedelta(seconds=30)))
     assert any("MERGE" in call[1][0] for call in native.calls if call[0] == "execute")
-
-    art_store = BigQuerySyncADKArtifactStore(cfg, storage_backend=backend)
-    saved_ref = art_store.save_artifact_object("app1", "user1", "notes.txt", b"hello-bq", mime_type="text/plain")
-    assert isinstance(saved_ref, ArtifactReference)
-    assert saved_ref.size == 8
-    stored_keys = backend.list_objects_sync()
-    assert len(stored_keys) == 1
-    assert backend.read_bytes_sync(stored_keys[0]) == b"hello-bq"
-
-    converted_ref = BigQuerySyncADKArtifactStore.to_artifact_reference(
-        ObjectRef(
-            uri="gs://bucket/app1/user1/report.pdf",
-            version="2",
-            content_type="application/pdf",
-            size=128,
-            updated="2026-11-16T00:00:00Z",
-        )
-    )
-    assert isinstance(converted_ref, ArtifactReference)
-    assert converted_ref.uri == "gs://bucket/app1/user1/report.pdf"
-    assert converted_ref.version == 2
-
-    mem_store = BigQuerySyncADKMemoryStore(cfg)
-    vec_sql, vec_params = mem_store.build_vector_search_sql(app_name="app1", user_id="user1", top_k=5)
-    assert "VECTOR_SEARCH" in vec_sql
-    assert vec_params["app_name"] == "app1"
-    fts_sql, fts_params = mem_store.build_fts_search_sql(app_name="app1", user_id="user1", query="memory", top_k=5)
-    assert "SEARCH(" in fts_sql
-    assert "memory" in fts_params.values()
-    native.calls.clear()
-    adk_store = BigQuerySyncADKStore(cfg)
-    adk_store.create_tables()
-    assert sum(1 for call in native.calls if call[0] == "execute" and "CREATE TABLE IF NOT EXISTS" in call[1][0]) == 5
 
 
 @pytest.mark.parametrize("method_name", ["select_to_arrow", "load_from_arrow"])

@@ -57,17 +57,12 @@ from vertebra.db.rls import TenantPredicate
 from vertebra.extensions.sqlspec.adapters.spanner import (
     SpangresAsyncConfig,
     SpangresSyncConfig,
-    SpannerAsyncADKMemoryStore,
-    SpannerAsyncADKStore,
     SpannerAsyncConfig,
     SpannerAsyncDataDictionary,
     SpannerAsyncDriver,
     SpannerConnection,
     SpannerEventQueueStore,
     SpannerLitestarStore,
-    SpannerSyncADKArtifactStore,
-    SpannerSyncADKMemoryStore,
-    SpannerSyncADKStore,
     SpannerSyncConfig,
     SpannerSyncDataDictionary,
     SpannerSyncDriver,
@@ -93,8 +88,6 @@ from vertebra.extensions.sqlspec.driver import (
     BaseSyncDriver,
     SyncAdapterConfig,
 )
-from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
-from vertebra.storage import ArtifactReference
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 
 
@@ -579,12 +572,6 @@ async def test_spanner_async_config_native_execution_without_thread_pool(
             await kv_store.set("sess-1", b"val-1", expires_in=timedelta(seconds=60))
             assert await kv_store.get("sess-1") == b"val-1"
 
-            adk_store = SpannerAsyncADKStore(config)
-            await adk_store.create_tables()
-            created = await adk_store.create_session("s-native-1", "demo", "u1", state={"step": 1})
-            fetched = await adk_store.get_session("demo", "u1", created["id"])
-            assert fetched is not None
-
         assert tracking_client.call_threads
         assert set(tracking_client.call_threads) == {loop_tid}
     finally:
@@ -712,8 +699,8 @@ async def test_spanner_provide_session_rw_transactions_autocommit_and_snapshot_p
 
 
 @pytest.mark.anyio
-async def test_spanner_farmhash_fingerprint_cached_core_close_and_adk_error_propagation() -> None:
-    """farmhash_fingerprint64 re-exports farm_fingerprint64, farm_fingerprint_shard delegates to it, close() cleans cached cores, and ADK search propagates errors."""
+async def test_spanner_farmhash_fingerprint_and_cached_core_close() -> None:
+    """farmhash_fingerprint64 re-exports farm_fingerprint64, farm_fingerprint_shard delegates to it, and close() cleans cached cores."""
     assert farmhash_fingerprint64 is farm_fingerprint64
     medium_key = "user-session-identifier-with-forty-bytes"
     long_key = "x" * 96
@@ -751,39 +738,6 @@ async def test_spanner_farmhash_fingerprint_cached_core_close_and_adk_error_prop
     assert sync_helper_stub.closed_count == 1
     assert async_cfg._cached_core is None
     assert async_cfg._cached_sync_core is None
-
-    class _BrokenSpannerClient(ClosableFakeSpannerClient):
-        def query(
-            self,
-            sql: str,
-            params_json: str | None = None,
-            staleness_mode: str = "strong",
-            staleness_ms: int = 0,
-        ) -> dict[str, Any]:
-            if "COSINE_DISTANCE" in sql or "SEARCH(" in sql:
-                raise RuntimeError("broken search index")
-            return super().query(sql, params_json, staleness_mode, staleness_ms)
-
-    broken_core = SyncSpannerDriver(SpannerConfig(), client=_BrokenSpannerClient())
-    broken_sync_cfg = SpannerSyncConfig(broken_core.config, connection_instance=broken_core, share_pool=False)
-    mem_store = SpannerSyncADKMemoryStore(broken_sync_cfg)
-    with pytest.raises(RuntimeError, match="broken search index"):
-        mem_store.search_entries("hello", "app", "u1", embedding=[0.1, 0.2])
-
-    broken_async_core = AsyncSpannerDriver(
-        SpannerConfig(),
-        client=_ClosableFakeAsyncSpannerClient(_BrokenSpannerClient()),
-    )
-    broken_async_cfg = SpannerAsyncConfig(
-        broken_async_core.config, connection_instance=broken_async_core, share_pool=False
-    )
-    async_mem_store = SpannerAsyncADKMemoryStore(broken_async_cfg)
-    try:
-        with pytest.raises(RuntimeError, match="broken search index"):
-            await async_mem_store.search_entries("hello", "app", "u1", embedding=[0.1, 0.2])
-    finally:
-        broken_core.close()
-        await broken_async_core.close()
 
 
 class _CodedSpannerError(SpannerError):
@@ -1029,16 +983,15 @@ class _RecordingSpannerAsyncNative:
         return "operations/ddl-async"
 
 
-def test_spanner_lazy_exports_and_no_adk_eager_import() -> None:
-    """Verify Spanner config import does not eagerly import ``pyarrow`` or ``google.adk``."""
+def test_spanner_lazy_exports_and_no_pyarrow_eager_import() -> None:
+    """Verify Spanner config import does not eagerly import ``pyarrow``."""
     probe = (
         "import sys; "
         "import vertebra.extensions.sqlspec.adapters.spanner as sp; "
         "cfg = sp.SpannerSyncConfig(project_id='p', instance_id='i', database_id='d'); "
         "acfg = sp.SpannerAsyncConfig(project_id='p', instance_id='i', database_id='d'); "
         "assert cfg.dialect == 'spanner' and acfg.dialect == 'spanner'; "
-        "assert 'pyarrow' not in sys.modules; "
-        "assert 'google.adk' not in sys.modules"
+        "assert 'pyarrow' not in sys.modules"
     )
     proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
@@ -1344,49 +1297,13 @@ def test_spanner_data_dictionary_capabilities() -> None:
     assert any("INFORMATION_SCHEMA.COLUMNS" in c[1][0].upper() for c in spangres_native.calls)
 
 
-def test_spanner_stores_adk_artifacts_events_and_litestar() -> None:
-    """Verify Spanner ADK, Memory RRF, Artifact, EventQueue, and Litestar stores across dialects."""
+def test_spanner_stores_events_and_litestar() -> None:
+    """Verify Spanner EventQueue and Litestar stores across dialects."""
     google_native = _RecordingSpannerSyncNative(dialect="googlesql")
-    google_native.select_rows = [
-        {
-            "id": "mem-1",
-            "session_id": "s1",
-            "app_name": "app1",
-            "user_id": "user1",
-            "scope": "user",
-            "event_id": "e1",
-            "author": "agent",
-            "timestamp": "2026-11-16T00:00:00Z",
-            "content_json": '{"text":"alpha beta"}',
-            "content_text": "alpha beta",
-            "metadata_json": "{}",
-            "inserted_at": "2026-11-16T00:00:00Z",
-            "embedding": "[1.0, 0.0]",
-        },
-        {
-            "id": "mem-2",
-            "session_id": "s1",
-            "app_name": "app1",
-            "user_id": "user1",
-            "scope": "user",
-            "event_id": "e2",
-            "author": "agent",
-            "timestamp": "2026-11-16T00:01:00Z",
-            "content_json": '{"text":"gamma delta"}',
-            "content_text": "gamma delta",
-            "metadata_json": "{}",
-            "inserted_at": "2026-11-16T00:01:00Z",
-            "embedding": "[0.0, 1.0]",
-        },
-    ]
-    google_native.description_cols = list(google_native.select_rows[0].keys())
-    google_native.description_rows = [tuple(row.values()) for row in google_native.select_rows]
-    backend = ObjectStoreBackend("memory://")
     google_cfg = SpannerSyncConfig(
         project_id="proj-spanner",
         instance_id="inst-spanner",
         database_id="db-spanner",
-        storage_backend=backend,
         connection_instance=google_native,
     )
     spangres_cfg = SpangresSyncConfig(
@@ -1395,49 +1312,6 @@ def test_spanner_stores_adk_artifacts_events_and_litestar() -> None:
         database_id="db-spanner",
         connection_instance=_RecordingSpannerSyncNative(dialect="spangres"),
     )
-
-    adk_google = SpannerSyncADKStore(google_cfg)
-    google_ddls = adk_google.ddl_statements()
-    assert any("INTERLEAVE IN PARENT" in stmt and "ON DELETE CASCADE" in stmt for stmt in google_ddls)
-    assert any("ROW DELETION POLICY" in stmt for stmt in google_ddls)
-    adk_google.create_tables()
-    assert sum(1 for c in google_native.calls if c[0] == "execute" and "CREATE TABLE IF NOT EXISTS" in c[1][0]) == len(
-        google_ddls
-    )
-
-    adk_spangres = SpannerSyncADKStore(spangres_cfg)
-    spangres_ddls = adk_spangres.ddl_statements()
-    assert any("INTERLEAVE IN PARENT" in stmt and "TTL INTERVAL" in stmt and "JSONB" in stmt for stmt in spangres_ddls)
-
-    mem_store = SpannerSyncADKMemoryStore(google_cfg)
-    vec_idx = mem_store.build_vector_index_sql("idx_vec")
-    assert "CREATE VECTOR INDEX IF NOT EXISTS idx_vec" in vec_idx
-    assert "tree_type = 'SCANN'" in vec_idx
-    assert "CREATE SEARCH INDEX IF NOT EXISTS idx_fts" in mem_store.build_search_index_sql("idx_fts")
-    assert "CREATE OR REPLACE PROPERTY GRAPH mem_g" in mem_store.build_property_graph_sql("mem_g")
-    vec_sql, vec_params = mem_store.build_vector_search_sql(app_name="app1", user_id="user1", top_k=5)
-    assert "APPROX_COSINE_DISTANCE" in vec_sql and vec_params["top_k"] == 5
-    fts_sql, fts_params = mem_store.build_fts_search_sql(app_name="app1", user_id="user1", query="alpha", top_k=5)
-    assert "SEARCH(content_tokens, @query)" in fts_sql and fts_params["query"] == "alpha"
-    graph_sql, _ = mem_store.build_graph_search_sql(app_name="app1", user_id="user1", graph_name="mem_g")
-    assert "GRAPH mem_g MATCH" in graph_sql
-    rrf_hits = mem_store.hybrid_rrf_search(
-        app_name="app1", user_id="user1", query="alpha", embedding=[1.0, 0.0], top_k=2
-    )
-    assert len(rrf_hits) == 2 and rrf_hits[0]["id"] == "mem-1"
-
-    google_native.select_rows = []
-    google_native.description_cols = []
-    google_native.description_rows = []
-    art_store = SpannerSyncADKArtifactStore(google_cfg, storage_backend=backend)
-    saved_ref = art_store.save_artifact_object(
-        "app1", "user1", "doc.bin", b"spanner-bytes", mime_type="application/octet-stream"
-    )
-    assert isinstance(saved_ref, ArtifactReference)
-    assert saved_ref.size == 13
-    stored_keys = backend.list_objects_sync()
-    assert len(stored_keys) == 1
-    assert backend.read_bytes_sync(stored_keys[0]) == b"spanner-bytes"
 
     ev_google = SpannerEventQueueStore(google_cfg)
     ev_google_stmts = ev_google.create_statements()

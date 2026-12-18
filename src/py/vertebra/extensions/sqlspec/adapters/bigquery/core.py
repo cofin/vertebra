@@ -37,11 +37,9 @@ from vertebra._vertebra import (
     GoogleCloudError,
     NotSupportedError,
 )
-from vertebra.db.adapters.bigquery import BigQueryConfig, BigQueryCore, ObjectRef
+from vertebra.db.adapters.bigquery import BigQueryConfig, BigQueryCore
 from vertebra.db.arrow import ArrowCursor
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
-from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
-from vertebra.storage import ArtifactReference
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json
 
@@ -62,7 +60,6 @@ __all__ = (
     "is_bigquery_table_missing",
     "is_compound_googlesql_script",
     "map_bigquery_exception",
-    "object_ref_to_artifact_reference",
     "parse_utc_timestamp",
     "positive_int_or_none",
     "qualify_store_table",
@@ -71,8 +68,6 @@ __all__ = (
     "resolve_bigquery_config",
     "resolve_dataset_id",
     "resolve_project_id",
-    "resolve_storage_backend",
-    "utc_now_iso",
 )
 
 BIGQUERY_DEFAULT_SCOPES: Final[tuple[str, ...]] = ("https://www.googleapis.com/auth/bigquery",)
@@ -211,7 +206,7 @@ def resolve_dataset_id(driver_or_config: Any) -> str | None:
 
 
 def qualify_store_table(driver_or_config: Any, table_name: str) -> str:
-    """Qualify an ADK, Events, or Litestar store table name with project and dataset when present."""
+    """Qualify an Events or Litestar store table name with project and dataset when present."""
     stripped = table_name.strip().replace("`", "")
     parts = [part.strip() for part in stripped.split(".") if part.strip()]
     if len(parts) >= 2:
@@ -336,30 +331,6 @@ def resolve_bigquery_config(
     return BigQueryConfig(**kwargs)
 
 
-def resolve_storage_backend(
-    storage_backend: ObjectStoreBackend | str | None = None,
-    driver_features: Mapping[str, Any] | None = None,
-    *,
-    artifact_storage_uri: str | None = None,
-) -> ObjectStoreBackend | None:
-    """Resolve an ``ObjectStoreBackend`` instance from explicit arguments, features, or URI."""
-    candidate: Any = storage_backend
-    if candidate is None and driver_features is not None:
-        candidate = driver_features.get("storage_backend")
-    if candidate is None and artifact_storage_uri:
-        candidate = artifact_storage_uri
-    if candidate is None:
-        return None
-    if isinstance(candidate, ObjectStoreBackend):
-        return candidate
-    if isinstance(candidate, str):
-        return ObjectStoreBackend(candidate)
-    if hasattr(candidate, "read_bytes_sync") or hasattr(candidate, "write_bytes_sync"):
-        return cast("ObjectStoreBackend", candidate)
-    msg = f"Unsupported BigQuery storage backend configuration: {candidate!r}"
-    raise ImproperConfigurationError(msg)
-
-
 def parse_utc_timestamp(value: Any) -> datetime:
     """Normalize BigQuery ISO-8601 strings, epoch values, or datetimes to timezone-aware UTC."""
     if value is None:
@@ -376,31 +347,6 @@ def parse_utc_timestamp(value: Any) -> datetime:
         return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
     msg = f"Unsupported BigQuery timestamp value: {value!r}"
     raise DataError(msg)
-
-
-def utc_now_iso() -> str:
-    """Return the current UTC instant formatted as ISO-8601."""
-    return datetime.now(UTC).isoformat()
-
-
-def object_ref_to_artifact_reference(ref: ObjectRef) -> ArtifactReference:
-    """Translate a native BigQuery ``ObjectRef`` into a storage-neutral ``ArtifactReference``."""
-    raw_version = ref.version
-    if raw_version is None:
-        version_int = 1
-    elif str(raw_version).isdigit():
-        version_int = int(raw_version)
-    else:
-        version_int = 1
-    updated_dt = parse_utc_timestamp(ref.updated) if ref.updated is not None else None
-    return ArtifactReference(
-        uri=ref.uri,
-        version=version_int,
-        content_type=ref.content_type,
-        size=ref.size,
-        updated=updated_dt,
-        signed_url=ref.signed_url,
-    )
 
 
 def extract_bigquery_job_config(

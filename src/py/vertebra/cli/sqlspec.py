@@ -1,4 +1,4 @@
-"""Native ``vtb sqlspec`` Click command group wrapping SQLSpec migrations and ADK commands."""
+"""Native ``vtb sqlspec`` Click command group wrapping SQLSpec migration commands."""
 
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -124,7 +124,7 @@ def _resolve_config_paths(raw_paths: str) -> list[Any]:
 
 @click.group(cls=_SQLSpecCLIGroup, name="sqlspec")
 def sqlspec_group() -> None:
-    """Manage SQLSpec database migrations and ADK extension commands."""
+    """Manage SQLSpec database migrations."""
     ctx = click.get_current_context()
     env = _resolve_env_from_context(ctx)
     state = _ensure_cli_state_dict(ctx)
@@ -201,7 +201,7 @@ def _resolve_env_from_context(ctx: click.Context) -> VertebraEnv | None:
 
 
 def _configure_sqlspec_group(group: click.Group) -> None:
-    """Attach standalone config options and mount all SQLSpec migration and ADK commands."""
+    """Attach standalone config options and mount all SQLSpec migration commands."""
     group.params.extend(
         [
             click.Option(

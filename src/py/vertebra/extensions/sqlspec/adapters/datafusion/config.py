@@ -331,21 +331,6 @@ class DataFusionSyncConfig(
     driver_type: ClassVar[type[DataFusionSyncDriver]] = DataFusionSyncDriver
     _connection_context_class: ClassVar[type[Any]] = DataFusionSyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = DataFusionSyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.datafusion.adk",
-        "DataFusionSyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.datafusion.adk",
-        "DataFusionSyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.datafusion.adk",
-        "DataFusionSyncADKArtifactStore",
-        package="google-adk",
-    )
 
     def create_connection(self) -> DataFusionEngine:
         """Construct and return a fresh configured `DataFusionEngine`."""
@@ -374,21 +359,6 @@ class DataFusionAsyncConfig(
     driver_type: ClassVar[type[DataFusionAsyncDriver]] = DataFusionAsyncDriver
     _connection_context_class: ClassVar[type[Any]] = DataFusionAsyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = DataFusionAsyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.datafusion.adk",
-        "DataFusionAsyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.datafusion.adk",
-        "DataFusionAsyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.datafusion.adk",
-        "DataFusionAsyncADKArtifactStore",
-        package="google-adk",
-    )
 
     async def create_connection(self) -> DataFusionEngine:
         """Construct and return a fresh configured `DataFusionEngine`."""

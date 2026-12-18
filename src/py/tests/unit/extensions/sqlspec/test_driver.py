@@ -577,17 +577,17 @@ def test_spanner_core_isolated_helpers_handle_spanner_errors_and_dialects() -> N
 
 
 def test_base_driver_lazy_store_attr_defers_import() -> None:
-    """LazyStoreAttr defers ADK module import until first attribute access."""
-    target_mod = "vertebra.extensions.sqlspec.adapters.mysql.adk"
+    """LazyStoreAttr defers Litestar store module import until first attribute access."""
+    target_mod = "vertebra.extensions.sqlspec.adapters.mysql.litestar"
     previous_module = sys.modules.pop(target_mod, None)
 
     class _LazyConfigHolder:
-        adk_store_class = LazyStoreAttr(target_mod, "MySQLSyncADKStore")
+        litestar_store_class = LazyStoreAttr(target_mod, "MySQLLitestarStore")
 
     try:
         assert target_mod not in sys.modules
-        resolved = _LazyConfigHolder.adk_store_class
-        assert resolved.__name__ == "MySQLSyncADKStore"
+        resolved = _LazyConfigHolder.litestar_store_class
+        assert resolved.__name__ == "MySQLLitestarStore"
         assert target_mod in sys.modules
     finally:
         if previous_module is not None:
@@ -1191,13 +1191,12 @@ async def test_dispatch_execute_many_normalizes_bool_and_negative_rowcount(
     assert result.rowcount_override == expected_rowcount
 
 
-def test_sqlspec_core_and_events_do_not_require_adk_or_litestar() -> None:
-    """Verify non-ADK/non-Litestar SQLSpec modules, Oracle/Postgres configs, and event stores import without ADK or Litestar."""
+def test_sqlspec_core_and_events_do_not_require_litestar() -> None:
+    """Verify non-Litestar SQLSpec modules, Oracle/Postgres configs, and event stores import without Litestar."""
     script = """
 import importlib
 import sys
 
-sys.modules["google.adk"] = None
 sys.modules["litestar"] = None
 
 modules = [
@@ -1209,7 +1208,20 @@ modules = [
     "vertebra.extensions.sqlspec.driver",
     "vertebra.extensions.sqlspec.reconcile",
 ]
-adapters = ("bigquery", "duckdb", "mssql", "mysql", "oracle", "postgres", "spanner", "sqlite")
+adapters = (
+    "bigquery",
+    "databricks",
+    "datafusion",
+    "db2",
+    "duckdb",
+    "mssql",
+    "mysql",
+    "oracle",
+    "postgres",
+    "spanner",
+    "sqlite",
+    "sybase",
+)
 for adapter in adapters:
     for suffix in ("", ".config", ".driver", ".core", ".data_dictionary", ".events", ".reconcile", "._typing"):
         modules.append(f"vertebra.extensions.sqlspec.adapters.{adapter}{suffix}")
@@ -1258,9 +1270,6 @@ else:
     raise AssertionError("Expected ValueError for unsupported framework='flask'")
 
 probes = (
-    (lambda: SQLiteSyncConfig.adk_store_class, "google-adk", "google-adk"),
-    (lambda: OracleSyncConfig.adk_store_class, "google-adk", "google-adk"),
-    (lambda: PostgresSyncConfig.adk_store_class, "google-adk", "google-adk"),
     (lambda: SQLiteSyncConfig.litestar_store_class, "litestar", "litestar"),
     (lambda: OracleSyncConfig.litestar_store_class, "litestar", "litestar"),
     (lambda: PostgresSyncConfig.litestar_store_class, "litestar", "litestar"),

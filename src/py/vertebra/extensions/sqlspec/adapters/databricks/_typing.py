@@ -124,7 +124,7 @@ class DatabricksDriverFeatures(TypedDict, total=False):
     reset_session_on_release: NotRequired[bool]
     """Reset session state automatically when returning a connection."""
     storage_backend: NotRequired[Any]
-    """Object storage backend or URI for staging and artifacts."""
+    """Object storage backend or URI for staging."""
     enable_events: NotRequired[bool]
     """Enable SQLSpec event channel storage and dispatch."""
     events_backend: NotRequired[Literal["poll_queue"]]

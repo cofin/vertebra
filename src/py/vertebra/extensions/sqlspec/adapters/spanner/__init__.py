@@ -1,4 +1,4 @@
-"""Lazy PEP 562 public exports for the Vertebra Cloud Spanner SQLSpec adapter."""
+"""Lazy PEP 562 public exports for the Vertebra Cloud Spanner SQLSpec adapter, Events, Litestar, and reconcile."""
 
 from typing import TYPE_CHECKING, Final
 
@@ -13,15 +13,6 @@ if TYPE_CHECKING:
         SpannerPoolParams,
         SpannerSyncConnectionContext,
         SpannerSyncSessionContext,
-    )
-    from vertebra.extensions.sqlspec.adapters.spanner.adk import (
-        SpannerADKConfig,
-        SpannerAsyncADKArtifactStore,
-        SpannerAsyncADKMemoryStore,
-        SpannerAsyncADKStore,
-        SpannerSyncADKArtifactStore,
-        SpannerSyncADKMemoryStore,
-        SpannerSyncADKStore,
     )
     from vertebra.extensions.sqlspec.adapters.spanner.config import (
         SpangresAsyncConfig,
@@ -42,7 +33,6 @@ if TYPE_CHECKING:
         is_spanner_table_missing,
         map_spanner_exception,
         normalize_spanner_dialect,
-        object_to_artifact_reference,
         parse_utc_timestamp,
         positive_int_or_none,
         resolve_spanner_config,
@@ -71,10 +61,6 @@ __all__ = (
     "DEFAULT_SPANNER_SCOPES",
     "SpangresAsyncConfig",
     "SpangresSyncConfig",
-    "SpannerADKConfig",
-    "SpannerAsyncADKArtifactStore",
-    "SpannerAsyncADKMemoryStore",
-    "SpannerAsyncADKStore",
     "SpannerAsyncConfig",
     "SpannerAsyncConnectionContext",
     "SpannerAsyncDataDictionary",
@@ -89,9 +75,6 @@ __all__ = (
     "SpannerLitestarConfig",
     "SpannerLitestarStore",
     "SpannerPoolParams",
-    "SpannerSyncADKArtifactStore",
-    "SpannerSyncADKMemoryStore",
-    "SpannerSyncADKStore",
     "SpannerSyncConfig",
     "SpannerSyncConnectionContext",
     "SpannerSyncDataDictionary",
@@ -105,7 +88,6 @@ __all__ = (
     "is_spanner_table_missing",
     "map_spanner_exception",
     "normalize_spanner_dialect",
-    "object_to_artifact_reference",
     "parse_utc_timestamp",
     "positive_int_or_none",
     "resolve_spanner_config",
@@ -118,16 +100,6 @@ _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
     "DEFAULT_SPANNER_SCOPES": ("vertebra.extensions.sqlspec.adapters.spanner.core", "DEFAULT_SPANNER_SCOPES"),
     "SpangresAsyncConfig": ("vertebra.extensions.sqlspec.adapters.spanner.config", "SpangresAsyncConfig"),
     "SpangresSyncConfig": ("vertebra.extensions.sqlspec.adapters.spanner.config", "SpangresSyncConfig"),
-    "SpannerADKConfig": ("vertebra.extensions.sqlspec.adapters.spanner.adk", "SpannerADKConfig"),
-    "SpannerAsyncADKArtifactStore": (
-        "vertebra.extensions.sqlspec.adapters.spanner.adk",
-        "SpannerAsyncADKArtifactStore",
-    ),
-    "SpannerAsyncADKMemoryStore": (
-        "vertebra.extensions.sqlspec.adapters.spanner.adk",
-        "SpannerAsyncADKMemoryStore",
-    ),
-    "SpannerAsyncADKStore": ("vertebra.extensions.sqlspec.adapters.spanner.adk", "SpannerAsyncADKStore"),
     "SpannerAsyncConfig": ("vertebra.extensions.sqlspec.adapters.spanner.config", "SpannerAsyncConfig"),
     "SpannerAsyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.spanner._typing",
@@ -151,15 +123,6 @@ _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
     "SpannerLitestarConfig": ("vertebra.extensions.sqlspec.adapters.spanner.litestar", "SpannerLitestarConfig"),
     "SpannerLitestarStore": ("vertebra.extensions.sqlspec.adapters.spanner.litestar", "SpannerLitestarStore"),
     "SpannerPoolParams": ("vertebra.extensions.sqlspec.adapters.spanner._typing", "SpannerPoolParams"),
-    "SpannerSyncADKArtifactStore": (
-        "vertebra.extensions.sqlspec.adapters.spanner.adk",
-        "SpannerSyncADKArtifactStore",
-    ),
-    "SpannerSyncADKMemoryStore": (
-        "vertebra.extensions.sqlspec.adapters.spanner.adk",
-        "SpannerSyncADKMemoryStore",
-    ),
-    "SpannerSyncADKStore": ("vertebra.extensions.sqlspec.adapters.spanner.adk", "SpannerSyncADKStore"),
     "SpannerSyncConfig": ("vertebra.extensions.sqlspec.adapters.spanner.config", "SpannerSyncConfig"),
     "SpannerSyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.spanner._typing",
@@ -196,10 +159,6 @@ _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
     "normalize_spanner_dialect": (
         "vertebra.extensions.sqlspec.adapters.spanner.core",
         "normalize_spanner_dialect",
-    ),
-    "object_to_artifact_reference": (
-        "vertebra.extensions.sqlspec.adapters.spanner.core",
-        "object_to_artifact_reference",
     ),
     "parse_utc_timestamp": ("vertebra.extensions.sqlspec.adapters.spanner.core", "parse_utc_timestamp"),
     "positive_int_or_none": ("vertebra.extensions.sqlspec.adapters.spanner.core", "positive_int_or_none"),

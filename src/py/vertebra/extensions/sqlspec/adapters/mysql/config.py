@@ -335,21 +335,6 @@ class MySQLSyncConfig(
     driver_type: ClassVar[type[MySQLSyncDriver]] = MySQLSyncDriver
     _connection_context_class: ClassVar[type[Any]] = MySQLSyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = MySQLSyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.mysql.adk",
-        "MySQLSyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.mysql.adk",
-        "MySQLSyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.mysql.adk",
-        "MySQLSyncADKArtifactStore",
-        package="google-adk",
-    )
 
 
 class MySQLAsyncConfig(
@@ -365,18 +350,3 @@ class MySQLAsyncConfig(
     driver_type: ClassVar[type[MySQLAsyncDriver]] = MySQLAsyncDriver
     _connection_context_class: ClassVar[type[Any]] = MySQLAsyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = MySQLAsyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.mysql.adk",
-        "MySQLAsyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.mysql.adk",
-        "MySQLAsyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.mysql.adk",
-        "MySQLAsyncADKArtifactStore",
-        package="google-adk",
-    )

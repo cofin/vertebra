@@ -406,21 +406,6 @@ class BigQuerySyncConfig(
     driver_type: ClassVar[type[BigQuerySyncDriver]] = BigQuerySyncDriver
     _connection_context_class: ClassVar[type[Any]] = BigQuerySyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = BigQuerySyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.bigquery.adk",
-        "BigQuerySyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.bigquery.adk",
-        "BigQuerySyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.bigquery.adk",
-        "BigQuerySyncADKArtifactStore",
-        package="google-adk",
-    )
 
     if TYPE_CHECKING:
         _shim_driver: Any
@@ -471,21 +456,6 @@ class BigQueryAsyncConfig(
     driver_type: ClassVar[type[BigQueryAsyncDriver]] = BigQueryAsyncDriver
     _connection_context_class: ClassVar[type[Any]] = BigQueryAsyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = BigQueryAsyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.bigquery.adk",
-        "BigQueryAsyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.bigquery.adk",
-        "BigQueryAsyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.bigquery.adk",
-        "BigQueryAsyncADKArtifactStore",
-        package="google-adk",
-    )
 
     if TYPE_CHECKING:
         _shim_sync_driver: SyncBigQueryDriver | None

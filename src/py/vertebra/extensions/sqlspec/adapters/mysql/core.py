@@ -1,10 +1,9 @@
 """MySQL and MariaDB SQLSpec core statement compilation, coercion, and error helpers."""
 
-import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any
 
 from sqlspec.core import (
     DriverParameterProfile,
@@ -12,7 +11,6 @@ from sqlspec.core import (
     StatementConfig,
     TypedParameter,
 )
-from sqlspec.data_dictionary.dialects.mysql.config import parse_mysql_engine_version
 from sqlspec.exceptions import (
     CheckViolationError,
     ConnectionTimeoutError,
@@ -39,28 +37,18 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
-    "MYSQL_SUPPORTS_VECTOR_ERR_HINT",
     "MYSQL_TABLE_NOT_FOUND_ERRNO",
     "build_connection_config",
-    "build_mysql_scope_where",
     "build_statement_config",
-    "cosine_similarity",
     "default_statement_config",
     "driver_profile",
-    "format_mysql_vector_literal",
     "is_mysql_table_missing",
     "map_mysql_exception",
     "mysql_index_options",
-    "mysql_json_dict",
-    "mysql_json_for_storage",
-    "mysql_owner_id_column_parts",
-    "mysql_supports_native_vector",
     "mysql_table_options",
-    "parse_mysql_vector",
 )
 
 MYSQL_TABLE_NOT_FOUND_ERRNO = 1146
-MYSQL_SUPPORTS_VECTOR_ERR_HINT = "STRING_TO_VECTOR"
 
 
 def driver_profile() -> DriverParameterProfile:
@@ -188,50 +176,6 @@ def is_mysql_table_missing(exc: BaseException) -> bool:
     return "doesn't exist" in lower or "does not exist" in lower or "unknown table" in lower
 
 
-def mysql_supports_native_vector(raw_version: str | None) -> bool:
-    """Return whether a MySQL/MariaDB version string supports native `VECTOR` columns and distance functions."""
-    if not raw_version:
-        return False
-    parsed = parse_mysql_engine_version(raw_version)
-    if parsed is None:
-        return False
-    if parsed.engine_family == "mariadb":
-        return (parsed.version.major, parsed.version.minor) >= (11, 7)
-    return parsed.version.major >= 9
-
-
-def mysql_json_for_storage(value: Any, *, serializer: Any = encode_json) -> str:
-    """Serialize a Python mapping or JSON string cleanly for MySQL `JSON` columns."""
-    if isinstance(value, str):
-        return value
-    return str(serializer(value))
-
-
-def mysql_json_dict(value: Any, *, deserializer: Any = decode_json) -> dict[str, Any]:
-    """Decode a MySQL `JSON` column payload into a dictionary."""
-    if value is None:
-        return {}
-    if isinstance(value, (bytearray, memoryview)):
-        value = bytes(value)
-    if isinstance(value, (bytes, str)):
-        decoded = deserializer(value)
-        return dict(decoded) if isinstance(decoded, Mapping) else {}
-    if isinstance(value, Mapping):
-        return dict(value)
-    return {}
-
-
-def mysql_owner_id_column_parts(column_ddl: str) -> tuple[str, str]:
-    """Split an `owner_id_column` specification into `(column_def, foreign_key_clause)`."""
-    match = _REFERENCES_RE.search(column_ddl)
-    if match is None:
-        return column_ddl.strip(), ""
-    col_def = column_ddl[: match.start()].strip()
-    fk_clause = match.group(1).strip()
-    col_name = col_def.split()[0]
-    return col_def, f"FOREIGN KEY ({col_name}) REFERENCES {fk_clause}"
-
-
 def mysql_table_options(config_section: Mapping[str, Any], key: str = "table_options") -> str:
     """Extract and validate raw MySQL DDL table options from extension configuration."""
     value = config_section.get(key)
@@ -254,62 +198,6 @@ def mysql_index_options(config_section: Mapping[str, Any], key: str = "index_opt
         raise ImproperConfigurationError(msg)
     cleaned = value.strip()
     return f" {cleaned}" if cleaned else ""
-
-
-def build_mysql_scope_where(
-    app_name: str,
-    user_id: str,
-    scope_filter: Literal["all", "user", "app"],
-) -> tuple[str, tuple[Any, ...]]:
-    """Build positional `?` WHERE clause and parameters for MySQL ADK memory scope filtering."""
-    if scope_filter == "all":
-        return "app_name = ? AND ((scope = 'user' AND user_id = ?) OR scope = 'app')", (app_name, user_id)
-    if scope_filter == "user":
-        return "app_name = ? AND scope = 'user' AND user_id = ?", (app_name, user_id)
-    return "app_name = ? AND scope = 'app'", (app_name,)
-
-
-def format_mysql_vector_literal(embedding: Sequence[float] | None) -> str | None:
-    """Format a numeric embedding vector into a MySQL `STRING_TO_VECTOR(?)` JSON array literal."""
-    if embedding is None:
-        return None
-    return encode_json([float(x) for x in embedding])
-
-
-def parse_mysql_vector(value: Any) -> list[float] | None:
-    """Decode a MySQL JSON/string vector column value into a Python float list."""
-    if value is None:
-        return None
-    if isinstance(value, (bytearray, memoryview)):
-        value = bytes(value)
-    if isinstance(value, (bytes, str)):
-        raw = value.decode("utf-8") if isinstance(value, bytes) else value
-        text = raw.strip()
-        if not text:
-            return None
-        if text.startswith("["):
-            decoded = decode_json(text)
-            if isinstance(decoded, list):
-                return [float(x) for x in decoded]
-        return None
-    if isinstance(value, Sequence):
-        return [float(x) for x in value]
-    return None
-
-
-def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
-    """Compute cosine similarity between two equal-length float vectors."""
-    if len(left) != len(right) or not left:
-        return 0.0
-    dot = 0.0
-    norm_left = 0.0
-    norm_right = 0.0
-    for a, b in zip(left, right, strict=False):
-        dot += a * b
-        norm_left += a * a
-        norm_right += b * b
-    denom = math.sqrt(norm_left) * math.sqrt(norm_right)
-    return dot / denom if denom > 0.0 else 0.0
 
 
 def build_connection_config(
@@ -362,7 +250,6 @@ def build_connection_config(
 
 
 _SERVER_ERR_RE = re.compile(r"ERROR\s+(\d+)\s+\(([0-9A-Z]{5})\):")
-_REFERENCES_RE = re.compile(r"\s+REFERENCES\s+(.+)", re.IGNORECASE)
 _ERRNO_MAP: dict[int, type[SQLSpecError]] = {
     1062: UniqueViolationError,
     1169: UniqueViolationError,

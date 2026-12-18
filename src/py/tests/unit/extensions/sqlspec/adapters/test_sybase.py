@@ -55,7 +55,6 @@ from vertebra.extensions.sqlspec.adapters.sybase.core import (
     rewrite_sybase_placeholders,
     split_schema_and_table,
     sybase_ensure_utc,
-    sybase_json_dict,
     sybase_row_value,
     sybase_table_ref,
 )
@@ -342,7 +341,7 @@ def test_sybase_build_connection_config_urls_aliases_broker_and_validation() -> 
 
 
 def test_sybase_identifier_and_value_helpers() -> None:
-    """Verify bracket quoting, schema splitting, UTC normalization, JSON decoding, and row extraction."""
+    """Verify bracket quoting, schema splitting, UTC normalization, and row extraction."""
     assert quote_bracket_identifier("dbo].users") == "[dbo]].users]"
     assert quote_bracket_identifier("[orders]") == "[orders]"
     assert quote_bracket_identifier('"a]]b"') == "[a]]]]b]"
@@ -364,12 +363,6 @@ def test_sybase_identifier_and_value_helpers() -> None:
     offset_dt = datetime(2026, 1, 15, 14, 0, 0, tzinfo=timezone(timedelta(hours=2)))
     assert sybase_ensure_utc(offset_dt) == datetime(2026, 1, 15, 12, 0, 0, tzinfo=UTC)
     assert sybase_ensure_utc("2026-01-15T12:00:00") == datetime(2026, 1, 15, 12, 0, 0, tzinfo=UTC)
-
-    assert sybase_json_dict(None) == {}
-    assert sybase_json_dict({"a": 1}) == {"a": 1}
-    assert sybase_json_dict('{"k": "v"}') == {"k": "v"}
-    assert sybase_json_dict(b'{"k": 2}') == {"k": 2}
-    assert sybase_json_dict("   ") == {}
 
     assert sybase_row_value({"ID": 7}, "id", 0) == 7
     assert sybase_row_value((10, 20), "second", 1) == 20

@@ -1,11 +1,9 @@
 """SQLite adapter core helpers for statement config, bind formatting, PRAGMAs, and metadata shaping."""
 
-import array
-import math
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any
 
 from sqlspec.core import (
     DriverParameterProfile,
@@ -50,20 +48,16 @@ __all__ = (
     "apply_pragmas_async",
     "apply_pragmas_sync",
     "build_connection_config",
-    "build_sqlite_scope_clause",
-    "cosine_similarity",
     "datetime_to_julian",
     "default_statement_config",
     "driver_profile",
     "extension_pragma_statements",
-    "format_fts_options",
     "format_sqlite_schema_prefix",
     "julian_to_datetime",
     "list_sqlite_available_features",
     "map_sqlite_exception",
     "native_statement_config",
     "normalize_sqlite_schema_name",
-    "pack_embedding",
     "render_pragmas",
     "resolve_sqlite_json_type",
     "sqlite_check_constraints",
@@ -71,8 +65,6 @@ __all__ = (
     "sqlite_generated_expressions",
     "sqlite_object_ddl_result",
     "sqlite_schema_ddl_results",
-    "unpack_embedding",
-    "validate_fts_options",
 )
 
 JULIAN_EPOCH = 2440587.5
@@ -214,92 +206,6 @@ async def apply_pragmas_async(driver: Any, statements: Sequence[str]) -> None:
         await driver.execute(statement)
 
 
-def validate_fts_options(config: Any) -> dict[str, Any]:
-    """Validate optional SQLite FTS5 tokenizer and detail settings in `extension_config['adk']`."""
-    ext_cfg = getattr(config, "extension_config", {})
-    adk_cfg = ext_cfg.get("adk", {}) if isinstance(ext_cfg, Mapping) else {}
-    if not isinstance(adk_cfg, Mapping):
-        return {}
-    options: dict[str, Any] = {}
-    tokenize = adk_cfg.get("fts_tokenize")
-    if tokenize is not None:
-        tok_str = str(tokenize).strip()
-        if not tok_str or not _FTS_TOKENIZE_PATTERN.match(tok_str):
-            msg = f"Invalid SQLite FTS5 tokenize specification: {tokenize!r}"
-            raise ImproperConfigurationError(msg)
-        options["tokenize"] = tok_str
-    detail = adk_cfg.get("fts_detail")
-    if detail is not None:
-        detail_str = str(detail).strip().lower()
-        if detail_str not in _FTS_DETAIL_VALUES:
-            msg = f"Invalid SQLite FTS5 detail mode: {detail!r}"
-            raise ImproperConfigurationError(msg)
-        options["detail"] = detail_str
-    return options
-
-
-def format_fts_options(options: Mapping[str, Any]) -> str:
-    """Format validated FTS5 virtual-table options into a SQLite `USING fts5(...)` tail clause."""
-    parts: list[str] = []
-    if "tokenize" in options:
-        parts.append(f"tokenize='{options['tokenize']}'")
-    if "detail" in options:
-        parts.append(f"detail={options['detail']}")
-    return f", {', '.join(parts)}" if parts else ""
-
-
-def build_sqlite_scope_clause(
-    table_alias: str,
-    app_name: str,
-    user_id: str,
-    scope_filter: Literal["all", "user", "app"] = "all",
-) -> tuple[str, tuple[Any, ...]]:
-    """Construct the SQLite WHERE clause and bind values for ADK memory scope filtering."""
-    if scope_filter == "user":
-        return f"{table_alias}app_name = ? AND {table_alias}user_id = ? AND {table_alias}scope = 'user'", (
-            app_name,
-            user_id,
-        )
-    if scope_filter == "app":
-        return f"{table_alias}app_name = ? AND {table_alias}scope = 'app'", (app_name,)
-    return (
-        f"{table_alias}app_name = ? AND (({table_alias}user_id = ? AND {table_alias}scope = 'user') OR {table_alias}scope = 'app')",
-        (app_name, user_id),
-    )
-
-
-def pack_embedding(embedding: Sequence[float] | None) -> bytes | None:
-    """Serialize a float vector into packed IEEE-754 little-endian `BLOB` bytes."""
-    if embedding is None:
-        return None
-    buf = array.array("f", (float(x) for x in embedding))
-    return buf.tobytes()
-
-
-def unpack_embedding(blob: bytes | bytearray | memoryview | None) -> list[float] | None:
-    """Deserialize packed IEEE-754 float `BLOB` bytes back into a list of floats."""
-    if not blob:
-        return None
-    buf = array.array("f")
-    buf.frombytes(bytes(blob))
-    return list(buf)
-
-
-def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
-    """Compute cosine similarity between two equal-length float vectors."""
-    if len(left) != len(right) or not left:
-        return 0.0
-    dot = 0.0
-    norm_left = 0.0
-    norm_right = 0.0
-    for a, b in zip(left, right, strict=False):
-        dot += a * b
-        norm_left += a * a
-        norm_right += b * b
-    denom = math.sqrt(norm_left) * math.sqrt(norm_right)
-    return dot / denom if denom > 0.0 else 0.0
-
-
 def build_connection_config(
     connection_config: Mapping[str, Any] | None = None,
     driver_features: Mapping[str, Any] | None = None,
@@ -408,8 +314,6 @@ def map_sqlite_exception(exc: BaseException) -> Exception | None:
 
 _PRAGMA_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PRAGMA_VALUE_PATTERN = re.compile(r"^[A-Za-z0-9_.\-]+$")
-_FTS_DETAIL_VALUES = frozenset({"full", "column", "none"})
-_FTS_TOKENIZE_PATTERN = re.compile(r"^[A-Za-z0-9_ -]+$")
 _EXTENSION_PRAGMA_PROFILE: tuple[tuple[str, str], ...] = (
     ("foreign_keys", "ON"),
     ("cache_size", "-64000"),

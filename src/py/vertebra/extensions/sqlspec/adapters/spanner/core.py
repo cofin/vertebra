@@ -59,7 +59,6 @@ from vertebra.db.adapters.spanner.core import SpannerCore
 from vertebra.db.adapters.spanner.farmhash import farm_fingerprint64 as farmhash_fingerprint64
 from vertebra.extensions.sqlspec.statement import native_statement_config
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
-from vertebra.storage import ArtifactReference
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json
 
@@ -80,7 +79,6 @@ __all__ = (
     "map_spanner_exception",
     "native_statement_config",
     "normalize_spanner_dialect",
-    "object_to_artifact_reference",
     "parse_utc_timestamp",
     "positive_int_or_none",
     "resolve_spanner_config",
@@ -400,33 +398,6 @@ def is_spanner_table_missing(exc: BaseException) -> bool:
     ):
         return "not found" in lower or "does not exist" in lower or "no such table" in lower
     return getattr(exc, "code", None) == 5
-
-
-def object_to_artifact_reference(
-    uri: str,
-    version: int,
-    *,
-    content_type: str | None = None,
-    size: int | None = None,
-    updated: datetime | str | None = None,
-    signed_url: str | None = None,
-) -> ArtifactReference:
-    """Construct an immutable ``vertebra.storage.ArtifactReference`` without BigQuery dependencies."""
-    parsed_updated: datetime | None
-    if updated is None:
-        parsed_updated = None
-    elif isinstance(updated, datetime):
-        parsed_updated = updated if updated.tzinfo is not None else updated.replace(tzinfo=UTC)
-    else:
-        parsed_updated = parse_utc_timestamp(updated)
-    return ArtifactReference(
-        uri=str(uri),
-        version=int(version),
-        content_type=content_type,
-        size=int(size) if size is not None else None,
-        updated=parsed_updated,
-        signed_url=signed_url,
-    )
 
 
 class SpannerConnectionBatch:

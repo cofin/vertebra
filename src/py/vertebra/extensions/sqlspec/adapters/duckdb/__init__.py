@@ -1,4 +1,4 @@
-"""DuckDB SQLSpec adapter package exports with PEP 562 lazy loading for optional stores."""
+"""DuckDB SQLSpec adapter package exports with PEP 562 lazy loading for Events, Litestar, and reconcile."""
 
 from typing import TYPE_CHECKING, Final
 
@@ -13,14 +13,6 @@ if TYPE_CHECKING:
         DuckDBPoolParams,
         DuckDBSyncConnectionContext,
         DuckDBSyncSessionContext,
-    )
-    from vertebra.extensions.sqlspec.adapters.duckdb.adk import (
-        DuckDBAsyncADKArtifactStore,
-        DuckDBAsyncADKMemoryStore,
-        DuckDBAsyncADKStore,
-        DuckDBSyncADKArtifactStore,
-        DuckDBSyncADKMemoryStore,
-        DuckDBSyncADKStore,
     )
     from vertebra.extensions.sqlspec.adapters.duckdb.config import DuckDBAsyncConfig, DuckDBSyncConfig
     from vertebra.extensions.sqlspec.adapters.duckdb.core import (
@@ -49,9 +41,6 @@ if TYPE_CHECKING:
 __all__ = (
     "ARROW_MIN_ROWS",
     "DUCKDB_COPY_FILENAME_FOLLOWS_QUERY",
-    "DuckDBAsyncADKArtifactStore",
-    "DuckDBAsyncADKMemoryStore",
-    "DuckDBAsyncADKStore",
     "DuckDBAsyncConfig",
     "DuckDBAsyncConnectionContext",
     "DuckDBAsyncDataDictionary",
@@ -62,9 +51,6 @@ __all__ = (
     "DuckDBEventQueueStore",
     "DuckDBLitestarStore",
     "DuckDBPoolParams",
-    "DuckDBSyncADKArtifactStore",
-    "DuckDBSyncADKMemoryStore",
-    "DuckDBSyncADKStore",
     "DuckDBSyncConfig",
     "DuckDBSyncConnectionContext",
     "DuckDBSyncDataDictionary",
@@ -89,15 +75,6 @@ _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
         "vertebra.extensions.sqlspec.adapters.duckdb.core",
         "DUCKDB_COPY_FILENAME_FOLLOWS_QUERY",
     ),
-    "DuckDBAsyncADKArtifactStore": (
-        "vertebra.extensions.sqlspec.adapters.duckdb.adk",
-        "DuckDBAsyncADKArtifactStore",
-    ),
-    "DuckDBAsyncADKMemoryStore": (
-        "vertebra.extensions.sqlspec.adapters.duckdb.adk",
-        "DuckDBAsyncADKMemoryStore",
-    ),
-    "DuckDBAsyncADKStore": ("vertebra.extensions.sqlspec.adapters.duckdb.adk", "DuckDBAsyncADKStore"),
     "DuckDBAsyncConfig": ("vertebra.extensions.sqlspec.adapters.duckdb.config", "DuckDBAsyncConfig"),
     "DuckDBAsyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.duckdb._typing",
@@ -117,15 +94,6 @@ _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
     "DuckDBEventQueueStore": ("vertebra.extensions.sqlspec.adapters.duckdb.events", "DuckDBEventQueueStore"),
     "DuckDBLitestarStore": ("vertebra.extensions.sqlspec.adapters.duckdb.litestar", "DuckDBLitestarStore"),
     "DuckDBPoolParams": ("vertebra.extensions.sqlspec.adapters.duckdb._typing", "DuckDBPoolParams"),
-    "DuckDBSyncADKArtifactStore": (
-        "vertebra.extensions.sqlspec.adapters.duckdb.adk",
-        "DuckDBSyncADKArtifactStore",
-    ),
-    "DuckDBSyncADKMemoryStore": (
-        "vertebra.extensions.sqlspec.adapters.duckdb.adk",
-        "DuckDBSyncADKMemoryStore",
-    ),
-    "DuckDBSyncADKStore": ("vertebra.extensions.sqlspec.adapters.duckdb.adk", "DuckDBSyncADKStore"),
     "DuckDBSyncConfig": ("vertebra.extensions.sqlspec.adapters.duckdb.config", "DuckDBSyncConfig"),
     "DuckDBSyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.duckdb._typing",

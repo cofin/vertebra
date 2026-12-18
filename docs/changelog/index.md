@@ -4,6 +4,10 @@ All notable changes to Vertebra are documented on this page.
 
 ## Unreleased
 
+### Removed
+
+- Removed deprecated SQLSpec ADK session, memory, and artifact stores (`vertebra.extensions.sqlspec.adk` and `vertebra.extensions.sqlspec.adapters.<engine>.adk`), their lazy config descriptors and package exports, and ADK schema reconciliation hooks across all 12 SQLSpec adapters.
+
 ### Changed
 
 - **Breaking.** Python modules under `src/py/vertebra` are reorganized without backward-compatibility aliases or re-export shims. Update direct imports of moved, merged, or renamed modules using the table below.
@@ -109,11 +113,6 @@ Rows marked `(merged)` fold legacy modules into one target module or package.
 | `vertebra.extensions._web.vite` | `vertebra.extensions.web.vite` |
 | `vertebra.extensions._web.wsgi_fastpath` | `vertebra.extensions.web.wsgi_fastpath` |
 | `vertebra.extensions._web.wsgi_shared` | `vertebra.extensions.web.wsgi_shared` |
-| `vertebra.extensions.sqlspec._adk` | `vertebra.extensions.sqlspec.adk` |
-| `vertebra.extensions.sqlspec._adk._exec` | `vertebra.extensions.sqlspec.adk._common` |
-| `vertebra.extensions.sqlspec._adk.artifact` | `vertebra.extensions.sqlspec.adk.artifact` |
-| `vertebra.extensions.sqlspec._adk.memory` | `vertebra.extensions.sqlspec.adk.memory` |
-| `vertebra.extensions.sqlspec._adk.session` | `vertebra.extensions.sqlspec.adk.session` |
 | `vertebra.extensions.sqlspec._driver` | `vertebra.extensions.sqlspec.driver` |
 | `vertebra.extensions.sqlspec._driver.base` | `vertebra.extensions.sqlspec.driver.base` |
 | `vertebra.extensions.sqlspec._driver.config` | `vertebra.extensions.sqlspec.driver.config` |

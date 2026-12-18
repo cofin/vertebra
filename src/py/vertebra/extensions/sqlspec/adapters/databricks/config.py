@@ -318,21 +318,6 @@ class DatabricksSyncConfig(
     driver_type: ClassVar[type[DatabricksSyncDriver]] = DatabricksSyncDriver
     _connection_context_class: ClassVar[type[Any]] = DatabricksSyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = DatabricksSyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.databricks.adk",
-        "DatabricksSyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.databricks.adk",
-        "DatabricksSyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.databricks.adk",
-        "DatabricksSyncADKArtifactStore",
-        package="google-adk",
-    )
 
 
 class DatabricksAsyncConfig(
@@ -348,18 +333,3 @@ class DatabricksAsyncConfig(
     driver_type: ClassVar[type[DatabricksAsyncDriver]] = DatabricksAsyncDriver
     _connection_context_class: ClassVar[type[Any]] = DatabricksAsyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = DatabricksAsyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.databricks.adk",
-        "DatabricksAsyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.databricks.adk",
-        "DatabricksAsyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.databricks.adk",
-        "DatabricksAsyncADKArtifactStore",
-        package="google-adk",
-    )

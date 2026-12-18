@@ -346,21 +346,6 @@ class DB2SyncConfig(
     driver_type: ClassVar[type[DB2SyncDriver]] = DB2SyncDriver
     _connection_context_class: ClassVar[type[Any]] = DB2SyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = DB2SyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.db2.adk",
-        "DB2SyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.db2.adk",
-        "DB2SyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.db2.adk",
-        "DB2SyncADKArtifactStore",
-        package="google-adk",
-    )
 
 
 class DB2AsyncConfig(
@@ -376,18 +361,3 @@ class DB2AsyncConfig(
     driver_type: ClassVar[type[DB2AsyncDriver]] = DB2AsyncDriver
     _connection_context_class: ClassVar[type[Any]] = DB2AsyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = DB2AsyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.db2.adk",
-        "DB2AsyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.db2.adk",
-        "DB2AsyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.db2.adk",
-        "DB2AsyncADKArtifactStore",
-        package="google-adk",
-    )

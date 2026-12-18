@@ -46,7 +46,6 @@ __all__ = (
     "build_connection_config",
     "build_statement_config",
     "db2_ensure_utc",
-    "db2_json_dict",
     "db2_naive_utc",
     "db2_row_value",
     "db2_table_ref",
@@ -223,27 +222,6 @@ def db2_ensure_utc(value: datetime | str) -> datetime:
 def db2_naive_utc(value: datetime | str) -> datetime:
     """Convert a ``datetime`` or ISO-8601 string into a naive UTC ``datetime`` for Db2 ``TIMESTAMP``."""
     return db2_ensure_utc(value).replace(tzinfo=None)
-
-
-def db2_json_dict(raw: Any, deserializer: Callable[[str], Any] = decode_json) -> dict[str, Any]:
-    """Decode a JSON string, bytes, or mapping payload from Db2 into ``dict[str, Any]``."""
-    if raw is None:
-        return {}
-    if isinstance(raw, Mapping):
-        return dict(raw)
-    if isinstance(raw, bytearray):
-        raw = bytes(raw)
-    if isinstance(raw, memoryview):
-        raw = raw.tobytes()
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8")
-    if isinstance(raw, str):
-        stripped = raw.strip()
-        if not stripped:
-            return {}
-        decoded = deserializer(stripped)
-        return dict(decoded) if isinstance(decoded, Mapping) else {}
-    return {}
 
 
 def db2_row_value(row: Any, column: str, index: int = 0) -> Any:

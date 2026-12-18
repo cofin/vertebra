@@ -394,21 +394,6 @@ class OracleSyncConfig(
     driver_type: ClassVar[type[OracleSyncDriver]] = OracleSyncDriver
     _connection_context_class: ClassVar[type[OracleSyncConnectionContext]] = OracleSyncConnectionContext
     _session_context_class: ClassVar[type[OracleSyncSessionContext]] = OracleSyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.oracle.adk",
-        "OracleSyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.oracle.adk",
-        "OracleSyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.oracle.adk",
-        "OracleSyncADKArtifactStore",
-        package="google-adk",
-    )
     events_backend_class: ClassVar[type[OracleSyncEventsBackend]] = OracleSyncEventsBackend
 
 
@@ -425,19 +410,4 @@ class OracleAsyncConfig(
     driver_type: ClassVar[type[OracleAsyncDriver]] = OracleAsyncDriver
     _connection_context_class: ClassVar[type[OracleAsyncConnectionContext]] = OracleAsyncConnectionContext
     _session_context_class: ClassVar[type[OracleAsyncSessionContext]] = OracleAsyncSessionContext
-    adk_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.oracle.adk",
-        "OracleAsyncADKStore",
-        package="google-adk",
-    )
-    adk_memory_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.oracle.adk",
-        "OracleAsyncADKMemoryStore",
-        package="google-adk",
-    )
-    adk_artifact_store_class: ClassVar[Any] = LazyStoreAttr(
-        "vertebra.extensions.sqlspec.adapters.oracle.adk",
-        "OracleAsyncADKArtifactStore",
-        package="google-adk",
-    )
     events_backend_class: ClassVar[type[OracleAsyncEventsBackend]] = OracleAsyncEventsBackend

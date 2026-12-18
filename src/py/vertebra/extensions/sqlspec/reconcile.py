@@ -4,11 +4,9 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import msgspec
-from sqlspec.exceptions import ImproperConfigurationError, MigrationError, SQLSpecError
+from sqlspec.exceptions import ImproperConfigurationError, MigrationError
 from sqlspec.extensions.events import resolve_backend_name
 from sqlspec.migrations.schema import (
-    DropStatement,
-    SchemaTarget,
     ensure_schema_async,
     ensure_schema_sync,
     run_drop_statements_async,
@@ -17,7 +15,7 @@ from sqlspec.migrations.schema import (
 from sqlspec.migrations.utils import resolve_extension_migration_mode
 from sqlspec.utils.adapters import resolve_adapter_name, resolve_extension_store_class
 
-from vertebra.utils.module_loader import ensure_module, import_optional
+from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
     from sqlspec.extensions.events import BaseEventQueueStore
@@ -37,9 +35,6 @@ class AdapterReconcilerSpec(msgspec.Struct, frozen=True):
     events_module: str
     events_class: str
     fallback_extension_name: str
-    adk_targets_sync: Callable[[Any, Any, Any], list[SchemaTarget]] | None = None
-    adk_targets_async: Callable[[Any, Any, Any], Awaitable[list[SchemaTarget]]] | None = None
-    adk_store_drops: Callable[[Any, Any], list[DropStatement]] | None = None
 
 
 def make_adapter_reconciler(
@@ -74,7 +69,7 @@ def make_adapter_reconciler(
     return reconcile, downgrade
 
 
-_KNOWN_EXTENSIONS: Final[tuple[str, ...]] = ("litestar", "events", "adk")
+_KNOWN_EXTENSIONS: Final[tuple[str, ...]] = ("litestar", "events")
 _RECONCILE_MODULE_PREFIX: Final[str] = "_sqlspec_reconcile_"
 _UUID_HEX_SUFFIX_LEN: Final[int] = 33
 _LITESTAR_DISCRIMINATORS: Final[frozenset[str]] = frozenset(
@@ -116,27 +111,6 @@ _EVENTS_DISCRIMINATORS: Final[frozenset[str]] = frozenset(
         "select_for_update",
         "shard_count",
         "skip_locked",
-    }
-)
-_ADK_DISCRIMINATORS: Final[frozenset[str]] = frozenset(
-    {
-        "app_state_table",
-        "artifact_table",
-        "enable_bm25",
-        "enable_memory",
-        "enable_sessions",
-        "events_table",
-        "memory_max_results",
-        "memory_table",
-        "memory_use_fts",
-        "metadata_table",
-        "owner_id_column",
-        "scann_num_leaves",
-        "scann_quantizer",
-        "use_fts",
-        "user_state_table",
-        "vector_dimensions",
-        "vector_index_type",
     }
 )
 
@@ -189,13 +163,8 @@ def _infer_flat_extension(
         candidates.add("litestar")
     if keys & _EVENTS_DISCRIMINATORS:
         candidates.add("events")
-    if keys & _ADK_DISCRIMINATORS:
-        candidates.add("adk")
-    if "session_table" in keys and "adk" not in candidates:
-        if "adk" in cfg_ext and "litestar" not in cfg_ext:
-            candidates.add("adk")
-        else:
-            candidates.add("litestar")
+    if "session_table" in keys:
+        candidates.add("litestar")
     if len(candidates) == 1:
         return next(iter(candidates))
     return None
@@ -347,163 +316,6 @@ def _resolve_events_store(
     return store, backend_name, backend_name != "notify"
 
 
-def _resolve_adk_stores(
-    spec: AdapterReconcilerSpec,
-    config: Any,
-    settings: dict[str, Any],
-    *,
-    is_async: bool,
-) -> tuple[list[Any], bool, bool]:
-    adk_mod = ensure_module("sqlspec.extensions.adk", package="sqlspec")
-    sess_mod = ensure_module("sqlspec.extensions.adk.store", package="sqlspec")
-
-    try:
-        validated = adk_mod.resolve_adk_config(config)
-    except MigrationError:
-        raise
-    except SQLSpecError as exc:
-        raise MigrationError(str(exc)) from exc
-
-    merged_adk: dict[str, Any] = {**validated, **settings}
-    enable_sessions = (
-        bool(settings["enable_sessions"])
-        if "enable_sessions" in settings
-        else bool(adk_mod.adk_sessions_migration_enabled(config))
-    )
-    enable_memory = (
-        bool(settings["enable_memory"])
-        if "enable_memory" in settings
-        else bool(adk_mod.adk_memory_migration_enabled(config))
-    )
-    has_artifacts = bool(merged_adk.get("artifact_table"))
-    if not (enable_sessions or enable_memory or has_artifacts):
-        return [], True, True
-
-    stores: list[Any] = []
-    mem_mod: Any | None = None
-    art_mod: Any | None = None
-
-    def _resolve_memory_store_cls() -> Any:
-        memory_store_cls = adk_mod.resolve_adk_memory_store_class(config)
-        if memory_store_cls is None:
-            msg = "ADK memory reconciliation is enabled, but no ADKMemoryStore class could be resolved."
-            raise MigrationError(msg)
-        return memory_store_cls
-
-    try:
-        if enable_sessions:
-            session_store_cls = adk_mod.resolve_adk_store_class(config, "ADKStore")
-            stores.append(session_store_cls(config=config))
-        if enable_memory:
-            mem_mod = ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
-            memory_store_cls = _resolve_memory_store_cls()
-            stores.append(memory_store_cls(config=config))
-        if has_artifacts:
-            art_mod = ensure_module("sqlspec.extensions.adk.artifact.store", package="google-adk")
-            artifact_store_cls = adk_mod.resolve_adk_artifact_store_class(config)
-            if artifact_store_cls is not None:
-                stores.append(artifact_store_cls(config=config))
-    except MigrationError:
-        raise
-    except (SQLSpecError, ImportError, ValueError) as exc:
-        msg = f"Failed to resolve {spec.label} ADK store for schema reconciliation: {exc}"
-        raise MigrationError(msg) from exc
-
-    async_bases_list: list[type[Any]] = [sess_mod.BaseAsyncADKStore]
-    sync_bases_list: list[type[Any]] = [sess_mod.BaseSyncADKStore]
-    if mem_mod is not None:
-        async_bases_list.append(mem_mod.BaseAsyncADKMemoryStore)
-        sync_bases_list.append(mem_mod.BaseSyncADKMemoryStore)
-    if art_mod is not None:
-        async_bases_list.append(art_mod.BaseAsyncADKArtifactStore)
-        sync_bases_list.append(art_mod.BaseSyncADKArtifactStore)
-    async_bases = tuple(async_bases_list)
-    sync_bases = tuple(sync_bases_list)
-    for store in stores:
-        if is_async and not isinstance(store, async_bases):
-            msg = f"ADK store '{type(store).__name__}' is synchronous, but MigrationContext supplied an async driver."
-            raise MigrationError(msg)
-        if not is_async and not isinstance(store, sync_bases):
-            msg = (
-                f"ADK store '{type(store).__name__}' is asynchronous, "
-                "but MigrationContext supplied a synchronous driver."
-            )
-            raise MigrationError(msg)
-
-    if not stores:
-        return [], True, True
-    manage_schema, create_schema = _resolve_flags(stores[0], settings)
-    return stores, manage_schema, create_schema
-
-
-def _default_adk_store_drops(store: Any) -> list[DropStatement]:
-    art_mod = import_optional("sqlspec.extensions.adk.artifact.store")
-    if art_mod is not None and isinstance(store, (art_mod.BaseSyncADKArtifactStore, art_mod.BaseAsyncADKArtifactStore)):
-        build_drop = getattr(store, "_build_drop_artifact_table_sql", None)
-        if callable(build_drop):
-            return [DropStatement(statement) for statement in cast("list[str]", build_drop())]
-        downgrade_fn = getattr(store, "downgrade_drops", None)
-        if callable(downgrade_fn):
-            return list(cast("list[DropStatement]", downgrade_fn()))
-        return [DropStatement(f"DROP TABLE IF EXISTS {store.artifact_table}")]
-    return list(cast("list[DropStatement]", store.downgrade_drops()))
-
-
-def _adk_drops(spec: AdapterReconcilerSpec, config: Any, store: Any) -> list[DropStatement]:
-    if spec.adk_store_drops is not None:
-        return spec.adk_store_drops(config, store)
-    return _default_adk_store_drops(store)
-
-
-def _reconcile_adk_sync(spec: AdapterReconcilerSpec, driver: Any, config: Any, settings: dict[str, Any]) -> None:
-    stores, manage_schema, create_schema = _resolve_adk_stores(spec, config, settings, is_async=False)
-    if not stores or not manage_schema:
-        return
-    for store in stores:
-        store.prepare_schema_sync(driver)
-    for store in stores:
-        store.prepare_reconcile_sync(driver)
-    targets: list[SchemaTarget] = []
-    for store in stores:
-        if spec.adk_targets_sync is not None:
-            targets.extend(spec.adk_targets_sync(driver, config, store))
-        else:
-            targets.extend(store.get_schema_targets_sync(driver))
-    ensure_schema_sync(driver, targets, manage_schema=True, create_schema=create_schema, commit=False, strict=True)
-    for store in stores:
-        store.reconcile_companion_objects_sync(driver)
-    for store in stores:
-        store.finalize_reconcile_sync(driver)
-
-
-async def _reconcile_adk_async(
-    spec: AdapterReconcilerSpec,
-    driver: Any,
-    config: Any,
-    settings: dict[str, Any],
-) -> None:
-    stores, manage_schema, create_schema = _resolve_adk_stores(spec, config, settings, is_async=True)
-    if not stores or not manage_schema:
-        return
-    for store in stores:
-        await store.prepare_schema_async(driver)
-    for store in stores:
-        await store.prepare_reconcile_async(driver)
-    targets: list[SchemaTarget] = []
-    for store in stores:
-        if spec.adk_targets_async is not None:
-            targets.extend(await spec.adk_targets_async(driver, config, store))
-        else:
-            targets.extend(await store.get_schema_targets_async(driver))
-    await ensure_schema_async(
-        driver, targets, manage_schema=True, create_schema=create_schema, commit=False, strict=True
-    )
-    for store in stores:
-        await store.reconcile_companion_objects_async(driver)
-    for store in stores:
-        await store.finalize_reconcile_async(driver)
-
-
 def _reconcile_sync(
     spec: AdapterReconcilerSpec,
     driver: Any,
@@ -545,8 +357,6 @@ def _reconcile_sync(
             )
             event_store.reconcile_companion_objects_sync(driver)
             event_store.reconcile_native_backend_sync(driver, backend_name, native_targets, create_schema=create_schema)
-        elif ext_name == "adk":
-            _reconcile_adk_sync(spec, driver, config, ext_settings)
 
 
 async def _reconcile_async(
@@ -592,8 +402,6 @@ async def _reconcile_async(
             await event_store.reconcile_native_backend_async(
                 driver, backend_name, native_targets, create_schema=create_schema
             )
-        elif ext_name == "adk":
-            await _reconcile_adk_async(spec, driver, config, ext_settings)
 
 
 def _downgrade_sync(
@@ -615,12 +423,6 @@ def _downgrade_sync(
             manage_schema, _ = _resolve_flags(event_store, ext_settings)
             if manage_schema:
                 run_drop_statements_sync(driver, event_store.downgrade_drops())
-        elif ext_name == "adk":
-            stores, manage_schema, _ = _resolve_adk_stores(spec, config, ext_settings, is_async=False)
-            if not stores or not manage_schema:
-                continue
-            for adk_store in reversed(stores):
-                run_drop_statements_sync(driver, _adk_drops(spec, config, adk_store))
 
 
 async def _downgrade_async(
@@ -642,9 +444,3 @@ async def _downgrade_async(
             manage_schema, _ = _resolve_flags(event_store, ext_settings)
             if manage_schema:
                 await run_drop_statements_async(driver, event_store.downgrade_drops())
-        elif ext_name == "adk":
-            stores, manage_schema, _ = _resolve_adk_stores(spec, config, ext_settings, is_async=True)
-            if not stores or not manage_schema:
-                continue
-            for adk_store in reversed(stores):
-                await run_drop_statements_async(driver, _adk_drops(spec, config, adk_store))

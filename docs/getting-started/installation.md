@@ -79,9 +79,9 @@ Database drivers export Arrow C Stream PyCapsules without requiring `pyarrow`. I
 
 Vertebra integrates with packages your application already installs, so they have no extras. Add the package itself:
 
-- Web frameworks: Litestar, Starlette, FastAPI, Flask, and Django (including `django-google-spanner`).
+- Web frameworks: Litestar, Starlette, FastAPI, Flask, and Django.
 - Litestar plugins: `litestar-queues`, `litestar-security`, `litestar-autowire`, `litestar-email`, `litestar-mcp`, `litestar-vite`, `litestar-asyncapi`, and `litestar-htmx`.
-- Data and models: SQLSpec, Google ADK, SQLAlchemy with Advanced Alchemy and Alembic, `duckdb-engine`, `sqlalchemy-bigquery`, `sqlalchemy-spanner`, Polars, pandas, Pydantic, and `attrs`.
+- Data and models: SQLSpec, SQLAlchemy with Advanced Alchemy and Alembic, Polars, pandas, Pydantic, and `attrs`.
 
 Using an integration without its package raises `MissingDependencyError` with the command that installs it, for example `uv add litestar-mcp`.
 

@@ -14,15 +14,6 @@ if TYPE_CHECKING:
         DB2SyncConnectionContext,
         DB2SyncSessionContext,
     )
-    from vertebra.extensions.sqlspec.adapters.db2.adk import (
-        DB2ADKConfig,
-        DB2AsyncADKArtifactStore,
-        DB2AsyncADKMemoryStore,
-        DB2AsyncADKStore,
-        DB2SyncADKArtifactStore,
-        DB2SyncADKMemoryStore,
-        DB2SyncADKStore,
-    )
     from vertebra.extensions.sqlspec.adapters.db2.config import DB2AsyncConfig, DB2SyncConfig
     from vertebra.extensions.sqlspec.adapters.db2.core import (
         build_connection_config,
@@ -43,10 +34,6 @@ if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.db2.litestar import DB2LitestarStore
 
 __all__ = (
-    "DB2ADKConfig",
-    "DB2AsyncADKArtifactStore",
-    "DB2AsyncADKMemoryStore",
-    "DB2AsyncADKStore",
     "DB2AsyncConfig",
     "DB2AsyncConnectionContext",
     "DB2AsyncDataDictionary",
@@ -57,9 +44,6 @@ __all__ = (
     "DB2EventQueueStore",
     "DB2LitestarStore",
     "DB2PoolParams",
-    "DB2SyncADKArtifactStore",
-    "DB2SyncADKMemoryStore",
-    "DB2SyncADKStore",
     "DB2SyncConfig",
     "DB2SyncConnectionContext",
     "DB2SyncDataDictionary",
@@ -76,10 +60,6 @@ __all__ = (
 )
 
 _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    "DB2ADKConfig": ("vertebra.extensions.sqlspec.adapters.db2.adk", "DB2ADKConfig"),
-    "DB2AsyncADKArtifactStore": ("vertebra.extensions.sqlspec.adapters.db2.adk", "DB2AsyncADKArtifactStore"),
-    "DB2AsyncADKMemoryStore": ("vertebra.extensions.sqlspec.adapters.db2.adk", "DB2AsyncADKMemoryStore"),
-    "DB2AsyncADKStore": ("vertebra.extensions.sqlspec.adapters.db2.adk", "DB2AsyncADKStore"),
     "DB2AsyncConfig": ("vertebra.extensions.sqlspec.adapters.db2.config", "DB2AsyncConfig"),
     "DB2AsyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.db2._typing",
@@ -99,9 +79,6 @@ _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
     "DB2EventQueueStore": ("vertebra.extensions.sqlspec.adapters.db2.events", "DB2EventQueueStore"),
     "DB2LitestarStore": ("vertebra.extensions.sqlspec.adapters.db2.litestar", "DB2LitestarStore"),
     "DB2PoolParams": ("vertebra.extensions.sqlspec.adapters.db2._typing", "DB2PoolParams"),
-    "DB2SyncADKArtifactStore": ("vertebra.extensions.sqlspec.adapters.db2.adk", "DB2SyncADKArtifactStore"),
-    "DB2SyncADKMemoryStore": ("vertebra.extensions.sqlspec.adapters.db2.adk", "DB2SyncADKMemoryStore"),
-    "DB2SyncADKStore": ("vertebra.extensions.sqlspec.adapters.db2.adk", "DB2SyncADKStore"),
     "DB2SyncConfig": ("vertebra.extensions.sqlspec.adapters.db2.config", "DB2SyncConfig"),
     "DB2SyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.db2._typing",

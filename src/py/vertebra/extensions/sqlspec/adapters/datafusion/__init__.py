@@ -14,15 +14,6 @@ if TYPE_CHECKING:
         DataFusionSyncConnectionContext,
         DataFusionSyncSessionContext,
     )
-    from vertebra.extensions.sqlspec.adapters.datafusion.adk import (
-        DataFusionADKConfig,
-        DataFusionAsyncADKArtifactStore,
-        DataFusionAsyncADKMemoryStore,
-        DataFusionAsyncADKStore,
-        DataFusionSyncADKArtifactStore,
-        DataFusionSyncADKMemoryStore,
-        DataFusionSyncADKStore,
-    )
     from vertebra.extensions.sqlspec.adapters.datafusion.config import DataFusionAsyncConfig, DataFusionSyncConfig
     from vertebra.extensions.sqlspec.adapters.datafusion.core import (
         build_connection_config,
@@ -41,10 +32,6 @@ if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.datafusion.litestar import DataFusionLitestarStore
 
 __all__ = (
-    "DataFusionADKConfig",
-    "DataFusionAsyncADKArtifactStore",
-    "DataFusionAsyncADKMemoryStore",
-    "DataFusionAsyncADKStore",
     "DataFusionAsyncConfig",
     "DataFusionAsyncConnectionContext",
     "DataFusionAsyncDataDictionary",
@@ -55,9 +42,6 @@ __all__ = (
     "DataFusionEventQueueStore",
     "DataFusionLitestarStore",
     "DataFusionPoolParams",
-    "DataFusionSyncADKArtifactStore",
-    "DataFusionSyncADKMemoryStore",
-    "DataFusionSyncADKStore",
     "DataFusionSyncConfig",
     "DataFusionSyncConnectionContext",
     "DataFusionSyncDataDictionary",
@@ -72,16 +56,6 @@ __all__ = (
 )
 
 _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    "DataFusionADKConfig": ("vertebra.extensions.sqlspec.adapters.datafusion.adk", "DataFusionADKConfig"),
-    "DataFusionAsyncADKArtifactStore": (
-        "vertebra.extensions.sqlspec.adapters.datafusion.adk",
-        "DataFusionAsyncADKArtifactStore",
-    ),
-    "DataFusionAsyncADKMemoryStore": (
-        "vertebra.extensions.sqlspec.adapters.datafusion.adk",
-        "DataFusionAsyncADKMemoryStore",
-    ),
-    "DataFusionAsyncADKStore": ("vertebra.extensions.sqlspec.adapters.datafusion.adk", "DataFusionAsyncADKStore"),
     "DataFusionAsyncConfig": ("vertebra.extensions.sqlspec.adapters.datafusion.config", "DataFusionAsyncConfig"),
     "DataFusionAsyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.datafusion._typing",
@@ -113,15 +87,6 @@ _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
         "DataFusionLitestarStore",
     ),
     "DataFusionPoolParams": ("vertebra.extensions.sqlspec.adapters.datafusion._typing", "DataFusionPoolParams"),
-    "DataFusionSyncADKArtifactStore": (
-        "vertebra.extensions.sqlspec.adapters.datafusion.adk",
-        "DataFusionSyncADKArtifactStore",
-    ),
-    "DataFusionSyncADKMemoryStore": (
-        "vertebra.extensions.sqlspec.adapters.datafusion.adk",
-        "DataFusionSyncADKMemoryStore",
-    ),
-    "DataFusionSyncADKStore": ("vertebra.extensions.sqlspec.adapters.datafusion.adk", "DataFusionSyncADKStore"),
     "DataFusionSyncConfig": ("vertebra.extensions.sqlspec.adapters.datafusion.config", "DataFusionSyncConfig"),
     "DataFusionSyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.datafusion._typing",

@@ -45,7 +45,6 @@ from vertebra.extensions.sqlspec.adapters.datafusion.core import (
     build_statement_config,
     coerce_table_registrations,
     datafusion_ensure_utc,
-    datafusion_json_dict,
     datafusion_row_value,
     default_statement_config,
     driver_profile,
@@ -218,9 +217,6 @@ def test_datafusion_coerce_table_registrations_and_helpers(tmp_path: Path) -> No
     assert datafusion_ensure_utc(offset_dt) == datetime(2026, 5, 1, 12, 0, 0, tzinfo=UTC)
     assert datafusion_ensure_utc("2026-05-01T12:00:00Z") == datetime(2026, 5, 1, 12, 0, 0, tzinfo=UTC)
 
-    assert datafusion_json_dict(b'{"k": 1}') == {"k": 1}
-    assert datafusion_json_dict('{"k": 2}', lambda raw: {"wrapped": raw}) == {"wrapped": '{"k": 2}'}
-    assert datafusion_json_dict(None) == {}
     assert datafusion_row_value({"Table_Name": "metrics"}, "table_name", 0) == "metrics"
     assert datafusion_row_value(("public", "metrics"), "table_name", 1) == "metrics"
 

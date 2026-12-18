@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import inspect
+import sys
 import threading
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
@@ -22,7 +23,7 @@ from vertebra.extensions.sqlspec.driver.contexts import (
 )
 from vertebra.typing import ImproperConfigurationError as VertebraImproperConfigurationError
 from vertebra.typing import MissingDependencyError
-from vertebra.utils.module_loader import ensure_module, import_optional_attr
+from vertebra.utils.module_loader import ensure_module
 
 try:
     from sqlspec.config import AsyncDatabaseConfig, SyncDatabaseConfig
@@ -1160,8 +1161,9 @@ class _FallbackCompanionIndex(NamedTuple):
 
 
 def _build_companion_index(*, name: str, table: str, schema: str | None, ddl: str) -> Any:
-    """Create a ``CompanionIndex`` descriptor without requiring ``litestar`` at import time."""
-    companion_cls = import_optional_attr("sqlspec.extensions.litestar.store", "CompanionIndex")
+    """Create a ``CompanionIndex`` descriptor without eagerly importing ``litestar``."""
+    store_mod = sys.modules.get("sqlspec.extensions.litestar.store")
+    companion_cls = getattr(store_mod, "CompanionIndex", None) if store_mod is not None else None
     if companion_cls is not None:
         return companion_cls(name=name, table=table, schema=schema, ddl=ddl)
     return _FallbackCompanionIndex(name=name, table=table, schema=schema, ddl=ddl)

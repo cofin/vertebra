@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
-from typing import Any, Final, cast
+from typing import Any, Final
 
 from sqlspec.core import (
     DriverParameterProfile,
@@ -37,7 +37,6 @@ from vertebra.db.driver import (
     SerializationFailure,
 )
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
-from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -46,7 +45,6 @@ __all__ = (
     "build_databricks_schema_target",
     "build_statement_config",
     "databricks_ensure_utc",
-    "databricks_json_dict",
     "databricks_row_value",
     "default_statement_config",
     "driver_profile",
@@ -54,7 +52,6 @@ __all__ = (
     "map_databricks_exception",
     "qualify_databricks_table",
     "quote_databricks_identifier",
-    "resolve_storage_backend",
     "split_databricks_table_name",
 )
 
@@ -319,27 +316,6 @@ def databricks_ensure_utc(value: datetime | str) -> datetime:
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
-def databricks_json_dict(raw: Any, deserializer: Callable[[str], Any] = decode_json) -> dict[str, Any]:
-    """Decode a JSON string, bytes, or mapping payload from Databricks into a `dict[str, Any]`."""
-    if raw is None:
-        return {}
-    if isinstance(raw, Mapping):
-        return dict(raw)
-    if isinstance(raw, bytearray):
-        raw = bytes(raw)
-    if isinstance(raw, memoryview):
-        raw = raw.tobytes()
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8")
-    if isinstance(raw, str):
-        stripped = raw.strip()
-        if not stripped:
-            return {}
-        decoded = deserializer(stripped)
-        return dict(decoded) if isinstance(decoded, Mapping) else {}
-    return {}
-
-
 def databricks_row_value(row: Any, column: str, index: int = 0) -> Any:
     """Extract a field from a mapping, sequence, or object row with case-insensitive fallback."""
     if isinstance(row, Mapping):
@@ -363,30 +339,6 @@ def is_databricks_table_missing(exc: BaseException) -> bool:
     error_class = getattr(exc, "error_class", None)
     combined = f"{error_class or ''} {exc}".lower()
     return any(marker in combined for marker in _TABLE_MISSING_MARKERS)
-
-
-def resolve_storage_backend(
-    storage_backend: ObjectStoreBackend | str | None = None,
-    driver_features: Mapping[str, Any] | None = None,
-    *,
-    artifact_storage_uri: str | None = None,
-) -> ObjectStoreBackend | None:
-    """Resolve an ``ObjectStoreBackend`` instance from explicit arguments, features, or URI."""
-    candidate: Any = storage_backend
-    if candidate is None and driver_features is not None:
-        candidate = driver_features.get("storage_backend")
-    if candidate is None and artifact_storage_uri:
-        candidate = artifact_storage_uri
-    if candidate is None:
-        return None
-    if isinstance(candidate, ObjectStoreBackend):
-        return candidate
-    if isinstance(candidate, str):
-        return ObjectStoreBackend(candidate)
-    if hasattr(candidate, "read_bytes_sync") or hasattr(candidate, "write_bytes_sync"):
-        return cast("ObjectStoreBackend", candidate)
-    msg = f"Unsupported Databricks storage backend configuration: {candidate!r}"
-    raise ImproperConfigurationError(msg)
 
 
 def map_databricks_exception(exc: BaseException) -> Exception | None:

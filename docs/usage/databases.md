@@ -230,7 +230,7 @@ With multiple configurations, use `TypeDependency` for a unique driver type or t
 | **Oracle 26ai** | `oracle` | `OracleConfig` | Thin driver (no Instant Client), native pooling with DRCP, Cloud Wallet mTLS and IAM auth, 26ai VECTOR and OSON, VPD tenancy, TxEventQ notifications, Arrow streaming |
 | **SQL Server** | `mssql` | `MSSQLConfig` | TDS 7.4, automatic parameter rewriting, bulk load, query cancellation, pipelining, Arrow streaming, Cloud SQL mTLS |
 | **DuckDB** | `duckdb` | `DuckDBConfig` | Single-writer/multi-reader OLAP, savepoints, pipelining, rotating GCS httpfs secrets, Arrow streaming and Appender |
-| **Google BigQuery** | `bigquery` | `BigQueryConfig` | Storage Read/Write API with Arrow streaming, Object Tables, dry-run cost ceilings, ADK and Litestar stores |
+| **Google BigQuery** | `bigquery` | `BigQueryConfig` | Storage Read/Write API with Arrow streaming, Object Tables, dry-run cost ceilings, Events and Litestar stores |
 | **Spanner** | `spanner` | `SpannerConfig` | GoogleSQL and Spangres, multiplexed sessions, automatic Aborted retry, BatchWrite, Data Boost partitioned Arrow reads, change streams |
 | **Databricks** | `databricks` | `DatabricksConfig` | Databricks SQL warehouses, token providers, zero-copy Arrow cursors |
 | **MongoDB** | `mongodb` | `MongoDBConfig` | Document driver, BSON codecs, Amazon DocumentDB helpers, OIDC auth, streaming BSON-to-Arrow export |

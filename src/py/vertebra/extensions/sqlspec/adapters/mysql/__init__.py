@@ -14,15 +14,6 @@ if TYPE_CHECKING:
         MySQLSyncConnectionContext,
         MySQLSyncSessionContext,
     )
-    from vertebra.extensions.sqlspec.adapters.mysql.adk import (
-        MySQLADKConfig,
-        MySQLAsyncADKArtifactStore,
-        MySQLAsyncADKMemoryStore,
-        MySQLAsyncADKStore,
-        MySQLSyncADKArtifactStore,
-        MySQLSyncADKMemoryStore,
-        MySQLSyncADKStore,
-    )
     from vertebra.extensions.sqlspec.adapters.mysql.config import MySQLAsyncConfig, MySQLSyncConfig
     from vertebra.extensions.sqlspec.adapters.mysql.core import (
         build_connection_config,
@@ -40,10 +31,6 @@ if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.mysql.litestar import MySQLLitestarConfig, MySQLLitestarStore
 
 __all__ = (
-    "MySQLADKConfig",
-    "MySQLAsyncADKArtifactStore",
-    "MySQLAsyncADKMemoryStore",
-    "MySQLAsyncADKStore",
     "MySQLAsyncConfig",
     "MySQLAsyncConnectionContext",
     "MySQLAsyncDataDictionary",
@@ -56,9 +43,6 @@ __all__ = (
     "MySQLLitestarConfig",
     "MySQLLitestarStore",
     "MySQLPoolParams",
-    "MySQLSyncADKArtifactStore",
-    "MySQLSyncADKMemoryStore",
-    "MySQLSyncADKStore",
     "MySQLSyncConfig",
     "MySQLSyncConnectionContext",
     "MySQLSyncDataDictionary",
@@ -72,10 +56,6 @@ __all__ = (
 )
 
 _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    "MySQLADKConfig": ("vertebra.extensions.sqlspec.adapters.mysql.adk", "MySQLADKConfig"),
-    "MySQLAsyncADKArtifactStore": ("vertebra.extensions.sqlspec.adapters.mysql.adk", "MySQLAsyncADKArtifactStore"),
-    "MySQLAsyncADKMemoryStore": ("vertebra.extensions.sqlspec.adapters.mysql.adk", "MySQLAsyncADKMemoryStore"),
-    "MySQLAsyncADKStore": ("vertebra.extensions.sqlspec.adapters.mysql.adk", "MySQLAsyncADKStore"),
     "MySQLAsyncConfig": ("vertebra.extensions.sqlspec.adapters.mysql.config", "MySQLAsyncConfig"),
     "MySQLAsyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.mysql._typing",
@@ -97,9 +77,6 @@ _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
     "MySQLLitestarConfig": ("vertebra.extensions.sqlspec.adapters.mysql.litestar", "MySQLLitestarConfig"),
     "MySQLLitestarStore": ("vertebra.extensions.sqlspec.adapters.mysql.litestar", "MySQLLitestarStore"),
     "MySQLPoolParams": ("vertebra.extensions.sqlspec.adapters.mysql._typing", "MySQLPoolParams"),
-    "MySQLSyncADKArtifactStore": ("vertebra.extensions.sqlspec.adapters.mysql.adk", "MySQLSyncADKArtifactStore"),
-    "MySQLSyncADKMemoryStore": ("vertebra.extensions.sqlspec.adapters.mysql.adk", "MySQLSyncADKMemoryStore"),
-    "MySQLSyncADKStore": ("vertebra.extensions.sqlspec.adapters.mysql.adk", "MySQLSyncADKStore"),
     "MySQLSyncConfig": ("vertebra.extensions.sqlspec.adapters.mysql.config", "MySQLSyncConfig"),
     "MySQLSyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.mysql._typing",

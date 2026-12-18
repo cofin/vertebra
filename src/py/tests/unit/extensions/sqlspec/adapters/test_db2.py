@@ -60,7 +60,6 @@ from vertebra.extensions.sqlspec.adapters.db2.core import (
     build_connection_config,
     build_statement_config,
     db2_ensure_utc,
-    db2_json_dict,
     db2_row_value,
     db2_table_ref,
     default_statement_config,
@@ -323,7 +322,7 @@ def test_db2_split_table_name_rejects_malformed_identifiers(invalid_name: str) -
 
 
 def test_db2_misc_value_helpers_and_empty_table_rejection() -> None:
-    """Verify quoting, SQL literal escaping, UTC normalization, JSON dict, row extraction, and missing table check."""
+    """Verify quoting, SQL literal escaping, UTC normalization, row extraction, and missing table check."""
     with pytest.raises(ImproperConfigurationError, match="Table name must not be empty"):
         split_db2_table_name("   ")
 
@@ -335,11 +334,6 @@ def test_db2_misc_value_helpers_and_empty_table_rejection() -> None:
     offset_dt = datetime(2026, 1, 2, 5, 4, 5, tzinfo=timezone(timedelta(hours=2)))
     assert db2_ensure_utc(offset_dt) == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
     assert db2_ensure_utc("2026-01-02T03:04:05+00:00") == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
-
-    assert db2_json_dict('{"k": 1}') == {"k": 1}
-    assert db2_json_dict(b'{"k": 2}') == {"k": 2}
-    assert db2_json_dict({"k": 3}) == {"k": 3}
-    assert db2_json_dict(None) == {}
 
     assert db2_row_value({"ID": 7}, "id", 0) == 7
     assert db2_row_value(("alpha", "beta"), "second", 1) == "beta"

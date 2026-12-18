@@ -52,7 +52,6 @@ __all__ = (
     "rewrite_sybase_placeholders",
     "split_schema_and_table",
     "sybase_ensure_utc",
-    "sybase_json_dict",
     "sybase_row_value",
     "sybase_table_ref",
 )
@@ -201,27 +200,6 @@ def sybase_row_value(row: Any, column: str, index: int = 0) -> Any:
     if isinstance(row, (list, tuple)) and len(row) > index:
         return row[index]
     return getattr(row, column, None)
-
-
-def sybase_json_dict(raw: Any, deserializer: Callable[[str], Any] = decode_json) -> dict[str, Any]:
-    """Decode a JSON string, bytes, or mapping payload from Sybase ASE into a ``dict[str, Any]``."""
-    if raw is None:
-        return {}
-    if isinstance(raw, Mapping):
-        return dict(raw)
-    if isinstance(raw, bytearray):
-        raw = bytes(raw)
-    if isinstance(raw, memoryview):
-        raw = raw.tobytes()
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8")
-    if isinstance(raw, str):
-        stripped = raw.strip()
-        if not stripped:
-            return {}
-        decoded = deserializer(stripped)
-        return dict(decoded) if isinstance(decoded, Mapping) else {}
-    return {}
 
 
 def sybase_ensure_utc(value: datetime | str) -> datetime:

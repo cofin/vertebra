@@ -14,15 +14,6 @@ if TYPE_CHECKING:
         SQLiteSyncConnectionContext,
         SQLiteSyncSessionContext,
     )
-    from vertebra.extensions.sqlspec.adapters.sqlite.adk import (
-        SQLiteADKConfig,
-        SQLiteAsyncADKArtifactStore,
-        SQLiteAsyncADKMemoryStore,
-        SQLiteAsyncADKStore,
-        SQLiteSyncADKArtifactStore,
-        SQLiteSyncADKMemoryStore,
-        SQLiteSyncADKStore,
-    )
     from vertebra.extensions.sqlspec.adapters.sqlite.config import SQLiteAsyncConfig, SQLiteSyncConfig
     from vertebra.extensions.sqlspec.adapters.sqlite.core import (
         build_connection_config,
@@ -40,10 +31,6 @@ if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.sqlite.litestar import SQLiteLitestarConfig, SQLiteLitestarStore
 
 __all__ = (
-    "SQLiteADKConfig",
-    "SQLiteAsyncADKArtifactStore",
-    "SQLiteAsyncADKMemoryStore",
-    "SQLiteAsyncADKStore",
     "SQLiteAsyncConfig",
     "SQLiteAsyncConnectionContext",
     "SQLiteAsyncDataDictionary",
@@ -56,9 +43,6 @@ __all__ = (
     "SQLiteLitestarConfig",
     "SQLiteLitestarStore",
     "SQLitePoolParams",
-    "SQLiteSyncADKArtifactStore",
-    "SQLiteSyncADKMemoryStore",
-    "SQLiteSyncADKStore",
     "SQLiteSyncConfig",
     "SQLiteSyncConnectionContext",
     "SQLiteSyncDataDictionary",
@@ -72,10 +56,6 @@ __all__ = (
 )
 
 _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    "SQLiteADKConfig": ("vertebra.extensions.sqlspec.adapters.sqlite.adk", "SQLiteADKConfig"),
-    "SQLiteAsyncADKArtifactStore": ("vertebra.extensions.sqlspec.adapters.sqlite.adk", "SQLiteAsyncADKArtifactStore"),
-    "SQLiteAsyncADKMemoryStore": ("vertebra.extensions.sqlspec.adapters.sqlite.adk", "SQLiteAsyncADKMemoryStore"),
-    "SQLiteAsyncADKStore": ("vertebra.extensions.sqlspec.adapters.sqlite.adk", "SQLiteAsyncADKStore"),
     "SQLiteAsyncConfig": ("vertebra.extensions.sqlspec.adapters.sqlite.config", "SQLiteAsyncConfig"),
     "SQLiteAsyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.sqlite._typing",
@@ -97,9 +77,6 @@ _EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
     "SQLiteLitestarConfig": ("vertebra.extensions.sqlspec.adapters.sqlite.litestar", "SQLiteLitestarConfig"),
     "SQLiteLitestarStore": ("vertebra.extensions.sqlspec.adapters.sqlite.litestar", "SQLiteLitestarStore"),
     "SQLitePoolParams": ("vertebra.extensions.sqlspec.adapters.sqlite._typing", "SQLitePoolParams"),
-    "SQLiteSyncADKArtifactStore": ("vertebra.extensions.sqlspec.adapters.sqlite.adk", "SQLiteSyncADKArtifactStore"),
-    "SQLiteSyncADKMemoryStore": ("vertebra.extensions.sqlspec.adapters.sqlite.adk", "SQLiteSyncADKMemoryStore"),
-    "SQLiteSyncADKStore": ("vertebra.extensions.sqlspec.adapters.sqlite.adk", "SQLiteSyncADKStore"),
     "SQLiteSyncConfig": ("vertebra.extensions.sqlspec.adapters.sqlite.config", "SQLiteSyncConfig"),
     "SQLiteSyncConnectionContext": (
         "vertebra.extensions.sqlspec.adapters.sqlite._typing",
