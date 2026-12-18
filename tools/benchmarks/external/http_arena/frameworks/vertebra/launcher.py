@@ -45,6 +45,15 @@ class ListenerSpec(msgspec.Struct, frozen=True, kw_only=True):
     env_overrides: dict[str, str] = msgspec.field(default_factory=dict)
 
 
+def _first_non_empty_env(*names: str) -> str | None:
+    """Return the first stripped non-empty environment value among ``names``."""
+    for name in names:
+        raw = os.environ.get(name, "").strip()
+        if raw:
+            return raw
+    return None
+
+
 def _resolve_positive_int(raw: str | None, default: int) -> int:
     """Parse a positive integer environment value with a bounded fallback."""
     if raw is not None and raw.strip():
@@ -56,8 +65,8 @@ def _resolve_positive_int(raw: str | None, default: int) -> int:
 
 
 def resolve_worker_count(raw: str | None = None) -> int:
-    """Resolve the worker count per listener from ``WORKERS`` or CPU count."""
-    candidate = os.environ.get("WORKERS") if raw is None else raw
+    """Resolve the worker count per listener from ``WORKERS``, ``VERTEBRA_WORKERS``, or CPU count."""
+    candidate = _first_non_empty_env("WORKERS", "VERTEBRA_WORKERS") if raw is None else raw
     return _resolve_positive_int(candidate, max(1, os.cpu_count() or 1))
 
 
@@ -147,8 +156,8 @@ def main() -> int:
     workdir = Path(__file__).resolve().parent
     host = os.environ.get("HOST", DEFAULT_HOST)
     workers = resolve_worker_count()
-    cert_path = Path(os.environ.get("TLS_CERT_FILE", str(DEFAULT_TLS_CERT)))
-    key_path = Path(os.environ.get("TLS_KEY_FILE", str(DEFAULT_TLS_KEY)))
+    cert_path = Path(_first_non_empty_env("TLS_CERT_FILE", "TLS_CERT_PATH") or str(DEFAULT_TLS_CERT))
+    key_path = Path(_first_non_empty_env("TLS_KEY_FILE", "TLS_KEY_PATH") or str(DEFAULT_TLS_KEY))
     specs = build_listener_specs(cert_path=cert_path, key_path=key_path)
 
     children: list[subprocess.Popen[bytes]] = []

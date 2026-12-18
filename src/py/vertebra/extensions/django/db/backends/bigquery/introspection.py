@@ -40,6 +40,9 @@ class BigQueryIntrospection(BaseDatabaseIntrospection):
         "TIME": "TimeField",
         "TIMESTAMP": "DateTimeField",
         "JSON": "JSONField",
+        "ARRAY": "JSONField",
+        "STRUCT": "JSONField",
+        "GEOGRAPHY": "TextField",
     }
 
     def get_table_list(self, cursor: Any) -> list[TableInfo]:
@@ -63,7 +66,7 @@ class BigQueryIntrospection(BaseDatabaseIntrospection):
         )
         fields: list[FieldInfo] = []
         for row in cursor.fetchall():
-            raw_type = str(row[1]).split("(", 1)[0].strip().upper()
+            raw_type = str(row[1]).split("(", 1)[0].split("<", 1)[0].strip().upper()
             raw_nullable = row[2]
             null_ok = raw_nullable if isinstance(raw_nullable, bool) else str(raw_nullable).upper() == "YES"
             fields.append(

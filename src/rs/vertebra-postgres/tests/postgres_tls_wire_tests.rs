@@ -506,6 +506,92 @@ fn certificate_binding_sha1_sha224_sha256_sha384_sha512_rsassa_pss_and_ed25519()
     ));
 }
 
+#[test]
+fn certificate_binding_rsassa_pss_unsupported_hash_oid_and_cloud_channel_binding_policy() {
+    use _postgres::binding::tls_server_end_point;
+    use _postgres::cloud::resolve_cloud_channel_binding;
+    use _postgres::config::ChannelBindingPolicy;
+    use sha2::{Digest, Sha256};
+
+    let p256_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let p256_cert = CertificateParams::new(vec!["localhost".to_string()])
+        .unwrap()
+        .self_signed(&p256_key)
+        .unwrap();
+    let p256_der = p256_cert.der().as_ref();
+    let p256_digest = Sha256::digest(p256_der).to_vec();
+
+    // RSASSA-PSS (`1.2.840.113549.1.1.10`) with SHA3-256 (`2.16.840.1.101.3.4.2.8`) -> UnsupportedAuth
+    let pss_sha3_256_alg = [
+        0x30, 0x1c, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a, 0x30, 0x0f,
+        0xa0, 0x0d, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x08,
+    ];
+    let pss_sha3_256_der = replace_outer_sig_alg(p256_der, &pss_sha3_256_alg);
+    assert!(matches!(
+        tls_server_end_point(&pss_sha3_256_der),
+        Err(PostgresError::UnsupportedAuth(ref msg)) if msg.contains("2.16.840.1.101.3.4.2.8")
+    ));
+
+    let ed_key = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let ed_cert = CertificateParams::new(vec!["localhost".to_string()])
+        .unwrap()
+        .self_signed(&ed_key)
+        .unwrap();
+    let ed_der = ed_cert.der().as_ref();
+
+    assert_eq!(
+        resolve_cloud_channel_binding(Some(ed_der), ChannelBindingPolicy::Disable).unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve_cloud_channel_binding(Some(b"not-der"), ChannelBindingPolicy::Disable).unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve_cloud_channel_binding(None, ChannelBindingPolicy::Disable).unwrap(),
+        None
+    );
+
+    assert_eq!(
+        resolve_cloud_channel_binding(Some(p256_der), ChannelBindingPolicy::Prefer).unwrap(),
+        Some(p256_digest.clone())
+    );
+    assert_eq!(
+        resolve_cloud_channel_binding(Some(ed_der), ChannelBindingPolicy::Prefer).unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve_cloud_channel_binding(Some(&pss_sha3_256_der), ChannelBindingPolicy::Prefer)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve_cloud_channel_binding(None, ChannelBindingPolicy::Prefer).unwrap(),
+        None
+    );
+    assert!(matches!(
+        resolve_cloud_channel_binding(Some(b"not-der"), ChannelBindingPolicy::Prefer),
+        Err(PostgresError::Transport(_))
+    ));
+
+    assert_eq!(
+        resolve_cloud_channel_binding(Some(p256_der), ChannelBindingPolicy::Require).unwrap(),
+        Some(p256_digest)
+    );
+    assert!(matches!(
+        resolve_cloud_channel_binding(Some(ed_der), ChannelBindingPolicy::Require),
+        Err(PostgresError::UnsupportedAuth(_))
+    ));
+    assert!(matches!(
+        resolve_cloud_channel_binding(Some(&pss_sha3_256_der), ChannelBindingPolicy::Require),
+        Err(PostgresError::UnsupportedAuth(_))
+    ));
+    assert!(matches!(
+        resolve_cloud_channel_binding(None, ChannelBindingPolicy::Require),
+        Err(PostgresError::UnsupportedAuth(_))
+    ));
+}
+
 fn make_tls_acceptor_for_versions_and_kx_groups(
     server_cert_pem: &[u8],
     server_key_pem: &[u8],

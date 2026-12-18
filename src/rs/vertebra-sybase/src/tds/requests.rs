@@ -41,19 +41,47 @@ pub fn encode_language_request(sql: &str, has_params: bool) -> Vec<u8> {
     out
 }
 
+/// Encode a parameterized `TDS_LANGUAGE` (`has_params = true`) request with named `@p0`, `@p1`, ...
+/// `TDS_PARAMFMT` / `TDS_PARAMS` tokens.
+pub fn encode_language_params_request(
+    sql: &str,
+    params: &[SybaseParam],
+    wide: bool,
+) -> Result<Vec<u8>, SybaseError> {
+    let mut out = encode_language_request(sql, true);
+    let block = encode_param_block_with_names(params, wide, true)?;
+    out.extend_from_slice(&block);
+    Ok(out)
+}
+
 /// Encode `TDS_PARAMFMT` / `TDS_PARAMFMT2` followed immediately by `TDS_PARAMS` (`0xD7`).
 pub fn encode_param_block(params: &[SybaseParam], wide: bool) -> Result<Vec<u8>, SybaseError> {
+    encode_param_block_with_names(params, wide, false)
+}
+
+/// Encode `TDS_PARAMFMT` / `TDS_PARAMFMT2` + `TDS_PARAMS`, naming parameters `@p0`, `@p1`, ...
+/// when `named` is `true` (required by parameterized `TDS_LANGUAGE` commands).
+pub fn encode_param_block_with_names(
+    params: &[SybaseParam],
+    wide: bool,
+    named: bool,
+) -> Result<Vec<u8>, SybaseError> {
     let param_count = u16::try_from(params.len())
         .map_err(|_| SybaseError::protocol("Sybase parameter count exceeds u16::MAX"))?;
 
-    let mut fmt_body = Vec::with_capacity(2 + params.len() * 12);
+    let mut fmt_body = Vec::with_capacity(2 + params.len() * 16);
     fmt_body.extend_from_slice(&param_count.to_le_bytes());
 
     let mut data_body = Vec::with_capacity(params.len() * 16);
 
-    for param in params {
-        // Unnamed parameter (`name_len = 0`)
-        fmt_body.push(0);
+    for (idx, param) in params.iter().enumerate() {
+        if named {
+            let name = format!("@p{idx}");
+            fmt_body.push(name.len() as u8);
+            fmt_body.extend_from_slice(name.as_bytes());
+        } else {
+            fmt_body.push(0);
+        }
         if wide {
             fmt_body.extend_from_slice(&TDS_ROW_NULLALLOWED.to_le_bytes());
         } else {
@@ -277,6 +305,48 @@ mod tests {
         assert_eq!(u32::from_le_bytes([req[1], req[2], req[3], req[4]]), 9);
         assert_eq!(req[5], 0);
         assert_eq!(&req[6..], b"SELECT 1");
+    }
+
+    #[test]
+    fn language_params_request_encodes_has_params_and_named_params() {
+        let sql = "INSERT INTO items (id, tag) VALUES (@p0, @p1)";
+        let params = [SybaseParam::Int64(7), SybaseParam::String("ok".to_string())];
+
+        for (wide, expected_fmt_tok) in [(false, TDS_TOKEN_PARAMFMT), (true, TDS_TOKEN_PARAMFMT2)] {
+            let req = encode_language_params_request(sql, &params, wide).unwrap();
+            assert_eq!(req[0], TDS_TOKEN_LANGUAGE);
+            let lang_len = u32::from_le_bytes([req[1], req[2], req[3], req[4]]) as usize;
+            assert_eq!(lang_len, 1 + sql.len());
+            assert_eq!(req[5], 1);
+            assert_eq!(&req[6..6 + sql.len()], sql.as_bytes());
+
+            let rest = &req[5 + lang_len..];
+            assert_eq!(rest[0], expected_fmt_tok);
+            let (pfmt_len, header_len) = if wide {
+                (
+                    u32::from_le_bytes([rest[1], rest[2], rest[3], rest[4]]) as usize,
+                    5,
+                )
+            } else {
+                (u16::from_le_bytes([rest[1], rest[2]]) as usize, 3)
+            };
+            let cols = decode_paramfmt(&rest[header_len..header_len + pfmt_len], wide).unwrap();
+            let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, vec!["@p0", "@p1"]);
+
+            let params_tok = &rest[header_len + pfmt_len..];
+            assert_eq!(params_tok[0], TDS_TOKEN_PARAMS);
+            let mut cursor = &params_tok[1..];
+            let decoded = decode_row(&mut cursor, &cols).unwrap();
+            assert!(cursor.is_empty());
+            assert_eq!(
+                decoded,
+                vec![
+                    SybaseCellValue::Int64(7),
+                    SybaseCellValue::String("ok".to_string()),
+                ]
+            );
+        }
     }
 
     #[test]

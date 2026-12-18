@@ -15,7 +15,7 @@ use crate::binding::tls_server_end_point;
 use crate::cloud::material::{
     CloudConnector, CloudConnectorConfig, CloudResourceTarget, PreparedCloudMaterial,
 };
-use crate::config::PostgresConfig;
+use crate::config::{ChannelBindingPolicy, PostgresConfig};
 use crate::credentials::ScopedLoginSnapshot;
 use crate::errors::PostgresError;
 
@@ -37,6 +37,40 @@ impl std::fmt::Debug for DialedCloudTransport {
             .field("is_tls", &self.stream.is_tls())
             .field("has_channel_binding", &self.tls_server_end_point.is_some())
             .finish()
+    }
+}
+
+/// Resolve RFC 5929 `tls-server-end-point` channel binding for a cloud mTLS stream according to
+/// `channel_binding`.
+pub fn resolve_cloud_channel_binding(
+    peer_leaf_der: Option<&[u8]>,
+    channel_binding: ChannelBindingPolicy,
+) -> Result<Option<Vec<u8>>, PostgresError> {
+    if channel_binding == ChannelBindingPolicy::Disable {
+        return Ok(None);
+    }
+    match peer_leaf_der {
+        Some(der) => match tls_server_end_point(der) {
+            Ok(digest) => Ok(Some(digest)),
+            Err(PostgresError::UnsupportedAuth(msg)) => {
+                if channel_binding == ChannelBindingPolicy::Require {
+                    Err(PostgresError::UnsupportedAuth(msg))
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(err) => Err(err),
+        },
+        None => {
+            if channel_binding == ChannelBindingPolicy::Require {
+                Err(PostgresError::UnsupportedAuth(
+                    "channel_binding='require' requires TLS with a bindable peer leaf certificate"
+                        .to_string(),
+                ))
+            } else {
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -78,10 +112,8 @@ pub async fn dial_cloudsql(
             .map_err(|_| PostgresError::Transport("Cloud SQL mTLS dial timed out".to_string()))?
             .map_err(map_transport_error)?;
 
-    let tls_server_end_point = match stream.peer_leaf_der() {
-        Some(der) => Some(tls_server_end_point(der)?),
-        None => None,
-    };
+    let tls_server_end_point =
+        resolve_cloud_channel_binding(stream.peer_leaf_der(), config.channel_binding)?;
 
     Ok(DialedCloudTransport {
         stream,
@@ -149,10 +181,8 @@ pub async fn dial_alloydb(
         .await
         .map_err(map_transport_error)?;
 
-    let tls_server_end_point = match stream.peer_leaf_der() {
-        Some(der) => Some(tls_server_end_point(der)?),
-        None => None,
-    };
+    let tls_server_end_point =
+        resolve_cloud_channel_binding(stream.peer_leaf_der(), config.channel_binding)?;
 
     Ok(DialedCloudTransport {
         stream,

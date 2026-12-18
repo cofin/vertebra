@@ -11,6 +11,8 @@ from vertebra.db.adapters.databricks import (
     SyncDatabricksDriver,
 )
 
+pytestmark = [pytest.mark.driver_engine("databricks")]
+
 _WAREHOUSE_DSN_ENV = "VERTEBRA_CONFORMANCE_DATABRICKS_DSN"
 _CLUSTER_DSN_ENV = "VERTEBRA_CONFORMANCE_DATABRICKS_CLUSTER_DSN"
 

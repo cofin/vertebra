@@ -264,8 +264,12 @@ class SQLAlchemyAsyncConnection(AsyncAdapt_terminate, AsyncAdapt_dbapi_connectio
 
     @autocommit.setter
     def autocommit(self, value: bool) -> None:
-        """Update underlying async DBAPI autocommit state."""
+        """Update underlying async DBAPI autocommit state, committing an open transaction when enabling autocommit."""
         try:
+            if value and in_greenlet():
+                tx_open = getattr(self._connection, "_transaction_open", None)
+                if callable(tx_open) and tx_open():
+                    await_(self._connection.commit())
             self._connection.autocommit = value
         except Exception as error:
             _logger.debug("SQLAlchemy async autocommit update failed", exc_info=True)

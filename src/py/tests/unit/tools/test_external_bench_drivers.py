@@ -5,9 +5,13 @@ import contextlib
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
+import msgspec
 import pytest
+import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql as sa_postgresql
+from sqlalchemy.dialects import sqlite as sa_sqlite
 from sqlspec.config import AsyncDatabaseConfig
 from sqlspec.core import SQL, SQLResult, StatementConfig
 from sqlspec.core.parameters import ParameterStyle, ParameterStyleConfig
@@ -23,13 +27,25 @@ from tools.benchmarks.apps._data_backend import (
     load_backend_config,
     render_fortunes_html,
 )
-from tools.benchmarks.apps._db_orm_drivers import AdvancedAlchemyWorldDriver, SQLSpecWorldDriver
+from tools.benchmarks.apps._db_orm_drivers import AdvancedAlchemyWorldDriver, SQLSpecWorldDriver, _get_aa_types
+from tools.benchmarks.apps.data_asgi import create_asgi_data_app, create_vertebra_asgi_app
+from tools.benchmarks.apps.data_native import create_native_data_app
+from tools.benchmarks.apps.db import core as db_core
 from tools.benchmarks.apps.db import postgres as db_postgres
-from tools.benchmarks.apps.db.core import POSTGRES_BENCH_INSTALL_HINT, build_world_driver, strip_shm_broker_dsn
-from tools.benchmarks.apps.db.postgres import AsyncpgWorldDriver, PsycopgAsyncWorldDriver
+from tools.benchmarks.apps.db.core import (
+    POSTGRES_BENCH_INSTALL_HINT,
+    build_world_driver,
+    parse_item_tags,
+    resolve_async_broker_transport,
+    resolve_sync_broker_transport,
+    strip_shm_broker_dsn,
+)
+from tools.benchmarks.apps.db.postgres import AsyncpgWorldDriver, PostgresWorldDriver, PsycopgAsyncWorldDriver
 from tools.benchmarks.apps.db.seed import fortune_seed_rows, item_seed_rows
 from tools.benchmarks.apps.db.sqlite import Sqlite3WorldDriver, SQLiteWorldDriver
+from tools.benchmarks.runner import BrokerHookConfig, BrokerHostHook
 
+from vertebra.extensions.sqlalchemy.dialects.postgresql import AsyncPostgreSQLDialect, SyncPostgreSQLDialect
 from vertebra.extensions.sqlspec import plugin as sqlspec_plugin
 from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig
 from vertebra.extensions.sqlspec.provider import SQLSpecAsyncProvider
@@ -328,6 +344,8 @@ class _FakeUpstreamSqlspecConfig(AsyncDatabaseConfig[Any, Any, Any]):
 
     async def _execute(self, sql: str, *params: Any) -> SQLResult:
         self.executed.append((sql, params))
+        if sql.startswith("UPDATE world"):
+            return SQLResult(statement=SQL(sql), data=[], column_names=[], rows_affected=1)
         if "FROM world" in sql:
             row_id = int(params[0]) if params else 1
             return SQLResult(
@@ -796,3 +814,374 @@ def test_missing_optional_postgres_driver_error_hint(
             await driver.aclose()
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("raw_tags", "expected"),
+    [
+        (["electronics", "new"], ["electronics", "new"]),
+        (("books", "sale"), ["books", "sale"]),
+        ('["home", "eco"]', ["home", "eco"]),
+        (b'["sports", "pro"]', ["sports", "pro"]),
+        (memoryview(b'["tools", "compact"]'), ["tools", "compact"]),
+        (msgspec.Raw(b'["featured", "bundle"]'), ["featured", "bundle"]),
+        ("", []),
+        (None, []),
+    ],
+)
+def test_parse_item_tags_normalizes_json_and_raw_variants(raw_tags: object, expected: list[str]) -> None:
+    """Verify parse_item_tags handles lists, tuples, JSON strings, bytes, memoryview, msgspec.Raw, and blanks."""
+    assert parse_item_tags(raw_tags) == expected
+
+
+@pytest.mark.parametrize(
+    ("dialect_factory", "expected_ddl"),
+    [
+        (sa_sqlite.dialect, "TEXT"),
+        (sa_postgresql.asyncpg.dialect, "JSONB"),
+        (sa_postgresql.psycopg.dialect, "JSONB"),
+        (SyncPostgreSQLDialect, "JSONB"),
+        (AsyncPostgreSQLDialect, "JSONB"),
+    ],
+)
+def test_advanced_alchemy_item_tags_column_dialect_ddl_and_processors(
+    dialect_factory: Any,
+    expected_ddl: str,
+) -> None:
+    """Verify ItemModel.tags compiles to TEXT on SQLite and JSONB on PostgreSQL and handles list/str values."""
+    aa_types = _get_aa_types()
+    col_type = aa_types.item_model_cls.__table__.c.tags.type
+    dialect = dialect_factory()
+    assert col_type.compile(dialect=dialect) == expected_ddl
+    result_proc = col_type.result_processor(dialect, None)
+    bind_proc = col_type.bind_processor(dialect)
+    assert result_proc is not None
+    assert bind_proc is not None
+    assert result_proc('["alpha", "beta"]') == ["alpha", "beta"]
+    assert result_proc(["alpha", "beta"]) == ["alpha", "beta"]
+    assert result_proc(msgspec.Raw(b'["alpha", "beta"]')) == ["alpha", "beta"]
+    assert bind_proc(["alpha", "beta"]) == '["alpha","beta"]'
+    assert bind_proc('["alpha","beta"]') == '["alpha","beta"]'
+    assert isinstance(sa.JSON(), sa.types.TypeEngine)
+
+
+def test_broker_host_hook_exports_max_overflow_and_shm_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify BrokerHostHook exports VERTEBRA_BROKER_SHM_NAME and VERTEBRA_BROKER_MAX_OVERFLOW with legacy keys."""
+
+    class _FakeBrokerHost:
+        def start(self) -> None:
+            return None
+
+        def stop(self) -> None:
+            return None
+
+    socket_file = tmp_path / "broker.sock"
+    config = BrokerHookConfig(
+        shm_name="vtb_unit_broker",
+        pool_size=24,
+        max_overflow=0,
+        socket_path=str(socket_file),
+        attach_secret="test-token-placeholder",
+        shm_dir=str(tmp_path),
+    )
+    hook = BrokerHostHook(config, host_factory=lambda _cfg: _FakeBrokerHost())
+    env = hook.pre_start()
+    try:
+        assert env == {
+            "VERTEBRA_BROKER_SHM": "vtb_unit_broker",
+            "VERTEBRA_BROKER_SHM_NAME": "/vtb_unit_broker",
+            "VERTEBRA_BROKER_POOL_SIZE": "24",
+            "VERTEBRA_BROKER_MAX_OVERFLOW": "0",
+            "VERTEBRA_BROKER_SOCKET": str(socket_file),
+            "VERTEBRA_BROKER_SECRET": "test-token-placeholder",
+        }
+    finally:
+        hook.post_stop()
+
+    monkeypatch.delenv("VERTEBRA_BROKER_SHM", raising=False)
+    monkeypatch.delenv("VERTEBRA_BROKER_SHM_FD", raising=False)
+    monkeypatch.setenv("VERTEBRA_BROKER_SHM_NAME", "/vtb_name_only")
+    monkeypatch.setenv("VERTEBRA_BROKER_MAX_OVERFLOW", "0")
+    captured: list[Any] = []
+
+    class _FakeTransport:
+        def __init__(self, broker_cfg: Any = None, *, native: Any = None) -> None:
+            captured.append((broker_cfg, native))
+
+    monkeypatch.setattr(db_core, "SyncBrokerTransport", _FakeTransport)
+    monkeypatch.setattr(db_core, "AsyncBrokerTransport", _FakeTransport)
+    assert resolve_sync_broker_transport("shm_broker", pool_size=12) is not None
+    assert resolve_async_broker_transport("shm_broker", pool_size=12) is not None
+    assert len(captured) == 2
+    assert captured[0][0].shm_name == "/vtb_name_only"
+    assert captured[0][0].max_overflow == 0
+    assert captured[1][0].shm_name == "/vtb_name_only"
+    assert captured[1][0].max_overflow == 0
+
+
+def test_world_drivers_close_owned_broker_transports(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PostgresWorldDriver.aclose() and SQLSpecWorldDriver.close() release broker transports they created."""
+    closed_events: list[str] = []
+
+    class _FakeSyncBroker:
+        def close(self) -> None:
+            closed_events.append("sync.close")
+
+    class _FakeAsyncBroker:
+        async def aclose(self) -> None:
+            closed_events.append("async.aclose")
+
+    pg_driver = PostgresWorldDriver(
+        DataBackendConfig(
+            db_backend="postgres",
+            db_dsn="postgresql://postgres:bench@127.0.0.1:5432/bench",
+            broker_mode="per_worker",
+        ),
+        pool_size=2,
+    )
+    pg_driver.broker = cast("Any", _FakeSyncBroker())
+    pg_driver.async_broker = cast("Any", _FakeAsyncBroker())
+
+    asyncio.run(pg_driver.aclose())
+    assert closed_events == ["async.aclose", "sync.close"]
+    assert pg_driver.broker is None
+    assert pg_driver.async_broker is None
+
+    closed_events.clear()
+
+    class _FakePostgresSyncConfig:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def close_pool(self) -> None:
+            closed_events.append("cfg.close_pool")
+
+    fake_modules: dict[str, Any] = {
+        "vertebra.extensions.sqlspec.adapters.postgres": SimpleNamespace(PostgresSyncConfig=_FakePostgresSyncConfig),
+    }
+    monkeypatch.setattr(
+        "tools.benchmarks.apps._db_orm_drivers.import_optional",
+        lambda name: fake_modules.get(name, real_import_optional(name)),
+    )
+    monkeypatch.setattr(
+        "tools.benchmarks.apps._db_orm_drivers.resolve_benchmark_broker",
+        lambda _mode, pool_size=40: _FakeSyncBroker(),
+    )
+    monkeypatch.setattr("tools.benchmarks.apps._db_orm_drivers.seed_postgres_world_sync", lambda _dsn: None)
+
+    sqlspec_driver = SQLSpecWorldDriver(
+        DataBackendConfig(
+            db_backend="postgres",
+            db_adapter="sqlspec",
+            db_adapter_flavor="vertebra",
+            db_dsn="postgresql://postgres:bench@127.0.0.1:5432/bench",
+            broker_mode="shm_broker",
+        ),
+        pool_size=2,
+    )
+    _ = sqlspec_driver._ensure_sync_cfg()
+    sqlspec_driver.close()
+    assert closed_events == ["cfg.close_pool", "sync.close"]
+
+
+def test_sqlspec_world_driver_direct_passes_positional_bind_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify direct SQLSpecWorldDriver calls unpack bind values positionally instead of wrapping in a tuple."""
+    created_upstream: list[_FakeUpstreamSqlspecConfig] = []
+
+    def _make_upstream(*, connection_config: dict[str, Any]) -> _FakeUpstreamSqlspecConfig:
+        inst = _FakeUpstreamSqlspecConfig(connection_config=connection_config)
+        created_upstream.append(inst)
+        return inst
+
+    fake_modules: dict[str, Any] = {
+        "asyncpg": SimpleNamespace(),
+        "sqlspec.adapters.asyncpg": SimpleNamespace(AsyncpgConfig=_make_upstream),
+    }
+    monkeypatch.setattr(
+        "tools.benchmarks.apps._db_orm_drivers.import_optional",
+        lambda name: fake_modules.get(name, real_import_optional(name)),
+    )
+
+    async def _noop_seed_async(_dsn: str) -> None:
+        return None
+
+    monkeypatch.setattr("tools.benchmarks.apps._db_orm_drivers.seed_postgres_world_async", _noop_seed_async)
+
+    driver = SQLSpecWorldDriver(
+        DataBackendConfig(
+            db_backend="postgres",
+            db_adapter="sqlspec",
+            db_adapter_flavor="upstream_asyncpg",
+            db_dsn="postgresql://postgres:bench@127.0.0.1:5432/bench",
+            broker_mode="per_worker",
+        ),
+        pool_size=2,
+    )
+
+    async def _run() -> None:
+        try:
+            assert await driver.fetch_world_async(7) == WorldRow(id=7, randomNumber=42)
+            assert await driver.update_worlds_async([(3, 99)]) == [WorldRow(id=3, randomNumber=99)]
+        finally:
+            await driver.aclose()
+
+    asyncio.run(_run())
+    assert created_upstream[0].executed == [
+        ("SELECT id, randomnumber FROM world WHERE id = $1", (7,)),
+        ("SELECT id, randomnumber FROM world WHERE id = $1", (3,)),
+        ("UPDATE world SET randomnumber = $1 WHERE id = $2", (99, 3)),
+    ]
+
+
+def test_data_apps_invoke_backend_aclose_on_shutdown() -> None:
+    """Verify native, ASGI, and Vertebra ASGI data apps call backend.aclose() on shutdown."""
+    closed: list[str] = []
+
+    class _TrackingBackend(DataBackend):
+        def __init__(self, label: str) -> None:
+            super().__init__(DataBackendConfig(db_backend="memory", storage_backend="memory"))
+            self._label = label
+
+        async def aclose(self) -> None:
+            closed.append(self._label)
+            await super().aclose()
+
+    async def _run() -> None:
+        native_app = create_native_data_app(_TrackingBackend("native"))
+        await native_app.startup()
+        await native_app.shutdown()
+
+        vtb_asgi_app = create_vertebra_asgi_app(_TrackingBackend("vertebra_asgi"))
+        await vtb_asgi_app.startup()
+        await vtb_asgi_app.shutdown()
+
+        asgi_app = create_asgi_data_app(_TrackingBackend("raw_asgi"))
+        events = iter([{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}])
+        sent: list[dict[str, Any]] = []
+
+        async def _receive() -> dict[str, Any]:
+            return next(events)
+
+        async def _send(message: dict[str, Any]) -> None:
+            sent.append(message)
+
+        await asgi_app({"type": "lifespan"}, _receive, _send)
+        assert sent == [
+            {"type": "lifespan.startup.complete"},
+            {"type": "lifespan.shutdown.complete"},
+        ]
+
+    asyncio.run(_run())
+    assert closed == ["native", "vertebra_asgi", "raw_asgi"]
+
+
+def test_orm_drivers_aclose_isolates_handle_failures() -> None:
+    """Verify SQLSpecWorldDriver and AdvancedAlchemyWorldDriver close remaining handles when one raises."""
+
+    class _LoopKey:
+        pass
+
+    sqlspec_events: list[str] = []
+
+    class _FailingProvider:
+        async def close(self) -> None:
+            sqlspec_events.append("cfg1.provider")
+            msg = "provider close failed"
+            raise RuntimeError(msg)
+
+    class _OkProvider:
+        async def close(self) -> None:
+            sqlspec_events.append("cfg2.provider")
+
+    class _TrackingCfg:
+        def __init__(self, label: str, provider: Any) -> None:
+            self._label = label
+            self.provider = provider
+
+        async def close_pool(self) -> None:
+            sqlspec_events.append(f"{self._label}.close_pool")
+
+    class _TrackingBroker:
+        def __init__(self, events: list[str], label: str, *, fail: bool = False) -> None:
+            self._events = events
+            self._label = label
+            self._fail = fail
+
+        async def aclose(self) -> None:
+            self._events.append(self._label)
+            if self._fail:
+                msg = f"{self._label} failed"
+                raise RuntimeError(msg)
+
+    sqlspec_driver = SQLSpecWorldDriver(
+        DataBackendConfig(
+            db_backend="sqlite",
+            db_adapter="sqlspec",
+            db_adapter_flavor="vertebra",
+            db_dsn=":memory:",
+            broker_mode="per_worker",
+        ),
+        pool_size=1,
+    )
+    loop_a = _LoopKey()
+    loop_b = _LoopKey()
+    sqlspec_driver._async_cfgs[cast("Any", loop_a)] = _TrackingCfg("cfg1", _FailingProvider())
+    sqlspec_driver._async_cfgs[cast("Any", loop_b)] = _TrackingCfg("cfg2", _OkProvider())
+    sqlspec_driver._async_brokers.extend(
+        [
+            _TrackingBroker(sqlspec_events, "broker1", fail=True),
+            _TrackingBroker(sqlspec_events, "broker2"),
+        ]
+    )
+
+    with pytest.raises(RuntimeError, match="provider close failed"):
+        asyncio.run(sqlspec_driver.aclose())
+    assert sqlspec_events == [
+        "cfg1.provider",
+        "cfg1.close_pool",
+        "cfg2.provider",
+        "cfg2.close_pool",
+        "broker1",
+        "broker2",
+    ]
+
+    aa_events: list[str] = []
+
+    class _TrackingEngine:
+        def __init__(self, label: str, *, fail: bool = False) -> None:
+            self._label = label
+            self._fail = fail
+
+        async def dispose(self) -> None:
+            aa_events.append(self._label)
+            if self._fail:
+                msg = f"{self._label} failed"
+                raise RuntimeError(msg)
+
+    aa_driver = AdvancedAlchemyWorldDriver(
+        DataBackendConfig(
+            db_backend="sqlite",
+            db_adapter="advanced_alchemy",
+            db_adapter_flavor="vertebra",
+            db_dsn=":memory:",
+            broker_mode="per_worker",
+        ),
+        pool_size=1,
+    )
+    aa_loop_a = _LoopKey()
+    aa_loop_b = _LoopKey()
+    aa_driver._async_engines[cast("Any", aa_loop_a)] = (_TrackingEngine("engine1", fail=True), None)
+    aa_driver._async_engines[cast("Any", aa_loop_b)] = (_TrackingEngine("engine2"), None)
+    aa_driver._async_brokers.extend(
+        [
+            _TrackingBroker(aa_events, "broker1", fail=True),
+            _TrackingBroker(aa_events, "broker2"),
+        ]
+    )
+
+    with pytest.raises(RuntimeError, match="engine1 failed"):
+        asyncio.run(aa_driver.aclose())
+    assert aa_events == ["engine1", "engine2", "broker1", "broker2"]

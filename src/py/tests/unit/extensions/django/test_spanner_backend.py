@@ -12,6 +12,7 @@ from django.core.management.color import no_style
 from django.db import models
 from django.db.backends.base.base import BaseDatabaseWrapper
 
+from vertebra._vertebra import LeaseBroker
 from vertebra.extensions.django.db.backends.spanner import DatabaseWrapper
 from vertebra.extensions.django.db.backends.spanner.base import (
     SpangresCursorWrapper,
@@ -417,6 +418,119 @@ def test_spanner_operations_and_features_both_dialects(dialect: Literal["googles
         assert wrapper.data_types[field_name] == expected_type
 
 
+@pytest.mark.parametrize(
+    ("host", "port", "expected_endpoint"),
+    [
+        ("localhost", 9010, "http://localhost:9010"),
+        ("127.0.0.1", "9010", "http://127.0.0.1:9010"),
+        ("::1", "9010", "http://[::1]:9010"),
+        ("[::1]", "9010", "http://[::1]:9010"),
+        ("http://127.0.0.1:9010", "9010", "http://127.0.0.1:9010"),
+        ("https://spanner.googleapis.com/", "443", "https://spanner.googleapis.com:443"),
+        ("HTTP://127.0.0.1", "9010", "http://127.0.0.1:9010"),
+        ("http://127.0.0.1:9010", "", "http://127.0.0.1:9010"),
+        ("http://[::1]", "9010", "http://[::1]:9010"),
+        ("https://spanner.googleapis.com:443/v1/", "8443", "https://spanner.googleapis.com:443/v1"),
+        ("", 9010, "https://spanner.googleapis.com"),
+        (None, 9010, "https://spanner.googleapis.com"),
+        ("localhost", "", "https://spanner.googleapis.com"),
+    ],
+)
+def test_spanner_get_connection_params_host_port_endpoint(
+    host: str | None,
+    port: int | str,
+    expected_endpoint: str,
+) -> None:
+    """Verify localhost and IP hosts with ports resolve to emulator endpoints while empty host uses default."""
+    wrapper = DatabaseWrapper(
+        {
+            "PROJECT": "p1",
+            "INSTANCE": "i1",
+            "NAME": "d1",
+            "HOST": host,
+            "PORT": port,
+            "OPTIONS": {"share_pool": False},
+        }
+    )
+    cfg = wrapper.get_connection_params()["config"]
+    assert cfg.endpoint == expected_endpoint
+
+
+@pytest.mark.parametrize(
+    "settings_base",
+    [
+        {"OPTIONS": {"dsn": "spanner://p1/i1/d1"}},
+        {"NAME": "projects/p1/instances/i1/databases/d1"},
+        {"PROJECT": "p1", "INSTANCE": "i1", "NAME": "d1"},
+    ],
+    ids=["dsn", "resource-name", "structured"],
+)
+def test_spanner_get_connection_params_forwards_all_options(settings_base: dict[str, Any]) -> None:
+    """Verify all SpannerConfig options and explicit broker overrides forward across every config branch."""
+    custom_broker = LeaseBroker(pool_size=2)
+    base_options = dict(settings_base.get("OPTIONS") or {})
+    settings_dict = {
+        **settings_base,
+        "OPTIONS": {
+            **base_options,
+            "endpoint": "https://private-spanner.example.com",
+            "admin_endpoint": "https://private-admin.example.com",
+            "credentials_path": "/tmp/fake-creds.json",
+            "service_account_key": {"type": "service_account", "project_id": "p1"},
+            "quota_project_id": "quota-p1",
+            "impersonate_service_account": "svc@p1.iam.gserviceaccount.com",
+            "access_token": "test-token-placeholder",
+            "use_gcloud_cli": True,
+            "ca_pem": b"-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n",
+            "tls_profile": "strict",
+            "pool_size": 7,
+            "database_role": "reader",
+            "broker": custom_broker,
+            "share_pool": False,
+        },
+    }
+    cfg = DatabaseWrapper(settings_dict).get_connection_params()["config"]
+    assert cfg.project_id == "p1"
+    assert cfg.instance_id == "i1"
+    assert cfg.database_id == "d1"
+    assert cfg.endpoint == "https://private-spanner.example.com"
+    assert cfg.admin_endpoint == "https://private-admin.example.com"
+    assert cfg.credentials_path == "/tmp/fake-creds.json"
+    assert cfg.service_account_key == {"type": "service_account", "project_id": "p1"}
+    assert cfg.quota_project_id == "quota-p1"
+    assert cfg.impersonate_service_account == "svc@p1.iam.gserviceaccount.com"
+    assert cfg.access_token == "test-token-placeholder"
+    assert cfg.use_gcloud_cli is True
+    assert cfg.ca_pem == b"-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n"
+    assert cfg.tls_profile == "strict"
+    assert cfg.pool_size == 7
+    assert cfg.database_role == "reader"
+    assert cfg.broker is custom_broker
+
+    none_broker_settings = {
+        **settings_base,
+        "OPTIONS": {**base_options, "broker": None, "share_pool": True},
+    }
+    assert DatabaseWrapper(none_broker_settings).get_connection_params()["config"].broker is None
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected_sql", "expected_count"),
+    [
+        ("SELECT 'it''s %s' FROM t WHERE x = %s", "SELECT 'it''s %s' FROM t WHERE x = @p0", 1),
+        ('SELECT "a""%s" FROM t WHERE x = %s', 'SELECT "a""%s" FROM t WHERE x = @p0', 1),
+        ("SELECT '''it's %s %%''' FROM t WHERE x = %s", "SELECT '''it's %s %''' FROM t WHERE x = @p0", 1),
+        ('SELECT """a "b" %s %%""" FROM t WHERE x = %s', 'SELECT """a "b" %s %""" FROM t WHERE x = @p0', 1),
+        ("SELECT '' FROM t WHERE x = %s", "SELECT '' FROM t WHERE x = @p0", 1),
+        ("SELECT 'abc\\\\' FROM t WHERE x = %s", "SELECT 'abc\\\\' FROM t WHERE x = @p0", 1),
+        ("SELECT r'foo\\bar %s' FROM t WHERE x = %s", "SELECT r'foo\\bar %s' FROM t WHERE x = @p0", 1),
+    ],
+)
+def test_format_to_spanner_string_literal_edge_cases(sql: str, expected_sql: str, expected_count: int) -> None:
+    """Verify _format_to_spanner preserves placeholders inside doubled, triple-quoted, escaped, and raw strings."""
+    assert _format_to_spanner(sql) == (expected_sql, expected_count)
+
+
 @pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
 def test_spanner_schema_editor_googlesql_and_spangres_ddl(dialect: Literal["googlesql", "spangres"]) -> None:
     """SpannerSchemaEditor emits trailing PRIMARY KEY for GoogleSQL and inline PostgreSQL DDL for Spangres."""
@@ -445,9 +559,34 @@ def test_spanner_schema_editor_googlesql_and_spangres_ddl(dialect: Literal["goog
         assert editor.sql_delete_table == "DROP TABLE %(table)s"
         assert editor.sql_create_column == "ALTER TABLE %(table)s ADD COLUMN %(column)s %(definition)s"
         assert editor.sql_alter_column_type == "ALTER COLUMN %(column)s %(type)s"
+        assert editor.sql_alter_column_null == "ALTER COLUMN %(column)s %(type)s"
+        assert editor.sql_alter_column_not_null == "ALTER COLUMN %(column)s %(type)s NOT NULL"
+        assert editor.sql_create_unique == "CREATE UNIQUE INDEX %(name)s ON %(table)s (%(columns)s)"
+        assert editor.sql_delete_unique == "DROP INDEX %(name)s"
         assert editor.sql_delete_index == "DROP INDEX %(name)s"
         assert editor.quote_value(b"\x01\xab") == "FROM_HEX('01ab')"
         assert editor.quote_value("a'b\\c") == "'a\\'b\\\\c'"
+
+        old_account = _LedgerEntryModel._meta.get_field("account")
+        nullable_account = models.CharField(max_length=64, null=True)
+        nullable_account.set_attributes_from_name("account")
+        nullable_account.model = _LedgerEntryModel
+        not_null_account = models.CharField(max_length=64, null=False)
+        not_null_account.set_attributes_from_name("account")
+        not_null_account.model = _LedgerEntryModel
+        editor_any = cast("Any", editor)
+        assert editor_any._alter_column_null_sql(_LedgerEntryModel, old_account, nullable_account) == (
+            "ALTER COLUMN `account` STRING(64)",
+            [],
+        )
+        assert editor_any._alter_column_null_sql(_LedgerEntryModel, nullable_account, not_null_account) == (
+            "ALTER COLUMN `account` STRING(64) NOT NULL",
+            [],
+        )
+        unique_stmt = editor_any._create_unique_sql(_LedgerEntryModel, [old_account], name="uq_ledger_account")
+        assert str(unique_stmt) == "CREATE UNIQUE INDEX `uq_ledger_account` ON `ledger_entries` (`account`)"
+        drop_unique_stmt = editor_any._delete_unique_sql(_LedgerEntryModel, "uq_ledger_account")
+        assert str(drop_unique_stmt) == "DROP INDEX `uq_ledger_account`"
     else:
         assert sql == (
             'CREATE TABLE "ledger_entries" ('
@@ -462,9 +601,37 @@ def test_spanner_schema_editor_googlesql_and_spangres_ddl(dialect: Literal["goog
         assert editor.sql_delete_table == "DROP TABLE IF EXISTS %(table)s"
         assert editor.sql_create_column == "ALTER TABLE %(table)s ADD COLUMN %(column)s %(definition)s"
         assert editor.sql_alter_column_type == "ALTER COLUMN %(column)s TYPE %(type)s"
+        assert editor.sql_alter_column_null == "ALTER COLUMN %(column)s DROP NOT NULL"
+        assert editor.sql_alter_column_not_null == "ALTER COLUMN %(column)s SET NOT NULL"
+        assert (
+            editor.sql_create_unique
+            == "ALTER TABLE %(table)s ADD CONSTRAINT %(name)s UNIQUE%(nulls_distinct)s (%(columns)s)%(deferrable)s"
+        )
+        assert editor.sql_delete_unique == "ALTER TABLE %(table)s DROP CONSTRAINT %(name)s"
         assert editor.sql_delete_index == "DROP INDEX IF EXISTS %(name)s"
         assert editor.quote_value(b"\x01\xab") == "'\\x01ab'::bytea"
         assert editor.quote_value("a'b") == "'a''b'"
+
+        old_account = _LedgerEntryModel._meta.get_field("account")
+        nullable_account = models.CharField(max_length=64, null=True)
+        nullable_account.set_attributes_from_name("account")
+        nullable_account.model = _LedgerEntryModel
+        not_null_account = models.CharField(max_length=64, null=False)
+        not_null_account.set_attributes_from_name("account")
+        not_null_account.model = _LedgerEntryModel
+        editor_any = cast("Any", editor)
+        assert editor_any._alter_column_null_sql(_LedgerEntryModel, old_account, nullable_account) == (
+            'ALTER COLUMN "account" DROP NOT NULL',
+            [],
+        )
+        assert editor_any._alter_column_null_sql(_LedgerEntryModel, nullable_account, not_null_account) == (
+            'ALTER COLUMN "account" SET NOT NULL',
+            [],
+        )
+        unique_stmt = editor_any._create_unique_sql(_LedgerEntryModel, [old_account], name="uq_ledger_account")
+        assert str(unique_stmt) == 'ALTER TABLE "ledger_entries" ADD CONSTRAINT "uq_ledger_account" UNIQUE ("account")'
+        drop_unique_stmt = editor_any._delete_unique_sql(_LedgerEntryModel, "uq_ledger_account")
+        assert str(drop_unique_stmt) == 'ALTER TABLE "ledger_entries" DROP CONSTRAINT "uq_ledger_account"'
 
     assert editor.quote_value(None) == "NULL"
     assert editor.quote_value(True) == "TRUE"

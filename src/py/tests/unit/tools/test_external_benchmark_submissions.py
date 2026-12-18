@@ -333,6 +333,7 @@ def test_http_arena_meta_schemas(
                 '"vertebra-core[cli,postgres]" jinja2',
                 '"${SRC_DIR}/src/rs/vertebra-http"',
                 '"${SRC_DIR}/src/rs/vertebra-postgres"',
+                "EXPOSE 8080 8081 8082 8443",
             ),
         ),
         (
@@ -340,6 +341,7 @@ def test_http_arena_meta_schemas(
             (
                 '"vertebra-core[cli]" asyncpg brotli',
                 '"${SRC_DIR}/src/rs/vertebra-http"',
+                "EXPOSE 8080 8081",
             ),
         ),
         (
@@ -347,6 +349,7 @@ def test_http_arena_meta_schemas(
             (
                 '"vertebra-core[cli]"',
                 '"${SRC_DIR}/src/rs/vertebra-http"',
+                "EXPOSE 8080 8443",
             ),
         ),
     ],
@@ -355,12 +358,22 @@ def test_http_arena_dockerfiles_and_templates(entry: str, expected_tokens: tuple
     """Verify HttpArena Dockerfiles support pypi/source installs and flagships include templates."""
     entry_dir = _HTTP_ARENA_FRAMEWORKS / entry
     dockerfile_text = (entry_dir / "Dockerfile").read_text(encoding="utf-8")
+    assert "FROM scratch AS repo" in dockerfile_text
     assert "ARG INSTALL_SOURCE=pypi" in dockerfile_text
     assert "ARG VERTEBRA_SOURCE_URL=https://github.com/cofin/vertebra.git" in dockerfile_text
+    assert 'ARG VERTEBRA_SOURCE_REF=""' in dockerfile_text
+    assert "VERTEBRA_ACCESS_LOG=0" in dockerfile_text
+    assert "cmake" in dockerfile_text
+    assert "perl" in dockerfile_text
     assert "pypi)" in dockerfile_text
     assert "source)" in dockerfile_text
     assert "*)" in dockerfile_text
+    assert 'git init "${SRC_DIR}"' in dockerfile_text
+    assert 'git -C "${SRC_DIR}" fetch --depth 1 origin "${VERTEBRA_SOURCE_REF}"' in dockerfile_text
+    assert 'git -C "${SRC_DIR}" checkout FETCH_HEAD' in dockerfile_text
+    assert "--branch" not in dockerfile_text
     assert 'CMD ["python", "launcher.py"]' in dockerfile_text
+    assert (entry_dir / ".dockerignore").is_file()
     for token in expected_tokens:
         assert token in dockerfile_text
 
@@ -368,6 +381,7 @@ def test_http_arena_dockerfiles_and_templates(entry: str, expected_tokens: tuple
         template_path = entry_dir / "templates" / "fortunes.html"
         assert template_path.is_file()
         assert "{% for item in fortunes %}" in template_path.read_text(encoding="utf-8")
+        assert (_HTTP_ARENA_FRAMEWORKS / "vertebra" / "../../../../../..").resolve() == _REPO_ROOT
 
 
 @pytest.mark.parametrize(
@@ -394,7 +408,16 @@ def test_http_arena_vertebra_launcher(
     cert_file.write_text("cert", encoding="utf-8")
     key_file.write_text("key", encoding="utf-8")
 
-    for var in ("WORKERS", "DATABASE_MAX_CONN", "VERTEBRA_BROKER_POOL_SIZE", "TLS_CERT_FILE", "TLS_KEY_FILE"):
+    for var in (
+        "WORKERS",
+        "VERTEBRA_WORKERS",
+        "DATABASE_MAX_CONN",
+        "VERTEBRA_BROKER_POOL_SIZE",
+        "TLS_CERT_FILE",
+        "TLS_CERT_PATH",
+        "TLS_KEY_FILE",
+        "TLS_KEY_PATH",
+    ):
         monkeypatch.delenv(var, raising=False)
     for var, value in env_overrides.items():
         monkeypatch.setenv(var, value)
@@ -469,7 +492,7 @@ def test_http_arena_asgi_and_grpc_launchers(
     monkeypatch.setattr(launcher_mod.subprocess, "Popen", _fake_popen)
     monkeypatch.setattr(launcher_mod.signal, "signal", lambda *_args: None)
 
-    assert launcher_mod.main() == 0
+    assert launcher_mod.main() == 1
     assert len(spawned) == 2
     ports = [cmd[cmd.index("--port") + 1] for cmd, _ in spawned]
     assert ports == ["8080", expected_tls_port]
@@ -504,6 +527,9 @@ def test_http_arena_vertebra_baseline_and_delay(http_arena_vertebra_mod: ModuleT
         delay = client.get("/delay/0")
         assert delay.status_code == 200
         assert delay.content == b"0"
+
+        assert client.get("/delay/-1").status_code == 400
+        assert client.get("/json/-1").status_code == 400
 
 
 def test_http_arena_vertebra_json_and_echo(http_arena_vertebra_mod: ModuleType) -> None:
@@ -1030,17 +1056,33 @@ def test_the_benchmarker_v2_upload_route(benchmarker_server_mod: ModuleType) -> 
         (
             "default",
             "vertebra.dockerfile",
-            ("VERTEBRA_BROKER_POOL_SIZE=40", "VTB_BENCH_DB_ADAPTER=native", "VTB_BENCH_BROKER_MODE=shm_broker"),
+            (
+                "VERTEBRA_BROKER_POOL_SIZE=40",
+                "VERTEBRA_BROKER_MAX_OVERFLOW=0",
+                "VTB_BENCH_DB_ADAPTER=native",
+                "VTB_BENCH_BROKER_MODE=shm_broker",
+            ),
         ),
         (
             "vertebra-ft",
             "vertebra-ft.dockerfile",
-            ("PYTHON_GIL=0", "VERTEBRA_STRICT_FREE_THREADING=1", "VTB_BENCH_BROKER_MODE=none"),
+            (
+                "ghcr.io/astral-sh/uv:debian-slim",
+                "PYTHON_GIL=0",
+                "VERTEBRA_STRICT_FREE_THREADING=1",
+                "VTB_BENCH_BROKER_MODE=none",
+            ),
         ),
         (
             "vertebra-sqlspec",
             "vertebra-sqlspec.dockerfile",
-            ("VERTEBRA_BROKER_POOL_SIZE=40", "VTB_BENCH_DB_ADAPTER=sqlspec", "VTB_BENCH_BROKER_MODE=shm_broker"),
+            (
+                "VERTEBRA_BROKER_POOL_SIZE=40",
+                "VERTEBRA_BROKER_MAX_OVERFLOW=0",
+                "VTB_BENCH_DB_ADAPTER=sqlspec",
+                "VTB_BENCH_BROKER_MODE=shm_broker",
+                "sqlspec>=0.76.2",
+            ),
         ),
     ],
 )
@@ -1074,12 +1116,15 @@ def test_techempower_config_and_dockerfiles(
     assert cfg["cached_query_url"] == "/cached-queries?count="
 
     df_text = (_TECHEMPOWER_ROOT / dockerfile_name).read_text(encoding="utf-8")
+    assert "PGHOST=tfb-database" in df_text
     assert "VERTEBRA_SERVER_HEADER=vertebra" in df_text
     assert "VERTEBRA_H1_PIPELINE_FLUSH=1" in df_text
     assert "ARG INSTALL_SOURCE=pypi" in df_text
+    assert 'ARG VERTEBRA_SOURCE_REF=""' in df_text
     assert "pypi)" in df_text
     assert "source)" in df_text
     assert "*)" in df_text
+    assert (_TECHEMPOWER_ROOT / ".dockerignore").is_file()
     for token in expected_tokens:
         assert token in df_text
 
@@ -1170,3 +1215,73 @@ def test_techempower_queries_clamping(
         rows = q_resp.json()
         assert isinstance(rows, list)
         assert len(rows) == expected_len
+
+
+@pytest.mark.parametrize(
+    ("env_overrides", "expected_shm_name", "expected_overflow", "expected_socket", "expected_secret"),
+    [
+        (
+            {
+                "VERTEBRA_BROKER_SHM_NAME": "/vtb_tfb_primary",
+                "VERTEBRA_BROKER_SHM": "vtb_tfb_legacy",
+                "VERTEBRA_BROKER_MAX_OVERFLOW": "3",
+                "VERTEBRA_BROKER_SOCKET": "/tmp/tfb-broker.sock",
+                "VERTEBRA_BROKER_SECRET": "test-token-placeholder",
+            },
+            "/vtb_tfb_primary",
+            3,
+            "/tmp/tfb-broker.sock",
+            "test-token-placeholder",
+        ),
+        (
+            {
+                "VERTEBRA_BROKER_SHM": "vtb_tfb_fallback",
+                "VERTEBRA_BROKER_MAX_OVERFLOW": "0",
+            },
+            "/vtb_tfb_fallback",
+            0,
+            None,
+            None,
+        ),
+    ],
+)
+def test_techempower_resolve_async_broker_env_wiring(
+    techempower_app_mod: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    env_overrides: dict[str, str],
+    expected_shm_name: str,
+    expected_overflow: int,
+    expected_socket: str | None,
+    expected_secret: str | None,
+) -> None:
+    """Verify TechEmpower _resolve_async_broker honors SHM_NAME/SHM fallback, socket, and secret env vars."""
+    for var in (
+        "VERTEBRA_BROKER_SHM_NAME",
+        "VERTEBRA_BROKER_SHM",
+        "VERTEBRA_BROKER_SHM_FD",
+        "VERTEBRA_BROKER_MAX_OVERFLOW",
+        "VERTEBRA_BROKER_SOCKET",
+        "VERTEBRA_BROKER_SECRET",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    for var, value in env_overrides.items():
+        monkeypatch.setenv(var, value)
+
+    captured: list[Any] = []
+
+    class _FakeTransport:
+        def __init__(self, broker_cfg: Any = None, *, native: Any = None) -> None:
+            captured.append((broker_cfg, native))
+
+    monkeypatch.setattr(techempower_app_mod, "AsyncBrokerTransport", _FakeTransport)
+    transport = techempower_app_mod._resolve_async_broker("shm_broker", pool_size=16)
+    assert isinstance(transport, _FakeTransport)
+    assert len(captured) == 1
+    broker_cfg, native = captured[0]
+    assert native is None
+    assert broker_cfg.shm_name == expected_shm_name
+    assert broker_cfg.role == "worker"
+    assert broker_cfg.pool_size == 16
+    assert broker_cfg.max_overflow == expected_overflow
+    assert broker_cfg.socket_path == expected_socket
+    assert broker_cfg.attach_secret == expected_secret

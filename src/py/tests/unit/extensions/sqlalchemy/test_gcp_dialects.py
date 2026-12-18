@@ -6,9 +6,10 @@ import os
 import subprocess
 import sys
 import textwrap
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any, cast
+from urllib.parse import quote
 
 import pytest
 from alembic.ddl import impl as alembic_ddl_impl
@@ -1554,15 +1555,142 @@ async def test_async_bigquery_information_schema_reflection() -> None:
         await async_engine.dispose()
 
 
+def _resolve_bigquery_live_url(environ: Mapping[str, str] | None = None) -> str | None:
+    """Resolve the opt-in live or emulator BigQuery SQLAlchemy URL from environment variables."""
+    env = os.environ if environ is None else environ
+    conformance_dsn = env.get("VERTEBRA_CONFORMANCE_BIGQUERY_DSN", "").strip()
+    if conformance_dsn:
+        if conformance_dsn.startswith("bigquery://"):
+            return "bigquery+vtb://" + conformance_dsn[len("bigquery://") :]
+        if conformance_dsn.startswith("bq://"):
+            return "bigquery+vtb://" + conformance_dsn[len("bq://") :]
+        return conformance_dsn
+    emulator_host = env.get("BIGQUERY_EMULATOR_HOST", "").strip()
+    if emulator_host:
+        endpoint = emulator_host if emulator_host.startswith(("http://", "https://")) else f"http://{emulator_host}"
+        project = (
+            env.get("VERTEBRA_BIGQUERY_PROJECT", "").strip()
+            or env.get("GOOGLE_CLOUD_PROJECT", "").strip()
+            or "test-project"
+        )
+        dataset = env.get("VERTEBRA_BIGQUERY_DATASET", "").strip()
+        path = f"{project}/{dataset}" if dataset else project
+        return f"bigquery+vtb://{path}?rest_endpoint={quote(endpoint, safe='')}"
+    if env.get("VERTEBRA_LIVE_BIGQUERY") == "1" and env.get("VERTEBRA_BIGQUERY_PROJECT", "").strip():
+        project = env["VERTEBRA_BIGQUERY_PROJECT"].strip()
+        dataset = env.get("VERTEBRA_BIGQUERY_DATASET", "").strip()
+        return f"bigquery+vtb://{project}/{dataset}" if dataset else f"bigquery+vtb://{project}"
+    return None
+
+
+def _resolve_spanner_live_url(environ: Mapping[str, str] | None = None) -> str | None:
+    """Resolve the opt-in live or emulator Spanner SQLAlchemy URL from environment variables."""
+    env = os.environ if environ is None else environ
+    conformance_dsn = env.get("VERTEBRA_CONFORMANCE_SPANNER_DSN", "").strip()
+    if conformance_dsn:
+        if conformance_dsn.startswith("spanner://"):
+            return "spanner+vtb://" + conformance_dsn[len("spanner://") :]
+        return conformance_dsn
+    emulator_host = env.get("SPANNER_EMULATOR_HOST", "").strip()
+    if emulator_host:
+        endpoint = emulator_host if emulator_host.startswith(("http://", "https://")) else f"http://{emulator_host}"
+        project = (
+            env.get("VERTEBRA_SPANNER_PROJECT", "").strip()
+            or env.get("GOOGLE_CLOUD_PROJECT", "").strip()
+            or "test-project"
+        )
+        instance = (
+            env.get("VERTEBRA_SPANNER_INSTANCE", "").strip()
+            or env.get("SPANNER_INSTANCE_ID", "").strip()
+            or "test-instance"
+        )
+        database = (
+            env.get("VERTEBRA_SPANNER_DATABASE", "").strip()
+            or env.get("SPANNER_DATABASE_ID", "").strip()
+            or "test-database"
+        )
+        return f"spanner+vtb://{project}/{instance}/{database}?endpoint={quote(endpoint, safe='')}"
+    if (
+        env.get("VERTEBRA_LIVE_SPANNER") == "1"
+        and env.get("VERTEBRA_SPANNER_PROJECT", "").strip()
+        and env.get("VERTEBRA_SPANNER_INSTANCE", "").strip()
+        and env.get("VERTEBRA_SPANNER_DATABASE", "").strip()
+    ):
+        project = env["VERTEBRA_SPANNER_PROJECT"].strip()
+        instance = env["VERTEBRA_SPANNER_INSTANCE"].strip()
+        database = env["VERTEBRA_SPANNER_DATABASE"].strip()
+        return f"spanner+vtb://{project}/{instance}/{database}"
+    return None
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, None),
+        ({"VERTEBRA_LIVE_BIGQUERY": "1"}, None),
+        (
+            {"VERTEBRA_LIVE_BIGQUERY": "1", "VERTEBRA_BIGQUERY_PROJECT": "proj", "VERTEBRA_BIGQUERY_DATASET": "ds"},
+            "bigquery+vtb://proj/ds",
+        ),
+        (
+            {
+                "BIGQUERY_EMULATOR_HOST": "localhost:9050",
+                "VERTEBRA_BIGQUERY_PROJECT": "emu",
+                "VERTEBRA_BIGQUERY_DATASET": "d",
+            },
+            "bigquery+vtb://emu/d?rest_endpoint=http%3A%2F%2Flocalhost%3A9050",
+        ),
+        (
+            {"VERTEBRA_CONFORMANCE_BIGQUERY_DSN": "bigquery://cfg-proj/cfg-ds"},
+            "bigquery+vtb://cfg-proj/cfg-ds",
+        ),
+    ],
+)
+def test_resolve_bigquery_live_url(env: dict[str, str], expected: str | None) -> None:
+    """Verify BigQuery live URL resolver honors conformance DSN, emulator host, and live env vars."""
+    assert _resolve_bigquery_live_url(env) == expected
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, None),
+        ({"VERTEBRA_LIVE_SPANNER": "1", "VERTEBRA_SPANNER_PROJECT": "proj"}, None),
+        (
+            {
+                "VERTEBRA_LIVE_SPANNER": "1",
+                "VERTEBRA_SPANNER_PROJECT": "proj",
+                "VERTEBRA_SPANNER_INSTANCE": "inst",
+                "VERTEBRA_SPANNER_DATABASE": "db",
+            },
+            "spanner+vtb://proj/inst/db",
+        ),
+        (
+            {"SPANNER_EMULATOR_HOST": "localhost:9010"},
+            "spanner+vtb://test-project/test-instance/test-database?endpoint=http%3A%2F%2Flocalhost%3A9010",
+        ),
+        (
+            {"VERTEBRA_CONFORMANCE_SPANNER_DSN": "spanner://cfg-p/cfg-i/cfg-d"},
+            "spanner+vtb://cfg-p/cfg-i/cfg-d",
+        ),
+    ],
+)
+def test_resolve_spanner_live_url(env: dict[str, str], expected: str | None) -> None:
+    """Verify Spanner live URL resolver honors conformance DSN, emulator host, and live env vars."""
+    assert _resolve_spanner_live_url(env) == expected
+
+
 @pytest.mark.skipif(
-    os.environ.get("VERTEBRA_LIVE_BIGQUERY") != "1" or not os.environ.get("VERTEBRA_BIGQUERY_PROJECT"),
-    reason="Live BigQuery integration test requires VERTEBRA_LIVE_BIGQUERY=1 and VERTEBRA_BIGQUERY_PROJECT (Refs #403)",
+    _resolve_bigquery_live_url() is None,
+    reason=(
+        "Live BigQuery integration test requires VERTEBRA_CONFORMANCE_BIGQUERY_DSN, "
+        "BIGQUERY_EMULATOR_HOST, or VERTEBRA_LIVE_BIGQUERY=1 with VERTEBRA_BIGQUERY_PROJECT (Refs #403)"
+    ),
 )
 def test_bigquery_live_roundtrip_and_reflection() -> None:
     """Verify live BigQuery round-trip execution and INFORMATION_SCHEMA reflection when opted in (Refs #403)."""
-    project = os.environ["VERTEBRA_BIGQUERY_PROJECT"]
-    dataset = os.environ.get("VERTEBRA_BIGQUERY_DATASET", "")
-    dsn = f"bigquery+vtb://{project}/{dataset}" if dataset else f"bigquery+vtb://{project}"
+    dsn = _resolve_bigquery_live_url()
+    assert dsn is not None
     engine = create_engine(dsn)
     try:
         with engine.connect() as conn:
@@ -1719,13 +1847,34 @@ def test_spanner_sql_compiler_json_sequence_limit_and_operators() -> None:
     )
     seq = SASequence("order_seq")
 
-    assert "JSON_QUERY(metrics.payload, '$.meta')" in str(select(tbl.c.payload["meta"]).compile(dialect=dialect))
-    assert "JSON_VALUE(metrics.payload, '$.meta')" in str(
-        select(tbl.c.payload["meta"].as_string()).compile(dialect=dialect)
+    json_obj_cached = select(tbl.c.payload["meta"]).compile(dialect=dialect)
+    json_obj_other_cached = select(tbl.c.payload["other"]).compile(dialect=dialect)
+    assert "JSON_QUERY(metrics.payload, __[POSTCOMPILE_" in json_obj_cached.string
+    assert json_obj_cached.string == json_obj_other_cached.string
+
+    json_obj = select(tbl.c.payload["meta"]).compile(
+        dialect=dialect,
+        compile_kwargs={"render_postcompile": True},
     )
-    assert "CAST(JSON_VALUE(metrics.payload, '$.items[0].count') AS INT64)" in str(
-        select(tbl.c.payload[("items", 0, "count")].as_integer()).compile(dialect=dialect)
+    assert "JSON_QUERY(metrics.payload, '$.meta')" in json_obj.string
+
+    json_str = select(tbl.c.payload["meta"].as_string()).compile(
+        dialect=dialect,
+        compile_kwargs={"render_postcompile": True},
     )
+    assert "JSON_VALUE(metrics.payload, '$.meta')" in json_str.string
+
+    json_idx = select(tbl.c.payload[0]).compile(
+        dialect=dialect,
+        compile_kwargs={"render_postcompile": True},
+    )
+    assert "JSON_QUERY(metrics.payload, '$[0]')" in json_idx.string
+
+    json_int = select(tbl.c.payload[("items", 0, "count")].as_integer()).compile(
+        dialect=dialect,
+        compile_kwargs={"render_postcompile": True},
+    )
+    assert "CAST(JSON_VALUE(metrics.payload, '$.items[0].count') AS INT64)" in json_int.string
 
     seq_sql = str(select(seq.next_value()).compile(dialect=dialect))
     assert "GET_NEXT_SEQUENCE_VALUE(SEQUENCE order_seq)" in seq_sql
@@ -2173,13 +2322,33 @@ def test_spanner_isolation_levels(level: str, expected_autocommit: bool) -> None
 
     dialect.set_isolation_level(conn_stub, level)
     assert dialect.detect_autocommit_setting(conn_stub) is expected_autocommit
-    if level == "AUTOCOMMIT":
-        assert dialect.get_isolation_level(conn_stub) == "AUTOCOMMIT"
-    else:
-        assert dialect.get_isolation_level(conn_stub) == "SERIALIZABLE"
+    assert dialect.get_isolation_level(conn_stub) == level
 
     with pytest.raises(sa_exc.ArgumentError, match="Invalid Cloud Spanner isolation level"):
         dialect.set_isolation_level(conn_stub, "READ UNCOMMITTED")
+
+
+def test_spanner_isolation_levels_slotted_dbapi_connection() -> None:
+    """Verify Spanner isolation levels persist and clear cleanly on slotted SyncDBAPIConnection objects."""
+    dialect = SyncSpannerDialect()
+    driver = _ProtocolFakeGCPDriver()
+    conn = SyncDBAPIConnection("spanner+vtb://core-proj/prod-inst/music-db", driver=driver)
+    assert not hasattr(conn, "__dict__")
+    assert dialect.get_isolation_level(conn) == "SERIALIZABLE"
+
+    dialect.set_isolation_level(conn, "REPEATABLE READ")
+    assert dialect.detect_autocommit_setting(conn) is False
+    assert dialect.get_isolation_level(conn) == "REPEATABLE READ"
+
+    dialect.set_isolation_level(conn, "AUTOCOMMIT")
+    assert dialect.detect_autocommit_setting(conn) is True
+    assert dialect.get_isolation_level(conn) == "AUTOCOMMIT"
+
+    dialect.set_isolation_level(conn, "REPEATABLE READ")
+    assert dialect.get_isolation_level(conn) == "REPEATABLE READ"
+    dialect.do_close(conn)
+    assert not hasattr(dialect, "_slotted_isolation_levels")
+    assert conn not in dialect._isolation_levels
 
 
 def test_spanner_cast_and_safe_cast_unparameterized_types_vs_ddl() -> None:
@@ -2367,22 +2536,173 @@ def test_spanner_execution_context_restores_connection_options_in_post_exec() ->
         engine.dispose()
 
 
+@pytest.mark.parametrize(
+    ("schema_name", "expected_from"),
+    [
+        ("analytics", "`analytics`.`events`"),
+        ("my-proj.analytics", "`my-proj`.`analytics`.`events`"),
+    ],
+)
+def test_bigquery_compiler_omits_schema_prefix_from_column_qualifiers(
+    schema_name: str,
+    expected_from: str,
+) -> None:
+    """Verify BigQueryCompiler qualifies columns with the bare table name on schema-qualified tables."""
+    dialect = SyncBigQueryDialect()
+    events = Table(
+        "events",
+        MetaData(),
+        Column("id", Integer, primary_key=True),
+        Column("label", String(64)),
+        schema=schema_name,
+    )
+    compiled = select(events.c.id, events.c.label).where(events.c.id == 5).compile(dialect=dialect)
+    assert f"FROM {expected_from}" in compiled.string
+    assert "SELECT `events`.`id`, `events`.`label`" in compiled.string
+    assert "WHERE `events`.`id` = @id_1" in compiled.string
+    assert f"{expected_from}.`id`" not in compiled.string
+
+
+def test_spanner_execution_context_commits_and_toggles_autocommit_for_ddl() -> None:
+    """Verify SpannerExecutionContext enables autocommit during DDL, restores on success/error, and rejects active transactions."""
+    observed: list[tuple[str, bool]] = []
+
+    class _DDLRecordingDriver(_ProtocolFakeGCPDriver):
+        def __init__(self, *, fail_ddl: bool = False) -> None:
+            super().__init__()
+            self.conn_ref: Any = None
+            self.commits: int = 0
+            self.rollbacks: int = 0
+            self.in_transaction: bool = False
+            self.fail_ddl = fail_ddl
+
+        def commit(self) -> None:
+            self.commits += 1
+            self.in_transaction = False
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+            self.in_transaction = False
+
+        def execute(self, sql: str, parameters: Any = ()) -> int:
+            if self.conn_ref is not None:
+                observed.append(("execute", bool(self.conn_ref.autocommit)))
+                if not self.conn_ref.autocommit:
+                    self.in_transaction = True
+            if self.fail_ddl and sql.lstrip().upper().startswith("CREATE"):
+                raise RuntimeError("ddl failed")
+            return super().execute(sql, parameters)
+
+        def execute_with_description(self, sql: str, parameters: Any = ()) -> tuple[list[tuple[Any, ...]], Any]:
+            if self.conn_ref is not None:
+                observed.append(("execute", bool(self.conn_ref.autocommit)))
+                if not self.conn_ref.autocommit:
+                    self.in_transaction = True
+            return super().execute_with_description(sql, parameters)
+
+        def cursor(self, **kwargs: Any) -> _ProtocolFakeGCPCursor:
+            if self.conn_ref is not None:
+                observed.append(("cursor", bool(self.conn_ref.autocommit)))
+            return super().cursor(**kwargs)
+
+    for fail_ddl in (False, True):
+        observed.clear()
+        driver = _DDLRecordingDriver(fail_ddl=fail_ddl)
+        created_conns: list[SyncDBAPIConnection] = []
+
+        def _creator(
+            drv: _DDLRecordingDriver = driver, conns: list[SyncDBAPIConnection] = created_conns
+        ) -> SyncDBAPIConnection:
+            conn_obj = SyncDBAPIConnection("spanner+vtb://core-proj/prod-inst/music-db", driver=drv)
+            conn_obj.autocommit = False
+            drv.conn_ref = conn_obj
+            conns.append(conn_obj)
+            return conn_obj
+
+        engine = create_engine("spanner+vtb://core-proj/prod-inst/music-db", creator=_creator)
+        try:
+            tbl = Table("ddl_check", MetaData(), Column("id", Integer, primary_key=True))
+            with engine.connect() as conn:
+                if fail_ddl:
+                    with pytest.raises(RuntimeError, match="ddl failed"):
+                        conn.execute(CreateTable(tbl))
+                else:
+                    conn.execute(CreateTable(tbl))
+                assert len(created_conns) == 1
+                assert driver.commits == 0
+                assert ("cursor", True) in observed
+                assert ("execute", True) in observed
+                assert created_conns[0].autocommit is False
+        finally:
+            engine.dispose()
+
+    active_driver = _DDLRecordingDriver()
+    active_conns: list[SyncDBAPIConnection] = []
+
+    def _active_creator() -> SyncDBAPIConnection:
+        conn_obj = SyncDBAPIConnection("spanner+vtb://core-proj/prod-inst/music-db", driver=active_driver)
+        conn_obj.autocommit = False
+        active_driver.conn_ref = conn_obj
+        active_conns.append(conn_obj)
+        return conn_obj
+
+    active_engine = create_engine("spanner+vtb://core-proj/prod-inst/music-db", creator=_active_creator)
+    try:
+        tbl = Table("ddl_active", MetaData(), Column("id", Integer, primary_key=True))
+        with active_engine.connect() as conn:
+            active_driver.in_transaction = True
+            with pytest.raises(sa_exc.StatementError, match="active transaction") as exc_info:
+                conn.execute(CreateTable(tbl))
+            assert isinstance(exc_info.value.orig, sa_exc.InvalidRequestError)
+            assert active_driver.commits == 0
+            assert active_conns[0].autocommit is False
+    finally:
+        active_engine.dispose()
+
+    ro_driver = _DDLRecordingDriver()
+    ro_conns: list[SyncDBAPIConnection] = []
+
+    def _ro_creator() -> SyncDBAPIConnection:
+        conn_obj = SyncDBAPIConnection("spanner+vtb://core-proj/prod-inst/music-db", driver=ro_driver)
+        conn_obj.autocommit = False
+        ro_driver.conn_ref = conn_obj
+        ro_conns.append(conn_obj)
+        return conn_obj
+
+    ro_engine = create_engine("spanner+vtb://core-proj/prod-inst/music-db", creator=_ro_creator)
+    try:
+        tbl = Table("ddl_after_ro", MetaData(), Column("id", Integer, primary_key=True))
+        with ro_engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+            assert bool(ro_driver.in_transaction) is True
+            rollbacks_before = ro_driver.rollbacks
+            conn.execute(CreateTable(tbl))
+            assert ro_driver.commits == 0
+            assert ro_driver.rollbacks == rollbacks_before + 1
+            assert ro_conns[0].autocommit is False
+
+            conn.execute(text("INSERT INTO ddl_after_ro (id) VALUES (1)"))
+            assert bool(ro_driver.in_transaction) is True
+            with pytest.raises(sa_exc.StatementError, match="active transaction") as dml_exc:
+                conn.execute(CreateTable(tbl))
+            assert isinstance(dml_exc.value.orig, sa_exc.InvalidRequestError)
+            assert ro_driver.commits == 0
+    finally:
+        ro_engine.dispose()
+
+
 @pytest.mark.skipif(
-    os.environ.get("VERTEBRA_LIVE_SPANNER") != "1"
-    or not os.environ.get("VERTEBRA_SPANNER_PROJECT")
-    or not os.environ.get("VERTEBRA_SPANNER_INSTANCE")
-    or not os.environ.get("VERTEBRA_SPANNER_DATABASE"),
+    _resolve_spanner_live_url() is None,
     reason=(
-        "Live Spanner integration test requires VERTEBRA_LIVE_SPANNER=1, "
-        "VERTEBRA_SPANNER_PROJECT, VERTEBRA_SPANNER_INSTANCE, and VERTEBRA_SPANNER_DATABASE (Refs #405)"
+        "Live Spanner integration test requires VERTEBRA_CONFORMANCE_SPANNER_DSN, "
+        "SPANNER_EMULATOR_HOST, or VERTEBRA_LIVE_SPANNER=1 with project/instance/database env vars (Refs #405)"
     ),
 )
 def test_spanner_live_roundtrip_and_reflection() -> None:
     """Verify live Spanner GoogleSQL round-trip execution and INFORMATION_SCHEMA reflection when opted in (Refs #405)."""
-    project = os.environ["VERTEBRA_SPANNER_PROJECT"]
-    instance = os.environ["VERTEBRA_SPANNER_INSTANCE"]
-    database = os.environ["VERTEBRA_SPANNER_DATABASE"]
-    engine = create_engine(f"spanner+vtb://{project}/{instance}/{database}")
+    dsn = _resolve_spanner_live_url()
+    assert dsn is not None
+    engine = create_engine(dsn)
     try:
         with engine.connect() as conn:
             assert conn.exec_driver_sql("SELECT 1").scalar() == 1

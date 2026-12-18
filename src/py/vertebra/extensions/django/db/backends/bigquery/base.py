@@ -248,6 +248,39 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
             overrides["impersonate_service_account"] = str(options["impersonate_service_account"])
         if options.get("access_token"):
             overrides["access_token"] = str(options["access_token"])
+        if "use_gcloud_cli" in options and options["use_gcloud_cli"] is not None:
+            overrides["use_gcloud_cli"] = bool(options["use_gcloud_cli"])
+        if options.get("token_cache") is not None:
+            overrides["token_cache"] = options["token_cache"]
+        raw_scopes = options.get("scopes")
+        if raw_scopes is not None:
+            if isinstance(raw_scopes, str):
+                overrides["scopes"] = tuple(part.strip() for part in raw_scopes.split(",") if part.strip())
+            else:
+                overrides["scopes"] = tuple(str(scope) for scope in raw_scopes)
+        if options.get("labels") is not None:
+            overrides["labels"] = dict(options["labels"])
+        if options.get("pool_size") is not None:
+            overrides["pool_size"] = int(options["pool_size"])
+        if options.get("statement_cache_capacity") is not None:
+            overrides["statement_cache_capacity"] = int(options["statement_cache_capacity"])
+        if "use_shm_cache" in options and options["use_shm_cache"] is not None:
+            overrides["use_shm_cache"] = bool(options["use_shm_cache"])
+        if options.get("arrow_compression") is not None:
+            compression = str(options["arrow_compression"]).upper()
+            if compression not in {"LZ4_FRAME", "ZSTD", "UNSPECIFIED"}:
+                msg = (
+                    f"Invalid BigQuery arrow_compression {options['arrow_compression']!r}; "
+                    "expected 'LZ4_FRAME', 'ZSTD', or 'UNSPECIFIED'"
+                )
+                raise ImproperConfigurationError(msg)
+            overrides["arrow_compression"] = cast("Literal['LZ4_FRAME', 'ZSTD', 'UNSPECIFIED']", compression)
+        if options.get("max_read_streams") is not None:
+            overrides["max_read_streams"] = int(options["max_read_streams"])
+        if options.get("ca_pem") is not None:
+            overrides["ca_pem"] = options["ca_pem"]
+        if options.get("tls_profile") is not None:
+            overrides["tls_profile"] = cast("Literal['compatible', 'strict']", str(options["tls_profile"]))
         if options.get("maximum_bytes_billed") is not None:
             overrides["maximum_bytes_billed"] = int(options["maximum_bytes_billed"])
         if options.get("job_timeout_ms") is not None:

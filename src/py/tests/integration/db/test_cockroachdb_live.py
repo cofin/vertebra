@@ -306,11 +306,13 @@ async def test_cockroachdb_savepoint_retry_and_reset_all_pooling(
             if mode == "async":
                 assert isinstance(driver, AsyncPostgreSQLDriver)
                 async with driver.transaction() as async_tx:
+                    await async_tx.execute("SET LOCAL allow_unsafe_internals = on")
                     await async_tx.execute("SAVEPOINT cockroach_restart")
                     attempts, saw_retry_error = await _run_cockroach_retry_loop(mode, async_tx, table_name)
             else:
                 assert isinstance(driver, SyncPostgreSQLDriver)
                 with driver.transaction() as sync_tx:
+                    sync_tx.execute("SET LOCAL allow_unsafe_internals = on")
                     sync_tx.execute("SAVEPOINT cockroach_restart")
                     attempts, saw_retry_error = await _run_cockroach_retry_loop(mode, sync_tx, table_name)
 

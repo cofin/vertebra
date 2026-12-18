@@ -188,6 +188,228 @@ pub fn rewrite_sybase_sql(sql: &str) -> RewrittenSql {
     }
 }
 
+/// Return `true` when a parameterized statement must execute via `TDS_LANGUAGE` with named
+/// parameters rather than `TDS_DYNAMIC` (to preserve session `@@identity` on `INSERT` and allow
+/// control-flow or multi-statement T-SQL batches such as `IF EXISTS ... UPDATE ... ELSE INSERT`).
+pub fn requires_language_params(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut first_word: Option<String> = None;
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if b == b'\'' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < len && bytes[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < len && bytes[i] == b'"' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'[' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b']' {
+                    i += 1;
+                    if i < len && bytes[i] == b']' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b';' {
+            return true;
+        }
+        if first_word.is_none() {
+            let start = i;
+            while i < len && is_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            if i > start {
+                let word = sql[start..i].to_ascii_uppercase();
+                if matches!(
+                    word.as_str(),
+                    "INSERT"
+                        | "IF"
+                        | "BEGIN"
+                        | "DECLARE"
+                        | "WHILE"
+                        | "EXEC"
+                        | "EXECUTE"
+                        | "CREATE"
+                        | "ALTER"
+                        | "DROP"
+                        | "SET"
+                ) {
+                    return true;
+                }
+                first_word = Some(word);
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    false
+}
+
+/// Rewrite positional `?` placeholders in `sql` to `@p0`, `@p1`, ... for `TDS_LANGUAGE` parameter
+/// execution while preserving string literals, quoted/bracketed identifiers, and comments.
+pub fn rewrite_qmark_to_named_params(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 16);
+    let mut idx = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\'' {
+            out.push('\'');
+            i += 1;
+            while i < len {
+                let c = sql[i..].chars().next().expect("valid utf-8 boundary");
+                out.push(c);
+                i += c.len_utf8();
+                if c == '\'' {
+                    if i < len && bytes[i] == b'\'' {
+                        out.push('\'');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if b == b'"' {
+            out.push('"');
+            i += 1;
+            while i < len {
+                let c = sql[i..].chars().next().expect("valid utf-8 boundary");
+                out.push(c);
+                i += c.len_utf8();
+                if c == '"' {
+                    if i < len && bytes[i] == b'"' {
+                        out.push('"');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if b == b'[' {
+            out.push('[');
+            i += 1;
+            while i < len {
+                let c = sql[i..].chars().next().expect("valid utf-8 boundary");
+                out.push(c);
+                i += c.len_utf8();
+                if c == ']' {
+                    if i < len && bytes[i] == b']' {
+                        out.push(']');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            out.push_str("--");
+            i += 2;
+            while i < len {
+                let c = sql[i..].chars().next().expect("valid utf-8 boundary");
+                out.push(c);
+                i += c.len_utf8();
+                if c == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            out.push_str("/*");
+            i += 2;
+            while i < len {
+                if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    out.push_str("*/");
+                    i += 2;
+                    break;
+                }
+                let c = sql[i..].chars().next().expect("valid utf-8 boundary");
+                out.push(c);
+                i += c.len_utf8();
+            }
+            continue;
+        }
+        if b == b'?' {
+            out.push_str("@p");
+            out.push_str(&idx.to_string());
+            idx += 1;
+            i += 1;
+            continue;
+        }
+        let c = sql[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(c);
+        i += c.len_utf8();
+    }
+
+    out
+}
+
 /// Rewrite SQL placeholders to positional `?` markers and return `(rewritten_sql, param_count)`.
 pub fn rewrite_sybase_placeholders(sql: &str) -> (String, usize) {
     let rewritten = rewrite_sybase_sql(sql);
@@ -251,5 +473,36 @@ mod tests {
         let rewritten = rewrite_sybase_sql("SELECT ?, :a");
         let err = ensure_single_style(&rewritten).unwrap_err();
         assert_eq!(err.kind, SybaseErrorKind::Programming);
+    }
+
+    #[test]
+    fn language_params_classifier_routes_inserts_control_flow_and_batches() {
+        assert!(requires_language_params(
+            "INSERT INTO items (tag, amount) VALUES (?, ?)"
+        ));
+        assert!(requires_language_params(
+            "/* lead */ IF EXISTS (SELECT 1 FROM s WHERE id = ?) UPDATE s SET d = ? ELSE INSERT INTO s VALUES (?)"
+        ));
+        assert!(requires_language_params(
+            "UPDATE items SET tag = ?; SELECT @@rowcount"
+        ));
+        assert!(!requires_language_params(
+            "SELECT id FROM items WHERE id = ?"
+        ));
+        assert!(!requires_language_params(
+            "UPDATE items SET tag = 'a;b' WHERE id = ?"
+        ));
+        assert!(!requires_language_params(
+            "DELETE FROM items WHERE tag = '-- ;' AND id = ?"
+        ));
+    }
+
+    #[test]
+    fn rewrite_qmark_to_named_params_preserves_literals_and_comments() {
+        let input = "INSERT INTO [t?] (a, b, c) VALUES (?, '?', ?) -- ?\n/* ? */";
+        assert_eq!(
+            rewrite_qmark_to_named_params(input),
+            "INSERT INTO [t?] (a, b, c) VALUES (@p0, '?', @p1) -- ?\n/* ? */"
+        );
     }
 }

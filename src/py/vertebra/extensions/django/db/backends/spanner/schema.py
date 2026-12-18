@@ -21,6 +21,10 @@ class SpannerSchemaEditor(BaseDatabaseSchemaEditor):
     sql_delete_table: str = "DROP TABLE %(table)s"
     sql_create_column: str = "ALTER TABLE %(table)s ADD COLUMN %(column)s %(definition)s"
     sql_alter_column_type: str = "ALTER COLUMN %(column)s %(type)s"
+    sql_alter_column_null: str = "ALTER COLUMN %(column)s %(type)s"
+    sql_alter_column_not_null: str = "ALTER COLUMN %(column)s %(type)s NOT NULL"
+    sql_create_unique: str = "CREATE UNIQUE INDEX %(name)s ON %(table)s (%(columns)s)"
+    sql_delete_unique: str = "DROP INDEX %(name)s"
     sql_delete_index: str = "DROP INDEX %(name)s"
 
     def __init__(self, connection: Any, collect_sql: bool = False, atomic: bool = True) -> None:
@@ -29,6 +33,12 @@ class SpannerSchemaEditor(BaseDatabaseSchemaEditor):
         if self._is_spangres():
             self.sql_delete_table = "DROP TABLE IF EXISTS %(table)s"
             self.sql_alter_column_type = "ALTER COLUMN %(column)s TYPE %(type)s"
+            self.sql_alter_column_null = "ALTER COLUMN %(column)s DROP NOT NULL"
+            self.sql_alter_column_not_null = "ALTER COLUMN %(column)s SET NOT NULL"
+            self.sql_create_unique = (
+                "ALTER TABLE %(table)s ADD CONSTRAINT %(name)s UNIQUE%(nulls_distinct)s (%(columns)s)%(deferrable)s"
+            )
+            self.sql_delete_unique = "ALTER TABLE %(table)s DROP CONSTRAINT %(name)s"
             self.sql_delete_index = "DROP INDEX IF EXISTS %(name)s"
 
     def table_sql(self, model: Any) -> tuple[str, list[Any]]:

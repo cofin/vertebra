@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use futures_util::TryStreamExt;
 use tiberius::error::Error as TiberiusError;
-use tiberius::{Client as TiberiusClient, Command, CommandItem, ToSql};
+use tiberius::{Client as TiberiusClient, Command, CommandItem, QueryItem, ToSql};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
@@ -24,7 +24,7 @@ use crate::bulk_load::MssqlBatchReader;
 use crate::codecs::MssqlQueryResult;
 use crate::config::{MssqlClientConfig, MssqlIsolationLevel};
 use crate::errors::{MssqlError, MssqlErrorKind};
-use crate::params::MssqlParam;
+use crate::params::{MssqlParam, inline_null_params};
 
 /// Maximum number of TDS `ENVCHANGE` routing redirects followed during connection establishment.
 pub const MAX_ROUTING_REDIRECTS: usize = 3;
@@ -573,8 +573,18 @@ impl MssqlSession {
         sql: &str,
         params: &[MssqlParam],
     ) -> Result<u64, MssqlError> {
-        let sql_owned = sql.to_string();
-        let params_owned = params.to_vec();
+        let (sql_owned, params_owned) = inline_null_params(sql, params);
+        if params_owned.is_empty() && is_batch_scoped_sql(&sql_owned) {
+            self.run_cancellable(|client| {
+                Box::pin(async move {
+                    let mut stream = client.simple_query(sql_owned).await?;
+                    while stream.try_next().await?.is_some() {}
+                    Ok(())
+                })
+            })
+            .await?;
+            return Ok(0);
+        }
         self.run_cancellable(|client| {
             Box::pin(async move {
                 let refs: Vec<&dyn ToSql> =
@@ -588,13 +598,77 @@ impl MssqlSession {
 
     /// Execute a query (`SELECT`, DML, DDL, or `OUTPUT`) via `sp_executesql` [`Command`],
     /// preserving all ordered result sets (`extra_sets`) and `DONE` row counts.
+    ///
+    /// Unparameterized session- or transaction-scoped statements (`BEGIN TRANSACTION`, `COMMIT`,
+    /// `ROLLBACK`, `SAVE TRANSACTION`, `USE`, `SET TRANSACTION`, `SET IMPLICIT_TRANSACTIONS`,
+    /// `CREATE/ALTER/DROP DATABASE`) run via a top-level TDS SQL batch (`simple_query`) so SQL
+    /// Server does not reject transaction-count transitions with Error 266 or revert session state
+    /// when `sp_executesql` exits.
     pub async fn execute_query(
         &mut self,
         sql: &str,
         params: &[MssqlParam],
     ) -> Result<MssqlQueryResult, MssqlError> {
-        let sql_owned = sql.to_string();
-        let params_owned = params.to_vec();
+        let (sql_owned, params_owned) = inline_null_params(sql, params);
+        if params_owned.is_empty() && is_batch_scoped_sql(&sql_owned) {
+            return self
+                .run_cancellable(|client| {
+                    Box::pin(async move {
+                        let mut stream = client.simple_query(sql_owned).await?;
+                        let mut sets: Vec<MssqlQueryResult> = Vec::new();
+                        let mut active_row_set: Option<(usize, usize)> = None;
+                        while let Some(item) = stream.try_next().await? {
+                            match item {
+                                QueryItem::Metadata(meta) => {
+                                    if !meta.columns().is_empty() {
+                                        sets.push(MssqlQueryResult {
+                                            columns: MssqlQueryResult::extract_columns(
+                                                meta.columns(),
+                                            ),
+                                            rows: Vec::new(),
+                                            rows_affected: 0,
+                                            extra_sets: Vec::new(),
+                                        });
+                                        active_row_set =
+                                            Some((meta.result_index(), sets.len() - 1));
+                                    }
+                                }
+                                QueryItem::Row(row) => {
+                                    let row_idx = row.result_index();
+                                    let target_pos = match active_row_set {
+                                        Some((active_idx, pos)) if active_idx == row_idx => {
+                                            Some(pos)
+                                        }
+                                        _ if !row.columns().is_empty() => {
+                                            sets.push(MssqlQueryResult {
+                                                columns: MssqlQueryResult::extract_columns(
+                                                    row.columns(),
+                                                ),
+                                                rows: Vec::new(),
+                                                rows_affected: 0,
+                                                extra_sets: Vec::new(),
+                                            });
+                                            let pos = sets.len() - 1;
+                                            active_row_set = Some((row_idx, pos));
+                                            Some(pos)
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(pos) = target_pos {
+                                        sets[pos].rows.push(MssqlQueryResult::decode_row(&row)?);
+                                        sets[pos].rows_affected = sets[pos].rows.len() as u64;
+                                    }
+                                }
+                            }
+                        }
+                        let mut iter = sets.into_iter();
+                        let mut root = iter.next().unwrap_or_default();
+                        root.extra_sets = iter.collect();
+                        Ok(root)
+                    })
+                })
+                .await;
+        }
         self.run_cancellable(|client| {
             Box::pin(async move {
                 let mut cmd = Command::new("sp_executesql");
@@ -968,10 +1042,368 @@ impl Connection for MssqlSession {
 #[allow(dead_code, reason = "compile-time Future + Send assertion")]
 fn _assert_session_future_send<F: Future + Send>(_: F) {}
 
+fn strip_leading_sql_trivia(mut sql: &str) -> &str {
+    loop {
+        let trimmed = sql.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(nl) => sql = &rest[nl + 1..],
+                None => return "",
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/*") {
+            let bytes = rest.as_bytes();
+            let mut depth = 1usize;
+            let mut idx = 0usize;
+            while idx + 1 < bytes.len() && depth > 0 {
+                if bytes[idx] == b'/' && bytes[idx + 1] == b'*' {
+                    depth += 1;
+                    idx += 2;
+                } else if bytes[idx] == b'*' && bytes[idx + 1] == b'/' {
+                    depth -= 1;
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            if depth == 0 {
+                sql = &rest[idx..];
+                continue;
+            }
+            return "";
+        }
+        return trimmed;
+    }
+}
+
+fn leading_sql_words(sql: &str) -> [Option<&str>; 4] {
+    let mut words = [None, None, None, None];
+    let mut rest = strip_leading_sql_trivia(sql);
+    for slot in &mut words {
+        rest = strip_leading_sql_trivia(rest);
+        if rest.is_empty() {
+            break;
+        }
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        if end == 0 {
+            break;
+        }
+        *slot = Some(&rest[..end]);
+        rest = &rest[end..];
+    }
+    words
+}
+
+fn skip_sql_comment(bytes: &[u8], idx: usize) -> Option<usize> {
+    if bytes.get(idx) == Some(&b'-') && bytes.get(idx + 1) == Some(&b'-') {
+        let mut cur = idx + 2;
+        while cur < bytes.len() && bytes[cur] != b'\n' {
+            cur += 1;
+        }
+        return Some(cur.saturating_add(1).min(bytes.len()));
+    }
+    if bytes.get(idx) == Some(&b'/') && bytes.get(idx + 1) == Some(&b'*') {
+        let mut cur = idx + 2;
+        let mut depth = 1usize;
+        while cur + 1 < bytes.len() && depth > 0 {
+            if bytes[cur] == b'/' && bytes[cur + 1] == b'*' {
+                depth += 1;
+                cur += 2;
+            } else if bytes[cur] == b'*' && bytes[cur + 1] == b'/' {
+                depth -= 1;
+                cur += 2;
+            } else {
+                cur += 1;
+            }
+        }
+        return Some(if depth == 0 { cur } else { bytes.len() });
+    }
+    None
+}
+
+fn skip_sql_quoted(bytes: &[u8], idx: usize, close: u8) -> usize {
+    let mut cur = idx + 1;
+    while cur < bytes.len() {
+        if bytes[cur] == close {
+            if bytes.get(cur + 1) == Some(&close) {
+                cur += 2;
+                continue;
+            }
+            return cur + 1;
+        }
+        cur += 1;
+    }
+    bytes.len()
+}
+
+fn is_single_statement(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut idx = 0usize;
+    let mut saw_semicolon = false;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b.is_ascii_whitespace() {
+            idx += 1;
+            continue;
+        }
+        if b >= 0x80 {
+            let ch = sql[idx..].chars().next().unwrap_or('\0');
+            if ch.is_whitespace() {
+                idx += ch.len_utf8();
+                continue;
+            }
+            if saw_semicolon {
+                return false;
+            }
+            idx += ch.len_utf8();
+            continue;
+        }
+        if let Some(next) = skip_sql_comment(bytes, idx) {
+            idx = next;
+            continue;
+        }
+        if b == b';' {
+            saw_semicolon = true;
+            idx += 1;
+            continue;
+        }
+        if saw_semicolon {
+            return false;
+        }
+        if b == b'\'' {
+            idx = skip_sql_quoted(bytes, idx, b'\'');
+        } else if b == b'"' {
+            idx = skip_sql_quoted(bytes, idx, b'"');
+        } else if b == b'[' {
+            idx = skip_sql_quoted(bytes, idx, b']');
+        } else {
+            idx += 1;
+        }
+    }
+    true
+}
+
+fn is_tsql_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'#' | b'$')
+}
+
+fn contains_if_tx_control(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut idx = 0usize;
+    let mut prev_word: Option<&str> = None;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b.is_ascii_whitespace() {
+            idx += 1;
+            continue;
+        }
+        if let Some(next) = skip_sql_comment(bytes, idx) {
+            idx = next;
+            continue;
+        }
+        if b == b'\'' {
+            idx = skip_sql_quoted(bytes, idx, b'\'');
+            prev_word = None;
+            continue;
+        }
+        if b == b'"' {
+            idx = skip_sql_quoted(bytes, idx, b'"');
+            prev_word = None;
+            continue;
+        }
+        if b == b'[' {
+            idx = skip_sql_quoted(bytes, idx, b']');
+            prev_word = None;
+            continue;
+        }
+        if is_tsql_word_byte(b) {
+            let start = idx;
+            idx += 1;
+            while idx < bytes.len() && is_tsql_word_byte(bytes[idx]) {
+                idx += 1;
+            }
+            let word = &sql[start..idx];
+            if word.eq_ignore_ascii_case("ROLLBACK") || word.eq_ignore_ascii_case("COMMIT") {
+                return true;
+            }
+            if prev_word.is_some_and(|p| p.eq_ignore_ascii_case("BEGIN"))
+                && (word.eq_ignore_ascii_case("TRAN")
+                    || word.eq_ignore_ascii_case("TRANSACTION")
+                    || word.eq_ignore_ascii_case("DISTRIBUTED"))
+            {
+                return true;
+            }
+            prev_word = Some(word);
+            continue;
+        }
+        prev_word = None;
+        if b >= 0x80 {
+            let ch = sql[idx..].chars().next().unwrap_or('\0');
+            idx += ch.len_utf8();
+        } else {
+            idx += 1;
+        }
+    }
+    false
+}
+
+fn is_standalone_set_directive(sql: &str, w2: &str, w3: Option<&str>, w4: Option<&str>) -> bool {
+    if !is_single_statement(sql) {
+        return false;
+    }
+    if w2.eq_ignore_ascii_case("TRANSACTION") {
+        return w3.is_some_and(|w| w.eq_ignore_ascii_case("ISOLATION"))
+            && w4.is_some_and(|w| w.eq_ignore_ascii_case("LEVEL"));
+    }
+    w2.eq_ignore_ascii_case("IMPLICIT_TRANSACTIONS")
+        || w2.eq_ignore_ascii_case("IDENTITY_INSERT")
+        || w2.eq_ignore_ascii_case("NOCOUNT")
+        || w2.eq_ignore_ascii_case("XACT_ABORT")
+        || w2.eq_ignore_ascii_case("QUOTED_IDENTIFIER")
+        || w2.eq_ignore_ascii_case("ANSI_NULLS")
+        || w2.eq_ignore_ascii_case("DATEFORMAT")
+}
+
+fn is_batch_scoped_sql(sql: &str) -> bool {
+    let [first, second, third, fourth] = leading_sql_words(sql);
+    let Some(w1) = first else {
+        return false;
+    };
+    if w1.eq_ignore_ascii_case("COMMIT")
+        || w1.eq_ignore_ascii_case("ROLLBACK")
+        || w1.eq_ignore_ascii_case("USE")
+    {
+        return true;
+    }
+    if w1.eq_ignore_ascii_case("IF") {
+        return contains_if_tx_control(sql);
+    }
+    let Some(w2) = second else {
+        return false;
+    };
+    if w1.eq_ignore_ascii_case("BEGIN")
+        && (w2.eq_ignore_ascii_case("TRAN")
+            || w2.eq_ignore_ascii_case("TRANSACTION")
+            || w2.eq_ignore_ascii_case("DISTRIBUTED"))
+    {
+        return true;
+    }
+    if w1.eq_ignore_ascii_case("SAVE")
+        && (w2.eq_ignore_ascii_case("TRAN") || w2.eq_ignore_ascii_case("TRANSACTION"))
+    {
+        return true;
+    }
+    if w1.eq_ignore_ascii_case("SET") {
+        return is_standalone_set_directive(sql, w2, third, fourth);
+    }
+    (w1.eq_ignore_ascii_case("CREATE")
+        || w1.eq_ignore_ascii_case("ALTER")
+        || w1.eq_ignore_ascii_case("DROP"))
+        && w2.eq_ignore_ascii_case("DATABASE")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn batch_scoped_sql_matches_tsql_control_statements() {
+        assert!(is_batch_scoped_sql("BEGIN TRANSACTION;"));
+        assert!(is_batch_scoped_sql("  -- lead\n/* c */ begin tran"));
+        assert!(is_batch_scoped_sql("COMMIT;"));
+        assert!(is_batch_scoped_sql("ROLLBACK TRANSACTION;"));
+        assert!(is_batch_scoped_sql(
+            "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;"
+        ));
+        assert!(is_batch_scoped_sql("SAVE TRANSACTION sp1;"));
+        assert!(is_batch_scoped_sql("USE [master];"));
+        assert!(is_batch_scoped_sql(
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+        ));
+        assert!(is_batch_scoped_sql("ALTER DATABASE [app] SET SINGLE_USER"));
+        assert!(!is_batch_scoped_sql("SELECT 1"));
+        assert!(!is_batch_scoped_sql(
+            "BEGIN TRY SELECT 1; END TRY BEGIN CATCH END CATCH;"
+        ));
+        assert!(!is_batch_scoped_sql("DELETE FROM items"));
+    }
+
+    #[test]
+    fn batch_scoped_sql_identity_insert_matches_only_standalone() {
+        assert!(is_batch_scoped_sql("SET IDENTITY_INSERT [dbo].[items] ON"));
+        assert!(is_batch_scoped_sql(
+            "SET IDENTITY_INSERT [dbo].[items] OFF; -- trailing comment\n/* block */"
+        ));
+        assert!(!is_batch_scoped_sql(
+            "SET IDENTITY_INSERT [mssql_item] ON; INSERT INTO [mssql_item] ([id]) VALUES (1); SET IDENTITY_INSERT [mssql_item] OFF;"
+        ));
+        assert!(!is_batch_scoped_sql(
+            "SET IDENTITY_INSERT [mssql_item] ON; BEGIN TRY INSERT INTO [mssql_item] ([id]) VALUES (1); SET IDENTITY_INSERT [mssql_item] OFF; END TRY BEGIN CATCH SET IDENTITY_INSERT [mssql_item] OFF; THROW; END CATCH;"
+        ));
+    }
+
+    #[test]
+    fn batch_scoped_sql_if_ignores_literals_identifiers_and_comments() {
+        assert!(is_batch_scoped_sql(
+            "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;"
+        ));
+        assert!(is_batch_scoped_sql("IF @x = 1 COMMIT;"));
+        assert!(is_batch_scoped_sql("IF @x = 1 BEGIN /* nested */ TRAN END"));
+        assert!(is_batch_scoped_sql(
+            "IF @x = 1 SELECT '/* not a comment'; ROLLBACK"
+        ));
+        assert!(is_batch_scoped_sql(
+            "IF @x = 1 SET @s = 'ok' /* ' */ ; COMMIT"
+        ));
+        assert!(!is_batch_scoped_sql(
+            "IF EXISTS (SELECT 1 FROM audit WHERE action = 'commit') DELETE FROM audit;"
+        ));
+        assert!(!is_batch_scoped_sql(
+            "IF EXISTS (SELECT 1 FROM audit WHERE note = 'it''s rollback') UPDATE audit SET x = 1;"
+        ));
+        assert!(!is_batch_scoped_sql(
+            "IF @x = 1 SELECT [commit], \"rollback\", [begin tran] FROM t -- begin tran\n/* /* commit */ rollback */"
+        ));
+        assert!(!is_batch_scoped_sql(
+            "IF @x = 1 SELECT * FROM t WHERE @commit = 1 AND status = 'READ COMMITTED'"
+        ));
+        assert!(!is_batch_scoped_sql("IF @x = 1 BEGIN SELECT 1; END"));
+    }
+
+    #[test]
+    fn batch_scoped_sql_matches_standalone_session_set_directives() {
+        for stmt in [
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;",
+            "SET IMPLICIT_TRANSACTIONS ON",
+            "SET NOCOUNT ON",
+            "SET NOCOUNT OFF; -- comment",
+            "SET XACT_ABORT ON",
+            "SET QUOTED_IDENTIFIER ON",
+            "SET ANSI_NULLS ON",
+            "SET DATEFORMAT ymd;",
+        ] {
+            assert!(is_batch_scoped_sql(stmt), "expected batch-scoped: {stmt}");
+        }
+        for stmt in [
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; SELECT 1",
+            "SET TRANSACTION ISOLATION FOO",
+            "SET NOCOUNT ON; INSERT INTO items VALUES (1);",
+            "SET XACT_ABORT ON; UPDATE items SET x = 1;",
+            "SET QUOTED_IDENTIFIER ON; SELECT 1;",
+            "SET ANSI_NULLS ON; SELECT 1;",
+            "SET DATEFORMAT ymd; SELECT 1;",
+        ] {
+            assert!(
+                !is_batch_scoped_sql(stmt),
+                "expected not batch-scoped: {stmt}"
+            );
+        }
+    }
 
     #[derive(Default)]
     struct CaptureWriteStream {
@@ -1742,5 +2174,92 @@ mod tests {
             )
         );
         strict_server.abort();
+    }
+
+    fn contains_utf16le(payload: &[u8], needle: &str) -> bool {
+        let encoded: Vec<u8> = needle.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        payload.windows(encoded.len()).any(|w| w == encoded)
+    }
+
+    #[tokio::test]
+    async fn sp_executesql_inlines_null_params_on_wire_for_dml_and_query() {
+        use std::sync::Mutex as StdMutex;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let payloads = Arc::new(StdMutex::new(Vec::<Vec<u8>>::new()));
+        let payloads_srv = Arc::clone(&payloads);
+
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok((pkt_ty, _, _)) = read_wire_tds_message(&mut sock).await else {
+                return;
+            };
+            assert_eq!(pkt_ty, 0x12);
+            let _ = sock.write_all(&build_prelogin_response_packet(0x02)).await;
+
+            let Ok((login_ty, _, _)) = read_wire_tds_message(&mut sock).await else {
+                return;
+            };
+            assert_eq!(login_ty, 0x10);
+            if sock.write_all(&build_login_ack_packet()).await.is_err() {
+                return;
+            }
+            let _ = sock.flush().await;
+
+            while let Ok((cmd_ty, _, payload)) = read_wire_tds_message(&mut sock).await {
+                assert_eq!(cmd_ty, TDS_PKT_RPC_REQUEST);
+                if let Ok(mut guard) = payloads_srv.lock() {
+                    guard.push(payload);
+                }
+                if sock.write_all(&build_done_packet(1)).await.is_err() {
+                    break;
+                }
+                let _ = sock.flush().await;
+            }
+        });
+
+        let mut cfg = MssqlClientConfig::from_dsn(&format!(
+            "mssql://sa:Secret123!@127.0.0.1:{}/tempdb?encrypt=not_supported",
+            addr.port()
+        ))
+        .expect("valid dsn");
+        cfg.connect_timeout = Duration::from_secs(5);
+        cfg.query_timeout = Duration::from_secs(5);
+
+        let mut sess = MssqlSession::connect(&cfg).await.expect("connect");
+        sess.execute_dml(
+            "INSERT INTO blobs (payload, id) VALUES (@P1, @P2)",
+            &[MssqlParam::null(), MssqlParam::I64(42)],
+        )
+        .await
+        .expect("execute_dml with null");
+        sess.execute_query(
+            "SELECT id FROM blobs WHERE payload = @P1",
+            &[MssqlParam::null()],
+        )
+        .await
+        .expect("execute_query with null");
+        let _ = sess.close().await;
+        server.abort();
+
+        let captured = payloads.lock().expect("payloads").clone();
+        assert_eq!(captured.len(), 2);
+        assert!(contains_utf16le(
+            &captured[0],
+            "INSERT INTO blobs (payload, id) VALUES (NULL, @P1)"
+        ));
+        assert!(contains_utf16le(&captured[0], "@P1 bigint"));
+        assert!(!contains_utf16le(&captured[0], "nvarchar(4000)"));
+
+        assert!(contains_utf16le(
+            &captured[1],
+            "SELECT id FROM blobs WHERE payload = NULL"
+        ));
+        assert!(!contains_utf16le(&captured[1], "@params"));
+        assert!(!contains_utf16le(&captured[1], "nvarchar(4000)"));
     }
 }

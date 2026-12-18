@@ -46,11 +46,10 @@ class BigQuerySchemaEditor(BaseDatabaseSchemaEditor):
     def table_sql(self, model: Any) -> tuple[str, list[Any]]:
         """Render GoogleSQL ``CREATE TABLE`` with table-level ``PRIMARY KEY (<cols>) NOT ENFORCED``."""
         sql, params = super().table_sql(model)
-        pk = model._meta.pk
-        if pk is not None and not hasattr(pk, "columns"):
-            pk_col = getattr(pk, "column", None)
-            if pk_col:
-                pk_clause = self._pk_constraint_sql([pk_col])
+        pk_columns = self._primary_key_columns(model)
+        if pk_columns:
+            pk_clause = self._pk_constraint_sql(pk_columns)
+            if pk_clause not in sql:
                 if sql.endswith("()"):
                     sql = f"{sql[:-1]}{pk_clause})"
                 elif sql.endswith(")"):
@@ -89,6 +88,21 @@ class BigQuerySchemaEditor(BaseDatabaseSchemaEditor):
     def _pk_constraint_sql(self, columns: "Iterable[str]") -> str:
         """Render a GoogleSQL table-level ``PRIMARY KEY (<cols>) NOT ENFORCED`` clause."""
         return self.sql_pk_constraint % {"columns": ", ".join(self.quote_name(column) for column in columns)}
+
+    def _primary_key_columns(self, model: Any) -> list[str]:
+        pk = model._meta.pk
+        if pk is None:
+            return []
+        pk_columns = getattr(pk, "columns", None)
+        if pk_columns:
+            return [str(col) for col in pk_columns]
+        pk_fields = getattr(pk, "fields", None)
+        if pk_fields:
+            return [str(field.column) for field in pk_fields]
+        pk_col = getattr(pk, "column", None)
+        if pk_col:
+            return [str(pk_col)]
+        return []
 
     def _iter_column_sql(
         self,

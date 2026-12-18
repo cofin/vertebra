@@ -6,11 +6,13 @@ import inspect
 import sqlite3
 import subprocess
 import sys
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import pytest
+from anyio import Event, create_task_group
 
 import vertebra._vertebra as native_module
 import vertebra._vertebra as vertebra_native
@@ -1994,6 +1996,96 @@ async def test_async_dbapi_postgres_cursor_follows_pinning_changes() -> None:
         await conn.close()
 
 
+class _PinnablePostgresAsyncDriver:
+    """Async PostgreSQL driver double exposing ``begin()``/``commit()``/``rollback()`` session pinning."""
+
+    dialect = "postgres"
+
+    def __init__(self, *, pin_on_begin: bool = True) -> None:
+        self.pin_on_begin = pin_on_begin
+        self.pinned = False
+        self.in_transaction = False
+        self.begin_calls = 0
+        self.commit_calls = 0
+        self.rollback_calls = 0
+        self.executed: list[tuple[str, Any]] = []
+
+    async def begin(self) -> None:
+        self.begin_calls += 1
+        self.in_transaction = True
+        if self.pin_on_begin:
+            self.pinned = True
+
+    async def commit(self) -> None:
+        self.commit_calls += 1
+        self.in_transaction = False
+        self.pinned = False
+
+    async def rollback(self) -> None:
+        self.rollback_calls += 1
+        self.in_transaction = False
+        self.pinned = False
+
+    def cursor(self, *, lazy_begin: bool = False) -> Any:
+        if lazy_begin and not self.pinned:
+            raise InterfaceError("lazy_begin needs a session; this driver is pooled")
+
+        class _Cursor:
+            description = (("v",),)
+            rowcount = 1
+            closed = False
+
+            async def execute(_self, sql: str, params: Any = None) -> None:
+                self.executed.append((sql, params))
+
+            async def fetchall(_self) -> list[tuple[int]]:
+                return [(1,)]
+
+            async def close(_self) -> None:
+                _self.closed = True
+
+        return _Cursor()
+
+    async def close(self) -> None:
+        self.pinned = False
+        self.in_transaction = False
+
+
+@pytest.mark.anyio
+async def test_async_dbapi_postgres_cursor_defers_begin_and_rolls_back_on_pin_failure() -> None:
+    """Verify pooled async PostgreSQL connections pin a session via deferred begin() and roll back if pinning fails."""
+    driver = _PinnablePostgresAsyncDriver(pin_on_begin=True)
+    conn = AsyncDBAPIConnection(driver=driver, share_pool=False)
+    try:
+        cur = conn.cursor()
+        await cur.execute("SELECT 1")
+        assert await cur.fetchall() == [(1,)]
+        await cur.close()
+        assert driver.begin_calls == 1
+        assert bool(driver.pinned) is True
+        await conn.commit()
+        assert driver.commit_calls == 1
+        assert not bool(driver.pinned)
+
+        second = conn.cursor()
+        await second.execute("SELECT 2")
+        await second.close()
+        assert driver.begin_calls == 2
+    finally:
+        await conn.close()
+
+    unpinnable = _PinnablePostgresAsyncDriver(pin_on_begin=False)
+    bad_conn = AsyncDBAPIConnection(driver=unpinnable, share_pool=False)
+    try:
+        cur = bad_conn.cursor()
+        with pytest.raises(InterfaceError, match="lazy_begin needs a session"):
+            await cur.execute("SELECT 1")
+        assert unpinnable.begin_calls == 1
+        assert unpinnable.rollback_calls == 1
+    finally:
+        await bad_conn.close()
+
+
 @pytest.mark.anyio
 async def test_async_dbapi_getattr_does_not_shadow_cursor() -> None:
     """Verify AsyncDBAPIConnection.__getattr__ does not shadow the stored cursor callable."""
@@ -2379,3 +2471,175 @@ def test_normalize_alchemy_url_preserves_effective_tls_through_config_parse() ->
     sybase_normalized = normalize_alchemy_url("sybases://127.0.0.1:5001/master", is_async=False)
     sybase_cfg = DatabaseRegistry.parse_url(sybase_normalized)
     assert getattr(sybase_cfg, "tls_mode", None) == "verify-full"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_dbapi_connection_supports_weakref(mode: Literal["sync", "async"]) -> None:
+    """SyncDBAPIConnection and AsyncDBAPIConnection remain slotted while supporting weakref.ref()."""
+    if mode == "sync":
+        conn: Any = SyncDBAPIConnection("sqlite+vtb:///:memory:", share_pool=False)
+    else:
+        conn = AsyncDBAPIConnection("sqlite+vtb_async:///:memory:", share_pool=False)
+    try:
+        assert not hasattr(conn, "__dict__")
+        ref = weakref.ref(conn)
+        resolved = ref()
+        assert resolved is not None
+        assert resolved is conn
+    finally:
+        await settle(mode, conn.close())
+
+
+@pytest.mark.anyio
+async def test_deferred_begin_async_cursor_autocommit_transition_resets_stale_cursor() -> None:
+    """Transitioning autocommit=True while a transaction is open commits and resets any stale native cursor."""
+
+    class _RawCursor:
+        def __init__(self, tx_id: int) -> None:
+            self.tx_id = tx_id
+            self.closed = False
+            self.executed: list[tuple[str, int]] = []
+
+        async def execute(self, sql: str) -> "_RawCursor":
+            self.executed.append((sql, self.tx_id))
+            return self
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class _Driver:
+        dialect = "bigquery"
+
+        def __init__(self) -> None:
+            self.tx_seq = 0
+            self.in_transaction = False
+            self.commits = 0
+            self.created: list[_RawCursor] = []
+
+        def cursor(self, **_kwargs: Any) -> _RawCursor:
+            cur = _RawCursor(self.tx_seq)
+            self.created.append(cur)
+            return cur
+
+        async def begin(self) -> None:
+            self.tx_seq += 1
+            self.in_transaction = True
+
+        async def commit(self) -> None:
+            self.commits += 1
+            self.in_transaction = False
+
+        async def rollback(self) -> None:
+            self.in_transaction = False
+
+        async def close(self) -> None:
+            return None
+
+    drv = _Driver()
+    conn = AsyncDBAPIConnection("bigquery://test-proj/test_ds", driver=drv, share_pool=False)
+    try:
+        cur = conn.cursor()
+        await cur.execute("SELECT 1")
+        assert len(drv.created) == 1
+        first_raw = drv.created[0]
+        closed_before = first_raw.closed
+
+        conn.autocommit = True
+        await cur.execute("SELECT 2")
+        assert drv.commits == 1
+        assert (closed_before, first_raw.closed) == (False, True)
+        assert len(drv.created) == 2
+        assert cur._cursor is drv.created[1]
+        await cur.close()
+    finally:
+        await conn.close()
+
+
+@pytest.mark.anyio
+async def test_deferred_begin_async_cursor_rollback_error_does_not_mask_factory_error() -> None:
+    """When cursor factory fails after begin(), a secondary rollback failure does not mask the original error."""
+
+    class _FailingDriver:
+        dialect = "bigquery"
+
+        def __init__(self) -> None:
+            self.in_transaction = False
+            self.rollbacks = 0
+
+        def cursor(self, **_kwargs: Any) -> Any:
+            raise RuntimeError("factory boom")
+
+        async def begin(self) -> None:
+            self.in_transaction = True
+
+        async def commit(self) -> None:
+            self.in_transaction = False
+
+        async def rollback(self) -> None:
+            self.rollbacks += 1
+            self.in_transaction = False
+            raise RuntimeError("rollback boom")
+
+        async def close(self) -> None:
+            return None
+
+    drv = _FailingDriver()
+    conn = AsyncDBAPIConnection("bigquery://test-proj/test_ds", driver=drv, share_pool=False)
+    try:
+        cur = conn.cursor()
+        with pytest.raises(RuntimeError, match="factory boom"):
+            await cur.execute("SELECT 1")
+        assert drv.rollbacks == 1
+    finally:
+        await conn.close()
+
+
+@pytest.mark.anyio
+async def test_deferred_begin_async_cursor_shields_rollback_on_cancellation() -> None:
+    """Cancellation while awaiting cursor creation runs rollback under a shielded CancelScope."""
+    entered_factory = Event()
+    rollback_finished = Event()
+
+    class _SlowAsyncCursorDriver:
+        dialect = "databricks"
+
+        def __init__(self) -> None:
+            self.in_transaction = False
+
+        async def cursor(self, **_kwargs: Any) -> Any:
+            entered_factory.set()
+            await Event().wait()
+
+        async def begin(self) -> None:
+            self.in_transaction = True
+
+        async def commit(self) -> None:
+            self.in_transaction = False
+
+        async def rollback(self) -> None:
+            self.in_transaction = False
+            rollback_finished.set()
+
+        async def close(self) -> None:
+            return None
+
+    drv = _SlowAsyncCursorDriver()
+    conn = AsyncDBAPIConnection(
+        "databricks://test-token-placeholder@host/cat/sch?http_path=/sql", driver=drv, share_pool=False
+    )
+    try:
+        cur = conn.cursor()
+
+        async def _worker() -> None:
+            await cur.execute("SELECT 1")
+
+        async with create_task_group() as group:
+            group.start_soon(_worker)
+            await entered_factory.wait()
+            group.cancel_scope.cancel()
+
+        assert rollback_finished.is_set()
+        assert drv.in_transaction is False
+    finally:
+        await conn.close()

@@ -1,5 +1,6 @@
 """SAP ASE / Sybase (TDS 5.0) SQLSpec adapter typed schemas and lifecycle contexts."""
 
+import inspect
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
@@ -137,6 +138,12 @@ class SybaseSyncConnectionContext(_SyncConnectionBase):
     __slots__ = ()
     _engine_label: ClassVar[str] = "Sybase"
 
+    def _on_first_acquire(self, conn: Any) -> None:
+        if hasattr(conn, "_client") and conn._client is None and not getattr(conn, "_closed", False):
+            connect_fn = getattr(conn, "connect", None)
+            if callable(connect_fn):
+                connect_fn()
+
     def _rollback_conn(self, conn: Any) -> None:
         _rollback_connection_sync(conn, rollback_sql="ROLLBACK TRANSACTION", check_closed=True)
 
@@ -149,6 +156,14 @@ class SybaseAsyncConnectionContext(_AsyncConnectionBase):
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "Sybase"
+
+    async def _on_first_acquire(self, conn: Any) -> None:
+        if hasattr(conn, "_client") and conn._client is None and not getattr(conn, "_closed", False):
+            connect_fn = getattr(conn, "connect", None)
+            if callable(connect_fn):
+                res = connect_fn()
+                if inspect.isawaitable(res):
+                    await res
 
     async def _rollback_conn(self, conn: Any) -> None:
         await _rollback_connection_async(conn, rollback_sql="ROLLBACK TRANSACTION", check_closed=True)

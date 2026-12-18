@@ -141,8 +141,9 @@ class BrokerHostHook:
         """Start the BrokerHost and return broker environment variables for the server.
 
         Returns:
-            Environment variables describing the broker SHM segment, pool size,
-            and optional UDS socket and attach secret.
+            Environment variables describing the broker SHM segment (both legacy
+            ``VERTEBRA_BROKER_SHM`` and ``VERTEBRA_BROKER_SHM_NAME``), pool size,
+            max overflow, and optional UDS socket and attach secret.
 
         Raises:
             ValueError: If `socket_path` is set without a non-empty `attach_secret`.
@@ -151,6 +152,7 @@ class BrokerHostHook:
             msg = "attach_secret must be non-empty when socket_path is configured"
             raise ValueError(msg)
 
+        broker_shm_name = self.config.shm_name if self.config.shm_name.startswith("/") else f"/{self.config.shm_name}"
         if self._host_factory is not None:
             host = self._host_factory(self.config)
         else:
@@ -158,9 +160,6 @@ class BrokerHostHook:
             if broker_mod is None:
                 msg = "vertebra.extensions.broker is required when host_factory is not provided"
                 raise ImportError(msg)
-            broker_shm_name = (
-                self.config.shm_name if self.config.shm_name.startswith("/") else f"/{self.config.shm_name}"
-            )
             broker_config = broker_mod.BrokerConfig(
                 shm_name=broker_shm_name,
                 pool_size=self.config.pool_size,
@@ -181,7 +180,9 @@ class BrokerHostHook:
 
         env: dict[str, str] = {
             "VERTEBRA_BROKER_SHM": self.config.shm_name,
+            "VERTEBRA_BROKER_SHM_NAME": broker_shm_name,
             "VERTEBRA_BROKER_POOL_SIZE": str(self.config.pool_size),
+            "VERTEBRA_BROKER_MAX_OVERFLOW": str(self.config.max_overflow),
         }
         if self.config.socket_path is not None:
             env["VERTEBRA_BROKER_SOCKET"] = self.config.socket_path

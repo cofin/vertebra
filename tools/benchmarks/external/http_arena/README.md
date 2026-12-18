@@ -33,8 +33,22 @@ Every `Dockerfile` defaults `ARG INSTALL_SOURCE=pypi` for upstream HttpArena CI 
 # PyPI build (default, standalone build context)
 docker build -t vertebra-http-arena tools/benchmarks/external/http_arena/frameworks/vertebra
 
-# Source build from git reference
-docker build --build-arg INSTALL_SOURCE=source \
+# Source build from local repository checkout (from repo root)
+docker build \
+  --build-arg INSTALL_SOURCE=source \
+  --build-context repo=. \
+  -t vertebra-http-arena tools/benchmarks/external/http_arena/frameworks/vertebra
+
+# Source build from inside frameworks/<entry>/ (6 levels up to repo root)
+docker build \
+  --build-arg INSTALL_SOURCE=source \
+  --build-context repo=../../../../../.. \
+  -t vertebra-http-arena .
+
+# Source build from git reference (when no local repo context is bound)
+docker build \
+  --build-arg INSTALL_SOURCE=source \
+  --build-arg VERTEBRA_SOURCE_REF=<branch-or-tag> \
   -t vertebra-http-arena tools/benchmarks/external/http_arena/frameworks/vertebra
 ```
 
@@ -42,7 +56,8 @@ docker build --build-arg INSTALL_SOURCE=source \
 
 - `DATABASE_URL` — PostgreSQL connection URI (when absent, `/async-db` and `/fortunes` serve deterministic in-memory fallback datasets for offline validation)
 - `DATABASE_MAX_CONN` — aggregate PostgreSQL pool cap shared across workers via `LeaseBroker` (default `256`)
-- `WORKERS` — worker count per listener process (default derived from `os.cpu_count()`)
+- `WORKERS` / `VERTEBRA_WORKERS` — worker count per listener process (default derived from `os.cpu_count()`)
+- `TLS_CERT_FILE` / `TLS_CERT_PATH` and `TLS_KEY_FILE` / `TLS_KEY_PATH` — optional TLS certificate and key paths (default `/certs/server.crt` and `/certs/server.key`)
 
 ## Offline Verification
 

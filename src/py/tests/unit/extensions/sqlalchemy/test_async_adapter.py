@@ -580,3 +580,41 @@ async def test_async_streaming_cursor_preserves_server_side_streaming(
     await greenlet_spawn(ss_cur.close)
     assert close_calls == 1
     assert ss_cur._cursor is None
+
+
+@pytest.mark.anyio
+async def test_async_adapter_enabling_autocommit_commits_open_transaction() -> None:
+    """Enabling autocommit on SQLAlchemyAsyncConnection or AsyncDBAPIConnection closes an open transaction."""
+    driver_a = AsyncSQLiteDriver()
+    await driver_a.execute("CREATE TABLE ac_switch (id INTEGER)")
+    module = AsyncSQLAlchemyDBAPI(dialect="sqlite")
+    adapted = await greenlet_spawn(module.connect, driver=driver_a, share_pool=False)
+    try:
+        cursor = await greenlet_spawn(adapted.cursor)
+        await greenlet_spawn(cursor.execute, "INSERT INTO ac_switch VALUES (?)", (1,))
+        assert driver_a.in_transaction is True
+
+        def _enable_autocommit() -> None:
+            adapted.autocommit = True
+
+        await greenlet_spawn(_enable_autocommit)
+        assert adapted.autocommit is True
+        assert not bool(driver_a.in_transaction)
+        assert await driver_a.select_value("SELECT COUNT(*) FROM ac_switch") == 1
+    finally:
+        await greenlet_spawn(adapted.close)
+
+    driver_b = AsyncSQLiteDriver()
+    await driver_b.execute("CREATE TABLE ac_switch_raw (id INTEGER)")
+    conn = AsyncDBAPIConnection(driver=driver_b, share_pool=False)
+    try:
+        cur = conn.cursor()
+        await cur.execute("INSERT INTO ac_switch_raw VALUES (?)", (1,))
+        assert bool(driver_b.in_transaction) is True
+        conn.autocommit = True
+        next_cur = conn.cursor()
+        await next_cur.execute("SELECT COUNT(*) FROM ac_switch_raw")
+        assert await next_cur.fetchall() == [(1,)]
+        assert not bool(driver_b.in_transaction)
+    finally:
+        await conn.close()

@@ -24,7 +24,7 @@ from anyio import CancelScope
 
 from vertebra._vertebra import Response
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig
-from vertebra.db.driver import DatabaseError
+from vertebra.db.driver import DatabaseError, NotFoundError
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.broker import AsyncBrokerTransport, BrokerConfig
 from vertebra.framework.app import Vertebra
@@ -158,8 +158,21 @@ def load_tfb_config(env: Mapping[str, str] | None = None) -> TfbConfig:
         source.get("VTB_BENCH_TOTAL_POOL_BUDGET") or source.get("VTB_BENCH_POOL_SIZE"),
         40,
     )
-    workers = _parse_positive_int(source.get("VTB_BENCH_WORKERS") or source.get("VERTEBRA_WORKERS"), 1)
-    pool_size = budget if broker_mode == "shm_broker" else max(1, budget // workers)
+    strict_free_threading = _parse_bool(source.get("VERTEBRA_STRICT_FREE_THREADING"))
+    if broker_mode == "shm_broker":
+        pool_size = budget
+    else:
+        raw_bench_workers = source.get("VTB_BENCH_WORKERS", "").strip()
+        raw_env_workers = source.get("VERTEBRA_WORKERS", "").strip()
+        threads = _parse_positive_int(source.get("VERTEBRA_THREADS"), 1)
+        if raw_bench_workers:
+            loops = _parse_positive_int(raw_bench_workers, 1)
+        elif raw_env_workers == "0":
+            loops = threads
+        else:
+            workers = _parse_positive_int(raw_env_workers, 1)
+            loops = workers * threads if (strict_free_threading or _is_free_threaded_runtime()) else workers
+        pool_size = max(1, budget // loops)
     server_header = (
         source.get("VERTEBRA_SERVER_HEADER", "").strip()
         or source.get("VTB_BENCH_SERVER_HEADER", "").strip()
@@ -170,7 +183,7 @@ def load_tfb_config(env: Mapping[str, str] | None = None) -> TfbConfig:
         db_adapter=db_adapter,
         broker_mode=broker_mode,
         pool_size=pool_size,
-        strict_free_threading=_parse_bool(source.get("VERTEBRA_STRICT_FREE_THREADING")),
+        strict_free_threading=strict_free_threading,
         server_header=server_header,
     )
 
@@ -205,20 +218,36 @@ def render_fortunes_html(rows: Sequence[FortuneRow]) -> bytes:
     return f"{_FORTUNES_HTML_HEAD}{rendered_rows}{_FORTUNES_HTML_TAIL}".encode()
 
 
+def _is_free_threaded_runtime() -> bool:
+    """Return True when the active Python runtime executes with the GIL disabled."""
+    is_gil_enabled_fn = getattr(sys, "_is_gil_enabled", None)
+    return callable(is_gil_enabled_fn) and not bool(is_gil_enabled_fn())
+
+
 def _assert_free_threaded_runtime(*, strict: bool) -> None:
     """Verify the GIL is disabled when ``strict`` free-threading enforcement is enabled."""
-    if not strict:
-        return
-    is_gil_enabled_fn = getattr(sys, "_is_gil_enabled", None)
-    gil_enabled = bool(is_gil_enabled_fn()) if callable(is_gil_enabled_fn) else True
-    if gil_enabled:
+    if strict and not _is_free_threaded_runtime():
         msg = "Strict free-threaded execution requires CPython with the GIL disabled (sys._is_gil_enabled() is True)"
         raise RuntimeError(msg)
+
+
+def _next_different_random_number(rng: random.Random, current: int) -> int:
+    """Sample a uniform random integer in ``[1, WORLD_ROW_COUNT]`` distinct from ``current``."""
+    candidate = rng.randint(1, WORLD_ROW_COUNT - 1)
+    return candidate + 1 if candidate >= current else candidate
 
 
 def _mapping_to_world_row(record: Mapping[str, Any]) -> WorldRow:
     """Convert a database mapping row to ``WorldRow``."""
     return WorldRow(id=int(record["id"]), randomNumber=int(record["randomnumber"]))
+
+
+def _require_world_row(records: Sequence[Mapping[str, Any]], row_id: int) -> WorldRow:
+    """Return the first ``world`` row from ``records`` or raise ``NotFoundError``."""
+    if not records:
+        msg = f"World row {row_id} not found"
+        raise NotFoundError(msg)
+    return _mapping_to_world_row(records[0])
 
 
 def _mapping_to_fortune_row(record: Mapping[str, Any]) -> FortuneRow:
@@ -230,15 +259,17 @@ def _resolve_async_broker(broker_mode: str, *, pool_size: int) -> AsyncBrokerTra
     """Resolve an ``AsyncBrokerTransport`` when ``broker_mode == 'shm_broker'``."""
     if broker_mode != "shm_broker":
         return None
-    shm_name = os.environ.get("VERTEBRA_BROKER_SHM", "").strip()
+    raw_overflow = os.environ.get("VERTEBRA_BROKER_MAX_OVERFLOW", "0").strip()
+    try:
+        max_overflow = max(0, int(raw_overflow))
+    except ValueError:
+        max_overflow = 0
+    shm_name = (
+        os.environ.get("VERTEBRA_BROKER_SHM_NAME", "").strip() or os.environ.get("VERTEBRA_BROKER_SHM", "").strip()
+    )
     shm_fd = os.environ.get("VERTEBRA_BROKER_SHM_FD", "").strip()
     if shm_name and not shm_fd:
         normalized_name = shm_name if shm_name.startswith("/") else f"/{shm_name}"
-        raw_overflow = os.environ.get("VERTEBRA_BROKER_MAX_OVERFLOW", "0").strip()
-        try:
-            max_overflow = max(0, int(raw_overflow))
-        except ValueError:
-            max_overflow = 0
         broker_cfg = BrokerConfig(
             shm_name=normalized_name,
             role="worker",
@@ -248,7 +279,7 @@ def _resolve_async_broker(broker_mode: str, *, pool_size: int) -> AsyncBrokerTra
             attach_secret=os.environ.get("VERTEBRA_BROKER_SECRET") or None,
         )
         return AsyncBrokerTransport(broker_cfg)
-    native_broker = DatabaseRegistry.default_broker(pool_size=max(1, pool_size))
+    native_broker = DatabaseRegistry.default_broker(pool_size=max(1, pool_size), max_overflow=max_overflow)
     return AsyncBrokerTransport(native=native_broker)
 
 
@@ -444,44 +475,48 @@ class _TfbRepository:
         async with self._checkout_native_client(driver) as client:
             for row_id in row_ids:
                 recs = await client.fetch_dicts(_SELECT_WORLD_SQL, (row_id,))
-                native_rows.append(_mapping_to_world_row(recs[0]) if recs else WorldRow(id=row_id, randomNumber=1))
+                native_rows.append(_require_world_row(recs, row_id))
         return native_rows
 
     async def update_worlds(self, count: int) -> list[WorldRow]:
-        """Read and update ``count`` random ``world`` rows and refresh cached entries."""
+        """Read and update ``count`` distinct random ``world`` rows and refresh cached entries."""
         rng = self._thread_rng()
-        updates = [(rng.randint(1, WORLD_ROW_COUNT), rng.randint(1, WORLD_ROW_COUNT)) for _ in range(count)]
+        row_ids = rng.sample(range(1, WORLD_ROW_COUNT + 1), count)
+        updated: list[WorldRow] = []
         if not self.config.dsn:
-            updated: list[WorldRow] = []
             with self._db_lock:
-                for row_id, new_value in updates:
-                    _ = self._memory_rows[row_id - 1]
+                for row_id in row_ids:
+                    current_value = self._memory_rows[row_id - 1]
+                    new_value = _next_different_random_number(rng, current_value)
                     self._memory_rows[row_id - 1] = new_value
                     updated.append(WorldRow(id=row_id, randomNumber=new_value))
         elif self.config.db_adapter == "sqlspec":
             cfg = await self._ensure_sqlspec_config()
-            sorted_updates = sorted(updates, key=lambda pair: pair[0])
+            sorted_row_ids = sorted(row_ids)
             async with cfg.provide_session() as session:
-                for row_id, new_value in sorted_updates:
-                    _ = await session.select_one(_SELECT_WORLD_SQL, (row_id,))
+                for row_id in sorted_row_ids:
+                    rec = await session.select_one(_SELECT_WORLD_SQL, (row_id,))
+                    new_value = _next_different_random_number(rng, int(rec["randomnumber"]))
                     await session.execute(_UPDATE_WORLD_SQL, (new_value, row_id))
+                    updated.append(WorldRow(id=row_id, randomNumber=new_value))
                 await session.commit()
-            updated = [WorldRow(id=row_id, randomNumber=new_value) for row_id, new_value in updates]
         else:
             driver = await self._ensure_native_driver()
-            sorted_updates = sorted(updates, key=lambda pair: pair[0])
+            sorted_row_ids = sorted(row_ids)
             async with self._checkout_native_client(driver) as client:
                 await client.begin()
                 try:
-                    for row_id, new_value in sorted_updates:
-                        _ = await client.fetch_dicts(_SELECT_WORLD_SQL, (row_id,))
+                    for row_id in sorted_row_ids:
+                        recs = await client.fetch_dicts(_SELECT_WORLD_SQL, (row_id,))
+                        existing_row = _require_world_row(recs, row_id)
+                        new_value = _next_different_random_number(rng, existing_row.randomNumber)
                         await client.execute_dml(_UPDATE_WORLD_SQL, (new_value, row_id))
+                        updated.append(WorldRow(id=row_id, randomNumber=new_value))
                     await client.commit()
                 except BaseException:
                     with CancelScope(shield=True), contextlib.suppress(DatabaseError, RuntimeError):
                         await client.rollback()
                     raise
-            updated = [WorldRow(id=row_id, randomNumber=new_value) for row_id, new_value in updates]
         with self._cache_lock:
             for row in updated:
                 if row.id in self._cache:
@@ -516,9 +551,7 @@ class _TfbRepository:
                 async with self._checkout_native_client(driver) as client:
                     for row_id in unique_missing:
                         recs = await client.fetch_dicts(_SELECT_WORLD_SQL, (row_id,))
-                        fetched_map[row_id] = (
-                            _mapping_to_world_row(recs[0]) if recs else WorldRow(id=row_id, randomNumber=1)
-                        )
+                        fetched_map[row_id] = _require_world_row(recs, row_id)
         with self._cache_lock:
             self._cache.update(fetched_map)
             return [self._cache[row_id] for row_id in row_ids]

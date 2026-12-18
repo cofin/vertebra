@@ -62,6 +62,7 @@ from vertebra.extensions.sqlspec.adapters.sybase.data_dictionary import (
     SybaseAsyncDataDictionary,
     SybaseSyncDataDictionary,
     SybaseVersionInfo,
+    _rewrite_sybase_cross_joins,
 )
 from vertebra.extensions.sqlspec.adapters.sybase.driver import SybaseAsyncDriver, SybaseSyncDriver
 from vertebra.typing import ImproperConfigurationError
@@ -326,6 +327,15 @@ def test_sybase_build_connection_config_urls_aliases_broker_and_validation() -> 
 
     plain_url = build_connection_config(connection_config={"dsn": "sybase://127.0.0.1:5000/master"})
     assert plain_url.tls_mode == "disable"
+
+    str_pem_cfg = build_connection_config(
+        connection_config={
+            "host": "ase-host.local",
+            "database": "analytics",
+            "ca_pem": _DUMMY_PEM.decode("utf-8"),
+        }
+    )
+    assert str_pem_cfg.ca_pem == _DUMMY_PEM
 
     with pytest.raises(ImproperConfigurationError, match="Unsupported Sybase pool/connection parameter"):
         build_connection_config(connection_config={"nonexistent_option": 123})
@@ -697,6 +707,28 @@ def test_sybase_config_init_derive_pool_tls_replicas_and_namespace(
     assert derived_mutated.driver_features["reset_session_on_release"] is False
     assert cfg.driver_features["reset_session_on_release"] is True
 
+    derived_url = cfg.derive_pool(url="sybase://ase-url-replica.internal:5001/app_ro")
+    assert derived_url.driver_config.host == "ase-url-replica.internal"
+    assert derived_url.driver_config.port == 5001
+    assert derived_url.driver_config.database == "app_ro"
+    assert derived_url.driver_config.user == "svc"
+    assert derived_url.driver_config.password == "test-token-placeholder"
+    assert derived_url.driver_config.tls_mode == "verify-full"
+    assert derived_url.driver_config.tls_profile == "strict"
+    assert derived_url.driver_config.ca_pem == _DUMMY_PEM
+    assert derived_url.driver_config.client_cert_pem == _DUMMY_PEM
+    assert derived_url.driver_config.client_key_pem == _DUMMY_KEY_PEM
+    assert derived_url.driver_config.server_name == "ase.internal"
+
+    derived_url_override = cfg.derive_pool(
+        url="sybase://other:other-token-placeholder@ase-url2.internal:5002/other_db?tls_mode=disable&tls_profile=compatible"
+    )
+    assert derived_url_override.driver_config.user == "other"
+    assert derived_url_override.driver_config.password == "other-token-placeholder"
+    assert derived_url_override.driver_config.tls_mode == "disable"
+    assert derived_url_override.driver_config.tls_profile == "compatible"
+    assert derived_url_override.driver_config.ca_pem == _DUMMY_PEM
+
     url_cfg = config_cls("sybases://sa:test-token-placeholder@db.internal:5000/master")
     assert url_cfg.driver_config.tls_mode == "verify-full"
 
@@ -708,7 +740,25 @@ def test_sybase_config_init_derive_pool_tls_replicas_and_namespace(
     replicas = replica_cfg.replica_groups["default"].configs
     assert len(replicas) == 2
     assert replicas[0].driver_config.host == "replica1"
+    assert replicas[0].driver_config.user == "sa"
+    assert replicas[0].driver_config.password == "test-token-placeholder"
     assert replicas[1].driver_config.tls_mode == "verify-full"
+
+    explicit_instance_cfg = config_cls(
+        SybaseConfig(
+            host="ase-obj.internal",
+            port=5000,
+            database="app",
+            user="svc",
+            password="test-token-placeholder",
+            tls_mode="verify-full",
+            ca_pem=_DUMMY_PEM,
+        )
+    )
+    derived_obj = explicit_instance_cfg.derive_pool(query_timeout_ms=12_000)
+    assert derived_obj.driver_config.host == "ase-obj.internal"
+    assert derived_obj.driver_config.ca_pem == _DUMMY_PEM
+    assert derived_obj.driver_config.query_timeout_ms == 12_000
 
     with pytest.raises(ImproperConfigurationError):
         config_cls("sybase://sa:test-token-placeholder@primary:5000/app", replicas=True)
@@ -772,3 +822,122 @@ async def test_sybase_config_provide_connection_and_session_lifecycle() -> None:
         assert isinstance(asession, SybaseAsyncDriver)
         assert await asession.select_one("SELECT id, name FROM users") == {"id": 1, "name": "alpha"}
     assert ("execute", "SET ROWCOUNT 0", None) in async_conn.calls
+
+
+@pytest.mark.anyio
+async def test_sybase_connection_context_connects_unconnected_driver_on_first_acquire() -> None:
+    """Verify sync and async Sybase connection contexts call connect() once when _client is None."""
+
+    class _LazySyncDriver:
+        def __init__(self) -> None:
+            self._client: object | None = None
+            self._closed: bool = False
+            self.connect_calls: int = 0
+
+        def connect(self) -> "_LazySyncDriver":
+            self.connect_calls += 1
+            self._client = object()
+            return self
+
+    class _LazyAsyncDriver:
+        def __init__(self) -> None:
+            self._client: object | None = None
+            self._closed: bool = False
+            self.connect_calls: int = 0
+
+        async def connect(self) -> "_LazyAsyncDriver":
+            self.connect_calls += 1
+            self._client = object()
+            return self
+
+    sync_driver = _LazySyncDriver()
+    sync_cfg = SybaseSyncConfig(connection_instance=sync_driver)
+    with sync_cfg.provide_connection():
+        pass
+    with sync_cfg.provide_connection():
+        pass
+    assert sync_driver.connect_calls == 1
+
+    async_driver = _LazyAsyncDriver()
+    async_cfg = SybaseAsyncConfig(connection_instance=async_driver)
+    async with async_cfg.provide_connection():
+        pass
+    async with async_cfg.provide_connection():
+        pass
+    assert async_driver.connect_calls == 1
+
+
+@pytest.mark.parametrize("dd_cls", [SybaseSyncDataDictionary, SybaseAsyncDataDictionary])
+@pytest.mark.parametrize(
+    ("category", "operation", "expects_join_rewrite"),
+    [
+        ("version", "current", False),
+        ("tables", "by_schema", False),
+        ("tables", "all_by_schema", False),
+        ("columns", "by_table", True),
+        ("columns", "by_schema", True),
+        ("indexes", "by_table", True),
+        ("indexes", "by_schema", True),
+        ("foreign_keys", "by_table", True),
+        ("foreign_keys", "by_schema", True),
+    ],
+)
+def test_sybase_data_dictionary_normalizes_queries_for_sap_ase(
+    dd_cls: type[SybaseSyncDataDictionary | SybaseAsyncDataDictionary],
+    category: str,
+    operation: str,
+    expects_join_rewrite: bool,
+) -> None:
+    """Verify Sybase data dictionary rewrites CROSS JOIN clauses and strips trailing semicolons for SAP ASE."""
+    dd = dd_cls()
+    sql_text = dd.get_query_text(category, operation)
+    query = dd.get_query(category, operation)
+    assert "CROSS JOIN" not in sql_text.upper()
+    assert "CROSS JOIN" not in query.raw_sql.upper()
+    assert " AS level" not in sql_text
+    assert " AS level" not in query.raw_sql
+    assert not sql_text.rstrip().endswith(";")
+    assert not query.raw_sql.rstrip().endswith(";")
+    if category == "tables":
+        assert "AS [level]" in sql_text
+        assert "AS [level]" in query.raw_sql
+    if expects_join_rewrite:
+        assert "ON 1 = 1" in sql_text
+        assert "ON 1 = 1" in query.raw_sql
+
+
+@pytest.mark.parametrize(
+    ("sql_text", "expected_sql"),
+    [
+        (
+            "SELECT * FROM sysindexes i CROSS JOIN (SELECT db_id() AS id) k",
+            "SELECT * FROM sysindexes i JOIN (SELECT db_id() AS id) k ON 1 = 1",
+        ),
+        (
+            "SELECT * FROM a CROSS JOIN (SELECT COALESCE(db_id(), 1) AS id, ')' AS p) k WHERE k.id > 0",
+            "SELECT * FROM a JOIN (SELECT COALESCE(db_id(), 1) AS id, ')' AS p) k ON 1 = 1 WHERE k.id > 0",
+        ),
+        (
+            "SELECT * FROM a CROSS JOIN (SELECT 'foo''bar)' AS tag) t1 CROSS JOIN (SELECT (1 + (2)) AS n) t2",
+            "SELECT * FROM a JOIN (SELECT 'foo''bar)' AS tag) t1 ON 1 = 1 JOIN (SELECT (1 + (2)) AS n) t2 ON 1 = 1",
+        ),
+        (
+            "SELECT 'CROSS JOIN (SELECT 1) x' AS note FROM a",
+            "SELECT 'CROSS JOIN (SELECT 1) x' AS note FROM a",
+        ),
+        (
+            "SELECT * FROM a CROSS JOIN (SELECT * FROM b CROSS JOIN (SELECT 1) inner_k) outer_k",
+            "SELECT * FROM a JOIN (SELECT * FROM b JOIN (SELECT 1) inner_k ON 1 = 1) outer_k ON 1 = 1",
+        ),
+        (
+            "SELECT * FROM a CROSS JOIN (unclosed",
+            "SELECT * FROM a CROSS JOIN (unclosed",
+        ),
+    ],
+)
+def test_sybase_rewrite_cross_joins_handles_nested_parens_and_literals(
+    sql_text: str,
+    expected_sql: str,
+) -> None:
+    """Verify balanced-paren CROSS JOIN rewriting handles nesting, string literals, and unclosed parens."""
+    assert _rewrite_sybase_cross_joins(sql_text) == expected_sql

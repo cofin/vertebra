@@ -1,5 +1,6 @@
 """SAP ASE / Sybase Litestar session store backed by ``IMAGE`` and ``IF EXISTS ... UPDATE ... ELSE INSERT``."""
 
+import hashlib
 from datetime import datetime
 from typing import Any, ClassVar, Final
 
@@ -21,6 +22,7 @@ __all__ = ("SybaseLitestarStore",)
 
 _MAX_TABLE_NAME_PARTS: Final[int] = 2
 _MIN_QUOTED_SEGMENT_LENGTH: Final[int] = 2
+_MAX_INDEX_NAME_LENGTH: Final[int] = 28
 
 
 class SybaseLitestarStore(AdapterLitestarStore):
@@ -37,6 +39,9 @@ class SybaseLitestarStore(AdapterLitestarStore):
         schema_name, bare_table = split_schema_and_table(self._table_name)
         table_ref = sybase_table_ref(self._table_name)
         raw_index_name = f"IX_{bare_table}_expires_at"
+        if len(raw_index_name) > _MAX_INDEX_NAME_LENGTH:
+            digest = hashlib.sha256(raw_index_name.encode("utf-8")).hexdigest()[:6]
+            raw_index_name = f"{raw_index_name[: _MAX_INDEX_NAME_LENGTH - 7]}_{digest}"
         create_index_sql = f"CREATE INDEX {raw_index_name} ON {table_ref}(expires_at)"
         ddl = (
             "IF NOT EXISTS ("

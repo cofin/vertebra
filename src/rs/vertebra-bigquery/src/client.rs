@@ -98,6 +98,31 @@ pub fn parse_tls_profile(value: &str) -> Result<TlsProfile, BigQueryError> {
     TlsProfile::parse(value).map_err(|e| BigQueryError::InvalidArgument(e.to_string()))
 }
 
+fn canonicalize_http_scheme(trimmed: &str) -> Option<String> {
+    if let Some(prefix) = trimmed.get(..7)
+        && prefix.eq_ignore_ascii_case("http://")
+    {
+        return Some(format!("http://{}", &trimmed[7..]));
+    }
+    if let Some(prefix) = trimmed.get(..8)
+        && prefix.eq_ignore_ascii_case("https://")
+    {
+        return Some(format!("https://{}", &trimmed[8..]));
+    }
+    None
+}
+
+fn is_cleartext_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && (trimmed
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+            || url::Url::parse(trimmed)
+                .ok()
+                .is_some_and(|u| u.scheme() == "http"))
+}
+
 impl BigQueryClientConfig {
     /// Create a new configuration for `project_id` with production defaults.
     pub fn new(project_id: impl Into<String>) -> Self {
@@ -125,10 +150,7 @@ impl BigQueryClientConfig {
         if trimmed.is_empty() {
             return DEFAULT_BIGQUERY_REST_ENDPOINT.to_string();
         }
-        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            return trimmed.to_string();
-        }
-        format!("http://{trimmed}")
+        canonicalize_http_scheme(trimmed).unwrap_or_else(|| format!("http://{trimmed}"))
     }
 
     /// Resolve the effective Storage gRPC endpoint URL.
@@ -137,10 +159,7 @@ impl BigQueryClientConfig {
         if trimmed.is_empty() {
             return DEFAULT_BIGQUERY_STORAGE_ENDPOINT.to_string();
         }
-        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            return trimmed.to_string();
-        }
-        format!("http://{trimmed}")
+        canonicalize_http_scheme(trimmed).unwrap_or_else(|| format!("http://{trimmed}"))
     }
 }
 
@@ -250,7 +269,7 @@ impl BigQueryClient {
         let rest_endpoint = config.effective_rest_endpoint();
         let storage_endpoint = config.effective_storage_endpoint();
         let is_cleartext =
-            rest_endpoint.starts_with("http://") || storage_endpoint.starts_with("http://");
+            is_cleartext_http_url(&rest_endpoint) || is_cleartext_http_url(&storage_endpoint);
 
         if config.tls_profile == TlsProfile::Strict && is_cleartext {
             return Err(BigQueryError::InvalidArgument(

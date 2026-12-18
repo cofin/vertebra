@@ -3,8 +3,8 @@
 import functools
 from collections.abc import Mapping, Sequence
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Final, Literal
-from urllib.parse import parse_qs, urlsplit
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from vertebra.db.adapters.spanner import SpannerConfig
 from vertebra.db.dbapi import SyncDBAPIConnection, SyncDBAPIModule
@@ -279,35 +279,70 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
     def get_connection_params(self) -> dict[str, Any]:
         """Build ``SpannerConfig`` from Django ``DATABASES`` settings, preserving the shared broker."""
         options = dict(self.settings_dict.get("OPTIONS") or {})
-        dsn = str(options.get("dsn") or "")
-        name = str(self.settings_dict.get("NAME") or "")
-        broker = self._broker if self._share_pool else None
+        dsn = str(options.get("dsn") or "").strip()
+        name = str(self.settings_dict.get("NAME") or "").strip()
+        broker = options.get("broker") if "broker" in options else (self._broker if self._share_pool else None)
+
+        overrides: dict[str, Any] = {
+            "dialect": self.dialect,
+            "broker": broker,
+        }
+        raw_host = self.settings_dict.get("HOST")
+        host = str(raw_host).strip() if raw_host is not None else ""
+        raw_port = self.settings_dict.get("PORT")
+        port = str(raw_port).strip() if raw_port is not None else ""
+        if options.get("endpoint"):
+            overrides["endpoint"] = str(options["endpoint"])
+        elif host and "://" in host:
+            parsed = urlsplit(host)
+            scheme = parsed.scheme.lower()
+            netloc = parsed.netloc.rstrip("/")
+            path = parsed.path.rstrip("/")
+            if port and parsed.port is None:
+                netloc = f"{netloc}:{port}"
+            overrides["endpoint"] = urlunsplit((scheme, netloc, path, parsed.query, parsed.fragment))
+        elif host and port:
+            if ":" in host and not host.startswith("["):
+                overrides["endpoint"] = f"http://[{host}]:{port}"
+            else:
+                overrides["endpoint"] = f"http://{host}:{port}"
+
+        if options.get("admin_endpoint"):
+            overrides["admin_endpoint"] = str(options["admin_endpoint"])
+        if options.get("credentials_path"):
+            overrides["credentials_path"] = str(options["credentials_path"])
+        if options.get("service_account_key") is not None:
+            overrides["service_account_key"] = options["service_account_key"]
+        if options.get("quota_project_id"):
+            overrides["quota_project_id"] = str(options["quota_project_id"])
+        if options.get("impersonate_service_account"):
+            overrides["impersonate_service_account"] = str(options["impersonate_service_account"])
+        if options.get("access_token"):
+            overrides["access_token"] = str(options["access_token"])
+        if "use_gcloud_cli" in options and options["use_gcloud_cli"] is not None:
+            overrides["use_gcloud_cli"] = bool(options["use_gcloud_cli"])
+        if options.get("ca_pem") is not None:
+            overrides["ca_pem"] = options["ca_pem"]
+        if options.get("tls_profile") is not None:
+            overrides["tls_profile"] = cast("Literal['compatible', 'strict']", str(options["tls_profile"]))
+        if options.get("pool_size") is not None:
+            overrides["pool_size"] = int(options["pool_size"])
+        if options.get("database_role") is not None:
+            overrides["database_role"] = str(options["database_role"])
+
         if dsn:
-            cfg = SpannerConfig.from_dsn(dsn, dialect=self.dialect, broker=broker)
+            cfg = SpannerConfig.from_dsn(dsn, **overrides)
         elif name.startswith("projects/"):
-            cfg = SpannerConfig.from_dsn(f"spanner://{name}", dialect=self.dialect, broker=broker)
+            cfg = SpannerConfig.from_dsn(f"spanner://{name}", **overrides)
         else:
-            project_id = str(options.get("project_id") or self.settings_dict.get("PROJECT") or "test-project")
-            instance_id = str(options.get("instance_id") or self.settings_dict.get("INSTANCE") or "test-instance")
-            db_name = name or str(options.get("database_id") or "test-db")
-            database_role = options.get("database_role")
-            endpoint = str(
-                options.get("endpoint")
-                or (
-                    f"http://{self.settings_dict.get('HOST', 'localhost')}:{self.settings_dict.get('PORT', 9010)}"
-                    if self.settings_dict.get("HOST") not in {"localhost", "", None} and self.settings_dict.get("PORT")
-                    else "https://spanner.googleapis.com"
-                )
+            overrides["project_id"] = str(
+                options.get("project_id") or self.settings_dict.get("PROJECT") or "test-project"
             )
-            cfg = SpannerConfig(
-                project_id=project_id,
-                instance_id=instance_id,
-                database_id=db_name,
-                dialect=self.dialect,
-                database_role=str(database_role) if database_role is not None else None,
-                endpoint=endpoint,
-                broker=broker,
+            overrides["instance_id"] = str(
+                options.get("instance_id") or self.settings_dict.get("INSTANCE") or "test-instance"
             )
+            overrides["database_id"] = name or str(options.get("database_id") or "test-db")
+            cfg = SpannerConfig(**overrides)
         return {"config": cfg}
 
     def get_new_connection(self, conn_params: "Mapping[str, Any]") -> SyncDBAPIConnection:
@@ -360,6 +395,29 @@ def _format_to_spanner(sql: str) -> tuple[str, int]:
         if ch in ("'", '"', "`"):
             quote_ch = ch
             is_string = quote_ch != "`"
+            if is_string and sql[idx : idx + 3] == quote_ch * 3:
+                delim = quote_ch * 3
+                out.append(delim)
+                idx += 3
+                while idx < length:
+                    c = sql[idx]
+                    if c == "\\" and idx + 1 < length:
+                        out.append(c)
+                        idx += 1
+                        out.append(sql[idx])
+                        idx += 1
+                        continue
+                    if sql[idx : idx + 3] == delim:
+                        out.append(delim)
+                        idx += 3
+                        break
+                    if c == "%" and idx + 1 < length and sql[idx + 1] == "%":
+                        out.append("%")
+                        idx += 2
+                        continue
+                    out.append(c)
+                    idx += 1
+                continue
             out.append(quote_ch)
             idx += 1
             while idx < length:
@@ -372,6 +430,11 @@ def _format_to_spanner(sql: str) -> tuple[str, int]:
                     continue
                 if c == quote_ch:
                     out.append(c)
+                    if is_string and idx + 1 < length and sql[idx + 1] == quote_ch:
+                        idx += 1
+                        out.append(quote_ch)
+                        idx += 1
+                        continue
                     idx += 1
                     break
                 if is_string and c == "%" and idx + 1 < length and sql[idx + 1] == "%":

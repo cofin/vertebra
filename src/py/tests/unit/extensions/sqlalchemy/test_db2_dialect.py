@@ -1107,6 +1107,7 @@ def test_db2_syscat_reflection(register_db2_dialects: None) -> None:
                 "name": "idx_orders_tag",
                 "column_names": ["tag"],
                 "unique": True,
+                "duplicates_constraint": "uq_orders_tag",
             },
         ]
 

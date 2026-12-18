@@ -1,6 +1,7 @@
 """Offline unit tests for the Django Google Cloud BigQuery database backend."""
 
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any, cast
 
 import django
@@ -211,6 +212,48 @@ def test_bigquery_wrapper_config_mapping_and_broker(monkeypatch: pytest.MonkeyPa
     bad_prio_wrapper = _make_wrapper(OPTIONS={"priority": "URGENT"})
     with pytest.raises(ImproperConfigurationError, match="priority"):
         bad_prio_wrapper.get_connection_params()
+
+    bad_comp_wrapper = _make_wrapper(OPTIONS={"arrow_compression": "GZIP"})
+    with pytest.raises(ImproperConfigurationError, match="arrow_compression"):
+        bad_comp_wrapper.get_connection_params()
+
+    fake_token_cache = SimpleNamespace(principal="sa@proj.iam.gserviceaccount.com", target_service_account=None)
+    ca_bytes = b"-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n"
+    full_opts_wrapper = _make_wrapper(
+        OPTIONS={
+            "rest_endpoint": "https://bq-rest.example.com",
+            "storage_endpoint": "https://bq-storage.example.com:443",
+            "ca_pem": ca_bytes,
+            "tls_profile": "strict",
+            "use_gcloud_cli": True,
+            "pool_size": 9,
+            "labels": {"env": "ci"},
+            "arrow_compression": "zstd",
+            "max_read_streams": 8,
+            "scopes": "https://www.googleapis.com/auth/bigquery, https://www.googleapis.com/auth/cloud-platform",
+            "token_cache": fake_token_cache,
+            "use_shm_cache": False,
+            "statement_cache_capacity": 128,
+            "share_pool": False,
+        }
+    )
+    full_cfg = full_opts_wrapper.get_connection_params()["config"]
+    assert full_cfg.rest_endpoint == "https://bq-rest.example.com"
+    assert full_cfg.storage_endpoint == "https://bq-storage.example.com:443"
+    assert full_cfg.ca_pem == ca_bytes
+    assert full_cfg.tls_profile == "strict"
+    assert full_cfg.use_gcloud_cli is True
+    assert full_cfg.pool_size == 9
+    assert full_cfg.labels == {"env": "ci"}
+    assert full_cfg.arrow_compression == "ZSTD"
+    assert full_cfg.max_read_streams == 8
+    assert full_cfg.scopes == (
+        "https://www.googleapis.com/auth/bigquery",
+        "https://www.googleapis.com/auth/cloud-platform",
+    )
+    assert full_cfg.token_cache is fake_token_cache
+    assert full_cfg.use_shm_cache is False
+    assert full_cfg.statement_cache_capacity == 128
 
     cmd_args, cmd_env = BigQueryClient.settings_to_cmd_args_env(wrapper.settings_dict, ["SELECT 1"])
     assert cmd_args == [
@@ -563,6 +606,51 @@ def test_bigquery_schema_editor_ddl_and_unsupported_transactional_ops() -> None:
     assert "CASCADE" not in joined
 
 
+def test_bigquery_schema_editor_composite_primary_key() -> None:
+    """Verify BigQuerySchemaEditor emits PRIMARY KEY (col1, col2) NOT ENFORCED once for CompositePrimaryKey."""
+    wrapper = _make_wrapper()
+
+    class _CompositeModel(models.Model):
+        pk = models.CompositePrimaryKey("tenant_id", "item_id")
+        tenant_id = models.IntegerField()
+        item_id = models.IntegerField()
+        label = models.CharField(max_length=32)
+
+        class Meta:
+            app_label = "bq_schema_test"
+            db_table = "bq_composite_items"
+
+    with wrapper.schema_editor(collect_sql=True) as editor:
+        assert isinstance(editor, BigQuerySchemaEditor)
+        sql, params = editor.table_sql(_CompositeModel)
+        assert params == []
+        assert sql == (
+            "CREATE TABLE `bq_composite_items` ("
+            "`tenant_id` INT64 NOT NULL, "
+            "`item_id` INT64 NOT NULL, "
+            "`label` STRING NOT NULL, "
+            "PRIMARY KEY (`tenant_id`, `item_id`) NOT ENFORCED)"
+        )
+        assert sql.count("PRIMARY KEY") == 1
+
+        duck_meta = SimpleNamespace(
+            db_table="bq_duck_items",
+            db_tablespace=None,
+            unique_together=(),
+            local_fields=(_CompositeModel._meta.get_field("tenant_id"), _CompositeModel._meta.get_field("item_id")),
+            constraints=(),
+            pk=SimpleNamespace(columns=("tenant_id", "item_id")),
+        )
+        duck_sql, duck_params = editor.table_sql(SimpleNamespace(_meta=duck_meta))
+        assert duck_params == []
+        assert duck_sql == (
+            "CREATE TABLE `bq_duck_items` ("
+            "`tenant_id` INT64 NOT NULL, "
+            "`item_id` INT64 NOT NULL, "
+            "PRIMARY KEY (`tenant_id`, `item_id`) NOT ENFORCED)"
+        )
+
+
 def test_bigquery_introspection_information_schema_queries() -> None:
     """Verify dataset-scoped INFORMATION_SCHEMA introspection queries, type mapping, and validation."""
     wrapper = _make_wrapper()
@@ -589,6 +677,9 @@ def test_bigquery_introspection_information_schema_queries() -> None:
             ("id", "INT64", "NO", None),
             ("amount", "NUMERIC(10, 2)", "YES", "0"),
             ("payload", "JSON", "YES", None),
+            ("tags", "ARRAY<STRING>", "YES", None),
+            ("meta", "STRUCT<k STRING, v INT64>", "YES", None),
+            ("location", "GEOGRAPHY", "YES", None),
         ]
     )
     desc = introspection.get_table_description(cols_cursor, "events")
@@ -596,6 +687,9 @@ def test_bigquery_introspection_information_schema_queries() -> None:
         ("id", "INT64", False, None),
         ("amount", "NUMERIC", True, "0"),
         ("payload", "JSON", True, None),
+        ("tags", "ARRAY", True, None),
+        ("meta", "STRUCT", True, None),
+        ("location", "GEOGRAPHY", True, None),
     ]
     assert "`analytics-proj`.`warehouse_ds`.INFORMATION_SCHEMA.COLUMNS" in cols_cursor.executed[0][0]
     assert cols_cursor.executed[0][1] == ["events"]
@@ -603,11 +697,17 @@ def test_bigquery_introspection_information_schema_queries() -> None:
     assert introspection.get_field_type("INT64", desc[0]) == "BigIntegerField"
     assert introspection.get_field_type("NUMERIC", desc[1]) == "DecimalField"
     assert introspection.get_field_type("JSON", desc[2]) == "JSONField"
+    assert introspection.get_field_type("ARRAY", desc[3]) == "JSONField"
+    assert introspection.get_field_type("STRUCT", desc[4]) == "JSONField"
+    assert introspection.get_field_type("GEOGRAPHY", desc[5]) == "TextField"
     assert introspection.data_types_reverse["FLOAT64"] == "FloatField"
     assert introspection.data_types_reverse["BOOL"] == "BooleanField"
     assert introspection.data_types_reverse["STRING"] == "TextField"
     assert introspection.data_types_reverse["BYTES"] == "BinaryField"
     assert introspection.data_types_reverse["TIMESTAMP"] == "DateTimeField"
+    assert introspection.data_types_reverse["ARRAY"] == "JSONField"
+    assert introspection.data_types_reverse["STRUCT"] == "JSONField"
+    assert introspection.data_types_reverse["GEOGRAPHY"] == "TextField"
 
     assert introspection.get_sequences(tables_cursor, "events") == []
 

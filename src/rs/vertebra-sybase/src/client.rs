@@ -12,9 +12,9 @@ use vertebra_db::{LeaseGuard, LeaseSlot};
 use crate::arrow_export::{ShmArrowBatchPart, SybaseArrowStreamExporter};
 use crate::codecs::{SybaseCellValue, SybaseColumnMeta, SybaseQueryResult};
 use crate::config::{SybaseClientConfig, SybaseIsolationLevel, validate_database_name};
-use crate::errors::SybaseError;
+use crate::errors::{SybaseError, is_untyped_dynamic_param_error};
 use crate::exec::SybaseStreamSummary;
-use crate::params::SybaseParam;
+use crate::params::{SybaseParam, requires_language_params};
 use crate::session::SybaseSession;
 use crate::stmt_cache::PreparedStmtCache;
 use crate::transport::{SybaseCancelHandle, SybaseCancelState};
@@ -323,6 +323,8 @@ impl SybaseClient {
 
         let result = if params.is_empty() {
             sess.execute_language(sql).await
+        } else if requires_language_params(sql) {
+            sess.execute_language_params(sql, params).await
         } else {
             match self.resolve_or_prepare_dynamic(sess, sql).await {
                 Ok((stmt_id, dealloc_after)) => {
@@ -332,12 +334,72 @@ impl SybaseClient {
                     }
                     exec_res
                 }
+                Err(err) if is_untyped_dynamic_param_error(&err) && !sess.is_broken() => {
+                    sess.execute_language_params(sql, params).await
+                }
                 Err(err) => Err(err),
             }
         };
 
         self.sync_and_cleanup_session(&mut slot).await;
         result
+    }
+
+    async fn execute_streaming_on_session<FS, FR>(
+        &self,
+        sess: &mut SybaseSession,
+        sql: &str,
+        params: &[SybaseParam],
+        mut on_schema: FS,
+        mut on_row: FR,
+    ) -> Result<SybaseStreamSummary, SybaseError>
+    where
+        FS: FnMut(&[SybaseColumnMeta]) -> Result<(), SybaseError>,
+        FR: FnMut(Vec<SybaseCellValue>) -> Result<(), SybaseError>,
+    {
+        if params.is_empty() {
+            sess.execute_language_streaming(sql, on_schema, on_row)
+                .await
+        } else if requires_language_params(sql) {
+            sess.execute_language_params_streaming(sql, params, on_schema, on_row)
+                .await
+        } else {
+            match self.resolve_or_prepare_dynamic(sess, sql).await {
+                Ok((stmt_id, dealloc_after)) => {
+                    let exec_res = sess
+                        .execute_dynamic_streaming(&stmt_id, params, &mut on_schema, &mut on_row)
+                        .await;
+                    if dealloc_after && !sess.is_broken() {
+                        let _ = sess.dealloc_dynamic(&stmt_id).await;
+                    }
+                    exec_res
+                }
+                Err(err) if is_untyped_dynamic_param_error(&err) && !sess.is_broken() => {
+                    sess.execute_language_params_streaming(sql, params, on_schema, on_row)
+                        .await
+                }
+                Err(err) => Err(err),
+            }
+        }
+    }
+
+    async fn execute_many_language_params(
+        sess: &mut SybaseSession,
+        sql: &str,
+        param_sets: &[Vec<SybaseParam>],
+        total: &mut i64,
+    ) -> Result<(), SybaseError> {
+        for params in param_sets {
+            let res = if params.is_empty() {
+                sess.execute_language(sql).await?
+            } else {
+                sess.execute_language_params(sql, params).await?
+            };
+            if res.rows_affected > 0 {
+                *total = total.saturating_add(res.rows_affected);
+            }
+        }
+        Ok(())
     }
 
     /// Execute a parameterized dynamic statement and stream rows directly into callbacks without
@@ -357,18 +419,9 @@ impl SybaseClient {
         let mut slot = self.session.lock().await;
         let sess = self.ensure_session_locked(&mut slot).await?;
 
-        let result = match self.resolve_or_prepare_dynamic(sess, sql).await {
-            Ok((stmt_id, dealloc_after)) => {
-                let exec_res = sess
-                    .execute_dynamic_streaming(&stmt_id, params, on_schema, on_row)
-                    .await;
-                if dealloc_after && !sess.is_broken() {
-                    let _ = sess.dealloc_dynamic(&stmt_id).await;
-                }
-                exec_res
-            }
-            Err(err) => Err(err),
-        };
+        let result = self
+            .execute_streaming_on_session(sess, sql, params, on_schema, on_row)
+            .await;
 
         self.sync_and_cleanup_session(&mut slot).await;
         result
@@ -390,7 +443,7 @@ impl SybaseClient {
 
         let mut total: i64 = 0;
         let result: Result<i64, SybaseError> = if param_sets[0].is_empty() {
-            let mut outcome = Ok(0);
+            let mut outcome = Ok(());
             for _ in param_sets {
                 match sess.execute_language(sql).await {
                     Ok(res) => {
@@ -404,17 +457,40 @@ impl SybaseClient {
                     }
                 }
             }
-            outcome.map(|_| total)
+            outcome.map(|()| total)
+        } else if requires_language_params(sql) {
+            Self::execute_many_language_params(sess, sql, param_sets, &mut total)
+                .await
+                .map(|()| total)
         } else {
             match self.resolve_or_prepare_dynamic(sess, sql).await {
-                Ok((stmt_id, dealloc_after)) => {
+                Ok((stmt_id, mut dealloc_after)) => {
                     let mut outcome = Ok(());
-                    for params in param_sets {
+                    for (idx, params) in param_sets.iter().enumerate() {
                         match sess.execute_dynamic(&stmt_id, params).await {
                             Ok(res) => {
                                 if res.rows_affected > 0 {
                                     total = total.saturating_add(res.rows_affected);
                                 }
+                            }
+                            Err(err)
+                                if idx == 0
+                                    && is_untyped_dynamic_param_error(&err)
+                                    && !sess.is_broken() =>
+                            {
+                                if dealloc_after && !sess.is_broken() {
+                                    let _ = sess.dealloc_dynamic(&stmt_id).await;
+                                    dealloc_after = false;
+                                }
+                                if !sess.is_broken() {
+                                    outcome = Self::execute_many_language_params(
+                                        sess, sql, param_sets, &mut total,
+                                    )
+                                    .await;
+                                } else {
+                                    outcome = Err(err);
+                                }
+                                break;
                             }
                             Err(err) => {
                                 outcome = Err(err);
@@ -426,6 +502,11 @@ impl SybaseClient {
                         let _ = sess.dealloc_dynamic(&stmt_id).await;
                     }
                     outcome.map(|()| total)
+                }
+                Err(err) if is_untyped_dynamic_param_error(&err) && !sess.is_broken() => {
+                    Self::execute_many_language_params(sess, sql, param_sets, &mut total)
+                        .await
+                        .map(|()| total)
                 }
                 Err(err) => Err(err),
             }
@@ -465,9 +546,11 @@ impl SybaseClient {
 
         let exporter: Mutex<Option<SybaseArrowStreamExporter>> = Mutex::new(None);
 
-        let exec_res = if params.is_empty() {
-            sess.execute_language_streaming(
+        let exec_res = self
+            .execute_streaming_on_session(
+                sess,
                 sql,
+                params,
                 |cols| {
                     *lock_state(&exporter) =
                         Some(SybaseArrowStreamExporter::new(cols, batch_size)?);
@@ -480,35 +563,7 @@ impl SybaseClient {
                     Ok(())
                 },
             )
-            .await
-        } else {
-            match self.resolve_or_prepare_dynamic(sess, sql).await {
-                Ok((stmt_id, dealloc_after)) => {
-                    let r = sess
-                        .execute_dynamic_streaming(
-                            &stmt_id,
-                            params,
-                            |cols| {
-                                *lock_state(&exporter) =
-                                    Some(SybaseArrowStreamExporter::new(cols, batch_size)?);
-                                Ok(())
-                            },
-                            |row| {
-                                if let Some(exp) = lock_state(&exporter).as_mut() {
-                                    exp.push_row(row)?;
-                                }
-                                Ok(())
-                            },
-                        )
-                        .await;
-                    if dealloc_after && !sess.is_broken() {
-                        let _ = sess.dealloc_dynamic(&stmt_id).await;
-                    }
-                    r
-                }
-                Err(err) => Err(err),
-            }
-        };
+            .await;
 
         self.sync_and_cleanup_session(&mut slot).await;
         let _summary = exec_res?;
@@ -551,9 +606,11 @@ impl SybaseClient {
             finished: Vec::new(),
         });
 
-        let exec_res = if params.is_empty() {
-            sess.execute_language_streaming(
+        let exec_res = self
+            .execute_streaming_on_session(
+                sess,
                 sql,
+                params,
                 |cols| {
                     let mut st = lock_state(&state);
                     st.cols = cols.to_vec();
@@ -581,52 +638,7 @@ impl SybaseClient {
                     Ok(())
                 },
             )
-            .await
-        } else {
-            match self.resolve_or_prepare_dynamic(sess, sql).await {
-                Ok((stmt_id, dealloc_after)) => {
-                    let r = sess
-                        .execute_dynamic_streaming(
-                            &stmt_id,
-                            params,
-                            |cols| {
-                                let mut st = lock_state(&state);
-                                st.cols = cols.to_vec();
-                                st.current =
-                                    Some(SybaseArrowStreamExporter::new(cols, batch_size)?);
-                                st.current_rows = 0;
-                                Ok(())
-                            },
-                            |row| {
-                                let mut st = lock_state(&state);
-                                if st.current.is_none() {
-                                    st.current =
-                                        Some(SybaseArrowStreamExporter::new(&st.cols, batch_size)?);
-                                    st.current_rows = 0;
-                                }
-                                if let Some(exp) = st.current.as_mut() {
-                                    exp.push_row(row)?;
-                                    st.current_rows += 1;
-                                }
-                                if st.current_rows >= batch_size
-                                    && let Some(exp) = st.current.take()
-                                {
-                                    let part = exp.finish()?;
-                                    st.finished.push(part);
-                                    st.current_rows = 0;
-                                }
-                                Ok(())
-                            },
-                        )
-                        .await;
-                    if dealloc_after && !sess.is_broken() {
-                        let _ = sess.dealloc_dynamic(&stmt_id).await;
-                    }
-                    r
-                }
-                Err(err) => Err(err),
-            }
-        };
+            .await;
 
         self.sync_and_cleanup_session(&mut slot).await;
         let _summary = exec_res?;
@@ -729,7 +741,9 @@ mod tests {
     };
     use crate::tds::requests::{
         TDS_DYN_DEALLOC, TDS_DYN_EXEC, TDS_DYN_PREPARE, TDS_TOKEN_DYNAMIC, TDS_TOKEN_LANGUAGE,
+        TDS_TOKEN_PARAMFMT, TDS_TOKEN_PARAMS,
     };
+    use crate::tds::rowfmt::{decode_paramfmt, decode_row};
     use crate::tds::tokens::DoneStatus;
 
     fn push_done(buf: &mut Vec<u8>, status: u16, count: i32) {
@@ -786,8 +800,31 @@ mod tests {
         reply
     }
 
-    async fn spawn_recording_peer(
+    fn push_eed(buf: &mut Vec<u8>, msgno: i32, severity: u8, sqlstate: &str, message: &str) {
+        let mut body = Vec::new();
+        body.extend_from_slice(&msgno.to_le_bytes());
+        body.push(1);
+        body.push(severity);
+        body.push(sqlstate.len() as u8);
+        body.extend_from_slice(sqlstate.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&1_u16.to_le_bytes());
+        body.extend_from_slice(&(message.len() as u16).to_le_bytes());
+        body.extend_from_slice(message.as_bytes());
+        body.push(3);
+        body.extend_from_slice(b"ASE");
+        body.push(0);
+        body.extend_from_slice(&1_u16.to_le_bytes());
+
+        buf.push(0xE5);
+        buf.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&body);
+    }
+
+    async fn spawn_routing_peer(
         rows_for_exec: Vec<i32>,
+        prepare_error: Option<(i32, &'static str)>,
+        exec_error_once: Option<(i32, &'static str)>,
     ) -> (u16, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
@@ -814,6 +851,8 @@ mod tests {
                 return;
             }
 
+            let mut remaining_exec_error = exec_error_once;
+
             while let Ok((PacketType::Normal, _, body)) = pkt
                 .read_full_message(&mut sock, DEFAULT_MAX_MESSAGE_BYTES)
                 .await
@@ -823,14 +862,41 @@ mod tests {
                 }
                 let reply = match body[0] {
                     TDS_TOKEN_LANGUAGE => {
-                        let sql = String::from_utf8_lossy(&body[6..]).into_owned();
-                        lock_state(&log_task).push(format!("LANG:{sql}"));
-                        if sql.starts_with("SELECT") {
-                            build_int_rows_reply(&[1])
+                        let lang_len =
+                            u32::from_le_bytes([body[1], body[2], body[3], body[4]]) as usize;
+                        let has_params = body[5];
+                        let sql = String::from_utf8_lossy(&body[6..5 + lang_len]).into_owned();
+                        if has_params == 1 {
+                            let rest = &body[5 + lang_len..];
+                            assert_eq!(rest[0], TDS_TOKEN_PARAMFMT);
+                            let pfmt_len = u16::from_le_bytes([rest[1], rest[2]]) as usize;
+                            let cols = decode_paramfmt(&rest[3..3 + pfmt_len], false)
+                                .expect("decode paramfmt");
+                            assert!(!cols.is_empty());
+                            assert!(cols[0].name.starts_with("@p"));
+                            let params_tok = &rest[3 + pfmt_len..];
+                            assert_eq!(params_tok[0], TDS_TOKEN_PARAMS);
+                            let mut cursor = &params_tok[1..];
+                            let _ = decode_row(&mut cursor, &cols).expect("decode params");
+                            assert!(cursor.is_empty());
+                            lock_state(&log_task).push(format!("LANG_PARAMS:{sql}"));
+                            if sql.starts_with("SELECT") {
+                                build_int_rows_reply(&rows_for_exec)
+                            } else {
+                                let mut d = Vec::new();
+                                push_done(&mut d, DoneStatus::COUNT, 1);
+                                d
+                            }
                         } else {
-                            let mut d = Vec::new();
-                            push_done(&mut d, DoneStatus::COUNT, 0);
-                            d
+                            assert_eq!(body.len(), 5 + lang_len);
+                            lock_state(&log_task).push(format!("LANG:{sql}"));
+                            if sql.starts_with("SELECT") {
+                                build_int_rows_reply(&[1])
+                            } else {
+                                let mut d = Vec::new();
+                                push_done(&mut d, DoneStatus::COUNT, 0);
+                                d
+                            }
                         }
                     }
                     TDS_TOKEN_DYNAMIC => {
@@ -841,12 +907,24 @@ mod tests {
                             TDS_DYN_PREPARE => {
                                 lock_state(&log_task).push(format!("PREPARE:{id}"));
                                 let mut d = Vec::new();
-                                push_done(&mut d, 0, 0);
+                                if let Some((msgno, msg)) = prepare_error {
+                                    push_eed(&mut d, msgno, 16, "42000", msg);
+                                    push_done(&mut d, DoneStatus::ERROR, 0);
+                                } else {
+                                    push_done(&mut d, 0, 0);
+                                }
                                 d
                             }
                             TDS_DYN_EXEC => {
                                 lock_state(&log_task).push(format!("EXEC:{id}"));
-                                build_int_rows_reply(&rows_for_exec)
+                                if let Some((msgno, msg)) = remaining_exec_error.take() {
+                                    let mut d = Vec::new();
+                                    push_eed(&mut d, msgno, 16, "42000", msg);
+                                    push_done(&mut d, DoneStatus::ERROR, 0);
+                                    d
+                                } else {
+                                    build_int_rows_reply(&rows_for_exec)
+                                }
                             }
                             TDS_DYN_DEALLOC => {
                                 lock_state(&log_task).push(format!("DEALLOC:{id}"));
@@ -877,6 +955,12 @@ mod tests {
         });
 
         (port, log, handle)
+    }
+
+    async fn spawn_recording_peer(
+        rows_for_exec: Vec<i32>,
+    ) -> (u16, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        spawn_routing_peer(rows_for_exec, None, None).await
     }
 
     fn client_cfg(port: u16, cache_cap: usize) -> SybaseClientConfig {
@@ -1026,5 +1110,209 @@ mod tests {
 
         client.close().await.expect("close");
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn execute_dynamic_streaming_empty_params_uses_plain_language() {
+        let (port, log, handle) = spawn_recording_peer(vec![1]).await;
+        let client = SybaseClient::new(client_cfg(port, 4)).expect("new");
+
+        let _ = client
+            .execute_dynamic_streaming("INSERT INTO items VALUES (1)", &[], |_| Ok(()), |_| Ok(()))
+            .await
+            .expect("empty params streaming");
+
+        client.close().await.expect("close");
+        let _ = handle.await;
+
+        let ops = lock_state(&log).clone();
+        assert!(ops.iter().any(|s| s == "LANG:INSERT INTO items VALUES (1)"));
+        assert!(!ops.iter().any(|s| s.starts_with("LANG_PARAMS:")));
+        assert!(!ops.iter().any(|s| s.starts_with("PREPARE:")));
+        assert!(!ops.iter().any(|s| s.starts_with("EXEC:")));
+    }
+
+    #[tokio::test]
+    async fn insert_routes_over_language_params_without_dynamic() {
+        let (port, log, handle) = spawn_recording_peer(vec![1]).await;
+        let client = SybaseClient::new(client_cfg(port, 4)).expect("new");
+        let sql = "INSERT INTO items (id) VALUES (?)";
+
+        let _ = client
+            .execute_statement(sql, &[SybaseParam::Int64(1)])
+            .await
+            .expect("execute_statement");
+        let affected = client
+            .execute_many(
+                sql,
+                &[vec![SybaseParam::Int64(2)], vec![SybaseParam::Int64(3)]],
+            )
+            .await
+            .expect("execute_many");
+        assert_eq!(affected, 2);
+
+        let _ = client
+            .stream_arrow_batches(sql, &[SybaseParam::Int64(4)], 2)
+            .await
+            .expect("stream_arrow_batches");
+        let _ = client
+            .stream_arrow_batch_parts(sql, &[SybaseParam::Int64(5)], 2)
+            .await
+            .expect("stream_arrow_batch_parts");
+
+        client.close().await.expect("close");
+        let _ = handle.await;
+
+        let ops: Vec<String> = lock_state(&log)
+            .iter()
+            .filter(|s| {
+                s.starts_with("LANG_PARAMS:")
+                    || s.starts_with("PREPARE:")
+                    || s.starts_with("EXEC:")
+                    || s.starts_with("DEALLOC:")
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            ops,
+            vec!["LANG_PARAMS:INSERT INTO items (id) VALUES (@p0)"; 5]
+        );
+    }
+
+    #[tokio::test]
+    async fn select_untyped_dynamic_error_falls_back_to_language_params() {
+        for (msgno, msg) in [
+            (
+                2782,
+                "The untyped variable ? is allowed only in a WHERE, SET, or VALUES clause.",
+            ),
+            (
+                11060,
+                "The datatype of a parameter marker used in the dynamic prepare statement could not be resolved.",
+            ),
+        ] {
+            let (port, log, handle) =
+                spawn_routing_peer(vec![11, 22], Some((msgno, msg)), None).await;
+            let client = SybaseClient::new(client_cfg(port, 4)).expect("new");
+
+            let res = client
+                .execute_statement("SELECT ?", &[SybaseParam::Int64(1)])
+                .await
+                .expect("execute_statement fallback");
+            assert_eq!(
+                res.rows,
+                vec![
+                    vec![SybaseCellValue::Int64(11)],
+                    vec![SybaseCellValue::Int64(22)],
+                ]
+            );
+
+            let mut streamed = Vec::new();
+            let _ = client
+                .execute_dynamic_streaming(
+                    "SELECT ?",
+                    &[SybaseParam::Int64(1)],
+                    |_| Ok(()),
+                    |row| {
+                        streamed.push(row);
+                        Ok(())
+                    },
+                )
+                .await
+                .expect("execute_dynamic_streaming fallback");
+            assert_eq!(streamed.len(), 2);
+
+            let (_name, _len, batch_rows, _region) = client
+                .stream_arrow_batches("SELECT ?", &[SybaseParam::Int64(1)], 2)
+                .await
+                .expect("stream_arrow_batches fallback");
+            assert_eq!(batch_rows, 2);
+
+            let parts = client
+                .stream_arrow_batch_parts("SELECT ?", &[SybaseParam::Int64(1)], 1)
+                .await
+                .expect("stream_arrow_batch_parts fallback");
+            assert_eq!(parts.len(), 2);
+            assert_eq!(parts[0].2, 1);
+            assert_eq!(parts[1].2, 1);
+
+            let affected = client
+                .execute_many(
+                    "SELECT ?",
+                    &[vec![SybaseParam::Int64(1)], vec![SybaseParam::Int64(2)]],
+                )
+                .await
+                .expect("execute_many fallback");
+            assert_eq!(affected, 4);
+            assert_eq!(client.statement_cache_stats().expect("stats").size, 0);
+
+            client.close().await.expect("close");
+            let _ = handle.await;
+
+            let ops: Vec<String> = lock_state(&log)
+                .iter()
+                .filter(|s| {
+                    s.starts_with("PREPARE:")
+                        || s.starts_with("EXEC:")
+                        || s.starts_with("LANG_PARAMS:")
+                })
+                .cloned()
+                .collect();
+            assert!(!ops.iter().any(|s| s.starts_with("EXEC:")));
+            assert_eq!(ops.iter().filter(|s| s.starts_with("PREPARE:")).count(), 5);
+            assert_eq!(
+                ops.iter()
+                    .filter(|s| s.as_str() == "LANG_PARAMS:SELECT @p0")
+                    .count(),
+                6
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_many_row_zero_untyped_dynamic_error_falls_back_for_full_batch() {
+        let (port, log, handle) = spawn_routing_peer(
+            vec![11, 22],
+            None,
+            Some((
+                2782,
+                "The untyped variable ? is allowed only in a WHERE, SET, or VALUES clause.",
+            )),
+        )
+        .await;
+        let client = SybaseClient::new(client_cfg(port, 0)).expect("new");
+
+        let affected = client
+            .execute_many(
+                "SELECT ?",
+                &[vec![SybaseParam::Int64(1)], vec![SybaseParam::Int64(2)]],
+            )
+            .await
+            .expect("execute_many row 0 fallback");
+        assert_eq!(affected, 4);
+
+        client.close().await.expect("close");
+        let _ = handle.await;
+
+        let ops: Vec<String> = lock_state(&log)
+            .iter()
+            .filter(|s| {
+                s.starts_with("PREPARE:")
+                    || s.starts_with("EXEC:")
+                    || s.starts_with("DEALLOC:")
+                    || s.starts_with("LANG_PARAMS:")
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            ops,
+            vec![
+                "PREPARE:vtb_d1",
+                "EXEC:vtb_d1",
+                "DEALLOC:vtb_d1",
+                "LANG_PARAMS:SELECT @p0",
+                "LANG_PARAMS:SELECT @p0",
+            ]
+        );
     }
 }

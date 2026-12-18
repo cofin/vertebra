@@ -313,6 +313,10 @@ def _normalize_sybase_aliases(merged: dict[str, Any]) -> None:
     merged.pop("timeout", None)
     merged.pop("connect_timeout", None)
 
+    raw_ca_pem = merged.get("ca_pem")
+    if isinstance(raw_ca_pem, str):
+        merged["ca_pem"] = raw_ca_pem.encode("utf-8")
+
 
 def build_connection_config(
     connection_config: Mapping[str, Any] | None = None,

@@ -8,6 +8,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Final, Protocol, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+import msgspec
+
 from tools.benchmarks.apps._data_backend import (
     AsyncDbItem,
     AsyncDbRating,
@@ -201,7 +203,7 @@ def parse_item_tags(raw_tags: object) -> list[str]:
     """Normalize a JSONB/JSON text payload or sequence of tags into ``list[str]``."""
     if raw_tags is None:
         return []
-    if isinstance(raw_tags, (bytes, bytearray, memoryview)):
+    if isinstance(raw_tags, (bytes, bytearray, memoryview, msgspec.Raw)):
         raw_tags = bytes(raw_tags).decode("utf-8")
     if isinstance(raw_tags, str):
         stripped = raw_tags.strip()
@@ -300,7 +302,9 @@ def _resolve_broker_source(
     """Resolve worker ``BrokerConfig`` or process-local native broker when ``broker_mode == 'shm_broker'``."""
     if broker_mode.strip().lower() != "shm_broker":
         return None
-    shm_name = os.environ.get("VERTEBRA_BROKER_SHM", "").strip()
+    shm_name = (
+        os.environ.get("VERTEBRA_BROKER_SHM", "").strip() or os.environ.get("VERTEBRA_BROKER_SHM_NAME", "").strip()
+    )
     shm_fd = os.environ.get("VERTEBRA_BROKER_SHM_FD", "").strip()
     if shm_name and not shm_fd:
         return _worker_broker_config(shm_name, pool_size=pool_size), None

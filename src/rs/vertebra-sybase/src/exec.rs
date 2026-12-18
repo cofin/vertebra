@@ -5,13 +5,14 @@ use tokio::io::AsyncWriteExt;
 use crate::codecs::{SybaseCellValue, SybaseColumnMeta, SybaseQueryResult};
 use crate::config::{SybaseIsolationLevel, validate_database_name};
 use crate::errors::{SybaseError, SybaseErrorKind, is_fatal_severity};
-use crate::params::SybaseParam;
+use crate::params::{SybaseParam, rewrite_qmark_to_named_params};
 use crate::session::SybaseSession;
 use crate::tds::packet::{
     PacketType, TDS_INITIAL_PACKET_SIZE, encode_attention_packet, write_tds_message,
 };
 use crate::tds::requests::{
-    encode_dynamic_dealloc, encode_dynamic_exec, encode_dynamic_prepare, encode_language_request,
+    encode_dynamic_dealloc, encode_dynamic_exec, encode_dynamic_prepare,
+    encode_language_params_request, encode_language_request,
 };
 use crate::tds::tokens::{EnvChange, TdsToken};
 
@@ -295,6 +296,58 @@ impl SybaseSession {
         self.read_reply_streaming(on_schema, on_row).await
     }
 
+    /// Execute a parameterized `TDS_LANGUAGE` batch (`@p0`, `@p1`, ...) and buffer all rows.
+    pub async fn execute_language_params(
+        &mut self,
+        sql: &str,
+        params: &[SybaseParam],
+    ) -> Result<SybaseQueryResult, SybaseError> {
+        let mut rows = Vec::new();
+        let summary = self
+            .execute_language_params_streaming(
+                sql,
+                params,
+                |_| Ok(()),
+                |row| {
+                    rows.push(row);
+                    Ok(())
+                },
+            )
+            .await?;
+        let rows_affected = if summary.rows_affected >= 0 {
+            summary.rows_affected
+        } else if !summary.columns.is_empty() {
+            rows.len() as i64
+        } else {
+            -1
+        };
+        Ok(SybaseQueryResult {
+            columns: summary.columns,
+            rows,
+            rows_affected,
+            return_status: summary.return_status,
+            warnings: summary.warnings,
+        })
+    }
+
+    /// Execute a parameterized `TDS_LANGUAGE` batch (`@p0`, `@p1`, ...) and stream rows into callbacks.
+    pub async fn execute_language_params_streaming<FS, FR>(
+        &mut self,
+        sql: &str,
+        params: &[SybaseParam],
+        on_schema: FS,
+        on_row: FR,
+    ) -> Result<SybaseStreamSummary, SybaseError>
+    where
+        FS: FnMut(&[SybaseColumnMeta]) -> Result<(), SybaseError>,
+        FR: FnMut(Vec<SybaseCellValue>) -> Result<(), SybaseError>,
+    {
+        let named_sql = rewrite_qmark_to_named_params(sql);
+        let payload = encode_language_params_request(&named_sql, params, false)?;
+        self.write_request(&payload).await?;
+        self.read_reply_streaming(on_schema, on_row).await
+    }
+
     /// Prepare a `TDS_DYNAMIC` statement under `id` for the given `?`-parameterized `sql`.
     pub async fn prepare_dynamic(&mut self, id: &str, sql: &str) -> Result<(), SybaseError> {
         let wide = sql.len() > 60_000;
@@ -426,7 +479,11 @@ mod tests {
     use super::*;
     use crate::codecs::SybaseTypeId;
     use crate::tds::packet::{DEFAULT_MAX_MESSAGE_BYTES, TdsPacketStream, write_tds_message};
-    use crate::tds::requests::{TDS_DYN_EXEC, TDS_DYN_PREPARE, TDS_TOKEN_DYNAMIC};
+    use crate::tds::requests::{
+        TDS_DYN_EXEC, TDS_DYN_PREPARE, TDS_TOKEN_DYNAMIC, TDS_TOKEN_LANGUAGE, TDS_TOKEN_PARAMFMT,
+        TDS_TOKEN_PARAMS,
+    };
+    use crate::tds::rowfmt::{decode_paramfmt, decode_row};
     use crate::tds::tokens::{DoneStatus, TokenStreamReader};
     use crate::transport::{SybaseCancelHandle, SybaseCancelState, SybaseStream};
 
@@ -759,6 +816,67 @@ mod tests {
             .await
             .expect("exec");
         assert_eq!(res.rows, vec![vec![SybaseCellValue::Int64(42)]]);
+        server.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn execute_language_params_rewrites_qmark_and_sends_named_params() {
+        let cancel = Arc::new(SybaseCancelState::new());
+        let (mut session, mut peer) =
+            connected_pair(cancel, Duration::from_secs(5), Duration::from_secs(1)).await;
+
+        let server = tokio::spawn(async move {
+            let mut pkt = TdsPacketStream::new();
+            let (pt, _, body) = pkt
+                .read_full_message(&mut peer, DEFAULT_MAX_MESSAGE_BYTES)
+                .await
+                .expect("language params request");
+            assert_eq!(pt, PacketType::Normal);
+            assert_eq!(body[0], TDS_TOKEN_LANGUAGE);
+            let lang_len = u32::from_le_bytes([body[1], body[2], body[3], body[4]]) as usize;
+            assert_eq!(body[5], 1);
+            let sql = std::str::from_utf8(&body[6..5 + lang_len]).expect("utf-8 sql");
+            assert_eq!(sql, "INSERT INTO items (id, tag) VALUES (@p0, @p1)");
+
+            let rest = &body[5 + lang_len..];
+            assert_eq!(rest[0], TDS_TOKEN_PARAMFMT);
+            let pfmt_len = u16::from_le_bytes([rest[1], rest[2]]) as usize;
+            let cols = decode_paramfmt(&rest[3..3 + pfmt_len], false).expect("decode paramfmt");
+            let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, vec!["@p0", "@p1"]);
+
+            let params_tok = &rest[3 + pfmt_len..];
+            assert_eq!(params_tok[0], TDS_TOKEN_PARAMS);
+            let mut cursor = &params_tok[1..];
+            let decoded = decode_row(&mut cursor, &cols).expect("decode params");
+            assert!(cursor.is_empty());
+            assert_eq!(
+                decoded,
+                vec![
+                    SybaseCellValue::Int64(9),
+                    SybaseCellValue::String("alpha".to_string()),
+                ]
+            );
+
+            let mut reply = Vec::new();
+            push_done(&mut reply, DoneStatus::COUNT, 1);
+            write_tds_message(&mut peer, PacketType::Reply, &reply, 4096)
+                .await
+                .expect("reply");
+        });
+
+        let res = session
+            .execute_language_params(
+                "INSERT INTO items (id, tag) VALUES (?, ?)",
+                &[
+                    SybaseParam::Int64(9),
+                    SybaseParam::String("alpha".to_string()),
+                ],
+            )
+            .await
+            .expect("execute_language_params");
+        assert_eq!(res.rows_affected, 1);
+        assert!(!session.is_broken());
         server.await.expect("server join");
     }
 

@@ -11,7 +11,7 @@ from anyio import Event, create_task_group
 
 from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
 from vertebra._sybase import AsyncSybaseClient, SyncSybaseClient
-from vertebra._vertebra import NotFoundError, OperationalError, PoolExhaustedError
+from vertebra._vertebra import InterfaceError, NotFoundError, OperationalError, PoolExhaustedError
 from vertebra.db.adapters.sybase import (
     AsyncSybaseDriver,
     AsyncSybasePipeline,
@@ -959,3 +959,137 @@ def test_native_sybase_client_allow_plaintext_login(
     """Native Sybase clients default allow_plaintext_login to False and let kwargs override DSN."""
     client = client_cls(**kwargs) if dsn is None else client_cls(dsn, **kwargs)
     assert client.allow_plaintext_login is expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sybase_driver_lazily_creates_client_on_first_use(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SyncSybaseDriver and AsyncSybaseDriver lazily create a native client before connect()."""
+    fake: Any = _FakeSyncClient() if mode == "sync" else _FakeAsyncClient()
+    factory_attr = "create_sync_rust_client" if mode == "sync" else "create_async_rust_client"
+    monkeypatch.setattr(SybaseCore, factory_attr, classmethod(lambda cls, cfg: fake))
+
+    driver = _make_driver(mode)
+    assert driver._client is None
+    cur = driver.cursor()
+    assert cur is not None
+    assert driver._client is fake
+    assert await settle(mode, driver.ping()) is True
+    await settle(mode, driver.close())
+    with pytest.raises(OperationalError, match="closed"):
+        driver.cursor()
+
+
+class _OneSlotBrokerBase:
+    """Shared single-slot lease accounting for sync and async broker test doubles."""
+
+    def __init__(self) -> None:
+        self.acquire_count = 0
+        self.release_count = 0
+        self.active = 0
+
+    def _take_slot(self) -> Any:
+        self.acquire_count += 1
+        if self.active >= 1:
+            return None
+        self.active += 1
+        broker = self
+
+        class _Grant:
+            slot_index = 0
+            generation = broker.acquire_count
+
+            def release(self) -> None:
+                broker.release(0, self.generation)
+
+        return _Grant()
+
+    def release(self, slot_index: int, generation: int) -> None:
+        _ = (slot_index, generation)
+        self.release_count += 1
+        self.active = max(0, self.active - 1)
+
+    def quarantine(self, lease: Any, /) -> None:
+        _ = lease
+
+
+class _SyncOneSlotBroker(_OneSlotBrokerBase):
+    """Single-slot synchronous broker double enforcing at most one live lease."""
+
+    def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> Any:
+        _ = (bind_key, worker_id)
+        return self._take_slot()
+
+
+class _AsyncOneSlotBroker(_OneSlotBrokerBase):
+    """Single-slot asynchronous broker double enforcing at most one live lease."""
+
+    async def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> Any:
+        _ = (bind_key, worker_id)
+        return self._take_slot()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_connect_after_lazy_open_reuses_single_broker_lease(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """connect() after lazy _ensure_open()/_ensure_open_async() does not double-acquire on a 1-slot broker."""
+    broker: _OneSlotBrokerBase = _SyncOneSlotBroker() if mode == "sync" else _AsyncOneSlotBroker()
+    fake: Any = _FakeSyncClient() if mode == "sync" else _FakeAsyncClient()
+    factory_attr = "create_sync_rust_client" if mode == "sync" else "create_async_rust_client"
+    monkeypatch.setattr(SybaseCore, factory_attr, classmethod(lambda cls, cfg: fake))
+
+    driver = _make_driver(mode, broker=broker)
+    if mode == "sync":
+        _ = driver.cursor()
+    else:
+        assert await driver.ping() is True
+    assert broker.acquire_count == 1
+    assert broker.active == 1
+
+    connected = await settle(mode, driver.connect())
+    assert connected is driver
+    assert broker.acquire_count == 1
+    assert broker.active == 1
+    assert ("connect", None) in fake.calls
+
+    await settle(mode, driver.close())
+    assert broker.release_count == 1
+    assert broker.active == 0
+
+
+@pytest.mark.anyio
+async def test_async_lazy_open_acquires_broker_lease_and_cleans_up_on_exhaustion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AsyncSybaseDriver lazy async operations acquire broker leases, clean up on exhaustion, and reject sync cursor checkout."""
+    broker = _AsyncOneSlotBroker()
+    held_lease = await broker.acquire()
+    assert held_lease is not None
+    fresh_client = _FakeAsyncClient()
+    monkeypatch.setattr(SybaseCore, "create_async_rust_client", classmethod(lambda cls, cfg: fresh_client))
+
+    driver = AsyncSybaseDriver(SybaseConfig(host="ase.local", port=5000, database="master"), broker=broker)
+    with pytest.raises(InterfaceError, match="Async broker transport"):
+        driver.cursor()
+    assert driver._client is None
+
+    with pytest.raises(PoolExhaustedError):
+        await driver.select("SELECT 1")
+    assert fresh_client.close_count == 1
+    assert driver._client is None
+
+    held_lease.release()
+    assert broker.active == 0
+    retry_client = _FakeAsyncClient()
+    monkeypatch.setattr(SybaseCore, "create_async_rust_client", classmethod(lambda cls, cfg: retry_client))
+    rows = await driver.select("SELECT id, name FROM items")
+    assert len(rows) == 2
+    assert broker.active == 1
+    await driver.close()
+    assert broker.active == 0

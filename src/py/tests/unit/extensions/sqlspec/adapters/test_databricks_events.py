@@ -319,7 +319,10 @@ async def test_databricks_litestar_store_crud_and_expiry() -> None:
     assert store.get_companion_indexes() == []
     ddl = store._table_ddl()
     assert "CREATE TABLE IF NOT EXISTS `main`.`analytics`.`kv_sessions` (" in ddl
-    assert "session_id STRING NOT NULL PRIMARY KEY, data BINARY NOT NULL, expires_at TIMESTAMP" in ddl
+    assert (
+        "session_id STRING NOT NULL, data BINARY NOT NULL, expires_at TIMESTAMP, PRIMARY KEY (session_id) NOT ENFORCED"
+        in ddl
+    )
     assert store.downgrade_drops() == [DropStatement("DROP TABLE IF EXISTS `main`.`analytics`.`kv_sessions`")]
     litestar_targets = store.get_schema_targets()
     assert len(litestar_targets) == 1

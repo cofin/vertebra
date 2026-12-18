@@ -606,6 +606,33 @@ class BigQueryCompiler(compiler.SQLCompiler):
         self.bindtemplate = "@%(name)s"
         return super().process(obj, **kwargs)
 
+    def visit_column(
+        self,
+        column: Any,
+        add_to_result_map: Any = None,
+        include_table: bool = True,
+        result_map_targets: tuple[Any, ...] = (),
+        ambiguous_table_name_map: Any = None,
+        **kwargs: Any,
+    ) -> str:
+        """Omit dataset and project schema prefixes from BigQuery column qualifiers."""
+        rendered: str = super().visit_column(
+            column,
+            add_to_result_map=add_to_result_map,
+            include_table=include_table,
+            result_map_targets=result_map_targets,
+            ambiguous_table_name_map=ambiguous_table_name_map,
+            **kwargs,
+        )
+        table = getattr(column, "table", None)
+        if table is not None and include_table and getattr(table, "named_with_column", False):
+            effective_schema = self.preparer.schema_for_object(table)
+            if effective_schema:
+                schema_prefix = self.preparer.quote_schema(effective_schema) + "."
+                if rendered.startswith(schema_prefix):
+                    return rendered[len(schema_prefix) :]
+        return rendered
+
     def bindparam_string(
         self,
         name: str,

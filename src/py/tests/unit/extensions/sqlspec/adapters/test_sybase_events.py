@@ -1,6 +1,7 @@
 """Unit tests for SAP ASE / Sybase SQLSpec events, Litestar, reconciler, and lazy exports."""
 
 import ast
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -158,6 +159,50 @@ async def test_sybase_event_queue_store_ddl_drops_schema_target_and_companion_in
     async_missing = _FakeAsyncIndexDriver([])
     await store.reconcile_companion_objects_async(async_missing)
     assert len(async_missing.scripts) == 1
+
+    assert len(store._index_name()) <= 28
+    assert f"CREATE INDEX {store._index_name()} ON [app].[custom_events]" in stmts[1]
+
+    long_session_cfg = SybaseSyncConfig(
+        "sybase://sa:test-token-placeholder@localhost:5000/app",
+        extension_config={"litestar": {"session_table": "dbo.vtb_ext_syb_sessions_long"}},
+    )
+    long_companions = SybaseLitestarStore(long_session_cfg).get_companion_indexes()
+    assert len(long_companions) == 1
+    assert len(long_companions[0].name) <= 28
+    assert f"CREATE INDEX {long_companions[0].name} ON [dbo].[vtb_ext_syb_sessions_long]" in long_companions[0].ddl
+
+
+@pytest.mark.parametrize(
+    "queue_table",
+    [
+        "dbo.my-events",
+        "dbo.my events",
+        "dbo.o'brien;events",
+        "dbo.123_events",
+        "dbo.very_long_event_queue_table_name_for_sybase_ase",
+    ],
+)
+def test_sybase_event_queue_store_index_name_sanitizes_identifiers(queue_table: str) -> None:
+    """Verify SybaseEventQueueStore._index_name yields deterministic valid ASE identifiers within 28 chars."""
+    cfg = SybaseSyncConfig("sybase://sa:test-token-placeholder@localhost:5000/app")
+    store = SybaseEventQueueStore(cfg)
+    store._table_name = queue_table
+    first = store._index_name()
+    second = store._index_name()
+    assert first == second
+    assert len(first) <= 28
+    assert re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", first) is not None
+
+
+def test_sybase_event_queue_store_index_name_avoids_sanitization_collisions() -> None:
+    """Verify distinct raw table names that sanitize identically produce distinct index names."""
+    cfg = SybaseSyncConfig("sybase://sa:test-token-placeholder@localhost:5000/app")
+    store_a = SybaseEventQueueStore(cfg)
+    store_a._table_name = "dbo.my-events"
+    store_b = SybaseEventQueueStore(cfg)
+    store_b._table_name = "dbo.my events"
+    assert store_a._index_name() != store_b._index_name()
 
 
 @pytest.mark.anyio

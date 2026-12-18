@@ -7,6 +7,7 @@ use pyo3::types::{
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use tiberius::ToSql;
 use tiberius::numeric::Numeric;
 use tiberius::xml::XmlData;
@@ -571,6 +572,158 @@ pub fn rewrite_named_mssql_placeholders(
     Ok((final_sql, ordered_params))
 }
 
+fn is_tsql_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'#' | b'@')
+}
+
+/// Inline [`MssqlParam::Null(None)`] placeholders as untyped SQL `NULL` literals and compact
+/// remaining bound parameters to contiguous `@P1, @P2, ...` indices.
+///
+/// In `sp_executesql`, declaring `NULL` as `nvarchar(4000)` triggers SQL Server Error 257 on
+/// `varbinary(max)`, `binary`, and `image` targets, while `varbinary(max)` or `sql_variant` break
+/// other column types. Emitting literal `NULL` avoids implicit conversion failures across T-SQL
+/// target types.
+pub fn inline_null_params(sql: &str, params: &[MssqlParam]) -> (String, Vec<MssqlParam>) {
+    if !params.iter().any(|p| matches!(p, MssqlParam::Null(None))) {
+        return (sql.to_string(), params.to_vec());
+    }
+
+    let mut compacted = Vec::with_capacity(params.len());
+    let mut remap: Vec<Option<usize>> = Vec::with_capacity(params.len());
+    for param in params {
+        if matches!(param, MssqlParam::Null(None)) {
+            remap.push(None);
+        } else {
+            compacted.push(param.clone());
+            remap.push(Some(compacted.len()));
+        }
+    }
+
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 16);
+    let mut i = 0;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\'' {
+            out.push('\'');
+            i += 1;
+            while i < len {
+                let c = sql[i..].chars().next().unwrap();
+                out.push(c);
+                i += c.len_utf8();
+                if c == '\'' {
+                    if i < len && bytes[i] == b'\'' {
+                        out.push('\'');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if b == b'"' {
+            out.push('"');
+            i += 1;
+            while i < len {
+                let c = sql[i..].chars().next().unwrap();
+                out.push(c);
+                i += c.len_utf8();
+                if c == '"' {
+                    if i < len && bytes[i] == b'"' {
+                        out.push('"');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if b == b'[' {
+            out.push('[');
+            i += 1;
+            while i < len {
+                let c = sql[i..].chars().next().unwrap();
+                out.push(c);
+                i += c.len_utf8();
+                if c == ']' {
+                    if i < len && bytes[i] == b']' {
+                        out.push(']');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            while i < len && bytes[i] != b'\n' {
+                let c = sql[i..].chars().next().unwrap();
+                out.push(c);
+                i += c.len_utf8();
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            out.push_str("/*");
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    out.push_str("/*");
+                    i += 2;
+                    depth += 1;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    out.push_str("*/");
+                    i += 2;
+                    depth -= 1;
+                } else {
+                    let c = sql[i..].chars().next().unwrap();
+                    out.push(c);
+                    i += c.len_utf8();
+                }
+            }
+            continue;
+        }
+        if b == b'@'
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'@')))
+            && i + 2 < len
+            && matches!(bytes[i + 1], b'P' | b'p')
+            && bytes[i + 2].is_ascii_digit()
+            && bytes[i + 2] != b'0'
+        {
+            let mut end = i + 3;
+            while end < len && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if (end == len || !is_tsql_ident_continue(bytes[end]))
+                && let Ok(idx) = sql[i + 2..end].parse::<usize>()
+                && let Some(target) = idx.checked_sub(1).and_then(|pos| remap.get(pos))
+            {
+                match target {
+                    None => out.push_str("NULL"),
+                    Some(new_idx) => {
+                        let _ = write!(out, "@P{new_idx}");
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+
+        let c = sql[i..].chars().next().unwrap();
+        out.push(c);
+        i += c.len_utf8();
+    }
+
+    (out, compacted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,5 +807,62 @@ mod tests {
             assert_eq!(od_params.len(), 1);
             assert!(matches!(od_params[0], MssqlParam::I64(1)));
         });
+    }
+
+    #[test]
+    fn inline_null_params_rewrites_nulls_and_compacts_remaining_indices() {
+        let (all_null_sql, all_null_params) = inline_null_params(
+            "INSERT INTO blobs (payload) VALUES (@P1)",
+            &[MssqlParam::null()],
+        );
+        assert_eq!(all_null_sql, "INSERT INTO blobs (payload) VALUES (NULL)");
+        assert!(all_null_params.is_empty());
+
+        let (mixed_sql, mixed_params) = inline_null_params(
+            "UPDATE blobs SET payload = @P1, note = @P2, tag = @P3 WHERE id = @P4 OR alt_id = @p4",
+            &[
+                MssqlParam::null(),
+                MssqlParam::String("ok".to_string()),
+                MssqlParam::null(),
+                MssqlParam::I64(99),
+            ],
+        );
+        assert_eq!(
+            mixed_sql,
+            "UPDATE blobs SET payload = NULL, note = @P1, tag = NULL WHERE id = @P2 OR alt_id = @P2"
+        );
+        assert_eq!(mixed_params.len(), 2);
+        assert!(matches!(&mixed_params[0], MssqlParam::String(s) if s == "ok"));
+        assert!(matches!(mixed_params[1], MssqlParam::I64(99)));
+
+        let (literal_sql, literal_params) = inline_null_params(
+            "SELECT '@P1', N'@P1', \"@P1\", [@P1], @P1, @P10, @P01, @P99 -- @P1\n/* @P1 /* @P2 */ @P1 */ ,@P2",
+            &[MssqlParam::null(), MssqlParam::I64(7)],
+        );
+        assert_eq!(
+            literal_sql,
+            "SELECT '@P1', N'@P1', \"@P1\", [@P1], NULL, @P10, @P01, @P99 -- @P1\n/* @P1 /* @P2 */ @P1 */ ,@P1"
+        );
+        assert_eq!(literal_params.len(), 1);
+        assert!(matches!(literal_params[0], MssqlParam::I64(7)));
+
+        let (some_null_sql, some_null_params) = inline_null_params(
+            "SELECT @P1, @P2",
+            &[
+                MssqlParam::Null(Some("keep".to_string())),
+                MssqlParam::null(),
+            ],
+        );
+        assert_eq!(some_null_sql, "SELECT @P1, NULL");
+        assert_eq!(some_null_params.len(), 1);
+        assert!(matches!(&some_null_params[0], MssqlParam::Null(Some(s)) if s == "keep"));
+
+        let (unchanged_sql, unchanged_params) = inline_null_params(
+            "INSERT INTO blobs (payload) VALUES (@P1)",
+            &[MssqlParam::Bytes(vec![1, 2, 3])],
+        );
+        assert_eq!(unchanged_sql, "INSERT INTO blobs (payload) VALUES (@P1)");
+        assert_eq!(unchanged_params.len(), 1);
+        assert!(matches!(&unchanged_params[0], MssqlParam::Bytes(b) if b == &[1, 2, 3]));
     }
 }

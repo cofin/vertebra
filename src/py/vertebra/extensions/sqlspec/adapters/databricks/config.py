@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
+from urllib.parse import parse_qs, urlparse
 
 from sqlspec.core import StatementConfig
 
@@ -90,6 +91,14 @@ class _DatabricksConfigMixin(_AdapterLifecycleMixin):
         "ca_pem",
         "user_agent",
     )
+    _URL_INHERITED_FIELDS: ClassVar[tuple[str, ...]] = _INHERITED_ENDPOINT_FIELDS
+    _URL_QUERY_INHERITED_KEYS: ClassVar[tuple[str, ...]] = (
+        "protocol",
+        "disposition",
+        "auth_type",
+        "cli_provider",
+        "config_profile",
+    )
     _INHERITED_ALIAS_GUARDS: ClassVar[dict[str, tuple[str, ...]]] = {
         "token": ("access_token",),
         "token_provider": ("credentials_provider",),
@@ -170,52 +179,45 @@ class _DatabricksConfigMixin(_AdapterLifecycleMixin):
             else:
                 extra_conn_updates[key] = value
 
-        has_url_override = any(
-            isinstance(extra_conn_updates.get(alias), str) and extra_conn_updates[alias].strip()
-            for alias in self._URL_ALIAS_KEYS
+        explicit_conn_keys: set[str] = set(extra_conn_updates)
+        if isinstance(override_conn, Mapping):
+            explicit_conn_keys.update(override_conn)
+        url_override_val = next(
+            (
+                extra_conn_updates[alias].strip()
+                for alias in self._URL_ALIAS_KEYS
+                if isinstance(extra_conn_updates.get(alias), str) and extra_conn_updates[alias].strip()
+            ),
+            None,
         )
-        if has_url_override:
+        base_cfg = self.driver_config
+        if url_override_val is not None:
             for alias in self._URL_ALIAS_KEYS:
                 merged_conn.pop(alias, None)
             for endpoint_key in self._ENDPOINT_KEYS:
                 if endpoint_key not in extra_conn_updates:
                     merged_conn.pop(endpoint_key, None)
-        elif any(k in self._ENDPOINT_KEYS for k in extra_conn_updates):
-            for alias in self._URL_ALIAS_KEYS:
-                merged_conn.pop(alias, None)
-            base_cfg = self.driver_config
-            if (
-                "host" not in extra_conn_updates
-                and "server_hostname" not in extra_conn_updates
-                and "host" not in merged_conn
-                and "server_hostname" not in merged_conn
-                and base_cfg.host
-            ):
-                merged_conn["host"] = base_cfg.host
-            if "warehouse_id" in extra_conn_updates and "http_path" not in extra_conn_updates:
-                merged_conn.pop("http_path", None)
-            elif "http_path" in extra_conn_updates and "warehouse_id" not in extra_conn_updates:
-                merged_conn.pop("warehouse_id", None)
-            elif (
-                "http_path" not in extra_conn_updates
-                and "warehouse_id" not in extra_conn_updates
-                and "http_path" not in merged_conn
-                and "warehouse_id" not in merged_conn
-            ):
-                if base_cfg.http_path:
-                    merged_conn["http_path"] = base_cfg.http_path
-                elif base_cfg.warehouse_id:
-                    merged_conn["warehouse_id"] = base_cfg.warehouse_id
-            for field_key in self._INHERITED_ENDPOINT_FIELDS:
+            url_supplied = self._url_supplied_fields(url_override_val)
+            for supplied_key in url_supplied:
+                if supplied_key not in explicit_conn_keys:
+                    merged_conn.pop(supplied_key, None)
+            for field_key in self._URL_INHERITED_FIELDS:
                 guarded_aliases = self._INHERITED_ALIAS_GUARDS.get(field_key, ())
                 if (
                     field_key not in merged_conn
                     and field_key not in extra_conn_updates
+                    and field_key not in url_supplied
                     and not any(alias in merged_conn or alias in extra_conn_updates for alias in guarded_aliases)
                 ):
                     base_val = getattr(base_cfg, field_key, None)
                     if base_val is not None:
                         merged_conn[field_key] = base_val
+        elif any(k in self._ENDPOINT_KEYS for k in extra_conn_updates):
+            for alias in self._URL_ALIAS_KEYS:
+                merged_conn.pop(alias, None)
+            self._inherit_endpoint_fields(merged_conn, extra_conn_updates, base_cfg)
+        elif not any(k in merged_conn for k in self._ENDPOINT_KEYS):
+            self._inherit_endpoint_fields(merged_conn, extra_conn_updates, base_cfg)
         for field_key, guarded_aliases in self._INHERITED_ALIAS_GUARDS.items():
             if field_key not in extra_conn_updates and any(alias in extra_conn_updates for alias in guarded_aliases):
                 merged_conn.pop(field_key, None)
@@ -230,6 +232,70 @@ class _DatabricksConfigMixin(_AdapterLifecycleMixin):
                 driver_features=merged_features,
             ),
         )
+
+    @classmethod
+    def _inherit_endpoint_fields(
+        cls,
+        merged_conn: dict[str, Any],
+        extra_conn_updates: Mapping[str, Any],
+        base_cfg: DatabricksConfig,
+    ) -> None:
+        """Populate unset host, path/warehouse, auth, catalog, and protocol fields from ``base_cfg``."""
+        if (
+            "host" not in extra_conn_updates
+            and "server_hostname" not in extra_conn_updates
+            and "host" not in merged_conn
+            and "server_hostname" not in merged_conn
+            and base_cfg.host
+        ):
+            merged_conn["host"] = base_cfg.host
+        if "warehouse_id" in extra_conn_updates and "http_path" not in extra_conn_updates:
+            merged_conn.pop("http_path", None)
+        elif "http_path" in extra_conn_updates and "warehouse_id" not in extra_conn_updates:
+            merged_conn.pop("warehouse_id", None)
+        elif (
+            "http_path" not in extra_conn_updates
+            and "warehouse_id" not in extra_conn_updates
+            and "http_path" not in merged_conn
+            and "warehouse_id" not in merged_conn
+        ):
+            if base_cfg.http_path:
+                merged_conn["http_path"] = base_cfg.http_path
+            elif base_cfg.warehouse_id:
+                merged_conn["warehouse_id"] = base_cfg.warehouse_id
+        for field_key in cls._INHERITED_ENDPOINT_FIELDS:
+            guarded_aliases = cls._INHERITED_ALIAS_GUARDS.get(field_key, ())
+            if (
+                field_key not in merged_conn
+                and field_key not in extra_conn_updates
+                and not any(alias in merged_conn or alias in extra_conn_updates for alias in guarded_aliases)
+            ):
+                base_val = getattr(base_cfg, field_key, None)
+                if base_val is not None:
+                    merged_conn[field_key] = base_val
+
+    @classmethod
+    def _url_supplied_fields(cls, url: str) -> set[str]:
+        """Return Databricks config fields explicitly supplied by a replica or override URL."""
+        raw_scheme, sep, rest = url.partition("://")
+        parsed = urlparse(f"{raw_scheme.replace('_', '-')}://{rest}" if sep and "_" in raw_scheme else url)
+        supplied: set[str] = set()
+        if parsed.password is not None or parsed.username is not None:
+            supplied.add("token")
+        path_parts = [seg for seg in parsed.path.split("/") if seg]
+        if path_parts:
+            supplied.add("catalog")
+        if len(path_parts) > 1:
+            supplied.add("schema")
+        query_params = parse_qs(parsed.query, keep_blank_values=False)
+        if "catalog" in query_params:
+            supplied.add("catalog")
+        if "schema" in query_params:
+            supplied.add("schema")
+        for key in cls._URL_QUERY_INHERITED_KEYS:
+            if key in query_params:
+                supplied.add(key)
+        return supplied
 
     def get_signature_namespace(self) -> dict[str, Any]:
         """Return Databricks adapter types registered in Litestar's DI signature namespace."""

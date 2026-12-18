@@ -1094,7 +1094,6 @@ class _DB2DialectMixin:
         **kw: Any,
     ) -> list["ReflectedIndex"]:
         """Reflect secondary and unique index definitions from SYSCAT.INDEXES and SYSCAT.INDEXCOLUSE."""
-        _ = kw
         schema_name = self._resolve_db2_schema(connection, schema)
         norm_table = self._denorm_ident(table_name)
         stmt = text(
@@ -1134,7 +1133,28 @@ class _DB2DialectMixin:
                 if col_order == "D":
                     sorting = entry.setdefault("column_sorting", {})
                     sorting[col_name] = ("desc",)
-        return list(grouped.values())
+        indexes = list(grouped.values())
+        if any(idx["unique"] for idx in indexes):
+            unique_constraints = self.get_unique_constraints(connection, table_name, schema=schema, **kw)
+            unique_by_name: dict[str, tuple[str | None, ...]] = {}
+            unique_by_cols: dict[tuple[str | None, ...], str] = {}
+            for uq in unique_constraints:
+                uq_name = uq["name"]
+                if uq_name is None:
+                    continue
+                uq_cols = tuple(uq["column_names"])
+                unique_by_name[uq_name] = uq_cols
+                unique_by_cols.setdefault(uq_cols, uq_name)
+            for idx in indexes:
+                if not idx["unique"]:
+                    continue
+                idx_name = idx["name"]
+                idx_cols = tuple(idx["column_names"])
+                if idx_name is not None and unique_by_name.get(idx_name) == idx_cols:
+                    idx["duplicates_constraint"] = idx_name
+                elif not idx.get("include_columns") and not idx.get("column_sorting") and idx_cols in unique_by_cols:
+                    idx["duplicates_constraint"] = unique_by_cols[idx_cols]
+        return indexes
 
     @reflection.cache
     def get_unique_constraints(

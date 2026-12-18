@@ -358,7 +358,9 @@ def test_broker_host_hook_env_and_shm_socket_cleanup(tmp_path: Path) -> None:
     assert socket_file.exists()
     assert env == {
         "VERTEBRA_BROKER_SHM": "vertebra_bench_test_shm",
+        "VERTEBRA_BROKER_SHM_NAME": "/vertebra_bench_test_shm",
         "VERTEBRA_BROKER_POOL_SIZE": "40",
+        "VERTEBRA_BROKER_MAX_OVERFLOW": "0",
         "VERTEBRA_BROKER_SOCKET": str(socket_file),
         "VERTEBRA_BROKER_SECRET": "test-token-placeholder",
     }
