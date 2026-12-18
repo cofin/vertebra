@@ -186,7 +186,7 @@ pub struct SharedGrantTable {
 
 impl SharedGrantTable {
     /// Create the region `name` sized for `max_pending` grants. Fails when it already exists.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn create(name: &str, max_pending: u32) -> Result<Self, BrokerError> {
         let slots = max_pending
             .max(1)
@@ -211,8 +211,8 @@ impl SharedGrantTable {
         })
     }
 
-    /// Shared grant regions need POSIX shared memory.
-    #[cfg(not(unix))]
+    /// Shared grant regions need Unix or Windows shared memory.
+    #[cfg(not(any(unix, windows)))]
     pub fn create(_name: &str, _max_pending: u32) -> Result<Self, BrokerError> {
         Err(BrokerError::NotFound)
     }
@@ -223,7 +223,7 @@ impl SharedGrantTable {
     }
 
     /// Attach to the region an [`SharedGrantTable::env_value`] names. Fails when it is absent.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn open(env_value: &str) -> Result<Self, BrokerError> {
         let (name, slots) = env_value
             .rsplit_once(':')
@@ -241,8 +241,8 @@ impl SharedGrantTable {
         })
     }
 
-    /// Shared grant regions need POSIX shared memory.
-    #[cfg(not(unix))]
+    /// Shared grant regions need Unix or Windows shared memory.
+    #[cfg(not(any(unix, windows)))]
     pub fn open(_env_value: &str) -> Result<Self, BrokerError> {
         Err(BrokerError::NotFound)
     }

@@ -15,7 +15,7 @@ use fnv::FnvHasher;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use vertebra_core::bridge::decode_shm_discovery_publish_payload;
 use vertebra_core::bridge::{
     DiscoveryEvent, DiscoveryUpdate, SHM_DISCOVERY_CHANNEL, ShmDiscoveryFrame,
@@ -23,9 +23,9 @@ use vertebra_core::bridge::{
 };
 use vertebra_core::broker::ShmLeaseTable;
 use vertebra_core::router::{collapse_repeated_slashes, normalize_request_path};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use vertebra_core::shm::{ShmRegion, shm_unlink_named};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use vertebra_core::transport::ring_pair::MAX_OVERFLOW_RESPONSE_SIZE;
 use vertebra_core::util::sha256_hex;
 
@@ -410,7 +410,7 @@ impl WellKnownDiscoveryCache {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn apply_shm_overflow_publish(cache: &WellKnownDiscoveryCache, shm_name: &str, total_len: usize) {
     if total_len == 0 || total_len > MAX_OVERFLOW_RESPONSE_SIZE {
         let _ = shm_unlink_named(shm_name);
@@ -422,11 +422,10 @@ fn apply_shm_overflow_publish(cache: &WellKnownDiscoveryCache, shm_name: &str, t
         );
         return;
     }
-    let open_result = ShmRegion::open_named(shm_name, total_len);
-    let _ = shm_unlink_named(shm_name);
-    let region = match open_result {
+    let region = match ShmRegion::open_named(shm_name, total_len) {
         Ok(region) => region,
         Err(err) => {
+            let _ = shm_unlink_named(shm_name);
             tracing::warn!(
                 shm_name = %shm_name,
                 total_len,
@@ -436,17 +435,28 @@ fn apply_shm_overflow_publish(cache: &WellKnownDiscoveryCache, shm_name: &str, t
             return;
         }
     };
-    // SAFETY: `region` is a one-shot overflow snapshot of at least `total_len` bytes, unlinked
-    // immediately after open, and only read immutably within this function.
-    let Some(payload) = (unsafe { region.as_slice().get(..total_len) }) else {
+    #[cfg(unix)]
+    let _ = shm_unlink_named(shm_name);
+    // SAFETY: `region` is a one-shot overflow snapshot of at least `total_len` bytes and only
+    // read immutably within this function.
+    let (short_region, update) = unsafe {
+        match region.as_slice().get(..total_len) {
+            Some(payload) => (false, decode_shm_discovery_publish_payload(payload)),
+            None => (true, None),
+        }
+    };
+    drop(region);
+    #[cfg(windows)]
+    let _ = shm_unlink_named(shm_name);
+    if short_region {
         tracing::warn!(
             shm_name = %shm_name,
             total_len,
             "SHM discovery overflow region shorter than advertised total_len"
         );
         return;
-    };
-    let Some(update) = decode_shm_discovery_publish_payload(payload) else {
+    }
+    let Some(update) = update else {
         tracing::warn!(
             shm_name = %shm_name,
             total_len,
@@ -462,12 +472,12 @@ fn apply_shm_overflow_publish(cache: &WellKnownDiscoveryCache, shm_name: &str, t
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn apply_shm_overflow_publish(_cache: &WellKnownDiscoveryCache, shm_name: &str, total_len: usize) {
     tracing::warn!(
         shm_name = %shm_name,
         total_len,
-        "SHM discovery overflow publish is only supported on Unix platforms"
+        "SHM discovery overflow publish is only supported on Unix and Windows platforms"
     );
 }
 

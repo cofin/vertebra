@@ -4,6 +4,7 @@ import importlib
 import mmap
 import os
 import struct
+import sys
 from collections.abc import Buffer, Callable
 from pathlib import Path
 from typing import Any, Final, cast
@@ -11,16 +12,23 @@ from typing import Any, Final, cast
 import pytest
 
 import vertebra._vertebra as _native
-from vertebra._vertebra import LeaseBroker, init_transport
+from vertebra._vertebra import (
+    LeaseBroker,
+    discovery_publish,
+    discovery_withdraw,
+    init_transport,
+    sse_drain_detached,
+)
 from vertebra.server.channels import pubsub_publish
 
 _SHM_PUBSUB_CHANNEL: Final[str] = "__vtb_pubsub__"
+_SHM_DISCOVERY_CHANNEL: Final[str] = "__vtb_discovery__"
 _CHAN_MAX_PAYLOAD_BYTES: Final[int] = 256
 _MAX_PUBSUB_MESSAGE_BYTES: Final[int] = 16 * 1024 * 1024
 _U16_MAX: Final[int] = 65535
 _SHM_PUBSUB_OVERFLOW_MAGIC: Final[bytes] = b"\xff\xffVPSO"
 _SHM_PUBSUB_OVERFLOW_HEADER_BYTES: Final[int] = len(_SHM_PUBSUB_OVERFLOW_MAGIC) + 4 + 2
-_POSIXSHMEM: Final = importlib.import_module("_posixshmem")
+_POSIXSHMEM: Final[Any | None] = importlib.import_module("_posixshmem") if sys.platform != "win32" else None
 
 
 def _native_pubsub_publish() -> Callable[[str, Buffer | str, str | None], int | None]:
@@ -50,13 +58,14 @@ def _decode_shm_pubsub_channel_frame(raw: bytes) -> tuple[bool, str, str | None,
     assert len(raw) == _SHM_PUBSUB_OVERFLOW_HEADER_BYTES + name_len
     name = raw[_SHM_PUBSUB_OVERFLOW_HEADER_BYTES:].decode("utf-8")
 
-    if name.startswith("/tmp/vtb-"):
+    if name.startswith("/tmp/vtb-") or sys.platform == "win32":
         path = Path(name)
         try:
             encoded = path.read_bytes()[:encoded_len]
         finally:
             path.unlink(missing_ok=True)
     else:
+        assert _POSIXSHMEM is not None
         fd = _POSIXSHMEM.shm_open(name, os.O_RDONLY, mode=0o600)
         try:
             with mmap.mmap(fd, encoded_len, prot=mmap.PROT_READ) as mapped:
@@ -228,3 +237,43 @@ def test_pubsub_publish_rejects_non_buffer_payload(monkeypatch: pytest.MonkeyPat
 
     with pytest.raises(TypeError):
         pubsub_publish("alerts", cast("Any", 12345))
+
+
+def test_init_transport_shm_missing_env_raises_runtime_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``init_transport('shm')`` attempts SHM initialization and reports missing env vars."""
+    monkeypatch.delenv("VERTEBRA_REQ_RING_FD", raising=False)
+
+    with pytest.raises(RuntimeError, match="failed to init SHM transport") as exc_info:
+        init_transport("shm")
+    assert "SHM transport is not supported on this platform" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"ok":true}',
+        bytearray(b'{"v":2}'),
+    ],
+)
+def test_shm_discovery_publish_and_sse_drain_detached_with_broker_shm_fd(
+    monkeypatch: pytest.MonkeyPatch,
+    body: Buffer,
+) -> None:
+    """Verify SHM discovery publish/withdraw and ``sse_drain_detached`` with ``LeaseBroker.shm_fd``."""
+    broker = LeaseBroker(pool_size=2, max_overflow=1, stmt_capacity=8)
+    assert broker.shm_fd is not None
+    monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "shm")
+    monkeypatch.setenv("VERTEBRA_BROKER_SHM_FD", str(broker.shm_fd))
+    monkeypatch.setenv("VERTEBRA_BROKER_SHM_SIZE", str(broker.shm_size))
+
+    assert discovery_publish("/.well-known/mcp.json", body, "application/json") is True
+    frames = broker.drain_channel(_SHM_DISCOVERY_CHANNEL)
+    assert len(frames) == 1
+    assert frames[0][0] == _SHM_DISCOVERY_CHANNEL
+
+    assert discovery_withdraw("/.well-known/mcp.json") is True
+    withdraw_frames = broker.drain_channel(_SHM_DISCOVERY_CHANNEL)
+    assert len(withdraw_frames) == 1
+    assert withdraw_frames[0][0] == _SHM_DISCOVERY_CHANNEL
+
+    assert sse_drain_detached() == []

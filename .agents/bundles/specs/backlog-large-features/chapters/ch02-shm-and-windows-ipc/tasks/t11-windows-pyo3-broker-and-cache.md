@@ -6,7 +6,7 @@ title: "Enable PyO3 BrokerAttach, LeaseBroker, StatementCache, and SharedCache o
 description: "Remove Unix-only NotImplementedError guards across broker.rs, add BrokerAttachClient.close_handle in broker.rs and _vertebra.pyi, and make shm_test_support.py and test_lease_broker.py portable across Windows."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -34,7 +34,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cdb3f5bce
 sources:
   - id: pyo3-broker
     resource: "repo:src/rs/vertebra-py/src/broker.rs::LeaseBroker"
@@ -51,6 +51,8 @@ tags:
   - pyo3
   - shm
   - issue-418
+completed_at: 2026-12-17T16:13:30Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -117,3 +119,5 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Note for `ch07` OKF limitations: `shm_test_support.py` previously hard-imported `_posixshmem` at module import time; guarding it lets `test_cache.py`, `test_lease_broker.py`, and `test_shm_broker.py` run on Windows.
+- `src/rs/vertebra-py/Cargo.toml` omits `windows-sys`, so `src/rs/vertebra-py/src/broker.rs` declares a local `#[cfg(windows)] mod win32` `#[link(name = "kernel32")] unsafe extern "system"` FFI surface (`CloseHandle`, `DuplicateHandle`, `GetCurrentProcess`, `MapViewOfFile`, `UnmapViewOfFile`, `VirtualQuery`) rather than adding a new dependency outside owned files.
+- Cross-checking `vertebra-py` for `x86_64-pc-windows-msvc` on Linux fails in transitive `ring` / `aws-lc-sys` build scripts (`lib.exe` not found), so Windows compilation and runtime execution of the `#[cfg(windows)]` branches in `broker.rs` and `shm_test_support.py` remain unverified until `ch02:t15` (`windows-latest` CI).

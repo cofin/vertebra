@@ -6,7 +6,7 @@ title: "Implement Windows named SHM mappings, ShmOwnerPage, temp-backed overflow
 description: "Add Windows CreateFileMappingW/OpenFileMappingW named SHM lifecycle, ShmOwnerPage readiness, OpenProcess liveness checks, unlink_now handle release, and TEMP file-backed overflow mappings in shm.rs and cleanup.rs."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -31,7 +31,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cdb3f5bce
 sources:
   - id: cargo-toml
     resource: "repo:src/rs/Cargo.toml"
@@ -48,6 +48,8 @@ tags:
   - rust
   - ipc
   - issue-418
+completed_at: 2026-12-17T15:54:25Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -113,3 +115,4 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Windows `SHM_NAME_MAX_LEN` stays `255` on non-macOS targets, so all `/vtb-*` and `/vtbq_*` names fit within `Local\...` object limits.
+- Cross-checked `vertebra-core` for `x86_64-pc-windows-msvc` (`--no-default-features`) with `cargo check` and `cargo clippy`; `SYNCHRONIZE` lives under `Win32::Storage::FileSystem::SYNCHRONIZE` in `windows-sys` 0.61. Runtime execution of the `#[cfg(any(unix, windows))]` Windows SHM tests and `--tests` linking (`alloca`/`ring` requiring MSVC `lib.exe`) remain unverified on this Linux host.

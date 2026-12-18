@@ -175,7 +175,7 @@ pub fn sse_drain_detached(py: Python<'_>) -> PyResult<Vec<String>> {
     drain_shm_detached(py)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn drain_shm_detached(py: Python<'_>) -> PyResult<Vec<String>> {
     let Some(table) = crate::broker::resolve_env_lease_table()? else {
         return Ok(Vec::new());
@@ -188,7 +188,7 @@ fn drain_shm_detached(py: Python<'_>) -> PyResult<Vec<String>> {
         .collect())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn drain_shm_detached(_py: Python<'_>) -> PyResult<Vec<String>> {
     Ok(Vec::new())
 }

@@ -115,10 +115,10 @@ impl Supervisor {
 
         let mut startup_failure_detected = false;
         #[cfg_attr(
-            not(unix),
+            not(any(unix, windows)),
             allow(
                 unused_mut,
-                reason = "respawned_workers is only populated in Unix supervisor paths"
+                reason = "respawned_workers is only populated on Unix and Windows supervisor paths"
             )
         )]
         let mut respawned_workers = Vec::new();
@@ -142,7 +142,7 @@ impl Supervisor {
                 {
                     if !lifecycle.circuit_breaker_tripped() {
                         info!(worker_id = lifecycle.worker_id, "respawning worker");
-                        #[cfg(unix)]
+                        #[cfg(any(unix, windows))]
                         match lifecycle.respawn() {
                             Ok(()) => {
                                 respawned_workers
@@ -300,15 +300,46 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use std::process::{Child, Command};
     use vertebra_core::transport::ring_pair::RingPairConfig;
+
+    fn spawn_exit_code(code: i32) -> Child {
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", &format!("exit {code}")])
+                .spawn()
+                .expect("spawn cmd")
+        }
+        #[cfg(unix)]
+        {
+            Command::new("sh")
+                .args(["-c", &format!("exit {code}")])
+                .spawn()
+                .expect("spawn sh")
+        }
+    }
+
+    fn spawn_sleep_child() -> Child {
+        #[cfg(windows)]
+        {
+            Command::new("ping")
+                .args(["-n", "6", "127.0.0.1"])
+                .spawn()
+                .expect("spawn ping")
+        }
+        #[cfg(unix)]
+        {
+            Command::new("sleep").arg("5").spawn().expect("spawn sleep")
+        }
+    }
 
     #[tokio::test]
     async fn supervisor_reclaims_broker_leases_on_worker_exit() {
         let mut factory = RingFactory::with_broker_config(1, RingPairConfig::default(), 2, 1, 512)
             .expect("factory");
         let pair = factory.ring_pair(0);
-        let child = Command::new("true").spawn().expect("spawn true");
+        let child = spawn_exit_code(0);
         let worker_pid = child.id();
         let lifecycle = WorkerLifecycle::new(child, pair, 0, "app:app".into(), "python".into());
         factory.add_lifecycle(lifecycle);
@@ -345,7 +376,7 @@ mod tests {
         let mut factory = RingFactory::with_broker_config(1, RingPairConfig::default(), 2, 0, 512)
             .expect("factory");
         let pair = factory.ring_pair(0);
-        let mut child = Command::new("true").spawn().expect("spawn true");
+        let mut child = spawn_exit_code(0);
         let worker_pid = child.id();
         let _ = child.wait();
         let lifecycle = WorkerLifecycle::new(child, pair, 0, "app:app".into(), "python".into());
@@ -377,10 +408,7 @@ mod tests {
         let mut factory = RingFactory::with_broker_config(2, RingPairConfig::default(), 2, 0, 512)
             .expect("factory");
 
-        let mut startup_fail_child = Command::new("sh")
-            .args(["-c", "exit 78"])
-            .spawn()
-            .expect("spawn exit 78");
+        let mut startup_fail_child = spawn_exit_code(78);
         let _ = startup_fail_child.wait();
         let lc_fail = WorkerLifecycle::new(
             startup_fail_child,
@@ -391,10 +419,7 @@ mod tests {
         );
         factory.add_lifecycle(lc_fail);
 
-        let mut transient_child = Command::new("sh")
-            .args(["-c", "exit 1"])
-            .spawn()
-            .expect("spawn exit 1");
+        let mut transient_child = spawn_exit_code(1);
         let _ = transient_child.wait();
         let lc_transient = WorkerLifecycle::new(
             transient_child,
@@ -431,10 +456,7 @@ mod tests {
     async fn supervisor_spawn_cancels_shutdown_on_startup_failure() {
         let mut factory = RingFactory::with_broker_config(1, RingPairConfig::default(), 2, 0, 512)
             .expect("factory");
-        let mut child = Command::new("sh")
-            .args(["-c", "exit 78"])
-            .spawn()
-            .expect("spawn exit 78");
+        let mut child = spawn_exit_code(78);
         let _ = child.wait();
         let lifecycle = WorkerLifecycle::new(
             child,
@@ -477,10 +499,7 @@ mod tests {
 
         let mut factory = RingFactory::with_broker_config(2, RingPairConfig::default(), 2, 0, 512)
             .expect("factory");
-        let mut exited_child = Command::new("sh")
-            .args(["-c", "exit 1"])
-            .spawn()
-            .expect("spawn exit 1");
+        let mut exited_child = spawn_exit_code(1);
         let _ = exited_child.wait();
         let lc0 = WorkerLifecycle::new(
             exited_child,
@@ -491,7 +510,7 @@ mod tests {
         );
         factory.add_lifecycle(lc0);
 
-        let running_child = Command::new("sleep").arg("5").spawn().expect("spawn sleep");
+        let running_child = spawn_sleep_child();
         let lc1 = WorkerLifecycle::new(
             running_child,
             factory.ring_pair(1),

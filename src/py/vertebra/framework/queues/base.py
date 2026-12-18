@@ -2,7 +2,6 @@
 
 import os
 import random
-import sys
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from typing import (
@@ -334,9 +333,9 @@ class CronLease(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     last_slot: str | None = None
 
 
-def _default_queue_backend_kind() -> Literal["shm", "memory"]:
-    """Return the platform default queue backend kind (memory on Windows, shm on POSIX)."""
-    return "memory" if sys.platform == "win32" else "shm"
+def _default_queue_backend_kind() -> Literal["shm"]:
+    """Return the default queue backend kind across all platforms."""
+    return "shm"
 
 
 class QueueBackendSettings(msgspec.Struct, frozen=True):

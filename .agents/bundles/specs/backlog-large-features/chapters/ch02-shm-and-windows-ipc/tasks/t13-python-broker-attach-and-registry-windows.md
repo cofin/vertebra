@@ -6,7 +6,7 @@ title: "Wire Windows SHM broker attachment and DatabaseRegistry sharing in Pytho
 description: "Update SyncBrokerTransport._attach_unix_socket to close attach handles via BrokerAttachClient.close_handle, remove the win32 fallback in DatabaseRegistry._resolve_default_broker, and enable Windows registry/broker unit tests."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cdb3f5bce
 sources:
   - id: py-broker-transport
     resource: "repo:src/py/vertebra/extensions/broker/transport.py::_BaseBrokerTransport"
@@ -42,6 +42,8 @@ tags:
   - registry
   - python
   - issue-418
+completed_at: 2026-12-17T16:15:52Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

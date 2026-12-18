@@ -120,7 +120,7 @@ pub(crate) fn shm_transport_initialized() -> bool {
 pub fn init_transport(mode: &str) -> PyResult<()> {
     match mode {
         "shm" => {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 use std::sync::Arc;
                 use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
@@ -139,7 +139,7 @@ pub fn init_transport(mode: &str) -> PyResult<()> {
 
                 Ok(())
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 Err(PyRuntimeError::new_err(
                     "SHM transport is not supported on this platform",

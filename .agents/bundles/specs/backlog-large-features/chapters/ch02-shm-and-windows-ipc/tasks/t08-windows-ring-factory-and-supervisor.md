@@ -6,7 +6,7 @@ title: "Enable Windows RingFactory worker spawning, respawn, and shutdown in ver
 description: "Remove Unix-only guards on RingFactory worker spawning, respawn, handle inheritance, and Supervisor respawn loops so multi-process Python workers run on Windows."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cdb3f5bce
 sources:
   - id: http-factory
     resource: "repo:src/rs/vertebra-http/src/workers/factory.rs::RingFactory"
@@ -42,6 +42,8 @@ tags:
   - supervisor
   - shm
   - issue-418
+completed_at: 2026-12-17T16:16:36Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -94,4 +96,5 @@ Scope boundaries:
 
 ## Notes & Discoveries
 
-- `vertebra-http` cross-check against `x86_64-pc-windows-msvc --no-default-features` validates `factory.rs` and `supervisor.rs` Windows branches directly from Linux.
+- `cargo fmt --all -- --check`, `cargo clippy -p vertebra-http --all-targets -- -D warnings`, and `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http workers` pass on Linux (`x86_64-unknown-linux-gnu`) with `LD_LIBRARY_PATH` including `libpython3.12`.
+- Cross-checking `cargo check --manifest-path src/rs/Cargo.toml -p vertebra-http --target x86_64-pc-windows-msvc --no-default-features` on this Linux host fails in `zstd-sys` and `aws-lc-sys` build scripts due to missing MSVC `lib.exe` and Windows SDK headers (`cc-rs` errors); Windows compilation and runtime execution of the `#[cfg(windows)]` branches and tests in `factory.rs` and `supervisor.rs` are verified by inspection only on Linux and await Windows CI (`ch02:t15`).

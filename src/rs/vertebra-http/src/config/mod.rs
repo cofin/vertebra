@@ -520,31 +520,8 @@ impl ServerConfig {
             }
         }
 
-        // Topology config
-        let explicit_topology = std::env::var("VERTEBRA_TOPOLOGY").ok().and_then(|v| {
-            let trimmed = v.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_lowercase())
-        });
-        if let Some(ref top) = explicit_topology
-            && let Ok(t) = top.parse::<Topology>()
-        {
-            config.topology = t;
-        }
-
-        // Worker config (must run before thread budgeting so topology is finalized)
-        if let Ok(count) = std::env::var("VERTEBRA_WORKERS")
-            && let Ok(n) = count.parse::<usize>()
-        {
-            config.workers.count = n;
-            #[cfg(all(unix, not(Py_GIL_DISABLED)))]
-            if n > 1 && explicit_topology.as_deref() != Some("embedded") {
-                config.topology = Topology::Shm;
-            }
-            #[cfg(unix)]
-            if n > 1 && config.topology == Topology::Embedded {
-                config.reuse_port = true;
-            }
-        }
+        // Topology and worker config (must run before thread budgeting so topology is finalized)
+        config.apply_topology_and_workers_env(cfg!(Py_GIL_DISABLED), |k| std::env::var(k).ok());
 
         // Thread scaling config (clamped to available_parallelism / cgroup quota for Tokio)
         let available_cpus = num_cpus();
@@ -916,6 +893,34 @@ impl ServerConfig {
             && n > 0
         {
             self.stream_queue_depth = n;
+        }
+    }
+
+    fn apply_topology_and_workers_env<F>(&mut self, free_threaded: bool, get_env: F)
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let explicit_topology = get_env("VERTEBRA_TOPOLOGY").and_then(|v| {
+            let trimmed = v.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_lowercase())
+        });
+        if let Some(ref top) = explicit_topology
+            && let Ok(t) = top.parse::<Topology>()
+        {
+            self.topology = t;
+        }
+
+        if let Some(count) = get_env("VERTEBRA_WORKERS")
+            && let Ok(n) = count.parse::<usize>()
+        {
+            self.workers.count = n;
+            if !free_threaded && n > 1 && explicit_topology.as_deref() != Some("embedded") {
+                self.topology = Topology::Shm;
+            }
+            #[cfg(unix)]
+            if n > 1 && self.topology == Topology::Embedded {
+                self.reuse_port = true;
+            }
         }
     }
 

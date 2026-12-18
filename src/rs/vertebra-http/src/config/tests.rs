@@ -752,6 +752,52 @@ fn runtime_thread_env_defaults_embedded_gil_and_honors_overrides() {
 }
 
 #[test]
+fn topology_and_workers_env_selects_shm_for_multi_worker_unless_embedded_or_free_threaded() {
+    let mut multi_worker = ServerConfig::default();
+    multi_worker.apply_topology_and_workers_env(false, |k| match k {
+        "VERTEBRA_WORKERS" => Some("2".to_string()),
+        _ => None,
+    });
+    assert_eq!(multi_worker.workers.count, 2);
+    assert_eq!(multi_worker.topology, Topology::Shm);
+    assert!(!multi_worker.reuse_port);
+
+    let mut explicit_embedded = ServerConfig::default();
+    explicit_embedded.apply_topology_and_workers_env(false, |k| match k {
+        "VERTEBRA_WORKERS" => Some("2".to_string()),
+        "VERTEBRA_TOPOLOGY" => Some("embedded".to_string()),
+        _ => None,
+    });
+    assert_eq!(explicit_embedded.workers.count, 2);
+    assert_eq!(explicit_embedded.topology, Topology::Embedded);
+    assert_eq!(explicit_embedded.reuse_port, cfg!(unix));
+
+    let mut free_threaded = ServerConfig::default();
+    free_threaded.apply_topology_and_workers_env(true, |k| match k {
+        "VERTEBRA_WORKERS" => Some("2".to_string()),
+        _ => None,
+    });
+    assert_eq!(free_threaded.workers.count, 2);
+    assert_eq!(free_threaded.topology, Topology::Embedded);
+
+    let mut explicit_shm = ServerConfig::default();
+    explicit_shm.apply_topology_and_workers_env(true, |k| match k {
+        "VERTEBRA_TOPOLOGY" => Some("shm".to_string()),
+        _ => None,
+    });
+    assert_eq!(explicit_shm.topology, Topology::Shm);
+
+    let mut explicit_shm_with_workers = ServerConfig::default();
+    explicit_shm_with_workers.apply_topology_and_workers_env(false, |k| match k {
+        "VERTEBRA_WORKERS" => Some("1".to_string()),
+        "VERTEBRA_TOPOLOGY" => Some("shm".to_string()),
+        _ => None,
+    });
+    assert_eq!(explicit_shm_with_workers.workers.count, 1);
+    assert_eq!(explicit_shm_with_workers.topology, Topology::Shm);
+}
+
+#[test]
 fn compute_batcher_shard_count_aligns_with_active_consumers() {
     assert_eq!(compute_batcher_shard_count(Topology::Embedded, 1, 1), 1);
     assert_eq!(compute_batcher_shard_count(Topology::Embedded, 1, 12), 8);

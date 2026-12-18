@@ -448,7 +448,7 @@ class _BaseBrokerTransport:
         try:
             return LeaseBroker.from_fd(raw_fd, shm_size)
         finally:
-            os.close(raw_fd)
+            BrokerAttachClient.close_handle(raw_fd)
 
     @staticmethod
     def _extract_owner_pid(name: str, exc: BaseException) -> int | None:

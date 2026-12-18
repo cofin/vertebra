@@ -7,7 +7,7 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
-#[cfg(all(feature = "python", unix))]
+#[cfg(all(feature = "python", any(unix, windows)))]
 use std::sync::PoisonError;
 #[cfg(feature = "python")]
 use std::thread::JoinHandle;
@@ -944,13 +944,13 @@ async fn run_server(
     let router = Arc::new(Router::from_table(table)?);
     info!("route table built");
 
-    #[cfg(all(feature = "python", unix))]
+    #[cfg(all(feature = "python", any(unix, windows)))]
     let mut shm_factory: Option<Arc<std::sync::Mutex<vertebra_http::workers::RingFactory>>> = None;
-    #[cfg(all(feature = "python", unix))]
+    #[cfg(all(feature = "python", any(unix, windows)))]
     let mut shm_readers: Option<
         Arc<vertebra_http::dispatcher::shm_reader::ResponseReaderRegistry>,
     > = None;
-    #[cfg(all(feature = "python", unix))]
+    #[cfg(all(feature = "python", any(unix, windows)))]
     let mut shm_supervisor: Option<tokio::task::JoinHandle<()>> = None;
     #[cfg(feature = "python")]
     let embedded_workers: Option<EmbeddedPythonWorkers>;
@@ -960,7 +960,7 @@ async fn run_server(
     #[cfg(feature = "python")]
     {
         if config.topology == Topology::Shm {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 use std::sync::Mutex;
                 use vertebra_core::transport::ring_pair::RingPairConfig;
@@ -1031,7 +1031,7 @@ async fn run_server(
                 Python::attach(|_| drop(preloaded_app));
             }
 
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 BatchBridge::init(config.thread_count.max(1))
                     .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
@@ -1127,7 +1127,7 @@ async fn run_server(
         )));
     }
 
-    #[cfg(all(feature = "python", unix))]
+    #[cfg(all(feature = "python", any(unix, windows)))]
     if let Some(shm) = state.dispatcher.shm_dispatcher() {
         let broker = Arc::downgrade(&state.pubsub_broker);
         shm.set_pubsub_sink(Arc::new(
@@ -1139,7 +1139,7 @@ async fn run_server(
         ));
     }
 
-    #[cfg(all(feature = "python", unix))]
+    #[cfg(all(feature = "python", any(unix, windows)))]
     if let Some(factory) = shm_factory.as_ref() {
         let lease_table = Arc::clone(
             factory
@@ -1159,7 +1159,7 @@ async fn run_server(
             }));
     }
 
-    #[cfg(all(feature = "python", unix))]
+    #[cfg(all(feature = "python", any(unix, windows)))]
     let pubsub_forwarder = shm_factory.as_ref().map(|factory| {
         let broker_table = Arc::clone(
             factory
@@ -1172,7 +1172,7 @@ async fn run_server(
             .spawn_shm_channel_forwarder(broker_table, server_shutdown_token.clone())
     });
 
-    #[cfg(all(feature = "python", unix))]
+    #[cfg(all(feature = "python", any(unix, windows)))]
     let discovery_forwarder = shm_factory.as_ref().map(|factory| {
         let broker_table = Arc::clone(
             factory
@@ -1213,12 +1213,12 @@ async fn run_server(
         table.unlink();
     }
 
-    #[cfg(all(feature = "python", unix))]
+    #[cfg(all(feature = "python", any(unix, windows)))]
     if let Some(handle) = pubsub_forwarder {
         let _ = handle.await;
     }
 
-    #[cfg(all(feature = "python", unix))]
+    #[cfg(all(feature = "python", any(unix, windows)))]
     if let Some(handle) = discovery_forwarder {
         let _ = handle.await;
     }
@@ -1228,17 +1228,17 @@ async fn run_server(
         pool.shutdown();
     }
 
-    #[cfg(all(feature = "python", unix))]
+    #[cfg(all(feature = "python", any(unix, windows)))]
     if let Some(handle) = shm_supervisor {
         let _ = handle.await;
     }
 
-    #[cfg(all(feature = "python", unix))]
+    #[cfg(all(feature = "python", any(unix, windows)))]
     if let Some(readers) = shm_readers {
         readers.stop_and_join_all().await;
     }
 
-    #[cfg(all(feature = "python", unix))]
+    #[cfg(all(feature = "python", any(unix, windows)))]
     if let Some(factory) = shm_factory {
         use vertebra_http::workers::RingFactory;
 
@@ -1276,6 +1276,8 @@ fn run() -> Result<(), BoxError> {
     if !is_embedded_child {
         vertebra_http::workers::cleanup_stale_shm();
     }
+    #[cfg(windows)]
+    vertebra_http::workers::cleanup_stale_shm();
     vertebra_http::workers::install_panic_cleanup_hook();
 
     let config = ServerConfig::from_env().map_err(|msg| {

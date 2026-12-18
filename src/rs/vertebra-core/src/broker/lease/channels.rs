@@ -120,7 +120,7 @@ impl ShmLeaseTable {
                     }
                     let evicted_slice = &evicted_payload[..evicted_len];
                     crate::ipc::unlink_shm_pubsub_overflow_frame(evicted_slice);
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     {
                         let evicted_ch_len = slot.channel_len.load(Ordering::Relaxed) as usize;
                         if evicted_ch_len == crate::bridge::SHM_DISCOVERY_CHANNEL.len() {

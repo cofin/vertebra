@@ -14,8 +14,41 @@ const MAX_SEGMENT_NAME_BYTES: usize = 256;
 const SLOT_EMPTY: u8 = 0;
 const SLOT_WRITING: u8 = 1;
 const SLOT_ACTIVE: u8 = 2;
-#[cfg(unix)]
 const SLOT_UNLINKING: u8 = 3;
+
+#[cfg(windows)]
+fn is_windows_temp_vtb_path(name: &str) -> bool {
+    if name.contains('\0') {
+        return false;
+    }
+    let path = std::path::Path::new(name);
+    let Some(file_name) = path.file_name().and_then(|f| f.to_str()) else {
+        return false;
+    };
+    let Some(rest) = file_name.strip_prefix("vtb-") else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains('/') || rest.contains('\\') {
+        return false;
+    }
+    path.parent()
+        .is_some_and(|parent| parent == std::env::temp_dir().as_path())
+}
+
+fn is_valid_owned_name(name: &str) -> bool {
+    let raw = name.as_bytes();
+    if raw.is_empty() || raw.len() >= MAX_SEGMENT_NAME_BYTES || raw.contains(&0) {
+        return false;
+    }
+    if raw.starts_with(b"/") {
+        return true;
+    }
+    #[cfg(windows)]
+    if name.starts_with(r"Local\") || is_windows_temp_vtb_path(name) {
+        return true;
+    }
+    false
+}
 
 struct OwnedSegmentSlot {
     state: AtomicU8,
@@ -67,16 +100,12 @@ pub fn tracked_segment_count() -> usize {
     fixed.saturating_add(OVERFLOW_COUNT.load(Ordering::Acquire))
 }
 
-/// Register a named POSIX shared-memory segment owned by this process for cleanup on panic or signal.
+/// Register a named shared-memory segment or overflow backing owned by this process for cleanup.
 pub fn register_owned(name: &str) {
-    let raw = name.as_bytes();
-    if raw.is_empty()
-        || !raw.starts_with(b"/")
-        || raw.len() >= MAX_SEGMENT_NAME_BYTES
-        || raw.contains(&0)
-    {
+    if !is_valid_owned_name(name) {
         return;
     }
+    let raw = name.as_bytes();
 
     let limit = MAX_TRACKED_SEGMENTS.load(Ordering::Acquire);
     let mut non_empty_fixed = 0usize;
@@ -170,10 +199,10 @@ pub fn register_owned(name: &str) {
 
 /// Remove a previously registered owned shared-memory segment from process cleanup.
 pub fn unregister_owned(name: &str) {
-    let raw = name.as_bytes();
-    if raw.is_empty() || raw.len() >= MAX_SEGMENT_NAME_BYTES {
+    if !is_valid_owned_name(name) {
         return;
     }
+    let raw = name.as_bytes();
 
     for slot in &OWNED_SEGMENTS {
         if slot
@@ -239,7 +268,13 @@ pub fn cleanup_overflow() {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    for name in entries {
+        if is_windows_temp_vtb_path(&name) {
+            let _ = std::fs::remove_file(&name);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = entries;
 }
 
@@ -280,6 +315,38 @@ pub fn cleanup_all() {
                             let _ = libc::shm_unlink(ptr);
                         }
                     }
+                }
+                slot.len.store(0, Ordering::Relaxed);
+                slot.state.store(SLOT_EMPTY, Ordering::Release);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        for slot in &OWNED_SEGMENTS {
+            if slot
+                .state
+                .compare_exchange(
+                    SLOT_ACTIVE,
+                    SLOT_UNLINKING,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                let cur_len =
+                    (slot.len.load(Ordering::Relaxed) as usize).min(MAX_SEGMENT_NAME_BYTES - 1);
+                let mut local = [0u8; MAX_SEGMENT_NAME_BYTES];
+                // SAFETY: `SLOT_UNLINKING` prevents writers from modifying `slot.bytes`.
+                unsafe {
+                    let src = core::slice::from_raw_parts(slot.bytes.get().cast::<u8>(), cur_len);
+                    local[..cur_len].copy_from_slice(src);
+                }
+                if cur_len > 0
+                    && let Ok(path_str) = core::str::from_utf8(&local[..cur_len])
+                    && is_windows_temp_vtb_path(path_str)
+                {
+                    let _ = std::fs::remove_file(path_str);
                 }
                 slot.len.store(0, Ordering::Relaxed);
                 slot.state.store(SLOT_EMPTY, Ordering::Release);

@@ -1,7 +1,7 @@
 //! PyO3 bindings for shared-memory connection broker and statement cache.
 
 use std::collections::BTreeMap;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::Mutex;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
@@ -56,84 +56,181 @@ pub fn stable_hash64(data: &Bound<'_, PyAny>) -> PyResult<u64> {
     ))
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+mod win32 {
+    pub type HANDLE = *mut core::ffi::c_void;
+    pub type BOOL = i32;
+    pub type DWORD = u32;
+    pub type SIZE_T = usize;
+
+    pub const FALSE: BOOL = 0;
+    pub const DUPLICATE_SAME_ACCESS: DWORD = 0x0000_0002;
+    pub const FILE_MAP_READ: DWORD = 0x0004;
+    pub const ERROR_INVALID_HANDLE: i32 = 6;
+
+    #[repr(C)]
+    #[allow(
+        non_snake_case,
+        non_camel_case_types,
+        reason = "Win32 MEMORY_BASIC_INFORMATION ABI layout"
+    )]
+    pub struct MEMORY_BASIC_INFORMATION {
+        pub BaseAddress: *mut core::ffi::c_void,
+        pub AllocationBase: *mut core::ffi::c_void,
+        pub AllocationProtect: DWORD,
+        #[cfg(target_pointer_width = "64")]
+        pub PartitionId: u16,
+        pub RegionSize: SIZE_T,
+        pub State: DWORD,
+        pub Protect: DWORD,
+        pub Type: DWORD,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn CloseHandle(hObject: HANDLE) -> BOOL;
+        pub fn DuplicateHandle(
+            hSourceProcessHandle: HANDLE,
+            hSourceHandle: HANDLE,
+            hTargetProcessHandle: HANDLE,
+            lpTargetHandle: *mut HANDLE,
+            dwDesiredAccess: DWORD,
+            bInheritHandle: BOOL,
+            dwOptions: DWORD,
+        ) -> BOOL;
+        pub fn GetCurrentProcess() -> HANDLE;
+        pub fn MapViewOfFile(
+            hFileMappingObject: HANDLE,
+            dwDesiredAccess: DWORD,
+            dwFileOffsetHigh: DWORD,
+            dwFileOffsetLow: DWORD,
+            dwNumberOfBytesToMap: SIZE_T,
+        ) -> *mut core::ffi::c_void;
+        pub fn UnmapViewOfFile(lpBaseAddress: *const core::ffi::c_void) -> BOOL;
+        pub fn VirtualQuery(
+            lpAddress: *const core::ffi::c_void,
+            lpBuffer: *mut MEMORY_BASIC_INFORMATION,
+            dwLength: SIZE_T,
+        ) -> SIZE_T;
+    }
+}
+
+#[cfg(any(unix, windows))]
 struct CachedShmPubSubTable {
-    fd: i32,
+    fd: isize,
     size: usize,
+    #[cfg(unix)]
     dev: u64,
+    #[cfg(unix)]
     ino: u64,
     region_id: u64,
     table: Arc<ShmLeaseTable>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 static SHM_PUBSUB_TABLE_CACHE: Mutex<Option<CachedShmPubSubTable>> = Mutex::new(None);
 
 /// Resolve the lease table named by `VERTEBRA_BROKER_SHM_FD` and `VERTEBRA_BROKER_SHM_SIZE`.
 ///
-/// The cached mapping is reused while the descriptor still names the same region. The cache
-/// entry holds a duplicate descriptor, so a non-zero `(st_dev, st_ino)` pair stays unique to that
-/// region for as long as the entry lives. Darwin reports `0, 0` for every POSIX shared-memory
-/// descriptor, so there the region identity is the `region_id` in the lease header, read through
-/// a header-sized read-only mapping.
-#[cfg(unix)]
+/// The cached mapping is reused while the descriptor or handle still names the same region. On
+/// Unix, the cache entry holds a duplicate descriptor so a non-zero `(st_dev, st_ino)` pair stays
+/// unique to that region for as long as the entry lives, while Darwin falls back to the
+/// `region_id` in the lease header. On Windows, cache identity uses `(handle, size, region_id)`
+/// from a read-only header view.
+#[cfg(any(unix, windows))]
 pub(crate) fn resolve_env_lease_table() -> PyResult<Option<Arc<ShmLeaseTable>>> {
     let fd_val = match std::env::var("VERTEBRA_BROKER_SHM_FD") {
         Ok(v) => v,
         Err(_) => return Ok(None),
     };
-    let fd: i32 = fd_val
-        .parse()
-        .map_err(|e: std::num::ParseIntError| PyValueError::new_err(e.to_string()))?;
     let size: usize = match std::env::var("VERTEBRA_BROKER_SHM_SIZE") {
         Ok(v) => v
             .parse()
             .map_err(|e: std::num::ParseIntError| PyValueError::new_err(e.to_string()))?,
         Err(_) => 0,
     };
-    // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize before `fstat`.
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `stat` points to initialized stack memory for `fstat`.
-    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
-        return Err(pyo3::exceptions::PyOSError::new_err(
-            std::io::Error::last_os_error().to_string(),
-        ));
-    }
-    let dev = stat.st_dev as u64;
-    let ino = stat.st_ino as u64;
-    let region_id = if ino == 0 {
-        peek_lease_region_id(fd)
-    } else {
-        0
-    };
+    #[cfg(unix)]
     {
-        let guard = SHM_PUBSUB_TABLE_CACHE
+        let fd: i32 = fd_val
+            .parse()
+            .map_err(|e: std::num::ParseIntError| PyValueError::new_err(e.to_string()))?;
+        let fd_key = fd as isize;
+        // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize before `fstat`.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `stat` points to initialized stack memory for `fstat`.
+        if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+            return Err(pyo3::exceptions::PyOSError::new_err(
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
+        let dev = stat.st_dev as u64;
+        let ino = stat.st_ino as u64;
+        let region_id = if ino == 0 {
+            peek_lease_region_id(fd_key)
+        } else {
+            0
+        };
+        {
+            let guard = SHM_PUBSUB_TABLE_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref cached) = *guard
+                && cached.fd == fd_key
+                && cached.size == size
+                && cached.dev == dev
+                && cached.ino == ino
+                && (ino != 0 || (region_id != 0 && cached.region_id == region_id))
+            {
+                return Ok(Some(Arc::clone(&cached.table)));
+            }
+        }
+        let broker = LeaseBroker::from_fd(fd_key, size)?;
+        let table = broker.table();
+        let mut guard = SHM_PUBSUB_TABLE_CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(ref cached) = *guard
-            && cached.fd == fd
-            && cached.size == size
-            && cached.dev == dev
-            && cached.ino == ino
-            && (ino != 0 || (region_id != 0 && cached.region_id == region_id))
-        {
-            return Ok(Some(Arc::clone(&cached.table)));
-        }
+        *guard = Some(CachedShmPubSubTable {
+            fd: fd_key,
+            size,
+            dev,
+            ino,
+            region_id: table.region_id(),
+            table: Arc::clone(&table),
+        });
+        Ok(Some(table))
     }
-    let broker = LeaseBroker::from_fd(fd, size)?;
-    let table = broker.table();
-    let mut guard = SHM_PUBSUB_TABLE_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *guard = Some(CachedShmPubSubTable {
-        fd,
-        size,
-        dev,
-        ino,
-        region_id: table.region_id(),
-        table: Arc::clone(&table),
-    });
-    Ok(Some(table))
+    #[cfg(windows)]
+    {
+        let handle: isize = fd_val
+            .parse()
+            .map_err(|e: std::num::ParseIntError| PyValueError::new_err(e.to_string()))?;
+        let region_id = peek_lease_region_id(handle);
+        {
+            let guard = SHM_PUBSUB_TABLE_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref cached) = *guard
+                && cached.fd == handle
+                && cached.size == size
+                && region_id != 0
+                && cached.region_id == region_id
+            {
+                return Ok(Some(Arc::clone(&cached.table)));
+            }
+        }
+        let broker = LeaseBroker::from_fd(handle, size)?;
+        let table = broker.table();
+        let mut guard = SHM_PUBSUB_TABLE_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(CachedShmPubSubTable {
+            fd: handle,
+            size,
+            region_id: table.region_id(),
+            table: Arc::clone(&table),
+        });
+        Ok(Some(table))
+    }
 }
 
 /// Read the `region_id` of the lease header that `fd` maps, or `0` when the header is not a broker header.
@@ -141,12 +238,15 @@ pub(crate) fn resolve_env_lease_table() -> PyResult<Option<Arc<ShmLeaseTable>>> 
 /// An object shorter than the header returns `0` without mapping it, because reading a
 /// mapped page past the end of the object raises `SIGBUS`.
 #[cfg(unix)]
-fn peek_lease_region_id(fd: i32) -> u64 {
+fn peek_lease_region_id(fd: isize) -> u64 {
+    let Ok(raw_fd) = std::os::fd::RawFd::try_from(fd) else {
+        return 0;
+    };
     let header_len = std::mem::size_of::<vertebra_core::broker::ShmLeaseHeader>();
     // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize before `fstat`.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `stat` points to initialized stack memory for `fstat`.
-    if unsafe { libc::fstat(fd, &mut stat) } != 0
+    if unsafe { libc::fstat(raw_fd, &mut stat) } != 0
         || u64::try_from(stat.st_size).map_or(true, |len| len < header_len as u64)
     {
         return 0;
@@ -158,7 +258,7 @@ fn peek_lease_region_id(fd: i32) -> u64 {
             header_len,
             libc::PROT_READ,
             libc::MAP_SHARED,
-            fd,
+            raw_fd,
             0,
         )
     };
@@ -182,6 +282,54 @@ fn peek_lease_region_id(fd: i32) -> u64 {
     } else {
         0
     }
+}
+
+/// Read the `region_id` of the lease header that `handle` maps, or `0` when invalid or too small.
+#[cfg(windows)]
+fn peek_lease_region_id(handle: isize) -> u64 {
+    if handle <= 0 {
+        return 0;
+    }
+    let header_len = std::mem::size_of::<vertebra_core::broker::ShmLeaseHeader>();
+    // SAFETY: `handle` is a positive caller-supplied Windows file-mapping handle; `MapViewOfFile`
+    // returns null on invalid handles.
+    let ptr =
+        unsafe { win32::MapViewOfFile(handle as win32::HANDLE, win32::FILE_MAP_READ, 0, 0, 0) };
+    if ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: `MEMORY_BASIC_INFORMATION` is POD valid when zero-initialized.
+    let mut info: win32::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `ptr` is a live mapped view address.
+    let queried = unsafe {
+        win32::VirtualQuery(
+            ptr,
+            &mut info,
+            std::mem::size_of::<win32::MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    let result = if queried != 0 && info.RegionSize >= header_len {
+        let header = ptr.cast::<vertebra_core::broker::ShmLeaseHeader>();
+        // SAFETY: `ptr` is a page-aligned mapping of at least `header_len` readable bytes.
+        let (magic, region_id) = unsafe {
+            (
+                std::ptr::addr_of!((*header).magic).read_volatile(),
+                std::ptr::addr_of!((*header).region_id).read_volatile(),
+            )
+        };
+        if magic == vertebra_core::broker::BROKER_MAGIC {
+            region_id
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    // SAFETY: `ptr` was mapped above by `MapViewOfFile` and is unmapped once.
+    unsafe {
+        let _ = win32::UnmapViewOfFile(ptr);
+    }
+    result
 }
 
 /// Encode a worker publication for `PUBSUB_STREAM_ID`, refusing one the ingress reader would drop.
@@ -260,7 +408,7 @@ fn pubsub_publish_bytes(
     }
 
     if is_shm || std::env::var_os("VERTEBRA_BROKER_SHM_FD").is_some() {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(table) = resolve_env_lease_table()? {
             let frame = vertebra_core::ipc::encode_shm_pubsub_channel_frame(
                 topic,
@@ -567,19 +715,48 @@ impl BrokerAttachServer {
         py: Python<'_>,
         socket_path: &str,
         secret: &Bound<'_, PyAny>,
-        shm_fd: i32,
+        shm_fd: isize,
         shm_size: usize,
     ) -> PyResult<Self> {
         let secret_bytes = extract_secret_bytes(secret)?;
         let path_owned = socket_path.to_string();
+        #[cfg(unix)]
+        let raw_fd = std::os::fd::RawFd::try_from(shm_fd).map_err(|_| {
+            pyo3::exceptions::PyOSError::new_err(
+                std::io::Error::from_raw_os_error(libc::EBADF).to_string(),
+            )
+        })?;
+        #[cfg(windows)]
+        if shm_fd <= 0 {
+            return Err(pyo3::exceptions::PyOSError::new_err(
+                std::io::Error::from_raw_os_error(win32::ERROR_INVALID_HANDLE).to_string(),
+            ));
+        }
         let bound = py
             .detach(|| {
-                vertebra_core::broker_attach::BrokerAttachServer::bind(
-                    &path_owned,
-                    &secret_bytes,
-                    shm_fd,
-                    shm_size,
-                )
+                #[cfg(unix)]
+                {
+                    vertebra_core::broker_attach::BrokerAttachServer::bind(
+                        &path_owned,
+                        &secret_bytes,
+                        raw_fd,
+                        shm_size,
+                    )
+                }
+                #[cfg(windows)]
+                {
+                    vertebra_core::broker_attach::BrokerAttachServer::bind(
+                        &path_owned,
+                        &secret_bytes,
+                        shm_fd as std::os::windows::io::RawHandle,
+                        shm_size,
+                    )
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    let _ = (path_owned, secret_bytes, shm_fd, shm_size);
+                    Err(vertebra_core::broker_attach::AttachError::UnsupportedPlatform)
+                }
             })
             .map_err(|err| attach_err_to_py(py, err))?;
         Ok(Self {
@@ -681,7 +858,7 @@ impl BrokerAttachClient {
         socket_path: &str,
         secret: &Bound<'_, PyAny>,
         timeout_ms: u64,
-    ) -> PyResult<(i32, usize)> {
+    ) -> PyResult<(isize, usize)> {
         let secret_bytes = extract_secret_bytes(secret)?;
         let path_owned = socket_path.to_string();
         let dur = Duration::from_millis(timeout_ms);
@@ -695,13 +872,63 @@ impl BrokerAttachClient {
         match result {
             Ok((owned_fd, shm_size)) => {
                 #[cfg(unix)]
+                let raw_fd = vertebra_core::broker_attach::BrokerAttachClient::into_raw_fd(owned_fd)
+                    as isize;
+                #[cfg(windows)]
                 let raw_fd =
-                    vertebra_core::broker_attach::BrokerAttachClient::into_raw_fd(owned_fd);
-                #[cfg(not(unix))]
-                let raw_fd = owned_fd;
+                    vertebra_core::broker_attach::BrokerAttachClient::into_raw_handle(owned_fd)
+                        as isize;
+                #[cfg(not(any(unix, windows)))]
+                let raw_fd = owned_fd as isize;
                 Ok((raw_fd, shm_size))
             }
             Err(err) => Err(attach_err_to_py(py, err)),
+        }
+    }
+
+    #[staticmethod]
+    pub fn close_handle(handle: isize) -> PyResult<()> {
+        #[cfg(unix)]
+        {
+            let Ok(fd) = std::os::fd::RawFd::try_from(handle) else {
+                return Err(pyo3::exceptions::PyOSError::new_err(
+                    std::io::Error::from_raw_os_error(libc::EBADF).to_string(),
+                ));
+            };
+            if fd <= 2 {
+                return Err(pyo3::exceptions::PyOSError::new_err(
+                    std::io::Error::from_raw_os_error(libc::EBADF).to_string(),
+                ));
+            }
+            // SAFETY: `fd` is a caller-supplied non-stdio file descriptor (`fd > 2`) closed once.
+            if unsafe { libc::close(fd) } != 0 {
+                return Err(pyo3::exceptions::PyOSError::new_err(
+                    std::io::Error::last_os_error().to_string(),
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            if handle <= 0 {
+                return Err(pyo3::exceptions::PyOSError::new_err(
+                    std::io::Error::from_raw_os_error(win32::ERROR_INVALID_HANDLE).to_string(),
+                ));
+            }
+            // SAFETY: `handle` is a positive caller-supplied Windows handle closed once.
+            if unsafe { win32::CloseHandle(handle as win32::HANDLE) } == 0 {
+                return Err(pyo3::exceptions::PyOSError::new_err(
+                    std::io::Error::last_os_error().to_string(),
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = handle;
+            Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                "close_handle requires Unix or Windows",
+            ))
         }
     }
 }
@@ -770,7 +997,7 @@ impl LeaseBroker {
         max_partitions: u32,
         max_tracked_segments: Option<usize>,
     ) -> PyResult<Self> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             ShmLeaseTable::validate_capacities_with_partitions(
                 pool_size,
@@ -797,7 +1024,7 @@ impl LeaseBroker {
                 table: Arc::new(table),
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (
                 py,
@@ -809,7 +1036,7 @@ impl LeaseBroker {
                 max_tracked_segments,
             );
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "named SHM regions only supported on Unix",
+                "named SHM regions only supported on Unix and Windows",
             ))
         }
     }
@@ -824,7 +1051,7 @@ impl LeaseBroker {
         stmt_capacity: Option<u32>,
         max_partitions: Option<u32>,
     ) -> PyResult<Self> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             if let Some(parts) = max_partitions
                 && (parts == 0 || parts > MAX_CONFIGURABLE_PARTITIONS)
@@ -847,7 +1074,7 @@ impl LeaseBroker {
                 table: Arc::new(table),
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (
                 py,
@@ -858,7 +1085,7 @@ impl LeaseBroker {
                 max_partitions,
             );
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "named SHM regions only supported on Unix",
+                "named SHM regions only supported on Unix and Windows",
             ))
         }
     }
@@ -874,7 +1101,7 @@ impl LeaseBroker {
         max_partitions: u32,
         max_tracked_segments: Option<usize>,
     ) -> PyResult<(Self, bool)> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             ShmLeaseTable::validate_capacities_with_partitions(
                 pool_size,
@@ -903,7 +1130,7 @@ impl LeaseBroker {
                 created,
             ))
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (
                 py,
@@ -915,22 +1142,14 @@ impl LeaseBroker {
                 max_tracked_segments,
             );
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "named SHM regions only supported on Unix",
+                "named SHM regions only supported on Unix and Windows",
             ))
         }
     }
 
     #[staticmethod]
     pub fn probe_owner_pid(name: &str) -> Option<u32> {
-        #[cfg(unix)]
-        {
-            vertebra_core::shm::probe_owner_pid(name)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = name;
-            None
-        }
+        vertebra_core::shm::probe_owner_pid(name)
     }
 
     pub fn unlink(&self) -> bool {
@@ -944,11 +1163,16 @@ impl LeaseBroker {
 
     #[staticmethod]
     #[pyo3(signature = (fd, size=0))]
-    pub fn from_fd(fd: i32, size: usize) -> PyResult<Self> {
+    pub fn from_fd(fd: isize, size: usize) -> PyResult<Self> {
         #[cfg(unix)]
         {
+            let Ok(raw_fd) = std::os::fd::RawFd::try_from(fd) else {
+                return Err(pyo3::exceptions::PyOSError::new_err(
+                    std::io::Error::from_raw_os_error(libc::EBADF).to_string(),
+                ));
+            };
             // SAFETY: `libc::dup` accepts a raw integer descriptor and returns `-1` with `errno` if invalid.
-            let dup_fd = unsafe { libc::dup(fd) };
+            let dup_fd = unsafe { libc::dup(raw_fd) };
             if dup_fd < 0 {
                 return Err(pyo3::exceptions::PyOSError::new_err(
                     std::io::Error::last_os_error().to_string(),
@@ -971,31 +1195,119 @@ impl LeaseBroker {
                 }
                 stat.st_size as usize
             };
-            let region = ShmRegion::from_fd(dup_fd, effective_size)
-                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+            let region = match ShmRegion::from_fd(dup_fd, effective_size) {
+                Ok(region) => region,
+                Err(e) => {
+                    // SAFETY: `dup_fd` is an owned descriptor that `ShmRegion::from_fd` failed to map.
+                    unsafe {
+                        libc::close(dup_fd);
+                    }
+                    return Err(pyo3::exceptions::PyRuntimeError::new_err(e.to_string()));
+                }
+            };
             let table = ShmLeaseTable::attach_region(region).map_err(broker_err_to_py)?;
             Ok(Self {
                 table: Arc::new(table),
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            if fd <= 0 {
+                return Err(pyo3::exceptions::PyOSError::new_err(
+                    std::io::Error::from_raw_os_error(win32::ERROR_INVALID_HANDLE).to_string(),
+                ));
+            }
+            let mut dup_handle: win32::HANDLE = std::ptr::null_mut();
+            // SAFETY: `fd` is a positive caller-supplied Windows handle duplicated into the current process.
+            let dup_ok = unsafe {
+                let cur_proc = win32::GetCurrentProcess();
+                win32::DuplicateHandle(
+                    cur_proc,
+                    fd as win32::HANDLE,
+                    cur_proc,
+                    &mut dup_handle,
+                    0,
+                    win32::FALSE,
+                    win32::DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if dup_ok == 0 || dup_handle.is_null() {
+                return Err(pyo3::exceptions::PyOSError::new_err(
+                    std::io::Error::last_os_error().to_string(),
+                ));
+            }
+            let effective_size = if size > 0 {
+                size
+            } else {
+                // SAFETY: `dup_handle` is a valid duplicated file-mapping handle; map read-only to query size.
+                let view =
+                    unsafe { win32::MapViewOfFile(dup_handle, win32::FILE_MAP_READ, 0, 0, 0) };
+                if view.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    // SAFETY: `dup_handle` was created by `DuplicateHandle` and is not transferred.
+                    unsafe {
+                        let _ = win32::CloseHandle(dup_handle);
+                    }
+                    return Err(pyo3::exceptions::PyOSError::new_err(err.to_string()));
+                }
+                // SAFETY: `MEMORY_BASIC_INFORMATION` is POD valid when zero-initialized.
+                let mut info: win32::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                // SAFETY: `view` is a live mapped view address.
+                let queried = unsafe {
+                    win32::VirtualQuery(
+                        view,
+                        &mut info,
+                        std::mem::size_of::<win32::MEMORY_BASIC_INFORMATION>(),
+                    )
+                };
+                // SAFETY: `view` was mapped above and is unmapped once.
+                unsafe {
+                    let _ = win32::UnmapViewOfFile(view);
+                }
+                if queried == 0 || info.RegionSize == 0 {
+                    // SAFETY: `dup_handle` was created by `DuplicateHandle` and is not transferred.
+                    unsafe {
+                        let _ = win32::CloseHandle(dup_handle);
+                    }
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "unable to determine SHM region size from handle",
+                    ));
+                }
+                info.RegionSize
+            };
+            let region = match ShmRegion::from_fd(dup_handle, effective_size) {
+                Ok(region) => region,
+                Err(e) => {
+                    // SAFETY: `dup_handle` is an owned handle that `ShmRegion::from_fd` failed to map.
+                    unsafe {
+                        let _ = win32::CloseHandle(dup_handle);
+                    }
+                    return Err(pyo3::exceptions::PyRuntimeError::new_err(e.to_string()));
+                }
+            };
+            let table = ShmLeaseTable::attach_region(region).map_err(broker_err_to_py)?;
+            Ok(Self {
+                table: Arc::new(table),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (fd, size);
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "from_fd only supported on Unix",
+                "from_fd only supported on Unix and Windows",
             ))
         }
     }
 
     #[staticmethod]
     pub fn from_env() -> PyResult<Option<Self>> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let fd_val = match std::env::var("VERTEBRA_BROKER_SHM_FD") {
                 Ok(v) => v,
                 Err(_) => return Ok(None),
             };
-            let fd: i32 = fd_val.parse().map_err(|e: std::num::ParseIntError| {
+            let fd: isize = fd_val.parse().map_err(|e: std::num::ParseIntError| {
                 pyo3::exceptions::PyValueError::new_err(e.to_string())
             })?;
             let size: usize = match std::env::var("VERTEBRA_BROKER_SHM_SIZE") {
@@ -1006,7 +1318,7 @@ impl LeaseBroker {
             };
             Self::from_fd(fd, size).map(Some)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             Ok(None)
         }
@@ -1329,12 +1641,16 @@ impl LeaseBroker {
     }
 
     #[getter]
-    pub fn shm_fd(&self) -> Option<i32> {
+    pub fn shm_fd(&self) -> Option<isize> {
         #[cfg(unix)]
         {
-            self.table.region_handle()
+            self.table.region_handle().map(|fd| fd as isize)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.table.region_handle().map(|handle| handle as isize)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             None
         }
@@ -1420,7 +1736,7 @@ impl StatementCache {
     #[pyo3(signature = (name, capacity=512))]
     pub fn create_named(py: Python<'_>, name: &str, capacity: u32) -> PyResult<Self> {
         let req_size = ShmStatementCache::required_size(capacity);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let region = py
                 .detach(|| ShmRegion::create_named(name, req_size))
@@ -1445,11 +1761,11 @@ impl StatementCache {
                 cache: Arc::new(cache),
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (py, name, capacity, req_size);
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "named SHM regions only supported on Unix",
+                "named SHM regions only supported on Unix and Windows",
             ))
         }
     }
@@ -1458,7 +1774,7 @@ impl StatementCache {
     #[pyo3(signature = (name, capacity=512))]
     pub fn open_named(py: Python<'_>, name: &str, capacity: u32) -> PyResult<Self> {
         let req_size = ShmStatementCache::required_size(capacity);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let region = py
                 .detach(|| ShmRegion::open_named(name, req_size))
@@ -1485,11 +1801,11 @@ impl StatementCache {
                 cache: Arc::new(cache),
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (py, name, capacity, req_size);
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "named SHM regions only supported on Unix",
+                "named SHM regions only supported on Unix and Windows",
             ))
         }
     }
@@ -1501,7 +1817,7 @@ impl StatementCache {
         name: &str,
         capacity: u32,
     ) -> PyResult<(Self, bool)> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let (cache, created) = py
                 .detach(|| ShmStatementCache::open_or_create_named(name, capacity))
@@ -1513,11 +1829,11 @@ impl StatementCache {
                 created,
             ))
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (py, name, capacity);
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "named SHM regions only supported on Unix",
+                "named SHM regions only supported on Unix and Windows",
             ))
         }
     }
@@ -1647,7 +1963,7 @@ impl SharedCache {
         max_value_bytes: usize,
         arena_bytes: usize,
     ) -> PyResult<Self> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let (cache, _created) = py
                 .detach(|| {
@@ -1664,7 +1980,7 @@ impl SharedCache {
                 cache: Arc::new(cache),
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (
                 py,
@@ -1675,7 +1991,7 @@ impl SharedCache {
                 arena_bytes,
             );
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "SharedCache requires POSIX shared memory",
+                "SharedCache requires Unix or Windows shared memory",
             ))
         }
     }
@@ -2020,7 +2336,7 @@ mod tests {
         assert!(fd >= 0, "{}", std::io::Error::last_os_error());
         // SAFETY: `name` names the object created above.
         unsafe { libc::shm_unlink(name.as_ptr()) };
-        assert_eq!(peek_lease_region_id(fd), 0);
+        assert_eq!(peek_lease_region_id(fd as isize), 0);
         // SAFETY: `fd` is the descriptor opened above and is closed once.
         unsafe { libc::close(fd) };
 
@@ -2033,6 +2349,6 @@ mod tests {
             .open(&path)
             .unwrap();
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(peek_lease_region_id(empty.as_raw_fd()), 0);
+        assert_eq!(peek_lease_region_id(empty.as_raw_fd() as isize), 0);
     }
 }

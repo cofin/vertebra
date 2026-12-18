@@ -7,6 +7,10 @@ on:
         description: Run macOS Rust workspace tests
         type: boolean
         default: true
+      run_windows:
+        description: Run Windows cross-process SHM Rust and Python tests
+        type: boolean
+        default: true
       run_db_matrix:
         description: Run full multi-version database conformance matrix (PG 14-18, MySQL/MariaDB/MSSQL/Db2/Sybase/Oracle)
         type: boolean
@@ -33,6 +37,7 @@ jobs:
     outputs:
       should_run: ${{ steps.check.outputs.should_run }}
       run_macos: ${{ steps.check.outputs.run_macos }}
+      run_windows: ${{ steps.check.outputs.run_windows }}
       run_db_matrix: ${{ steps.check.outputs.run_db_matrix }}
       python_matrix: ${{ steps.check.outputs.python_matrix }}
     steps:
@@ -41,18 +46,22 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           HAS_FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           HAS_MACOS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'macos') }}
+          HAS_WINDOWS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'windows') }}
           IN_MACOS: ${{ inputs.run_macos }}
+          IN_WINDOWS: ${{ inputs.run_windows }}
           IN_DB: ${{ inputs.run_db_matrix }}
           IN_FT: ${{ inputs.run_freethreaded }}
         run: |
           should_run="false"
           run_macos="false"
+          run_windows="false"
           run_db_matrix="false"
           python_matrix='["3.12","3.13","3.14","3.14t","3.15","3.15t"]'
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             should_run="true"
             run_macos="${IN_MACOS:-true}"
+            run_windows="${IN_WINDOWS:-true}"
             run_db_matrix="${IN_DB:-true}"
             if [ "${IN_FT:-true}" != "true" ]; then
               python_matrix='["3.12","3.14","3.14t"]'
@@ -60,10 +69,12 @@ jobs:
           elif [ "$HAS_FULL_LABEL" = "true" ]; then
             should_run="true"
             run_macos="true"
+            run_windows="true"
             run_db_matrix="true"
-          elif [ "$HAS_MACOS_LABEL" = "true" ]; then
+          elif [ "$HAS_MACOS_LABEL" = "true" ] || [ "$HAS_WINDOWS_LABEL" = "true" ]; then
             should_run="true"
-            run_macos="true"
+            run_macos="$HAS_MACOS_LABEL"
+            run_windows="$HAS_WINDOWS_LABEL"
             run_db_matrix="false"
             python_matrix='[]'
           fi
@@ -71,6 +82,7 @@ jobs:
           {
             echo "should_run=${should_run}"
             echo "run_macos=${run_macos}"
+            echo "run_windows=${run_windows}"
             echo "run_db_matrix=${run_db_matrix}"
             echo "python_matrix=${python_matrix}"
           } >> "$GITHUB_OUTPUT"
@@ -268,6 +280,75 @@ jobs:
           PY_LIBDIR="$("$PY_BIN" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           PY_SITE="$("$GITHUB_WORKSPACE/.venv/bin/python" -c 'import os, site; print(os.pathsep.join(site.getsitepackages()))')"
           PYTHONPATH="$GITHUB_WORKSPACE/src/py:$PY_SITE" PYTHONHOME="$PY_PREFIX" DYLD_FALLBACK_LIBRARY_PATH="$PY_LIBDIR" PYO3_PYTHON="$PY_BIN" cargo test --workspace --features tls,http3,compression,gcp
+
+  test-windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    needs: [gate]
+    if: needs.gate.outputs.should_run == 'true' && needs.gate.outputs.run_windows == 'true'
+    defaults:
+      run:
+        shell: bash
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-rust-build
+        with:
+          shared-key: "vertebra-windows"
+          enable-fast-linker: "false"
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: ${{ github.ref == 'refs/heads/main' }}
+          sccache-backend: ${{ vars.SCCACHE_BACKEND }}
+          sccache-bucket: ${{ vars.SCCACHE_BUCKET }}
+          sccache-endpoint: ${{ vars.SCCACHE_ENDPOINT }}
+          sccache-region: ${{ vars.SCCACHE_REGION || 'auto' }}
+      - uses: $/.github/actions/setup-python-env
+        with:
+          python-version: "3.12"
+          enable-cache: false
+          save-cache: false
+      - name: Restore Python 3.12 environment
+        id: py-venv
+        uses: actions/cache@v6
+        with:
+          path: .venv
+          key: venv-ci-${{ runner.os }}-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+      - name: Install Python test and build dependencies
+        if: steps.py-venv.outputs.cache-hit != 'true'
+        run: uv sync --frozen --no-install-local --group dev
+      - name: Build vertebra-core and vertebra-server
+        run: |
+          PY_BIN="$(uv run --no-sync python -c 'import sys; print(sys.executable)' | tr -d '\r')"
+          export PYO3_PYTHON="$PY_BIN"
+          uv run --no-sync maturin develop --uv
+          cargo build --manifest-path src/rs/Cargo.toml -p vertebra-http --bin vertebra-server --features python,tls,compression
+      - name: Run Windows Rust SHM and HTTP tests
+        run: |
+          PY_BIN="$(uv run --no-sync python -c 'import sys; print(sys.executable)' | tr -d '\r')"
+          PY_PREFIX="$("$PY_BIN" -c 'import sys; print(sys.base_prefix)' | tr -d '\r')"
+          PY_SITE="$("$PY_BIN" -c 'import os, site; print(os.pathsep.join(site.getsitepackages()))' | tr -d '\r')"
+          PY_BASE_UNIX="$(cygpath -u "$PY_PREFIX")"
+          WORKSPACE_WIN="$(cygpath -w "$GITHUB_WORKSPACE")"
+          export PATH="${PY_BASE_UNIX}:${PATH}"
+          export PYTHONPATH="${WORKSPACE_WIN}\\src\\py;${PY_SITE}"
+          export PYTHONHOME="$PY_PREFIX"
+          export PYO3_PYTHON="$PY_BIN"
+          cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core -p vertebra-http --features tls,compression
+          cargo test --manifest-path src/rs/Cargo.toml -p vertebra-py --lib
+      - name: Run Windows Python cross-process SHM and broker tests
+        run: |
+          uv run --no-sync pytest src/py/tests/unit/cache/test_cache.py -k "shm" -q --tb=short
+          uv run --no-sync pytest src/py/tests/unit/extensions/broker/test_lease_broker.py -k "not async_driver_releases_async_broker_transport_lease_without_warnings and not multi_url_pool" -q --tb=short
+          uv run --no-sync pytest src/py/tests/unit/extensions/broker/test_shm_broker.py -k "not broker_engine_discovery and not engine_capsules and not duckdb_broker_capsule" -q --tb=short
+          uv run --no-sync pytest src/py/tests/unit/db/test_registry.py -k "test_first_process_creates_a_named_segment_and_exports_its_name or test_spawned_process_draws_on_the_parent_segment or test_named_segment_in_the_environment_is_attached or test_size_variables_bound_a_created_segment" -q --tb=short
+          uv run --no-sync pytest src/py/tests/unit/framework/test_queue_backends_and_channels.py -k "shared_queue or default_kind_by_platform" -q --tb=short
+          uv run --no-sync pytest src/py/tests/unit/cli/test_cli_commands.py -k "windows_auto_topology" -q --tb=short
+          uv run --no-sync pytest src/py/tests/unit/server/test_pubsub_bridge.py -q --tb=short
+          uv run --no-sync pytest src/py/tests/integration/server/test_vertebra_server.py -k "shm_multi_worker" -q --tb=short
 
   postgres-conformance-full:
     runs-on: ubuntu-latest

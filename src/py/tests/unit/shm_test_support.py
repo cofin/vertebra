@@ -1,17 +1,95 @@
-"""Portable POSIX shared-memory helpers for unit tests.
+"""Portable shared-memory helpers for unit tests.
 
-Linux exposes POSIX shared memory under ``/dev/shm`` while macOS keeps it in a kernel namespace
-with a 31-byte name limit (``PSHMNAMLEN``), so tests probe segments through ``shm_open`` and keep
-generated names short.
+Linux exposes POSIX shared memory under ``/dev/shm``, macOS keeps it in a kernel namespace
+with a 31-byte name limit (``PSHMNAMLEN``), and Windows exposes named section objects under
+``Local\\...``.
 """
 
+import atexit
+import contextlib
+import ctypes
 import importlib
 import mmap
 import os
+import sys
 import uuid
-from typing import Final
+from typing import Any, Final
 
-_POSIXSHMEM: Final = importlib.import_module("_posixshmem")
+_POSIXSHMEM: Final[Any | None] = importlib.import_module("_posixshmem") if sys.platform != "win32" else None
+_WIN32_FILE_MAP_READ: Final = 0x0004
+_WIN32_HELD_SECTIONS: dict[str, mmap.mmap] = {}
+
+
+def _release_win32_held_sections() -> None:
+    while _WIN32_HELD_SECTIONS:
+        _, mapped = _WIN32_HELD_SECTIONS.popitem()
+        with contextlib.suppress(OSError, ValueError):
+            mapped.close()
+
+
+atexit.register(_release_win32_held_sections)
+
+
+class _MemoryBasicInformation(ctypes.Structure):
+    """Win32 ``MEMORY_BASIC_INFORMATION`` layout for querying mapped section sizes."""
+
+    _fields_ = (
+        [
+            ("BaseAddress", ctypes.c_void_p),
+            ("AllocationBase", ctypes.c_void_p),
+            ("AllocationProtect", ctypes.c_uint32),
+            ("PartitionId", ctypes.c_uint16),
+            ("RegionSize", ctypes.c_size_t),
+            ("State", ctypes.c_uint32),
+            ("Protect", ctypes.c_uint32),
+            ("Type", ctypes.c_uint32),
+        ]
+        if ctypes.sizeof(ctypes.c_void_p) == 8
+        else [
+            ("BaseAddress", ctypes.c_void_p),
+            ("AllocationBase", ctypes.c_void_p),
+            ("AllocationProtect", ctypes.c_uint32),
+            ("RegionSize", ctypes.c_size_t),
+            ("State", ctypes.c_uint32),
+            ("Protect", ctypes.c_uint32),
+            ("Type", ctypes.c_uint32),
+        ]
+    )
+
+
+def _posix_shmem() -> Any:
+    if _POSIXSHMEM is None:
+        msg = "_posixshmem is unavailable on win32"
+        raise RuntimeError(msg)
+    return _POSIXSHMEM
+
+
+def _win32_tagname(name: str) -> str:
+    return f"Local\\{name.lstrip('/')}"
+
+
+def _win32_kernel32() -> Any:
+    if sys.platform == "win32":
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenFileMappingW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+        kernel32.OpenFileMappingW.restype = ctypes.c_void_p
+        kernel32.MapViewOfFile.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_size_t,
+        ]
+        kernel32.MapViewOfFile.restype = ctypes.c_void_p
+        kernel32.VirtualQuery.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        kernel32.VirtualQuery.restype = ctypes.c_size_t
+        kernel32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+        kernel32.UnmapViewOfFile.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        return kernel32
+    msg = "kernel32 is only available on win32"
+    raise RuntimeError(msg)
 
 
 def unique_shm_name(tag: str) -> str:
@@ -34,16 +112,25 @@ def unique_shm_name(tag: str) -> str:
 
 
 def shm_exists(name: str) -> bool:
-    """Return whether a POSIX shared-memory segment is currently linked under ``name``.
+    """Return whether a shared-memory segment is currently linked under ``name``.
 
     Args:
-        name: Segment name with or without the leading ``/``.
+        name: Segment name with or without the leading ``/``, or a Windows temp path.
 
     Returns:
-        ``True`` when ``shm_open`` can attach to the segment.
+        ``True`` when the segment can be opened for reading.
     """
+    if sys.platform == "win32":
+        if os.sep in name or ":" in name:
+            return os.path.exists(name)
+        kernel32 = _win32_kernel32()
+        handle = kernel32.OpenFileMappingW(_WIN32_FILE_MAP_READ, False, _win32_tagname(name))
+        if not handle:
+            return False
+        kernel32.CloseHandle(handle)
+        return True
     try:
-        fd = _POSIXSHMEM.shm_open(f"/{name.lstrip('/')}", os.O_RDONLY, mode=0o600)
+        fd = _posix_shmem().shm_open(f"/{name.lstrip('/')}", os.O_RDONLY, mode=0o600)
     except FileNotFoundError:
         return False
     os.close(fd)
@@ -51,15 +138,39 @@ def shm_exists(name: str) -> bool:
 
 
 def read_shm_bytes(name: str) -> bytes:
-    """Return the full mapped contents of a POSIX shared-memory segment.
+    """Return the full mapped contents of a shared-memory segment.
 
     Args:
-        name: Segment name with or without the leading ``/``.
+        name: Segment name with or without the leading ``/``, or a Windows temp path.
 
     Returns:
         The segment bytes, including any page-size padding the platform applies.
     """
-    fd = _POSIXSHMEM.shm_open(f"/{name.lstrip('/')}", os.O_RDONLY, mode=0o600)
+    if sys.platform == "win32":
+        if os.sep in name or ":" in name:
+            with open(name, "rb") as fh:
+                return fh.read()
+        kernel32 = _win32_kernel32()
+        tagname = _win32_tagname(name)
+        handle = kernel32.OpenFileMappingW(_WIN32_FILE_MAP_READ, False, tagname)
+        if not handle:
+            raise FileNotFoundError(name)
+        try:
+            view = kernel32.MapViewOfFile(handle, _WIN32_FILE_MAP_READ, 0, 0, 0)
+            if not view:
+                msg = f"failed to map Windows shared-memory segment {tagname!r}"
+                raise OSError(msg)
+            try:
+                mbi = _MemoryBasicInformation()
+                if kernel32.VirtualQuery(view, ctypes.byref(mbi), ctypes.sizeof(mbi)) == 0:
+                    msg = f"failed to query Windows shared-memory segment {tagname!r}"
+                    raise OSError(msg)
+                return ctypes.string_at(view, mbi.RegionSize)
+            finally:
+                kernel32.UnmapViewOfFile(view)
+        finally:
+            kernel32.CloseHandle(handle)
+    fd = _posix_shmem().shm_open(f"/{name.lstrip('/')}", os.O_RDONLY, mode=0o600)
     try:
         size = os.fstat(fd).st_size
         with mmap.mmap(fd, size, prot=mmap.PROT_READ) as mapped:
@@ -69,16 +180,49 @@ def read_shm_bytes(name: str) -> bytes:
 
 
 def write_shm_bytes(name: str, data: bytes) -> None:
-    """Create or replace a POSIX shared-memory segment holding ``data``.
+    """Create or replace a shared-memory segment holding ``data``.
 
     Args:
         name: Segment name with or without the leading ``/``.
         data: Non-empty payload copied into the segment.
     """
-    fd = _POSIXSHMEM.shm_open(f"/{name.lstrip('/')}", os.O_CREAT | os.O_RDWR, mode=0o600)
+    if sys.platform == "win32":
+        if not data:
+            msg = "shared-memory payload must be non-empty"
+            raise ValueError(msg)
+        tagname = _win32_tagname(name)
+        prior = _WIN32_HELD_SECTIONS.pop(tagname, None)
+        if prior is not None:
+            with contextlib.suppress(OSError, ValueError):
+                prior.close()
+        mapped = mmap.mmap(-1, len(data), tagname=tagname)
+        try:
+            mapped[:] = data
+        except BaseException:
+            mapped.close()
+            raise
+        _WIN32_HELD_SECTIONS[tagname] = mapped
+        return
+    fd = _posix_shmem().shm_open(f"/{name.lstrip('/')}", os.O_CREAT | os.O_RDWR, mode=0o600)
     try:
         os.ftruncate(fd, len(data))
         with mmap.mmap(fd, len(data)) as mapped:
             mapped[:] = data
     finally:
         os.close(fd)
+
+
+def unlink_shm(name: str) -> None:
+    """Unlink a shared-memory segment or close any Windows mapping held by ``write_shm_bytes``.
+
+    Args:
+        name: Segment name with or without the leading ``/``.
+    """
+    if sys.platform == "win32":
+        held = _WIN32_HELD_SECTIONS.pop(_win32_tagname(name), None)
+        if held is not None:
+            with contextlib.suppress(OSError, ValueError):
+                held.close()
+        return
+    with contextlib.suppress(FileNotFoundError):
+        _posix_shmem().shm_unlink(f"/{name.lstrip('/')}")

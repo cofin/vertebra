@@ -1,13 +1,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::map_shm_error;
 use super::{
     BrokerError, CLOCK_REF_BIT, MAX_STATEMENT_CAPACITY, checked_aligned_section, stable_hash64,
 };
 use crate::shm::ShmRegion;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::shm::{NamedAttach, ShmError};
 
 const STMT_SLOT_PAYLOAD_BYTES: usize = 224;
@@ -156,7 +156,7 @@ impl ShmStatementCache {
         })
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn open_or_create_named(name: &str, capacity: u32) -> Result<(Self, bool), BrokerError> {
         let base = capacity.max(4);
         if base > MAX_STATEMENT_CAPACITY {
@@ -200,12 +200,12 @@ impl ShmStatementCache {
         self._region.as_ref().and_then(|r| r.owner_pid())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn unlink(&self) -> bool {
         self._region.as_ref().is_some_and(|r| r.unlink_now())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn unlink(&self) -> bool {
         false
     }

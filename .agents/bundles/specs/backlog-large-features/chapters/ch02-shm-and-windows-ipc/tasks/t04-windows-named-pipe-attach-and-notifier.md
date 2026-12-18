@@ -6,7 +6,7 @@ title: "Implement Windows Named Pipe BrokerAttach and inheritable Win32 Event No
 description: "Implement current-user-SID Named Pipe BrokerAttachServer and BrokerAttachClient with DuplicateHandle in broker_attach.rs, back Windows Notifier with inheritable CreateEventW handles in notify.rs, and add Windows handle inheritance in process.rs."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cdb3f5bce
 sources:
   - id: core-attach
     resource: "repo:src/rs/vertebra-core/src/broker_attach.rs::BrokerAttachServer"
@@ -48,6 +48,8 @@ tags:
   - broker
   - ipc
   - issue-418
+completed_at: 2026-12-17T16:03:16Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -116,3 +118,6 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Server-side `DuplicateHandle` over `GetNamedPipeClientProcessId` transfers both anonymous pagefile-backed mappings and named mappings without exposing segment names over the wire.
+- Cross-check caveat: `cargo check --manifest-path src/rs/Cargo.toml -p vertebra-core --target x86_64-pc-windows-msvc --no-default-features` (`--lib`) and `cargo clippy --lib --target x86_64-pc-windows-msvc` pass on Linux, whereas `--tests` on `x86_64-pc-windows-msvc` fails in `dev-dependencies` (`alloca`/`aws-lc-sys` require MSVC `lib.exe`), so the `#[cfg(all(test, windows))]` unit tests in `broker_attach.rs` and `notify.rs` remain unverified at runtime on a Windows host.
+- `src/rs/vertebra-py/src/broker.rs` was left untouched (outside `ch02:t04` scope); its `#[cfg(not(unix))]` `BrokerAttachServer::bind` / `BrokerAttachClient::attach` wrapper currently assumes `(i32, usize)` rather than Windows `RawHandle`/`OwnedHandle`.
+- `UV_CACHE_DIR=/tmp/uv-cache make lint` passed TS (`biome`, `tsc`), Python (`ruff`, `mypy`, `pyright`), and Rust (`fmt`, workspace `clippy`), and `make review-check` passed, while `stubtest` exited `1` with 22 pre-existing mismatches in stale `.venv` native DB extensions (`_bigquery`, `_mssql`, `_duckdb`, `_oracle`, `_postgres`, `_sqlite`); `mypy.stubtest vertebra._vertebra` passed (`1 module`).

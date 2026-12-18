@@ -6,7 +6,7 @@ title: "Add Python SharedCache and SyncCacheStore/AsyncCacheStore tests for TTL-
 description: "Rebuild _vertebra and add Python tests verifying TTL-first and CLOCK-aware arena eviction order and eviction counter accuracy across SharedCache, SyncCacheStore, and AsyncCacheStore."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -23,7 +23,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cdb3f5bce
 sources:
   - id: test-cache
     resource: "repo:src/py/tests/unit/cache/test_cache.py"
@@ -37,6 +37,8 @@ tags:
   - eviction
   - python
   - issue-419
+completed_at: 2026-12-17T15:56:41Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

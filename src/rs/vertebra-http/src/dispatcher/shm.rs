@@ -697,7 +697,7 @@ impl ShmDispatcher {
                 });
 
                 let is_fnf = (req_flags & flags::FIRE_AND_FORGET) != 0;
-                #[cfg(not(unix))]
+                #[cfg(not(any(unix, windows)))]
                 if batch_snapshot_serialized_size(1, req_slab_bytes) > max_payload {
                     if !is_fnf {
                         scratch.rejected_replies.push(reply);
@@ -853,7 +853,7 @@ impl ShmDispatcher {
                 flags: sub_flags,
             };
 
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             if writer.serialized_size() > max_payload {
                 match writer.write_overflow_envelope() {
                     Ok((overflow_name, envelope)) => {
@@ -1430,7 +1430,7 @@ mod tests {
         assert_eq!(rx_b.try_recv().unwrap().body.as_ref(), b"b");
         assert_eq!(shm.in_flight(), 0);
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let big_body = Bytes::from(vec![b'z'; rp.request_ring.payload_capacity() + 2048]);
             let (mut r_big, mut rx_big) = make_pending("/overflow");

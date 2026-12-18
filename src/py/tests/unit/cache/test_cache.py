@@ -4,6 +4,7 @@ import inspect
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -623,6 +624,194 @@ async def test_shm_url_query_params_kwarg_overrides_and_cross_attach() -> None:
             inline_creator.close()
             await ovr_store.aclose()
             qp_store.close()
+
+
+class _ShmTargetHandle:
+    """Uniform async-callable adapter over ``SharedCache``, ``SyncCacheStore``, and ``AsyncCacheStore``."""
+
+    def __init__(self, target: str, segment: str) -> None:
+        self._target = target
+        self._raw: SharedCache | None = None
+        self._sync: SyncCacheStore | None = None
+        self._async: AsyncCacheStore | None = None
+        if target == "shared_cache":
+            self._raw = SharedCache(
+                segment,
+                capacity_bytes=65_536,
+                max_entries=32,
+                max_value_bytes=8192,
+                arena_bytes=16_384,
+            )
+        elif target == "sync":
+            self._sync = SyncCacheStore(f"shm://{segment}?max_value_bytes=8192&arena_bytes=16384&capacity=32")
+        elif target == "async":
+            self._async = AsyncCacheStore(f"shm://{segment}?max_value_bytes=8192&arena_bytes=16384&capacity=32")
+        else:
+            msg = f"Unknown SHM test target: {target!r}"
+            raise AssertionError(msg)
+
+    async def set(self, key: str, value: bytes, *, ttl: float | None = None) -> None:
+        if self._raw is not None:
+            assert self._raw.set(key, value, ttl=ttl) is True
+        elif self._sync is not None:
+            self._sync.set(key, value, ttl=ttl)
+        else:
+            assert self._async is not None
+            await self._async.set(key, value, ttl=ttl)
+
+    async def get(self, key: str) -> bytes | None:
+        if self._raw is not None:
+            return self._raw.get(key)
+        if self._sync is not None:
+            return self._sync.get(key)
+        assert self._async is not None
+        return await self._async.get(key)
+
+    async def has(self, key: str) -> bool:
+        if self._raw is not None:
+            return bool(self._raw.has_key(key))
+        if self._sync is not None:
+            return self._sync.has(key)
+        assert self._async is not None
+        return await self._async.has(key)
+
+    async def stats(self) -> Any:
+        if self._raw is not None:
+            return self._raw.stats()
+        if self._sync is not None:
+            return self._sync.stats()
+        assert self._async is not None
+        return await self._async.stats()
+
+    async def aclose(self) -> None:
+        if self._raw is not None:
+            self._raw.close()
+        elif self._sync is not None:
+            self._sync.close()
+        elif self._async is not None:
+            await self._async.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("target", ["shared_cache", "sync", "async"])
+@pytest.mark.parametrize("keep_ttl", [None, 60.0])
+async def test_shm_arena_reclaims_expired_entries_before_evicting_live_entries(
+    target: str,
+    keep_ttl: float | None,
+) -> None:
+    """Arena wraparound reclaims expired large payloads before evicting live entries and keeps evictions at zero."""
+    with _shm_segment("vtb-shm-ttl-reclaim") as seg:
+        handle = _ShmTargetHandle(target, seg)
+        try:
+            keep_payload = b"K" * 4096
+            await handle.set("keep", keep_payload, ttl=keep_ttl)
+            await handle.set("exp-1", b"1" * 4096, ttl=0.05)
+            await handle.set("exp-2", b"2" * 4096, ttl=0.05)
+            await handle.set("exp-3", b"3" * 4096, ttl=0.05)
+
+            time.sleep(0.15)
+
+            new_payload_1 = b"N" * 6000
+            new_payload_2 = b"M" * 6000
+            await handle.set("new-1", new_payload_1, ttl=60.0)
+            await handle.set("new-2", new_payload_2, ttl=60.0)
+
+            assert await handle.get("keep") == keep_payload
+            assert await handle.get("exp-1") is None
+            assert await handle.get("exp-2") is None
+            assert await handle.get("exp-3") is None
+            assert await handle.get("new-1") == new_payload_1
+            assert await handle.get("new-2") == new_payload_2
+
+            snapshot = await handle.stats()
+            assert snapshot.evictions == 0
+            assert snapshot.expirations >= 3
+        finally:
+            await handle.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("target", ["shared_cache", "sync", "async"])
+async def test_shm_arena_evicts_soonest_ttl_live_entry_first(target: str) -> None:
+    """Full arena evicts unreferenced live entries in soonest-expiry order and increments ``stats().evictions``."""
+    with _shm_segment("vtb-shm-ttl-order") as seg:
+        handle = _ShmTargetHandle(target, seg)
+        try:
+            immortal_payload = b"I" * 4096
+            long_payload = b"L" * 4096
+            soonest_payload = b"S" * 4096
+            medium_payload = b"M" * 4096
+            overflow_1 = b"O" * 4096
+            overflow_2 = b"P" * 4096
+
+            await handle.set("immortal", immortal_payload, ttl=None)
+            await handle.set("long", long_payload, ttl=60.0)
+            await handle.set("soonest", soonest_payload, ttl=5.0)
+            await handle.set("medium", medium_payload, ttl=20.0)
+
+            await handle.set("overflow-1", overflow_1, ttl=60.0)
+
+            assert await handle.get("soonest") is None
+            assert await handle.get("immortal") == immortal_payload
+            assert await handle.get("long") == long_payload
+            assert await handle.get("medium") == medium_payload
+            assert await handle.get("overflow-1") == overflow_1
+            assert (await handle.stats()).evictions == 1
+
+            await handle.set("overflow-2", overflow_2, ttl=60.0)
+
+            assert await handle.get("medium") is None
+            assert await handle.get("immortal") == immortal_payload
+            assert await handle.get("long") == long_payload
+            assert await handle.get("overflow-1") == overflow_1
+            assert await handle.get("overflow-2") == overflow_2
+            assert (await handle.stats()).evictions == 2
+        finally:
+            await handle.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("target", ["shared_cache", "sync", "async"])
+@pytest.mark.parametrize("touch_method", ["get", "has"])
+async def test_shm_arena_clock_protects_recently_read_entry_over_shorter_ttl(
+    target: str,
+    touch_method: str,
+) -> None:
+    """Recently read entries survive arena eviction ahead of unreferenced longer-TTL entries."""
+    with _shm_segment("vtb-shm-clock") as seg:
+        handle = _ShmTargetHandle(target, seg)
+        try:
+            immortal_payload = b"I" * 4096
+            short_payload = b"S" * 4096
+            medium_payload = b"M" * 4096
+            long_payload = b"L" * 4096
+            overflow_1 = b"O" * 4096
+            overflow_2 = b"P" * 4096
+
+            await handle.set("immortal", immortal_payload, ttl=None)
+            await handle.set("short", short_payload, ttl=5.0)
+            await handle.set("medium", medium_payload, ttl=15.0)
+            await handle.set("long", long_payload, ttl=60.0)
+
+            await handle.set("overflow-1", overflow_1, ttl=60.0)
+            assert await handle.get("short") is None
+            assert (await handle.stats()).evictions == 1
+
+            if touch_method == "get":
+                assert await handle.get("medium") == medium_payload
+            else:
+                assert await handle.has("medium") is True
+
+            await handle.set("overflow-2", overflow_2, ttl=60.0)
+
+            assert await handle.get("long") is None
+            assert await handle.get("medium") == medium_payload
+            assert await handle.get("immortal") == immortal_payload
+            assert await handle.get("overflow-1") == overflow_1
+            assert await handle.get("overflow-2") == overflow_2
+            assert (await handle.stats()).evictions == 2
+        finally:
+            await handle.aclose()
 
 
 @pytest.mark.parametrize(

@@ -6,7 +6,7 @@ title: "Enable PyO3 init_transport(mode='shm'), SHM discovery, and SHM sse_drain
 description: "Lift Unix-only guards on init_transport(mode='shm') in transport/mod.rs, SHM discovery publishing in discovery.rs, and drain_shm_detached in sse.rs while keeping get_request_notify_fd returning -1 on Windows."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cdb3f5bce
 sources:
   - id: pyo3-transport
     resource: "repo:src/rs/vertebra-py/src/transport/mod.rs::init_transport"
@@ -46,6 +46,8 @@ tags:
   - transport
   - pyo3
   - issue-418
+completed_at: 2026-12-17T16:19:12Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -90,3 +92,9 @@ Scope boundaries:
 
 - `init_transport(mode="shm")`, SHM `discovery_*`, and SHM `sse_drain_detached` are enabled on Windows and pass `cargo test` and `test_pubsub_bridge.py`.
 - Clippy, Ruff, and `make dev-ext EXT=core` pass.
+
+## Notes & Discoveries
+
+- Guarded `_POSIXSHMEM` import and `_decode_shm_pubsub_channel_frame` in `src/py/tests/unit/server/test_pubsub_bridge.py` behind `sys.platform != "win32"` so the suite collects and reads temp-backed overflow regions on Windows CI (`ch02:t15`).
+- Cross-checking `vertebra-py` for `x86_64-pc-windows-msvc` from Linux fails in `ring`/`aws-lc-sys` build scripts due to missing MSVC `lib.exe`; full Windows compilation and runtime execution of `init_transport(mode="shm")`, `discovery_*`, and `sse_drain_detached` are deferred to the `windows-latest` CI job in `ch02:t15` (and `ch07` knowledge closeout).
+- In `test_pubsub_bridge.py`, `sse_drain_detached()` is verified without crashing in SHM mode with `LeaseBroker.shm_fd`, while `drain_shm_detached` requires `SHM_TRANSPORT` (`init_transport("shm")` with `RingPair` env handles, exercised end-to-end by `vtb run` in `test_vertebra_server.py`).

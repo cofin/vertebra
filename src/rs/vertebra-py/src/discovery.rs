@@ -1,22 +1,22 @@
 //! Python bindings that publish or withdraw discovery documents on the active ingress.
 
 use bytes::Bytes;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use pyo3::exceptions::PyOSError;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use vertebra_core::bridge::{
     BatchBridge, DiscoveryUpdate, SHM_DISCOVERY_MAX_PATH_BYTES, encode_shm_discovery_withdraw,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use vertebra_core::bridge::{
     SHM_DISCOVERY_CHANNEL, encode_shm_discovery_publish, encode_shm_discovery_publish_overflow,
     encode_shm_discovery_publish_payload,
 };
 use vertebra_core::broker::CHAN_MAX_PAYLOAD_BYTES;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use vertebra_core::broker::{ShmLeaseTable, monotonic_now_ns};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use vertebra_core::shm::{ShmRegion, shm_unlink_named};
 use vertebra_core::util::sha256_hex;
 
@@ -56,7 +56,7 @@ fn build_discovery_update(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn publish_discovery_shm_with(
     update: &DiscoveryUpdate,
     publish_frame: impl FnOnce(&[u8]) -> bool,
@@ -78,6 +78,7 @@ fn publish_discovery_shm_with(
     unsafe {
         region.as_mut_slice()[..payload.len()].copy_from_slice(&payload);
     }
+    drop(region);
     let frame = match encode_shm_discovery_publish_overflow(&name, payload.len()) {
         Ok(frame) => frame,
         Err(len) => {
@@ -94,7 +95,7 @@ fn publish_discovery_shm_with(
     Ok(published)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn publish_discovery_shm(table: &ShmLeaseTable, update: &DiscoveryUpdate) -> PyResult<bool> {
     publish_discovery_shm_with(update, |frame| {
         table.publish_channel(SHM_DISCOVERY_CHANNEL, frame, monotonic_now_ns(), None)
@@ -135,11 +136,11 @@ pub fn discovery_publish(
     );
 
     if std::env::var("VERTEBRA_TRANSPORT_MODE").as_deref() == Ok("shm") {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(table) = crate::broker::resolve_env_lease_table()? {
             return publish_discovery_shm(&table, &update);
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = update;
         return Ok(false);
     }
@@ -166,7 +167,7 @@ pub fn discovery_withdraw(path: &str, etag: &str) -> PyResult<bool> {
     })?;
 
     if std::env::var("VERTEBRA_TRANSPORT_MODE").as_deref() == Ok("shm") {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(table) = crate::broker::resolve_env_lease_table()? {
             return Ok(table.publish_channel(
                 SHM_DISCOVERY_CHANNEL,
@@ -175,7 +176,7 @@ pub fn discovery_withdraw(path: &str, etag: &str) -> PyResult<bool> {
                 None,
             ));
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = frame;
         return Ok(false);
     }
@@ -190,7 +191,7 @@ pub fn discovery_withdraw(path: &str, etag: &str) -> PyResult<bool> {
 mod tests {
     use super::*;
     use pyo3::types::PyBytes;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use vertebra_core::bridge::{
         ShmDiscoveryFrame, decode_shm_discovery_event, decode_shm_discovery_publish_payload,
     };
@@ -265,7 +266,7 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn shm_publish_inline_overflow_unlink_and_withdraw_roundtrip() {
         let req_size = ShmLeaseTable::required_size_with_statements(4, 2, 16);

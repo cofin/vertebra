@@ -132,7 +132,7 @@ fn test_shm_lease_table_ttl_reap_and_aba_generation_guard() {
     assert_eq!(table.stats().active_leases, 0);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn test_shm_lease_table_cross_process_named_shm() {
     let name = crate::unique_shm_name("/vtb-test-broker");
@@ -187,7 +187,7 @@ fn test_shm_lease_table_cross_process_named_shm() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn test_shm_statement_cache_create_and_attach_persistence() {
     let shm_name = crate::unique_shm_name("/vtb-stmt-test");
@@ -219,7 +219,7 @@ fn test_shm_statement_cache_create_and_attach_persistence() {
     assert_eq!(cache2.stats().hits, 2);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn test_shm_lease_table_colocated_statement_cache_and_channel_ring_across_named_shm() {
     let name = crate::unique_shm_name("/vtb-colocated-it");

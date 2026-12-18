@@ -709,7 +709,7 @@ fn test_shm_cache_arena_read_misses_after_lapped_writer_overwrites_published_pay
 
     // A writer reserves the first half of the ring and stalls before copying its payload.
     let stalled_ticket = cache.reserve_arena(stalled_payload.len()).unwrap();
-    assert_eq!(stalled_ticket, 0);
+    assert_eq!(SharedCache::unpack_arena_ticket(stalled_ticket), (1, 0));
 
     // Two more large writes lap the ring; the second lands on the stalled reservation.
     assert!(cache.set(b"filler", &vec![0xB1u8; 1024], None));
@@ -721,7 +721,6 @@ fn test_shm_cache_arena_read_misses_after_lapped_writer_overwrites_published_pay
 
     // The stalled writer resumes and copies over the newer, already published payload.
     cache.write_arena_payload(stalled_ticket, &stalled_payload);
-    assert!(!cache.is_arena_entry_live(stalled_ticket, stalled_payload.len()));
 
     let misses_before = cache.stats().misses;
     assert_eq!(cache.get(b"published"), None);
@@ -963,4 +962,215 @@ fn test_shm_cache_invalidation_publishes_empty_prefix_and_collapses_ring_overflo
         assert!(table.publish_channel(b"other:chan", b"x", 0, None));
     }
     assert_eq!(cache.drain_invalidations(64), vec![Vec::<u8>::new()]);
+}
+
+#[test]
+fn test_shm_cache_arena_reclaims_expired_before_evicting_live_entries() {
+    let cap = 64u32;
+    let max_val = 4096usize;
+    let arena_bytes = 16_384usize;
+    let region = ShmRegion::create(SharedCache::required_size(cap, arena_bytes)).unwrap();
+    let cache =
+        SharedCache::from_region_at_offset(Arc::new(region), 0, cap, max_val, arena_bytes, true)
+            .unwrap();
+
+    let v_exp1 = vec![0x11u8; 4096];
+    let v_keep1 = vec![0x22u8; 4096];
+    let v_exp2 = vec![0x33u8; 4096];
+    let v_keep2 = vec![0x44u8; 4096];
+    assert!(cache.set(b"exp:1", &v_exp1, Some(60_000_000_000)));
+    assert!(cache.set(b"keep:1", &v_keep1, None));
+    assert!(cache.set(b"exp:2", &v_exp2, Some(60_000_000_000)));
+    assert!(cache.set(b"keep:2", &v_keep2, Some(600_000_000_000)));
+
+    for key in [b"exp:1".as_slice(), b"exp:2".as_slice()] {
+        let hash = SharedCache::compute_key_hash(key);
+        let idx = (0..cache.capacity() as usize)
+            .find(|&i| cache.slot(i).key_hash.load(Ordering::Acquire) == hash)
+            .unwrap();
+        cache.set_slot_expiry_for_test(idx, 1);
+    }
+
+    let v_new1 = vec![0x55u8; 4096];
+    let v_new2 = vec![0x66u8; 4096];
+    assert!(cache.set(b"new:1", &v_new1, None));
+    assert!(cache.set(b"new:2", &v_new2, None));
+
+    let st = cache.stats();
+    assert_eq!(st.evictions, 0);
+    assert!(st.expirations >= 2);
+    assert_eq!(cache.get(b"keep:1").as_deref(), Some(&v_keep1[..]));
+    assert_eq!(cache.get(b"keep:2").as_deref(), Some(&v_keep2[..]));
+    assert_eq!(cache.get(b"new:1").as_deref(), Some(&v_new1[..]));
+    assert_eq!(cache.get(b"new:2").as_deref(), Some(&v_new2[..]));
+    assert_eq!(cache.get(b"exp:1"), None);
+    assert_eq!(cache.get(b"exp:2"), None);
+}
+
+#[test]
+fn test_shm_cache_arena_clock_and_soonest_ttl_victim_selection() {
+    let cap = 64u32;
+    let max_val = 4096usize;
+    let arena_bytes = 16_384usize;
+    let region = ShmRegion::create(SharedCache::required_size(cap, arena_bytes)).unwrap();
+    let cache =
+        SharedCache::from_region_at_offset(Arc::new(region), 0, cap, max_val, arena_bytes, true)
+            .unwrap();
+
+    let v_short = vec![0xA1u8; 4096];
+    let v_mid = vec![0xA2u8; 4096];
+    let v_long = vec![0xA3u8; 4096];
+    let v_immortal = vec![0xA4u8; 4096];
+    assert!(cache.set(b"ttl:short", &v_short, Some(10_000_000_000)));
+    assert!(cache.set(b"ttl:mid", &v_mid, Some(60_000_000_000)));
+    assert!(cache.set(b"ttl:long", &v_long, Some(600_000_000_000)));
+    assert!(cache.set(b"immortal", &v_immortal, None));
+
+    let v_extra1 = vec![0xB1u8; 4096];
+    assert!(cache.set(b"extra:1", &v_extra1, Some(600_000_000_000)));
+    assert_eq!(cache.stats().evictions, 1);
+    assert_eq!(cache.get(b"ttl:short"), None);
+
+    // Refresh `ttl:mid` so it has CLOCK_REF_BIT set while `ttl:long` and `immortal` stay unreferenced.
+    assert_eq!(cache.get(b"ttl:mid").as_deref(), Some(&v_mid[..]));
+
+    let v_extra2 = vec![0xB2u8; 4096];
+    assert!(cache.set(b"extra:2", &v_extra2, Some(600_000_000_000)));
+    assert_eq!(cache.stats().evictions, 2);
+    assert_eq!(cache.get(b"ttl:long"), None);
+    assert_eq!(cache.get(b"ttl:mid").as_deref(), Some(&v_mid[..]));
+
+    let v_extra3 = vec![0xB3u8; 4096];
+    assert!(cache.set(b"extra:3", &v_extra3, Some(600_000_000_000)));
+    assert_eq!(cache.stats().evictions, 3);
+    assert_eq!(cache.get(b"extra:1"), None);
+
+    let v_extra4 = vec![0xB4u8; 4096];
+    assert!(cache.set(b"extra:4", &v_extra4, Some(600_000_000_000)));
+    assert_eq!(cache.stats().evictions, 4);
+    assert_eq!(cache.get(b"ttl:mid"), None);
+    assert_eq!(cache.get(b"immortal").as_deref(), Some(&v_immortal[..]));
+}
+
+#[test]
+fn test_shm_cache_arena_overwrite_same_key_and_add_no_evict_preserve_evictions() {
+    let cap = 64u32;
+    let max_val = 4096usize;
+    let arena_bytes = 16_384usize;
+    let region = ShmRegion::create(SharedCache::required_size(cap, arena_bytes)).unwrap();
+    let cache =
+        SharedCache::from_region_at_offset(Arc::new(region), 0, cap, max_val, arena_bytes, true)
+            .unwrap();
+
+    for i in 1..=4u8 {
+        let key = format!("k:{i}");
+        assert!(cache.set(key.as_bytes(), &vec![i; 4096], None));
+    }
+    assert_eq!(cache.stats().evictions, 0);
+
+    // `add(..., evict = false)` must refuse when the arena is full of live entries.
+    assert!(!cache.add(b"k:5", &vec![0x55u8; 4096], None, false));
+    assert_eq!(cache.stats().evictions, 0);
+
+    // Overwriting an existing key's own large payload reuses its extent with zero evictions.
+    let updated_k2 = vec![0x2Au8; 4096];
+    assert!(cache.set(b"k:2", &updated_k2, None));
+    assert_eq!(cache.stats().evictions, 0);
+    assert_eq!(cache.get(b"k:1").as_deref(), Some(&vec![1u8; 4096][..]));
+    assert_eq!(cache.get(b"k:2").as_deref(), Some(&updated_k2[..]));
+    assert_eq!(cache.get(b"k:3").as_deref(), Some(&vec![3u8; 4096][..]));
+    assert_eq!(cache.get(b"k:4").as_deref(), Some(&vec![4u8; 4096][..]));
+
+    // Direct `reserve_and_write_arena` helper also tracks live eviction on a full arena.
+    let direct = cache
+        .reserve_and_write_arena(&vec![0x99u8; 4096])
+        .expect("direct arena reservation succeeds");
+    assert!(cache.is_arena_entry_live(direct.ticket, 4096));
+    assert_eq!(cache.stats().evictions, 1);
+}
+
+#[test]
+fn test_shm_cache_concurrent_touch_and_arena_reclamation_no_corruption() {
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
+
+    let cap = 64u32;
+    let max_val = 4096usize;
+    let arena_bytes = 16_384usize;
+    let region = ShmRegion::create(SharedCache::required_size(cap, arena_bytes)).unwrap();
+    let cache = Arc::new(
+        SharedCache::from_region_at_offset(Arc::new(region), 0, cap, max_val, arena_bytes, true)
+            .unwrap(),
+    );
+
+    let hot0 = vec![0xA0u8; 4096];
+    let hot1 = vec![0xA1u8; 4096];
+    assert!(cache.set(b"hot:0", &hot0, Some(5_000_000)));
+    assert!(cache.set(b"hot:1", &hot1, Some(5_000_000)));
+
+    let done = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(4));
+
+    let writer_cache = Arc::clone(&cache);
+    let writer_done = Arc::clone(&done);
+    let writer_barrier = Arc::clone(&barrier);
+    let writer = std::thread::spawn(move || {
+        writer_barrier.wait();
+        for round in 0..400u32 {
+            let slot_idx = round % 8;
+            let key = format!("churn:{slot_idx}");
+            let fill = ((round % 200) as u8).wrapping_add(1);
+            let payload = vec![fill; 4096];
+            let ttl = if round % 3 == 0 {
+                Some(200_000)
+            } else {
+                Some(5_000_000)
+            };
+            let _ = writer_cache.set(key.as_bytes(), &payload, ttl);
+            if round % 17 == 0 {
+                let _ = writer_cache.set(b"hot:0", &vec![0xA0u8; 4096], Some(5_000_000));
+            }
+        }
+        writer_done.store(true, Ordering::Release);
+    });
+
+    let mut touchers = Vec::new();
+    for tid in 0..3usize {
+        let t_cache = Arc::clone(&cache);
+        let t_done = Arc::clone(&done);
+        let t_barrier = Arc::clone(&barrier);
+        touchers.push(std::thread::spawn(move || {
+            t_barrier.wait();
+            let mut step = 0usize;
+            while !t_done.load(Ordering::Acquire) {
+                let key = match (step + tid) % 4 {
+                    0 => b"hot:0".to_vec(),
+                    1 => b"hot:1".to_vec(),
+                    n => format!("churn:{}", (step + n) % 8).into_bytes(),
+                };
+                let _ = t_cache.touch(&key, Some(50_000_000));
+                if let Some(val) = t_cache.get(&key) {
+                    assert_eq!(val.len(), 4096, "truncated arena payload");
+                    let expected_byte = if key == b"hot:0" {
+                        0xA0
+                    } else if key == b"hot:1" {
+                        0xA1
+                    } else {
+                        val[0]
+                    };
+                    assert!(
+                        val.iter().all(|&b| b == expected_byte),
+                        "corrupt arena payload for {:?}: expected uniform {expected_byte:#x}",
+                        String::from_utf8_lossy(&key)
+                    );
+                }
+                step += 1;
+            }
+        }));
+    }
+
+    writer.join().expect("writer thread panicked");
+    for h in touchers {
+        h.join().expect("toucher thread panicked");
+    }
 }

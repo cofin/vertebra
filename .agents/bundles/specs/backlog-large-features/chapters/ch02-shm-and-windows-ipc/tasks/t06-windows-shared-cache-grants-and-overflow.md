@@ -6,7 +6,7 @@ title: "Enable named SharedCache, SharedGrantTable, and SHM request overflow on 
 description: "Remove Unix-only guards on SharedCache::open_or_create_named/unlink, SharedGrantTable::create/open, and BatchSnapshot/ShmBatchWriter overflow regions so they operate on Windows."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -32,7 +32,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cdb3f5bce
 sources:
   - id: core-cache
     resource: "repo:src/rs/vertebra-core/src/broker/cache/mod.rs::SharedCache::open_or_create_named"
@@ -49,6 +49,8 @@ tags:
   - cache
   - realtime
   - issue-418
+completed_at: 2026-12-17T16:02:37Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

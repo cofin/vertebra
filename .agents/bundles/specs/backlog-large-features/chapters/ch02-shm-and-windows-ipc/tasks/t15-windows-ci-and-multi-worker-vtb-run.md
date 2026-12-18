@@ -6,7 +6,7 @@ title: "Add Windows CI cross-process SHM job and multi-worker vtb run integratio
 description: "Make integration/server/conftest.py process spawning and teardown Windows-compatible, add a multi-worker SHM vtb run test in test_vertebra_server.py, and add a windows-latest test job in .github/workflows/ci-full.yml."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: integration_acceptance
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: cdb3f5bce
 sources:
   - id: ci-full
     resource: "repo:.github/workflows/ci-full.yml"
@@ -46,6 +46,8 @@ tags:
   - integration
   - shm
   - issue-418
+completed_at: 2026-12-17T16:34:42Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -103,3 +105,5 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Note for `ch07` OKF limitations: `.agents/bundles/knowledge/domains/data/shm-broker-limitations.md` and `gotchas/shm-and-cross-platform-ipc.md` will be updated in `ch07` to record Windows SHM/Named-Pipe/SharedQueue/TTL-eviction support and note whether live `windows-latest` CI has executed `test-windows`.
+- `windows-latest` live execution of `test-windows` in `.github/workflows/ci-full.yml` remains unverified on this Linux host (YAML validated via `yaml.safe_load`; `cargo check --manifest-path src/rs/Cargo.toml -p vertebra-core --target x86_64-pc-windows-msvc --no-default-features` passed, while `vertebra-http` cross-check on Linux fails in `zstd-sys`/`aws-lc-sys` build scripts due to missing MSVC `lib.exe`/C compiler).
+- `test_vertebra_server.py -k "shm or multi_worker"` passed all 24 selected tests on Linux with `HTTP_PROXY`/`HTTPS_PROXY` unset (the `websockets` sync client fails localhost connections with `InvalidProxyStatus` when proxy environment variables are present).
