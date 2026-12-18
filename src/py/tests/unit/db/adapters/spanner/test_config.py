@@ -265,3 +265,101 @@ def test_spanner_config_pool_key_isolates_distinct_token_caches() -> None:
     assert cfg_a1.pool_key() == cfg_a2.pool_key()
     assert cfg_a1.pool_key() != cfg_b.pool_key()
     assert cfg_a1.pool_key() != cfg_none.pool_key()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({}, "compatible"),
+        ({"tls_profile": "compatible"}, "compatible"),
+        ({"tls_profile": "COMPATIBLE"}, "compatible"),
+        ({"tls_profile": "strict"}, "strict"),
+        ({"tls_profile": " Strict "}, "strict"),
+    ],
+)
+def test_spanner_config_tls_profile_kwargs(kwargs: dict[str, Any], expected: str) -> None:
+    """Verify SpannerConfig defaults and case-insensitively normalizes tls_profile kwargs."""
+    cfg = SpannerConfig(project_id="p", instance_id="i", database_id="d", **kwargs)
+    assert cfg.tls_profile == expected
+
+
+@pytest.mark.parametrize(
+    ("dsn", "expected"),
+    [
+        ("spanner://projects/p/instances/i/databases/d", "compatible"),
+        ("spanner://projects/p/instances/i/databases/d?tls_profile=compatible", "compatible"),
+        ("spanner://projects/p/instances/i/databases/d?tls_profile=strict", "strict"),
+        ("spangres://p/i/d?tls_profile=STRICT", "strict"),
+    ],
+)
+def test_spanner_config_tls_profile_from_dsn(dsn: str, expected: str) -> None:
+    """Verify SpannerConfig.from_dsn parses tls_profile case-insensitively."""
+    cfg = SpannerConfig.from_dsn(dsn)
+    assert cfg.tls_profile == expected
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match_pattern"),
+    [
+        ({"tls_profile": "modern"}, "expected `compatible` or `strict`"),
+        ({"tls_profile": ""}, "expected `compatible` or `strict`"),
+        ({"tls_profile": 123}, "expected `compatible` or `strict`"),
+        ({"tls_profile": "strict", "endpoint": "http://127.0.0.1:9010"}, "http:// is not allowed"),
+        ({"tls_profile": "strict", "admin_endpoint": "http://127.0.0.1:9020"}, "http:// is not allowed"),
+    ],
+)
+def test_spanner_config_tls_profile_rejects_invalid_and_http(
+    kwargs: dict[str, Any],
+    match_pattern: str,
+) -> None:
+    """Verify SpannerConfig rejects invalid tls_profile values and strict mode with http:// endpoints."""
+    with pytest.raises(ImproperConfigurationError, match=match_pattern):
+        SpannerConfig(project_id="p", instance_id="i", database_id="d", **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("dsn", "match_pattern"),
+    [
+        ("spanner://p/i/d?tls_profile=modern", "expected `compatible` or `strict`"),
+        ("spanner://p/i/d?endpoint=http://127.0.0.1:9010&tls_profile=strict", "http:// is not allowed"),
+        ("spanner://p/i/d?admin_endpoint=http://127.0.0.1:9020&tls_profile=strict", "http:// is not allowed"),
+    ],
+)
+def test_spanner_config_tls_profile_dsn_rejects_invalid_and_http(
+    dsn: str,
+    match_pattern: str,
+) -> None:
+    """Verify SpannerConfig.from_dsn rejects invalid tls_profile values and strict mode with http:// endpoints."""
+    with pytest.raises(ImproperConfigurationError, match=match_pattern):
+        SpannerConfig.from_dsn(dsn)
+
+
+def test_spanner_config_pool_key_includes_non_default_tls_profile() -> None:
+    """Verify pool_key() preserves the 5-tuple default and isolates strict tls_profile."""
+    cfg_compat = SpannerConfig(project_id="p", instance_id="i", database_id="d")
+    cfg_strict = SpannerConfig(project_id="p", instance_id="i", database_id="d", tls_profile="strict")
+
+    assert len(cfg_compat.pool_key()) == 5
+    assert cfg_strict.pool_key() != cfg_compat.pool_key()
+    assert cfg_strict.pool_key()[-1] == "strict"
+
+
+@pytest.mark.parametrize("profile", ["compatible", "strict"])
+def test_spanner_core_forwards_tls_profile_to_rust_clients(profile: Any) -> None:
+    """Verify SpannerCore forwards tls_profile into native SyncSpannerClient and AsyncSpannerClient."""
+    cfg = SpannerConfig(
+        project_id="p",
+        instance_id="i",
+        database_id="d",
+        endpoint="https://spanner.googleapis.com",
+        access_token="test-token-placeholder",
+        tls_profile=profile,
+    )
+    sync_client = SpannerCore.create_sync_rust_client(cfg)
+    async_client = SpannerCore.create_async_rust_client(cfg)
+    try:
+        assert sync_client.tls_profile == profile
+        assert async_client.tls_profile == profile
+    finally:
+        sync_client.close()
+        async_client.close()

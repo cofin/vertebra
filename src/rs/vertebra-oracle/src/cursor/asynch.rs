@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
+use pyo3::types::{PyBool, PyTuple};
 use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, ready_ok, spawn_rust_db_task_with_attr,
 };
@@ -304,5 +304,22 @@ impl AsyncOracleCursor {
     pub fn close(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
         self.core.close();
         ready_ok(py, py.None())
+    }
+
+    pub fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
+        ready_ok(py, slf.into_any())
+    }
+
+    #[pyo3(signature = (exc_type = None, exc_val = None, exc_tb = None))]
+    pub fn __aexit__(
+        &self,
+        py: Python<'_>,
+        exc_type: Option<&Bound<'_, PyAny>>,
+        exc_val: Option<&Bound<'_, PyAny>>,
+        exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<ReadyAwaitable>> {
+        let _ = (exc_type, exc_val, exc_tb);
+        let _ = self.close(py)?;
+        ready_ok(py, PyBool::new(py, false).to_owned().into_any().unbind())
     }
 }

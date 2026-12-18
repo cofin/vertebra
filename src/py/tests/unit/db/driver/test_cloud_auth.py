@@ -4,8 +4,12 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import shlex
 import ssl
+import sys
 import threading
+import urllib.error
+import urllib.request
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -32,7 +36,11 @@ from vertebra.db.cloud import (
     AzureEntraTokenProvider,
     DatabaseTokenProvider,
 )
-from vertebra.db.cloud._common import is_loopback_host
+from vertebra.db.cloud._common import (
+    _CredentialResponseRejectedError,
+    _read_credential_response,
+    is_loopback_host,
+)
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -634,6 +642,7 @@ def _clear_ambient_cloud_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "AWS_ROLE_ARN",
         "AWS_ROLE_SESSION_NAME",
         "AWS_ENDPOINT_URL_STS",
+        "AWS_ENDPOINT_URL_SSO",
         "AWS_ENDPOINT_URL",
         "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
         "AWS_CONTAINER_CREDENTIALS_FULL_URI",
@@ -1607,17 +1616,16 @@ def test_azure_entra_token_endpoint_requires_https_or_loopback(token_endpoint: s
 @pytest.mark.parametrize(
     "profile_body",
     [
-        "role_arn = arn:aws:iam::123456789012:role/assumed\nsource_profile = base\n",
         "role_arn = arn:aws:iam::123456789012:role/assumed\ncredential_source = Ec2InstanceMetadata\n",
     ],
-    ids=["source_profile", "credential_source"],
+    ids=["credential_source"],
 )
 def test_aws_assume_role_profile_falls_through_to_next_credential_source(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     profile_body: str,
 ) -> None:
-    """Verify an unsupported `role_arn` assume-role profile shape is skipped instead of raising a Web Identity error."""
+    """Verify an unsupported `role_arn` + `credential_source` profile falls through instead of raising a Web Identity error."""
     _clear_ambient_cloud_env(monkeypatch)
     config_file = tmp_path / "config"
     config_file.write_text(f"[default]\nregion = us-east-1\n{profile_body}", encoding="utf-8")
@@ -1732,3 +1740,904 @@ async def test_direct_tcp_iam_auth_for_postgres_and_mysql() -> None:
     assert dsn_params["password"] == "oauth2-direct-mysql-3306-token"
     mysql_driver = SyncMySQLDriver(mysql_cfg)
     assert mysql_driver.dialer is None
+
+
+def _expected_sigv4_post_authorization(
+    *,
+    method: str,
+    path: str,
+    host_header: str,
+    region: str,
+    service: str,
+    access_key_id: str,
+    secret_access_key: str,
+    session_token: str | None,
+    amz_date: str,
+    content_type: str,
+    body: bytes,
+) -> str:
+    """Independently compute the expected AWS SigV4 Authorization header for an STS POST request."""
+    date_stamp = amz_date[:8]
+    signed_header_map: dict[str, str] = {
+        "content-type": content_type,
+        "host": host_header,
+        "x-amz-date": amz_date,
+    }
+    if session_token:
+        signed_header_map["x-amz-security-token"] = session_token
+    sorted_keys = sorted(signed_header_map)
+    canonical_headers = "".join(f"{k}:{signed_header_map[k]}\n" for k in sorted_keys)
+    signed_headers = ";".join(sorted_keys)
+    payload_hash = hashlib.sha256(body).hexdigest()
+    canonical_request = f"{method}\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    hashed_request = hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
+    scope = f"{date_stamp}/{region}/{service}/aws4_request"
+    string_to_sign = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{hashed_request}"
+    k_date = hmac.new(f"AWS4{secret_access_key}".encode(), date_stamp.encode("utf-8"), hashlib.sha256).digest()
+    k_region = hmac.new(k_date, region.encode("utf-8"), hashlib.sha256).digest()
+    k_service = hmac.new(k_region, service.encode("utf-8"), hashlib.sha256).digest()
+    k_signing = hmac.new(k_service, b"aws4_request", hashlib.sha256).digest()
+    signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"AWS4-HMAC-SHA256 Credential={access_key_id}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("hops", [1, 2])
+@pytest.mark.parametrize("exec_mode", ["sync", "async"])
+@pytest.mark.parametrize("external_id", [None, "ext-partner-42"])
+async def test_aws_source_profile_assume_role_chain_and_sigv4_signing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    hops: int,
+    exec_mode: str,
+    external_id: str | None,
+) -> None:
+    """Verify multi-hop `source_profile` chains, `external_id` forwarding, and SigV4 STS `AssumeRole` signing."""
+    _clear_ambient_cloud_env(monkeypatch)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+
+    creds_file = tmp_path / "credentials"
+    creds_file.write_text(
+        "[base]\n"
+        "aws_access_key_id = AKIABASEPROFILEKEY\n"
+        "aws_secret_access_key = test-token-placeholder-base-sk\n"
+        "aws_session_token = test-token-placeholder-base-sess\n",
+        encoding="utf-8",
+    )
+
+    ext_line = f"external_id = {external_id}\n" if external_id else ""
+    if hops == 1:
+        config_text = (
+            "[default]\n"
+            "region = us-east-1\n"
+            "role_arn = arn:aws:iam::123456789012:role/target-role\n"
+            "source_profile = base\n"
+            "role_session_name = vertebra-hop1\n"
+            f"{ext_line}"
+        )
+    else:
+        config_text = (
+            "[default]\n"
+            "region = us-east-1\n"
+            "role_arn = arn:aws:iam::123456789012:role/target-role\n"
+            "source_profile = mid\n"
+            "role_session_name = vertebra-hop2\n"
+            f"{ext_line}\n"
+            "[profile mid]\n"
+            "region = us-west-2\n"
+            "role_arn = arn:aws:iam::123456789012:role/mid-role\n"
+            "source_profile = base\n"
+            "role_session_name = vertebra-mid\n"
+        )
+    config_file = tmp_path / "config"
+    config_file.write_text(config_text, encoding="utf-8")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(creds_file))
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config_file))
+
+    now_ts = 1_794_873_600.0
+    exp_iso = datetime.fromtimestamp(now_ts + 300.0, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    sts_requests: list[dict[str, Any]] = []
+
+    class _AssumeRoleHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length)
+            form = parse_qs(raw_body.decode("utf-8"), keep_blank_values=True)
+            sts_requests.append(
+                {
+                    "path": self.path,
+                    "host": self.headers.get("Host", ""),
+                    "content_type": self.headers.get("Content-Type", ""),
+                    "amz_date": self.headers.get("X-Amz-Date", ""),
+                    "auth": self.headers.get("Authorization", ""),
+                    "sec_tok": self.headers.get("X-Amz-Security-Token"),
+                    "body": raw_body,
+                    "form": form,
+                }
+            )
+            role_arn = form["RoleArn"][0]
+            if role_arn.endswith("/mid-role"):
+                ak = "ASIAMIDROLEKEY"
+                sk = "test-token-placeholder-mid-sk"
+                st = "test-token-placeholder-mid-sess"
+            else:
+                ak = "ASIATARGETROLEKEY"
+                sk = "test-token-placeholder-target-sk"
+                st = "test-token-placeholder-target-sess"
+            xml_body = (
+                '<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
+                "<AssumeRoleResult><Credentials>"
+                f"<AccessKeyId>{ak}</AccessKeyId>"
+                f"<SecretAccessKey>{sk}</SecretAccessKey>"
+                f"<SessionToken>{st}</SessionToken>"
+                f"<Expiration>{exp_iso}</Expiration>"
+                "</Credentials></AssumeRoleResult>"
+                "</AssumeRoleResponse>"
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/xml")
+            self.send_header("Content-Length", str(len(xml_body)))
+            self.end_headers()
+            self.wfile.write(xml_body)
+
+    with _loopback_http_server(_AssumeRoleHandler) as port:
+        provider = AWSRDSIAMTokenProvider(
+            endpoint_host="rds.chain.internal",
+            username="chain_user",
+            sts_endpoint=f"http://127.0.0.1:{port}/",
+            clock=lambda: now_ts,
+        )
+        token = provider.resolve_sync() if exec_mode == "sync" else await provider.resolve_async()
+
+    assert len(sts_requests) == hops
+    expected_sk = "test-token-placeholder-base-sk"
+    expected_ak = "AKIABASEPROFILEKEY"
+    expected_st: str | None = "test-token-placeholder-base-sess"
+    expected_region = "us-west-2" if hops == 2 else "us-east-1"
+
+    for idx, req_info in enumerate(sts_requests):
+        assert req_info["form"]["Action"] == ["AssumeRole"]
+        if idx == 1:
+            expected_ak = "ASIAMIDROLEKEY"
+            expected_sk = "test-token-placeholder-mid-sk"
+            expected_st = "test-token-placeholder-mid-sess"
+            expected_region = "us-east-1"
+        expected_auth = _expected_sigv4_post_authorization(
+            method="POST",
+            path="/",
+            host_header=req_info["host"],
+            region=expected_region,
+            service="sts",
+            access_key_id=expected_ak,
+            secret_access_key=expected_sk,
+            session_token=expected_st,
+            amz_date=req_info["amz_date"],
+            content_type=req_info["content_type"],
+            body=req_info["body"],
+        )
+        assert req_info["auth"] == expected_auth
+        assert req_info["sec_tok"] == expected_st
+
+    final_form = sts_requests[-1]["form"]
+    assert final_form["RoleArn"] == ["arn:aws:iam::123456789012:role/target-role"]
+    if external_id is not None:
+        assert final_form["ExternalId"] == [external_id]
+    else:
+        assert "ExternalId" not in final_form
+
+    qs = parse_qs(urlsplit(f"https://{token}").query)
+    assert qs["X-Amz-Credential"][0].startswith("ASIATARGETROLEKEY/")
+    assert qs["X-Amz-Security-Token"] == ["test-token-placeholder-target-sess"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["self_cycle", "two_node_cycle", "exceeds_depth", "missing_source", "both_source_and_cred_source"],
+)
+def test_aws_source_profile_cycle_depth_and_missing_profile_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    case: str,
+) -> None:
+    """Verify cycle detection, depth > 8 bound, missing source profiles, and conflicting fields fail closed."""
+    _clear_ambient_cloud_env(monkeypatch)
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    config_file = tmp_path / "config"
+    creds_file = tmp_path / "credentials"
+    creds_file.write_text("", encoding="utf-8")
+
+    if case == "self_cycle":
+        config_text = (
+            "[default]\nregion = us-east-1\nrole_arn = arn:aws:iam::123456789012:role/r0\nsource_profile = default\n"
+        )
+    elif case == "two_node_cycle":
+        config_text = (
+            "[default]\nregion = us-east-1\nrole_arn = arn:aws:iam::123456789012:role/r0\nsource_profile = p1\n\n"
+            "[profile p1]\nrole_arn = arn:aws:iam::123456789012:role/r1\nsource_profile = default\n"
+        )
+    elif case == "exceeds_depth":
+        sections = [
+            "[default]\nregion = us-east-1\nrole_arn = arn:aws:iam::123456789012:role/r0\nsource_profile = p1",
+            *(
+                f"[profile p{i}]\nrole_arn = arn:aws:iam::123456789012:role/r{i}\nsource_profile = p{i + 1}"
+                for i in range(1, 9)
+            ),
+            "[profile p9]\naws_access_key_id = AKIADEPTH9\naws_secret_access_key = test-token-placeholder-sk",
+        ]
+        config_text = "\n\n".join(sections) + "\n"
+    elif case == "missing_source":
+        config_text = (
+            "[default]\nregion = us-east-1\nrole_arn = arn:aws:iam::123456789012:role/r0\nsource_profile = missing\n"
+        )
+    else:
+        config_text = (
+            "[default]\nregion = us-east-1\nrole_arn = arn:aws:iam::123456789012:role/r0\n"
+            "source_profile = base\ncredential_source = Ec2InstanceMetadata\n"
+        )
+
+    config_file.write_text(config_text, encoding="utf-8")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config_file))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(creds_file))
+
+    provider = AWSRDSIAMTokenProvider(endpoint_host="rds.cycle.internal", username="iam_user")
+    with pytest.raises(ImproperConfigurationError):
+        provider.resolve_sync()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("sso_mode", ["legacy", "sso_session"])
+@pytest.mark.parametrize("exec_mode", ["sync", "async"])
+@pytest.mark.parametrize("endpoint_via", ["param", "env"])
+async def test_aws_sso_cached_token_and_get_role_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    sso_mode: str,
+    exec_mode: str,
+    endpoint_via: str,
+) -> None:
+    """Verify legacy and `sso-session` AWS SSO cache hashing, expiry validation, and `GetRoleCredentials` exchange."""
+    _clear_ambient_cloud_env(monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+
+    now_ts = 1_794_873_600.0
+    sso_start_url = "https://example-org.awsapps.com/start"
+    sso_session_name = "corp-sso"
+    if sso_mode == "legacy":
+        cache_key = hashlib.sha1(sso_start_url.encode("utf-8")).hexdigest()
+        config_text = (
+            "[default]\n"
+            "region = us-east-1\n"
+            f"sso_start_url = {sso_start_url}\n"
+            "sso_region = us-east-1\n"
+            "sso_account_id = 123456789012\n"
+            "sso_role_name = DBAdminRole\n"
+        )
+    else:
+        cache_key = hashlib.sha1(sso_session_name.encode("utf-8")).hexdigest()
+        config_text = (
+            "[default]\n"
+            "region = us-east-1\n"
+            f"sso_session = {sso_session_name}\n"
+            "sso_account_id = 123456789012\n"
+            "sso_role_name = DBAdminRole\n\n"
+            f"[sso-session {sso_session_name}]\n"
+            f"sso_start_url = {sso_start_url}\n"
+            "sso_region = us-east-1\n"
+        )
+
+    cache_dir = tmp_path / ".aws" / "sso" / "cache"
+    cache_dir.mkdir(parents=True)
+    cache_exp = datetime.fromtimestamp(now_ts + 1800.0, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    (cache_dir / f"{cache_key}.json").write_bytes(
+        encode_json_bytes(
+            {
+                "startUrl": sso_start_url,
+                "region": "us-east-1",
+                "accessToken": "test-token-placeholder-sso-bearer",
+                "expiresAt": cache_exp,
+            }
+        )
+    )
+
+    config_file = tmp_path / "config"
+    config_file.write_text(config_text, encoding="utf-8")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config_file))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-creds"))
+
+    sso_calls: list[dict[str, Any]] = []
+    role_exp_ms = int((now_ts + 240.0) * 1000)
+
+    class _SsoPortalHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            parsed = urlsplit(self.path)
+            sso_calls.append(
+                {
+                    "path": parsed.path,
+                    "query": parse_qs(parsed.query, keep_blank_values=True),
+                    "bearer": self.headers.get("x-amz-sso_bearer_token"),
+                }
+            )
+            payload = encode_json_bytes(
+                {
+                    "roleCredentials": {
+                        "accessKeyId": "ASIASSOTEMPKEY",
+                        "secretAccessKey": "test-token-placeholder-sso-sk",
+                        "sessionToken": "test-token-placeholder-sso-sess",
+                        "expiration": role_exp_ms,
+                    }
+                }
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with _loopback_http_server(_SsoPortalHandler) as port:
+        endpoint = f"http://127.0.0.1:{port}"
+        if endpoint_via == "env":
+            monkeypatch.setenv("AWS_ENDPOINT_URL_SSO", endpoint)
+            provider = AWSRDSIAMTokenProvider(
+                endpoint_host="rds.sso.internal",
+                username="sso_user",
+                clock=lambda: now_ts,
+            )
+        else:
+            provider = AWSRDSIAMTokenProvider(
+                endpoint_host="rds.sso.internal",
+                username="sso_user",
+                sso_endpoint=endpoint,
+                clock=lambda: now_ts,
+            )
+        token = provider.resolve_sync() if exec_mode == "sync" else await provider.resolve_async()
+
+    assert len(sso_calls) == 1
+    assert sso_calls[0]["path"] == "/federation/credentials"
+    assert sso_calls[0]["query"] == {"account_id": ["123456789012"], "role_name": ["DBAdminRole"]}
+    assert sso_calls[0]["bearer"] == "test-token-placeholder-sso-bearer"
+
+    qs = parse_qs(urlsplit(f"https://{token}").query)
+    assert qs["X-Amz-Credential"][0].startswith("ASIASSOTEMPKEY/")
+    assert qs["X-Amz-Security-Token"] == ["test-token-placeholder-sso-sess"]
+
+
+@pytest.mark.parametrize(
+    "failure_mode",
+    [
+        "expired",
+        "missing_cache",
+        "malformed_cache",
+        "missing_sso_session",
+        "incomplete_profile",
+        "insecure_http_endpoint",
+    ],
+)
+def test_aws_sso_cached_token_rejects_expired_missing_and_insecure_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure_mode: str,
+) -> None:
+    """Verify expired/missing/malformed SSO caches, missing `sso-session`, and non-loopback HTTP endpoints fail closed."""
+    _clear_ambient_cloud_env(monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-creds"))
+
+    now_ts = 1_794_873_600.0
+    sso_start_url = "https://example-org.awsapps.com/start"
+    cache_key = hashlib.sha1(sso_start_url.encode("utf-8")).hexdigest()
+    cache_dir = tmp_path / ".aws" / "sso" / "cache"
+    cache_dir.mkdir(parents=True)
+
+    config_file = tmp_path / "config"
+    if failure_mode == "missing_sso_session":
+        config_text = (
+            "[default]\nregion = us-east-1\nsso_session = missing\nsso_account_id = 123\nsso_role_name = Role\n"
+        )
+    elif failure_mode == "incomplete_profile":
+        config_text = "[default]\nregion = us-east-1\nsso_account_id = 123456789012\n"
+    else:
+        config_text = (
+            "[default]\nregion = us-east-1\n"
+            f"sso_start_url = {sso_start_url}\nsso_region = us-east-1\n"
+            "sso_account_id = 123456789012\nsso_role_name = DBAdminRole\n"
+        )
+    config_file.write_text(config_text, encoding="utf-8")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config_file))
+
+    if failure_mode == "expired":
+        expired_iso = datetime.fromtimestamp(now_ts - 60.0, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (cache_dir / f"{cache_key}.json").write_bytes(
+            encode_json_bytes({"accessToken": "test-token-placeholder-expired", "expiresAt": expired_iso})
+        )
+    elif failure_mode == "malformed_cache":
+        (cache_dir / f"{cache_key}.json").write_text("{test-token-placeholder-not-json", encoding="utf-8")
+    elif failure_mode == "insecure_http_endpoint":
+        valid_iso = datetime.fromtimestamp(now_ts + 600.0, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (cache_dir / f"{cache_key}.json").write_bytes(
+            encode_json_bytes({"accessToken": "test-token-placeholder-valid", "expiresAt": valid_iso})
+        )
+        with pytest.raises(ImproperConfigurationError, match="HTTPS"):
+            AWSRDSIAMTokenProvider(
+                endpoint_host="rds.sso.internal",
+                username="sso_user",
+                sso_endpoint="http://portal.sso.evil.example",
+                clock=lambda: now_ts,
+            )
+        return
+
+    provider = AWSRDSIAMTokenProvider(
+        endpoint_host="rds.sso.internal",
+        username="sso_user",
+        clock=lambda: now_ts,
+    )
+    with pytest.raises(ImproperConfigurationError) as exc_info:
+        provider.resolve_sync()
+    assert "test-token-placeholder" not in str(exc_info.value)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider_kind", ["rds", "dsql"])
+@pytest.mark.parametrize("exec_mode", ["sync", "async"])
+async def test_aws_credential_process_disabled_by_default_and_opt_in_execution(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    provider_kind: str,
+    exec_mode: str,
+) -> None:
+    """Verify `credential_process` fails closed by default and executes without shell interpolation when opted in."""
+    _clear_ambient_cloud_env(monkeypatch)
+    script_path = tmp_path / "cred_helper.py"
+    script_path.write_text(
+        "import json, sys\n"
+        "print(json.dumps({\n"
+        "  'Version': 1,\n"
+        "  'AccessKeyId': 'ASIACREDPROCKEY',\n"
+        "  'SecretAccessKey': 'test-token-placeholder-proc-sk',\n"
+        "  'SessionToken': sys.argv[1],\n"
+        "  'Expiration': '2026-11-16T01:00:00Z',\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    quoted_arg = shlex.quote("test-token-placeholder;echo injected")
+    cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script_path))} {quoted_arg}"
+
+    config_file = tmp_path / "config"
+    config_file.write_text(f"[default]\nregion = us-east-1\ncredential_process = {cmd}\n", encoding="utf-8")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config_file))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-creds"))
+
+    now_ts = 1_794_873_600.0
+    if provider_kind == "rds":
+        blocked_provider: AWSRDSIAMTokenProvider | AWSAuroraDSQLIAMTokenProvider = AWSRDSIAMTokenProvider(
+            endpoint_host="rds.proc.internal",
+            username="proc_user",
+            clock=lambda: now_ts,
+        )
+        allowed_provider: AWSRDSIAMTokenProvider | AWSAuroraDSQLIAMTokenProvider = AWSRDSIAMTokenProvider(
+            endpoint_host="rds.proc.internal",
+            username="proc_user",
+            allow_credential_process=True,
+            clock=lambda: now_ts,
+        )
+    else:
+        blocked_provider = AWSAuroraDSQLIAMTokenProvider(
+            hostname="cluster.dsql.us-east-1.on.aws",
+            clock=lambda: now_ts,
+        )
+        allowed_provider = AWSAuroraDSQLIAMTokenProvider(
+            hostname="cluster.dsql.us-east-1.on.aws",
+            allow_credential_process=True,
+            clock=lambda: now_ts,
+        )
+
+    with pytest.raises(ImproperConfigurationError, match="allow_credential_process"):
+        if exec_mode == "sync":
+            blocked_provider.resolve_sync()
+        else:
+            await blocked_provider.resolve_async()
+
+    token = allowed_provider.resolve_sync() if exec_mode == "sync" else await allowed_provider.resolve_async()
+    qs = parse_qs(urlsplit(f"https://{token}").query)
+    assert qs["X-Amz-Credential"][0].startswith("ASIACREDPROCKEY/")
+    assert qs["X-Amz-Security-Token"] == ["test-token-placeholder;echo injected"]
+
+
+@pytest.mark.parametrize(
+    "failure_case",
+    ["nonzero_exit", "invalid_json", "wrong_version", "bool_version", "missing_keys", "timeout", "bad_syntax"],
+)
+def test_aws_credential_process_rejects_timeouts_errors_and_leaks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure_case: str,
+) -> None:
+    """Verify `credential_process` enforces timeouts, `Version == 1`, and never leaks stdout or secrets in errors."""
+    _clear_ambient_cloud_env(monkeypatch)
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-creds"))
+    config_file = tmp_path / "config"
+
+    if failure_case == "bad_syntax":
+        cmd = "python3 -c 'unterminated"
+    else:
+        script_path = tmp_path / "bad_helper.py"
+        if failure_case == "nonzero_exit":
+            body = "import sys\nprint('test-token-placeholder-secret-leak')\nsys.exit(2)\n"
+        elif failure_case == "invalid_json":
+            body = "print('{test-token-placeholder-secret-leak')\n"
+        elif failure_case == "wrong_version":
+            body = (
+                "import json\nprint(json.dumps({'Version': 2, 'AccessKeyId': 'AKIA', "
+                "'SecretAccessKey': 'test-token-placeholder-secret-leak'}))\n"
+            )
+        elif failure_case == "bool_version":
+            body = (
+                "import json\nprint(json.dumps({'Version': True, 'AccessKeyId': 'AKIA', "
+                "'SecretAccessKey': 'test-token-placeholder-secret-leak'}))\n"
+            )
+        elif failure_case == "missing_keys":
+            body = (
+                "import json\nprint(json.dumps({'Version': 1, 'SessionToken': 'test-token-placeholder-secret-leak'}))\n"
+            )
+        else:
+            monkeypatch.setattr("vertebra.db.cloud.aws._DEFAULT_AWS_CREDENTIAL_PROCESS_TIMEOUT_SECONDS", 0.05)
+            body = "import sys, time\nprint('test-token-placeholder-secret-leak', flush=True)\ntime.sleep(0.5)\n"
+        script_path.write_text(body, encoding="utf-8")
+        cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script_path))}"
+
+    config_file.write_text(f"[default]\nregion = us-east-1\ncredential_process = {cmd}\n", encoding="utf-8")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config_file))
+
+    provider = AWSRDSIAMTokenProvider(
+        endpoint_host="rds.proc.internal",
+        username="proc_user",
+        allow_credential_process=True,
+    )
+    with pytest.raises(ImproperConfigurationError) as exc_info:
+        provider.resolve_sync()
+    assert "test-token-placeholder" not in str(exc_info.value)
+    assert "test-token-placeholder" not in repr(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("status_sequence", "should_succeed", "expected_calls"),
+    [
+        ([503, 200], True, 2),
+        ([429, 502, 200], True, 3),
+        ([500, 504, 200], True, 3),
+        ([503, 503, 503], False, 3),
+        ([400, 200], False, 1),
+        ([401, 200], False, 1),
+        ([302, 200], False, 1),
+    ],
+)
+@pytest.mark.parametrize("method", ["GET", "PUT", "POST"])
+def test_read_credential_response_retries_transient_http_and_fails_fast(
+    status_sequence: list[int],
+    should_succeed: bool,
+    expected_calls: int,
+    method: str,
+) -> None:
+    """Verify `_read_credential_response` retries transient 429/5xx up to 2 times and fails fast on 4xx/redirects."""
+    attempts: list[int] = []
+    ok_body = b'{"access_token":"test-token-placeholder-ok","expires_in":600}'
+
+    class _StatusSequenceHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _handle(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            idx = len(attempts)
+            attempts.append(idx)
+            status = status_sequence[min(idx, len(status_sequence) - 1)]
+            if status == 200:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(ok_body)))
+                self.end_headers()
+                self.wfile.write(ok_body)
+                return
+            if status == 302:
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:9/stolen")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = _handle
+        do_PUT = _handle
+        do_POST = _handle
+
+    with _loopback_http_server(_StatusSequenceHandler) as port:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/token",
+            data=b"grant_type=client_credentials" if method == "POST" else None,
+            method=method,
+        )
+        if should_succeed:
+            raw = _read_credential_response(
+                req,
+                timeout=2.0,
+                bypass_proxy=True,
+                endpoint_label="Test credential endpoint",
+                retry_delay=0.005,
+                retry_max_delay=0.01,
+            )
+            assert raw == ok_body
+        else:
+            expected_exc: type[Exception] = (
+                _CredentialResponseRejectedError if status_sequence[0] == 302 else urllib.error.HTTPError
+            )
+            with pytest.raises(expected_exc):
+                _read_credential_response(
+                    req,
+                    timeout=2.0,
+                    bypass_proxy=True,
+                    endpoint_label="Test credential endpoint",
+                    retry_delay=0.005,
+                    retry_max_delay=0.01,
+                )
+
+    assert len(attempts) == expected_calls
+
+
+@pytest.mark.parametrize(
+    ("failure_kind", "should_succeed", "expected_calls"),
+    [
+        ("timeout_then_ok", True, 2),
+        ("urlerror_timeout_then_ok", True, 2),
+        ("urlerror_ssl_fail_fast", False, 1),
+        ("oversized_fail_fast", False, 1),
+    ],
+)
+def test_read_credential_response_retries_transient_transport_and_rejects_tls_or_oversized(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_kind: str,
+    should_succeed: bool,
+    expected_calls: int,
+) -> None:
+    """Verify `_read_credential_response` retries transient timeouts/URLErrors and rejects SSL errors and >1 MiB bodies."""
+    call_count = 0
+    ok_body = b'{"ok":true}'
+
+    class _FakeResponse:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def __enter__(self) -> "_FakeResponse":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, n: int = -1) -> bytes:
+            return self._body[:n] if n >= 0 else self._body
+
+    class _FakeOpener:
+        def open(self, _req: urllib.request.Request, *, timeout: float) -> _FakeResponse:
+            nonlocal call_count
+            _ = timeout
+            call_count += 1
+            if failure_kind == "timeout_then_ok":
+                if call_count == 1:
+                    raise TimeoutError("timed out")
+                return _FakeResponse(ok_body)
+            if failure_kind == "urlerror_timeout_then_ok":
+                if call_count == 1:
+                    raise urllib.error.URLError(TimeoutError("connect timed out"))
+                return _FakeResponse(ok_body)
+            if failure_kind == "urlerror_ssl_fail_fast":
+                raise urllib.error.URLError(ssl.SSLCertVerificationError(1, "cert mismatch"))
+            return _FakeResponse(b"x" * (1024 * 1024 + 1))
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_handlers: _FakeOpener())
+    req = urllib.request.Request("https://127.0.0.1:443/token", method="GET")
+
+    if should_succeed:
+        raw = _read_credential_response(
+            req,
+            timeout=1.0,
+            bypass_proxy=True,
+            endpoint_label="Test credential endpoint",
+            retry_delay=0.005,
+            retry_max_delay=0.01,
+        )
+        assert raw == ok_body
+    else:
+        expected_exc: type[Exception] = (
+            _CredentialResponseRejectedError if failure_kind == "oversized_fail_fast" else urllib.error.URLError
+        )
+        with pytest.raises(expected_exc):
+            _read_credential_response(
+                req,
+                timeout=1.0,
+                bypass_proxy=True,
+                endpoint_label="Test credential endpoint",
+                retry_delay=0.005,
+                retry_max_delay=0.01,
+            )
+
+    assert call_count == expected_calls
+
+
+@pytest.mark.parametrize(
+    "chain",
+    ["aws_ecs", "aws_sts", "aws_imds", "entra_token_endpoint", "entra_app_service", "entra_vm_imds"],
+)
+@pytest.mark.parametrize(
+    ("status_code", "should_succeed"),
+    [
+        (503, True),
+        (429, True),
+        (400, False),
+        (401, False),
+    ],
+)
+def test_cloud_credential_chains_retry_transient_http_and_fail_fast_on_client_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    chain: str,
+    status_code: int,
+    should_succeed: bool,
+) -> None:
+    """Verify AWS and Azure credential chains recover from 503/429 retries and fail fast on 400/401."""
+    _clear_ambient_cloud_env(monkeypatch)
+    monkeypatch.setattr("vertebra.db.cloud._common._DEFAULT_CREDENTIAL_RETRY_DELAY_SECONDS", 0.005)
+    monkeypatch.setattr("vertebra.db.cloud._common._DEFAULT_CREDENTIAL_RETRY_MAX_DELAY_SECONDS", 0.01)
+
+    now_ts = 1_794_873_600.0
+    exp_iso = datetime.fromtimestamp(now_ts + 300.0, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    requests_seen: list[str] = []
+
+    class _RetryHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _respond(self, method: str) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            requests_seen.append(f"{method} {self.path}")
+            if len(requests_seen) == 1:
+                err_body = b'{"error":"test-token-placeholder-secret-should-redact"}'
+                self.send_response(status_code)
+                self.send_header("Content-Length", str(len(err_body)))
+                self.end_headers()
+                self.wfile.write(err_body)
+                return
+
+            if chain == "aws_sts":
+                body = (
+                    '<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
+                    "<AssumeRoleWithWebIdentityResult><Credentials>"
+                    "<AccessKeyId>ASIARETRYKEY</AccessKeyId>"
+                    "<SecretAccessKey>test-token-placeholder-sts-sk</SecretAccessKey>"
+                    "<SessionToken>test-token-placeholder-sts-sess</SessionToken>"
+                    f"<Expiration>{exp_iso}</Expiration>"
+                    "</Credentials></AssumeRoleWithWebIdentityResult>"
+                    "</AssumeRoleWithWebIdentityResponse>"
+                ).encode()
+                content_type = "text/xml"
+            elif chain == "aws_imds" and method == "PUT":
+                body = b"test-token-placeholder-imds-session"
+                content_type = "text/plain"
+            elif chain == "aws_imds" and self.path == "/latest/meta-data/iam/security-credentials/":
+                body = b"retry-role\n"
+                content_type = "text/plain"
+            elif chain == "aws_imds":
+                body = encode_json_bytes(
+                    {
+                        "Code": "Success",
+                        "AccessKeyId": "ASIAIMDSRETRY",
+                        "SecretAccessKey": "test-token-placeholder-imds-sk",
+                        "Token": "test-token-placeholder-imds-sess",
+                        "Expiration": exp_iso,
+                    }
+                )
+                content_type = "application/json"
+            else:
+                body = encode_json_bytes(_CREDENTIAL_RESPONSE_FIELDS)
+                content_type = "application/json"
+
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            self._respond("GET")
+
+        def do_PUT(self) -> None:
+            self._respond("PUT")
+
+        def do_POST(self) -> None:
+            self._respond("POST")
+
+    with _loopback_http_server(_RetryHandler) as port:
+        provider = _build_credential_chain_provider(monkeypatch, tmp_path, chain, port)
+        if should_succeed:
+            token = provider.resolve_sync()
+            assert token
+            expected_total = 4 if chain == "aws_imds" else 2
+            assert len(requests_seen) == expected_total
+        else:
+            with pytest.raises(ImproperConfigurationError) as exc_info:
+                provider.resolve_sync()
+            assert "test-token-placeholder" not in str(exc_info.value)
+            assert len(requests_seen) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("exec_mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("expires_in", "refresh_margin_seconds", "cached_until_offset", "refresh_at_offset"),
+    [
+        (60, 120.0, 29.0, 30.0),
+        (40, 120.0, 19.0, 20.0),
+        (600, 120.0, 479.0, 480.0),
+    ],
+)
+async def test_azure_entra_short_ttl_caching_and_half_life_refresh(
+    exec_mode: str,
+    expires_in: int,
+    refresh_margin_seconds: float,
+    cached_until_offset: float,
+    refresh_at_offset: float,
+) -> None:
+    """Verify short-TTL Entra tokens cache until half-life instead of refetching on every resolution."""
+    now = [1000.0]
+    fetch_count = 0
+
+    def _sync_fetcher(scope: str) -> dict[str, Any]:
+        nonlocal fetch_count
+        _ = scope
+        fetch_count += 1
+        return {"access_token": f"test-token-placeholder-short-{fetch_count}", "expires_in": expires_in}
+
+    async def _async_fetcher(scope: str) -> dict[str, Any]:
+        await anyio.sleep(0)
+        return _sync_fetcher(scope)
+
+    provider = AzureEntraTokenProvider(
+        scope=AZURE_POSTGRES_SCOPE,
+        refresh_margin_seconds=refresh_margin_seconds,
+        clock=lambda: now[0],
+        fetcher=_async_fetcher if exec_mode == "async" else _sync_fetcher,
+    )
+
+    async def _resolve() -> str:
+        if exec_mode == "sync":
+            return provider.resolve_sync()
+        return await provider.resolve_async()
+
+    first = await _resolve()
+    assert first == "test-token-placeholder-short-1"
+    assert fetch_count == 1
+
+    now[0] = 1000.0 + 1.0
+    assert await _resolve() == first
+    assert fetch_count == 1
+
+    now[0] = 1000.0 + cached_until_offset
+    assert await _resolve() == first
+    assert fetch_count == 1
+
+    now[0] = 1000.0 + refresh_at_offset
+    refreshed = await _resolve()
+    assert refreshed == "test-token-placeholder-short-2"
+    assert fetch_count == 2

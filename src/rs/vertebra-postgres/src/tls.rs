@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 use vertebra_db::connection::{ConnectOptions, EndpointTarget, TlsMode, TransportStream};
 
-use crate::config::PostgresConfig;
+use crate::config::{ChannelBindingPolicy, PostgresConfig};
 use crate::errors::PostgresError;
 
 /// PostgreSQL `SSLRequest` protocol code (`80877103`, `0x04d2_162f`).
@@ -104,7 +104,8 @@ pub async fn connect(
             .map_err(|_| PostgresError::Transport("TLS handshake timed out".to_string()))?
             .map_err(|e| PostgresError::Transport(e.to_string()))?;
 
-            let tls_server_end_point = extract_tls_server_end_point(&upgraded)?;
+            let tls_server_end_point =
+                extract_tls_server_end_point(&upgraded, config.channel_binding)?;
 
             Ok(DialedTransport {
                 stream: upgraded,
@@ -134,15 +135,30 @@ pub async fn connect(
 
 pub(crate) fn extract_tls_server_end_point(
     stream: &TransportStream,
+    channel_binding: ChannelBindingPolicy,
 ) -> Result<Option<Vec<u8>>, PostgresError> {
+    if channel_binding == ChannelBindingPolicy::Disable {
+        return Ok(None);
+    }
     match stream {
         TransportStream::TlsTcp(tls) => {
             if let Some(leaf) = tls.get_ref().1.peer_certificates().and_then(|c| c.first()) {
                 match crate::binding::tls_server_end_point(leaf.as_ref()) {
                     Ok(digest) => Ok(Some(digest)),
-                    Err(PostgresError::UnsupportedAuth(_)) => Ok(None),
+                    Err(PostgresError::UnsupportedAuth(msg)) => {
+                        if channel_binding == ChannelBindingPolicy::Require {
+                            Err(PostgresError::UnsupportedAuth(msg))
+                        } else {
+                            Ok(None)
+                        }
+                    }
                     Err(err) => Err(err),
                 }
+            } else if channel_binding == ChannelBindingPolicy::Require {
+                Err(PostgresError::UnsupportedAuth(
+                    "channel_binding='require' requires TLS with a bindable peer leaf certificate"
+                        .to_string(),
+                ))
             } else {
                 Ok(None)
             }

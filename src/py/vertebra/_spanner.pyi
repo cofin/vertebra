@@ -162,7 +162,16 @@ class AsyncSpannerCursor:
     def rollback(self) -> Awaitable[None]:
         """Roll back the cursor's owned lazy transaction asynchronously, or no-op if no statements ran."""
     def close(self) -> Awaitable[None]:
-        """Close the cursor asynchronously, rolling back any active owned transaction, and release rows."""
+        """Close the cursor idempotently, rolling back any active owned transaction, and release rows."""
+    def __aenter__(self) -> Awaitable[AsyncSpannerCursor]:
+        """Enter an async context manager block returning this cursor."""
+    def __aexit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_value: BaseException | None = None,
+        traceback: Any | None = None,
+    ) -> Awaitable[bool]:
+        """Exit an async context manager block and close this cursor."""
 
 @final
 class SyncSpannerReadWriteTransaction:
@@ -255,7 +264,7 @@ class SyncSpannerClient:
     ``query`` and ``partitioned_query`` return ``columns``, ``schema``, ``rows``,
     ``row_count_exact``, and ``row_count_lower_bound``. ``ca_pem`` is accepted
     only for non-googleapis ``https://`` endpoints (Spanner Omni or private test
-    servers).
+    servers), and ``tls_profile`` applies to the ``DatabaseAdmin`` REST client.
     """
 
     def __new__(
@@ -271,6 +280,7 @@ class SyncSpannerClient:
         admin_endpoint: str | None = None,
         ca_pem: bytes | None = None,
         token_cache: object | None = None,
+        tls_profile: str = "compatible",
     ) -> SyncSpannerClient:
         """Initialize a synchronous Cloud Spanner client handle."""
     @property
@@ -297,6 +307,9 @@ class SyncSpannerClient:
     @property
     def max_commit_delay_ms(self) -> int | None:
         """Return the configured maximum commit batching delay in milliseconds, if any."""
+    @property
+    def tls_profile(self) -> str:
+        """Return the configured TLS profile (`compatible` or `strict`)."""
     def query(
         self,
         sql: str,
@@ -398,7 +411,7 @@ class AsyncSpannerClient:
     ``query`` and ``partitioned_query`` return ``columns``, ``schema``, ``rows``,
     ``row_count_exact``, and ``row_count_lower_bound``. ``ca_pem`` is accepted
     only for non-googleapis ``https://`` endpoints (Spanner Omni or private test
-    servers).
+    servers), and ``tls_profile`` applies to the ``DatabaseAdmin`` REST client.
     """
 
     def __new__(
@@ -414,6 +427,7 @@ class AsyncSpannerClient:
         admin_endpoint: str | None = None,
         ca_pem: bytes | None = None,
         token_cache: object | None = None,
+        tls_profile: str = "compatible",
     ) -> AsyncSpannerClient:
         """Initialize an asynchronous Cloud Spanner client handle."""
     @property
@@ -440,6 +454,9 @@ class AsyncSpannerClient:
     @property
     def max_commit_delay_ms(self) -> int | None:
         """Return the configured maximum commit batching delay in milliseconds, if any."""
+    @property
+    def tls_profile(self) -> str:
+        """Return the configured TLS profile (`compatible` or `strict`)."""
     def query(
         self,
         sql: str,

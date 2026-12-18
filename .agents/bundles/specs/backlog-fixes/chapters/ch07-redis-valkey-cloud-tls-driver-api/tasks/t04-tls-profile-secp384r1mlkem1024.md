@@ -6,7 +6,7 @@ title: "Expose SECP384R1MLKEM1024 in TlsProfile and update resp TLS comment (#53
 description: "Include SECP384R1MLKEM1024 in TlsProfile::Strict key exchange groups and update the stale ring crypto provider doc comment in vertebra-resp."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on: []
@@ -32,7 +32,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: core-tls-rs
     resource: repo:src/rs/vertebra-core/src/tls.rs::TlsProfile
@@ -41,6 +41,8 @@ tags:
   - tls
   - post-quantum
   - bugfix
+completed_at: 2026-12-16T19:59:14Z
+blocked_reason: null
 ---
 
 # Task ch07:t04 — Expose SECP384R1MLKEM1024 in TlsProfile and update resp TLS comment (#538)

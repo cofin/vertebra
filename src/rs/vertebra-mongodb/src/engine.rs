@@ -1,5 +1,6 @@
 //! Async `MongoEngine` wrapping `mongodb::Client` with lazy initialization and immediate shutdown.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -193,17 +194,29 @@ impl MongoEngine {
         Ok(&init.client)
     }
 
+    /// Enforce `config.socket_timeout_ms` on an async MongoDB operation when configured.
+    async fn with_socket_timeout<T, F>(&self, fut: F) -> Result<T, MongoError>
+    where
+        F: Future<Output = Result<T, MongoError>>,
+    {
+        crate::cursor::run_with_socket_timeout(self.config.socket_timeout_ms, fut).await
+    }
+
     /// Execute `{ "ping": 1 }` against `database` (defaulting to `"admin"` when unset).
     pub async fn ping(&self, database: Option<&str>) -> Result<bool, MongoError> {
         let client = self.ensure_client().await?;
         let db_name = self
             .resolve_database_name(database)
             .unwrap_or_else(|_| "admin".to_string());
-        let reply = client
-            .database(&db_name)
-            .run_command(doc! { "ping": 1 })
-            .await
-            .map_err(MongoError::from)?;
+        let reply = self
+            .with_socket_timeout(async {
+                client
+                    .database(&db_name)
+                    .run_command(doc! { "ping": 1 })
+                    .await
+                    .map_err(MongoError::from)
+            })
+            .await?;
         let ok = match reply.get("ok") {
             Some(Bson::Double(v)) => *v != 0.0,
             Some(Bson::Int32(v)) => *v != 0,
@@ -222,11 +235,14 @@ impl MongoEngine {
     ) -> Result<Document, MongoError> {
         let client = self.ensure_client().await?;
         let db_name = self.resolve_database_name(database)?;
-        client
-            .database(&db_name)
-            .run_command(command)
-            .await
-            .map_err(MongoError::from)
+        self.with_socket_timeout(async {
+            client
+                .database(&db_name)
+                .run_command(command)
+                .await
+                .map_err(MongoError::from)
+        })
+        .await
     }
 
     /// Validate and run a raw BSON command buffer, returning the server reply as raw BSON bytes.
@@ -242,11 +258,15 @@ impl MongoEngine {
         }
         let db_name = self.resolve_database_name(database)?;
         let client = self.ensure_client().await?;
-        let reply = client
-            .database(&db_name)
-            .run_raw_command(raw_cmd)
-            .await
-            .map_err(MongoError::from)?;
+        let reply = self
+            .with_socket_timeout(async {
+                client
+                    .database(&db_name)
+                    .run_raw_command(raw_cmd)
+                    .await
+                    .map_err(MongoError::from)
+            })
+            .await?;
         reply.to_vec().map_err(MongoError::from)
     }
 
@@ -264,11 +284,15 @@ impl MongoEngine {
         if let Some(bs) = batch_size {
             action = action.batch_size(bs);
         }
-        let cursor = action
-            .await
-            .map_err(MongoError::from)?
+        let cursor = self
+            .with_socket_timeout(async { action.await.map_err(MongoError::from) })
+            .await?
             .with_type::<RawDocumentBuf>();
-        Ok(MongoCursorHandle::from_cursor(cursor, None))
+        Ok(MongoCursorHandle::from_cursor(
+            cursor,
+            None,
+            self.config.socket_timeout_ms,
+        ))
     }
 
     /// Run an aggregation pipeline at database scope (`collection == None`) or collection scope.
@@ -302,7 +326,8 @@ impl MongoEngine {
             if let Some(bs) = params.batch_size {
                 action = action.batch_size(bs);
             }
-            action.await.map_err(MongoError::from)?
+            self.with_socket_timeout(async { action.await.map_err(MongoError::from) })
+                .await?
         } else {
             let mut action = db.aggregate(params.pipeline).with_type::<RawDocumentBuf>();
             if let Some(ms) = params.max_time_ms {
@@ -314,10 +339,15 @@ impl MongoEngine {
             if let Some(bs) = params.batch_size {
                 action = action.batch_size(bs);
             }
-            action.await.map_err(MongoError::from)?
+            self.with_socket_timeout(async { action.await.map_err(MongoError::from) })
+                .await?
         };
 
-        Ok(MongoCursorHandle::from_cursor(cursor, None))
+        Ok(MongoCursorHandle::from_cursor(
+            cursor,
+            None,
+            self.config.socket_timeout_ms,
+        ))
     }
 
     /// Execute a collection `find` query and return a raw-BSON [`MongoCursorHandle`].
@@ -355,8 +385,14 @@ impl MongoEngine {
             action = action.batch_size(bs);
         }
 
-        let cursor = action.await.map_err(MongoError::from)?;
-        Ok(MongoCursorHandle::from_cursor(cursor, projection))
+        let cursor = self
+            .with_socket_timeout(async { action.await.map_err(MongoError::from) })
+            .await?;
+        Ok(MongoCursorHandle::from_cursor(
+            cursor,
+            projection,
+            self.config.socket_timeout_ms,
+        ))
     }
 
     /// List databases visible to the client, optionally returning name-only documents.
@@ -371,7 +407,9 @@ impl MongoEngine {
             if let Some(f) = filter {
                 action = action.filter(f);
             }
-            let names = action.await.map_err(MongoError::from)?;
+            let names = self
+                .with_socket_timeout(async { action.await.map_err(MongoError::from) })
+                .await?;
             return Ok(names
                 .into_iter()
                 .map(|name| doc! { "name": name })
@@ -382,7 +420,9 @@ impl MongoEngine {
         if let Some(f) = filter {
             action = action.filter(f);
         }
-        let specs = action.await.map_err(MongoError::from)?;
+        let specs = self
+            .with_socket_timeout(async { action.await.map_err(MongoError::from) })
+            .await?;
         specs
             .iter()
             .map(|spec| bson::serialize_to_document(spec).map_err(MongoError::from))
@@ -409,7 +449,9 @@ impl MongoEngine {
             if let Some(bs) = batch_size {
                 action = action.batch_size(bs);
             }
-            let names = action.await.map_err(MongoError::from)?;
+            let names = self
+                .with_socket_timeout(async { action.await.map_err(MongoError::from) })
+                .await?;
             return Ok(names
                 .into_iter()
                 .map(|name| doc! { "name": name })
@@ -423,9 +465,14 @@ impl MongoEngine {
         if let Some(bs) = batch_size {
             action = action.batch_size(bs);
         }
-        let mut cursor = action.await.map_err(MongoError::from)?;
+        let mut cursor = self
+            .with_socket_timeout(async { action.await.map_err(MongoError::from) })
+            .await?;
         let mut out = Vec::new();
-        while cursor.advance().await.map_err(MongoError::from)? {
+        while self
+            .with_socket_timeout(async { cursor.advance().await.map_err(MongoError::from) })
+            .await?
+        {
             let doc = Document::try_from(cursor.current()).map_err(MongoError::from)?;
             out.push(doc);
         }
@@ -445,7 +492,8 @@ impl MongoEngine {
         if let Some(f) = filter {
             action = action.filter(f);
         }
-        action.await.map_err(MongoError::from)
+        self.with_socket_timeout(async { action.await.map_err(MongoError::from) })
+            .await
     }
 
     /// Idempotently close the engine using `shutdown().immediate(true)` so open cursor handles
@@ -597,5 +645,45 @@ mod tests {
         assert!(result.is_ok(), "engine.close() must return promptly");
         assert!(live_cursor_guard.is_closed());
         assert!(engine.is_closed());
+    }
+
+    #[tokio::test]
+    async fn test_socket_timeout_ms_bounds_stalled_operations() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let mut cfg = config_for(&format!(
+            "mongodb://127.0.0.1:{port}/app?directConnection=true"
+        ));
+        cfg.server_selection_timeout_ms = 5_000;
+        cfg.connect_timeout_ms = Some(5_000);
+        cfg.socket_timeout_ms = Some(60);
+        let engine = MongoEngine::new(cfg).unwrap();
+
+        let started = std::time::Instant::now();
+        let err = engine
+            .ping(Some("admin"))
+            .await
+            .expect_err("stalled socket must time out under socket_timeout_ms");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "socket_timeout_ms should abort stalled operation promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(
+            err,
+            MongoError::Operational {
+                is_transient: true,
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("60 ms"));
+
+        engine.close().await;
+        accept_task.abort();
     }
 }

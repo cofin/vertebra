@@ -195,7 +195,57 @@ impl TrackingCache {
         if !kind.eq_ignore_ascii_case(b"invalidate") {
             return false;
         }
-        match items.get(1).map(RespValue::unattributed) {
+        self.apply_push_invalidation(items.get(1).map(RespValue::unattributed));
+        true
+    }
+
+    /// Inspect a RESP2 Pub/Sub `message` frame on `__redis__:invalidate` and evict cached keys.
+    ///
+    /// Returns `true` when `frame` is a RESP2 invalidation message on `__redis__:invalidate`.
+    pub fn handle_resp2_invalidation_frame(&self, frame: &RespValue) -> bool {
+        let RespValue::Array(items) = frame.unattributed() else {
+            return false;
+        };
+        if items.len() < 3 {
+            return false;
+        }
+        let Some(kind) = items[0].as_bytes() else {
+            return false;
+        };
+        if !kind.eq_ignore_ascii_case(b"message") {
+            return false;
+        }
+        let Some(channel) = items[1].as_bytes() else {
+            return false;
+        };
+        if channel != b"__redis__:invalidate" {
+            return false;
+        }
+        let payload = items[2].unattributed();
+        match payload {
+            RespValue::Null => {
+                self.invalidate_key(None);
+            }
+            RespValue::Array(keys) => {
+                for key_val in keys {
+                    if let Some(k) = key_val.as_bytes() {
+                        self.invalidate_key(Some(k));
+                    }
+                }
+            }
+            other => {
+                if let Some(k) = other.as_bytes() {
+                    self.invalidate_key(Some(k));
+                } else {
+                    self.invalidate_key(None);
+                }
+            }
+        }
+        true
+    }
+
+    fn apply_push_invalidation(&self, payload: Option<&RespValue>) {
+        match payload {
             Some(RespValue::Null) => {
                 self.invalidate_key(None);
             }
@@ -210,7 +260,20 @@ impl TrackingCache {
                 self.invalidate_key(None);
             }
         }
-        true
+    }
+}
+
+fn append_tracking_options(cmd: &mut Vec<Vec<u8>>, prefixes: &[String], bcast: bool) {
+    let mut has_prefix = false;
+    for prefix in prefixes {
+        if !prefix.is_empty() {
+            has_prefix = true;
+            cmd.push(b"PREFIX".to_vec());
+            cmd.push(prefix.as_bytes().to_vec());
+        }
+    }
+    if bcast || has_prefix {
+        cmd.push(b"BCAST".to_vec());
     }
 }
 
@@ -218,14 +281,105 @@ impl TrackingCache {
 #[must_use]
 pub fn build_client_tracking_cmd(prefixes: &[String], bcast: bool) -> Vec<Vec<u8>> {
     let mut cmd = vec![b"CLIENT".to_vec(), b"TRACKING".to_vec(), b"ON".to_vec()];
-    for prefix in prefixes {
-        if !prefix.is_empty() {
-            cmd.push(b"PREFIX".to_vec());
-            cmd.push(prefix.as_bytes().to_vec());
-        }
-    }
-    if bcast || !prefixes.is_empty() {
-        cmd.push(b"BCAST".to_vec());
-    }
+    append_tracking_options(&mut cmd, prefixes, bcast);
     cmd
+}
+
+/// Build `CLIENT TRACKING ON REDIRECT <id> [PREFIX <p> ...] [BCAST]`.
+#[must_use]
+pub fn build_client_tracking_redirect_cmd(
+    client_id: u64,
+    prefixes: &[String],
+    bcast: bool,
+) -> Vec<Vec<u8>> {
+    let mut cmd = vec![
+        b"CLIENT".to_vec(),
+        b"TRACKING".to_vec(),
+        b"ON".to_vec(),
+        b"REDIRECT".to_vec(),
+        client_id.to_string().into_bytes(),
+    ];
+    append_tracking_options(&mut cmd, prefixes, bcast);
+    cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_client_tracking_redirect_cmd_formats_options() {
+        let basic = build_client_tracking_redirect_cmd(42, &[], false);
+        assert_eq!(
+            basic,
+            vec![
+                b"CLIENT".to_vec(),
+                b"TRACKING".to_vec(),
+                b"ON".to_vec(),
+                b"REDIRECT".to_vec(),
+                b"42".to_vec(),
+            ]
+        );
+
+        let with_prefix =
+            build_client_tracking_redirect_cmd(99, &["app:".to_string(), "".to_string()], false);
+        assert_eq!(
+            with_prefix,
+            vec![
+                b"CLIENT".to_vec(),
+                b"TRACKING".to_vec(),
+                b"ON".to_vec(),
+                b"REDIRECT".to_vec(),
+                b"99".to_vec(),
+                b"PREFIX".to_vec(),
+                b"app:".to_vec(),
+                b"BCAST".to_vec(),
+            ]
+        );
+
+        let bcast_only = build_client_tracking_redirect_cmd(7, &[], true);
+        assert_eq!(
+            bcast_only,
+            vec![
+                b"CLIENT".to_vec(),
+                b"TRACKING".to_vec(),
+                b"ON".to_vec(),
+                b"REDIRECT".to_vec(),
+                b"7".to_vec(),
+                b"BCAST".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn handle_resp2_invalidation_frame_evicts_keys_and_ignores_subscribe_ack() {
+        let cache = TrackingCache::new(16, None);
+        cache.insert(Bytes::from_static(b"app:1"), Bytes::from_static(b"v1"));
+        cache.insert(Bytes::from_static(b"app:2"), Bytes::from_static(b"v2"));
+
+        let sub_ack = RespValue::Array(vec![
+            RespValue::BulkString(Bytes::from_static(b"subscribe")),
+            RespValue::BulkString(Bytes::from_static(b"__redis__:invalidate")),
+            RespValue::Integer(1),
+        ]);
+        assert!(!cache.handle_resp2_invalidation_frame(&sub_ack));
+        assert_eq!(cache.len(), 2);
+
+        let inv_one = RespValue::Array(vec![
+            RespValue::BulkString(Bytes::from_static(b"message")),
+            RespValue::BulkString(Bytes::from_static(b"__redis__:invalidate")),
+            RespValue::Array(vec![RespValue::BulkString(Bytes::from_static(b"app:1"))]),
+        ]);
+        assert!(cache.handle_resp2_invalidation_frame(&inv_one));
+        assert!(cache.get(b"app:1").is_none());
+        assert_eq!(cache.get(b"app:2"), Some(Bytes::from_static(b"v2")));
+
+        let inv_all = RespValue::Array(vec![
+            RespValue::BulkString(Bytes::from_static(b"message")),
+            RespValue::BulkString(Bytes::from_static(b"__redis__:invalidate")),
+            RespValue::Null,
+        ]);
+        assert!(cache.handle_resp2_invalidation_frame(&inv_all));
+        assert!(cache.get(b"app:2").is_none());
+    }
 }

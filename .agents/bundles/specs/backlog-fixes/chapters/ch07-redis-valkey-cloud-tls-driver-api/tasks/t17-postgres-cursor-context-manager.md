@@ -6,7 +6,7 @@ title: "Add sync and async context managers to native Postgres cursors (#487)"
 description: "Implement __enter__/__exit__ on SyncPostgresCursor and __aenter__/__aexit__ on AsyncPostgresCursor with matching _postgres.pyi stubs."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -27,7 +27,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: pg-cursor-rs
     resource: repo:src/rs/vertebra-postgres/src/cursor.rs::SyncPostgresCursor
@@ -36,6 +36,8 @@ tags:
   - postgres
   - cursor
   - context-manager
+completed_at: 2026-12-16T20:01:02Z
+blocked_reason: null
 ---
 
 # Task ch07:t17 — Add sync and async context managers to native Postgres cursors (#487)

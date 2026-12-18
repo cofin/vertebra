@@ -14,6 +14,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyDict, PyList};
+use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::gcp::extract_token_cache_handle;
@@ -22,7 +23,9 @@ use vertebra_db::py_async::{
 };
 use vertebra_db::py_bytes::copy_contiguous_buffer;
 
-use crate::client::{BigQueryClient as NativeBigQueryClient, BigQueryClientConfig};
+use crate::client::{
+    BigQueryClient as NativeBigQueryClient, BigQueryClientConfig, parse_tls_profile,
+};
 use crate::codec::{
     BigQueryAppendResult, BigQueryArrowCompression, BigQueryCellValue, BigQueryDryRunResult,
     BigQueryFieldSchema, BigQueryQueryOptions, BigQueryQueryResult, parse_query_parameters_json,
@@ -185,6 +188,7 @@ struct BigQueryClientInitArgs {
     pool_size: usize,
     ca_pem: Option<Vec<u8>>,
     token_cache: Option<SharedGcpTokenCacheHandle>,
+    tls_profile: TlsProfile,
 }
 
 fn build_bigquery_config(args: BigQueryClientInitArgs) -> BigQueryClientConfig {
@@ -209,6 +213,7 @@ fn build_bigquery_config(args: BigQueryClientInitArgs) -> BigQueryClientConfig {
     cfg.token_cache = args.token_cache;
     cfg.pool_size = args.pool_size.max(1);
     cfg.ca_pem = args.ca_pem;
+    cfg.tls_profile = args.tls_profile;
     cfg
 }
 
@@ -240,7 +245,8 @@ macro_rules! impl_bigquery_client_pymethods {
                 auth_options=None,
                 pool_size=4,
                 ca_pem=None,
-                token_cache=None
+                token_cache=None,
+                tls_profile="compatible"
             ))]
             fn new(
                 py: Python<'_>,
@@ -257,7 +263,10 @@ macro_rules! impl_bigquery_client_pymethods {
                 pool_size: usize,
                 ca_pem: Option<Vec<u8>>,
                 token_cache: Option<&Bound<'_, PyAny>>,
+                tls_profile: &str,
             ) -> PyResult<Self> {
+                let parsed_tls_profile =
+                    parse_tls_profile(tls_profile).map_err(|e| bigquery_error_to_py(py, e))?;
                 let resolved_cache = token_cache
                     .map(|obj| extract_token_cache_handle(py, obj))
                     .transpose()?;
@@ -275,6 +284,7 @@ macro_rules! impl_bigquery_client_pymethods {
                     pool_size,
                     ca_pem,
                     token_cache: resolved_cache,
+                    tls_profile: parsed_tls_profile,
                 });
                 let client = py
                     .detach(|| NativeBigQueryClient::new(cfg))
@@ -327,6 +337,11 @@ macro_rules! impl_bigquery_client_pymethods {
             #[getter]
             fn pool_size(&self) -> usize {
                 self.inner.config().pool_size
+            }
+
+            #[getter]
+            fn tls_profile(&self) -> &'static str {
+                self.inner.config().tls_profile.as_str()
             }
 
             fn close(&self) {

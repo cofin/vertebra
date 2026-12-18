@@ -7,6 +7,9 @@ import inspect
 import ipaddress
 import math
 import os
+import shlex
+import subprocess
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -14,7 +17,7 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import anyio
 import msgspec
@@ -63,6 +66,9 @@ _MAX_RDS_IAM_TTL_SECONDS: Final[int] = 900
 _MAX_DSQL_IAM_TTL_SECONDS: Final[int] = 604_800
 _DEFAULT_AWS_HTTP_TIMEOUT_SECONDS: Final[float] = 5.0
 _DEFAULT_AWS_IMDS_TIMEOUT_SECONDS: Final[float] = 1.0
+_DEFAULT_AWS_CREDENTIAL_PROCESS_TIMEOUT_SECONDS: Final[float] = 10.0
+_MAX_AWS_ASSUME_ROLE_CHAIN_DEPTH: Final[int] = 8
+_MAX_AWS_CREDENTIAL_PROCESS_BYTES: Final[int] = 1024 * 1024
 _DEFAULT_AWS_ECS_ENDPOINT: Final[str] = "http://169.254.170.2"
 _DEFAULT_AWS_IMDS_IPV4_ENDPOINT: Final[str] = "http://169.254.169.254"
 _DEFAULT_AWS_IMDS_IPV6_ENDPOINT: Final[str] = "http://[fd00:ec2::254]"
@@ -72,8 +78,8 @@ _POSTGRES_ENGINE_ALIASES: Final[frozenset[str]] = frozenset({"postgres", "postgr
 _MYSQL_ENGINE_ALIASES: Final[frozenset[str]] = frozenset({"mysql", "mariadb"})
 
 
-def _validate_aws_sts_url(raw: str, *, field_name: str) -> str:
-    """Validate an AWS STS endpoint URL, requiring HTTPS for non-loopback hosts."""
+def _validate_aws_https_url(raw: str, *, field_name: str) -> str:
+    """Validate an AWS endpoint URL, requiring HTTPS for non-loopback hosts."""
     return _require_https_unless_loopback(_validate_http_url(raw, field_name=field_name), field_name=field_name)
 
 
@@ -136,10 +142,13 @@ def _read_ini_section(path: Path, section_candidates: tuple[str, ...]) -> dict[s
     return {}
 
 
-def _load_aws_profile_settings() -> tuple[str, dict[str, str], bool]:
-    """Load merged `~/.aws/config` and `~/.aws/credentials` settings for the active profile."""
-    explicit_profile = os.environ.get("AWS_PROFILE") or os.environ.get("AWS_DEFAULT_PROFILE")
-    profile = (explicit_profile or "default").strip() or "default"
+def _load_aws_profile_settings(profile_name: str | None = None) -> tuple[str, dict[str, str], bool]:
+    """Load merged `~/.aws/config` and `~/.aws/credentials` settings for the active or named profile."""
+    if profile_name is None:
+        explicit_profile = os.environ.get("AWS_PROFILE") or os.environ.get("AWS_DEFAULT_PROFILE")
+        profile = (explicit_profile or "default").strip() or "default"
+    else:
+        profile = profile_name.strip() or "default"
     config_path = Path(os.environ.get("AWS_CONFIG_FILE") or "~/.aws/config").expanduser()
     creds_path = Path(os.environ.get("AWS_SHARED_CREDENTIALS_FILE") or "~/.aws/credentials").expanduser()
     config_candidates = ("default", "profile default") if profile == "default" else (f"profile {profile}", profile)
@@ -149,6 +158,13 @@ def _load_aws_profile_settings() -> tuple[str, dict[str, str], bool]:
     merged.update(creds_vals)
     found_any_section = bool(config_vals or creds_vals)
     return profile, merged, found_any_section
+
+
+def _load_aws_sso_session_settings(session_name: str) -> tuple[dict[str, str], bool]:
+    """Load settings for an `[sso-session <name>]` section from `~/.aws/config`."""
+    config_path = Path(os.environ.get("AWS_CONFIG_FILE") or "~/.aws/config").expanduser()
+    section_vals = _read_ini_section(config_path, (f"sso-session {session_name}",))
+    return section_vals, bool(section_vals)
 
 
 def _resolve_ambient_aws_region() -> str:
@@ -212,6 +228,8 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
     sts_endpoint: str | None = None
     ecs_endpoint: str | None = None
     imds_endpoint: str | None = None
+    sso_endpoint: str | None = None
+    allow_credential_process: bool = False
     refresh_margin_seconds: float = 60.0
     token_ttl_seconds: int = _MAX_RDS_IAM_TTL_SECONDS
     clock: Callable[[], float] | None = None
@@ -253,8 +271,12 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
         )
         if normalized_region != self.region:
             msgspec.structs.force_setattr(self, "region", normalized_region)
+        allow_flag: Any = self.allow_credential_process
+        if not isinstance(allow_flag, bool):
+            msg = "allow_credential_process must be a boolean"
+            raise ImproperConfigurationError(msg)
         if self.sts_endpoint is not None:
-            normalized_sts = _validate_aws_sts_url(self.sts_endpoint, field_name="sts_endpoint")
+            normalized_sts = _validate_aws_https_url(self.sts_endpoint, field_name="sts_endpoint")
             if normalized_sts != self.sts_endpoint:
                 msgspec.structs.force_setattr(self, "sts_endpoint", normalized_sts)
         if self.ecs_endpoint is not None:
@@ -266,6 +288,10 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
             normalized_imds = _validate_aws_imds_base_url(self.imds_endpoint, field_name="imds_endpoint")
             if normalized_imds != self.imds_endpoint:
                 msgspec.structs.force_setattr(self, "imds_endpoint", normalized_imds)
+        if self.sso_endpoint is not None:
+            normalized_sso = _validate_aws_https_url(self.sso_endpoint, field_name="sso_endpoint").rstrip("/")
+            if normalized_sso != self.sso_endpoint:
+                msgspec.structs.force_setattr(self, "sso_endpoint", normalized_sso)
         msgspec.structs.force_setattr(self, "_cache_slot", _TokenCacheSlot())
 
     def _redacted_secret_suffix(self) -> str:
@@ -294,6 +320,9 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
             sts_endpoint=self.sts_endpoint,
             ecs_endpoint=self.ecs_endpoint,
             imds_endpoint=self.imds_endpoint,
+            sso_endpoint=self.sso_endpoint,
+            allow_credential_process=self.allow_credential_process,
+            now_ts=now_ts,
         )
         host_header, service, action, db_user = self._sigv4_params()
         token = _sign_sigv4_presigned_token(
@@ -451,16 +480,26 @@ def _open_aws_http_bytes(
         raise ImproperConfigurationError(msg) from exc
 
 
-def _parse_aws_credentials_json_bytes(raw_bytes: bytes, *, source_label: str) -> _ResolvedAWSCredentials:
-    """Decode an ECS or EC2 IMDSv2 JSON credential payload via centralized `decode_json`."""
+def _parse_aws_credentials_json_bytes(
+    raw_bytes: bytes,
+    *,
+    source_label: str,
+    require_version: int | None = None,
+) -> _ResolvedAWSCredentials:
+    """Decode an ECS, EC2 IMDSv2, or `credential_process` JSON credential payload via centralized `decode_json`."""
     try:
         decoded = decode_json(raw_bytes)
-    except Exception as exc:
+    except (msgspec.MsgspecError, ValueError, TypeError):
         msg = f"Malformed {source_label} JSON payload"
-        raise ImproperConfigurationError(msg) from exc
+        raise ImproperConfigurationError(msg) from None
     if not isinstance(decoded, Mapping):
         msg = f"{source_label} JSON payload must be an object"
         raise ImproperConfigurationError(msg)
+    if require_version is not None:
+        version_val = decoded.get("Version")
+        if isinstance(version_val, bool) or version_val != require_version:
+            msg = f"{source_label} JSON payload must specify Version == {require_version}"
+            raise ImproperConfigurationError(msg)
     code_val = decoded.get("Code")
     if code_val is not None and str(code_val).strip().lower() != "success":
         msg = f"{source_label} returned non-success status code"
@@ -489,8 +528,8 @@ def _parse_aws_credentials_json_bytes(raw_bytes: bytes, *, source_label: str) ->
     )
 
 
-def _parse_sts_web_identity_xml(raw_xml: bytes) -> _ResolvedAWSCredentials:
-    """Parse an AWS STS `AssumeRoleWithWebIdentityResponse` XML document while rejecting DTD declarations."""
+def _parse_sts_credentials_xml(raw_xml: bytes, *, action_label: str) -> _ResolvedAWSCredentials:
+    """Parse an AWS STS credential XML response while rejecting DTD and ENTITY declarations."""
     upper_head = raw_xml.upper()
     if b"<!DOCTYPE" in upper_head or b"<!ENTITY" in upper_head:
         msg = "AWS STS XML response must not contain DTD or ENTITY declarations"
@@ -498,7 +537,7 @@ def _parse_sts_web_identity_xml(raw_xml: bytes) -> _ResolvedAWSCredentials:
     try:
         root = ET.fromstring(raw_xml)
     except ET.ParseError as exc:
-        msg = "Malformed AWS STS AssumeRoleWithWebIdentity XML response"
+        msg = f"Malformed AWS STS {action_label} XML response"
         raise ImproperConfigurationError(msg) from exc
 
     creds_elem: ET.Element | None = None
@@ -533,6 +572,128 @@ def _parse_sts_web_identity_xml(raw_xml: bytes) -> _ResolvedAWSCredentials:
     )
 
 
+def _resolve_sts_endpoint_url(*, region: str, sts_endpoint: str | None) -> str:
+    """Resolve and validate the AWS STS endpoint URL for STS token exchange requests."""
+    raw_url = (
+        sts_endpoint
+        or (os.environ.get("AWS_ENDPOINT_URL_STS") or "").strip()
+        or (os.environ.get("AWS_ENDPOINT_URL") or "").strip()
+        or f"https://sts.{region}.amazonaws.com/"
+    )
+    return _validate_aws_https_url(raw_url, field_name="AWS STS endpoint")
+
+
+def _sign_sigv4_post_headers(
+    *,
+    url: str,
+    region: str,
+    service: str,
+    body: bytes,
+    now_ts: float,
+    access_key_id: str,
+    secret_access_key: str,
+    session_token: str | None,
+    content_type: str,
+) -> dict[str, str]:
+    """Sign an AWS SigV4 POST request and return HTTP request headers including Authorization."""
+    parsed = urlsplit(url)
+    host_header = parsed.netloc
+    canonical_uri = quote(parsed.path or "/", safe="/-._~")
+    canonical_query = ""
+    if parsed.query:
+        encoded_pairs = sorted(
+            (quote(k, safe="-._~"), quote(v, safe="-._~")) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        )
+        canonical_query = "&".join(f"{k}={v}" for k, v in encoded_pairs)
+
+    dt = datetime.fromtimestamp(now_ts, tz=UTC)
+    amz_date = dt.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = dt.strftime("%Y%m%d")
+    payload_hash = hashlib.sha256(body).hexdigest()
+
+    signed_header_map: dict[str, str] = {
+        "content-type": content_type,
+        "host": host_header,
+        "x-amz-date": amz_date,
+    }
+    if session_token:
+        signed_header_map["x-amz-security-token"] = session_token
+
+    sorted_header_names = sorted(signed_header_map)
+    canonical_headers = "".join(f"{name}:{signed_header_map[name]}\n" for name in sorted_header_names)
+    signed_headers = ";".join(sorted_header_names)
+    canonical_request = (
+        f"POST\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    )
+
+    credential_scope = f"{date_stamp}/{region}/{service}/aws4_request"
+    hashed_canonical = hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
+    string_to_sign = f"AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{hashed_canonical}"
+
+    k_date = hmac.new(f"AWS4{secret_access_key}".encode(), date_stamp.encode("utf-8"), hashlib.sha256).digest()
+    k_region = hmac.new(k_date, region.encode("utf-8"), hashlib.sha256).digest()
+    k_service = hmac.new(k_region, service.encode("utf-8"), hashlib.sha256).digest()
+    k_signing = hmac.new(k_service, b"aws4_request", hashlib.sha256).digest()
+    signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    headers: dict[str, str] = {
+        "Content-Type": content_type,
+        "Accept": "text/xml, application/xml",
+        "X-Amz-Date": amz_date,
+        "Authorization": (
+            f"AWS4-HMAC-SHA256 Credential={access_key_id}/{credential_scope}, "
+            f"SignedHeaders={signed_headers}, Signature={signature}"
+        ),
+    }
+    if session_token:
+        headers["X-Amz-Security-Token"] = session_token
+    return headers
+
+
+def _fetch_sts_assume_role_credentials(
+    *,
+    base_creds: _ResolvedAWSCredentials,
+    role_arn: str,
+    session_name: str,
+    external_id: str | None,
+    region: str,
+    sts_endpoint: str | None,
+    now_ts: float,
+) -> _ResolvedAWSCredentials:
+    """Exchange base IAM credentials for temporary role credentials via SigV4-signed STS `AssumeRole`."""
+    validated_url = _resolve_sts_endpoint_url(region=region, sts_endpoint=sts_endpoint)
+    form_params: dict[str, str] = {
+        "Action": "AssumeRole",
+        "Version": "2011-06-15",
+        "RoleArn": role_arn,
+        "RoleSessionName": session_name,
+    }
+    if external_id:
+        form_params["ExternalId"] = external_id
+    body = urlencode(form_params).encode("utf-8")
+    content_type = "application/x-www-form-urlencoded; charset=utf-8"
+    headers = _sign_sigv4_post_headers(
+        url=validated_url,
+        region=region,
+        service="sts",
+        body=body,
+        now_ts=now_ts,
+        access_key_id=base_creds.access_key_id,
+        secret_access_key=base_creds.secret_access_key,
+        session_token=base_creds.session_token,
+        content_type=content_type,
+    )
+    req = urllib.request.Request(validated_url, data=body, headers=headers, method="POST")
+    host = (urlsplit(validated_url).hostname or "").lower()
+    raw_xml = _open_aws_http_bytes(
+        req,
+        timeout=_DEFAULT_AWS_HTTP_TIMEOUT_SECONDS,
+        bypass_proxy=_should_bypass_proxy(host),
+        endpoint_label="AWS STS endpoint",
+    )
+    return _parse_sts_credentials_xml(raw_xml, action_label="AssumeRole")
+
+
 def _fetch_sts_web_identity_credentials(
     *,
     token_file: str,
@@ -543,13 +704,7 @@ def _fetch_sts_web_identity_credentials(
 ) -> _ResolvedAWSCredentials:
     """Re-read the Web Identity JWT token file and exchange it via AWS STS `AssumeRoleWithWebIdentity`."""
     web_identity_token = _read_secret_token_file(token_file, label="AWS Web Identity token file")
-    raw_url = (
-        sts_endpoint
-        or (os.environ.get("AWS_ENDPOINT_URL_STS") or "").strip()
-        or (os.environ.get("AWS_ENDPOINT_URL") or "").strip()
-        or f"https://sts.{region}.amazonaws.com/"
-    )
-    validated_url = _validate_aws_sts_url(raw_url, field_name="AWS STS endpoint")
+    validated_url = _resolve_sts_endpoint_url(region=region, sts_endpoint=sts_endpoint)
     body = urlencode(
         {
             "Action": "AssumeRoleWithWebIdentity",
@@ -575,7 +730,197 @@ def _fetch_sts_web_identity_credentials(
         bypass_proxy=_should_bypass_proxy(host),
         endpoint_label="AWS STS endpoint",
     )
-    return _parse_sts_web_identity_xml(raw_xml)
+    return _parse_sts_credentials_xml(raw_xml, action_label="AssumeRoleWithWebIdentity")
+
+
+def _parse_sso_role_credentials_json_bytes(raw_bytes: bytes) -> _ResolvedAWSCredentials:
+    """Decode an AWS SSO Portal `GetRoleCredentials` JSON response without leaking payload details."""
+    try:
+        decoded = decode_json(raw_bytes)
+    except (msgspec.MsgspecError, ValueError, TypeError):
+        msg = "Malformed AWS SSO GetRoleCredentials JSON payload"
+        raise ImproperConfigurationError(msg) from None
+    if not isinstance(decoded, Mapping):
+        msg = "AWS SSO GetRoleCredentials JSON payload must be an object"
+        raise ImproperConfigurationError(msg)
+    role_creds = decoded.get("roleCredentials")
+    if not isinstance(role_creds, Mapping):
+        msg = "AWS SSO GetRoleCredentials response missing roleCredentials object"
+        raise ImproperConfigurationError(msg)
+    raw_ak = role_creds.get("accessKeyId")
+    raw_sk = role_creds.get("secretAccessKey")
+    if not isinstance(raw_ak, str) or not raw_ak.strip() or not isinstance(raw_sk, str) or not raw_sk.strip():
+        msg = "AWS SSO GetRoleCredentials response missing non-empty accessKeyId or secretAccessKey"
+        raise ImproperConfigurationError(msg)
+    raw_st = role_creds.get("sessionToken")
+    session_token: str | None = None
+    if raw_st is not None:
+        if not isinstance(raw_st, str):
+            msg = "AWS SSO GetRoleCredentials field 'sessionToken' must be a string"
+            raise ImproperConfigurationError(msg)
+        session_token = raw_st.strip() or None
+    raw_exp = role_creds.get("expiration")
+    expires_at: float | None = None
+    if raw_exp is not None:
+        if isinstance(raw_exp, int | float) and not isinstance(raw_exp, bool):
+            exp_val = float(raw_exp)
+            if not math.isfinite(exp_val) or exp_val <= 0:
+                msg = "AWS SSO GetRoleCredentials field 'expiration' must be finite and positive"
+                raise ImproperConfigurationError(msg)
+            expires_at = exp_val / 1000.0 if exp_val > 1e11 else exp_val
+        else:
+            expires_at = _parse_iso8601_timestamp(raw_exp, field_name="expiration")
+    return _ResolvedAWSCredentials(
+        access_key_id=raw_ak.strip(),
+        secret_access_key=raw_sk.strip(),
+        session_token=session_token,
+        expires_at=expires_at,
+    )
+
+
+def _fetch_aws_sso_credentials(
+    *,
+    profile_name: str,
+    profile_vals: dict[str, str],
+    sso_endpoint: str | None,
+    now_ts: float,
+) -> _ResolvedAWSCredentials:
+    """Locate and validate a cached AWS SSO access token and exchange it via `GetRoleCredentials`."""
+    sso_account_id = profile_vals.get("sso_account_id", "").strip()
+    sso_role_name = profile_vals.get("sso_role_name", "").strip()
+    sso_session_name = profile_vals.get("sso_session", "").strip()
+    if sso_session_name:
+        session_vals, found_session = _load_aws_sso_session_settings(sso_session_name)
+        if not found_session:
+            msg = f"AWS sso-session {sso_session_name!r} was not found in AWS config file"
+            raise ImproperConfigurationError(msg)
+        sso_start_url = session_vals.get("sso_start_url", "").strip() or profile_vals.get("sso_start_url", "").strip()
+        sso_region = session_vals.get("sso_region", "").strip() or profile_vals.get("sso_region", "").strip()
+        cache_key_input = sso_session_name
+    else:
+        sso_start_url = profile_vals.get("sso_start_url", "").strip()
+        sso_region = profile_vals.get("sso_region", "").strip()
+        cache_key_input = sso_start_url
+
+    if not sso_account_id or not sso_role_name or not sso_region or not sso_start_url:
+        msg = (
+            f"AWS profile {profile_name!r} SSO configuration requires "
+            "sso_account_id, sso_role_name, sso_region, and sso_start_url or sso_session"
+        )
+        raise ImproperConfigurationError(msg)
+
+    cache_digest = hashlib.sha1(cache_key_input.encode("utf-8")).hexdigest()
+    cache_path = Path("~/.aws/sso/cache").expanduser() / f"{cache_digest}.json"
+    try:
+        cache_bytes = cache_path.read_bytes()
+    except OSError:
+        msg = f"AWS SSO token cache file was not found or could not be read for profile {profile_name!r}"
+        raise ImproperConfigurationError(msg) from None
+    if len(cache_bytes) > _MAX_AWS_CREDENTIAL_PROCESS_BYTES:
+        msg = f"AWS SSO token cache file for profile {profile_name!r} exceeds size limit"
+        raise ImproperConfigurationError(msg)
+
+    try:
+        cache_decoded = decode_json(cache_bytes)
+    except (msgspec.MsgspecError, ValueError, TypeError):
+        msg = "Malformed AWS SSO token cache JSON payload"
+        raise ImproperConfigurationError(msg) from None
+    if not isinstance(cache_decoded, Mapping):
+        msg = "AWS SSO token cache JSON payload must be an object"
+        raise ImproperConfigurationError(msg)
+
+    raw_access_token = cache_decoded.get("accessToken")
+    if not isinstance(raw_access_token, str) or not raw_access_token.strip():
+        msg = f"AWS SSO token cache for profile {profile_name!r} is missing a valid accessToken"
+        raise ImproperConfigurationError(msg)
+    access_token = raw_access_token.strip()
+    if "\r" in access_token or "\n" in access_token:
+        msg = "AWS SSO cached accessToken must not contain CR or LF characters"
+        raise ImproperConfigurationError(msg)
+
+    raw_expires_at = cache_decoded.get("expiresAt")
+    if raw_expires_at is None:
+        msg = f"AWS SSO token cache for profile {profile_name!r} is missing expiresAt"
+        raise ImproperConfigurationError(msg)
+    token_expires_at = _parse_iso8601_timestamp(raw_expires_at, field_name="expiresAt")
+    if token_expires_at <= now_ts:
+        msg = f"AWS SSO cached access token for profile {profile_name!r} is expired"
+        raise ImproperConfigurationError(msg)
+
+    raw_base = (
+        sso_endpoint
+        or (os.environ.get("AWS_ENDPOINT_URL_SSO") or "").strip()
+        or (os.environ.get("AWS_ENDPOINT_URL") or "").strip()
+        or f"https://portal.sso.{sso_region}.amazonaws.com"
+    )
+    validated_base = _validate_aws_https_url(raw_base, field_name="AWS SSO endpoint")
+    parsed_base = urlsplit(validated_base)
+    path = parsed_base.path.rstrip("/")
+    if not path.endswith("/federation/credentials"):
+        path = f"{path}/federation/credentials"
+    query_pairs = parse_qsl(parsed_base.query, keep_blank_values=True)
+    query_pairs.extend([("account_id", sso_account_id), ("role_name", sso_role_name)])
+    target_url = urlunsplit((parsed_base.scheme, parsed_base.netloc, path, urlencode(query_pairs), ""))
+
+    req = urllib.request.Request(
+        target_url,
+        headers={
+            "Accept": "application/json",
+            "x-amz-sso_bearer_token": access_token,
+        },
+        method="GET",
+    )
+    host = (parsed_base.hostname or "").lower()
+    raw_creds = _open_aws_http_bytes(
+        req,
+        timeout=_DEFAULT_AWS_HTTP_TIMEOUT_SECONDS,
+        bypass_proxy=_should_bypass_proxy(host),
+        endpoint_label="AWS SSO endpoint",
+    )
+    return _parse_sso_role_credentials_json_bytes(raw_creds)
+
+
+def _run_credential_process(*, command: str, profile_name: str) -> _ResolvedAWSCredentials:
+    """Execute an opt-in AWS `credential_process` command without shell interpolation or secret leaks."""
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        msg = f"Invalid AWS credential_process command syntax for profile {profile_name!r}"
+        raise ImproperConfigurationError(msg) from None
+    if not argv:
+        msg = f"AWS credential_process command for profile {profile_name!r} cannot be empty"
+        raise ImproperConfigurationError(msg)
+
+    try:
+        completed = subprocess.run(
+            argv,
+            shell=False,
+            capture_output=True,
+            timeout=_DEFAULT_AWS_CREDENTIAL_PROCESS_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        msg = (
+            f"AWS credential_process for profile {profile_name!r} timed out after "
+            f"{_DEFAULT_AWS_CREDENTIAL_PROCESS_TIMEOUT_SECONDS}s"
+        )
+        raise ImproperConfigurationError(msg) from None
+    except OSError as exc:
+        msg = f"Failed to execute AWS credential_process for profile {profile_name!r}: {type(exc).__name__}"
+        raise ImproperConfigurationError(msg) from None
+
+    if completed.returncode != 0:
+        msg = f"AWS credential_process for profile {profile_name!r} exited with status {completed.returncode}"
+        raise ImproperConfigurationError(msg)
+    if len(completed.stdout) > _MAX_AWS_CREDENTIAL_PROCESS_BYTES:
+        msg = f"AWS credential_process output for profile {profile_name!r} exceeds size limit"
+        raise ImproperConfigurationError(msg)
+
+    return _parse_aws_credentials_json_bytes(
+        completed.stdout,
+        source_label="AWS credential_process",
+        require_version=1,
+    )
 
 
 def _fetch_ecs_container_credentials(
@@ -696,6 +1041,129 @@ def _fetch_ec2_imdsv2_credentials(*, imds_endpoint: str | None) -> _ResolvedAWSC
     return _parse_aws_credentials_json_bytes(creds_bytes, source_label="AWS EC2 IMDSv2")
 
 
+def _resolve_aws_profile_credentials(
+    profile_name: str,
+    profile_vals: dict[str, str],
+    *,
+    region: str,
+    sts_endpoint: str | None,
+    sso_endpoint: str | None,
+    allow_credential_process: bool,
+    now_ts: float,
+    visited_profiles: tuple[str, ...],
+    depth: int,
+    is_source_profile: bool,
+) -> _ResolvedAWSCredentials | None:
+    """Resolve AWS credentials configured directly on an INI profile, including `source_profile`, SSO, and opt-in `credential_process`."""
+    prof_ak = profile_vals.get("aws_access_key_id", "")
+    prof_sk = profile_vals.get("aws_secret_access_key", "")
+    if prof_ak or prof_sk:
+        if not prof_ak or not prof_sk:
+            msg = f"Incomplete AWS profile {profile_name!r}: both aws_access_key_id and aws_secret_access_key are required"
+            raise ImproperConfigurationError(msg)
+        prof_st = profile_vals.get("aws_session_token") or None
+        return _ResolvedAWSCredentials(
+            access_key_id=prof_ak,
+            secret_access_key=prof_sk,
+            session_token=prof_st,
+        )
+
+    prof_web_tok = profile_vals.get("web_identity_token_file", "")
+    prof_role_arn = profile_vals.get("role_arn", "")
+    prof_source_profile = profile_vals.get("source_profile", "")
+    prof_cred_source = profile_vals.get("credential_source", "")
+
+    if prof_web_tok:
+        if not prof_role_arn:
+            msg = f"AWS profile {profile_name!r} Web Identity requires both web_identity_token_file and role_arn"
+            raise ImproperConfigurationError(msg)
+        prof_session = profile_vals.get("role_session_name") or f"vertebra-db-{os.getpid()}"
+        sts_region = profile_vals.get("region") or region
+        return _fetch_sts_web_identity_credentials(
+            token_file=prof_web_tok,
+            role_arn=prof_role_arn,
+            session_name=prof_session,
+            region=sts_region,
+            sts_endpoint=sts_endpoint,
+        )
+
+    if prof_role_arn:
+        if prof_source_profile and prof_cred_source:
+            msg = f"AWS profile {profile_name!r} cannot specify both source_profile and credential_source"
+            raise ImproperConfigurationError(msg)
+        if prof_source_profile:
+            next_depth = depth + 1
+            if next_depth > _MAX_AWS_ASSUME_ROLE_CHAIN_DEPTH:
+                msg = f"AWS source_profile chain exceeds maximum depth of {_MAX_AWS_ASSUME_ROLE_CHAIN_DEPTH}"
+                raise ImproperConfigurationError(msg)
+            if prof_source_profile in visited_profiles:
+                msg = f"Cycle detected in AWS source_profile chain involving {prof_source_profile!r}"
+                raise ImproperConfigurationError(msg)
+            source_name, source_vals, found_source = _load_aws_profile_settings(prof_source_profile)
+            if not found_source:
+                msg = f"AWS source_profile {prof_source_profile!r} was not found in AWS credentials or config files"
+                raise ImproperConfigurationError(msg)
+            base_creds = _resolve_aws_profile_credentials(
+                source_name,
+                source_vals,
+                region=region,
+                sts_endpoint=sts_endpoint,
+                sso_endpoint=sso_endpoint,
+                allow_credential_process=allow_credential_process,
+                now_ts=now_ts,
+                visited_profiles=(*visited_profiles, source_name),
+                depth=next_depth,
+                is_source_profile=True,
+            )
+            if base_creds is None:
+                msg = f"AWS source_profile {source_name!r} did not provide any credentials"
+                raise ImproperConfigurationError(msg)
+            sts_region = profile_vals.get("region") or region
+            prof_session = profile_vals.get("role_session_name") or f"vertebra-db-{os.getpid()}"
+            external_id = profile_vals.get("external_id") or None
+            return _fetch_sts_assume_role_credentials(
+                base_creds=base_creds,
+                role_arn=prof_role_arn,
+                session_name=prof_session,
+                external_id=external_id,
+                region=sts_region,
+                sts_endpoint=sts_endpoint,
+                now_ts=now_ts,
+            )
+        if prof_cred_source:
+            if is_source_profile:
+                msg = f"AWS source_profile {profile_name!r} cannot use unsupported credential_source"
+                raise ImproperConfigurationError(msg)
+            return None
+        msg = f"AWS profile {profile_name!r} Web Identity requires both web_identity_token_file and role_arn"
+        raise ImproperConfigurationError(msg)
+
+    if any(key in profile_vals for key in ("sso_account_id", "sso_role_name", "sso_session", "sso_start_url")):
+        return _fetch_aws_sso_credentials(
+            profile_name=profile_name,
+            profile_vals=profile_vals,
+            sso_endpoint=sso_endpoint,
+            now_ts=now_ts,
+        )
+
+    if "credential_process" in profile_vals:
+        if not allow_credential_process:
+            msg = (
+                f"AWS profile {profile_name!r} configures credential_process, "
+                "which is disabled unless allow_credential_process=True"
+            )
+            raise ImproperConfigurationError(msg)
+        return _run_credential_process(
+            command=profile_vals["credential_process"],
+            profile_name=profile_name,
+        )
+
+    if is_source_profile:
+        msg = f"AWS source_profile {profile_name!r} did not provide any credentials"
+        raise ImproperConfigurationError(msg)
+    return None
+
+
 def _resolve_aws_credentials(
     access_key_id: str | None,
     secret_access_key: str | None,
@@ -705,12 +1173,11 @@ def _resolve_aws_credentials(
     sts_endpoint: str | None = None,
     ecs_endpoint: str | None = None,
     imds_endpoint: str | None = None,
+    sso_endpoint: str | None = None,
+    allow_credential_process: bool = False,
+    now_ts: float | None = None,
 ) -> _ResolvedAWSCredentials:
-    """Resolve AWS IAM signing credentials through explicit, env, `~/.aws`, STS, ECS, and IMDSv2 chains.
-
-    A profile that pairs `role_arn` with `source_profile` or `credential_source` is an assume-role chain,
-    which this resolver does not implement, so it is skipped in favour of the next credential source.
-    """
+    """Resolve AWS IAM signing credentials through explicit, env, `~/.aws`, STS, SSO, `credential_process`, ECS, and IMDSv2 chains."""
     if access_key_id is not None or secret_access_key is not None:
         resolved_ak = (access_key_id or "").strip()
         resolved_sk = (secret_access_key or "").strip()
@@ -740,43 +1207,26 @@ def _resolve_aws_credentials(
             session_token=resolved_st,
         )
 
+    effective_now = time.time() if now_ts is None else float(now_ts)
     profile_name, profile_vals, found_profile_section = _load_aws_profile_settings()
     if (os.environ.get("AWS_PROFILE") or "").strip() and not found_profile_section:
         msg = f"Configured AWS_PROFILE {profile_name!r} was not found in AWS credentials or config files"
         raise ImproperConfigurationError(msg)
 
-    prof_ak = profile_vals.get("aws_access_key_id", "")
-    prof_sk = profile_vals.get("aws_secret_access_key", "")
-    if prof_ak or prof_sk:
-        if not prof_ak or not prof_sk:
-            msg = f"Incomplete AWS profile {profile_name!r}: both aws_access_key_id and aws_secret_access_key are required"
-            raise ImproperConfigurationError(msg)
-        prof_st = profile_vals.get("aws_session_token") or None
-        return _ResolvedAWSCredentials(
-            access_key_id=prof_ak,
-            secret_access_key=prof_sk,
-            session_token=prof_st,
-        )
-
-    prof_web_tok = profile_vals.get("web_identity_token_file", "")
-    prof_role_arn = profile_vals.get("role_arn", "")
-    is_assume_role_profile = (
-        bool(prof_role_arn)
-        and not prof_web_tok
-        and ("source_profile" in profile_vals or "credential_source" in profile_vals)
+    profile_creds = _resolve_aws_profile_credentials(
+        profile_name,
+        profile_vals,
+        region=region,
+        sts_endpoint=sts_endpoint,
+        sso_endpoint=sso_endpoint,
+        allow_credential_process=allow_credential_process,
+        now_ts=effective_now,
+        visited_profiles=(profile_name,),
+        depth=0,
+        is_source_profile=False,
     )
-    if (prof_web_tok or prof_role_arn) and not is_assume_role_profile:
-        if not prof_web_tok or not prof_role_arn:
-            msg = f"AWS profile {profile_name!r} Web Identity requires both web_identity_token_file and role_arn"
-            raise ImproperConfigurationError(msg)
-        prof_session = profile_vals.get("role_session_name") or f"vertebra-db-{os.getpid()}"
-        return _fetch_sts_web_identity_credentials(
-            token_file=prof_web_tok,
-            role_arn=prof_role_arn,
-            session_name=prof_session,
-            region=region,
-            sts_endpoint=sts_endpoint,
-        )
+    if profile_creds is not None:
+        return profile_creds
 
     env_web_tok = (os.environ.get("AWS_WEB_IDENTITY_TOKEN_FILE") or "").strip()
     env_role_arn = (os.environ.get("AWS_ROLE_ARN") or "").strip()
@@ -924,6 +1374,8 @@ class _BaseAWSRDSDialer(_BaseTokenDialerMixin):
         sts_endpoint: str | None = None,
         ecs_endpoint: str | None = None,
         imds_endpoint: str | None = None,
+        sso_endpoint: str | None = None,
+        allow_credential_process: bool = False,
         refresh_margin_seconds: float = 60.0,
         token_ttl_seconds: int = 900,
         clock: Callable[[], float] | None = None,
@@ -1020,6 +1472,8 @@ class _BaseAWSRDSDialer(_BaseTokenDialerMixin):
                 sts_endpoint=sts_endpoint,
                 ecs_endpoint=ecs_endpoint,
                 imds_endpoint=imds_endpoint,
+                sso_endpoint=sso_endpoint,
+                allow_credential_process=allow_credential_process,
                 refresh_margin_seconds=refresh_margin_seconds,
                 token_ttl_seconds=token_ttl_seconds,
                 clock=clock,
@@ -1181,6 +1635,8 @@ class _BaseAWSAuroraDSQLDialer(_BaseTokenDialerMixin):
         sts_endpoint: str | None = None,
         ecs_endpoint: str | None = None,
         imds_endpoint: str | None = None,
+        sso_endpoint: str | None = None,
+        allow_credential_process: bool = False,
         refresh_margin_seconds: float = 60.0,
         token_ttl_seconds: int = 900,
         clock: Callable[[], float] | None = None,
@@ -1245,6 +1701,8 @@ class _BaseAWSAuroraDSQLDialer(_BaseTokenDialerMixin):
                 sts_endpoint=sts_endpoint,
                 ecs_endpoint=ecs_endpoint,
                 imds_endpoint=imds_endpoint,
+                sso_endpoint=sso_endpoint,
+                allow_credential_process=allow_credential_process,
                 refresh_margin_seconds=refresh_margin_seconds,
                 token_ttl_seconds=token_ttl_seconds,
                 clock=clock,

@@ -6,7 +6,7 @@ title: "Wire tls_profile into OutboundClient and Python HttpClient (#486)"
 description: "Accept tls_profile (compatible or strict) on OutboundClientConfig, PyO3 SyncHttpClient/AsyncHttpClient, and _vertebra.pyi, building rustls ClientConfig via TlsProfile."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -32,7 +32,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: core-outbound-rs
     resource: repo:src/rs/vertebra-core/src/outbound/client.rs::OutboundClientConfig
@@ -44,6 +44,8 @@ tags:
   - http-client
   - tls
   - pyo3
+completed_at: 2026-12-16T20:11:33Z
+blocked_reason: null
 ---
 
 # Task ch07:t07 — Wire tls_profile into OutboundClient and Python HttpClient (#486)

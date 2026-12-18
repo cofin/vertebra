@@ -46,6 +46,7 @@ class SpannerCore:
             admin_endpoint=config.admin_endpoint,
             ca_pem=config.ca_pem,
             token_cache=config.token_cache,
+            tls_profile=config.tls_profile,
         )
         return client
 
@@ -65,6 +66,7 @@ class SpannerCore:
             admin_endpoint=config.admin_endpoint,
             ca_pem=config.ca_pem,
             token_cache=config.token_cache,
+            tls_profile=config.tls_profile,
         )
         return client
 

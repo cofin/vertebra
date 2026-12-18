@@ -87,8 +87,8 @@ __all__ = [
 class SyncBigQueryClient:
     """Synchronous pure-Rust Google Cloud BigQuery REST v2 and Storage Read/Write client.
 
-    ``ca_pem`` applies to the REST API client; the Storage Read and Write API
-    clients use the system trust store and ignore it.
+    ``ca_pem`` and ``tls_profile`` apply to the REST API client; the Storage Read
+    and Write API clients use the system trust store and ignore them.
     """
 
     def __new__(
@@ -106,6 +106,7 @@ class SyncBigQueryClient:
         pool_size: int = 4,
         ca_pem: bytes | None = None,
         token_cache: object | None = None,
+        tls_profile: str = "compatible",
     ) -> SyncBigQueryClient:
         """Initialize a synchronous BigQuery client handle."""
     @property
@@ -135,6 +136,9 @@ class SyncBigQueryClient:
     @property
     def pool_size(self) -> int:
         """Return the configured channel pool size."""
+    @property
+    def tls_profile(self) -> str:
+        """Return the configured TLS profile (`compatible` or `strict`)."""
     def query(
         self,
         sql: str,
@@ -250,8 +254,8 @@ class SyncBigQueryCursor:
 class AsyncBigQueryClient:
     """Asynchronous pure-Rust Google Cloud BigQuery REST v2 and Storage Read/Write client.
 
-    ``ca_pem`` applies to the REST API client; the Storage Read and Write API
-    clients use the system trust store and ignore it.
+    ``ca_pem`` and ``tls_profile`` apply to the REST API client; the Storage Read
+    and Write API clients use the system trust store and ignore them.
     """
 
     def __new__(
@@ -269,6 +273,7 @@ class AsyncBigQueryClient:
         pool_size: int = 4,
         ca_pem: bytes | None = None,
         token_cache: object | None = None,
+        tls_profile: str = "compatible",
     ) -> AsyncBigQueryClient:
         """Initialize an asynchronous BigQuery client handle."""
     @property
@@ -298,6 +303,9 @@ class AsyncBigQueryClient:
     @property
     def pool_size(self) -> int:
         """Return the configured channel pool size."""
+    @property
+    def tls_profile(self) -> str:
+        """Return the configured TLS profile (`compatible` or `strict`)."""
     def query(
         self,
         sql: str,
@@ -399,3 +407,12 @@ class AsyncBigQueryCursor:
         """Return every remaining buffered row."""
     def close(self) -> Awaitable[None]:
         """Close the cursor and drop its buffered rows."""
+    def __aenter__(self) -> Awaitable[Self]:
+        """Enter an async context manager block returning this cursor."""
+    def __aexit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_value: BaseException | None = None,
+        traceback: Any | None = None,
+    ) -> Awaitable[bool]:
+        """Exit an async context manager block and close this cursor."""

@@ -6,7 +6,7 @@ title: "Align Postgres Protocol transience, Config error type, and broker sslmod
 description: "Map PostgresError::Config to ImproperConfigurationError, use err.is_transient() for PostgresError::Protocol, and align parse_postgres_broker_dsn sslmode default to verify-full."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on: []
@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: pg-errors-rs
     resource: repo:src/rs/vertebra-postgres/src/errors.rs::postgres_error_to_py
@@ -37,6 +37,8 @@ tags:
   - postgres
   - errors
   - sslmode
+completed_at: 2026-12-16T20:04:38Z
+blocked_reason: null
 ---
 
 # Task ch07:t13 — Align Postgres Protocol transience, Config error type, and broker sslmode (#539)
@@ -74,3 +76,8 @@ make dev-ext EXT=postgres && cargo test --manifest-path src/rs/Cargo.toml -p ver
 ## Acceptance Criteria
 
 - Issue `#539` Postgres `Protocol` transience, `Config` error class, and broker DSN `sslmode` defaults pass in Rust and Python tests.
+
+## Notes & Discoveries
+
+- `parse_postgres_broker_dsn` was made `pub` in `src/rs/vertebra-postgres/src/lib.rs` so `tests/postgres_wire_tests.rs` can test it directly, and `Url::ParseError::EmptyHost` handling was added for unix-socket DSNs with `user@/` authority syntax (such as `postgresql://user@/app?host=/var/run/postgresql`).
+- Ran scoped `cargo fmt`, `cargo clippy -p vertebra-postgres --all-targets -- -D warnings`, `ruff check`, `ruff format --check`, `mypy`, and `mypy.stubtest vertebra._postgres` instead of repo-wide `make lint` to avoid mutating files owned by concurrent `ch07` workers; used `UV_CACHE_DIR=/tmp/uv-cache` in the sandbox.

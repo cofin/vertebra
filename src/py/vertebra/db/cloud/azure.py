@@ -546,7 +546,7 @@ def _parse_entra_token_mapping(payload: Mapping[str, Any], *, now_ts: float) -> 
     else:
         msg = "Azure Entra token response missing 'expires_in' or 'expires_on'"
         raise ImproperConfigurationError(msg)
-    return TokenSnapshot(token=token, expires_at=expires_at)
+    return TokenSnapshot(token=token, expires_at=expires_at, issued_at=now_ts)
 
 
 def _parse_entra_token_bytes(raw_bytes: bytes, *, now_ts: float) -> TokenSnapshot:
@@ -571,7 +571,13 @@ def _normalize_entra_snapshot(raw: Any, *, now_ts: float) -> TokenSnapshot:
         if not math.isfinite(raw.expires_at):
             msg = "Azure Entra token fetcher returned a non-finite expiration timestamp"
             raise ImproperConfigurationError(msg)
-        return TokenSnapshot(token=raw.token.strip(), expires_at=float(raw.expires_at))
+        issued_at = now_ts
+        if raw.issued_at is not None:
+            if isinstance(raw.issued_at, bool) or not math.isfinite(raw.issued_at):
+                msg = "Azure Entra token fetcher returned a non-finite issued_at timestamp"
+                raise ImproperConfigurationError(msg)
+            issued_at = float(raw.issued_at)
+        return TokenSnapshot(token=raw.token.strip(), expires_at=float(raw.expires_at), issued_at=issued_at)
     if isinstance(raw, Mapping):
         return _parse_entra_token_mapping(raw, now_ts=now_ts)
     if isinstance(raw, tuple) and len(raw) == 2:
@@ -586,13 +592,17 @@ def _normalize_entra_snapshot(raw: Any, *, now_ts: float) -> TokenSnapshot:
         ):
             msg = "Azure Entra token fetcher tuple must end with a finite numeric expires_at timestamp"
             raise ImproperConfigurationError(msg)
-        return TokenSnapshot(token=raw_token.strip(), expires_at=float(raw_expires_at))
+        return TokenSnapshot(token=raw_token.strip(), expires_at=float(raw_expires_at), issued_at=now_ts)
     if isinstance(raw, str):
         stripped = raw.strip()
         if not stripped:
             msg = "Azure Entra token fetcher returned an empty string"
             raise ImproperConfigurationError(msg)
-        return TokenSnapshot(token=stripped, expires_at=now_ts + _DEFAULT_ENTRA_FALLBACK_TTL_SECONDS)
+        return TokenSnapshot(
+            token=stripped,
+            expires_at=now_ts + _DEFAULT_ENTRA_FALLBACK_TTL_SECONDS,
+            issued_at=now_ts,
+        )
     msg = f"Unsupported Azure Entra token fetcher return type: {type(raw).__name__}"
     raise ImproperConfigurationError(msg)
 

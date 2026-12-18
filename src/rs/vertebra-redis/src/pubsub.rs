@@ -5,6 +5,7 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
 use vertebra_db::py_async::db_runtime_handle;
+use vertebra_resp::client::RespEngine;
 use vertebra_resp::config::RespConfig;
 use vertebra_resp::pubsub::{CommandDrivenListener, PubSubMessageTuple, SUBSCRIBE_CONFIRM_TIMEOUT};
 
@@ -74,6 +75,14 @@ impl SyncRedisListener {
         let handle = db_runtime_handle();
         Self {
             inner: CommandDrivenListener::new(config, false, handle),
+        }
+    }
+
+    #[must_use]
+    pub fn from_engine(engine: Arc<RespEngine>) -> Self {
+        let handle = db_runtime_handle();
+        Self {
+            inner: CommandDrivenListener::from_engine(engine, false, handle),
         }
     }
 }
@@ -168,6 +177,14 @@ impl AsyncRedisListener {
         let handle = db_runtime_handle();
         Self {
             inner: CommandDrivenListener::new(config, true, handle),
+        }
+    }
+
+    #[must_use]
+    pub fn from_engine(engine: Arc<RespEngine>) -> Self {
+        let handle = db_runtime_handle();
+        Self {
+            inner: CommandDrivenListener::from_engine(engine, true, handle),
         }
     }
 }

@@ -104,7 +104,8 @@ pub use vertebra_db::py_broker::FREE_THREADED;
 /// Whether the `vertebra._postgres` module requires the GIL on import (`false`).
 pub const GIL_USED: bool = false;
 
-fn parse_postgres_broker_dsn(dsn: &str) -> Result<PostgresConfig, String> {
+/// Parse a PostgreSQL DSN for the shared DBRPC broker backend.
+pub fn parse_postgres_broker_dsn(dsn: &str) -> Result<PostgresConfig, String> {
     let trimmed = dsn.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("PostgreSQL DSN must not be empty or contain NUL bytes".to_string());
@@ -136,7 +137,28 @@ fn parse_postgres_broker_dsn(dsn: &str) -> Result<PostgresConfig, String> {
         other => return Err(format!("unsupported PostgreSQL DSN scheme `{other}://`")),
     };
 
-    let parsed = Url::parse(&rewritten).map_err(|e| format!("invalid PostgreSQL DSN: {e}"))?;
+    let parsed = match Url::parse(&rewritten) {
+        Ok(url) => url,
+        Err(url::ParseError::EmptyHost) => {
+            let placeholder = if let Some((prefix, suffix)) = rewritten.split_once("@/") {
+                format!("{prefix}@localhost/{suffix}")
+            } else if let Some((prefix, suffix)) = rewritten.split_once("@?") {
+                format!("{prefix}@localhost?{suffix}")
+            } else {
+                return Err("invalid PostgreSQL DSN: empty host".to_string());
+            };
+            let candidate =
+                Url::parse(&placeholder).map_err(|e| format!("invalid PostgreSQL DSN: {e}"))?;
+            let has_unix_host = candidate
+                .query_pairs()
+                .any(|(k, v)| k.eq_ignore_ascii_case("host") && v.starts_with('/'));
+            if !has_unix_host {
+                return Err("invalid PostgreSQL DSN: empty host".to_string());
+            }
+            candidate
+        }
+        Err(e) => return Err(format!("invalid PostgreSQL DSN: {e}")),
+    };
     let user = if parsed.username().is_empty() {
         "postgres".to_string()
     } else {
@@ -160,20 +182,24 @@ fn parse_postgres_broker_dsn(dsn: &str) -> Result<PostgresConfig, String> {
     );
     raw.password = password;
     raw.port = i64::from(parsed.port().unwrap_or(5432));
-    raw.sslmode = "prefer".to_string();
 
+    let mut explicit_sslmode: Option<String> = None;
     for (k, v) in parsed.query_pairs() {
         match k.to_ascii_lowercase().as_str() {
             "host" if v.starts_with('/') => {
                 raw.unix_socket = Some(v.into_owned());
-                raw.sslmode = "disable".to_string();
             }
-            "sslmode" if !v.is_empty() => raw.sslmode = v.into_owned(),
+            "sslmode" if !v.is_empty() => explicit_sslmode = Some(v.into_owned()),
             "tls_profile" if !v.is_empty() => raw.tls_profile = v.into_owned(),
             "application_name" if !v.is_empty() => raw.application_name = v.into_owned(),
             "channel_binding" if !v.is_empty() => raw.channel_binding = v.into_owned(),
             _ => {}
         }
+    }
+    if let Some(mode) = explicit_sslmode {
+        raw.sslmode = mode;
+    } else if raw.unix_socket.is_some() {
+        raw.sslmode = "disable".to_string();
     }
 
     if parsed.host_str().is_none_or(str::is_empty) && raw.unix_socket.is_none() {

@@ -50,7 +50,7 @@ from vertebra.db.driver import AsyncNotificationSource, NotificationEvent, SyncN
 from vertebra.db.driver.resp_notify import _hydrate_payload
 from vertebra.extensions.litestar import ChannelsBackend, MemoryStore
 from vertebra.server.channels import ChannelBus
-from vertebra.typing import MissingDependencyError
+from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import reset_dependency_cache
 
 if TYPE_CHECKING:
@@ -1518,3 +1518,229 @@ async def test_valkey_resp3_client_tracking_and_litestar_integration(resp3_serve
     await channels.publish(b"hello", ["topic-a"])
     assert await channels.get_history("topic-a") == [b"hello"]
     await channels.on_shutdown()
+
+
+@pytest.mark.parametrize("config_cls", [RedisConfig, ValkeyConfig])
+def test_resp_shared_pubsub_socket_config_validation_and_pool_key(
+    config_cls: type[RedisConfig] | type[ValkeyConfig],
+) -> None:
+    """BaseRESPConfig rejects shared_pubsub_socket on RESP2, hashes it in pool_key(), and forwards kwargs."""
+    scheme = "redis" if config_cls is RedisConfig else "valkey"
+    default_cfg = config_cls(url=f"{scheme}://127.0.0.1:6379/0")
+    assert default_cfg.shared_pubsub_socket is False
+    shared_cfg = config_cls(url=f"{scheme}://127.0.0.1:6379/0", shared_pubsub_socket=True)
+    assert shared_cfg.shared_pubsub_socket is True
+    assert shared_cfg.pool_key() != default_cfg.pool_key()
+    assert True in shared_cfg.pool_key()
+
+    with pytest.raises(ImproperConfigurationError, match="RESP3"):
+        config_cls(url=f"{scheme}://127.0.0.1:6379/0", protocol=2, shared_pubsub_socket=True)
+
+    if isinstance(default_cfg, RedisConfig) and isinstance(shared_cfg, RedisConfig):
+        assert redis_core_mod.build_redis_client_kwargs(default_cfg)["shared_pubsub_socket"] is False
+        assert redis_core_mod.build_redis_client_kwargs(shared_cfg)["shared_pubsub_socket"] is True
+    else:
+        assert valkey_core_mod._build_valkey_client_config(native_valkey, default_cfg).shared_pubsub_socket is False
+        assert valkey_core_mod._build_valkey_client_config(native_valkey, shared_cfg).shared_pubsub_socket is True
+        with pytest.raises(ImproperConfigurationError, match="RESP3"):
+            native_valkey.ValkeyClientConfig(
+                url="valkey://127.0.0.1:6379/0",
+                protocol_resp3=False,
+                shared_pubsub_socket=True,
+            )
+
+
+@contextlib.contextmanager
+def _running_shared_pubsub_server() -> "Iterator[tuple[int, dict[str, Any]]]":
+    """Run a threaded loopback RESP3 server tracking accepted TCP connections and pub/sub state."""
+    state: dict[str, Any] = {
+        "accept_count": 0,
+        "commands": [],
+        "lock": threading.Lock(),
+        "values": {},
+        "subs": {},
+        "sockets": [],
+    }
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    listener.settimeout(0.05)
+    port = int(listener.getsockname()[1])
+    stop_event = threading.Event()
+
+    def encode_bulk(data: bytes) -> bytes:
+        return f"${len(data)}\r\n".encode("ascii") + data + b"\r\n"
+
+    def encode_push(parts: list[bytes | int]) -> bytes:
+        chunks = [f">{len(parts)}\r\n".encode("ascii")]
+        for item in parts:
+            if isinstance(item, int):
+                chunks.append(f":{item}\r\n".encode("ascii"))
+            else:
+                chunks.append(encode_bulk(item))
+        return b"".join(chunks)
+
+    def handle_conn(conn: socket.socket) -> None:
+        buf = bytearray()
+        conn.settimeout(0.1)
+        try:
+            while not stop_event.is_set():
+                try:
+                    chunk = conn.recv(4096)
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while buf:
+                    try:
+                        frame, next_offset = RESP3Parser.parse_frame(buf, 0)
+                    except ValueError:
+                        break
+                    del buf[:next_offset]
+                    if not isinstance(frame, list) or not frame:
+                        continue
+                    raw_args = [item if isinstance(item, bytes) else str(item).encode("utf-8") for item in frame]
+                    cmd = raw_args[0].decode("ascii", errors="replace").upper()
+                    with state["lock"]:
+                        state["commands"].append(raw_args)
+                        if cmd == "HELLO":
+                            conn.sendall(b"%2\r\n+server\r\n+redis\r\n+proto\r\n:3\r\n")
+                        elif cmd == "PING":
+                            conn.sendall(b"+PONG\r\n")
+                        elif cmd == "SET" and len(raw_args) >= 3:
+                            state["values"][raw_args[1]] = raw_args[2]
+                            conn.sendall(b"+OK\r\n")
+                        elif cmd == "GET" and len(raw_args) >= 2:
+                            val = state["values"].get(raw_args[1])
+                            conn.sendall(b"_\r\n" if val is None else encode_bulk(val))
+                        elif cmd == "SUBSCRIBE" and len(raw_args) >= 2:
+                            ch_set = state["subs"].setdefault(conn, set())
+                            for ch in raw_args[1:]:
+                                ch_set.add(ch)
+                                conn.sendall(encode_push([b"subscribe", ch, len(ch_set)]))
+                        elif cmd == "UNSUBSCRIBE":
+                            ch_set = state["subs"].setdefault(conn, set())
+                            targets = raw_args[1:] if len(raw_args) > 1 else list(ch_set)
+                            for ch in targets:
+                                ch_set.discard(ch)
+                                conn.sendall(encode_push([b"unsubscribe", ch, len(ch_set)]))
+                        elif cmd == "PUBLISH" and len(raw_args) >= 3:
+                            ch, payload = raw_args[1], raw_args[2]
+                            delivered = 0
+                            for sub_conn, ch_set in list(state["subs"].items()):
+                                if ch in ch_set:
+                                    with contextlib.suppress(OSError):
+                                        sub_conn.sendall(encode_push([b"message", ch, payload]))
+                                        delivered += 1
+                            conn.sendall(f":{delivered}\r\n".encode("ascii"))
+                        else:
+                            conn.sendall(b"+OK\r\n")
+        finally:
+            with state["lock"]:
+                state["subs"].pop(conn, None)
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    def accept_loop() -> None:
+        while not stop_event.is_set():
+            try:
+                conn, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with state["lock"]:
+                state["accept_count"] += 1
+                state["sockets"].append(conn)
+            threading.Thread(target=handle_conn, args=(conn,), daemon=True).start()
+
+    thread = threading.Thread(target=accept_loop, daemon=True)
+    thread.start()
+    try:
+        yield port, state
+    finally:
+        stop_event.set()
+        with contextlib.suppress(OSError):
+            listener.close()
+        with state["lock"]:
+            conns = list(state["sockets"])
+        for conn in conns:
+            with contextlib.suppress(OSError):
+                conn.close()
+        thread.join(timeout=2.0)
+
+
+_SHARED_PUBSUB_SPECS: dict[
+    Literal["redis", "valkey"],
+    tuple[type[Any], type[Any], type[Any], type[Any], type[Any]],
+] = {
+    "redis": (RedisConfig, SyncRedisDriver, AsyncRedisDriver, RedisNotifyConfig, PubSubMessage),
+    "valkey": (ValkeyConfig, SyncValkeyDriver, AsyncValkeyDriver, ValkeyNotifyConfig, ValkeyPubSubMessage),
+}
+
+
+@pytest.mark.parametrize("engine", ["redis", "valkey"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.anyio
+async def test_resp_shared_pubsub_socket_interleaved_commands_and_push(
+    engine: Literal["redis", "valkey"],
+    mode: Literal["sync", "async"],
+) -> None:
+    """Interleaved sync and async Redis/Valkey commands and pub/sub push frames share one TCP socket."""
+    cfg_cls, sync_cls, async_cls, notify_cls, msg_cls = _SHARED_PUBSUB_SPECS[engine]
+    with _running_shared_pubsub_server() as (port, state):
+        cfg = cfg_cls(url=f"{engine}://127.0.0.1:{port}/0", shared_pubsub_socket=True)
+        if mode == "sync":
+            driver = sync_cls(cfg)
+            try:
+                driver.set("shared:k", b"v1")
+                driver.subscribe("updates")
+                assert driver.publish("updates", b"hello-sync") == 1
+                assert driver.get("shared:k") == b"v1"
+                msgs: list[Any] = []
+                deadline = time.monotonic() + 2.0
+                while not msgs and time.monotonic() < deadline:
+                    msgs.extend(driver.drain_messages())
+                    if not msgs:
+                        time.sleep(0.01)
+                assert msgs == [msg_cls(kind="message", channel="updates", payload=b"hello-sync", pattern=None)]
+                assert state["accept_count"] == 1
+            finally:
+                driver.close()
+        else:
+            async_driver = async_cls(cfg)
+            source = async_driver.notification_source(notify_cls(channels=("updates",), timeout_ms=50))
+            events: list[NotificationEvent] = []
+
+            async def consume() -> None:
+                async for evt in source.listen():
+                    events.append(evt)
+                    break
+
+            task = asyncio.create_task(consume())
+            try:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    with state["lock"]:
+                        has_sub = any(
+                            cmd and cmd[0].upper() == b"SUBSCRIBE" and b"updates" in cmd[1:]
+                            for cmd in state["commands"]
+                        )
+                    if has_sub:
+                        break
+                    await asyncio.sleep(0.005)
+                await async_driver.set("shared:k", b"v2")
+                assert await async_driver.publish("updates", b"hello-async") == 1
+                assert await async_driver.get("shared:k") == b"v2"
+                await asyncio.wait_for(task, timeout=3.0)
+                assert len(events) == 1
+                assert events[0].channel == "updates"
+                assert events[0].payload == b"hello-async"
+                assert state["accept_count"] == 1
+            finally:
+                await source.aclose()
+                await async_driver.close()

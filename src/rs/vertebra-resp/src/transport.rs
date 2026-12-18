@@ -3,6 +3,7 @@
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -21,7 +22,9 @@ use crate::codec::{
 };
 use crate::config::{RespConfig, RespTarget};
 use crate::error::RespError;
-use crate::tracking::{TrackingCache, build_client_tracking_cmd};
+use crate::tracking::{
+    TrackingCache, build_client_tracking_cmd, build_client_tracking_redirect_cmd,
+};
 
 /// Unified async stream supporting plain TCP, Rustls TLS/mTLS TCP, and Unix domain sockets.
 pub enum RespStream {
@@ -154,6 +157,7 @@ pub struct RespConnection {
     pub is_readonly_replica: bool,
     command_timeout: Duration,
     tracking_cache: Option<Arc<TrackingCache>>,
+    pub(crate) resp2_redirect_alive: Option<Arc<AtomicBool>>,
 }
 
 impl RespConnection {
@@ -176,6 +180,7 @@ impl RespConnection {
             is_readonly_replica: false,
             command_timeout: config.command_timeout,
             tracking_cache,
+            resp2_redirect_alive: None,
         };
         if use_auth {
             conn.handshake(config, is_replica).await?;
@@ -270,6 +275,29 @@ impl RespConnection {
         }
 
         Ok(())
+    }
+
+    /// Enable RESP2 `CLIENT TRACKING ON REDIRECT <client_id>` on this connection.
+    ///
+    /// Returns `Ok(true)` when tracking is enabled or `Ok(false)` when unsupported by the server.
+    pub async fn enable_resp2_tracking_redirect(
+        &mut self,
+        client_id: u64,
+        config: &RespConfig,
+    ) -> Result<bool, RespError> {
+        let track_cmd =
+            build_client_tracking_redirect_cmd(client_id, &config.client_tracking_prefixes, true);
+        match self.execute_single(&track_cmd).await {
+            Ok(_) => {
+                self.tracking_negotiated = true;
+                Ok(true)
+            }
+            Err(err) if is_capa_unsupported(&err) => {
+                self.tracking_negotiated = false;
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn fallback_resp2_auth(
@@ -538,10 +566,12 @@ impl RespConnection {
 
 fn is_hello_unsupported(err: &RespError) -> bool {
     let lower = err.message.to_ascii_lowercase();
-    lower.contains("unknown command") || lower.contains("noproto")
+    lower.contains("unknown command")
+        || lower.contains("unknown subcommand")
+        || lower.contains("noproto")
 }
 
-fn is_capa_unsupported(err: &RespError) -> bool {
+pub(crate) fn is_capa_unsupported(err: &RespError) -> bool {
     let lower = err.message.to_ascii_lowercase();
     lower.contains("unknown subcommand")
         || lower.contains("unknown command")

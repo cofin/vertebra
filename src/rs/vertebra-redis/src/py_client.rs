@@ -12,7 +12,7 @@ use vertebra_resp::client::py_helpers::{
     py_to_redis_arg, slot_map_to_py_dict,
 };
 use vertebra_resp::config::{
-    RedisTopologyMode, RespConfig, extract_gcp_auth_source, parse_tls_profile,
+    RedisBuildOptions, RedisTopologyMode, RespConfig, extract_gcp_auth_source, parse_tls_profile,
 };
 use vertebra_resp::error::RespError;
 use vertebra_resp::py_commands::{
@@ -60,14 +60,31 @@ fn build_engine_from_args(
     token_cache_capsule: Option<&Bound<'_, PyAny>>,
     max_connections: usize,
     tls_profile: &str,
+    sentinel_username: Option<String>,
+    sentinel_password: Option<String>,
+    shared_pubsub_socket: bool,
 ) -> PyResult<Arc<RespEngine>> {
+    if sentinel_username.as_deref().is_some_and(|u| !u.is_empty())
+        && sentinel_password.as_deref().is_none_or(str::is_empty)
+    {
+        return Err(RespError::config(
+            "sentinel_username requires sentinel_password to be configured",
+        )
+        .to_py_err(py));
+    }
     let mode = RedisTopologyMode::parse(topology).map_err(|e| e.to_py_err(py))?;
     let tls_profile = parse_tls_profile(tls_profile).map_err(|e| e.to_py_err(py))?;
     let gcp_auth = match token_cache_capsule {
         Some(obj) if !obj.is_none() => Some(extract_gcp_auth_source(py, obj)?),
         _ => None,
     };
-    let cfg = RespConfig::build_redis(
+    let options = RedisBuildOptions {
+        sentinel_username,
+        sentinel_password,
+        shared_pubsub_socket,
+        ..Default::default()
+    };
+    let cfg = RespConfig::build_redis_with_options(
         url,
         username,
         password,
@@ -86,6 +103,7 @@ fn build_engine_from_args(
         gcp_auth,
         max_connections,
         tls_profile,
+        options,
     )
     .map_err(|e| e.to_py_err(py))?;
     Ok(RespEngine::new(Arc::new(cfg)))
@@ -264,7 +282,10 @@ impl SyncRedisClient {
         enable_gcp_iam_auth = false,
         token_cache_capsule = None,
         max_connections = 32,
-        tls_profile = "compatible"
+        tls_profile = "compatible",
+        sentinel_username = None,
+        sentinel_password = None,
+        shared_pubsub_socket = false
     ))]
     pub fn new(
         py: Python<'_>,
@@ -286,6 +307,9 @@ impl SyncRedisClient {
         token_cache_capsule: Option<&Bound<'_, PyAny>>,
         max_connections: usize,
         tls_profile: &str,
+        sentinel_username: Option<String>,
+        sentinel_password: Option<String>,
+        shared_pubsub_socket: bool,
     ) -> PyResult<Self> {
         let engine = build_engine_from_args(
             py,
@@ -307,6 +331,9 @@ impl SyncRedisClient {
             token_cache_capsule,
             max_connections,
             tls_profile,
+            sentinel_username,
+            sentinel_password,
+            shared_pubsub_socket,
         )?;
         Ok(Self { engine })
     }
@@ -476,7 +503,7 @@ impl SyncRedisClient {
     }
 
     pub fn create_listener(&self) -> SyncRedisListener {
-        SyncRedisListener::from_config(self.engine.effective_config())
+        SyncRedisListener::from_engine(Arc::clone(&self.engine))
     }
 
     pub fn listener(&self) -> SyncRedisListener {
@@ -768,7 +795,10 @@ impl AsyncRedisClient {
         enable_gcp_iam_auth = false,
         token_cache_capsule = None,
         max_connections = 32,
-        tls_profile = "compatible"
+        tls_profile = "compatible",
+        sentinel_username = None,
+        sentinel_password = None,
+        shared_pubsub_socket = false
     ))]
     pub fn new(
         py: Python<'_>,
@@ -790,6 +820,9 @@ impl AsyncRedisClient {
         token_cache_capsule: Option<&Bound<'_, PyAny>>,
         max_connections: usize,
         tls_profile: &str,
+        sentinel_username: Option<String>,
+        sentinel_password: Option<String>,
+        shared_pubsub_socket: bool,
     ) -> PyResult<Self> {
         let engine = build_engine_from_args(
             py,
@@ -811,6 +844,9 @@ impl AsyncRedisClient {
             token_cache_capsule,
             max_connections,
             tls_profile,
+            sentinel_username,
+            sentinel_password,
+            shared_pubsub_socket,
         )?;
         Ok(Self { engine })
     }
@@ -999,7 +1035,7 @@ impl AsyncRedisClient {
     }
 
     pub fn create_listener(&self) -> AsyncRedisListener {
-        AsyncRedisListener::from_config(self.engine.effective_config())
+        AsyncRedisListener::from_engine(Arc::clone(&self.engine))
     }
 
     pub fn listener(&self) -> AsyncRedisListener {

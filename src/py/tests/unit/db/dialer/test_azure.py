@@ -1,5 +1,7 @@
 """Unit tests for Azure Entra database dialers."""
 
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
@@ -11,9 +13,12 @@ from vertebra.db.cloud import (
     AZURE_MSSQL_SCOPE,
     AZURE_MYSQL_SCOPE,
     AZURE_POSTGRES_SCOPE,
+    AsyncAzureEntraDialer,
     AzureEntraTokenProvider,
     SyncAzureEntraDialer,
 )
+from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import encode_json_bytes
 
 
 @pytest.mark.parametrize(
@@ -216,3 +221,131 @@ def test_azure_entra_dialer_scope_selection_and_connection_kwargs(
         assert kwargs["trust_server_certificate"] is False
         assert kwargs["port"] == 1433
         assert kwargs["database"] == "orders"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("exec_mode", ["sync", "async"])
+async def test_azure_entra_dialer_short_ttl_caching_and_retry_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+    exec_mode: str,
+) -> None:
+    """Verify Sync/AsyncAzureEntraDialer reuse short-TTL tokens until half-life and retry transient 503 responses."""
+    monkeypatch.setattr("vertebra.db.cloud._common._DEFAULT_CREDENTIAL_RETRY_DELAY_SECONDS", 0.005)
+    monkeypatch.setattr("vertebra.db.cloud._common._DEFAULT_CREDENTIAL_RETRY_MAX_DELAY_SECONDS", 0.01)
+
+    now = [1000.0]
+    post_count = 0
+    issued = 0
+
+    class _EntraHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            nonlocal post_count, issued
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            post_count += 1
+            if post_count == 1:
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            issued += 1
+            body = encode_json_bytes(
+                {
+                    "access_token": f"test-token-placeholder-dialer-{issued}",
+                    "expires_in": 60,
+                    "token_type": "Bearer",
+                }
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _EntraHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        provider = AzureEntraTokenProvider(
+            tenant_id="11111111-2222-3333-4444-555555555555",
+            client_id="cid",
+            client_secret="test-token-placeholder-secret",
+            scope=AZURE_POSTGRES_SCOPE,
+            token_endpoint=f"http://127.0.0.1:{port}/oauth2/v2.0/token",
+            clock=lambda: now[0],
+        )
+        dialer: SyncAzureEntraDialer | AsyncAzureEntraDialer = (
+            SyncAzureEntraDialer("contoso-pg.postgres.database.azure.com", token_provider=provider)
+            if exec_mode == "sync"
+            else AsyncAzureEntraDialer("contoso-pg.postgres.database.azure.com", token_provider=provider)
+        )
+
+        async def _resolve() -> str:
+            if isinstance(dialer, SyncAzureEntraDialer):
+                return dialer.resolve_token()
+            return await dialer.resolve_token()
+
+        first = await _resolve()
+        assert first == "test-token-placeholder-dialer-1"
+        assert post_count == 2
+        assert issued == 1
+
+        now[0] = 1029.0
+        assert await _resolve() == first
+        assert post_count == 2
+
+        now[0] = 1030.0
+        second = await _resolve()
+        assert second == "test-token-placeholder-dialer-2"
+        assert post_count == 3
+        assert issued == 2
+    finally:
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)
+
+
+@pytest.mark.parametrize("status_code", [400, 401])
+def test_azure_entra_dialer_client_errors_fail_fast(status_code: int) -> None:
+    """Verify SyncAzureEntraDialer does not retry non-transient 400/401 Entra responses."""
+    post_count = 0
+
+    class _FailHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            nonlocal post_count
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            post_count += 1
+            body = b'{"error":"invalid_client","secret":"test-token-placeholder-leak"}'
+            self.send_response(status_code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FailHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        dialer = SyncAzureEntraDialer(
+            "contoso-pg.postgres.database.azure.com",
+            tenant_id="11111111-2222-3333-4444-555555555555",
+            client_id="cid",
+            client_secret="test-token-placeholder-secret",
+            token_endpoint=f"http://127.0.0.1:{port}/oauth2/v2.0/token",
+        )
+        with pytest.raises(ImproperConfigurationError) as exc_info:
+            dialer.resolve_token()
+        assert "test-token-placeholder" not in str(exc_info.value)
+        assert post_count == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)

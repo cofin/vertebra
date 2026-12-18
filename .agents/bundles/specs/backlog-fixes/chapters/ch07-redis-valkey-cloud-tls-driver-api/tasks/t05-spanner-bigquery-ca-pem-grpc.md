@@ -6,7 +6,7 @@ title: "Propagate ca_pem to Spanner DatabaseAdmin REST client (Refs #538)"
 description: "Wire ca_pem into Spanner DatabaseAdmin DDL REST requests via reqwest and record the pinned BigQuery Storage gRPC builder ca_pem gap for ch12."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on: []
@@ -26,7 +26,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: spanner-client-rs
     resource: repo:src/rs/vertebra-spanner/src/client.rs::SpannerClient.database_admin
@@ -39,6 +39,8 @@ tags:
   - bigquery
   - tls
   - rest
+completed_at: 2026-12-16T20:08:01Z
+blocked_reason: null
 ---
 
 # Task ch07:t05 — Propagate ca_pem to Spanner DatabaseAdmin REST client (Refs #538)
@@ -75,3 +77,10 @@ Propagate `ca_pem` into Spanner `DatabaseAdmin` DDL operations in `src/rs/verteb
 ## Acceptance Criteria
 
 - Spanner `DatabaseAdmin` DDL operations honor `ca_pem` over `reqwest` with loopback TLS tests passing, and the BigQuery Storage gRPC `ca_pem` crate limitation is recorded for `ch12` (`Refs #538`).
+
+## Notes & Discoveries
+
+- Implemented `ca_pem` REST DDL propagation (`PATCH {admin_endpoint}/v1/{database}/ddl` and `GET {admin_endpoint}/v1/{operation_name}`) over `reqwest::Client` in `src/rs/vertebra-spanner/src/client.rs` when `self.config.ca_pem` is `Some` and `self.injected_admin` is `None`, with OAuth Bearer auth + 401 refresh via `self.token_cache` and loopback `no_proxy()` handling (`vertebra_core::util::url_is_loopback`) so local HTTPS servers bypass `HTTPS_PROXY`.
+- `SpannerClient::new` validates PEM syntax and non-emptiness via `reqwest::Certificate::from_pem_bundle` (`SpannerError::InvalidArgument`), and `admin_http_client` catches malformed DER inside PEM blocks on `reqwest::Client::builder().build()`.
+- Deferred gRPC limitation for `ch12-packaging-and-docs` (`gcp-bigquery-and-spanner-drivers.md` and `rust-driver-crate-limitations.md`, `Refs #538`): pinned `google-cloud-bigquery = "=0.19.0"` exposes no custom `Channel` or `TlsConfig` seam on `Read::builder()` or `Write::builder()` (`Write` has no `from_stub` and `generated::gapic_storage` is private), so BigQuery Storage Read/Write gRPC clients continue to use system/bundled roots and ignore `ca_pem`.
+- Note on global `cargo fmt --all -- --check`: `src/rs/vertebra-postgres/tests/postgres_wire_tests.rs` (owned by parallel task `ch07:t13`) had a pre-existing formatting diff outside this task's ownership; `cargo fmt -p vertebra-spanner -- --check` passed cleanly.

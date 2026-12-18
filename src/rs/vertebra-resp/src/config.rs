@@ -15,6 +15,7 @@ use pyo3::prelude::*;
 #[cfg(feature = "pyo3")]
 use pyo3::types::PyCapsule;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use url::Url;
@@ -332,8 +333,10 @@ impl std::fmt::Debug for GcpAuthSource {
     }
 }
 
+/// Opt-in certificate verifier for `tls_insecure` (local/test servers only) that skips
+/// certificate chain and hostname checks while still verifying TLS handshake signatures.
 #[derive(Debug)]
-struct InsecureServerCertVerifier;
+struct InsecureServerCertVerifier(Arc<CryptoProvider>);
 
 impl ServerCertVerifier for InsecureServerCertVerifier {
     fn verify_server_cert(
@@ -349,27 +352,55 @@ impl ServerCertVerifier for InsecureServerCertVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::aws_lc_rs::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.0.signature_verification_algorithms.supported_schemes()
     }
+}
+
+/// Optional timeout, TLS/mTLS, and Sentinel configuration overrides for
+/// [`RespConfig::build_redis_with_options`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RedisBuildOptions {
+    pub connect_timeout_ms: Option<u64>,
+    pub command_timeout_ms: Option<u64>,
+    pub tls_ca_pem: Option<String>,
+    pub tls_cert_pem: Option<String>,
+    pub tls_key_pem: Option<String>,
+    pub tls_server_name: Option<String>,
+    /// Opt-in bypass of server certificate chain and hostname verification for local/test servers only.
+    ///
+    /// Handshake signatures are still verified against the presented certificate's public key.
+    pub tls_insecure: bool,
+    pub sentinel_username: Option<String>,
+    pub sentinel_password: Option<String>,
+    pub verify_sentinel_role: bool,
+    pub shared_pubsub_socket: bool,
 }
 
 /// Core configuration struct backing both Valkey and Redis RESP clients.
@@ -387,6 +418,7 @@ pub struct RespConfig {
     pub tls_cert_pem: Option<String>,
     pub tls_key_pem: Option<String>,
     pub tls_server_name: Option<String>,
+    /// Opt-in bypass of server certificate chain and hostname verification for local/test servers only.
     pub tls_insecure: bool,
     pub tls_profile: TlsProfile,
     pub tls_config: Option<Arc<ClientConfig>>,
@@ -412,11 +444,27 @@ pub struct RespConfig {
     pub protocol_resp3: bool,
     pub enable_capa_redirect: bool,
     pub verify_sentinel_role: bool,
+    pub shared_pubsub_socket: bool,
 }
 
 /// Parse a `tls_profile` option value (`compatible` or `strict`) into a [`TlsProfile`].
 pub fn parse_tls_profile(raw: &str) -> Result<TlsProfile, RespError> {
     TlsProfile::parse(raw).map_err(|e| RespError::config(e.to_string()))
+}
+
+/// Validate that a non-empty `sentinel_username` is paired with a non-empty `sentinel_password`.
+pub fn validate_sentinel_credentials(
+    sentinel_username: Option<&str>,
+    sentinel_password: Option<&str>,
+) -> Result<(), RespError> {
+    if sentinel_username.is_some_and(|u| !u.is_empty())
+        && sentinel_password.is_none_or(str::is_empty)
+    {
+        return Err(RespError::config(
+            "sentinel_username requires sentinel_password to be configured",
+        ));
+    }
+    Ok(())
 }
 
 /// Combine the `tls_profile` argument with an optional `tls_profile` URL query value and
@@ -717,6 +765,7 @@ impl RespConfig {
                 "sentinel_service_name is required when sentinel_nodes is provided",
             ));
         }
+        validate_sentinel_credentials(sentinel_username.as_deref(), sentinel_password.as_deref())?;
 
         if pool_max_size == 0 {
             return Err(RespError::config("pool_max_size must be at least 1"));
@@ -822,10 +871,11 @@ impl RespConfig {
             protocol_resp3,
             enable_capa_redirect,
             verify_sentinel_role: true,
+            shared_pubsub_socket: false,
         })
     }
 
-    /// Build a validated Redis [`RespConfig`] from Redis client parameters.
+    /// Build a validated Redis [`RespConfig`] from Redis client parameters using default options.
     pub fn build_redis(
         raw_url: &str,
         username: Option<String>,
@@ -846,7 +896,74 @@ impl RespConfig {
         max_connections: usize,
         tls_profile: TlsProfile,
     ) -> Result<Self, RespError> {
+        Self::build_redis_with_options(
+            raw_url,
+            username,
+            password,
+            client_name,
+            protocol,
+            topology,
+            sentinel_master_name,
+            sentinel_nodes,
+            cluster_nodes,
+            max_redirections,
+            enable_client_side_caching,
+            client_tracking_prefixes,
+            client_cache_capacity,
+            client_cache_ttl_seconds,
+            enable_gcp_iam_auth,
+            gcp_auth,
+            max_connections,
+            tls_profile,
+            RedisBuildOptions::default(),
+        )
+    }
+
+    /// Build a validated Redis [`RespConfig`] with explicit timeout, TLS/mTLS, and Sentinel options.
+    pub fn build_redis_with_options(
+        raw_url: &str,
+        username: Option<String>,
+        password: Option<String>,
+        client_name: String,
+        protocol: u8,
+        topology: RedisTopologyMode,
+        sentinel_master_name: Option<String>,
+        sentinel_nodes: Vec<(String, u16)>,
+        cluster_nodes: Vec<(String, u16)>,
+        max_redirections: usize,
+        enable_client_side_caching: bool,
+        client_tracking_prefixes: Vec<String>,
+        client_cache_capacity: usize,
+        client_cache_ttl_seconds: Option<f64>,
+        enable_gcp_iam_auth: bool,
+        gcp_auth: Option<GcpAuthSource>,
+        max_connections: usize,
+        tls_profile: TlsProfile,
+        options: RedisBuildOptions,
+    ) -> Result<Self, RespError> {
         ensure_rustls_provider();
+
+        let connect_timeout_ms = options.connect_timeout_ms.unwrap_or(1500);
+        let command_timeout_ms = options.command_timeout_ms.unwrap_or(2000);
+        if connect_timeout_ms == 0 || command_timeout_ms == 0 {
+            return Err(RespError::config(
+                "connect_timeout_ms and command_timeout_ms must be greater than 0",
+            ));
+        }
+        if options.tls_cert_pem.is_some() ^ options.tls_key_pem.is_some() {
+            return Err(RespError::config(
+                "Both tls_cert_pem and tls_key_pem must be provided together for mTLS",
+            ));
+        }
+        if options.shared_pubsub_socket && protocol != 3 {
+            return Err(RespError::config(
+                "shared_pubsub_socket requires RESP3 (protocol=3)",
+            ));
+        }
+        validate_sentinel_credentials(
+            options.sentinel_username.as_deref(),
+            options.sentinel_password.as_deref(),
+        )?;
 
         let normalized = normalize_redis_url(raw_url)?;
         let is_unix = normalized.starts_with("redis+unix:");
@@ -975,10 +1092,10 @@ impl RespConfig {
         let tls_config = if parsed_tls {
             Some(build_rustls_client_config(
                 tls_profile,
-                None,
-                None,
-                None,
-                false,
+                options.tls_ca_pem.as_deref(),
+                options.tls_cert_pem.as_deref(),
+                options.tls_key_pem.as_deref(),
+                options.tls_insecure,
             )?)
         } else {
             None
@@ -1048,25 +1165,25 @@ impl RespConfig {
             username: effective_user,
             password: effective_pass,
             tls: parsed_tls,
-            tls_ca_pem: None,
-            tls_cert_pem: None,
-            tls_key_pem: None,
-            tls_server_name: None,
-            tls_insecure: false,
+            tls_ca_pem: options.tls_ca_pem,
+            tls_cert_pem: options.tls_cert_pem,
+            tls_key_pem: options.tls_key_pem,
+            tls_server_name: options.tls_server_name,
+            tls_insecure: options.tls_insecure,
             tls_profile,
             tls_config,
             pool_min_size: 1,
             pool_max_size: max_connections.max(1),
-            connect_timeout: Duration::from_millis(1500),
-            command_timeout: Duration::from_millis(2000),
+            connect_timeout: Duration::from_millis(connect_timeout_ms),
+            command_timeout: Duration::from_millis(command_timeout_ms),
             max_redirections,
             cluster_enabled,
             cluster_nodes: cluster_node_specs,
             read_from_replicas: false,
             sentinel_service_name: effective_sentinel_name,
             sentinel_nodes: sentinel_node_specs,
-            sentinel_username: None,
-            sentinel_password: None,
+            sentinel_username: options.sentinel_username,
+            sentinel_password: options.sentinel_password,
             client_tracking_enabled: enable_client_side_caching,
             client_tracking_prefixes,
             client_tracking_capacity: client_cache_capacity.max(1),
@@ -1080,8 +1197,20 @@ impl RespConfig {
             gcp_auth: effective_gcp,
             protocol_resp3: protocol == 3,
             enable_capa_redirect: false,
-            verify_sentinel_role: false,
+            verify_sentinel_role: options.verify_sentinel_role,
+            shared_pubsub_socket: options.shared_pubsub_socket,
         })
+    }
+
+    /// Enable or disable RESP3 shared-socket Pub/Sub multiplexing on this configuration.
+    pub fn with_shared_pubsub_socket(mut self, enabled: bool) -> Result<Self, RespError> {
+        if enabled && !self.protocol_resp3 {
+            return Err(RespError::config(
+                "shared_pubsub_socket requires RESP3 (protocol_resp3=true)",
+            ));
+        }
+        self.shared_pubsub_socket = enabled;
+        Ok(self)
     }
 
     /// Resolve `(username, password, token_generation)` for an outgoing `HELLO`/`AUTH`.
@@ -1265,14 +1394,15 @@ pub fn build_rustls_client_config(
         }
     };
 
-    let builder = ClientConfig::builder_with_provider(Arc::new(profile.crypto_provider()))
+    let provider = Arc::new(profile.crypto_provider());
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(profile.protocol_versions())
         .map_err(|e| RespError::config(format!("Invalid TLS profile configuration: {e}")))?;
 
     if insecure {
         let builder = builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(InsecureServerCertVerifier));
+            .with_custom_certificate_verifier(Arc::new(InsecureServerCertVerifier(provider)));
         let cfg = match cert_pair {
             Some((certs, key)) => builder
                 .with_client_auth_cert(certs, key)
@@ -1484,7 +1614,11 @@ mod tests {
             let cfg = client_config(TlsProfile::Strict, &server, insecure);
             assert_eq!(
                 group_names(&cfg),
-                [NamedGroup::X25519MLKEM768, NamedGroup::secp384r1],
+                [
+                    NamedGroup::X25519MLKEM768,
+                    NamedGroup::secp384r1MLKEM1024,
+                    NamedGroup::secp384r1,
+                ],
                 "insecure={insecure}"
             );
             assert_eq!(
@@ -1492,6 +1626,21 @@ mod tests {
                 (
                     Some(ProtocolVersion::TLSv1_3),
                     Some(NamedGroup::X25519MLKEM768)
+                ),
+                "insecure={insecure}"
+            );
+            assert_eq!(
+                handshake(
+                    Arc::clone(&cfg),
+                    server.config(
+                        &[&rustls::version::TLS13],
+                        vec![kx_group::SECP384R1MLKEM1024],
+                    ),
+                )
+                .unwrap(),
+                (
+                    Some(ProtocolVersion::TLSv1_3),
+                    Some(NamedGroup::secp384r1MLKEM1024),
                 ),
                 "insecure={insecure}"
             );
@@ -1642,7 +1791,11 @@ mod tests {
             assert_eq!(cfg.tls_profile, TlsProfile::Strict);
             assert_eq!(
                 group_names(cfg.tls_config.as_deref().unwrap()),
-                [NamedGroup::X25519MLKEM768, NamedGroup::secp384r1]
+                [
+                    NamedGroup::X25519MLKEM768,
+                    NamedGroup::secp384r1MLKEM1024,
+                    NamedGroup::secp384r1,
+                ]
             );
         }
 
@@ -1693,7 +1846,11 @@ mod tests {
             assert_eq!(cfg.tls_profile, TlsProfile::Strict);
             assert_eq!(
                 group_names(cfg.tls_config.as_deref().unwrap()),
-                [NamedGroup::X25519MLKEM768, NamedGroup::secp384r1]
+                [
+                    NamedGroup::X25519MLKEM768,
+                    NamedGroup::secp384r1MLKEM1024,
+                    NamedGroup::secp384r1,
+                ]
             );
         }
 
@@ -1724,5 +1881,332 @@ mod tests {
         assert!(message.contains("`strict`"), "{message}");
 
         assert_eq!(parse_tls_profile(" STRICT ").unwrap(), TlsProfile::Strict);
+    }
+
+    #[test]
+    fn insecure_verifier_delegates_handshake_signature_verification() {
+        let server = TestServer::generate();
+        let key = rustls_pemfile::private_key(&mut Cursor::new(server.key_pem.as_bytes()))
+            .unwrap()
+            .unwrap();
+        let provider = Arc::new(TlsProfile::Compatible.crypto_provider());
+        let signing_key = provider.key_provider.load_private_key(key).unwrap();
+        let verifier = InsecureServerCertVerifier(Arc::clone(&provider));
+        let signer = signing_key
+            .choose_scheme(&verifier.supported_verify_schemes())
+            .expect("compatible signature scheme");
+        let sig = signer.sign(b"handshake-transcript").unwrap();
+        let mut encoded = Vec::with_capacity(4 + sig.len());
+        encoded.extend_from_slice(&u16::from(signer.scheme()).to_be_bytes());
+        encoded.extend_from_slice(&(sig.len() as u16).to_be_bytes());
+        encoded.extend_from_slice(&sig);
+        let mut reader = rustls::internal::msgs::codec::Reader::init(&encoded);
+        let dss =
+            <DigitallySignedStruct as rustls::internal::msgs::codec::Codec<'_>>::read(&mut reader)
+                .unwrap();
+
+        assert!(
+            verifier
+                .verify_server_cert(
+                    &server.certs[0],
+                    &[],
+                    &ServerName::try_from("wrong-host.invalid").unwrap(),
+                    &[],
+                    UnixTime::now(),
+                )
+                .is_ok()
+        );
+        assert!(
+            verifier
+                .verify_tls12_signature(b"handshake-transcript", &server.certs[0], &dss)
+                .is_ok()
+        );
+        assert!(matches!(
+            verifier.verify_tls12_signature(b"tampered", &server.certs[0], &dss),
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadSignature
+            ))
+        ));
+        assert!(
+            verifier
+                .verify_tls13_signature(b"handshake-transcript", &server.certs[0], &dss)
+                .is_ok()
+        );
+        assert!(matches!(
+            verifier.verify_tls13_signature(b"tampered", &server.certs[0], &dss),
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadSignature
+            ))
+        ));
+    }
+
+    #[test]
+    fn build_redis_with_options_forwards_all_options_and_validates_inputs() {
+        let server = TestServer::generate();
+        let cfg = RespConfig::build_redis_with_options(
+            "rediss://cache.internal:6380/2",
+            Some("app".to_string()),
+            Some("secret".to_string()),
+            "vertebra-test".to_string(),
+            3,
+            RedisTopologyMode::Sentinel,
+            Some("mymaster".to_string()),
+            vec![("127.0.0.1".to_string(), 26379)],
+            Vec::new(),
+            5,
+            false,
+            Vec::new(),
+            1024,
+            None,
+            false,
+            None,
+            8,
+            TlsProfile::Compatible,
+            RedisBuildOptions {
+                connect_timeout_ms: Some(250),
+                command_timeout_ms: Some(750),
+                tls_ca_pem: Some(server.ca_pem.clone()),
+                tls_cert_pem: Some(server.ca_pem.clone()),
+                tls_key_pem: Some(server.key_pem.clone()),
+                tls_server_name: Some("override.internal".to_string()),
+                tls_insecure: true,
+                sentinel_username: Some("suser".to_string()),
+                sentinel_password: Some("spass".to_string()),
+                verify_sentinel_role: true,
+                shared_pubsub_socket: true,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(cfg.connect_timeout, Duration::from_millis(250));
+        assert_eq!(cfg.command_timeout, Duration::from_millis(750));
+        assert_eq!(cfg.tls_ca_pem.as_deref(), Some(server.ca_pem.as_str()));
+        assert_eq!(cfg.tls_cert_pem.as_deref(), Some(server.ca_pem.as_str()));
+        assert_eq!(cfg.tls_key_pem.as_deref(), Some(server.key_pem.as_str()));
+        assert_eq!(cfg.tls_server_name.as_deref(), Some("override.internal"));
+        assert!(cfg.tls_insecure);
+        assert!(cfg.tls_config.is_some());
+        assert_eq!(cfg.sentinel_username.as_deref(), Some("suser"));
+        assert_eq!(cfg.sentinel_password.as_deref(), Some("spass"));
+        assert!(cfg.verify_sentinel_role);
+        assert!(cfg.shared_pubsub_socket);
+
+        let resp2_shared_err = RespConfig::build_redis_with_options(
+            "redis://127.0.0.1:6379/0",
+            None,
+            None,
+            "vertebra-test".to_string(),
+            2,
+            RedisTopologyMode::Standalone,
+            None,
+            Vec::new(),
+            Vec::new(),
+            5,
+            false,
+            Vec::new(),
+            1024,
+            None,
+            false,
+            None,
+            4,
+            TlsProfile::Compatible,
+            RedisBuildOptions {
+                shared_pubsub_socket: true,
+                ..RedisBuildOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            resp2_shared_err.kind,
+            crate::error::RespErrorKind::ImproperConfiguration
+        );
+
+        let zero_timeout_err = RespConfig::build_redis_with_options(
+            "redis://127.0.0.1:6379/0",
+            None,
+            None,
+            "vertebra-test".to_string(),
+            3,
+            RedisTopologyMode::Standalone,
+            None,
+            Vec::new(),
+            Vec::new(),
+            5,
+            false,
+            Vec::new(),
+            1024,
+            None,
+            false,
+            None,
+            4,
+            TlsProfile::Compatible,
+            RedisBuildOptions {
+                connect_timeout_ms: Some(0),
+                ..RedisBuildOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            zero_timeout_err.kind,
+            crate::error::RespErrorKind::ImproperConfiguration
+        );
+
+        let mismatched_mtls_err = RespConfig::build_redis_with_options(
+            "rediss://127.0.0.1:6380/0",
+            None,
+            None,
+            "vertebra-test".to_string(),
+            3,
+            RedisTopologyMode::Standalone,
+            None,
+            Vec::new(),
+            Vec::new(),
+            5,
+            false,
+            Vec::new(),
+            1024,
+            None,
+            false,
+            None,
+            4,
+            TlsProfile::Compatible,
+            RedisBuildOptions {
+                tls_cert_pem: Some(server.ca_pem),
+                ..RedisBuildOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            mismatched_mtls_err.kind,
+            crate::error::RespErrorKind::ImproperConfiguration
+        );
+    }
+
+    #[test]
+    fn sentinel_username_requires_non_empty_sentinel_password() {
+        for bad_password in [None, Some("")] {
+            let valkey_err = RespConfig::build(
+                None,
+                "127.0.0.1".to_string(),
+                6379,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                TlsProfile::Compatible,
+                None,
+                1,
+                16,
+                5000,
+                5000,
+                8,
+                false,
+                Vec::new(),
+                false,
+                None,
+                Vec::new(),
+                Some("sentinel-user".to_string()),
+                bad_password.map(str::to_string),
+                false,
+                Vec::new(),
+                4096,
+                None,
+                None,
+                false,
+                None,
+                true,
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(
+                valkey_err.kind,
+                crate::error::RespErrorKind::ImproperConfiguration
+            );
+            assert!(
+                valkey_err
+                    .message
+                    .contains("sentinel_username requires sentinel_password"),
+                "{}",
+                valkey_err.message
+            );
+
+            let redis_err = RespConfig::build_redis_with_options(
+                "redis://127.0.0.1:6379/0",
+                None,
+                None,
+                "vertebra-test".to_string(),
+                3,
+                RedisTopologyMode::Standalone,
+                None,
+                Vec::new(),
+                Vec::new(),
+                5,
+                false,
+                Vec::new(),
+                1024,
+                None,
+                false,
+                None,
+                4,
+                TlsProfile::Compatible,
+                RedisBuildOptions {
+                    sentinel_username: Some("sentinel-user".to_string()),
+                    sentinel_password: bad_password.map(str::to_string),
+                    ..RedisBuildOptions::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                redis_err.kind,
+                crate::error::RespErrorKind::ImproperConfiguration
+            );
+            assert!(
+                redis_err
+                    .message
+                    .contains("sentinel_username requires sentinel_password"),
+                "{}",
+                redis_err.message
+            );
+        }
+
+        for (user, pass) in [
+            (None, Some("spass")),
+            (Some(""), None),
+            (Some("sentinel-user"), Some("spass")),
+        ] {
+            let cfg = RespConfig::build_redis_with_options(
+                "redis://127.0.0.1:6379/0",
+                None,
+                None,
+                "vertebra-test".to_string(),
+                3,
+                RedisTopologyMode::Standalone,
+                None,
+                Vec::new(),
+                Vec::new(),
+                5,
+                false,
+                Vec::new(),
+                1024,
+                None,
+                false,
+                None,
+                4,
+                TlsProfile::Compatible,
+                RedisBuildOptions {
+                    sentinel_username: user.map(str::to_string),
+                    sentinel_password: pass.map(str::to_string),
+                    ..RedisBuildOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(cfg.sentinel_username.as_deref(), user);
+            assert_eq!(cfg.sentinel_password.as_deref(), pass);
+        }
     }
 }

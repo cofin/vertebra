@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use pyo3::exceptions::{PyOSError, PyValueError};
+use pyo3::exceptions::PyOSError;
 use pyo3::prelude::*;
 use pyo3::types::{PyTuple, PyType};
 use vertebra_db::py_errors::{
@@ -175,16 +175,15 @@ fn attach_server_diagnostics(py: Python<'_>, inst: &Bound<'_, PyAny>, srv: &Serv
 
 /// Convert a [`PostgresError`] into a canonical `vertebra._vertebra` Python exception.
 pub fn postgres_error_to_py(py: Python<'_>, err: PostgresError) -> PyErr {
-    if let PostgresError::Config(msg) = err {
-        return PyValueError::new_err(msg);
-    }
     let types = match resolve_py_exceptions(py) {
         Ok(types) => types,
         Err(import_err) => return import_err,
     };
     let transient = err.is_transient();
     match err {
-        PostgresError::Config(msg) => PyValueError::new_err(msg),
+        PostgresError::Config(msg) => {
+            instantiate_exc(py, &types.improper_configuration, &msg, None, transient)
+        }
         PostgresError::Interface(msg) => {
             instantiate_exc(py, &types.interface, &msg, None, transient)
         }
@@ -199,8 +198,11 @@ pub fn postgres_error_to_py(py: Python<'_>, err: PostgresError) -> PyErr {
         PostgresError::UnsupportedAuth(msg) | PostgresError::UnsupportedFeature(msg) => {
             instantiate_exc(py, &types.not_supported, &msg, None, transient)
         }
-        PostgresError::Transport(msg) | PostgresError::Protocol(msg) => {
-            instantiate_exc(py, &types.connection_failure, &msg, None, true)
+        PostgresError::Transport(msg) => {
+            instantiate_exc(py, &types.connection_failure, &msg, None, transient)
+        }
+        PostgresError::Protocol(msg) => {
+            instantiate_exc(py, &types.connection_failure, &msg, None, transient)
         }
         PostgresError::Auth(msg) => {
             let py_err = instantiate_exc(py, &types.google_cloud_auth, &msg, None, transient);

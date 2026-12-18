@@ -342,6 +342,17 @@ class SyncPostgresCursor:
     def close(self) -> None:
         """Close the cursor and release buffered rows. Idempotent."""
 
+    def __enter__(self) -> SyncPostgresCursor:
+        """Enter a with block returning this SyncPostgresCursor."""
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+    ) -> bool:
+        """Close the cursor on context exit without suppressing exceptions."""
+
     @property
     def description(self) -> tuple[tuple[str, int, None, None, None, None, None], ...] | None:
         """Return 7-item column description tuples, or None when no result set is present."""
@@ -691,6 +702,17 @@ class AsyncPostgresCursor:
 
     def close(self) -> Awaitable[None]:
         """Close the cursor and release buffered rows. Idempotent."""
+
+    def __aenter__(self) -> Awaitable[Self]:
+        """Enter an async with block resolving to this AsyncPostgresCursor."""
+
+    def __aexit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+    ) -> Awaitable[bool]:
+        """Close the cursor on async context exit without suppressing exceptions."""
 
     @property
     def description(self) -> tuple[tuple[str, int, None, None, None, None, None], ...] | None:

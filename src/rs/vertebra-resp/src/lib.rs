@@ -41,7 +41,7 @@ const CRC16_XMODEM_TABLE: [u16; 256] = [
     0x2e93, 0x3eb2, 0x0ed1, 0x1ef0,
 ];
 
-/// Ensure the `rustls` ring crypto provider is installed idempotently.
+/// Ensure the `rustls` `aws-lc-rs` crypto provider is installed idempotently.
 pub fn ensure_rustls_provider() {
     vertebra_db::install_rustls_provider();
 }

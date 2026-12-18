@@ -4,6 +4,7 @@ from typing import Any
 
 import pytest
 
+from vertebra._mongodb import SyncMongoDBClient
 from vertebra._vertebra import NotSupportedError
 from vertebra.db.adapters.mongodb.config import (
     MongoDBConfig,
@@ -374,3 +375,23 @@ def test_mongodb_config_gssapi_validation_errors(factory: Any) -> None:
     """Invalid GSSAPI properties and canonicalization modes raise ImproperConfigurationError."""
     with pytest.raises(ImproperConfigurationError):
         factory()
+
+
+@pytest.mark.parametrize(
+    ("cfg", "expected_socket_timeout_ms"),
+    [
+        (MongoDBConfig(), None),
+        (MongoDBConfig(socket_timeout_ms=4500), 4500),
+        (MongoDBConfig.from_url("mongodb://127.0.0.1:27017/app?socketTimeoutMS=4500"), 4500),
+    ],
+    ids=["default-none", "explicit-ms", "url-query-ms"],
+)
+def test_mongodb_config_socket_timeout_forwarding(
+    cfg: MongoDBConfig,
+    expected_socket_timeout_ms: int | None,
+) -> None:
+    """socket_timeout_ms forwards through build_mongodb_client_kwargs into SyncMongoDBClient."""
+    kwargs = build_mongodb_client_kwargs(cfg)
+    assert kwargs["socket_timeout_ms"] == expected_socket_timeout_ms
+    client = SyncMongoDBClient(**kwargs)
+    assert client is not None

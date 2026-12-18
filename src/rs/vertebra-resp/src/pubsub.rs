@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{Mutex, Notify};
 use vertebra_core::notify::Notifier;
 
+use crate::client::{PubSubSubKind, RespEngine, SharedListenerSink};
 use crate::cluster::{ClusterTopology, is_read_only_command};
 use crate::codec::{RespValue, encode_owned_command, try_decode_frame};
 use crate::config::{RespConfig, RespTarget};
@@ -234,6 +235,8 @@ struct ListenerSession {
 /// Core async Pub/Sub listener engine shared across sync and async Valkey PyO3 wrappers.
 pub struct RespListenerCore {
     config: Arc<RespConfig>,
+    engine: Option<Arc<RespEngine>>,
+    shared_id: Option<u64>,
     session: Mutex<Option<ListenerSession>>,
     reader_abort: SyncMutex<Option<tokio::task::AbortHandle>>,
     messages: Arc<SyncMutex<VecDeque<RespPubSubMessage>>>,
@@ -249,6 +252,8 @@ impl RespListenerCore {
     pub fn new(config: Arc<RespConfig>) -> Arc<Self> {
         Arc::new(Self {
             config,
+            engine: None,
+            shared_id: None,
             session: Mutex::new(None),
             reader_abort: SyncMutex::new(None),
             messages: Arc::new(SyncMutex::new(VecDeque::new())),
@@ -256,6 +261,43 @@ impl RespListenerCore {
             ack_notify: Arc::new(Notify::new()),
             close_notify: Arc::new(Notify::new()),
             closed: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Create a Pub/Sub listener bound to `engine`, sharing its RESP3 socket when
+    /// `engine.config.shared_pubsub_socket` is enabled.
+    #[must_use]
+    pub fn from_engine(engine: Arc<RespEngine>) -> Arc<Self> {
+        let config = engine.effective_config();
+        let messages = Arc::new(SyncMutex::new(VecDeque::new()));
+        let msg_notify = Arc::new(Notify::new());
+        let ack_notify = Arc::new(Notify::new());
+        let close_notify = Arc::new(Notify::new());
+        let closed = Arc::new(AtomicBool::new(engine.is_closed()));
+
+        let shared_id = if engine.config.shared_pubsub_socket && !engine.config.cluster_enabled {
+            let sink = Arc::new(SharedListenerSink {
+                messages: Arc::clone(&messages),
+                msg_notify: Arc::clone(&msg_notify),
+                close_notify: Arc::clone(&close_notify),
+                closed: Arc::clone(&closed),
+            });
+            Some(engine.pubsub_mux().register_listener(sink))
+        } else {
+            None
+        };
+
+        Arc::new(Self {
+            config,
+            engine: Some(engine),
+            shared_id,
+            session: Mutex::new(None),
+            reader_abort: SyncMutex::new(None),
+            messages,
+            msg_notify,
+            ack_notify,
+            close_notify,
+            closed,
         })
     }
 
@@ -269,8 +311,7 @@ impl RespListenerCore {
         self.closed.load(Ordering::Acquire)
     }
 
-    /// Synchronously mark closed, abort reader task, and wake waiters.
-    pub fn abort_sync(&self) {
+    fn abort_local_sync(&self) {
         self.closed.store(true, Ordering::Release);
         if let Some(abort) = self.reader_abort.lock().take() {
             abort.abort();
@@ -278,6 +319,14 @@ impl RespListenerCore {
         self.ack_notify.notify_waiters();
         self.close_notify.notify_waiters();
         self.msg_notify.notify_waiters();
+    }
+
+    /// Synchronously mark closed, abort reader task, and wake waiters.
+    pub fn abort_sync(&self) {
+        self.abort_local_sync();
+        if let (Some(engine), Some(id)) = (&self.engine, self.shared_id) {
+            engine.pubsub_mux().unregister_listener_sync(id);
+        }
     }
 
     fn pop_message(&self) -> Option<RespPubSubMessage> {
@@ -293,8 +342,12 @@ impl RespListenerCore {
             return Ok(());
         }
 
-        let target = resolve_listener_target(&self.config, slot_hint).await?;
-        let conn = RespConnection::establish(&target, &self.config, false, true, None).await?;
+        let effective_cfg = self
+            .engine
+            .as_ref()
+            .map_or_else(|| Arc::clone(&self.config), |eng| eng.effective_config());
+        let target = resolve_listener_target(&effective_cfg, slot_hint).await?;
+        let conn = RespConnection::establish(&target, &effective_cfg, false, true, None).await?;
         let (reader, writer, initial_buf) = conn.into_split();
         let messages = Arc::clone(&self.messages);
         let msg_notify = Arc::clone(&self.msg_notify);
@@ -372,21 +425,57 @@ impl RespListenerCore {
 
     /// Issue `SUBSCRIBE`.
     pub async fn subscribe(&self, channels: &[String]) -> Result<(), RespError> {
+        if let (Some(engine), Some(id)) = (&self.engine, self.shared_id) {
+            if self.is_closed() {
+                return Err(RespError::interface("RESP listener is closed"));
+            }
+            return engine
+                .pubsub_mux()
+                .subscribe_listener(engine, id, PubSubSubKind::Channel, channels)
+                .await;
+        }
         self.send_sub_command("SUBSCRIBE", channels).await
     }
 
     /// Issue `PSUBSCRIBE`.
     pub async fn psubscribe(&self, patterns: &[String]) -> Result<(), RespError> {
+        if let (Some(engine), Some(id)) = (&self.engine, self.shared_id) {
+            if self.is_closed() {
+                return Err(RespError::interface("RESP listener is closed"));
+            }
+            return engine
+                .pubsub_mux()
+                .subscribe_listener(engine, id, PubSubSubKind::Pattern, patterns)
+                .await;
+        }
         self.send_sub_command("PSUBSCRIBE", patterns).await
     }
 
     /// Issue `SSUBSCRIBE`.
     pub async fn ssubscribe(&self, channels: &[String]) -> Result<(), RespError> {
+        if let (Some(engine), Some(id)) = (&self.engine, self.shared_id) {
+            if self.is_closed() {
+                return Err(RespError::interface("RESP listener is closed"));
+            }
+            return engine
+                .pubsub_mux()
+                .subscribe_listener(engine, id, PubSubSubKind::ShardChannel, channels)
+                .await;
+        }
         self.send_sub_command("SSUBSCRIBE", channels).await
     }
 
     /// Issue `UNSUBSCRIBE`.
     pub async fn unsubscribe(&self, channels: &[String]) -> Result<(), RespError> {
+        if let (Some(engine), Some(id)) = (&self.engine, self.shared_id) {
+            if self.is_closed() {
+                return Ok(());
+            }
+            return engine
+                .pubsub_mux()
+                .unsubscribe_listener(engine, id, PubSubSubKind::Channel, channels)
+                .await;
+        }
         if !self.is_connected().await {
             return Ok(());
         }
@@ -395,6 +484,15 @@ impl RespListenerCore {
 
     /// Issue `PUNSUBSCRIBE`.
     pub async fn punsubscribe(&self, patterns: &[String]) -> Result<(), RespError> {
+        if let (Some(engine), Some(id)) = (&self.engine, self.shared_id) {
+            if self.is_closed() {
+                return Ok(());
+            }
+            return engine
+                .pubsub_mux()
+                .unsubscribe_listener(engine, id, PubSubSubKind::Pattern, patterns)
+                .await;
+        }
         if !self.is_connected().await {
             return Ok(());
         }
@@ -403,6 +501,15 @@ impl RespListenerCore {
 
     /// Issue `SUNSUBSCRIBE`.
     pub async fn sunsubscribe(&self, channels: &[String]) -> Result<(), RespError> {
+        if let (Some(engine), Some(id)) = (&self.engine, self.shared_id) {
+            if self.is_closed() {
+                return Ok(());
+            }
+            return engine
+                .pubsub_mux()
+                .unsubscribe_listener(engine, id, PubSubSubKind::ShardChannel, channels)
+                .await;
+        }
         if !self.is_connected().await {
             return Ok(());
         }
@@ -525,7 +632,10 @@ impl RespListenerCore {
 
     /// Close the listener, terminate its socket/reader task, and unblock waiting callers.
     pub async fn close(&self) {
-        self.abort_sync();
+        self.abort_local_sync();
+        if let (Some(engine), Some(id)) = (&self.engine, self.shared_id) {
+            engine.pubsub_mux().unregister_listener(engine, id).await;
+        }
         let sess_opt = self.session.lock().await.take();
         if let Some(mut sess) = sess_opt {
             let _ = sess.writer.shutdown().await;
@@ -599,14 +709,17 @@ async fn run_listener_reader(
     }
 }
 
-enum ParsedPubSubFrame {
-    Ack,
+pub(crate) enum ParsedPubSubFrame {
+    Ack {
+        kind: String,
+        channel: Option<String>,
+    },
     Message(RespPubSubMessage),
     Error(String),
     Other,
 }
 
-fn classify_pubsub_frame(frame: RespValue) -> ParsedPubSubFrame {
+pub(crate) fn classify_pubsub_frame(frame: RespValue) -> ParsedPubSubFrame {
     let unattr = frame.into_unattributed();
     match unattr {
         RespValue::SimpleError(msg) | RespValue::BulkError(msg) => ParsedPubSubFrame::Error(msg),
@@ -620,7 +733,13 @@ fn classify_pubsub_frame(frame: RespValue) -> ParsedPubSubFrame {
             };
             match kind.as_str() {
                 "subscribe" | "psubscribe" | "ssubscribe" | "unsubscribe" | "punsubscribe"
-                | "sunsubscribe" => ParsedPubSubFrame::Ack,
+                | "sunsubscribe" => {
+                    let channel = items
+                        .get(1)
+                        .and_then(RespValue::as_str)
+                        .map(std::borrow::Cow::into_owned);
+                    ParsedPubSubFrame::Ack { kind, channel }
+                }
                 "message" | "smessage" => {
                     if items.len() < 3 {
                         return ParsedPubSubFrame::Other;
@@ -663,7 +782,7 @@ fn classify_pubsub_frame(frame: RespValue) -> ParsedPubSubFrame {
 
 fn parse_pubsub_frame(frame: RespValue, ack_notify: &Notify) -> Option<RespPubSubMessage> {
     match classify_pubsub_frame(frame) {
-        ParsedPubSubFrame::Ack => {
+        ParsedPubSubFrame::Ack { .. } => {
             ack_notify.notify_waiters();
             None
         }
@@ -916,7 +1035,7 @@ fn drain_decoded_frames(
 ) -> Result<(), RespError> {
     while let Some(frame) = try_decode_frame(read_buf)? {
         match classify_pubsub_frame(frame) {
-            ParsedPubSubFrame::Ack => {
+            ParsedPubSubFrame::Ack { .. } => {
                 let completed_id = if let Some(front) = pending_acks.front_mut() {
                     front.1 = front.1.saturating_sub(1);
                     if front.1 == 0 {
@@ -1075,6 +1194,61 @@ async fn run_command_listener_loop(
     state.mark_closed();
 }
 
+async fn run_shared_command_listener_loop(
+    engine: Arc<RespEngine>,
+    state: Arc<CommandListenerState>,
+    mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<PubSubCommand>,
+) {
+    let core = RespListenerCore::from_engine(engine);
+    loop {
+        if state.closed.load(Ordering::Acquire) {
+            break;
+        }
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(PubSubCommand::Control { verb, items, op_id, .. }) => {
+                        if state.closed.load(Ordering::Acquire) {
+                            state.push_completion(op_id, false, Some("Listener closed".to_string()));
+                            break;
+                        }
+                        let res = match verb {
+                            "SUBSCRIBE" => core.subscribe(&items).await,
+                            "PSUBSCRIBE" => core.psubscribe(&items).await,
+                            "SSUBSCRIBE" => core.ssubscribe(&items).await,
+                            "UNSUBSCRIBE" => core.unsubscribe(&items).await,
+                            "PUNSUBSCRIBE" => core.punsubscribe(&items).await,
+                            _ => core.sunsubscribe(&items).await,
+                        };
+                        match res {
+                            Ok(()) => state.push_completion(op_id, true, None),
+                            Err(e) => state.push_completion(op_id, false, Some(e.message)),
+                        }
+                    }
+                    Some(PubSubCommand::Close) | None => break,
+                }
+            }
+            msg_res = core.next_message(None) => {
+                match msg_res {
+                    Ok(Some(msg)) => {
+                        state.push_message((msg.msg_type, msg.channel, msg.data.to_vec(), msg.pattern));
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+    }
+    cmd_rx.close();
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if let Some(id) = cmd.op_id() {
+            state.push_completion(id, false, Some("Listener closed".to_string()));
+        }
+    }
+    core.close().await;
+    state.mark_closed();
+}
+
 /// Pure-Rust command-driven Pub/Sub listener with optional OS `Notifier` fd wakeup and completion queue.
 ///
 /// Powers `SyncRedisListener` and `AsyncRedisListener` without any external `redis` crate dependency.
@@ -1102,6 +1276,29 @@ impl CommandDrivenListener {
             state,
             cmd_tx,
             task_abort: SyncMutex::new(Some(jh.abort_handle())),
+        }
+    }
+
+    /// Spawn a command-driven Pub/Sub listener backed by `engine` (sharing its RESP3 socket when enabled).
+    #[must_use]
+    pub fn from_engine(
+        engine: Arc<RespEngine>,
+        with_notifier: bool,
+        handle: &tokio::runtime::Handle,
+    ) -> Self {
+        if !engine.config.shared_pubsub_socket || engine.config.cluster_enabled {
+            return Self::new(engine.effective_config(), with_notifier, handle);
+        }
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(CommandListenerState::new(with_notifier));
+        let st_clone = Arc::clone(&state);
+        handle.spawn(async move {
+            run_shared_command_listener_loop(engine, st_clone, cmd_rx).await;
+        });
+        Self {
+            state,
+            cmd_tx,
+            task_abort: SyncMutex::new(None),
         }
     }
 

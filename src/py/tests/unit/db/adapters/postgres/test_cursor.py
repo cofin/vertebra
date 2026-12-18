@@ -1405,3 +1405,99 @@ async def test_driver_empty_execute_many_validates_all_placeholder_styles(
                 await settle(mode, driver.execute_many(sql, [], parameter_oids=parameter_oids))
     finally:
         await settle(mode, driver.close())
+
+
+@pytest.mark.parametrize("raise_exc", [False, True])
+def test_sync_cursor_context_manager_closes_on_exit(raise_exc: bool) -> None:
+    """Verify SyncPostgresCursor closes reliably and never suppresses exceptions on exit."""
+
+    def _serve(conn: socket.socket) -> None:
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
+        read_until_sync_or_query(conn)
+        conn.sendall(
+            _extended_ok(
+                (),
+                (("n", 23, 0),),
+                [(b"1",), (b"2",)],
+                b"SELECT 2",
+            )
+        )
+        read_until_sync_or_query(conn)
+
+    port, thread, errors, _ = run_loopback_pg(_serve)
+    client = make_sync_client(port)
+    client.connect()
+    try:
+        cursor = client.cursor()
+        if raise_exc:
+            with pytest.raises(RuntimeError, match="boom"), cursor as entered:
+                assert entered is cursor
+                entered.execute("SELECT 1")
+                assert entered.fetchone() == (1,)
+                raise RuntimeError("boom")
+        else:
+            with cursor as entered:
+                assert entered is cursor
+                entered.execute("SELECT 1")
+                assert entered.fetchone() == (1,)
+
+        assert cursor.__exit__(None, None, None) is False
+        with pytest.raises(InterfaceError):
+            cursor.fetchone()
+        with pytest.raises(InterfaceError):
+            cursor.execute("SELECT 1")
+    finally:
+        client.close()
+        thread.join(timeout=5.0)
+    assert not errors
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("raise_exc", [False, True])
+async def test_async_cursor_context_manager_closes_on_exit(raise_exc: bool) -> None:
+    """Verify AsyncPostgresCursor closes reliably and never suppresses exceptions on async exit."""
+
+    def _serve(conn: socket.socket) -> None:
+        read_startup(conn)
+        conn.sendall(auth_ok_and_ready())
+        read_until_sync_or_query(conn)
+        conn.sendall(
+            _extended_ok(
+                (),
+                (("n", 23, 0),),
+                [(b"1",), (b"2",)],
+                b"SELECT 2",
+            )
+        )
+        read_until_sync_or_query(conn)
+
+    port, thread, errors, _ = run_loopback_pg(_serve)
+    client = make_async_client(port)
+    await client.connect()
+    try:
+        cursor = client.cursor()
+        if raise_exc:
+            with pytest.raises(RuntimeError, match="boom"):
+                async with cursor as entered:
+                    assert entered is cursor
+                    await entered.execute("SELECT 1")
+                    assert await entered.fetchone() == (1,)
+                    raise RuntimeError("boom")
+        else:
+            async with cursor as entered:
+                assert entered is cursor
+                await entered.execute("SELECT 1")
+                assert await entered.fetchone() == (1,)
+
+        exit_aw = cursor.__aexit__(None, None, None)
+        assert type(exit_aw).__name__ == "ReadyAwaitable"
+        assert await exit_aw is False
+        with pytest.raises(InterfaceError):
+            await cursor.fetchone()
+        with pytest.raises(InterfaceError):
+            cursor.execute("SELECT 1")
+    finally:
+        await client.close()
+        thread.join(timeout=5.0)
+    assert not errors

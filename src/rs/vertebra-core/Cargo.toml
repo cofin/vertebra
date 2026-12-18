@@ -37,7 +37,9 @@ lz4_flex = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
+rustls-pemfile = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
+webpki-root-certs = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 
 [features]
@@ -47,7 +49,10 @@ gcp-auth = ["dep:reqwest", "dep:url", "dep:chrono", "tokio/process", "tokio/time
 pyo3 = ["dep:pyo3", "tokio/rt", "tokio/rt-multi-thread"]
 rustls-provider = ["dep:rustls"]
 outbound-http = [
+    "rustls-provider",
     "dep:reqwest",
+    "dep:rustls-pemfile",
+    "dep:webpki-root-certs",
     "dep:url",
     "dep:chrono",
     "dep:base64",

@@ -297,6 +297,27 @@ def test_duckdb_native_cursor_closed_cursor_raises_interface_error(action: str) 
         assert client.cursor().execute("SELECT 2").fetchall() == [(2,)]
 
 
+@pytest.mark.parametrize("raise_exc", [False, True])
+def test_duckdb_native_cursor_context_manager(raise_exc: bool) -> None:
+    """`SyncDuckDBCursor` supports `with`, closes on exit, and re-raises exceptions."""
+    with SyncDuckDBClient(":memory:") as client:
+        cursor = client.cursor()
+        if raise_exc:
+            with pytest.raises(RuntimeError, match="boom"), cursor as entered:
+                assert entered is cursor
+                assert entered.execute("SELECT 1 AS a").fetchall() == [(1,)]
+                raise RuntimeError("boom")
+        else:
+            with cursor as entered:
+                assert entered is cursor
+                assert entered.execute("SELECT 1 AS a").fetchall() == [(1,)]
+        assert cursor.description is None
+        assert cursor.rowcount == -1
+        with pytest.raises(native_core_mod.InterfaceError, match="cursor is closed"):
+            cursor.execute("SELECT 1")
+        assert cursor.__exit__(None, None, None) is False
+
+
 def test_duckdb_native_cursor_lazy_begin_opens_and_reopens_transactions() -> None:
     """A lazy-begin cursor opens a transaction before a statement whenever none is active."""
     with SyncDuckDBClient(":memory:") as client:
@@ -574,6 +595,31 @@ async def test_duckdb_async_native_cursor_closed_cursor_raises_interface_error(a
         other = client.cursor()
         await other.execute("SELECT 2")
         assert await other.fetchall() == [(2,)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("raise_exc", [False, True])
+async def test_duckdb_async_native_cursor_context_manager(raise_exc: bool) -> None:
+    """`AsyncDuckDBCursor` supports `async with`, closes on exit, and re-raises exceptions."""
+    async with AsyncDuckDBClient(":memory:") as client:
+        cursor = client.cursor()
+        if raise_exc:
+            with pytest.raises(RuntimeError, match="boom"):
+                async with cursor as entered:
+                    assert entered is cursor
+                    await entered.execute("SELECT 1 AS a")
+                    assert await entered.fetchall() == [(1,)]
+                    raise RuntimeError("boom")
+        else:
+            async with cursor as entered:
+                assert entered is cursor
+                await entered.execute("SELECT 1 AS a")
+                assert await entered.fetchall() == [(1,)]
+        assert cursor.description is None
+        assert cursor.rowcount == -1
+        with pytest.raises(native_core_mod.InterfaceError, match="cursor is closed"):
+            cursor.execute("SELECT 1")
+        assert await cursor.__aexit__(None, None, None) is False
 
 
 @pytest.mark.anyio

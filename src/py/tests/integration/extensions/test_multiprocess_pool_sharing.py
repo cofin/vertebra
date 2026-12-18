@@ -577,6 +577,12 @@ def test_docker_multiprocess_pool_sharing(request: pytest.FixtureRequest, engine
     app_tag = f"vtb-mp-{engine}-{os.getpid()}"
     sep = "&" if "?" in cfg.dsn else "?"
     dsn = f"{cfg.dsn}{sep}application_name={app_tag}" if engine == "postgres" else cfg.dsn
+    if (
+        engine == "postgres"
+        and "sslmode=" not in dsn.lower()
+        and not os.environ.get("VERTEBRA_CONFORMANCE_POSTGRES_DSN", "").strip()
+    ):
+        dsn = f"{dsn}&sslmode=disable"
 
     with tempfile.TemporaryDirectory(dir="/tmp", prefix=f"vtb-mp-{engine}-") as raw_dir:
         sock_dir = Path(raw_dir)

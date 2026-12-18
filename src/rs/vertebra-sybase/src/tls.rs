@@ -290,6 +290,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::secp384r1MLKEM1024,
                 rustls::NamedGroup::secp384r1,
             ]
         );

@@ -1,6 +1,7 @@
 """Type stubs for the vertebra._sqlite native extension module."""
 
 from collections.abc import Awaitable, Mapping, Sequence
+from types import TracebackType
 from typing import Any, Literal, final
 
 from vertebra._vertebra import ArrowCursor, RawJsonResponse, RawMsgPackResponse
@@ -247,6 +248,17 @@ class SyncSQLiteCursor:
     def close(self) -> None:
         """Close the cursor and drop its buffered rows."""
 
+    def __enter__(self) -> SyncSQLiteCursor:
+        """Enter a `with` block returning this cursor."""
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None = None,
+        _exc_val: BaseException | None = None,
+        _exc_tb: TracebackType | None = None,
+    ) -> bool:
+        """Close the cursor on context exit without suppressing exceptions."""
+
 @final
 class AsyncSQLiteClient:
     """Asynchronous native SQLite 3.45+ client bridged via Tokio and completion drainer."""
@@ -472,3 +484,14 @@ class AsyncSQLiteCursor:
 
     def close(self) -> Awaitable[None]:
         """Close the cursor and drop its buffered rows."""
+
+    def __aenter__(self) -> Awaitable[AsyncSQLiteCursor]:
+        """Enter an `async with` block resolving to this cursor."""
+
+    def __aexit__(
+        self,
+        _exc_type: type[BaseException] | None = None,
+        _exc_val: BaseException | None = None,
+        _exc_tb: TracebackType | None = None,
+    ) -> Awaitable[None]:
+        """Close the cursor on async context exit without suppressing exceptions."""

@@ -67,7 +67,8 @@ pub(super) fn source_uses_loopback_endpoint(source: &GcpAuthSource) -> bool {
                     .is_some_and(url_is_loopback)
                 || token_info_url.as_deref().is_some_and(url_is_loopback)
                 || match credential_source {
-                    ExternalSubjectTokenSource::File { .. } => false,
+                    ExternalSubjectTokenSource::File { .. }
+                    | ExternalSubjectTokenSource::Certificate { .. } => false,
                     ExternalSubjectTokenSource::Url { url, .. } => url_is_loopback(url),
                     ExternalSubjectTokenSource::Aws {
                         region_url,
@@ -112,6 +113,11 @@ pub enum ExternalSubjectTokenSource {
         url: Option<String>,
         regional_cred_verification_url: String,
         imdsv2_session_token_url: Option<String>,
+    },
+    Certificate {
+        cert_path: PathBuf,
+        key_path: PathBuf,
+        trust_chain_path: Option<PathBuf>,
     },
 }
 
@@ -196,6 +202,36 @@ struct ExternalCredentialFormatFile {
 }
 
 #[derive(Deserialize)]
+struct CertificateSourceFile {
+    #[serde(default)]
+    certificate_config_location: Option<String>,
+    #[serde(default)]
+    use_default_certificate_config: Option<bool>,
+    #[serde(default)]
+    trust_chain_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CertificateConfigFile {
+    #[serde(default)]
+    cert_configs: Option<CertificateConfigEntries>,
+}
+
+#[derive(Deserialize)]
+struct CertificateConfigEntries {
+    #[serde(default)]
+    workload: Option<WorkloadCertificateConfig>,
+}
+
+#[derive(Deserialize)]
+struct WorkloadCertificateConfig {
+    #[serde(default)]
+    cert_path: Option<String>,
+    #[serde(default)]
+    key_path: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct ExternalAccountCredentialSourceFile {
     #[serde(default)]
     file: Option<String>,
@@ -213,6 +249,8 @@ struct ExternalAccountCredentialSourceFile {
     regional_cred_verification_url: Option<String>,
     #[serde(default)]
     imdsv2_session_token_url: Option<String>,
+    #[serde(default)]
+    certificate: Option<CertificateSourceFile>,
     #[serde(default)]
     executable: Option<serde_json::Value>,
 }
@@ -370,6 +408,354 @@ pub fn parse_service_account_key_json(
     })
 }
 
+fn validate_https_or_loopback_url(raw: &str, field_name: &str) -> Result<String, String> {
+    let validated = validate_http_url(raw, field_name)?;
+    let parsed = url::Url::parse(&validated)
+        .map_err(|e| format!("invalid external_account {field_name} '{validated}': {e}"))?;
+    if parsed.scheme() != "https" && !url_host_is_loopback(&parsed) {
+        return Err(format!(
+            "external_account {field_name} requires https for non-loopback host '{}'",
+            parsed.host_str().unwrap_or_default()
+        ));
+    }
+    Ok(validated)
+}
+
+fn is_supported_aws_environment_id(env_id: &str) -> bool {
+    let Some(suffix) = env_id.strip_prefix("aws") else {
+        return false;
+    };
+    let mut bytes = suffix.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    matches!(first, b'1'..=b'9') && bytes.all(|b| b.is_ascii_digit())
+}
+
+fn validate_der_cert_base64(b64: &str, path: &Path) -> Result<(), String> {
+    if b64.is_empty() || !b64.len().is_multiple_of(4) {
+        return Err(format!(
+            "invalid base64 certificate block in external_account PEM '{}'",
+            path.display()
+        ));
+    }
+    let bytes = b64.as_bytes();
+    let pad_start = bytes.iter().position(|&b| b == b'=').unwrap_or(bytes.len());
+    if bytes.len() - pad_start > 2 {
+        return Err(format!(
+            "invalid base64 padding in external_account PEM '{}'",
+            path.display()
+        ));
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if idx >= pad_start {
+            if b != b'=' {
+                return Err(format!(
+                    "invalid base64 padding in external_account PEM '{}'",
+                    path.display()
+                ));
+            }
+        } else if !matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/') {
+            return Err(format!(
+                "invalid base64 character in external_account PEM '{}'",
+                path.display()
+            ));
+        }
+    }
+    let b64_val = |b: u8| -> u8 {
+        match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 0,
+        }
+    };
+    let first_byte = (b64_val(bytes[0]) << 2) | (b64_val(bytes[1]) >> 4);
+    if first_byte != 0x30 {
+        return Err(format!(
+            "external_account PEM '{}' certificate block is not an ASN.1 DER X.509 certificate",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn extract_pem_certificates_base64(
+    pem: &str,
+    path: &Path,
+) -> Result<Vec<String>, String> {
+    let mut certs = Vec::new();
+    let mut in_cert_block = false;
+    let mut current_b64 = String::new();
+    for line in pem.lines() {
+        let trimmed = line.trim();
+        if trimmed == "-----BEGIN CERTIFICATE-----" {
+            if in_cert_block {
+                return Err(format!(
+                    "malformed external_account PEM '{}': nested BEGIN CERTIFICATE",
+                    path.display()
+                ));
+            }
+            in_cert_block = true;
+            current_b64.clear();
+        } else if trimmed == "-----END CERTIFICATE-----" {
+            if !in_cert_block {
+                return Err(format!(
+                    "malformed external_account PEM '{}': unexpected END CERTIFICATE",
+                    path.display()
+                ));
+            }
+            in_cert_block = false;
+            validate_der_cert_base64(&current_b64, path)?;
+            certs.push(std::mem::take(&mut current_b64));
+        } else if in_cert_block {
+            current_b64.push_str(trimmed);
+        }
+    }
+    if in_cert_block {
+        return Err(format!(
+            "malformed external_account PEM '{}': unterminated CERTIFICATE block",
+            path.display()
+        ));
+    }
+    if certs.is_empty() {
+        return Err(format!(
+            "external_account PEM '{}' contains no CERTIFICATE blocks",
+            path.display()
+        ));
+    }
+    Ok(certs)
+}
+
+pub(super) struct LoadedCertificateMaterial {
+    pub(super) identity: reqwest::Identity,
+    pub(super) subject_token: String,
+}
+
+pub(super) fn load_certificate_material(
+    cert_path: &Path,
+    key_path: &Path,
+    trust_chain_path: Option<&Path>,
+) -> Result<LoadedCertificateMaterial, String> {
+    let cert_pem = std::fs::read_to_string(cert_path).map_err(|e| {
+        format!(
+            "failed to read external_account certificate PEM '{}': {e}",
+            cert_path.display()
+        )
+    })?;
+    let mut cert_b64_chain = extract_pem_certificates_base64(&cert_pem, cert_path)?;
+
+    let key_pem = std::fs::read_to_string(key_path).map_err(|e| {
+        format!(
+            "failed to read external_account private key PEM '{}': {e}",
+            key_path.display()
+        )
+    })?;
+    if key_pem.trim().is_empty() {
+        return Err(format!(
+            "external_account private key PEM '{}' is empty",
+            key_path.display()
+        ));
+    }
+
+    let mut combined_identity_pem = String::with_capacity(cert_pem.len() + key_pem.len() + 256);
+    combined_identity_pem.push_str(&cert_pem);
+    if !combined_identity_pem.ends_with('\n') {
+        combined_identity_pem.push('\n');
+    }
+
+    if let Some(tc_path) = trust_chain_path {
+        let tc_pem = std::fs::read_to_string(tc_path).map_err(|e| {
+            format!(
+                "failed to read external_account trust_chain_path '{}': {e}",
+                tc_path.display()
+            )
+        })?;
+        let tc_b64_certs = extract_pem_certificates_base64(&tc_pem, tc_path)?;
+        for cert_b64 in tc_b64_certs {
+            if !cert_b64_chain.contains(&cert_b64) {
+                cert_b64_chain.push(cert_b64);
+            }
+        }
+        combined_identity_pem.push_str(&tc_pem);
+        if !combined_identity_pem.ends_with('\n') {
+            combined_identity_pem.push('\n');
+        }
+    }
+
+    combined_identity_pem.push_str(&key_pem);
+    let identity = reqwest::Identity::from_pem(combined_identity_pem.as_bytes()).map_err(|e| {
+        format!(
+            "invalid external_account mTLS certificate/key PEM ('{}', '{}'): {e}",
+            cert_path.display(),
+            key_path.display()
+        )
+    })?;
+    let subject_token = serde_json::to_string(&cert_b64_chain)
+        .map_err(|e| format!("failed to serialize external_account X.509 subject_token: {e}"))?;
+    Ok(LoadedCertificateMaterial {
+        identity,
+        subject_token,
+    })
+}
+
+fn resolve_certificate_config_path(cert_src: &CertificateSourceFile) -> Result<PathBuf, String> {
+    let explicit_location = cert_src
+        .certificate_config_location
+        .as_deref()
+        .map(str::trim);
+    let use_default = cert_src.use_default_certificate_config.unwrap_or(false);
+
+    if let Some(loc) = explicit_location {
+        if use_default {
+            return Err(
+                "external_account credential_source.certificate cannot specify both certificate_config_location and use_default_certificate_config=true"
+                    .to_string(),
+            );
+        }
+        if loc.is_empty() {
+            return Err(
+                "external_account credential_source.certificate.certificate_config_location must not be empty"
+                    .to_string(),
+            );
+        }
+        return Ok(PathBuf::from(loc));
+    }
+
+    if !use_default {
+        return Err(
+            "external_account credential_source.certificate requires certificate_config_location or use_default_certificate_config=true"
+                .to_string(),
+        );
+    }
+
+    if let Ok(env_path) = std::env::var("GOOGLE_API_CERTIFICATE_CONFIG") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(cfg_dir) = std::env::var("CLOUDSDK_CONFIG") {
+        let trimmed = cfg_dir.trim();
+        if !trimmed.is_empty() {
+            let candidate = Path::new(trimmed).join("certificate_config.json");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            let candidate = Path::new(trimmed)
+                .join(".config")
+                .join("gcloud")
+                .join("certificate_config.json");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let trimmed = appdata.trim();
+        if !trimmed.is_empty() {
+            let candidate = Path::new(trimmed)
+                .join("gcloud")
+                .join("certificate_config.json");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(
+        "external_account credential_source.certificate default certificate_config.json not found"
+            .to_string(),
+    )
+}
+
+fn parse_certificate_credential_source(
+    cert_src: &CertificateSourceFile,
+) -> Result<ExternalSubjectTokenSource, String> {
+    let cfg_path = resolve_certificate_config_path(cert_src)?;
+    let raw_cfg = std::fs::read_to_string(&cfg_path).map_err(|e| {
+        format!(
+            "failed to read external_account certificate_config.json '{}': {e}",
+            cfg_path.display()
+        )
+    })?;
+    let parsed_cfg: CertificateConfigFile = serde_json::from_str(&raw_cfg).map_err(|e| {
+        format!(
+            "invalid external_account certificate_config.json '{}': {e}",
+            cfg_path.display()
+        )
+    })?;
+    let workload = parsed_cfg
+        .cert_configs
+        .and_then(|c| c.workload)
+        .ok_or_else(|| {
+            format!(
+                "external_account certificate_config.json '{}' requires cert_configs.workload",
+                cfg_path.display()
+            )
+        })?;
+    let cert_path_str = workload
+        .cert_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "external_account certificate_config.json '{}' cert_configs.workload requires non-empty cert_path",
+                cfg_path.display()
+            )
+        })?;
+    let key_path_str = workload
+        .key_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "external_account certificate_config.json '{}' cert_configs.workload requires non-empty key_path",
+                cfg_path.display()
+            )
+        })?;
+
+    let trust_chain_path = match cert_src.trust_chain_path.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(
+                    "external_account credential_source.certificate.trust_chain_path must not be empty"
+                        .to_string(),
+                );
+            }
+            Some(PathBuf::from(trimmed))
+        }
+        None => None,
+    };
+
+    let cert_path = PathBuf::from(cert_path_str);
+    let key_path = PathBuf::from(key_path_str);
+    let material = load_certificate_material(&cert_path, &key_path, trust_chain_path.as_deref())?;
+    reqwest::Client::builder()
+        .identity(material.identity)
+        .build()
+        .map_err(|e| {
+            format!(
+                "invalid external_account mTLS certificate/key configuration ('{}', '{}'): {e}",
+                cert_path.display(),
+                key_path.display()
+            )
+        })?;
+
+    Ok(ExternalSubjectTokenSource::Certificate {
+        cert_path,
+        key_path,
+        trust_chain_path,
+    })
+}
+
 fn validate_http_url(raw: &str, field_name: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -464,7 +850,7 @@ pub fn parse_external_account_json(
         .map(str::to_string)
         .or(parsed.token_url)
         .ok_or_else(|| "external_account requires a non-empty token_url".to_string())?;
-    let token_url = validate_http_url(&raw_token_url, "token_url")?;
+    let token_url = validate_https_or_loopback_url(&raw_token_url, "token_url")?;
 
     let service_account_impersonation_url = match parsed.service_account_impersonation_url {
         Some(raw) => Some(validate_impersonation_url_raw(
@@ -509,8 +895,14 @@ pub fn parse_external_account_json(
     }
 
     let credential_source = if let Some(raw_env_id) = cs.environment_id {
+        if cs.certificate.is_some() {
+            return Err(
+                "external_account credential_source cannot specify both environment_id and certificate"
+                    .to_string(),
+            );
+        }
         let env_id = raw_env_id.trim().to_string();
-        if !env_id.starts_with("aws1") {
+        if !is_supported_aws_environment_id(&env_id) {
             return Err(format!(
                 "unsupported external_account environment_id '{env_id}'"
             ));
@@ -520,8 +912,9 @@ pub fn parse_external_account_json(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                "external_account aws1 credential_source requires regional_cred_verification_url"
-                    .to_string()
+                format!(
+                    "external_account {env_id} credential_source requires regional_cred_verification_url"
+                )
             })?;
         let probe_url = raw_regional_url.replace("{region}", "us-east-1");
         validate_http_url(
@@ -555,6 +948,12 @@ pub fn parse_external_account_json(
             imdsv2_session_token_url,
         }
     } else if let Some(raw_file) = cs.file {
+        if cs.certificate.is_some() {
+            return Err(
+                "external_account credential_source cannot specify both file and certificate"
+                    .to_string(),
+            );
+        }
         if cs.url.is_some() {
             return Err(
                 "external_account credential_source cannot specify both file and url".to_string(),
@@ -570,6 +969,12 @@ pub fn parse_external_account_json(
             format,
         }
     } else if let Some(raw_url) = cs.url {
+        if cs.certificate.is_some() {
+            return Err(
+                "external_account credential_source cannot specify both url and certificate"
+                    .to_string(),
+            );
+        }
         let url = validate_http_url(&raw_url, "credential_source.url")?;
         let format = parse_external_credential_format(cs.format)?;
         let mut headers = HashMap::new();
@@ -590,9 +995,11 @@ pub fn parse_external_account_json(
             headers,
             format,
         }
+    } else if let Some(cert_src) = cs.certificate {
+        parse_certificate_credential_source(&cert_src)?
     } else {
         return Err(
-            "external_account credential_source must specify file, url, or aws1 environment_id"
+            "external_account credential_source must specify file, url, certificate, or aws environment_id"
                 .to_string(),
         );
     };

@@ -6,7 +6,7 @@ title: "Add async context manager to AsyncMSSQLCursor (#487)"
 description: "Implement __aenter__/__aexit__ on AsyncMSSQLCursor in vertebra-mssql and update _mssql.pyi."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -26,7 +26,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: mssql-cursor-rs
     resource: repo:src/rs/vertebra-mssql/src/cursor.rs::AsyncMSSQLCursor
@@ -35,6 +35,8 @@ tags:
   - mssql
   - cursor
   - context-manager
+completed_at: 2026-12-16T20:10:01Z
+blocked_reason: null
 ---
 
 # Task ch07:t19 — Add async context manager to AsyncMSSQLCursor (#487)

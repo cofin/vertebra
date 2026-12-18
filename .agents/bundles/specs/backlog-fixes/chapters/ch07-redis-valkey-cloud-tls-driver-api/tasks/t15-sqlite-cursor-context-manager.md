@@ -6,7 +6,7 @@ title: "Add sync and async context managers to native SQLite cursors (#487)"
 description: "Implement __enter__/__exit__ on SyncSQLiteCursor and __aenter__/__aexit__ on AsyncSQLiteCursor with matching _sqlite.pyi stubs."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -27,7 +27,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: sqlite-cursor-rs
     resource: repo:src/rs/vertebra-sqlite/src/cursor.rs::SyncSQLiteCursor
@@ -36,6 +36,8 @@ tags:
   - sqlite
   - cursor
   - context-manager
+completed_at: 2026-12-16T20:00:56Z
+blocked_reason: null
 ---
 
 # Task ch07:t15 — Add sync and async context managers to native SQLite cursors (#487)

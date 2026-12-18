@@ -73,6 +73,7 @@ class BigQueryCore:
             pool_size=max(1, config.pool_size),
             ca_pem=config.ca_pem,
             token_cache=config.token_cache,
+            tls_profile=config.tls_profile,
         )
         return client
 
@@ -99,6 +100,7 @@ class BigQueryCore:
             pool_size=max(1, config.pool_size),
             ca_pem=config.ca_pem,
             token_cache=config.token_cache,
+            tls_profile=config.tls_profile,
         )
         return client
 

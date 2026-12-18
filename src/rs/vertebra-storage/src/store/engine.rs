@@ -20,6 +20,7 @@ use object_store::{
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
+use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 pub use vertebra_core::py_async::{block_on_runtime as block_on_storage, runtime_handle};
 
@@ -28,9 +29,10 @@ use crate::r2::{R2_UNIFORM_PART_SIZE, UniformPartAccumulator, requires_uniform_p
 
 use super::config::{
     BackendConfig, GcsKmsHttpConnector, GcsKmsKeyOverride, PutConditionalOptions, StoredObjectMeta,
-    build_http_client_options, build_store_attributes, parse_azure_sas_query_pairs,
-    parse_http_headers_from_options, resolve_s3_endpoint, validate_kms_key_name,
-    validate_object_path, validate_optional_prefix,
+    TlsProfileConnector, build_http_client_options, build_store_attributes,
+    parse_azure_sas_query_pairs, parse_http_headers_from_options, resolve_s3_endpoint,
+    validate_kms_key_name, validate_object_path, validate_optional_prefix,
+    validate_tls_profile_endpoint,
 };
 use super::digest::{DigestAccumulator, VerifyingStream, validate_expected_hex};
 use super::error::{ObjectStoreError, StorageError};
@@ -159,9 +161,15 @@ impl ObjectStoreEngine {
                 endpoint,
                 proxy_url,
                 allow_http,
+                tls_profile,
             } => {
                 let resolved_endpoint =
                     resolve_s3_endpoint(endpoint, &bucket, virtual_hosted_style)?;
+                validate_tls_profile_endpoint(
+                    tls_profile,
+                    allow_http,
+                    resolved_endpoint.as_deref(),
+                )?;
                 let client_opts = build_http_client_options(
                     allow_http,
                     resolved_endpoint.as_deref(),
@@ -172,6 +180,7 @@ impl ObjectStoreEngine {
                     .with_bucket_name(&bucket)
                     .with_allow_http(allow_http)
                     .with_client_options(client_opts)
+                    .with_http_connector(TlsProfileConnector::new(tls_profile))
                     .with_copy_if_not_exists(S3CopyIfNotExists::Multipart);
                 if let Some(region_val) = region {
                     builder = builder.with_region(region_val);
@@ -212,7 +221,9 @@ impl ObjectStoreEngine {
                 allow_http,
                 skip_signature,
                 allow_ambient_adc,
+                tls_profile,
             } => {
+                validate_tls_profile_endpoint(tls_profile, allow_http, endpoint.as_deref())?;
                 let default_kms_key = kms_key_name
                     .as_deref()
                     .map(validate_kms_key_name)
@@ -289,7 +300,10 @@ impl ObjectStoreEngine {
                         Some(default_headers),
                         None,
                     ))
-                    .with_http_connector(GcsKmsHttpConnector { default_kms_key });
+                    .with_http_connector(GcsKmsHttpConnector {
+                        default_kms_key,
+                        tls_profile,
+                    });
                 if skip_signature {
                     builder = builder.with_skip_signature(true);
                 }
@@ -310,6 +324,7 @@ impl ObjectStoreEngine {
                         .filter(|qp| !qp.is_empty()),
                     kms_key_name,
                     skip_signature,
+                    tls_profile,
                 };
                 Ok(Self {
                     inner: Arc::new(store),
@@ -330,13 +345,16 @@ impl ObjectStoreEngine {
                 client_secret,
                 endpoint,
                 allow_http,
+                tls_profile,
             } => {
+                validate_tls_profile_endpoint(tls_profile, allow_http, endpoint.as_deref())?;
                 let client_opts =
                     build_http_client_options(allow_http, endpoint.as_deref(), None, None);
                 let mut builder = MicrosoftAzureBuilder::new()
                     .with_container_name(&container)
                     .with_allow_http(allow_http)
-                    .with_client_options(client_opts);
+                    .with_client_options(client_opts)
+                    .with_http_connector(TlsProfileConnector::new(tls_profile));
                 if let Some(acc) = account {
                     builder = builder.with_account(acc);
                 }
@@ -384,8 +402,16 @@ impl ObjectStoreEngine {
                 region,
                 endpoint,
                 credentials,
+                tls_profile,
             } => {
-                let store = OciObjectStore::new(namespace, bucket, region, endpoint, credentials)?;
+                let store = OciObjectStore::new(
+                    namespace,
+                    bucket,
+                    region,
+                    endpoint,
+                    credentials,
+                    tls_profile,
+                )?;
                 Ok(Self::from_store(
                     Arc::new(store),
                     "oci",
@@ -400,6 +426,7 @@ impl ObjectStoreEngine {
                 jurisdiction,
                 endpoint,
                 allow_http,
+                tls_profile,
             } => {
                 let resolved_endpoint = endpoint.unwrap_or_else(|| match jurisdiction.as_deref() {
                     Some(j) if !j.trim().is_empty() => {
@@ -411,6 +438,11 @@ impl ObjectStoreEngine {
                     }
                     _ => format!("https://{}.r2.cloudflarestorage.com", account_id),
                 });
+                validate_tls_profile_endpoint(
+                    tls_profile,
+                    allow_http,
+                    Some(resolved_endpoint.as_str()),
+                )?;
                 let client_opts = build_http_client_options(
                     allow_http,
                     Some(resolved_endpoint.as_str()),
@@ -423,6 +455,7 @@ impl ObjectStoreEngine {
                     .with_endpoint(resolved_endpoint)
                     .with_allow_http(allow_http)
                     .with_client_options(client_opts)
+                    .with_http_connector(TlsProfileConnector::new(tls_profile))
                     .with_copy_if_not_exists(S3CopyIfNotExists::HeaderWithStatus(
                         "cf-copy-destination-if-none-match".to_string(),
                         "*".to_string(),
@@ -444,7 +477,9 @@ impl ObjectStoreEngine {
                 url,
                 allow_http,
                 headers,
+                tls_profile,
             } => {
+                validate_tls_profile_endpoint(tls_profile, allow_http, Some(url.as_str()))?;
                 let mut header_map = http::HeaderMap::new();
                 for (name, val) in headers {
                     let hdr_name = http::header::HeaderName::from_bytes(name.trim().as_bytes())
@@ -469,6 +504,7 @@ impl ObjectStoreEngine {
                 let store = HttpBuilder::new()
                     .with_url(url)
                     .with_client_options(client_opts)
+                    .with_http_connector(TlsProfileConnector::new(tls_profile))
                     .build()?;
                 Ok(Self::from_store(
                     Arc::new(store),
@@ -503,6 +539,12 @@ impl ObjectStoreEngine {
                 parsed.scheme()
             )));
         }
+        let tls_profile = match opts.get("tls_profile") {
+            Some(raw) => {
+                TlsProfile::parse(raw).map_err(|e| StorageError::InvalidInput(e.to_string()))?
+            }
+            None => TlsProfile::Compatible,
+        };
 
         match parsed.scheme() {
             "memory" => Self::new(BackendConfig::Memory),
@@ -557,6 +599,7 @@ impl ObjectStoreEngine {
                     endpoint,
                     proxy_url: opts.get("proxy_url").cloned(),
                     allow_http: opts.get("allow_http").is_some_and(|v| v == "true"),
+                    tls_profile,
                 })
             }
             "r2" => {
@@ -589,6 +632,7 @@ impl ObjectStoreEngine {
                     jurisdiction: opts.get("jurisdiction").cloned(),
                     endpoint: opts.get("endpoint").cloned(),
                     allow_http: opts.get("allow_http").is_some_and(|v| v == "true"),
+                    tls_profile,
                 })
             }
             "oci" => {
@@ -648,6 +692,7 @@ impl ObjectStoreEngine {
                     region,
                     endpoint: opts.get("endpoint").cloned(),
                     credentials,
+                    tls_profile,
                 })
             }
             "gs" | "gcs" => {
@@ -686,6 +731,7 @@ impl ObjectStoreEngine {
                     allow_http: opts.get("allow_http").is_some_and(|v| v == "true"),
                     skip_signature,
                     allow_ambient_adc,
+                    tls_profile,
                 })
             }
             "az" | "azure" | "abfs" | "abfss" | "wasb" | "wasbs" => {
@@ -717,6 +763,7 @@ impl ObjectStoreEngine {
                     client_secret: opts.get("client_secret").cloned(),
                     endpoint,
                     allow_http,
+                    tls_profile,
                 })
             }
             "adl" => {
@@ -759,6 +806,7 @@ impl ObjectStoreEngine {
                     client_secret: opts.get("client_secret").cloned(),
                     endpoint,
                     allow_http,
+                    tls_profile,
                 })
             }
             "http" | "https" => Self::new(BackendConfig::Http {
@@ -766,6 +814,7 @@ impl ObjectStoreEngine {
                 allow_http: parsed.scheme() == "http"
                     || opts.get("allow_http").is_some_and(|v| v == "true"),
                 headers: parse_http_headers_from_options(&opts)?,
+                tls_profile,
             }),
             other => Err(StorageError::InvalidUrl(
                 url_str.to_string(),

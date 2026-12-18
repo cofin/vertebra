@@ -1224,3 +1224,29 @@ async def test_async_cursor_create_session_captures_and_reuses_session() -> None
         client.close()
     finally:
         server.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("raise_exc", [False, True])
+async def test_async_bigquery_cursor_context_manager_closes_and_propagates(raise_exc: bool) -> None:
+    """AsyncBigQueryCursor supports async with, closes on exit, and propagates exceptions."""
+    client = AsyncBigQueryClient(
+        project_id="test-proj",
+        rest_endpoint="http://127.0.0.1:9",
+        storage_endpoint="http://127.0.0.1:9",
+    )
+    cursor = client.cursor()
+    try:
+        if raise_exc:
+            with pytest.raises(RuntimeError, match="boom"):
+                async with cursor as entered:
+                    assert entered is cursor
+                    raise RuntimeError("boom")
+        else:
+            async with cursor as entered:
+                assert entered is cursor
+
+        with pytest.raises(InterfaceError, match="closed"):
+            await cursor.execute("SELECT 1")
+    finally:
+        client.close()

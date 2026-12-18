@@ -1,6 +1,8 @@
 //! Async MongoDB cursor handle over raw BSON cursors with streaming Arrow SHM export.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use bson::{Document, RawDocumentBuf};
 use mongodb::Cursor;
@@ -12,6 +14,27 @@ use crate::error::MongoError;
 
 const DEFAULT_CURSOR_BATCH_DOCS: usize = 1_024;
 
+/// Enforce an optional `socket_timeout_ms` deadline on an async MongoDB operation.
+pub(crate) async fn run_with_socket_timeout<T, F>(
+    socket_timeout_ms: Option<u64>,
+    fut: F,
+) -> Result<T, MongoError>
+where
+    F: Future<Output = Result<T, MongoError>>,
+{
+    if let Some(ms) = socket_timeout_ms {
+        tokio::time::timeout(Duration::from_millis(ms), fut)
+            .await
+            .map_err(|_| MongoError::Operational {
+                message: format!("MongoDB operation timed out after {ms} ms"),
+                vendor_code: None,
+                is_transient: true,
+            })?
+    } else {
+        fut.await
+    }
+}
+
 /// Shared async cursor handle wrapping `mongodb::Cursor<bson::RawDocumentBuf>`.
 ///
 /// Serves both typed and raw PyO3 cursor wrappers and supports streaming projected fields
@@ -21,28 +44,42 @@ pub struct MongoCursorHandle {
     cursor: Mutex<Option<Cursor<RawDocumentBuf>>>,
     closed: AtomicBool,
     projection: Option<Document>,
+    socket_timeout_ms: Option<u64>,
 }
 
 impl MongoCursorHandle {
-    /// Wrap an open [`mongodb::Cursor<RawDocumentBuf>`] with an optional query projection.
+    /// Wrap an open [`mongodb::Cursor<RawDocumentBuf>`] with an optional query projection and
+    /// optional per-operation socket timeout in milliseconds.
     pub(crate) fn from_cursor(
         cursor: Cursor<RawDocumentBuf>,
         projection: Option<Document>,
+        socket_timeout_ms: Option<u64>,
     ) -> Self {
         Self {
             cursor: Mutex::new(Some(cursor)),
             closed: AtomicBool::new(false),
             projection,
+            socket_timeout_ms,
         }
     }
 
     /// Construct an already-closed handle with no underlying server cursor (used by unit tests).
     #[cfg(test)]
     pub(crate) fn new_closed(projection: Option<Document>) -> Self {
+        Self::new_closed_with_timeout(projection, None)
+    }
+
+    /// Construct an already-closed handle with an explicit `socket_timeout_ms` (used by unit tests).
+    #[cfg(test)]
+    pub(crate) fn new_closed_with_timeout(
+        projection: Option<Document>,
+        socket_timeout_ms: Option<u64>,
+    ) -> Self {
         Self {
             cursor: Mutex::new(None),
             closed: AtomicBool::new(true),
             projection,
+            socket_timeout_ms,
         }
     }
 
@@ -58,12 +95,28 @@ impl MongoCursorHandle {
         self.projection.as_ref()
     }
 
+    /// Return the optional per-operation socket timeout in milliseconds.
+    #[inline]
+    pub fn socket_timeout_ms(&self) -> Option<u64> {
+        self.socket_timeout_ms
+    }
+
     #[inline]
     fn check_open(&self) -> Result<(), MongoError> {
         if self.is_closed() {
             return Err(MongoError::interface("MongoDB cursor is closed"));
         }
         Ok(())
+    }
+
+    async fn advance_cursor(
+        &self,
+        cursor: &mut Cursor<RawDocumentBuf>,
+    ) -> Result<bool, MongoError> {
+        run_with_socket_timeout(self.socket_timeout_ms, async {
+            cursor.advance().await.map_err(MongoError::from)
+        })
+        .await
     }
 
     /// Advance the cursor by one document and return its raw BSON bytes without decoding.
@@ -75,7 +128,7 @@ impl MongoCursorHandle {
         let Some(cursor) = guard.as_mut() else {
             return Ok(None);
         };
-        if cursor.advance().await.map_err(MongoError::from)? {
+        if self.advance_cursor(cursor).await? {
             Ok(Some(cursor.current().as_bytes().to_vec()))
         } else {
             *guard = None;
@@ -101,7 +154,7 @@ impl MongoCursorHandle {
         let limit = max_docs.unwrap_or(DEFAULT_CURSOR_BATCH_DOCS);
         let mut batch = Vec::with_capacity(limit.min(DEFAULT_CURSOR_BATCH_DOCS));
         while batch.len() < limit {
-            if cursor.advance().await.map_err(MongoError::from)? {
+            if self.advance_cursor(cursor).await? {
                 batch.push(cursor.current().as_bytes().to_vec());
             } else {
                 *guard = None;
@@ -120,7 +173,7 @@ impl MongoCursorHandle {
         let Some(cursor) = guard.as_mut() else {
             return Ok(None);
         };
-        if cursor.advance().await.map_err(MongoError::from)? {
+        if self.advance_cursor(cursor).await? {
             let doc = Document::try_from(cursor.current()).map_err(MongoError::from)?;
             Ok(Some(doc))
         } else {
@@ -144,7 +197,7 @@ impl MongoCursorHandle {
         let limit = max_docs.unwrap_or(DEFAULT_CURSOR_BATCH_DOCS);
         let mut batch = Vec::with_capacity(limit.min(DEFAULT_CURSOR_BATCH_DOCS));
         while batch.len() < limit {
-            if cursor.advance().await.map_err(MongoError::from)? {
+            if self.advance_cursor(cursor).await? {
                 let doc = Document::try_from(cursor.current()).map_err(MongoError::from)?;
                 batch.push(doc);
             } else {
@@ -165,7 +218,7 @@ impl MongoCursorHandle {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
-        while cursor.advance().await.map_err(MongoError::from)? {
+        while self.advance_cursor(cursor).await? {
             out.push(cursor.current().as_bytes().to_vec());
         }
         *guard = None;
@@ -182,7 +235,7 @@ impl MongoCursorHandle {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
-        while cursor.advance().await.map_err(MongoError::from)? {
+        while self.advance_cursor(cursor).await? {
             let doc = Document::try_from(cursor.current()).map_err(MongoError::from)?;
             out.push(doc);
         }
@@ -213,7 +266,7 @@ impl MongoCursorHandle {
         if let Some(specs) = explicit_specs {
             let mut exporter = StreamingArrowExporter::new(specs)?;
             if let Some(cursor) = guard.as_mut() {
-                while cursor.advance().await.map_err(MongoError::from)? {
+                while self.advance_cursor(cursor).await? {
                     exporter.push_raw_document(cursor.current())?;
                 }
                 *guard = None;
@@ -225,7 +278,7 @@ impl MongoCursorHandle {
         let mut has_more = false;
         if let Some(cursor) = guard.as_mut() {
             while first_batch.len() < DEFAULT_ARROW_BATCH_ROWS {
-                if cursor.advance().await.map_err(MongoError::from)? {
+                if self.advance_cursor(cursor).await? {
                     first_batch.push(cursor.current().to_owned());
                 } else {
                     *guard = None;
@@ -243,7 +296,7 @@ impl MongoCursorHandle {
         drop(first_batch);
 
         if has_more && let Some(cursor) = guard.as_mut() {
-            while cursor.advance().await.map_err(MongoError::from)? {
+            while self.advance_cursor(cursor).await? {
                 exporter.push_raw_document(cursor.current())?;
             }
             *guard = None;
@@ -329,5 +382,57 @@ mod tests {
         let proj = doc! { "a": 1 };
         let handle = MongoCursorHandle::new_closed(Some(proj.clone()));
         assert_eq!(handle.projection(), Some(&proj));
+    }
+
+    #[test]
+    fn test_socket_timeout_ms_stored_on_handle() {
+        assert_eq!(
+            MongoCursorHandle::new_closed(None).socket_timeout_ms(),
+            None
+        );
+        let handle = MongoCursorHandle::new_closed_with_timeout(None, Some(250));
+        assert_eq!(handle.socket_timeout_ms(), Some(250));
+    }
+
+    #[tokio::test]
+    async fn test_run_with_socket_timeout_bounds_stalled_future() {
+        let started = std::time::Instant::now();
+        let err =
+            run_with_socket_timeout(Some(30), std::future::pending::<Result<(), MongoError>>())
+                .await
+                .expect_err("stalled future must time out under socket_timeout_ms");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "socket_timeout_ms should abort stalled future promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(
+            err,
+            MongoError::Operational {
+                is_transient: true,
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("30 ms"));
+    }
+
+    #[tokio::test]
+    async fn test_run_with_socket_timeout_passes_through_completed_and_unbounded() {
+        let ok_timed = run_with_socket_timeout(Some(1_000), async { Ok::<_, MongoError>(42) })
+            .await
+            .expect("fast future must succeed");
+        assert_eq!(ok_timed, 42);
+
+        let err_timed = run_with_socket_timeout(Some(1_000), async {
+            Err::<(), _>(MongoError::data("bad bson"))
+        })
+        .await
+        .expect_err("inner error must pass through");
+        assert!(matches!(err_timed, MongoError::Data { .. }));
+
+        let ok_unbounded = run_with_socket_timeout(None, async { Ok::<_, MongoError>(7) })
+            .await
+            .expect("unbounded future must succeed");
+        assert_eq!(ok_unbounded, 7);
     }
 }

@@ -6,7 +6,7 @@ title: "Add multiplexed RESP3 shared pub/sub socket in vertebra-resp (#477)"
 description: "Add shared_pubsub_socket to RespConfig and wire SharedResp3PubSubMux across RespEngine and RespListenerCore so RESP3 commands and pub/sub push frames share one TCP socket."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -16,7 +16,7 @@ read_set:
   - "src/rs/vertebra-resp/src/client.rs:80-160"
   - "src/rs/vertebra-resp/src/client.rs:391-485"
   - "src/rs/vertebra-resp/src/pubsub.rs:235-375"
-  - "src/rs/vertebra-redis/tests/redis_client.rs:345-410"
+  - "src/rs/vertebra-redis/tests/redis_client.rs:345-409"
   - "src/rs/vertebra-valkey/tests/valkey_client.rs:565-615"
 files:
   - src/rs/vertebra-resp/src/config.rs
@@ -31,7 +31,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: resp-pubsub-rs
     resource: repo:src/rs/vertebra-resp/src/pubsub.rs::RespListenerCore
@@ -44,6 +44,8 @@ tags:
   - pubsub
   - redis
   - valkey
+completed_at: 2026-12-16T20:40:27Z
+blocked_reason: null
 ---
 
 # Task ch07:t27 — Add multiplexed RESP3 shared pub/sub socket in vertebra-resp (#477)
@@ -57,7 +59,7 @@ Add multiplexed RESP3 shared-socket pub/sub handling in `src/rs/vertebra-resp/{c
 - `src/rs/vertebra-resp/src/config.rs:375-416` (`RespConfig`)
 - `src/rs/vertebra-resp/src/client.rs:80-160` and `391-485` (`RespEngine`, `checkout_connection`, command execution)
 - `src/rs/vertebra-resp/src/pubsub.rs:235-375` (`RespListenerCore`, `ensure_connected`, `send_sub_command`)
-- `src/rs/vertebra-redis/tests/redis_client.rs:345-410` and `src/rs/vertebra-valkey/tests/valkey_client.rs:565-615`
+- `src/rs/vertebra-redis/tests/redis_client.rs:345-409` and `src/rs/vertebra-valkey/tests/valkey_client.rs:565-615`
 
 ## Contracts & Edge Cases
 
@@ -82,3 +84,10 @@ Add multiplexed RESP3 shared-socket pub/sub handling in `src/rs/vertebra-resp/{c
 ## Acceptance Criteria
 
 - Issue `#477` Rust `vertebra-resp` shared RESP3 pub/sub socket criteria pass across `vertebra-resp`, `vertebra-redis`, and `vertebra-valkey` Rust tests.
+
+## Notes & Discoveries
+
+- `RespError::protocol` does not exist in `src/rs/vertebra-resp/src/error.rs` (outside `ch07:t27` owned `files:`), so rejecting RESP2 fallback when `HELLO 3` is unsupported under `shared_pubsub_socket == true` returns `RespError::operational("Server rejected HELLO 3; shared_pubsub_socket requires RESP3", false)` (matching `codec.rs`).
+- `RespConfig::build` retains its existing signature so out-of-scope `vertebra-valkey` callers remain unaffected; `RedisBuildOptions::shared_pubsub_socket` and `RespConfig::with_shared_pubsub_socket(bool)` set and validate `shared_pubsub_socket`.
+- Added `CommandDrivenListener::from_engine` alongside `RespListenerCore::from_engine` in `src/rs/vertebra-resp/src/pubsub.rs` so both `vertebra-redis` (`ch07:t28`) and `vertebra-valkey` (`ch07:t29`) can wire `Arc<RespEngine>` without friction.
+- Full-repo `make lint` was skipped to avoid mutating concurrent/upstream chapter files in the working tree and sandbox read-only `~/.cache/uv` errors; scoped `cargo fmt --all -- --check`, `cargo clippy -p vertebra-resp -p vertebra-redis -p vertebra-valkey --all-targets -- -D warnings`, and `cargo test` across those three crates all passed.

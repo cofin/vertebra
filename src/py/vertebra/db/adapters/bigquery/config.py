@@ -1,13 +1,13 @@
 """Configuration and value structs for the Google Cloud BigQuery driver."""
 
 import os
-from typing import Any, ClassVar, Final, Literal, Self
+from typing import Any, ClassVar, Final, Literal, Self, cast
 from urllib.parse import parse_qs, urlparse
 
 import msgspec
 
 from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
-from vertebra.db.driver._common import BIGQUERY_DIALECT_TAG, BaseDatabaseConfig
+from vertebra.db.driver._common import BIGQUERY_DIALECT_TAG, BaseDatabaseConfig, normalize_tls_profile
 from vertebra.typing import (
     FrozenBaseStruct,
     ImproperConfigurationError,
@@ -110,10 +110,27 @@ class BigQueryConfig(BaseDatabaseConfig, frozen=True):
     """Maximum parallel `ReadRows` streams requested in `CreateReadSession`."""
 
     ca_pem: bytes | None = None
-    """PEM root certificates added to the REST API client. The Storage Read/Write API clients use the system trust store and ignore this value."""
+    """PEM root certificates added to the REST v2 API client. The Storage Read/Write gRPC API clients use the system trust store and ignore this value."""
+
+    tls_profile: Literal["compatible", "strict"] = "compatible"
+    """TLS profile applied to the REST v2 API client (`"compatible"` or `"strict"`). The Storage Read/Write gRPC clients use the pinned crate defaults."""
 
     broker: Any = None
     """Optional shared-memory `LeaseBroker` instance."""
+
+    def __post_init__(self) -> None:
+        """Normalize and validate `tls_profile` against `rest_endpoint` and `storage_endpoint`."""
+        normalized = cast("Literal['compatible', 'strict']", normalize_tls_profile(self.tls_profile))
+        if normalized == "strict":
+            if self.rest_endpoint.strip().lower().startswith("http://"):
+                msg = "BigQueryConfig.tls_profile='strict' requires an https:// rest_endpoint; http:// is not allowed"
+                raise ImproperConfigurationError(msg)
+            if self.storage_endpoint.strip().lower().startswith("http://"):
+                msg = (
+                    "BigQueryConfig.tls_profile='strict' requires an https:// storage_endpoint; http:// is not allowed"
+                )
+                raise ImproperConfigurationError(msg)
+        msgspec.structs.force_setattr(self, "tls_profile", normalized)
 
     @classmethod
     def from_dsn(cls, dsn: str, **overrides: Any) -> Self:
@@ -173,6 +190,8 @@ class BigQueryConfig(BaseDatabaseConfig, frozen=True):
             comp = query_params["arrow_compression"][-1].upper()
             if comp in {"LZ4_FRAME", "ZSTD", "UNSPECIFIED"}:
                 kwargs["arrow_compression"] = comp
+        if "tls_profile" in query_params:
+            kwargs["tls_profile"] = query_params["tls_profile"][-1]
 
         kwargs.update(overrides)
         return cls(**kwargs)
@@ -196,6 +215,8 @@ class BigQueryConfig(BaseDatabaseConfig, frozen=True):
             self.rest_endpoint,
             self.storage_endpoint,
         )
+        if self.tls_profile != "compatible":
+            base_key = (*base_key, self.tls_profile)
         if self.token_cache is None:
             return base_key
         return (

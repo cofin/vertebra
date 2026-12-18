@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use _spanner::client::{
     ProtobufValue, SpannerBatchDmlStatement, SpannerClient, SpannerClientConfig, SpannerError,
     SpannerMutation, SpannerMutationGroup, SpannerQueryParameter, SpannerStaleness, SpannerValue,
-    rewrite_spangres_placeholders,
+    parse_tls_profile, rewrite_spangres_placeholders,
 };
 use bytes::Bytes;
 use google_cloud_auth::credentials::anonymous::Builder as Anonymous;
@@ -33,7 +33,8 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use prost::Message as _;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use vertebra_core::TlsProfile;
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct ProstSession {
@@ -2037,4 +2038,557 @@ async fn interactive_rw_rollback_sends_tx_id_and_blocks_subsequent_calls() {
     let guard = state.lock().unwrap();
     assert_eq!(guard.rollback_requests.len(), 1);
     assert_eq!(guard.rollback_requests[0].transaction_id, b"tx-1");
+}
+
+#[derive(Clone, Debug)]
+struct RecordedAdminHttpRequest {
+    method: String,
+    path: String,
+    auth_header: Option<String>,
+    routing_header: Option<String>,
+    body: String,
+}
+
+#[derive(Clone)]
+enum HttpsAdminBehavior {
+    SucceedAfterPoll,
+    FailOperation,
+    NeverDone,
+}
+
+async fn spawn_https_admin_server(
+    behavior: HttpsAdminBehavior,
+) -> (
+    std::net::SocketAddr,
+    Vec<u8>,
+    Arc<Mutex<Vec<RecordedAdminHttpRequest>>>,
+) {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+            .expect("self-signed cert");
+    let ca_pem = certified.cert.pem().into_bytes();
+    let cert_der = certified.cert.der().clone();
+    let key_der =
+        rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .expect("server config");
+    tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let requests_bg = Arc::clone(&requests);
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let requests = Arc::clone(&requests_bg);
+            let behavior = behavior.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let requests = Arc::clone(&requests);
+                    let behavior = behavior.clone();
+                    async move {
+                        let method = req.method().as_str().to_string();
+                        let path = req.uri().path().to_string();
+                        let auth_header = req
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let routing_header = req
+                            .headers()
+                            .get("x-goog-request-params")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let body_bytes = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|c| c.to_bytes())
+                            .unwrap_or_default();
+                        let body = String::from_utf8_lossy(&body_bytes).into_owned();
+                        requests.lock().unwrap().push(RecordedAdminHttpRequest {
+                            method: method.clone(),
+                            path: path.clone(),
+                            auth_header,
+                            routing_header,
+                            body,
+                        });
+                        let op_name = "projects/p/instances/i/databases/d/operations/op-https-1";
+                        let payload = match (method.as_str(), behavior) {
+                            ("PATCH", _) => serde_json::json!({
+                                "name": op_name,
+                                "done": false,
+                            }),
+                            ("GET", HttpsAdminBehavior::SucceedAfterPoll) => serde_json::json!({
+                                "name": op_name,
+                                "done": true,
+                            }),
+                            ("GET", HttpsAdminBehavior::FailOperation) => serde_json::json!({
+                                "name": op_name,
+                                "done": true,
+                                "error": {
+                                    "code": 3,
+                                    "message": "Duplicate name in schema"
+                                }
+                            }),
+                            ("GET", HttpsAdminBehavior::NeverDone) => serde_json::json!({
+                                "name": op_name,
+                                "done": false,
+                            }),
+                            _ => {
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::from_static(b"{}")))
+                                        .unwrap(),
+                                );
+                            }
+                        };
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(payload.to_string())))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+
+    (addr, ca_pem, requests)
+}
+
+fn static_spanner_token_cache(token: &str) -> vertebra_core::gcp_auth::SharedGcpTokenCacheHandle {
+    use vertebra_core::gcp_auth::{GcpAuthSource, GcpTokenCache, SharedGcpTokenCacheHandle};
+
+    SharedGcpTokenCacheHandle::from_arc(Arc::new(GcpTokenCache::new(
+        GcpAuthSource::Static {
+            access_token: token.to_string(),
+            expires_at_unix_ms: None,
+            quota_project_id: None,
+        },
+        0,
+    )))
+}
+
+#[tokio::test]
+async fn update_database_ddl_honors_ca_pem_and_polls_over_https() {
+    let (addr, ca_pem, recorded) =
+        spawn_https_admin_server(HttpsAdminBehavior::SucceedAfterPoll).await;
+    let mut cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+    cfg.endpoint = "https://omni.internal:15000".into();
+    cfg.admin_endpoint = Some(format!("https://127.0.0.1:{}", addr.port()));
+    cfg.ca_pem = Some(ca_pem.clone());
+    cfg.ddl_timeout = Duration::from_secs(5);
+    cfg.token_cache = Some(static_spanner_token_cache("test-token-placeholder"));
+
+    let client = SpannerClient::new(cfg).expect("client");
+    let op_name = client
+        .update_database_ddl(&["CREATE TABLE t (id INT64) PRIMARY KEY (id)".into()])
+        .await
+        .expect("update_database_ddl over HTTPS");
+    assert_eq!(
+        op_name,
+        "projects/p/instances/i/databases/d/operations/op-https-1"
+    );
+
+    let reqs = recorded.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].method, "PATCH");
+    assert_eq!(reqs[0].path, "/v1/projects/p/instances/i/databases/d/ddl");
+    assert_eq!(
+        reqs[0].auth_header.as_deref(),
+        Some("Bearer test-token-placeholder")
+    );
+    assert_eq!(
+        reqs[0].routing_header.as_deref(),
+        Some("database=projects%2Fp%2Finstances%2Fi%2Fdatabases%2Fd")
+    );
+    assert!(
+        reqs[0]
+            .body
+            .contains("CREATE TABLE t (id INT64) PRIMARY KEY (id)")
+    );
+    assert_eq!(reqs[1].method, "GET");
+    assert_eq!(
+        reqs[1].path,
+        "/v1/projects/p/instances/i/databases/d/operations/op-https-1"
+    );
+    assert_eq!(
+        reqs[1].auth_header.as_deref(),
+        Some("Bearer test-token-placeholder")
+    );
+
+    let (fail_addr, fail_ca_pem, _) =
+        spawn_https_admin_server(HttpsAdminBehavior::FailOperation).await;
+    let mut fail_cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+    fail_cfg.endpoint = "https://omni.internal:15000".into();
+    fail_cfg.admin_endpoint = Some(format!("https://127.0.0.1:{}", fail_addr.port()));
+    fail_cfg.ca_pem = Some(fail_ca_pem);
+    fail_cfg.ddl_timeout = Duration::from_secs(5);
+    fail_cfg.token_cache = Some(static_spanner_token_cache("test-token-placeholder"));
+    let fail_client = SpannerClient::new(fail_cfg).expect("fail client");
+    match fail_client
+        .update_database_ddl(&["CREATE TABLE t (id INT64) PRIMARY KEY (id)".into()])
+        .await
+    {
+        Err(SpannerError::Ddl {
+            operation,
+            code,
+            message,
+        }) => {
+            assert_eq!(
+                operation,
+                "projects/p/instances/i/databases/d/operations/op-https-1"
+            );
+            assert_eq!(code, 3);
+            assert!(message.contains("Duplicate name in schema"));
+        }
+        other => panic!("expected SpannerError::Ddl over HTTPS, got {other:?}"),
+    }
+
+    let (timeout_addr, timeout_ca_pem, _) =
+        spawn_https_admin_server(HttpsAdminBehavior::NeverDone).await;
+    let mut timeout_cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+    timeout_cfg.endpoint = "https://omni.internal:15000".into();
+    timeout_cfg.admin_endpoint = Some(format!("https://127.0.0.1:{}", timeout_addr.port()));
+    timeout_cfg.ca_pem = Some(timeout_ca_pem);
+    timeout_cfg.ddl_timeout = Duration::from_millis(200);
+    timeout_cfg.token_cache = Some(static_spanner_token_cache("test-token-placeholder"));
+    let timeout_client = SpannerClient::new(timeout_cfg).expect("timeout client");
+    match timeout_client
+        .update_database_ddl(&["CREATE TABLE t (id INT64) PRIMARY KEY (id)".into()])
+        .await
+    {
+        Err(SpannerError::DdlTimeout {
+            operation,
+            timeout_ms,
+        }) => {
+            assert_eq!(
+                operation,
+                "projects/p/instances/i/databases/d/operations/op-https-1"
+            );
+            assert_eq!(timeout_ms, 200);
+        }
+        other => panic!("expected SpannerError::DdlTimeout over HTTPS, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn update_database_ddl_fails_tls_when_ca_pem_omitted_or_mismatched() {
+    let (addr, _server_ca_pem, recorded) =
+        spawn_https_admin_server(HttpsAdminBehavior::SucceedAfterPoll).await;
+
+    let mut omitted_cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+    omitted_cfg.endpoint = "https://omni.internal:15000".into();
+    omitted_cfg.admin_endpoint = Some(format!("https://127.0.0.1:{}", addr.port()));
+    omitted_cfg.token_cache = Some(static_spanner_token_cache("test-token-placeholder"));
+    let omitted_client = SpannerClient::new(omitted_cfg).expect("omitted client");
+    assert!(matches!(
+        omitted_client
+            .update_database_ddl(&["CREATE TABLE t (id INT64) PRIMARY KEY (id)".into()])
+            .await,
+        Err(SpannerError::Protocol(_))
+    ));
+    assert!(recorded.lock().unwrap().is_empty());
+
+    let wrong_cert =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).expect("wrong cert");
+    let mut mismatched_cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+    mismatched_cfg.endpoint = "https://omni.internal:15000".into();
+    mismatched_cfg.admin_endpoint = Some(format!("https://127.0.0.1:{}", addr.port()));
+    mismatched_cfg.ca_pem = Some(wrong_cert.cert.pem().into_bytes());
+    mismatched_cfg.token_cache = Some(static_spanner_token_cache("test-token-placeholder"));
+    let mismatched_client = SpannerClient::new(mismatched_cfg).expect("mismatched client");
+    assert!(matches!(
+        mismatched_client
+            .update_database_ddl(&["CREATE TABLE t (id INT64) PRIMARY KEY (id)".into()])
+            .await,
+        Err(SpannerError::Protocol(_))
+    ));
+    assert!(recorded.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn update_database_ddl_rejects_empty_and_malformed_ca_pem_with_invalid_argument() {
+    for bad_pem in [
+        Vec::new(),
+        b"   \n".to_vec(),
+        b"not-a-pem-certificate".to_vec(),
+        b"-----BEGIN CERTIFICATE-----\n***\n-----END CERTIFICATE-----\n".to_vec(),
+    ] {
+        let mut cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+        cfg.endpoint = "https://omni.internal:15000".into();
+        cfg.admin_endpoint = Some("https://127.0.0.1:9443".into());
+        cfg.ca_pem = Some(bad_pem);
+        assert!(matches!(
+            SpannerClient::new(cfg),
+            Err(SpannerError::InvalidArgument(_))
+        ));
+    }
+
+    let mut bad_der_cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+    bad_der_cfg.endpoint = "https://omni.internal:15000".into();
+    bad_der_cfg.admin_endpoint = Some("https://127.0.0.1:9443".into());
+    bad_der_cfg.ca_pem =
+        Some(b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_vec());
+    let client = SpannerClient::new(bad_der_cfg).expect("syntactic PEM block constructs");
+    assert!(matches!(
+        client
+            .update_database_ddl(&["CREATE TABLE t (id INT64) PRIMARY KEY (id)".into()])
+            .await,
+        Err(SpannerError::InvalidArgument(_))
+    ));
+}
+
+#[tokio::test]
+async fn update_database_ddl_preserves_injected_admin_even_with_ca_pem() {
+    let admin = RecordingAdmin {
+        mode: AdminMode::Succeed,
+        ..Default::default()
+    };
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).expect("cert");
+    let mut cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+    cfg.endpoint = "https://omni.internal:15000".into();
+    cfg.ca_pem = Some(certified.cert.pem().into_bytes());
+    let client = SpannerClient::with_clients(
+        Spanner::from_stub(RecordingSpanner::default()),
+        Some(DatabaseAdmin::from_stub(admin.clone())),
+        cfg,
+    )
+    .expect("client with injected admin");
+    let op_name = client
+        .update_database_ddl(&["CREATE TABLE t (id INT64) PRIMARY KEY (id)".into()])
+        .await
+        .expect("injected admin");
+    assert_eq!(op_name, "projects/p/instances/i/databases/d/operations/op1");
+    assert_eq!(
+        *admin.statements.lock().unwrap(),
+        vec!["CREATE TABLE t (id INT64) PRIMARY KEY (id)".to_string()]
+    );
+}
+
+async fn spawn_https_admin_server_with_versions(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> (
+    std::net::SocketAddr,
+    Vec<u8>,
+    oneshot::Receiver<Result<Option<rustls::ProtocolVersion>, String>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+            .expect("self-signed cert");
+    let ca_pem = certified.cert.pem().into_bytes();
+    let cert_der = certified.cert.der().clone();
+    let key_der =
+        rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .expect("tls versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .expect("server config");
+    tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (tx, rx) = oneshot::channel();
+
+    let task = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        match acceptor.accept(stream).await {
+            Ok(tls) => {
+                let version = tls.get_ref().1.protocol_version();
+                let _ = tx.send(Ok(version));
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    let _ = req.into_body().collect().await;
+                    let payload = serde_json::json!({
+                        "name": "projects/p/instances/i/databases/d/operations/op-https-tls",
+                        "done": true,
+                    });
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(payload.to_string())))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            }
+            Err(err) => {
+                let _ = tx.send(Err(err.to_string()));
+            }
+        }
+    });
+
+    (addr, ca_pem, rx, task)
+}
+
+#[tokio::test]
+async fn tls_profile_strict_enforces_tls13_and_rejects_tls12_and_http() {
+    let (addr13, ca_pem13, rx13, task13) =
+        spawn_https_admin_server_with_versions(&[&rustls::version::TLS13]).await;
+    let mut strict_cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+    assert_eq!(strict_cfg.tls_profile, TlsProfile::Compatible);
+    strict_cfg.endpoint = "https://omni.internal:15000".to_string();
+    strict_cfg.admin_endpoint = Some(format!("https://127.0.0.1:{}", addr13.port()));
+    strict_cfg.ca_pem = Some(ca_pem13);
+    strict_cfg.tls_profile = TlsProfile::Strict;
+    strict_cfg.ddl_timeout = Duration::from_secs(5);
+    strict_cfg.token_cache = Some(static_spanner_token_cache("test-token-placeholder"));
+    let strict_client = SpannerClient::new(strict_cfg).expect("strict TLS 1.3 client");
+    let op_name = strict_client
+        .update_database_ddl(&["CREATE TABLE t (id INT64) PRIMARY KEY (id)".into()])
+        .await
+        .expect("TLS 1.3 DDL succeeds");
+    assert_eq!(
+        op_name,
+        "projects/p/instances/i/databases/d/operations/op-https-tls"
+    );
+    assert_eq!(
+        rx13.await
+            .expect("server handshake result")
+            .expect("TLS 1.3 handshake"),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    drop(strict_client);
+    task13.await.expect("server task");
+
+    let (addr12, ca_pem12, rx12, task12) =
+        spawn_https_admin_server_with_versions(&[&rustls::version::TLS12]).await;
+    let mut strict_12_cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+    strict_12_cfg.endpoint = "https://omni.internal:15000".to_string();
+    strict_12_cfg.admin_endpoint = Some(format!("https://127.0.0.1:{}", addr12.port()));
+    strict_12_cfg.ca_pem = Some(ca_pem12);
+    strict_12_cfg.tls_profile = TlsProfile::Strict;
+    strict_12_cfg.ddl_timeout = Duration::from_secs(5);
+    strict_12_cfg.token_cache = Some(static_spanner_token_cache("test-token-placeholder"));
+    let strict_12_client = SpannerClient::new(strict_12_cfg).expect("strict client builds");
+    let err = strict_12_client
+        .update_database_ddl(&["CREATE TABLE t (id INT64) PRIMARY KEY (id)".into()])
+        .await
+        .expect_err("strict profile must reject TLS 1.2-only server");
+    assert!(
+        matches!(err, SpannerError::Protocol(_)),
+        "expected SpannerError::Protocol on TLS 1.2 rejection, got {err:?}"
+    );
+    assert!(
+        rx12.await.expect("server handshake result").is_err(),
+        "server should observe failed TLS 1.2 handshake under strict profile"
+    );
+    task12.await.expect("server task");
+
+    let (addr12_compat, ca_pem12_compat, rx12_compat, task12_compat) =
+        spawn_https_admin_server_with_versions(&[&rustls::version::TLS12]).await;
+    let mut compat_12_cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+    compat_12_cfg.endpoint = "https://omni.internal:15000".to_string();
+    compat_12_cfg.admin_endpoint = Some(format!("https://127.0.0.1:{}", addr12_compat.port()));
+    compat_12_cfg.ca_pem = Some(ca_pem12_compat);
+    compat_12_cfg.tls_profile = TlsProfile::Compatible;
+    compat_12_cfg.ddl_timeout = Duration::from_secs(5);
+    compat_12_cfg.token_cache = Some(static_spanner_token_cache("test-token-placeholder"));
+    let compat_12_client = SpannerClient::new(compat_12_cfg).expect("compatible client builds");
+    let compat_op = compat_12_client
+        .update_database_ddl(&["CREATE TABLE t (id INT64) PRIMARY KEY (id)".into()])
+        .await
+        .expect("compatible profile accepts TLS 1.2");
+    assert_eq!(
+        compat_op,
+        "projects/p/instances/i/databases/d/operations/op-https-tls"
+    );
+    assert_eq!(
+        rx12_compat
+            .await
+            .expect("server handshake result")
+            .expect("TLS 1.2 handshake"),
+        Some(rustls::ProtocolVersion::TLSv1_2)
+    );
+    drop(compat_12_client);
+    task12_compat.await.expect("server task");
+
+    for bad_endpoint in ["http://127.0.0.1:9010", "127.0.0.1:9010"] {
+        let mut http_ep_cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+        http_ep_cfg.endpoint = bad_endpoint.to_string();
+        http_ep_cfg.tls_profile = TlsProfile::Strict;
+        let err = SpannerClient::new(http_ep_cfg)
+            .expect_err("strict profile must reject http:// endpoint");
+        assert!(
+            matches!(err, SpannerError::InvalidArgument(ref msg) if msg.contains("strict")),
+            "unexpected error for endpoint {bad_endpoint:?}: {err:?}"
+        );
+    }
+
+    for bad_admin_ep in ["http://127.0.0.1:9020", "  HTTP://127.0.0.1:9020 "] {
+        let mut http_admin_cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+        http_admin_cfg.endpoint = "https://omni.internal:15000".to_string();
+        http_admin_cfg.admin_endpoint = Some(bad_admin_ep.to_string());
+        http_admin_cfg.tls_profile = TlsProfile::Strict;
+        let err = SpannerClient::new(http_admin_cfg)
+            .expect_err("strict profile must reject http:// admin_endpoint");
+        assert!(
+            matches!(err, SpannerError::InvalidArgument(ref msg) if msg.contains("strict")),
+            "unexpected error for admin_endpoint {bad_admin_ep:?}: {err:?}"
+        );
+    }
+
+    let mut bad_der_strict_cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+    bad_der_strict_cfg.endpoint = "https://omni.internal:15000".to_string();
+    bad_der_strict_cfg.admin_endpoint = Some("https://127.0.0.1:9443".to_string());
+    bad_der_strict_cfg.tls_profile = TlsProfile::Strict;
+    bad_der_strict_cfg.ca_pem =
+        Some(b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_vec());
+    let bad_der_client =
+        SpannerClient::new(bad_der_strict_cfg).expect("syntactic PEM block constructs");
+    assert!(matches!(
+        bad_der_client
+            .update_database_ddl(&["CREATE TABLE t (id INT64) PRIMARY KEY (id)".into()])
+            .await,
+        Err(SpannerError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn parse_tls_profile_accepts_valid_and_rejects_invalid_strings() {
+    assert_eq!(
+        parse_tls_profile("compatible").unwrap(),
+        TlsProfile::Compatible
+    );
+    assert_eq!(parse_tls_profile("Strict").unwrap(), TlsProfile::Strict);
+    assert_eq!(
+        parse_tls_profile("  STRICT \n").unwrap(),
+        TlsProfile::Strict
+    );
+
+    for raw in ["", "   ", "modern", "tls1.3", "strict-ish"] {
+        let err = parse_tls_profile(raw).expect_err("invalid tls_profile must fail");
+        assert!(
+            matches!(err, SpannerError::InvalidArgument(ref msg) if msg.contains("compatible") && msg.contains("strict")),
+            "unexpected error for {raw:?}: {err:?}"
+        );
+    }
 }

@@ -506,10 +506,11 @@ fn certificate_binding_sha1_sha224_sha256_sha384_sha512_rsassa_pss_and_ed25519()
     ));
 }
 
-fn make_tls_acceptor_for_versions(
+fn make_tls_acceptor_for_versions_and_kx_groups(
     server_cert_pem: &[u8],
     server_key_pem: &[u8],
     versions: &[&'static rustls::SupportedProtocolVersion],
+    kx_groups: Option<Vec<&'static dyn rustls::crypto::SupportedKxGroup>>,
 ) -> TlsAcceptor {
     let certs: Vec<CertificateDer<'static>> =
         rustls_pemfile::certs(&mut BufReader::new(server_cert_pem))
@@ -519,15 +520,25 @@ fn make_tls_acceptor_for_versions(
         rustls_pemfile::private_key(&mut BufReader::new(server_key_pem))
             .expect("server key read")
             .expect("server key present");
-    let cfg = ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(versions)
-    .expect("versions")
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .expect("single cert");
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if let Some(groups) = kx_groups {
+        provider.kx_groups = groups;
+    }
+    let cfg = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(versions)
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("single cert");
     TlsAcceptor::from(Arc::new(cfg))
+}
+
+fn make_tls_acceptor_for_versions(
+    server_cert_pem: &[u8],
+    server_key_pem: &[u8],
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> TlsAcceptor {
+    make_tls_acceptor_for_versions_and_kx_groups(server_cert_pem, server_key_pem, versions, None)
 }
 
 #[tokio::test]
@@ -575,6 +586,57 @@ async fn tls_profile_strict_negotiates_tls13_hybrid_and_rejects_tls12_only_serve
             (
                 Some(rustls::ProtocolVersion::TLSv1_3),
                 Some(rustls::NamedGroup::X25519MLKEM768)
+            )
+        );
+        task.await.unwrap();
+    }
+
+    {
+        let acceptor = make_tls_acceptor_for_versions_and_kx_groups(
+            &bundle.server_cert_pem,
+            &bundle.server_key_pem,
+            &[&rustls::version::TLS13],
+            Some(vec![
+                rustls::crypto::aws_lc_rs::kx_group::SECP384R1MLKEM1024,
+            ]),
+        );
+        let (negotiated_tx, negotiated_rx) = tokio::sync::oneshot::channel();
+        let (addr, _, task) = spawn_scripted_server(move |mut stream| async move {
+            read_ssl_request(&mut stream).await.unwrap();
+            stream.write_all(b"S").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut tls_stream = acceptor
+                .accept(stream)
+                .await
+                .expect("strict TLS SECP384R1MLKEM1024 accept");
+            let session = tls_stream.get_ref().1;
+            let _ = negotiated_tx.send((
+                session.protocol_version(),
+                session
+                    .negotiated_key_exchange_group()
+                    .map(|group| group.name()),
+            ));
+            let _ = read_startup_packet(&mut tls_stream).await.unwrap();
+            write_frames(
+                &mut tls_stream,
+                &[frame_auth_ok(), frame_ready_for_query(b'I')],
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+
+        let mut handle = SessionHandle::new(strict_options(addr)).unwrap();
+        let conn = handle
+            .connect()
+            .await
+            .expect("strict profile SECP384R1MLKEM1024 connect");
+        assert!(conn.is_tls());
+        assert_eq!(
+            negotiated_rx.await.unwrap(),
+            (
+                Some(rustls::ProtocolVersion::TLSv1_3),
+                Some(rustls::NamedGroup::secp384r1MLKEM1024)
             )
         );
         task.await.unwrap();
@@ -812,13 +874,10 @@ async fn scram_plus_over_tls_verify_full_and_ed25519_prefer_vs_require() {
             stream.write_all(b"S").await.unwrap();
             stream.flush().await.unwrap();
             let mut tls_stream = acceptor.accept(stream).await.unwrap();
-            let _ = read_startup_packet(&mut tls_stream).await.unwrap();
-            write_frames(
-                &mut tls_stream,
-                &[frame_auth_sasl(&[b"SCRAM-SHA-256", b"SCRAM-SHA-256-PLUS"])],
-            )
-            .await
-            .unwrap();
+            assert!(
+                read_startup_packet(&mut tls_stream).await.is_err(),
+                "channel_binding=require must fail before transmitting StartupMessage"
+            );
         })
         .await;
 
@@ -833,6 +892,67 @@ async fn scram_plus_over_tls_verify_full_and_ed25519_prefer_vs_require() {
             .await
             .expect_err("Ed25519 with channel_binding=require must fail UnsupportedAuth");
         assert!(matches!(err, PostgresError::UnsupportedAuth(_)));
+        task.await.unwrap();
+    }
+
+    {
+        let acceptor = make_tls_acceptor(&ed_cert_pem, &ed_key_pem);
+        let (addr, _, task) = spawn_scripted_server(move |mut stream| async move {
+            read_ssl_request(&mut stream).await.unwrap();
+            stream.write_all(b"S").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut tls_stream = acceptor.accept(stream).await.unwrap();
+            if read_startup_packet(&mut tls_stream).await.is_ok() {
+                let _ = write_frames(
+                    &mut tls_stream,
+                    &[frame_auth_ok(), frame_ready_for_query(b'I')],
+                )
+                .await;
+                panic!("StartupMessage must not be transmitted on Ed25519 channel_binding=require");
+            }
+        })
+        .await;
+
+        let mut raw = RawPostgresOptions::new(addr.ip().to_string(), "alice", "appdb");
+        raw.port = i64::from(addr.port());
+        raw.sslmode = "require".to_string();
+        raw.channel_binding = "require".to_string();
+        let mut handle = SessionHandle::new(raw).unwrap();
+        let err = handle
+            .connect()
+            .await
+            .expect_err("Ed25519 channel_binding=require must reject before trust/cleartext auth");
+        assert!(matches!(err, PostgresError::UnsupportedAuth(_)));
+        task.await.unwrap();
+    }
+
+    {
+        let acceptor = make_tls_acceptor(&ed_cert_pem, &ed_key_pem);
+        let (addr, _, task) = spawn_scripted_server(move |mut stream| async move {
+            read_ssl_request(&mut stream).await.unwrap();
+            stream.write_all(b"S").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut tls_stream = acceptor.accept(stream).await.unwrap();
+            let _ = read_startup_packet(&mut tls_stream).await.unwrap();
+            write_frames(
+                &mut tls_stream,
+                &[frame_auth_ok(), frame_ready_for_query(b'I')],
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+
+        let mut raw = RawPostgresOptions::new(addr.ip().to_string(), "alice", "appdb");
+        raw.port = i64::from(addr.port());
+        raw.sslmode = "require".to_string();
+        raw.channel_binding = "disable".to_string();
+        let mut handle = SessionHandle::new(raw).unwrap();
+        let conn = handle
+            .connect()
+            .await
+            .expect("Ed25519 with channel_binding=disable skips binding");
+        assert!(conn.tls_server_end_point().is_none());
         task.await.unwrap();
     }
 }

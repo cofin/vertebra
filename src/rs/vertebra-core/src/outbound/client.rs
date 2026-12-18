@@ -14,6 +14,7 @@ use tokio::task::AbortHandle;
 
 use super::resolve::{AddressDenied, PolicyResolver, is_non_link_local, is_public};
 use super::sigv4::{SigV4Credentials, sign_headers};
+use crate::tls::TlsProfile;
 
 /// Which resolved addresses a client may connect to.
 ///
@@ -120,6 +121,7 @@ pub struct OutboundClientConfig {
     pub ca_certificates: Option<Vec<u8>>,
     pub address_policy: AddressPolicy,
     pub user_agent: Option<String>,
+    pub tls_profile: TlsProfile,
 }
 
 impl Default for OutboundClientConfig {
@@ -143,6 +145,7 @@ impl Default for OutboundClientConfig {
             ca_certificates: None,
             address_policy: AddressPolicy::Any,
             user_agent: None,
+            tls_profile: TlsProfile::Compatible,
         }
     }
 }
@@ -229,6 +232,7 @@ pub struct OutboundClient {
     timeout: Option<Duration>,
     max_response_bytes: usize,
     address_policy: AddressPolicy,
+    tls_profile: TlsProfile,
     follow_redirects: bool,
     max_redirects: usize,
     closed: AtomicBool,
@@ -238,6 +242,7 @@ impl std::fmt::Debug for OutboundClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OutboundClient")
             .field("address_policy", &self.address_policy)
+            .field("tls_profile", &self.tls_profile)
             .field("closed", &self.is_closed())
             .finish_non_exhaustive()
     }
@@ -322,6 +327,50 @@ fn describe(err: &reqwest::Error) -> String {
     parts.join(": ")
 }
 
+fn build_rustls_client_config(
+    tls_profile: TlsProfile,
+    ca_certificates: Option<&[u8]>,
+    http2: bool,
+    http2_prior_knowledge: bool,
+) -> Result<rustls::ClientConfig, OutboundError> {
+    let mut roots = rustls::RootCertStore::empty();
+    let _ =
+        roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+    if let Some(pem) = ca_certificates {
+        let mut reader = std::io::Cursor::new(pem);
+        let custom_certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut reader)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| {
+                    OutboundError::InvalidRequest(format!("invalid CA certificate: {e}"))
+                })?;
+        if custom_certs.is_empty() {
+            return Err(OutboundError::InvalidRequest(
+                "invalid CA certificate: no PEM certificate blocks found".into(),
+            ));
+        }
+        for cert in custom_certs {
+            roots.add(cert).map_err(|e| {
+                OutboundError::InvalidRequest(format!("invalid CA certificate: {e}"))
+            })?;
+        }
+    }
+    let mut rustls_cfg =
+        rustls::ClientConfig::builder_with_provider(Arc::new(tls_profile.crypto_provider()))
+            .with_protocol_versions(tls_profile.protocol_versions())
+            .map_err(|e| OutboundError::InvalidRequest(format!("invalid TLS configuration: {e}")))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    rustls_cfg.alpn_protocols = if !http2 {
+        vec![b"http/1.1".to_vec()]
+    } else if http2_prior_knowledge {
+        vec![b"h2".to_vec()]
+    } else {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    };
+    Ok(rustls_cfg)
+}
+
 impl OutboundClient {
     /// Build a client from `config`.
     pub fn new(config: OutboundClientConfig) -> Result<Arc<Self>, OutboundError> {
@@ -350,7 +399,17 @@ impl OutboundClient {
         } else if config.http2_prior_knowledge {
             builder = builder.http2_prior_knowledge();
         }
-        if let Some(pem) = &config.ca_certificates {
+        if config.tls_profile == TlsProfile::Strict {
+            let rustls_cfg = build_rustls_client_config(
+                config.tls_profile,
+                config.ca_certificates.as_deref(),
+                config.http2,
+                config.http2_prior_knowledge,
+            )?;
+            builder = builder
+                .https_only(true)
+                .tls_backend_preconfigured(rustls_cfg);
+        } else if let Some(pem) = &config.ca_certificates {
             let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|e| {
                 OutboundError::InvalidRequest(format!("invalid CA certificate: {e}"))
             })?;
@@ -379,6 +438,7 @@ impl OutboundClient {
             timeout: config.timeout,
             max_response_bytes: config.max_response_bytes,
             address_policy: config.address_policy,
+            tls_profile: config.tls_profile,
             follow_redirects: config.follow_redirects,
             max_redirects: config.max_redirects,
             closed: AtomicBool::new(false),
@@ -388,6 +448,11 @@ impl OutboundClient {
     /// The configured address policy.
     pub fn address_policy(&self) -> AddressPolicy {
         self.address_policy
+    }
+
+    /// The configured TLS profile.
+    pub fn tls_profile(&self) -> TlsProfile {
+        self.tls_profile
     }
 
     /// Whether the client follows redirects.
@@ -467,6 +532,12 @@ impl OutboundClient {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(OutboundError::InvalidRequest(format!(
                 "unsupported URL scheme {:?}",
+                url.scheme()
+            )));
+        }
+        if self.tls_profile == TlsProfile::Strict && url.scheme() != "https" {
+            return Err(OutboundError::InvalidRequest(format!(
+                "cleartext {:?} URL is rejected when tls_profile is strict; use https://",
                 url.scheme()
             )));
         }
@@ -566,7 +637,9 @@ impl OutboundClient {
                     next_url.scheme()
                 )));
             }
-            if current_url.scheme() == "https" && next_url.scheme() == "http" {
+            if (current_url.scheme() == "https" || self.tls_profile == TlsProfile::Strict)
+                && next_url.scheme() == "http"
+            {
                 return Err(OutboundError::Protocol(
                     "refusing https to http redirect downgrade".into(),
                 ));
@@ -1114,5 +1187,43 @@ mod tests {
         assert!(!hdrs.contains_key("proxy-authorization"));
         assert!(!hdrs.contains_key("x-api-key"));
         assert_eq!(hdrs.get("x-custom").unwrap(), "v");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn strict_tls_profile_rejects_cleartext_http_while_compatible_allows_it() {
+        let server = serve(vec![Step::Respond(ok(b"plain"))]).await;
+        let strict = OutboundClient::new(OutboundClientConfig {
+            tls_profile: TlsProfile::Strict,
+            ..config()
+        })
+        .expect("strict client");
+
+        let req_err = strict
+            .request(OutboundRequest::get(server.url("/")))
+            .await
+            .expect_err("strict must reject http:// on request()");
+        assert!(
+            matches!(req_err, OutboundError::InvalidRequest(ref msg) if msg.contains("strict")),
+            "unexpected error: {req_err:?}"
+        );
+
+        let open_err = strict
+            .open(OutboundRequest::get(server.url("/")))
+            .await
+            .err()
+            .expect("strict must reject http:// on open()");
+        assert!(
+            matches!(open_err, OutboundError::InvalidRequest(ref msg) if msg.contains("strict")),
+            "unexpected error: {open_err:?}"
+        );
+        assert_eq!(server.accepts.load(Ordering::SeqCst), 0);
+
+        let compatible = OutboundClient::new(config()).expect("compatible client");
+        let response = compatible
+            .request(OutboundRequest::get(server.url("/")))
+            .await
+            .expect("compatible must allow http://");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body.as_ref(), b"plain");
     }
 }

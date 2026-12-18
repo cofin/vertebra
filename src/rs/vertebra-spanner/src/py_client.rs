@@ -7,6 +7,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyDict, PyList};
+use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::gcp::extract_token_cache_handle;
@@ -17,7 +18,7 @@ use crate::SPANNER_COMPLETION_DRAINER_ATTR;
 use crate::arrow_ipc::decode_arrow_ipc_to_ffi_input;
 use crate::client::{
     SpannerBeginTransactionOptions, SpannerClient as NativeSpannerClient, SpannerClientConfig,
-    SpannerReadWriteTx,
+    SpannerReadWriteTx, parse_tls_profile,
 };
 use crate::codec::{
     SpannerBatchWriteResult, SpannerCommitResult, SpannerDialect, SpannerQueryResult,
@@ -172,6 +173,7 @@ struct SpannerClientInitArgs<'a> {
     admin_endpoint: Option<String>,
     ca_pem: Option<Vec<u8>>,
     token_cache: Option<SharedGcpTokenCacheHandle>,
+    tls_profile: TlsProfile,
 }
 
 fn build_spanner_config(args: SpannerClientInitArgs<'_>) -> SpannerClientConfig {
@@ -190,6 +192,7 @@ fn build_spanner_config(args: SpannerClientInitArgs<'_>) -> SpannerClientConfig 
     cfg.token_cache = args.token_cache;
     cfg.admin_endpoint = args.admin_endpoint.filter(|s| !s.trim().is_empty());
     cfg.ca_pem = args.ca_pem;
+    cfg.tls_profile = args.tls_profile;
     cfg
 }
 
@@ -241,7 +244,8 @@ macro_rules! impl_spanner_client_pymethods {
                 auth_options=None,
                 admin_endpoint=None,
                 ca_pem=None,
-                token_cache=None
+                token_cache=None,
+                tls_profile="compatible"
             ))]
             fn new(
                 py: Python<'_>,
@@ -256,7 +260,10 @@ macro_rules! impl_spanner_client_pymethods {
                 admin_endpoint: Option<String>,
                 ca_pem: Option<Vec<u8>>,
                 token_cache: Option<&Bound<'_, PyAny>>,
+                tls_profile: &str,
             ) -> PyResult<Self> {
+                let parsed_tls_profile =
+                    parse_tls_profile(tls_profile).map_err(|e| spanner_error_to_py(py, e))?;
                 let resolved_cache = token_cache
                     .map(|obj| extract_token_cache_handle(py, obj))
                     .transpose()?;
@@ -272,6 +279,7 @@ macro_rules! impl_spanner_client_pymethods {
                     admin_endpoint,
                     ca_pem,
                     token_cache: resolved_cache,
+                    tls_profile: parsed_tls_profile,
                 });
                 let client = py
                     .detach(|| NativeSpannerClient::new(cfg))
@@ -319,6 +327,11 @@ macro_rules! impl_spanner_client_pymethods {
             #[getter]
             fn max_commit_delay_ms(&self) -> Option<u64> {
                 self.inner.config().max_commit_delay_ms
+            }
+
+            #[getter]
+            fn tls_profile(&self) -> &'static str {
+                self.inner.config().tls_profile.as_str()
             }
 
             fn close(&self) {

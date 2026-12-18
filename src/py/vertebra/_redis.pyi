@@ -98,6 +98,9 @@ class SyncRedisClient:
         token_cache_capsule: Any | None = ...,
         max_connections: int = ...,
         tls_profile: str = ...,
+        sentinel_username: str | None = ...,
+        sentinel_password: str | None = ...,
+        shared_pubsub_socket: bool = ...,
     ) -> SyncRedisClient: ...
     @property
     def closed(self) -> bool: ...
@@ -209,6 +212,9 @@ class AsyncRedisClient:
         token_cache_capsule: Any | None = ...,
         max_connections: int = ...,
         tls_profile: str = ...,
+        sentinel_username: str | None = ...,
+        sentinel_password: str | None = ...,
+        shared_pubsub_socket: bool = ...,
     ) -> AsyncRedisClient: ...
     @property
     def closed(self) -> bool: ...

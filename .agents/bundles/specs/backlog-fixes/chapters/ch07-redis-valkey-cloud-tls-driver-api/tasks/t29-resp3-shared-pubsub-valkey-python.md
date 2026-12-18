@@ -6,7 +6,7 @@ title: "Forward shared_pubsub_socket across Valkey PyO3/adapter (#477)"
 description: "Expose shared_pubsub_socket on ValkeyClientConfig and _valkey.pyi, forward it from _build_valkey_client_config, and construct SyncValkeyListener/AsyncValkeyListener from Arc<RespEngine>."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -34,7 +34,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 376eb7ec5
 sources:
   - id: resp-driver-py
     resource: repo:src/py/vertebra/db/driver/resp.py::BaseRESPConfig
@@ -47,6 +47,8 @@ tags:
   - pubsub
   - valkey
   - pyo3
+completed_at: 2026-12-16T20:51:43Z
+blocked_reason: null
 ---
 
 # Task ch07:t29 — Forward shared_pubsub_socket across Valkey PyO3/adapter (#477)

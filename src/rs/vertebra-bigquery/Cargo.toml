@@ -26,12 +26,15 @@ google-cloud-bigquery = { workspace = true }
 google-cloud-gax = { workspace = true }
 pyo3 = { workspace = true }
 reqwest = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
-vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth"] }
+vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "rustls-provider"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "gcp", "pyo3"] }
+webpki-root-certs = { workspace = true }
 
 [build-dependencies]
 pyo3-build-config = { workspace = true }
@@ -44,6 +47,8 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 pyo3 = { workspace = true, features = ["auto-initialize"] }
+rcgen = { workspace = true }
+tokio-rustls = { workspace = true }
 
 [lints]
 workspace = true

@@ -121,7 +121,7 @@ impl SybaseError {
             message,
             Some("57014"),
             None,
-            true,
+            false,
         )
     }
 
@@ -222,7 +222,7 @@ fn classify_by_sqlstate_or_severity(
 ) -> (SybaseErrorKind, &'static str, bool) {
     if let Some(code) = sqlstate {
         if code == "57014" {
-            return (SybaseErrorKind::QueryCancelled, "57014", true);
+            return (SybaseErrorKind::QueryCancelled, "57014", false);
         }
         if code.len() >= 2 {
             match &code[..2] {
@@ -364,11 +364,31 @@ mod tests {
     }
 
     #[test]
-    fn cancel_sqlstate_57014_maps_to_transient_query_cancelled() {
-        let err = SybaseError::from_server_message(0, 16, 1, Some("57014"), "Query cancelled");
-        assert_eq!(err.kind, SybaseErrorKind::QueryCancelled);
-        assert!(err.is_transient);
-        assert_eq!(err.sqlstate.as_deref(), Some("57014"));
+    fn cancel_sqlstate_57014_and_cancelled_are_non_transient() {
+        let from_sqlstate =
+            SybaseError::from_server_message(0, 16, 1, Some("57014"), "Query cancelled");
+        assert_eq!(from_sqlstate.kind, SybaseErrorKind::QueryCancelled);
+        assert!(!from_sqlstate.is_transient);
+        assert_eq!(from_sqlstate.sqlstate.as_deref(), Some("57014"));
+
+        let direct = SybaseError::cancelled("Query timed out");
+        assert_eq!(direct.kind, SybaseErrorKind::QueryCancelled);
+        assert!(!direct.is_transient);
+        assert_eq!(direct.sqlstate.as_deref(), Some("57014"));
+
+        Python::initialize();
+        Python::attach(|py| {
+            let types = resolve_db_exceptions(py).expect("exception types");
+            let py_err = sybase_error_to_py(py, direct);
+            assert!(py_err.is_instance(py, types.query_cancelled.bind(py)));
+            let is_transient: bool = py_err
+                .value(py)
+                .getattr("is_transient")
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert!(!is_transient);
+        });
     }
 
     #[test]
