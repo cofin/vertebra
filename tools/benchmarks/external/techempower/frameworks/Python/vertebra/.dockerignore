@@ -1,0 +1,6 @@
+__pycache__
+*.py[cod]
+*.dockerfile
+.dockerignore
+benchmark_config.json
+README.md

@@ -64,9 +64,10 @@ class DatabricksLitestarStore(AdapterLitestarStore):
     def _table_ddl(self) -> str:
         return (
             f"CREATE TABLE IF NOT EXISTS {self._qualified_table()} ("
-            "session_id STRING NOT NULL PRIMARY KEY, "
+            "session_id STRING NOT NULL, "
             "data BINARY NOT NULL, "
-            "expires_at TIMESTAMP"
+            "expires_at TIMESTAMP, "
+            "PRIMARY KEY (session_id) NOT ENFORCED"
             ")"
         )
 

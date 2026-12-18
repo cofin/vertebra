@@ -5,7 +5,7 @@ Self-contained `python/vertebra/` submission package for [`the-benchmarker/web-f
 ## Files
 
 - `config.yaml` — Declares `specs: v2`, `reviewers: [cofin]`, `framework` metadata, and the `vtb run server:app --host 0.0.0.0 --port 3000 --workers $(nproc) --no-banner` command with `VERTEBRA_ACCESS_LOG=0`.
-- `pyproject.toml` — PEP 621 manifest depending on `vertebra-core` so upstream `python/Dockerfile` (`pip install .`) builds cleanly.
+- `pyproject.toml` — PEP 621 manifest depending on `vertebra-core[cli]` so upstream `python/Dockerfile` (`pip install .`) builds cleanly.
 - `server.py` — Standalone `Vertebra` application exporting `create_app()` and `app` with all six `.spec/v2` routes (`GET /`, `GET /user/{id}`, `POST /user`, `GET /serialization`, `POST /deserialization`, `POST /upload`).
 
 ## Upstream Verification

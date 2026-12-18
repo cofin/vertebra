@@ -99,6 +99,31 @@ pub fn parse_tls_profile(value: &str) -> Result<TlsProfile, SpannerError> {
     TlsProfile::parse(value).map_err(|e| SpannerError::InvalidArgument(e.to_string()))
 }
 
+fn canonicalize_http_scheme(trimmed: &str) -> Option<String> {
+    if let Some(prefix) = trimmed.get(..7)
+        && prefix.eq_ignore_ascii_case("http://")
+    {
+        return Some(format!("http://{}", &trimmed[7..]));
+    }
+    if let Some(prefix) = trimmed.get(..8)
+        && prefix.eq_ignore_ascii_case("https://")
+    {
+        return Some(format!("https://{}", &trimmed[8..]));
+    }
+    None
+}
+
+fn is_cleartext_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && (trimmed
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+            || Url::parse(trimmed)
+                .ok()
+                .is_some_and(|u| u.scheme() == "http"))
+}
+
 impl SpannerClientConfig {
     /// Create a new [`SpannerClientConfig`] for `database` (`projects/{p}/instances/{i}/databases/{d}`).
     pub fn new(database: impl Into<String>) -> Self {
@@ -125,15 +150,12 @@ impl SpannerClientConfig {
         if trimmed.is_empty() {
             return DEFAULT_SPANNER_ENDPOINT.to_string();
         }
-        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            return trimmed.to_string();
-        }
-        format!("http://{trimmed}")
+        canonicalize_http_scheme(trimmed).unwrap_or_else(|| format!("http://{trimmed}"))
     }
 
     /// Return `true` when targeting a cleartext `http://` endpoint.
     pub fn is_cleartext(&self) -> bool {
-        self.effective_endpoint().starts_with("http://")
+        is_cleartext_http_url(&self.effective_endpoint())
     }
 }
 
@@ -226,23 +248,20 @@ fn validate_spanner_config(config: &SpannerClientConfig) -> Result<(), SpannerEr
     }
     let endpoint = config.effective_endpoint();
     if config.tls_profile == TlsProfile::Strict {
-        if endpoint.starts_with("http://") {
+        if is_cleartext_http_url(&endpoint) {
             return Err(SpannerError::InvalidArgument(
                 "Spanner tls_profile='strict' requires https:// endpoints and cannot be used with cleartext http:// endpoint".to_string(),
             ));
         }
         if let Some(ref admin_ep) = config.admin_endpoint {
-            let trimmed = admin_ep.trim();
+            let trimmed = admin_ep.trim().trim_end_matches('/');
             if !trimmed.is_empty()
-                && (trimmed
-                    .get(..7)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
-                    || Url::parse(trimmed)
-                        .ok()
-                        .is_some_and(|u| u.scheme() == "http"))
+                && !canonicalize_http_scheme(trimmed)
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("https://"))
             {
                 return Err(SpannerError::InvalidArgument(
-                    "Spanner tls_profile='strict' requires https:// endpoints and cannot be used with cleartext http:// admin_endpoint".to_string(),
+                    "Spanner tls_profile='strict' requires https:// endpoints and cannot be used with cleartext http:// or schemeless admin_endpoint".to_string(),
                 ));
             }
         }
@@ -383,7 +402,7 @@ impl SpannerClient {
         let effective_endpoint = config.effective_endpoint();
         let routing_header_value = build_routing_header_value(&config.database);
         let token_cache = config.token_cache.clone().or_else(|| {
-            if effective_endpoint.starts_with("http://") && config.auth_options.is_empty() {
+            if is_cleartext_http_url(&effective_endpoint) && config.auth_options.is_empty() {
                 None
             } else {
                 GcpTokenCache::from_options(&config.auth_options, SPANNER_OAUTH_SCOPES)
@@ -495,7 +514,7 @@ impl SpannerClient {
         if let Some(ref explicit) = self.config.admin_endpoint {
             let trimmed = explicit.trim().trim_end_matches('/');
             if !trimmed.is_empty() {
-                return Ok(trimmed.to_string());
+                return Ok(canonicalize_http_scheme(trimmed).unwrap_or_else(|| trimmed.to_string()));
             }
         }
         let endpoint = &self.effective_endpoint;

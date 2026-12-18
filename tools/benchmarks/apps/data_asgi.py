@@ -108,6 +108,11 @@ def create_asgi_data_app(
                         return
                     await send({"type": "lifespan.startup.complete"})
                 elif msg_type == "lifespan.shutdown":
+                    try:
+                        await resolved_backend.aclose()
+                    except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+                        await send({"type": "lifespan.shutdown.failed", "message": str(exc)})
+                        return
                     await send({"type": "lifespan.shutdown.complete"})
                     return
 
@@ -214,6 +219,11 @@ def create_vertebra_asgi_app(backend: DataBackend | None = None) -> Vertebra:
     def _verify_free_threaded_startup() -> None:
         """Enforce strict free-threading when configured on the backend."""
         assert_free_threaded_runtime(strict=resolved_backend.config.strict_free_threading)
+
+    @app.on_shutdown
+    async def _close_backend() -> None:
+        """Release pooled database connections, brokers, and object stores on shutdown."""
+        await resolved_backend.aclose()
 
     app.mount("/", create_asgi_data_app(resolved_backend), protocol="asgi")
     return app

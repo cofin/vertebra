@@ -159,10 +159,10 @@ def is_uuid_instance(value: Any) -> bool:
 
 def normalize_fallback_value(value: Any, *, format_name: str) -> Any:
     """Convert shared non-native values into serializer-compatible objects."""
-    if isinstance(value, (os.PathLike, Decimal)) or is_uuid_instance(value):
-        return str(value)
     if isinstance(value, enum.Enum):
         return value.value
+    if isinstance(value, (str, os.PathLike, Decimal)) or is_uuid_instance(value):
+        return str(value)
     pydantic_ser = getattr(type(value), "__pydantic_serializer__", None)
     if pydantic_ser is not None:
         return pydantic_ser.to_python(value, mode="json")

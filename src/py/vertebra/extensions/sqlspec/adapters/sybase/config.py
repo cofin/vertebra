@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
+from urllib.parse import parse_qsl, urlparse
 
 from sqlspec.core import StatementConfig
 
@@ -83,6 +84,28 @@ class _SybaseConfigMixin(_AdapterLifecycleMixin):
         "ca_pem",
         "client_cert_pem",
         "client_key_pem",
+        "server_name",
+    )
+    _URL_INHERITED_FIELDS: ClassVar[tuple[str, ...]] = (
+        "user",
+        "password",
+        "application_name",
+        "charset",
+        "packet_size",
+        "tls_mode",
+        "tls_profile",
+        "password_encryption",
+        "ca_pem",
+        "client_cert_pem",
+        "client_key_pem",
+        "server_name",
+    )
+    _URL_QUERY_INHERITED_KEYS: ClassVar[tuple[str, ...]] = (
+        "application_name",
+        "charset",
+        "packet_size",
+        "tls_profile",
+        "password_encryption",
         "server_name",
     )
     _INHERITED_ALIAS_GUARDS: ClassVar[dict[str, tuple[str, ...]]] = {
@@ -167,30 +190,52 @@ class _SybaseConfigMixin(_AdapterLifecycleMixin):
             else:
                 extra_conn_updates[key] = value
 
-        has_url_override = any(
-            isinstance(extra_conn_updates.get(alias), str) and extra_conn_updates[alias].strip()
-            for alias in self._URL_ALIAS_KEYS
+        explicit_conn_keys: set[str] = set(extra_conn_updates)
+        if isinstance(override_conn, Mapping):
+            explicit_conn_keys.update(override_conn)
+        url_override_val = next(
+            (
+                extra_conn_updates[alias].strip()
+                for alias in self._URL_ALIAS_KEYS
+                if isinstance(extra_conn_updates.get(alias), str) and extra_conn_updates[alias].strip()
+            ),
+            None,
         )
-        if has_url_override:
+        base_cfg = self.driver_config
+        if url_override_val is not None:
             for alias in self._URL_ALIAS_KEYS:
                 merged_conn.pop(alias, None)
             for endpoint_key in self._ENDPOINT_KEYS:
                 if endpoint_key not in extra_conn_updates:
                     merged_conn.pop(endpoint_key, None)
-        elif any(k in self._ENDPOINT_KEYS for k in extra_conn_updates):
-            for alias in self._URL_ALIAS_KEYS:
-                merged_conn.pop(alias, None)
-            base_cfg = self.driver_config
-            for field_key in self._INHERITED_ENDPOINT_FIELDS:
+            url_supplied = self._url_supplied_fields(url_override_val)
+            for supplied_key in url_supplied:
+                if supplied_key not in explicit_conn_keys:
+                    merged_conn.pop(supplied_key, None)
+            override_is_sybases = url_override_val.lower().startswith("sybases://")
+            for field_key in self._URL_INHERITED_FIELDS:
                 alias_guards = self._INHERITED_ALIAS_GUARDS.get(field_key, ())
                 if (
                     field_key not in merged_conn
                     and field_key not in extra_conn_updates
-                    and not any(alias in extra_conn_updates for alias in alias_guards)
+                    and field_key not in url_supplied
+                    and not any(alias in merged_conn or alias in extra_conn_updates for alias in alias_guards)
                 ):
                     base_val = getattr(base_cfg, field_key, None)
                     if base_val is not None:
+                        if (
+                            field_key == "tls_mode"
+                            and override_is_sybases
+                            and str(base_val).strip().lower() in {"disable", "prefer"}
+                        ):
+                            continue
                         merged_conn[field_key] = base_val
+        elif any(k in self._ENDPOINT_KEYS for k in extra_conn_updates):
+            for alias in self._URL_ALIAS_KEYS:
+                merged_conn.pop(alias, None)
+            self._inherit_endpoint_fields(merged_conn, extra_conn_updates, base_cfg)
+        elif not any(k in merged_conn for k in self._ENDPOINT_KEYS):
+            self._inherit_endpoint_fields(merged_conn, extra_conn_updates, base_cfg)
         merged_conn.update(extra_conn_updates)
 
         return cast(
@@ -202,6 +247,42 @@ class _SybaseConfigMixin(_AdapterLifecycleMixin):
                 driver_features=merged_features,
             ),
         )
+
+    @classmethod
+    def _inherit_endpoint_fields(
+        cls,
+        merged_conn: dict[str, Any],
+        extra_conn_updates: Mapping[str, Any],
+        base_cfg: SybaseConfig,
+    ) -> None:
+        """Populate unset endpoint, auth, and TLS fields in ``merged_conn`` from ``base_cfg``."""
+        for field_key in cls._INHERITED_ENDPOINT_FIELDS:
+            alias_guards = cls._INHERITED_ALIAS_GUARDS.get(field_key, ())
+            if (
+                field_key not in merged_conn
+                and field_key not in extra_conn_updates
+                and not any(alias in merged_conn or alias in extra_conn_updates for alias in alias_guards)
+            ):
+                base_val = getattr(base_cfg, field_key, None)
+                if base_val is not None:
+                    merged_conn[field_key] = base_val
+
+    @classmethod
+    def _url_supplied_fields(cls, url: str) -> set[str]:
+        """Return Sybase config fields explicitly supplied by a replica or override URL."""
+        parsed = urlparse(url)
+        supplied: set[str] = set()
+        if parsed.username is not None:
+            supplied.update(("user", "password"))
+        elif parsed.password is not None:
+            supplied.add("password")
+        query_keys = {key for key, _ in parse_qsl(parsed.query, keep_blank_values=True)}
+        if "tls_mode" in query_keys or "sslmode" in query_keys:
+            supplied.add("tls_mode")
+        for key in cls._URL_QUERY_INHERITED_KEYS:
+            if key in query_keys:
+                supplied.add(key)
+        return supplied
 
     def get_signature_namespace(self) -> dict[str, Any]:
         """Return Sybase adapter types registered in Litestar's DI signature namespace."""

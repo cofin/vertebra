@@ -38,6 +38,8 @@ _CANDIDATE_DB_PLUGINS = (
     "pytest_databases.docker.azure_blob",
     "pytest_databases.docker.maildotnull",
     "pytest_databases.docker.mailpit",
+    "pytest_databases.docker.spanner",
+    "pytest_databases.docker.bigquery",
 )
 
 pytest_plugins = [

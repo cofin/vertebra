@@ -39,6 +39,16 @@ pub struct SybaseError {
     pub state: Option<u8>,
 }
 
+/// Return `true` when a Sybase error indicates `TDS_DYNAMIC` rejected an untyped `?` placeholder
+/// outside a `WHERE` / `SET` / `VALUES` clause or could not resolve its datatype during dynamic
+/// prepare (SAP ASE Msg `2782` or `11060`), which can be executed via typed `TDS_LANGUAGE`
+/// parameters instead.
+pub fn is_untyped_dynamic_param_error(err: &SybaseError) -> bool {
+    matches!(err.vendor_code, Some(2782 | 11060))
+        || err.message.contains("untyped variable ?")
+        || err.message.contains("datatype of a parameter marker")
+}
+
 /// Return `true` when a Sybase message severity represents a fatal error (`>= 11`)
 /// rather than an informational message or warning (`0..=10`).
 pub const fn is_fatal_severity(severity: u8) -> bool {
@@ -468,5 +478,29 @@ mod tests {
                     .unwrap()
             );
         });
+    }
+
+    #[test]
+    fn untyped_dynamic_param_error_matches_2782_and_11060() {
+        let msg_2782 = SybaseError::from_server_message(
+            2782,
+            16,
+            1,
+            None,
+            "The untyped variable ? is allowed only in a WHERE, SET, or VALUES clause.",
+        );
+        assert!(is_untyped_dynamic_param_error(&msg_2782));
+
+        let msg_11060 = SybaseError::from_server_message(
+            11060,
+            16,
+            1,
+            None,
+            "The datatype of a parameter marker used in the dynamic prepare statement could not be resolved.",
+        );
+        assert!(is_untyped_dynamic_param_error(&msg_11060));
+
+        let unrelated = SybaseError::from_server_message(102, 15, 1, None, "Incorrect syntax");
+        assert!(!is_untyped_dynamic_param_error(&unrelated));
     }
 }

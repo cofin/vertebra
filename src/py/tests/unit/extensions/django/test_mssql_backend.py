@@ -19,6 +19,7 @@ from django.db.utils import NotSupportedError
 from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.db.cloud import AzureEntraTokenProvider
 from vertebra.extensions.django.db.backends.mssql import DatabaseWrapper
+from vertebra.extensions.django.db.backends.mssql import base as mssql_base
 from vertebra.extensions.django.db.backends.mssql.base import (
     MSSQLClient,
     MSSQLCreation,
@@ -234,8 +235,35 @@ def test_mssql_wrapper_config_and_entra_tls_mapping() -> None:
     creation._nodb_cursor = _fake_nodb_cursor
     created_name = creation._create_test_db(verbosity=0, autoclobber=True)
     creation._destroy_test_db(created_name, verbosity=0)
-    assert nodb_cursor.executed[0][0] == f"CREATE DATABASE [{created_name}]"
-    assert nodb_cursor.executed[1][0] == f"DROP DATABASE [{created_name}]"
+    assert [stmt for stmt, _ in nodb_cursor.executed] == [
+        f"CREATE DATABASE [{created_name}]",
+        f"ALTER DATABASE [{created_name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE",
+        f"DROP DATABASE [{created_name}]",
+    ]
+
+
+@pytest.mark.parametrize("share_pool", [False, True])
+def test_mssql_get_new_connection_isolates_wrapper_driver(
+    monkeypatch: pytest.MonkeyPatch,
+    share_pool: bool,
+) -> None:
+    """Verify get_new_connection passes share_pool=False so wrappers never share driver transaction state."""
+    captured: list[dict[str, Any]] = []
+
+    class _FakeDBAPIConn:
+        def __init__(self, cfg: Any, **kwargs: Any) -> None:
+            captured.append({"cfg": cfg, "kwargs": kwargs})
+            self.autocommit = False
+
+    monkeypatch.setattr(mssql_base, "SyncDBAPIConnection", _FakeDBAPIConn)
+    wrapper = _make_wrapper({"OPTIONS": {"share_pool": share_pool}})
+    conn_params = wrapper.get_connection_params()
+    conn = wrapper.get_new_connection(conn_params)
+    assert conn.autocommit is True
+    assert len(captured) == 1
+    assert captured[0]["kwargs"]["share_pool"] is False
+    expected_broker = wrapper.broker if share_pool else None
+    assert captured[0]["kwargs"]["broker"] is expected_broker
 
 
 @pytest.mark.parametrize(
@@ -268,6 +296,33 @@ def test_mssql_cursor_wrapper_bracket_safe_translation(raw_sql: str, expected_sq
     assert raw_cursor.executemany_calls == [("INSERT INTO [t] ([col %s]) VALUES (?)", [("a",), ("b",)])]
 
 
+@pytest.mark.parametrize(
+    ("raw_sql", "params", "expected_sql"),
+    [
+        ("SELECT 1", None, "SELECT 1"),
+        ("SELECT 100%%", None, "SELECT 100%%"),
+        ("SELECT '100%%' WHERE [name] LIKE 'a%%'", None, "SELECT '100%%' WHERE [name] LIKE 'a%%'"),
+        ("SELECT 100%%", (), "SELECT 100%"),
+        ("SELECT '100%%' WHERE [name] LIKE 'a%%'", (), "SELECT '100%' WHERE [name] LIKE 'a%'"),
+        (
+            'SELECT [col %%], "col %%" FROM [t] -- comment %%\n',
+            (),
+            'SELECT [col %%], "col %%" FROM [t] -- comment %%\n',
+        ),
+    ],
+)
+def test_mssql_cursor_wrapper_percent_escaping_depends_on_params(
+    raw_sql: str,
+    params: Any,
+    expected_sql: str,
+) -> None:
+    """Verify MSSQLCursorWrapper.execute preserves raw SQL when params is None and unescapes %% when parameterized."""
+    raw_cursor = _RecordingCursor()
+    wrapped = MSSQLCursorWrapper(raw_cursor)
+    wrapped.execute(raw_sql, params)
+    assert raw_cursor.executed == [(expected_sql, params)]
+
+
 def test_mssql_features_and_operations() -> None:
     """Verify MSSQLFeatures, MSSQLOperations, and DatabaseWrapper field type mappings."""
     wrapper = _make_wrapper()
@@ -289,14 +344,27 @@ def test_mssql_features_and_operations() -> None:
     assert features.can_release_savepoints is False
     assert features.can_rollback_ddl is True
     assert features.supports_sequence_reset is False
+    assert features.minimum_database_version == (16,)
     assert features.can_return_columns_from_insert is True
     assert features.can_return_rows_from_bulk_insert is False
-    assert features.has_native_uuid_field is False
+    assert features.has_native_uuid_field is True
     assert features.has_select_for_update is False
     assert features.max_query_params == 2100
     assert features.requires_literal_defaults is True
     assert features.supports_ignore_conflicts is False
     assert features.supports_paramstyle_pyformat is False
+    assert features.supports_nullable_unique_constraints is False
+    assert features.supports_partially_nullable_unique_constraints is False
+    assert features.supports_order_by_nulls_modifier is False
+    assert features.supports_functions_in_partial_indexes is False
+    assert features.supports_expression_indexes is False
+    assert features.supports_boolean_expr_in_select_clause is False
+    assert features.supports_comparing_boolean_expr is False
+    assert features.supports_json_field_contains is False
+    assert features.supports_json_negative_indexing is False
+    assert features.supports_tuple_lookups is False
+    assert features.supports_tuple_comparison_against_subquery is False
+    assert "'[', '\\['" in wrapper.pattern_esc
 
     ops: Any = wrapper.ops
     assert ops.max_name_length() == 128
@@ -325,9 +393,13 @@ def test_mssql_features_and_operations() -> None:
     assert ops.last_insert_id(id_cursor, "mssql_item", "id") == 42
     assert id_cursor.executed[0][0] == "SELECT CAST(SCOPE_IDENTITY() AS BIGINT)"
 
+    assert ops.start_transaction_sql() == "BEGIN TRANSACTION;"
     assert ops.savepoint_create_sql("sp1") == "SAVE TRANSACTION [sp1]"
     assert ops.savepoint_rollback_sql("sp1") == "ROLLBACK TRANSACTION [sp1]"
     assert ops.savepoint_commit_sql("sp1") == ""
+
+    assert ops.datetime_cast_date_sql("[ts]", ["p1"], "UTC") == ("CAST([ts] AS date)", ("p1",))
+    assert ops.datetime_cast_time_sql("[ts]", ["p1"], "UTC") == ("CAST([ts] AS time)", ("p1",))
 
     assert ops.date_extract_sql("year", "[created]", []) == ("DATEPART(year, [created])", ())
     assert ops.date_extract_sql("week_day", "[created]", [1]) == ("DATEPART(weekday, [created])", (1,))
@@ -358,12 +430,21 @@ def test_mssql_features_and_operations() -> None:
 
     flush_stmts = ops.sql_flush(no_style(), ["mssql_item"], reset_sequences=True)
     assert flush_stmts[0] == "DELETE FROM [mssql_item];"
-    assert "DBCC CHECKIDENT ('mssql_item', RESEED, 0);" in flush_stmts[1]
+    assert "IF EXISTS (SELECT 1 FROM sys.identity_columns" in flush_stmts[1]
+    assert "OBJECT_ID(N'[mssql_item]')" in flush_stmts[1]
+    assert "last_value IS NOT NULL" in flush_stmts[1]
+    assert "DBCC CHECKIDENT (N'[mssql_item]', RESEED, 0);" in flush_stmts[1]
+    cascade_stmts = ops.sql_flush(no_style(), ["parent", "child"], reset_sequences=True, allow_cascade=True)
+    assert cascade_stmts[0] == "ALTER TABLE [parent] NOCHECK CONSTRAINT ALL;"
+    assert cascade_stmts[1] == "ALTER TABLE [child] NOCHECK CONSTRAINT ALL;"
+    assert cascade_stmts[-2] == "ALTER TABLE [parent] WITH CHECK CHECK CONSTRAINT ALL;"
+    assert cascade_stmts[-1] == "ALTER TABLE [child] WITH CHECK CHECK CONSTRAINT ALL;"
     assert ops.sql_flush(no_style(), []) == []
 
     assert ops.format_for_duration_arithmetic("[dur]") == "CAST([dur] AS BIGINT)"
     assert ops.fk_on_delete_sql("CASCADE") == " ON DELETE CASCADE"
     assert ops.fk_on_delete_sql("") == ""
+    assert ops.prep_for_like_query(r"a\b%c_d[e") == r"a\\b\%c\_d\[e"
     assert ops.prep_for_iexact_query("abc") == "abc"
     assert ops.lookup_cast("iexact") == "UPPER(%s)"
     assert ops.lookup_cast("icontains") == "UPPER(%s)"
@@ -432,6 +513,28 @@ def test_mssql_features_and_operations() -> None:
     assert wrapper.data_type_check_constraints["PositiveIntegerField"] == "[%(column)s] >= 0"
 
 
+@pytest.mark.parametrize(
+    ("table_name", "expected_quoted", "expected_escaped"),
+    [
+        ("mssql_item", "[mssql_item]", "[mssql_item]"),
+        ("order", "[order]", "[order]"),
+        ("user's item", "[user's item]", "[user''s item]"),
+    ],
+)
+def test_mssql_sql_flush_quotes_dbcc_checkident_table_names(
+    table_name: str,
+    expected_quoted: str,
+    expected_escaped: str,
+) -> None:
+    """Verify sql_flush passes bracket-quoted Unicode literals to OBJECT_ID and DBCC CHECKIDENT."""
+    wrapper = _make_wrapper()
+    ops: Any = wrapper.ops
+    flush_stmts = ops.sql_flush(no_style(), [table_name], reset_sequences=True)
+    assert flush_stmts[0] == f"DELETE FROM {expected_quoted};"
+    assert f"OBJECT_ID(N'{expected_escaped}')" in flush_stmts[1]
+    assert f"DBCC CHECKIDENT (N'{expected_escaped}', RESEED, 0);" in flush_stmts[1]
+
+
 def test_mssql_schema_editor_tsql_ddl() -> None:
     """Verify T-SQL CREATE TABLE, ALTER COLUMN, DROP INDEX, sp_rename, default-constraint cleanup, and quote_value."""
     wrapper: Any = _make_wrapper()
@@ -465,6 +568,13 @@ def test_mssql_schema_editor_tsql_ddl() -> None:
 
         assert editor.sql_delete_index == "DROP INDEX %(name)s ON %(table)s"
         assert editor.sql_rename_table == "EXEC sp_rename %(old_table)s, %(new_table)s"
+        assert editor.sql_alter_column_type == "ALTER COLUMN %(column)s %(type)s%(collation)s%(null)s"
+
+        editor.alter_db_table(_SampleItem, "mssql_item", "mssql_item_v2")
+        assert editor.collected_sql[-1] == "EXEC sp_rename N'[mssql_item]', N'mssql_item_v2';"
+
+        editor.alter_db_table(_SampleItem, "mssql_item", "mssql_item")
+        assert len(editor.collected_sql) == 3
 
         assert editor.quote_value(None) == "NULL"
         assert editor.quote_value(True) == "1"
@@ -478,9 +588,41 @@ def test_mssql_schema_editor_tsql_ddl() -> None:
     with MSSQLSchemaEditor(wrapper, collect_sql=False, atomic=False) as live_editor:
         live_editor.remove_field(_SampleItem, _model_field("count"))
     executed_sqls = [stmt for stmt, _ in cursor.executed]
+    assert any("SCHEMA_NAME(t.schema_id) = SCHEMA_NAME()" in s for s in executed_sqls)
     drop_dc_idx = next(i for i, s in enumerate(executed_sqls) if "DF_mssql_item_count" in s)
     drop_col_idx = next(i for i, s in enumerate(executed_sqls) if "DROP COLUMN [count]" in s)
     assert drop_dc_idx < drop_col_idx
+
+
+@pytest.mark.parametrize(
+    ("old_null", "new_null", "new_default", "expected_suffix"),
+    [
+        (False, False, models.NOT_PROVIDED, "NOT NULL"),
+        (True, True, models.NOT_PROVIDED, "NULL"),
+        (False, True, models.NOT_PROVIDED, "NULL"),
+        (True, False, models.NOT_PROVIDED, "NOT NULL"),
+        (True, False, "fallback", "NULL"),
+    ],
+)
+def test_mssql_schema_editor_alter_column_type_preserves_nullability(
+    old_null: bool,
+    new_null: bool,
+    new_default: Any,
+    expected_suffix: str,
+) -> None:
+    """Verify _alter_column_type_sql emits explicit NULL/NOT NULL and defers NOT NULL on 4-way defaults."""
+    wrapper: Any = _make_wrapper()
+    old_field = models.CharField(max_length=50, null=old_null)
+    old_field.set_attributes_from_name("title")
+    old_field.model = _SampleItem
+    new_field = models.CharField(max_length=120, null=new_null, default=new_default)
+    new_field.set_attributes_from_name("title")
+    new_field.model = _SampleItem
+    with MSSQLSchemaEditor(wrapper, collect_sql=True, atomic=False) as editor_raw:
+        editor: Any = editor_raw
+        fragment, extra = editor._alter_column_type_sql(_SampleItem, old_field, new_field, "nvarchar(120)", None, None)
+    assert fragment == (f"ALTER COLUMN [title] nvarchar(120) {expected_suffix}", [])
+    assert extra == []
 
 
 def test_mssql_schema_editor_alter_field_defaults_and_rename() -> None:
@@ -599,29 +741,42 @@ def test_mssql_introspection_catalog_queries() -> None:
     )
 
     tables = introspection.get_table_list(cursor)
+    assert "TABLE_SCHEMA = SCHEMA_NAME()" in cursor.executed[0][0]
     assert [(t.name, t.type) for t in tables] == [("mssql_item", "t"), ("v_items", "v")]
 
     desc = introspection.get_table_description(cursor, "mssql_item")
+    assert "ic.TABLE_SCHEMA = SCHEMA_NAME()" in cursor.executed[1][0]
     assert "sys.objects o" in cursor.executed[1][0]
     assert "o.type IN ('U', 'V')" in cursor.executed[1][0]
     assert [col.name for col in desc] == ["id", "name", "body"]
     assert desc[0].type_code == "int"
     assert desc[0].null_ok is False
+    assert desc[0].is_identity is True
     assert desc[1].internal_size == 120
+    assert desc[1].is_identity is False
     assert desc[2].internal_size is None
     assert desc[2].null_ok is True
     assert introspection.data_types_reverse["uniqueidentifier"] == "UUIDField"
     assert introspection.data_types_reverse["datetime2"] == "DateTimeField"
 
     sequences = introspection.get_sequences(cursor, "mssql_item")
+    assert "SCHEMA_NAME(t.schema_id) = SCHEMA_NAME()" in cursor.executed[2][0]
     assert sequences == [{"table": "mssql_item", "column": "id"}]
 
     relations = introspection.get_relations(cursor, "mssql_item")
+    assert "SCHEMA_NAME(pt.schema_id) = SCHEMA_NAME()" in cursor.executed[3][0]
+    assert "ORDER BY fk.name, fkc.constraint_column_id" in cursor.executed[3][0]
     assert relations["parent_id"] == ("id", "mssql_parent", introspection.on_delete_types["CASCADE"])
     assert relations["owner_id"] == ("id", "auth_user", introspection.on_delete_types["SET NULL"])
     assert relations["group_id"] == ("id", "auth_group", introspection.on_delete_types["NO ACTION"])
 
     constraints = introspection.get_constraints(cursor, "mssql_item")
+    assert "kcu.TABLE_SCHEMA = tc.TABLE_SCHEMA" in cursor.executed[4][0]
+    assert "tc.TABLE_SCHEMA = SCHEMA_NAME()" in cursor.executed[4][0]
+    assert "SCHEMA_NAME(pt.schema_id) = SCHEMA_NAME()" in cursor.executed[5][0]
+    assert "ORDER BY fk.name, fkc.constraint_column_id" in cursor.executed[5][0]
+    assert "SCHEMA_NAME(t.schema_id) = SCHEMA_NAME()" in cursor.executed[6][0]
+    assert "i.is_hypothetical = 0" in cursor.executed[6][0]
     assert constraints["PK_mssql_item"]["primary_key"] is True
     assert constraints["PK_mssql_item"]["columns"] == ["id"]
     assert constraints["PK_mssql_item"]["type"] is None
@@ -638,6 +793,51 @@ def test_mssql_introspection_catalog_queries() -> None:
     assert constraints["IX_mssql_item_name_count"]["orders"] == ["ASC", "DESC"]
     assert constraints["IX_mssql_item_name_count"]["index"] is True
     assert constraints["IX_mssql_item_name_count"]["type"] == "idx"
+
+
+@pytest.mark.parametrize(
+    ("data_type", "is_identity", "expected_field_type"),
+    [
+        ("int", True, "AutoField"),
+        ("bigint", True, "BigAutoField"),
+        ("smallint", True, "SmallAutoField"),
+        ("int", False, "IntegerField"),
+        ("bigint", False, "BigIntegerField"),
+        ("smallint", False, "SmallIntegerField"),
+        ("uniqueidentifier", False, "UUIDField"),
+    ],
+)
+def test_mssql_introspection_get_field_type_identity(
+    data_type: str,
+    is_identity: bool,
+    expected_field_type: str,
+) -> None:
+    """Verify get_field_type maps SQL Server identity columns to AutoField variants."""
+    wrapper = _make_wrapper()
+    introspection: Any = wrapper.introspection
+    desc = type("_Desc", (), {"is_identity": is_identity})()
+    assert introspection.get_field_type(data_type, desc) == expected_field_type
+
+
+def test_mssql_introspection_composite_fk_keeps_first_column() -> None:
+    """Verify composite FK introspection preserves the first ordered column pair."""
+    wrapper = _make_wrapper()
+    introspection: Any = wrapper.introspection
+    cursor = _RecordingCursor(
+        result_sets=[
+            [
+                ("FK_comp", "FOREIGN KEY", "parent_a"),
+                ("FK_comp", "FOREIGN KEY", "parent_b"),
+            ],
+            [
+                ("FK_comp", "parent_tbl", "id_a"),
+                ("FK_comp", "parent_tbl", "id_b"),
+            ],
+            [],
+        ]
+    )
+    constraints = introspection.get_constraints(cursor, "child_tbl")
+    assert constraints["FK_comp"]["foreign_key"] == ("parent_tbl", "id_a")
 
 
 def test_mssql_compiler_pagination_and_order_by() -> None:
@@ -737,18 +937,51 @@ def test_mssql_insert_compiler_output_inserted_and_identity_insert() -> None:
         ],
         [explicit_obj],
     )
-    ok_cursor = _RecordingCursor(result_sets=[[], [(99,)], []])
+    ok_cursor = _RecordingCursor(result_sets=[[(99,)]])
     wrapper.cursor = lambda: ok_cursor
     explicit_compiler: Any = explicit_query.get_compiler(connection=wrapper)
     returned = explicit_compiler.execute_sql(returning_fields=[_SampleItem._meta.pk])
     assert returned == [(99,)]
-    assert ok_cursor.executed[0][0] == "SET IDENTITY_INSERT [mssql_item] ON"
-    assert ok_cursor.executed[1][0].startswith("INSERT INTO [mssql_item] ([id], [name], [count]) OUTPUT INSERTED.[id]")
-    assert ok_cursor.executed[2][0] == "SET IDENTITY_INSERT [mssql_item] OFF"
+    assert len(ok_cursor.executed) == 1
+    expected_batch = (
+        "SET IDENTITY_INSERT [mssql_item] ON; "
+        "BEGIN TRY "
+        "INSERT INTO [mssql_item] ([id], [name], [count]) OUTPUT INSERTED.[id] VALUES (%s, %s, %s); "
+        "SET IDENTITY_INSERT [mssql_item] OFF; "
+        "END TRY "
+        "BEGIN CATCH SET IDENTITY_INSERT [mssql_item] OFF; THROW; END CATCH;"
+    )
+    assert ok_cursor.executed[0] == (expected_batch, (99, "explicit", 1))
 
     fail_cursor = _RecordingCursor(fail_on_substring="INSERT INTO")
     wrapper.cursor = lambda: fail_cursor
     with pytest.raises(RuntimeError, match="Injected execution failure"):
         explicit_compiler.execute_sql(returning_fields=[_SampleItem._meta.pk])
-    assert fail_cursor.executed[0][0] == "SET IDENTITY_INSERT [mssql_item] ON"
-    assert fail_cursor.executed[-1][0] == "SET IDENTITY_INSERT [mssql_item] OFF"
+    assert len(fail_cursor.executed) == 1
+    assert fail_cursor.executed[0][0] == expected_batch
+
+    class _MultiSetCursor(_RecordingCursor):
+        def __init__(self) -> None:
+            super().__init__()
+            self._sets: list[tuple[Any, list[tuple[Any, ...]]]] = [
+                (None, []),
+                ((("id", "int", None, None, None, None, False),), [(99,)]),
+            ]
+            self.description: Any = None
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            self.executed.append((sql, params))
+            self.description, self._current_rows = self._sets.pop(0)
+
+        def nextset(self) -> bool:
+            if not self._sets:
+                self.description = None
+                self._current_rows = []
+                return False
+            self.description, self._current_rows = self._sets.pop(0)
+            return True
+
+    multi_cursor = _MultiSetCursor()
+    wrapper.cursor = lambda: multi_cursor
+    assert explicit_compiler.execute_sql(returning_fields=[_SampleItem._meta.pk]) == [(99,)]
+    assert len(multi_cursor.executed) == 1

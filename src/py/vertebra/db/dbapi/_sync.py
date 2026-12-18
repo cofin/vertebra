@@ -264,6 +264,7 @@ class _BaseDBAPIConnection[TDriver]:
     """Shared PEP 249 connection state, property accessors, and lazy cursor binding."""
 
     __slots__ = (
+        "__weakref__",
         "_autocommit",
         "_broker",
         "_config",
@@ -765,6 +766,7 @@ _SPANNER_CONNECT_ARGS: Final[frozenset[str]] = frozenset(
         "use_shm_cache",
         "statement_cache_capacity",
         "ca_pem",
+        "tls_profile",
     }
 )
 
@@ -876,11 +878,13 @@ _SUPPORTED_CONNECT_ARGS_BY_DIALECT: Final[dict[str, frozenset[str]]] = {
             "dsn",
             "host",
             "port",
+            "instance_name",
             "database",
             "user",
             "password",
             "application_name",
             "encryption",
+            "tls_profile",
             "trust_server_certificate",
             "ca_pem",
             "client_cert_pem",
@@ -894,6 +898,9 @@ _SUPPORTED_CONNECT_ARGS_BY_DIALECT: Final[dict[str, frozenset[str]]] = {
             "cloudsql_auth_type",
             "cloudsql_proxy_addr",
             "token_provider",
+            "aad_token",
+            "fedauth",
+            "authentication",
             "pool_min_size",
             "pool_max_size",
             "statement_cache_size",
@@ -924,6 +931,7 @@ _SUPPORTED_CONNECT_ARGS_BY_DIALECT: Final[dict[str, frozenset[str]]] = {
             "arrow_compression",
             "max_read_streams",
             "ca_pem",
+            "tls_profile",
         }
     ),
     "spanner": _SPANNER_CONNECT_ARGS,

@@ -88,12 +88,26 @@ class MSSQLOperations(BaseDatabaseOperations):
             return f"OFFSET {offset} ROWS"
         return ""
 
+    def start_transaction_sql(self) -> str:
+        """Return the T-SQL statement starting an explicit transaction."""
+        return "BEGIN TRANSACTION;"
+
     def returning_columns(self, fields: Any) -> tuple[str, tuple[Any, ...]]:
         """Render ``OUTPUT INSERTED.[col], ...`` for T-SQL INSERT statements."""
         if not fields:
             return "", ()
         columns = ", ".join(f"INSERTED.{self.quote_name(field.column)}" for field in fields)
         return f"OUTPUT {columns}", ()
+
+    def fetch_returned_rows(self, cursor: Any, returning_params: Any) -> list[tuple[Any, ...]]:
+        """Return rows from ``OUTPUT INSERTED``, skipping leading count-only result sets."""
+        _ = returning_params
+        nextset = getattr(cursor, "nextset", None)
+        if callable(nextset):
+            while getattr(cursor, "description", None) is None:
+                if not nextset():
+                    break
+        return list(cursor.fetchall())
 
     def last_insert_id(self, cursor: Any, table_name: str, pk_name: str) -> Any:
         """Return the most recent identity value generated in the current T-SQL scope."""
@@ -140,6 +154,26 @@ class MSSQLOperations(BaseDatabaseOperations):
         _ = tzname
         return self.date_extract_sql(lookup_type, sql, params)
 
+    def datetime_cast_date_sql(
+        self,
+        sql: str,
+        params: "Sequence[Any]",
+        tzname: str | None,
+    ) -> tuple[str, tuple[Any, ...]]:
+        """Cast a datetime SQL expression to T-SQL ``date``."""
+        _ = tzname
+        return f"CAST({sql} AS date)", tuple(params)
+
+    def datetime_cast_time_sql(
+        self,
+        sql: str,
+        params: "Sequence[Any]",
+        tzname: str | None,
+    ) -> tuple[str, tuple[Any, ...]]:
+        """Cast a datetime SQL expression to T-SQL ``time``."""
+        _ = tzname
+        return f"CAST({sql} AS time)", tuple(params)
+
     def date_trunc_sql(
         self,
         lookup_type: str,
@@ -147,7 +181,7 @@ class MSSQLOperations(BaseDatabaseOperations):
         params: "Sequence[Any]",
         tzname: str | None = None,
     ) -> tuple[str, tuple[Any, ...]]:
-        """Render T-SQL ``DATETRUNC(...)`` expression for date truncation."""
+        """Render T-SQL ``DATETRUNC(...)`` expression for date truncation (SQL Server 2022+ / 16.0)."""
         _ = tzname
         part = _DATETRUNC_MAP.get(lookup_type, "day")
         return f"DATETRUNC({part}, {sql})", tuple(params)
@@ -159,7 +193,7 @@ class MSSQLOperations(BaseDatabaseOperations):
         params: "Sequence[Any]",
         tzname: str | None,
     ) -> Any:
-        """Render T-SQL ``DATETRUNC(...)`` expression for datetime truncation."""
+        """Render T-SQL ``DATETRUNC(...)`` expression for datetime truncation (SQL Server 2022+ / 16.0)."""
         return self.date_trunc_sql(lookup_type, sql, params, tzname=tzname)
 
     def time_trunc_sql(
@@ -169,7 +203,7 @@ class MSSQLOperations(BaseDatabaseOperations):
         params: "Sequence[Any]",
         tzname: str | None = None,
     ) -> Any:
-        """Render T-SQL ``DATETRUNC(...)`` expression for time truncation."""
+        """Render T-SQL ``DATETRUNC(...)`` expression for time truncation (SQL Server 2022+ / 16.0)."""
         return self.date_trunc_sql(lookup_type, sql, params, tzname=tzname)
 
     def sql_flush(
@@ -180,17 +214,33 @@ class MSSQLOperations(BaseDatabaseOperations):
         reset_sequences: bool = False,
         allow_cascade: bool = False,
     ) -> list[str]:
-        """Generate T-SQL ``DELETE`` and optional ``DBCC CHECKIDENT`` flush statements."""
-        _ = allow_cascade
+        """Generate T-SQL flush statements with optional constraint handling and guarded identity reseeds."""
         if not tables:
             return []
         statements: list[str] = []
+        if allow_cascade:
+            for table in tables:
+                quoted = style.SQL_FIELD(self.quote_name(table))
+                statements.append(
+                    f"{style.SQL_KEYWORD('ALTER TABLE')} {quoted} {style.SQL_KEYWORD('NOCHECK CONSTRAINT ALL')};"
+                )
         for table in tables:
             quoted = style.SQL_FIELD(self.quote_name(table))
             statements.append(f"{style.SQL_KEYWORD('DELETE FROM')} {quoted};")
             if reset_sequences:
-                escaped = table.replace("'", "''")
-                statements.append(f"{style.SQL_KEYWORD('DBCC CHECKIDENT')} ('{escaped}', RESEED, 0);")
+                escaped_obj = self.quote_name(table).replace("'", "''")
+                statements.append(
+                    f"{style.SQL_KEYWORD('IF EXISTS')} (SELECT 1 FROM sys.identity_columns "
+                    f"WHERE object_id = OBJECT_ID(N'{escaped_obj}') AND last_value IS NOT NULL) "
+                    f"{style.SQL_KEYWORD('DBCC CHECKIDENT')} (N'{escaped_obj}', RESEED, 0);"
+                )
+        if allow_cascade:
+            for table in tables:
+                quoted = style.SQL_FIELD(self.quote_name(table))
+                statements.append(
+                    f"{style.SQL_KEYWORD('ALTER TABLE')} {quoted} "
+                    f"{style.SQL_KEYWORD('WITH CHECK CHECK CONSTRAINT ALL')};"
+                )
         return statements
 
     def format_for_duration_arithmetic(self, sql: str) -> str:
@@ -217,6 +267,10 @@ class MSSQLOperations(BaseDatabaseOperations):
         if lookup_type in _CASE_INSENSITIVE_LOOKUPS:
             return "UPPER(%s)"
         return "%s"
+
+    def prep_for_like_query(self, x: str) -> str:
+        """Prepare a literal value for use in a T-SQL ``LIKE ... ESCAPE '\\'`` pattern."""
+        return str(x).replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_").replace("[", r"\[")
 
     def prep_for_iexact_query(self, x: str) -> str:
         """Return operand unchanged for case-insensitive exact lookups."""

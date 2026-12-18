@@ -1,5 +1,7 @@
 """SAP ASE / Sybase event queue store with ``IF OBJECT_ID`` and ``dbo.sysindexes`` DDL guards."""
 
+import hashlib
+import re
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from sqlspec.extensions.events import BaseEventQueueStore
@@ -7,7 +9,6 @@ from sqlspec.migrations.schema import SchemaTarget
 
 from vertebra.extensions.sqlspec.adapters.sybase.core import (
     escape_sql_literal,
-    quote_bracket_identifier,
     split_schema_and_table,
     sybase_table_ref,
 )
@@ -18,6 +19,8 @@ if TYPE_CHECKING:
 __all__ = ("SybaseEventQueueStore",)
 
 _TEXT_THRESHOLD: Final[int] = 4000
+_MAX_INDEX_NAME_LENGTH: Final[int] = 28
+_INVALID_INDEX_CHAR_PATTERN: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_]")
 
 
 class SybaseEventQueueStore(BaseEventQueueStore[Any]):
@@ -95,9 +98,21 @@ class SybaseEventQueueStore(BaseEventQueueStore[Any]):
             ")"
         )
 
+    def _index_name(self) -> str:
+        """Return a sanitized SAP ASE index name matching ``[A-Za-z_][A-Za-z0-9_]*`` within 28 characters."""
+        raw_name = super()._index_name()
+        sanitized = _INVALID_INDEX_CHAR_PATTERN.sub("_", raw_name)
+        if not sanitized or sanitized[0].isdigit():
+            sanitized = f"_{sanitized}"
+        if sanitized == raw_name and len(sanitized) <= _MAX_INDEX_NAME_LENGTH:
+            return sanitized
+        digest = hashlib.sha256(raw_name.encode("utf-8")).hexdigest()[:6]
+        prefix_len = _MAX_INDEX_NAME_LENGTH - 7
+        return f"{sanitized[:prefix_len]}_{digest}"
+
     def _index_ddl(self) -> str | None:
         """Build unwrapped SAP ASE ``CREATE INDEX`` SQL for queue polling."""
-        index_name = quote_bracket_identifier(self._index_name())
+        index_name = self._index_name()
         table_ref = sybase_table_ref(self.table_name)
         return f"CREATE INDEX {index_name} ON {table_ref}(channel, status, available_at)"
 

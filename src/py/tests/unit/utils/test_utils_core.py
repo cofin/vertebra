@@ -990,3 +990,20 @@ def test_normalize_fallback_value_uses_model_dump_when_pydantic_serializer_absen
         "label": "fallback",
     }
     assert to_json_builtins(instance) == {"amount": "1.5", "label": "fallback"}
+
+
+class _QuotedStrSubclass(str):
+    """Test ``str`` subclass mirroring SQLAlchemy's ``quoted_name``."""
+
+    __slots__ = ()
+
+
+def test_normalize_fallback_value_coerces_str_subclasses_to_plain_str() -> None:
+    """Verify ``str`` subclasses like SQLAlchemy ``quoted_name`` coerce cleanly to built-in ``str``."""
+    sub = _QuotedStrSubclass("vtb_table")
+    normalized = normalize_fallback_value(sub, format_name="JSON")
+    assert type(normalized) is str
+    assert normalized == "vtb_table"
+    builtin = to_json_builtins({"table": sub})
+    assert type(builtin["table"]) is str
+    assert builtin == {"table": "vtb_table"}

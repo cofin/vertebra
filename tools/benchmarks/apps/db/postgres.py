@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import inspect
 import threading
 import weakref
 from collections.abc import AsyncGenerator, Mapping
@@ -388,8 +389,14 @@ class PostgresWorldDriver:
         with self._sync_lock:
             driver = self._sync_driver
             self._sync_driver = None
+            broker = self.broker
+            self.broker = None
             if driver is not None:
                 driver.close()
+        if broker is not None:
+            close_fn = getattr(broker, "close", None)
+            if callable(close_fn):
+                close_fn()
         with self._loop_locks.guard:
             self._async_drivers.clear()
 
@@ -397,11 +404,21 @@ class PostgresWorldDriver:
         with self._loop_locks.guard:
             drivers = list(self._async_drivers.values())
             self._async_drivers.clear()
+            async_broker = self.async_broker
+            self.async_broker = None
         try:
             for drv in drivers:
                 await drv.close()
         finally:
-            self.close()
+            try:
+                if async_broker is not None:
+                    close_fn = getattr(async_broker, "aclose", None) or getattr(async_broker, "close", None)
+                    if callable(close_fn):
+                        res = close_fn()
+                        if inspect.isawaitable(res):
+                            await res
+            finally:
+                self.close()
 
 
 class AsyncpgWorldDriver:

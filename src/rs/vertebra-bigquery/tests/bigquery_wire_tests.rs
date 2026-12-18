@@ -1175,29 +1175,75 @@ async fn test_tls_profile_strict_succeeds_on_tls13_and_rejects_tls12_and_http() 
     drop(compat_12_client);
     task12_compat.await.expect("server task");
 
-    let mut http_rest_cfg = BigQueryClientConfig::new("p1");
-    http_rest_cfg.rest_endpoint = "http://127.0.0.1:8080".to_string();
-    http_rest_cfg.tls_profile = TlsProfile::Strict;
-    let err = match BigQueryClient::new(http_rest_cfg) {
-        Ok(_) => panic!("strict profile must reject http:// rest_endpoint"),
-        Err(err) => err,
-    };
-    assert!(
-        matches!(err, BigQueryError::InvalidArgument(ref msg) if msg.contains("strict")),
-        "unexpected error: {err:?}"
-    );
+    for bad_rest in [
+        "http://127.0.0.1:8080",
+        "HTTP://127.0.0.1:8080",
+        "  HTTP://127.0.0.1:8080 ",
+        "127.0.0.1:8080",
+    ] {
+        let mut http_rest_cfg = BigQueryClientConfig::new("p1");
+        http_rest_cfg.rest_endpoint = bad_rest.to_string();
+        http_rest_cfg.tls_profile = TlsProfile::Strict;
+        assert_eq!(
+            http_rest_cfg.effective_rest_endpoint(),
+            "http://127.0.0.1:8080"
+        );
+        let err = match BigQueryClient::new(http_rest_cfg) {
+            Ok(_) => panic!("strict profile must reject cleartext rest_endpoint {bad_rest:?}"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, BigQueryError::InvalidArgument(ref msg) if msg.contains("strict")),
+            "unexpected error for rest_endpoint {bad_rest:?}: {err:?}"
+        );
+    }
 
-    let mut http_storage_cfg = BigQueryClientConfig::new("p1");
-    http_storage_cfg.rest_endpoint = "https://bigquery.googleapis.com".to_string();
-    http_storage_cfg.storage_endpoint = "http://127.0.0.1:9090".to_string();
-    http_storage_cfg.tls_profile = TlsProfile::Strict;
-    let err = match BigQueryClient::new(http_storage_cfg) {
-        Ok(_) => panic!("strict profile must reject http:// storage_endpoint"),
-        Err(err) => err,
-    };
-    assert!(
-        matches!(err, BigQueryError::InvalidArgument(ref msg) if msg.contains("strict")),
-        "unexpected error: {err:?}"
+    for bad_storage in [
+        "http://127.0.0.1:9090",
+        "HTTP://127.0.0.1:9090",
+        "  http://127.0.0.1:9090 ",
+        "127.0.0.1:9090",
+    ] {
+        let mut http_storage_cfg = BigQueryClientConfig::new("p1");
+        http_storage_cfg.rest_endpoint = "https://bigquery.googleapis.com".to_string();
+        http_storage_cfg.storage_endpoint = bad_storage.to_string();
+        http_storage_cfg.tls_profile = TlsProfile::Strict;
+        assert_eq!(
+            http_storage_cfg.effective_storage_endpoint(),
+            "http://127.0.0.1:9090"
+        );
+        let err = match BigQueryClient::new(http_storage_cfg) {
+            Ok(_) => {
+                panic!("strict profile must reject cleartext storage_endpoint {bad_storage:?}")
+            }
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, BigQueryError::InvalidArgument(ref msg) if msg.contains("strict")),
+            "unexpected error for storage_endpoint {bad_storage:?}: {err:?}"
+        );
+    }
+
+    let mut upper_https_cfg = BigQueryClientConfig::new("p1");
+    upper_https_cfg.rest_endpoint = "  HTTPS://bigquery.googleapis.com/ ".to_string();
+    upper_https_cfg.storage_endpoint = "HTTPS://bigquerystorage.googleapis.com:443".to_string();
+    upper_https_cfg.tls_profile = TlsProfile::Strict;
+    assert_eq!(
+        upper_https_cfg.effective_rest_endpoint(),
+        "https://bigquery.googleapis.com"
+    );
+    assert_eq!(
+        upper_https_cfg.effective_storage_endpoint(),
+        "https://bigquerystorage.googleapis.com:443"
+    );
+    let upper_client = BigQueryClient::new(upper_https_cfg).expect("uppercase HTTPS client");
+    assert_eq!(
+        upper_client.rest_endpoint(),
+        "https://bigquery.googleapis.com"
+    );
+    assert_eq!(
+        upper_client.storage_endpoint(),
+        "https://bigquerystorage.googleapis.com:443"
     );
 
     let mut invalid_pem_strict_cfg = BigQueryClientConfig::new("p1");

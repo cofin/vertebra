@@ -47,6 +47,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "MAP",
+    "STRUCT",
     "TIMESTAMP_NTZ",
     "TINYINT",
     "VARIANT",
@@ -134,6 +135,22 @@ class MAP(UserDefinedType[dict[Any, Any]]):
     @property
     def python_type(self) -> type[dict[Any, Any]]:
         """Return dict as the Python representation for MAP."""
+        return dict
+
+
+class STRUCT(UserDefinedType[dict[str, Any]]):
+    """Databricks SQL STRUCT<field_name: field_type, ...> column type."""
+
+    __visit_name__ = "STRUCT"
+    cache_ok: bool | None = True
+
+    def __init__(self, fields: Sequence[tuple[str, Any]] = ()) -> None:
+        """Initialize STRUCT with ordered ``(name, type)`` field pairs."""
+        self.fields = tuple((str(name), sqltypes.to_instance(field_type)) for name, field_type in fields)
+
+    @property
+    def python_type(self) -> type[dict[str, Any]]:
+        """Return dict as the Python representation for STRUCT."""
         return dict
 
 
@@ -468,6 +485,16 @@ class DatabricksTypeCompiler(GenericTypeCompiler):
     def visit_MAP(self, type_: MAP, **kw: Any) -> str:
         """Compile MAP<key_type, value_type>."""
         return f"MAP<{self.process(type_.key_type, **kw)}, {self.process(type_.value_type, **kw)}>"
+
+    def visit_STRUCT(self, type_: STRUCT, **kw: Any) -> str:
+        """Compile STRUCT<field_name: field_type, ...>."""
+        rendered: list[str] = []
+        for field_name, field_type in getattr(type_, "fields", ()):
+            quoted_name = self.dialect.identifier_preparer.quote(str(field_name))
+            rendered.append(f"{quoted_name}: {self.process(field_type, **kw)}")
+        return f"STRUCT<{', '.join(rendered)}>"
+
+    visit_struct = visit_STRUCT
 
 
 class DatabricksCompiler(SQLCompiler):
@@ -1505,23 +1532,36 @@ def _format_databricks_info_schema_table(catalog: str | None, view_name: str) ->
 
 
 def _split_top_level_databricks(expr: str) -> list[str]:
+    """Split a Databricks complex-type expression on top-level commas outside brackets and backticks."""
     parts: list[str] = []
     buf: list[str] = []
     depth = 0
-    for ch in expr:
-        if ch in {"(", "<"}:
+    in_quotes = False
+    index = 0
+    length = len(expr)
+    while index < length:
+        ch = expr[index]
+        if ch == "`":
+            buf.append(ch)
+            if in_quotes and index + 1 < length and expr[index + 1] == "`":
+                buf.append("`")
+                index += 2
+                continue
+            in_quotes = not in_quotes
+        elif not in_quotes and ch in {"(", "<"}:
             depth += 1
             buf.append(ch)
-        elif ch in {")", ">"}:
+        elif not in_quotes and ch in {")", ">"}:
             depth = max(0, depth - 1)
             buf.append(ch)
-        elif ch == "," and depth == 0:
+        elif not in_quotes and ch == "," and depth == 0:
             token = "".join(buf).strip()
             if token:
                 parts.append(token)
             buf.clear()
         else:
             buf.append(ch)
+        index += 1
     trailing = "".join(buf).strip()
     if trailing:
         parts.append(trailing)
@@ -1536,6 +1576,50 @@ def _parse_optional_int(value: Any) -> int | None:
     text_val = str(value).strip()
     if text_val.lstrip("+-").isdigit():
         return int(text_val)
+    return None
+
+
+def _split_struct_field(expr: str) -> tuple[str, str] | None:
+    """Split a Databricks ``STRUCT`` field definition into ``(field_name, raw_type)``."""
+    cleaned = expr.strip()
+    if not cleaned:
+        return None
+    length = len(cleaned)
+    if cleaned[0] == "`":
+        index = 1
+        name_chars: list[str] = []
+        closed = False
+        while index < length:
+            ch = cleaned[index]
+            if ch == "`":
+                if index + 1 < length and cleaned[index + 1] == "`":
+                    name_chars.append("`")
+                    index += 2
+                    continue
+                closed = True
+                index += 1
+                break
+            name_chars.append(ch)
+            index += 1
+        if not closed:
+            return None
+        field_name = "".join(name_chars)
+        remainder = cleaned[index:].strip()
+        if not field_name or not remainder:
+            return None
+        if remainder.startswith(":"):
+            raw_type = remainder[1:].strip()
+            return (field_name, raw_type) if raw_type else None
+        return field_name, remainder
+    colon_idx = cleaned.find(":")
+    if colon_idx != -1:
+        before_colon = cleaned[:colon_idx].strip()
+        after_colon = cleaned[colon_idx + 1 :].strip()
+        if before_colon and not any(ch.isspace() for ch in before_colon):
+            return (before_colon, after_colon) if after_colon else None
+    tokens = cleaned.split(None, 1)
+    if len(tokens) == 2:
+        return tokens[0].strip(), tokens[1].strip()
     return None
 
 
@@ -1560,10 +1644,23 @@ def _resolve_databricks_type(
                 _resolve_databricks_type(ischema_names, map_parts[1]),
             )
         return MAP(sqltypes.NullType(), sqltypes.NullType())
+    if upper.startswith("STRUCT<") and dtype.endswith(">"):
+        inner = dtype[7:-1].strip()
+        if not inner:
+            return STRUCT(())
+        fields: list[tuple[str, TypeEngine[Any]]] = []
+        for item in _split_top_level_databricks(inner):
+            parsed_field = _split_struct_field(item)
+            if parsed_field is not None:
+                field_name, field_type = parsed_field
+                fields.append((field_name, _resolve_databricks_type(ischema_names, field_type)))
+        return STRUCT(fields)
     if upper == "ARRAY":
         return sqltypes.ARRAY(sqltypes.NullType())
     if upper == "MAP":
         return MAP(sqltypes.NullType(), sqltypes.NullType())
+    if upper == "STRUCT":
+        return STRUCT(())
 
     base = dtype.split("(", 1)[0].split("<", 1)[0].strip().upper()
     args_str = dtype.split("(", 1)[1][:-1].strip() if "(" in dtype and dtype.endswith(")") else ""

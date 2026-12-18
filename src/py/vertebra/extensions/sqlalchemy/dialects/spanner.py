@@ -2,8 +2,10 @@
 
 import datetime
 import re
+import threading
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from typing import Any, Literal, NoReturn, cast
+from weakref import WeakKeyDictionary, WeakSet
 
 from sqlalchemy import exc, text
 from sqlalchemy.dialects.postgresql.base import PGDialect
@@ -277,6 +279,10 @@ class _SpannerArray(sqltypes.ARRAY[Any]):
 class _SpannerJSONIndexType(sqltypes.JSON.JSONIndexType):
     __visit_name__ = "json_index"
 
+    def literal_processor(self, dialect: Dialect) -> Any:
+        _ = dialect
+        return _format_json_path
+
     def string_literal_processor(self, dialect: Dialect) -> Any:
         _ = dialect
         return _quote_spanner_string_literal
@@ -285,9 +291,17 @@ class _SpannerJSONIndexType(sqltypes.JSON.JSONIndexType):
 class _SpannerJSONIntIndexType(sqltypes.JSON.JSONIntIndexType):
     __visit_name__ = "json_int_index"
 
+    def literal_processor(self, dialect: Dialect) -> Any:
+        _ = dialect
+        return _format_json_path
+
 
 class _SpannerJSONStrIndexType(sqltypes.JSON.JSONStrIndexType):
     __visit_name__ = "json_str_index"
+
+    def literal_processor(self, dialect: Dialect) -> Any:
+        _ = dialect
+        return _format_json_path
 
     def string_literal_processor(self, dialect: Dialect) -> Any:
         _ = dialect
@@ -801,8 +815,8 @@ class SpannerSQLCompiler(compiler.SQLCompiler):
 
         left_sql = self.process(binary.left, **kw)
         right = binary.right
-        if isinstance(right, BindParameter) and right.value is not None:
-            path_sql = _format_json_path(right.value)
+        if isinstance(right, BindParameter):
+            path_sql = self.process(right, **{**kw, "literal_execute": True})
         else:
             path_sql = self.process(right, **kw)
         fn_name = "JSON_QUERY" if is_json_result else "JSON_VALUE"
@@ -1051,13 +1065,65 @@ class SpannerExecutionContext(DefaultExecutionContext):
     """Execution context for Cloud Spanner GoogleSQL dialects."""
 
     _saved_conn_options: list[tuple[Any, str, Any]]
+    _restore_autocommit: bool
+    _restore_autocommit_conn: Any
+    _tx_was_open_before_cursor: bool
+
+    def _restore_ddl_autocommit(self) -> None:
+        if getattr(self, "_restore_autocommit", False):
+            raw_conn = getattr(self, "_restore_autocommit_conn", None)
+            self._restore_autocommit = False
+            self._restore_autocommit_conn = None
+            if raw_conn is not None:
+                raw_conn.autocommit = False
 
     def create_cursor(self) -> Any:
-        """Create a DBAPI cursor and apply configured dialect arraysize when present."""
-        cursor = super().create_cursor()
+        """Create a DBAPI cursor, temporarily enabling autocommit for DDL outside active transactions."""
+        self._restore_autocommit = False
+        self._restore_autocommit_conn = None
+        self._tx_was_open_before_cursor = False
+        dbapi_conn = getattr(self, "_dbapi_connection", None)
+        raw_conn = getattr(dbapi_conn, "dbapi_connection", dbapi_conn)
+        if getattr(self, "isddl", False):
+            if raw_conn is not None and not getattr(raw_conn, "autocommit", True):
+                tx_conn = getattr(raw_conn, "_connection", raw_conn)
+                tx_open_fn = getattr(tx_conn, "_transaction_open", None)
+                if callable(tx_open_fn) and tx_open_fn():
+                    is_ro_fn = getattr(self.dialect, "_is_readonly_tx", None)
+                    if callable(is_ro_fn) and is_ro_fn(raw_conn):
+                        raw_conn.rollback()
+                        clear_ro_fn = getattr(self.dialect, "_clear_readonly_tx", None)
+                        if callable(clear_ro_fn):
+                            clear_ro_fn(raw_conn)
+                    else:
+                        msg = (
+                            "Cloud Spanner does not allow DDL inside an active transaction; "
+                            "commit or roll back first, or run DDL with isolation_level='AUTOCOMMIT'."
+                        )
+                        raise exc.InvalidRequestError(msg)
+                raw_conn.autocommit = True
+                self._restore_autocommit = True
+                self._restore_autocommit_conn = raw_conn
+                try:
+                    cursor = super().create_cursor()
+                except BaseException:
+                    self._restore_ddl_autocommit()
+                    raise
+            else:
+                cursor = super().create_cursor()
+        else:
+            if raw_conn is not None and not getattr(raw_conn, "autocommit", True):
+                tx_conn = getattr(raw_conn, "_connection", raw_conn)
+                tx_open_fn = getattr(tx_conn, "_transaction_open", None)
+                self._tx_was_open_before_cursor = bool(callable(tx_open_fn) and tx_open_fn())
+            cursor = super().create_cursor()
         arraysize = getattr(self.dialect, "arraysize", None)
         if arraysize:
-            cursor.arraysize = arraysize
+            try:
+                cursor.arraysize = arraysize
+            except BaseException:
+                self._restore_ddl_autocommit()
+                raise
         return cursor
 
     def get_insert_default(self, column: Column[Any]) -> Any:
@@ -1067,28 +1133,32 @@ class SpannerExecutionContext(DefaultExecutionContext):
 
     def pre_exec(self) -> None:
         """Run pre-execution setup and forward supported Spanner execution options."""
-        super_pre_exec: Callable[[], None] = super().pre_exec
-        super_pre_exec()
-        self._saved_conn_options = []
-        if not self.execution_options:
-            return
-        dbapi_conn = getattr(self, "_dbapi_connection", None)
-        raw_conn = getattr(dbapi_conn, "driver_connection", dbapi_conn)
-        if raw_conn is not None:
-            for opt_name in ("read_only", "staleness", "request_priority", "transaction_tag"):
-                value = self.execution_options.get(opt_name)
-                if value is not None and hasattr(raw_conn, opt_name):
-                    self._saved_conn_options.append((raw_conn, opt_name, getattr(raw_conn, opt_name, _UNSET)))
-                    setattr(raw_conn, opt_name, value)
-        cursor = getattr(self, "cursor", None)
-        if cursor is not None:
-            for opt_name in ("request_tag", "timeout"):
-                value = self.execution_options.get(opt_name)
-                if value is not None and hasattr(cursor, opt_name):
-                    setattr(cursor, opt_name, value)
+        try:
+            super_pre_exec: Callable[[], None] = super().pre_exec
+            super_pre_exec()
+            self._saved_conn_options = []
+            if not self.execution_options:
+                return
+            dbapi_conn = getattr(self, "_dbapi_connection", None)
+            raw_conn = getattr(dbapi_conn, "driver_connection", dbapi_conn)
+            if raw_conn is not None:
+                for opt_name in ("read_only", "staleness", "request_priority", "transaction_tag"):
+                    value = self.execution_options.get(opt_name)
+                    if value is not None and hasattr(raw_conn, opt_name):
+                        self._saved_conn_options.append((raw_conn, opt_name, getattr(raw_conn, opt_name, _UNSET)))
+                        setattr(raw_conn, opt_name, value)
+            cursor = getattr(self, "cursor", None)
+            if cursor is not None:
+                for opt_name in ("request_tag", "timeout"):
+                    value = self.execution_options.get(opt_name)
+                    if value is not None and hasattr(cursor, opt_name):
+                        setattr(cursor, opt_name, value)
+        except BaseException:
+            self._restore_ddl_autocommit()
+            raise
 
     def post_exec(self) -> None:
-        """Restore connection-level Spanner execution options modified during pre_exec."""
+        """Restore connection-level Spanner execution options and DDL autocommit state."""
         try:
             super_post_exec: Callable[[], None] = super().post_exec
             super_post_exec()
@@ -1102,6 +1172,7 @@ class SpannerExecutionContext(DefaultExecutionContext):
                     else:
                         setattr(raw_conn, opt_name, previous)
                 self._saved_conn_options = []
+            self._restore_ddl_autocommit()
 
     def fire_sequence(self, seq: Any, type_: TypeEngine[Any]) -> Any:
         """Execute SELECT GET_NEXT_SEQUENCE_VALUE(SEQUENCE ...) to obtain the next sequence value."""
@@ -1219,6 +1290,9 @@ class _SpannerDialectMixin(_SpannerCommonDisconnectMixin):
 
     _json_serializer: Any
     _json_deserializer: Any
+    _isolation_levels: WeakKeyDictionary[Any, IsolationLevel]
+    _readonly_tx_conns: WeakSet[Any]
+    _isolation_lock: threading.Lock
 
     def __init__(
         self,
@@ -1228,42 +1302,120 @@ class _SpannerDialectMixin(_SpannerCommonDisconnectMixin):
     ) -> None:
         """Initialize the Cloud Spanner dialect while preserving optional JSON serializer hooks."""
         super().__init__(**kwargs)
-        dialect_self = cast("Any", self)
-        type_compiler_cls = self.type_compiler_cls
-        if not isinstance(getattr(dialect_self, "type_compiler_instance", None), type_compiler_cls):
-            compiler_instance = type_compiler_cls(dialect_self)
-            dialect_self.type_compiler_instance = compiler_instance
-            dialect_self.type_compiler = compiler_instance
+        self._isolation_levels = WeakKeyDictionary()
+        self._readonly_tx_conns = WeakSet()
+        self._isolation_lock = threading.Lock()
         if json_serializer is not None:
             self._json_serializer = json_serializer
         if json_deserializer is not None:
             self._json_deserializer = json_deserializer
 
+    @staticmethod
+    def _is_readonly_statement(statement: str, context: Any) -> bool:
+        if context is None or getattr(context, "isddl", False):
+            return False
+        if (
+            getattr(context, "isinsert", False)
+            or getattr(context, "isupdate", False)
+            or getattr(context, "isdelete", False)
+        ):
+            return False
+        return statement.lstrip().upper().startswith("SELECT")
+
+    def _begin_statement_tx_tracking(self, statement: str, context: Any) -> tuple[Any, bool, bool]:
+        if context is None or getattr(context, "isddl", False):
+            return None, False, False
+        dbapi_conn = getattr(context, "_dbapi_connection", None)
+        raw_conn = getattr(dbapi_conn, "dbapi_connection", dbapi_conn)
+        if raw_conn is None or getattr(raw_conn, "autocommit", True):
+            return None, False, False
+        was_open = bool(getattr(context, "_tx_was_open_before_cursor", False))
+        is_ro = self._is_readonly_statement(statement, context)
+        if not is_ro:
+            self._clear_readonly_tx(raw_conn)
+        return raw_conn, was_open, is_ro
+
+    def _finish_statement_tx_tracking(self, raw_conn: Any, *, was_open: bool, is_ro: bool) -> None:
+        if raw_conn is None or not is_ro or was_open:
+            return
+        tx_conn = self._isolation_key(raw_conn)
+        tx_open_fn = getattr(tx_conn, "_transaction_open", None)
+        if callable(tx_open_fn) and tx_open_fn():
+            with self._isolation_lock:
+                try:
+                    self._readonly_tx_conns.add(tx_conn)
+                except TypeError:
+                    return
+
+    def _is_readonly_tx(self, dbapi_connection: Any) -> bool:
+        key = self._isolation_key(dbapi_connection)
+        with self._isolation_lock:
+            try:
+                return key in self._readonly_tx_conns
+            except TypeError:
+                return False
+
+    def _clear_readonly_tx(self, dbapi_connection: Any) -> None:
+        key = self._isolation_key(dbapi_connection)
+        with self._isolation_lock:
+            try:
+                self._readonly_tx_conns.discard(key)
+            except TypeError:
+                return
+
     def do_execute(self, cursor: Any, statement: str, parameters: Any, context: Any = None) -> None:
         """Execute a statement directly through the Vertebra DBAPI cursor."""
-        _ = context
-        cursor.execute(statement, parameters)
+        raw_conn, was_open, is_ro = self._begin_statement_tx_tracking(statement, context)
+        try:
+            cursor.execute(statement, parameters)
+            self._finish_statement_tx_tracking(raw_conn, was_open=was_open, is_ro=is_ro)
+        finally:
+            if context is not None and getattr(context, "_restore_autocommit", False):
+                context._restore_ddl_autocommit()
 
     def do_execute_no_params(self, cursor: Any, statement: str, context: Any = None) -> None:
         """Execute a parameterless statement directly through the Vertebra DBAPI cursor."""
-        _ = context
-        cursor.execute(statement)
+        raw_conn, was_open, is_ro = self._begin_statement_tx_tracking(statement, context)
+        try:
+            cursor.execute(statement)
+            self._finish_statement_tx_tracking(raw_conn, was_open=was_open, is_ro=is_ro)
+        finally:
+            if context is not None and getattr(context, "_restore_autocommit", False):
+                context._restore_ddl_autocommit()
 
     def do_executemany(self, cursor: Any, statement: str, parameters: Any, context: Any = None) -> None:
         """Execute a batch statement directly through the Vertebra DBAPI cursor."""
-        _ = context
+        if context is not None:
+            dbapi_conn = getattr(context, "_dbapi_connection", None)
+            raw_conn = getattr(dbapi_conn, "dbapi_connection", dbapi_conn)
+            if raw_conn is not None:
+                self._clear_readonly_tx(raw_conn)
         cursor.executemany(statement, parameters)
 
     def do_commit(self, dbapi_connection: Any) -> None:
         """Commit via the Vertebra DBAPI connection without spanner_dbapi trace attributes."""
+        self._clear_readonly_tx(dbapi_connection)
         dbapi_connection.commit()
 
     def do_rollback(self, dbapi_connection: Any) -> None:
         """Roll back via the Vertebra DBAPI connection without spanner_dbapi unwrapping."""
+        self._clear_readonly_tx(dbapi_connection)
         dbapi_connection.rollback()
 
     def do_close(self, dbapi_connection: Any) -> None:
         """Close the Vertebra DBAPI connection cleanly."""
+        self._clear_readonly_tx(dbapi_connection)
+        self._clear_isolation_level(dbapi_connection)
+        dbapi_connection.close()
+
+    def do_terminate(self, dbapi_connection: Any) -> None:
+        """Clear recorded isolation state and terminate the DBAPI connection."""
+        self._clear_readonly_tx(dbapi_connection)
+        self._clear_isolation_level(dbapi_connection)
+        super_terminate: Callable[[Any], None] | None = getattr(super(), "do_terminate", None)
+        if callable(super_terminate):
+            super_terminate(dbapi_connection)
+            return
         dbapi_connection.close()
 
     def do_ping(self, dbapi_connection: Any) -> Literal[True]:
@@ -1288,6 +1440,9 @@ class _SpannerDialectMixin(_SpannerCommonDisconnectMixin):
         """Return the active Cloud Spanner isolation level without spanner_dbapi proxies."""
         if getattr(dbapi_connection, "autocommit", False):
             return "AUTOCOMMIT"
+        recorded = self._get_recorded_isolation_level(dbapi_connection)
+        if recorded is not None:
+            return recorded
         level = getattr(dbapi_connection, "isolation_level", None)
         return cast("IsolationLevel", str(level).upper()) if level else "SERIALIZABLE"
 
@@ -1296,11 +1451,53 @@ class _SpannerDialectMixin(_SpannerCommonDisconnectMixin):
         normalized = level.upper()
         if normalized == "AUTOCOMMIT":
             dbapi_connection.autocommit = True
+            self._clear_isolation_level(dbapi_connection)
+            if hasattr(dbapi_connection, "isolation_level"):
+                try:
+                    dbapi_connection.isolation_level = None
+                except (AttributeError, TypeError):
+                    return
             return
         if normalized not in _SPANNER_ISOLATION_LEVELS:
             msg = f"Invalid Cloud Spanner isolation level: {level!r}"
             raise exc.ArgumentError(msg)
         dbapi_connection.autocommit = False
+        self._record_isolation_level(dbapi_connection, cast("IsolationLevel", normalized))
+
+    def _isolation_key(self, dbapi_connection: Any) -> Any:
+        return getattr(dbapi_connection, "_connection", dbapi_connection)
+
+    def _record_isolation_level(self, dbapi_connection: Any, level: IsolationLevel) -> None:
+        if hasattr(dbapi_connection, "isolation_level"):
+            try:
+                dbapi_connection.isolation_level = level
+                self._clear_isolation_level(dbapi_connection)
+            except (AttributeError, TypeError):
+                pass
+            else:
+                return
+        key = self._isolation_key(dbapi_connection)
+        with self._isolation_lock:
+            try:
+                self._isolation_levels[key] = level
+            except TypeError:
+                return
+
+    def _get_recorded_isolation_level(self, dbapi_connection: Any) -> IsolationLevel | None:
+        key = self._isolation_key(dbapi_connection)
+        with self._isolation_lock:
+            try:
+                return self._isolation_levels.get(key)
+            except TypeError:
+                return None
+
+    def _clear_isolation_level(self, dbapi_connection: Any) -> None:
+        key = self._isolation_key(dbapi_connection)
+        with self._isolation_lock:
+            try:
+                self._isolation_levels.pop(key, None)
+            except TypeError:
+                return
 
     @reflection.cache
     def get_schema_names(self, connection: Connection, **kw: Any) -> list[str]:

@@ -22,9 +22,9 @@ use vertebra_db::{
 
 use crate::codecs::{SybaseCellValue, SybaseQueryResult};
 use crate::config::SybaseClientConfig;
-use crate::errors::SybaseError;
+use crate::errors::{SybaseError, is_untyped_dynamic_param_error};
 use crate::exec::validate_savepoint_name;
-use crate::params::{SybaseParam, rewrite_sybase_placeholders};
+use crate::params::{SybaseParam, requires_language_params, rewrite_sybase_placeholders};
 use crate::session::SybaseSession;
 use crate::transport::SybaseCancelState;
 
@@ -779,9 +779,17 @@ async fn execute_session_statement(
     if params.is_empty() {
         return sess.execute_language(sql).await;
     }
+    if requires_language_params(sql) {
+        return sess.execute_language_params(sql, params).await;
+    }
     let seq = NEXT_BROKER_STMT_ID.fetch_add(1, Ordering::Relaxed);
     let stmt_id = format!("vtb_b{seq}");
-    sess.prepare_dynamic(&stmt_id, sql).await?;
+    if let Err(err) = sess.prepare_dynamic(&stmt_id, sql).await {
+        if is_untyped_dynamic_param_error(&err) && !sess.is_broken() {
+            return sess.execute_language_params(sql, params).await;
+        }
+        return Err(err);
+    }
     let res = sess.execute_dynamic(&stmt_id, params).await;
     if !sess.is_broken() {
         let _ = sess.dealloc_dynamic(&stmt_id).await;

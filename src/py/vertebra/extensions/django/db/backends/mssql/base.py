@@ -78,7 +78,7 @@ class MSSQLCursorWrapper(_FormatCursorWrapper):
     __slots__ = ()
 
     def execute(self, query: str, args: Any = None) -> Any:
-        """Execute a SQL statement with ``%s`` translated to ``?`` when parameters are provided."""
+        """Execute a SQL statement, translating ``%s`` to ``?`` and ``%%`` to ``%`` when parameterized."""
         if args is None:
             return self.cursor.execute(query)
         return self.cursor.execute(_format_to_qmark_mssql(query), args)
@@ -112,11 +112,12 @@ class MSSQLCreation(BaseDatabaseCreation):
         return test_database_name
 
     def _destroy_test_db(self, test_database_name: str, verbosity: int) -> None:
-        """Drop the test database using T-SQL ``DROP DATABASE [name]``."""
+        """Drop the test database after closing active sessions with ``SINGLE_USER`` rollback."""
         _ = verbosity
         creation: Any = self
         quoted = self.connection.ops.quote_name(test_database_name)
         with creation._nodb_cursor() as cursor:
+            cursor.execute(f"ALTER DATABASE {quoted} SET SINGLE_USER WITH ROLLBACK IMMEDIATE")
             cursor.execute(f"DROP DATABASE {quoted}")
 
 
@@ -126,16 +127,32 @@ class MSSQLFeatures(BaseDatabaseFeatures):
     uses_savepoints: bool = True
     can_release_savepoints: bool = False
     can_rollback_ddl: bool = True
+    minimum_database_version: tuple[int, ...] | None = (16,)
     supports_sequence_reset: bool = False
     can_return_columns_from_insert: bool = True
     can_return_rows_from_bulk_insert: bool = False
-    has_native_uuid_field: bool = False
+    has_native_uuid_field: bool = True
     has_select_for_update: bool = False
     max_query_params: int | None = 2100
     requires_literal_defaults: bool = True
     supports_ignore_conflicts: bool = False
     supports_over_clause: bool = True
     supports_paramstyle_pyformat: bool = False
+    supports_nullable_unique_constraints: bool = False
+    supports_partially_nullable_unique_constraints: bool = False
+    supports_order_by_nulls_modifier: bool = False
+    supports_functions_in_partial_indexes: bool = False
+    supports_expression_indexes: bool = False
+    supports_comparing_boolean_expr: bool = False
+    supports_json_field_contains: bool = False
+    supports_json_negative_indexing: bool = False
+    supports_tuple_lookups: bool = False
+    supports_tuple_comparison_against_subquery: bool = False
+
+    @cached_property
+    def supports_boolean_expr_in_select_clause(self) -> bool:
+        """SQL Server requires CASE expressions instead of bare boolean predicates in SELECT clauses."""
+        return False
 
     @cached_property
     def supports_transactions(self) -> bool:
@@ -210,7 +227,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
         "istartswith": r"LIKE UPPER(%s) ESCAPE '\'",
         "iendswith": r"LIKE UPPER(%s) ESCAPE '\'",
     }
-    pattern_esc: str = r"REPLACE(REPLACE(REPLACE({}, '\', '\\'), '%%', '\%%'), '_', '\_')"
+    pattern_esc: str = r"REPLACE(REPLACE(REPLACE(REPLACE({}, '\', '\\'), '%%', '\%%'), '_', '\_'), '[', '\[')"
     pattern_ops: dict[str, str] = {
         "contains": r"LIKE '%%' + {} + '%%' ESCAPE '\'",
         "icontains": r"LIKE '%%' + UPPER({}) + '%%' ESCAPE '\'",
@@ -263,9 +280,9 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
         return {"config": cfg}
 
     def get_new_connection(self, conn_params: "Mapping[str, Any]") -> SyncDBAPIConnection:
-        """Open a native ``SyncDBAPIConnection`` using ``MSSQLConfig``."""
+        """Open an isolated native ``SyncDBAPIConnection`` using ``MSSQLConfig`` and its configured broker."""
         cfg = conn_params["config"]
-        conn = SyncDBAPIConnection(cfg)
+        conn = SyncDBAPIConnection(cfg, share_pool=False, broker=cfg.broker)
         conn.autocommit = True
         return conn
 

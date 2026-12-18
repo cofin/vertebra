@@ -8,6 +8,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Final, Protocol, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+import msgspec
+
 from tools.benchmarks.apps._data_backend import (
     AsyncDbItem,
     AsyncDbRating,
@@ -15,6 +17,7 @@ from tools.benchmarks.apps._data_backend import (
     FortuneRow,
     WorldRow,
 )
+from vertebra._vertebra import LeaseBroker
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.broker import (
     AsyncBrokerTransport,
@@ -201,7 +204,7 @@ def parse_item_tags(raw_tags: object) -> list[str]:
     """Normalize a JSONB/JSON text payload or sequence of tags into ``list[str]``."""
     if raw_tags is None:
         return []
-    if isinstance(raw_tags, (bytes, bytearray, memoryview)):
+    if isinstance(raw_tags, (bytes, bytearray, memoryview, msgspec.Raw)):
         raw_tags = bytes(raw_tags).decode("utf-8")
     if isinstance(raw_tags, str):
         stripped = raw_tags.strip()
@@ -300,10 +303,17 @@ def _resolve_broker_source(
     """Resolve worker ``BrokerConfig`` or process-local native broker when ``broker_mode == 'shm_broker'``."""
     if broker_mode.strip().lower() != "shm_broker":
         return None
-    shm_name = os.environ.get("VERTEBRA_BROKER_SHM", "").strip()
-    shm_fd = os.environ.get("VERTEBRA_BROKER_SHM_FD", "").strip()
-    if shm_name and not shm_fd:
-        return _worker_broker_config(shm_name, pool_size=pool_size), None
+    if os.environ.get("VERTEBRA_BROKER_SHM_FD", "").strip():
+        return None, DatabaseRegistry.default_broker(pool_size=max(1, pool_size))
+    legacy_shm = os.environ.get("VERTEBRA_BROKER_SHM", "").strip()
+    if legacy_shm:
+        return _worker_broker_config(legacy_shm, pool_size=pool_size), None
+    named_shm = os.environ.get("VERTEBRA_BROKER_SHM_NAME", "").strip()
+    if named_shm:
+        normalized_named = named_shm if named_shm.startswith("/") else f"/{named_shm}"
+        if LeaseBroker.probe_owner_pid(normalized_named) == os.getpid():
+            return None, DatabaseRegistry.default_broker(pool_size=max(1, pool_size))
+        return _worker_broker_config(normalized_named, pool_size=pool_size), None
     return None, DatabaseRegistry.default_broker(pool_size=max(1, pool_size))
 
 

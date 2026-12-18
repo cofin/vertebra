@@ -1,0 +1,405 @@
+"""Live Docker emulator tests for BigQuery and Spanner SQLAlchemy dialects and Django backends."""
+
+import contextlib
+import os
+import uuid
+from collections.abc import Mapping
+from typing import Any, cast
+
+import django
+import pytest
+from django.apps import apps
+from django.conf import settings
+from pytest_databases.docker.bigquery import BigQueryService
+from pytest_databases.docker.spanner import SpannerService
+from sqlalchemy import (
+    Column,
+    Index,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    create_engine,
+    delete,
+    insert,
+    select,
+    text,
+    update,
+)
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from vertebra.extensions.django.db.backends.bigquery import DatabaseWrapper as BigQueryDatabaseWrapper
+from vertebra.extensions.django.db.backends.spanner import DatabaseWrapper as SpannerDatabaseWrapper
+from vertebra.extensions.sqlalchemy.dialects.bigquery import AsyncBigQueryDialect, SyncBigQueryDialect
+from vertebra.extensions.sqlalchemy.dialects.spanner import AsyncSpannerDialect, SyncSpannerDialect
+from vertebra.typing import MissingDependencyError
+from vertebra.utils.module_loader import ensure_module
+
+if not settings.configured:
+    settings.configure(
+        INSTALLED_APPS=["vertebra.extensions.django"],
+        TASKS={"default": {"BACKEND": "vertebra.extensions.django.tasks.TaskBackend"}},
+    )
+if not apps.ready:
+    django.setup()
+
+_DOCKER_ENV = "VERTEBRA_CONFORMANCE_DOCKER"
+_CONFORMANCE_ENGINES_ENV = "VERTEBRA_CONFORMANCE_ENGINES"
+_LIVE_SPANNER_ENV = "VERTEBRA_LIVE_SPANNER"
+_LIVE_BIGQUERY_ENV = "VERTEBRA_LIVE_BIGQUERY"
+
+
+def _requested_conformance_engines(environ: Mapping[str, str] | None = None) -> frozenset[str]:
+    """Parse normalized engine names from ``VERTEBRA_CONFORMANCE_ENGINES``."""
+    env = os.environ if environ is None else environ
+    raw = env.get(_CONFORMANCE_ENGINES_ENV, "")
+    return frozenset(tok.strip().lower() for tok in raw.split(",") if tok.strip())
+
+
+def _spanner_opted_in(environ: Mapping[str, str] | None = None) -> bool:
+    """Return True when live Spanner emulator tests are explicitly enabled."""
+    env = os.environ if environ is None else environ
+    if env.get(_DOCKER_ENV, "").strip() == "1":
+        return True
+    if env.get(_LIVE_SPANNER_ENV, "").strip() == "1":
+        return True
+    return "spanner" in _requested_conformance_engines(env)
+
+
+def _bigquery_opted_in(environ: Mapping[str, str] | None = None) -> bool:
+    """Return True when live BigQuery emulator tests are explicitly enabled."""
+    env = os.environ if environ is None else environ
+    if env.get(_DOCKER_ENV, "").strip() == "1":
+        return True
+    if env.get(_LIVE_BIGQUERY_ENV, "").strip() == "1":
+        return True
+    return "bigquery" in _requested_conformance_engines(env)
+
+
+def _ensure_native_extension(module_name: str, extra: str, engine: str) -> None:
+    """Require compiled native module, failing under explicit conformance lanes and skipping otherwise."""
+    try:
+        ensure_module(module_name, package=f"vertebra-core[{extra}]", extra=extra)
+    except MissingDependencyError:
+        reason = f"{engine} emulator tests require the {module_name} native module"
+        if os.environ.get(_DOCKER_ENV, "").strip() == "1" or engine in _requested_conformance_engines():
+            pytest.fail(reason, pytrace=False)
+        pytest.skip(reason)
+
+
+@pytest.fixture
+def live_spanner_service(request: pytest.FixtureRequest) -> SpannerService:
+    """Gate Spanner Docker startup behind explicit opt-in flags before requesting ``spanner_service``."""
+    if not _spanner_opted_in():
+        pytest.skip(
+            f"Spanner emulator tests require {_DOCKER_ENV}=1, {_LIVE_SPANNER_ENV}=1, "
+            f"or spanner in {_CONFORMANCE_ENGINES_ENV}"
+        )
+    _ensure_native_extension("vertebra._spanner", "spanner", "spanner")
+    return cast("SpannerService", request.getfixturevalue("spanner_service"))
+
+
+@pytest.fixture
+def live_bigquery_service(request: pytest.FixtureRequest) -> BigQueryService:
+    """Gate BigQuery Docker startup behind explicit opt-in flags before requesting ``bigquery_service``."""
+    if not _bigquery_opted_in():
+        pytest.skip(
+            f"BigQuery emulator tests require {_DOCKER_ENV}=1, {_LIVE_BIGQUERY_ENV}=1, "
+            f"or bigquery in {_CONFORMANCE_ENGINES_ENV}"
+        )
+    _ensure_native_extension("vertebra._bigquery", "bigquery", "bigquery")
+    return cast("BigQueryService", request.getfixturevalue("bigquery_service"))
+
+
+def _spanner_table(table_name: str) -> tuple[MetaData, Table, Index]:
+    metadata = MetaData()
+    items = Table(
+        table_name,
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("name", String(64), nullable=False),
+    )
+    idx = Index(f"idx_{table_name}_name", items.c.name)
+    return metadata, items, idx
+
+
+def _bigquery_table(dataset: str, table_name: str) -> tuple[MetaData, Table]:
+    metadata = MetaData()
+    items = Table(
+        table_name,
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("name", String(64), nullable=False),
+        schema=dataset,
+    )
+    return metadata, items
+
+
+@pytest.mark.driver_engine("spanner")
+def test_spanner_sync_sqlalchemy_emulator_roundtrip(live_spanner_service: SpannerService) -> None:
+    """Verify SyncSpannerDialect DDL, CRUD, isolation levels, and reflection against the Spanner emulator."""
+    table_name = f"vtb_sp_sync_{uuid.uuid4().hex[:10]}"
+    metadata, items, idx = _spanner_table(table_name)
+    dsn = (
+        f"spanner+vtb://{live_spanner_service.project}/"
+        f"{live_spanner_service.instance_name}/{live_spanner_service.database_name}"
+    )
+    engine = create_engine(
+        dsn,
+        connect_args={
+            "endpoint": f"http://{live_spanner_service.endpoint}",
+            "admin_endpoint": f"http://{live_spanner_service.rest_endpoint}",
+        },
+    )
+    try:
+        assert isinstance(engine.dialect, SyncSpannerDialect)
+        metadata.create_all(engine)
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT 1").scalar() == 1
+            dbapi_conn = conn.connection.dbapi_connection
+            assert dbapi_conn is not None
+            engine.dialect.set_isolation_level(dbapi_conn, "REPEATABLE READ")
+            assert engine.dialect.get_isolation_level(dbapi_conn) == "REPEATABLE READ"
+            engine.dialect.set_isolation_level(dbapi_conn, "AUTOCOMMIT")
+            assert engine.dialect.get_isolation_level(dbapi_conn) == "AUTOCOMMIT"
+            engine.dialect.set_isolation_level(dbapi_conn, "SERIALIZABLE")
+            assert engine.dialect.get_isolation_level(dbapi_conn) == "SERIALIZABLE"
+
+            conn.execute(insert(items).values(id=1, name="alpha"))
+            conn.commit()
+            assert conn.execute(select(items.c.id, items.c.name).where(items.c.id == 1)).fetchall() == [(1, "alpha")]
+            conn.execute(update(items).where(items.c.id == 1).values(name="beta"))
+            conn.commit()
+            assert conn.execute(select(items.c.name).where(items.c.id == 1)).scalar_one() == "beta"
+            conn.execute(delete(items).where(items.c.id == 1))
+            conn.commit()
+            assert conn.execute(select(items).where(items.c.id == 1)).fetchall() == []
+
+        inspector = sa_inspect(engine)
+        assert table_name in inspector.get_table_names()
+        col_names = [col["name"] for col in inspector.get_columns(table_name)]
+        assert col_names == ["id", "name"]
+        assert inspector.get_pk_constraint(table_name)["constrained_columns"] == ["id"]
+        idx_names = [entry["name"] for entry in inspector.get_indexes(table_name)]
+        assert idx.name in idx_names
+    finally:
+        try:
+            with contextlib.suppress(Exception):
+                idx.drop(engine, checkfirst=True)
+            with contextlib.suppress(Exception):
+                metadata.drop_all(engine)
+        finally:
+            engine.dispose()
+
+
+@pytest.mark.driver_engine("spanner")
+@pytest.mark.anyio
+async def test_spanner_async_sqlalchemy_emulator_roundtrip(live_spanner_service: SpannerService) -> None:
+    """Verify AsyncSpannerDialect DDL, CRUD, isolation levels, and reflection against the Spanner emulator."""
+    table_name = f"vtb_sp_async_{uuid.uuid4().hex[:10]}"
+    metadata, items, idx = _spanner_table(table_name)
+    dsn = (
+        f"spanner+vtb_async://{live_spanner_service.project}/"
+        f"{live_spanner_service.instance_name}/{live_spanner_service.database_name}"
+    )
+    engine = create_async_engine(
+        dsn,
+        connect_args={
+            "endpoint": f"http://{live_spanner_service.endpoint}",
+            "admin_endpoint": f"http://{live_spanner_service.rest_endpoint}",
+        },
+    )
+    try:
+        assert isinstance(engine.dialect, AsyncSpannerDialect)
+        async with engine.begin() as conn:
+            await conn.run_sync(metadata.create_all)
+        async with engine.connect() as conn:
+            assert (await conn.execute(text("SELECT 1"))).scalar_one() == 1
+
+            def _check_isolation(sync_conn: Any) -> tuple[str, str, str]:
+                dbapi_conn = sync_conn.connection.dbapi_connection
+                assert dbapi_conn is not None
+                engine.dialect.set_isolation_level(dbapi_conn, "REPEATABLE READ")
+                rr = engine.dialect.get_isolation_level(dbapi_conn)
+                engine.dialect.set_isolation_level(dbapi_conn, "AUTOCOMMIT")
+                ac = engine.dialect.get_isolation_level(dbapi_conn)
+                engine.dialect.set_isolation_level(dbapi_conn, "SERIALIZABLE")
+                ser = engine.dialect.get_isolation_level(dbapi_conn)
+                return str(rr), str(ac), str(ser)
+
+            assert await conn.run_sync(_check_isolation) == ("REPEATABLE READ", "AUTOCOMMIT", "SERIALIZABLE")
+
+            await conn.execute(insert(items).values(id=1, name="alpha"))
+            await conn.commit()
+            assert (await conn.execute(select(items.c.id, items.c.name).where(items.c.id == 1))).fetchall() == [
+                (1, "alpha")
+            ]
+            await conn.execute(update(items).where(items.c.id == 1).values(name="beta"))
+            await conn.commit()
+            assert (await conn.execute(select(items.c.name).where(items.c.id == 1))).scalar_one() == "beta"
+            await conn.execute(delete(items).where(items.c.id == 1))
+            await conn.commit()
+            assert (await conn.execute(select(items).where(items.c.id == 1))).fetchall() == []
+
+            def _reflect(sync_conn: Any) -> tuple[list[str], list[str], list[str], list[str | None]]:
+                insp = sa_inspect(sync_conn)
+                return (
+                    insp.get_table_names(),
+                    [col["name"] for col in insp.get_columns(table_name)],
+                    list(insp.get_pk_constraint(table_name)["constrained_columns"]),
+                    [entry["name"] for entry in insp.get_indexes(table_name)],
+                )
+
+            table_names, col_names, pk_cols, idx_names = await conn.run_sync(_reflect)
+            assert table_name in table_names
+            assert col_names == ["id", "name"]
+            assert pk_cols == ["id"]
+            assert idx.name in idx_names
+    finally:
+        try:
+            with contextlib.suppress(Exception):
+                async with engine.begin() as conn:
+                    await conn.run_sync(lambda sync_conn: idx.drop(sync_conn, checkfirst=True))
+            with contextlib.suppress(Exception):
+                async with engine.begin() as conn:
+                    await conn.run_sync(metadata.drop_all)
+        finally:
+            await engine.dispose()
+
+
+@pytest.mark.driver_engine("spanner")
+def test_spanner_django_backend_emulator_roundtrip(live_spanner_service: SpannerService) -> None:
+    """Verify Django Spanner DatabaseWrapper connects via HOST/PORT, executes DDL/DML, and introspects."""
+    table_name = f"vtb_sp_dj_{uuid.uuid4().hex[:10]}"
+    wrapper = SpannerDatabaseWrapper(
+        {
+            "PROJECT": live_spanner_service.project,
+            "INSTANCE": live_spanner_service.instance_name,
+            "NAME": live_spanner_service.database_name,
+            "HOST": live_spanner_service.host,
+            "PORT": live_spanner_service.port,
+            "OPTIONS": {
+                "admin_endpoint": f"http://{live_spanner_service.rest_endpoint}",
+                "share_pool": False,
+            },
+        }
+    )
+    cfg = wrapper.get_connection_params()["config"]
+    assert cfg.endpoint == f"http://{live_spanner_service.endpoint}"
+    wrapper.connect()
+    try:
+        cursor = wrapper.create_cursor()
+        try:
+            cursor.execute("SELECT %s, %s", [7, "ok"])
+            assert cursor.fetchone() == (7, "ok")
+            cursor.execute(
+                f"CREATE TABLE `{table_name}` (id INT64 NOT NULL, name STRING(64) NOT NULL) PRIMARY KEY (id)"
+            )
+            cursor.execute(f"INSERT INTO `{table_name}` (id, name) VALUES (%s, %s)", [1, "alpha"])
+            cursor.execute(f"SELECT id, name FROM `{table_name}` WHERE id = %s", [1])
+            assert cursor.fetchall() == [(1, "alpha")]
+            assert table_name in wrapper.introspection.table_names(cursor)
+            desc = wrapper.introspection.get_table_description(cursor, table_name)
+            assert [field.name for field in desc] == ["id", "name"]
+        finally:
+            try:
+                with contextlib.suppress(Exception):
+                    cursor.execute(f"DROP TABLE `{table_name}`")
+            finally:
+                cursor.close()
+    finally:
+        wrapper.close()
+
+
+@pytest.mark.driver_engine("bigquery")
+def test_bigquery_sync_sqlalchemy_emulator_roundtrip(live_bigquery_service: BigQueryService) -> None:
+    """Verify SyncBigQueryDialect query, parameterized SQL, and DDL/DML against the BigQuery emulator."""
+    table_name = f"vtb_bq_sync_{uuid.uuid4().hex[:10]}"
+    metadata, items = _bigquery_table(live_bigquery_service.dataset, table_name)
+    dsn = f"bigquery+vtb://{live_bigquery_service.project}/{live_bigquery_service.dataset}"
+    engine = create_engine(
+        dsn,
+        connect_args={"rest_endpoint": live_bigquery_service.endpoint, "autocommit": True},
+    )
+    try:
+        assert isinstance(engine.dialect, SyncBigQueryDialect)
+        metadata.create_all(engine, checkfirst=False)
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT 1").scalar() == 1
+            assert conn.execute(text("SELECT :val"), {"val": 42}).scalar_one() == 42
+            conn.execute(insert(items).values(id=1, name="alpha"))
+            assert conn.execute(select(items.c.id, items.c.name).where(items.c.id == 1)).fetchall() == [(1, "alpha")]
+    finally:
+        try:
+            with contextlib.suppress(Exception):
+                metadata.drop_all(engine, checkfirst=False)
+        finally:
+            engine.dispose()
+
+
+@pytest.mark.driver_engine("bigquery")
+@pytest.mark.anyio
+async def test_bigquery_async_sqlalchemy_emulator_roundtrip(live_bigquery_service: BigQueryService) -> None:
+    """Verify AsyncBigQueryDialect query, parameterized SQL, and DDL/DML against the BigQuery emulator."""
+    table_name = f"vtb_bq_async_{uuid.uuid4().hex[:10]}"
+    metadata, items = _bigquery_table(live_bigquery_service.dataset, table_name)
+    dsn = f"bigquery+vtb_async://{live_bigquery_service.project}/{live_bigquery_service.dataset}"
+    engine = create_async_engine(
+        dsn,
+        connect_args={"rest_endpoint": live_bigquery_service.endpoint, "autocommit": True},
+    )
+    try:
+        assert isinstance(engine.dialect, AsyncBigQueryDialect)
+        async with engine.begin() as conn:
+            await conn.run_sync(lambda sync_conn: metadata.create_all(sync_conn, checkfirst=False))
+        async with engine.connect() as conn:
+            assert (await conn.execute(text("SELECT 1"))).scalar_one() == 1
+            assert (await conn.execute(text("SELECT :val"), {"val": 42})).scalar_one() == 42
+            await conn.execute(insert(items).values(id=1, name="alpha"))
+            assert (await conn.execute(select(items.c.id, items.c.name).where(items.c.id == 1))).fetchall() == [
+                (1, "alpha")
+            ]
+    finally:
+        try:
+            with contextlib.suppress(Exception):
+                async with engine.begin() as conn:
+                    await conn.run_sync(lambda sync_conn: metadata.drop_all(sync_conn, checkfirst=False))
+        finally:
+            await engine.dispose()
+
+
+@pytest.mark.driver_engine("bigquery")
+def test_bigquery_django_backend_emulator_roundtrip(live_bigquery_service: BigQueryService) -> None:
+    """Verify Django BigQuery DatabaseWrapper executes SELECT 1, parameterized SQL, and DDL/DML."""
+    table_name = f"`{live_bigquery_service.dataset}`.`vtb_bq_dj_{uuid.uuid4().hex[:10]}`"
+    wrapper = BigQueryDatabaseWrapper(
+        {
+            "PROJECT": live_bigquery_service.project,
+            "NAME": live_bigquery_service.dataset,
+            "OPTIONS": {
+                "rest_endpoint": live_bigquery_service.endpoint,
+                "share_pool": False,
+            },
+        }
+    )
+    wrapper.connect()
+    try:
+        cursor = wrapper.create_cursor()
+        try:
+            cursor.execute("SELECT 1")
+            assert cursor.fetchone() == (1,)
+            cursor.execute("SELECT %s", [42])
+            assert cursor.fetchone() == (42,)
+            cursor.execute(f"CREATE TABLE {table_name} (id INT64 NOT NULL, name STRING NOT NULL)")
+            cursor.execute(f"INSERT INTO {table_name} (id, name) VALUES (%s, %s)", [1, "alpha"])
+            cursor.execute(f"SELECT id, name FROM {table_name} WHERE id = %s", [1])
+            assert cursor.fetchall() == [(1, "alpha")]
+        finally:
+            try:
+                with contextlib.suppress(Exception):
+                    cursor.execute(f"DROP TABLE IF EXISTS {table_name}")
+            finally:
+                cursor.close()
+    finally:
+        wrapper.close()

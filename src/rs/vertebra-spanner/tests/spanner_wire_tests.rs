@@ -2531,10 +2531,17 @@ async fn tls_profile_strict_enforces_tls13_and_rejects_tls12_and_http() {
     drop(compat_12_client);
     task12_compat.await.expect("server task");
 
-    for bad_endpoint in ["http://127.0.0.1:9010", "127.0.0.1:9010"] {
+    for bad_endpoint in [
+        "http://127.0.0.1:9010",
+        "HTTP://127.0.0.1:9010",
+        "  HTTP://127.0.0.1:9010 ",
+        "127.0.0.1:9010",
+    ] {
         let mut http_ep_cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
         http_ep_cfg.endpoint = bad_endpoint.to_string();
         http_ep_cfg.tls_profile = TlsProfile::Strict;
+        assert_eq!(http_ep_cfg.effective_endpoint(), "http://127.0.0.1:9010");
+        assert!(http_ep_cfg.is_cleartext());
         let err = SpannerClient::new(http_ep_cfg)
             .expect_err("strict profile must reject http:// endpoint");
         assert!(
@@ -2543,13 +2550,51 @@ async fn tls_profile_strict_enforces_tls13_and_rejects_tls12_and_http() {
         );
     }
 
-    for bad_admin_ep in ["http://127.0.0.1:9020", "  HTTP://127.0.0.1:9020 "] {
+    let mut upper_https_cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+    upper_https_cfg.endpoint = "  HTTPS://spanner.googleapis.com/ ".to_string();
+    upper_https_cfg.admin_endpoint = Some("  HTTPS://admin.spanner.internal:9443/ ".to_string());
+    upper_https_cfg.tls_profile = TlsProfile::Strict;
+    assert_eq!(
+        upper_https_cfg.effective_endpoint(),
+        "https://spanner.googleapis.com"
+    );
+    assert!(!upper_https_cfg.is_cleartext());
+    let upper_client = SpannerClient::new(upper_https_cfg).expect("uppercase HTTPS client");
+    assert_eq!(
+        upper_client.effective_endpoint(),
+        "https://spanner.googleapis.com"
+    );
+    assert_eq!(
+        upper_client
+            .effective_admin_endpoint()
+            .expect("canonical admin endpoint"),
+        "https://admin.spanner.internal:9443"
+    );
+
+    let mut upper_http_admin_cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
+    upper_http_admin_cfg.endpoint = "http://127.0.0.1:9010".to_string();
+    upper_http_admin_cfg.admin_endpoint = Some("  HTTP://127.0.0.1:9020/ ".to_string());
+    assert_eq!(
+        SpannerClient::new(upper_http_admin_cfg)
+            .expect("compatible uppercase HTTP admin client")
+            .effective_admin_endpoint()
+            .expect("canonical HTTP admin endpoint"),
+        "http://127.0.0.1:9020"
+    );
+
+    for bad_admin_ep in [
+        "http://127.0.0.1:9020",
+        "  HTTP://127.0.0.1:9020 ",
+        "127.0.0.1:9020",
+        "  admin.internal:9020/ ",
+        "ftp://127.0.0.1:9020",
+    ] {
         let mut http_admin_cfg = SpannerClientConfig::new("projects/p/instances/i/databases/d");
         http_admin_cfg.endpoint = "https://omni.internal:15000".to_string();
         http_admin_cfg.admin_endpoint = Some(bad_admin_ep.to_string());
         http_admin_cfg.tls_profile = TlsProfile::Strict;
         let err = SpannerClient::new(http_admin_cfg)
-            .expect_err("strict profile must reject http:// admin_endpoint");
+            .expect_err("strict profile must reject non-https:// admin_endpoint");
         assert!(
             matches!(err, SpannerError::InvalidArgument(ref msg) if msg.contains("strict")),
             "unexpected error for admin_endpoint {bad_admin_ep:?}: {err:?}"

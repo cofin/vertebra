@@ -14,6 +14,9 @@ generated:
   at: "2026-11-04T04:33:00Z"
 verified:
   - by: agent:bb-executor
+    at: "2026-12-18T03:00:00Z"
+    commit: b2578e2d5
+  - by: agent:bb-executor
     at: "2026-12-16T00:19:00Z"
     commit: 00e80cd8
   - by: agent:flow-executor
@@ -167,6 +170,9 @@ sources:
   - id: src-tests-unit-tools-test-external-submissions-py
     resource: repo:src/py/tests/unit/tools/test_external_benchmark_submissions.py
     title: "Offline contract tests for external benchmark submission packages"
+  - id: src-tests-integration-db-test-postgres-benchmarks-py
+    resource: repo:src/py/tests/integration/db/test_postgres_benchmarks.py
+    title: "Live PostgreSQL comparative driver and pg-ablation integration tests"
 ---
 
 # Benchmark Suite & Free-Threaded Python 3.14t/3.15t
@@ -345,17 +351,18 @@ Self-contained external benchmark suites live under `tools/benchmarks/external/`
 - **The Benchmarker v2 (`tools/benchmarks/external/the_benchmarker/python/vertebra/`)**[^ext-benchmarker]: Ships `config.yaml` (`specs: v2`, `reviewers: [cofin]`, `vtb run server:app --host 0.0.0.0 --port 3000 --workers $(nproc) --no-banner` with `VERTEBRA_ACCESS_LOG=0`), `pyproject.toml`, and `server.py` implementing all six `.spec/v2` routes.
 - **Local Archived TFB Reference Suite (`tools/benchmarks/external/techempower/frameworks/Python/vertebra/`)**[^ext-techempower]: Ships `benchmark_config.json`, standalone `app.py`, and three Dockerfiles (`vertebra.dockerfile` with native `vertebra-postgres` + SHM `LeaseBroker`, `vertebra-ft.dockerfile` for free-threaded `3.14t`/`3.15t`, and `vertebra-sqlspec.dockerfile` for `SQLSpec` + `vertebra-postgres`), each enabling `VERTEBRA_SERVER_HEADER=vertebra`, `VERTEBRA_H1_PIPELINE_FLUSH=1`, and `ARG INSTALL_SOURCE=pypi|source`.
 
-### Unverified paths
+### Live container verification and remaining external checks
 
-Offline tests cover these entries. The following have not been run:
+Local source Docker builds (`INSTALL_SOURCE=source`) and live request smoke tests against PostgreSQL 17 pass for all three HttpArena images (`vertebra`, `vertebra-asgi`, `vertebra-grpc`), The Benchmarker v2 app (`server.py` and `config.yaml`), and all three TechEmpower images (`vertebra.dockerfile`, `vertebra-ft.dockerfile` with Python 3.14t free-threaded `sys._is_gil_enabled() is False`, and `vertebra-sqlspec.dockerfile`). On high-core-count hosts, `vertebra-ft.dockerfile` with `--threads $(nproc)` requires an elevated container file-descriptor limit (such as `--ulimit nofile=65536:65536`, matching TFB container settings) so per-thread event loops do not exhaust Docker's default 1,024-FD ceiling.
 
-- `docker build` for the HttpArena, The Benchmarker, and TechEmpower Dockerfiles.
-- `tfb --mode verify` and the upstream `rake config` and `.Makefile test` checks inside the upstream repositories.
-- `AsyncpgWorldDriver`, `PsycopgAsyncWorldDriver`, and the SQLSpec `ProxyAsyncConfig` drivers against a live PostgreSQL server. Unit tests use fake pools.
-- `make bench-pg-ablation` end to end.
-- The HttpArena `vertebra` entry calls `WebSocket.receive()`, which ships in the release after `0.12.0`.
+`AsyncpgWorldDriver`, `PsycopgAsyncWorldDriver`, `SQLSpecWorldDriver` (direct and `ProxyAsyncConfig` over SHM broker), and `AdvancedAlchemyWorldDriver` (`vertebra`, `asyncpg`, `psycopg`) pass live against PostgreSQL 17 [^src-tests-integration-db-test-postgres-benchmarks-py], and all 14 `pg-ablation` targets pass end-to-end across `http_arena_db` (`/json`, `/async-db`, `/fortunes`) with zero errors.
 
-Provenance sources: [^src-makefile], [^src-pyproject-toml], [^src-tools-benchmarks-cli-py], [^src-tools-benchmarks-drivers-py], [^src-tools-benchmarks-fixtures-py], [^src-tools-benchmarks-runner-py], [^src-tools-benchmarks-postgres-py], [^src-tools-benchmarks-scenarios-py], [^src-tools-benchmarks-targets-py], [^src-tools-benchmarks-store-py], [^src-tools-benchmarks-adapters-base-py], [^src-tools-benchmarks-adapters-sql-py], [^src-tools-benchmarks-adapters-cache-py], [^src-tools-benchmarks-adapters-storage-py], [^src-tools-benchmarks-data-backend-py], [^src-tools-pgo-init-py], [^src-benchmark-yml], [^src-tests-unit-tools-test-e2e-benchmarks-py], [^src-vertebra-core-cargo-toml], [^src-vertebra-http-cargo-toml], [^src-vertebra-postgres-cargo-toml], [^src-postgres-native-bench-rs].
+The following checks remain external to this repository:
+
+- `tfb --mode verify`, upstream HttpArena CI, and upstream The Benchmarker `rake config` and `.Makefile test` checks inside their upstream repositories.
+- Default `INSTALL_SOURCE=pypi` builds for the HttpArena `vertebra` entry, which calls `WebSocket.receive()` shipping in the release after `0.12.0`.
+
+Provenance sources: [^src-makefile], [^src-pyproject-toml], [^src-tools-benchmarks-cli-py], [^src-tools-benchmarks-drivers-py], [^src-tools-benchmarks-fixtures-py], [^src-tools-benchmarks-runner-py], [^src-tools-benchmarks-postgres-py], [^src-tools-benchmarks-scenarios-py], [^src-tools-benchmarks-targets-py], [^src-tools-benchmarks-store-py], [^src-tools-benchmarks-adapters-base-py], [^src-tools-benchmarks-adapters-sql-py], [^src-tools-benchmarks-adapters-cache-py], [^src-tools-benchmarks-adapters-storage-py], [^src-tools-benchmarks-data-backend-py], [^src-tools-pgo-init-py], [^src-benchmark-yml], [^src-tests-unit-tools-test-e2e-benchmarks-py], [^src-tests-integration-db-test-postgres-benchmarks-py], [^src-vertebra-core-cargo-toml], [^src-vertebra-http-cargo-toml], [^src-vertebra-postgres-cargo-toml], [^src-postgres-native-bench-rs].
 
 [^src-makefile]: `Makefile` — Canonical polyglot build, test, lint, docs, and benchmark targets.
 [^src-pyproject-toml]: `pyproject.toml` — Python package metadata, dependencies, and tool configuration.
@@ -390,3 +397,9 @@ Provenance sources: [^src-makefile], [^src-pyproject-toml], [^src-tools-benchmar
 [^src-postgres-native-bench-rs]: `src/rs/vertebra-postgres/benches/postgres_native.rs` — PostgreSQL native codec, wire bind, PGCOPY, and pgoutput Criterion benches.
 [^ft-ci]: `.github/workflows/ci.yml` — Free-threaded compiler flags and dependency groups.
 [^sql-comparators]: `tools/benchmarks/adapters/sql/comparators.py::COMPARATOR_ALLOW_LIST` — Measured SQL driver exceptions.
+[^ext-http-arena]: `tools/benchmarks/external/http_arena/README.md` — Self-contained HttpArena submission packages (`vertebra`, `vertebra-asgi`, `vertebra-grpc`).
+[^ext-benchmarker]: `tools/benchmarks/external/the_benchmarker/python/vertebra/README.md` — The Benchmarker v2 standalone submission package.
+[^ext-techempower]: `tools/benchmarks/external/techempower/frameworks/Python/vertebra/README.md` — Local archived TechEmpower 3-Dockerfile reference suite.
+[^src-tests-unit-tools-test-external-drivers-py]: `src/py/tests/unit/tools/test_external_bench_drivers.py` — Offline external benchmark PostgreSQL driver and SQLite parity tests.
+[^src-tests-unit-tools-test-external-submissions-py]: `src/py/tests/unit/tools/test_external_benchmark_submissions.py` — Offline contract tests for external benchmark submission packages.
+[^src-tests-integration-db-test-postgres-benchmarks-py]: `src/py/tests/integration/db/test_postgres_benchmarks.py` — Live PostgreSQL comparative driver and `pg-ablation` integration tests.

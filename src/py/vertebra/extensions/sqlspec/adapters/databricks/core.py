@@ -155,6 +155,10 @@ def build_connection_config(
     for dropped_key in _DROPPED_CONNECTION_KEYS:
         merged.pop(dropped_key, None)
 
+    raw_ca_pem = merged.get("ca_pem")
+    if isinstance(raw_ca_pem, str):
+        merged["ca_pem"] = raw_ca_pem.encode("utf-8")
+
     allowed_fields = set(DatabricksConfig.__struct_fields__)
     unknown_keys = sorted(k for k in merged if k not in allowed_fields)
     if unknown_keys:

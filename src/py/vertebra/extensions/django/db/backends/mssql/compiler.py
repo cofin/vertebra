@@ -87,7 +87,15 @@ class SQLInsertCompiler(BaseSQLInsertCompiler):
     """T-SQL insert compiler placing ``OUTPUT INSERTED`` before ``VALUES`` and handling ``IDENTITY_INSERT``."""
 
     def as_sql(self) -> list[tuple[str, tuple[Any, ...]]]:
-        """Compile T-SQL ``INSERT`` placing ``OUTPUT INSERTED`` before ``VALUES`` or ``DEFAULT VALUES``."""
+        """Compile T-SQL ``INSERT`` with ``OUTPUT INSERTED`` before ``VALUES`` and single-batch ``IDENTITY_INSERT``."""
+        compiled = self._compile_insert_sql()
+        if not self._needs_identity_insert():
+            return compiled
+        table = self.quote_name(self.query.get_meta().db_table)
+        return [(_wrap_identity_insert(table, sql), params) for sql, params in compiled]
+
+    def _compile_insert_sql(self) -> list[tuple[str, tuple[Any, ...]]]:
+        """Compile raw T-SQL ``INSERT`` statements before optional ``IDENTITY_INSERT`` wrapping."""
         qn = self.quote_name
         opts = self.query.get_meta()
         on_conflict = getattr(self.query, "on_conflict", None)
@@ -141,18 +149,6 @@ class SQLInsertCompiler(BaseSQLInsertCompiler):
         params = [self.returning_params, param_rows[0]] if r_sql else [param_rows[0]]
         return [(" ".join(result), tuple(chain.from_iterable(params)))]
 
-    def execute_sql(self, returning_fields: Any = None) -> list[Any]:
-        """Execute ``INSERT``, bracketing explicit identity-column inserts with ``SET IDENTITY_INSERT``."""
-        if not self._needs_identity_insert():
-            return list(super().execute_sql(returning_fields=returning_fields))
-        table = self.quote_name(self.query.get_meta().db_table)
-        with self.connection.cursor() as cursor:
-            cursor.execute(f"SET IDENTITY_INSERT {table} ON")
-            try:
-                return list(super().execute_sql(returning_fields=returning_fields))
-            finally:
-                cursor.execute(f"SET IDENTITY_INSERT {table} OFF")
-
     def _needs_identity_insert(self) -> bool:
         """Return True when the insert supplies explicit non-null values for an identity column."""
         for field in self.query.fields:
@@ -182,3 +178,13 @@ def _inject_top_zero(sql: str) -> str:
     if sql.startswith("SELECT "):
         return f"SELECT TOP (0) {sql[len('SELECT ') :]}"
     return sql
+
+
+def _wrap_identity_insert(table: str, sql: str) -> str:
+    """Wrap an ``INSERT`` statement in a single T-SQL batch enabling ``IDENTITY_INSERT`` with ``TRY/CATCH``."""
+    body = sql.rstrip().rstrip(";")
+    return (
+        f"SET IDENTITY_INSERT {table} ON; "
+        f"BEGIN TRY {body}; SET IDENTITY_INSERT {table} OFF; END TRY "
+        f"BEGIN CATCH SET IDENTITY_INSERT {table} OFF; THROW; END CATCH;"
+    )

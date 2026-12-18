@@ -8,7 +8,7 @@ import os
 from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any, Final
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, parse_qsl
 
 import anyio
 import msgspec
@@ -142,6 +142,21 @@ def _decode_query(raw_query: bytes | bytearray | str) -> dict[str, list[str]]:
     """Decode an ASGI query string into a parameter mapping."""
     qs = raw_query.decode("latin-1") if isinstance(raw_query, (bytes, bytearray)) else str(raw_query)
     return parse_qs(qs, keep_blank_values=True) if qs else {}
+
+
+def _decode_query_pairs(raw_query: bytes | bytearray | str) -> list[tuple[str, str]]:
+    """Decode an ASGI query string into non-blank ``(key, value)`` pairs."""
+    qs = raw_query.decode("latin-1") if isinstance(raw_query, (bytes, bytearray)) else str(raw_query)
+    return parse_qsl(qs, keep_blank_values=False) if qs else []
+
+
+def _first_non_empty_param(params: dict[str, list[str]], *names: str) -> list[str] | None:
+    """Return the first query parameter list whose leading value is non-blank."""
+    for name in names:
+        values = params.get(name)
+        if values and values[0].strip():
+            return values
+    return None
 
 
 def _parse_int_or_default(values: list[str] | None, default: int) -> int:
@@ -282,15 +297,19 @@ def _record_to_item(rec: Any) -> dict[str, Any]:
 def _resolve_pool_size() -> int:
     """Compute per-worker asyncpg pool capacity from ``DATABASE_MAX_CONN``."""
     raw_max = os.environ.get("DATABASE_MAX_CONN", "256").strip()
-    raw_workers = os.environ.get("WORKERS", "").strip() or os.environ.get("VERTEBRA_WORKERS", "").strip() or "1"
+    raw_workers = os.environ.get("WORKERS", "").strip() or os.environ.get("VERTEBRA_WORKERS", "").strip()
+    default_workers = max(1, os.cpu_count() or 1)
     try:
         total = max(1, int(raw_max))
     except ValueError:
         total = 256
-    try:
-        workers = max(1, int(raw_workers))
-    except ValueError:
-        workers = 1
+    if raw_workers:
+        try:
+            workers = max(1, int(raw_workers))
+        except ValueError:
+            workers = default_workers
+    else:
+        workers = default_workers
     return max(1, total // workers)
 
 
@@ -397,15 +416,17 @@ def create_app(
         raw_qs = scope.get("query_string", b"")
 
         if path == "/baseline11" and method in {"GET", "POST"}:
-            params = _decode_query(raw_qs)
+            total = 0
             try:
-                total = _parse_int_or_default(params.get("a"), 0) + _parse_int_or_default(params.get("b"), 0)
+                for _, raw_val in _decode_query_pairs(raw_qs):
+                    total += int(raw_val)
                 if method == "POST":
                     body = await _receive_body(receive)
-                    stripped = body.strip()
-                    if stripped:
-                        total += int(stripped)
-            except ValueError:
+                    if body:
+                        text = body.decode("utf-8", errors="strict").strip()
+                        if text:
+                            total += int(text)
+            except (UnicodeDecodeError, ValueError):
                 await _send_response(send, 400, b"text/plain", b"Bad Request")
                 return
             await _send_response(send, 200, b"text/plain", str(total).encode("ascii"))
@@ -506,13 +527,21 @@ def create_app(
         if path == "/async-db" and method == "GET":
             params = _decode_query(raw_qs)
             try:
-                min_price = _parse_int_or_default(params.get("min") or params.get("min_price"), 0)
-                max_price = _parse_int_or_default(params.get("max") or params.get("max_price"), 10_000)
+                min_price = _parse_int_or_default(_first_non_empty_param(params, "min", "min_price"), 0)
+                max_price = _parse_int_or_default(_first_non_empty_param(params, "max", "max_price"), 10_000)
                 raw_limit = _parse_int_or_default(params.get("limit"), 50)
             except ValueError:
                 await _send_response(send, 400, b"text/plain", b"Bad Request")
                 return
             limit = max(1, min(50, raw_limit))
+            if min_price > max_price:
+                await _send_response(
+                    send,
+                    200,
+                    b"application/json",
+                    encode_json_bytes({"items": [], "count": 0}),
+                )
+                return
             if pool is not None:
                 async with pool.acquire() as conn:
                     records = await conn.fetch(_SELECT_ITEMS_SQL, min_price, max_price, limit)

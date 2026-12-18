@@ -5,6 +5,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Final
 
@@ -14,6 +15,7 @@ _DEFAULT_CERT_PATH: Final[str] = "/certs/server.crt"
 _DEFAULT_KEY_PATH: Final[str] = "/certs/server.key"
 _H2C_PORT: Final[int] = 8080
 _TLS_PORT: Final[int] = 8443
+_SHUTDOWN_GRACE_SECONDS: Final[float] = 5.0
 
 
 def _resolve_vtb_prefix() -> list[str]:
@@ -113,27 +115,33 @@ def main() -> int:
 
     exit_code = 0
     try:
-        while processes:
+        while processes and not shutting_down:
             for proc in list(processes):
                 try:
                     ret = proc.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
                     continue
                 processes.remove(proc)
-                if ret != 0 and not shutting_down:
-                    exit_code = ret
+                if not shutting_down:
+                    exit_code = ret if ret != 0 else 1
                     _terminate_all(signal.SIGTERM, None)
+                    break
     except KeyboardInterrupt:
         _terminate_all(signal.SIGINT, None)
     finally:
         for proc in processes:
             if proc.poll() is None:
                 proc.terminate()
+        deadline = time.monotonic() + _SHUTDOWN_GRACE_SECONDS
         for proc in processes:
+            if proc.poll() is not None:
+                continue
+            remaining = max(0.05, deadline - time.monotonic())
             try:
-                proc.wait(timeout=5)
+                proc.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait()
     return exit_code
 
 

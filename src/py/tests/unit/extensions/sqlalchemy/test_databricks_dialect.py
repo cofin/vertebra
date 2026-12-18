@@ -64,6 +64,7 @@ from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.broker.transport import BrokerConfig, SyncBrokerTransport
 from vertebra.extensions.sqlalchemy.dialects.databricks import (
     MAP,
+    STRUCT,
     TIMESTAMP_NTZ,
     TINYINT,
     VARIANT,
@@ -74,6 +75,9 @@ from vertebra.extensions.sqlalchemy.dialects.databricks import (
     DatabricksIdentifierPreparer,
     DatabricksTypeCompiler,
     SyncDatabricksDialect,
+    _resolve_databricks_type,
+    _split_struct_field,
+    _split_top_level_databricks,
 )
 from vertebra.extensions.sqlalchemy.pool import AsyncBrokerPool, SyncBrokerPool
 from vertebra.typing import ImproperConfigurationError
@@ -829,6 +833,22 @@ class _ProtocolFakeDatabricksDriver:
                         None,
                         None,
                     ),
+                    (
+                        "profile",
+                        "STRUCT",
+                        "STRUCT<id: BIGINT, tags: ARRAY<STRING>, meta: MAP<STRING, DECIMAL(10, 2)>, nested: STRUCT<`a:b`: INT>>",
+                        "YES",
+                        None,
+                        None,
+                        None,
+                        None,
+                        "NO",
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    ("bare_struct", "STRUCT", "STRUCT", "YES", None, None, None, None, "NO", None, None, None, None),
                 ]
                 return rows, col_desc
             if not is_main and schema_arg == "default" and table_arg == "items":
@@ -1224,6 +1244,23 @@ async def test_databricks_unity_catalog_reflection_two_and_three_part(
         assert isinstance(col_map["empty_col"]["type"], NullType)
         assert isinstance(col_map["tags"]["type"], ARRAY)
         assert isinstance(col_map["attrs"]["type"], MAP)
+        profile_type = col_map["profile"]["type"]
+        assert isinstance(profile_type, STRUCT)
+        assert [name for name, _ in profile_type.fields] == ["id", "tags", "meta", "nested"]
+        assert isinstance(profile_type.fields[0][1], BigInteger)
+        assert isinstance(profile_type.fields[1][1], ARRAY)
+        assert isinstance(profile_type.fields[2][1], MAP)
+        assert isinstance(profile_type.fields[3][1], STRUCT)
+        assert profile_type.fields[3][1].fields[0][0] == "a:b"
+        assert isinstance(profile_type.fields[3][1].fields[0][1], Integer)
+        bare_struct_type = col_map["bare_struct"]["type"]
+        assert isinstance(bare_struct_type, STRUCT)
+        assert bare_struct_type.fields == ()
+        type_compiler = DatabricksTypeCompiler(sync_engine.dialect)
+        assert type_compiler.process(profile_type) == (
+            "STRUCT<`id`: BIGINT, `tags`: ARRAY<STRING>, `meta`: MAP<STRING, DECIMAL(10, 2)>, "
+            "`nested`: STRUCT<`a:b`: INT>>"
+        )
 
         assert inspector.get_pk_constraint("events", schema="main.analytics") == {
             "constrained_columns": ["id"],
@@ -1417,6 +1454,54 @@ def test_databricks_is_disconnect_classification(
     dialect = dialect_cls(dbapi=cast("Any", _StubDBAPI))
     conn = SimpleNamespace(closed=closed_conn)
     assert dialect.is_disconnect(exc_factory(), connection=conn) is expected
+
+
+@pytest.mark.parametrize(
+    ("raw_struct", "expected_fields"),
+    [
+        ("STRUCT<`a,b`: STRING, `c<d>`: INT>", [("a,b", String), ("c<d>", Integer)]),
+        ("STRUCT<`my field` INT, `x(y)` BIGINT>", [("my field", Integer), ("x(y)", BigInteger)]),
+        (
+            "STRUCT<`a``b,c`: STRING, `nested field` STRUCT<`k:1` INT>>",
+            [("a`b,c", String), ("nested field", STRUCT)],
+        ),
+    ],
+)
+def test_databricks_struct_backtick_identifiers(
+    raw_struct: str,
+    expected_fields: list[tuple[str, type[Any]]],
+) -> None:
+    """Verify STRUCT parsing keeps commas, brackets, spaces, and doubled backticks inside quoted field names."""
+    resolved = _resolve_databricks_type(SyncDatabricksDialect.ischema_names, raw_struct)
+    assert isinstance(resolved, STRUCT)
+    assert [name for name, _ in resolved.fields] == [name for name, _ in expected_fields]
+    for (_, actual_type), (_, expected_cls) in zip(resolved.fields, expected_fields, strict=True):
+        assert isinstance(actual_type, expected_cls)
+
+
+@pytest.mark.parametrize(
+    ("raw_field", "expected"),
+    [
+        ("`my field` INT", ("my field", "INT")),
+        ("`a,b`: STRING", ("a,b", "STRING")),
+        ("`a``b`: INT", ("a`b", "INT")),
+        ("`a<b,c>` MAP<STRING, INT>", ("a<b,c>", "MAP<STRING, INT>")),
+        ("nested STRUCT<a: INT>", ("nested", "STRUCT<a: INT>")),
+        ("`unclosed INT", None),
+        ("`` INT", None),
+    ],
+)
+def test_databricks_split_struct_field_and_top_level_backticks(
+    raw_field: str,
+    expected: tuple[str, str] | None,
+) -> None:
+    """Verify _split_struct_field and _split_top_level_databricks respect backtick-quoted identifiers."""
+    assert _split_struct_field(raw_field) == expected
+    assert _split_top_level_databricks("`a,b`: STRING, `c<d>,e` INT, `f``g)h`: BIGINT") == [
+        "`a,b`: STRING",
+        "`c<d>,e` INT",
+        "`f``g)h`: BIGINT",
+    ]
 
 
 @pytest.mark.skipif(

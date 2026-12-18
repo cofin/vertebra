@@ -29,6 +29,7 @@ if TYPE_CHECKING:
         Dialect,
         ExecutionContext,
         IsolationLevel,
+        ReflectedCheckConstraint,
         ReflectedColumn,
         ReflectedForeignKeyConstraint,
         ReflectedIndex,
@@ -1194,7 +1195,7 @@ class _SybaseDialectMixin:
         _ = kw
         schema_name = self._resolve_sybase_schema(connection, schema)
         stmt = text(
-            "SELECT i.name, i.indid, i.status, i.keycnt "
+            "SELECT i.name, i.indid, i.status, i.keycnt, i.status2 "
             "FROM sysindexes AS i "
             "JOIN sysobjects AS o ON i.id = o.id "
             "JOIN sysusers AS u ON o.uid = u.uid "
@@ -1211,6 +1212,7 @@ class _SybaseDialectMixin:
         indexes: list[ReflectedIndex] = []
         for row in rows:
             status_bits = int(row[2] or 0)
+            status2_bits = int(row[4] or 0)
             if status_bits & 2048:
                 continue
             cols = self._resolve_index_columns(
@@ -1223,13 +1225,14 @@ class _SybaseDialectMixin:
             if not cols:
                 continue
             col_names: list[str | None] = list(cols)
-            indexes.append(
-                {
-                    "name": str(row[0]).strip(),
-                    "column_names": col_names,
-                    "unique": bool(status_bits & 2),
-                }
-            )
+            entry: ReflectedIndex = {
+                "name": str(row[0]).strip(),
+                "column_names": col_names,
+                "unique": bool(status_bits & 2),
+            }
+            if status2_bits & 2:
+                entry["duplicates_constraint"] = entry["name"]
+            indexes.append(entry)
         return indexes
 
     @reflection.cache
@@ -1240,11 +1243,11 @@ class _SybaseDialectMixin:
         schema: str | None = None,
         **kw: Any,
     ) -> list["ReflectedUniqueConstraint"]:
-        """Reflect UNIQUE constraints from sysindexes (status & 4096) and index_col."""
+        """Reflect declarative UNIQUE constraints from sysindexes (status2 & 2) and index_col."""
         _ = kw
         schema_name = self._resolve_sybase_schema(connection, schema)
         stmt = text(
-            "SELECT i.name, i.indid, i.status, i.keycnt "
+            "SELECT i.name, i.indid, i.status, i.keycnt, i.status2 "
             "FROM sysindexes AS i "
             "JOIN sysobjects AS o ON i.id = o.id "
             "JOIN sysusers AS u ON o.uid = u.uid "
@@ -1261,7 +1264,8 @@ class _SybaseDialectMixin:
         uniques: list[ReflectedUniqueConstraint] = []
         for row in rows:
             status_bits = int(row[2] or 0)
-            if (status_bits & 4096) and not (status_bits & 2048):
+            status2_bits = int(row[4] or 0)
+            if (status2_bits & 2) and not (status_bits & 2048):
                 cols = self._resolve_index_columns(
                     connection,
                     schema_name,
@@ -1272,6 +1276,41 @@ class _SybaseDialectMixin:
                 if cols:
                     uniques.append({"name": str(row[0]).strip(), "column_names": cols})
         return uniques
+
+    @reflection.cache
+    def get_check_constraints(
+        self,
+        connection: "Connection",
+        table_name: str,
+        schema: str | None = None,
+        **kw: Any,
+    ) -> list["ReflectedCheckConstraint"]:
+        """Reflect table and column CHECK constraints from sysconstraints and syscomments."""
+        _ = kw
+        schema_name = self._resolve_sybase_schema(connection, schema)
+        stmt = text(
+            "SELECT co.name, m.text "
+            "FROM sysconstraints AS c "
+            "JOIN sysobjects AS o ON c.tableid = o.id "
+            "JOIN sysusers AS u ON o.uid = u.uid "
+            "JOIN sysobjects AS co ON c.constrid = co.id "
+            "JOIN syscomments AS m ON c.constrid = m.id "
+            "WHERE u.name = :schema_name AND o.name = :table_name AND o.type = 'U' "
+            "AND (c.status & 128) != 0 "
+            "ORDER BY co.name, m.colid2, m.colid"
+        )
+        rows = connection.execute(stmt, {"schema_name": schema_name, "table_name": table_name}).fetchall()
+        if not rows:
+            if not self.has_table(connection, table_name, schema=schema):
+                self._raise_missing_table(schema, table_name)
+            return []
+
+        grouped: dict[str, list[str]] = {}
+        for row in rows:
+            const_name = str(row[0]).strip()
+            text_chunk = "" if row[1] is None else str(row[1])
+            grouped.setdefault(const_name, []).append(text_chunk)
+        return [{"name": const_name, "sqltext": "".join(chunks).strip()} for const_name, chunks in grouped.items()]
 
     def _extract_error_code_for_disconnect(self, e: Exception) -> int | None:
         return _extract_sybase_error_code(e)

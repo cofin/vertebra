@@ -25,7 +25,7 @@ class MSSQLSchemaEditor(BaseDatabaseSchemaEditor):
     sql_rename_table: str = "EXEC sp_rename %(old_table)s, %(new_table)s"
     sql_rename_column: str = "EXEC sp_rename %(old_object)s, %(new_column)s, N'COLUMN'"
     sql_create_column: str = "ALTER TABLE %(table)s ADD %(column)s %(definition)s"
-    sql_alter_column_type: str = "ALTER COLUMN %(column)s %(type)s%(collation)s"
+    sql_alter_column_type: str = "ALTER COLUMN %(column)s %(type)s%(collation)s%(null)s"
     sql_alter_column_null: str = "ALTER COLUMN %(column)s %(type)s NULL"
     sql_alter_column_not_null: str = "ALTER COLUMN %(column)s %(type)s NOT NULL"
     sql_alter_column_default: str = "ADD DEFAULT %(default)s FOR %(column)s"
@@ -64,6 +64,56 @@ class MSSQLSchemaEditor(BaseDatabaseSchemaEditor):
     def prepare_default(self, value: Any) -> str:
         """Render a literal default value for T-SQL ``DEFAULT`` constraints."""
         return self.quote_value(value)
+
+    def alter_db_table(self, model: Any, old_db_table: str, new_db_table: str) -> None:
+        """Rename a table using T-SQL ``EXEC sp_rename`` with string-literal arguments."""
+        _ = model
+        if old_db_table == new_db_table or (
+            self.connection.features.ignores_table_name_case and old_db_table.lower() == new_db_table.lower()
+        ):
+            return
+        self.execute(
+            self.sql_rename_table
+            % {
+                "old_table": self.quote_value(self.quote_name(old_db_table)),
+                "new_table": self.quote_value(new_db_table),
+            }
+        )
+        if self.collect_sql:
+            editor: Any = self
+            existing_table = editor.collected_table_renames.pop(old_db_table, old_db_table)
+            editor.collected_table_renames[new_db_table] = existing_table
+        for sql in self.deferred_sql:
+            rename_fn = getattr(sql, "rename_table_references", None)
+            if callable(rename_fn):
+                rename_fn(old_db_table, new_db_table)
+
+    def _alter_column_type_sql(
+        self,
+        model: Any,
+        old_field: Any,
+        new_field: Any,
+        new_type: str,
+        old_collation: str | None,
+        new_collation: str | None,
+    ) -> tuple[tuple[str, list[Any]], list[tuple[str, list[Any]]]]:
+        """Preserve explicit ``NULL`` / ``NOT NULL`` when altering a column type in T-SQL."""
+        editor: Any = self
+        collate_sql = editor._collate_sql(new_collation, old_collation, model._meta.db_table)
+        collate_fragment = f" {collate_sql}" if collate_sql else ""
+        four_way = old_field.null and not new_field.null and (new_field.has_default() or new_field.has_db_default())
+        null_fragment = " NULL" if (new_field.null or four_way) else " NOT NULL"
+        fragment: tuple[str, list[Any]] = (
+            self.sql_alter_column_type
+            % {
+                "column": self.quote_name(new_field.column),
+                "type": new_type,
+                "collation": collate_fragment,
+                "null": null_fragment,
+            },
+            [],
+        )
+        return fragment, []
 
     def _rename_field_sql(self, table: str, old_field: Any, new_field: Any, new_type: str) -> str:
         """Render T-SQL ``EXEC sp_rename`` statement for renaming a column."""
@@ -122,7 +172,7 @@ class MSSQLSchemaEditor(BaseDatabaseSchemaEditor):
                 "FROM sys.default_constraints dc "
                 "JOIN sys.tables t ON t.object_id = dc.parent_object_id "
                 "JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id "
-                "WHERE t.name = %s AND c.name = %s",
+                "WHERE SCHEMA_NAME(t.schema_id) = SCHEMA_NAME() AND t.name = %s AND c.name = %s",
                 [table_name, column],
             )
             return [str(row[0]) for row in cursor.fetchall()]

@@ -692,21 +692,23 @@ class _ProtocolFakeSybaseDriver:
             table_arg = str(self._param(parameters, 1) or "")
             if schema_arg == "sales" and table_arg == "orders":
                 idx_rows: list[tuple[Any, ...]] = [
-                    ("pk_orders", 1, 2050, 1),
-                    ("uq_orders_tag", 2, 4098, 1),
-                    ("ix_orders_cust_created", 3, 0, 3),
+                    ("pk_orders", 1, 2050, 1, 2),
+                    ("uq_orders_tag", 2, 2, 1, 2),
+                    ("ix_orders_cust_created", 3, 0, 3, 0),
                 ]
                 return idx_rows, (
                     ("name", None, None, None, None, None, None),
                     ("indid", None, None, None, None, None, None),
                     ("status", None, None, None, None, None, None),
                     ("keycnt", None, None, None, None, None, None),
+                    ("status2", None, None, None, None, None, None),
                 )
             return [], (
                 ("name", None, None, None, None, None, None),
                 ("indid", None, None, None, None, None, None),
                 ("status", None, None, None, None, None, None),
                 ("keycnt", None, None, None, None, None, None),
+                ("status2", None, None, None, None, None, None),
             )
 
         if "SELECT INDEX_COL(" in upper:
@@ -781,6 +783,22 @@ class _ProtocolFakeSybaseDriver:
             return col_maps.get(obj_id, []), (
                 ("colid", None, None, None, None, None, None),
                 ("name", None, None, None, None, None, None),
+            )
+
+        if "FROM SYSCONSTRAINTS AS C" in upper:
+            schema_arg = str(self._param(parameters, 0) or "")
+            table_arg = str(self._param(parameters, 1) or "")
+            if schema_arg == "sales" and table_arg == "orders":
+                return [
+                    ("ck_orders_total", "CHECK (total >= "),
+                    ("ck_orders_total", "0)"),
+                ], (
+                    ("name", None, None, None, None, None, None),
+                    ("text", None, None, None, None, None, None),
+                )
+            return [], (
+                ("name", None, None, None, None, None, None),
+                ("text", None, None, None, None, None, None),
             )
 
         if upper.startswith("INSERT "):
@@ -1096,15 +1114,25 @@ def test_sybase_catalog_reflection(register_sybase_dialects: None) -> None:
             }
         ]
         assert inspector.get_indexes("orders", schema="sales") == [
-            {"name": "uq_orders_tag", "column_names": ["tag"], "unique": True},
+            {
+                "name": "uq_orders_tag",
+                "column_names": ["tag"],
+                "unique": True,
+                "duplicates_constraint": "uq_orders_tag",
+            },
             {"name": "ix_orders_cust_created", "column_names": ["customer_id", "created_at"], "unique": False},
         ]
         assert inspector.get_unique_constraints("orders", schema="sales") == [
             {"name": "uq_orders_tag", "column_names": ["tag"]},
         ]
+        assert inspector.get_check_constraints("orders", schema="sales") == [
+            {"name": "ck_orders_total", "sqltext": "CHECK (total >= 0)"},
+        ]
 
         with pytest.raises(NoSuchTableError):
             inspector.get_columns("nonexistent", schema="sales")
+        with pytest.raises(NoSuchTableError):
+            inspector.get_check_constraints("nonexistent", schema="sales")
         with pytest.raises(NoSuchTableError):
             inspector.get_view_definition("nonexistent_view", schema="sales")
         with pytest.raises(ArgumentError, match="Cross-database"):

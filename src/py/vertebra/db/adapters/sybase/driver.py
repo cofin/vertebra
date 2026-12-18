@@ -1,6 +1,7 @@
 """Synchronous and asynchronous pure-Rust SAP ASE / Sybase (TDS 5.0) drivers."""
 
 import contextlib
+import inspect
 from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self
@@ -98,6 +99,15 @@ class _SybaseDriverBase[ClientT: _SybaseClientShape](CommonDriverMixin[SybaseCon
         """Validate a Sybase savepoint identifier before sending SQL to the server."""
         validate_identifier(name, "savepoint")
         return name
+
+    @staticmethod
+    def _has_attached_lease(client: _SybaseClientShape) -> bool:
+        """Return whether ``client`` already holds an attached broker lease."""
+        held = getattr(client, "is_lease_held", None)
+        if held is not None:
+            return bool(held() if callable(held) else held)
+        stats = client.lease_stats()
+        return bool(stats.get("attached", 0) or stats.get("active_leases", 0))
 
     @staticmethod
     def _wrap_arrow_cursor(raw_cursor: object) -> ArrowCursor:
@@ -260,7 +270,7 @@ class SyncSybaseDriver(_SybaseDriverBase["SyncSybaseClient"], SyncDatabaseDriver
         self._client = client
         lease_attached = False
         try:
-            if self._broker is not None:
+            if self._broker is not None and not self._has_attached_lease(client):
                 lease_attached = self._attach_checkout_lease(client)
             client.connect()
         except BaseException:
@@ -503,6 +513,29 @@ class SyncSybaseDriver(_SybaseDriverBase["SyncSybaseClient"], SyncDatabaseDriver
             total += self.execute_many(sql, batch_rows, **kwargs)
         return total
 
+    def _ensure_open(self) -> "SyncSybaseClient":
+        """Return an open native client, creating it lazily when not yet instantiated."""
+        if self._closed:
+            msg = f"{type(self).__name__} is closed"
+            raise OperationalError(msg)
+        client = self._client
+        if client is None:
+            client = SybaseCore.create_sync_rust_client(self.config)
+            self._client = client
+            if self._broker is not None:
+                try:
+                    self._attach_checkout_lease(client)
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        client.close()
+                    self._client = None
+                    raise
+            return client
+        if client.closed:
+            msg = f"{type(self).__name__} is closed"
+            raise OperationalError(msg)
+        return client
+
 
 class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDriver[SybaseConfig]):
     """Asynchronous SAP ASE / Sybase (TDS 5.0) driver backed by ``vertebra._sybase.AsyncSybaseClient``."""
@@ -549,7 +582,7 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
         self._client = client
         lease_attached = False
         try:
-            if self._broker is not None:
+            if self._broker is not None and not self._has_attached_lease(client):
                 lease_attached = await self._attach_checkout_lease_async(client)
             await client.connect()
         except BaseException:
@@ -566,7 +599,8 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
 
     async def ping(self) -> bool:
         """Execute an asynchronous health check against the Sybase ASE session."""
-        return bool(await self._ensure_open().ping())
+        client = await self._ensure_open_async()
+        return bool(await client.ping())
 
     async def close(self) -> None:
         """Close the native Sybase session asynchronously and release any attached broker lease."""
@@ -583,7 +617,7 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
 
     async def begin(self, isolation_level: str | None = None) -> None:
         """Begin an explicit Sybase ASE transaction asynchronously."""
-        client = self._ensure_open()
+        client = await self._ensure_open_async()
         if isolation_level is not None:
             await client.begin(isolation_level)
         else:
@@ -593,26 +627,30 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
     async def commit(self) -> None:
         """Commit the active Sybase ASE transaction asynchronously."""
         try:
-            await self._ensure_open().commit()
+            client = await self._ensure_open_async()
+            await client.commit()
         finally:
             self._in_transaction = False
 
     async def rollback(self) -> None:
         """Roll back the active Sybase ASE transaction asynchronously."""
         try:
-            await self._ensure_open().rollback()
+            client = await self._ensure_open_async()
+            await client.rollback()
         finally:
             self._in_transaction = False
 
     async def savepoint(self, name: str) -> None:
         """Create a transaction savepoint (``SAVE TRANSACTION``) asynchronously."""
         validated = self._validate_savepoint_name(name)
-        await self._ensure_open().savepoint(validated)
+        client = await self._ensure_open_async()
+        await client.savepoint(validated)
 
     async def rollback_to_savepoint(self, name: str) -> None:
         """Roll back to a transaction savepoint (``ROLLBACK TRANSACTION <name>``) asynchronously."""
         validated = self._validate_savepoint_name(name)
-        await self._ensure_open().rollback_to_savepoint(validated)
+        client = await self._ensure_open_async()
+        await client.rollback_to_savepoint(validated)
 
     @asynccontextmanager
     async def transaction(self, *, isolation_level: str | None = None) -> AsyncGenerator[Self]:
@@ -635,7 +673,8 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
     async def use_database(self, database: str) -> None:
         """Switch the active session database catalog asynchronously and update the configuration."""
         next_config = self._config_for_database(database)
-        await self._ensure_open().use_database(database)
+        client = await self._ensure_open_async()
+        await client.use_database(database)
         self.config = next_config
 
     async def connect_database(self, database: str, *, connect: bool = True) -> "AsyncSybaseDriver":
@@ -663,7 +702,8 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
         **kwargs: Any,
     ) -> tuple[int, int | None]:
         """Execute a DML or DDL statement asynchronously and return ``(rowcount, lastrowid)``."""
-        return await self._ensure_open().execute_dml(sql, parameters)
+        client = await self._ensure_open_async()
+        return await client.execute_dml(sql, parameters)
 
     async def execute_many(
         self,
@@ -672,7 +712,7 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
         **kwargs: Any,
     ) -> int:
         """Execute a statement across multiple parameter sets asynchronously."""
-        client = self._ensure_open()
+        client = await self._ensure_open_async()
         if not parameter_sets:
             return 0
         return int(await client.execute_many(sql, list(parameter_sets)))
@@ -684,7 +724,8 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
         **kwargs: Any,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute a query asynchronously via ``fetch_rows`` and return ``(tuple_rows, column_names)``."""
-        return await self._ensure_open().fetch_rows(sql, parameters)
+        client = await self._ensure_open_async()
+        return await client.fetch_rows(sql, parameters)
 
     async def execute_tuples(
         self,
@@ -693,7 +734,8 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
         **kwargs: Any,
     ) -> list[tuple[Any, ...]]:
         """Execute a query asynchronously via ``fetch_rows`` and return positional row tuples."""
-        rows, _ = await self._ensure_open().fetch_rows(sql, parameters)
+        client = await self._ensure_open_async()
+        rows, _ = await client.fetch_rows(sql, parameters)
         return rows
 
     async def select(
@@ -705,7 +747,7 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
         **kwargs: Any,
     ) -> list[Any]:
         """Execute a ``SELECT`` query asynchronously and return dicts or hydrated ``schema_type`` instances."""
-        client = self._ensure_open()
+        client = await self._ensure_open_async()
         if schema_type is None or schema_type is dict:
             return await client.fetch_dicts(sql, parameters)
         rows, cols = await client.fetch_rows(sql, parameters)
@@ -747,7 +789,8 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
         **kwargs: Any,
     ) -> Any:
         """Execute a query asynchronously via ``fetch_value`` and return the first scalar column."""
-        val = await self._ensure_open().fetch_value(sql, parameters)
+        client = await self._ensure_open_async()
+        val = await client.fetch_value(sql, parameters)
         if value_type is not None and val is not None:
             return to_value_type(val, value_type)
         return val
@@ -761,7 +804,8 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
         **kwargs: Any,
     ) -> ArrowCursor:
         """Execute a query asynchronously and materialize the result set as a zero-copy ``ArrowCursor``."""
-        raw_cursor = await self._ensure_open().select_to_arrow(sql, parameters)
+        client = await self._ensure_open_async()
+        raw_cursor = await client.select_to_arrow(sql, parameters)
         return self._wrap_arrow_cursor(raw_cursor)
 
     async def stream_arrow_batches(
@@ -774,7 +818,8 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
     ) -> AsyncIterator[ArrowCursor]:
         """Execute a query asynchronously and yield ``ArrowCursor`` chunks of at most ``batch_size`` rows."""
         chunk = max(1, int(batch_size))
-        raw_batches = await self._ensure_open().stream_arrow_batches(sql, parameters, chunk)
+        client = await self._ensure_open_async()
+        raw_batches = await client.stream_arrow_batches(sql, parameters, chunk)
         for raw_batch in raw_batches:
             yield self._wrap_arrow_cursor(raw_batch)
 
@@ -787,9 +832,59 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
         **kwargs: Any,
     ) -> int:
         """Bulk-load an Arrow Table, ``RecordBatchReader``, ``RecordBatch``, ``ArrowCursor``, or row sequence."""
-        self._ensure_open()
+        await self._ensure_open_async()
         batch_size = kwargs.pop("batch_size", None)
         total = 0
         for sql, batch_rows in self._iter_arrow_batches(table_name, data, columns, batch_size=batch_size):
             total += await self.execute_many(sql, batch_rows, **kwargs)
         return total
+
+    async def _ensure_open_async(self) -> "AsyncSybaseClient":
+        """Return an open native client, creating it and acquiring any broker lease asynchronously."""
+        if self._closed:
+            msg = f"{type(self).__name__} is closed"
+            raise OperationalError(msg)
+        client = self._client
+        if client is None:
+            client = SybaseCore.create_async_rust_client(self.config)
+            self._client = client
+            if self._broker is not None:
+                try:
+                    await self._attach_checkout_lease_async(client)
+                except BaseException:
+                    with CancelScope(shield=True), contextlib.suppress(Exception):
+                        await client.close()
+                    self._client = None
+                    raise
+            return client
+        if client.closed:
+            msg = f"{type(self).__name__} is closed"
+            raise OperationalError(msg)
+        return client
+
+    def _ensure_open(self) -> "AsyncSybaseClient":
+        """Return an open native client, creating it lazily and acquiring any sync broker lease."""
+        if self._closed:
+            msg = f"{type(self).__name__} is closed"
+            raise OperationalError(msg)
+        client = self._client
+        if client is None:
+            client = SybaseCore.create_async_rust_client(self.config)
+            self._client = client
+            if self._broker is not None:
+                try:
+                    self._attach_checkout_lease(client)
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        res = client.close()
+                        if inspect.isawaitable(res):
+                            close_coro = getattr(res, "close", None)
+                            if callable(close_coro):
+                                close_coro()
+                    self._client = None
+                    raise
+            return client
+        if client.closed:
+            msg = f"{type(self).__name__} is closed"
+            raise OperationalError(msg)
+        return client

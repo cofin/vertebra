@@ -258,8 +258,9 @@ class _PostgresStore:
             existing = self._pool.get(loop)
             if existing is not None:
                 return existing
-            workers = _parse_int_or_default(os.environ.get("WORKERS"), os.cpu_count() or 1)
-            per_worker = max(1, self._max_conn // max(1, workers))
+            raw_workers = os.environ.get("WORKERS", "").strip() or os.environ.get("VERTEBRA_WORKERS", "").strip()
+            workers = max(1, _parse_int_or_default(raw_workers or None, os.cpu_count() or 1))
+            per_worker = max(1, self._max_conn // workers)
             broker = DatabaseRegistry.default_broker(pool_size=self._max_conn)
             cfg = PostgreSQLConfig.from_url(
                 self._dsn,
@@ -345,7 +346,7 @@ def create_app(
     fallback_items = _fallback_items()
 
     resolved_dsn = (os.environ.get("DATABASE_URL", "") if database_url is None else database_url).strip()
-    max_conn = _parse_int_or_default(os.environ.get("DATABASE_MAX_CONN"), 256)
+    max_conn = max(1, _parse_int_or_default(os.environ.get("DATABASE_MAX_CONN"), 256))
     pg_store = _PostgresStore(resolved_dsn, max_conn) if resolved_dsn else None
 
     plugins: list[Any] = []
@@ -414,6 +415,8 @@ def create_app(
     @application.get("/delay/{ms}")
     async def delay(ms: int) -> Response:
         """Sleep ``ms`` milliseconds when positive and return ``str(ms)``."""
+        if ms < 0:
+            return Response(400, b"Invalid delay parameter", _TEXT_HEADERS)
         if ms > 0:
             await asyncio.sleep(ms / 1000.0)
         return Response(200, str(ms).encode("ascii"), _TEXT_HEADERS)
@@ -421,7 +424,9 @@ def create_app(
     @application.get("/json/{count}")
     def json_catalog(count: int, m: int = 1) -> Response:
         """Slice ``dataset[:count]`` and compute ``total = price * quantity * m``."""
-        sliced = dataset[: max(0, count)]
+        if count < 0:
+            return Response(400, b"Invalid count parameter", _TEXT_HEADERS)
+        sliced = dataset[:count]
         computed = [{**item, "total": item["price"] * item["quantity"] * m} for item in sliced]
         return Response(200, encode_json_bytes({"items": computed, "count": len(computed)}), _JSON_HEADERS)
 
@@ -479,19 +484,23 @@ def create_app(
     async def async_db(
         min: str | None = None,
         max: str | None = None,
+        min_price: str | None = None,
+        max_price: str | None = None,
         limit: str | None = None,
     ) -> Response:
-        """Query 9-column ``items`` filtered by ``[min, max]`` and clamped ``limit``."""
-        min_price = _parse_int_or_default(min, 0)
-        max_price = _parse_int_or_default(max, 10_000)
+        """Query 9-column ``items`` filtered by ``[min, max]`` or ``min_price``/``max_price``."""
+        raw_min = min if min is not None and min.strip() else min_price
+        raw_max = max if max is not None and max.strip() else max_price
+        resolved_min = _parse_int_or_default(raw_min, 0)
+        resolved_max = _parse_int_or_default(raw_max, 10_000)
         resolved_limit = _parse_int_or_default(limit, 50)
         resolved_limit = 1 if resolved_limit < 1 else (50 if resolved_limit > 50 else resolved_limit)
-        if min_price > max_price:
+        if resolved_min > resolved_max:
             return Response(200, encode_json_bytes(AsyncDbResponse(items=[], count=0)), _JSON_HEADERS)
         if pg_store is not None:
-            items = await pg_store.fetch_items(min_price, max_price, resolved_limit)
+            items = await pg_store.fetch_items(resolved_min, resolved_max, resolved_limit)
         else:
-            items = [item for item in fallback_items if min_price <= item.price <= max_price][:resolved_limit]
+            items = [item for item in fallback_items if resolved_min <= item.price <= resolved_max][:resolved_limit]
         return Response(200, encode_json_bytes(AsyncDbResponse(items=items, count=len(items))), _JSON_HEADERS)
 
     @application.get("/fortunes")

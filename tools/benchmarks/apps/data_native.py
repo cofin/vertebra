@@ -54,6 +54,11 @@ def create_native_data_app(backend: DataBackend | None = None) -> Vertebra:
         """Enforce strict free-threading when configured on the backend."""
         assert_free_threaded_runtime(strict=resolved_backend.config.strict_free_threading)
 
+    @app.on_shutdown
+    async def _close_backend() -> None:
+        """Release pooled database connections, brokers, and object stores on shutdown."""
+        await resolved_backend.aclose()
+
     @app.get("/json")
     def json_endpoint() -> Response:
         """Return the TechEmpower JSON hello payload."""

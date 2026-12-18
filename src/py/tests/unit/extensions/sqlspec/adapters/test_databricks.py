@@ -306,6 +306,16 @@ def test_databricks_build_connection_config_urls_aliases_and_errors() -> None:
     assert alias_cfg.warehouse_id == "wh2"
     assert alias_cfg.catalog == "prod"
 
+    pem_bytes = b"-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n"
+    str_pem_cfg = build_connection_config(
+        connection_config={
+            "host": "ws.cloud.databricks.com",
+            "warehouse_id": "wh2",
+            "ca_pem": pem_bytes.decode("utf-8"),
+        }
+    )
+    assert str_pem_cfg.ca_pem == pem_bytes
+
     with pytest.raises(ImproperConfigurationError, match="extra"):
         build_connection_config(connection_config={"extra": "not-a-mapping"})
 
@@ -663,6 +673,49 @@ async def test_databricks_configs_derive_pool_replicas_and_lifecycle() -> None:
     assert derived_provider.driver_config.warehouse_id == "wh4"
     assert derived_provider.driver_config.token_provider is alt_provider
     assert sync_cfg.driver_config.token_provider is None
+
+    pem_bytes = b"-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n"
+    rich_cfg = DatabricksSyncConfig(
+        "databricks://test-token-placeholder@ws1.cloud.databricks.com/main/analytics?warehouse_id=wh1&protocol=thrift&disposition=inline",
+        ca_pem=pem_bytes,
+    )
+    derived_url = rich_cfg.derive_pool(url="databricks://ws2.cloud.databricks.com?warehouse_id=wh2")
+    assert derived_url.driver_config.host == "https://ws2.cloud.databricks.com"
+    assert derived_url.driver_config.warehouse_id == "wh2"
+    assert derived_url.driver_config.catalog == "main"
+    assert derived_url.driver_config.schema == "analytics"
+    assert derived_url.driver_config.token == "test-token-placeholder"
+    assert derived_url.driver_config.protocol == "thrift"
+    assert derived_url.driver_config.disposition == "inline"
+    assert derived_url.driver_config.ca_pem == pem_bytes
+
+    derived_url_override = rich_cfg.derive_pool(
+        url="databricks://override-token-placeholder@ws3.cloud.databricks.com/other/sch?warehouse_id=wh3&protocol=rest"
+    )
+    assert derived_url_override.driver_config.token == "override-token-placeholder"
+    assert derived_url_override.driver_config.catalog == "other"
+    assert derived_url_override.driver_config.schema == "sch"
+    assert derived_url_override.driver_config.protocol == "rest"
+    assert derived_url_override.driver_config.disposition == "inline"
+    assert derived_url_override.driver_config.ca_pem == pem_bytes
+
+    explicit_cfg = DatabricksSyncConfig(
+        DatabricksConfig(
+            host="https://ws-obj.cloud.databricks.com",
+            warehouse_id="wh-obj",
+            catalog="obj_cat",
+            schema="obj_sch",
+            token="test-token-placeholder",
+            ca_pem=pem_bytes,
+        )
+    )
+    derived_obj = explicit_cfg.derive_pool(query_timeout_ms=9_000)
+    assert derived_obj.driver_config.host == "https://ws-obj.cloud.databricks.com"
+    assert derived_obj.driver_config.warehouse_id == "wh-obj"
+    assert derived_obj.driver_config.catalog == "obj_cat"
+    assert derived_obj.driver_config.schema == "obj_sch"
+    assert derived_obj.driver_config.ca_pem == pem_bytes
+    assert derived_obj.driver_config.query_timeout_ms == 9_000
 
     replica_cfg = DatabricksSyncConfig(
         host="ws1.cloud.databricks.com",

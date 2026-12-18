@@ -7,9 +7,10 @@ Supports both ``vertebra`` (Vertebra SQLSpec adapters and SQLAlchemy ``+vtb`` /
 
 import asyncio
 import inspect
+import logging
 import threading
 import weakref
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Final
 
 import msgspec
@@ -54,6 +55,7 @@ from tools.benchmarks.apps.db.seed import (
     world_seed_rows,
 )
 from vertebra.utils.module_loader import import_optional
+from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
     "AdvancedAlchemyWorldDriver",
@@ -61,6 +63,25 @@ __all__ = (
     "build_orm_world_driver",
     "rewrite_sqlalchemy_url",
 )
+
+logger = logging.getLogger(__name__)
+
+
+async def _invoke_close_callbacks(callbacks: list[Callable[[], Any]]) -> None:
+    """Invoke close callbacks sequentially, isolating failures and re-raising the first error."""
+    first_error: Exception | None = None
+    for callback in callbacks:
+        try:
+            res = callback()
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:
+            logger.debug("Benchmark handle close failed", exc_info=True)
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
+
 
 _SQLITE_SELECT_SQL: Final[str] = "SELECT id, randomnumber FROM world WHERE id = ?"
 _SQLITE_UPDATE_SQL: Final[str] = "UPDATE world SET randomnumber = ? WHERE id = ?"
@@ -233,6 +254,8 @@ class SQLSpecWorldDriver:
                 msg = "vertebra.extensions.sqlspec.adapters.postgres is required for Vertebra SQLSpec PostgreSQL"
                 raise RuntimeError(msg)
             broker = resolve_benchmark_broker(self.config.broker_mode, pool_size=self.pool_size)
+            if broker is not None:
+                self._sync_brokers.append(broker)
             return pg_mod.PostgresSyncConfig(
                 connection_config={
                     "dsn": self.db_target,
@@ -299,7 +322,8 @@ class SQLSpecWorldDriver:
                 raise RuntimeError(msg)
             async_broker = resolve_async_broker_transport(self.config.broker_mode, pool_size=self.pool_size)
             if async_broker is not None:
-                self._async_brokers.append(async_broker)
+                with self._loop_locks.guard:
+                    self._async_brokers.append(async_broker)
             return pg_mod.PostgresAsyncConfig(
                 connection_config={
                     "dsn": self.db_target,
@@ -347,7 +371,8 @@ class SQLSpecWorldDriver:
                 if proxy_mod is None or not hasattr(proxy_mod, "ProxyAsyncConfig"):
                     msg = "vertebra.extensions.sqlspec.plugin.ProxyAsyncConfig is required for shm_broker SQLSpec"
                     raise RuntimeError(msg)
-                self._async_brokers.append(async_broker)
+                with self._loop_locks.guard:
+                    self._async_brokers.append(async_broker)
                 return proxy_mod.ProxyAsyncConfig(upstream_cfg, broker=async_broker)
         return upstream_cfg
 
@@ -408,7 +433,7 @@ class SQLSpecWorldDriver:
         with cfg.provide_session() as session:
             if self.is_memory:
                 _seed_sqlite_session_sqlspec_sync(session)
-            rec = session.select_one(sql, (row_id,))
+            rec = session.select_one(sql, row_id)
         return mapping_to_world_row(rec)
 
     def fetch_worlds_sync(self, row_ids: list[int]) -> list[WorldRow]:
@@ -417,7 +442,7 @@ class SQLSpecWorldDriver:
         with cfg.provide_session() as session:
             if self.is_memory:
                 _seed_sqlite_session_sqlspec_sync(session)
-            return [mapping_to_world_row(session.select_one(sql, (row_id,))) for row_id in row_ids]
+            return [mapping_to_world_row(session.select_one(sql, row_id)) for row_id in row_ids]
 
     def update_worlds_sync(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
         cfg = self._ensure_sync_cfg()
@@ -428,8 +453,8 @@ class SQLSpecWorldDriver:
             if self.is_memory:
                 _seed_sqlite_session_sqlspec_sync(session)
             for row_id, new_value in updates:
-                _ = session.select_one(select_sql, (row_id,))
-                session.execute(update_sql, (new_value, row_id))
+                _ = session.select_one(select_sql, row_id)
+                session.execute(update_sql, new_value, row_id)
                 updated.append(WorldRow(id=row_id, randomNumber=new_value))
             commit_fn = getattr(session, "commit", None)
             if callable(commit_fn):
@@ -453,7 +478,7 @@ class SQLSpecWorldDriver:
         with cfg.provide_session() as session:
             if self.is_memory:
                 _seed_sqlite_session_sqlspec_sync(session)
-            recs = session.select(sql, (min_price, max_price, resolved_limit))
+            recs = session.select(sql, min_price, max_price, resolved_limit)
         return [record_to_item_row(rec) for rec in recs]
 
     async def fetch_world_async(self, row_id: int) -> WorldRow:
@@ -464,7 +489,7 @@ class SQLSpecWorldDriver:
         async with cfg.provide_session() as session:
             if self.is_memory:
                 await _seed_sqlite_session_sqlspec_async(session)
-            rec = await session.select_one(sql, (row_id,))
+            rec = await session.select_one(sql, row_id)
         return mapping_to_world_row(rec)
 
     async def fetch_worlds_async(self, row_ids: list[int]) -> list[WorldRow]:
@@ -477,7 +502,7 @@ class SQLSpecWorldDriver:
             if self.is_memory:
                 await _seed_sqlite_session_sqlspec_async(session)
             for row_id in row_ids:
-                rec = await session.select_one(sql, (row_id,))
+                rec = await session.select_one(sql, row_id)
                 rows.append(mapping_to_world_row(rec))
         return rows
 
@@ -492,8 +517,8 @@ class SQLSpecWorldDriver:
             if self.is_memory:
                 await _seed_sqlite_session_sqlspec_async(session)
             for row_id, new_value in updates:
-                _ = await session.select_one(select_sql, (row_id,))
-                await session.execute(update_sql, (new_value, row_id))
+                _ = await session.select_one(select_sql, row_id)
+                await session.execute(update_sql, new_value, row_id)
                 updated.append(WorldRow(id=row_id, randomNumber=new_value))
             commit_fn = getattr(session, "commit", None)
             if callable(commit_fn):
@@ -523,7 +548,7 @@ class SQLSpecWorldDriver:
         async with cfg.provide_session() as session:
             if self.is_memory:
                 await _seed_sqlite_session_sqlspec_async(session)
-            recs = await session.select(sql, (min_price, max_price, resolved_limit))
+            recs = await session.select(sql, min_price, max_price, resolved_limit)
         return [record_to_item_row(rec) for rec in recs]
 
     def close(self) -> None:
@@ -554,29 +579,21 @@ class SQLSpecWorldDriver:
             self._async_cfgs.clear()
             async_brokers = list(self._async_brokers)
             self._async_brokers.clear()
-        try:
-            for cfg in cfgs:
-                provider = getattr(cfg, "provider", None)
-                provider_close = getattr(provider, "close", None)
-                if callable(provider_close):
-                    res = provider_close()
-                    if inspect.isawaitable(res):
-                        await res
-                close_pool = getattr(cfg, "close_pool", None) or getattr(cfg, "_close_pool", None)
-                if callable(close_pool):
-                    res = close_pool()
-                    if inspect.isawaitable(res):
-                        await res
-        finally:
-            try:
-                for broker in async_brokers:
-                    close_fn = getattr(broker, "close", None)
-                    if callable(close_fn):
-                        res = close_fn()
-                        if inspect.isawaitable(res):
-                            await res
-            finally:
-                self.close()
+        callbacks: list[Callable[[], Any]] = []
+        for cfg in cfgs:
+            provider = getattr(cfg, "provider", None)
+            provider_close = getattr(provider, "close", None)
+            if callable(provider_close):
+                callbacks.append(provider_close)
+            close_pool = getattr(cfg, "close_pool", None) or getattr(cfg, "_close_pool", None)
+            if callable(close_pool):
+                callbacks.append(close_pool)
+        for broker in async_brokers:
+            close_fn = getattr(broker, "aclose", None) or getattr(broker, "close", None)
+            if callable(close_fn):
+                callbacks.append(close_fn)
+        callbacks.append(self.close)
+        await _invoke_close_callbacks(callbacks)
 
 
 class _AATypes(msgspec.Struct, frozen=True, kw_only=True):
@@ -609,12 +626,71 @@ def _get_aa_types() -> _AATypes:
 
         sa_mod = import_optional("sqlalchemy")
         sa_orm_mod = import_optional("sqlalchemy.orm")
+        sa_pg_mod = import_optional("sqlalchemy.dialects.postgresql")
         aa_repo_mod = import_optional("advanced_alchemy.repository")
         aa_svc_mod = import_optional("advanced_alchemy.service")
         aa_filters_mod = import_optional("advanced_alchemy.filters")
         if sa_mod is None or sa_orm_mod is None or aa_repo_mod is None or aa_svc_mod is None or aa_filters_mod is None:
             msg = "sqlalchemy and advanced_alchemy are required when VTB_BENCH_DB_ADAPTER=advanced_alchemy"
             raise RuntimeError(msg)
+
+        def _load_tags_impl(_self: Any, dialect: Any) -> Any:
+            """Select PostgreSQL ``JSONB``, SQLite ``TEXT``, or generic ``JSON``."""
+            if dialect.name == "postgresql" and sa_pg_mod is not None:
+                return dialect.type_descriptor(sa_pg_mod.JSONB())
+            if dialect.name == "sqlite":
+                return dialect.type_descriptor(sa_mod.Text())
+            return dialect.type_descriptor(sa_mod.JSON())
+
+        def _tags_bind_param(_self: Any, value: Any, _dialect: Any) -> Any:
+            """Encode Python tag sequences as JSON text without double-encoding strings."""
+            if value is None or isinstance(value, str):
+                return value
+            if isinstance(value, msgspec.Raw):
+                return bytes(value).decode("utf-8")
+            return encode_json(value)
+
+        def _tags_result_value(_self: Any, value: Any, _dialect: Any) -> Any:
+            """Decode JSON text/bytes/Raw payloads while passing already-decoded lists through."""
+            if value is None or isinstance(value, list):
+                return value
+            if isinstance(value, (bytes, bytearray, memoryview, msgspec.Raw)):
+                value = bytes(value).decode("utf-8")
+            if isinstance(value, str):
+                stripped = value.strip()
+                return decode_json(stripped) if stripped else []
+            return value
+
+        def _tags_bind_processor(self: Any, dialect: Any) -> Any:
+            """Return a bind processor bypassing inner ``JSON`` double-encoding."""
+
+            def _process(value: Any) -> Any:
+                return self.process_bind_param(value, dialect)
+
+            return _process
+
+        def _tags_result_processor(self: Any, dialect: Any, _coltype: Any) -> Any:
+            """Return a result processor tolerant of both decoded lists and raw JSON text."""
+
+            def _process(value: Any) -> Any:
+                return self.process_result_value(value, dialect)
+
+            return _process
+
+        item_tags_type_cls = type(
+            "_ItemTagsType",
+            (sa_mod.TypeDecorator,),
+            {
+                "__doc__": "Dialect-aware JSONB (PostgreSQL) and TEXT (SQLite) column type for ``items.tags``.",
+                "impl": sa_mod.JSON,
+                "cache_ok": True,
+                "load_dialect_impl": _load_tags_impl,
+                "process_bind_param": _tags_bind_param,
+                "process_result_value": _tags_result_value,
+                "bind_processor": _tags_bind_processor,
+                "result_processor": _tags_result_processor,
+            },
+        )
 
         base_cls = type("_BenchWorldBase", (sa_orm_mod.DeclarativeBase,), {})
         world_model_cls = type(
@@ -646,7 +722,7 @@ def _get_aa_types() -> _AATypes:
                 "price": sa_orm_mod.mapped_column(sa_mod.Integer, nullable=False),
                 "quantity": sa_orm_mod.mapped_column(sa_mod.Integer, nullable=False),
                 "active": sa_orm_mod.mapped_column(sa_mod.Boolean, nullable=False),
-                "tags": sa_orm_mod.mapped_column(sa_mod.Text, nullable=False),
+                "tags": sa_orm_mod.mapped_column(item_tags_type_cls(), nullable=False),
                 "rating_score": sa_orm_mod.mapped_column(sa_mod.Float, nullable=False),
                 "rating_count": sa_orm_mod.mapped_column(sa_mod.Integer, nullable=False),
             },
@@ -764,9 +840,11 @@ class AdvancedAlchemyWorldDriver:
         self._loop_locks = _LoopInitLocks()
         self._sync_engine: Any = None
         self._sync_sessionmaker: Any = None
+        self._sync_brokers: list[Any] = []
         self._async_engines: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[Any, Any]] = (
             weakref.WeakKeyDictionary()
         )
+        self._async_brokers: list[Any] = []
         self._pg_seeded = False
 
         if self.backend == "sqlite":
@@ -883,6 +961,7 @@ class AdvancedAlchemyWorldDriver:
                 assert vtb_pool is not None
                 sync_transport = resolve_sync_broker_transport(self.config.broker_mode, pool_size=self.pool_size)
                 assert sync_transport is not None
+                self._sync_brokers.append(sync_transport)
                 engine_kwargs["poolclass"] = vtb_pool.SyncBrokerPool.bind_class(
                     broker=sync_transport,
                     url=url,
@@ -932,6 +1011,8 @@ class AdvancedAlchemyWorldDriver:
                 assert vtb_pool is not None
                 async_transport = resolve_async_broker_transport(self.config.broker_mode, pool_size=self.pool_size)
                 assert async_transport is not None
+                with self._loop_locks.guard:
+                    self._async_brokers.append(async_transport)
                 engine_kwargs["poolclass"] = vtb_pool.AsyncBrokerPool.bind_class(
                     broker=async_transport,
                     url=url,
@@ -1060,20 +1141,31 @@ class AdvancedAlchemyWorldDriver:
             sync_engine = self._sync_engine
             self._sync_engine = None
             self._sync_sessionmaker = None
+            sync_brokers = list(self._sync_brokers)
+            self._sync_brokers.clear()
             if sync_engine is not None:
                 sync_engine.dispose()
+        for broker in sync_brokers:
+            close_fn = getattr(broker, "close", None)
+            if callable(close_fn):
+                close_fn()
         with self._loop_locks.guard:
             self._async_engines.clear()
+            self._async_brokers.clear()
 
     async def aclose(self) -> None:
         with self._loop_locks.guard:
             entries = list(self._async_engines.values())
             self._async_engines.clear()
-        try:
-            for engine, _ in entries:
-                await engine.dispose()
-        finally:
-            self.close()
+            async_brokers = list(self._async_brokers)
+            self._async_brokers.clear()
+        callbacks: list[Callable[[], Any]] = [engine.dispose for engine, _ in entries]
+        for broker in async_brokers:
+            close_fn = getattr(broker, "aclose", None) or getattr(broker, "close", None)
+            if callable(close_fn):
+                callbacks.append(close_fn)
+        callbacks.append(self.close)
+        await _invoke_close_callbacks(callbacks)
 
 
 def build_orm_world_driver(config: DataBackendConfig, *, pool_size: int) -> WorldDriver:
