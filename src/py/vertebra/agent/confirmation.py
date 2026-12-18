@@ -7,8 +7,10 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, Literal, Protocol, cast
 
+import anyio.to_thread
 import msgspec
 from msgspec.inspect import is_struct
 
@@ -441,6 +443,165 @@ class ConfirmationGate:
         with self._lock:
             record = self._load_record_locked(token)
             return record.ticket if record is not None else None
+
+    async def arequest_confirmation(
+        self,
+        tool_name: str,
+        call_id: str,
+        arguments: dict[str, Any],
+        *,
+        owner_id: str | None = None,
+        reason: str = "",
+        agent_name: str | None = None,
+        session_id: str | None = None,
+    ) -> ConfirmationTicket:
+        """Issue a new confirmation ticket asynchronously for a pending mutating tool invocation."""
+        return await self._run_gate_op(
+            partial(
+                self.request_confirmation,
+                tool_name,
+                call_id,
+                arguments,
+                owner_id=owner_id,
+                reason=reason,
+                agent_name=agent_name,
+                session_id=session_id,
+            )
+        )
+
+    async def aapprove(
+        self,
+        token: str,
+        *,
+        owner_id: str | None = None,
+        target: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Asynchronously approve a pending ticket or register a target/payload approval ticket."""
+        return await self._run_gate_op(
+            partial(
+                self.approve,
+                token,
+                owner_id=owner_id,
+                target=target,
+                payload=payload,
+            )
+        )
+
+    async def areject(self, token: str, *, owner_id: str | None = None, reason: str = "") -> bool:
+        """Asynchronously reject a pending, unexpired confirmation ticket."""
+        return await self._run_gate_op(
+            partial(
+                self.reject,
+                token,
+                owner_id=owner_id,
+                reason=reason,
+            )
+        )
+
+    async def ais_approved(
+        self,
+        token: str | None,
+        *,
+        owner_id: str | None = None,
+        target: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Asynchronously check whether a token is currently approved and unexpired."""
+        return await self._run_gate_op(
+            partial(
+                self.is_approved,
+                token,
+                owner_id=owner_id,
+                target=target,
+                payload=payload,
+            )
+        )
+
+    async def aconsume(
+        self,
+        token: str | None,
+        *,
+        target: str = "*",
+        payload: Mapping[str, Any] | None = None,
+        owner_id: str | None = None,
+    ) -> bool:
+        """Asynchronously verify and consume a single-use approved confirmation ticket."""
+        return await self._run_gate_op(
+            partial(
+                self.consume,
+                token,
+                target=target,
+                payload=payload,
+                owner_id=owner_id,
+            )
+        )
+
+    async def acan_consume_call_approval(
+        self,
+        token: str | None,
+        *,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        owner_id: str | None = None,
+        scope: tuple[str, str, str] | None = None,
+    ) -> bool:
+        """Asynchronously check whether ``token`` is an unconsumed approved ticket for a tool call."""
+        return await self._run_gate_op(
+            partial(
+                self.can_consume_call_approval,
+                token,
+                tool_name=tool_name,
+                arguments=arguments,
+                owner_id=owner_id,
+                scope=scope,
+            )
+        )
+
+    async def aconsume_call_approval(
+        self,
+        token: str | None,
+        *,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        owner_id: str | None = None,
+        scope: tuple[str, str, str] | None = None,
+    ) -> bool:
+        """Asynchronously verify and consume a single-use approved ticket for a specific tool call."""
+        return await self._run_gate_op(
+            partial(
+                self.consume_call_approval,
+                token,
+                tool_name=tool_name,
+                arguments=arguments,
+                owner_id=owner_id,
+                scope=scope,
+            )
+        )
+
+    async def aconsume_call_approvals(
+        self,
+        approvals: Sequence[tuple[str, str, Mapping[str, Any], tuple[str, str, str] | None]],
+        *,
+        owner_id: str | None = None,
+    ) -> bool:
+        """Asynchronously verify and consume a batch of single-use approved tickets, all or nothing."""
+        return await self._run_gate_op(
+            partial(
+                self.consume_call_approvals,
+                approvals,
+                owner_id=owner_id,
+            )
+        )
+
+    async def aget_ticket(self, token: str) -> ConfirmationTicket | None:
+        """Asynchronously retrieve ticket details by token, transitioning expired tickets."""
+        return await self._run_gate_op(partial(self.get_ticket, token))
+
+    async def _run_gate_op[T](self, call: Callable[[], T]) -> T:
+        if self._store is None:
+            return call()
+        return await anyio.to_thread.run_sync(call, abandon_on_cancel=False)
 
     @staticmethod
     def arguments_equal(left: Any, right: Any) -> bool:

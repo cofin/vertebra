@@ -6,6 +6,7 @@ from typing import Any
 import msgspec
 
 from vertebra.agent.a2a.models import AgentCard
+from vertebra.agent.a2a.policy import FileUriPolicy
 from vertebra.agent.a2a.push import PushNotificationDispatcher
 from vertebra.agent.a2a.tasks import A2ATaskStore
 from vertebra.agent.core.sse import SseStreamBroker
@@ -54,9 +55,13 @@ class A2AConfig(msgspec.Struct, frozen=True, kw_only=True):
     """HTTP header name inspected as a fallback tenant selector when neither URL path nor payload specifies a tenant; `None` disables header fallback."""
     agent_card_route_opt: dict[str, Any] = msgspec.field(default_factory=dict)
     """Optional route-level `opt` metadata applied to the mounted Agent Card discovery route."""
+    file_uri_policy: FileUriPolicy | None = None
+    """Fail-closed policy governing external file URIs in A2A messages, artifacts, and tool payloads."""
 
     def __post_init__(self) -> None:
         """Validate cache URL scheme, tenant header token, and positive integer task limits."""
+        if self.file_uri_policy is None:
+            msgspec.structs.force_setattr(self, "file_uri_policy", FileUriPolicy())
         if self.cache_url is not None:
             parse_url_scheme(self.cache_url)
         require_positive_int(self.max_tasks, "A2AConfig.max_tasks")

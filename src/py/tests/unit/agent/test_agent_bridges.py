@@ -1,6 +1,7 @@
 """Unit tests for direct agent bridges (agent_to_a2a, agent_to_mcp, mcp_to_tools, discover_mcp_tools)."""
 
-from collections.abc import AsyncIterator, Sequence
+import base64
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from typing import Any, cast
 
 import pytest
@@ -14,6 +15,7 @@ from vertebra.agent import (
     AgentGroup,
     AgentMessage,
     AgentRuntime,
+    AgentStreamFrame,
     CallerIdentity,
     MCPCore,
     ModelDelta,
@@ -24,16 +26,31 @@ from vertebra.agent import (
     agent_to_mcp,
     discover_mcp_tools,
     mcp_to_tools,
+    workflow_to_mcp,
 )
 from vertebra.agent.a2a.models import AgentSkill, DataPart, Message, TextPart
 from vertebra.agent.a2a.tasks import A2ATaskStore
 from vertebra.agent.confirmation import ConfirmationTicket
+from vertebra.agent.core.context import ProgressReporter
 from vertebra.agent.core.schema import tool
-from vertebra.agent.mcp.client import MCPStreamableHttpClient
+from vertebra.agent.mcp.client import MAX_OUTPUT_SCHEMA_CHARS, MCPStreamableHttpClient
 from vertebra.agent.mcp.controllers import PromptController, SkillController, mcp_tool, prompt
-from vertebra.agent.mcp.models import UI_MIME_TYPE, MCPConfig, MCPHttpRequest, PromptMessage, ResourceEntry, TextContent
+from vertebra.agent.mcp.models import (
+    UI_MIME_TYPE,
+    BlobContent,
+    MCPConfig,
+    MCPHttpRequest,
+    PromptMessage,
+    ResourceEntry,
+    ResourceLinkContent,
+    TextContent,
+    ToolCallOutput,
+)
 from vertebra.agent.mcp.skills import Skill, SkillCatalog
+from vertebra.agent.providers.types import BinaryPart, FileUriPart
+from vertebra.agent.providers.types import TextPart as ProviderTextPart
 from vertebra.agent.runtime import ToolApprovalHandler
+from vertebra.agent.workflow import Edge, RequestInput, Workflow, WorkflowContext, WorkflowEngine, node
 
 
 class _StaticModelProvider:
@@ -121,9 +138,16 @@ class _FakeRemoteMCPClient:
         self._responses = responses
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.list_cursors: list[str | None] = []
+        self.include_output_schemas: list[bool | None] = []
 
-    async def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
+    async def list_tools(
+        self,
+        cursor: str | None = None,
+        *,
+        include_output_schema: bool | None = None,
+    ) -> dict[str, Any]:
         self.list_cursors.append(cursor)
+        self.include_output_schemas.append(include_output_schema)
         index = 0 if cursor is None else int(cursor)
         return self._pages[index]
 
@@ -211,8 +235,8 @@ async def test_agent_to_a2a_builds_card_deduplicates_skills_and_executes_turns()
         assert task.artifacts[0].parts[0].text == "Order 42 is shipped."
         assert len(provider.seen_messages) == 1
         user_msg = provider.seen_messages[0][0]
-        assert "Where is order 42?" in user_msg.content
-        assert '"order_id":"42"' in user_msg.content
+        assert "Where is order 42?" in user_msg.text_content
+        assert '"order_id":"42"' in user_msg.text_content
     finally:
         await service.aclose()
 
@@ -500,9 +524,12 @@ async def test_mcp_to_tools_filters_app_only_for_core_and_remote_clients() -> No
     assert [t.name for t in visible] == ["sum_values", "greet", "multi_text", "failing"]
     sum_tool = visible[0]
     assert sum_tool.title == "Sum Values"
-    assert sum_tool.output_schema == {"type": "object", "properties": {"total": {"type": "integer"}}}
+    assert sum_tool.output_schema is None
     assert sum_tool.spec.annotations.read_only is True
     assert sum_tool.spec.annotations.idempotent is True
+
+    visible_with_schema = mcp_to_tools(remote, tools=descriptors, include_output_schema=True)
+    assert visible_with_schema[0].output_schema == {"type": "object", "properties": {"total": {"type": "integer"}}}
 
     assert await sum_tool.invoke({"a": 3, "b": 4}) == {"total": 7}
     assert await visible[1].invoke({"who": "Ada"}) == "Hello Ada"
@@ -591,6 +618,8 @@ async def test_discover_mcp_tools_paginates_client_and_connects_by_url(
         *,
         bearer_token: str | None = None,
         timeout_s: float = 30.0,
+        include_output_schema: bool = False,
+        max_output_schema_chars: int = MAX_OUTPUT_SCHEMA_CHARS,
     ) -> MCPStreamableHttpClient:
         client = MCPStreamableHttpClient(
             base_url,
@@ -598,6 +627,8 @@ async def test_discover_mcp_tools_paginates_client_and_connects_by_url(
             timeout_s=timeout_s,
             transport=in_process_transport,
             client_capabilities=ui_caps,
+            include_output_schema=include_output_schema,
+            max_output_schema_chars=max_output_schema_chars,
         )
         created_clients.append(client)
         return client
@@ -639,7 +670,13 @@ async def test_discover_mcp_tools_stops_on_oscillating_cursors_page_cap_and_clos
             self.seen_cursors: list[str | None] = []
             self.closed = False
 
-        async def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
+        async def list_tools(
+            self,
+            cursor: str | None = None,
+            *,
+            include_output_schema: bool | None = None,
+        ) -> dict[str, Any]:
+            _ = include_output_schema
             self.seen_cursors.append(cursor)
             if cursor is None:
                 return {"tools": [{"name": "t0", "description": "Zero"}], "nextCursor": "a"}
@@ -661,8 +698,13 @@ async def test_discover_mcp_tools_stops_on_oscillating_cursors_page_cap_and_clos
         def __init__(self) -> None:
             self.calls = 0
 
-        async def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
-            _ = cursor
+        async def list_tools(
+            self,
+            cursor: str | None = None,
+            *,
+            include_output_schema: bool | None = None,
+        ) -> dict[str, Any]:
+            _ = cursor, include_output_schema
             self.calls += 1
             return {
                 "tools": [{"name": f"t_{self.calls}", "description": "Paged"}],
@@ -684,13 +726,20 @@ async def test_discover_mcp_tools_stops_on_oscillating_cursors_page_cap_and_clos
             *,
             bearer_token: str | None = None,
             timeout_s: float = 30.0,
+            include_output_schema: bool = False,
+            max_output_schema_chars: int = MAX_OUTPUT_SCHEMA_CHARS,
         ) -> None:
-            _ = base_url, bearer_token, timeout_s
+            _ = base_url, bearer_token, timeout_s, include_output_schema, max_output_schema_chars
             self.closed_count = 0
             created.append(self)
 
-        async def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
-            _ = cursor
+        async def list_tools(
+            self,
+            cursor: str | None = None,
+            *,
+            include_output_schema: bool | None = None,
+        ) -> dict[str, Any]:
+            _ = cursor, include_output_schema
             if len(created) == 1:
                 return {"tools": [{"name": "owned_tool", "description": "Owned"}]}
             return {"tools": []}
@@ -710,3 +759,235 @@ async def test_discover_mcp_tools_stops_on_oscillating_cursors_page_cap_and_clos
     empty_tools = await discover_mcp_tools("https://mcp.example.test/mcp")
     assert empty_tools == []
     assert created[1].closed_count == 1
+
+
+class _ScriptedToolProvider:
+    def __init__(self) -> None:
+        self._step = 0
+
+    async def stream_chat(
+        self,
+        messages: Sequence[AgentMessage],
+        tools: Sequence[Tool],
+        system_instruction: str,
+        *,
+        context: AgentContext | None = None,
+    ) -> AsyncIterator[ModelDelta]:
+        _ = messages, tools, system_instruction, context
+        self._step += 1
+        if self._step == 1:
+            yield ModelDelta(event_type="delta", text="Thinking...")
+            yield ModelDelta(
+                event_type="tool_call",
+                call_id="c-1",
+                tool_name="ping_tool",
+                arguments={"msg": "hi"},
+            )
+        else:
+            yield ModelDelta(event_type="delta", text="Final answer")
+
+
+class _MultimodalStreamRuntime(AgentRuntime):
+    async def stream_turn(
+        self,
+        request: TurnRequest,
+        *,
+        context: AgentContext | None = None,
+        on_complete: Callable[[TurnResponse], Any] | None = None,
+        extra_tools: Sequence[Tool] = (),
+        approval_handler: ToolApprovalHandler | None = None,
+    ) -> AsyncGenerator[AgentStreamFrame]:
+        _ = context, extra_tools, approval_handler
+        response = TurnResponse(
+            turn_id=request.turn_id or "turn-mm",
+            session_id=request.session_id or "sess-mm",
+            agent_name="mm-agent",
+            text="See attached",
+            messages=(
+                AgentMessage(
+                    role="assistant",
+                    content=(
+                        ProviderTextPart(text="See attached"),
+                        BinaryPart(data=b"png-bytes", mime_type="image/png"),
+                        BinaryPart(data=b"wav-bytes", mime_type="audio/wav"),
+                        BinaryPart(data=b"raw-bytes", mime_type="application/octet-stream"),
+                        FileUriPart(
+                            uri="https://cdn.example.com/chart.pdf",
+                            mime_type="application/pdf",
+                            filename="chart.pdf",
+                        ),
+                    ),
+                ),
+            ),
+            status="completed",
+        )
+        if on_complete is not None:
+            await on_complete(response)
+        yield AgentStreamFrame(turn_id=response.turn_id, event_type="done", agent_name=response.agent_name)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("target_kind", ["agent", "group", "multimodal"])
+async def test_agent_to_mcp_single_tool_mode_progress_and_multimodal(target_kind: str) -> None:
+    """agent_to_mcp keeps catalog default, validates mode, and exposes tool mode with progress & multimodal blocks."""
+
+    @tool(name="ping_tool", description="Ping")
+    def ping_tool(msg: str) -> str:
+        return f"pong:{msg}"
+
+    solo = Agent(name="solo_agent", description="Solo assistant", tools=(ping_tool,))
+    with pytest.raises(ValueError, match="Unknown agent_to_mcp mode"):
+        agent_to_mcp(solo, mode=cast("Any", "invalid"))
+
+    catalog_core = agent_to_mcp(solo)
+    assert [t.name for t in catalog_core.registry.list_tools()] == ["ping_tool"]
+    await catalog_core.aclose()
+
+    if target_kind == "agent":
+        core = agent_to_mcp(
+            solo,
+            mode="tool",
+            tool_name="run_solo",
+            model_provider=_ScriptedToolProvider(),
+        )
+        expected_tool = "run_solo"
+    elif target_kind == "group":
+        group = AgentGroup(name="team_group", agents=(solo,))
+        core = agent_to_mcp(
+            group,
+            mode="tool",
+            model_provider=_ScriptedToolProvider(),
+        )
+        expected_tool = "team_group"
+    else:
+        core = agent_to_mcp(
+            solo,
+            mode="tool",
+            runtime=_MultimodalStreamRuntime(agent=solo),
+        )
+        expected_tool = "solo_agent"
+
+    try:
+        assert [t.name for t in core.registry.list_tools()] == [expected_tool]
+        tool_obj = core.registry.get_tool(expected_tool)
+        assert tool_obj is not None
+        progress_events: list[dict[str, Any]] = []
+
+        async def _collect_progress(payload: dict[str, Any]) -> None:
+            progress_events.append(payload)
+
+        ctx = AgentContext(progress_reporter=ProgressReporter(callback=_collect_progress, progress_token="tok-prog"))
+        result = await tool_obj.invoke({"prompt": "Run task"}, context=ctx)
+        assert isinstance(result, ToolCallOutput)
+        if target_kind == "multimodal":
+            assert result.content[0] == TextContent(text="See attached")
+            assert result.content[1] == BlobContent(
+                type="image",
+                data=base64.b64encode(b"png-bytes").decode("ascii"),
+                mimeType="image/png",
+            )
+            assert result.content[2] == BlobContent(
+                type="audio",
+                data=base64.b64encode(b"wav-bytes").decode("ascii"),
+                mimeType="audio/wav",
+            )
+            assert result.content[3] == BlobContent(
+                type="blob",
+                data=base64.b64encode(b"raw-bytes").decode("ascii"),
+                mimeType="application/octet-stream",
+            )
+            assert result.content[4] == ResourceLinkContent(
+                uri="https://cdn.example.com/chart.pdf",
+                name="chart.pdf",
+                description="application/pdf",
+            )
+        else:
+            messages = [ev.get("message", "") for ev in progress_events]
+            assert any(m.startswith("step") for m in messages)
+            assert "tool_call:ping_tool" in messages
+            assert "tool_result:ping_tool" in messages
+            assert "done" in messages
+            assert result.content[0] == TextContent(text="Thinking...Final answer")
+            assert result.structuredContent is not None
+            assert result.structuredContent["status"] == "completed"
+    finally:
+        await core.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_existing_engine", [False, True])
+async def test_workflow_to_mcp_progress_request_input_pause_and_resume(use_existing_engine: bool) -> None:
+    """workflow_to_mcp emits per-run progress, handles RequestInput pause/resume, multimodal outputs, and errors."""
+
+    @node(name="ask_approval")
+    async def ask_approval(ctx: WorkflowContext, value: Any) -> Any:
+        if "int-1" not in ctx.resume_inputs:
+            return RequestInput(interrupt_id="int-1", message="Approve?", payload={"value": value})
+        return {"approved": ctx.resume_inputs["int-1"]}
+
+    @node(name="produce_output")
+    async def produce_output(ctx: WorkflowContext, value: Any) -> Any:
+        _ = ctx, value
+        return [
+            ProviderTextPart(text="Workflow done"),
+            BinaryPart(data=b"wf-img", mime_type="image/png"),
+            FileUriPart(uri="https://cdn.example.com/out.txt", filename="out.txt"),
+        ]
+
+    wf = Workflow(
+        name="approval_flow",
+        edges=(Edge(source=ask_approval, target=produce_output),),
+    )
+    engine = WorkflowEngine() if use_existing_engine else None
+    core = workflow_to_mcp(wf, engine=engine, tool_name="run_approval_flow")
+    try:
+        wf_tool = core.registry.get_tool("run_approval_flow")
+        assert wf_tool is not None
+        progress_events: list[dict[str, Any]] = []
+
+        async def _on_progress(payload: dict[str, Any]) -> None:
+            progress_events.append(payload)
+
+        ctx = AgentContext(progress_reporter=ProgressReporter(callback=_on_progress, progress_token="wf-tok"))
+        paused = await wf_tool.invoke({"input": "draft"}, context=ctx)
+        assert isinstance(paused, ToolCallOutput)
+        assert paused.isError is False
+        assert paused.structuredContent is not None
+        assert paused.structuredContent["status"] == "paused"
+        run_id = paused.structuredContent["run_id"]
+        assert paused.structuredContent["pending_interrupts"][0]["interrupt_id"] == "int-1"
+        assert any(ev.get("message") == "ask_approval:paused" for ev in progress_events)
+
+        resumed = await wf_tool.invoke(
+            {"run_id": run_id, "interrupt_id": "int-1", "response": True},
+            context=ctx,
+        )
+        assert isinstance(resumed, ToolCallOutput)
+        assert resumed.isError is False
+        assert resumed.content[0] == TextContent(text="Workflow done")
+        assert isinstance(resumed.content[1], BlobContent)
+        assert resumed.content[1].type == "image"
+        assert resumed.content[2] == ResourceLinkContent(
+            uri="https://cdn.example.com/out.txt",
+            name="out.txt",
+            description=None,
+        )
+        assert any(ev.get("message") == "produce_output:completed" for ev in progress_events)
+    finally:
+        await core.aclose()
+
+    @node(name="explode")
+    async def explode(ctx: WorkflowContext, value: Any) -> Any:
+        _ = ctx, value
+        raise RuntimeError("boom")
+
+    failing_wf = Workflow(name="failing_flow", nodes=(explode,))
+    failing_core = workflow_to_mcp(failing_wf)
+    try:
+        fail_tool = failing_core.registry.get_tool("failing_flow")
+        assert fail_tool is not None
+        fail_res = await fail_tool.invoke({})
+        assert isinstance(fail_res, ToolCallOutput)
+        assert fail_res.isError is True
+    finally:
+        await failing_core.aclose()

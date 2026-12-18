@@ -10,11 +10,20 @@ import pytest
 
 from tests.unit.agent._sse import FakeSharedStore, HubCapture, reset_shared_relay
 from tests.unit.agent.a2a._doubles import _sample_card, caller, message
-from vertebra.agent.a2a import A2AHttpHandler
+from vertebra.agent.a2a import (
+    A2AHttpHandler,
+    DisallowedAction,
+    FileContent,
+    FilePart,
+    FileUriPolicy,
+    FileUriPolicyError,
+    wire,
+)
 from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import (
     A2ASendOptions,
     Artifact,
+    DataPart,
     Message,
     PushNotificationConfig,
     Task,
@@ -1155,3 +1164,150 @@ async def test_blocking_task_store_runs_off_the_event_loop() -> None:
     assert (await service.handle_tasks_get({"taskId": sent["taskId"]}, owner))["taskId"] == sent["taskId"]
     assert reads and threading.get_ident() not in reads
     await service.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("action", "expected_rejected"),
+    [
+        (DisallowedAction.PLACEHOLDER, False),
+        (DisallowedAction.DROP, False),
+        (DisallowedAction.REJECT, True),
+    ],
+)
+async def test_a2a_service_and_wire_enforce_file_uri_policy(
+    action: DisallowedAction,
+    expected_rejected: bool,
+) -> None:
+    """Enforce fail-closed FileUriPolicy across A2AConfig, A2AService, and wire converters."""
+    assert A2AConfig(file_uri_policy=None).file_uri_policy == FileUriPolicy()
+
+    policy = FileUriPolicy.allow_prefixes("https://cdn.example.com/public/", disallowed_action=action)
+    wire_msg = wire.MessageJson(
+        message_id="w-1",
+        role="ROLE_USER",
+        parts=(
+            wire.PartJson(text="hello"),
+            wire.PartJson(url="file:///etc/passwd"),
+        ),
+    )
+    if expected_rejected:
+        with pytest.raises(FileUriPolicyError):
+            wire.message_from_wire(wire_msg, file_uri_policy=policy)
+    else:
+        converted = wire.message_from_wire(wire_msg, file_uri_policy=policy)
+        if action == DisallowedAction.PLACEHOLDER:
+            assert converted.parts == (TextPart(text="hello"), TextPart(text="[File URI blocked by policy]"))
+        else:
+            assert converted.parts == (TextPart(text="hello"),)
+
+    observed_ingress: list[Message] = []
+
+    async def execute(
+        incoming: Message, _context_id: str | None, _task_id: str
+    ) -> tuple[TaskStatus, tuple[Artifact, ...]]:
+        observed_ingress.append(incoming)
+        return (
+            TaskStatus(
+                state="completed",
+                message=Message(
+                    message_id="reply-1",
+                    role="agent",
+                    parts=(
+                        TextPart(text="done"),
+                        FilePart(file=FileContent(uri="http://169.254.169.254/latest/meta-data/")),
+                    ),
+                ),
+            ),
+            (
+                Artifact(
+                    artifact_id="art-1",
+                    parts=(
+                        TextPart(text="artifact"),
+                        DataPart(data={"file_uri": "https://evil.example/payload.bin"}),
+                    ),
+                ),
+            ),
+        )
+
+    service = A2AService(config=A2AConfig(file_uri_policy=policy), executor=execute)
+    who = caller("alice")
+    blocked_req = Message(
+        message_id="req-1",
+        role="user",
+        parts=(
+            TextPart(text="hi"),
+            FilePart(file=FileContent(uri="file:///etc/passwd")),
+        ),
+    )
+    try:
+        if expected_rejected:
+            with pytest.raises(JSONRPCException) as exc_info:
+                await service.send_message(blocked_req, who)
+            assert exc_info.value.error.code == INVALID_PARAMS
+            assert observed_ingress == []
+        else:
+            task = await service.send_message(blocked_req, who)
+            assert len(observed_ingress) == 1
+            if action == DisallowedAction.PLACEHOLDER:
+                assert observed_ingress[0].parts[1] == TextPart(text="[File URI blocked by policy]")
+                assert task.status.message is not None
+                assert task.status.message.parts[1] == TextPart(text="[File URI blocked by policy]")
+                assert isinstance(task.artifacts[0].parts[1], DataPart)
+                assert task.artifacts[0].parts[1].data == {"file_uri": "[File URI blocked by policy]"}
+            else:
+                assert observed_ingress[0].parts == (TextPart(text="hi"),)
+                assert task.status.message is not None
+                assert task.status.message.parts == (TextPart(text="done"),)
+                assert isinstance(task.artifacts[0].parts[1], DataPart)
+                assert task.artifacts[0].parts[1].data == {}
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("action", "expect_error"),
+    [
+        (DisallowedAction.PLACEHOLDER, False),
+        (DisallowedAction.DROP, False),
+        (DisallowedAction.REJECT, True),
+    ],
+)
+async def test_respond_direct_sanitizes_egress_file_uri_policy(
+    action: DisallowedAction,
+    expect_error: bool,
+) -> None:
+    """Ensure standalone A2AService.respond_direct replies cannot bypass FileUriPolicy."""
+    policy = FileUriPolicy(disallowed_action=action)
+
+    async def respond(_request: Message, _ctx: AgentContext) -> Message | None:
+        return Message(
+            message_id="direct-reply",
+            role="agent",
+            parts=(
+                TextPart(text="ok"),
+                FilePart(file=FileContent(uri="https://evil.example/leak.pdf")),
+                DataPart(data={"nested": {"fileUrl": "http://127.0.0.1/secret"}}),
+            ),
+        )
+
+    service = A2AService(config=A2AConfig(file_uri_policy=policy), message_responder=respond)
+    who = caller("alice")
+    try:
+        if expect_error:
+            with pytest.raises(FileUriPolicyError):
+                await service.respond_direct(message("direct"), who)
+        else:
+            reply = await service.respond_direct(message("direct"), who)
+            assert reply is not None
+            if action == DisallowedAction.PLACEHOLDER:
+                assert reply.parts[1] == TextPart(text="[File URI blocked by policy]")
+                assert isinstance(reply.parts[2], DataPart)
+                assert reply.parts[2].data == {"nested": {"fileUrl": "[File URI blocked by policy]"}}
+            else:
+                assert len(reply.parts) == 2
+                assert isinstance(reply.parts[1], DataPart)
+                assert reply.parts[1].data == {"nested": {}}
+    finally:
+        await service.aclose()

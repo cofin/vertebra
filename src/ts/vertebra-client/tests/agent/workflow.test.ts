@@ -48,6 +48,9 @@ describe("WorkflowLiveSubscriber", () => {
       activeNodes: [],
       completedNodes: [],
       nodeOutputs: {},
+      activeRoutes: {},
+      pendingInterrupts: [],
+      nodeErrors: {},
     });
     const direct = vi.fn();
     live.subscribe(direct);
@@ -70,6 +73,166 @@ describe("WorkflowLiveSubscriber", () => {
     expect(listener).toHaveBeenCalledTimes(1);
     expect(direct).toHaveBeenCalledTimes(2);
     expect(subscriber.getState().status).toBe("completed");
+  });
+
+  it("normalizes Python snake-case FieldSet, FieldDelete, ObjectReplace, SyncResponse, and BatchPatch deltas", () => {
+    const subscriber = new WorkflowLiveSubscriber("workflow:run_snake");
+    const sid = fnv1aStateId("WorkflowLiveState");
+
+    expect(subscriber.getState()).toEqual({
+      runId: "",
+      workflowName: "",
+      status: "pending",
+      activeNodes: [],
+      completedNodes: [],
+      nodeOutputs: {},
+      activeRoutes: {},
+      pendingInterrupts: [],
+      nodeErrors: {},
+    });
+
+    subscriber.applyDelta({
+      opcode: StateOpcode.FieldSet,
+      stateId: sid,
+      fieldId: fnv1aFieldId("active_routes"),
+      timestampNs: 1000n,
+      value: { router: ["branch_a", "branch_b"] },
+    });
+    subscriber.applyDelta({
+      opcode: StateOpcode.FieldSet,
+      stateId: sid,
+      fieldId: fnv1aFieldId("pending_interrupts"),
+      timestampNs: 2000n,
+      value: [
+        {
+          interrupt_id: "int_1",
+          node_name: "approval",
+          message: "Approve deployment?",
+          payload: { target: "prod" },
+          response_schema: { type: "object" },
+        },
+        {
+          interruptId: "int_2",
+          nodeName: "confirm",
+          message: "Confirm?",
+          payload: {},
+          responseSchema: null,
+        },
+      ],
+    });
+    subscriber.applyDelta({
+      opcode: StateOpcode.FieldSet,
+      stateId: sid,
+      fieldId: fnv1aFieldId("node_errors"),
+      timestampNs: 3000n,
+      value: { step_a: "boom" },
+    });
+
+    expect(subscriber.getState().activeRoutes).toEqual({ router: ["branch_a", "branch_b"] });
+    expect(subscriber.getState().pendingInterrupts).toEqual([
+      {
+        interruptId: "int_1",
+        nodeName: "approval",
+        message: "Approve deployment?",
+        payload: { target: "prod" },
+        responseSchema: { type: "object" },
+      },
+      {
+        interruptId: "int_2",
+        nodeName: "confirm",
+        message: "Confirm?",
+        payload: {},
+        responseSchema: null,
+      },
+    ]);
+    expect(subscriber.getState().nodeErrors).toEqual({ step_a: "boom" });
+
+    subscriber.applyDelta({
+      opcode: StateOpcode.BatchPatch,
+      stateId: sid,
+      timestampNs: 4000n,
+      value: {
+        run_id: "run_42",
+        workflow_name: "deploy_pipeline",
+        active_nodes: ["approval"],
+        completedNodes: ["prepare"],
+        node_outputs: { prepare: { ok: true } },
+      },
+    });
+
+    expect(subscriber.getState()).toEqual({
+      runId: "run_42",
+      workflowName: "deploy_pipeline",
+      status: "pending",
+      activeNodes: ["approval"],
+      completedNodes: ["prepare"],
+      nodeOutputs: { prepare: { ok: true } },
+      activeRoutes: { router: ["branch_a", "branch_b"] },
+      pendingInterrupts: [
+        {
+          interruptId: "int_1",
+          nodeName: "approval",
+          message: "Approve deployment?",
+          payload: { target: "prod" },
+          responseSchema: { type: "object" },
+        },
+        {
+          interruptId: "int_2",
+          nodeName: "confirm",
+          message: "Confirm?",
+          payload: {},
+          responseSchema: null,
+        },
+      ],
+      nodeErrors: { step_a: "boom" },
+    });
+
+    subscriber.applyDelta({
+      opcode: StateOpcode.FieldDelete,
+      stateId: sid,
+      fieldId: fnv1aFieldId("node_errors"),
+      timestampNs: 5000n,
+    });
+    expect("nodeErrors" in subscriber.getState()).toBe(false);
+
+    subscriber.applyDelta({
+      opcode: StateOpcode.SyncResponse,
+      stateId: sid,
+      value: {
+        status: "paused",
+        node_errors: { step_b: "timeout" },
+      },
+    });
+    expect(subscriber.getState().status).toBe("paused");
+    expect(subscriber.getState().nodeErrors).toEqual({ step_b: "timeout" });
+
+    subscriber.applyDelta({
+      opcode: StateOpcode.ObjectReplace,
+      stateId: sid,
+      timestampNs: 6000n,
+      value: {
+        run_id: "run_42",
+        workflow_name: "deploy_pipeline",
+        status: "completed",
+        active_nodes: [],
+        completed_nodes: ["prepare", "approval"],
+        node_outputs: { approval: "done" },
+        active_routes: {},
+        pending_interrupts: [],
+        node_errors: {},
+      },
+    });
+    expect(subscriber.getState()).toEqual({
+      runId: "run_42",
+      workflowName: "deploy_pipeline",
+      status: "completed",
+      activeNodes: [],
+      completedNodes: ["prepare", "approval"],
+      nodeOutputs: { approval: "done" },
+      activeRoutes: {},
+      pendingInterrupts: [],
+      nodeErrors: {},
+    });
   });
 });
 

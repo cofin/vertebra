@@ -26,6 +26,7 @@ from vertebra.agent.mcp.client import (
     _invoke_server_request_handler,
     _Observer,
 )
+from vertebra.agent.mcp.client.models import sanitize_tools_list_result
 from vertebra.agent.mcp.models import MCP_LOG_LEVELS, MCP_SESSION_PROTOCOL_VERSION
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -251,9 +252,17 @@ class StdioMCPTransport:
             self._initial_result = result
             return result
 
-    async def list_tools(self, cursor: str | None = None) -> dict[str, Any]:
+    async def list_tools(
+        self,
+        cursor: str | None = None,
+        *,
+        include_output_schema: bool | None = None,
+    ) -> dict[str, Any]:
         """List available tools from the stdio subprocess."""
-        return await self._rpc("tools/list", {"cursor": cursor} if cursor else {})
+        result = await self._rpc("tools/list", {"cursor": cursor} if cursor else {})
+        if include_output_schema is None:
+            return result
+        return sanitize_tools_list_result(result, include_output_schema=include_output_schema)
 
     async def call_tool(
         self,

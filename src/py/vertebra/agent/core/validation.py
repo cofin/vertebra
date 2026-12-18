@@ -5,6 +5,7 @@ import math
 import socket
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Final
+from urllib.parse import urlsplit
 
 from vertebra.utils.validation import contains_control_or_whitespace
 
@@ -14,6 +15,7 @@ if TYPE_CHECKING:
 __all__ = (
     "cors_allow_origin",
     "is_disallowed_ip",
+    "is_googleapis_https_url",
     "match_allowed_host",
     "origin_allowed",
     "parse_literal_ip",
@@ -46,6 +48,27 @@ def is_disallowed_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, all
     if addr.is_loopback:
         return not allow_loopback
     return not addr.is_global or addr.is_multicast or addr.is_reserved or addr.is_link_local or addr.is_unspecified
+
+
+def is_googleapis_https_url(url: str) -> bool:
+    """Return True when ``url`` is an HTTPS ``googleapis.com`` endpoint without userinfo or custom port."""
+    if not url or contains_control_or_whitespace(url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if port not in (None, 443):
+        return False
+    hostname = parsed.hostname
+    if not hostname:
+        return False
+    return hostname == "googleapis.com" or hostname.endswith(".googleapis.com")
 
 
 def parse_literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:

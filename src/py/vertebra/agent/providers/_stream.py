@@ -1,7 +1,7 @@
 """Shared batch-flattening stream mixin for model providers."""
 
 from contextlib import aclosing
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Sequence
@@ -9,7 +9,8 @@ if TYPE_CHECKING:
     from vertebra.agent.agents import AgentMessage
     from vertebra.agent.core.context import AgentContext
     from vertebra.agent.core.schema import Tool
-    from vertebra.agent.runtime import ModelDelta
+    from vertebra.agent.providers.types import ServiceTier
+    from vertebra.agent.runtime import GenerationOptions, ModelDelta
 
 __all__ = ("BatchStreamMixin",)
 
@@ -37,9 +38,37 @@ class BatchStreamMixin:
         system_instruction: str,
         *,
         context: "AgentContext | None" = None,
+        generation_options: "GenerationOptions | None" = None,
+        service_tier: "ServiceTier | None" = None,
     ) -> "AsyncIterator[ModelDelta]":
         """Stream individual deltas by flattening ``stream_chat_batches``."""
-        batches = self.stream_chat_batches(messages, tools, system_instruction, context=context)
+        if generation_options is not None and service_tier is not None:
+            batches = cast("Any", self.stream_chat_batches)(
+                messages,
+                tools,
+                system_instruction,
+                context=context,
+                generation_options=generation_options,
+                service_tier=service_tier,
+            )
+        elif generation_options is not None:
+            batches = cast("Any", self.stream_chat_batches)(
+                messages,
+                tools,
+                system_instruction,
+                context=context,
+                generation_options=generation_options,
+            )
+        elif service_tier is not None:
+            batches = cast("Any", self.stream_chat_batches)(
+                messages,
+                tools,
+                system_instruction,
+                context=context,
+                service_tier=service_tier,
+            )
+        else:
+            batches = self.stream_chat_batches(messages, tools, system_instruction, context=context)
         async with aclosing(batches):
             async for batch in batches:
                 for delta in batch:

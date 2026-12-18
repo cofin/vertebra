@@ -1,5 +1,6 @@
 """Streaming Ollama adapter using the native NDJSON chat API."""
 
+import base64
 import secrets
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import aclosing
@@ -14,8 +15,9 @@ from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderTransport, stream_batches
 from vertebra.agent.providers._stream import BatchStreamMixin
-from vertebra.agent.providers.chat import context_generation_options, scoped_replay, tool_result_content, tool_schema
-from vertebra.agent.runtime import ModelDelta
+from vertebra.agent.providers.chat import merge_generation_options, scoped_replay, tool_result_content, tool_schema
+from vertebra.agent.providers.types import BinaryPart, ModelCapabilities, ServiceTier, TextPart
+from vertebra.agent.runtime import GenerationOptions, ModelDelta
 
 __all__ = ("OllamaProvider",)
 
@@ -48,6 +50,19 @@ class OllamaProvider(BatchStreamMixin):
         self._transport = ProviderTransport(client)
         self._history_memo = WireHistoryMemo()
 
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        """Return declared wire and runtime capabilities for this Ollama provider."""
+        return ModelCapabilities(
+            supports_streaming=True,
+            supports_tools=True,
+            supports_multimodal=True,
+            supports_structured_output=True,
+            supports_thinking=True,
+            supports_prompt_caching=False,
+            supported_service_tiers=("standard",),
+        )
+
     async def stream_chat_batches(
         self,
         messages: Sequence[AgentMessage],
@@ -55,15 +70,23 @@ class OllamaProvider(BatchStreamMixin):
         system_instruction: str,
         *,
         context: AgentContext | None = None,
+        generation_options: GenerationOptions | None = None,
+        service_tier: ServiceTier | None = None,
     ) -> AsyncGenerator[Sequence[ModelDelta]]:
         """Stream every ready delta per wake and hold tool calls until the native done frame arrives."""
+        generation = merge_generation_options(context, generation_options)
+        effective_tier = (
+            service_tier if service_tier is not None else (generation.service_tier if generation is not None else None)
+        )
+        if effective_tier is not None and effective_tier != "standard":
+            raise ValueError(f"Unsupported Ollama service tier: {effective_tier!r}")
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": self._history(messages, system_instruction),
             "stream": True,
         }
         request_options = deepcopy(self._options)
-        if (generation := context_generation_options(context)) is not None:
+        if generation is not None:
             if generation.temperature is not None:
                 request_options["temperature"] = generation.temperature
             if generation.max_tokens is not None:
@@ -72,11 +95,15 @@ class OllamaProvider(BatchStreamMixin):
                 request_options["top_p"] = generation.top_p
             if generation.top_k is not None:
                 request_options["top_k"] = generation.top_k
+            if generation.seed is not None:
+                request_options["seed"] = generation.seed
             if generation.stop_sequences is not None:
                 if generation.stop_sequences:
                     request_options["stop"] = list(generation.stop_sequences)
                 else:
                     request_options.pop("stop", None)
+            if generation.output_schema is not None:
+                payload["format"] = dict(generation.output_schema)
         if request_options:
             payload["options"] = request_options
         if self._think is not None:
@@ -116,7 +143,27 @@ class OllamaProvider(BatchStreamMixin):
         return history
 
     def _wire_message(self, message: AgentMessage, tool_name: str | None = None) -> dict[str, Any]:
-        wire: dict[str, Any] = {"role": message.role, "content": message.content}
+        if message.role == "tool":
+            return {"role": message.role, "tool_name": tool_name, "content": tool_result_content(message)}
+        if isinstance(message.content, str):
+            wire: dict[str, Any] = {"role": message.role, "content": message.content}
+        else:
+            texts: list[str] = []
+            images: list[str] = []
+            for part in message.content:
+                if isinstance(part, TextPart):
+                    if part.text:
+                        texts.append(part.text)
+                elif isinstance(part, BinaryPart):
+                    mime = part.mime_type.partition(";")[0].strip().lower()
+                    if not mime.startswith("image/"):
+                        raise ValueError(f"Ollama supports only image/* BinaryPart, got {part.mime_type!r}")
+                    images.append(base64.b64encode(part.data).decode("ascii"))
+                else:
+                    raise ValueError("Ollama does not support FileUriPart content")
+            wire = {"role": message.role, "content": "".join(texts)}
+            if images:
+                wire["images"] = images
         if message.role == "assistant":
             replay = scoped_replay(message, self.replay_key, self.model)
             if isinstance(replay.get("thinking"), str):
@@ -127,7 +174,4 @@ class OllamaProvider(BatchStreamMixin):
                 wire["tool_calls"] = [
                     {"function": {"name": call.name, "arguments": call.arguments}} for call in message.tool_calls
                 ]
-        elif message.role == "tool":
-            wire["tool_name"] = tool_name
-            wire["content"] = tool_result_content(message)
         return wire

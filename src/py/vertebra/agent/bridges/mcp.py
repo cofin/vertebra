@@ -1,10 +1,13 @@
 """Expose agents and local or remote A2A/MCP capabilities as callable MCP servers and tools."""
 
+import base64
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import Any, Final, Literal, Self, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
+
+import msgspec
 
 from vertebra.agent.a2a.models import (
     A2ASendOptions,
@@ -20,17 +23,35 @@ from vertebra.agent.a2a.service import A2AService, serialize_struct
 from vertebra.agent.agents import Agent, AgentGroup
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool, ToolSpec, is_app_only_tool
-from vertebra.agent.mcp.client import MCPStreamableHttpClient
+from vertebra.agent.core.validation import require_positive_int
+from vertebra.agent.mcp.client import (
+    MAX_OUTPUT_SCHEMA_CHARS,
+    MCPClient,
+    MCPStreamableHttpClient,
+    sanitize_output_schema,
+)
 from vertebra.agent.mcp.controllers import PromptController, SkillController
-from vertebra.agent.mcp.models import MCPConfig
+from vertebra.agent.mcp.models import (
+    BlobContent,
+    ContentBlock,
+    EmbeddedResourceContent,
+    MCPConfig,
+    ResourceLinkContent,
+    TextContent,
+    ToolCallOutput,
+)
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.skills import Skill, SkillCatalog
+from vertebra.agent.providers.types import BinaryPart, ContentPart, FileUriPart
+from vertebra.agent.providers.types import TextPart as ProviderTextPart
+from vertebra.agent.runtime import AgentRuntime, BatchedModelProvider, ModelProvider, TurnRequest, TurnResponse
+from vertebra.agent.workflow import Workflow, WorkflowContext, WorkflowEngine
 from vertebra.telemetry.genai import inject_w3c_trace_context
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
 from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
 
 __all__ = [
     "DiscoveredMCPTools",
@@ -39,6 +60,7 @@ __all__ = [
     "agent_to_mcp",
     "discover_mcp_tools",
     "mcp_to_tools",
+    "workflow_to_mcp",
 ]
 
 _MAX_DISCOVERY_PAGES: Final = 1000
@@ -160,8 +182,16 @@ def agent_to_mcp(
     path: str = "/mcp",
     config: MCPConfig | None = None,
     skill_catalog: SkillCatalog | None = None,
+    mode: Literal["catalog", "tool"] = "catalog",
+    tool_name: str | None = None,
+    tool_description: str | None = None,
+    runtime: AgentRuntime | None = None,
+    model_provider: ModelProvider | BatchedModelProvider | None = None,
 ) -> MCPCore:
-    """Expose an ``Agent`` or ``AgentGroup`` and its skills and tools as an ``MCPCore`` service."""
+    """Expose an ``Agent`` or ``AgentGroup`` as an ``MCPCore`` tool catalog or single-tool server."""
+    if mode not in ("catalog", "tool"):
+        msg = f"Unknown agent_to_mcp mode: {mode!r}; expected 'catalog' or 'tool'"
+        raise ValueError(msg)
     effective_config = (
         config
         if config is not None
@@ -172,6 +202,21 @@ def agent_to_mcp(
         )
     )
     registry = ToolRegistry(infer_http_method_annotations=effective_config.infer_http_method_annotations)
+    if mode == "tool":
+        effective_runtime = runtime if runtime is not None else AgentRuntime(agent=agent, model_provider=model_provider)
+        resolved_name = tool_name or agent.name
+        resolved_desc = tool_description or (
+            agent.description if isinstance(agent, Agent) and agent.description else f"Run agent '{agent.name}'"
+        )
+        registry.register_tool(
+            _build_agent_mcp_tool(
+                effective_runtime,
+                tool_name=resolved_name,
+                description=resolved_desc,
+            )
+        )
+        return MCPCore(config=effective_config, registry=registry, skill_catalog=skill_catalog)
+
     members = agent.list_agents() if isinstance(agent, AgentGroup) else [agent]
     seen_tools: set[str] = set()
     seen_skills: set[str] = set()
@@ -205,23 +250,83 @@ def agent_to_mcp(
     return MCPCore(config=effective_config, registry=registry, skill_catalog=catalog)
 
 
+def workflow_to_mcp(
+    workflow: Workflow,
+    engine: WorkflowEngine | None = None,
+    *,
+    tool_name: str | None = None,
+    tool_description: str | None = None,
+    path: str = "/mcp",
+    config: MCPConfig | None = None,
+) -> MCPCore:
+    """Expose a ``Workflow`` as a single-tool ``MCPCore`` server with progress and HITL resume."""
+    wf_desc = str(getattr(workflow, "description", "") or "")
+    effective_config = (
+        config
+        if config is not None
+        else MCPConfig(
+            server_name=workflow.name,
+            instructions=wf_desc,
+            path=path,
+        )
+    )
+    effective_engine = engine if engine is not None else WorkflowEngine()
+    resolved_name = tool_name or workflow.name
+    resolved_desc = tool_description or wf_desc or f"Run workflow '{workflow.name}'"
+    registry = ToolRegistry(infer_http_method_annotations=effective_config.infer_http_method_annotations)
+    registry.register_tool(
+        _build_workflow_mcp_tool(
+            workflow,
+            effective_engine,
+            tool_name=resolved_name,
+            description=resolved_desc,
+        )
+    )
+    return MCPCore(config=effective_config, registry=registry)
+
+
 def mcp_to_tools(
-    client: MCPStreamableHttpClient | MCPCore | Any,
+    client: MCPStreamableHttpClient | MCPClient | MCPCore | Any,
     *,
     tools: Sequence[Any] | None = None,
     include_app_only: bool = False,
+    include_output_schema: bool = False,
+    max_output_schema_chars: int = MAX_OUTPUT_SCHEMA_CHARS,
 ) -> list[Tool]:
     """Project an in-process ``MCPCore`` or remote MCP client tool list into callable ``Tool`` instances."""
+    require_positive_int(max_output_schema_chars, "max_output_schema_chars")
     if isinstance(client, MCPCore):
-        return [
-            t for t in client.registry.list_tools(exposure="mcp") if include_app_only or not is_app_only_tool(t.spec)
-        ]
+        core_tools: list[Tool] = []
+        for tool_obj in client.registry.list_tools(exposure="mcp"):
+            if not include_app_only and is_app_only_tool(tool_obj.spec):
+                continue
+            sanitized_schema = sanitize_output_schema(
+                tool_obj.spec.output_schema,
+                tool_name=tool_obj.name,
+                include_output_schema=include_output_schema,
+                max_chars=max_output_schema_chars,
+            )
+            if sanitized_schema != tool_obj.spec.output_schema:
+                tool_obj = Tool(
+                    tool_obj.fn,
+                    spec=msgspec.structs.replace(tool_obj.spec, output_schema=sanitized_schema),
+                    confirmation_predicate=tool_obj.confirmation_predicate,
+                    sync_to_thread=tool_obj._sync_to_thread,
+                    instance=tool_obj._instance,
+                )
+            core_tools.append(tool_obj)
+        return core_tools
     if not tools:
         return []
 
     projected: list[Tool] = []
     for entry in tools:
-        tool_obj = _remote_tool_from_entry(client, entry)
+        tool_obj = _remote_tool_from_entry(
+            client,
+            entry,
+            include_output_schema=include_output_schema,
+            max_output_schema_chars=max_output_schema_chars,
+        )
         if include_app_only or not is_app_only_tool(tool_obj.spec):
             projected.append(tool_obj)
     return projected
@@ -230,7 +335,12 @@ def mcp_to_tools(
 class DiscoveredMCPTools(list[Tool]):
     """List of discovered remote MCP tools with explicit cleanup for URL-created clients."""
 
-    def __init__(self, tools: Iterable[Tool] = (), *, client: MCPStreamableHttpClient | None = None) -> None:
+    def __init__(
+        self,
+        tools: Iterable[Tool] = (),
+        *,
+        client: MCPStreamableHttpClient | MCPClient | None = None,
+    ) -> None:
         super().__init__(tools)
         self._owned_client = client
 
@@ -248,11 +358,13 @@ class DiscoveredMCPTools(list[Tool]):
 
 
 async def discover_mcp_tools(
-    client_or_url: MCPStreamableHttpClient | str,
+    client_or_url: MCPStreamableHttpClient | MCPClient | str,
     *,
     include_app_only: bool = False,
     bearer_token: str | None = None,
     timeout_s: float = 30.0,
+    include_output_schema: bool = False,
+    max_output_schema_chars: int = MAX_OUTPUT_SCHEMA_CHARS,
 ) -> DiscoveredMCPTools:
     """Discover remote MCP tools via ``tools/list`` and return callable ``Tool`` wrappers.
 
@@ -261,14 +373,21 @@ async def discover_mcp_tools(
     When ``client_or_url`` is a URL string, the returned ``DiscoveredMCPTools`` list owns the
     created client; call ``await tools.aclose()`` or use it as an async context manager when done.
     """
+    require_positive_int(max_output_schema_chars, "max_output_schema_chars")
     owned = isinstance(client_or_url, str)
-    client = (
-        MCPStreamableHttpClient(client_or_url, bearer_token=bearer_token, timeout_s=timeout_s)
+    client: MCPStreamableHttpClient | MCPClient = (
+        MCPStreamableHttpClient(
+            client_or_url,
+            bearer_token=bearer_token,
+            timeout_s=timeout_s,
+            include_output_schema=include_output_schema,
+            max_output_schema_chars=max_output_schema_chars,
+        )
         if isinstance(client_or_url, str)
         else client_or_url
     )
     try:
-        result = await client.list_tools()
+        result = await client.list_tools(include_output_schema=include_output_schema)
         discovered: list[Any] = list(result.get("tools", ()))
         cursor = result.get("nextCursor")
         seen_cursors: set[str] = set()
@@ -278,10 +397,16 @@ async def discover_mcp_tools(
                 break
             seen_cursors.add(cursor)
             pages += 1
-            page = await client.list_tools(cursor=cursor)
+            page = await client.list_tools(cursor=cursor, include_output_schema=include_output_schema)
             discovered.extend(page.get("tools", ()))
             cursor = page.get("nextCursor")
-        projected = mcp_to_tools(client, tools=discovered, include_app_only=include_app_only)
+        projected = mcp_to_tools(
+            client,
+            tools=discovered,
+            include_app_only=include_app_only,
+            include_output_schema=include_output_schema,
+            max_output_schema_chars=max_output_schema_chars,
+        )
         if owned and not projected:
             await client.aclose()
             return DiscoveredMCPTools()
@@ -477,14 +602,20 @@ def _register_agent_controller(
         registry.register_prompt(prompt_entry)
 
 
-def _remote_tool_from_entry(client: Any, entry: Any) -> Tool:
+def _remote_tool_from_entry(
+    client: Any,
+    entry: Any,
+    *,
+    include_output_schema: bool = False,
+    max_output_schema_chars: int = MAX_OUTPUT_SCHEMA_CHARS,
+) -> Tool:
     if isinstance(entry, Tool):
         spec = entry.spec
         tool_name = spec.name
         title = spec.title
         description = spec.description
         input_schema: dict[str, Any] = dict(spec.input_schema)
-        output_schema = dict(spec.output_schema) if spec.output_schema is not None else None
+        raw_output: Any = spec.output_schema
         annotations: Any = spec.annotations
         meta = dict(spec.meta) if spec.meta is not None else None
     elif isinstance(entry, ToolSpec):
@@ -492,7 +623,7 @@ def _remote_tool_from_entry(client: Any, entry: Any) -> Tool:
         title = entry.title
         description = entry.description
         input_schema = dict(entry.input_schema)
-        output_schema = dict(entry.output_schema) if entry.output_schema is not None else None
+        raw_output = entry.output_schema
         annotations = entry.annotations
         meta = dict(entry.meta) if entry.meta is not None else None
     elif isinstance(entry, Mapping):
@@ -502,13 +633,19 @@ def _remote_tool_from_entry(client: Any, entry: Any) -> Tool:
         raw_input = entry.get("inputSchema") if "inputSchema" in entry else entry.get("input_schema")
         input_schema = dict(raw_input) if isinstance(raw_input, Mapping) else {"type": "object", "properties": {}}
         raw_output = entry.get("outputSchema") if "outputSchema" in entry else entry.get("output_schema")
-        output_schema = dict(raw_output) if isinstance(raw_output, Mapping) else None
         annotations = entry.get("annotations")
         raw_meta = entry.get("_meta") if "_meta" in entry else entry.get("meta")
         meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else None
     else:
         msg = f"Unsupported MCP tool descriptor type: {type(entry).__name__}"
         raise TypeError(msg)
+
+    output_schema = sanitize_output_schema(
+        raw_output,
+        tool_name=tool_name,
+        include_output_schema=include_output_schema,
+        max_chars=max_output_schema_chars,
+    )
 
     async def _invoke(**kwargs: Any) -> Any:
         response = await client.call_tool(tool_name, kwargs)
@@ -545,3 +682,281 @@ def _unpack_mcp_tool_result(result: Any) -> Any:
         if texts and len(texts) == len(content):
             return texts[0] if len(texts) == 1 else "\n".join(texts)
     return dict(result)
+
+
+def _content_part_to_mcp_block(part: ContentPart) -> ContentBlock:
+    if isinstance(part, ProviderTextPart):
+        return TextContent(text=part.text)
+    if isinstance(part, BinaryPart):
+        mime = part.mime_type.lower()
+        block_type: Literal["image", "audio", "blob"] = (
+            "image" if mime.startswith("image/") else "audio" if mime.startswith("audio/") else "blob"
+        )
+        return BlobContent(
+            type=block_type,
+            data=base64.b64encode(part.data).decode("ascii"),
+            mimeType=part.mime_type,
+        )
+    return ResourceLinkContent(
+        uri=part.uri,
+        name=part.filename,
+        description=part.mime_type,
+    )
+
+
+def _turn_response_to_mcp_output(response: TurnResponse) -> ToolCallOutput:
+    blocks: list[ContentBlock] = []
+    for msg in response.messages:
+        if msg.role != "assistant":
+            continue
+        if not isinstance(msg.content, str):
+            blocks.extend(_content_part_to_mcp_block(item) for item in msg.content)
+    has_text = any(isinstance(block, TextContent) for block in blocks)
+    if response.text and not has_text:
+        blocks.insert(0, TextContent(text=response.text))
+    is_error = response.status in ("error", "budget_exceeded", "cancelled")
+    if not blocks:
+        fallback_text = response.text or (
+            f"Agent turn ended with status '{response.status}'" if response.status != "completed" else ""
+        )
+        blocks.append(TextContent(text=fallback_text))
+    structured: dict[str, Any] = {
+        "status": response.status,
+        "turn_id": response.turn_id,
+        "session_id": response.session_id,
+        "agent_name": response.agent_name,
+    }
+    if response.confirmation_ticket is not None:
+        structured["confirmation_token"] = response.confirmation_ticket.token
+    return ToolCallOutput(content=tuple(blocks), structuredContent=structured, isError=is_error)
+
+
+def _build_agent_mcp_tool(
+    runtime: AgentRuntime,
+    *,
+    tool_name: str,
+    description: str,
+) -> Tool:
+    input_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string", "description": "Instruction or prompt for the agent"},
+            "session_id": {"type": "string", "description": "Optional conversational session ID"},
+            "agent_name": {"type": "string", "description": "Optional specialist agent name in an AgentGroup"},
+            "metadata": {"type": "object", "description": "Optional turn metadata"},
+        },
+        "required": ["prompt"],
+    }
+
+    async def invoke_agent(
+        prompt: str,
+        session_id: str | None = None,
+        agent_name: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        context: AgentContext | None = None,
+    ) -> ToolCallOutput:
+        active_ctx = context if context is not None else AgentContext.current()
+        reporter = active_ctx.progress_reporter if active_ctx is not None else None
+        final_response: TurnResponse | None = None
+        collected_text: list[str] = []
+        progress = 0
+        step_reported = False
+        terminal_error = False
+
+        async def _on_complete(resp: TurnResponse) -> None:
+            nonlocal final_response
+            final_response = resp
+
+        request = TurnRequest(
+            prompt=prompt,
+            session_id=session_id or "",
+            agent_name=agent_name,
+            metadata=dict(metadata) if metadata is not None else {},
+        )
+        async for frame in runtime.stream_turn(request, context=active_ctx, on_complete=_on_complete):
+            if frame.event_type in ("delta", "thought", "agent_transfer", "workflow_progress"):
+                if frame.event_type == "delta" and frame.text:
+                    collected_text.append(frame.text)
+                if not step_reported:
+                    step_reported = True
+                    progress += 1
+                    if reporter is not None:
+                        step_msg = f"step:{frame.agent_name}" if frame.agent_name else "step"
+                        await reporter.report(float(progress), message=step_msg)
+            elif frame.event_type == "tool_call":
+                step_reported = False
+                progress += 1
+                if reporter is not None:
+                    await reporter.report(float(progress), message=f"tool_call:{frame.tool_name or ''}")
+            elif frame.event_type == "tool_result":
+                step_reported = False
+                progress += 1
+                if reporter is not None:
+                    await reporter.report(float(progress), message=f"tool_result:{frame.tool_name or ''}")
+            elif frame.event_type in ("done", "error", "confirmation_required"):
+                progress += 1
+                if frame.event_type == "error":
+                    terminal_error = True
+                if reporter is not None:
+                    await reporter.report(float(progress), total=float(progress), message=frame.event_type)
+
+        if final_response is not None:
+            return _turn_response_to_mcp_output(final_response)
+        status_str = "error" if terminal_error else "completed"
+        return ToolCallOutput(
+            content=(TextContent(text="".join(collected_text)),),
+            structuredContent={"status": status_str},
+            isError=terminal_error,
+        )
+
+    invoke_agent.__name__ = tool_name
+    invoke_agent.__doc__ = description
+    return Tool(invoke_agent, name=tool_name, description=description, input_schema=input_schema)
+
+
+def _workflow_output_to_blocks(value: Any) -> tuple[tuple[ContentBlock, ...], dict[str, Any] | None]:
+    if isinstance(value, (ProviderTextPart, BinaryPart, FileUriPart)):
+        return (_content_part_to_mcp_block(value),), None
+    if isinstance(value, (TextContent, BlobContent, ResourceLinkContent, EmbeddedResourceContent)):
+        return (value,), None
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        has_multimodal = any(
+            isinstance(
+                item,
+                (
+                    ProviderTextPart,
+                    BinaryPart,
+                    FileUriPart,
+                    TextContent,
+                    BlobContent,
+                    ResourceLinkContent,
+                    EmbeddedResourceContent,
+                ),
+            )
+            for item in value
+        )
+        if has_multimodal:
+            blocks: list[ContentBlock] = []
+            for item in value:
+                if isinstance(item, (ProviderTextPart, BinaryPart, FileUriPart)):
+                    blocks.append(_content_part_to_mcp_block(item))
+                elif isinstance(item, (TextContent, BlobContent, ResourceLinkContent, EmbeddedResourceContent)):
+                    blocks.append(item)
+                elif isinstance(item, str):
+                    blocks.append(TextContent(text=item))
+                else:
+                    blocks.append(TextContent(text=encode_json_bytes(to_json_builtins(item)).decode("utf-8")))
+            return tuple(blocks), None
+    if isinstance(value, Mapping) or msgspec.inspect.is_struct(value):
+        normalized = to_json_builtins(value)
+        structured = dict(normalized) if isinstance(normalized, Mapping) else {"output": normalized}
+        return (TextContent(text=encode_json_bytes(normalized).decode("utf-8")),), structured
+    if value is None:
+        return (TextContent(text=""),), None
+    if isinstance(value, str):
+        return (TextContent(text=value),), None
+    normalized_scalar = to_json_builtins(value)
+    return (TextContent(text=str(value)),), {"output": normalized_scalar}
+
+
+def _workflow_context_to_mcp_output(workflow: Workflow, wf_ctx: WorkflowContext) -> ToolCallOutput:
+    if wf_ctx.status == "paused":
+        pending = [to_json_builtins(intr) for intr in wf_ctx.pending_interrupts.values()]
+        paused_payload: dict[str, Any] = {
+            "status": "paused",
+            "run_id": wf_ctx.run_id,
+            "pending_interrupts": pending,
+        }
+        return ToolCallOutput(
+            content=(TextContent(text=encode_json_bytes(paused_payload).decode("utf-8")),),
+            structuredContent=paused_payload,
+            isError=False,
+        )
+    if wf_ctx.status in ("failed", "cancelled"):
+        err_detail = "; ".join(f"{k}: {v}" for k, v in wf_ctx.node_errors.items())
+        err_text = err_detail or f"Workflow '{workflow.name}' {wf_ctx.status}"
+        return ToolCallOutput(
+            content=(TextContent(text=err_text),),
+            structuredContent={
+                "status": wf_ctx.status,
+                "run_id": wf_ctx.run_id,
+                "node_errors": dict(wf_ctx.node_errors),
+            },
+            isError=True,
+        )
+    last_output = wf_ctx.last_output
+    if isinstance(last_output, ToolCallOutput):
+        return last_output
+    blocks, structured = _workflow_output_to_blocks(last_output)
+    if structured is None:
+        structured = {"status": "completed", "run_id": wf_ctx.run_id}
+    return ToolCallOutput(content=blocks, structuredContent=structured, isError=False)
+
+
+def _build_workflow_mcp_tool(
+    workflow: Workflow,
+    engine: WorkflowEngine,
+    *,
+    tool_name: str,
+    description: str,
+) -> Tool:
+    input_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "input": {"description": "Input payload for a new workflow run"},
+            "initial_state": {"type": "object", "description": "Optional initial workflow state"},
+            "run_id": {"type": "string", "description": "Workflow run ID for resume or explicit run identification"},
+            "interrupt_id": {"type": "string", "description": "Pending interrupt ID when resuming a paused run"},
+            "response": {"description": "Resume response payload for a pending interrupt"},
+        },
+        "additionalProperties": True,
+    }
+
+    async def invoke_workflow(context: AgentContext | None = None, **kwargs: Any) -> ToolCallOutput:
+        active_ctx = context if context is not None else AgentContext.current()
+        reporter = active_ctx.progress_reporter if active_ctx is not None else None
+        step_count = 0
+        total_nodes = float(len(workflow.nodes)) if workflow.nodes else None
+
+        async def _on_progress(node_name: str, wf_ctx: WorkflowContext) -> None:
+            nonlocal step_count
+            step_count += 1
+            if reporter is not None:
+                await reporter.report(float(step_count), total=total_nodes, message=f"{node_name}:{wf_ctx.status}")
+
+        run_id = kwargs.get("run_id")
+        interrupt_id = kwargs.get("interrupt_id")
+        if interrupt_id is not None:
+            if not run_id:
+                raise ValueError("run_id is required when interrupt_id is provided")
+            wf_ctx = await engine.resume(
+                str(run_id),
+                str(interrupt_id),
+                kwargs.get("response"),
+                workflow=workflow,
+                context=active_ctx,
+                on_progress=_on_progress,
+            )
+            return _workflow_context_to_mcp_output(workflow, wf_ctx)
+
+        if "input" in kwargs:
+            wf_input = kwargs["input"]
+        else:
+            remaining = {
+                k: v for k, v in kwargs.items() if k not in {"run_id", "interrupt_id", "response", "initial_state"}
+            }
+            wf_input = remaining or None
+
+        wf_ctx = await engine.run(
+            workflow,
+            initial_state=kwargs.get("initial_state"),
+            input=wf_input,
+            run_id=str(run_id) if run_id is not None else None,
+            context=active_ctx,
+            on_progress=_on_progress,
+        )
+        return _workflow_context_to_mcp_output(workflow, wf_ctx)
+
+    invoke_workflow.__name__ = tool_name
+    invoke_workflow.__doc__ = description
+    return Tool(invoke_workflow, name=tool_name, description=description, input_schema=input_schema)

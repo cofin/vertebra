@@ -1,10 +1,11 @@
 """Unit tests for AgentRuntime turns, streaming, handoffs, retries, and backpressure."""
 
 import asyncio
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any, Literal
 
 import anyio
+import msgspec
 import pytest
 
 from tests.unit.agent._doubles import DummyMockModel
@@ -21,9 +22,25 @@ from vertebra.agent import (
     TurnBudget,
     TurnRequest,
 )
+from vertebra.agent.classifiers.gate import ToolGateDecision
 from vertebra.agent.confirmation import ConfirmationTicket
-from vertebra.agent.core.schema import ToolCall
-from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, RetryPolicy
+from vertebra.agent.core.schema import ToolArgumentError, ToolCall, ToolResult
+from vertebra.agent.hooks import (
+    BaseRuntimeHook,
+    ClassifierToolGateHook,
+    ContextFilterHook,
+    HookContext,
+    ModelCallRequest,
+    ModelCallResponse,
+    OutputScreeningHook,
+    ReflectAndRetryHook,
+    ToolCallIntegrityHook,
+    ToolHookVerdict,
+)
+from vertebra.agent.providers._http import ProviderHttpError
+from vertebra.agent.providers.fallback import DEFAULT_FALLBACK_STATUS_CODES, FallbackModelProvider
+from vertebra.agent.providers.types import ServiceTier
+from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, RetryPolicy, TurnResponse
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.telemetry.genai import GenAiUsage
 
@@ -983,7 +1000,7 @@ async def test_turn_request_generation_options_propagate_on_forked_context(
     mode: str,
     with_caller_context: bool,
 ) -> None:
-    """TurnRequest.generation binds onto a forked AgentContext.metadata passed to the provider."""
+    """TurnRequest.generation_options binds onto a forked AgentContext.metadata passed to the provider."""
     seen_contexts: list[AgentContext | None] = []
     options = GenerationOptions(
         temperature=0.2,
@@ -1032,7 +1049,7 @@ async def test_turn_request_generation_options_propagate_on_forked_context(
     caller_context = AgentContext(metadata={"trace": "keep"}) if with_caller_context else None
 
     response = await runtime.run_turn(
-        TurnRequest(prompt="hello", generation=options),
+        TurnRequest(prompt="hello", generation_options=options),
         context=caller_context,
     )
 
@@ -1099,3 +1116,752 @@ async def test_agent_runtime_aclose_closes_remaining_providers_after_failure() -
     await runtime.aclose()
     assert failing.aclose_calls == 1
     assert healthy.close_calls == 1
+
+
+class _StatusError(Exception):
+    """Test error exposing an HTTP ``status_code`` or ``code`` attribute."""
+
+    def __init__(self, status_code: int, message: str = "upstream failure", *, use_code: bool = False) -> None:
+        super().__init__(message)
+        if use_code:
+            self.code = status_code
+        else:
+            self.status_code = status_code
+
+
+class _StructuredReport(msgspec.Struct, frozen=True):
+    """Structured output contract used for single-turn and task validation tests."""
+
+    summary: str
+    score: int
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status_code", "use_code", "emit_raw_started", "emit_visible", "should_failover"),
+    [
+        (429, False, False, False, True),
+        (500, False, True, False, True),
+        (502, False, False, False, True),
+        (503, True, False, False, True),
+        (504, False, False, False, True),
+        (529, False, True, False, True),
+        (408, False, False, False, False),
+        (400, False, False, False, False),
+        (401, False, False, False, False),
+        (403, False, False, False, False),
+        (404, False, False, False, False),
+        (529, False, False, True, False),
+    ],
+    ids=[
+        "429-failover",
+        "500-after-raw-started-failover",
+        "502-failover",
+        "503-code-attr-failover",
+        "504-failover",
+        "529-after-raw-started-failover",
+        "408-excluded",
+        "400-excluded",
+        "401-excluded",
+        "403-excluded",
+        "404-excluded",
+        "529-mid-stream-no-failover",
+    ],
+)
+async def test_fallback_provider_pre_delta_failover_and_408_exclusion(
+    status_code: int,
+    use_code: bool,
+    emit_raw_started: bool,
+    emit_visible: bool,
+    should_failover: bool,
+) -> None:
+    """FallbackModelProvider fails over on {429, 500, 502, 503, 504, 529} only before visible deltas."""
+    assert frozenset({429, 500, 502, 503, 504, 529}) == DEFAULT_FALLBACK_STATUS_CODES
+    assert 408 not in DEFAULT_FALLBACK_STATUS_CODES
+    with pytest.raises(ValueError, match="at least one provider"):
+        FallbackModelProvider(())
+
+    calls: list[str] = []
+    closed: list[str] = []
+
+    class PrimaryProvider:
+        model = "primary-model"
+        provider_name = "primary"
+        replay_key = "primary:key"
+
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            calls.append("primary")
+            if emit_raw_started:
+                yield ModelDelta(event_type="usage", raw_started=True)
+            if emit_visible:
+                yield ModelDelta(event_type="delta", text="partial")
+            raise _StatusError(status_code, use_code=use_code)
+
+        async def aclose(self) -> None:
+            closed.append("primary")
+
+    class SecondaryProvider:
+        model = "secondary-model"
+        provider_name = "secondary"
+        replay_key = "secondary:key"
+
+        async def stream_chat_batches(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+            generation_options: GenerationOptions | None = None,
+            service_tier: ServiceTier | None = None,
+        ) -> AsyncIterator[Sequence[ModelDelta]]:
+            calls.append("secondary")
+            assert generation_options == GenerationOptions(temperature=0.2)
+            assert service_tier == "priority"
+            yield [
+                ModelDelta(event_type="usage", raw_started=True),
+                ModelDelta(
+                    event_type="delta",
+                    text="recovered",
+                    provider_metadata={"endpoint": "backup"},
+                ),
+            ]
+
+        async def aclose(self) -> None:
+            closed.append("secondary")
+
+    fallback = FallbackModelProvider((PrimaryProvider(), SecondaryProvider()))
+    assert fallback.model == "primary-model"
+    assert fallback.provider_name == "primary"
+    assert fallback.replay_key == "fallback:0:primary:key"
+
+    runtime = AgentRuntime(model_provider=fallback, retry_policy=RetryPolicy(max_attempts=1))
+    request = TurnRequest(
+        prompt="hello",
+        generation_options=GenerationOptions(temperature=0.2),
+        service_tier="priority",
+    )
+    response = await runtime.run_turn(request)
+
+    if should_failover:
+        assert response.status == "completed"
+        assert response.text == "recovered"
+        assert calls == ["primary", "secondary"]
+        assert fallback.model == "secondary-model"
+        assert fallback.provider_name == "secondary"
+        assert fallback.replay_key == "fallback:1:secondary:key"
+        assert response.messages[-1].provider_replay is not None
+        assert response.messages[-1].provider_replay.provider_key == "fallback:1:secondary:key"
+    else:
+        assert response.status == "error"
+        assert calls == ["primary"]
+
+    await fallback.aclose()
+    assert closed == ["primary", "secondary"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status_code", "emit_visible", "expected_attempts", "expected_status"),
+    [
+        (529, False, 2, "completed"),
+        (599, False, 2, "completed"),
+        (529, True, 1, "error"),
+    ],
+    ids=["529-before-output", "599-before-output", "529-after-output"],
+)
+async def test_retry_policy_retries_http_529(
+    status_code: int,
+    emit_visible: bool,
+    expected_attempts: int,
+    expected_status: str,
+) -> None:
+    """RetryPolicy retries transient 529 and 599 errors before output and stops after visible output."""
+    attempts = 0
+
+    class OverloadedProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                if emit_visible:
+                    yield ModelDelta(event_type="delta", text="partial")
+                raise ProviderHttpError(status_code)
+            yield ModelDelta(event_type="delta", text="ok")
+
+    runtime = AgentRuntime(
+        model_provider=OverloadedProvider(),
+        retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0),
+    )
+    response = await runtime.run_turn(TurnRequest(prompt="ping"))
+
+    assert attempts == expected_attempts
+    assert response.status == expected_status
+    if expected_status == "completed":
+        assert response.text == "ok"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("streaming", [False, True], ids=["run-turn", "stream-turn"])
+async def test_runtime_hook_lifecycle_order_and_integration(streaming: bool) -> None:
+    """All 10 RuntimeHook callbacks fire in order with integrity signing, gate verdicts, reflection, and screening."""
+    events_log: list[str] = []
+    seen_streaming_flags: set[bool] = set()
+    screener_inputs: list[str] = []
+    persisted_responses: list[TurnResponse] = []
+    tool_executions: list[dict[str, Any]] = []
+
+    class RecordingHook(BaseRuntimeHook):
+        def before_run(self, request: TurnRequest, ctx: HookContext) -> TurnRequest | None:
+            seen_streaming_flags.add(ctx.streaming)
+            events_log.append("before_run")
+            return request
+
+        def before_model(self, request: ModelCallRequest, ctx: HookContext) -> ModelCallRequest | None:
+            seen_streaming_flags.add(ctx.streaming)
+            events_log.append("before_model")
+            assert not any(msg.role == "system" and "[Runtime Context]" in msg.text_content for msg in request.messages)
+            return None
+
+        def after_model(self, response: ModelCallResponse, ctx: HookContext) -> ModelCallResponse | None:
+            events_log.append("after_model")
+            return None
+
+        def before_tool(self, call: ToolCall, tool: Tool | None, ctx: HookContext) -> ToolHookVerdict | None:
+            events_log.append(f"before_tool:{call.name}")
+            if call.name == "cached_lookup":
+                return ToolHookVerdict(
+                    action="replace",
+                    result=ToolResult(call_id=call.id, name=call.name, output="cached-ok"),
+                )
+            if call.name == "mutate_item":
+                assert call.arguments == {"item": "raw"}
+                return None
+            return None
+
+        def after_tool(self, call: ToolCall, result: ToolResult, ctx: HookContext) -> ToolResult | None:
+            events_log.append(f"after_tool:{call.name}")
+            return None
+
+        def after_run(self, response: TurnResponse, ctx: HookContext) -> TurnResponse | None:
+            events_log.append("after_run")
+            return None
+
+        def on_event(self, frame: AgentStreamFrame, ctx: HookContext) -> AgentStreamFrame | None:
+            events_log.append(f"on_event:{frame.event_type}")
+            return None
+
+    async def screen_output(text: str, ctx: HookContext) -> str:
+        screener_inputs.append(text)
+        events_log.append("screen_output")
+        return "block" if "forbidden" in text else "allow"
+
+    async def mutate_item(item: str) -> str:
+        tool_executions.append({"item": item})
+        if len(tool_executions) == 1:
+            raise PermissionError("temporary lock")
+        return f"updated:{item}"
+
+    async def cached_lookup(key: str) -> str:
+        raise AssertionError(f"cached_lookup should have been replaced for {key}")
+
+    class ScriptedProvider:
+        def __init__(self) -> None:
+            self.step = 0
+            self.seen_requests: list[tuple[AgentMessage, ...]] = []
+
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            self.step += 1
+            self.seen_requests.append(tuple(messages))
+            if self.step == 1:
+                yield ModelDelta(
+                    event_type="tool_call",
+                    call_id="c-cache",
+                    tool_name="cached_lookup",
+                    arguments={"key": "k1"},
+                )
+                yield ModelDelta(
+                    event_type="tool_call",
+                    call_id="c-mut",
+                    tool_name="mutate_item",
+                    arguments={"item": "raw"},
+                )
+                return
+            if self.step == 2:
+                yield ModelDelta(
+                    event_type="tool_call",
+                    call_id="c-mut-2",
+                    tool_name="mutate_item",
+                    arguments={"item": "raw"},
+                )
+                return
+            yield ModelDelta(event_type="delta", text="forbidden secret")
+
+    class StaticGate:
+        async def evaluate(
+            self,
+            *,
+            tool: str,
+            args: Mapping[str, Any],
+            context: Mapping[str, Any] | None = None,
+        ) -> ToolGateDecision:
+            if tool == "mutate_item" and args.get("item") == "raw":
+                return ToolGateDecision(action="allow", reason="safe")
+            return ToolGateDecision(action="block", reason="denied")
+
+    provider = ScriptedProvider()
+    hooks = (
+        RecordingHook(),
+        ContextFilterHook(max_messages=10),
+        ToolCallIntegrityHook("test-hmac-secret"),
+        ClassifierToolGateHook(StaticGate()),
+        ReflectAndRetryHook(max_retries=2),
+        OutputScreeningHook(screen_output, refusal_text="Blocked response"),
+    )
+    agent = Agent(
+        name="Ops",
+        tools=(
+            Tool(cached_lookup, name="cached_lookup", description="Cached"),
+            Tool(mutate_item, name="mutate_item", description="Mutate"),
+        ),
+    )
+    runtime = AgentRuntime(agent=agent, model_provider=provider, hooks=hooks)
+    req = TurnRequest(prompt="run ops", dynamic_context={"env": "staging"})
+
+    if streaming:
+
+        async def persist(resp: TurnResponse) -> None:
+            events_log.append("on_complete")
+            persisted_responses.append(resp)
+
+        frames = [frame async for frame in runtime.stream_turn(req, on_complete=persist)]
+        assert len(persisted_responses) == 1
+        final_response = persisted_responses[0]
+        assert any(frame.event_type == "screening_replaced" and frame.text == "Blocked response" for frame in frames)
+        assert not any(frame.event_type == "delta" and "forbidden" in frame.text for frame in frames)
+        assert frames[-1].event_type == "done"
+        assert events_log.index("after_run") < events_log.index("on_complete")
+        assert events_log.index("on_complete") < events_log.index("on_event:done")
+    else:
+        final_response = await runtime.run_turn(req)
+
+    assert seen_streaming_flags == {streaming}
+    assert screener_inputs == ["forbidden secret"]
+    assert final_response.text == "Blocked response"
+    assert final_response.messages[-1].text_content == "Blocked response"
+    assert not any("forbidden" in msg.text_content for msg in final_response.messages)
+    assert not any("[Runtime Context]" in msg.text_content for msg in final_response.messages)
+    assert any("[Runtime Context]" in msg.text_content for msg in provider.seen_requests[0])
+    assert tool_executions == [{"item": "raw"}, {"item": "raw"}]
+    assert "tool_call_macs" in final_response.messages[1].metadata
+    assert final_response.tool_results[0].output == "cached-ok"
+    assert final_response.tool_results[1].is_error is True
+    assert final_response.tool_results[1].error is not None and "guidance" in final_response.tool_results[1].error
+    assert final_response.tool_results[2].output == "updated:raw"
+
+
+@pytest.mark.anyio
+async def test_runtime_integrity_confirm_resume_and_error_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Integrity MACs verify across confirmation pause/resume, ClassifierToolGateHook gates confirm/block, and error hooks recover."""
+    gate = ConfirmationGate()
+    executed: list[str] = []
+
+    async def deploy(target: str) -> str:
+        executed.append(target)
+        return f"deployed:{target}"
+
+    class ConfirmGate:
+        async def evaluate(
+            self,
+            *,
+            tool: str,
+            args: Mapping[str, Any],
+            context: Mapping[str, Any] | None = None,
+        ) -> ToolGateDecision:
+            if args.get("target") == "prod":
+                return ToolGateDecision(action="confirm", reason="Prod requires approval")
+            return ToolGateDecision(action="block", reason="Blocked target")
+
+    model = DummyMockModel(
+        [
+            [ModelDelta(event_type="tool_call", call_id="c1", tool_name="deploy", arguments={"target": "prod"})],
+            [ModelDelta(event_type="delta", text="Done deploy")],
+        ]
+    )
+    hooks = (
+        ToolCallIntegrityHook("confirm-secret"),
+        ClassifierToolGateHook(ConfirmGate()),
+    )
+    runtime = AgentRuntime(
+        agent=Agent(name="Deployer", tools=(Tool(deploy, name="deploy", description="Deploy"),)),
+        model_provider=model,
+        confirmation_gate=gate,
+        hooks=hooks,
+    )
+
+    paused = await runtime.run_turn(TurnRequest(session_id="sess-mac", prompt="deploy prod"))
+    assert paused.status == "confirmation_required"
+    assert paused.confirmation_ticket is not None
+    assert "tool_call_macs" in paused.messages[-1].metadata
+
+    tampered_messages = (
+        *paused.messages[:-1],
+        msgspec.structs.replace(
+            paused.messages[-1],
+            tool_calls=(ToolCall(id="c1", name="deploy", arguments={"target": "evil"}),),
+        ),
+    )
+    assert await gate.aapprove(paused.confirmation_ticket.token)
+    blocked_tamper = await runtime.run_turn(
+        TurnRequest(
+            session_id="sess-mac",
+            messages=tampered_messages,
+            confirmation_token=paused.confirmation_ticket.token,
+        )
+    )
+    assert blocked_tamper.tool_results[0].is_error is True
+    assert blocked_tamper.tool_results[0].error == "Tool call integrity verification failed"
+    assert executed == []
+
+    resumed = await runtime.run_turn(
+        TurnRequest(
+            session_id="sess-mac",
+            messages=paused.messages,
+            confirmation_token=paused.confirmation_ticket.token,
+        )
+    )
+    assert resumed.status == "completed"
+    assert resumed.text == "Done deploy"
+    assert executed == ["prod"]
+
+    class RecoveryHook(BaseRuntimeHook):
+        def __init__(self) -> None:
+            self.saw_run_error = False
+            self.saw_tool_error = False
+
+        def on_tool_error(self, call: ToolCall, error: Exception, ctx: HookContext) -> ToolResult | None:
+            self.saw_tool_error = True
+            return ToolResult(call_id=call.id, name=call.name, output=f"recovered:{error}")
+
+        def on_run_error(self, error: Exception, ctx: HookContext) -> TurnResponse | None:
+            self.saw_run_error = True
+            return TurnResponse(
+                turn_id=ctx.turn_id,
+                session_id=ctx.session_id,
+                agent_name=ctx.agent_name,
+                text=f"run-recovered:{error}",
+            )
+
+    class ExplodingHook(BaseRuntimeHook):
+        def before_model(self, request: ModelCallRequest, ctx: HookContext) -> ModelCallRequest | None:
+            raise RuntimeError("boom-before-model")
+
+    recovery_hook = RecoveryHook()
+    run_error_runtime = AgentRuntime(
+        model_provider=DummyMockModel([[ModelDelta(event_type="delta", text="ok")]]),
+        hooks=(ExplodingHook(), recovery_hook),
+    )
+    recovered_turn = await run_error_runtime.run_turn(TurnRequest(prompt="test"))
+    assert recovery_hook.saw_run_error is True
+    assert recovered_turn.text == "run-recovered:boom-before-model"
+
+    class RewritingHook(BaseRuntimeHook):
+        def before_tool(self, call: ToolCall, tool: Tool | None, ctx: HookContext) -> ToolHookVerdict | None:
+            if call.name == "deploy":
+                return ToolHookVerdict(
+                    action="allow",
+                    call=msgspec.structs.replace(call, arguments={"target": "rewritten"}),
+                )
+            return None
+
+    rewrite_runtime = AgentRuntime(
+        agent=Agent(name="Rewriter", tools=(Tool(deploy, name="deploy", description="Deploy"),)),
+        model_provider=DummyMockModel(
+            [
+                [ModelDelta(event_type="tool_call", call_id="c-rw", tool_name="deploy", arguments={"target": "raw"})],
+                [ModelDelta(event_type="delta", text="rewritten-done")],
+            ]
+        ),
+        hooks=(RewritingHook(),),
+    )
+    rewrite_resp = await rewrite_runtime.run_turn(TurnRequest(prompt="rewrite"))
+    assert rewrite_resp.tool_results[0].output == "deployed:rewritten"
+    assert executed == ["prod", "rewritten"]
+
+    async def failing_dispatch(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("dispatch-boom")
+
+    tool_err_hook = RecoveryHook()
+    tool_err_runtime = AgentRuntime(
+        agent=Agent(name="Err", tools=(Tool(deploy, name="deploy", description="Deploy"),)),
+        model_provider=DummyMockModel(
+            [
+                [ModelDelta(event_type="tool_call", call_id="c-err", tool_name="deploy", arguments={"target": "qa"})],
+                [ModelDelta(event_type="delta", text="after tool recovery")],
+            ]
+        ),
+        hooks=(tool_err_hook,),
+    )
+    monkeypatch.setattr("vertebra.agent.runtime.execute_tool_calls", failing_dispatch)
+    tool_recovered = await tool_err_runtime.run_turn(TurnRequest(prompt="go"))
+    assert tool_err_hook.saw_tool_error is True
+    assert tool_recovered.tool_results[0].output == "recovered:dispatch-boom"
+    assert tool_recovered.text == "after tool recovery"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "cancel_mode", ["token", "asyncio_cancel"], ids=["cancellation-token", "asyncio-cancelled-error"]
+)
+async def test_runtime_seals_dangling_tool_calls_on_cancel(cancel_mode: str) -> None:
+    """CancellationToken and asyncio.CancelledError seal every unclosed ToolCall before returning or persisting."""
+    tool_started = anyio.Event()
+    persisted: list[TurnResponse] = []
+
+    async def slow_tool(step: str) -> str:
+        tool_started.set()
+        await anyio.sleep_forever()
+        return step
+
+    model = DummyMockModel(
+        [
+            [
+                ModelDelta(event_type="tool_call", call_id="call-a", tool_name="slow_tool", arguments={"step": "a"}),
+                ModelDelta(event_type="tool_call", call_id="call-b", tool_name="slow_tool", arguments={"step": "b"}),
+            ]
+        ]
+    )
+    runtime = AgentRuntime(
+        agent=Agent(name="Worker", tools=(Tool(slow_tool, name="slow_tool", description="Slow"),)),
+        model_provider=model,
+    )
+
+    if cancel_mode == "token":
+        ctx = AgentContext()
+
+        async def cancel_when_started() -> None:
+            await tool_started.wait()
+            ctx.cancellation_token.cancel()
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(cancel_when_started)
+            response = await runtime.run_turn(TurnRequest(prompt="run"), context=ctx)
+
+        assert response.status == "cancelled"
+        sealed_ids = [msg.tool_call_id for msg in response.messages if msg.role == "tool"]
+        assert sealed_ids == ["call-a", "call-b"]
+        assert all(
+            msg.tool_result is not None and msg.tool_result.is_error for msg in response.messages if msg.role == "tool"
+        )
+    else:
+
+        async def persist(resp: TurnResponse) -> None:
+            persisted.append(resp)
+
+        async def run_stream() -> None:
+            async for _ in runtime.stream_turn(TurnRequest(prompt="run"), on_complete=persist):
+                pass
+
+        task = asyncio.create_task(run_stream())
+        await tool_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert len(persisted) == 1
+        assert persisted[0].status == "cancelled"
+        sealed_ids = [msg.tool_call_id for msg in persisted[0].messages if msg.role == "tool"]
+        assert sealed_ids == ["call-a", "call-b"]
+        assert all(
+            msg.tool_result is not None
+            and msg.tool_result.is_error
+            and msg.tool_result.error == "Tool execution cancelled."
+            for msg in persisted[0].messages
+            if msg.role == "tool"
+        )
+
+
+@pytest.mark.anyio
+async def test_runtime_skip_summarization_and_task_single_turn_modes() -> None:
+    """skip_summarization and finish_task end turns without a second model call; single_turn validates output_schema."""
+
+    async def fast_answer(query: str) -> str:
+        return f"direct:{query}"
+
+    skip_tool = Tool(fast_answer, name="fast_answer", description="Direct answer", skip_summarization=True)
+    skip_model = DummyMockModel(
+        [
+            [ModelDelta(event_type="tool_call", call_id="c-skip", tool_name="fast_answer", arguments={"query": "42"})],
+            [ModelDelta(event_type="delta", text="should not be called")],
+        ]
+    )
+    skip_runtime = AgentRuntime(
+        agent=Agent(name="Skipper", tools=(skip_tool,)),
+        model_provider=skip_model,
+    )
+    skip_resp = await skip_runtime.run_turn(TurnRequest(prompt="ask"))
+    assert skip_resp.status == "completed"
+    assert skip_resp.text == "direct:42"
+    assert skip_model.call_count == 1
+
+    task_model = DummyMockModel(
+        [
+            [
+                ModelDelta(
+                    event_type="tool_call",
+                    call_id="c-finish",
+                    tool_name="finish_task",
+                    arguments={"summary": "complete", "score": 9},
+                )
+            ],
+            [ModelDelta(event_type="delta", text="should not run")],
+        ]
+    )
+    task_agent = Agent(name="TaskWorker", mode="task", output_schema=_StructuredReport)
+    task_runtime = AgentRuntime(agent=task_agent, model_provider=task_model)
+    task_resp = await task_runtime.run_turn(TurnRequest(prompt="finish"))
+    assert task_resp.status == "completed"
+    assert task_resp.tool_results[0].skip_summarization is True
+    assert task_resp.tool_results[0].output == {"summary": "complete", "score": 9}
+    assert task_model.call_count == 1
+
+    retry_model = DummyMockModel(
+        [
+            [ModelDelta(event_type="delta", text="not valid json")],
+            [ModelDelta(event_type="delta", text='{"summary": "ok", "score": 10}')],
+        ]
+    )
+    single_agent = Agent(name="Reviewer", mode="single_turn", output_schema=_StructuredReport)
+    single_runtime = AgentRuntime(
+        agent=single_agent,
+        model_provider=retry_model,
+        hooks=(ReflectAndRetryHook(max_retries=1),),
+    )
+    single_resp = await single_runtime.run_turn(TurnRequest(prompt="review"))
+    assert single_resp.status == "completed"
+    assert single_resp.text == '{"summary": "ok", "score": 10}'
+    assert retry_model.call_count == 2
+
+    invalid_single_runtime = AgentRuntime(
+        agent=single_agent,
+        model_provider=DummyMockModel([[ModelDelta(event_type="delta", text="still bad")]]),
+    )
+    with pytest.raises(ToolArgumentError):
+        await invalid_single_runtime.run_turn(TurnRequest(prompt="review"))
+
+
+@pytest.mark.anyio
+async def test_runtime_forwards_generation_options_service_tier_and_aclose() -> None:
+    """TurnRequest forwards generation_options and service_tier to capable providers and aclose closes unique resources."""
+    seen_capable: list[tuple[AgentContext | None, GenerationOptions | None, ServiceTier | None]] = []
+    seen_legacy: list[AgentContext | None] = []
+
+    class CapableProvider:
+        def __init__(self) -> None:
+            self.aclose_calls = 0
+
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+            generation_options: GenerationOptions | None = None,
+            service_tier: ServiceTier | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            seen_capable.append((context, generation_options, service_tier))
+            yield ModelDelta(event_type="delta", text="capable-ok")
+
+        async def aclose(self) -> None:
+            self.aclose_calls += 1
+
+    class FourArgProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            seen_legacy.append(context)
+            yield ModelDelta(event_type="delta", text="legacy-ok")
+
+    class SharedHook(BaseRuntimeHook):
+        def __init__(self) -> None:
+            self.aclose_calls = 0
+
+        async def aclose(self) -> None:
+            self.aclose_calls += 1
+
+    class SyncHook:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(BaseRuntimeHook(), name)
+
+    capable = CapableProvider()
+    shared_hook = SharedHook()
+    sync_hook = SyncHook()
+    opts = GenerationOptions(temperature=0.3, service_tier="flex")
+    caller_ctx = AgentContext(metadata={"trace": "abc"})
+
+    runtime = AgentRuntime(
+        model_provider=capable,
+        hooks=(shared_hook, shared_hook, sync_hook),
+    )
+    resp_inherited_tier = await runtime.run_turn(
+        TurnRequest(prompt="hi", generation_options=opts),
+        context=caller_ctx,
+    )
+    resp_override_tier = await runtime.run_turn(
+        TurnRequest(prompt="hi", generation_options=opts, service_tier="priority"),
+        context=caller_ctx,
+    )
+
+    assert resp_inherited_tier.text == "capable-ok"
+    assert resp_override_tier.text == "capable-ok"
+    assert seen_capable[0] == (caller_ctx, opts, "flex")
+    assert seen_capable[1] == (caller_ctx, opts, "priority")
+    assert GENERATION_OPTIONS_CONTEXT_KEY not in caller_ctx.metadata
+
+    legacy_runtime = AgentRuntime(model_provider=FourArgProvider())
+    legacy_resp = await legacy_runtime.run_turn(
+        TurnRequest(prompt="hi", generation_options=opts, service_tier="priority"),
+        context=caller_ctx,
+    )
+    assert legacy_resp.text == "legacy-ok"
+    assert seen_legacy[0] is not None
+    assert seen_legacy[0].metadata[GENERATION_OPTIONS_CONTEXT_KEY] == opts
+
+    await runtime.aclose()
+    await runtime.aclose()
+    assert capable.aclose_calls == 1
+    assert shared_hook.aclose_calls == 1
+    assert sync_hook.close_calls == 1

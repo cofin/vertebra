@@ -8,7 +8,7 @@ Expose typed Python functions, prompt templates, resources, and `SKILL.md` bundl
 | --- | --- |
 | **MCP Server** | Expose Python tools, prompts, resources, `SKILL.md` bundles, and UI links over HTTP or stdio |
 | **[A2A & WebMCP](a2a-and-workflows.md)** | Publish `/.well-known/agent-card.json` discovery cards, handle streaming A2A tasks, and expose browser tools |
-| **[Bridges & Workflows](a2a-and-workflows.md)** | Bridge MCP and A2A services or run multi-turn agent loops with approval gates and DAG workflows |
+| **[Bridges & Workflows](a2a-and-workflows.md)** | Bridge MCP and A2A services or run multi-turn agent loops with approval gates and graph workflows |
 | **[Vector Embeddings](embeddings-and-vectors.md)** | Generate embeddings via Google Cloud APIs, in-database SQL pushdown, or local models |
 
 ## Registering Tools, Prompts & Resources
@@ -222,14 +222,14 @@ async def check_stock(sku: str, ctx: MCPContext) -> dict[str, int | str]:
     return {"sku": sku, "available": 42}
 ```
 
-Use `async with MCPClient(target) as client:` across in-memory `MCPServer`/`MCPCore` instances, subprocess stdio commands, Streamable HTTP URLs, or multi-server `mcpServers` configs, returning typed `CallToolResult` values (`.text`, `.structured_content`, `.decode(...)`). For interactive OAuth 2.1 authorization proxying, configure `OAuthProxy` / `OIDCProxy` (DCR RFC 7591, CIMD, PKCE S256), `IntrospectionTokenVerifier` (RFC 7662), and per-tool SEP-835 `insufficient_scope` challenges (with optional `vertebra-core[oauth]` for PyJWT signing).
+Use `async with MCPClient(target) as client:` across in-memory `MCPServer`/`MCPCore` instances, subprocess stdio commands, Streamable HTTP URLs (with single-attempt dropped-session recovery), or multi-server `mcpServers` configs, returning typed `CallToolResult` values (`.text`, `.structured_content`, `.decode(...)`). Pass `include_output_schema=True` to include sanitized tool output schemas capped at 16,384 characters. Expose an entire `Agent` or `Workflow` as a single MCP tool with `agent_to_mcp(..., mode="tool")` and `workflow_to_mcp(..., engine=...)`, both forwarding MCP progress notifications. For interactive OAuth 2.1 authorization proxying, configure `OAuthProxy` / `OIDCProxy` (DCR RFC 7591, CIMD, PKCE S256), `IntrospectionTokenVerifier` (RFC 7662), and per-tool SEP-835 `insufficient_scope` challenges (with optional `vertebra-core[oauth]` for PyJWT signing).
 
 ## ACP, A2UI v1.0, AI Studio Build Export & Gemini Live
 
 - **Agent Client Protocol (`vertebra.agent.acp`)**: Serve an `AgentRuntime` over WebSocket (`ACPMount`) or opt-in Streamable HTTP (`ACPConfig(enable_http_transport=True)`), connect via subprocess or WebSocket (`ACPClient`), forward sessions (`ACPProxyMount`), or connect from browsers using `@vertebra/client/acp`.
 - **A2UI v1.0 (`vertebra.agent.ui`)**: Advertise `org.a2ui/ui` on MCP and `https://a2ui.org/a2a-extension/a2ui/v1.0` on A2A alongside SEP-1865 `ui://` apps. Define declarative components (`Surface`, `Card`, `Row`, `Column`, `Text`, `Metric`, `Table`, `Form`, `Button`, `Tabs`) once to emit both A2UI v1.0 JSON envelopes and XSS-escaped SEP-1865 HTML fallback resources.
 - **Google AI Studio Build Export (`vertebra.agent.aistudio`)**: Run `vtb ai export aistudio` (or `export_aistudio_app`) with `--runtime python` (Python 3.12+ server binding `0.0.0.0:3000`, `requirements.txt`, `metadata.json`, `.env.example`) or `--runtime web` (Node 22 + React + Vite + Tailwind companion with server-side `/api/*` proxies, `@vertebra/client`, and schema-derived mock fixtures) into a directory or `.zip` archive. In the web export, setting `VERTEBRA_URL` connects the frontend's ACP WebSocket and MCP calls to a running Vertebra app; add the AI Studio app's origin to that app's `ACPConfig.allowed_origins` so it accepts the relayed WebSocket.
-- **Gemini Live Bridge (`vertebra.agent.live`)**: Configure `AgentPluginConfig(live=GeminiLiveConfig(...))` or mount `GeminiLiveBridge` at `/agent/live` (using optional `vertebra-core[acp]`) to relay real-time browser audio/video streams to Gemini Live while keeping `GEMINI_API_KEY` or Vertex ADC server-side and dispatching `toolCall` frames through `ToolRegistry` and `ConfirmationGate`.
+- **Gemini Live Bridge (`vertebra.agent.live`)**: Configure `AgentPluginConfig(live=GeminiLiveConfig(...))` or mount `GeminiLiveBridge` at `/agent/live` (using optional `vertebra-core[acp]`) to relay real-time browser audio and video streams to Gemini Live while keeping `GEMINI_API_KEY` or Vertex ADC server-side. Upstream `toolCall` frames run concurrently inside `max_concurrent_tool_calls` with barge-in cancellation (`toolCallCancellation`), while `enable_live_context_updates` (`send_context_update`), `sessionResumptionUpdate`, and `goAway` frames keep active sessions current.
 
 ## Caller Identity, IAP Verification & Cancellation
 

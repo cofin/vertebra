@@ -8,24 +8,30 @@ if TYPE_CHECKING:
     from vertebra.agent.live.gemini import (
         GeminiLiveBridge,
         GeminiLiveConfig,
+        GeminiLiveSession,
         GeminiLiveUpstream,
         GeminiLiveUpstreamFactory,
+        LiveContextUpdate,
         LiveToolApprovalHandler,
     )
 
 __all__ = (
     "GeminiLiveBridge",
     "GeminiLiveConfig",
+    "GeminiLiveSession",
     "GeminiLiveUpstream",
     "GeminiLiveUpstreamFactory",
+    "LiveContextUpdate",
     "LiveToolApprovalHandler",
 )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "GeminiLiveBridge": ("vertebra.agent.live.gemini", "GeminiLiveBridge"),
     "GeminiLiveConfig": ("vertebra.agent.live.gemini", "GeminiLiveConfig"),
+    "GeminiLiveSession": ("vertebra.agent.live.gemini", "GeminiLiveSession"),
     "GeminiLiveUpstream": ("vertebra.agent.live.gemini", "GeminiLiveUpstream"),
     "GeminiLiveUpstreamFactory": ("vertebra.agent.live.gemini", "GeminiLiveUpstreamFactory"),
+    "LiveContextUpdate": ("vertebra.agent.live.gemini", "LiveContextUpdate"),
     "LiveToolApprovalHandler": ("vertebra.agent.live.gemini", "LiveToolApprovalHandler"),
 }
 

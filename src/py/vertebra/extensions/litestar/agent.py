@@ -1,7 +1,8 @@
 """Litestar host adapter for AgentPlugin mounting MCP, A2A, ACP, and Live endpoints."""
 
+import contextlib
 import re
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 from typing import TYPE_CHECKING, Any, cast
 
 from anyio import CancelScope
@@ -32,6 +33,8 @@ __all__ = ("on_litestar_app_init",)
 
 def on_litestar_app_init(plugin: AgentPlugin, app_config: Any) -> Any:
     """Configure a Litestar ``AppConfig`` with agent services, DI providers, routes, and lifespans."""
+    generation_options, service_tier = _sync_litestar_mcp_capabilities(plugin, app_config)
+
     if hasattr(app_config, "state"):
         AgentServices.register(
             app_config,
@@ -46,11 +49,21 @@ def on_litestar_app_init(plugin: AgentPlugin, app_config: Any) -> Any:
             app_config.state["mcp_server"] = plugin.mcp_server
         app_config.state["skill_catalog"] = plugin.skill_catalog
         app_config.state["a2a_service"] = plugin.a2a_service
+        if plugin.a2a_service is not None:
+            app_config.state["a2a_file_uri_policy"] = plugin.a2a_service.config.file_uri_policy
         app_config.state["acp_service"] = plugin.acp_service
         app_config.state["live_bridge"] = plugin.live_bridge
         app_config.state["agent_runtime"] = plugin.runtime
         app_config.state["agent_observability"] = plugin.observability
         app_config.state["agent_chat_controller"] = plugin.chat_controller
+        app_config.state["agent_hooks"] = plugin.runtime.hooks
+        app_config.state["workflow_store"] = plugin.workflow_store
+        app_config.state["workflow_engine"] = plugin.workflow_engine
+        app_config.state["confirmation_store"] = plugin.confirmation_store
+        if generation_options is not None:
+            app_config.state["agent_generation_options"] = generation_options
+        if service_tier is not None:
+            app_config.state["agent_service_tier"] = service_tier
 
     if hasattr(app_config, "dependencies") and isinstance(app_config.dependencies, dict):
         di_mod = import_optional("litestar.di")
@@ -80,9 +93,9 @@ def on_litestar_app_init(plugin: AgentPlugin, app_config: Any) -> Any:
             plugin.mcp_service.validate()
         _mount_litestar_routes(plugin, handlers, app_config=app_config)
 
+    startup = getattr(app_config, "on_startup", None)
+    shutdown = getattr(app_config, "on_shutdown", None)
     if plugin.mcp_service is not None:
-        startup = getattr(app_config, "on_startup", None)
-        shutdown = getattr(app_config, "on_shutdown", None)
         if plugin.mcp_server is not None and plugin.mcp_server.has_lifespan:
             if isinstance(startup, list) and plugin.mcp_server.startup not in startup:
                 startup.append(plugin.mcp_server.startup)
@@ -90,6 +103,12 @@ def on_litestar_app_init(plugin: AgentPlugin, app_config: Any) -> Any:
                 shutdown.append(plugin.mcp_server.shutdown)
         elif isinstance(shutdown, list) and plugin.mcp_service.aclose not in shutdown:
             shutdown.append(plugin.mcp_service.aclose)
+
+    if isinstance(shutdown, list):
+        if plugin.chat_controller.aclose not in shutdown:
+            shutdown.append(plugin.chat_controller.aclose)
+        if plugin.runtime.aclose not in shutdown:
+            shutdown.append(plugin.runtime.aclose)
 
     return app_config
 
@@ -356,8 +375,14 @@ def _mount_litestar_a2a(plugin: AgentPlugin, litestar: Any, app_config: Any) -> 
     if any(method not in ("GET", "OPTIONS") for method in route_methods[card_path]):
         raise ValueError("The Litestar A2A Agent Card requires a separate route")
     occupied = route_paths(app_config.route_handlers)
+    policy = service.config.file_uri_policy
     for host_plugin in _litestar_plugins(app_config, "LitestarA2A"):
         config = host_plugin.config
+        if policy is not None:
+            for target in (host_plugin, config):
+                if hasattr(target, "file_uri_policy") and getattr(target, "file_uri_policy", None) is None:
+                    with contextlib.suppress(AttributeError, TypeError):
+                        target.file_uri_policy = policy
         occupied.update((normalized_path(config.path), normalized_path(config.agent_card_path)))
         if (
             config.enable_http_json
@@ -432,6 +457,92 @@ def _litestar_plugins(app_config: Any, name: str) -> list[Any]:
         for host_plugin in getattr(app_config, "plugins", None) or ()
         if any(cls.__name__ == name and cls.__module__.startswith("litestar_mcp.") for cls in type(host_plugin).__mro__)
     ]
+
+
+def _litestar_mcp_any_plugins(app_config: Any) -> list[Any]:
+    """Return all attached plugins originating from ``litestar_mcp``."""
+    return [
+        host_plugin
+        for host_plugin in getattr(app_config, "plugins", None) or ()
+        if any(cls.__module__.startswith("litestar_mcp.") for cls in type(host_plugin).__mro__)
+    ]
+
+
+def _probe_targets(root: Any) -> tuple[Any, ...]:
+    targets = [root]
+    for attr in ("config", "runtime"):
+        nested = getattr(root, attr, None)
+        if nested is not None:
+            targets.append(nested)
+    return tuple(targets)
+
+
+def _sync_litestar_mcp_capabilities(plugin: AgentPlugin, app_config: Any) -> tuple[Any, Any]:
+    """Defensively duck-type and forward hooks, generation_options, and service_tier with litestar-mcp."""
+    mcp_plugins = _litestar_mcp_any_plugins(app_config)
+    merged_hooks = list(plugin.runtime.hooks)
+    plugin_targets: tuple[Any, ...] = (plugin, plugin.config, plugin.runtime, plugin.chat_controller)
+
+    generation_options: Any = None
+    service_tier: Any = None
+    for target in plugin_targets:
+        if generation_options is None:
+            generation_options = getattr(target, "generation_options", None)
+        if service_tier is None:
+            service_tier = getattr(target, "service_tier", None)
+
+    mcp_targets: list[Any] = []
+    for mcp_plugin in mcp_plugins:
+        for target in _probe_targets(mcp_plugin):
+            mcp_targets.append(target)
+            raw_hooks = getattr(target, "hooks", None)
+            if isinstance(raw_hooks, Iterable) and not isinstance(raw_hooks, (str, bytes)):
+                for hook in raw_hooks:
+                    if hook not in merged_hooks:
+                        merged_hooks.append(hook)
+            if generation_options is None:
+                generation_options = getattr(target, "generation_options", None)
+            if service_tier is None:
+                service_tier = getattr(target, "service_tier", None)
+
+    if len(merged_hooks) != len(plugin.runtime.hooks):
+        plugin.runtime.hooks = tuple(merged_hooks)
+
+    if plugin.runtime.hooks:
+        for target in mcp_targets:
+            register_fn = getattr(target, "add_hook", None) or getattr(target, "register_hook", None)
+            if callable(register_fn):
+                existing = getattr(target, "hooks", None)
+                existing_list = (
+                    list(existing) if isinstance(existing, Iterable) and not isinstance(existing, (str, bytes)) else []
+                )
+                for hook in plugin.runtime.hooks:
+                    if hook not in existing_list:
+                        with contextlib.suppress(AttributeError, TypeError):
+                            register_fn(hook)
+                continue
+            current_hooks = getattr(target, "hooks", None)
+            if isinstance(current_hooks, list):
+                for hook in plugin.runtime.hooks:
+                    if hook not in current_hooks:
+                        current_hooks.append(hook)
+            elif hasattr(target, "hooks"):
+                with contextlib.suppress(AttributeError, TypeError):
+                    target.hooks = plugin.runtime.hooks
+
+    if generation_options is not None:
+        for target in (*plugin_targets, *mcp_targets):
+            if hasattr(target, "generation_options") and getattr(target, "generation_options", None) is None:
+                with contextlib.suppress(AttributeError, TypeError):
+                    target.generation_options = generation_options
+
+    if service_tier is not None:
+        for target in (*plugin_targets, *mcp_targets):
+            if hasattr(target, "service_tier") and getattr(target, "service_tier", None) is None:
+                with contextlib.suppress(AttributeError, TypeError):
+                    target.service_tier = service_tier
+
+    return generation_options, service_tier
 
 
 register_host_adapter("litestar", on_litestar_app_init)

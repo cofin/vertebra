@@ -32,7 +32,13 @@ from vertebra.agent.core.validation import (
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.framework.security.websocket import WebSocketSecurityConfig, extract_websocket_handshake
 from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes, to_json_builtins
+from vertebra.utils.serializers import (
+    decode_json,
+    encode_json,
+    encode_json_bytes,
+    encode_json_sorted,
+    to_json_builtins,
+)
 from vertebra.utils.validation import FrozenDict
 
 if TYPE_CHECKING:
@@ -43,8 +49,10 @@ if TYPE_CHECKING:
 __all__ = (
     "GeminiLiveBridge",
     "GeminiLiveConfig",
+    "GeminiLiveSession",
     "GeminiLiveUpstream",
     "GeminiLiveUpstreamFactory",
+    "LiveContextUpdate",
     "LiveToolApprovalHandler",
 )
 
@@ -55,6 +63,14 @@ type _ASGISend = Callable[[Mapping[str, Any]], Awaitable[None]]
 type LiveToolApprovalHandler = Callable[
     [ConfirmationTicket, Tool, ToolCall, AgentContext],
     Awaitable[Literal["approve", "reject", "cancel"]] | Literal["approve", "reject", "cancel"],
+]
+type _ContextUpdateProvider = Callable[
+    [AgentContext],
+    Awaitable["LiveContextUpdate | None"] | "LiveContextUpdate | None",
+]
+type _SessionStartHook = Callable[
+    ["GeminiLiveSession"],
+    Awaitable[None] | None,
 ]
 
 _DEV_LIVE_ENDPOINT = (
@@ -131,6 +147,9 @@ class GeminiLiveConfig(msgspec.Struct, frozen=True, kw_only=True):
     upstream_url: str | None = None
     open_timeout_s: float = 30.0
     route_name: str = "gemini-live"
+    enable_live_context_updates: bool = True
+    max_concurrent_tool_calls: int = 8
+    session_resumption_handle: str | None = None
 
     def __post_init__(self) -> None:
         """Validate path prefix, model name, modalities, host patterns, and limits."""
@@ -145,6 +164,7 @@ class GeminiLiveConfig(msgspec.Struct, frozen=True, kw_only=True):
             raise ValueError(msg)
         require_positive_int(self.max_message_bytes, "GeminiLiveConfig.max_message_bytes")
         require_positive_finite(self.open_timeout_s, "GeminiLiveConfig.open_timeout_s")
+        require_positive_int(self.max_concurrent_tool_calls, "GeminiLiveConfig.max_concurrent_tool_calls")
         if self.allowed_hosts:
             validate_allowed_host_patterns(self.allowed_hosts, "GeminiLiveConfig.allowed_hosts")
         if self.vertexai and self.api_key is not None and self.project is not None:
@@ -159,6 +179,105 @@ class GeminiLiveConfig(msgspec.Struct, frozen=True, kw_only=True):
             f"api_key={redacted_key}, vertexai={self.vertexai!r}, "
             f"project={self.project!r}, location={self.location!r})"
         )
+
+
+class LiveContextUpdate(msgspec.Struct, frozen=True, kw_only=True):
+    """Mid-session system instruction and active tool update for a Gemini Live session."""
+
+    system_instruction: str | None = None
+    tools: tuple[Tool, ...] | None = None
+
+
+class GeminiLiveSession:
+    """Active Gemini Live WebSocket session state, resumption tracking, and context updates."""
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        context: AgentContext,
+        config: GeminiLiveConfig,
+        upstream: GeminiLiveUpstream,
+        upstream_write_lock: anyio.Lock,
+        tools: Mapping[str, Tool] | None = None,
+        resumption_handle: str | None = None,
+        resumable: bool = False,
+        go_away_time_left: str | None = None,
+    ) -> None:
+        self.session_id = session_id
+        self.context = context
+        self.resumption_handle = resumption_handle
+        self.resumable = resumable
+        self.go_away_time_left = go_away_time_left
+        self._config = config
+        self._upstream = upstream
+        self._upstream_write_lock = upstream_write_lock
+        self._tools: dict[str, Tool] = dict(tools) if tools is not None else {}
+        self._update_lock = anyio.Lock()
+        self._applied_instruction: str | None = None
+        self._applied_tools_snapshot: tuple[tuple[str, str, bytes], ...] | None = None
+
+    @property
+    def tools(self) -> dict[str, Tool]:
+        """Return a shallow copy of the active tool lookup table for this session."""
+        return dict(self._tools)
+
+    async def send_context_update(
+        self,
+        *,
+        system_instruction: str | None = None,
+        tools: Sequence[Tool] | None = None,
+    ) -> bool:
+        """Send a deduplicated mid-session ``clientContent`` update frame upstream.
+
+        Returns:
+            True when a new context update frame was sent upstream; False when live updates are
+            disabled, both inputs are None, or the update matches the last applied snapshot.
+        """
+        if not self._config.enable_live_context_updates:
+            return False
+        if system_instruction is None and tools is None:
+            return False
+        async with self._update_lock:
+            next_instruction = system_instruction if system_instruction is not None else self._applied_instruction
+            next_tools_snapshot = self._snapshot_tools(tools) if tools is not None else self._applied_tools_snapshot
+            if next_instruction == self._applied_instruction and next_tools_snapshot == self._applied_tools_snapshot:
+                return False
+
+            turns: list[dict[str, Any]] = []
+            if system_instruction is not None:
+                turns.append({"role": "user", "parts": [{"text": system_instruction}]})
+            frame: dict[str, Any] = {
+                "clientContent": {
+                    "turns": turns,
+                    "turnComplete": False,
+                }
+            }
+            if tools is not None:
+                frame["tools"] = [
+                    {
+                        "functionDeclarations": [
+                            {
+                                "name": item.name,
+                                "description": item.description,
+                                "parameters": item.input_schema,
+                            }
+                            for item in tools
+                        ]
+                    }
+                ]
+            payload = encode_json(frame)
+            async with self._upstream_write_lock:
+                await self._upstream.send(payload)
+            if tools is not None:
+                self._tools = {item.name: item for item in tools}
+            self._applied_instruction = next_instruction
+            self._applied_tools_snapshot = next_tools_snapshot
+            return True
+
+    @staticmethod
+    def _snapshot_tools(tools: Sequence[Tool]) -> tuple[tuple[str, str, bytes], ...]:
+        return tuple((item.name, item.description, encode_json_sorted(item.input_schema)) for item in tools)
 
 
 class GeminiLiveBridge:
@@ -182,6 +301,8 @@ class GeminiLiveBridge:
         upstream_factory: GeminiLiveUpstreamFactory | None = None,
         token_cache: AsyncGcpTokenCache | _TokenCacheProtocol | None = None,
         telemetry: AgentTelemetryRecorder | None = None,
+        context_update_provider: _ContextUpdateProvider | None = None,
+        on_session_start: _SessionStartHook | None = None,
     ) -> None:
         self.config = config or GeminiLiveConfig()
         self.tool_registry = tool_registry
@@ -202,6 +323,9 @@ class GeminiLiveBridge:
             if telemetry is not None
             else (runtime.telemetry if runtime is not None else AgentTelemetryRecorder())
         )
+        self.context_update_provider = context_update_provider
+        self.on_session_start = on_session_start
+        self._active_sessions: dict[str, GeminiLiveSession] = {}
 
     async def __call__(self, scope: Mapping[str, Any], receive: _ASGIReceive, send: _ASGISend) -> None:
         """Dispatch ASGI ``websocket``, ``http``, and ``lifespan`` scopes."""
@@ -229,7 +353,27 @@ class GeminiLiveBridge:
         """Resolve upstream WebSocket URL and server-side authentication headers."""
         return await self._resolve_upstream_target(allow_missing_credentials=False)
 
-    def build_setup_frame(self) -> dict[str, Any]:
+    async def send_context_update(
+        self,
+        session_id: str,
+        *,
+        system_instruction: str | None = None,
+        tools: Sequence[Tool] | None = None,
+    ) -> bool:
+        """Send a mid-session context update for an active Gemini Live session.
+
+        Raises:
+            KeyError: When ``session_id`` does not refer to an active WebSocket session.
+        """
+        session = self._active_sessions.get(session_id)
+        if session is None:
+            raise KeyError(f"Gemini Live session {session_id!r} is not active")
+        return await session.send_context_update(
+            system_instruction=system_instruction,
+            tools=tools,
+        )
+
+    def build_setup_frame(self, *, resumption_handle: str | None = None) -> dict[str, Any]:
         """Build the initial Gemini Live ``setup`` frame with model, modalities, instruction, and tools."""
         setup: dict[str, Any] = {
             "model": self._model_resource_name(),
@@ -254,6 +398,9 @@ class GeminiLiveBridge:
                     ]
                 }
             ]
+        handle = resumption_handle if resumption_handle is not None else self.config.session_resumption_handle
+        if isinstance(handle, str) and handle:
+            setup["sessionResumption"] = {"handle": handle}
         return {"setup": setup}
 
     async def _handle_websocket(self, scope: Mapping[str, Any], receive: _ASGIReceive, send: _ASGISend) -> None:
@@ -261,57 +408,9 @@ class GeminiLiveBridge:
         if first_event.get("type") != "websocket.connect":
             return
 
-        raw_headers = scope.get("headers") or ()
-        decoded_pairs = [
-            (
-                key.decode("latin-1") if isinstance(key, (bytes, bytearray)) else str(key),
-                val.decode("latin-1") if isinstance(val, (bytes, bytearray)) else str(val),
-            )
-            for key, val in raw_headers
-        ]
-        headers = LoweredHeaders.from_pairs(decoded_pairs)
-
-        if "host" in headers.duplicates or not match_allowed_host(headers.get("host"), self.config.allowed_hosts):
-            await send({"type": "websocket.close", "code": 4403, "reason": "Host not allowed"})
+        context = await self._authenticate_websocket(scope, send)
+        if context is None:
             return
-
-        context = AgentContext.from_scope(dict(scope), identity_source=self.config.identity_source)
-        if self.config.ws_security is not None:
-            handshake = await extract_websocket_handshake(
-                raw_headers,
-                scope.get("query_string") or b"",
-                self.config.ws_security,
-                route_name=self.config.route_name,
-            )
-            if not handshake.authorized or handshake.authorization is None:
-                await send(
-                    {
-                        "type": "websocket.close",
-                        "code": handshake.close_code or self.config.ws_security.close_codes.unauthenticated,
-                        "reason": handshake.reason or "Unauthorized",
-                    }
-                )
-                return
-            auth = handshake.authorization
-            context = AgentContext(
-                identity=CallerIdentity(
-                    user_id=auth.subject_id,
-                    auth_scheme="jwt",
-                    additional_claims=FrozenDict(auth.claims),
-                ),
-                metadata={"headers": dict(headers)},
-            )
-        else:
-            if "origin" in headers.duplicates or not origin_allowed(
-                headers.get("origin"),
-                headers.get("host"),
-                self.config.allowed_origins,
-            ):
-                await send({"type": "websocket.close", "code": 4403, "reason": "Origin not allowed"})
-                return
-            if self.config.require_authentication and not context.identity.is_authenticated:
-                await send({"type": "websocket.close", "code": 4401, "reason": "Authentication required"})
-                return
 
         await send({"type": "websocket.accept"})
 
@@ -321,12 +420,33 @@ class GeminiLiveBridge:
         close_reason = ""
         upstream_write_lock = anyio.Lock()
         client_write_lock = anyio.Lock()
+        session_id = context.session_id or secrets.token_urlsafe(16)
+        if not context.session_id:
+            context.session_id = session_id
+        tool_limiter = anyio.CapacityLimiter(self.config.max_concurrent_tool_calls)
+        inflight_tools: dict[str, anyio.CancelScope] = {}
 
         try:
             upstream = await self._open_upstream(context)
-            setup_frame = encode_json(self.build_setup_frame())
+            raw_meta_handle = context.metadata.get("live_resumption_handle")
+            meta_handle = raw_meta_handle if isinstance(raw_meta_handle, str) and raw_meta_handle else None
+            effective_handle = meta_handle or self.config.session_resumption_handle
+            setup_frame = encode_json(self.build_setup_frame(resumption_handle=effective_handle))
             async with upstream_write_lock:
                 await upstream.send(setup_frame)
+
+            session = GeminiLiveSession(
+                session_id=session_id,
+                context=context,
+                config=self.config,
+                upstream=upstream,
+                upstream_write_lock=upstream_write_lock,
+                tools=self._collect_tools(),
+                resumption_handle=effective_handle,
+            )
+            self._active_sessions[session_id] = session
+            if self.on_session_start is not None:
+                await maybe_await(self.on_session_start(session))
 
             async def relay_client_to_upstream(tg: anyio.abc.TaskGroup) -> None:
                 nonlocal client_disconnected, close_code, close_reason
@@ -368,22 +488,56 @@ class GeminiLiveBridge:
                     tg.cancel_scope.cancel()
 
             async def relay_upstream_to_client(tg: anyio.abc.TaskGroup) -> None:
+                nonlocal close_code, close_reason
                 assert upstream is not None
                 try:
                     async for raw_frame in upstream:
-                        intercepted = await self._maybe_handle_tool_call(
-                            raw_frame,
-                            upstream,
-                            upstream_write_lock,
-                            context,
-                        )
-                        if intercepted:
-                            continue
+                        decoded = self._decode_upstream_frame(raw_frame)
+                        if decoded is not None:
+                            if self._dispatch_decoded_tool_calls(
+                                decoded,
+                                tg=tg,
+                                session=session,
+                                upstream=upstream,
+                                upstream_write_lock=upstream_write_lock,
+                                tool_limiter=tool_limiter,
+                                inflight_tools=inflight_tools,
+                            ):
+                                continue
+
+                            self._cancel_requested_tools(decoded, inflight_tools)
+                            self._capture_session_resumption(decoded, session)
+
+                            go_away_time_left = self._extract_go_away_time_left(decoded)
+                            if (
+                                go_away_time_left is not None
+                                or "goAway" in decoded
+                                and isinstance(decoded.get("goAway"), Mapping)
+                            ):
+                                session.go_away_time_left = go_away_time_left
+                                notification = encode_json(
+                                    {
+                                        "type": "live.go_away",
+                                        "timeLeft": go_away_time_left,
+                                        "resumptionHandle": session.resumption_handle,
+                                    }
+                                )
+                                async with client_write_lock:
+                                    await send({"type": "websocket.send", "text": notification})
+                                close_code = 1001
+                                close_reason = "Server going away"
+                                break
+
                         async with client_write_lock:
                             if isinstance(raw_frame, str):
                                 await send({"type": "websocket.send", "text": raw_frame})
                             else:
                                 await send({"type": "websocket.send", "bytes": bytes(raw_frame)})
+
+                        if decoded is not None:
+                            server_content = decoded.get("serverContent")
+                            if isinstance(server_content, Mapping) and server_content.get("turnComplete"):
+                                await self._apply_context_update_provider(session)
                 except Exception:
                     logger.debug("Gemini Live upstream reader exited with error", exc_info=True)
                 finally:
@@ -404,6 +558,7 @@ class GeminiLiveBridge:
             close_code = 1011
             close_reason = "Upstream connection failed"
         finally:
+            self._active_sessions.pop(session_id, None)
             with anyio.CancelScope(shield=True):
                 if upstream is not None:
                     await self._close_upstream(upstream)
@@ -413,6 +568,171 @@ class GeminiLiveBridge:
                         if close_reason:
                             close_msg["reason"] = close_reason
                         await send(close_msg)
+
+    async def _authenticate_websocket(
+        self,
+        scope: Mapping[str, Any],
+        send: _ASGISend,
+    ) -> AgentContext | None:
+        raw_headers = scope.get("headers") or ()
+        decoded_pairs = [
+            (
+                key.decode("latin-1") if isinstance(key, (bytes, bytearray)) else str(key),
+                val.decode("latin-1") if isinstance(val, (bytes, bytearray)) else str(val),
+            )
+            for key, val in raw_headers
+        ]
+        headers = LoweredHeaders.from_pairs(decoded_pairs)
+
+        if "host" in headers.duplicates or not match_allowed_host(headers.get("host"), self.config.allowed_hosts):
+            await send({"type": "websocket.close", "code": 4403, "reason": "Host not allowed"})
+            return None
+
+        context = AgentContext.from_scope(dict(scope), identity_source=self.config.identity_source)
+        if self.config.ws_security is not None:
+            handshake = await extract_websocket_handshake(
+                raw_headers,
+                scope.get("query_string") or b"",
+                self.config.ws_security,
+                route_name=self.config.route_name,
+            )
+            if not handshake.authorized or handshake.authorization is None:
+                await send(
+                    {
+                        "type": "websocket.close",
+                        "code": handshake.close_code or self.config.ws_security.close_codes.unauthenticated,
+                        "reason": handshake.reason or "Unauthorized",
+                    }
+                )
+                return None
+            auth = handshake.authorization
+            return AgentContext(
+                identity=CallerIdentity(
+                    user_id=auth.subject_id,
+                    auth_scheme="jwt",
+                    additional_claims=FrozenDict(auth.claims),
+                ),
+                metadata={"headers": dict(headers)},
+            )
+        if "origin" in headers.duplicates or not origin_allowed(
+            headers.get("origin"),
+            headers.get("host"),
+            self.config.allowed_origins,
+        ):
+            await send({"type": "websocket.close", "code": 4403, "reason": "Origin not allowed"})
+            return None
+        if self.config.require_authentication and not context.identity.is_authenticated:
+            await send({"type": "websocket.close", "code": 4401, "reason": "Authentication required"})
+            return None
+        return context
+
+    def _dispatch_decoded_tool_calls(
+        self,
+        decoded: Mapping[str, Any],
+        *,
+        tg: anyio.abc.TaskGroup,
+        session: GeminiLiveSession,
+        upstream: GeminiLiveUpstream,
+        upstream_write_lock: anyio.Lock,
+        tool_limiter: anyio.CapacityLimiter,
+        inflight_tools: dict[str, anyio.CancelScope],
+    ) -> bool:
+        tool_call_obj = decoded.get("toolCall")
+        if not isinstance(tool_call_obj, Mapping):
+            return False
+        raw_calls = tool_call_obj.get("functionCalls")
+        if not isinstance(raw_calls, Sequence) or isinstance(raw_calls, (str, bytes)):
+            return False
+        for entry in raw_calls:
+            if not isinstance(entry, Mapping):
+                continue
+            call_id = str(entry.get("id") or secrets.token_hex(8))
+            name = str(entry.get("name") or "")
+            raw_args = entry.get("args")
+            args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+            tool_scope = anyio.CancelScope()
+            inflight_tools[call_id] = tool_scope
+            tg.start_soon(
+                self._run_background_tool,
+                session,
+                upstream,
+                upstream_write_lock,
+                tool_limiter,
+                inflight_tools,
+                call_id,
+                name,
+                args,
+                tool_scope,
+            )
+        return True
+
+    async def _run_background_tool(
+        self,
+        session: GeminiLiveSession,
+        upstream: GeminiLiveUpstream,
+        upstream_write_lock: anyio.Lock,
+        tool_limiter: anyio.CapacityLimiter,
+        inflight_tools: dict[str, anyio.CancelScope],
+        call_id: str,
+        name: str,
+        args: dict[str, Any],
+        tool_scope: anyio.CancelScope,
+    ) -> None:
+        try:
+            with tool_scope:
+                async with tool_limiter:
+                    response = await self._execute_single_tool(
+                        session.tools,
+                        call_id,
+                        name,
+                        args,
+                        session.context,
+                    )
+                response_frame = encode_json({"toolResponse": {"functionResponses": [response]}})
+                async with upstream_write_lock:
+                    if tool_scope.cancel_called:
+                        return
+                    await upstream.send(response_frame)
+                await self._apply_context_update_provider(session)
+        finally:
+            if inflight_tools.get(call_id) is tool_scope:
+                inflight_tools.pop(call_id, None)
+
+    @staticmethod
+    def _cancel_requested_tools(
+        decoded: Mapping[str, Any],
+        inflight_tools: Mapping[str, anyio.CancelScope],
+    ) -> None:
+        cancellation_obj = decoded.get("toolCallCancellation")
+        if not isinstance(cancellation_obj, Mapping):
+            return
+        raw_ids = cancellation_obj.get("ids")
+        if not isinstance(raw_ids, Sequence) or isinstance(raw_ids, (str, bytes)):
+            return
+        for raw_id in raw_ids:
+            scope_to_cancel = inflight_tools.get(str(raw_id))
+            if scope_to_cancel is not None:
+                scope_to_cancel.cancel()
+
+    @staticmethod
+    def _capture_session_resumption(decoded: Mapping[str, Any], session: GeminiLiveSession) -> None:
+        resumption_obj = decoded.get("sessionResumptionUpdate")
+        if not isinstance(resumption_obj, Mapping):
+            return
+        new_handle = resumption_obj.get("newHandle")
+        if isinstance(new_handle, str) and new_handle:
+            session.resumption_handle = new_handle
+        session.resumable = bool(resumption_obj.get("resumable", False))
+
+    @staticmethod
+    def _extract_go_away_time_left(decoded: Mapping[str, Any]) -> str | None:
+        go_away_obj = decoded.get("goAway")
+        if not isinstance(go_away_obj, Mapping):
+            return None
+        raw_time_left = go_away_obj.get("timeLeft")
+        if isinstance(raw_time_left, str):
+            return raw_time_left
+        return str(raw_time_left) if raw_time_left is not None else None
 
     async def _handle_http(self, send: _ASGISend) -> None:
         body = encode_json_bytes(
@@ -525,41 +845,24 @@ class GeminiLiveBridge:
                 tools[item.name] = item
         return tools
 
-    async def _maybe_handle_tool_call(
-        self,
-        raw_frame: str | bytes,
-        upstream: GeminiLiveUpstream,
-        upstream_write_lock: anyio.Lock,
-        context: AgentContext,
-    ) -> bool:
+    async def _apply_context_update_provider(self, session: GeminiLiveSession) -> None:
+        if not self.config.enable_live_context_updates or self.context_update_provider is None:
+            return
+        update = await maybe_await(self.context_update_provider(session.context))
+        if update is None:
+            return
+        await session.send_context_update(
+            system_instruction=update.system_instruction,
+            tools=update.tools,
+        )
+
+    @staticmethod
+    def _decode_upstream_frame(raw_frame: str | bytes) -> Mapping[str, Any] | None:
         try:
             decoded = decode_json(raw_frame)
-        except msgspec.DecodeError:
-            return False
-        if not isinstance(decoded, Mapping):
-            return False
-        tool_call_obj = decoded.get("toolCall")
-        if not isinstance(tool_call_obj, Mapping):
-            return False
-        raw_calls = tool_call_obj.get("functionCalls")
-        if not isinstance(raw_calls, Sequence) or isinstance(raw_calls, (str, bytes)):
-            return False
-
-        tools = self._collect_tools()
-        function_responses: list[dict[str, Any]] = []
-        for entry in raw_calls:
-            if not isinstance(entry, Mapping):
-                continue
-            call_id = str(entry.get("id") or secrets.token_hex(8))
-            name = str(entry.get("name") or "")
-            raw_args = entry.get("args")
-            args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
-            function_responses.append(await self._execute_single_tool(tools, call_id, name, args, context))
-
-        response_frame = encode_json({"toolResponse": {"functionResponses": function_responses}})
-        async with upstream_write_lock:
-            await upstream.send(response_frame)
-        return True
+        except (msgspec.DecodeError, UnicodeDecodeError):
+            return None
+        return decoded if isinstance(decoded, Mapping) else None
 
     async def _execute_single_tool(
         self,
@@ -589,7 +892,7 @@ class GeminiLiveBridge:
         needs_confirmation = await target_tool.should_confirm(arguments, context)
         if needs_confirmation:
             owner_id = context.identity.owner_key()
-            ticket = self.confirmation_gate.request_confirmation(
+            ticket = await self.confirmation_gate.arequest_confirmation(
                 target_tool.name,
                 call_id,
                 arguments,
@@ -616,7 +919,7 @@ class GeminiLiveBridge:
                 )
             )
             if decision != "approve":
-                self.confirmation_gate.reject(
+                await self.confirmation_gate.areject(
                     ticket.token,
                     owner_id=owner_id,
                     reason=f"Confirmation {decision}",
@@ -630,14 +933,14 @@ class GeminiLiveBridge:
                         "confirmationToken": ticket.token,
                     },
                 }
-            if not self.confirmation_gate.can_consume_call_approval(
+            if not await self.confirmation_gate.acan_consume_call_approval(
                 ticket.token,
                 tool_name=target_tool.name,
                 arguments=arguments,
                 owner_id=owner_id,
             ):
-                self.confirmation_gate.approve(ticket.token, owner_id=owner_id)
-            consumed = self.confirmation_gate.consume_call_approval(
+                await self.confirmation_gate.aapprove(ticket.token, owner_id=owner_id)
+            consumed = await self.confirmation_gate.aconsume_call_approval(
                 ticket.token,
                 tool_name=target_tool.name,
                 arguments=arguments,

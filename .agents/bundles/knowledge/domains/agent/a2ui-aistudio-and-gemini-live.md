@@ -15,6 +15,9 @@ generated:
   by: agent:flow-learn
   at: "2026-12-10T22:36:00Z"
 verified:
+  - by: agent:bb-executor
+    at: "2026-12-18T04:20:00Z"
+    commit: 59bad1dcc
   - by: agent:flow-executor
     at: "2026-12-13T16:48:28Z"
     commit: d64def3b
@@ -74,7 +77,7 @@ sources:
 - Every tool named `a2ui_*` is app-only: it is hidden from model audiences and callable only when the client accepted the `org.a2ui/ui` capability [^a2ui-registry] [^a2ui-service].
 - `export_aistudio_app` / `vtb ai export aistudio` writes a Google AI Studio Build project for `--runtime python` (Vertebra app) or `--runtime web` (Node 22, React, Vite, Tailwind v4), as a directory or `.zip`, listening on port 3000 with `GEMINI_API_KEY` held server-side [^aistudio-exporter] [^aistudio-cli].
 - The `--runtime web` `server.ts` relays `/api/acp` WebSocket upgrades to `VERTEBRA_URL` plus the source ACP path, forwarding the browser `Origin` unchanged and dropping `Cookie`, and streams `/api/mcp` and `/api/acp` HTTP requests with session headers; the frontend's WebMCP endpoint is `/api/mcp` [^aistudio-exporter].
-- `GeminiLiveBridge` is an ASGI WebSocket mount (default `/agent/live`) that owns the upstream `setup` frame, keeps API keys and Vertex AI credentials server-side, and executes upstream `toolCall` frames through the tool registry with `ConfirmationGate` approval [^gemini-live].
+- `GeminiLiveBridge` is an ASGI WebSocket mount (default `/agent/live`) that owns the upstream `setup` frame, keeps API keys and Vertex AI credentials server-side, executes upstream `toolCall` frames concurrently with barge-in cancellation (`toolCallCancellation`), and supports `enable_live_context_updates` (`send_context_update`), `sessionResumptionUpdate`, and `goAway` [^gemini-live].
 <!-- truth: end -->
 
 ## 1. A2UI v1.0 over MCP and A2A
@@ -129,11 +132,11 @@ AI Studio Build runs the project behind a proxy that expects the app on `0.0.0.0
 
 [`GeminiLiveBridge(config, tool_registry=..., runtime=..., confirmation_gate=..., approval_handler=..., upstream_factory=...)`](../../../../../src/py/vertebra/agent/live/gemini.py)[^gemini-live] relays a browser WebSocket to the Gemini Live `BidiGenerateContent` endpoint.
 
-- **Configuration**: `GeminiLiveConfig` sets `path` (`/agent/live`), `model`, `response_modalities` (`("AUDIO",)`), `system_instruction`, `allowed_hosts`, `allowed_origins`, `ws_security`, `identity_source`, `require_authentication`, `max_message_bytes` (4 MiB), `open_timeout_s`, and an optional `upstream_url`. `__repr__` redacts the API key.
+- **Configuration**: `GeminiLiveConfig` sets `path` (`/agent/live`), `model`, `response_modalities` (`("AUDIO",)`), `system_instruction`, `allowed_hosts`, `allowed_origins`, `ws_security`, `identity_source`, `require_authentication`, `max_message_bytes` (4 MiB), `open_timeout_s`, `enable_live_context_updates` (`True`), `max_concurrent_tool_calls` (`8`), `session_resumption_handle`, and an optional `upstream_url`. `__repr__` redacts the API key.
 - **Upstream and credentials**: the Gemini Developer API endpoint authenticates with `x-goog-api-key` from `api_key`, the `api_key_env` variable (`GEMINI_API_KEY`), or `GOOGLE_API_KEY`. With `vertexai=True`, the regional (or `global`) `aiplatform.googleapis.com` endpoint authenticates with an ADC bearer token from `AsyncGcpTokenCache`, adding `x-goog-user-project` when the token carries a quota project. Outbound sockets need the `vertebra-core[acp]` extra; tests inject `upstream_factory`.
 - **Admission**: a duplicate or disallowed `Host` closes with `4403`. With `ws_security`, the JWT handshake decides (its close codes on failure); otherwise a disallowed `Origin` closes with `4403` and `require_authentication` without an identity closes with `4401`. Plain HTTP requests get `426 Upgrade Required`.
-- **Relay**: the bridge sends its own `setup` frame (model resource name, response modalities, system instruction, and `functionDeclarations` from the `AgentRuntime` agent, or the default member of an `AgentGroup`, merged with `ToolRegistry` tools) and drops any client `setup` frame. Frames above `max_message_bytes` close the socket with `1009`.
-- **Tool calls**: an upstream `toolCall` frame is answered server-side with one `toolResponse` frame. Each call runs `Tool.authorize`, then, if `should_confirm` is true, creates a `ConfirmationGate` ticket owned by the caller. Without an `approval_handler` the response is an error carrying `confirmationRequired` and `confirmationToken`; a handler returning anything but `"approve"` rejects the ticket. Approved tickets are consumed once and bound to the tool name and arguments before `Tool.call` runs under a telemetry span.
+- **Relay & live context updates**: the bridge sends its own `setup` frame (including `sessionResumption` when `session_resumption_handle` or `context.metadata["live_resumption_handle"]` is set, model resource name, response modalities, system instruction, and `functionDeclarations` from the `AgentRuntime` agent, or the default member of an `AgentGroup`, merged with `ToolRegistry` tools) and drops any client `setup` frame. Frames above `max_message_bytes` close the socket with `1009`. When `enable_live_context_updates` is `True`, `GeminiLiveBridge.send_context_update` and `GeminiLiveSession.send_context_update` (plus optional `context_update_provider` callbacks after tool runs) send deduplicated `clientContent` and tool-declaration updates upstream. Upstream `sessionResumptionUpdate` frames refresh `GeminiLiveSession.resumption_handle` and `resumable`, and `goAway` frames update `go_away_time_left`.
+- **Background tool calls & barge-in cancellation**: upstream `toolCall` frames dispatch concurrently inside `anyio` task groups bounded by `max_concurrent_tool_calls`, answering each call with a `toolResponse` frame. Each call runs `Tool.authorize`, then, if `should_confirm` is true, creates a `ConfirmationGate` ticket owned by the caller. Without an `approval_handler` the response is an error carrying `confirmationRequired` and `confirmationToken`; a handler returning anything but `"approve"` rejects the ticket. Approved tickets are consumed once and bound to the tool name and arguments before `Tool.call` runs under a telemetry span. Upstream `toolCallCancellation` frames cancel matching in-flight tool scopes immediately on barge-in before their `toolResponse` is sent.
 
 [^a2ui-protocol]: `src/py/vertebra/agent/ui/a2ui.py` — A2UI v1.0 capability negotiation, renderer data model accessors, and A2A extension helpers.
 [^a2ui-builder]: `src/py/vertebra/agent/ui/builder.py::Surface` — `Surface`, `SurfaceTemplate`, component structs, and A2UI message projection.

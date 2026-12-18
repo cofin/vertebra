@@ -27,7 +27,11 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.agent.telemetry import AgentTelemetryRecorder
-from vertebra.framework.realtime.live import LiveState, LiveStateRoom
+from vertebra.agent.workflow.graph import (
+    WorkflowCheckpoint,
+    WorkflowLiveState,
+)
+from vertebra.framework.realtime.live import LiveStateRoom
 from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
 from vertebra.utils.sync_tools import SyncLoopShardedResource
 
@@ -35,19 +39,13 @@ if TYPE_CHECKING:
     from vertebra.agent.workflow_store import StoredCheckpoint, WorkflowCheckpointStore
 
 __all__ = (
-    "Workflow",
     "WorkflowAction",
-    "WorkflowCheckpoint",
-    "WorkflowContext",
     "WorkflowEngine",
-    "WorkflowLiveState",
     "WorkflowOutputBinding",
     "WorkflowPlan",
     "WorkflowPlanCheckpoint",
     "WorkflowPlanStep",
     "WorkflowReservation",
-    "WorkflowStep",
-    "WorkflowStepResult",
 )
 
 _DEFAULT_ACTION_TIMEOUT = 60.0
@@ -58,52 +56,6 @@ _ACTIVE_DISPATCH_LOCK = threading.Lock()
 _LOGGER = logging.getLogger(__name__)
 _PLAN_DOCUMENT_FIELDS = ("plan", "action_versions")
 _TERMINAL_WORKFLOW_STATUSES = frozenset({"completed", "failed", "cancelled"})
-
-
-class WorkflowStepResult(msgspec.Struct, frozen=True, kw_only=True):
-    """Result of an individual workflow step execution."""
-
-    step_name: str
-    """Identifier of the executed `WorkflowStep`."""
-    output: Any = None
-    """Value returned by the step callable."""
-    status: Literal["completed", "failed", "skipped"] = "completed"
-    """Outcome state of the workflow step."""
-    error: str | None = None
-    """Exception message when `status` is `"failed"`."""
-    duration_ms: float = 0.0
-    """Wall-clock execution time of the step in milliseconds."""
-
-
-class WorkflowCheckpoint(msgspec.Struct, frozen=True, kw_only=True):
-    """Snapshot of a workflow execution state for pause and resume capabilities."""
-
-    run_id: str
-    """Unique identifier of the workflow execution run."""
-    workflow_name: str
-    """Name of the `Workflow` definition."""
-    status: str = "running"
-    """Overall run status at the time the checkpoint was captured."""
-    completed_nodes: tuple[str, ...] = ()
-    """Sorted tuple of step names that have completed."""
-    failed_nodes: tuple[str, ...] = ()
-    """Sorted tuple of step names that raised an exception."""
-    skipped_nodes: tuple[str, ...] = ()
-    """Sorted tuple of step names skipped due to unmet conditions or upstream failures."""
-    node_outputs: dict[str, Any] = msgspec.field(default_factory=dict)
-    """Mapping of completed step names to their returned outputs."""
-    context_state: dict[str, Any] = msgspec.field(default_factory=dict)
-    """Shared key-value dictionary mutated via `WorkflowContext.set`."""
-
-    def to_bytes(self) -> bytes:
-        """Serialize checkpoint to JSON bytes."""
-        return encode_json_bytes(self)
-
-    @classmethod
-    def from_bytes(cls, data: bytes) -> Self:
-        """Decode JSON bytes straight into the checkpoint type the method is called on."""
-        checkpoint: Self = decode_json(data, type=cls)
-        return checkpoint
 
 
 class WorkflowAction(msgspec.Struct, frozen=True, kw_only=True):
@@ -224,12 +176,12 @@ class WorkflowPlanCheckpoint(WorkflowCheckpoint, frozen=True, kw_only=True):
     ) -> tuple[bytes, dict[str, bytes], bytes | None]:
         """Encode the run state, each step output on its own, and the plan document.
 
-        The three values are the `state`, `outputs`, and `plan` arguments of
-        `WorkflowCheckpointStore.compare_and_swap`, in that order.
+        The three values are the ``state``, ``outputs``, and ``plan`` arguments of
+        ``WorkflowCheckpointStore.compare_and_swap``, in that order.
 
         Args:
-            step_ids: Steps whose outputs are encoded; `None` encodes every output.
-            include_plan: Whether to encode the plan document; `False` leaves `None` in its place.
+            step_ids: Steps whose outputs are encoded; ``None`` encodes every output.
+            include_plan: Whether to encode the plan document; ``False`` leaves ``None`` in its place.
         """
         outputs = self.node_outputs
         return (
@@ -252,179 +204,27 @@ class WorkflowPlanCheckpoint(WorkflowCheckpoint, frozen=True, kw_only=True):
 
     @classmethod
     def from_stored(cls, stored: "StoredCheckpoint") -> Self:
-        """Decode a stored state document with its plan document and per-step outputs.
-
-        The state and plan documents are JSON objects with disjoint keys, so
-        they are joined into one object and decoded in a single typed pass.
-        """
-        document = stored.state[:-1] + b"," + stored.plan[1:] if stored.plan else stored.state
-        checkpoint: Self = decode_json(document, type=cls)
+        """Decode a stored state document with its optional plan document and per-step outputs."""
+        state_fields = decode_json(stored.state, type=dict[str, Any])
+        if stored.plan:
+            plan_fields = decode_json(stored.plan, type=dict[str, Any])
+            duplicate_fields = state_fields.keys() & plan_fields.keys()
+            if duplicate_fields:
+                joined = ", ".join(sorted(duplicate_fields))
+                msg = f"Stored workflow checkpoint state and plan share duplicate fields: {joined}"
+                raise msgspec.ValidationError(msg)
+            merged = {**state_fields, **plan_fields}
+        else:
+            merged = state_fields
+        checkpoint: Self = msgspec.convert(merged, type=cls, strict=True)
         return msgspec.structs.replace(
-            checkpoint, node_outputs={step_id: decode_json(output) for step_id, output in stored.outputs.items()}
+            checkpoint,
+            node_outputs={step_id: decode_json(output) for step_id, output in stored.outputs.items()},
         )
-
-
-class WorkflowContext:
-    """Execution context passed through steps in a workflow DAG."""
-
-    def __init__(
-        self,
-        run_id: str,
-        workflow_name: str,
-        *,
-        state: dict[str, Any] | None = None,
-        node_outputs: dict[str, Any] | None = None,
-        completed_nodes: set[str] | None = None,
-        failed_nodes: set[str] | None = None,
-        skipped_nodes: set[str] | None = None,
-    ) -> None:
-        self.run_id = run_id
-        self.workflow_name = workflow_name
-        self.state: dict[str, Any] = dict(state or {})
-        self.node_outputs: dict[str, Any] = dict(node_outputs or {})
-        self.completed_nodes: set[str] = set(completed_nodes or ())
-        self.failed_nodes: set[str] = set(failed_nodes or ())
-        self.skipped_nodes: set[str] = set(skipped_nodes or ())
-
-    def get_output(self, step_name: str) -> Any:
-        """Return the output produced by a prior completed step."""
-        return self.node_outputs.get(step_name)
-
-    def set(self, key: str, value: Any) -> None:
-        """Store a value in workflow context state."""
-        self.state[key] = value
-
-    def get(self, key: str, default: Any = None) -> Any:
-        """Retrieve a value from workflow context state."""
-        return self.state.get(key, default)
-
-
-class WorkflowStep(msgspec.Struct, frozen=True, kw_only=True):
-    """Declarative step within a workflow DAG."""
-
-    name: str
-    """Unique step identifier within the `Workflow`."""
-    fn: Callable[[WorkflowContext], Any]
-    """Sync or async callable receiving `WorkflowContext` and returning the step output."""
-    depends_on: tuple[str, ...] = ()
-    """Upstream step names that must complete before this step is scheduled."""
-    description: str = ""
-    """Human-readable description of the workflow step."""
-    timeout_seconds: float | None = None
-    """Optional per-step execution timeout in seconds."""
-    condition: Callable[[WorkflowContext], bool] | None = None
-    """Optional predicate evaluated before execution; skips the step when `False`."""
-
-    def __post_init__(self) -> None:
-        """Validate optional step timeout."""
-        if self.timeout_seconds is not None:
-            require_positive_finite(self.timeout_seconds, "WorkflowStep.timeout_seconds")
-
-
-class WorkflowLiveState(LiveState):
-    """Reactive server-client synchronized state for a workflow run."""
-
-    run_id: str = ""
-    workflow_name: str = ""
-    status: str = "pending"
-    active_nodes: list[str] = []
-    completed_nodes: list[str] = []
-    node_outputs: dict[str, Any] = {}
-    revision: int = 0
-
-    def __init__(
-        self,
-        *,
-        run_id: str = "",
-        workflow_name: str = "",
-        status: str = "pending",
-        active_nodes: list[str] | None = None,
-        completed_nodes: list[str] | None = None,
-        node_outputs: dict[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(
-            run_id=run_id,
-            workflow_name=workflow_name,
-            status=status,
-            active_nodes=list(active_nodes or []),
-            completed_nodes=list(completed_nodes or []),
-            node_outputs=dict(node_outputs or {}),
-            **kwargs,
-        )
-
-
-class Workflow:
-    """Directed acyclic graph (DAG) workflow specification."""
-
-    def __init__(self, name: str, *, steps: Sequence[WorkflowStep] = ()) -> None:
-        self.name = name
-        self.steps: dict[str, WorkflowStep] = {}
-        for step in steps:
-            self.add(step)
-
-    def add(self, step: WorkflowStep) -> WorkflowStep:
-        """Register a pre-constructed WorkflowStep."""
-        self.steps[step.name] = step
-        return step
-
-    def add_step(
-        self,
-        name: str,
-        fn: Callable[[WorkflowContext], Any],
-        *,
-        depends_on: Sequence[str] = (),
-        description: str = "",
-        timeout_seconds: float | None = None,
-        condition: Callable[[WorkflowContext], bool] | None = None,
-    ) -> WorkflowStep:
-        """Add a step callable to the workflow."""
-        step = WorkflowStep(
-            name=name,
-            fn=fn,
-            depends_on=tuple(depends_on),
-            description=description,
-            timeout_seconds=timeout_seconds,
-            condition=condition,
-        )
-        return self.add(step)
-
-    def topological_waves(self) -> list[list[WorkflowStep]]:
-        """Compute execution waves via Kahn's topological sort algorithm."""
-        for name, step in self.steps.items():
-            for dep in step.depends_on:
-                if dep not in self.steps:
-                    raise ValueError(f"Unknown dependency '{dep}' for step '{name}'")
-
-        in_degree: dict[str, int] = {name: len(step.depends_on) for name, step in self.steps.items()}
-        dependents: dict[str, list[str]] = {name: [] for name in self.steps}
-        for name, step in self.steps.items():
-            for dep in step.depends_on:
-                dependents[dep].append(name)
-
-        waves: list[list[WorkflowStep]] = []
-        current_wave = [name for name, deg in in_degree.items() if deg == 0]
-        visited_count = 0
-
-        while current_wave:
-            current_wave.sort()
-            waves.append([self.steps[name] for name in current_wave])
-            visited_count += len(current_wave)
-            next_wave: list[str] = []
-            for name in current_wave:
-                for dep_of in dependents[name]:
-                    in_degree[dep_of] -= 1
-                    if in_degree[dep_of] == 0:
-                        next_wave.append(dep_of)
-            current_wave = next_wave
-
-        if visited_count != len(self.steps):
-            raise RuntimeError(f"Cycle detected in workflow DAG '{self.name}'")
-        return waves
 
 
 class WorkflowEngine:
-    """Executes Workflow DAGs with parallel waves, telemetry, and live HLC broadcasting."""
+    """Executes durable workflow plans with bounded concurrency, telemetry, and live HLC broadcasting."""
 
     def __init__(
         self,
@@ -441,8 +241,8 @@ class WorkflowEngine:
 
         Args:
             telemetry: Recorder for workflow and plan step spans.
-            live_room: Room that receives `run` and `resume_run` progress.
-            plan_live_room: Resolver from `(owner_id, run_id)` to the room for a plan run.
+            live_room: Room that receives graph run progress.
+            plan_live_room: Resolver from ``(owner_id, run_id)`` to the room for a plan run.
             max_concurrent_steps: Most plan steps one round reserves and dispatches together.
             run_timeout_seconds: Optional overall workflow run timeout used to compute default store TTL.
             watchdog_interval: Optional watchdog interval in seconds used to compute default store TTL.
@@ -477,66 +277,6 @@ class WorkflowEngine:
         self.watchdog_interval = validated_watchdog
         self.store_ttl_seconds = resolved_store_ttl
         self._plan_notification_locks = SyncLoopShardedResource(anyio.Lock)
-
-    def to_checkpoint(self, ctx: WorkflowContext, status: str = "running") -> WorkflowCheckpoint:
-        """Create a resumable checkpoint from the current context state."""
-        return WorkflowCheckpoint(
-            run_id=ctx.run_id,
-            workflow_name=ctx.workflow_name,
-            status=status,
-            completed_nodes=tuple(sorted(ctx.completed_nodes)),
-            failed_nodes=tuple(sorted(ctx.failed_nodes)),
-            skipped_nodes=tuple(sorted(ctx.skipped_nodes)),
-            node_outputs=dict(ctx.node_outputs),
-            context_state=dict(ctx.state),
-        )
-
-    async def run(
-        self,
-        workflow: Workflow,
-        initial_state: Mapping[str, Any] | None = None,
-    ) -> WorkflowContext:
-        """Execute all steps in the workflow respecting dependencies and conditions."""
-        waves = workflow.topological_waves()
-        run_id = f"run_{uuid.uuid4().hex[:12]}"
-        ctx = WorkflowContext(
-            run_id=run_id,
-            workflow_name=workflow.name,
-            state=dict(initial_state or {}),
-        )
-        timeout_cm = (
-            anyio.fail_after(self.run_timeout_seconds) if self.run_timeout_seconds is not None else nullcontext()
-        )
-        with timeout_cm:
-            return await self._execute_waves(workflow, waves, ctx)
-
-    async def resume_run(
-        self,
-        workflow: Workflow,
-        checkpoint: WorkflowCheckpoint,
-    ) -> WorkflowContext:
-        """Resume execution of a workflow from a previously saved checkpoint."""
-        if checkpoint.workflow_name != workflow.name:
-            raise ValueError(
-                f"Checkpoint workflow '{checkpoint.workflow_name}' does not match workflow '{workflow.name}'"
-            )
-        waves = workflow.topological_waves()
-        ctx = WorkflowContext(
-            run_id=checkpoint.run_id,
-            workflow_name=workflow.name,
-            state=dict(checkpoint.context_state),
-            node_outputs=dict(checkpoint.node_outputs),
-            completed_nodes=set(checkpoint.completed_nodes),
-            failed_nodes=set(checkpoint.failed_nodes),
-            skipped_nodes=set(checkpoint.skipped_nodes),
-        )
-        if checkpoint.status in _TERMINAL_WORKFLOW_STATUSES:
-            return ctx
-        timeout_cm = (
-            anyio.fail_after(self.run_timeout_seconds) if self.run_timeout_seconds is not None else nullcontext()
-        )
-        with timeout_cm:
-            return await self._execute_waves(workflow, waves, ctx)
 
     async def _prune_expired_checkpoints(self, store: "WorkflowCheckpointStore") -> None:
         """Perform best-effort retention cleanup when the store supports ``prune_expired``."""
@@ -711,118 +451,12 @@ class WorkflowEngine:
         assert revised is not None
         return revised
 
-    async def _execute_waves(
-        self,
-        workflow: Workflow,
-        waves: list[list[WorkflowStep]],
-        ctx: WorkflowContext,
-    ) -> WorkflowContext:
-        """Execute topological waves with parallel task groups and live delta broadcasts."""
-        live_state = WorkflowLiveState(
-            run_id=ctx.run_id,
-            workflow_name=workflow.name,
-            status="running",
-            active_nodes=[],
-            completed_nodes=sorted(ctx.completed_nodes),
-            node_outputs=dict(ctx.node_outputs),
-        )
-
-        broadcast_lock = anyio.Lock()
-
-        async def _sync_and_broadcast() -> None:
-            if self.live_room is not None:
-                async with broadcast_lock:
-                    await self.live_room.broadcast_pending()
-
-        if self.live_room is not None:
-            self.live_room.state = live_state
-            await _sync_and_broadcast()
-
-        active_nodes: set[str] = set()
-        limiter = anyio.CapacityLimiter(self.max_concurrent_steps)
-
-        try:
-            for wave in waves:
-                steps_to_run: list[WorkflowStep] = []
-                for step in wave:
-                    if step.name in ctx.completed_nodes or step.name in ctx.skipped_nodes:
-                        continue
-
-                    if any(dep in ctx.failed_nodes for dep in step.depends_on):
-                        ctx.skipped_nodes.add(step.name)
-                        continue
-
-                    if step.condition is not None and not step.condition(ctx):
-                        ctx.skipped_nodes.add(step.name)
-                        continue
-
-                    steps_to_run.append(step)
-
-                if not steps_to_run:
-                    continue
-
-                async def _run_single_step(target_step: WorkflowStep) -> None:
-                    async with limiter:
-                        async with broadcast_lock:
-                            active_nodes.add(target_step.name)
-                            live_state.active_nodes = sorted(active_nodes)
-                        await _sync_and_broadcast()
-
-                        try:
-                            span = (
-                                self.telemetry.span_workflow_step(workflow.name, ctx.run_id, target_step.name)
-                                if self.telemetry is not None
-                                else nullcontext()
-                            )
-                            timeout_cm = (
-                                anyio.fail_after(target_step.timeout_seconds)
-                                if target_step.timeout_seconds is not None
-                                else nullcontext()
-                            )
-                            with span, timeout_cm:
-                                outcome = await maybe_await(target_step.fn(ctx))
-
-                            ctx.node_outputs[target_step.name] = outcome
-                            ctx.completed_nodes.add(target_step.name)
-
-                            async with broadcast_lock:
-                                active_nodes.discard(target_step.name)
-                                live_state.active_nodes = sorted(active_nodes)
-                                live_state.completed_nodes = sorted(ctx.completed_nodes)
-                                live_state.node_outputs = dict(ctx.node_outputs)
-                            await _sync_and_broadcast()
-
-                        except BaseException as exc:
-                            ctx.failed_nodes.add(target_step.name)
-                            async with broadcast_lock:
-                                active_nodes.discard(target_step.name)
-                                live_state.active_nodes = sorted(active_nodes)
-                                live_state.status = "failed"
-                            await _sync_and_broadcast()
-                            raise exc
-
-                async with anyio.create_task_group() as tg:
-                    for step in steps_to_run:
-                        tg.start_soon(_run_single_step, step)
-
-            live_state.status = "completed"
-            live_state.active_nodes = []
-            await _sync_and_broadcast()
-
-        except BaseException as exc:
-            live_state.status = "failed"
-            live_state.active_nodes = []
-            await _sync_and_broadcast()
-            raise exc
-        else:
-            return ctx
-
 
 class _PreparedStep(msgspec.Struct, frozen=True, kw_only=True):
     """One ready plan step after checks, binding, authorization, and approval resolution.
 
-    `reservation` is None only when `failure` is set. Garbage-collector
-    tracking stays on because the struct references a `Tool` and an `AgentContext`.
+    ``reservation`` is None only when ``failure`` is set. Garbage-collector
+    tracking stays on because the struct references a ``Tool`` and an ``AgentContext``.
     """
 
     step: WorkflowPlanStep
@@ -895,9 +529,9 @@ class _PlanRun:
         *,
         max_cas_retries: int = 16,
     ) -> WorkflowPlanCheckpoint | None:
-        """Apply `build` to the head and swap the result in, reloading after each lost swap.
+        """Apply ``build`` to the head and swap the result in, reloading after each lost swap.
 
-        `build` returns None to abandon the commit. A result equal to the head
+        ``build`` returns None to abandon the commit. A result equal to the head
         is returned with no write. The plan document is written only when the
         plan revision changes.
         """
@@ -934,7 +568,13 @@ class _PlanRun:
         try:
             state, outputs, plan = checkpoint.to_stored(changed_outputs, include_plan=plan_changed)
             return await self.store.compare_and_swap(
-                self.owner_id, checkpoint.run_id, store_revision, state, outputs, plan
+                self.owner_id,
+                checkpoint.run_id,
+                store_revision,
+                state,
+                outputs,
+                plan,
+                ttl_seconds=self.engine.store_ttl_seconds,
             )
         except BaseException:
             self._head = None
@@ -943,7 +583,7 @@ class _PlanRun:
     async def advance(self, run_id: str) -> WorkflowPlanCheckpoint:
         """Run rounds of ready steps from the head until none is ready, then settle the run.
 
-        A round prepares up to `max_concurrent_steps` ready steps in plan order,
+        A round prepares up to ``max_concurrent_steps`` ready steps in plan order,
         writes every reservation in one commit, and dispatches the running steps
         concurrently. An error raised while preparing a step is re-raised after
         the steps prepared before it finish.
@@ -957,13 +597,16 @@ class _PlanRun:
             self.context.cancellation_token.raise_if_cancelled()
             completed = set(current.completed_nodes)
             finished = completed | set(current.failed_nodes) | set(current.skipped_nodes)
-            ready = [
-                step
-                for step in current.plan.steps
-                if step.id not in finished
-                and set(step.depends_on) <= completed
-                and self._can_advance(current.reservations.get(step.id))
-            ][:limit]
+            ready: list[WorkflowPlanStep] = []
+            for step in current.plan.steps:
+                if (
+                    step.id not in finished
+                    and set(step.depends_on) <= completed
+                    and await self._can_advance(current.reservations.get(step.id))
+                ):
+                    ready.append(step)
+                    if len(ready) >= limit:
+                        break
             if not ready:
                 settled = await self._commit(run_id, self._against(current, self.settle))
                 if settled is not None:
@@ -982,7 +625,8 @@ class _PlanRun:
                 _LOGGER.debug("Workflow step preparation raised exception", exc_info=True)
                 error = exc
             except BaseException:
-                self._reject_proposals(batch)
+                with anyio.CancelScope(shield=True):
+                    await self._reject_proposals(batch)
                 raise
             if batch:
                 committed = await self._run_round(current, batch)
@@ -1067,12 +711,12 @@ class _PlanRun:
         """
         return lambda head: build(head) if head is expected else None
 
-    def _can_advance(self, reservation: WorkflowReservation | None) -> bool:
+    async def _can_advance(self, reservation: WorkflowReservation | None) -> bool:
         if reservation is None:
             return True
         if reservation.status != "approval_required" or self.gate is None:
             return False
-        ticket = self.gate.get_ticket(reservation.confirmation_token or "")
+        ticket = await self.gate.aget_ticket(reservation.confirmation_token or "")
         if ticket is not None:
             return ticket.status != "pending"
         expires = reservation.approval_expires_at_unix_ms
@@ -1126,10 +770,10 @@ class _PlanRun:
             if gate is None:
                 raise ValueError("Workflow side effects require a ConfirmationGate")
             existing = current.reservations.get(step.id)
-            ticket = gate.get_ticket(existing.confirmation_token or "") if existing is not None else None
+            ticket = await gate.aget_ticket(existing.confirmation_token or "") if existing is not None else None
             if ticket is not None and ticket.status == "rejected":
                 reservation, failure = None, "Approval rejected"
-            elif ticket is not None and gate.can_consume_call_approval(
+            elif ticket is not None and await gate.acan_consume_call_approval(
                 ticket.token,
                 tool_name=step.action,
                 arguments=arguments,
@@ -1139,7 +783,7 @@ class _PlanRun:
                 confirmation_token = ticket.token
                 reservation = msgspec.structs.replace(running_reservation, confirmation_token=ticket.token)
             else:
-                proposed = gate.request_confirmation(
+                proposed = await gate.arequest_confirmation(
                     step.action,
                     key,
                     arguments,
@@ -1171,7 +815,7 @@ class _PlanRun:
     async def _run_round(self, current: WorkflowPlanCheckpoint, batch: Sequence[_PreparedStep]) -> bool:
         """Write every prepared result in one commit, then dispatch the running steps concurrently.
 
-        Running attempt ids are registered before the write, so `reconcile_plan`
+        Running attempt ids are registered before the write, so ``reconcile_plan``
         in this process refuses them from the moment their reservation exists.
         """
         running = [
@@ -1194,8 +838,15 @@ class _PlanRun:
         with _ACTIVE_DISPATCH_LOCK:
             _ACTIVE_DISPATCHES.update(attempt_ids)
         try:
-            if await self._commit(current.run_id, self._against(current, apply)) is None:
-                self._reject_proposals(batch)
+            try:
+                committed = await self._commit(current.run_id, self._against(current, apply))
+            except BaseException:
+                with anyio.CancelScope(shield=True):
+                    await self._reject_proposals(batch)
+                raise
+            if committed is None:
+                with anyio.CancelScope(shield=True):
+                    await self._reject_proposals(batch)
                 return False
             if len(running) == 1:
                 await self._run_prepared(current.run_id, running[0])
@@ -1219,13 +870,19 @@ class _PlanRun:
         try:
             if prepared.confirmation_token is not None:
                 assert self.gate is not None
-                if not self.gate.consume_call_approval(
-                    prepared.confirmation_token,
-                    tool_name=step.action,
-                    arguments=prepared.arguments,
-                    owner_id=self.owner_id,
-                    scope=("workflow", run_id, prepared.key),
-                ):
+                try:
+                    consumed = await self.gate.aconsume_call_approval(
+                        prepared.confirmation_token,
+                        tool_name=step.action,
+                        arguments=prepared.arguments,
+                        owner_id=self.owner_id,
+                        scope=("workflow", run_id, prepared.key),
+                    )
+                except anyio.get_cancelled_exc_class():
+                    with anyio.CancelScope(shield=True):
+                        await self._commit_outcome(run_id, step.id, reservation, "not_applied")
+                    raise
+                if not consumed:
                     with anyio.CancelScope(shield=True):
                         await self._commit_outcome(run_id, step.id, reservation, "not_applied")
                     return
@@ -1243,13 +900,14 @@ class _PlanRun:
             with _ACTIVE_DISPATCH_LOCK:
                 _ACTIVE_DISPATCHES.discard(reservation.attempt_id)
 
-    def _reject_proposals(self, batch: Sequence[_PreparedStep]) -> None:
+    async def _reject_proposals(self, batch: Sequence[_PreparedStep]) -> None:
         """Reject the approval tickets requested for a round whose reservations were not written."""
         if self.gate is None:
             return
-        for prepared in batch:
-            if prepared.proposed_token is not None:
-                self.gate.reject(prepared.proposed_token, owner_id=self.owner_id)
+        with anyio.CancelScope(shield=True):
+            for prepared in batch:
+                if prepared.proposed_token is not None:
+                    await self.gate.areject(prepared.proposed_token, owner_id=self.owner_id)
 
     async def _dispatch(
         self,
@@ -1349,6 +1007,7 @@ class _PlanRun:
                     )
                     room.state.completed_nodes = list(checkpoint.completed_nodes)
                     room.state.node_outputs = dict(checkpoint.node_outputs)
+                    room.state.node_errors = dict(checkpoint.errors)
                     await room.broadcast_pending()
             if scope.cancelled_caught:
                 _LOGGER.warning("Workflow progress notification exceeded its timeout")

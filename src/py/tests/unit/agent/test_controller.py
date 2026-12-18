@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 import msgspec
@@ -28,7 +28,14 @@ from vertebra.agent import (
     Tool,
     agent_turn_channel,
 )
+from vertebra.agent.confirmation import CacheConfirmationStore, ConfirmationGate
+from vertebra.agent.controller import WorkflowResumeRequest
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
+from vertebra.agent.providers.types import ServiceTier
+from vertebra.agent.runtime import GenerationOptions
+from vertebra.agent.sessions import BufferedSessionStore
+from vertebra.agent.workflow import Edge, RequestInput, Workflow, WorkflowContext, WorkflowEngine, node
+from vertebra.agent.workflow_store import CacheWorkflowCheckpointStore
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.framework.queues import QueueBackendSettings, QueueService
 from vertebra.telemetry.genai import GenAiUsage
@@ -872,3 +879,328 @@ async def test_turns_async_without_queue_service_uses_local_create_task_and_owne
         ]
     assert any(b"Local task reply" in frame for frame in frames)
     assert b"event: done\n" in frames[-1]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("mode", "task_name", "service_tier"),
+    [
+        ("queued", "vertebra.agent.turn", "priority"),
+        ("queued", "custom.agent.turn", "flex"),
+        ("local", "vertebra.agent.turn", "standard"),
+    ],
+)
+async def test_controller_queued_generation_and_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    task_name: str,
+    service_tier: ServiceTier,
+) -> None:
+    """Queued turns preserve typed options, service_tier, owner checks, replay after cursor, failure cleanup, and local fallback."""
+    seen_options: list[tuple[GenerationOptions | None, ServiceTier | None]] = []
+
+    class RecordingProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+            generation_options: GenerationOptions | None = None,
+            service_tier: ServiceTier | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            seen_options.append((generation_options, service_tier))
+            yield ModelDelta(event_type="delta", text="First ")
+            yield ModelDelta(event_type="delta", text="Second")
+
+    owner_ctx = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+    other_ctx = AgentContext(identity=CallerIdentity(user_id="bob", tenant_id="acme"))
+    gen_opts = GenerationOptions(temperature=0.2, max_tokens=64, service_tier=service_tier)
+    chat_req = ChatRequest(
+        message="Replay please",
+        session_id="sess-replay",
+        generation_options=gen_opts,
+        service_tier=service_tier,
+    )
+
+    if mode == "local":
+        spawned: list[asyncio.Task[Any]] = []
+        real_create_task = asyncio.create_task
+
+        def _spy_create_task(coro: Any, *args: Any, **kwargs: Any) -> asyncio.Task[Any]:
+            task = real_create_task(coro, *args, **kwargs)
+            spawned.append(task)
+            return task
+
+        monkeypatch.setattr("vertebra.agent.controller.asyncio.create_task", _spy_create_task)
+        controller = AgentChatController(AgentRuntime(model_provider=RecordingProvider()))
+        ticket = await controller.turns_async(chat_req, context=owner_ctx)
+        assert len(spawned) == 1
+        with pytest.raises(SessionNotFoundError):
+            await controller.get_turn_stream(ticket.turn_id, context=other_ctx)
+        with anyio.fail_after(2):
+            all_frames = [
+                frame
+                async for frame in python_stream(await controller.get_turn_stream(ticket.turn_id, context=owner_ctx))
+            ]
+        assert any(b"First " in frame for frame in all_frames)
+        assert b"event: done\n" in all_frames[-1]
+        assert seen_options == [(gen_opts, service_tier)]
+        await controller.aclose()
+        return
+
+    shared_cache = SyncCacheStore("memory://")
+    shared_sessions = MemorySessionStore()
+    stub_queue = _StubQueueService()
+    enqueue_ctrl = AgentChatController(
+        AgentRuntime(model_provider=RecordingProvider()),
+        session_store=shared_sessions,
+        queue_service=stub_queue,
+        stream_broker=CacheSseStreamBroker(store=shared_cache, ttl_seconds=120.0),
+        turn_task_name=task_name,
+    )
+    worker_ctrl = AgentChatController(
+        AgentRuntime(model_provider=RecordingProvider()),
+        session_store=shared_sessions,
+        queue_service=stub_queue,
+        stream_broker=CacheSseStreamBroker(store=shared_cache, ttl_seconds=120.0),
+        turn_task_name=task_name,
+    )
+    peer_ctrl = AgentChatController(
+        AgentRuntime(model_provider=RecordingProvider()),
+        session_store=shared_sessions,
+        queue_service=stub_queue,
+        stream_broker=CacheSseStreamBroker(store=shared_cache, ttl_seconds=120.0),
+        turn_task_name=task_name,
+    )
+    failing_ctrl = AgentChatController(
+        AgentRuntime(model_provider=RecordingProvider()),
+        queue_service=_StubQueueService(fail_enqueue=True),
+        cache_store=shared_cache,
+        turn_task_name=task_name,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="queue unavailable"):
+            await failing_ctrl.turns_async(chat_req, context=owner_ctx)
+        assert failing_ctrl._queued_turns == {}
+
+        ticket = await enqueue_ctrl.turns_async(chat_req, context=owner_ctx)
+        assert len(stub_queue.calls) == 1
+        enqueued_name, enqueued_payload = stub_queue.calls[0]
+        assert enqueued_name == task_name
+        assert enqueued_payload["request"]["service_tier"] == service_tier
+        assert enqueued_payload["request"]["generation_options"]["temperature"] == 0.2
+
+        await worker_ctrl.execute_queued_turn(encode_json_bytes(enqueued_payload))
+        assert seen_options == [(gen_opts, service_tier)]
+
+        with pytest.raises(SessionNotFoundError):
+            await peer_ctrl.get_turn_stream(ticket.turn_id, context=other_ctx)
+
+        with anyio.fail_after(2):
+            replayed_after_1 = [
+                frame
+                async for frame in python_stream(
+                    await peer_ctrl.get_turn_stream(ticket.turn_id, last_event_id="1", context=owner_ctx)
+                )
+            ]
+        assert all(b"First " not in frame for frame in replayed_after_1)
+        assert any(b"Second" in frame for frame in replayed_after_1)
+        assert b"event: done\n" in replayed_after_1[-1]
+    finally:
+        shared_cache.close()
+
+
+class _ApprovalReply(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    approved: bool
+
+
+def _build_resumable_workflow() -> Workflow:
+    @node
+    async def wait_input(ctx: WorkflowContext, seed: Any) -> RequestInput:
+        return RequestInput(
+            interrupt_id="gate-1",
+            message="Approve run",
+            payload={"seed": seed},
+            response_schema=_ApprovalReply,
+        )
+
+    @node
+    async def complete_run(ctx: WorkflowContext, reply: dict[str, Any]) -> dict[str, Any]:
+        return {"approved": reply["approved"], "run_id": ctx.run_id}
+
+    return Workflow("controller_resume_wf", (Edge(source=wait_input, target=complete_run),))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("raw_run_id", "decoded_run_id", "body", "use_engine", "expected_status"),
+    [
+        ("run%201", "run 1", b'{"interrupt_id": "gate-1", "response": {"approved": true}}', True, 200),
+        ("ns%3Arun-2", "ns:run-2", b'{"interrupt_id": "gate-1", "response": {"approved": false}}', True, 200),
+        ("run%201", "run 1", b"{not-json", True, 400),
+        ("run%201", "run 1", b'{"interrupt_id": "gate-1", "unexpected": 1}', True, 400),
+        ("run%201", "run 1", b'{"interrupt_id": "wrong-gate", "response": {"approved": true}}', True, 400),
+        ("run%201", "run 1", b'{"interrupt_id": "gate-1", "response": {"approved": "bad"}}', True, 400),
+        ("missing-run", "missing-run", b'{"interrupt_id": "gate-1", "response": {"approved": true}}', True, 404),
+        ("run%201", "run 1", b'{"interrupt_id": "gate-1", "response": {"approved": true}}', False, 404),
+        ("", "", b'{"interrupt_id": "gate-1", "response": {"approved": true}}', True, 404),
+        ("a/b", "a/b", b'{"interrupt_id": "gate-1", "response": {"approved": true}}', True, 404),
+    ],
+)
+async def test_controller_workflow_resume_endpoint(
+    raw_run_id: str,
+    decoded_run_id: str,
+    body: bytes,
+    use_engine: bool,
+    expected_status: int,
+) -> None:
+    """POST /agent/workflows/{run_id}/resume URL-decodes run_id and returns 200, 400, or 404 appropriately."""
+    owner_ctx = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+    wf = _build_resumable_workflow()
+    shared_cache = AsyncCacheStore("memory://", key_prefix="vtb:test:ctrl_wf:")
+    store = CacheWorkflowCheckpointStore(shared_cache, key_prefix="vtb:test:ctrl_wf:")
+    engine = WorkflowEngine(store=store, workflows=[wf]) if use_engine else None
+    try:
+        if engine is not None and decoded_run_id in ("run 1", "ns:run-2"):
+            paused = await engine.run(wf, input="start", run_id=decoded_run_id, context=owner_ctx)
+            assert paused.status == "paused"
+
+        controller = AgentChatController(
+            AgentRuntime(model_provider=DummyMockModel([[ModelDelta(event_type="delta", text="ok")]])),
+            workflow_engine=engine,
+        )
+        assert WorkflowResumeRequest.__struct_config__.forbid_unknown_fields is True
+
+        path = f"/agent/workflows/{raw_run_id}/resume" if raw_run_id else "/agent/workflows//resume"
+        status, _, resp_body = await controller.handle_request("POST", path, {}, body, context=owner_ctx)
+        assert status == expected_status
+        assert isinstance(resp_body, bytes)
+        parsed = decode_json(resp_body)
+        if expected_status == 200:
+            assert parsed["status"] == "ok"
+            assert parsed["run_id"] == decoded_run_id
+            assert parsed["interrupt_id"] == "gate-1"
+            assert parsed["workflow_status"] == "completed"
+            assert parsed["output"]["run_id"] == decoded_run_id
+            assert parsed["pending_interrupts"] == []
+            assert "complete_run" in parsed["completed_nodes"]
+    finally:
+        await shared_cache.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["turns", "chat"])
+async def test_controller_forwards_generation_options_and_flushes_buffered_store(mode: str) -> None:
+    """ChatRequest.generation_options and service_tier reach TurnRequest, and BufferedSessionStore flushes before completion."""
+    captured: list[tuple[GenerationOptions | None, ServiceTier | None]] = []
+
+    class OptionsProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+            generation_options: GenerationOptions | None = None,
+            service_tier: ServiceTier | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            captured.append((generation_options, service_tier))
+            yield ModelDelta(event_type="delta", text="Flushed answer")
+
+    backing = MemorySessionStore()
+    buffered = BufferedSessionStore(backing)
+    owner_ctx = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+    owner_key = owner_ctx.identity.owner_key()
+    assert owner_key is not None
+    gen_opts = GenerationOptions(temperature=0.4, max_tokens=128, service_tier="flex")
+    controller = AgentChatController(
+        AgentRuntime(model_provider=OptionsProvider()),
+        session_store=buffered,
+    )
+    req = ChatRequest(
+        message="Check flush",
+        session_id="sess-flush",
+        generation_options=gen_opts,
+        service_tier="priority",
+    )
+
+    if mode == "turns":
+        result = await controller.turns(req, context=owner_ctx)
+        assert result.response == "Flushed answer"
+        persisted = await backing.load(owner_key, "sess-flush")
+        assert persisted is not None
+        assert [m.content for m in persisted] == ["Check flush", "Flushed answer"]
+    else:
+        stream = await controller.chat(req, context=owner_ctx)
+        saw_done = False
+        async for raw_frame in stream:
+            if b"event: done\n" in raw_frame:
+                persisted_before_done = await backing.load(owner_key, "sess-flush")
+                assert persisted_before_done is not None
+                assert [m.content for m in persisted_before_done] == ["Check flush", "Flushed answer"]
+                saw_done = True
+        assert saw_done is True
+
+    assert captured == [(gen_opts, "priority")]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+async def test_controller_decide_confirmation_async_cache_store_and_aclose(
+    decision: Literal["approve", "reject"],
+) -> None:
+    """decide_confirmation uses async ConfirmationGate methods on CacheConfirmationStore and aclose cleans local tasks and flushes."""
+    cache_store = SyncCacheStore("memory://")
+    confirm_store = CacheConfirmationStore(cache_store)
+    gate = ConfirmationGate(store=confirm_store)
+    owner_ctx = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="acme"))
+    owner_key = owner_ctx.identity.owner_key()
+    ticket = await gate.arequest_confirmation("run_cmd", "call-1", {"cmd": "ls"}, owner_id=owner_key)
+
+    backing = MemorySessionStore()
+    buffered = BufferedSessionStore(backing)
+    gate_started = anyio.Event()
+    release_gate = anyio.Event()
+
+    class HangingProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: AgentContext | None = None,
+        ) -> AsyncIterator[ModelDelta]:
+            gate_started.set()
+            await release_gate.wait()
+            yield ModelDelta(event_type="delta", text="never")
+
+    controller = AgentChatController(
+        AgentRuntime(model_provider=HangingProvider(), confirmation_gate=gate),
+        session_store=buffered,
+    )
+    try:
+        res = await controller.decide_confirmation(
+            ticket.token,
+            ConfirmationDecisionRequest(decision=decision, reason="tested"),
+            context=owner_ctx,
+        )
+        assert res == {"status": "ok", "decision": decision, "token": ticket.token}
+        updated_ticket = await gate.aget_ticket(ticket.token)
+        assert updated_ticket is not None
+        assert updated_ticket.status == ("approved" if decision == "approve" else "rejected")
+
+        await buffered.save(owner_key or "anonymous", "pending-close", [AgentMessage(role="user", content="unsaved")])
+        await controller.turns_async(ChatRequest(message="hang"), context=owner_ctx)
+        await gate_started.wait()
+        assert len(controller._background_tasks) == 1
+        await controller.aclose()
+        assert len(controller._background_tasks) == 0
+        flushed = await backing.load(owner_key or "anonymous", "pending-close")
+        assert flushed is not None
+        assert [m.content for m in flushed] == ["unsaved"]
+    finally:
+        cache_store.close()

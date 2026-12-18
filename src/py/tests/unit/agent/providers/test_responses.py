@@ -1,5 +1,6 @@
 """Wire-level Responses and Anthropic Messages adapter coverage."""
 
+from base64 import b64encode
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
@@ -8,13 +9,14 @@ import msgspec
 import pytest
 
 from tests.unit._wire import WireRequest, WireResponse, WireServer
-from vertebra._vertebra import AsyncHttpClient
+from vertebra._vertebra import AsyncHttpClient, ProviderHttpError
 from vertebra.agent import Agent, AgentRuntime, RetryPolicy, Tool, TurnRequest
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import ToolCall, ToolResult
 from vertebra.agent.providers.anthropic import AnthropicProvider
 from vertebra.agent.providers.responses import AzureOpenAIProvider, OpenAIProvider
+from vertebra.agent.providers.types import BinaryPart, FileUriPart, ModelCapabilities, ServiceTier, TextPart
 from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
@@ -703,7 +705,7 @@ async def test_anthropic_forwards_generation_defaults_and_overrides(
     expected_present: dict[str, Any],
     expected_absent: tuple[str, ...],
 ) -> None:
-    """AnthropicProvider emits constructor defaults and overlays TurnRequest.generation."""
+    """AnthropicProvider emits constructor defaults and overlays TurnRequest.generation_options."""
     requests: list[dict[str, Any]] = []
 
     def handle(request: WireRequest) -> WireResponse:
@@ -727,7 +729,7 @@ async def test_anthropic_forwards_generation_defaults_and_overrides(
             **defaults,
         )
         runtime = AgentRuntime(model_provider=provider)
-        result = await runtime.run_turn(TurnRequest(message="Hello", generation=request_options))
+        result = await runtime.run_turn(TurnRequest(message="Hello", generation_options=request_options))
 
     assert result.status == "completed"
     assert len(requests) == 1
@@ -802,7 +804,7 @@ async def test_responses_forwards_generation_defaults_and_overrides(
                 **defaults,
             )
         runtime = AgentRuntime(model_provider=provider)
-        result = await runtime.run_turn(TurnRequest(message="Hello", generation=request_options))
+        result = await runtime.run_turn(TurnRequest(message="Hello", generation_options=request_options))
 
     assert result.status == "completed"
     assert len(requests) == 1
@@ -869,3 +871,244 @@ async def test_provider_rejects_non_generation_options_context_metadata(provider
         with pytest.raises(TypeError):
             async for _ in provider.stream_chat([], (), "", context=context):
                 pass
+
+
+class _ParitySchema(msgspec.Struct):
+    """Structured schema target for Anthropic and Responses parity checks."""
+
+    summary: str
+    count: int
+
+
+def _make_parity_provider(
+    provider_kind: str,
+    base_url: str,
+    client: AsyncHttpClient | None,
+) -> AnthropicProvider | OpenAIProvider:
+    if provider_kind == "anthropic":
+        return AnthropicProvider(
+            "claude-test",
+            api_key="test-token-placeholder",
+            base_url=f"{base_url}/v1",
+            output_config={"effort": "high"},
+            client=client,
+        )
+    if provider_kind == "azure":
+        return AzureOpenAIProvider(
+            "azure-deployment",
+            endpoint=base_url,
+            api_key="test-token-placeholder",
+            client=client,
+        )
+    return OpenAIProvider(
+        "gpt-test",
+        api_key="test-token-placeholder",
+        base_url=f"{base_url}/v1",
+        client=client,
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("provider_kind", "tier", "expected_wire_tier", "tool_choice"),
+    [
+        ("anthropic", "standard", "standard_only", "required"),
+        ("anthropic", "priority", "auto", "lookup"),
+        ("openai", "standard", "default", "none"),
+        ("openai", "flex", "flex", "lookup"),
+        ("azure", "priority", "priority", "auto"),
+    ],
+)
+async def test_anthropic_and_responses_options_service_tier_multimodal_and_529(
+    provider_kind: str,
+    tier: ServiceTier,
+    expected_wire_tier: str,
+    tool_choice: str,
+) -> None:
+    """Verify capabilities, output_schema, ServiceTier, prompt caching, multimodal parts, HTTP 529, and aclose."""
+    requests: list[dict[str, Any]] = []
+    return_529 = False
+    raw_image = b"\x89PNG\r\n"
+    raw_pdf = b"%PDF-1.7"
+    image_b64 = b64encode(raw_image).decode("ascii")
+    pdf_b64 = b64encode(raw_pdf).decode("ascii")
+    schema = GenerationOptions.schema_from(_ParitySchema)
+
+    def lookup(key: str) -> str:
+        return key
+
+    def handle(request: WireRequest) -> WireResponse:
+        if return_529:
+            return WireResponse(status=529, chunks=(b"overloaded upstream",))
+        requests.append(decode_json(request.body))
+        if provider_kind == "anthropic":
+            return _sse(
+                [
+                    {"type": "message_start", "message": {"model": "claude-test"}},
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "Ok"}},
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+                    {"type": "message_stop"},
+                ]
+            )
+        return _sse([{"type": "response.completed", "response": {"status": "completed", "output": []}}])
+
+    multimodal_user = AgentMessage(
+        role="user",
+        content=(
+            TextPart(text="Describe:", cache_control="ephemeral"),
+            BinaryPart(data=raw_image, mime_type="image/png"),
+            BinaryPart(data=raw_pdf, mime_type="application/pdf", filename="guide.pdf"),
+            FileUriPart(uri="https://example.invalid/photo.jpg", mime_type="image/jpeg"),
+            FileUriPart(uri="https://example.invalid/report.pdf", mime_type="application/pdf", filename="report.pdf"),
+        ),
+    )
+    plain_assistant = AgentMessage(role="assistant", content="Noted.")
+    multimodal_assistant = AgentMessage(role="assistant", content=(TextPart(text="Working."),))
+
+    async with _served(handle) as served:
+        provider = _make_parity_provider(provider_kind, served.url, served.client)
+        expected_tiers: tuple[ServiceTier, ...] = (
+            ("standard", "priority") if provider_kind == "anthropic" else ("standard", "flex", "priority")
+        )
+        assert provider.capabilities == ModelCapabilities(
+            supports_streaming=True,
+            supports_tools=True,
+            supports_multimodal=True,
+            supports_structured_output=True,
+            supports_thinking=True,
+            supports_prompt_caching=True,
+            supported_service_tiers=expected_tiers,
+        )
+
+        options = GenerationOptions(
+            temperature=0.0,
+            max_tokens=128,
+            top_p=0.5,
+            top_k=16,
+            stop_sequences=("STOP",),
+            output_schema=schema,
+            prompt_cache_key="cache-key-1",
+            tool_choice=tool_choice,
+        )
+        _ = [
+            event
+            async for event in provider.stream_chat(
+                (multimodal_user, plain_assistant, multimodal_assistant),
+                (Tool(lookup),),
+                "System guidance.",
+                generation_options=options,
+                service_tier=tier,
+            )
+        ]
+
+        return_529 = True
+        with pytest.raises(ProviderHttpError) as http_error:
+            _ = [event async for event in provider.stream_chat((AgentMessage(role="user", content="Retry?"),), (), "")]
+        assert http_error.value.status_code == 529
+
+        await provider.aclose()
+        assert not served.client.closed
+
+        owned = _make_parity_provider(provider_kind, served.url, None)
+        owned._transport.open(
+            served.url,
+            headers={},
+            payload={},
+            dialect="anthropic" if provider_kind == "anthropic" else "responses",
+        ).close()
+        owned_client = owned._transport._client
+        assert owned_client is not None
+        await owned.aclose()
+        assert owned_client.closed
+        assert owned._transport._client is None
+
+    sent = requests[0]
+    assert sent["service_tier"] == expected_wire_tier
+    if provider_kind == "anthropic":
+        assert sent["system"] == [{"type": "text", "text": "System guidance.", "cache_control": {"type": "ephemeral"}}]
+        assert sent["output_config"] == {"effort": "high", "format": {"type": "json_schema", "schema": schema}}
+        expected_choice = {"type": "any"} if tool_choice == "required" else {"type": "tool", "name": "lookup"}
+        assert sent["tool_choice"] == expected_choice
+        assert sent["messages"] == [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe:", "cache_control": {"type": "ephemeral"}},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": image_b64}},
+                    {
+                        "type": "document",
+                        "source": {"type": "base64", "media_type": "application/pdf", "data": pdf_b64},
+                    },
+                    {"type": "image", "source": {"type": "url", "url": "https://example.invalid/photo.jpg"}},
+                    {"type": "document", "source": {"type": "url", "url": "https://example.invalid/report.pdf"}},
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Noted."},
+                    {"type": "text", "text": "Working."},
+                ],
+            },
+        ]
+    else:
+        assert sent["max_output_tokens"] == 128
+        assert sent["temperature"] == 0.0
+        assert sent["top_p"] == 0.5
+        assert sent["prompt_cache_key"] == "cache-key-1"
+        assert sent["text"] == {"format": {"type": "json_schema", "name": "output", "schema": schema}}
+        expected_responses_choice: Any = (
+            {"type": "function", "name": "lookup"} if tool_choice == "lookup" else tool_choice
+        )
+        assert sent["tool_choice"] == expected_responses_choice
+        assert sent["input"] == [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Describe:"},
+                    {"type": "input_image", "image_url": f"data:image/png;base64,{image_b64}"},
+                    {
+                        "type": "input_file",
+                        "file_data": f"data:application/pdf;base64,{pdf_b64}",
+                        "filename": "guide.pdf",
+                    },
+                    {"type": "input_image", "image_url": "https://example.invalid/photo.jpg"},
+                    {
+                        "type": "input_file",
+                        "file_url": "https://example.invalid/report.pdf",
+                        "filename": "report.pdf",
+                    },
+                ],
+            },
+            {"role": "assistant", "content": "Noted."},
+            {"role": "assistant", "content": [{"type": "output_text", "text": "Working."}]},
+        ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("provider_kind", "bad_tier", "bad_mime"),
+    [
+        ("anthropic", "flex", None),
+        ("anthropic", "deferred", None),
+        ("anthropic", None, "audio/mpeg"),
+        ("openai", "deferred", None),
+        ("azure", "deferred", None),
+    ],
+)
+async def test_anthropic_and_responses_reject_unsupported_tiers_and_mimes(
+    provider_kind: str,
+    bad_tier: ServiceTier | None,
+    bad_mime: str | None,
+) -> None:
+    """Reject unsupported ServiceTier values and unsupported Anthropic BinaryPart MIME types."""
+    async with _served(lambda _: _sse([])) as served:
+        provider = _make_parity_provider(provider_kind, served.url, served.client)
+        messages = (
+            (AgentMessage(role="user", content=(BinaryPart(data=b"audio", mime_type=bad_mime),)),)
+            if bad_mime is not None
+            else (AgentMessage(role="user", content="Hello"),)
+        )
+        with pytest.raises(ValueError):
+            _ = [event async for event in provider.stream_chat(messages, (), "", service_tier=bad_tier)]

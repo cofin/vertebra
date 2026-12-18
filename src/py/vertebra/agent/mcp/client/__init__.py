@@ -2,8 +2,8 @@
 
 from vertebra.agent.mcp.client.facade import MCPClient
 from vertebra.agent.mcp.client.http import MCPStreamableHttpClient
-from vertebra.agent.mcp.client.models import MCP_NAME_FIELDS as MCP_NAME_FIELDS
 from vertebra.agent.mcp.client.models import (
+    MAX_OUTPUT_SCHEMA_CHARS,
     CallToolResult,
     MCPClientError,
     MCPInputPending,
@@ -12,8 +12,11 @@ from vertebra.agent.mcp.client.models import (
     decode_mcp_header_value,
     encode_mcp_header_value,
     mcp_request_headers,
+    sanitize_output_schema,
+    sanitize_tools_list_result,
     validate_mcp_server_url,
 )
+from vertebra.agent.mcp.client.models import MCP_NAME_FIELDS as MCP_NAME_FIELDS
 from vertebra.agent.mcp.client.models import MCPMode as MCPMode
 from vertebra.agent.mcp.client.models import RootsSpec as RootsSpec
 from vertebra.agent.mcp.client.models import _build_handlers_and_capabilities as _build_handlers_and_capabilities
@@ -26,6 +29,7 @@ from vertebra.agent.mcp.client.models import _Observer as _Observer
 from vertebra.agent.mcp.client.models import _response_envelope as _response_envelope
 
 __all__ = (
+    "MAX_OUTPUT_SCHEMA_CHARS",
     "CallToolResult",
     "MCPClient",
     "MCPClientError",
@@ -36,5 +40,7 @@ __all__ = (
     "decode_mcp_header_value",
     "encode_mcp_header_value",
     "mcp_request_headers",
+    "sanitize_output_schema",
+    "sanitize_tools_list_result",
     "validate_mcp_server_url",
 )

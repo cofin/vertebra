@@ -4,6 +4,7 @@ import click
 
 from vertebra.cli.ai.a2a import a2a, a2a_card, a2a_send
 from vertebra.cli.ai.acp import acp, acp_connect
+from vertebra.cli.ai.bot import bot, bot_dev, bot_inspect, bot_verify
 from vertebra.cli.ai.bridge import bridge, run_stdio_bridge
 from vertebra.cli.ai.export import export, export_aistudio
 from vertebra.cli.ai.mcp import (
@@ -38,6 +39,10 @@ __all__ = (
     "acp",
     "acp_connect",
     "ai",
+    "bot",
+    "bot_dev",
+    "bot_inspect",
+    "bot_verify",
     "bridge",
     "call_mcp_tool",
     "export",
@@ -69,5 +74,6 @@ ai.add_command(models)
 ai.add_command(mcp)
 ai.add_command(a2a)
 ai.add_command(acp)
+ai.add_command(bot)
 ai.add_command(bridge)
 ai.add_command(export)

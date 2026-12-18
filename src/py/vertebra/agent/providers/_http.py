@@ -5,17 +5,35 @@ framing, and typed extraction; adapters await one `ProviderDeltaBatch` per wake 
 terminal `ProviderStreamSummary` into a usage delta and tool calls.
 """
 
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
-from vertebra._vertebra import AsyncHttpClient, AWSSigV4, ProviderHttpError, ProviderStream, ProviderStreamSummary
+from vertebra._vertebra import (
+    AsyncHttpClient,
+    AWSSigV4,
+    HttpStatusError,
+    ProviderHttpError,
+    ProviderStream,
+    ProviderStreamSummary,
+)
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
     from vertebra.agent.runtime import ModelDelta
 
-__all__ = ("ProviderDialect", "ProviderHttpError", "ProviderTransport", "stream_batches")
+__all__ = (
+    "RETRYABLE_PROVIDER_STATUS_CODES",
+    "ProviderDialect",
+    "ProviderHttpError",
+    "ProviderTransport",
+    "is_provider_http_status_retryable",
+    "is_retryable_provider_status",
+    "stream_batches",
+)
+
+RETRYABLE_PROVIDER_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504, 529})
+"""HTTP status codes considered retryable across native provider adapters."""
 
 type ProviderDialect = Literal[
     "openai_chat",
@@ -26,6 +44,23 @@ type ProviderDialect = Literal[
     "gemini_generate_content",
     "gemini_interactions",
 ]
+
+
+def is_retryable_provider_status(status_code: int) -> bool:
+    """Return True when ``status_code`` is in ``RETRYABLE_PROVIDER_STATUS_CODES``."""
+    return not isinstance(status_code, bool) and status_code in RETRYABLE_PROVIDER_STATUS_CODES
+
+
+def is_provider_http_status_retryable(
+    error: BaseException,
+    *,
+    status_codes: Collection[int] = RETRYABLE_PROVIDER_STATUS_CODES,
+) -> bool:
+    """Return True when ``error`` is a ``ProviderHttpError`` or ``HttpStatusError`` with a retryable status."""
+    if not isinstance(error, (ProviderHttpError, HttpStatusError)):
+        return False
+    status_code = error.status_code
+    return not isinstance(status_code, bool) and status_code in status_codes
 
 
 class ProviderTransport:
@@ -47,7 +82,7 @@ class ProviderTransport:
     ) -> ProviderStream:
         """POST a JSON model request and return its native stream."""
         if self._client is None:
-            self._client = AsyncHttpClient()
+            self._client = AsyncHttpClient(follow_redirects=False)
         return self._client.provider_stream(
             url,
             headers={"Content-Type": "application/json", **headers},
@@ -56,6 +91,34 @@ class ProviderTransport:
             variant=variant,
             aws_sigv4=aws_sigv4,
         )
+
+    async def request_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        payload: Mapping[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Send an HTTP request without following redirects and decode a JSON object response."""
+        if self._client is None:
+            self._client = AsyncHttpClient(follow_redirects=False)
+        request_headers = {"Content-Type": "application/json", **headers} if payload is not None else dict(headers)
+        body = encode_json_bytes(payload) if payload is not None else None
+        response = await self._client.request(
+            method,
+            url,
+            headers=request_headers,
+            body=body,
+            timeout_s=timeout_s,
+        )
+        if not (200 <= response.status < 300):
+            raise ProviderHttpError(response.status)
+        decoded = decode_json(response.content)
+        if not isinstance(decoded, dict):
+            raise ValueError("Expected JSON object response from provider")
+        return decoded
 
     async def aclose(self) -> None:
         """Close an internally created client."""
