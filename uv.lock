@@ -5289,6 +5289,7 @@ build = [
 dev = [
     { name = "a2a-sdk", extra = ["signing"] },
     { name = "advanced-alchemy" },
+    { name = "aiosqlite" },
     { name = "alembic" },
     { name = "anyio" },
     { name = "attrs" },
@@ -5365,6 +5366,7 @@ postgres-bench = [
 test = [
     { name = "a2a-sdk", extra = ["signing"] },
     { name = "advanced-alchemy" },
+    { name = "aiosqlite" },
     { name = "alembic" },
     { name = "anyio" },
     { name = "attrs" },
@@ -5487,6 +5489,7 @@ build = [
 dev = [
     { name = "a2a-sdk", extras = ["signing"], specifier = ">=1.3.1" },
     { name = "advanced-alchemy", specifier = ">=1.13.0b5" },
+    { name = "aiosqlite", specifier = ">=0.20" },
     { name = "alembic", specifier = ">=1.18.0" },
     { name = "anyio" },
     { name = "attrs", specifier = ">=24.0.0" },
@@ -5559,6 +5562,7 @@ postgres-bench = [
 test = [
     { name = "a2a-sdk", extras = ["signing"], specifier = ">=1.3.1" },
     { name = "advanced-alchemy", specifier = ">=1.13.0b5" },
+    { name = "aiosqlite", specifier = ">=0.20" },
     { name = "alembic", specifier = ">=1.18.0" },
     { name = "anyio" },
     { name = "attrs", specifier = ">=24.0.0" },

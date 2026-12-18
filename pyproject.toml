@@ -237,6 +237,7 @@ test = [
     "pytest-xdist>=3.6.1",
     "anyio",
     "sqlspec>=0.76.2",
+    "aiosqlite>=0.20",
     "opentelemetry-sdk>=1.28.0",
     "python-multipart>=0.0.20",
     "advanced-alchemy>=1.13.0b5",
