@@ -5,8 +5,8 @@ chapter_id: ch07-live-cloud-and-db-tests
 title: "Expand ConformanceGate engines, register live pytest markers, and update unit tests (#415)"
 description: "Add bigquery, cockroachdb, databricks, and spanner to ConformanceGate.SUPPORTED_ENGINES (keeping Spangres under spanner), register live_cloud, live_gcp, and live_cockroachdb pytest markers in pyproject.toml, and update test_conformance_gate.py."
 worksheet_format: compact
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -25,7 +25,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 7d76117f3
 sources:
   - id: conformance-gate
     resource: "repo:src/py/tests/integration/conformance_gate.py::ConformanceGate"

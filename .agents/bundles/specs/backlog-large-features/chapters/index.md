@@ -10,7 +10,7 @@ Chapter catalog for [`backlog-large-features`](../spec.md). Organizes 23 open la
 | `ch04-sqlalchemy-dialects` | SQLAlchemy Dialects for DuckDB, BigQuery, Spanner, Db2, Sybase, and Databricks | — | complete | completed |
 | `ch05-django-backends` | Django Backends for DuckDB, BigQuery, Spanner, and SQL Server | — | complete | completed |
 | `ch06-sqlspec-adapters` | SQLSpec Adapters for Db2, Sybase, Databricks, and DataFusion | `ch04-sqlalchemy-dialects` | complete | completed |
-| `ch07-live-cloud-and-db-tests` | Live Google Cloud Embeddings and Cloud/Multi-Engine Database Runs | `ch01-bundler-and-wasi`, `ch02-shm-and-windows-ipc`, `ch03-broker-and-change-streams`, `ch04-sqlalchemy-dialects`, `ch05-django-backends`, `ch06-sqlspec-adapters` | complete | planned |
+| `ch07-live-cloud-and-db-tests` | Live Google Cloud Embeddings and Cloud/Multi-Engine Database Runs | `ch01-bundler-and-wasi`, `ch02-shm-and-windows-ipc`, `ch03-broker-and-change-streams`, `ch04-sqlalchemy-dialects`, `ch05-django-backends`, `ch06-sqlspec-adapters` | complete | completed |
 
 ## Execution Order Summary
 

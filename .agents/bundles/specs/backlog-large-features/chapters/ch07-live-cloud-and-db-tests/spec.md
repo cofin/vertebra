@@ -5,8 +5,8 @@ parent_flow: backlog-large-features
 chapter_id: ch07-live-cloud-and-db-tests
 title: "Live GCP Embeddings and Cloud/Multi-Engine Database Runs"
 description: "Add opt-in live GCP embeddings (#396), CockroachDB container, and cloud/named-instance database suites (#415) linked with Refs, and sync OKF knowledge and limitation chapters across ch01 through ch07."
-status: draft
-state: planned
+status: implemented
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch01-bundler-and-wasi
@@ -18,8 +18,8 @@ depends_on_chapters:
 replan_trigger: null
 has_chapters: false
 chapters: []
-current_chapter: ch07-live-cloud-and-db-tests
-current_task: ch07:t01
+current_chapter: null
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -27,7 +27,7 @@ parent_prd: null
 plan_revision: 2
 plan_commit: "64b3c27"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 7d76117f3
 created_at: "2026-12-16T01:29:07Z"
 tags:
   - embeddings
@@ -140,7 +140,7 @@ sources:
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Checklist status: `[0/6 document groups planned]`
+Checklist status: `[6/6 document groups complete]`
 
 | Target | Planned Update | Owning Task |
 | --- | --- | --- |
@@ -171,17 +171,17 @@ Checklist status: `[0/6 document groups planned]`
 
 ### Tasks
 
-- [ ] `"ch07:t01"` — `#415`: Expand `ConformanceGate.SUPPORTED_ENGINES`, register `live_*` markers in `pyproject.toml`, and update `test_conformance_gate.py` (`tasks/t01-conformance-gate-and-live-markers.md`)
-- [ ] `"ch07:t02"` — `#396`: Add opt-in `test_gcp_embeddings_live.py` (`VertexEmbedder`, `GeminiEmbedder`, multimodal, OIDC) and offline env-config unit tests (`tasks/t02-live-gcp-embeddings-suite.md`)
-- [ ] `"ch07:t03"` — `#415`: Wire `vtb_cockroachdb_config` in `conftest.py` and add `test_cockroachdb_live.py` (`--cluster`, `cockroach_restart`, `RESET ALL`) (`tasks/t03-cockroachdb-container-suite.md`)
-- [ ] `"ch07:t04"` — `#415`: Add opt-in `test_gcp_cloud_db_live.py` (Cloud SQL `:3307`, AlloyDB `:5433`, BigQuery, Spanner) and offline env-config unit tests (`tasks/t04-gcp-cloud-db-live-suite.md`)
-- [ ] `"ch07:t05"` — `#415`: Add opt-in `test_multicloud_and_named_instance_live.py` (AWS RDS/DSQL, Azure Entra/`FEDAUTH`, MSSQL `[MC-SQLR]`), update `Makefile`, and update `ci-full.yml` (`tasks/t05-multicloud-mssql-browser-and-ci.md`)
-- [ ] `"ch07:t06"` — Sync frontend bundler (`#397`) and WASI 0.2 (`#398`) OKF knowledge and limitation chapters (`tasks/t06-sync-frontend-wasm-okf-docs.md`)
-- [ ] `"ch07:t07"` — Sync Windows SHM (`#418`), TTL cache eviction (`#419`), and pinned broker capsule (`#417`) OKF chapters (`tasks/t07-sync-shm-broker-okf-docs.md`)
-- [ ] `"ch07:t08"` — Sync `pgoutput` v2 (`#400`), multi-engine CDC (`#416`), CockroachDB, and cloud dialer (`#415`) OKF chapters (`tasks/t08-sync-cdc-postgres-dialers-okf-docs.md`)
-- [ ] `"ch07:t09"` — Sync SQLAlchemy dialect (`#401`–`#412`) and SQLSpec adapter (`#409`–`#414`) OKF chapters (`tasks/t09-sync-sqlalchemy-sqlspec-okf-docs.md`)
-- [ ] `"ch07:t10"` — Sync Django backend (`#402`–`#407`) and cross-driver unverified-path limitation chapters (`tasks/t10-sync-django-driver-limitations-okf-docs.md`)
-- [ ] `"ch07:t11"` — Sync `embeddings-limitations.md` (`#396`) and `polyglot-test-matrix.md` (`#415`), and run final OKF, review, wheel, and lint checks (`tasks/t11-sync-embeddings-test-matrix-and-validate.md`)
+- [x] [7d76117] `"ch07:t01"` — `#415`: Expand `ConformanceGate.SUPPORTED_ENGINES`, register `live_*` markers in `pyproject.toml`, and update `test_conformance_gate.py` (`tasks/t01-conformance-gate-and-live-markers.md`)
+- [x] [7d76117] `"ch07:t02"` — `#396`: Add opt-in `test_gcp_embeddings_live.py` (`VertexEmbedder`, `GeminiEmbedder`, multimodal, OIDC) and offline env-config unit tests (`tasks/t02-live-gcp-embeddings-suite.md`)
+- [x] [7d76117] `"ch07:t03"` — `#415`: Wire `vtb_cockroachdb_config` in `conftest.py` and add `test_cockroachdb_live.py` (`--cluster`, `cockroach_restart`, `RESET ALL`) (`tasks/t03-cockroachdb-container-suite.md`)
+- [x] [7d76117] `"ch07:t04"` — `#415`: Add opt-in `test_gcp_cloud_db_live.py` (Cloud SQL `:3307`, AlloyDB `:5433`, BigQuery, Spanner) and offline env-config unit tests (`tasks/t04-gcp-cloud-db-live-suite.md`)
+- [x] [7d76117] `"ch07:t05"` — `#415`: Add opt-in `test_multicloud_and_named_instance_live.py` (AWS RDS/DSQL, Azure Entra/`FEDAUTH`, MSSQL `[MC-SQLR]`), update `Makefile`, and update `ci-full.yml` (`tasks/t05-multicloud-mssql-browser-and-ci.md`)
+- [x] [7d76117] `"ch07:t06"` — Sync frontend bundler (`#397`) and WASI 0.2 (`#398`) OKF knowledge and limitation chapters (`tasks/t06-sync-frontend-wasm-okf-docs.md`)
+- [x] [7d76117] `"ch07:t07"` — Sync Windows SHM (`#418`), TTL cache eviction (`#419`), and pinned broker capsule (`#417`) OKF chapters (`tasks/t07-sync-shm-broker-okf-docs.md`)
+- [x] [7d76117] `"ch07:t08"` — Sync `pgoutput` v2 (`#400`), multi-engine CDC (`#416`), CockroachDB, and cloud dialer (`#415`) OKF chapters (`tasks/t08-sync-cdc-postgres-dialers-okf-docs.md`)
+- [x] [7d76117] `"ch07:t09"` — Sync SQLAlchemy dialect (`#401`–`#412`) and SQLSpec adapter (`#409`–`#414`) OKF chapters (`tasks/t09-sync-sqlalchemy-sqlspec-okf-docs.md`)
+- [x] [7d76117] `"ch07:t10"` — Sync Django backend (`#402`–`#407`) and cross-driver unverified-path limitation chapters (`tasks/t10-sync-django-driver-limitations-okf-docs.md`)
+- [x] [7d76117] `"ch07:t11"` — Sync `embeddings-limitations.md` (`#396`) and `polyglot-test-matrix.md` (`#415`), and run final OKF, review, wheel, and lint checks (`tasks/t11-sync-embeddings-test-matrix-and-validate.md`)
 
 ### Chapter Verification Checkpoint
 
@@ -199,4 +199,4 @@ make lint-all
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Chapter `ch07-live-cloud-and-db-tests` is fully planned (`status: draft`, `state: planned`, `planning_status: complete`, `planning_quality: standard`, `plan_revision: 2`, `plan_commit: "64b3c27"`) with 11 task worksheets (`"ch07:t01"` through `"ch07:t11"`). Execution starts at `"ch07:t01"` (code/test chain) alongside independent OKF doc tasks `"ch07:t06"`, `"ch07:t07"`, and `"ch07:t09"`, after `ch01`–`ch06` land.
+Chapter `ch07-live-cloud-and-db-tests` is complete (`status: implemented`, `state: completed`): all 11 tasks (`"ch07:t01"` through `"ch07:t11"`) are implemented, independently reviewed, and verified offline, with all 17 OKF knowledge and limitation chapters synchronized and passing `bb okf validate --strict --json`. Live Google Cloud, AWS, Azure, MSSQL named-instance, and CockroachDB container endpoints remain opt-in (`Refs #396`, `Refs #415`) and are recorded in the corresponding OKF limitation chapters.

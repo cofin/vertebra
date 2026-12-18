@@ -5,8 +5,8 @@ chapter_id: ch07-live-cloud-and-db-tests
 title: "Add opt-in Cloud SQL, AlloyDB, BigQuery, and Spanner live integration suite (#415)"
 description: "Create src/py/tests/integration/db/test_gcp_cloud_db_live.py behind explicit env vars for Cloud SQL (:3307), AlloyDB (:5433), BigQuery, and Spanner, plus unmarked offline env-config unit tests in the same module."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -25,7 +25,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 7d76117f3
 sources:
   - id: gcp-dialers
     resource: "repo:src/py/vertebra/db/cloud/gcp.py::SyncCloudSQLDialer"

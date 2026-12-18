@@ -1,18 +1,22 @@
 ---
 type: Guide
 title: "Shared-Memory Rings & Cross-Platform IPC Gotchas"
-description: "Critical shared-memory ring, futex/ulock memory ordering, macOS XNU shm_open/pipe FD, response framing, and matchit 0.9 routing gotchas."
+description: "Critical shared-memory ring, futex/ulock memory ordering, macOS XNU shm_open/pipe FD, Windows Named Pipe/SHM IPC, response framing, and matchit 0.9 routing gotchas."
 status: stable
 tags:
   - gotchas
   - shared-memory
   - ipc
   - macos
+  - windows
   - routing
 generated:
   by: flow/0.26.0
   at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-17T23:15:00Z"
+    commit: cd553e2a4
   - by: agent:flow-archive
     at: "2026-12-13T16:44:29Z"
     commit: 4e918cc9
@@ -50,6 +54,9 @@ sources:
   - id: src-vertebra-core-src-shm-rs
     resource: repo:src/rs/vertebra-core/src/shm.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/shm.rs)"
+  - id: src-vertebra-core-src-broker-attach-rs
+    resource: repo:src/rs/vertebra-core/src/broker_attach.rs
+    title: "Rust broker attachment module (UDS SCM_RIGHTS and Windows Named Pipes)"
   - id: src-vertebra-core-src-notify-rs
     resource: repo:src/rs/vertebra-core/src/notify.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/notify.rs)"
@@ -93,6 +100,7 @@ sources:
 <!-- truth: start -->
 - Never block Tokio worker threads on bounded `BatchBridge` channels, release `SlotView` borrows before polling again, and maintain `Ordering::SeqCst` barriers across Dekker sleep/wake handshakes.
 - Keep `shm_open` names within macOS's 31-byte `PSHMNAMLEN` limit, use `UL_COMPARE_AND_WAIT_SHARED` for every macOS `__ulock` wait and wake, and clear `FD_CLOEXEC` on inherited worker ring and pipe descriptors.
+- Windows SHM uses `CreateFileMappingW`/`OpenFileMappingW` (`Local\...`) and `MapViewOfFile`, `%TEMP%\vtb-*` file-backed overflow (`SharedQueue`, `create_overflow_region`), current-user-SID Named Pipes (`\\.\pipe\vtb-attach-*`) with `DuplicateHandle`/`BrokerAttachClient.close_handle`, Win32 Event `Notifier`, and `Topology::Shm` multi-worker supervision (`EmbeddedSupervisor` `SO_REUSEPORT` stays POSIX-only); live Windows runtime execution is gated to `windows-latest` CI (`ci-full.yml` `test-windows`) [^src-vertebra-core-src-shm-rs][^src-vertebra-core-src-notify-rs][^src-vertebra-core-src-broker-attach-rs].
 - Unary and streaming responses share the 24-byte `VRE2` header. Upgrade workers and ingress together [^src-vertebra-core-src-transport-ring-pair-rs].
 - Both ingress and the Python `Router` binding use Rust path matching. Typed mount prefixes capture single segments [^src-vertebra-core-src-router-rs][^py-router].
 <!-- truth: end -->
@@ -115,10 +123,11 @@ sources:
 ## 3. macOS XNU `shm_open`, `pipe` FDs, `__ulock_wait`, Cache Lines & gVisor `SO_REUSEPORT`
 
 1. **31-Byte `PSHMNAMLEN` Limit**: macOS XNU (and the Linux fallback when `memfd_create` fails) rejects `shm_open` names longer than 31 bytes (including `/`) with `EINVAL`. [`shm.rs`](../../../../src/rs/vertebra-core/src/shm.rs)[^src-vertebra-core-src-shm-rs] formats names as `/vtb-{pid:x}-{seq:x}-{attempt:x}` and enforces `validate_shm_name` / `validate_name`. Orphaned `/dev/shm/vtb-*` segments from interrupted server runs can be removed with `rm -f /dev/shm/vtb-*`.
-2. **Inherited Notifier & memfd Descriptors**: On non-Linux Unix (`pipe(2)`), child workers must inherit **both** `read_fd` (`VERTEBRA_REQ_NOTIFY_FD`) and `write_fd` (`VERTEBRA_REQ_NOTIFY_WRITE_FD`) via [`Notifier::from_raw_fds`](../../../../src/rs/vertebra-core/src/notify.rs)[^src-vertebra-core-src-notify-rs]. On Linux, `eventfd` (`EFD_NONBLOCK`, no `EFD_CLOEXEC`) and `memfd` (`MFD_CLOEXEC`, cleared via `make_inheritable` right before spawning workers) remain open across `exec`.
+2. **Inherited Notifier & memfd Descriptors**: On non-Linux Unix (`pipe(2)`), child workers must inherit **both** `read_fd` (`VERTEBRA_REQ_NOTIFY_FD`) and `write_fd` (`VERTEBRA_REQ_NOTIFY_WRITE_FD`) via [`Notifier::from_raw_fds`](../../../../src/rs/vertebra-core/src/notify.rs)[^src-vertebra-core-src-notify-rs]. On Linux, `eventfd` (`EFD_NONBLOCK`, no `EFD_CLOEXEC`) and `memfd` (`MFD_CLOEXEC`, cleared via `make_inheritable` right before spawning workers) remain open across `exec`. On Windows, [`Notifier`](../../../../src/rs/vertebra-core/src/notify.rs) creates an inheritable manual-reset Win32 Event handle (`CreateEventW`), reconstructed in child workers via `Notifier::from_raw_handle`.
 3. **`__ulock_wait` with `UL_COMPARE_AND_WAIT_SHARED` and `ULF_NO_ERRNO` (`0x0100_0000`)**: On macOS ([`macos.rs`](../../../../src/rs/vertebra-core/src/platform/macos.rs)[^src-vertebra-core-src-platform-macos-rs]), unconditional `__ulock_wait` returns `rc >= 0` on success and `-errno` on failure (`-ETIMEDOUT` $\to$ timeout; `-EINTR`/`-EAGAIN`/`-EFAULT` $\to$ retry; `-ENOENT` on `__ulock_wake` $\to$ no waiters). Every wait, timed wait, and wake uses `UL_COMPARE_AND_WAIT_SHARED` (3), which keys the wait on the physical page. The private `UL_COMPARE_AND_WAIT` (1) keys it on the calling process's address space, so a wake from the ingress never reaches a worker parked on a shared ring and streamed responses hang; the cross-process wake test in `macos.rs` guards it.
 4. **Apple Silicon 128-Byte Cache Lines**: [`CacheLine<T>`](../../../../src/rs/vertebra-core/src/buffer.rs)[^src-vertebra-core-src-buffer-rs] uses 128-byte alignment on `aarch64` macOS and 64-byte alignment elsewhere.
-5. **gVisor Sandbox `SO_REUSEPORT` Constraint**: [`server::bind_listener`](../../../../src/rs/vertebra-http/src/server.rs)[^src-vertebra-http-src-server-rs] sets `SO_REUSEADDR`, `SO_REUSEPORT`, and `TCP_NODELAY` so multi-worker `EmbeddedSupervisor` processes bind independent accept loops on the same port. Container sandboxes (such as gVisor) that reject a second `listen()` on a `SO_REUSEPORT` socket with `EADDRINUSE` require running multi-worker `SO_REUSEPORT` benchmarks on a native host kernel.
+5. **gVisor Sandbox & POSIX-Only `SO_REUSEPORT` Constraint**: [`server::bind_listener`](../../../../src/rs/vertebra-http/src/server.rs)[^src-vertebra-http-src-server-rs] sets `SO_REUSEADDR`, `SO_REUSEPORT`, and `TCP_NODELAY` so multi-worker `EmbeddedSupervisor` processes bind independent accept loops on the same port. `EmbeddedSupervisor` `SO_REUSEPORT` remains POSIX-only (Windows multi-worker servers run under `Topology::Shm`), and container sandboxes (such as gVisor) that reject a second `listen()` on a `SO_REUSEPORT` socket with `EADDRINUSE` require running multi-worker `SO_REUSEPORT` benchmarks on a native host kernel.
+6. **Windows Named SHM, `%TEMP%\vtb-*` Overflow, and Named Pipe Attachment**: On Windows, [`shm.rs`](../../../../src/rs/vertebra-core/src/shm.rs)[^src-vertebra-core-src-shm-rs] backs named segments with `CreateFileMappingW` / `OpenFileMappingW` (`Local\...`) and `MapViewOfFile`, and backs `create_overflow_region` and `SharedQueue` overflow payloads with `%TEMP%\vtb-*` files. [`broker_attach.rs`](../../../../src/rs/vertebra-core/src/broker_attach.rs)[^src-vertebra-core-src-broker-attach-rs] exposes Named Pipes (`\\.\pipe\vtb-attach-*`) with a current-user-SID DACL, constant-time secret check, `DuplicateHandle` transfer, and `BrokerAttachClient.close_handle` cleanup. `x86_64-pc-windows-msvc` cross-compiles cleanly with `-D warnings`, while live Windows runtime SHM execution is verified on `windows-latest` CI (`ci-full.yml` `test-windows`) rather than Linux workstations.
 
 ## 4. Container `/dev/shm` Sizing, `memfd_create` Primary Rings & `/tmp/vtb-*` Overflow Fallback (`shm.rs`, `tiered_ring.rs`, `ring_pair.rs`, `codec.rs`)
 
@@ -138,6 +147,7 @@ Provenance sources: [^src-vertebra-http-src-dispatcher-shm-rs].
 [^src-vertebra-core-src-channel-rs]: `src/rs/vertebra-core/src/channel/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/channel/mod.rs).
 [^src-vertebra-core-src-ipc-rs]: `src/rs/vertebra-core/src/ipc.rs` — Rust implementation module (src/rs/vertebra-core/src/ipc.rs).
 [^src-vertebra-core-src-shm-rs]: `src/rs/vertebra-core/src/shm.rs` — Rust implementation module (src/rs/vertebra-core/src/shm.rs).
+[^src-vertebra-core-src-broker-attach-rs]: `src/rs/vertebra-core/src/broker_attach.rs` — Rust broker attachment module (UDS `SCM_RIGHTS` and Windows Named Pipes).
 [^src-vertebra-core-src-notify-rs]: `src/rs/vertebra-core/src/notify.rs` — Rust implementation module (src/rs/vertebra-core/src/notify.rs).
 [^src-vertebra-core-src-buffer-rs]: `src/rs/vertebra-core/src/buffer.rs` — Rust implementation module (src/rs/vertebra-core/src/buffer.rs).
 [^src-vertebra-core-src-platform-macos-rs]: `src/rs/vertebra-core/src/platform/macos.rs` — Rust implementation module (src/rs/vertebra-core/src/platform/macos.rs).

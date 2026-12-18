@@ -25,7 +25,23 @@ class ConformanceGate:
     ENGINE_MARKER: ClassVar[str] = "driver_engine"
     LEGACY_MARKER: ClassVar[str] = "conformance"
     SUPPORTED_ENGINES: ClassVar[frozenset[str]] = frozenset(
-        {"db2", "duckdb", "mariadb", "mongodb", "mssql", "mysql", "oracle", "redis", "sqlite", "sybase", "valkey"}
+        {
+            "bigquery",
+            "cockroachdb",
+            "databricks",
+            "db2",
+            "duckdb",
+            "mariadb",
+            "mongodb",
+            "mssql",
+            "mysql",
+            "oracle",
+            "redis",
+            "spanner",
+            "sqlite",
+            "sybase",
+            "valkey",
+        }
     )
 
     def __init__(self, engines: frozenset[str] = frozenset()) -> None:

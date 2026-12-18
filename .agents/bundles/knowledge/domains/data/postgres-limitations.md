@@ -9,6 +9,9 @@ generated:
   at: "2026-11-12T02:22:54Z"
 verified:
   - by: agent:executor
+    at: "2026-12-17T23:30:00Z"
+    commit: "cd553e2a4"
+  - by: agent:executor
     at: "2026-12-17T01:45:00Z"
     commit: "5adf4c459"
   - by: agent:coordinator
@@ -69,6 +72,18 @@ sources:
   - id: pg-creds-rs
     resource: repo:src/rs/vertebra-postgres/src/credentials.rs::ScopedLoginSnapshot
     title: Dual monotonic and wall-clock token freshness validation
+  - id: pg-pgoutput-rs
+    resource: repo:src/rs/vertebra-postgres/src/replication/pgoutput.rs::PgOutputDecoder
+    title: pgoutput v1/v2 streaming decoder and DEFAULT_MAX_STREAMING_TXS
+  - id: pg-cockroachdb-live
+    resource: repo:src/py/tests/integration/db/test_cockroachdb_live.py
+    title: Opt-in CockroachDB container integration suite
+  - id: gcp-cloud-db-live
+    resource: repo:src/py/tests/integration/db/test_gcp_cloud_db_live.py
+    title: Opt-in live GCP Cloud SQL, AlloyDB, BigQuery, and Spanner integration suite
+  - id: multicloud-live
+    resource: repo:src/py/tests/integration/db/test_multicloud_and_named_instance_live.py
+    title: Opt-in live AWS RDS/Aurora DSQL, Azure Entra, and MSSQL named-instance suite
 ---
 
 # PostgreSQL Native Driver Limitations
@@ -76,10 +91,10 @@ sources:
 <!-- truth: start -->
 - **Queue Backend & Stores**: `PostgreSQLQueueBackend` uses native queue stores (`vertebra.db.adapters.postgres.queue`); without an explicit driver or store, it probes `vertebra._postgres` and raises `ImproperConfigurationError` if no non-placeholder DSN is configured [^pg-queue-py].
 - **External Poolers (`PgBouncer`, `PgCat`, `pgdog`)**: `PoolerMode::Statement` disables statement caching (`effective_capacity = 0`), `Transaction`/`Auto` disables named prepared statements unless `protocol_level_pooler_cache=True`, and `ReplicationSupervisor` rejects non-session poolers before dialing (`LISTEN/NOTIFY`, migrations, and replication require `direct_dsn` / `derive_direct_config()`) [^pg-config-py] [^pg-supervisor].
-- **Logical Replication (`pgoutput` v1)**: `ReplicationSupervisor` and `AsyncPostgresChangeStreamSource` do not automatically create or drop slots or publications (explicit DDL helpers live on `PostgresReplicationConnection` / `AsyncPostgresReplication`), and both fail closed on identity mismatch, WAL gap, or CAS conflict (pending commits cap at 1,024; queues `1..=1024` / 8 MiB). `SQLPostgresCheckpointStore` persists checkpoints in a caller-managed table [^pg-supervisor] [^pg-change-stream] [^pg-repl-rs].
+- **Logical Replication (`pgoutput` v1 & v2)**: `proto_version = 1` remains the default; `proto_version = 2` with `streaming = True` (`streaming 'on'`) opts into streaming large in-progress transactions (`StreamStart`, `StreamStop`, `StreamCommit`, `StreamAbort`, `DEFAULT_MAX_STREAMING_TXS = 1024`). `ReplicationSupervisor` and `AsyncPostgresChangeStreamSource` do not automatically create or drop slots or publications (explicit DDL helpers live on `PostgresReplicationConnection` / `AsyncPostgresReplication`), and both fail closed on identity mismatch, WAL gap, or CAS conflict (pending commits cap at 1,024; queues `1..=1024` / 8 MiB). `SQLPostgresCheckpointStore` persists checkpoints in a caller-managed table [^pg-supervisor] [^pg-change-stream] [^pg-repl-rs] [^pg-pgoutput-rs].
 - **Arrow Conversion & Validation**: `ArrowCursor` exports `__arrow_c_schema__`, lazy `__arrow_c_stream__` over both SHM and inline IPC buffers (no casting on `requested_schema`), `buffer_view()`, and Rust `to_pylist()` (unsupported on union/REE arrays) without `pyarrow`. `load_from_arrow` / `copy_from_arrow` / `CopyIn.write_arrow` accept Arrow C Data Interface producers directly without `pyarrow` IPC serialization, enforce `max_batch_bytes` against logical slice size (`record_batch_logical_memory_size`), and surface stream-producer failures as `OSError`. `to_pyarrow()` / `from_rows()` / `write_arrow_shm()` require `[arrow]`, and `to_polars()` requires `[polars]`. Pre-decode buffer-range validation scales with `batches * buffers` and skips element-width checks for unsupported compressed batches [^pg-arrow-py].
 - **Broker Leases, TLS & Rewriting**: PostgreSQL drivers take one broker lease at pool checkout and return it on release. `parse_postgres_broker_dsn` defaults `sslmode` to `"verify-full"` (outside Unix sockets), `channel_binding='require'` rejects unbindable certificates, and named (`%(name)s`) / `pyformat` (`%s`) bind rewriting runs in Rust (`vertebra._postgres.compile_binds`) [^pg-lib-rs] [^pg-tls-rs].
-- **SQLSpec & Mock Verification**: `PostgresSyncConfig` / `PostgresAsyncConfig` execute via `ParameterStyle.NUMERIC` (`adapter_name = "vertebra_postgres"`) [^pg-sqlspec-py]. CockroachDB wire paths, AlloyDB `v1beta`/`v1alpha` fallback, extended queue stores, and SQLSpec cursor dispatch are verified against fakes or loopback mocks in unit runs; Docker-backed suites (`test_postgres_command_deadlines.py`, `test_postgres_replication_live.py`) require a running Docker daemon [^pg-session-rs].
+- **SQLSpec, CockroachDB & Cloud Verification**: `PostgresSyncConfig` / `PostgresAsyncConfig` execute via `ParameterStyle.NUMERIC` (`adapter_name = "vertebra_postgres"`) [^pg-sqlspec-py]. CockroachDB (`--cluster=<id>`, `SAVEPOINT cockroach_restart`, `RESET ALL`) has an opt-in container suite (`test_cockroachdb_live.py`, `vtb_cockroachdb_config`, `VERTEBRA_CONFORMANCE_ENGINES=cockroachdb`) [^pg-session-rs] [^pg-cockroachdb-live]. AlloyDB (`v1beta`/`v1alpha` fallback), Cloud SQL, AWS RDS/Aurora DSQL, and Azure Entra have env-gated opt-in suites (`test_gcp_cloud_db_live.py`, `test_multicloud_and_named_instance_live.py`) and remain unverified against live cloud services in default CI; Docker-backed suites (`test_postgres_command_deadlines.py`, `test_postgres_replication_live.py`) require a running Docker daemon [^gcp-cloud-db-live] [^multicloud-live].
 <!-- truth: end -->
 
 ## Operational Boundaries
@@ -104,6 +119,8 @@ sources:
 - **OAuth2 Clock Source**: `CloudConnector` / `CloudMaterialProvider` inject `Arc<dyn Clock>` (`SystemClock` in production), and `ScopedLoginSnapshot` checks freshness against both monotonic `Instant` deadlines (`monotonic_expires_at`, capped at 100 years for open-ended static tokens to avoid `Instant` overflow) and wall-clock `expires_at_unix_ms`, with `ensure_usable_at(now_ms, now_instant)` in Rust tests and no Python clock-injection hook [^pg-creds-rs].
 - **SQLSpec & Unit Test Doubles**: `PostgresSyncDriver` / `PostgresAsyncDriver` dispatch via native cursors with `TypedParameter` coercion registered in `build_postgres_statement_config()`. Unit tests (`db/adapters/postgres/test_adapters.py`, `extensions/sqlspec/adapters/test_postgres_compiler.py`) verify these paths against `FakeSyncPostgresPool` / `FakeAsyncPostgresPool`; live benchmark capture requires a reachable Docker daemon.
 - **Replication Slot & Publication DDL Helpers**: `PostgresReplicationConnection` (`src/rs/vertebra-postgres/src/replication/mod.rs`[^pg-repl-rs]) and `AsyncPostgresReplication` (`src/rs/vertebra-postgres/src/replication/py_bridge.rs`) provide `create_replication_slot`, `drop_replication_slot`, `create_publication`, and `drop_publication` over standalone non-pooled direct/session SQL connections (`drop_replication_slot` uses `SELECT 1 FROM pg_catalog.pg_drop_replication_slot($1)` to return `INT4_OID` instead of `VOID_OID` `2278` and avoid extra `pg_type` discovery queries). Live server execution requires a reachable PostgreSQL server / Docker daemon (`test_postgres_replication_live.py`).
+- **`pgoutput` v2 Streaming Transactions**: `ReplicationProtocolOptions` defaults to `proto_version = 1, streaming = false` and rejects `streaming = true` when `proto_version == 1`. Setting `proto_version = 2, streaming = True` sends `streaming 'on'` in `START_REPLICATION` and decodes interleaved `StreamStart` (`'S'`), `StreamStop` (`'E'`), `StreamCommit` (`'c'`), and `StreamAbort` (`'A'`) frames in [`PgOutputDecoder`](../../../../../src/rs/vertebra-postgres/src/replication/pgoutput.rs)[^pg-pgoutput-rs] (`DEFAULT_MAX_STREAMING_TXS = 1024`). Wire decoding is verified offline in unit tests; live streaming transactions require PostgreSQL 14+ under Docker (`test_postgres_replication_live.py`).
+- **CockroachDB & Cloud Dialer Live Suites**: [`test_cockroachdb_live.py`](../../../../../src/py/tests/integration/db/test_cockroachdb_live.py)[^pg-cockroachdb-live] verifies `--cluster=<id>` option merging offline and runs live CockroachDB container tests (`vtb_cockroachdb_config`, `SAVEPOINT cockroach_restart`, `RESET ALL`) when opted in via `VERTEBRA_CONFORMANCE_ENGINES=cockroachdb`, `VERTEBRA_CONFORMANCE_DOCKER=1`, `VERTEBRA_LIVE_COCKROACHDB=1`, or `VERTEBRA_CONFORMANCE_COCKROACHDB_DSN`. Cloud SQL, AlloyDB (`v1beta`/`v1alpha` fallback), AWS RDS/Aurora DSQL, and Azure Entra live suites ([`test_gcp_cloud_db_live.py`](../../../../../src/py/tests/integration/db/test_gcp_cloud_db_live.py)[^gcp-cloud-db-live], [`test_multicloud_and_named_instance_live.py`](../../../../../src/py/tests/integration/db/test_multicloud_and_named_instance_live.py)[^multicloud-live]) skip unless `VERTEBRA_LIVE_*` environment variables are set, leaving live cloud service paths unverified in default CI.
 
 [^pg-config-py]: `src/py/vertebra/db/adapters/postgres/config.py::PostgreSQLConfig` — Pooler mode gating, `derive_direct_config`, and `direct_dsn` resolution.
 [^pg-supervisor]: `src/rs/vertebra-postgres/src/replication/supervisor.rs::ReplicationSupervisor` — Multi-generation verified reconnect supervisor and pooler/identity checks.
@@ -120,3 +137,7 @@ sources:
 [^pg-errors-rs]: `src/rs/vertebra-postgres/src/errors.rs::postgres_error_to_py` — PostgreSQL error mapping and transient propagation.
 [^pg-lib-rs]: `src/rs/vertebra-postgres/src/lib.rs::parse_postgres_broker_dsn` — PostgreSQL broker DSN `verify-full` `sslmode` default.
 [^pg-creds-rs]: `src/rs/vertebra-postgres/src/credentials.rs::ScopedLoginSnapshot` — Dual monotonic and wall-clock token freshness validation.
+[^pg-pgoutput-rs]: `src/rs/vertebra-postgres/src/replication/pgoutput.rs::PgOutputDecoder` — `pgoutput` v1/v2 streaming decoder and `DEFAULT_MAX_STREAMING_TXS`.
+[^pg-cockroachdb-live]: `src/py/tests/integration/db/test_cockroachdb_live.py` — Opt-in CockroachDB container integration suite.
+[^gcp-cloud-db-live]: `src/py/tests/integration/db/test_gcp_cloud_db_live.py` — Opt-in live GCP Cloud SQL, AlloyDB, BigQuery, and Spanner integration suite.
+[^multicloud-live]: `src/py/tests/integration/db/test_multicloud_and_named_instance_live.py` — Opt-in live AWS RDS/Aurora DSQL, Azure Entra, and MSSQL named-instance suite.

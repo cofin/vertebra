@@ -5,8 +5,8 @@ chapter_id: ch07-live-cloud-and-db-tests
 title: "Add opt-in live GCP embeddings integration suite and env-config tests (#396)"
 description: "Create src/py/tests/integration/embeddings/test_gcp_embeddings_live.py exercising VertexEmbedder, GeminiEmbedder, multimodal inputs, and OIDC/OAuth token caches under VERTEBRA_LIVE_GCP_EMBEDDINGS=1, plus offline env-gate tests."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -25,7 +25,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 7d76117f3
 sources:
   - id: google-embedder
     resource: "repo:src/py/vertebra/embeddings/_google.py::VertexEmbedder"

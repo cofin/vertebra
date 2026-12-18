@@ -5,7 +5,7 @@ kind: Spec
 parent_prd: null
 title: "Backlog Large Features Stacked PR Suite"
 description: "Implement 23 open large-feature issues (#396-#398, #400-#419) as a 7-PR stacked sequence built atop backlog-fixes, covering native bundler import resolution, WASI 0.2 linking, Windows SHM transport, TTL-aware SHM cache eviction, opt-in pgoutput v2, adapter-owned change streams, per-lease pinned broker transactions, self-contained SQLAlchemy dialects, Django backends, SQLSpec adapters, and opt-in live cloud and multi-engine tests."
-status: draft
+status: implemented
 state: active
 has_chapters: true
 chapters:
@@ -16,14 +16,14 @@ chapters:
   - ch05-django-backends
   - ch06-sqlspec-adapters
   - ch07-live-cloud-and-db-tests
-current_chapter: ch07-live-cloud-and-db-tests
-current_task: ch07:t01
+current_chapter: null
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
 plan_commit: "64b3c27"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 7d76117f3
 created_at: "2026-12-16T01:04:14Z"
 tags:
   - backlog
@@ -189,7 +189,7 @@ This specification plans against the tree as it stands after `backlog-fixes` lan
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Checklist status: `[0/4 document groups planned]`
+Checklist status: `[4/4 document groups complete]`
 
 | Target | Planned Update | Owning Chapter |
 | --- | --- | --- |
@@ -214,13 +214,13 @@ Checklist status: `[0/4 document groups planned]`
 
 ### Chapters
 
-- [x] [9262f37] `ch01-bundler-and-wasi` — Native Bundler Import Resolution and WASI 0.2 Linking (`#397`, `#398`)
-- [x] [9262f37] `ch02-shm-and-windows-ipc` — Windows SHM Transport and TTL-Aware SHM Cache Eviction (`#418`, `#419`)
-- [x] [9262f37] `ch03-broker-and-change-streams` — Postgres pgoutput v2, Change Streams, and Broker Capsules (`#400`, `#416`, `#417`)
-- [x] [9262f37] `ch04-sqlalchemy-dialects` — SQLAlchemy Dialects for DuckDB, BigQuery, Spanner, Db2, Sybase, and Databricks (`#401`, `#403`, `#405`, `#408`, `#410`, `#412`)
-- [x] [9262f37] `ch05-django-backends` — Django Backends for DuckDB, BigQuery, Spanner, and SQL Server (`#402`, `#404`, `#406`, `#407`)
-- [x] [9262f37] `ch06-sqlspec-adapters` — SQLSpec Adapters for Db2, Sybase, Databricks, and DataFusion (`#409`, `#411`, `#413`, `#414`)
-- [ ] `ch07-live-cloud-and-db-tests` — Live Google Cloud Embeddings and Cloud/Multi-Engine Database Runs (`#396`, `#415` `Refs`)
+- [x] [7d76117] `ch01-bundler-and-wasi` — Native Bundler Import Resolution and WASI 0.2 Linking (`#397`, `#398`)
+- [x] [7d76117] `ch02-shm-and-windows-ipc` — Windows SHM Transport and TTL-Aware SHM Cache Eviction (`#418`, `#419`)
+- [x] [7d76117] `ch03-broker-and-change-streams` — Postgres pgoutput v2, Change Streams, and Broker Capsules (`#400`, `#416`, `#417`)
+- [x] [7d76117] `ch04-sqlalchemy-dialects` — SQLAlchemy Dialects for DuckDB, BigQuery, Spanner, Db2, Sybase, and Databricks (`#401`, `#403`, `#405`, `#408`, `#410`, `#412`)
+- [x] [7d76117] `ch05-django-backends` — Django Backends for DuckDB, BigQuery, Spanner, and SQL Server (`#402`, `#404`, `#406`, `#407`)
+- [x] [7d76117] `ch06-sqlspec-adapters` — SQLSpec Adapters for Db2, Sybase, Databricks, and DataFusion (`#409`, `#411`, `#413`, `#414`)
+- [x] [7d76117] `ch07-live-cloud-and-db-tests` — Live Google Cloud Embeddings and Cloud/Multi-Engine Database Runs (`#396`, `#415` `Refs`)
 
 ### Stacked PR & Verification Checkpoint
 
@@ -228,4 +228,4 @@ Each chapter lands as a signed-commit stacked PR respecting `chapters/index.md` 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-Root specification `backlog-large-features`, its 7-chapter index (`chapters/index.md`), and all 7 chapter specifications with 109 task worksheets (`ch01`–`ch07`) are materialized (`status: draft`, `state: planned`, `planning_quality: standard`, `plan_revision: 2`, `plan_commit: "64b3c27"`). Execution starts with independent root chapters `ch01-bundler-and-wasi`, `ch02-shm-and-windows-ipc`, `ch04-sqlalchemy-dialects`, and `ch05-django-backends`.
+All 7 chapters (`ch01-bundler-and-wasi` through `ch07-live-cloud-and-db-tests`) and all 109 tasks of `backlog-large-features` are implemented (`status: implemented`, `state: active` awaiting user archive after PR stack merge), independently reviewed, and synchronized with OKF knowledge and limitation chapters across the 7 stacked PRs (`#565`–`#571`). Opt-in live cloud, vendor, and Windows CI paths (`#396`, `#415`, `#418`, and cloud-only dialect/backend verification) remain documented in `.agents/bundles/knowledge/` and linked with `Refs`.
