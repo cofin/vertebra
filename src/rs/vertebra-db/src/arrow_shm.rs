@@ -91,12 +91,12 @@ fn allocate_shm_region(norm_name: &str, alloc_size: usize) -> Result<ShmRegion, 
     if rest.is_empty() || rest.contains('/') || rest.contains('\0') || norm_name.len() > 255 {
         return Err(format!("invalid Arrow ShmRegion name `{norm_name}`"));
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         ShmRegion::create_named(norm_name, alloc_size)
             .map_err(|e| format!("failed to create Arrow ShmRegion `{norm_name}`: {e}"))
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         ShmRegion::create(alloc_size)
             .map_err(|e| format!("failed to create Arrow ShmRegion `{norm_name}`: {e}"))
@@ -239,9 +239,9 @@ pub fn read_shm_arrow_frame(shm_name: &str) -> Result<Vec<u8>, String> {
 pub fn release_shm_arrow_frame(shm_name: &str) -> bool {
     let name = normalize_shm_name(shm_name);
     if let Some((_, region)) = ACTIVE_ARROW_SHM_REGIONS.remove(&name) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let _ = region.unlink_now();
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = region;
         true
     } else {
@@ -256,9 +256,9 @@ pub fn release_owned_shm_arrow_region(shm_name: &str, region: &Arc<ShmRegion>) -
     let removed = ACTIVE_ARROW_SHM_REGIONS
         .remove_if(&name, |_, registered| Arc::ptr_eq(registered, region))
         .is_some();
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let unlinked = region.unlink_now();
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let unlinked = false;
     removed || unlinked
 }
@@ -349,7 +349,7 @@ impl ShmArrowStreamWriter {
             .ok_or_else(|| "SHM Arrow stream resize overflow".to_string())?;
         let next_capacity = page_align(doubled.max(self.capacity.saturating_mul(2)))?;
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let _ = self.region.unlink_now();
 
         let mut next_region = allocate_shm_region(&self.shm_name, next_capacity)?;
