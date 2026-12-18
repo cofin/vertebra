@@ -2,6 +2,12 @@
 
 ## 2026-12-17
 
+- 2026-12-17 `sync`: Closed 0 task(s), recorded 20 commit(s), freed 0 claim(s), updated 3 file(s).
+- 2026-12-17 `sync`: Closed 0 task(s), recorded 0 commit(s), freed 0 claim(s), updated 1 file(s).
+- 2026-12-17 `revert`: backlog-fixes (task:ch10:t13) — reverted 0 commit(s), reset 1 task(s)
+- 2026-12-17 `revert`: backlog-fixes (task:ch10:t10) — reverted 0 commit(s), reset 1 task(s)
+- 2026-12-17 `revert`: backlog-fixes (task:ch10:t08) — reverted 0 commit(s), reset 1 task(s)
+- 2026-12-17 `sync`: Closed 0 task(s), recorded 0 commit(s), freed 0 claim(s), updated 1 file(s).
 - 2026-12-17 `sync`: Closed 0 task(s), recorded 13 commit(s), freed 0 claim(s), updated 2 file(s).
 - 2026-12-17 `sync`: Closed 0 task(s), recorded 0 commit(s), freed 0 claim(s), updated 1 file(s).
 

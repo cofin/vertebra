@@ -1,9 +1,10 @@
 """Unit tests for Session, ServerSideSessionConfig, ServerSideSessionMiddleware, and SessionPlugin."""
 
 import asyncio
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, cast
 
+import anyio
 import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
@@ -24,8 +25,9 @@ from vertebra._vertebra import Request, Response
 from vertebra.extensions.sqlalchemy.store import SQLAlchemyStore
 from vertebra.extensions.sqlspec.store import SQLSpecStore
 from vertebra.framework.middleware import MiddlewareProtocol
+from vertebra.framework.security import AuthSession, KVSessionStore
 from vertebra.framework.sessions import ServerSideSessionMiddleware
-from vertebra.framework.stores import KeyValueStoreProtocol, MemoryStore, StoresPlugin
+from vertebra.framework.stores import KeyValueStoreProtocol, MemoryStore, NamespacedStore, StoresPlugin
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 
@@ -796,3 +798,307 @@ async def test_async_test_client_with_sqlalchemy_sqlite_store() -> None:
             await _run_async_session_roundtrip(store)
     finally:
         await engine.dispose()
+
+
+class _YieldingNonAtomicKVStore:
+    """MemoryStore wrapper injecting async yield points without atomic set_if_absent."""
+
+    def __init__(self, inner: MemoryStore | None = None) -> None:
+        self._inner: MemoryStore = inner if inner is not None else MemoryStore()
+
+    async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+        """Yield before delegating get to expose read-modify-write races."""
+        await anyio.sleep(0)
+        return await self._inner.get(key, renew_for=renew_for)
+
+    async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
+        """Yield before delegating set to widen concurrent write windows."""
+        await anyio.sleep(0)
+        await self._inner.set(key, value, expires_in=expires_in)
+
+    async def delete(self, key: str) -> None:
+        """Yield before delegating delete."""
+        await anyio.sleep(0)
+        await self._inner.delete(key)
+
+    async def delete_all(self) -> None:
+        """Delegate delete_all to the underlying MemoryStore."""
+        await self._inner.delete_all()
+
+    async def exists(self, key: str) -> bool:
+        """Yield before delegating exists."""
+        await anyio.sleep(0)
+        return await self._inner.exists(key)
+
+    async def expires_in(self, key: str) -> int | None:
+        """Delegate expires_in to the underlying MemoryStore."""
+        return await self._inner.expires_in(key)
+
+
+class _YieldingAtomicKVStore(_YieldingNonAtomicKVStore):
+    """AtomicKeyValueStoreProtocol double injecting async yields around atomic set_if_absent."""
+
+    async def set_if_absent(
+        self,
+        key: str,
+        value: str | bytes,
+        expires_in: int | timedelta | None = None,
+    ) -> bool:
+        """Yield around an atomic MemoryStore.set_if_absent call."""
+        await anyio.sleep(0)
+        claimed = await self._inner.set_if_absent(key, value, expires_in=expires_in)
+        await anyio.sleep(0)
+        return claimed
+
+
+class _AlwaysBusyLeaseKVStore(_YieldingAtomicKVStore):
+    """AtomicKeyValueStoreProtocol double whose lease key never becomes claimable."""
+
+    async def set_if_absent(
+        self,
+        key: str,
+        value: str | bytes,
+        expires_in: int | timedelta | None = None,
+    ) -> bool:
+        """Always return False for lease claims to exercise retry exhaustion."""
+        _ = (key, value, expires_in)
+        await anyio.sleep(0)
+        return False
+
+
+def _make_auth_session(
+    session_id: str,
+    account_id: str,
+    now: datetime,
+    *,
+    ttl: timedelta = timedelta(hours=1),
+    epoch: int = 1,
+) -> AuthSession:
+    """Build a deterministic AuthSession fixture for concurrency tests."""
+    return AuthSession(
+        session_id=session_id,
+        account_id=account_id,
+        security_epoch=epoch,
+        created_at=now,
+        authenticated_at=now,
+        last_seen_at=now,
+        expires_at=now + ttl,
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "single_store_non_atomic",
+        "single_store_atomic",
+        "multi_worker_atomic",
+        "namespaced_atomic",
+    ],
+)
+async def test_kv_session_store_concurrent_creates_preserve_account_index(mode: str) -> None:
+    """Concurrent creates for one account preserve every sibling session and revoke cleanly."""
+    now = datetime(2026, 12, 17, 0, 0, tzinfo=UTC)
+
+    def clock() -> datetime:
+        return now
+
+    session_count = 10
+    account_id = "acct-concurrent"
+
+    if mode == "single_store_non_atomic":
+        backend: KeyValueStoreProtocol = _YieldingNonAtomicKVStore()
+        stores = [KVSessionStore(backend, clock=clock) for _ in range(session_count)]
+        shared_store = stores[0]
+        stores = [shared_store] * session_count
+    elif mode == "single_store_atomic":
+        backend = _YieldingAtomicKVStore()
+        shared_store = KVSessionStore(backend, clock=clock)
+        stores = [shared_store] * session_count
+    elif mode == "multi_worker_atomic":
+        backend = _YieldingAtomicKVStore()
+        stores = [KVSessionStore(backend, clock=clock) for _ in range(session_count)]
+    else:
+        raw_backend = _YieldingAtomicKVStore()
+        backend = NamespacedStore(raw_backend, "tenant-a")
+        stores = [KVSessionStore(backend, clock=clock) for _ in range(session_count)]
+
+    async def _create_one(idx: int) -> None:
+        await stores[idx].create(_make_auth_session(f"sid-{idx}", account_id, now))
+
+    async with anyio.create_task_group() as tg:
+        for idx in range(session_count):
+            tg.start_soon(_create_one, idx)
+
+    listed = await stores[0].list_for_account(account_id)
+    assert {item.session_id for item in listed} == {f"sid-{idx}" for idx in range(session_count)}
+    assert await backend.exists(stores[0]._account_lease_key(account_id)) is False
+
+    revoked = await stores[0].revoke_all_for_account(account_id)
+    assert revoked == session_count
+    assert await stores[0].list_for_account(account_id) == ()
+    for idx in range(session_count):
+        assert await stores[0].get(f"sid-{idx}") is None
+    for store_instance in stores:
+        assert store_instance._account_locks == {}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("multi_worker", [False, True])
+async def test_kv_session_store_concurrent_create_rebind_and_revoke_no_lost_updates(multi_worker: bool) -> None:
+    """Concurrent create, rebind, revoke, and list_for_account preserve exact index membership."""
+    now = datetime(2026, 12, 17, 0, 0, tzinfo=UTC)
+
+    def clock() -> datetime:
+        return now
+
+    account_id = "acct-mixed-race"
+    backend = _YieldingAtomicKVStore()
+
+    def _worker() -> KVSessionStore:
+        return KVSessionStore(backend, clock=clock)
+
+    seed_store = _worker()
+    for idx in range(4):
+        await seed_store.create(_make_auth_session(f"rebind-src-{idx}", account_id, now))
+        await seed_store.create(_make_auth_session(f"revoke-src-{idx}", account_id, now))
+
+    workers = [_worker() if multi_worker else seed_store for _ in range(14)]
+
+    async def _do_create(idx: int) -> None:
+        await workers[idx].create(_make_auth_session(f"created-{idx}", account_id, now))
+
+    async def _do_rebind(idx: int) -> None:
+        rebound = await workers[4 + idx].rebind(
+            f"rebind-src-{idx}",
+            _make_auth_session(f"rebound-{idx}", account_id, now, epoch=2),
+        )
+        assert rebound is not None
+
+    async def _do_revoke(idx: int) -> None:
+        assert await workers[8 + idx].revoke(f"revoke-src-{idx}") is True
+
+    async def _do_list(idx: int) -> None:
+        await workers[12 + idx].list_for_account(account_id)
+
+    async with anyio.create_task_group() as tg:
+        for idx in range(4):
+            tg.start_soon(_do_create, idx)
+            tg.start_soon(_do_rebind, idx)
+            tg.start_soon(_do_revoke, idx)
+        for idx in range(2):
+            tg.start_soon(_do_list, idx)
+
+    expected_active = {f"created-{idx}" for idx in range(4)} | {f"rebound-{idx}" for idx in range(4)}
+    remaining = await seed_store.list_for_account(account_id)
+    assert {item.session_id for item in remaining} == expected_active
+
+    for idx in range(4):
+        assert await seed_store.get(f"rebind-src-{idx}") is None
+        assert await seed_store.get(f"revoke-src-{idx}") is None
+
+    assert await seed_store.revoke_all_for_account(account_id) == 8
+    assert await seed_store.list_for_account(account_id) == ()
+
+
+@pytest.mark.anyio
+async def test_kv_session_store_rebind_and_revoke_all_never_orphans_session() -> None:
+    """Concurrent rebind and revoke_all_for_account never leave an orphaned active session."""
+    now = datetime(2026, 12, 17, 0, 0, tzinfo=UTC)
+
+    def clock() -> datetime:
+        return now
+
+    backend = _YieldingAtomicKVStore()
+
+    for round_idx in range(6):
+        worker_rebind = KVSessionStore(backend, clock=clock)
+        worker_revoke = KVSessionStore(backend, clock=clock)
+        account_id = f"acct-orphan-{round_idx}"
+        prior = _make_auth_session(f"prior-{round_idx}", account_id, now)
+        replacement = _make_auth_session(f"replacement-{round_idx}", account_id, now, epoch=2)
+        await worker_rebind.create(prior)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(worker_rebind.rebind, prior.session_id, replacement)
+            tg.start_soon(worker_revoke.revoke_all_for_account, account_id)
+
+        assert await worker_rebind.list_for_account(account_id) == ()
+        assert await worker_rebind.get(prior.session_id) is None
+        assert await worker_rebind.get(replacement.session_id) is None
+
+    acct_a = "acct-cross-a"
+    acct_b = "acct-cross-b"
+    cross_1 = KVSessionStore(backend, clock=clock)
+    cross_2 = KVSessionStore(backend, clock=clock)
+    await cross_1.create(_make_auth_session("sid-ab", acct_a, now))
+    await cross_2.create(_make_auth_session("sid-ba", acct_b, now))
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(cross_1.rebind, "sid-ab", _make_auth_session("sid-ab-2", acct_b, now, epoch=2))
+        tg.start_soon(cross_2.rebind, "sid-ba", _make_auth_session("sid-ba-2", acct_a, now, epoch=2))
+
+    assert [s.session_id for s in await cross_1.list_for_account(acct_a)] == ["sid-ba-2"]
+    assert [s.session_id for s in await cross_2.list_for_account(acct_b)] == ["sid-ab-2"]
+
+
+@pytest.mark.anyio
+async def test_kv_session_store_lease_ttl_recovery_exhaustion_and_non_atomic_namespaced() -> None:
+    """Dead lease keys expire by TTL, exhausted retries raise RuntimeError, and non-atomic NamespacedStore works."""
+    now = datetime(2026, 12, 17, 0, 0, tzinfo=UTC)
+
+    def clock() -> datetime:
+        return now
+
+    recovery_backend = MemoryStore()
+    recovery_store = KVSessionStore(
+        recovery_backend,
+        clock=clock,
+        lease_ttl_seconds=1,
+        lease_max_attempts=50,
+        lease_backoff_base=0.05,
+        lease_backoff_max=0.1,
+    )
+    dead_account = "acct-dead-lease"
+    await recovery_backend.set(recovery_store._account_lease_key(dead_account), b"dead-holder", expires_in=1)
+    recovered_session = _make_auth_session("sid-recovered", dead_account, now)
+    await recovery_store.create(recovered_session)
+    assert [s.session_id for s in await recovery_store.list_for_account(dead_account)] == ["sid-recovered"]
+
+    busy_backend = _AlwaysBusyLeaseKVStore()
+    existing_session = _make_auth_session("sid-existing", "acct-busy", now)
+    seed_store = KVSessionStore(_YieldingAtomicKVStore(busy_backend._inner), clock=clock)
+    await seed_store.create(existing_session)
+
+    contended_store = KVSessionStore(
+        busy_backend,
+        clock=clock,
+        lease_max_attempts=3,
+        lease_backoff_base=0.001,
+        lease_backoff_max=0.005,
+    )
+    with pytest.raises(RuntimeError, match="lease"):
+        await contended_store.create(_make_auth_session("sid-contended", "acct-busy", now))
+    assert [s.session_id for s in await seed_store.list_for_account("acct-busy")] == ["sid-existing"]
+
+    non_atomic_ns = NamespacedStore(_YieldingNonAtomicKVStore(), "ns-non-atomic")
+    ns_store = KVSessionStore(non_atomic_ns, clock=clock)
+    await ns_store.create(_make_auth_session("sid-ns", "acct-ns", now))
+    assert [s.session_id for s in await ns_store.list_for_account("acct-ns")] == ["sid-ns"]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error_match"),
+    [
+        ({"lease_ttl_seconds": 0}, "lease_ttl_seconds"),
+        ({"lease_ttl_seconds": True}, "lease_ttl_seconds"),
+        ({"lease_max_attempts": 0}, "lease_max_attempts"),
+        ({"lease_backoff_base": -0.1}, "lease_backoff_base"),
+        ({"lease_backoff_base": True}, "lease_backoff_base"),
+        ({"lease_backoff_base": 0.1, "lease_backoff_max": 0.05}, "lease_backoff_max"),
+    ],
+)
+def test_kv_session_store_rejects_invalid_lease_config(kwargs: dict[str, Any], error_match: str) -> None:
+    """KVSessionStore validates lease TTL, retry attempts, and backoff bounds."""
+    with pytest.raises(ImproperConfigurationError, match=error_match):
+        KVSessionStore(MemoryStore(), **kwargs)

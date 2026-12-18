@@ -6,7 +6,7 @@ title: "Support streamed HTTP Range (206/416) requests in Python static fallback
 description: "Parse single byte Range headers in StaticFilesPlugin and SPAPlugin Python fallback, emit Accept-Ranges and Content-Range, return 416 on invalid ranges, and stream requested byte ranges in chunks through a Response-compatible middleware carrier."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: static-fallback
     resource: "repo:src/py/vertebra/framework/frontend/static.py::_build_file_response"
@@ -41,6 +41,8 @@ tags:
   - static
   - streaming
   - issue-517
+completed_at: 2026-12-17T01:18:42Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -93,3 +95,9 @@ Scope boundaries:
 - Python static fallback serves `206 Partial Content` and `416 Range Not Satisfiable` accurately with `Accept-Ranges: bytes` and `Content-Range`.
 - File bodies stream in bounded chunks rather than calling `read_bytes()`.
 - Ruff, Mypy, and `test_static_spa.py` pass.
+
+## Notes & Discoveries
+
+- Record for `ch12` (`#529`): update `.agents/bundles/knowledge/domains/framework/plugin-limitations.md` lines 114 and 128 since `StaticFilesPlugin` and `SPAPlugin` Python fallback now stream files in 64 KiB chunks and serve `206`/`416` HTTP `Range` responses.
+- `AsyncIterable` passed to `register_middleware_stream_response` outside an active `_run_worker_middleware_request` (`_WORKER_MW_SPECIAL`) raises `TypeError` because the helper is synchronous; in-process `SyncTestClient` and `AsyncTestClient` drain synchronous iterators via `register_middleware_stream_response` and close them in `finally`.
+- Full `make lint` and full chapter/repo suites were not run in this task; scoped `ruff check`, `ruff format --check`, `mypy`, `pyright`, `test_static_spa.py` (192 passed), and `test_dispatch.py` (258 total passed across both files) ran with `UV_CACHE_DIR=/tmp/uv-cache`.

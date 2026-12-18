@@ -190,54 +190,50 @@ fn normalize_typed_segment(segment: &str) -> Result<Option<String>, PathSyntaxEr
         }
         return Ok(Some(format!("{{*{name}}}")));
     }
-    if !(segment.starts_with('{') && segment.ends_with('}')) {
-        return Ok(None);
-    }
-
-    let inner = &segment[1..segment.len() - 1];
-    let mut parts = inner.splitn(2, ':');
-    let name = parts.next().unwrap_or("").trim();
-    if name.is_empty() {
-        return Err(PathSyntaxError::InvalidParam {
-            segment: segment.to_string(),
-        });
-    }
-
-    if let Some(param_type) = parts.next() {
-        let param_type = param_type.trim();
-        if param_type == "path" {
-            return Ok(Some(format!("{{*{name}}}")));
-        }
-        if !param_type.is_empty() && !is_supported_type(param_type) {
-            return Err(PathSyntaxError::InvalidParamType {
+    if segment.contains('{') || segment.contains('}') {
+        if !(segment.starts_with('{') && segment.ends_with('}')) {
+            return Err(PathSyntaxError::InvalidParam {
                 segment: segment.to_string(),
-                param_type: param_type.to_string(),
             });
         }
+        let inner = &segment[1..segment.len() - 1];
+        if inner.contains('{') || inner.contains('}') {
+            return Err(PathSyntaxError::InvalidParam {
+                segment: segment.to_string(),
+            });
+        }
+        let mut parts = inner.splitn(2, ':');
+        let name = parts.next().unwrap_or("").trim();
+        if name.is_empty() {
+            return Err(PathSyntaxError::InvalidParam {
+                segment: segment.to_string(),
+            });
+        }
+
+        if let Some(param_type) = parts.next() {
+            let param_type = param_type.trim();
+            if param_type.eq_ignore_ascii_case("path") {
+                return Ok(Some(format!("{{*{name}}}")));
+            }
+            if !is_valid_param_type(param_type) {
+                return Err(PathSyntaxError::InvalidParamType {
+                    segment: segment.to_string(),
+                    param_type: param_type.to_string(),
+                });
+            }
+        }
+
+        return Ok(Some(format!("{{{name}}}")));
     }
 
-    Ok(Some(format!("{{{name}}}")))
+    Ok(None)
 }
 
-fn is_supported_type(param_type: &str) -> bool {
-    matches!(
-        param_type,
-        "str"
-            | "string"
-            | "int"
-            | "i64"
-            | "u64"
-            | "float"
-            | "f64"
-            | "bool"
-            | "uuid"
-            | "decimal"
-            | "date"
-            | "datetime"
-            | "time"
-            | "timedelta"
-            | "path"
-    )
+fn is_valid_param_type(param_type: &str) -> bool {
+    !param_type.is_empty()
+        && param_type
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 /// Matched path parameters supporting zero-copy borrowed views and owned storage
@@ -596,13 +592,20 @@ fn compile_mount(
                 });
             }
             let param_type = match parts.next().map(str::trim) {
-                None | Some("" | "str" | "string") => MountParamType::Str,
+                None | Some("str" | "string") => MountParamType::Str,
                 Some("int" | "i64") => MountParamType::Int,
                 Some("u64") => MountParamType::U64,
                 Some("float" | "f64") => MountParamType::Float,
                 Some("bool") => MountParamType::Bool,
                 Some("uuid") => MountParamType::Uuid,
                 Some("decimal" | "date" | "datetime" | "time" | "timedelta") => MountParamType::Str,
+                Some(p) if p.eq_ignore_ascii_case("path") => {
+                    return Err(PathSyntaxError::InvalidParamType {
+                        segment: raw_seg.to_owned(),
+                        param_type: p.to_owned(),
+                    });
+                }
+                Some(other) if is_valid_param_type(other) => MountParamType::Str,
                 Some(other) => {
                     return Err(PathSyntaxError::InvalidParamType {
                         segment: raw_seg.to_owned(),
@@ -1224,14 +1227,60 @@ mod tests {
             "/static/{*path}"
         );
         assert_eq!(
+            normalize_typed_path("/static/{rest:PATH}").unwrap(),
+            "/static/{*rest}"
+        );
+        assert_eq!(
+            normalize_typed_path("/static/{rest:Path}").unwrap(),
+            "/static/{*rest}"
+        );
+        assert_eq!(
             normalize_typed_path("/simple/path").unwrap(),
             "/simple/path"
         );
         assert_eq!(
-            normalize_typed_path("/bad/{id:bogus}"),
+            normalize_typed_path("/items/{slug:slug}").unwrap(),
+            "/items/{slug}"
+        );
+        assert_eq!(
+            normalize_typed_path("/items/{id:ulid}").unwrap(),
+            "/items/{id}"
+        );
+        assert_eq!(
+            normalize_typed_path("/items/{code:custom_type-1}").unwrap(),
+            "/items/{code}"
+        );
+        assert_eq!(
+            normalize_typed_path("/bad/{id:}"),
             Err(PathSyntaxError::InvalidParamType {
-                segment: "{id:bogus}".to_owned(),
-                param_type: "bogus".to_owned(),
+                segment: "{id:}".to_owned(),
+                param_type: String::new(),
+            })
+        );
+        assert_eq!(
+            normalize_typed_path("/bad/{id:bad type}"),
+            Err(PathSyntaxError::InvalidParamType {
+                segment: "{id:bad type}".to_owned(),
+                param_type: "bad type".to_owned(),
+            })
+        );
+        assert_eq!(
+            normalize_typed_path("/bad/{id:bad!type}"),
+            Err(PathSyntaxError::InvalidParamType {
+                segment: "{id:bad!type}".to_owned(),
+                param_type: "bad!type".to_owned(),
+            })
+        );
+        assert_eq!(
+            normalize_typed_path("/bad/{id:foo/bar}"),
+            Err(PathSyntaxError::InvalidParam {
+                segment: "{id:foo".to_owned(),
+            })
+        );
+        assert_eq!(
+            normalize_typed_path("/bad/{id:{nested}}"),
+            Err(PathSyntaxError::InvalidParam {
+                segment: "{id:{nested}}".to_owned(),
             })
         );
         assert_eq!(
@@ -1463,8 +1512,12 @@ mod tests {
             "/tenants/{}",
             "/tenants/{id",
             "/tenants/id}",
-            "/tenants/{id:bogus}",
+            "/tenants/{id:}",
+            "/tenants/{id:bad type}",
+            "/tenants/{id:bad!type}",
             "/tenants/{rest:path}",
+            "/tenants/{rest:PATH}",
+            "/tenants/{rest:Path}",
             "/tenants/{*rest}",
             "/tenants/pre{id}",
         ] {
@@ -1474,6 +1527,37 @@ mod tests {
                 "expected error for mount prefix {bad:?}"
             );
         }
+        assert_eq!(
+            compile_mount("/tenants/{rest:PATH}", 0, 0).unwrap_err(),
+            PathSyntaxError::InvalidParamType {
+                segment: "{rest:PATH}".to_owned(),
+                param_type: "PATH".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_custom_converter_routes_and_mounts() {
+        let mut router = Router::new();
+        router.add_route("GET", "/items/{id:ulid}", 10).unwrap();
+        router.add_mount("/tenants/{slug:slug}", 7).unwrap();
+
+        let route_match = router
+            .lookup("GET", "/items/01ARZ3NDEKTSV4RRFFQ69G5FAV")
+            .unwrap();
+        assert_eq!(route_match.handler_id, 10);
+        assert_eq!(
+            route_match.params.get("id"),
+            Some("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+        );
+
+        let mount_match = router.lookup("GET", "/tenants/acme-corp/orders").unwrap();
+        assert_eq!(mount_match.handler_id, mount_handler_id(7));
+        assert_eq!(
+            mount_match.matched_prefix_len,
+            Some("/tenants/acme-corp".len())
+        );
+        assert_eq!(mount_match.params.get("slug"), Some("acme-corp"));
     }
 
     #[test]

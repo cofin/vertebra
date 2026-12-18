@@ -6,7 +6,7 @@ title: "Expose expected_sha256 on Python SyncObjectStore.get_range and AsyncObje
 description: "Forward optional expected_sha256 on SyncObjectStore.get_range and AsyncObjectStore.get_range and add Python storage unit tests covering matching and mismatched ranged digests."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -26,7 +26,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: py-sync-store
     resource: "repo:src/py/vertebra/storage/_sync.py::SyncObjectStore.get_range"
@@ -39,6 +39,8 @@ tags:
   - python
   - checksums
   - issue-528
+completed_at: 2026-12-17T01:11:06Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

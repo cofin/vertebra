@@ -49,12 +49,15 @@ class CsrfConfig(msgspec.Struct, frozen=True, kw_only=True):
     domain: str | None = None
     httponly: bool = False
     allow_insecure: bool = False
+    ttl_seconds: float | None = None
+    bind_session: bool = False
 
     def __post_init__(self) -> None:
         """Validate cookie transport flags, prefix constraints, and token safety."""
         raw_secure: object = self.secure
         raw_allow_insecure: object = self.allow_insecure
         raw_httponly: object = self.httponly
+        raw_bind_session: object = self.bind_session
         if type(raw_secure) is not bool:
             msg = "CsrfConfig.secure must be a boolean"
             raise ImproperConfigurationError(msg)
@@ -64,6 +67,19 @@ class CsrfConfig(msgspec.Struct, frozen=True, kw_only=True):
         if type(raw_httponly) is not bool:
             msg = "CsrfConfig.httponly must be a boolean"
             raise ImproperConfigurationError(msg)
+        if type(raw_bind_session) is not bool:
+            msg = "CsrfConfig.bind_session must be a boolean"
+            raise ImproperConfigurationError(msg)
+        if self.ttl_seconds is not None:
+            raw_ttl: Any = self.ttl_seconds
+            if (
+                isinstance(raw_ttl, bool)
+                or not isinstance(raw_ttl, (int, float))
+                or not math.isfinite(raw_ttl)
+                or raw_ttl <= 0
+            ):
+                msg = "CsrfConfig.ttl_seconds must be a finite positive number"
+                raise ValueError(msg)
         if self.secure and self.allow_insecure:
             msg = "CsrfConfig cannot set both secure=True and allow_insecure=True"
             raise ImproperConfigurationError(msg)
@@ -101,17 +117,18 @@ class CsrfConfig(msgspec.Struct, frozen=True, kw_only=True):
             f"header_name={self.header_name!r}, safe_methods={self.safe_methods!r}, "
             f"exclude_paths={self.exclude_paths!r}, secure={self.secure!r}, "
             f"samesite={self.samesite!r}, path={self.path!r}, domain={self.domain!r}, "
-            f"httponly={self.httponly!r}, allow_insecure={self.allow_insecure!r})"
+            f"httponly={self.httponly!r}, allow_insecure={self.allow_insecure!r}, "
+            f"ttl_seconds={self.ttl_seconds!r}, bind_session={self.bind_session!r})"
         )
 
 
 class RateLimitConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Rate limit configuration supporting process-local Rust token buckets and shared async stores.
 
-    When ``store`` is ``None``, requests are checked synchronously against a process-local
-    Rust ``RateLimitGuard`` token bucket. When ``store`` is configured, requests are checked
-    asynchronously against the shared ``RateLimitStore`` backend with ``fail_closed=True`` by
-    default (returning HTTP 503 on store outages).
+    When both ``store`` and ``store_url`` are ``None``, requests are checked synchronously against
+    a process-local Rust ``RateLimitGuard`` token bucket. When ``store`` or ``store_url`` is
+    configured, requests are checked asynchronously against the shared ``RateLimitStore`` backend
+    with ``fail_closed=True`` by default (returning HTTP 503 on store outages).
 
     By default, the client key is extracted via ``key_extractor`` if supplied, or from the
     ``trusted_proxy_hops`` entry counted from the right of ``key_header``, falling back to
@@ -129,12 +146,14 @@ class RateLimitConfig(msgspec.Struct, frozen=True, kw_only=True):
     max_keys: int = 65536
     exclude_paths: tuple[str, ...] = ()
     store: "RateLimitStore | None" = None
+    store_url: str | None = None
+    store_key_prefix: str = "vertebra:rate_limit"
     key_extractor: "Callable[[Request], str | None] | None" = None
     fail_closed: bool = True
     limit: int | None = None
 
     def __post_init__(self) -> None:
-        """Reject non-positive limits, windows, trusted proxy hop counts, key bounds, or invalid flags."""
+        """Reject invalid limits, windows, hop counts, key bounds, flags, or conflicting store settings."""
         for field_name in ("requests_per_window", "trusted_proxy_hops", "max_keys"):
             value = getattr(self, field_name)
             if isinstance(value, bool) or value < 1:
@@ -157,6 +176,15 @@ class RateLimitConfig(msgspec.Struct, frozen=True, kw_only=True):
         raw_fail_closed: object = self.fail_closed
         if type(raw_fail_closed) is not bool:
             msg = "RateLimitConfig.fail_closed must be a boolean"
+            raise ImproperConfigurationError(msg)
+        if self.store is not None and self.store_url is not None:
+            msg = "RateLimitConfig cannot set both store and store_url"
+            raise ImproperConfigurationError(msg)
+        if self.store_url is not None and not self.store_url.strip():
+            msg = "RateLimitConfig.store_url must be a non-empty URL string"
+            raise ImproperConfigurationError(msg)
+        if not self.store_key_prefix.strip() or not self.store_key_prefix.strip(":"):
+            msg = "RateLimitConfig.store_key_prefix must be non-empty"
             raise ImproperConfigurationError(msg)
 
     @property

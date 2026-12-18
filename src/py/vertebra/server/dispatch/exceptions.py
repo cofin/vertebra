@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import contextvars
 import inspect
 import logging
 import sys
@@ -36,9 +37,12 @@ __all__ = (
     "ExceptionLogMode",
     "apply_before_send_async",
     "apply_before_send_sync",
+    "apply_direct_before_send_async",
+    "apply_direct_before_send_sync",
     "classify_exception_logging",
     "handle_exception_async",
     "handle_exception_sync",
+    "has_async_direct_before_send",
     "log",
     "log_exception_event",
 )
@@ -50,6 +54,10 @@ log = logging.getLogger("vertebra.server.exceptions")
 _LOG_TRACEBACK_ATTR: Final[str] = "__vertebra_log_traceback__"
 _NOTIFIED_LOCK: Final[threading.Lock] = threading.Lock()
 _NOTIFIED_EXCEPTIONS: weakref.WeakSet[BaseException] = weakref.WeakSet()
+_IN_EXCEPTION_DISPATCH: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_vertebra_in_exception_dispatch",
+    default=False,
+)
 
 
 class ExceptionDispatchContext(msgspec.Struct, frozen=True):
@@ -215,6 +223,81 @@ async def apply_before_send_async(
     return current
 
 
+def has_async_direct_before_send(hooks: Sequence[BeforeSendHookHandler]) -> bool:
+    """Return True when any pre-send direct header hook in ``hooks`` is asynchronous."""
+    for hook in hooks:
+        direct_headers = getattr(hook, "on_direct_headers", None)
+        if direct_headers is not None:
+            if _is_async_callable(direct_headers):
+                return True
+            continue
+        if getattr(hook, "on_direct_submit", None) is not None:
+            continue
+        if _is_async_callable(hook):
+            return True
+    return False
+
+
+def apply_direct_before_send_sync(
+    response: Any,
+    request: "Request | _AsyncErrorStub",
+    hooks: Sequence[BeforeSendHookHandler],
+) -> Any:
+    """Run header-mutating before_send hooks on a direct-submit or streaming carrier synchronously.
+
+    Hooks defining ``on_direct_headers`` run that non-finalizing callback (so spans or sessions
+    remain open until completion). Other hooks defining ``on_direct_submit`` defer to completion.
+    """
+    if not hooks:
+        return response
+    req_id = request.request_id
+    current = response
+    for hook in hooks:
+        current_req_id, current_status = _extract_before_send_meta(current, req_id)
+        direct_headers = getattr(hook, "on_direct_headers", None)
+        if direct_headers is not None:
+            updated = direct_headers(current, request)
+            if inspect.isawaitable(updated):
+                updated = _resolve_sync_awaitable(updated, "before_send hook")
+            current = _finalize_before_send_step(current, updated, current_req_id, current_status)
+            continue
+        if getattr(hook, "on_direct_submit", None) is not None:
+            continue
+        updated = hook(current, request)
+        if inspect.isawaitable(updated):
+            updated = _resolve_sync_awaitable(updated, "before_send hook")
+        current = _finalize_before_send_step(current, updated, current_req_id, current_status)
+    return current
+
+
+async def apply_direct_before_send_async(
+    response: Any,
+    request: "Request | _AsyncErrorStub",
+    hooks: Sequence[BeforeSendHookHandler],
+) -> Any:
+    """Run header-mutating before_send hooks on a direct-submit or streaming carrier asynchronously."""
+    if not hooks:
+        return response
+    req_id = request.request_id
+    current = response
+    for hook in hooks:
+        current_req_id, current_status = _extract_before_send_meta(current, req_id)
+        direct_headers = getattr(hook, "on_direct_headers", None)
+        if direct_headers is not None:
+            updated = direct_headers(current, request)
+            if inspect.isawaitable(updated):
+                updated = await updated
+            current = _finalize_before_send_step(current, updated, current_req_id, current_status)
+            continue
+        if getattr(hook, "on_direct_submit", None) is not None:
+            continue
+        updated = hook(current, request)
+        if inspect.isawaitable(updated):
+            updated = await updated
+        current = _finalize_before_send_step(current, updated, current_req_id, current_status)
+    return current
+
+
 def handle_exception_sync(
     exc: Exception,
     request: "Request | _AsyncErrorStub",
@@ -225,61 +308,93 @@ def handle_exception_sync(
     run_before_send: bool = True,
 ) -> Any:
     """Resolve an exception synchronously, log once per policy, and run after_exception and before_send hooks."""
-    prepared = _prepare_exception_dispatch(exc, request, ctx)
-    resolved_ctx = prepared.ctx
-    raw_response: Any = None
-    effective_matched: ExceptionHandler | None = None
-    already_logged = False
+    resolved_ctx = ctx if ctx is not None else _DEFAULT_CONTEXT
+    collapsed = _collapse_exception_group(exc)
+    if not isinstance(collapsed, Exception):
+        raise collapsed
+    if _IN_EXCEPTION_DISPATCH.get():
+        method, path, request_id, trace_suffix = _extract_request_context(request)
+        logger.error(
+            "Re-entrant exception during exception handling in %s %s -> 500 [request_id=%s%s]",
+            method,
+            path,
+            request_id,
+            trace_suffix,
+            exc_info=(type(collapsed), collapsed, collapsed.__traceback__),
+        )
+        return _safe_fallback_500(request, collapsed, debug=resolved_ctx.debug, logger=logger)
 
-    if prepared.selected_handler is not None:
+    token = _IN_EXCEPTION_DISPATCH.set(True)
+    try:
+        prepared = _prepare_exception_dispatch(exc, request, resolved_ctx)
+        raw_response: Any = None
+        effective_matched: ExceptionHandler | None = None
+        already_logged = False
+
+        if prepared.selected_handler is not None:
+            try:
+                raw_response = prepared.selected_handler(request, prepared.effective_exc)
+                if inspect.isawaitable(raw_response):
+                    raw_response = _resolve_sync_awaitable(raw_response, prepared.handler_label)
+                if raw_response is not None:
+                    effective_matched = prepared.selected_handler
+            except Exception as secondary_exc:
+                method, path, request_id, trace_suffix = _extract_request_context(request)
+                logger.error(
+                    "Exception handler failed in %s %s -> 500 [request_id=%s%s]",
+                    method,
+                    path,
+                    request_id,
+                    trace_suffix,
+                    exc_info=(type(secondary_exc), secondary_exc, secondary_exc.__traceback__),
+                )
+                raw_response = _safe_fallback_500(request, secondary_exc, debug=resolved_ctx.debug, logger=logger)
+                already_logged = True
+
         try:
-            raw_response = prepared.selected_handler(request, prepared.effective_exc)
-            if inspect.isawaitable(raw_response):
-                raw_response = _resolve_sync_awaitable(raw_response, prepared.handler_label)
-            if raw_response is not None:
-                effective_matched = prepared.selected_handler
-        except Exception as secondary_exc:
-            method, path, request_id, trace_suffix = _extract_request_context(request)
-            logger.error(
-                "Exception handler failed in %s %s -> 500 [request_id=%s%s]",
-                method,
-                path,
-                request_id,
-                trace_suffix,
-                exc_info=(type(secondary_exc), secondary_exc, secondary_exc.__traceback__),
+            response = _finalize_exception_response(
+                raw_response,
+                prepared,
+                request,
+                effective_matched=effective_matched,
+                already_logged=already_logged,
+                coerce_response=coerce_response,
+                logger=logger,
             )
-            raw_response = _build_fallback_500(request, secondary_exc, debug=resolved_ctx.debug)
-            already_logged = True
+        except Exception as finalize_exc:
+            if not already_logged:
+                method, path, request_id, trace_suffix = _extract_request_context(request)
+                logger.error(
+                    "Exception response coercion failed in %s %s -> 500 [request_id=%s%s]",
+                    method,
+                    path,
+                    request_id,
+                    trace_suffix,
+                    exc_info=(type(finalize_exc), finalize_exc, finalize_exc.__traceback__),
+                )
+            response = _safe_fallback_500(request, finalize_exc, debug=resolved_ctx.debug, logger=logger)
 
-    response = _finalize_exception_response(
-        raw_response,
-        prepared,
-        request,
-        effective_matched=effective_matched,
-        already_logged=already_logged,
-        coerce_response=coerce_response,
-        logger=logger,
-    )
+        if resolved_ctx.after_exception and _claim_after_exception_notification(
+            exc, prepared.collapsed, prepared.effective_exc
+        ):
+            for hook in resolved_ctx.after_exception:
+                try:
+                    hook_result = hook(prepared.effective_exc, request)
+                    if inspect.isawaitable(hook_result):
+                        _resolve_sync_awaitable(hook_result, "after_exception hook")
+                except Exception:
+                    logger.exception("after_exception hook failed for request %s", prepared.req_id)
 
-    if resolved_ctx.after_exception and _claim_after_exception_notification(
-        exc, prepared.collapsed, prepared.effective_exc
-    ):
-        for hook in resolved_ctx.after_exception:
-            try:
-                hook_result = hook(prepared.effective_exc, request)
-                if inspect.isawaitable(hook_result):
-                    _resolve_sync_awaitable(hook_result, "after_exception hook")
-            except Exception:
-                logger.exception("after_exception hook failed for request %s", prepared.req_id)
+        if run_before_send and resolved_ctx.before_send:
+            for before_hook in resolved_ctx.before_send:
+                try:
+                    response = apply_before_send_sync(response, request, (before_hook,))
+                except Exception:
+                    logger.exception("before_send hook failed while handling exception for request %s", prepared.req_id)
 
-    if run_before_send and resolved_ctx.before_send:
-        for before_hook in resolved_ctx.before_send:
-            try:
-                response = apply_before_send_sync(response, request, (before_hook,))
-            except Exception:
-                logger.exception("before_send hook failed while handling exception for request %s", prepared.req_id)
-
-    return response
+        return response
+    finally:
+        _IN_EXCEPTION_DISPATCH.reset(token)
 
 
 async def handle_exception_async(
@@ -292,61 +407,93 @@ async def handle_exception_async(
     run_before_send: bool = True,
 ) -> Any:
     """Resolve an exception asynchronously, log once per policy, and run after_exception and before_send hooks."""
-    prepared = _prepare_exception_dispatch(exc, request, ctx)
-    resolved_ctx = prepared.ctx
-    raw_response: Any = None
-    effective_matched: ExceptionHandler | None = None
-    already_logged = False
+    resolved_ctx = ctx if ctx is not None else _DEFAULT_CONTEXT
+    collapsed = _collapse_exception_group(exc)
+    if not isinstance(collapsed, Exception):
+        raise collapsed
+    if _IN_EXCEPTION_DISPATCH.get():
+        method, path, request_id, trace_suffix = _extract_request_context(request)
+        logger.error(
+            "Re-entrant exception during exception handling in %s %s -> 500 [request_id=%s%s]",
+            method,
+            path,
+            request_id,
+            trace_suffix,
+            exc_info=(type(collapsed), collapsed, collapsed.__traceback__),
+        )
+        return _safe_fallback_500(request, collapsed, debug=resolved_ctx.debug, logger=logger)
 
-    if prepared.selected_handler is not None:
+    token = _IN_EXCEPTION_DISPATCH.set(True)
+    try:
+        prepared = _prepare_exception_dispatch(exc, request, resolved_ctx)
+        raw_response: Any = None
+        effective_matched: ExceptionHandler | None = None
+        already_logged = False
+
+        if prepared.selected_handler is not None:
+            try:
+                raw_response = prepared.selected_handler(request, prepared.effective_exc)
+                if inspect.isawaitable(raw_response):
+                    raw_response = await raw_response
+                if raw_response is not None:
+                    effective_matched = prepared.selected_handler
+            except Exception as secondary_exc:
+                method, path, request_id, trace_suffix = _extract_request_context(request)
+                logger.error(
+                    "Exception handler failed in %s %s -> 500 [request_id=%s%s]",
+                    method,
+                    path,
+                    request_id,
+                    trace_suffix,
+                    exc_info=(type(secondary_exc), secondary_exc, secondary_exc.__traceback__),
+                )
+                raw_response = _safe_fallback_500(request, secondary_exc, debug=resolved_ctx.debug, logger=logger)
+                already_logged = True
+
         try:
-            raw_response = prepared.selected_handler(request, prepared.effective_exc)
-            if inspect.isawaitable(raw_response):
-                raw_response = await raw_response
-            if raw_response is not None:
-                effective_matched = prepared.selected_handler
-        except Exception as secondary_exc:
-            method, path, request_id, trace_suffix = _extract_request_context(request)
-            logger.error(
-                "Exception handler failed in %s %s -> 500 [request_id=%s%s]",
-                method,
-                path,
-                request_id,
-                trace_suffix,
-                exc_info=(type(secondary_exc), secondary_exc, secondary_exc.__traceback__),
+            response = _finalize_exception_response(
+                raw_response,
+                prepared,
+                request,
+                effective_matched=effective_matched,
+                already_logged=already_logged,
+                coerce_response=coerce_response,
+                logger=logger,
             )
-            raw_response = _build_fallback_500(request, secondary_exc, debug=resolved_ctx.debug)
-            already_logged = True
+        except Exception as finalize_exc:
+            if not already_logged:
+                method, path, request_id, trace_suffix = _extract_request_context(request)
+                logger.error(
+                    "Exception response coercion failed in %s %s -> 500 [request_id=%s%s]",
+                    method,
+                    path,
+                    request_id,
+                    trace_suffix,
+                    exc_info=(type(finalize_exc), finalize_exc, finalize_exc.__traceback__),
+                )
+            response = _safe_fallback_500(request, finalize_exc, debug=resolved_ctx.debug, logger=logger)
 
-    response = _finalize_exception_response(
-        raw_response,
-        prepared,
-        request,
-        effective_matched=effective_matched,
-        already_logged=already_logged,
-        coerce_response=coerce_response,
-        logger=logger,
-    )
+        if resolved_ctx.after_exception and _claim_after_exception_notification(
+            exc, prepared.collapsed, prepared.effective_exc
+        ):
+            for hook in resolved_ctx.after_exception:
+                try:
+                    hook_result = hook(prepared.effective_exc, request)
+                    if inspect.isawaitable(hook_result):
+                        await hook_result
+                except Exception:
+                    logger.exception("after_exception hook failed for request %s", prepared.req_id)
 
-    if resolved_ctx.after_exception and _claim_after_exception_notification(
-        exc, prepared.collapsed, prepared.effective_exc
-    ):
-        for hook in resolved_ctx.after_exception:
-            try:
-                hook_result = hook(prepared.effective_exc, request)
-                if inspect.isawaitable(hook_result):
-                    await hook_result
-            except Exception:
-                logger.exception("after_exception hook failed for request %s", prepared.req_id)
+        if run_before_send and resolved_ctx.before_send:
+            for before_hook in resolved_ctx.before_send:
+                try:
+                    response = await apply_before_send_async(response, request, (before_hook,))
+                except Exception:
+                    logger.exception("before_send hook failed while handling exception for request %s", prepared.req_id)
 
-    if run_before_send and resolved_ctx.before_send:
-        for before_hook in resolved_ctx.before_send:
-            try:
-                response = await apply_before_send_async(response, request, (before_hook,))
-            except Exception:
-                logger.exception("before_send hook failed while handling exception for request %s", prepared.req_id)
-
-    return response
+        return response
+    finally:
+        _IN_EXCEPTION_DISPATCH.reset(token)
 
 
 def _collapse_exception_group(exc: BaseException) -> BaseException:
@@ -538,6 +685,22 @@ def _resolve_sync_awaitable(awaitable: Any, label: str) -> Any:
     if inspect.iscoroutine(awaitable):
         return asyncio.run(awaitable)
     return asyncio.run(_await_any(awaitable))
+
+
+def _safe_fallback_500(
+    request: "Request | _AsyncErrorStub",
+    exc: Exception,
+    *,
+    debug: bool,
+    logger: logging.Logger = log,
+) -> Response:
+    """Build a fallback 500 response, degrading to plain JSON when debug formatting fails."""
+    if debug:
+        try:
+            return create_debug_response(request, exc)
+        except Exception:
+            logger.exception("Debug exception rendering failed for request %s", request.request_id)
+    return _build_fallback_500(request, exc, debug=False)
 
 
 def _build_fallback_500(

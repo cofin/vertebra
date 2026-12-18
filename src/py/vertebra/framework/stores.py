@@ -1,10 +1,13 @@
 """Framework key-value stores with monotonic TTL, Valkey RESP3 caching, and Redis backing."""
 
+import contextlib
+import functools
 import importlib.metadata
 import inspect
 import sys
 import threading
-from collections.abc import Callable, Mapping, Sequence
+import weakref
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Protocol, Self, cast, runtime_checkable
 
@@ -33,7 +36,10 @@ __all__ = (
     "StoresPlugin",
     "TableBackedStoreProtocol",
     "ValkeyStore",
+    "acquire_shared_stores",
     "register_store_factory",
+    "release_app_shared_stores",
+    "release_shared_stores",
     "resolve_store_factory",
 )
 
@@ -562,18 +568,21 @@ class StoresPlugin(InitPlugin):
         raise KeyError(msg)
 
     def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
-        """Populate app_config.stores for automatic shutdown and register DI providers."""
+        """Populate app_config.stores without mutating plugin state and register DI providers."""
         app_config.state["stores_plugin"] = self
+        resolved_stores: dict[str, Any] = {}
         for name, store in self._stores.items():
-            app_config.stores[name] = store
+            effective_store = app_config.stores.setdefault(name, store)
+            resolved_stores[name] = effective_store
             named_key = self._dependency_key if name == self._default_name else f"{name}_store"
             app_config.dependencies.setdefault(
                 named_key,
-                Provider.value(store, key=named_key, scope="app"),
+                Provider.value(effective_store, key=named_key, scope="app"),
             )
 
-        if self._stores:
-            default_store = self.get()
+        if resolved_stores:
+            target = self._default_name if self._default_name in resolved_stores else next(iter(resolved_stores))
+            default_store = resolved_stores[target]
             app_config.dependencies.setdefault(
                 self._dependency_key,
                 Provider.value(default_store, key=self._dependency_key, scope="app"),
@@ -602,6 +611,106 @@ class StoresPlugin(InitPlugin):
                 Provider.value(default_store, key=type(default_store), scope="app"),
             )
         return app_config
+
+
+_SHARED_STORE_LOCK = threading.RLock()
+_SHARED_STORE_REFS: dict[int, int] = {}
+_SHARED_STORE_APPS: dict[int, set[int]] = {}
+_SHARED_STORE_WEAKREFS: dict[int, weakref.ref[Any]] = {}
+
+
+def _on_shared_store_gc(store_ref: weakref.ref[Any], *, store_id: int) -> None:
+    """Prune store reference entries when a tracked store is garbage-collected."""
+    with _SHARED_STORE_LOCK:
+        if _SHARED_STORE_WEAKREFS.get(store_id) is not store_ref:
+            return
+        _SHARED_STORE_WEAKREFS.pop(store_id, None)
+        _SHARED_STORE_REFS.pop(store_id, None)
+        empty_apps: list[int] = []
+        for app_id, claimed in _SHARED_STORE_APPS.items():
+            claimed.discard(store_id)
+            if not claimed:
+                empty_apps.append(app_id)
+        for app_id in empty_apps:
+            _SHARED_STORE_APPS.pop(app_id, None)
+
+
+def acquire_shared_stores(app_id: int, stores: Iterable[Any]) -> None:
+    """Acquire shared-store claims for an application instance idempotently.
+
+    Args:
+        app_id: Unique identifier of the application instance claiming ``stores``.
+        stores: Store instances bound to the application.
+    """
+    store_list = list(stores)
+    if not store_list:
+        return
+    with _SHARED_STORE_LOCK:
+        claimed = _SHARED_STORE_APPS.setdefault(app_id, set())
+        for store in store_list:
+            store_id = id(store)
+            if store_id in claimed:
+                continue
+            claimed.add(store_id)
+            _SHARED_STORE_REFS[store_id] = _SHARED_STORE_REFS.get(store_id, 0) + 1
+            if store_id not in _SHARED_STORE_WEAKREFS:
+                with contextlib.suppress(TypeError):
+                    _SHARED_STORE_WEAKREFS[store_id] = weakref.ref(
+                        store,
+                        functools.partial(_on_shared_store_gc, store_id=store_id),
+                    )
+
+
+def release_shared_stores(app_id: int, stores: Iterable[Any]) -> list[Any]:
+    """Release an application's claims on ``stores`` and return those whose count hit zero.
+
+    Args:
+        app_id: Unique identifier of the releasing application instance.
+        stores: Store instances bound to the application.
+
+    Returns:
+        Unique store instances ready to be closed because no live application claims them.
+    """
+    store_list = list(stores)
+    to_close: list[Any] = []
+    with _SHARED_STORE_LOCK:
+        claimed = _SHARED_STORE_APPS.get(app_id)
+        if not claimed:
+            return to_close
+        for store in store_list:
+            store_id = id(store)
+            if store_id not in claimed:
+                continue
+            claimed.remove(store_id)
+            remaining = _SHARED_STORE_REFS.get(store_id, 0) - 1
+            if remaining <= 0:
+                _SHARED_STORE_REFS.pop(store_id, None)
+                _SHARED_STORE_WEAKREFS.pop(store_id, None)
+                to_close.append(store)
+            else:
+                _SHARED_STORE_REFS[store_id] = remaining
+        if not claimed:
+            _SHARED_STORE_APPS.pop(app_id, None)
+    return to_close
+
+
+def release_app_shared_stores(app_id: int) -> None:
+    """Release all remaining store claims held by a finalized application instance.
+
+    Args:
+        app_id: Unique identifier of the finalized application instance.
+    """
+    with _SHARED_STORE_LOCK:
+        claimed = _SHARED_STORE_APPS.pop(app_id, None)
+        if not claimed:
+            return
+        for store_id in claimed:
+            remaining = _SHARED_STORE_REFS.get(store_id, 0) - 1
+            if remaining <= 0:
+                _SHARED_STORE_REFS.pop(store_id, None)
+                _SHARED_STORE_WEAKREFS.pop(store_id, None)
+            else:
+                _SHARED_STORE_REFS[store_id] = remaining
 
 
 _STORE_FACTORY_GROUP = "vertebra.store_factories"

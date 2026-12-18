@@ -564,7 +564,34 @@ class TelemetryPlugin(InitPlugin):
                 else:
                     append_trace_header(response, context.format())
 
-        return _RequestSpanHook(finalize_request_span)
+        def propagate_direct_headers(request: Any, response: Any) -> None:
+            """Propagate ``traceparent`` onto a direct-submit or streaming header carrier without closing the span."""
+            if not propagate or response is None:
+                return
+            if excluded_paths and normalize_path(request.path) in excluded_paths:
+                return
+            req_key = id(request)
+            opened: _OpenSpanEntry | None = None
+            with open_spans_lock:
+                candidate = open_spans.get(req_key)
+                if candidate is not None and candidate.request_id == request.request_id:
+                    opened = candidate
+            if opened is not None:
+                traceparent = opened.context.format()
+            else:
+                parent = parse_inbound_context(request)
+                context = parent.new_child() if parent is not None else TraceContext.generate()
+                traceparent = context.format()
+            if isinstance(response, NativeResponse):
+                response.set_header_if_absent("traceparent", traceparent)
+            else:
+                append_trace_header(response, traceparent)
+
+        def record_direct_error(request: Any, exc: BaseException) -> None:
+            """Record a streaming failure on the active span before completion finalization."""
+            self._on_request_exception(exc, request)
+
+        return _RequestSpanHook(finalize_request_span, propagate_direct_headers, record_direct_error)
 
     @staticmethod
     def _normalize_path(path: str) -> str:
@@ -816,16 +843,33 @@ class _HttpOpenTelemetry:
 
 
 class _RequestSpanHook:
-    """Callable before_send hook that also handles direct-submit streaming response cleanup."""
+    """Callable before_send hook that also handles direct-submit streaming headers and span cleanup."""
 
-    __slots__ = ("_finalize",)
+    __slots__ = ("_finalize", "_propagate_headers", "_record_error")
 
-    def __init__(self, finalize: Callable[[Any, int, Any | None], None]) -> None:
+    def __init__(
+        self,
+        finalize: Callable[[Any, int, Any | None], None],
+        propagate_headers: Callable[[Any, Any], None] | None = None,
+        record_error: Callable[[Any, BaseException], None] | None = None,
+    ) -> None:
         self._finalize = finalize
+        self._propagate_headers = propagate_headers
+        self._record_error = record_error
 
     def __call__(self, response: Any, request: Any) -> None:
         """Close the open request span for a buffered response and propagate trace headers."""
         self._finalize(request, response.status, response)
+
+    def on_direct_headers(self, response: Any, request: Any) -> None:
+        """Propagate trace headers before flushing a streaming or direct-submit response without closing the span."""
+        if self._propagate_headers is not None:
+            self._propagate_headers(request, response)
+
+    def on_direct_error(self, request: Any, exc: BaseException) -> None:
+        """Record a mid-stream error on the active request span."""
+        if self._record_error is not None:
+            self._record_error(request, exc)
 
     def on_direct_submit(self, request: Any, status_code: int) -> None:
         """Close the open request span for a direct-submit or streaming response."""

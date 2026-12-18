@@ -6,7 +6,7 @@ title: "Verify expected_sha256 on get_range in Rust ObjectStoreEngine and PyO3 _
 description: "Add expected_sha256 validation to ObjectStoreEngine::get_range_verified, expose expected_sha256 on PyO3 SyncObjectStore/AsyncObjectStore get_range, and update _storage.pyi."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -31,7 +31,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: storage-engine-rs
     resource: "repo:src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine.get_range"
@@ -48,6 +48,8 @@ tags:
   - pyo3
   - checksums
   - issue-528
+completed_at: 2026-12-17T01:08:47Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

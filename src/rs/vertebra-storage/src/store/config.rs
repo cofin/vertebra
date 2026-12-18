@@ -207,32 +207,45 @@ fn build_strict_rustls_client_config(
     Ok(tls_config)
 }
 
-pub(crate) fn build_strict_tls_reqwest_client(
+pub(crate) fn build_http_client(
+    tls_profile: TlsProfile,
+    timeouts: HttpTimeoutConfig,
     loopback: bool,
     pool_max_idle_per_host: usize,
     http2_keep_alive_interval: Option<Duration>,
 ) -> Result<reqwest::Client, StorageError> {
-    let tls_config =
-        build_strict_rustls_client_config(Vec::new(), vec![b"h2".to_vec(), b"http/1.1".to_vec()])
-            .map_err(|e| {
-            StorageError::InvalidInput(format!("failed to configure strict TLS client: {e}"))
-        })?;
+    let connect_timeout = timeouts
+        .connect_timeout
+        .unwrap_or_else(|| Duration::from_secs_f64(DEFAULT_CONNECT_TIMEOUT_SECONDS));
+    let request_timeout = timeouts
+        .request_timeout
+        .unwrap_or_else(|| Duration::from_secs_f64(DEFAULT_REQUEST_TIMEOUT_SECONDS));
     let mut builder = reqwest::Client::builder()
         .pool_max_idle_per_host(pool_max_idle_per_host)
         .pool_idle_timeout(Duration::from_secs(90))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(300))
-        .https_only(true)
-        .tls_backend_preconfigured(tls_config);
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout);
     if loopback {
         builder = builder.no_proxy();
     }
     if let Some(interval) = http2_keep_alive_interval {
         builder = builder.http2_keep_alive_interval(interval);
     }
-    builder.build().map_err(|e| {
-        StorageError::InvalidInput(format!("failed to build strict TLS HTTP client: {e}"))
-    })
+    if tls_profile == TlsProfile::Strict {
+        let tls_config = build_strict_rustls_client_config(
+            Vec::new(),
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        )
+        .map_err(|e| {
+            StorageError::InvalidInput(format!("failed to configure strict TLS client: {e}"))
+        })?;
+        builder = builder
+            .https_only(true)
+            .tls_backend_preconfigured(tls_config);
+    }
+    builder
+        .build()
+        .map_err(|e| StorageError::InvalidInput(format!("failed to build HTTP client: {e}")))
 }
 
 fn build_strict_reqwest_client(options: &ClientOptions) -> object_store::Result<reqwest::Client> {
@@ -634,6 +647,62 @@ pub(super) fn resolve_s3_endpoint(
 
 const LOOPBACK_PROXY_EXCLUDES: &str = "127.0.0.1,localhost,.localhost,::1,metadata.google.internal";
 
+pub const DEFAULT_REQUEST_TIMEOUT_SECONDS: f64 = 300.0;
+pub const DEFAULT_CONNECT_TIMEOUT_SECONDS: f64 = 10.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HttpTimeoutConfig {
+    pub request_timeout: Option<Duration>,
+    pub connect_timeout: Option<Duration>,
+}
+
+fn parse_timeout_seconds(key: &str, raw: &str) -> Result<Duration, StorageError> {
+    let secs: f64 = raw.trim().parse().map_err(|_| {
+        StorageError::InvalidInput(format!(
+            "invalid {key} '{raw}': expected a positive finite number of seconds"
+        ))
+    })?;
+    if !secs.is_finite() || secs <= 0.0 {
+        return Err(StorageError::InvalidInput(format!(
+            "invalid {key} '{raw}': expected a positive finite number of seconds"
+        )));
+    }
+    let dur = Duration::try_from_secs_f64(secs).map_err(|_| {
+        StorageError::InvalidInput(format!("invalid {key} '{raw}': duration out of range"))
+    })?;
+    if dur.is_zero() {
+        return Err(StorageError::InvalidInput(format!(
+            "invalid {key} '{raw}': duration must be at least 1 nanosecond"
+        )));
+    }
+    Ok(dur)
+}
+
+pub(super) fn parse_timeout_options(
+    opts: &HashMap<String, String>,
+) -> Result<HttpTimeoutConfig, StorageError> {
+    let request_timeout = opts
+        .get("request_timeout_seconds")
+        .map(|raw| parse_timeout_seconds("request_timeout_seconds", raw))
+        .transpose()?;
+    let connect_timeout = opts
+        .get("connect_timeout_seconds")
+        .map(|raw| parse_timeout_seconds("connect_timeout_seconds", raw))
+        .transpose()?;
+    Ok(HttpTimeoutConfig {
+        request_timeout,
+        connect_timeout,
+    })
+}
+
+pub(super) fn build_retry_config(timeouts: HttpTimeoutConfig) -> object_store::RetryConfig {
+    let mut cfg = object_store::RetryConfig::default();
+    if let Some(req_timeout) = timeouts.request_timeout {
+        cfg.retry_timeout = cfg.retry_timeout.min(req_timeout.mul_f64(0.8));
+    }
+    cfg
+}
+
 fn ambient_proxy_url() -> Option<String> {
     for key in [
         "HTTPS_PROXY",
@@ -670,12 +739,19 @@ pub(super) fn build_http_client_options(
     endpoint: Option<&str>,
     default_headers: Option<http::HeaderMap>,
     explicit_proxy_url: Option<&str>,
+    timeouts: HttpTimeoutConfig,
 ) -> ClientOptions {
+    let connect_timeout = timeouts
+        .connect_timeout
+        .unwrap_or_else(|| Duration::from_secs_f64(DEFAULT_CONNECT_TIMEOUT_SECONDS));
+    let request_timeout = timeouts
+        .request_timeout
+        .unwrap_or_else(|| Duration::from_secs_f64(DEFAULT_REQUEST_TIMEOUT_SECONDS));
     let mut opts = ClientOptions::new()
         .with_pool_max_idle_per_host(64)
         .with_pool_idle_timeout(Duration::from_secs(90))
-        .with_connect_timeout(Duration::from_secs(10))
-        .with_timeout(Duration::from_secs(300))
+        .with_connect_timeout(connect_timeout)
+        .with_timeout(request_timeout)
         .with_http2_keep_alive_interval(Duration::from_secs(30))
         .with_allow_http(allow_http);
     if let Some(proxy_url) = explicit_proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
@@ -711,6 +787,7 @@ pub enum BackendConfig {
         proxy_url: Option<String>,
         allow_http: bool,
         tls_profile: TlsProfile,
+        timeouts: HttpTimeoutConfig,
     },
     Gcs {
         bucket: String,
@@ -726,6 +803,7 @@ pub enum BackendConfig {
         skip_signature: bool,
         allow_ambient_adc: bool,
         tls_profile: TlsProfile,
+        timeouts: HttpTimeoutConfig,
     },
     Azure {
         container: String,
@@ -738,6 +816,7 @@ pub enum BackendConfig {
         endpoint: Option<String>,
         allow_http: bool,
         tls_profile: TlsProfile,
+        timeouts: HttpTimeoutConfig,
     },
     Oci {
         bucket: String,
@@ -746,6 +825,7 @@ pub enum BackendConfig {
         endpoint: Option<String>,
         credentials: Option<OciCavageCredentials>,
         tls_profile: TlsProfile,
+        timeouts: HttpTimeoutConfig,
     },
     R2 {
         bucket: String,
@@ -756,12 +836,14 @@ pub enum BackendConfig {
         endpoint: Option<String>,
         allow_http: bool,
         tls_profile: TlsProfile,
+        timeouts: HttpTimeoutConfig,
     },
     Http {
         url: String,
         allow_http: bool,
         headers: HashMap<String, String>,
         tls_profile: TlsProfile,
+        timeouts: HttpTimeoutConfig,
     },
 }
 
@@ -854,6 +936,7 @@ mod tests {
             Some("https://storage.example.com"),
             Some(headers),
             Some("http://127.0.0.1:8888"),
+            HttpTimeoutConfig::default(),
         );
         let connector = TlsProfileConnector::new(TlsProfile::Strict);
         assert!(connector.connect(&opts).is_ok());
@@ -890,5 +973,56 @@ mod tests {
             validate_tls_profile_endpoint(TlsProfile::Strict, false, Some("  HTTP://127.0.0.1:9 "))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn parse_timeout_options_and_client_options_defaults_and_validation() {
+        let empty = HashMap::new();
+        let defaults = parse_timeout_options(&empty).expect("empty options parse");
+        assert_eq!(defaults, HttpTimeoutConfig::default());
+
+        let default_client_opts = build_http_client_options(false, None, None, None, defaults);
+        assert_eq!(
+            default_client_opts.get_config_value(&ClientConfigKey::Timeout),
+            Some("5m".to_string())
+        );
+        assert_eq!(
+            default_client_opts.get_config_value(&ClientConfigKey::ConnectTimeout),
+            Some("10s".to_string())
+        );
+
+        let custom_map = HashMap::from([
+            ("request_timeout_seconds".to_string(), " 0.25 ".to_string()),
+            ("connect_timeout_seconds".to_string(), "1.5".to_string()),
+        ]);
+        let custom = parse_timeout_options(&custom_map).expect("custom options parse");
+        assert_eq!(custom.request_timeout, Some(Duration::from_millis(250)));
+        assert_eq!(custom.connect_timeout, Some(Duration::from_millis(1500)));
+
+        let custom_client_opts = build_http_client_options(false, None, None, None, custom);
+        assert_eq!(
+            custom_client_opts.get_config_value(&ClientConfigKey::Timeout),
+            Some("250ms".to_string())
+        );
+        assert_eq!(
+            custom_client_opts.get_config_value(&ClientConfigKey::ConnectTimeout),
+            Some("1s 500ms".to_string())
+        );
+        assert!(
+            TlsProfileConnector::new(TlsProfile::Strict)
+                .connect(&custom_client_opts)
+                .is_ok()
+        );
+
+        for bad in [
+            "0", "-0.0", "-1.5", "nan", "NaN", "inf", "-inf", "abc", "", "1e-12", "1e300",
+        ] {
+            for key in ["request_timeout_seconds", "connect_timeout_seconds"] {
+                let bad_opts = HashMap::from([(key.to_string(), bad.to_string())]);
+                let err = parse_timeout_options(&bad_opts)
+                    .expect_err(&format!("expected error for {key}={bad}"));
+                assert!(matches!(err, StorageError::InvalidInput(_)));
+            }
+        }
     }
 }

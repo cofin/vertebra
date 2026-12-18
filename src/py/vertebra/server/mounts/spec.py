@@ -96,7 +96,14 @@ def validate_mount_target_spec(target: str, *, prefix: str = "") -> str:
         msg = f"Mount target{location} must be in 'module:attr' format, got: {target!r}"
         raise ValueError(msg)
     module_path, attr_spec = cleaned.rsplit(":", 1)
-    attr_name = attr_spec[:-2] if attr_spec.endswith("()") else attr_spec
+    attr_spec_stripped = attr_spec.strip()
+    if "(" in attr_spec_stripped or ")" in attr_spec_stripped:
+        if not attr_spec_stripped.endswith("()") or "(" in attr_spec_stripped[:-2] or ")" in attr_spec_stripped[:-2]:
+            msg = f"Mount factory target{location} does not accept arguments or malformed parentheses, got: {target!r}"
+            raise ValueError(msg)
+        attr_name = attr_spec_stripped[:-2]
+    else:
+        attr_name = attr_spec_stripped
     if not module_path.strip() or not attr_name.strip():
         msg = f"Mount target{location} must specify non-empty module and attribute, got: {target!r}"
         raise ValueError(msg)
@@ -340,6 +347,12 @@ def _apply_mount_overrides(app: "Vertebra", mount_specs: Sequence[MountSpec]) ->
     entries = app._mounts
     options = app._mount_options
     for spec in mount_specs:
+        matches = [index for index, entry in enumerate(entries) if _normalize_mount_prefix(entry[0]) == spec.prefix]
+        first_match = matches[0] if matches else None
+        for index in reversed(matches):
+            del entries[index]
+            if index < len(options):
+                del options[index]
         app.mount(
             spec.prefix or "/",
             spec.target,
@@ -349,30 +362,51 @@ def _apply_mount_overrides(app: "Vertebra", mount_specs: Sequence[MountSpec]) ->
             inherit_state=spec.inherit_state,
             inherit_before_send=spec.inherit_before_send,
         )
-        override = entries.pop()
-        override_opts = options.pop()
-        matches = [index for index, entry in enumerate(entries) if _normalize_mount_prefix(entry[0]) == spec.prefix]
-        if not matches:
-            entries.append(override)
-            options.append(override_opts)
-            continue
-        entries[matches[0]] = override
-        if matches[0] < len(options):
-            options[matches[0]] = override_opts
-        for index in reversed(matches[1:]):
-            del entries[index]
-            if index < len(options):
-                del options[index]
+        if first_match is not None and first_match < len(entries) - 1:
+            override = entries.pop()
+            override_opts = options.pop()
+            entries.insert(first_match, override)
+            options.insert(first_match, override_opts)
 
 
 def _normalize_mount_prefix(prefix: str) -> str:
     """Normalize a mount prefix so root maps to empty string and sub-paths have no trailing slash."""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in prefix):
+        msg = f"Control characters are not allowed in mount prefix {prefix!r}"
+        raise ValueError(msg)
     cleaned = prefix.strip()
-    if not cleaned or cleaned == "/":
+    if "?" in cleaned or "#" in cleaned:
+        msg = f"Query strings and fragments are not allowed in mount prefix {prefix!r}"
+        raise ValueError(msg)
+    if not cleaned:
         return ""
     if not cleaned.startswith("/"):
         cleaned = f"/{cleaned}"
-    return cleaned.rstrip("/")
+    while "//" in cleaned:
+        cleaned = cleaned.replace("//", "/")
+    cleaned = cleaned.rstrip("/")
+    if not cleaned:
+        return ""
+    for segment in cleaned[1:].split("/"):
+        if "{" not in segment and "}" not in segment:
+            continue
+        if not (segment.startswith("{") and segment.endswith("}")):
+            msg = f"Invalid parameterized mount prefix segment {segment!r} in {prefix!r}"
+            raise ValueError(msg)
+        inner = segment[1:-1]
+        if "{" in inner or "}" in inner:
+            msg = f"Nested braces are not allowed in mount prefix segment {segment!r} in {prefix!r}"
+            raise ValueError(msg)
+        inner = inner.strip()
+        if not inner:
+            msg = f"Empty parameter segment in mount prefix {prefix!r}"
+            raise ValueError(msg)
+        if ":" in inner:
+            name, param_type = inner.split(":", 1)
+            if not name.strip() or not param_type.strip():
+                msg = f"Invalid parameter expression {segment!r} in mount prefix {prefix!r}"
+                raise ValueError(msg)
+    return cleaned
 
 
 def _resolve_asgi_batch_timeout() -> float | None:

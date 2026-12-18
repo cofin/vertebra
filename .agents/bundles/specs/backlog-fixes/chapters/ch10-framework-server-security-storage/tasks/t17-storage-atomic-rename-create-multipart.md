@@ -6,7 +6,7 @@ title: "Verify and harden rename_if_not_exists and create-only multipart behavio
 description: "Verify and harden existing LocalCreateOnlyUpload, MemoryCreateOnlyUpload (PutMode::Create), and rename_with_options conditional contracts across supported object_store backends and record exact provider parity for ch12."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: storage-engine-rs
     resource: "repo:src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine"
@@ -42,6 +42,8 @@ tags:
   - rust
   - multipart
   - issue-526
+completed_at: 2026-12-17T01:03:29Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -94,4 +96,13 @@ Scope boundaries:
 
 ## Notes & Discoveries
 
-- Note for `ch12` (`#529`): Sync `.agents/bundles/knowledge/domains/storage/object-storage-limitations.md` lines 75–76 and 84 with the verified `object_store 0.13.2` provider matrix for `rename_if_not_exists` and create-only multipart completion (`LocalCreateOnlyUpload` / `MemoryCreateOnlyUpload` with `PutMode::Create`).
+- Note for `ch12` (`#529`): Sync `.agents/bundles/knowledge/domains/storage/object-storage-limitations.md` lines 75–76 and 84 with the verified `object_store 0.13.2` provider matrix:
+  - `rename_with_options(from, to, if_not_exists, atomic_only)`:
+    - `file://` (`LocalFileSystem::rename_opts` via `std::fs::hard_link` + `delete`), `memory://` (`InMemory::rename_opts` via `copy_opts(Create)` + `delete`), and `oci://` (`OciObjectStore::rename_opts` via `renameObject` with `newObjIfNoneMatchETag: "*"`) report `supports_atomic_rename == true` and map `AlreadyExists` / `Precondition` to `StorageError::AlreadyExists` (`FileExistsError`), preserving both source and destination.
+    - `s3://` (`S3CopyIfNotExists::Multipart`), `r2://` (`cf-copy-destination-if-none-match: *`), `gs://` (`x-goog-if-generation-match: 0`), `az://` (`If-None-Match: *`), and `http://` (`Overwrite: F`) report `supports_atomic_rename == false`, reject `atomic_only=true` with `StorageError::InvalidInput` (`ValueError`), and on `atomic_only=false` surface `AlreadyExists` / `Precondition` (mapped to `StorageError::AlreadyExists`) prior to `delete(from)`, leaving source and destination intact.
+    - Same-key overwrite (`from_path == to_path`, `if_not_exists=false`) now verifies source existence via `head(&from_path)` and returns early instead of calling `copy + delete` (preventing self-deletion on `InMemory` and remote backends).
+  - `create_multipart(..., if_not_exists=true)` / `if_none_match="*"`:
+    - `file://` (`LocalCreateOnlyUpload`) writes `{dest}#{pid}{seq:012}` via `create_new`, publishes atomically with `std::fs::hard_link`, and removes staging on `AlreadyExists`, `abort()`, and `Drop`.
+    - `memory://` (`MemoryCreateOnlyUpload`) buffers parts and commits atomically via `PutOptions { mode: PutMode::Create, .. }`.
+    - Remote backends (`s3`, `r2`, `gs`, `az`, `oci`, `http`) retain the upfront `exists()` fail-closed check plus clean `abort()` because `object_store 0.13.2` `PutMultipartOptions` carries only `tags`, `attributes`, and `extensions` (no `PutMode`).
+- Caveat: Full-repo `make lint` (`_lint-fix`) was not run globally to avoid mutating files owned by concurrent `ch10` tasks; scoped `cargo fmt --all -- --check`, `cargo clippy -p vertebra-storage --all-targets -- -D warnings`, `ruff check`, `ruff format --check`, `mypy`, `cargo test -p vertebra-storage`, and `pytest src/py/tests/unit/storage/test_storage_bulk_checksums_and_backends.py` all ran and passed after the final edit.

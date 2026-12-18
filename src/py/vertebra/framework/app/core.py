@@ -3,7 +3,9 @@
 import contextlib
 import inspect
 import logging
+import re
 import threading
+import weakref
 from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -37,14 +39,21 @@ from vertebra.framework.routing.router import (
     Controller,
     DependencyInput,
     ParametersInput,
+    PathParamConverter,
     ResponsesInput,
     Route,
     Router,
     TypeEncodersInput,
+    _bind_route_path_converters,
     _merge_layer_auth_opt,
 )
 from vertebra.framework.security.websocket import WebSocketSecurityConfig
-from vertebra.framework.stores import MemoryStore
+from vertebra.framework.stores import (
+    MemoryStore,
+    acquire_shared_stores,
+    release_app_shared_stores,
+    release_shared_stores,
+)
 from vertebra.typing import LifecycleHook
 from vertebra.utils.module_loader import import_module
 
@@ -156,6 +165,7 @@ class Vertebra:
         "_response_cache_config",
         "_route_di_registries",
         "_route_layers",
+        "_router",
         "_routers",
         "_routes",
         "_routes_by_name",
@@ -274,6 +284,7 @@ class Vertebra:
             else CrossOriginIsolationPolicy(mode=app_config.cross_origin_isolation)
         )
         self._welcome_route_active: bool = False
+        self._router: Router = Router("")
         self._routers: list[Router] = []
         self._controllers: list[type[Controller] | Controller] = []
         self._routes: list[Route] = []
@@ -372,6 +383,10 @@ class Vertebra:
             if not has_openapi_plugin:
                 self.enable_docs(app_config.openapi_config)
 
+        acquire_shared_stores(id(self), self._stores.values())
+        finalizer = weakref.finalize(self, release_app_shared_stores, id(self))
+        finalizer.atexit = False
+
     @property
     def cross_origin_isolation(self) -> CrossOriginIsolationPolicy:
         """Cross-origin isolation policy for the frontend serving boundary."""
@@ -396,6 +411,11 @@ class Vertebra:
     def routers(self) -> tuple[Router, ...]:
         """Registered routers in registration order."""
         return tuple(self._routers)
+
+    @property
+    def path_converters(self) -> dict[str, PathParamConverter]:
+        """Shallow copy of custom path parameter converters registered on this application."""
+        return self._router.path_converters
 
     @property
     def controllers(self) -> tuple[type[Controller] | Controller, ...]:
@@ -676,14 +696,36 @@ class Vertebra:
         self._procedure_router._di_registry = new_registry
         return new_registry
 
+    def register_param_type(
+        self,
+        name: str | PathParamConverter,
+        parser: Callable[[str], Any] | None = None,
+        *,
+        regex: str | re.Pattern[str] | None = None,
+        formatter: Callable[[Any], str] | None = None,
+        openapi_schema: Mapping[str, Any] | None = None,
+        on_error: Literal["not_found", "validation_error"] = "not_found",
+    ) -> PathParamConverter:
+        """Register a custom path parameter converter on the application's router registry."""
+        return self._router.register_param_type(
+            name,
+            parser,
+            regex=regex,
+            formatter=formatter,
+            openapi_schema=openapi_schema,
+            on_error=on_error,
+        )
+
     def add_route(self, route: Route) -> None:
         """Append a single Route definition, bind its DI registry, index its handler, and notify plugins.
 
         Raises:
+            ValueError: If a path segment references an unregistered custom parameter converter.
             RouteNameCollisionError: If the route name is already registered.
             ImproperConfigurationError: If the HTTP method and path, or the WebSocket path, is already registered.
         """
-        routing.add_route(self, route)
+        bound_route = _bind_route_path_converters(route, converters=self._router._path_converters)
+        routing.add_route(self, bound_route)
 
     def register(self, target: Any) -> Any:
         """Register a Router, Controller, ProcedureRouter, Procedure, Route, plugin, or decorated callable."""
@@ -1268,6 +1310,7 @@ class Vertebra:
 
     async def startup(self) -> None:
         """Reopen app-scoped DI after a previous shutdown, initialize database pools, and run startup hooks."""
+        acquire_shared_stores(id(self), self._stores.values())
         if self._dependency_context is not None:
             self._dependency_context.reopen()
         for db in self._databases:
@@ -1290,7 +1333,7 @@ class Vertebra:
                     res = close_pool_fn()
                     if inspect.isawaitable(res):
                         await res
-            for store in self._stores.values():
+            for store in release_shared_stores(id(self), self._stores.values()):
                 close_store_fn = getattr(store, "aclose", None) or getattr(store, "close", None)
                 if callable(close_store_fn):
                     res = close_store_fn()

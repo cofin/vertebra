@@ -11,6 +11,7 @@ import tempfile
 import threading
 import weakref
 from collections.abc import AsyncIterator, Generator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
@@ -1832,3 +1833,109 @@ def test_sqlspec_object_store_backend_preserves_special_local_path_characters(
         assert (root / "item.bin").read_bytes() == b"hello"
     finally:
         backend.close()
+
+
+@pytest.mark.parametrize("backend", ["memory", "file"])
+def test_conditional_rename_and_concurrent_create_only_open_writer(
+    backend: str,
+    tmp_path: Path,
+) -> None:
+    """Verify rename(overwrite=False) conflict preservation and single-winner create-only open_writer."""
+    store = SyncObjectStore("memory://") if backend == "memory" else SyncObjectStore(LocalConfig(root=tmp_path))
+    assert store.supports_atomic_rename is True
+
+    store.put("rename/src.bin", b"source-payload")
+    store.put("rename/dst.bin", b"existing-payload")
+    with pytest.raises(FileExistsError):
+        store.rename("rename/src.bin", "rename/dst.bin", overwrite=False, atomic_only=True)
+    assert store.get("rename/src.bin") == b"source-payload"
+    assert store.get("rename/dst.bin") == b"existing-payload"
+
+    with pytest.raises(FileExistsError):
+        store.rename("rename/src.bin", "rename/src.bin", overwrite=False, atomic_only=True)
+    assert store.get("rename/src.bin") == b"source-payload"
+
+    store.rename("rename/src.bin", "rename/src.bin", overwrite=True, atomic_only=True)
+    assert store.get("rename/src.bin") == b"source-payload"
+
+    worker_count = 4
+    barrier = threading.Barrier(worker_count)
+
+    def run_writer(idx: int) -> tuple[int, Exception | None]:
+        writer = store.open_writer("race/writer.bin", part_size=4, if_not_exists=True)
+        try:
+            with writer:
+                writer.write(f"w{idx}-part1-".encode())
+                barrier.wait(timeout=10.0)
+                writer.write(f"w{idx}-part2".encode())
+        except FileExistsError as exc:
+            return (idx, exc)
+        return (idx, None)
+
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        outcomes = list(pool.map(run_writer, range(worker_count)))
+
+    winners = [idx for idx, exc in outcomes if exc is None]
+    losers = [exc for _idx, exc in outcomes if exc is not None]
+    assert len(winners) == 1
+    assert len(losers) == worker_count - 1
+    assert all(type(exc) is FileExistsError for exc in losers)
+    winner_idx = winners[0]
+    assert store.get("race/writer.bin") == f"w{winner_idx}-part1-w{winner_idx}-part2".encode()
+    if backend == "file":
+        assert [p.name for p in (tmp_path / "race").iterdir()] == ["writer.bin"]
+
+
+@pytest.mark.parametrize(
+    ("url", "options"),
+    [
+        (
+            "s3://bkt",
+            {
+                "region": "us-east-1",
+                "access_key_id": "test-token-placeholder",
+                "secret_access_key": "test-token-placeholder",
+                "endpoint": "http://127.0.0.1:9",
+                "allow_http": "true",
+            },
+        ),
+        (
+            "r2://acct/bkt",
+            {
+                "access_key_id": "test-token-placeholder",
+                "secret_access_key": "test-token-placeholder",
+                "endpoint": "http://127.0.0.1:9",
+                "allow_http": "true",
+            },
+        ),
+        (
+            "gs://bkt",
+            {
+                "access_token": "test-token-placeholder",
+                "endpoint": "http://127.0.0.1:9",
+                "allow_http": "true",
+            },
+        ),
+        (
+            "az://cnt",
+            {
+                "account": "acct",
+                "sas_token": "sv=2022-11-02&ss=b&srt=sco&sp=rwdlac&se=2099-01-01T00:00:00Z&st=2020-01-01T00:00:00Z&spr=https,http&sig=test-token-placeholder",
+                "endpoint": "http://127.0.0.1:9/acct",
+                "allow_http": "true",
+            },
+        ),
+        ("http://127.0.0.1:9", {"allow_http": "true"}),
+    ],
+)
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_non_atomic_schemes_reject_atomic_only_rename(
+    url: str,
+    options: dict[str, str],
+    overwrite: bool,
+) -> None:
+    """Verify non-atomic storage schemes report supports_atomic_rename=False and reject atomic_only=True."""
+    store = SyncObjectStore(url, options=options)
+    assert store.supports_atomic_rename is False
+    with pytest.raises(ValueError, match="atomic rename is not supported"):
+        store.rename("a.txt", "b.txt", overwrite=overwrite, atomic_only=True)

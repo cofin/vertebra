@@ -35,6 +35,7 @@ class QueuePlugin(InitPlugin):
     """
 
     __slots__ = (
+        "_attached",
         "_auto_register_tasks",
         "_bound_registry",
         "_default_service_token",
@@ -79,6 +80,7 @@ class QueuePlugin(InitPlugin):
         self._run_app_lifespan = run_app_lifespan
         self._state_key = state_key
         self._dependency_key = dependency_key
+        self._attached = False
         self._bound_registry: DIRegistry | None = None
         self._running_service: QueueService | None = None
         self._default_service_token: contextvars.Token[QueueService | None] | None = None
@@ -141,7 +143,14 @@ class QueuePlugin(InitPlugin):
         return self._running_service if self._running_service is not None else self._service
 
     def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
-        """Attach the queue service to app state, dependencies, DI runtime binding, and lifecycle hooks."""
+        """Attach the queue service to app state, dependencies, DI runtime binding, and lifecycle hooks.
+
+        Raises:
+            ImproperConfigurationError: If this plugin instance is already attached to another application.
+        """
+        if self._attached and app_config.state.get("queue_plugin") is not self:
+            msg = "QueuePlugin instance is already bound to another application; create one plugin per application"
+            raise ImproperConfigurationError(msg)
         if self._auto_register_tasks:
             self._sync_global_registry()
         service = self._service
@@ -155,9 +164,13 @@ class QueuePlugin(InitPlugin):
             self._dependency_key,
             Provider.value(service, key=self._dependency_key, scope="app"),
         )
-        app_config.on_app_ready.append(self._bind_app_di)
-        app_config.on_startup.append(self._on_startup)
-        app_config.on_shutdown.append(self._on_shutdown)
+        if self._bind_app_di not in app_config.on_app_ready:
+            app_config.on_app_ready.append(self._bind_app_di)
+        if self._on_startup not in app_config.on_startup:
+            app_config.on_startup.append(self._on_startup)
+        if self._on_shutdown not in app_config.on_shutdown:
+            app_config.on_shutdown.append(self._on_shutdown)
+        self._attached = True
         return app_config
 
     def _sync_global_registry(self) -> None:

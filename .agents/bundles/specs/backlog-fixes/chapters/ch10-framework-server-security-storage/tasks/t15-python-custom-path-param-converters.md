@@ -6,7 +6,7 @@ title: "Register custom path parameter converters on Router/Vertebra, dispatch, 
 description: "Add a converter registration API on Router and Vertebra mapping custom path parameter type names to regex/validation, Python parsers, and OpenAPI schemas."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -40,7 +40,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: py-router
     resource: "repo:src/py/vertebra/framework/routing/router.py::_compile_path_template"
@@ -56,6 +56,8 @@ tags:
   - framework
   - openapi
   - issue-523
+completed_at: 2026-12-17T01:07:07Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -80,13 +82,13 @@ Scope boundaries:
 1. **`PathParamConverter` & registration API (`src/py/vertebra/framework/routing/router.py`, `src/py/vertebra/framework/app/core.py`)**:
    - Define `PathParamConverter(msgspec.Struct, frozen=True, kw_only=True)` with `name: str`, `parser: Callable[[str], Any]`, `regex: str | re.Pattern[str] | None = None`, `formatter: Callable[[Any], str] | None = None`, `openapi_schema: Mapping[str, Any] | None = None`, and `on_error: Literal["not_found", "validation_error"] = "not_found"`.
    - Expose `register_path_converter(...)`, `Router.register_param_type(...)`, and `Vertebra.register_param_type(...)` (in `src/py/vertebra/framework/app/core.py`, forwarding to the app's router registry), normalizing names to lowercase and validating regex patterns eagerly.
-   - Defer unknown-converter validation past decorator construction: `Route.__post_init__` (`router.py:264`) and mount prefix parsing (`openapi.py:1068`) call `_compile_path_template` accepting any syntactically valid converter identifier (`[a-zA-Z0-9_-]+`, rejecting malformed syntax like `{id:}` or `{id:bad type}` eagerly) so `@get("/items/{id:ulid}")` succeeds before `router.register_param_type("ulid", ...)` / `app.register_param_type("ulid", ...)` runs. Validate every custom converter name against the merged global + router/app converter registry during `Router.add_route` / `Router.register` / extractor compilation (`_compile_path_extractor`), raising `ValueError("unsupported param type: <name>")` when unregistered.
+   - Defer unknown-converter validation past decorator construction: `Route.__post_init__` (`src/py/vertebra/framework/routing/router.py:264`) and mount prefix parsing (`src/py/vertebra/framework/openapi.py:1068`) call `_compile_path_template` accepting any syntactically valid converter identifier (`[a-zA-Z0-9_-]+`, rejecting malformed syntax like `{id:}` or `{id:bad type}` eagerly) so `@get("/items/{id:ulid}")` succeeds before `router.register_param_type("ulid", ...)` / `app.register_param_type("ulid", ...)` runs. Validate every custom converter name against the merged global + router/app converter registry during `Router.add_route` / `Router.register` / extractor compilation (`_compile_path_extractor`), raising `ValueError("unsupported param type: <name>")` when unregistered.
    - Update `_compile_path_template`, `_extract_params_from_segments`, `_param_converter`, `_compile_path_extractor`, and `Route.reverse` (`_format_param`) to resolve both built-in types and registered custom converters (with route-bound or registry-bound converters so custom regex mismatch or `ValueError` raises `NotFoundException` (`404`) or `ValidationException` (`422`) per converter/policy).
 2. **`src/py/vertebra/server/routing/paths.py` & `src/py/vertebra/server/routing/compiled.py`**:
    - Update `_SEGMENT_PARAM_RE` and `_INLINE_PARAM_RE` in `src/py/vertebra/server/routing/paths.py:32-33` to accept `[a-zA-Z0-9_-]+` (matching `ch10:t14`'s Rust converter identifier syntax).
    - Update `coerce_path_param(raw: str, converter: str, *, converters: Mapping[str, PathParamConverter] | None = None) -> Any` in `compiled.py` to invoke custom converters when registered.
 3. **`src/py/vertebra/framework/openapi.py`**:
-   - Update `_PATH_PARAM_TYPES` fallback sites (`openapi.py:771`, `1582`, `2005`) and OpenAPI parameter schema generation to resolve registered custom converters and emit their `schema` (`type`, `pattern`, `format`, or explicit `openapi_schema` copy) when `seg.param_type` matches a registered custom converter.
+   - Update `_PATH_PARAM_TYPES` fallback sites (`src/py/vertebra/framework/openapi.py:771`, `1582`, `2005`) and OpenAPI parameter schema generation to resolve registered custom converters and emit their `schema` (`type`, `pattern`, `format`, or explicit `openapi_schema` copy) when `seg.param_type` matches a registered custom converter.
 
 ## Edge Cases & Error Semantics
 

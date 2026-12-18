@@ -770,12 +770,13 @@ class Worker:
                     if raw_items:
                         submit_batch_raw(raw_items)
                         raw_items.clear()
+                    status_box = [_direct_submit_status(raw, status)]
                     direct_complete = (
                         functools.partial(
-                            _notify_direct_submit,
+                            _notify_direct_submit_from_box,
                             effective_ctx,
                             req,
-                            _direct_submit_status(raw, status),
+                            status_box,
                         )
                         if effective_ctx.before_send
                         else None
@@ -789,6 +790,9 @@ class Worker:
                         type_encoders=effective_ctx.type_encoders,
                         scheduler=loop_pool,
                         on_complete=direct_complete,
+                        before_send_ctx=effective_ctx if effective_ctx.before_send else None,
+                        request=req if effective_ctx.before_send else None,
+                        on_status=functools.partial(_set_status_box, status_box),
                     )
                 else:
                     body = content_type.encode_body(raw, effective_ctx.type_encoders)
@@ -970,7 +974,8 @@ class Worker:
     def _handle_zpage_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
         """Render a diagnostic z-page request without blocking background or remote event loops."""
         req_id = req.request_id
-        path = req.path.split("?", 1)[0]
+        path, _, embedded_query = req.path.partition("?")
+        query = req.query or embedded_query
         try:
             if path in ("/taskz", "/debug/zpages/tasks"):
                 running_loop = ZPagesRegistry._running_loop_or_none()
@@ -992,7 +997,7 @@ class Worker:
                 payload = self._zpages.get_tasks_payload()
                 submit_response_raw(req_id, 200, encode_json_bytes(payload), _JSON_CONTENT_TYPE_COMPACT)
                 return
-            status, body = self._zpages.handle_zpage(path)
+            status, body = self._zpages.handle_zpage(path, query=query)
             submit_response_raw(req_id, status, body, _JSON_CONTENT_TYPE_COMPACT)
         except Exception:
             logger.exception("Failed to render z-page for path %r", path)
@@ -1060,3 +1065,17 @@ def run_worker(
         loop_pool_name=loop_pool_name,
     )
     worker.run()
+
+
+def _set_status_box(box: list[int], status_code: int) -> None:
+    """Update a mutable single-item status box for deferred direct-submit completion."""
+    box[0] = status_code
+
+
+def _notify_direct_submit_from_box(
+    ctx: ExceptionDispatchContext,
+    request: _NativeRequest,
+    status_box: list[int],
+) -> None:
+    """Invoke ``_notify_direct_submit`` using the final observed status stored in ``status_box``."""
+    _notify_direct_submit(ctx, request, status_box[0])

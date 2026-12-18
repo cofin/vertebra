@@ -6,7 +6,7 @@ title: "Add configurable request_timeout_seconds and connect_timeout_seconds on 
 description: "Expose request_timeout_seconds and connect_timeout_seconds on Rust BackendConfig/build_http_client_options and Python remote storage configs while preserving 300s and 10s defaults."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: storage-config-rs
     resource: "repo:src/rs/vertebra-storage/src/store/config.rs::build_http_client_options"
@@ -46,6 +46,8 @@ tags:
   - python
   - timeouts
   - issue-525
+completed_at: 2026-12-17T00:56:37Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -107,3 +109,6 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Note for `ch12` (`#529`): Update `.agents/bundles/knowledge/domains/storage/object-storage-limitations.md` line 77 (`Pooled storage HTTP clients apply a 300 s total request timeout`) once this task lands.
+- `build_retry_config` in `src/rs/vertebra-storage/src/store/config.rs` caps `object_store::RetryConfig::retry_timeout` at `0.8 * request_timeout` when `request_timeout_seconds` is explicitly configured so timed-out idempotent requests fail promptly instead of retrying for up to 180s.
+- Caveat: `OciObjectStore` (`src/rs/vertebra-storage/src/oci.rs`) and `GcsComposeContext` (`src/rs/vertebra-storage/src/store/gcs_compose.rs`) use process-wide static `LazyLock<reqwest::Client>` pools with fixed `300s`/`10s` timeouts and were left untouched (outside `ch10:t16` owned files). Timeout options on `oci://` and `gs://` URLs are still validated eagerly in `ObjectStoreEngine::from_url`, and `gs://` applies custom timeouts to all `object_store` operations.
+- Caveat: `src/rs/vertebra-storage/src/store/mod.rs` was left untouched (outside `ch10:t16` owned files); `HttpTimeoutConfig` is `pub` in `store/config.rs` and external callers constructing `BackendConfig` variants directly use `timeouts: Default::default()`.

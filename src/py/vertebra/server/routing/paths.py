@@ -2,10 +2,10 @@
 
 import math
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Final, Literal
 from uuid import UUID
 
 import msgspec
@@ -14,13 +14,17 @@ __all__ = (
     "PARAM_CONVERTERS",
     "BaseRouteCompiler",
     "ExtractedRoute",
+    "PathParamConverter",
     "RouterTable",
     "convert_path_params",
+    "get_path_converter",
     "make_handler_id",
     "normalize_path",
     "normalize_path_for_matchit",
     "parse_path_param",
     "parse_timedelta",
+    "register_path_converter",
+    "unregister_path_converter",
 )
 
 _FNV_OFFSET = 0xCBF29CE484222325
@@ -29,10 +33,146 @@ _MASK_64 = 0xFFFFFFFFFFFFFFFF
 _ISO_DURATION_RE = re.compile(
     r"^P(?:(?P<days>\d+)D)?(?:T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+(?:\.\d+)?)S)?)?$"
 )
-_SEGMENT_PARAM_RE = re.compile(r"^\{(\*?)([a-zA-Z_][a-zA-Z0-9_]*)(?::([a-zA-Z0-9_]+))?\}$")
-_INLINE_PARAM_RE = re.compile(r"\{(\*?)([a-zA-Z_][a-zA-Z0-9_]*)(?::([a-zA-Z0-9_]+))?\}")
+_SEGMENT_PARAM_RE = re.compile(r"^\{(\*?)([a-zA-Z_][a-zA-Z0-9_]*)(?::([a-zA-Z0-9_-]+))?\}$")
+_INLINE_PARAM_RE = re.compile(r"\{(\*?)([a-zA-Z_][a-zA-Z0-9_]*)(?::([a-zA-Z0-9_-]+))?\}")
 _GENERIC_PARAM_TYPES: frozenset[str] = frozenset({"str", "string", "slug"})
 _NONNEG_FLOAT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
+_PARAM_TYPE_RE: Final[re.Pattern[str]] = re.compile(r"^[a-zA-Z0-9_-]+$")
+
+
+class PathParamConverter(msgspec.Struct, frozen=True, kw_only=True):
+    """Custom path parameter converter with optional regex validation, formatter, and OpenAPI schema."""
+
+    name: str
+    """Normalized lowercase converter identifier referenced in path templates."""
+    parser: Callable[[str], Any]
+    """Callable converting a raw path segment string into the target Python value."""
+    regex: str | re.Pattern[str] | None = None
+    """Optional regular expression validated via ``fullmatch`` before invoking ``parser``."""
+    formatter: Callable[[Any], str] | None = None
+    """Optional reverse-URL formatter converting a Python parameter value back into a URL segment."""
+    openapi_schema: Mapping[str, Any] | None = None
+    """Optional OpenAPI schema override describing the path parameter."""
+    on_error: Literal["not_found", "validation_error"] = "not_found"
+    """HTTP error policy applied when regex matching or ``parser`` raises ``ValueError``."""
+
+    def __post_init__(self) -> None:
+        """Normalize the converter name, validate callables and policy, and compile regex eagerly."""
+        norm_name = self.name.strip().lower()
+        if not norm_name or _PARAM_TYPE_RE.fullmatch(norm_name) is None:
+            msg = f"invalid path converter name: {self.name!r}"
+            raise ValueError(msg)
+        if norm_name != self.name:
+            msgspec.structs.force_setattr(self, "name", norm_name)
+        raw_parser: Any = self.parser
+        if not callable(raw_parser):
+            msg = f"path converter {norm_name!r} parser must be callable"
+            raise TypeError(msg)
+        raw_formatter: Any = self.formatter
+        if raw_formatter is not None and not callable(raw_formatter):
+            msg = f"path converter {norm_name!r} formatter must be callable"
+            raise TypeError(msg)
+        if self.on_error not in {"not_found", "validation_error"}:
+            msg = f"invalid on_error policy {self.on_error!r}; expected 'not_found' or 'validation_error'"
+            raise ValueError(msg)
+        raw_regex: Any = self.regex
+        if isinstance(raw_regex, str):
+            msgspec.structs.force_setattr(self, "regex", re.compile(raw_regex))
+        elif raw_regex is not None and not isinstance(raw_regex, re.Pattern):
+            msg = f"path converter {norm_name!r} regex must be str, re.Pattern, or None"
+            raise TypeError(msg)
+        raw_schema: Any = self.openapi_schema
+        if isinstance(raw_schema, Mapping):
+            msgspec.structs.force_setattr(self, "openapi_schema", dict(raw_schema))
+        elif raw_schema is not None:
+            msg = f"path converter {norm_name!r} openapi_schema must be a Mapping or None"
+            raise TypeError(msg)
+
+    def to_openapi_schema(self) -> dict[str, Any] | None:
+        """Build a fresh OpenAPI parameter schema dictionary for this converter, if customized."""
+        raw_regex: Any = self.regex
+        pattern_str: str | None = raw_regex.pattern if isinstance(raw_regex, re.Pattern) else raw_regex
+        if self.openapi_schema is not None:
+            schema = dict(self.openapi_schema)
+            if pattern_str is not None and "pattern" not in schema and schema.get("type") in (None, "string"):
+                schema["pattern"] = pattern_str
+            return schema
+        if pattern_str is not None:
+            return {"type": "string", "pattern": pattern_str}
+        return None
+
+
+_GLOBAL_PATH_CONVERTERS: dict[str, PathParamConverter] = {}
+
+
+def _coerce_path_converter(
+    name: str | PathParamConverter,
+    parser: Callable[[str], Any] | None = None,
+    *,
+    regex: str | re.Pattern[str] | None = None,
+    formatter: Callable[[Any], str] | None = None,
+    openapi_schema: Mapping[str, Any] | None = None,
+    on_error: Literal["not_found", "validation_error"] = "not_found",
+) -> PathParamConverter:
+    """Normalize converter registration arguments into a validated ``PathParamConverter``."""
+    raw_name: Any = name
+    if isinstance(raw_name, PathParamConverter):
+        if (
+            parser is not None
+            or regex is not None
+            or formatter is not None
+            or openapi_schema is not None
+            or on_error != "not_found"
+        ):
+            msg = "Cannot pass extra converter options when supplying a PathParamConverter instance"
+            raise ValueError(msg)
+        return raw_name
+    if not isinstance(raw_name, str):
+        msg = f"converter name must be str or PathParamConverter, got {type(raw_name).__name__}"
+        raise TypeError(msg)
+    if parser is None:
+        msg = "parser is required when registering a path parameter converter by name"
+        raise ValueError(msg)
+    return PathParamConverter(
+        name=raw_name,
+        parser=parser,
+        regex=regex,
+        formatter=formatter,
+        openapi_schema=openapi_schema,
+        on_error=on_error,
+    )
+
+
+def register_path_converter(
+    name: str | PathParamConverter,
+    parser: Callable[[str], Any] | None = None,
+    *,
+    regex: str | re.Pattern[str] | None = None,
+    formatter: Callable[[Any], str] | None = None,
+    openapi_schema: Mapping[str, Any] | None = None,
+    on_error: Literal["not_found", "validation_error"] = "not_found",
+) -> PathParamConverter:
+    """Register a global custom path parameter converter available to all routers and apps."""
+    converter = _coerce_path_converter(
+        name,
+        parser,
+        regex=regex,
+        formatter=formatter,
+        openapi_schema=openapi_schema,
+        on_error=on_error,
+    )
+    _GLOBAL_PATH_CONVERTERS[converter.name] = converter
+    return converter
+
+
+def unregister_path_converter(name: str) -> PathParamConverter | None:
+    """Remove a globally registered custom path parameter converter by name, if present."""
+    return _GLOBAL_PATH_CONVERTERS.pop(name.strip().lower(), None)
+
+
+def get_path_converter(name: str) -> PathParamConverter | None:
+    """Return a globally registered custom path parameter converter by name, or ``None``."""
+    return _GLOBAL_PATH_CONVERTERS.get(name.strip().lower())
 
 
 def parse_timedelta(raw: str) -> timedelta:

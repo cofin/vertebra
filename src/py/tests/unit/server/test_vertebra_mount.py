@@ -1092,3 +1092,85 @@ async def test_top_level_protocol_mount_without_middleware_runs_root_before_send
     assert len(submitted) == 1
     assert (submitted[0].status, bytes(submitted[0].body)) == (200, b"ok")
     assert _header(submitted[0], "x-root-before-send") == "yes"
+
+
+@pytest.mark.parametrize(
+    ("first_prefix", "second_prefix"),
+    [
+        pytest.param("/api", "/api/", id="trailing-slash"),
+        pytest.param("/api", "api", id="missing-leading-slash"),
+        pytest.param("/api//v1/", "api/v1", id="repeated-slashes"),
+    ],
+)
+def test_mount_subapp_rejects_duplicate_normalized_prefixes(first_prefix: str, second_prefix: str) -> None:
+    """Equivalent non-root mount prefixes normalize identically and reject duplicate registrations."""
+    root = Vertebra()
+    root.mount(first_prefix, Vertebra())
+    with pytest.raises(ValueError, match="Duplicate mount prefix"):
+        root.mount(second_prefix, Vertebra())
+
+
+@pytest.mark.parametrize(
+    ("bad_prefix", "protocol", "match"),
+    [
+        pytest.param("/api?x=1", "auto", "Query strings and fragments", id="query-prefix"),
+        pytest.param("/api#top", "auto", "Query strings and fragments", id="fragment-prefix"),
+        pytest.param("/api\n", "auto", "Control characters", id="control-prefix"),
+        pytest.param("/api", "grpc", "Invalid mount protocol", id="invalid-protocol"),
+    ],
+)
+def test_mount_subapp_rejects_malformed_prefixes_and_protocols(
+    bad_prefix: str,
+    protocol: str,
+    match: str,
+) -> None:
+    """mount_subapp validates prefix syntax and mount protocol eagerly."""
+    root = Vertebra()
+    with pytest.raises(ValueError, match=match):
+        root.mount(bad_prefix, Vertebra(), protocol=protocol)
+
+
+def test_dynamic_plugin_init_and_receive_route_ordering_across_mounted_apps() -> None:
+    """on_app_init runs in registration order for appended/inserted children and receive_route replays mounted routes."""
+    init_order: list[str] = []
+    received_paths: list[str] = []
+
+    class _ChildPlugin:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def on_app_init(self, app_config: Any) -> Any:
+            init_order.append(self.label)
+            return app_config
+
+    class _ParentPlugin:
+        def on_app_init(self, app_config: Any) -> Any:
+            init_order.append("parent")
+            app_config.plugins.insert(1, _ChildPlugin("inserted-child"))
+            app_config.plugins.append(_ChildPlugin("appended-child"))
+            return app_config
+
+    class _TrailingPlugin:
+        def on_app_init(self, app_config: Any) -> Any:
+            init_order.append("trailing")
+            return app_config
+
+    class _RouteCollectorPlugin:
+        def receive_route(self, route: Any) -> None:
+            received_paths.append(route.path)
+
+    @get("/root-item")
+    def root_item() -> dict[str, bool]:
+        return {"root": True}
+
+    @get("/sub-item")
+    def sub_item() -> dict[str, bool]:
+        return {"sub": True}
+
+    sub = Vertebra(route_handlers=[sub_item])
+    root = Vertebra(route_handlers=[root_item], plugins=[_ParentPlugin(), _TrailingPlugin()])
+    root.mount("/sub", sub)
+    root.register(_RouteCollectorPlugin())
+
+    assert init_order == ["parent", "inserted-child", "trailing", "appended-child"]
+    assert received_paths == ["/root-item", "/sub-item"]

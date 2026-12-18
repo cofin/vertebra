@@ -739,3 +739,42 @@ def test_worker_runs_mounted_app_cors_in_python(monkeypatch: pytest.MonkeyPatch,
     headers = {key.decode("latin-1").lower(): value.decode("latin-1") for key, value in response.headers}
     assert response.status == 200
     assert headers.get("access-control-allow-origin") == "https://example.com"
+
+
+@pytest.mark.parametrize(
+    ("raw_spec", "expected_prefix", "expected_target", "expected_protocol"),
+    [
+        pytest.param("/=pkg.mod:app", "", "pkg.mod:app", "auto", id="root-slash"),
+        pytest.param("///=pkg.mod:app@asgi", "", "pkg.mod:app", "asgi", id="root-multi-slash"),
+        pytest.param("api///v1/=pkg.mod:create()@WSGI", "/api/v1", "pkg.mod:create()", "wsgi", id="normalized-subpath"),
+    ],
+)
+def test_parse_mount_spec_normalizes_prefixes_and_protocols(
+    raw_spec: str,
+    expected_prefix: str,
+    expected_target: str,
+    expected_protocol: str,
+) -> None:
+    """Verify parse_mount_spec normalizes root/subpath prefixes and protocol case consistently."""
+    spec = parse_mount_spec(raw_spec)
+    assert spec.prefix == expected_prefix
+    assert spec.target == expected_target
+    assert spec.protocol == expected_protocol
+
+
+@pytest.mark.parametrize(
+    ("raw_spec", "match"),
+    [
+        pytest.param("/api?foo=1=pkg.mod:app", "Query strings and fragments", id="query-in-prefix"),
+        pytest.param("/api#frag=pkg.mod:app", "Query strings and fragments", id="fragment-in-prefix"),
+        pytest.param("/api\x00v1=pkg.mod:app", "Control characters", id="control-char-prefix"),
+        pytest.param("/api=pkg.mod:create(1)", "does not accept arguments", id="factory-with-args"),
+        pytest.param("/api=pkg.mod:create(", "malformed parentheses", id="factory-unclosed-paren"),
+        pytest.param("/api=pkg.mod:app@grpc", "Invalid mount protocol", id="invalid-protocol"),
+        pytest.param("/api=pkg.mod:app@", "Invalid mount protocol", id="empty-protocol"),
+    ],
+)
+def test_parse_mount_spec_rejects_invalid_prefixes_factories_and_protocols(raw_spec: str, match: str) -> None:
+    """Verify parse_mount_spec rejects control chars, query/fragment prefixes, factory args, and invalid protocols."""
+    with pytest.raises(ValueError, match=match):
+        parse_mount_spec(raw_spec)

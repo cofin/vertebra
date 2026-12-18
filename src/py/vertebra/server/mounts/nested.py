@@ -1,5 +1,6 @@
 """Runner that serves a ``Vertebra`` app mounted under another app inside the worker."""
 
+import asyncio
 import functools
 import logging
 from collections.abc import Callable, Sequence
@@ -14,14 +15,19 @@ from vertebra.server.discovery import find_document
 from vertebra.server.dispatch.batch import (
     _WORKER_MW_BG_TASKS,
     _WORKER_MW_SPECIAL,
+    _close_abandoned_stream,
     _compile_worker_middleware_pipeline,
     _discovery_response,
+    _finalize_abandoned_stream_hooks,
+    _is_stream_sentinel_continuation,
+    _record_stream_hook_context,
     _run_worker_middleware_request,
     split_mount_prefix_as_sent,
 )
 from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
     apply_before_send_async,
+    apply_direct_before_send_async,
     handle_exception_async,
 )
 from vertebra.server.dispatch.handlers import _coerce_middleware_response, compile_handler_table
@@ -184,19 +190,60 @@ class MountedAppRunner:
         root_path = request.state.get("root_path", "") + concrete
         if root_path:
             nested.state["root_path"] = root_path
+        special_slot = _WORKER_MW_SPECIAL.get()
+        slot_start = len(special_slot) if special_slot is not None else 0
         try:
             response = await self._pipeline(nested)
+        except asyncio.CancelledError:
+            if special_slot is not None and len(special_slot) > slot_start:
+                abandoned = special_slot[slot_start:]
+                del special_slot[slot_start:]
+                for abandoned_sentinel, special_raw, _status in abandoned:
+                    await _close_abandoned_stream(special_raw)
+                    await _finalize_abandoned_stream_hooks(abandoned_sentinel, 499)
+            raise
         except Exception as exc:
             background_tasks = _WORKER_MW_BG_TASKS.get()
             if background_tasks is not None:
                 background_tasks.clear()
-            special_slot = _WORKER_MW_SPECIAL.get()
-            if special_slot is not None:
-                special_slot.clear()
+            abandoned_exc: list[tuple[Response, Any, int]] = []
+            if special_slot is not None and len(special_slot) > slot_start:
+                abandoned_exc = special_slot[slot_start:]
+                del special_slot[slot_start:]
+                for _abandoned_sentinel, special_raw, _status in abandoned_exc:
+                    await _close_abandoned_stream(special_raw)
             response = cast(
                 "Response",
                 await handle_exception_async(exc, nested, self._context, coerce_response=self._coercer),
             )
+            for abandoned_sentinel, _special_raw, _status in abandoned_exc:
+                await _finalize_abandoned_stream_hooks(
+                    abandoned_sentinel,
+                    response.status,
+                    already_finalized_ctx=self._context,
+                    already_finalized_req=nested,
+                )
+        else:
+            is_stream_sentinel = (
+                special_slot is not None
+                and len(special_slot) > slot_start
+                and _is_stream_sentinel_continuation(response, special_slot[-1][0])
+            )
+            if not is_stream_sentinel and special_slot is not None and len(special_slot) > slot_start:
+                abandoned = special_slot[slot_start:]
+                del special_slot[slot_start:]
+                for abandoned_sentinel, special_raw, _status in abandoned:
+                    await _close_abandoned_stream(special_raw)
+                    await _finalize_abandoned_stream_hooks(abandoned_sentinel, response.status)
+            elif is_stream_sentinel and special_slot is not None:
+                if self._inherit_before_send and self._parent_context.before_send:
+                    active_sentinel = special_slot[-1][0]
+                    response = cast(
+                        "Response",
+                        await apply_direct_before_send_async(response, request, self._parent_context.before_send),
+                    )
+                    _record_stream_hook_context(active_sentinel, self._parent_context, request)
+                return response
         if self._inherit_before_send and self._parent_context.before_send:
             response = cast(
                 "Response",

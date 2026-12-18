@@ -6,7 +6,7 @@ title: "Isolate multi-app plugin state and reject non-reentrant plugin reuse (#5
 description: "Isolate per-app SSR/CSP state in InertiaPlugin, reference-count shared SecurityPlugin cleanup hooks and per-app session cookies, and raise ImproperConfigurationError early when a non-reentrant QueuePlugin is attached to multiple apps."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: regression_tdd
 depends_on:
@@ -29,7 +29,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: inertia-plugin
     resource: "repo:src/py/vertebra/framework/frontend/inertia/__init__.py::InertiaPlugin"
@@ -45,6 +45,8 @@ tags:
   - plugins
   - multi-app
   - issue-516
+completed_at: 2026-12-17T01:10:42Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -100,3 +102,5 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Note for `ch12` (`#529`): Update `.agents/bundles/knowledge/domains/framework/plugin-limitations.md` lines 108–110 (`InertiaPlugin` and `StoresPlugin` multi-app notes) once `ch10:t05` and `ch10:t06` land.
+- `InertiaPlugin` stores an internal `_InertiaAppBinding` wrapper in secondary apps' `state["inertia_plugin"]` so `compile_handler_spec` / `_wrap_inertia_handler_spec` resolves each app's isolated middleware pair without modifying `src/py/vertebra/server/dispatch/handlers.py`; primary app retains `self` and `app.plugins.get(InertiaPlugin)` returns `self` on every app.
+- Full-repo `make lint-py` failed on two pre-existing `mypy` errors in other in-progress `ch10` worksheets (`src/py/tests/unit/server/test_websocket_route_security.py:642` and `src/py/tests/unit/framework/test_stores.py:954`); scoped `ruff`, `mypy`, `pyright`, and `pytest` on all `ch10:t06` files exited `0`.

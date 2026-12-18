@@ -6,7 +6,7 @@ chapter_id: ch10-framework-server-security-storage
 title: "Framework, Server, Security, and Storage"
 description: "Resolve backlog issues #513-#523 and #525-#528 across security rate limits/CSRF/sessions/WebSockets, multi-app plugin/store lifecycles, static Range responses, server streaming/middleware/mounts/guards/heap profiling, custom path parameter types, and object storage timeouts/create-only multipart/CMEK presigning/ranged SHA-256 verification."
 status: draft
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch07-redis-valkey-cloud-tls-driver-api
@@ -15,7 +15,7 @@ replan_trigger: null
 has_chapters: false
 chapters: []
 current_chapter: ch10-framework-server-security-storage
-current_task: ch10:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -23,7 +23,7 @@ parent_prd: null
 plan_revision: 1
 plan_commit: "468b320"
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: ca739c62e
 created_at: "2026-12-15T22:45:00Z"
 tags:
   - framework
@@ -195,26 +195,26 @@ Checklist status: `[0/1 chapter doc note planned]`
 
 ### Tasks
 
-- [ ] `ch10:t01` — Support shared `vertebra.cache` URLs for default rate-limit buckets (`#513`)
-- [ ] `ch10:t02` — Add optional TTL expiry and session-ID binding to CSRF tokens (`#514`)
-- [ ] `ch10:t03` — Make `KVSessionStore` account-index writes atomic (`#515`)
-- [ ] `ch10:t04` — Add periodic WebSocket session recheck hooks in `AsgiWebSocketRegistry` (`#515`)
-- [ ] `ch10:t05` — Reference-count shared stores across multiple `Vertebra` apps (`#516`)
-- [ ] `ch10:t06` — Isolate multi-app plugin state and fail fast on non-reentrant plugin reuse (`#516`)
-- [ ] `ch10:t07` — Support streamed `Range` (`206`/`416`) requests in Python static fallback (`#517`)
-- [ ] `ch10:t08` — Run `before_send` and telemetry spans on streaming, tuple, Arrow, and storage results (`#518`)
-- [ ] `ch10:t09` — Preserve streaming delivery and async generator cleanup through Python middleware (`#519`)
-- [ ] `ch10:t10` — Fix mount prefix normalization, conflict detection, and plugin registration order (`#520`)
-- [ ] `ch10:t11` — Fix guard exception routing, nested fallback handling, and `contextvars` task propagation (`#521`)
-- [ ] `ch10:t12` — Expose opt-in, auth-guarded `/debug/pprof/heap` in `vertebra-http` (`#522`)
-- [ ] `ch10:t13` — Wire `tracemalloc` heap snapshot payload in Python `ZPagesRegistry` and worker dispatch (`#522`)
-- [ ] `ch10:t14` — Accept custom path parameter converter tags in Rust `vertebra-core` and PyO3 router (`#523`)
-- [ ] `ch10:t15` — Register custom path parameter converters on `Router` / `Vertebra`, dispatch, and OpenAPI (`#523`)
-- [ ] `ch10:t16` — Add configurable `request_timeout_seconds` and `connect_timeout_seconds` to object stores (`#525`)
-- [ ] `ch10:t17` — Verify and harden `rename_if_not_exists` and create-only multipart behavior (`#526`)
-- [ ] `ch10:t18` — Sign `x-goog-encryption-kms-key-name` CMEK header on presigned GCS `PUT` URLs (`#527`)
-- [ ] `ch10:t19` — Verify `expected_sha256` on `get_range` in Rust `ObjectStoreEngine`, PyO3 `_storage`, and `_storage.pyi` (`#528`)
-- [ ] `ch10:t20` — Expose `expected_sha256` on Python `SyncObjectStore.get_range` and `AsyncObjectStore.get_range` (`#528`)
+- [x] [ca739c6] `ch10:t01` — Support shared `vertebra.cache` URLs for default rate-limit buckets (`#513`)
+- [x] [ca739c6] `ch10:t02` — Add optional TTL expiry and session-ID binding to CSRF tokens (`#514`)
+- [x] [ca739c6] `ch10:t03` — Make `KVSessionStore` account-index writes atomic (`#515`)
+- [x] [ca739c6] `ch10:t04` — Add periodic WebSocket session recheck hooks in `AsgiWebSocketRegistry` (`#515`)
+- [x] [ca739c6] `ch10:t05` — Reference-count shared stores across multiple `Vertebra` apps (`#516`)
+- [x] [ca739c6] `ch10:t06` — Isolate multi-app plugin state and fail fast on non-reentrant plugin reuse (`#516`)
+- [x] [ca739c6] `ch10:t07` — Support streamed `Range` (`206`/`416`) requests in Python static fallback (`#517`)
+- [x] [ca739c6] `ch10:t08` — Run `before_send` and telemetry spans on streaming, tuple, Arrow, and storage results (`#518`)
+- [x] [ca739c6] `ch10:t09` — Preserve streaming delivery and async generator cleanup through Python middleware (`#519`)
+- [x] [ca739c6] `ch10:t10` — Fix mount prefix normalization, conflict detection, and plugin registration order (`#520`)
+- [x] [ca739c6] `ch10:t11` — Fix guard exception routing, nested fallback handling, and `contextvars` task propagation (`#521`)
+- [x] [ca739c6] `ch10:t12` — Expose opt-in, auth-guarded `/debug/pprof/heap` in `vertebra-http` (`#522`)
+- [x] [ca739c6] `ch10:t13` — Wire `tracemalloc` heap snapshot payload in Python `ZPagesRegistry` and worker dispatch (`#522`)
+- [x] [ca739c6] `ch10:t14` — Accept custom path parameter converter tags in Rust `vertebra-core` and PyO3 router (`#523`)
+- [x] [ca739c6] `ch10:t15` — Register custom path parameter converters on `Router` / `Vertebra`, dispatch, and OpenAPI (`#523`)
+- [x] [ca739c6] `ch10:t16` — Add configurable `request_timeout_seconds` and `connect_timeout_seconds` to object stores (`#525`)
+- [x] [ca739c6] `ch10:t17` — Verify and harden `rename_if_not_exists` and create-only multipart behavior (`#526`)
+- [x] [ca739c6] `ch10:t18` — Sign `x-goog-encryption-kms-key-name` CMEK header on presigned GCS `PUT` URLs (`#527`)
+- [x] [ca739c6] `ch10:t19` — Verify `expected_sha256` on `get_range` in Rust `ObjectStoreEngine`, PyO3 `_storage`, and `_storage.pyi` (`#528`)
+- [x] [ca739c6] `ch10:t20` — Expose `expected_sha256` on Python `SyncObjectStore.get_range` and `AsyncObjectStore.get_range` (`#528`)
 
 ### Chapter Verification Checkpoint
 

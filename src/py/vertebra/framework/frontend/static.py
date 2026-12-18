@@ -3,9 +3,9 @@
 import html
 import re
 import urllib.parse
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
 import msgspec
 
@@ -20,7 +20,7 @@ from vertebra.framework.frontend.assets import (
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.routing.negotiation import rank_accepted_encodings
 from vertebra.framework.routing.router import Route
-from vertebra.server.offload import StaticMountOffloadSpec
+from vertebra.server.offload import StaticMountOffloadSpec, register_middleware_stream_response
 
 if TYPE_CHECKING:
     from vertebra.framework.app import Vertebra
@@ -365,6 +365,76 @@ def _append_vary_token(existing: str | None, token: str) -> str:
     return ", ".join([*parts, token])
 
 
+def _parse_byte_range(
+    header_value: str,
+    file_size: int,
+) -> tuple[int, int] | Literal["unsatisfiable"] | None:
+    """Parse a single HTTP byte ``Range`` header against ``file_size``.
+
+    Returns:
+        ``(start, end)`` inclusive bounds for ``206 Partial Content``,
+        ``"unsatisfiable"`` for ``416 Range Not Satisfiable``, or ``None`` when
+        the header uses a non-``bytes`` unit, multiple ranges, or malformed syntax
+        and should be ignored per RFC 9110 §14.1.2.
+    """
+    stripped = header_value.strip()
+    if "=" not in stripped:
+        return None
+    unit, _, spec = stripped.partition("=")
+    if unit.strip().lower() != "bytes":
+        return None
+    range_spec = spec.strip()
+    if not range_spec or "," in range_spec or "-" not in range_spec:
+        return None
+    start_str, _, end_str = range_spec.partition("-")
+    if not start_str and not end_str:
+        return None
+    if start_str and not (start_str.isascii() and start_str.isdigit()):
+        return None
+    if end_str and not (end_str.isascii() and end_str.isdigit()):
+        return None
+    if file_size <= 0:
+        return "unsatisfiable"
+    if not start_str:
+        suffix_len = int(end_str)
+        if suffix_len == 0:
+            return "unsatisfiable"
+        return max(0, file_size - suffix_len), file_size - 1
+    start = int(start_str)
+    if start >= file_size:
+        return "unsatisfiable"
+    if not end_str:
+        return start, file_size - 1
+    end = int(end_str)
+    if start > end:
+        return "unsatisfiable"
+    return start, min(end, file_size - 1)
+
+
+def _stream_file_range(
+    path: Path,
+    start: int,
+    length: int,
+    chunk_size: int = 65536,
+) -> Iterator[bytes]:
+    """Yield bounded byte chunks covering ``[start, start + length)`` from ``path``."""
+    if length <= 0:
+        return
+    fh = path.open("rb")
+    try:
+        if start > 0:
+            fh.seek(start)
+        remaining = length
+        while remaining > 0:
+            chunk = fh.read(min(chunk_size, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+    finally:
+        fh.close()
+
+
 def _build_file_response(
     request: Request,
     logical_path: Path,
@@ -375,7 +445,7 @@ def _build_file_response(
     canonical_root: Path,
     allow_immutable: bool = True,
 ) -> Response:
-    """Build a 200 or 304 HTTP response for a resolved static asset.
+    """Build a 200, 206, 304, or 416 HTTP response for a resolved static asset.
 
     Raises:
         NotFoundException: The asset disappears before it can be stat-ed or read.
@@ -417,6 +487,7 @@ def _build_file_response(
         "content-type": content_type,
         "etag": etag,
         "cache-control": cache_control,
+        "accept-ranges": "bytes",
     }
     if config.precompressed:
         header_map["vary"] = "Accept-Encoding"
@@ -439,16 +510,48 @@ def _build_file_response(
     if if_none_match is not None and _etag_matches(if_none_match, etag):
         return Response(304, b"", list(header_map.items()), request.request_id)
 
-    if request.method.upper() == "HEAD":
-        header_map["content-length"] = str(stat_result.st_size)
-        return Response(200, b"", list(header_map.items()), request.request_id)
+    file_size = stat_result.st_size
+    is_head = request.method.upper() == "HEAD"
+    range_header = request.headers.get("range")
+    parsed_range = _parse_byte_range(range_header, file_size) if range_header is not None else None
 
+    if parsed_range == "unsatisfiable":
+        unsatisfiable_headers = [
+            ("content-range", f"bytes */{file_size}"),
+            ("accept-ranges", "bytes"),
+            ("content-length", "0"),
+        ]
+        return Response(416, b"", unsatisfiable_headers, request.request_id)
+
+    if isinstance(parsed_range, tuple):
+        start, end = parsed_range
+        length = end - start + 1
+        header_map["content-range"] = f"bytes {start}-{end}/{file_size}"
+        header_map["content-length"] = str(length)
+        if is_head:
+            return Response(206, b"", list(header_map.items()), request.request_id)
+        try:
+            return register_middleware_stream_response(
+                206,
+                list(header_map.items()),
+                _stream_file_range(served_path, start, length),
+                request.request_id,
+            )
+        except OSError as exc:
+            raise NotFoundException() from exc
+
+    header_map["content-length"] = str(file_size)
+    if is_head:
+        return Response(200, b"", list(header_map.items()), request.request_id)
     try:
-        body = served_path.read_bytes()
+        return register_middleware_stream_response(
+            200,
+            list(header_map.items()),
+            _stream_file_range(served_path, 0, file_size),
+            request.request_id,
+        )
     except OSError as exc:
         raise NotFoundException() from exc
-    header_map["content-length"] = str(len(body))
-    return Response(200, body, list(header_map.items()), request.request_id)
 
 
 class _StaticFilesMiddleware:

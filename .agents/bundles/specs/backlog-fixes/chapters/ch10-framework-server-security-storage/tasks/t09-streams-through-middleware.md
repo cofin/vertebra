@@ -6,7 +6,7 @@ title: "Preserve streaming delivery and async generator cleanup through Python m
 description: "Keep streaming delivery intact when Python middleware mutates or wraps a stream Response placeholder and ensure abandoned or cancelled middleware streams always close the underlying async generator."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: batch-mw
     resource: "repo:src/py/vertebra/server/dispatch/batch.py::_run_worker_middleware_request"
@@ -41,6 +41,8 @@ tags:
   - middleware
   - streaming
   - issue-519
+completed_at: 2026-12-17T01:12:50Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary

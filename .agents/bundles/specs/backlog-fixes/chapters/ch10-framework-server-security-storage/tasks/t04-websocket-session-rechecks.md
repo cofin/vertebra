@@ -6,7 +6,7 @@ title: "Add periodic WebSocket session recheck hooks in AsgiWebSocketRegistry (#
 description: "Add optional periodic session/authorization recheck policy support to WebSocketSecurityConfig and enforce periodic connection rechecks with clean close frames in AsgiWebSocketRegistry."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on:
@@ -30,7 +30,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: ws-sec
     resource: "repo:src/py/vertebra/framework/security/websocket.py::WebSocketSecurityConfig"
@@ -43,6 +43,8 @@ tags:
   - websocket
   - sessions
   - issue-515
+completed_at: 2026-12-17T01:01:20Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -99,3 +101,5 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Note for `ch12` (`#529`): Update `.agents/bundles/knowledge/domains/framework/plugin-limitations.md` line 113 (`AsgiWebSocketRegistry runs no background periodic recheck watcher`) once this task lands.
+- `WebSocketConnectAuthorization.expires_at` is the single-use connect-token handshake deadline (<= 120s), so `verify_active_session` checks `credential_expires_at` on `WebSocketConnectAuthorization` and `expires_at` on custom non-`WebSocketConnectAuthorization` objects.
+- Added `WebSocketSessionRecheckPolicy(WebSocketSecurityPolicy, Protocol)` and `getattr` lookup in `AsgiWebSocketRegistry` so existing custom `WebSocketSecurityPolicy` implementations remain compatible.

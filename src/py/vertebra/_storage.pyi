@@ -184,7 +184,14 @@ class SyncObjectStore:
         chunk_size: int | None = None,
         expected_sha256: str | None = None,
     ) -> SyncStreamReader: ...
-    def get_range(self, path: str, offset: int, length: int) -> bytes: ...
+    def get_range(
+        self,
+        path: str,
+        offset: int,
+        length: int,
+        *,
+        expected_sha256: str | None = None,
+    ) -> bytes: ...
     def head(self, path: str) -> ObjectMeta: ...
     def exists(self, path: str) -> bool: ...
     def delete(self, path: str) -> None: ...
@@ -285,7 +292,14 @@ class AsyncObjectStore:
         chunk_size: int | None = None,
         expected_sha256: str | None = None,
     ) -> AsyncStreamReader: ...
-    def get_range(self, path: str, offset: int, length: int) -> TaskAwaitable: ...
+    def get_range(
+        self,
+        path: str,
+        offset: int,
+        length: int,
+        *,
+        expected_sha256: str | None = None,
+    ) -> TaskAwaitable: ...
     def head(self, path: str) -> TaskAwaitable: ...
     def exists(self, path: str) -> TaskAwaitable: ...
     def delete(self, path: str) -> TaskAwaitable: ...
@@ -359,6 +373,7 @@ def sign_gcs_v4_iam_url(
     private_key_pem: str | None = None,
     endpoint: str | None = None,
     token_cache_capsule: object | None = None,
+    kms_key_name: str | None = None,
 ) -> str: ...
 def sign_gcs_v4_iam_url_async(
     bucket: str,
@@ -372,6 +387,7 @@ def sign_gcs_v4_iam_url_async(
     private_key_pem: str | None = None,
     endpoint: str | None = None,
     token_cache_capsule: object | None = None,
+    kms_key_name: str | None = None,
 ) -> TaskAwaitable: ...
 def sign_oci_cavage_headers(
     tenancy_ocid: str,
@@ -404,6 +420,7 @@ def verify_gcs_v4_url(
     access_key_id: str | None = None,
     secret_access_key: str | None = None,
     endpoint: str | None = None,
+    kms_key_name: str | None = None,
 ) -> bool: ...
 def verify_azure_sas_url(
     account: str,
@@ -458,6 +475,7 @@ def build_gcs_v4_canonical_request(
     expires_in_secs: int = 3600,
     timestamp: int | None = None,
     endpoint: str | None = None,
+    kms_key_name: str | None = None,
 ) -> tuple[str, str, str, str]: ...
 def assemble_gcs_iam_v4_url(
     canonical_uri: str,

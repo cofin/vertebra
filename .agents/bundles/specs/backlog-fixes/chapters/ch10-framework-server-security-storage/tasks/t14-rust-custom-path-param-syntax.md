@@ -6,7 +6,7 @@ title: "Accept custom path parameter converter tags in Rust router (#523)"
 description: "Allow validated custom converter type names in vertebra-core/src/router.rs normalize_typed_path and parse_mount_prefix, and update PyO3 router tests in vertebra-py/src/router.rs."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -28,7 +28,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: core-router
     resource: "repo:src/rs/vertebra-core/src/router.rs::normalize_typed_path"
@@ -41,6 +41,8 @@ tags:
   - rust
   - pyo3
   - issue-523
+completed_at: 2026-12-17T00:56:36Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -79,3 +81,9 @@ Scope boundaries:
 
 - Rust `Router` and `PyRouter` accept well-formed custom converter tags while still rejecting malformed path parameter syntax.
 - `make dev-ext EXT=core`, `cargo clippy`, and Rust unit tests pass.
+
+## Notes & Discoveries
+
+- `cargo fmt --all -- --check` failed solely on unrelated pre-existing formatting in `src/rs/vertebra-storage/src/signing.rs:697` (owned by parallel task `ch10:t18`); `rustfmt --edition 2024 --check src/rs/vertebra-core/src/router.rs src/rs/vertebra-py/src/router.rs` passed.
+- Full `make lint` was not run to avoid auto-formatting unrelated files touched by parallel workers; `cargo clippy -p vertebra-core -p vertebra-py --all-targets -- -D warnings`, `make dev-ext EXT=core`, `mypy.stubtest vertebra._vertebra`, and `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core -p vertebra-py` all passed.
+- Python `test_route_matcher.py::test_router_rejects_invalid_route_and_mount_syntax` still tests `/items/{id:bogus}` and belongs to `ch10:t15`.

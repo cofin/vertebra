@@ -10,6 +10,7 @@ fallback, and struct alias preservation.
 import hashlib
 import inspect
 import logging
+import threading
 from collections.abc import AsyncIterable, Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -320,6 +321,63 @@ def inertia(
     )
 
 
+class _InertiaAppBinding:
+    """Per-application Inertia middleware binding stored in secondary ``AppConfig.state``."""
+
+    __slots__ = (
+        "_async_middleware",
+        "_plugin",
+        "_redirect_middleware",
+        "_sync_middleware",
+    )
+
+    def __init__(
+        self,
+        plugin: "InertiaPlugin",
+        async_middleware: "AsyncInertiaMiddleware",
+        sync_middleware: "SyncInertiaMiddleware",
+        redirect_middleware: InertiaRedirectMiddleware,
+    ) -> None:
+        self._plugin = plugin
+        self._async_middleware = async_middleware
+        self._sync_middleware = sync_middleware
+        self._redirect_middleware = redirect_middleware
+
+    @property
+    def config(self) -> InertiaConfig:
+        """Active Inertia.js middleware configuration."""
+        return self._plugin.config
+
+    @property
+    def response_type(self) -> type[InertiaResponse]:
+        """Handler return type negotiated through the bound Inertia middleware."""
+        return self._plugin.response_type
+
+    @property
+    def async_middleware(self) -> "AsyncInertiaMiddleware":
+        """Asynchronous Inertia middleware bound to this application."""
+        return self._async_middleware
+
+    @property
+    def sync_middleware(self) -> "SyncInertiaMiddleware":
+        """Synchronous Inertia middleware bound to this application."""
+        return self._sync_middleware
+
+    @property
+    def redirect_middleware(self) -> InertiaRedirectMiddleware:
+        """HTTP middleware enforcing Inertia 303 redirects for this application."""
+        return self._redirect_middleware
+
+    @property
+    def has_async_ssr(self) -> bool:
+        """Whether this application's asynchronous Inertia middleware renders via a coroutine."""
+        client = self._async_middleware.ssr_client
+        return client is not None and inspect.iscoroutinefunction(client.render)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._plugin, name)
+
+
 class InertiaPlugin(InitPlugin):
     """Init plugin registering Inertia.js v3 middleware, 303 redirect middleware, DI providers, and negotiation."""
 
@@ -329,7 +387,10 @@ class InertiaPlugin(InitPlugin):
         "_circuit_breaker",
         "_config",
         "_owns_ssr_clients",
+        "_primary_claimed",
         "_redirect_middleware",
+        "_ssr_lock",
+        "_ssr_refcount",
         "_sync_middleware",
         "_sync_ssr_client",
     )
@@ -386,6 +447,9 @@ class InertiaPlugin(InitPlugin):
             circuit_breaker=self._circuit_breaker,
         )
         self._redirect_middleware = InertiaRedirectMiddleware(self._config)
+        self._primary_claimed = False
+        self._ssr_lock = threading.Lock()
+        self._ssr_refcount = 0
 
     @property
     def config(self) -> InertiaConfig:
@@ -415,13 +479,50 @@ class InertiaPlugin(InitPlugin):
 
     def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register Inertia middleware, redirect middleware, DI providers, SSR adoption, and shutdown hooks."""
-        app_config.state["inertia_plugin"] = self
+        existing_plugin = app_config.state.get("inertia_plugin")
+        if existing_plugin is self:
+            already_attached = True
+            async_mw = self._async_middleware
+            sync_mw = self._sync_middleware
+            redirect_mw = self._redirect_middleware
+        elif isinstance(existing_plugin, _InertiaAppBinding) and existing_plugin._plugin is self:
+            already_attached = True
+            async_mw = existing_plugin.async_middleware
+            sync_mw = existing_plugin.sync_middleware
+            redirect_mw = existing_plugin.redirect_middleware
+        else:
+            already_attached = False
+            if not self._primary_claimed:
+                self._primary_claimed = True
+                async_mw = self._async_middleware
+                sync_mw = self._sync_middleware
+                redirect_mw = self._redirect_middleware
+                app_config.state["inertia_plugin"] = self
+            else:
+                async_mw = AsyncInertiaMiddleware(
+                    self._config,
+                    ssr_client=self._async_ssr_client,
+                    circuit_breaker=self._circuit_breaker,
+                )
+                sync_mw = SyncInertiaMiddleware(
+                    self._config,
+                    ssr_client=self._sync_ssr_client,
+                    circuit_breaker=self._circuit_breaker,
+                )
+                redirect_mw = InertiaRedirectMiddleware(self._config)
+                app_config.state["inertia_plugin"] = _InertiaAppBinding(
+                    self,
+                    async_mw,
+                    sync_mw,
+                    redirect_mw,
+                )
+
         app_config.state["inertia_config"] = self._config
-        app_config.state["inertia_middleware"] = self._async_middleware
-        app_config.state["sync_inertia_middleware"] = self._sync_middleware
+        app_config.state["inertia_middleware"] = async_mw
+        app_config.state["sync_inertia_middleware"] = sync_mw
 
         if not any(isinstance(mw, InertiaRedirectMiddleware) for mw in app_config.middleware):
-            app_config.middleware.append(self._redirect_middleware)
+            app_config.middleware.append(redirect_mw)
 
         app_config.dependencies.setdefault(
             InertiaConfig,
@@ -429,58 +530,101 @@ class InertiaPlugin(InitPlugin):
         )
         app_config.dependencies.setdefault(
             AsyncInertiaMiddleware,
-            Provider.value(self._async_middleware, key=AsyncInertiaMiddleware, scope="app"),
+            Provider.value(async_mw, key=AsyncInertiaMiddleware, scope="app"),
         )
         app_config.dependencies.setdefault(
             SyncInertiaMiddleware,
-            Provider.value(self._sync_middleware, key=SyncInertiaMiddleware, scope="app"),
+            Provider.value(sync_mw, key=SyncInertiaMiddleware, scope="app"),
         )
         app_config.dependencies.setdefault(
             "inertia_middleware",
-            Provider.value(self._async_middleware, key="inertia_middleware", scope="app"),
+            Provider.value(async_mw, key="inertia_middleware", scope="app"),
         )
         app_config.dependencies.setdefault(
             "sync_inertia_middleware",
-            Provider.value(self._sync_middleware, key="sync_inertia_middleware", scope="app"),
+            Provider.value(sync_mw, key="sync_inertia_middleware", scope="app"),
         )
 
-        app_config.on_app_ready.append(self._adopt_ssr_client)
-        app_config.on_app_ready.append(self._configure_csp_nonce)
-        if self._owns_ssr_clients:
-            aclose = getattr(self._async_ssr_client, "aclose", None)
-            if inspect.iscoroutinefunction(aclose):
-                app_config.on_shutdown.append(aclose)
-            else:
-                app_config.on_shutdown.append(self._stop_ssr)
+        if self._adopt_ssr_client not in app_config.on_app_ready:
+            app_config.on_app_ready.append(self._adopt_ssr_client)
+        if self._configure_csp_nonce not in app_config.on_app_ready:
+            app_config.on_app_ready.append(self._configure_csp_nonce)
+        if not already_attached and self._owns_ssr_clients:
+            with self._ssr_lock:
+                self._ssr_refcount += 1
+            app_config.on_shutdown.append(self._make_ssr_shutdown_hook())
         return app_config
+
+    def _resolve_app_middlewares(self, app: "Vertebra") -> tuple["AsyncInertiaMiddleware", "SyncInertiaMiddleware"]:
+        async_mw = app.state.get("inertia_middleware")
+        sync_mw = app.state.get("sync_inertia_middleware")
+        return (
+            async_mw if isinstance(async_mw, AsyncInertiaMiddleware) else self._async_middleware,
+            sync_mw if isinstance(sync_mw, SyncInertiaMiddleware) else self._sync_middleware,
+        )
 
     def _configure_csp_nonce(self, app: "Vertebra") -> None:
         """Disable untrusted X-CSP-Nonce header fallback when SecurityPlugin manages CSP nonces."""
+        async_mw, sync_mw = self._resolve_app_middlewares(app)
         managed = bool(app.state.get("csp_nonce_managed"))
-        self._async_middleware.bind_csp_nonce_managed(managed)
-        self._sync_middleware.bind_csp_nonce_managed(managed)
+        async_mw.bind_csp_nonce_managed(managed)
+        sync_mw.bind_csp_nonce_managed(managed)
 
     def _adopt_ssr_client(self, app: "Vertebra") -> None:
         """Bind the application's SSRPlugin client and circuit breaker when the plugin has no client of its own.
 
         Runs after every plugin has initialised, so the registration order of InertiaPlugin and SSRPlugin does
-        not matter. An application without an SSRPlugin client clears a client adopted from an earlier one.
+        not matter. Each application keeps an isolated SSR client and circuit breaker binding.
         """
+        async_mw, sync_mw = self._resolve_app_middlewares(app)
         app_breaker = app.state.get("ssr_circuit_breaker")
         if isinstance(app_breaker, SSRCircuitBreaker):
-            self._async_middleware.bind_circuit_breaker(app_breaker)
-            self._sync_middleware.bind_circuit_breaker(app_breaker)
+            async_mw.bind_circuit_breaker(app_breaker)
+            sync_mw.bind_circuit_breaker(app_breaker)
         elif self._circuit_breaker is not None:
-            self._async_middleware.bind_circuit_breaker(self._circuit_breaker)
-            self._sync_middleware.bind_circuit_breaker(self._circuit_breaker)
+            async_mw.bind_circuit_breaker(self._circuit_breaker)
+            sync_mw.bind_circuit_breaker(self._circuit_breaker)
 
         if self._async_ssr_client is not None or self._sync_ssr_client is not None:
             return
         ssr_plugin = app.state.get("ssr_plugin")
         client = ssr_plugin.client if isinstance(ssr_plugin, SSRPlugin) else None
         renders_async = client is not None and inspect.iscoroutinefunction(client.render)
-        self._async_middleware.bind_ssr_client(client)
-        self._sync_middleware.bind_ssr_client(None if renders_async else client)
+        async_mw.bind_ssr_client(client)
+        sync_mw.bind_ssr_client(None if renders_async else client)
+
+    def _make_ssr_shutdown_hook(self) -> Callable[[], Any]:
+        released = False
+        aclose = getattr(self._async_ssr_client, "aclose", None)
+        if inspect.iscoroutinefunction(aclose):
+
+            async def _release_ssr_async() -> None:
+                nonlocal released
+                if released:
+                    return
+                released = True
+                with self._ssr_lock:
+                    self._ssr_refcount -= 1
+                    should_close = self._ssr_refcount <= 0
+                if should_close and self._async_ssr_client is not None:
+                    aclose_fn = getattr(self._async_ssr_client, "aclose", None)
+                    if inspect.iscoroutinefunction(aclose_fn):
+                        await aclose_fn()
+
+            return _release_ssr_async
+
+        def _release_ssr_sync() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            with self._ssr_lock:
+                self._ssr_refcount -= 1
+                should_close = self._ssr_refcount <= 0
+            if should_close:
+                self._stop_ssr()
+
+        return _release_ssr_sync
 
     def _stop_ssr(self) -> None:
         """Stop plugin-owned SSR clients during application shutdown."""

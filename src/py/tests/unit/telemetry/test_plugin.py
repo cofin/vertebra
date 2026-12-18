@@ -3,27 +3,40 @@
 import logging
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from types import SimpleNamespace
 from typing import Annotated, Any
 
 import msgspec
+import pyarrow as pa
 import pytest
 
 import vertebra.framework.telemetry as telemetry_plugin_module
+from vertebra._vertebra import STREAM_FLAG_ERROR, STREAM_FLAG_FINAL, STREAM_FLAG_HEADERS_SENT, STREAM_FLAG_STREAMING
 from vertebra._vertebra import Request as NativeRequest
 from vertebra._vertebra import Response as NativeResponse
 from vertebra._vertebra import TestResponseSink as NativeSink
+from vertebra.db.arrow import ArrowCursor
 from vertebra.framework import HTTPException, Vertebra
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.di import Dependency, TypeDependency
+from vertebra.framework.middleware import NextHandler
 from vertebra.framework.telemetry import OpenSpanInfo, TelemetryConfig, TelemetryPlugin
-from vertebra.server.dispatch.batch import BatchDispatchPlan, dispatch_batch, partition_batch
-from vertebra.server.dispatch.exceptions import apply_before_send_sync
-from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.server.dispatch.batch import (
+    BatchDispatchPlan,
+    _compile_worker_middleware_pipeline,
+    _run_worker_middleware_request,
+    dispatch_batch,
+    partition_batch,
+)
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, apply_before_send_sync
+from vertebra.server.dispatch.handlers import compile_handler_spec, compile_handler_table
 from vertebra.server.platform import LameDuckController, ZPagesConfig, ZPagesPlugin, ZPagesRegistry
 from vertebra.server.responses import _await_async_item, _materialize_response, _run_before_send_sync
+from vertebra.server.responses import streaming as streaming_mod
 from vertebra.server.worker import Worker
+from vertebra.storage import AsyncObjectStore, SyncObjectStore
+from vertebra.storage.streaming import StreamingStorageResponse
 from vertebra.telemetry import (
     GenAiRecorder,
     LogHandler,
@@ -31,6 +44,7 @@ from vertebra.telemetry import (
     TraceContext,
 )
 from vertebra.telemetry.otel import DbPoolRecorder
+from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import reset_dependency_cache
 from vertebra.utils.serializers import decode_json
@@ -1112,7 +1126,12 @@ async def test_telemetry_plugin_streaming_direct_submit_closes_span_and_active_r
     req_sync = _route_request("GET", "/stream-sync", request_id=401)
     with NativeSink() as sink:
         dispatch_batch(partition_batch([req_sync], compiled, []), [])
-        assert sink.raw_responses == [(401, 201, [("content-type", "text/plain")], b"sync-tuple")]
+        assert len(sink.raw_responses) == 1
+        resp_id, resp_status, resp_headers, resp_body = sink.raw_responses[0]
+        assert (resp_id, resp_status, resp_body) == (401, 201, b"sync-tuple")
+        sync_hdr_map = {k.lower(): v for k, v in resp_headers}
+        assert sync_hdr_map["content-type"] == "text/plain"
+        assert "traceparent" in sync_hdr_map
     assert evictions == []
     assert len(plugin._open_spans) == 0
     assert _collect_otel_metrics(metric_reader)["http.server.active_requests"][0].value == 0
@@ -1139,3 +1158,251 @@ async def test_telemetry_plugin_streaming_direct_submit_closes_span_and_active_r
     assert len(finished) == 2
     assert finished[0].attributes.get("vertebra.span.evicted") is None
     assert finished[1].attributes.get("vertebra.span.evicted") is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "expected_status"),
+    [
+        pytest.param("/tuple", 201, id="tuple"),
+        pytest.param("/sync-stream", 200, id="sync-stream"),
+        pytest.param("/async-stream", 200, id="async-stream"),
+        pytest.param("/arrow", 200, id="arrow"),
+        pytest.param("/storage-sync", 200, id="storage-sync"),
+        pytest.param("/storage-async", 200, id="storage-async"),
+    ],
+)
+async def test_telemetry_plugin_records_spans_and_traceparent_on_all_special_returns(
+    path: str,
+    expected_status: int,
+) -> None:
+    """TelemetryPlugin propagates traceparent and closes spans cleanly on tuple, stream, Arrow, and storage returns."""
+    plugin = TelemetryPlugin(TelemetryConfig(service_name="special-telemetry", span_capacity=32))
+    sync_store = SyncObjectStore("memory://")
+    sync_store.put("item.txt", b"hello-sync")
+    async_store = AsyncObjectStore("memory://")
+    await async_store.put("item.txt", b"hello-async")
+
+    def tag_header(response: NativeResponse, _request: NativeRequest) -> NativeResponse:
+        response.append_header("x-hook-applied", "1")
+        return response
+
+    app = Vertebra(plugins=[plugin], before_send=[tag_header])
+
+    @app.get("/tuple")
+    def tuple_route() -> tuple[int, list[tuple[str, str]], bytes]:
+        return (201, [("content-type", "text/plain")], b"ok")
+
+    @app.get("/sync-stream")
+    def sync_stream_route() -> Iterator[bytes]:
+        yield b"part-1"
+        yield b"part-2"
+
+    @app.get("/async-stream")
+    async def async_stream_route() -> AsyncIterator[bytes]:
+        yield b"chunk-1"
+        yield b"chunk-2"
+
+    @app.get("/arrow")
+    def arrow_route() -> ArrowCursor:
+        table = pa.table({"x": [1, 2]})
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, table.schema) as writer:
+            writer.write_table(table)
+        return ArrowCursor(bytes(sink.getvalue()), columns=("x",), used_shm=False, row_count=2)
+
+    @app.get("/storage-sync")
+    def storage_sync_route() -> StreamingStorageResponse:
+        return StreamingStorageResponse(store=sync_store, key="item.txt", content_type="text/plain")
+
+    @app.get("/storage-async")
+    async def storage_async_route() -> StreamingStorageResponse:
+        return StreamingStorageResponse(store=async_store, key="item.txt", content_type="text/plain")
+
+    async with AsyncTestClient(app) as client:
+        resp = await client.get(path)
+        assert resp.status_code == expected_status
+        assert resp.headers.get("x-hook-applied") == "1"
+        assert "traceparent" in resp.headers
+
+    assert len(plugin._open_spans) == 0
+    spans = plugin.span_exporter.drain_spans()
+    assert len(spans) == 1
+    assert spans[0].status_code == expected_status
+    assert spans[0].attributes["http.status_code"] == expected_status
+
+
+@pytest.mark.anyio
+async def test_telemetry_plugin_closes_span_with_500_when_stream_errors_after_headers() -> None:
+    """When an async stream raises after headers flush, TelemetryPlugin closes the span as 500 with zero leaks."""
+    plugin = TelemetryPlugin(TelemetryConfig(service_name="stream-err", span_capacity=16))
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/broken-stream")
+    async def broken_stream() -> AsyncIterator[bytes]:
+        async def _gen() -> AsyncIterator[bytes]:
+            yield b"first"
+            msg = "mid-stream failure"
+            raise RuntimeError(msg)
+
+        return _gen()
+
+    compiled = {hid: compile_handler_spec(handler) for hid, handler in app._handlers.items()}
+    req = _route_request("GET", "/broken-stream", request_id=909)
+    spec = compiled[req.handler_id]
+    frames: list[Any] = []
+    submitted: list[Any] = []
+    await _await_async_item(
+        spec.invoker(req),
+        req.request_id,
+        req,
+        submitted.append,
+        None,
+        spec.status_code,
+        stream_submitter=lambda *args: frames.append(args),
+        exception_context=spec.exception_context,
+    )
+    assert any(f[2] & STREAM_FLAG_HEADERS_SENT for f in frames)
+    assert len(plugin._open_spans) == 0
+    spans = plugin.span_exporter.drain_spans()
+    assert len(spans) == 1
+    assert spans[0].status_code == 500
+
+
+def test_sync_test_client_applies_before_send_and_telemetry_on_special_returns() -> None:
+    """SyncTestClient propagates traceparent and user before_send headers on sync generators and tuples."""
+    plugin = TelemetryPlugin(TelemetryConfig(service_name="sync-special", span_capacity=16))
+
+    def tag_header(response: NativeResponse, _request: NativeRequest) -> NativeResponse:
+        response.append_header("x-sync-hook", "yes")
+        return response
+
+    app = Vertebra(plugins=[plugin], before_send=[tag_header])
+
+    @app.get("/gen")
+    def sync_gen() -> Iterator[bytes]:
+        yield b"alpha"
+        yield b"beta"
+
+    @app.get("/tup")
+    def sync_tup() -> tuple[int, list[tuple[str, str]], bytes]:
+        return (201, [("content-type", "text/plain")], b"done")
+
+    with SyncTestClient(app) as client:
+        r_gen = client.get("/gen")
+        r_tup = client.get("/tup")
+        assert r_gen.status_code == 200
+        assert r_gen.content == b"alphabeta"
+        assert r_gen.headers.get("x-sync-hook") == "yes"
+        assert "traceparent" in r_gen.headers
+        assert r_tup.status_code == 201
+        assert r_tup.headers.get("x-sync-hook") == "yes"
+        assert "traceparent" in r_tup.headers
+
+    assert len(plugin._open_spans) == 0
+    spans = plugin.span_exporter.drain_spans()
+    assert [s.status_code for s in spans] == [200, 201]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["stream-ok", "stream-error", "middleware-replaced"])
+async def test_telemetry_plugin_streaming_through_middleware_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Streaming through middleware keeps TelemetryPlugin spans open until stream completion, error, or replacement."""
+    frames: list[tuple[int, int, int, Any, bytes]] = []
+    submitted: list[NativeResponse] = []
+    monkeypatch.setattr(
+        streaming_mod,
+        "submit_stream_frame",
+        lambda req_id, status, flags, headers, body: frames.append((req_id, status, flags, headers, body)),
+    )
+
+    plugin = TelemetryPlugin(TelemetryConfig(service_name="mw-stream-telemetry", span_capacity=16))
+    hook_calls = 0
+
+    def header_hook(response: NativeResponse, _request: NativeRequest) -> NativeResponse:
+        nonlocal hook_calls
+        hook_calls += 1
+        response.append_header("x-hook-applied", "1")
+        return response
+
+    app = Vertebra(plugins=[plugin], before_send=[header_hook])
+    observed_open_spans_while_yielding: list[int] = []
+    stream_closed = False
+
+    class _TrackedStream:
+        def __init__(self) -> None:
+            self._step = 0
+
+        def __aiter__(self) -> "_TrackedStream":
+            return self
+
+        async def __anext__(self) -> bytes:
+            observed_open_spans_while_yielding.append(len(plugin._open_spans))
+            if self._step == 0:
+                self._step = 1
+                return b"chunk-1"
+            if mode == "stream-error":
+                msg = "mid-stream boom"
+                raise RuntimeError(msg)
+            if self._step == 1:
+                self._step = 2
+                return b"chunk-2"
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            nonlocal stream_closed
+            stream_closed = True
+
+    @app.get("/stream")
+    async def stream_route() -> Any:
+        return (200, [("content-type", "text/plain")], _TrackedStream())
+
+    compiled = compile_handler_table(app._handlers)
+
+    async def mw_outer(request: NativeRequest, call_next: NextHandler) -> NativeResponse:
+        resp = await call_next(request)
+        if mode == "middleware-replaced":
+            return NativeResponse(403, b"forbidden", [("content-type", "text/plain")], resp.request_id)
+        resp.append_header("x-outer", "outer-ok")
+        return resp
+
+    telemetry_hook = plugin._make_before_send_hook()
+    base_ctx = ExceptionDispatchContext(before_send=(header_hook, telemetry_hook))
+    pipeline = _compile_worker_middleware_pipeline([mw_outer], compiled, base_ctx, None)
+    req = _route_request("GET", "/stream", request_id=951)
+    plugin._open_request_span(req)
+
+    await _run_worker_middleware_request(pipeline, req, base_ctx, submitted.append)
+
+    assert stream_closed is True
+    assert hook_calls == 1
+    assert len(plugin._open_spans) == 0
+    spans = plugin.span_exporter.drain_spans()
+    assert len(spans) == 1
+
+    if mode == "middleware-replaced":
+        assert frames == []
+        assert observed_open_spans_while_yielding == []
+        assert len(submitted) == 1
+        assert submitted[0].status == 403
+        assert bytes(submitted[0].body) == b"forbidden"
+        assert spans[0].status_code == 403
+        return
+
+    assert submitted == []
+    assert observed_open_spans_while_yielding
+    assert all(count == 1 for count in observed_open_spans_while_yielding)
+    assert frames[0][2] == (STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT)
+    header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in (frames[0][3] or [])}
+    assert header_map["x-hook-applied"] == "1"
+    assert header_map["x-outer"] == "outer-ok"
+    assert "traceparent" in header_map
+    if mode == "stream-error":
+        assert frames[-1][2] == (STREAM_FLAG_STREAMING | STREAM_FLAG_ERROR)
+        assert spans[0].status_code == 500
+        return
+    assert frames[-1][2] == (STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL)
+    assert spans[0].status_code == 200

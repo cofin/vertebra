@@ -3,15 +3,23 @@
 import inspect
 import json
 import os
+from collections.abc import AsyncGenerator, Generator, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import vertebra.framework as framework_mod
 from vertebra import NotFoundException, Vertebra, get, post
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import Request, Response, _set_stream_sink, init_transport
 from vertebra.build.assets import AssetManifest, EarlyHintsSpec, ManifestEntry
-from vertebra.framework.frontend.static import SPAConfig, SPAPlugin, StaticFilesConfig, StaticFilesPlugin
+from vertebra.framework.frontend.static import (
+    SPAConfig,
+    SPAPlugin,
+    StaticFilesConfig,
+    StaticFilesPlugin,
+    _stream_file_range,
+)
 from vertebra.framework.middleware import NextHandler
 from vertebra.framework.problem_details import PROBLEM_DETAILS_MEDIA_TYPE, ProblemDetailsConfig, ProblemDetailsPlugin
 from vertebra.framework.routing.negotiation import (
@@ -21,6 +29,12 @@ from vertebra.framework.routing.negotiation import (
     parse_qvalue,
     rank_accepted_encodings,
 )
+from vertebra.server.dispatch.batch import (
+    _compile_worker_middleware_pipeline,
+    _run_worker_middleware_request,
+    register_middleware_stream_response,
+)
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
 from vertebra.server.worker import _resolve_app_middlewares
 from vertebra.testing import AsyncTestClient, SyncTestClient
 
@@ -1397,3 +1411,272 @@ def test_root_static_and_spa_fallbacks_leave_offloaded_pipeline(
     app = Vertebra(plugins=[plugin])
     monkeypatch.setenv("VERTEBRA_RUST_OFFLOAD", env_flag)
     assert len(_resolve_app_middlewares(app)) == expected_len
+
+
+@pytest.mark.parametrize(
+    ("method", "range_header", "expected_status", "expected_body", "expected_content_range", "expected_length"),
+    [
+        ("GET", None, 200, b"0123456789", None, "10"),
+        ("HEAD", None, 200, b"", None, "10"),
+        ("GET", "bytes=0-4", 206, b"01234", "bytes 0-4/10", "5"),
+        ("GET", "bytes=5-", 206, b"56789", "bytes 5-9/10", "5"),
+        ("GET", "bytes=-4", 206, b"6789", "bytes 6-9/10", "4"),
+        ("GET", "bytes=7-99", 206, b"789", "bytes 7-9/10", "3"),
+        ("GET", "bytes=-99", 206, b"0123456789", "bytes 0-9/10", "10"),
+        ("GET", "Bytes=2-3", 206, b"23", "bytes 2-3/10", "2"),
+        ("HEAD", "bytes=0-4", 206, b"", "bytes 0-4/10", "5"),
+        ("GET", "bytes=0-1,4-5", 200, b"0123456789", None, "10"),
+        ("GET", "items=0-4", 200, b"0123456789", None, "10"),
+        ("GET", "bytes=abc-def", 200, b"0123456789", None, "10"),
+        ("GET", "bytes=-", 200, b"0123456789", None, "10"),
+        ("GET", "bytes=1-2-3", 200, b"0123456789", None, "10"),
+    ],
+)
+def test_static_fallback_range_responses(
+    tmp_path: Path,
+    method: str,
+    range_header: str | None,
+    expected_status: int,
+    expected_body: bytes,
+    expected_content_range: str | None,
+    expected_length: str,
+) -> None:
+    """Verify Python static fallback serves 200 and 206 Range responses with Accept-Ranges and Content-Range."""
+    (tmp_path / "sample.bin").write_bytes(b"0123456789")
+    app = Vertebra(plugins=[StaticFilesPlugin(StaticFilesConfig(path="/static", directories=(tmp_path,)))])
+
+    headers = {"Range": range_header} if range_header is not None else None
+    with SyncTestClient(app) as client:
+        resp = client.request(method, "/static/sample.bin", headers=headers)
+
+    assert resp.status_code == expected_status
+    assert resp.content == expected_body
+    assert resp.headers["accept-ranges"] == "bytes"
+    assert resp.headers["content-length"] == expected_length
+    if expected_content_range is None:
+        assert "content-range" not in resp.headers
+    else:
+        assert resp.headers["content-range"] == expected_content_range
+
+
+@pytest.mark.parametrize(
+    ("file_bytes", "method", "range_header", "expected_content_range"),
+    [
+        (b"0123456789", "GET", "bytes=10-", "bytes */10"),
+        (b"0123456789", "GET", "bytes=15-20", "bytes */10"),
+        (b"0123456789", "GET", "bytes=6-2", "bytes */10"),
+        (b"0123456789", "GET", "bytes=-0", "bytes */10"),
+        (b"0123456789", "HEAD", "bytes=10-12", "bytes */10"),
+        (b"", "GET", "bytes=0-0", "bytes */0"),
+        (b"", "GET", "bytes=0-", "bytes */0"),
+        (b"", "GET", "bytes=-1", "bytes */0"),
+    ],
+)
+def test_static_fallback_range_unsatisfiable_416(
+    tmp_path: Path,
+    file_bytes: bytes,
+    method: str,
+    range_header: str,
+    expected_content_range: str,
+) -> None:
+    """Verify unsatisfiable and empty-file byte ranges return 416 with Content-Range bytes */<size>."""
+    (tmp_path / "target.bin").write_bytes(file_bytes)
+    app = Vertebra(plugins=[StaticFilesPlugin(StaticFilesConfig(path="/static", directories=(tmp_path,)))])
+
+    with SyncTestClient(app) as client:
+        resp = client.request(method, "/static/target.bin", headers={"Range": range_header})
+
+    assert resp.status_code == 416
+    assert resp.content == b""
+    assert resp.headers["content-range"] == expected_content_range
+    assert resp.headers["accept-ranges"] == "bytes"
+
+
+@pytest.mark.parametrize(
+    ("url", "headers", "expected_status", "expected_body", "expected_content_range"),
+    [
+        ("/assets/bundle.js", {"Range": "bytes=0-6"}, 206, b"console", "bytes 0-6/22"),
+        ("/dashboard", {"Accept": "text/html", "Range": "bytes=-7"}, 206, b"</html>", "bytes 16-22/23"),
+        ("/dashboard", {"Accept": "text/html", "Range": "bytes=50-60"}, 416, b"", "bytes */23"),
+    ],
+)
+def test_spa_fallback_range_requests(
+    tmp_path: Path,
+    url: str,
+    headers: dict[str, str],
+    expected_status: int,
+    expected_body: bytes,
+    expected_content_range: str,
+) -> None:
+    """Verify SPAPlugin Python fallback supports byte Range requests on assets and disk HTML fallback."""
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "assets" / "bundle.js").write_bytes(b"console.log('spa-ok');")
+    (tmp_path / "index.html").write_bytes(b"<html>spa-shell!</html>")
+    app = Vertebra(plugins=[SPAPlugin(SPAConfig(directory=tmp_path, path="/"))])
+
+    with SyncTestClient(app) as client:
+        resp = client.get(url, headers=headers)
+
+    assert resp.status_code == expected_status
+    assert resp.content == expected_body
+    assert resp.headers["content-range"] == expected_content_range
+    assert resp.headers["accept-ranges"] == "bytes"
+
+
+@pytest.mark.anyio
+async def test_static_fallback_streams_bounded_chunks_without_read_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify static fallback streams bounded chunks through worker middleware without calling read_bytes()."""
+    payload = b"A" * 70000 + b"B" * 70000 + b"C" * 1234
+    asset_path = tmp_path / "large.bin"
+    asset_path.write_bytes(payload)
+
+    def _forbid_read_bytes(self: Path) -> bytes:
+        msg = f"read_bytes() must not be called on {self}"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+
+    app = Vertebra(plugins=[StaticFilesPlugin(StaticFilesConfig(path="/static", directories=(tmp_path,)))])
+    mws = _resolve_app_middlewares(app, rust_offload_active=False)
+
+    async def outer_tag(request: Request, call_next: NextHandler) -> Response:
+        response = await call_next(request)
+        response.append_header("x-outer-static", "ok")
+        return response
+
+    captured_frames: list[tuple[int, int, list[tuple[bytes, bytes]], bytes]] = []
+    init_transport()
+
+    def sink(_req_id: int, status: int, flags: int, headers: list[tuple[bytes, bytes]], body: bytes) -> bool:
+        captured_frames.append((status, flags, headers, body))
+        return True
+
+    _set_stream_sink(sink)
+    try:
+        pipeline = _compile_worker_middleware_pipeline(
+            [outer_tag, *mws],
+            {},
+            ExceptionDispatchContext(),
+            None,
+        )
+        req = Request.from_parts(
+            "GET",
+            "/static/large.bin",
+            request_id=701,
+            handler_id=0,
+            headers=[("range", "bytes=65000-140000")],
+            app=app,
+        )
+        submitted: list[Response] = []
+        await _run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), submitted.append)
+    finally:
+        _set_stream_sink(None)
+
+    assert submitted == []
+    assert captured_frames[0][0] == 206
+    header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in captured_frames[0][2]}
+    assert header_map["accept-ranges"] == "bytes"
+    assert header_map["content-range"] == f"bytes 65000-140000/{len(payload)}"
+    assert header_map["content-length"] == "75001"
+    assert header_map["x-outer-static"] == "ok"
+
+    body_chunks = [body for _status, _flags, _hdrs, body in captured_frames if body]
+    assert len(body_chunks) == 2
+    assert all(len(chunk) <= 65536 for chunk in body_chunks)
+    assert b"".join(body_chunks) == payload[65000:140001]
+
+
+@pytest.mark.anyio
+async def test_register_middleware_stream_response_closes_iterator_outside_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify stream iterators close in finally on drain, error, early close, and abandoned middleware paths."""
+    closed_events: list[str] = []
+
+    def _good_chunks() -> Iterator[bytes]:
+        try:
+            yield b"hello "
+            yield b"world"
+        finally:
+            closed_events.append("good-closed")
+
+    resp = register_middleware_stream_response(206, [("content-type", "text/plain")], _good_chunks(), 11)
+    assert resp.status == 206
+    assert bytes(resp.body) == b"hello world"
+    assert closed_events == ["good-closed"]
+
+    def _failing_chunks() -> Iterator[bytes]:
+        try:
+            yield b"part"
+            raise RuntimeError("boom")
+        finally:
+            closed_events.append("fail-closed")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        register_middleware_stream_response(200, [], _failing_chunks(), 12)
+    assert closed_events == ["good-closed", "fail-closed"]
+
+    async def _async_chunks() -> AsyncGenerator[bytes, None]:
+        yield b"async"
+
+    async_gen = _async_chunks()
+    try:
+        with pytest.raises(TypeError, match="AsyncIterable"):
+            register_middleware_stream_response(200, [], async_gen, 13)
+    finally:
+        await async_gen.aclose()
+
+    sample_path = tmp_path / "abandoned.bin"
+    sample_path.write_bytes(b"abcdefghij" * 300)
+    opened_handles: list[Any] = []
+    real_path_open = Path.open
+
+    def _tracking_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        fh = real_path_open(self, *args, **kwargs)
+        opened_handles.append(fh)
+        return fh
+
+    monkeypatch.setattr(Path, "open", _tracking_open)
+    gen = _stream_file_range(sample_path, 5, 2500, chunk_size=1024)
+    assert isinstance(gen, Generator)
+    first_chunk = next(gen)
+    assert first_chunk == (b"abcdefghij" * 300)[5:1029]
+    assert len(opened_handles) == 1
+    assert not getattr(opened_handles[0], "closed", False)
+    gen.close()
+    assert getattr(opened_handles[0], "closed", False)
+
+    class _TrackingStream:
+        def __iter__(self) -> Iterator[bytes]:
+            yield b"unused"
+
+        def close(self) -> None:
+            closed_events.append("abandoned-sync-closed")
+
+    async def _abandoned_endpoint(request: Request) -> Response:
+        return register_middleware_stream_response(
+            200,
+            [("content-type", "application/octet-stream")],
+            _TrackingStream(),
+            request.request_id,
+        )
+
+    async def _short_circuit_mw(request: Request, call_next: NextHandler) -> Response:
+        await call_next(request)
+        return Response(403, b"denied", [("content-type", "text/plain")], request.request_id)
+
+    req = Request.from_parts("GET", "/abandoned", request_id=14, handler_id=0)
+    submitted: list[Response] = []
+    await _run_worker_middleware_request(
+        lambda r: _short_circuit_mw(r, _abandoned_endpoint),
+        req,
+        ExceptionDispatchContext(),
+        submitted.append,
+    )
+    assert len(submitted) == 1
+    assert submitted[0].status == 403
+    assert "abandoned-sync-closed" in closed_events

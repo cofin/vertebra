@@ -29,9 +29,9 @@ use crate::r2::{R2_UNIFORM_PART_SIZE, UniformPartAccumulator, requires_uniform_p
 
 use super::config::{
     BackendConfig, GcsKmsHttpConnector, GcsKmsKeyOverride, PutConditionalOptions, StoredObjectMeta,
-    TlsProfileConnector, build_http_client_options, build_store_attributes,
-    parse_azure_sas_query_pairs, parse_http_headers_from_options, resolve_s3_endpoint,
-    validate_kms_key_name, validate_object_path, validate_optional_prefix,
+    TlsProfileConnector, build_http_client_options, build_retry_config, build_store_attributes,
+    parse_azure_sas_query_pairs, parse_http_headers_from_options, parse_timeout_options,
+    resolve_s3_endpoint, validate_kms_key_name, validate_object_path, validate_optional_prefix,
     validate_tls_profile_endpoint,
 };
 use super::digest::{DigestAccumulator, VerifyingStream, validate_expected_hex};
@@ -58,6 +58,23 @@ where
 }
 
 type LocalMetadataEntry = (Option<String>, HashMap<String, String>);
+
+fn verify_sha256_bytes(
+    location: &StorePath,
+    bytes: Bytes,
+    expected_sha256: &str,
+) -> Result<Bytes, StorageError> {
+    let actual = hex::encode(Sha256::digest(&bytes));
+    if actual != expected_sha256 {
+        return Err(StorageError::Integrity {
+            path: location.to_string(),
+            algorithm: "sha256",
+            expected: expected_sha256.to_string(),
+            actual,
+        });
+    }
+    Ok(bytes)
+}
 pub(super) type LocalMetadataRegistry = Arc<RwLock<HashMap<String, LocalMetadataEntry>>>;
 type BatchOutcome = (String, Option<Result<StoredObjectMeta, StorageError>>);
 
@@ -162,6 +179,7 @@ impl ObjectStoreEngine {
                 proxy_url,
                 allow_http,
                 tls_profile,
+                timeouts,
             } => {
                 let resolved_endpoint =
                     resolve_s3_endpoint(endpoint, &bucket, virtual_hosted_style)?;
@@ -175,11 +193,13 @@ impl ObjectStoreEngine {
                     resolved_endpoint.as_deref(),
                     None,
                     proxy_url.as_deref(),
+                    timeouts,
                 );
                 let mut builder = AmazonS3Builder::new()
                     .with_bucket_name(&bucket)
                     .with_allow_http(allow_http)
                     .with_client_options(client_opts)
+                    .with_retry(build_retry_config(timeouts))
                     .with_http_connector(TlsProfileConnector::new(tls_profile))
                     .with_copy_if_not_exists(S3CopyIfNotExists::Multipart);
                 if let Some(region_val) = region {
@@ -222,6 +242,7 @@ impl ObjectStoreEngine {
                 skip_signature,
                 allow_ambient_adc,
                 tls_profile,
+                timeouts,
             } => {
                 validate_tls_profile_endpoint(tls_profile, allow_http, endpoint.as_deref())?;
                 let default_kms_key = kms_key_name
@@ -299,7 +320,9 @@ impl ObjectStoreEngine {
                         endpoint.as_deref(),
                         Some(default_headers),
                         None,
+                        timeouts,
                     ))
+                    .with_retry(build_retry_config(timeouts))
                     .with_http_connector(GcsKmsHttpConnector {
                         default_kms_key,
                         tls_profile,
@@ -308,24 +331,25 @@ impl ObjectStoreEngine {
                     builder = builder.with_skip_signature(true);
                 }
                 let store = builder.build()?;
-                let compose = GcsComposeContext {
+                let compose = GcsComposeContext::new(
                     bucket,
-                    base_url: endpoint
+                    endpoint
                         .as_deref()
                         .map(str::trim)
                         .filter(|ep| !ep.is_empty())
                         .unwrap_or(DEFAULT_GCS_BASE_URL)
                         .trim_end_matches('/')
                         .to_string(),
-                    credential_cache: compose_cache,
-                    credentials: Some(Arc::clone(store.credentials())),
-                    quota_project_id: effective_quota_project
+                    compose_cache,
+                    Some(Arc::clone(store.credentials())),
+                    effective_quota_project
                         .map(|qp| qp.trim().to_string())
                         .filter(|qp| !qp.is_empty()),
                     kms_key_name,
                     skip_signature,
                     tls_profile,
-                };
+                    timeouts,
+                )?;
                 Ok(Self {
                     inner: Arc::new(store),
                     local_fs: None,
@@ -346,14 +370,21 @@ impl ObjectStoreEngine {
                 endpoint,
                 allow_http,
                 tls_profile,
+                timeouts,
             } => {
                 validate_tls_profile_endpoint(tls_profile, allow_http, endpoint.as_deref())?;
-                let client_opts =
-                    build_http_client_options(allow_http, endpoint.as_deref(), None, None);
+                let client_opts = build_http_client_options(
+                    allow_http,
+                    endpoint.as_deref(),
+                    None,
+                    None,
+                    timeouts,
+                );
                 let mut builder = MicrosoftAzureBuilder::new()
                     .with_container_name(&container)
                     .with_allow_http(allow_http)
                     .with_client_options(client_opts)
+                    .with_retry(build_retry_config(timeouts))
                     .with_http_connector(TlsProfileConnector::new(tls_profile));
                 if let Some(acc) = account {
                     builder = builder.with_account(acc);
@@ -403,6 +434,7 @@ impl ObjectStoreEngine {
                 endpoint,
                 credentials,
                 tls_profile,
+                timeouts,
             } => {
                 let store = OciObjectStore::new(
                     namespace,
@@ -411,6 +443,7 @@ impl ObjectStoreEngine {
                     endpoint,
                     credentials,
                     tls_profile,
+                    timeouts,
                 )?;
                 Ok(Self::from_store(
                     Arc::new(store),
@@ -427,6 +460,7 @@ impl ObjectStoreEngine {
                 endpoint,
                 allow_http,
                 tls_profile,
+                timeouts,
             } => {
                 let resolved_endpoint = endpoint.unwrap_or_else(|| match jurisdiction.as_deref() {
                     Some(j) if !j.trim().is_empty() => {
@@ -448,6 +482,7 @@ impl ObjectStoreEngine {
                     Some(resolved_endpoint.as_str()),
                     None,
                     None,
+                    timeouts,
                 );
                 let mut builder = AmazonS3Builder::new()
                     .with_bucket_name(&bucket)
@@ -455,6 +490,7 @@ impl ObjectStoreEngine {
                     .with_endpoint(resolved_endpoint)
                     .with_allow_http(allow_http)
                     .with_client_options(client_opts)
+                    .with_retry(build_retry_config(timeouts))
                     .with_http_connector(TlsProfileConnector::new(tls_profile))
                     .with_copy_if_not_exists(S3CopyIfNotExists::HeaderWithStatus(
                         "cf-copy-destination-if-none-match".to_string(),
@@ -478,6 +514,7 @@ impl ObjectStoreEngine {
                 allow_http,
                 headers,
                 tls_profile,
+                timeouts,
             } => {
                 validate_tls_profile_endpoint(tls_profile, allow_http, Some(url.as_str()))?;
                 let mut header_map = http::HeaderMap::new();
@@ -500,10 +537,12 @@ impl ObjectStoreEngine {
                     Some(url.as_str()),
                     Some(header_map),
                     None,
+                    timeouts,
                 );
                 let store = HttpBuilder::new()
                     .with_url(url)
                     .with_client_options(client_opts)
+                    .with_retry(build_retry_config(timeouts))
                     .with_http_connector(TlsProfileConnector::new(tls_profile))
                     .build()?;
                 Ok(Self::from_store(
@@ -528,6 +567,9 @@ impl ObjectStoreEngine {
         external_token_cache: Option<SharedGcpTokenCacheHandle>,
     ) -> Result<Self, StorageError> {
         if url_str == "memory://" || url_str == "memory:" {
+            if let Some(ref opts) = options {
+                let _ = parse_timeout_options(opts)?;
+            }
             return Self::new(BackendConfig::Memory);
         }
         let parsed = Url::parse(url_str)
@@ -545,6 +587,7 @@ impl ObjectStoreEngine {
             }
             None => TlsProfile::Compatible,
         };
+        let timeouts = parse_timeout_options(&opts)?;
 
         match parsed.scheme() {
             "memory" => Self::new(BackendConfig::Memory),
@@ -600,6 +643,7 @@ impl ObjectStoreEngine {
                     proxy_url: opts.get("proxy_url").cloned(),
                     allow_http: opts.get("allow_http").is_some_and(|v| v == "true"),
                     tls_profile,
+                    timeouts,
                 })
             }
             "r2" => {
@@ -633,6 +677,7 @@ impl ObjectStoreEngine {
                     endpoint: opts.get("endpoint").cloned(),
                     allow_http: opts.get("allow_http").is_some_and(|v| v == "true"),
                     tls_profile,
+                    timeouts,
                 })
             }
             "oci" => {
@@ -693,6 +738,7 @@ impl ObjectStoreEngine {
                     endpoint: opts.get("endpoint").cloned(),
                     credentials,
                     tls_profile,
+                    timeouts,
                 })
             }
             "gs" | "gcs" => {
@@ -732,6 +778,7 @@ impl ObjectStoreEngine {
                     skip_signature,
                     allow_ambient_adc,
                     tls_profile,
+                    timeouts,
                 })
             }
             "az" | "azure" | "abfs" | "abfss" | "wasb" | "wasbs" => {
@@ -764,6 +811,7 @@ impl ObjectStoreEngine {
                     endpoint,
                     allow_http,
                     tls_profile,
+                    timeouts,
                 })
             }
             "adl" => {
@@ -807,6 +855,7 @@ impl ObjectStoreEngine {
                     endpoint,
                     allow_http,
                     tls_profile,
+                    timeouts,
                 })
             }
             "http" | "https" => Self::new(BackendConfig::Http {
@@ -815,6 +864,7 @@ impl ObjectStoreEngine {
                     || opts.get("allow_http").is_some_and(|v| v == "true"),
                 headers: parse_http_headers_from_options(&opts)?,
                 tls_profile,
+                timeouts,
             }),
             other => Err(StorageError::InvalidUrl(
                 url_str.to_string(),
@@ -1434,16 +1484,7 @@ impl ObjectStoreEngine {
         validate_expected_hex("expected_sha256", expected_sha256, 64)?;
         let result = self.inner.get(&location).await?;
         let bytes = result.bytes().await?;
-        let actual = hex::encode(Sha256::digest(&bytes));
-        if actual != expected_sha256 {
-            return Err(StorageError::Integrity {
-                path: location.to_string(),
-                algorithm: "sha256",
-                expected: expected_sha256.to_string(),
-                actual,
-            });
-        }
-        Ok(bytes)
+        verify_sha256_bytes(&location, bytes, expected_sha256)
     }
 
     pub async fn get_stream(
@@ -1487,6 +1528,19 @@ impl ObjectStoreEngine {
         }
         let location = validate_object_path(path)?;
         Ok(self.inner.get_range(&location, offset..end).await?)
+    }
+
+    pub async fn get_range_verified(
+        &self,
+        path: &str,
+        offset: u64,
+        length: u64,
+        expected_sha256: &str,
+    ) -> Result<Bytes, StorageError> {
+        validate_expected_hex("expected_sha256", expected_sha256, 64)?;
+        let location = validate_object_path(path)?;
+        let bytes = self.get_range(path, offset, length).await?;
+        verify_sha256_bytes(&location, bytes, expected_sha256)
     }
 
     pub async fn head(&self, path: &str) -> Result<StoredObjectMeta, StorageError> {
@@ -1691,6 +1745,10 @@ impl ObjectStoreEngine {
                 Err(err) => return Err(err.into()),
             }
         } else {
+            if from_path == to_path {
+                self.inner.head(&from_path).await?;
+                return Ok(());
+            }
             self.inner.rename(&from_path, &to_path).await?;
         }
         if let Some(ref registry) = self.local_metadata {

@@ -1,11 +1,13 @@
 """Worker-side bridge for general ASGI 3.0 WebSocket ingress over reserved handler IDs."""
 
 import asyncio
+import inspect
 import logging
 import struct
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
+from datetime import timedelta
 from typing import Any, Protocol
 from urllib.parse import unquote
 
@@ -32,6 +34,7 @@ __all__ = (
     "WebSocketCloseCodePolicy",
     "WebSocketHandshakeOutcome",
     "WebSocketSecurityPolicy",
+    "WebSocketSessionRecheckPolicy",
 )
 
 logger = logging.getLogger(__name__)
@@ -100,7 +103,12 @@ class WebSocketHandshakeOutcome(Protocol):
 
 
 class WebSocketSecurityPolicy(Protocol):
-    """Structural contract for WebSocket handshake security verification."""
+    """Structural contract for WebSocket handshake security verification.
+
+    Policies may optionally expose ``refresh_interval`` and
+    ``verify_active_session(authorization)`` (checked via ``getattr``) to
+    enable periodic active-session rechecks in ``AsgiWebSocketRegistry``.
+    """
 
     @property
     def close_codes(self) -> WebSocketCloseCodePolicy:
@@ -115,6 +123,19 @@ class WebSocketSecurityPolicy(Protocol):
         route_name: str,
     ) -> WebSocketHandshakeOutcome:
         """Validate WebSocket origin, query parameters, and connect token."""
+        ...
+
+
+class WebSocketSessionRecheckPolicy(WebSocketSecurityPolicy, Protocol):
+    """Optional structural contract for periodic active-session recheck policies."""
+
+    @property
+    def refresh_interval(self) -> timedelta | None:
+        """Optional interval between periodic active-session validity checks."""
+        ...
+
+    async def verify_active_session(self, authorization: Any) -> WebSocketHandshakeOutcome:
+        """Re-verify an active WebSocket session's authorization state."""
         ...
 
 
@@ -262,6 +283,9 @@ class AsgiWebSocketRegistry:
         for session in sessions:
             _release_session_owner(session.conn_id, self, session.loop)
             session.closed = True
+            watcher = session.watcher_task
+            if watcher is not None and not watcher.done():
+                watcher.cancel()
             self._enqueue_disconnect_nowait(session, code, reason)
         tasks = [task for task in self._tasks if not task.done()]
         if not tasks:
@@ -301,6 +325,9 @@ class AsgiWebSocketRegistry:
         session = self._sessions.pop(conn_id, None)
         if session is not None:
             _release_session_owner(session.conn_id, self, session.loop)
+            watcher = session.watcher_task
+            if watcher is not None and not watcher.done() and watcher is not asyncio.current_task():
+                watcher.cancel()
         return session
 
     def _resolve_target(self, raw_path: bytes) -> tuple[AsgiWebSocketTarget, str, bytes, str] | None:
@@ -444,6 +471,104 @@ class AsgiWebSocketRegistry:
             name=f"vertebra.asgi_ws.out.{conn_id}",
         )
         self._track_task(pump_task)
+        if security_config is not None:
+            refresh_interval = getattr(security_config, "refresh_interval", None)
+            verify_active_session = getattr(security_config, "verify_active_session", None)
+            if (
+                isinstance(refresh_interval, timedelta)
+                and refresh_interval > timedelta(0)
+                and callable(verify_active_session)
+            ):
+                interval_seconds = refresh_interval.total_seconds()
+                watcher_task = loop.create_task(
+                    self._watch_session_validity(
+                        session,
+                        security_config,
+                        authorization,
+                        interval_seconds,
+                        scope_state=state,
+                    ),
+                    name=f"vertebra.asgi_ws.recheck.{conn_id}",
+                )
+                session.watcher_task = watcher_task
+                self._track_task(watcher_task)
+
+    def _session_is_active(self, session: "_ActiveSession") -> bool:
+        return not session.closed and self._sessions.get(session.conn_id) is session
+
+    async def _watch_session_validity(
+        self,
+        session: "_ActiveSession",
+        security_config: WebSocketSecurityPolicy,
+        authorization: Any,
+        interval_seconds: float,
+        *,
+        scope_state: dict[str, Any] | None = None,
+    ) -> None:
+        """Periodically re-verify an active WebSocket session and close cleanly on revocation or failure."""
+        verify_active_session: (
+            Callable[[Any], Awaitable[WebSocketHandshakeOutcome] | WebSocketHandshakeOutcome] | None
+        ) = getattr(security_config, "verify_active_session", None)
+        if not callable(verify_active_session):
+            return
+        try:
+            while self._session_is_active(session):
+                await asyncio.sleep(interval_seconds)
+                if not self._session_is_active(session):
+                    return
+                try:
+                    result = verify_active_session(authorization)
+                    outcome: WebSocketHandshakeOutcome = await result if inspect.isawaitable(result) else result
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "WebSocket active session recheck failed for conn_id=%d",
+                        session.conn_id,
+                    )
+                    if self._session_is_active(session):
+                        self._close_session_from_recheck(
+                            session,
+                            1011,
+                            "WebSocket session verification failed",
+                        )
+                    return
+                if not self._session_is_active(session):
+                    return
+                if not outcome.authorized:
+                    close_code = (
+                        outcome.close_code
+                        if outcome.close_code is not None
+                        else security_config.close_codes.unauthenticated
+                    )
+                    self._close_session_from_recheck(
+                        session,
+                        close_code,
+                        outcome.reason or "",
+                    )
+                    return
+                if outcome.authorization is not None:
+                    authorization = outcome.authorization
+                    if isinstance(scope_state, dict):
+                        scope_state["websocket_authorization"] = outcome.authorization
+        except asyncio.CancelledError:
+            return
+
+    def _close_session_from_recheck(self, session: "_ActiveSession", close_code: int, reason: str) -> None:
+        """Emit an outbound WebSocket close frame and enqueue a disconnect event for the app."""
+        if session.closed:
+            return
+        session.closed = True
+        self._drop_session(session.conn_id)
+        close_event: dict[str, Any] = {"type": "websocket.close", "code": close_code, "reason": reason}
+        try:
+            session.outgoing.put_nowait(close_event)
+        except asyncio.QueueFull:
+            with suppress(asyncio.QueueEmpty):
+                session.outgoing.get_nowait()
+            with suppress(asyncio.QueueFull):
+                session.outgoing.put_nowait(close_event)
+        self._enqueue_disconnect_nowait(session, close_code, reason)
 
     async def _drive_app(
         self,
@@ -669,6 +794,7 @@ class _ActiveSession:
         "pending_bytes",
         "pending_chunks",
         "pending_op",
+        "watcher_task",
     )
 
     def __init__(
@@ -689,6 +815,7 @@ class _ActiveSession:
         self.pending_bytes: int = 0
         self.closed = False
         self.app_task: asyncio.Task[None] | None = None
+        self.watcher_task: asyncio.Task[None] | None = None
 
 
 def _release_session_owner(conn_id: int, registry: AsgiWebSocketRegistry, loop: asyncio.AbstractEventLoop) -> None:

@@ -560,7 +560,7 @@ fn test_parameterized_mount_prefixes_and_precedence() {
 
 #[test]
 fn test_invalid_mount_prefix_syntax_is_rejected() {
-    for invalid in ["/t/{}", "/t/{id", "/t/id}", "/t/{id:unknown}"] {
+    for invalid in ["/t/{}", "/t/{id", "/t/id}", "/t/{id:}", "/t/{id:bad type}"] {
         let mut table = RouteTable::new();
         table.insert_mount_prefix(invalid);
         assert!(

@@ -1,13 +1,18 @@
 """Unit tests for CsrfMiddleware token signing, header/cookie verification, and path exclusions."""
 
+import hmac
+import math
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
 from tests.unit.framework.security._security_doubles import _CSRF_SECRET, _status_route
 from vertebra._vertebra import Request
+from vertebra.framework import get, post
 from vertebra.framework.app import Vertebra, _make_handler_id
 from vertebra.framework.security import (
+    AuthSession,
     CsrfConfig,
     CsrfMiddleware,
     JWTAuthGuard,
@@ -18,9 +23,12 @@ from vertebra.framework.security import (
     exclude,
     public,
 )
+from vertebra.framework.sessions import ServerSideSessionConfig, SessionPlugin
+from vertebra.framework.stores import MemoryStore, StoresPlugin
 from vertebra.server.dispatch.handlers import compile_handler_spec
-from vertebra.testing import SyncTestClient
+from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import decode_json
 
 _CSRF_EXCLUDES = ("/webhook", "/hooks/*")
 
@@ -344,3 +352,255 @@ def test_security_plugin_csrf_treats_query_as_safe_and_enforces_post(method: str
         assert res.status_code == expected_status
         if expected_status == 200:
             assert res.json() == {"method": "QUERY", "body": '{"q":"widget"}'}
+
+
+@pytest.mark.parametrize(
+    ("bad_ttl", "exc_type"),
+    [
+        pytest.param(0, ValueError, id="zero"),
+        pytest.param(-5.0, ValueError, id="negative"),
+        pytest.param(True, ValueError, id="bool-true"),
+        pytest.param(False, ValueError, id="bool-false"),
+        pytest.param(math.nan, ValueError, id="nan"),
+        pytest.param(math.inf, ValueError, id="inf"),
+        pytest.param("60", ValueError, id="string"),
+    ],
+)
+def test_csrf_config_rejects_invalid_ttl_seconds(bad_ttl: Any, exc_type: type[Exception]) -> None:
+    """``CsrfConfig`` rejects non-positive, boolean, non-finite, and non-numeric ``ttl_seconds``."""
+    with pytest.raises(exc_type):
+        CsrfConfig(secret=_CSRF_SECRET, ttl_seconds=bad_ttl)
+
+
+@pytest.mark.parametrize(
+    "bad_bind_session",
+    [
+        pytest.param(1, id="int"),
+        pytest.param("true", id="str"),
+        pytest.param(None, id="none"),
+    ],
+)
+def test_csrf_config_rejects_non_bool_bind_session(bad_bind_session: Any) -> None:
+    """``CsrfConfig`` requires a strict boolean for ``bind_session``."""
+    with pytest.raises(ImproperConfigurationError, match=r"CsrfConfig\.bind_session"):
+        CsrfConfig(secret=_CSRF_SECRET, bind_session=bad_bind_session)
+
+
+def test_csrf_config_repr_and_cookie_header_include_ttl_and_bind_session() -> None:
+    """``CsrfConfig.__repr__`` includes ``ttl_seconds``/``bind_session`` and ``build_cookie_header`` emits ``Max-Age``."""
+    unbounded_cfg = CsrfConfig(secret=_CSRF_SECRET)
+    unbounded_mw = CsrfMiddleware(unbounded_cfg)
+    unbounded_hdr = unbounded_mw.build_cookie_header(unbounded_mw.generate_token())
+    assert "Max-Age=" not in unbounded_hdr
+    assert "ttl_seconds=None" in repr(unbounded_cfg)
+    assert "bind_session=False" in repr(unbounded_cfg)
+
+    ttl_cfg = CsrfConfig(secret=_CSRF_SECRET, ttl_seconds=60.0, bind_session=True)
+    ttl_mw = CsrfMiddleware(ttl_cfg)
+    ttl_hdr = ttl_mw.build_cookie_header(ttl_mw.generate_token(binding="sess-1"))
+    assert "Max-Age=60" in ttl_hdr
+    assert "ttl_seconds=60.0" in repr(ttl_cfg)
+    assert "bind_session=True" in repr(ttl_cfg)
+    assert _CSRF_SECRET not in repr(ttl_cfg)
+
+
+@pytest.mark.parametrize(
+    ("verify_at", "expected"),
+    [
+        pytest.param(1000.0, True, id="same-instant"),
+        pytest.param(1030.5, True, id="within-ttl"),
+        pytest.param(1060.0, True, id="at-exact-ttl-boundary"),
+        pytest.param(1060.1, False, id="expired-just-past-ttl"),
+        pytest.param(1120.0, False, id="expired-well-past-ttl"),
+        pytest.param(999.0, False, id="future-issued-at"),
+    ],
+)
+def test_csrf_middleware_ttl_enforcement(verify_at: float, expected: bool) -> None:
+    """``CsrfMiddleware`` enforces ``ttl_seconds`` bounds against the configured clock."""
+    now = 1000.0
+    csrf = CsrfMiddleware(CsrfConfig(secret=_CSRF_SECRET, ttl_seconds=60.0), clock=lambda: now)
+    token = csrf.generate_token()
+    now = verify_at
+    assert csrf.verify_tokens(token, token) is expected
+
+
+@pytest.mark.parametrize(
+    ("verify_at", "expected"),
+    [
+        pytest.param(1000.9, True, id="brand-new-at-fractional-clock"),
+        pytest.param(1001.3, True, id="within-subsecond-ttl"),
+        pytest.param(1001.5, False, id="expired-after-0.6s"),
+        pytest.param(1000.8, False, id="before-issued-at"),
+    ],
+)
+def test_csrf_middleware_subsecond_ttl_and_max_age_at_fractional_clock(
+    verify_at: float,
+    expected: bool,
+) -> None:
+    """Subsecond ``ttl_seconds`` accepts newly issued tokens at fractional clocks and rounds ``Max-Age`` up to 1."""
+    now = 1000.9
+    csrf = CsrfMiddleware(CsrfConfig(secret=_CSRF_SECRET, ttl_seconds=0.5), clock=lambda: now)
+    token = csrf.generate_token()
+    assert "Max-Age=1" in csrf.build_cookie_header(token)
+    now = verify_at
+    assert csrf.verify_tokens(token, token) is expected
+
+
+def test_csrf_middleware_rejects_tampered_timestamp_and_legacy_tokens_when_ttl_enabled() -> None:
+    """Altering the embedded timestamp invalidates the signature, and legacy two-part tokens require ``ttl_seconds=None``."""
+    csrf_ttl = CsrfMiddleware(CsrfConfig(secret=_CSRF_SECRET, ttl_seconds=60.0), clock=lambda: 1000.0)
+    token = csrf_ttl.generate_token()
+    nonce, _ts, sig = token.split(".")
+    tampered = f"{nonce}.1001.{sig}"
+    assert csrf_ttl.verify_tokens(tampered, tampered) is False
+
+    legacy_sig = hmac.digest(_CSRF_SECRET.encode("utf-8"), b"legacy-nonce", "sha256").hex()
+    legacy_token = f"legacy-nonce.{legacy_sig}"
+    assert csrf_ttl.verify_tokens(legacy_token, legacy_token) is False
+
+    csrf_no_ttl = CsrfMiddleware(CsrfConfig(secret=_CSRF_SECRET), clock=lambda: 1000.0)
+    assert csrf_no_ttl.verify_tokens(legacy_token, legacy_token) is True
+
+
+@pytest.mark.parametrize(
+    ("issue_binding", "verify_binding", "expected"),
+    [
+        pytest.param("sess-a", "sess-a", True, id="matching-session"),
+        pytest.param("sess-a", "sess-b", False, id="cross-session-replay"),
+        pytest.param("sess-a", None, False, id="missing-session-at-verify"),
+        pytest.param("sess-a", "", False, id="empty-session-at-verify"),
+        pytest.param(None, "sess-a", False, id="unbound-token-with-session"),
+        pytest.param(None, None, False, id="unbound-token-without-session"),
+    ],
+)
+def test_csrf_middleware_bind_session_enforces_binding(
+    issue_binding: str | None,
+    verify_binding: str | None,
+    expected: bool,
+) -> None:
+    """With ``bind_session=True``, tokens verify only when issued and verified for the same non-empty binding."""
+    csrf = CsrfMiddleware(CsrfConfig(secret=_CSRF_SECRET, bind_session=True), clock=lambda: 1000.0)
+    token = csrf.generate_token(binding=issue_binding)
+    assert csrf.verify_tokens(token, token, binding=verify_binding) is expected
+    assert csrf.verify_request("POST", {"x-csrf-token": token}, {"vtb_csrf": token}, binding=verify_binding) is expected
+
+
+@pytest.mark.parametrize(
+    ("state_factory", "headers", "expected_binding"),
+    [
+        pytest.param(lambda: {"session_id": "sid-from-state"}, [], "sid-from-state", id="state-session-id"),
+        pytest.param(
+            lambda: {
+                "auth_session": AuthSession(
+                    session_id="sid-from-auth-session",
+                    account_id="acct-1",
+                    security_epoch=0,
+                    created_at=datetime(2026, 1, 1, tzinfo=UTC),
+                    authenticated_at=datetime(2026, 1, 1, tzinfo=UTC),
+                    last_seen_at=datetime(2026, 1, 1, tzinfo=UTC),
+                    expires_at=datetime(2026, 1, 2, tzinfo=UTC),
+                )
+            },
+            [],
+            "sid-from-auth-session",
+            id="state-auth-session",
+        ),
+        pytest.param(
+            lambda: {"session": {"session_id": "sid-from-mapping"}},
+            [],
+            "sid-from-mapping",
+            id="state-session-mapping",
+        ),
+        pytest.param(lambda: {}, [("cookie", "vtb_session=sid-from-cookie")], "sid-from-cookie", id="session-cookie"),
+        pytest.param(lambda: {}, [], None, id="no-session"),
+    ],
+)
+def test_security_plugin_resolves_csrf_binding_sources(
+    state_factory: Any,
+    headers: list[tuple[str, str]],
+    expected_binding: str | None,
+) -> None:
+    """``SecurityPlugin._resolve_csrf_binding`` extracts session IDs from request state or configured cookie."""
+    plugin = SecurityPlugin(
+        SecurityConfig(
+            session_cookie="vtb_session",
+            csrf=CsrfConfig(secret=_CSRF_SECRET, ttl_seconds=60.0, bind_session=True),
+        )
+    )
+    request = Request.from_parts("POST", "/submit", b"{}", headers=headers)
+    request.state.update(state_factory())
+    assert plugin._resolve_csrf_binding(request) == expected_binding
+
+
+@pytest.mark.anyio
+async def test_security_plugin_end_to_end_session_bound_ttl_csrf() -> None:
+    """``SecurityPlugin`` issues session-bound TTL CSRF cookies and rejects cross-session or anonymous replays."""
+    kv_store = MemoryStore()
+
+    @post("/login", auth=public())
+    async def login(request: Request) -> dict[str, str]:
+        body: dict[str, str] = decode_json(request.body or b"{}")
+        session = request.state["session"]
+        session["user"] = body["user"]
+        session.rotate_id()
+        return {"user": body["user"]}
+
+    @get("/csrf", auth=public(issue_csrf_cookie=True))
+    async def issue_csrf() -> dict[str, bool]:
+        return {"ok": True}
+
+    @post("/transfer", auth=public(), opt={"csrf_required": True})
+    async def transfer() -> dict[str, bool]:
+        return {"transferred": True}
+
+    app = Vertebra(
+        route_handlers=[login, issue_csrf, transfer],
+        plugins=[
+            StoresPlugin({"sessions": kv_store}),
+            SessionPlugin(ServerSideSessionConfig(secret="test-token-placeholder", store="sessions", secure=False)),
+            SecurityPlugin(
+                SecurityConfig(
+                    csrf=CsrfConfig(
+                        secret="test-token-placeholder",
+                        secure=False,
+                        allow_insecure=True,
+                        ttl_seconds=60.0,
+                        bind_session=True,
+                    )
+                )
+            ),
+        ],
+    )
+
+    async with AsyncTestClient(app) as client_a, AsyncTestClient(app) as client_b, AsyncTestClient(app) as anon_client:
+        login_a = await client_a.post("/login", json={"user": "alice"})
+        assert login_a.status_code == 200
+        csrf_res_a = await client_a.get("/csrf")
+        assert csrf_res_a.status_code == 200
+        set_cookies_a = csrf_res_a.get_headers("set-cookie")
+        assert any("Max-Age=60" in hdr for hdr in set_cookies_a)
+        token_a = client_a.cookies["vtb_csrf"]
+
+        ok_res = await client_a.post("/transfer", headers={"x-csrf-token": token_a})
+        assert ok_res.status_code == 200
+        assert ok_res.json() == {"transferred": True}
+
+        login_b = await client_b.post("/login", json={"user": "bob"})
+        assert login_b.status_code == 200
+        client_b.cookies["vtb_csrf"] = token_a
+        replay_b = await client_b.post("/transfer", headers={"x-csrf-token": token_a})
+        assert replay_b.status_code == 403
+
+        anon_client.cookies["vtb_csrf"] = token_a
+        replay_anon = await anon_client.post("/transfer", headers={"x-csrf-token": token_a})
+        assert replay_anon.status_code == 403
+
+        csrf_res_anon = await anon_client.get("/csrf")
+        assert csrf_res_anon.status_code == 200
+        anon_token = anon_client.cookies["vtb_csrf"]
+        anon_attempt = await anon_client.post("/transfer", headers={"x-csrf-token": anon_token})
+        assert anon_attempt.status_code == 403
+
+        client_a.cookies["vtb_csrf"] = anon_token
+        fixation_attempt = await client_a.post("/transfer", headers={"x-csrf-token": anon_token})
+        assert fixation_attempt.status_code == 403

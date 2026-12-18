@@ -9,10 +9,12 @@ import math
 import secrets
 import threading
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
 
+import anyio
 import msgspec
 
 from vertebra.framework.security.events import SecurityEvent, SecurityEventSink, emit_security_event
@@ -37,7 +39,7 @@ from vertebra.utils.validation import FrozenDict
 if TYPE_CHECKING:
     from vertebra._vertebra import Request, Response
     from vertebra.framework.security.revocation import SecurityEpochStore
-    from vertebra.framework.stores import KeyValueStoreProtocol, TableBackedStoreProtocol
+    from vertebra.framework.stores import AtomicKeyValueStoreProtocol, KeyValueStoreProtocol, TableBackedStoreProtocol
 
 __all__ = (
     "AuthSession",
@@ -542,7 +544,16 @@ class MemorySessionStore:
 class KVSessionStore:
     """``SessionStore`` implementation persisted over any ``KeyValueStoreProtocol``."""
 
-    __slots__ = ("_clock", "_key_prefix", "_store")
+    __slots__ = (
+        "_account_locks",
+        "_clock",
+        "_key_prefix",
+        "_lease_backoff_base",
+        "_lease_backoff_max",
+        "_lease_max_attempts",
+        "_lease_ttl_seconds",
+        "_store",
+    )
 
     def __init__(
         self,
@@ -550,14 +561,43 @@ class KVSessionStore:
         *,
         key_prefix: str = "vertebra:auth_session",
         clock: Callable[[], datetime] | None = None,
+        lease_ttl_seconds: int = 5,
+        lease_max_attempts: int = 40,
+        lease_backoff_base: float = 0.002,
+        lease_backoff_max: float = 0.05,
     ) -> None:
-        """Wrap ``store`` as an ``AuthSession`` store with per-account index keys."""
+        """Wrap ``store`` as an ``AuthSession`` store with atomic per-account index locking."""
         if not _is_strict_text(key_prefix):
             msg = "KVSessionStore.key_prefix must be non-empty without control characters"
+            raise ImproperConfigurationError(msg)
+        if type(lease_ttl_seconds) is not int or lease_ttl_seconds < 1:
+            msg = "KVSessionStore.lease_ttl_seconds must be a positive integer"
+            raise ImproperConfigurationError(msg)
+        if type(lease_max_attempts) is not int or lease_max_attempts < 1:
+            msg = "KVSessionStore.lease_max_attempts must be a positive integer"
+            raise ImproperConfigurationError(msg)
+        if (
+            type(lease_backoff_base) not in (int, float)
+            or not math.isfinite(lease_backoff_base)
+            or lease_backoff_base < 0
+        ):
+            msg = "KVSessionStore.lease_backoff_base must be a non-negative finite number"
+            raise ImproperConfigurationError(msg)
+        if (
+            type(lease_backoff_max) not in (int, float)
+            or not math.isfinite(lease_backoff_max)
+            or lease_backoff_max < lease_backoff_base
+        ):
+            msg = "KVSessionStore.lease_backoff_max must be finite and >= lease_backoff_base"
             raise ImproperConfigurationError(msg)
         self._store = store
         self._key_prefix = key_prefix.strip(":")
         self._clock: Callable[[], datetime] = clock or _utc_now
+        self._lease_ttl_seconds = lease_ttl_seconds
+        self._lease_max_attempts = lease_max_attempts
+        self._lease_backoff_base = float(lease_backoff_base)
+        self._lease_backoff_max = float(lease_backoff_max)
+        self._account_locks: dict[str, _AccountLockEntry] = {}
 
     @property
     def store(self) -> "KeyValueStoreProtocol":
@@ -566,11 +606,14 @@ class KVSessionStore:
 
     async def create(self, session: AuthSession) -> AuthSession:
         """Persist ``session`` and index it under its owning ``account_id``."""
-        ttl = self._remaining_ttl(session.expires_at)
-        if ttl <= 0:
+        if self._remaining_ttl(session.expires_at) <= 0:
             return session
-        await self._store.set(self._session_key(session.session_id), _encode_auth_session(session), expires_in=ttl)
-        await self._add_to_account_index(session.account_id, session.session_id, session.expires_at)
+        async with self._account_mutation_lock(session.account_id):
+            ttl = self._remaining_ttl(session.expires_at)
+            if ttl <= 0:
+                return session
+            await self._store.set(self._session_key(session.session_id), _encode_auth_session(session), expires_in=ttl)
+            await self._add_to_account_index(session.account_id, session.session_id, session.expires_at)
         return session
 
     async def get(self, session_id: str) -> AuthSession | None:
@@ -586,19 +629,20 @@ class KVSessionStore:
 
     async def list_for_account(self, account_id: str) -> tuple[AuthSession, ...]:
         """List active unexpired sessions for ``account_id`` and prune stale index references."""
-        indexed = await self._load_account_index(account_id)
-        if not indexed:
-            return ()
-        active: list[AuthSession] = []
-        kept: dict[str, float] = {}
-        for sid in indexed:
-            record = await self.get(sid)
-            if record is not None and record.account_id == account_id:
-                active.append(record)
-                kept[sid] = record.expires_at.timestamp()
-        if kept != indexed:
-            await self._save_account_index(account_id, kept)
-        return tuple(active)
+        async with self._account_mutation_lock(account_id):
+            indexed = await self._load_account_index(account_id)
+            if not indexed:
+                return ()
+            active: list[AuthSession] = []
+            kept: dict[str, float] = {}
+            for sid in indexed:
+                record = await self.get(sid)
+                if record is not None and record.account_id == account_id:
+                    active.append(record)
+                    kept[sid] = record.expires_at.timestamp()
+            if kept != indexed:
+                await self._save_account_index(account_id, kept)
+            return tuple(active)
 
     async def touch(self, session_id: str, *, now: datetime) -> AuthSession | None:
         """Update ``last_seen_at`` for an active session in the backing store."""
@@ -616,53 +660,84 @@ class KVSessionStore:
 
     async def revoke(self, session_id: str, *, account_id: str | None = None) -> bool:
         """Revoke one session if present and matching ``account_id`` when provided."""
-        record = await self.get(session_id)
-        if record is None:
-            return False
-        if account_id is not None and record.account_id != account_id:
-            return False
-        await self._store.delete(self._session_key(session_id))
-        await self._remove_from_account_index(record.account_id, session_id)
-        return True
+        while True:
+            record = await self.get(session_id)
+            if record is None:
+                return False
+            if account_id is not None and record.account_id != account_id:
+                return False
+            async with self._account_mutation_lock(record.account_id):
+                current = await self.get(session_id)
+                if current is None:
+                    await self._remove_from_account_index(record.account_id, session_id)
+                    return False
+                if current.account_id != record.account_id:
+                    if account_id is not None and current.account_id != account_id:
+                        return False
+                    continue
+                await self._store.delete(self._session_key(session_id))
+                await self._remove_from_account_index(current.account_id, session_id)
+                return True
 
     async def revoke_all_for_account(self, account_id: str) -> int:
         """Revoke every active session owned by ``account_id``."""
-        indexed = await self._load_account_index(account_id)
-        revoked = 0
-        for sid in indexed:
-            if await self._store.exists(self._session_key(sid)):
-                revoked += 1
-            await self._store.delete(self._session_key(sid))
-        await self._store.delete(self._account_key(account_id))
-        return revoked
+        async with self._account_mutation_lock(account_id):
+            indexed = await self._load_account_index(account_id)
+            revoked = 0
+            for sid in indexed:
+                if await self._store.exists(self._session_key(sid)):
+                    revoked += 1
+                await self._store.delete(self._session_key(sid))
+            await self._store.delete(self._account_key(account_id))
+            return revoked
 
     async def revoke_others(self, account_id: str, current_session_id: str) -> int:
         """Revoke every active session for ``account_id`` except ``current_session_id``."""
-        indexed = await self._load_account_index(account_id)
-        revoked = 0
-        kept: dict[str, float] = {}
-        for sid, exp_ts in indexed.items():
-            if sid == current_session_id:
-                kept[sid] = exp_ts
-                continue
-            if await self._store.exists(self._session_key(sid)):
-                revoked += 1
-            await self._store.delete(self._session_key(sid))
-        await self._save_account_index(account_id, kept)
-        return revoked
+        async with self._account_mutation_lock(account_id):
+            indexed = await self._load_account_index(account_id)
+            revoked = 0
+            kept: dict[str, float] = {}
+            for sid, exp_ts in indexed.items():
+                if sid == current_session_id:
+                    kept[sid] = exp_ts
+                    continue
+                if await self._store.exists(self._session_key(sid)):
+                    revoked += 1
+                await self._store.delete(self._session_key(sid))
+            await self._save_account_index(account_id, kept)
+            return revoked
 
     async def rebind(self, prior_session_id: str, replacement: AuthSession) -> AuthSession | None:
         """Revoke ``prior_session_id`` and persist ``replacement``, returning None if prior was absent."""
-        prior = await self.get(prior_session_id)
-        if prior is None:
-            return None
-        await self.create(replacement)
-        if prior_session_id != replacement.session_id:
-            await self._store.delete(self._session_key(prior_session_id))
-            await self._remove_from_account_index(prior.account_id, prior_session_id)
-        elif prior.account_id != replacement.account_id:
-            await self._remove_from_account_index(prior.account_id, prior_session_id)
-        return replacement
+        while True:
+            prior = await self.get(prior_session_id)
+            if prior is None:
+                return None
+            async with self._account_mutation_lock(prior.account_id, replacement.account_id):
+                current_prior = await self.get(prior_session_id)
+                if current_prior is None:
+                    await self._remove_from_account_index(prior.account_id, prior_session_id)
+                    return None
+                if current_prior.account_id != prior.account_id:
+                    continue
+                ttl = self._remaining_ttl(replacement.expires_at)
+                if ttl > 0:
+                    await self._store.set(
+                        self._session_key(replacement.session_id),
+                        _encode_auth_session(replacement),
+                        expires_in=ttl,
+                    )
+                    await self._add_to_account_index(
+                        replacement.account_id,
+                        replacement.session_id,
+                        replacement.expires_at,
+                    )
+                if prior_session_id != replacement.session_id:
+                    await self._store.delete(self._session_key(prior_session_id))
+                    await self._remove_from_account_index(current_prior.account_id, prior_session_id)
+                elif current_prior.account_id != replacement.account_id:
+                    await self._remove_from_account_index(current_prior.account_id, prior_session_id)
+                return replacement
 
     def _session_key(self, session_id: str) -> str:
         digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
@@ -672,12 +747,76 @@ class KVSessionStore:
         digest = hashlib.sha256(account_id.encode("utf-8")).hexdigest()
         return f"{self._key_prefix}:a:{digest}"
 
+    def _account_lease_key(self, account_id: str) -> str:
+        digest = hashlib.sha256(account_id.encode("utf-8")).hexdigest()
+        return f"{self._key_prefix}:al:{digest}"
+
     def _remaining_ttl(self, expires_at: datetime, *, now: datetime | None = None) -> int:
         current = _aware_utc(self._clock() if now is None else now)
         remaining = (expires_at - current).total_seconds()
         if remaining <= 0:
             return 0
         return max(1, math.ceil(remaining))
+
+    @asynccontextmanager
+    async def _account_mutation_lock(self, *account_ids: str) -> AsyncIterator[None]:
+        ordered_ids = sorted(set(account_ids))
+        async with AsyncExitStack() as stack:
+            for aid in ordered_ids:
+                await stack.enter_async_context(self._acquire_local_account_lock(aid))
+            if _supports_atomic_claim(self._store):
+                for aid in ordered_ids:
+                    await stack.enter_async_context(self._acquire_distributed_account_lease(aid))
+            yield
+
+    @asynccontextmanager
+    async def _acquire_local_account_lock(self, account_id: str) -> AsyncIterator[None]:
+        entry = self._account_locks.get(account_id)
+        if entry is None:
+            entry = _AccountLockEntry()
+            self._account_locks[account_id] = entry
+        entry.waiters += 1
+        try:
+            async with entry.lock:
+                yield
+        finally:
+            entry.waiters -= 1
+            if entry.waiters == 0 and self._account_locks.get(account_id) is entry:
+                self._account_locks.pop(account_id, None)
+
+    @asynccontextmanager
+    async def _acquire_distributed_account_lease(self, account_id: str) -> AsyncIterator[None]:
+        if not _supports_atomic_claim(self._store):
+            yield
+            return
+        atomic_store = cast("AtomicKeyValueStoreProtocol", self._store)
+        lease_key = self._account_lease_key(account_id)
+        token = secrets.token_hex(16).encode("ascii")
+        claimed = False
+        delay = self._lease_backoff_base
+        for attempt in range(self._lease_max_attempts):
+            claimed = await atomic_store.set_if_absent(
+                lease_key,
+                token,
+                expires_in=self._lease_ttl_seconds,
+            )
+            if claimed:
+                break
+            if attempt + 1 < self._lease_max_attempts:
+                if delay > 0:
+                    await anyio.sleep(delay)
+                    delay = min(self._lease_backoff_max, delay * 2.0)
+                else:
+                    await anyio.sleep(0)
+        if not claimed:
+            msg = f"Timed out acquiring account session index lease for {account_id!r}"
+            raise RuntimeError(msg)
+        try:
+            yield
+        finally:
+            with anyio.CancelScope(shield=True):
+                if await self._store.get(lease_key) == token:
+                    await self._store.delete(lease_key)
 
     async def _load_account_index(self, account_id: str) -> dict[str, float]:
         raw = await self._store.get(self._account_key(account_id))
@@ -1215,6 +1354,23 @@ _SAMESITE_WIRE: Final[dict[SessionSameSite, str]] = {
 _COOKIE_NAME_FORBIDDEN: Final[frozenset[str]] = frozenset('()<>@,;:\\"/[]?={} \t\r\n')
 _COOKIE_ATTR_FORBIDDEN: Final[frozenset[str]] = frozenset(";\r\n \t")
 _logger = logging.getLogger(__name__)
+
+
+class _AccountLockEntry:
+    __slots__ = ("lock", "waiters")
+
+    def __init__(self) -> None:
+        self.lock = anyio.Lock()
+        self.waiters = 0
+
+
+def _supports_atomic_claim(store: "KeyValueStoreProtocol") -> bool:
+    if not callable(getattr(store, "set_if_absent", None)):
+        return False
+    current: Any = store
+    while hasattr(current, "store") and hasattr(current, "namespace"):
+        current = current.store
+    return callable(getattr(current, "set_if_absent", None))
 
 
 def _utc_now() -> datetime:

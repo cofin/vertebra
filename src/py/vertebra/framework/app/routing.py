@@ -94,6 +94,12 @@ def _normalize_mount_prefix(prefix: str) -> str:
         ValueError: If any parameter segment contains unmatched braces, empty names, or empty types.
     """
     cleaned = prefix.strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in prefix):
+        msg = f"Control characters are not allowed in mount prefix {prefix!r}"
+        raise ValueError(msg)
+    if "?" in cleaned or "#" in cleaned:
+        msg = f"Query strings and fragments are not allowed in mount prefix {prefix!r}"
+        raise ValueError(msg)
     if not cleaned:
         return ""
     if not cleaned.startswith("/"):
@@ -730,6 +736,17 @@ def mount_subapp(
 ) -> None:
     """Mount a Vertebra, WSGI, ASGI, or RSGI sub-application under a path prefix."""
     norm_prefix = _normalize_mount_prefix(prefix)
+    norm_protocol = protocol.strip().lower()
+    valid_protocols = ("auto", "asgi", "wsgi", "rsgi")
+    if norm_protocol not in valid_protocols:
+        allowed = ", ".join(sorted(valid_protocols))
+        msg = f"Invalid mount protocol {protocol!r} for prefix {norm_prefix or '/'!r}; expected one of: {allowed}"
+        raise ValueError(msg)
+    if norm_prefix:
+        for existing_prefix, _existing_app, _existing_proto in app._mounts:
+            if _normalize_mount_prefix(existing_prefix) == norm_prefix:
+                msg = f"Duplicate mount prefix {norm_prefix!r} is already registered on this application"
+                raise ValueError(msg)
     resolved_sub_app = sub_app
     if isinstance(sub_app, str):
         mounts_mod = import_module("vertebra.server.mounts.spec")
@@ -743,7 +760,7 @@ def mount_subapp(
         app._welcome_route_active = False
     while len(app._mount_options) < len(app._mounts):
         app._mount_options.append(core.MountOptions())
-    app._mounts.append((norm_prefix, resolved_sub_app, protocol))
+    app._mounts.append((norm_prefix, resolved_sub_app, norm_protocol))
     app._mount_options.append(
         core.MountOptions(
             include_in_schema=bool(include_in_schema),

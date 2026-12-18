@@ -1030,3 +1030,163 @@ def test_storage_exports_unprefixed_functions_without_py_aliases(fn_name: str) -
     """Verify vertebra._storage exports unprefixed signing/chunking functions with no py_* aliases."""
     assert callable(getattr(native_storage_mod, fn_name))
     assert not hasattr(native_storage_mod, f"py_{fn_name}")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "kms_key_name",
+    [
+        "projects/test-proj/locations/us-central1/keyRings/ring-1/cryptoKeys/key-1",
+        "projects/test-proj/locations/global/keyRings/ring-2/cryptoKeys/key-2/cryptoKeyVersions/3",
+    ],
+)
+async def test_gcs_presigned_put_signs_and_verifies_cmek_header(kms_key_name: str) -> None:
+    """Verify SyncObjectStore and AsyncObjectStore with GCSConfig.kms_key_name sign and verify CMEK PUT URLs."""
+    ts = 1_794_009_600
+    pem_key = subprocess.check_output(
+        ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    sa_email = "cmek-signer@test-gcp-proj.iam.gserviceaccount.com"
+    sa_json = json.dumps(
+        {
+            "type": "service_account",
+            "project_id": "test-gcp-proj",
+            "private_key_id": "key-1",
+            "private_key": pem_key,
+            "client_email": sa_email,
+            "token_uri": "http://127.0.0.1:9/token",
+        }
+    )
+
+    cfg = GCSConfig(
+        bucket="cmek-artifacts",
+        service_account_key=sa_json,
+        iam_endpoint="http://127.0.0.1:9",
+        kms_key_name=kms_key_name,
+    )
+    sync_store = SyncObjectStore(cfg)
+    async_store = AsyncObjectStore(cfg)
+
+    put_url_sync = sync_store.presign_put("uploads/model.bin", expires_in_secs=600, timestamp=ts)
+    put_url_async = await async_store.presign_put("uploads/model.bin", expires_in_secs=600, timestamp=ts)
+    assert put_url_async == put_url_sync
+    assert "X-Goog-SignedHeaders=host%3Bx-goog-encryption-kms-key-name" in put_url_sync
+    assert parse_qs(urlparse(put_url_sync).query)["X-Goog-SignedHeaders"] == ["host;x-goog-encryption-kms-key-name"]
+
+    get_url_sync = sync_store.presign_get("uploads/model.bin", expires_in_secs=600, timestamp=ts)
+    assert parse_qs(urlparse(get_url_sync).query)["X-Goog-SignedHeaders"] == ["host"]
+
+    assert sync_store.verify_presigned_url(put_url_sync, method="PUT", timestamp=ts + 10) is True
+    assert async_store.verify_presigned_url(put_url_async, method="PUT", timestamp=ts + 10) is True
+    assert sync_store.verify_presigned_url(get_url_sync, method="GET", timestamp=ts + 10) is True
+    assert sync_store.verify_presigned_url(put_url_sync, method="GET", timestamp=ts + 10) is False
+
+    store_without_kms = SyncObjectStore(
+        GCSConfig(
+            bucket="cmek-artifacts",
+            service_account_key=sa_json,
+            iam_endpoint="http://127.0.0.1:9",
+        )
+    )
+    assert store_without_kms.verify_presigned_url(put_url_sync, method="PUT", timestamp=ts + 10) is False
+    assert store_without_kms.verify_presigned_url(get_url_sync, method="GET", timestamp=ts + 10) is True
+
+    store_other_kms = SyncObjectStore(
+        GCSConfig(
+            bucket="cmek-artifacts",
+            service_account_key=sa_json,
+            iam_endpoint="http://127.0.0.1:9",
+            kms_key_name="projects/test-proj/locations/us-central1/keyRings/ring-1/cryptoKeys/other-key",
+        )
+    )
+    assert store_other_kms.verify_presigned_url(put_url_sync, method="PUT", timestamp=ts + 10) is False
+
+    tampered_headers_url = put_url_sync.replace(
+        "X-Goog-SignedHeaders=host%3Bx-goog-encryption-kms-key-name",
+        "X-Goog-SignedHeaders=host",
+    )
+    assert sync_store.verify_presigned_url(tampered_headers_url, method="PUT", timestamp=ts + 10) is False
+
+    _, c_qs, c_req, _ = native_storage_mod.build_gcs_v4_canonical_request(
+        "cmek-artifacts",
+        sa_email,
+        "PUT",
+        "uploads/model.bin",
+        600,
+        ts,
+        kms_key_name=kms_key_name,
+    )
+    assert "X-Goog-SignedHeaders=host%3Bx-goog-encryption-kms-key-name" in c_qs
+    assert f"x-goog-encryption-kms-key-name:{kms_key_name}\n\nhost;x-goog-encryption-kms-key-name\n" in c_req
+
+    native_sync = native_storage_mod.sign_gcs_v4_iam_url(
+        "cmek-artifacts",
+        sa_email,
+        "PUT",
+        "uploads/model.bin",
+        600,
+        ts,
+        private_key_pem=pem_key,
+        kms_key_name=kms_key_name,
+    )
+    native_async = await native_storage_mod.sign_gcs_v4_iam_url_async(
+        "cmek-artifacts",
+        sa_email,
+        "PUT",
+        "uploads/model.bin",
+        600,
+        ts,
+        private_key_pem=pem_key,
+        kms_key_name=kms_key_name,
+    )
+    assert native_sync == put_url_sync
+    assert native_async == put_url_sync
+    assert (
+        native_storage_mod.verify_gcs_v4_url(
+            "cmek-artifacts",
+            sa_email,
+            "PUT",
+            native_sync,
+            timestamp=ts + 10,
+            verify_key_pem=pem_key,
+            kms_key_name=kms_key_name,
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_kms_key",
+    [
+        "",
+        "not-a-kms-key",
+        "projects/p/locations/l/keyRings/r/cryptoKeys/k?foo=bar",
+        "projects/p/locations/l/keyRings/r/cryptoKeys/k#frag",
+        "projects/p/locations/l/keyRings/r/cryptoKeys/k with-space",
+    ],
+)
+def test_gcs_cmek_rejects_malformed_kms_key_name(bad_kms_key: str) -> None:
+    """Verify malformed kms_key_name values fail eagerly with ValueError across native signing helpers."""
+    with pytest.raises(ValueError, match="kms_key_name"):
+        native_storage_mod.build_gcs_v4_canonical_request(
+            "cmek-artifacts",
+            "cmek-signer@test-gcp-proj.iam.gserviceaccount.com",
+            "PUT",
+            "uploads/model.bin",
+            600,
+            1_794_009_600,
+            kms_key_name=bad_kms_key,
+        )
+
+    with pytest.raises(ValueError, match="kms_key_name"):
+        native_storage_mod.verify_gcs_v4_url(
+            "cmek-artifacts",
+            "cmek-signer@test-gcp-proj.iam.gserviceaccount.com",
+            "PUT",
+            "https://storage.googleapis.com/cmek-artifacts/uploads/model.bin",
+            timestamp=1_794_009_610,
+            verify_key_pem="unused",
+            kms_key_name=bad_kms_key,
+        )

@@ -1,16 +1,24 @@
 """Response submission preserves serializers, hook order, and request identity."""
 
+from collections.abc import AsyncIterator, Iterator
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+import pyarrow as pa
 import pytest
 
-from vertebra._vertebra import Response
+from vertebra._vertebra import STREAM_FLAG_ERROR, STREAM_FLAG_HEADERS_SENT, Request, Response
+from vertebra.db.arrow import ArrowCursor
+from vertebra.framework import Vertebra
+from vertebra.framework.app import _make_handler_id
+from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
 from vertebra.server import responses
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
+from vertebra.storage import AsyncObjectStore, SyncObjectStore
+from vertebra.storage.streaming import StreamingStorageResponse
 from vertebra.utils.serializers import encode_json_bytes
 
 
@@ -86,3 +94,159 @@ def test_return_kind_memo_bounds_dynamic_types_and_preserves_subclasses() -> Non
     assert responses.coercion._cached_return_kind.cache_info().currsize <= 512
     assert responses._classify_return_type(Custom) == responses._RETURN_KIND_OTHER
     assert responses._classify_return_type(dict) == responses._RETURN_KIND_PLAIN_JSON
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("kind", "expected_status"),
+    [
+        pytest.param("sync-stream", 202, id="sync-stream"),
+        pytest.param("async-stream", 202, id="async-stream"),
+        pytest.param("tuple", 201, id="unary-tuple"),
+        pytest.param("arrow", 200, id="arrow-cursor"),
+        pytest.param("sync-storage", 200, id="sync-storage"),
+        pytest.param("async-storage", 200, id="async-storage"),
+    ],
+)
+async def test_before_send_and_telemetry_propagate_headers_on_special_returns(
+    kind: str,
+    expected_status: int,
+) -> None:
+    """Verify before_send header mutations and TelemetryPlugin traceparent apply to streams, tuples, Arrow, and storage."""
+    plugin = TelemetryPlugin(TelemetryConfig(service_name="fastpath-test", span_capacity=16))
+    app = Vertebra(plugins=[plugin])
+    route_path = f"/special/{kind}"
+
+    @app.get(route_path)
+    def _route_stub() -> str:
+        return "ok"
+
+    telemetry_hook = plugin._make_before_send_hook()
+
+    def mutate_header(response: Response, request: Request) -> Response:
+        response.append_header("x-before-send", f"ran-{request.request_id}")
+        return response
+
+    ctx = ExceptionDispatchContext(before_send=(mutate_header, telemetry_hook))
+    req = Request.from_parts(
+        "GET",
+        route_path,
+        handler_id=_make_handler_id("GET", route_path),
+        request_id=701,
+    )
+    plugin._open_request_span(req)
+
+    sync_store = SyncObjectStore("memory://")
+    sync_store.put("blob.txt", b"stored-sync")
+    async_store = AsyncObjectStore("memory://")
+    await async_store.put("blob.txt", b"stored-async")
+
+    async def _handler() -> Any:
+        if kind == "sync-stream":
+            chunks: Iterator[bytes] = iter([b"one-", b"two"])
+            return (202, [("content-type", "text/plain")], chunks)
+        if kind == "async-stream":
+
+            async def _gen() -> AsyncIterator[bytes]:
+                yield b"a-"
+                yield b"b"
+
+            return (202, [("content-type", "text/plain")], _gen())
+        if kind == "tuple":
+            return (201, [("x-origin", "tuple")], b"created")
+        if kind == "arrow":
+            table = pa.table({"id": [1, 2], "name": ["a", "b"]})
+            sink = pa.BufferOutputStream()
+            with pa.ipc.new_stream(sink, table.schema) as writer:
+                writer.write_table(table)
+            return ArrowCursor(bytes(sink.getvalue()), columns=("id", "name"), used_shm=False, row_count=2)
+        if kind == "sync-storage":
+            return StreamingStorageResponse(store=sync_store, key="blob.txt", content_type="text/plain")
+        return StreamingStorageResponse(store=async_store, key="blob.txt", content_type="text/plain")
+
+    submitted: list[Response] = []
+    frames: list[tuple[int, int, int, Any, bytes]] = []
+    await responses._await_async_item(
+        _handler(),
+        req.request_id,
+        req,
+        submitted.append,
+        None,
+        status_code=200,
+        stream_submitter=lambda *args: frames.append(args),
+        exception_context=ctx,
+    )
+
+    if kind in {"sync-stream", "async-stream"}:
+        header_frames = [f for f in frames if f[2] & STREAM_FLAG_HEADERS_SENT]
+        assert len(header_frames) == 1
+        frame_status = header_frames[0][1]
+        header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in header_frames[0][3]}
+        assert frame_status == expected_status
+    else:
+        assert len(submitted) == 1
+        assert submitted[0].status == expected_status
+        header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in submitted[0].headers}
+
+    assert header_map.get("x-before-send") == "ran-701"
+    assert "traceparent" in header_map
+    assert len(plugin._open_spans) == 0
+    spans = plugin.span_exporter.drain_spans()
+    assert len(spans) == 1
+    assert spans[0].status_code == expected_status
+
+
+@pytest.mark.anyio
+async def test_sync_streaming_iterable_with_async_before_send_invokes_on_direct_error() -> None:
+    """An exception inside a sync streaming iterable paired with an async before_send hook notifies on_direct_error."""
+    events: list[tuple[str, Any]] = []
+
+    class _AsyncDirectHook:
+        async def __call__(self, response: Response, _request: Request) -> Response:
+            events.append(("call", response.status))
+            return response
+
+        async def on_direct_headers(self, response: Response, _request: Request) -> Response:
+            events.append(("headers", response.status))
+            response.append_header("x-async-direct", "1")
+            return response
+
+        def on_direct_error(self, request: Request, exc: BaseException) -> None:
+            events.append(("error", (request.request_id, type(exc), str(exc))))
+
+        async def on_direct_submit(self, request: Request, status_code: int) -> None:
+            events.append(("submit", (request.request_id, status_code)))
+
+    def _failing_sync_gen() -> Iterator[bytes]:
+        yield b"chunk-1"
+        msg = "sync stream exploded"
+        raise RuntimeError(msg)
+
+    async def _handler() -> tuple[int, list[tuple[str, str]], Iterator[bytes]]:
+        return (200, [("content-type", "text/plain")], _failing_sync_gen())
+
+    req = Request.from_parts("GET", "/sync-err", handler_id=_make_handler_id("GET", "/sync-err"), request_id=702)
+    ctx = ExceptionDispatchContext(before_send=(_AsyncDirectHook(),))
+    submitted: list[Response] = []
+    frames: list[tuple[int, int, int, Any, bytes]] = []
+
+    await responses._await_async_item(
+        _handler(),
+        req.request_id,
+        req,
+        submitted.append,
+        None,
+        status_code=200,
+        stream_submitter=lambda *args: frames.append(args),
+        exception_context=ctx,
+    )
+
+    assert submitted == []
+    assert any(f[2] & STREAM_FLAG_ERROR for f in frames)
+    header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in (frames[0][3] or [])}
+    assert header_map["x-async-direct"] == "1"
+    assert events == [
+        ("headers", 200),
+        ("error", (702, RuntimeError, "sync stream exploded")),
+        ("submit", (702, 500)),
+    ]

@@ -1,5 +1,7 @@
 """Tests for precompiled guard bindings and centralized exception handling in vertebra.server.dispatch.batch."""
 
+import asyncio
+import contextvars
 import inspect
 import logging
 import threading
@@ -14,7 +16,12 @@ from vertebra._vertebra import Request, Response, init_transport
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import CaptiveDependencyError, Dependency, DependencyKey, DIContext, DIScopeError, Provider
-from vertebra.framework.exceptions import HTTPException, NotFoundException
+from vertebra.framework.exceptions import (
+    HTTPException,
+    NotAuthorizedException,
+    NotFoundException,
+    TooManyRequestsException,
+)
 from vertebra.framework.frontend.htmx import HTMXResponse
 from vertebra.framework.frontend.inertia import InertiaConfig, InertiaPlugin, InertiaResponse, inertia
 from vertebra.framework.params import (
@@ -25,17 +32,29 @@ from vertebra.framework.params import (
     QueryParameter,
 )
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsPlugin
+from vertebra.framework.queues.background import BackgroundResponse
 from vertebra.framework.routing.router import Route, get, post
-from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin
+from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext, SecurityPlugin
 from vertebra.server import responses
 from vertebra.server.dispatch import batch as _dispatch
 from vertebra.server.dispatch import guards as _guards
 from vertebra.server.dispatch import handlers as _handler_spec
 from vertebra.server.dispatch.batch import BatchDispatchPlan, dispatch_batch
-from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, handle_exception_sync
+from vertebra.server.dispatch.exceptions import (
+    ExceptionDispatchContext,
+    handle_exception_async,
+    handle_exception_sync,
+)
 from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_spec
 from vertebra.server.loops import EventLoopPool
-from vertebra.utils.serializers import decode_json
+from vertebra.server.responses.background import (
+    _run_background_tasks_async,
+    _run_background_tasks_sync,
+    _run_or_schedule_coro,
+    _schedule_coros,
+)
+from vertebra.testing import SyncTestClient
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 EXCEPTION_LOGGER = "vertebra.server.exceptions"
 
@@ -1093,8 +1112,6 @@ def test_layer_parameters_reject_untyped_orphan_and_allow_absent_optional() -> N
 @pytest.mark.parametrize("threaded", [False, True])
 @pytest.mark.parametrize("background", [False, True])
 def test_sync_route_preserves_type_encoders(threaded: bool, background: bool) -> None:
-    from vertebra.framework.queues.background import BackgroundResponse
-
     @get("/encoded", sync_to_thread=threaded, type_encoders={_CustomTag: lambda tag: tag.value})
     def encoded() -> Any:
         payload = {"custom": _CustomTag("ok")}
@@ -1107,3 +1124,398 @@ def test_sync_route_preserves_type_encoders(threaded: bool, background: bool) ->
     (response,) = _dispatch_async(plan, use_loop=False)
     assert response.status == 200
     assert decode_json(response.body) == {"custom": "ok"}
+
+
+class _GuardCustomError(Exception):
+    """Domain-specific exception raised by custom route guards."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+_GUARD_CONTEXT_VAR: contextvars.ContextVar[str] = contextvars.ContextVar("guard_test_ctx", default="unset")
+_BG_CONTEXT_VAR: contextvars.ContextVar[str] = contextvars.ContextVar("bg_test_ctx", default="unset")
+
+
+@pytest.mark.parametrize("mode", ["sync-fast", "sync-scoped", "async-scoped"])
+@pytest.mark.parametrize(
+    ("exc_kind", "expected_status", "expected_code"),
+    [
+        pytest.param("permission-denied", 403, "acl_denied", id="permission-denied"),
+        pytest.param("not-authorized", 401, "token_expired", id="not-authorized"),
+        pytest.param("too-many-requests", 429, "burst_limit", id="too-many-requests"),
+        pytest.param("custom", 418, "custom_policy", id="custom-guard-error"),
+    ],
+)
+def test_guard_exceptions_route_through_exception_handlers_and_before_send(
+    mode: str,
+    exc_kind: str,
+    expected_status: int,
+    expected_code: str,
+) -> None:
+    """Guard exceptions preserve metadata and route through exception_handlers and before_send."""
+
+    def _raise_for_kind(kind: str) -> None:
+        if kind == "permission-denied":
+            raise PermissionDeniedError("denied", headers={"x-guard-hdr": "perm"}, extra={"code": "acl_denied"})
+        if kind == "not-authorized":
+            raise NotAuthorizedException(
+                "unauth",
+                headers={"www-authenticate": "Bearer"},
+                extra={"code": "token_expired"},
+            )
+        if kind == "too-many-requests":
+            raise TooManyRequestsException(
+                "limited",
+                headers={"retry-after": "15"},
+                extra={"code": "burst_limit"},
+            )
+        raise _GuardCustomError("custom_policy")
+
+    def guard_fn(kind: Annotated[str, QueryParameter("kind")]) -> bool:
+        _raise_for_kind(kind)
+        return True
+
+    def provide_tx() -> Iterator[str]:
+        yield "tx"
+
+    def handle_http(request: Any, exc: HTTPException) -> Response:
+        hdrs = list((exc.headers or {}).items())
+        hdrs.append(("content-type", "application/json"))
+        return Response(
+            status=exc.status_code,
+            body=encode_json_bytes({"detail": exc.detail, "extra": exc.extra, "ctx": _GUARD_CONTEXT_VAR.get()}),
+            headers=hdrs,
+            request_id=request.request_id,
+        )
+
+    def handle_custom(request: Any, exc: _GuardCustomError) -> Response:
+        return Response(
+            status=418,
+            body=encode_json_bytes(
+                {"detail": exc.reason, "extra": {"code": exc.reason}, "ctx": _GUARD_CONTEXT_VAR.get()}
+            ),
+            headers=[("content-type", "application/json")],
+            request_id=request.request_id,
+        )
+
+    def hook(response: Response, _request: Any) -> Response:
+        hdrs = [*_header_map(response).items(), ("x-hook", "1"), ("x-hook-ctx", _GUARD_CONTEXT_VAR.get())]
+        return Response(status=response.status, body=response.body, headers=hdrs, request_id=response.request_id)
+
+    handlers: dict[int | type[Exception], Any] = {
+        PermissionDeniedError: handle_http,
+        NotAuthorizedException: handle_http,
+        TooManyRequestsException: handle_http,
+        _GuardCustomError: handle_custom,
+    }
+
+    if mode == "sync-fast":
+
+        @get("/guard-exc", guards=(guard_fn,), exception_handlers=handlers)
+        def endpoint() -> dict[str, bool]:
+            return {"ok": True}
+
+        app = Vertebra(route_handlers=[endpoint], before_send=[hook])
+    elif mode == "sync-scoped":
+
+        @get("/guard-exc", guards=(guard_fn,), exception_handlers=handlers)
+        def endpoint(tx: Annotated[str, Dependency("tx")]) -> dict[str, str]:
+            return {"tx": tx}
+
+        app = Vertebra(
+            route_handlers=[endpoint],
+            dependencies={"tx": Provider(provide_tx, scope="request")},
+            before_send=[hook],
+        )
+    else:
+
+        @get("/guard-exc", guards=(guard_fn,), exception_handlers=handlers)
+        async def endpoint(tx: Annotated[str, Dependency("tx")]) -> dict[str, str]:
+            return {"tx": tx}
+
+        app = Vertebra(
+            route_handlers=[endpoint],
+            dependencies={"tx": Provider(provide_tx, scope="request")},
+            before_send=[hook],
+        )
+
+    spec = _spec_for(app, "/guard-exc")
+    token = _GUARD_CONTEXT_VAR.set(f"req-{mode}-{exc_kind}")
+    try:
+        (resp,) = _dispatch_async(_single_plan(_req(request_id=21, path="/guard-exc", query=f"kind={exc_kind}"), spec))
+    finally:
+        _GUARD_CONTEXT_VAR.reset(token)
+
+    assert resp.status == expected_status
+    headers = _header_map(resp)
+    assert headers["x-hook"] == "1"
+    assert headers["x-hook-ctx"] == f"req-{mode}-{exc_kind}"
+    body = decode_json(resp.body)
+    assert body["extra"] == {"code": expected_code}
+    assert body["ctx"] == f"req-{mode}-{exc_kind}"
+    if exc_kind == "permission-denied":
+        assert headers["x-guard-hdr"] == "perm"
+    elif exc_kind == "not-authorized":
+        assert headers["www-authenticate"] == "Bearer"
+    elif exc_kind == "too-many-requests":
+        assert headers["retry-after"] == "15"
+
+
+@pytest.mark.parametrize("mode", ["sync-fast", "sync-scoped", "async-scoped"])
+@pytest.mark.parametrize("di_failure", ["provider-error", "missing-param"], ids=["provider-error", "missing-param"])
+def test_guard_di_parameter_errors_preserve_contextvars_and_exception_policy(
+    mode: str,
+    di_failure: str,
+) -> None:
+    """DI-injected guard errors propagate through route/app exception handlers with contextvars intact."""
+
+    def provide_auth_token(x_token: FromHeader[str]) -> str:
+        if x_token == "bad-token":
+            raise TooManyRequestsException("provider rate limited", headers={"retry-after": "20"})
+        return x_token
+
+    def provide_app_gate() -> str:
+        raise TooManyRequestsException("provider rate limited", headers={"retry-after": "20"})
+
+    def di_guard(gate: Annotated[str, Dependency("gate")]) -> bool:
+        return bool(gate)
+
+    def provide_tx() -> Iterator[str]:
+        yield "tx"
+
+    observed: list[tuple[str, str]] = []
+
+    def handle_429(request: Any, exc: TooManyRequestsException) -> Response:
+        observed.append(("429", _GUARD_CONTEXT_VAR.get()))
+        return Response(
+            status=429,
+            body=encode_json_bytes({"detail": exc.detail, "ctx": _GUARD_CONTEXT_VAR.get()}),
+            headers=[*list((exc.headers or {}).items()), ("content-type", "application/json")],
+            request_id=request.request_id,
+        )
+
+    def handle_validation(request: Any, exc: HTTPException) -> Response:
+        observed.append(("400", _GUARD_CONTEXT_VAR.get()))
+        return Response(
+            status=exc.status_code,
+            body=encode_json_bytes({"detail": exc.detail, "ctx": _GUARD_CONTEXT_VAR.get()}),
+            headers=[("content-type", "application/json")],
+            request_id=request.request_id,
+        )
+
+    def hook(response: Response, _request: Any) -> Response:
+        hdrs = [*_header_map(response).items(), ("x-hook-ctx", _GUARD_CONTEXT_VAR.get())]
+        return Response(status=response.status, body=response.body, headers=hdrs, request_id=response.request_id)
+
+    handlers: dict[int | type[Exception], Any] = {
+        TooManyRequestsException: handle_429,
+        400: handle_validation,
+    }
+    if mode == "sync-fast":
+        if di_failure == "missing-param":
+
+            def param_guard(x_token: FromHeader[str]) -> bool:
+                return x_token == "ok"
+
+            @get("/guard-di", guards=(param_guard,), exception_handlers=handlers)
+            def endpoint() -> dict[str, bool]:
+                return {"ok": True}
+
+            deps: dict[DependencyKey, Provider] = {}
+        else:
+
+            @get("/guard-di", guards=(di_guard,), exception_handlers=handlers)
+            def endpoint() -> dict[str, bool]:
+                return {"ok": True}
+
+            deps = {"gate": Provider(provide_app_gate, scope="app")}
+    elif mode == "sync-scoped":
+
+        @get("/guard-di", guards=(di_guard,), exception_handlers=handlers)
+        def endpoint(tx: Annotated[str, Dependency("tx")]) -> dict[str, str]:
+            return {"tx": tx}
+
+        deps = {"gate": Provider(provide_auth_token, scope="request"), "tx": Provider(provide_tx, scope="request")}
+    else:
+
+        @get("/guard-di", guards=(di_guard,), exception_handlers=handlers)
+        async def endpoint(tx: Annotated[str, Dependency("tx")]) -> dict[str, str]:
+            return {"tx": tx}
+
+        deps = {"gate": Provider(provide_auth_token, scope="request"), "tx": Provider(provide_tx, scope="request")}
+
+    app = Vertebra(route_handlers=[endpoint], dependencies=deps, before_send=[hook])
+    spec = _spec_for(app, "/guard-di")
+    req_headers = {"x-token": "bad-token"} if di_failure == "provider-error" else None
+    req = _req(request_id=31, path="/guard-di", headers=req_headers)
+    token = _GUARD_CONTEXT_VAR.set(f"ctx-{mode}-{di_failure}")
+    try:
+        (resp,) = _dispatch_async(_single_plan(req, spec))
+    finally:
+        _GUARD_CONTEXT_VAR.reset(token)
+
+    expected_status = 429 if di_failure == "provider-error" else 400
+    assert resp.status == expected_status
+    assert _header_map(resp)["x-hook-ctx"] == f"ctx-{mode}-{di_failure}"
+    assert decode_json(resp.body)["ctx"] == f"ctx-{mode}-{di_failure}"
+    assert observed == [(str(expected_status), f"ctx-{mode}-{di_failure}")]
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["raise-mapped-other", "reentrant-call", "coercion-failure"],
+    ids=["raise-mapped-other", "reentrant-call", "coercion-failure"],
+)
+@pytest.mark.anyio
+async def test_secondary_exception_and_reentrant_handler_fallback_to_500_with_hooks(
+    use_async: bool,
+    failure_mode: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Secondary handler failures, re-entrant dispatches, and coercion failures fall back to 500 safely."""
+    calls: list[str] = []
+    after_calls: list[str] = []
+
+    def other_handler(_request: Any, _exc: KeyError) -> Response:
+        calls.append("other")
+        return Response(status=418, body=b"should-not-run")
+
+    def primary_sync(request: Any, exc: ValueError) -> Any:
+        calls.append("primary")
+        if failure_mode == "raise-mapped-other":
+            msg = "secondary-key"
+            raise KeyError(msg)
+        if failure_mode == "reentrant-call":
+            return handle_exception_sync(exc, request, ctx)
+        return object()
+
+    async def primary_async(request: Any, exc: ValueError) -> Any:
+        calls.append("primary")
+        if failure_mode == "raise-mapped-other":
+            msg = "secondary-key"
+            raise KeyError(msg)
+        if failure_mode == "reentrant-call":
+            return await handle_exception_async(exc, request, ctx)
+        return object()
+
+    def after_hook(exc: Exception, _request: Any) -> None:
+        after_calls.append(type(exc).__name__)
+
+    ctx = ExceptionDispatchContext(
+        exception_handlers={
+            ValueError: primary_async if use_async else primary_sync,
+            KeyError: other_handler,
+        },
+        after_exception=(after_hook,),
+        before_send=(_add_hook_header,),
+    )
+    req = _req(request_id=41, path="/nested-exc")
+    with caplog.at_level(logging.ERROR, logger=EXCEPTION_LOGGER):
+        if use_async:
+            resp = await handle_exception_async(ValueError("boom"), req, ctx)
+        else:
+            resp = handle_exception_sync(ValueError("boom"), req, ctx)
+
+    assert resp.status == 500
+    assert resp.request_id == 41
+    assert _header_map(resp)["x-hook"] == "1"
+    assert decode_json(resp.body) == {"status_code": 500, "detail": "Internal Server Error"}
+    assert calls == ["primary"]
+    assert after_calls == ["ValueError"]
+    error_records = [r for r in _policy_records(caplog) if r.levelno >= logging.ERROR]
+    if failure_mode == "reentrant-call":
+        assert 1 <= len(error_records) <= 2
+        assert any("Re-entrant exception" in r.getMessage() for r in error_records)
+    else:
+        assert len(error_records) == 1
+
+
+@pytest.mark.parametrize("is_async_task", [False, True], ids=["sync-bg-task", "async-bg-task"])
+def test_background_tasks_preserve_and_isolate_contextvars_across_requests(is_async_task: bool) -> None:
+    """ContextVars visible to a request propagate into BackgroundResponse tasks without leaking across requests."""
+    seen: list[tuple[str, str]] = []
+
+    @get("/bg-sync")
+    def bg_sync(request: Request) -> BackgroundResponse:
+        req_tag = request.headers.get("x-req-tag")
+        if req_tag is not None:
+            _BG_CONTEXT_VAR.set(req_tag)
+
+        def sync_bg() -> None:
+            seen.append(("sync", _BG_CONTEXT_VAR.get()))
+            _BG_CONTEXT_VAR.set("leaked-sync")
+
+        async def async_bg() -> None:
+            await asyncio.sleep(0)
+            seen.append(("async", _BG_CONTEXT_VAR.get()))
+            _BG_CONTEXT_VAR.set("leaked-async")
+
+        return BackgroundResponse(
+            content={"tag": _BG_CONTEXT_VAR.get()},
+            background=async_bg if is_async_task else sync_bg,
+        )
+
+    app = Vertebra(route_handlers=[bg_sync])
+    with SyncTestClient(app) as client:
+        first_token = _BG_CONTEXT_VAR.set("outer-clean")
+        try:
+            r1 = client.get("/bg-sync", headers={"x-req-tag": "req-1"})
+            assert _BG_CONTEXT_VAR.get() == "req-1"
+        finally:
+            _BG_CONTEXT_VAR.reset(first_token)
+        assert _BG_CONTEXT_VAR.get() == "unset"
+        r2 = client.get("/bg-sync")
+        assert _BG_CONTEXT_VAR.get() == "unset"
+
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    expected_kind = "async" if is_async_task else "sync"
+    assert seen == [(expected_kind, "req-1"), (expected_kind, "unset")]
+
+
+@pytest.mark.parametrize("dispatch_mode", ["sync-helper", "async-helper", "pool-schedule", "inline-coro"])
+def test_background_schedulers_capture_and_isolate_contextvars(dispatch_mode: str) -> None:
+    """Low-level background schedulers copy contextvars at schedule time and isolate task mutations."""
+    seen: list[str] = []
+
+    def sync_task() -> None:
+        seen.append(_BG_CONTEXT_VAR.get())
+        _BG_CONTEXT_VAR.set("mutated-sync")
+
+    async def async_task() -> None:
+        await asyncio.sleep(0)
+        seen.append(_BG_CONTEXT_VAR.get())
+        _BG_CONTEXT_VAR.set("mutated-async")
+
+    token = _BG_CONTEXT_VAR.set("captured-value")
+    try:
+        if dispatch_mode == "sync-helper":
+            _run_background_tasks_sync([sync_task, sync_task])
+        elif dispatch_mode == "async-helper":
+            asyncio.run(_run_background_tasks_async([async_task, sync_task]))
+        elif dispatch_mode == "pool-schedule":
+            done = threading.Event()
+
+            async def _signal_task() -> None:
+                await async_task()
+                done.set()
+
+            pool = EventLoopPool(size=1)
+            try:
+                _schedule_coros(pool, [_signal_task()])
+                assert done.wait(timeout=2.0)
+            finally:
+                pool.stop()
+        else:
+            _run_or_schedule_coro(async_task())
+        assert _BG_CONTEXT_VAR.get() == "captured-value"
+    finally:
+        _BG_CONTEXT_VAR.reset(token)
+
+    expected = (
+        ["captured-value", "captured-value"] if dispatch_mode in ("sync-helper", "async-helper") else ["captured-value"]
+    )
+    assert seen == expected

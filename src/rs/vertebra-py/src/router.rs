@@ -274,16 +274,52 @@ mod tests {
                 .expect_err("conflicting route must fail");
             assert!(dup.is_instance_of::<PyValueError>(py));
 
-            let bad_type = router
-                .add_route("GET", "/items/{id:bogus}", 3)
-                .expect_err("unknown param type must fail");
-            assert!(bad_type.is_instance_of::<PyValueError>(py));
+            for bad_path in [
+                "/items/{id:}",
+                "/items/{id:bad type}",
+                "/items/{id:bad!type}",
+            ] {
+                let bad_type = router
+                    .add_route("GET", bad_path, 3)
+                    .expect_err("malformed param type must fail");
+                assert!(bad_type.is_instance_of::<PyValueError>(py));
+            }
 
             let bad_mount = router
                 .add_mount("/tenants/{*rest}", 0)
                 .expect_err("catch-all mount must fail");
             assert!(bad_mount.is_instance_of::<PyValueError>(py));
         });
+    }
+
+    #[test]
+    fn router_accepts_custom_converter_tags() {
+        let router = PyRouter::new();
+        router.add_route("GET", "/items/{id:ulid}", 10).unwrap();
+        router.add_mount("/tenants/{slug:slug}", 4).unwrap();
+
+        let route_hit = router.resolve("GET", "/items/01ARZ3NDEKTSV4RRFFQ69G5FAV");
+        assert_eq!(route_hit.kind, "found");
+        assert_eq!(route_hit.handler_id, Some(10));
+        assert!(!route_hit.is_mount);
+        assert_eq!(
+            route_hit.params,
+            vec![("id".to_owned(), "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned())]
+        );
+
+        let mount_hit = router.resolve("GET", "/tenants/acme-corp/orders");
+        assert_eq!(mount_hit.kind, "found");
+        assert_eq!(mount_hit.handler_id, Some(mount_handler_id(4)));
+        assert!(mount_hit.is_mount);
+        assert_eq!(mount_hit.mount_index, Some(4));
+        assert_eq!(
+            mount_hit.matched_prefix_len,
+            Some("/tenants/acme-corp".len())
+        );
+        assert_eq!(
+            mount_hit.params,
+            vec![("slug".to_owned(), "acme-corp".to_owned())]
+        );
     }
 
     #[test]

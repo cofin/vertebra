@@ -6,7 +6,7 @@ title: "Include and sign CMEK header on presigned GCS PUT URLs (#527)"
 description: "Include x-goog-encryption-kms-key-name in canonical headers and X-Goog-SignedHeaders when signing presigned GCS PUT URLs with kms_key_name configured."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -32,7 +32,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: signing-rs
     resource: "repo:src/rs/vertebra-storage/src/signing.rs::build_gcs_v4_canonical_request"
@@ -49,6 +49,8 @@ tags:
   - signing
   - cmek
   - issue-527
+completed_at: 2026-12-17T00:55:13Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -112,3 +114,5 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Note for `ch12` (`#529`): Update `.agents/bundles/knowledge/domains/storage/object-storage-limitations.md` line 85 (`presigned PUT URLs do not embed x-goog-encryption-kms-key-name`) once this task lands.
+- `crate::store::config::validate_kms_key_name` is `pub(super)` inside `store/config.rs` (owned by `ch10:t16`), so `src/rs/vertebra-storage/src/signing.rs` implements matching `validate_kms_key_name` validation locally to preserve disjoint write sets.
+- `cargo fmt --all -- --check` was scoped to owned files (`rustfmt --edition 2024 --check src/rs/vertebra-storage/src/signing.rs src/rs/vertebra-storage/src/lib.rs src/rs/vertebra-storage/tests/it/signing.rs`) because `store/config.rs` had concurrent in-flight edits from `ch10:t16`.

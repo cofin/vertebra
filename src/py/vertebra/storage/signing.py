@@ -71,6 +71,8 @@ class SigningConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional full OCI Pre-Authenticated Request URL prefix ending in `/o/`."""
     endpoint: str | None = None
     """Optional custom origin URL overriding the default cloud storage hostname."""
+    kms_key_name: str | None = None
+    """Optional Cloud KMS key resource name included in presigned GCS PUT URLs."""
     virtual_hosted_style: bool = False
     """When True, S3 SigV4 presigned URLs address the bucket as a host subdomain (`<bucket>.<endpoint host>`)."""
 
@@ -180,6 +182,7 @@ def _derive_signing_from_config(config: StorageConfig) -> SigningConfig | None:
                 iam_endpoint=config.iam_endpoint,
                 access_token=config.access_token,
                 endpoint=config.endpoint,
+                kms_key_name=config.kms_key_name,
             )
     if isinstance(config, AzureConfig) and config.access_key:
         resolved_ep = config.endpoint or (f"http://127.0.0.1:4577/{config.account}" if config.use_emulator else None)
@@ -454,6 +457,7 @@ class _ObjectStoreSigner:
                 self._config.access_key_id or None,
                 self._config.secret_access_key or None,
                 self._config.endpoint,
+                kms_key_name=self._config.kms_key_name,
             )
         )
 
@@ -542,6 +546,7 @@ class _ObjectStoreSigner:
                 private_key_pem,
                 self._config.endpoint,
                 capsule,
+                kms_key_name=self._config.kms_key_name,
             )
         )
 
@@ -578,5 +583,6 @@ class _ObjectStoreSigner:
                 private_key_pem,
                 self._config.endpoint,
                 capsule,
+                kms_key_name=self._config.kms_key_name,
             )
         )

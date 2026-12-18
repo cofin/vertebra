@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 import anyio
 
 from vertebra import _vertebra
+from vertebra.cache import AsyncCacheStore
 from vertebra.framework.security.operations import RateLimitDecision
 from vertebra.framework.security.surface import _forwarded_hop
 from vertebra.typing import ImproperConfigurationError
@@ -22,9 +23,11 @@ from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from vertebra._vertebra import Request
+    from vertebra.framework.security.config import RateLimitConfig
     from vertebra.framework.stores import KeyValueStoreProtocol
 
 __all__ = (
+    "CacheRateLimitStore",
     "KVRateLimitStore",
     "MemoryRateLimitStore",
     "RateLimitGuard",
@@ -34,6 +37,7 @@ __all__ = (
     "ValkeyRateLimitStore",
     "composite_rate_limit_key",
     "forwarded_client_key",
+    "resolve_rate_limit_store",
     "trusted_client_key",
 )
 
@@ -345,6 +349,85 @@ class KVRateLimitStore:
                 return RateLimitDecision(allowed=True)
             retry_after = max(1, math.ceil((slot + 1) * window_seconds - now))
             return RateLimitDecision(allowed=False, retry_after=retry_after)
+
+
+class CacheRateLimitStore:
+    """Fixed-window ``RateLimitStore`` backed by ``AsyncCacheStore`` (``shm://``, ``redis://``, ``valkey://``, or ``memory://``)."""
+
+    __slots__ = ("_cache", "_clock", "_closed", "_key_prefix", "_owns_cache")
+
+    def __init__(
+        self,
+        url: str | AsyncCacheStore = "memory://",
+        *,
+        key_prefix: str = "vertebra:rate_limit",
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        """Initialize a shared fixed-window rate-limit store over ``url`` or an existing ``AsyncCacheStore``."""
+        normalized_prefix = key_prefix.strip(":")
+        if not key_prefix.strip() or not normalized_prefix:
+            msg = "CacheRateLimitStore.key_prefix must be non-empty"
+            raise ImproperConfigurationError(msg)
+        if isinstance(url, str):
+            if not url.strip():
+                msg = "CacheRateLimitStore.url must be non-empty"
+                raise ImproperConfigurationError(msg)
+            self._cache = AsyncCacheStore(url, _clock=clock)
+            self._owns_cache = True
+        else:
+            self._cache = url
+            self._owns_cache = False
+        self._key_prefix = normalized_prefix
+        self._clock: Callable[[], float] = clock or time.time
+        self._closed = False
+
+    @property
+    def cache(self) -> AsyncCacheStore:
+        """Underlying ``AsyncCacheStore`` holding fixed-window counters."""
+        return self._cache
+
+    @property
+    def key_prefix(self) -> str:
+        """Namespace prefix applied to hashed rate-limit bucket keys."""
+        return self._key_prefix
+
+    async def hit(
+        self,
+        key: str,
+        *,
+        limit: int,
+        window_seconds: float,
+        cost: int = 1,
+    ) -> RateLimitDecision:
+        """Increment the atomic fixed-window counter in the backing cache and return a ``RateLimitDecision``."""
+        _validate_hit_args(limit=limit, window_seconds=window_seconds, cost=cost)
+        now = float(self._clock())
+        slot = int(now // window_seconds)
+        expires_at = (slot + 1) * window_seconds
+        bucket_key = _hashed_bucket_key(self._key_prefix, slot, key)
+        ttl = max(0.001, float(window_seconds))
+        count = await self._cache.incr(bucket_key, cost)
+        if count == cost or await self._cache.remaining_ttl(bucket_key) is None:
+            await self._cache.touch(bucket_key, ttl=ttl)
+        if count <= limit:
+            return RateLimitDecision(allowed=True)
+        retry_after = max(1, math.ceil(expires_at - now))
+        return RateLimitDecision(allowed=False, retry_after=retry_after)
+
+    async def aclose(self) -> None:
+        """Close the backing ``AsyncCacheStore`` when owned by this rate-limit store."""
+        if self._owns_cache and not self._closed:
+            self._closed = True
+            await self._cache.aclose()
+
+
+def resolve_rate_limit_store(config: "RateLimitConfig") -> tuple[RateLimitStore | None, bool]:
+    """Resolve the effective ``RateLimitStore`` and ownership flag from ``RateLimitConfig``."""
+    if config.store is not None:
+        return config.store, False
+    if config.store_url is not None:
+        return CacheRateLimitStore(config.store_url, key_prefix=config.store_key_prefix), True
+    return None, False
 
 
 class _RespRateLimitStore:

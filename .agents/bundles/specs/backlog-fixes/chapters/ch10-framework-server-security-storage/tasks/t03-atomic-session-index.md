@@ -6,7 +6,7 @@ title: "Make KVSessionStore account-index writes atomic (#515)"
 description: "Prevent concurrent lost-update races on KVSessionStore and SQLSpecSessionStore account session indexes using atomic store synchronization and compare-and-set locking."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: regression_tdd
 depends_on: []
@@ -23,7 +23,7 @@ plan_commit: "468b320"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: ca739c62e
 sources:
   - id: sessions-kv
     resource: "repo:src/py/vertebra/framework/security/sessions.py::KVSessionStore"
@@ -36,6 +36,8 @@ tags:
   - sessions
   - concurrency
   - issue-515
+completed_at: 2026-12-17T00:55:13Z
+blocked_reason: null
 ---
 
 ## Objective & Scope Boundary
@@ -80,3 +82,5 @@ Scope boundaries:
 ## Notes & Discoveries
 
 - Note for `ch12` (`#529`): Update `.agents/bundles/knowledge/domains/framework/plugin-limitations.md` line 113 (`KVSessionStore`/`SQLSpecSessionStore` multi-key account index and `rebind` updates are non-transactional across independent KV writes) once this task lands.
+- Implemented ref-counted per-account `anyio.Lock` (`_account_locks`) plus optional `set_if_absent` distributed lease (`{key_prefix}:al:{digest}`) with bounded exponential backoff (`lease_ttl_seconds=5`, `lease_max_attempts=40`, `lease_backoff_base=0.002`, `lease_backoff_max=0.05`) and shielded owner-verified lease release in `finally`, unwrapping `NamespacedStore` via `_supports_atomic_claim`.
+- Verification ran scoped to owned files (`ruff`, `mypy`, `pyright`, and `pytest` on `test_server_side_sessions.py`, `test_crypto_events_revocation_operations.py`, and `test_security_platform_runtime.py`); repo-wide `make lint` was left to the end-of-chapter coordinator due to concurrent `ch10` workers, and live Redis/Valkey multi-process contention was verified via `_YieldingAtomicKVStore` doubles over `MemoryStore` rather than external Redis/Valkey servers.

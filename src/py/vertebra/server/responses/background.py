@@ -1,6 +1,7 @@
 """Schedule deferred work and complete responses on the worker event loop."""
 
 import asyncio
+import contextvars
 import functools
 import inspect
 import logging
@@ -73,7 +74,8 @@ def _schedule_coros(scheduler: "EventLoopPool", coros: list[Coroutine[Any, Any, 
     """Schedule coroutines onto an EventLoopPool with a single cross-thread wake."""
     if not coros:
         return
-    scheduler.spawn_batch(coros)
+    ctx = contextvars.copy_context()
+    ctx.run(scheduler.spawn_batch, coros)
 
 
 def _is_queued_background_task(task: Any) -> TypeGuard["QueuedBackgroundTask"]:
@@ -117,12 +119,13 @@ def _apply_background_overrides(
 
 def _run_or_schedule_coro(coro: Coroutine[Any, Any, Any]) -> None:
     """Run ``coro`` inline via ``asyncio.run`` or schedule it onto the active running event loop."""
+    ctx = contextvars.copy_context()
     try:
         running_loop = asyncio.get_running_loop()
     except RuntimeError:
-        asyncio.run(coro)
+        ctx.run(asyncio.run, coro)
         return
-    spawn_loop_task(running_loop, coro)
+    ctx.run(spawn_loop_task, running_loop, coro)
 
 
 async def _await_coro_discard(awaitable: Any) -> None:
@@ -130,13 +133,30 @@ async def _await_coro_discard(awaitable: Any) -> None:
     await awaitable
 
 
-async def _run_background_tasks_async(tasks: Sequence[Any]) -> None:
+async def _run_awaitable_in_context(awaitable: Any, ctx: contextvars.Context) -> None:
+    """Await ``awaitable`` inside a dedicated asyncio Task bound to ``ctx``."""
+    try:
+        task = asyncio.create_task(_await_coro_discard(awaitable), context=ctx)
+    except Exception:
+        if inspect.iscoroutine(awaitable):
+            awaitable.close()
+        raise
+    await task
+
+
+async def _run_background_tasks_async(
+    tasks: Sequence[Any],
+    *,
+    context: contextvars.Context | None = None,
+) -> None:
     """Execute deferred background callables sequentially after response submission, logging failures."""
+    base_ctx = context if context is not None else contextvars.copy_context()
     for task in tasks:
+        task_ctx = base_ctx.copy()
         try:
-            result = task()
+            result = task_ctx.run(task)
             if inspect.isawaitable(result):
-                await result
+                await _run_awaitable_in_context(result, task_ctx)
         except Exception:
             log.exception("Background task %r failed after response submission", task)
 
@@ -145,14 +165,19 @@ async def _run_background_tail_async(
     first_awaitable: Any,
     first_task: Any,
     remaining_tasks: Sequence[Any],
+    *,
+    context: contextvars.Context | None = None,
+    first_context: contextvars.Context | None = None,
 ) -> None:
     """Await an in-flight async background task and continue executing remaining deferred tasks sequentially."""
+    base_ctx = context if context is not None else contextvars.copy_context()
+    initial_ctx = first_context if first_context is not None else base_ctx.copy()
     try:
-        await first_awaitable
+        await _run_awaitable_in_context(first_awaitable, initial_ctx)
     except Exception:
         log.exception("Background task %r failed after response submission", first_task)
     if remaining_tasks:
-        await _run_background_tasks_async(remaining_tasks)
+        await _run_background_tasks_async(remaining_tasks, context=base_ctx)
 
 
 def _run_background_tasks_sync(
@@ -162,25 +187,33 @@ def _run_background_tasks_sync(
     coro_runner: Callable[[Coroutine[Any, Any, Any]], Any] | None = None,
 ) -> None:
     """Execute deferred background callables after response submission in synchronous dispatch."""
+    base_ctx = contextvars.copy_context()
     for idx, task in enumerate(tasks):
+        task_ctx = base_ctx.copy()
         try:
             if _is_queued_background_task(task):
                 try:
-                    task.run_sync()
+                    task_ctx.run(task.run_sync)
                 except UnsupportedBackendError:
-                    result: Any = task()
+                    result: Any = task_ctx.run(task)
                 else:
                     continue
             else:
-                result = task()
+                result = task_ctx.run(task)
             if inspect.isawaitable(result):
-                coro = _run_background_tail_async(result, task, tasks[idx + 1 :])
+                coro = _run_background_tail_async(
+                    result,
+                    task,
+                    tasks[idx + 1 :],
+                    context=base_ctx,
+                    first_context=task_ctx,
+                )
                 if coro_runner is not None:
-                    coro_runner(coro)
+                    base_ctx.run(coro_runner, coro)
                 elif scheduler is not None:
-                    _schedule_coros(scheduler, [coro])
+                    base_ctx.run(_schedule_coros, scheduler, [coro])
                 else:
-                    _run_or_schedule_coro(coro)
+                    base_ctx.run(_run_or_schedule_coro, coro)
                 return
         except Exception:
             log.exception("Background task %r failed after response submission", task)
