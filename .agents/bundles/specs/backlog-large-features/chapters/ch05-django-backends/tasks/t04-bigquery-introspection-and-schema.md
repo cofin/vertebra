@@ -5,8 +5,8 @@ chapter_id: ch05-django-backends
 title: "Issue #404: Implement BigQueryIntrospection and BigQuerySchemaEditor"
 description: "Add BigQueryIntrospection querying dataset INFORMATION_SCHEMA and BigQuerySchemaEditor supporting non-transactional GoogleSQL DDL, wire them onto bigquery.base.DatabaseWrapper, and extend unit tests."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f2ff9008b
 sources:
   - id: bigquery-config
     resource: "repo:src/py/vertebra/db/adapters/bigquery/config.py::BigQueryConfig"
@@ -99,9 +99,9 @@ uv run --no-sync ruff check src/py/vertebra/extensions/django/db/backends/bigque
 
 ## Acceptance Criteria
 
-- [ ] `BigQueryIntrospection` queries dataset-scoped `INFORMATION_SCHEMA` views safely and maps BigQuery types to Django field names.
-- [ ] `BigQuerySchemaEditor` emits GoogleSQL DDL without `CASCADE` or unsupported B-tree index/FK DDL.
-- [ ] `test_bigquery_backend.py`, `ruff`, and `mypy` pass offline with zero errors.
+- [x] `BigQueryIntrospection` queries dataset-scoped `INFORMATION_SCHEMA` views safely and maps BigQuery types to Django field names.
+- [x] `BigQuerySchemaEditor` emits GoogleSQL DDL without `CASCADE` or unsupported B-tree index/FK DDL.
+- [x] `test_bigquery_backend.py`, `ruff`, and `mypy` pass offline with zero errors.
 
 ## Notes & Discoveries
 

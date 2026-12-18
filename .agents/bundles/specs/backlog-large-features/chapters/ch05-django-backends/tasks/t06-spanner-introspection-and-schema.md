@@ -6,7 +6,7 @@ title: "Issue #406: Implement SpannerIntrospection and SpannerSchemaEditor for G
 description: "Add dual-dialect SpannerIntrospection over INFORMATION_SCHEMA and SpannerSchemaEditor handling GoogleSQL trailing PRIMARY KEY and Spangres PostgreSQL DDL, wire onto spanner.base.DatabaseWrapper, and extend tests."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f2ff9008b
 sources:
   - id: django-spanner-base
     resource: "repo:src/py/vertebra/extensions/django/db/backends/spanner/base.py::DatabaseWrapper"
@@ -96,9 +96,9 @@ uv run --no-sync ruff check src/py/vertebra/extensions/django/db/backends/spanne
 
 ## Acceptance Criteria
 
-- [ ] `SpannerIntrospection` and `SpannerSchemaEditor` handle both GoogleSQL and Spangres DDL and `INFORMATION_SCHEMA` catalog formats.
-- [ ] `SpannerDatabaseWrapper` wires `SpannerIntrospection` and `SpannerSchemaEditor` with zero dependency on `django-google-spanner`.
-- [ ] `test_spanner_backend.py`, `ruff`, and `mypy` pass offline with zero errors.
+- [x] `SpannerIntrospection` and `SpannerSchemaEditor` handle both GoogleSQL and Spangres DDL and `INFORMATION_SCHEMA` catalog formats.
+- [x] `SpannerDatabaseWrapper` wires `SpannerIntrospection` and `SpannerSchemaEditor` with zero dependency on `django-google-spanner`.
+- [x] `test_spanner_backend.py`, `ruff`, and `mypy` pass offline with zero errors.
 
 ## Notes & Discoveries
 

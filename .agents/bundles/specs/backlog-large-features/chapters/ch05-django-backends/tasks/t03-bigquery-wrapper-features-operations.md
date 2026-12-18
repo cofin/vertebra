@@ -5,8 +5,8 @@ chapter_id: ch05-django-backends
 title: "Issue #404: Implement BigQuery DatabaseWrapper, cursor wrapper, features, and operations"
 description: "Create the self-contained Django BigQuery backend package with DatabaseWrapper, BigQueryCursorWrapper (@p0 named binds), BigQueryFeatures, BigQueryClient, BigQueryValidation, BigQueryCreation, and BigQueryOperations over BigQueryConfig."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -29,7 +29,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f2ff9008b
 sources:
   - id: bigquery-config
     resource: "repo:src/py/vertebra/db/adapters/bigquery/config.py::BigQueryConfig"
@@ -108,9 +108,9 @@ uv run --no-sync ruff check src/py/vertebra/extensions/django/db/backends/bigque
 
 ## Acceptance Criteria
 
-- [ ] `vertebra.extensions.django.db.backends.bigquery.DatabaseWrapper` maps `DATABASES` settings to `BigQueryConfig` and translates `%s` binds to `@p0` GoogleSQL parameters.
-- [ ] `BigQueryFeatures` and `BigQueryOperations` report non-transactional DDL, non-enforced FKs, and GoogleSQL SQL compilation.
-- [ ] `test_bigquery_backend.py`, `ruff`, and `mypy` pass offline with zero errors.
+- [x] `vertebra.extensions.django.db.backends.bigquery.DatabaseWrapper` maps `DATABASES` settings to `BigQueryConfig` and translates `%s` binds to `@p0` GoogleSQL parameters.
+- [x] `BigQueryFeatures` and `BigQueryOperations` report non-transactional DDL, non-enforced FKs, and GoogleSQL SQL compilation.
+- [x] `test_bigquery_backend.py`, `ruff`, and `mypy` pass offline with zero errors.
 
 ## Notes & Discoveries
 

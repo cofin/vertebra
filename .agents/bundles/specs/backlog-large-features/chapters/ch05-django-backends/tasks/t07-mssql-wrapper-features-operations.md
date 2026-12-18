@@ -6,7 +6,7 @@ title: "Issue #407: Implement MSSQL DatabaseWrapper, cursor wrapper, features, a
 description: "Create the self-contained Django SQL Server backend package with DatabaseWrapper, bracket-safe MSSQLCursorWrapper (%s to ?), MSSQLFeatures, MSSQLClient, MSSQLValidation, MSSQLCreation, and MSSQLOperations over MSSQLConfig."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f2ff9008b
 sources:
   - id: mssql-config
     resource: "repo:src/py/vertebra/db/adapters/mssql/config.py::MSSQLConfig"
@@ -108,9 +108,9 @@ uv run --no-sync ruff check src/py/vertebra/extensions/django/db/backends/mssql 
 
 ## Acceptance Criteria
 
-- [ ] `vertebra.extensions.django.db.backends.mssql.DatabaseWrapper` builds `MSSQLConfig` from Django `DATABASES` settings and exposes `MSSQLFeatures` and `MSSQLOperations`.
-- [ ] `MSSQLCursorWrapper` translates `%s` to `?` safely around `[...]` bracket identifiers, strings, and comments.
-- [ ] `test_mssql_backend.py`, `ruff`, and `mypy` pass offline with zero errors.
+- [x] `vertebra.extensions.django.db.backends.mssql.DatabaseWrapper` builds `MSSQLConfig` from Django `DATABASES` settings and exposes `MSSQLFeatures` and `MSSQLOperations`.
+- [x] `MSSQLCursorWrapper` translates `%s` to `?` safely around `[...]` bracket identifiers, strings, and comments.
+- [x] `test_mssql_backend.py`, `ruff`, and `mypy` pass offline with zero errors.
 
 ## Notes & Discoveries
 

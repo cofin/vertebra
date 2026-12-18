@@ -5,8 +5,8 @@ chapter_id: ch05-django-backends
 title: "Issue #402: Implement DuckDB DatabaseWrapper, cursor wrapper, features, and operations"
 description: "Create the self-contained Django DuckDB backend package with DatabaseWrapper, DuckDBCursorWrapper (%s to ?), DuckDBFeatures, DuckDBClient, DuckDBValidation, DuckDBCreation, and DuckDBOperations over DuckDBConfig."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -30,7 +30,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f2ff9008b
 sources:
   - id: duckdb-config
     resource: "repo:src/py/vertebra/db/adapters/duckdb/config.py::DuckDBConfig"
@@ -113,10 +113,11 @@ uv run --no-sync ruff check src/py/vertebra/extensions/django/db/backends/duckdb
 
 ## Acceptance Criteria
 
-- [ ] `vertebra.extensions.django.db.backends.duckdb.DatabaseWrapper` connects to embedded DuckDB over `SyncDBAPIConnection` and exposes `DuckDBOperations`, `DuckDBFeatures`, `DuckDBClient`, `DuckDBCreation`, and `DuckDBValidation`.
-- [ ] `DuckDBCursorWrapper` declares `__slots__ = ()` and translates `%s` to `?` outside quotes and comments.
-- [ ] `test_duckdb_backend.py`, `ruff`, and `mypy` pass with zero errors and zero inline comments.
+- [x] `vertebra.extensions.django.db.backends.duckdb.DatabaseWrapper` connects to embedded DuckDB over `SyncDBAPIConnection` and exposes `DuckDBOperations`, `DuckDBFeatures`, `DuckDBClient`, `DuckDBCreation`, and `DuckDBValidation`.
+- [x] `DuckDBCursorWrapper` declares `__slots__ = ()` and translates `%s` to `?` outside quotes and comments.
+- [x] `test_duckdb_backend.py`, `ruff`, and `mypy` pass with zero errors and zero inline comments.
 
 ## Notes & Discoveries
 
 Live verification against `SyncDBAPIConnection("duckdb:///:memory:")` confirmed `SELECT version()` works and DuckDB supports `INSERT ... RETURNING` directly.
+DuckDB 2.0.1 rejects `ON DELETE CASCADE`/`SET NULL`/`SET DEFAULT` clauses on foreign keys and requires detaching column `DEFAULT` (`ALTER TABLE ... ALTER COLUMN ... DROP DEFAULT`) before `CREATE OR REPLACE SEQUENCE ... START 1` and reattaching `SET DEFAULT nextval(...)` during sequence resets.

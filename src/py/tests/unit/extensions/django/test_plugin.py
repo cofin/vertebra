@@ -88,7 +88,6 @@ from vertebra.framework.storage import AsyncStorageRegistry as NeutralAsyncStora
 from vertebra.framework.storage import SyncStorageRegistry as NeutralSyncStorageRegistry
 from vertebra.server.channels import ChannelBus
 from vertebra.storage import AsyncObjectStore, MemoryConfig, SyncObjectStore
-from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -340,13 +339,16 @@ def test_django_route_compiler_fastpath_openapi_and_mcp(tmp_path: Any) -> None:
         clear_vite_bridges()
 
 
-@pytest.mark.parametrize("backend", ["bigquery", "duckdb", "mssql"])
-def test_unsupported_django_backends_raise_error(backend: str) -> None:
-    """Unsupported Django database backends raise ImproperConfigurationError in plugin."""
-    with pytest.raises(ImproperConfigurationError, match="is unsupported by Vertebra"):
-        VertebraPlugin(
-            settings={"DATABASES": {"default": {"ENGINE": f"vertebra.extensions.django.db.backends.{backend}"}}}
-        )
+@pytest.mark.parametrize("backend", ["bigquery", "duckdb", "mssql", "spanner"])
+def test_vertebra_django_backends_accepted_by_plugin(backend: str) -> None:
+    """All supported Vertebra Django database backends pass plugin settings validation."""
+    engine = f"vertebra.extensions.django.db.backends.{backend}"
+    plugin_settings = {"DATABASES": {"default": {"ENGINE": engine}}}
+    plugin = VertebraPlugin(settings=plugin_settings)
+    assert isinstance(plugin, VertebraPlugin)
+    assert plugin.config is not None
+    assert plugin._settings == plugin_settings
+    plugin._validate_settings(plugin_settings)
 
 
 @pytest.mark.anyio

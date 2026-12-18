@@ -5,8 +5,8 @@ chapter_id: ch05-django-backends
 title: "Issue #402: Implement DuckDBIntrospection, DuckDBSchemaEditor, and live ORM tests"
 description: "Add DuckDBIntrospection over information_schema and duckdb_constraints, DuckDBSchemaEditor with sequence-backed AutoField DDL, wire them onto duckdb.base.DatabaseWrapper, and test live :memory: ORM and migrations."
 worksheet_format: full
-status: draft
-state: pending
+status: complete
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -28,7 +28,7 @@ plan_commit: "64b3c27"
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: f2ff9008b
 sources:
   - id: django-pg-base
     resource: "repo:src/py/vertebra/extensions/django/db/backends/postgresql/base.py::_PostgreSQLIntrospection"
@@ -99,10 +99,11 @@ uv run --no-sync ruff check src/py/vertebra/extensions/django/db/backends/duckdb
 
 ## Acceptance Criteria
 
-- [ ] `DuckDBSchemaEditor` creates sequence-backed `AutoField` tables and supports column/index DDL against live DuckDB.
-- [ ] `DuckDBIntrospection` accurately reports tables, columns, sequences, relations, and constraints from live DuckDB.
-- [ ] `test_duckdb_backend.py`, `ruff`, and `mypy` pass with zero errors.
+- [x] `DuckDBSchemaEditor` creates sequence-backed `AutoField` tables and supports column/index DDL against live DuckDB.
+- [x] `DuckDBIntrospection` accurately reports tables, columns, sequences, relations, and constraints from live DuckDB.
+- [x] `test_duckdb_backend.py`, `ruff`, and `mypy` pass with zero errors.
 
 ## Notes & Discoveries
 
 Confirmed against live DuckDB (`SyncDBAPIConnection("duckdb:///:memory:")`) that `duckdb_constraints()` returns `(constraint_type, constraint_column_names, referenced_table, referenced_column_names)` cleanly.
+DuckDB 2.0.1 rejects `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`, so `DuckDBSchemaEditor` sets `sql_create_inline_fk = "REFERENCES %(to_table)s (%(to_column)s)%(on_delete_db)s"` to emit foreign keys inline during `CREATE TABLE`.

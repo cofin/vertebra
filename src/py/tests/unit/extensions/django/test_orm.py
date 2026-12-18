@@ -3,7 +3,7 @@
 import dataclasses
 import subprocess
 import sys
-from types import GenericAlias, MappingProxyType, ModuleType, SimpleNamespace
+from types import GenericAlias, MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import attrs
@@ -36,15 +36,20 @@ from vertebra.extensions.django.db.backends._cursor import (
     _NamedFormatCursorWrapper,
     bind_named_args,
 )
+from vertebra.extensions.django.db.backends.bigquery import DatabaseWrapper as BigQueryDatabaseWrapper
+from vertebra.extensions.django.db.backends.bigquery.base import BigQueryCursorWrapper
+from vertebra.extensions.django.db.backends.duckdb import DatabaseWrapper as DuckDBDatabaseWrapper
+from vertebra.extensions.django.db.backends.duckdb.base import DuckDBCursorWrapper
+from vertebra.extensions.django.db.backends.mssql import DatabaseWrapper as MSSQLDatabaseWrapper
+from vertebra.extensions.django.db.backends.mssql.base import MSSQLCursorWrapper
 from vertebra.extensions.django.db.backends.mysql import DatabaseWrapper as MySQLDatabaseWrapper
 from vertebra.extensions.django.db.backends.mysql.base import MySQLCursorWrapper, _format_to_qmark
 from vertebra.extensions.django.db.backends.oracle import DatabaseWrapper as OracleDatabaseWrapper
 from vertebra.extensions.django.db.backends.oracle.base import OracleCursorWrapper, _format_to_named
 from vertebra.extensions.django.db.backends.postgresql import DatabaseWrapper as PostgresDatabaseWrapper
+from vertebra.extensions.django.db.backends.spanner import DatabaseWrapper as SpannerDatabaseWrapper
 from vertebra.extensions.django.db.backends.spanner.base import (
-    DatabaseWrapper as SpannerDatabaseWrapper,
-)
-from vertebra.extensions.django.db.backends.spanner.base import (
+    SpangresCursorWrapper,
     SpannerCursorWrapper,
     _format_to_spanner,
 )
@@ -54,7 +59,7 @@ from vertebra.extensions.flask import provide_driver as flask_provide_driver
 from vertebra.extensions.litestar import provide_driver as litestar_provide_driver
 from vertebra.extensions.sqlspec.adapters import PostgresSyncConfig, SQLiteSyncConfig
 from vertebra.extensions.starlette import provide_driver as starlette_provide_driver
-from vertebra.typing import LazyLoadError, MissingDependencyError, reset_dependency_cache
+from vertebra.typing import LazyLoadError
 from vertebra.utils.serializers import get_pydantic_type_adapter
 
 if TYPE_CHECKING:
@@ -88,26 +93,6 @@ def test_django_backends_and_shared_provider_fingerprinting(monkeypatch: pytest.
 
     monkeypatch.setitem(sys.modules, "django_spanner", None)
     monkeypatch.setitem(sys.modules, "django_spanner.base", None)
-    reset_dependency_cache("django_spanner.base")
-    try:
-        with pytest.raises(MissingDependencyError) as exc_info:
-            SpannerDatabaseWrapper(
-                {
-                    "PROJECT": "core-proj",
-                    "INSTANCE": "prod-inst",
-                    "NAME": "ledger-db",
-                    "DIALECT": "POSTGRESQL",
-                }
-            )
-        assert "django-google-spanner" in str(exc_info.value)
-        assert "django-google-spanner" in exc_info.value.hint
-    finally:
-        reset_dependency_cache("django_spanner.base")
-
-    monkeypatch.setattr(
-        "vertebra.extensions.django.db.backends.spanner.base.ensure_module",
-        lambda *args, **kwargs: None,
-    )
     spanner_wrapper = SpannerDatabaseWrapper(
         {
             "PROJECT": "core-proj",
@@ -259,13 +244,13 @@ def test_django_arrow_queryset_orm_bridge_and_db_backends() -> None:
 
 
 def test_django_db_backends_never_inject_driver_shims() -> None:
-    """Importing all Django DB backends leaves MySQLdb and oracledb absent from sys.modules."""
+    """Importing all 8 Django DB backends leaves external driver shims absent from sys.modules."""
     assert "MySQLdb" not in sys.modules
     assert "oracledb" not in sys.modules
     script = (
         "import importlib, sys\n"
-        "sys.modules['psycopg'] = None\n"
-        "sys.modules['psycopg2'] = None\n"
+        "for blocked in ('psycopg', 'psycopg2', 'django_spanner', 'duckdb_engine'):\n"
+        "    sys.modules[blocked] = None\n"
         "before = set(sys.modules)\n"
         "for name in (\n"
         "    'vertebra.extensions.django.db.backends',\n"
@@ -273,13 +258,19 @@ def test_django_db_backends_never_inject_driver_shims() -> None:
         "    'vertebra.extensions.django.db.backends.mysql',\n"
         "    'vertebra.extensions.django.db.backends.oracle',\n"
         "    'vertebra.extensions.django.db.backends.sqlite3',\n"
-        "    'vertebra.extensions.django.db.backends.spanner.base',\n"
+        "    'vertebra.extensions.django.db.backends.duckdb',\n"
+        "    'vertebra.extensions.django.db.backends.bigquery',\n"
+        "    'vertebra.extensions.django.db.backends.spanner',\n"
+        "    'vertebra.extensions.django.db.backends.mssql',\n"
         "):\n"
         "    importlib.import_module(name)\n"
         "added = set(sys.modules) - before\n"
-        "assert 'MySQLdb' not in sys.modules, added\n"
-        "assert 'oracledb' not in sys.modules, added\n"
-        "assert not any(m.startswith(('MySQLdb.', 'oracledb.', 'psycopg.', 'psycopg2.')) for m in added), added\n"
+        "for forbidden in ('MySQLdb', 'oracledb', 'pyodbc', 'pymssql'):\n"
+        "    assert forbidden not in sys.modules, added\n"
+        "assert not any(\n"
+        "    m.startswith(('MySQLdb.', 'oracledb.', 'psycopg.', 'psycopg2.', 'django_spanner.', 'duckdb_engine.'))\n"
+        "    for m in added\n"
+        "), added\n"
     )
     proc = subprocess.run(
         [sys.executable, "-c", script],
@@ -578,20 +569,18 @@ def test_django_select_to_arrow_uses_native_driver_when_available() -> None:
         (MySQLDatabaseWrapper, "SELECT 1"),
         (OracleDatabaseWrapper, "SELECT 1 FROM DUAL"),
         (SQLiteDatabaseWrapper, "SELECT 1"),
+        (DuckDBDatabaseWrapper, "SELECT 1"),
+        (BigQueryDatabaseWrapper, "SELECT 1"),
         (SpannerDatabaseWrapper, "SELECT 1"),
+        (MSSQLDatabaseWrapper, "SELECT 1"),
     ],
-    ids=["postgresql", "mysql", "oracle", "sqlite3", "spanner"],
+    ids=["postgresql", "mysql", "oracle", "sqlite3", "duckdb", "bigquery", "spanner", "mssql"],
 )
 def test_django_db_wrapper_is_usable_and_set_autocommit(
-    monkeypatch: pytest.MonkeyPatch,
     wrapper_cls: type[Any],
     expected_ping_sql: str,
 ) -> None:
-    """Verify is_usable ping SQL, closed/missing/failing guards, and _set_autocommit across all five Django wrappers."""
-    if wrapper_cls is SpannerDatabaseWrapper:
-        monkeypatch.setitem(sys.modules, "django_spanner", ModuleType("django_spanner"))
-        monkeypatch.setitem(sys.modules, "django_spanner.base", ModuleType("django_spanner.base"))
-
+    """Verify is_usable ping SQL, closed/missing/failing guards, and _set_autocommit across all eight Django wrappers."""
     executed_sql: list[str] = []
     cursor_calls = 0
     raise_on_execute = False
@@ -619,7 +608,9 @@ def test_django_db_wrapper_is_usable_and_set_autocommit(
             cursor_calls += 1
             return _FakeCursor()
 
-    wrapper = wrapper_cls({"NAME": ":memory:" if wrapper_cls is SQLiteDatabaseWrapper else "testdb"})
+    wrapper = wrapper_cls(
+        {"NAME": ":memory:" if wrapper_cls in (SQLiteDatabaseWrapper, DuckDBDatabaseWrapper) else "testdb"}
+    )
 
     wrapper.connection = None
     assert wrapper.is_usable() is False
@@ -1486,6 +1477,28 @@ def test_bind_named_args_caches_key_tuples_and_handles_edge_inputs(
             [{"arg0": 10, "arg1": "a"}, {"arg0": 20, "arg1": "b"}],
         ),
         (
+            DuckDBCursorWrapper,
+            "SELECT %s",
+            [1],
+            "SELECT ?",
+            [1],
+            "INSERT INTO t VALUES (%s, %s)",
+            [(1, 2), (3, 4)],
+            "INSERT INTO t VALUES (?, ?)",
+            [(1, 2), (3, 4)],
+        ),
+        (
+            BigQueryCursorWrapper,
+            "SELECT %s, %s",
+            [1, 2],
+            "SELECT @p0, @p1",
+            {"p0": 1, "p1": 2},
+            "INSERT INTO t VALUES (%s, %s)",
+            [(1, 2), [3, 4]],
+            "INSERT INTO t VALUES (@p0, @p1)",
+            [{"p0": 1, "p1": 2}, {"p0": 3, "p1": 4}],
+        ),
+        (
             SpannerCursorWrapper,
             "SELECT %s, %s",
             [1, 2],
@@ -1496,8 +1509,30 @@ def test_bind_named_args_caches_key_tuples_and_handles_edge_inputs(
             "INSERT INTO t VALUES (@p0, @p1)",
             [{"p0": 1, "p1": 2}, {"p0": 3, "p1": 4}],
         ),
+        (
+            SpangresCursorWrapper,
+            "SELECT %s, %s",
+            [1, 2],
+            "SELECT $1, $2",
+            {"p1": 1, "p2": 2},
+            "INSERT INTO t VALUES (%s, %s)",
+            [(1, 2), [3, 4]],
+            "INSERT INTO t VALUES ($1, $2)",
+            [{"p1": 1, "p2": 2}, {"p1": 3, "p2": 4}],
+        ),
+        (
+            MSSQLCursorWrapper,
+            "SELECT %s",
+            [1],
+            "SELECT ?",
+            [1],
+            "INSERT INTO t VALUES (%s, %s)",
+            [(1, 2), (3, 4)],
+            "INSERT INTO t VALUES (?, ?)",
+            [(1, 2), (3, 4)],
+        ),
     ],
-    ids=["mysql", "oracle", "spanner"],
+    ids=["mysql", "oracle", "duckdb", "bigquery", "spanner", "spangres", "mssql"],
 )
 def test_django_backend_cursor_wrappers_use_slots_and_direct_forwarding(
     wrapper_cls: type[Any],
@@ -1557,7 +1592,7 @@ def test_django_backend_cursor_wrappers_use_slots_and_direct_forwarding(
     hits_before_many = _named_param_keys.cache_info().hits
     assert wrapper.executemany(many_sql, many_rows) == "executed-many"
     assert calls[-1] == ("executemany", (expected_many_sql, expected_many_args))
-    if wrapper_cls in (OracleCursorWrapper, SpannerCursorWrapper):
+    if wrapper_cls in (OracleCursorWrapper, BigQueryCursorWrapper, SpannerCursorWrapper):
         assert _named_param_keys.cache_info().hits == hits_before_many + 1
 
     assert wrapper.fetchone() == (1,)
